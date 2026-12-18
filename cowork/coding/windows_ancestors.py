@@ -4,7 +4,6 @@ Only the offline sandbox SID gets FILE_READ_ATTRIBUTES on the containers
 between the user profile and the selected directory. Never inherit, list,
 grant writes, follow a redirect, or restore a saved descriptor over new rules.
 """
-
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
@@ -26,11 +25,7 @@ def _parents(folder: Path) -> list[Path]:
     if not folder.is_relative_to(home):
         return []
     relative = folder.relative_to(home)
-    if (
-        not relative.parts
-        or relative.parts[0].startswith(".")
-        or relative.parts[0].lower() == "appdata"
-    ):
+    if not relative.parts or relative.parts[0].startswith(".") or relative.parts[0].lower() == "appdata":
         raise ValueError("Select a dedicated project folder.")
     return [home.joinpath(*relative.parts[:n]) for n in range(1, len(relative.parts))]
 
@@ -42,7 +37,6 @@ def _records() -> Path:
 @contextmanager
 def _exclusive(path: Path) -> Iterator[Path]:
     import msvcrt
-
     directory = _records()
     directory.mkdir(parents=True, exist_ok=True)
     key = hashlib.sha256(os.path.normcase(str(path)).encode()).hexdigest()
@@ -62,20 +56,11 @@ def _pin(folder: Path):
     with ExitStack() as stack:
         for path in [*_parents(folder), folder]:
             handle = win32file.CreateFile(
-                str(path),
-                0,
-                flags.FILE_SHARE_READ | flags.FILE_SHARE_WRITE,
-                None,
-                flags.OPEN_EXISTING,
-                flags.FILE_FLAG_BACKUP_SEMANTICS | flags.FILE_FLAG_OPEN_REPARSE_POINT,
-                None,
+                str(path), 0, flags.FILE_SHARE_READ | flags.FILE_SHARE_WRITE, None,
+                flags.OPEN_EXISTING, flags.FILE_FLAG_BACKUP_SEMANTICS | flags.FILE_FLAG_OPEN_REPARSE_POINT, None,
             )
             stack.callback(handle.Close)
-            if (
-                path.is_symlink()
-                or path.is_junction()
-                or path.resolve(strict=True) != path
-            ):
+            if path.is_symlink() or path.is_junction() or path.resolve(strict=True) != path:
                 raise RuntimeError("The selected Windows folder changed.")
         yield
 
@@ -87,23 +72,14 @@ def _identity(path: Path) -> list[int]:
 
 def _state(path: Path):
     import win32security as win
-
-    sd = win.GetFileSecurity(
-        str(path), win.DACL_SECURITY_INFORMATION | win.OWNER_SECURITY_INFORMATION
-    )
+    sd = win.GetFileSecurity(str(path), win.DACL_SECURITY_INFORMATION | win.OWNER_SECURITY_INFORMATION)
     acl = sd.GetSecurityDescriptorDacl()
     if acl is None or not acl.GetAceCount():
         raise RuntimeError("Cannot safely change this folder's permissions.")
     entries = [acl.GetAce(i) for i in range(acl.GetAceCount())]
     if any(entry[0][0] != win.ACCESS_ALLOWED_ACE_TYPE for entry in entries):
-        raise RuntimeError(
-            "This Windows folder has custom access rules. Choose another folder."
-        )
-    return (
-        str(sd.GetSecurityDescriptorOwner()),
-        sd.GetSecurityDescriptorControl(),
-        entries,
-    )
+        raise RuntimeError("This Windows folder has custom access rules. Choose another folder.")
+    return str(sd.GetSecurityDescriptorOwner()), sd.GetSecurityDescriptorControl(), entries
 
 
 def _signature(state) -> str:
@@ -114,7 +90,6 @@ def _signature(state) -> str:
 
 def _replace(path: Path, before, after) -> None:
     import win32security as win
-
     acl = win.ACL()
     for (_, flags), mask, sid in after[2]:
         acl.AddAccessAllowedAceEx(win.ACL_REVISION, flags, mask, sid)
@@ -133,24 +108,15 @@ def _revoke(path: Path, record: Path) -> None:
 
     data = json.loads(record.read_text(encoding="utf8"))
     if data["path"] != str(path) or data["identity"] != _identity(path):
-        raise RuntimeError(
-            "Windows folder identity changed. Refusing permission cleanup."
-        )
+        raise RuntimeError("Windows folder identity changed. Refusing permission cleanup.")
     current = _state(path)
     if _signature(current) != data["before"]:
-        sid = win.LookupAccountName(
-            None, os.environ["COMPUTERNAME"] + r"\CodexSandboxOffline"
-        )[0]
+        sid = win.LookupAccountName(None, os.environ["COMPUTERNAME"] + r"\CodexSandboxOffline")[0]
         first, *others = current[2]
         previous = (*current[:2], others)
-        if (
-            first[:2] != ((win.ACCESS_ALLOWED_ACE_TYPE, 0), FILE_READ_ATTRIBUTES)
-            or str(first[2]) != str(sid)
-            or _signature(previous) != data["before"]
-        ):
-            raise RuntimeError(
-                "Windows permissions changed independently. Refusing to overwrite them."
-            )
+        if (first[:2] != ((win.ACCESS_ALLOWED_ACE_TYPE, 0), FILE_READ_ATTRIBUTES)
+                or str(first[2]) != str(sid) or _signature(previous) != data["before"]):
+            raise RuntimeError("Windows permissions changed independently. Refusing to overwrite them.")
         _replace(path, current, previous)
     record.unlink()
 
@@ -163,23 +129,14 @@ def _grant(path: Path):
     with _exclusive(path) as record:
         if record.exists():
             _revoke(path, record)
-        sid = win.LookupAccountName(
-            None, os.environ["COMPUTERNAME"] + r"\CodexSandboxOffline"
-        )[0]
+        sid = win.LookupAccountName(None, os.environ["COMPUTERNAME"] + r"\CodexSandboxOffline")[0]
         original = _state(path)
         if any(str(entry[2]) == str(sid) for entry in original[2]):
             raise RuntimeError("This folder already has a custom Windows sandbox rule.")
         # Write ahead. The journal never supplies an ACL, SID or permissions to apply.
         tmp = record.with_suffix(".tmp")
         with tmp.open("w", encoding="utf8") as f:
-            json.dump(
-                dict(
-                    path=str(path),
-                    identity=_identity(path),
-                    before=_signature(original),
-                ),
-                f,
-            )
+            json.dump(dict(path=str(path), identity=_identity(path), before=_signature(original)), f)
             f.flush()
             os.fsync(f.fileno())
         tmp.replace(record)
@@ -224,11 +181,8 @@ def recover() -> None:
     for record in _records().glob("*.json"):
         try:
             path = Path(json.loads(record.read_text(encoding="utf8"))["path"])
-            if (
-                not path.is_relative_to(Path.home())
-                or ".." in path.parts
-                or path not in _parents(path / "child")
-            ):
+            if (not path.is_relative_to(Path.home()) or ".." in path.parts
+                    or path not in _parents(path / "child")):
                 continue
             with _lock:
                 if path in _active:

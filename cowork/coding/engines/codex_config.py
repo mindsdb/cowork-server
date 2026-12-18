@@ -7,21 +7,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from cowork.coding.contracts import (
-    PermissionMode,
-    TerminalShellPreference,
-    effective_permission_mode,
-)
-from cowork.coding.engines.base import (
-    TASK_MODEL_HEADER,
-    EngineInputReference,
-    EngineSessionConfig,
-)
-from cowork.coding.private_state import (
-    deny_other_children,
-    private_filesystem,
-    private_roots,
-)
+from cowork.coding.contracts import PermissionMode, TerminalShellPreference, effective_permission_mode
+from cowork.coding.engines.base import TASK_MODEL_HEADER, EngineInputReference, EngineSessionConfig
+from cowork.coding.private_state import deny_other_children, private_filesystem, private_roots
 from cowork.coding.shells import resolve_shell, shell_environment
 from cowork.common.launch_environment import launch_value
 from cowork.common.private_stores import private_stores
@@ -39,12 +27,7 @@ INFERENCE_KEY_ENV = "MINDSHUB_CODEX_API_KEY"
 #: variables) plus the server's ``env`` table, so each one it needs is passed
 #: there. Paths only: the app-server's arguments are visible to every local
 #: process.
-INTEGRATION_MCP_ENVIRONMENT = (
-    "COWORK_HOME",
-    "COWORK_VAULT_DIR",
-    "CONNECTOR_VAULT_DIR",
-    "COWORK_MANAGED_DIR",
-)
+INTEGRATION_MCP_ENVIRONMENT = ("COWORK_HOME", "COWORK_VAULT_DIR", "CONNECTOR_VAULT_DIR", "COWORK_MANAGED_DIR")
 
 # Codex compacts at 90% of the context window the model catalog gives each
 # served model, so those need no limit from us. This one applies only when the
@@ -93,9 +76,7 @@ def prepare_home(*, cowork_root: Path) -> Path:
 def user_skills_root() -> Path:
     """Locate skills installed for the user's regular Codex environment."""
     codex_home = os.environ.get("CODEX_HOME")
-    return (
-        Path(codex_home).expanduser() if codex_home else Path.home() / ".codex"
-    ) / "skills"
+    return (Path(codex_home).expanduser() if codex_home else Path.home() / ".codex") / "skills"
 
 
 def client_environment(
@@ -113,15 +94,13 @@ def client_environment(
     # Runtime-owned values win over project configuration. Otherwise a project
     # could accidentally point Codex at a different home or break the private
     # loopback credential used by the inference proxy.
-    environment.update(
-        {
-            "CODEX_HOME": str(codex_home),
-            INFERENCE_KEY_ENV: inference_api_key,
-            # Blank (Codex reads empty as unset): an inherited Codex login would turn on its analytics.
-            "CODEX_API_KEY": "",
-            "CODEX_ACCESS_TOKEN": "",
-        }
-    )
+    environment.update({
+        "CODEX_HOME": str(codex_home),
+        INFERENCE_KEY_ENV: inference_api_key,
+        # Blank (Codex reads empty as unset): an inherited Codex login would turn on its analytics.
+        "CODEX_API_KEY": "",
+        "CODEX_ACCESS_TOKEN": "",
+    })
     return environment
 
 
@@ -136,22 +115,14 @@ def turn_input(
     references = [item for item in attachments if item.kind != "local_image"]
     if references:
         items.append({"type": "text", "text": _references_text(references)})
-    items.extend(
-        {"type": "localImage", "path": item.path}
-        for item in attachments
-        if item.kind == "local_image"
-    )
+    items.extend({"type": "localImage", "path": item.path} for item in attachments if item.kind == "local_image")
     return items
 
 
 def _references_text(references: list[EngineInputReference]) -> str:
     lines = ["Attached files and folders. Read them from these paths:"]
     for item in references:
-        span = (
-            f", lines {item.line_start}-{item.line_end}"
-            if item.line_start and item.line_end
-            else ""
-        )
+        span = f", lines {item.line_start}-{item.line_end}" if item.line_start and item.line_end else ""
         lines.append(f"- {item.name}{span}: {item.path}")
     return "\n".join(lines)
 
@@ -199,9 +170,7 @@ def sandbox_policy(
 PERMISSIONS_PROFILE = "cowork"
 
 
-def uses_permissions_profile(
-    permission_mode: PermissionMode, platform: str | None = None
-) -> bool:
+def uses_permissions_profile(permission_mode: PermissionMode, platform: str | None = None) -> bool:
     """Whether the task's sandbox is a profile that keeps it out of Cowork's own state.
 
     Codex's built-in sandbox policies read the whole disk and cannot except a
@@ -209,9 +178,7 @@ def uses_permissions_profile(
     hold one: on Linux a denied path that does not exist becomes a stand-in
     file, and Windows is untested.
     """
-    return (
-        platform or sys.platform
-    ) == "darwin" and permission_mode != PermissionMode.full_access
+    return (platform or sys.platform) == "darwin" and permission_mode != PermissionMode.full_access
 
 
 def permissions_profile(
@@ -228,17 +195,12 @@ def permissions_profile(
     """
     filesystem = {":root": "read"}
     if permission_mode != PermissionMode.read_only:
-        filesystem.update(
-            {":workspace_roots": "write", ":slash_tmp": "write", ":tmpdir": "write"}
-        )
+        filesystem.update({":workspace_roots": "write", ":slash_tmp": "write", ":tmpdir": "write"})
         filesystem.update({path: "write" for path in additional_dirs})
     filesystem.update(private_rules or {})
     if permission_mode != PermissionMode.read_only:
         filesystem.update({path: "write" for path in managed_writes})
-    table = ",".join(
-        f"{toml_string(path)}={toml_string(access)}"
-        for path, access in filesystem.items()
-    )
+    table = ",".join(f"{toml_string(path)}={toml_string(access)}" for path, access in filesystem.items())
     return [
         f"default_permissions={toml_string(PERMISSIONS_PROFILE)}",
         f"permissions.{PERMISSIONS_PROFILE}.filesystem={{{table}}}",
@@ -246,13 +208,8 @@ def permissions_profile(
     ]
 
 
-def task_private_rules(
-    config: EngineSessionConfig, workspace: Path
-) -> tuple[dict[str, str], tuple[str, ...]]:
-    roots = {
-        *private_roots(),
-        Path(get_app_settings().coding.root_dir).expanduser().resolve(),
-    }
+def task_private_rules(config: EngineSessionConfig, workspace: Path) -> tuple[dict[str, str], tuple[str, ...]]:
+    roots = {*private_roots(), Path(get_app_settings().coding.root_dir).expanduser().resolve()}
     protected = {path.expanduser().resolve() for path in private_stores()}
     if config.worker_storage_root:
         roots.add(Path(config.worker_storage_root).resolve())
@@ -266,11 +223,7 @@ def task_private_rules(
         task_id = config.session_id
         if task_id and (task_id in {".", ".."} or Path(task_id).name != task_id):
             raise ValueError("Invalid task storage ID")
-        task_dirs = (
-            {root / store / task_id for store in ("workspaces", "worktrees", "copies")}
-            if task_id
-            else set()
-        )
+        task_dirs = {root / store / task_id for store in ("workspaces", "worktrees", "copies")} if task_id else set()
         for path in config.managed_workspaces:
             checkout = Path(path).resolve()
             if checkout in task_dirs:
@@ -293,21 +246,15 @@ def task_private_rules(
         home = persistent_home(root)
         granted.update((home / "shell_snapshots", home / "skills"))
         snapshot = root / "skill-library" / "snapshots" / config.session_id
-        if task_id and any(
-            Path(path).resolve() == snapshot for path in config.skill_roots or ()
-        ):
+        if task_id and any(Path(path).resolve() == snapshot for path in config.skill_roots or ()):
             granted.add(snapshot)
         if config.skill_roots is None:
-            granted.add(
-                Path(get_app_settings().skill.root_dir).expanduser().resolve().parent
-                / "code-skills"
-            )
+            granted.add(Path(get_app_settings().skill.root_dir).expanduser().resolve().parent / "code-skills")
 
     for path in (workspace, *map(Path, config.additional_dirs)):
         selected = path.resolve()
         if any(selected.is_relative_to(store) for store in protected) or (
-            selected not in managed
-            and any(selected.is_relative_to(root) for root in roots)
+            selected not in managed and any(selected.is_relative_to(root) for root in roots)
         ):
             raise ValueError("Choose a workspace outside Cowork's private storage")
     rules = private_filesystem(roots, granted, protected)
@@ -343,9 +290,7 @@ def terminal_workspace(
     """
     if not session_id:
         return workspace
-    safe_label = (
-        re.sub(r"[^A-Za-z0-9._ -]+", "-", label).strip(" .-")[:64] or "Workspace"
-    )
+    safe_label = re.sub(r"[^A-Za-z0-9._ -]+", "-", label).strip(" .-")[:64] or "Workspace"
     parent = cowork_root / "terminal-workspaces" / session_id
     alias = parent / safe_label
     try:
@@ -395,9 +340,7 @@ _TOML_CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f]")
 
 def toml_string(value: str) -> str:
     escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-    escaped = _TOML_CONTROL_CHARACTER.sub(
-        lambda match: f"\\u{ord(match.group()):04X}", escaped
-    )
+    escaped = _TOML_CONTROL_CHARACTER.sub(lambda match: f"\\u{ord(match.group()):04X}", escaped)
     return f'"{escaped}"'
 
 
@@ -415,19 +358,11 @@ STREAM_MAX_RETRIES = 2
 
 
 def prepare_launch(
-    config: EngineSessionConfig,
-    workspace: Path,
-    endpoint: str,
-    *,
-    platform: str | None = None,
+    config: EngineSessionConfig, workspace: Path, endpoint: str, *, platform: str | None = None,
 ) -> CodexLaunchConfig:
     """Translate Cowork runtime controls into one consistent Codex launch policy."""
-    permission = effective_permission_mode(
-        config.permission_mode, config.task_mode, config.writes_allowed
-    )
-    resolved_approval = (
-        "never" if config.task_mode == "plan" else approval_policy(permission)
-    )
+    permission = effective_permission_mode(config.permission_mode, config.task_mode, config.writes_allowed)
+    resolved_approval = "never" if config.task_mode == "plan" else approval_policy(permission)
     resolved_reviewer = approvals_reviewer(permission)
     resolved_sandbox = sandbox_mode(permission)
     resolved_policy: dict[str, Any] | None = sandbox_policy(
@@ -438,29 +373,15 @@ def prepare_launch(
     )
     profile: list[str] = []
     if config.windows_local:
-        from cowork.coding.windows_local import (
-            check_controls,
-            profile as windows_profile,
-        )
-
-        check_controls(
-            config.permission_mode, config.network_access, config.additional_dirs
-        )
+        from cowork.coding.windows_local import check_controls, profile as windows_profile
+        check_controls(config.permission_mode, config.network_access, config.additional_dirs)
         profile = list(windows_profile(permission != PermissionMode.read_only))
         if (workspace / ".git").exists():
-            profile[1] = (
-                profile[1][:-1] + f',{toml_string(str(workspace / ".git"))}="read"}}'
-            )
+            profile[1] = profile[1][:-1] + f',{toml_string(str(workspace / ".git"))}="read"}}'
         resolved_policy = None
     elif uses_permissions_profile(permission, platform):
         private_rules, managed_writes = task_private_rules(config, workspace)
-        profile = permissions_profile(
-            permission,
-            config.additional_dirs,
-            config.network_access,
-            private_rules,
-            managed_writes,
-        )
+        profile = permissions_profile(permission, config.additional_dirs, config.network_access, private_rules, managed_writes)
         resolved_policy = None
     overrides = [
         'model_provider="mindshub"',
@@ -497,9 +418,7 @@ def prepare_launch(
         f"shell_environment_policy.set.{INFERENCE_KEY_ENV}={toml_string('')}",
     ]
     if config.reasoning_effort:
-        overrides.append(
-            f"model_reasoning_effort={toml_string(config.reasoning_effort)}"
-        )
+        overrides.append(f"model_reasoning_effort={toml_string(config.reasoning_effort)}")
     if config.service_tier:
         overrides.append(f"service_tier={toml_string(config.service_tier)}")
     if config.personality and config.personality != "none":
@@ -507,38 +426,29 @@ def prepare_launch(
     if config.mcp_servers:
         for server in config.mcp_servers:
             safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", server.name)
-            overrides.extend(
-                [
-                    f"mcp_servers.{safe_name}.command={toml_string(server.command)}",
-                    f"mcp_servers.{safe_name}.args={toml_array(server.args)}",
-                ]
-            )
+            overrides.extend([
+                f"mcp_servers.{safe_name}.command={toml_string(server.command)}",
+                f"mcp_servers.{safe_name}.args={toml_array(server.args)}",
+            ])
     elif config.project_linked and config.session_id and config.cowork_root:
-        overrides.extend(
-            [
-                f"mcp_servers.mindshub_code.command={toml_string(sys.executable)}",
-                "mcp_servers.mindshub_code.args="
-                + toml_array(
-                    (
-                        "-m",
-                        "cowork.coding.integration_mcp",
-                        config.cowork_root,
-                        config.session_id,
-                    )
-                ),
-                # An optional server still starting when a turn begins is left out
-                # of that turn, and this one connects to each provider before it
-                # lists tools, so make Codex wait for it.
-                "mcp_servers.mindshub_code.required=true",
-                "mcp_servers.mindshub_code.startup_timeout_sec=30",
-            ]
-        )
+        overrides.extend([
+            f"mcp_servers.mindshub_code.command={toml_string(sys.executable)}",
+            "mcp_servers.mindshub_code.args=" + toml_array((
+                "-m",
+                "cowork.coding.integration_mcp",
+                config.cowork_root,
+                config.session_id,
+            )),
+            # An optional server still starting when a turn begins is left out
+            # of that turn, and this one connects to each provider before it
+            # lists tools, so make Codex wait for it.
+            "mcp_servers.mindshub_code.required=true",
+            "mcp_servers.mindshub_code.startup_timeout_sec=30",
+        ])
         for name in INTEGRATION_MCP_ENVIRONMENT:
             value = launch_value(name)
             if value is not None:
-                overrides.append(
-                    f"mcp_servers.mindshub_code.env.{name}={toml_string(value)}"
-                )
+                overrides.append(f"mcp_servers.mindshub_code.env.{name}={toml_string(value)}")
     thread_params = {
         "cwd": str(workspace),
         "model": config.model,

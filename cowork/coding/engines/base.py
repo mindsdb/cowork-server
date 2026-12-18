@@ -90,6 +90,7 @@ class EngineInputReference:
     content_hash: str | None = None
 
 
+
 class SteerOutcome:
     """A steer the engine has not confirmed within the deadline.
 
@@ -125,7 +126,6 @@ class SteerOutcome:
             ok, detail = self._settled
         callback(ok, detail)
 
-
 class EngineSession(Protocol):
     @property
     def session_id(self) -> str: ...
@@ -143,9 +143,7 @@ class EngineSession(Protocol):
 
     def resume_goal(self) -> str: ...
 
-    def update_goal(
-        self, action: str, objective: str | None = None
-    ) -> dict[str, Any] | None: ...
+    def update_goal(self, action: str, objective: str | None = None) -> dict[str, Any] | None: ...
 
     def start_review(self) -> str: ...
 

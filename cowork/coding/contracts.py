@@ -4,15 +4,7 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Annotated, Any, Literal
 
-from pydantic import (
-    AliasChoices,
-    BaseModel,
-    Field,
-    StringConstraints,
-    computed_field,
-    field_validator,
-    model_validator,
-)
+from pydantic import AliasChoices, BaseModel, Field, StringConstraints, computed_field, field_validator, model_validator
 
 from cowork.coding.redaction import redact_text, sanitize
 from cowork.coding.command_approvals import CommandWarning, command_warning
@@ -123,13 +115,9 @@ Personality = Literal["none", "friendly", "pragmatic"]
 TaskMode = Literal["build", "plan"]
 
 
-def effective_permission_mode(
-    mode: PermissionMode, task_mode: TaskMode, writes_allowed: bool
-) -> PermissionMode:
+def effective_permission_mode(mode: PermissionMode, task_mode: TaskMode, writes_allowed: bool) -> PermissionMode:
     """The permission actually granted to the agent and to task checks."""
-    if task_mode == "plan" or (
-        not writes_allowed and mode != PermissionMode.full_access
-    ):
+    if task_mode == "plan" or (not writes_allowed and mode != PermissionMode.full_access):
         return PermissionMode.read_only
     return mode
 
@@ -202,9 +190,7 @@ class EngineCommand(BaseModel):
     description: str
     argument_hint: str | None = None
     action: Literal["turn", "goal", "compact", "status", "client"] = "turn"
-    client_action: Literal["controls", "skills", "mcp", "fork", "terminal"] | None = (
-        None
-    )
+    client_action: Literal["controls", "skills", "mcp", "fork", "terminal"] | None = None
 
     @model_validator(mode="after")
     def require_client_action(self) -> EngineCommand:
@@ -228,9 +214,7 @@ class EngineCapabilities(BaseModel):
     supports_diff_events: bool = False
     supports_models: bool = False
     supports_terminal: bool = False
-    features: dict[str, Literal["supported", "unsupported"]] = Field(
-        default_factory=dict
-    )
+    features: dict[str, Literal["supported", "unsupported"]] = Field(default_factory=dict)
     commands: list[EngineCommand] = Field(default_factory=list)
 
 
@@ -267,9 +251,7 @@ class CodingEvent(BaseModel):
     type: EventType
     title: str = ""
     text: str = ""
-    phase: Literal["started", "progress", "completed", "failed", "pending"] | None = (
-        None
-    )
+    phase: Literal["started", "progress", "completed", "failed", "pending"] | None = None
     item_id: str | None = None
     turn_id: str | None = None
     source_event_id: str | None = None
@@ -511,21 +493,18 @@ class CodingSession(BaseModel):
     task_id: str | None = None
     run_id: str | None = None
     computer_id: str | None = None
-    run_status: (
-        Literal[
-            "queued",
-            "preparing",
-            "ready",
-            "running",
-            "awaiting_approval",
-            "completed",
-            "cancelled",
-            "interrupted",
-            "failed",
-            "recovering",
-        ]
-        | None
-    ) = None
+    run_status: Literal[
+        "queued",
+        "preparing",
+        "ready",
+        "running",
+        "awaiting_approval",
+        "completed",
+        "cancelled",
+        "interrupted",
+        "failed",
+        "recovering",
+    ] | None = None
     computer_name: str | None = None
     computer_status: Literal["online", "offline", "draining"] | None = None
     computer_is_local: bool = True
@@ -558,12 +537,8 @@ class CodingSession(BaseModel):
     allocated_ports: dict[str, int] = Field(default_factory=dict)
     source_contexts: list[SourceContext] = Field(default_factory=list)
     deliveries: list[DeliveryRecord] = Field(default_factory=list)
-    delivery_policy: DeliveryAutomationPolicy = Field(
-        default_factory=DeliveryAutomationPolicy
-    )
-    delivery_automation: DeliveryAutomationState = Field(
-        default_factory=DeliveryAutomationState
-    )
+    delivery_policy: DeliveryAutomationPolicy = Field(default_factory=DeliveryAutomationPolicy)
+    delivery_automation: DeliveryAutomationState = Field(default_factory=DeliveryAutomationState)
     engine_session_id: str | None = None
     active_turn_id: str | None = None
     pending_approval: PendingApproval | None = None
@@ -588,9 +563,7 @@ class CodingSession(BaseModel):
 
     @property
     def effective_permission_mode(self) -> PermissionMode:
-        return effective_permission_mode(
-            self.permission_mode, self.task_mode, self.writes_allowed
-        )
+        return effective_permission_mode(self.permission_mode, self.task_mode, self.writes_allowed)
 
 
 class WorkspaceInspection(BaseModel):
@@ -649,11 +622,7 @@ class GitIdentity(BaseModel):
 
     @property
     def missing(self) -> list[str]:
-        return [
-            field
-            for field, value in (("user.name", self.name), ("user.email", self.email))
-            if not value
-        ]
+        return [field for field, value in (("user.name", self.name), ("user.email", self.email)) if not value]
 
 
 class GitIdentityRequest(BaseModel):

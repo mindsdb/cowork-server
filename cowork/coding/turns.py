@@ -6,18 +6,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from cowork.coding.context import (
-    EngineFailure,
-    classify_engine_failure,
-    safe_engine_error,
-)
-from cowork.coding.contracts import (
-    CodingEvent,
-    CodingSession,
-    EventType,
-    PermissionMode,
-    SessionStatus,
-)
+from cowork.coding.context import EngineFailure, classify_engine_failure, safe_engine_error
+from cowork.coding.contracts import CodingEvent, CodingSession, EventType, PermissionMode, SessionStatus
 from cowork.coding.engines.base import (
     EngineCredentials,
     EngineInputReference,
@@ -51,9 +41,7 @@ class RunningTurn:
     preparing: bool = False
     # The task was deleted while preparing; its thread releases what it made.
     delete_requested: threading.Event = field(default_factory=threading.Event)
-    pending_steers: list[tuple[str, tuple[EngineInputReference, ...]]] = field(
-        default_factory=list
-    )
+    pending_steers: list[tuple[str, tuple[EngineInputReference, ...]]] = field(default_factory=list)
 
     def route_steer(
         self,
@@ -64,9 +52,7 @@ class RunningTurn:
     ) -> tuple[EngineSession | None, str]:
         """Resolve a steer against the runtime state without leaking its startup race."""
         if require_ready and (self.engine is None or not self.turn_id):
-            raise RuntimeError(
-                "The coding runtime is still starting. Try this command again in a moment"
-            )
+            raise RuntimeError("The coding runtime is still starting. Try this command again in a moment")
         if self.turn_id:
             if self.engine is None:
                 raise RuntimeError("Coding agent state is inconsistent")
@@ -207,7 +193,6 @@ class TurnExecutor:
         from contextlib import ExitStack
         from pathlib import Path
         from cowork.coding import windows_local
-
         access = ExitStack()
         engine_session: EngineSession | None = None
         turn_id = ""
@@ -222,27 +207,16 @@ class TurnExecutor:
             model = session.model
             if session.windows_local_identity:
                 from cowork.coding.windows_ancestors import access as windows_access
-
                 folder = Path(session.workspace_path)
-                windows_local.check_controls(
-                    session.permission_mode,
-                    session.network_access,
-                    session.additional_dirs,
-                )
-                if (
-                    not windows_local.on_windows()
-                    or windows_local.folder_key(folder, self._runtimes._root)[1:]
-                    != session.windows_local_identity
-                ):
+                windows_local.check_controls(session.permission_mode, session.network_access, session.additional_dirs)
+                if not windows_local.on_windows() or windows_local.folder_key(folder, self._runtimes._root)[1:] != session.windows_local_identity:
                     raise RuntimeError("The Windows Local folder has changed.")
                 access.enter_context(windows_access(folder))
             # A new turn re-reads ZDR, so a runtime opened before ZDR came on loses web search.
             engine_session = self._runtimes.open(session, credentials, recheck_zdr=True)
             self._store.update_session(
                 session_id,
-                lambda current: record_engine_session(
-                    current, engine_session.session_id
-                ),
+                lambda current: record_engine_session(current, engine_session.session_id),
             )
             self._attach_runtime(session_id, engine_session)
             turn_id = self._start_operation(
@@ -264,26 +238,17 @@ class TurnExecutor:
                 for pending_prompt, pending_attachments in pending_steers:
                     engine_session.steer(turn_id, pending_prompt, pending_attachments)
 
-            status, terminal_event, error_text = self._collect_events(
-                session_id, engine_session, turn_id
-            )
+            status, terminal_event, error_text = self._collect_events(session_id, engine_session, turn_id)
             access.close()
             if self._interruption_requested(session_id):
                 status = SessionStatus.interrupted
                 terminal_event = None
             finished_status = status
-            finish: Callable[[CodingSession], None] = lambda current: finish_turn(
-                current, status
-            )
+            finish: Callable[[CodingSession], None] = lambda current: finish_turn(current, status)
             if status == SessionStatus.failed and terminal_event is not None:
-                failure = classify_engine_failure(
-                    error_text or terminal_event.text, credentials, model
-                )
+                failure = classify_engine_failure(error_text or terminal_event.text, credentials, model)
                 terminal_event = terminal_event.model_copy(
-                    update={
-                        "text": failure.message,
-                        "data": {**terminal_event.data, **failure.event_data()},
-                    },
+                    update={"text": failure.message, "data": {**terminal_event.data, **failure.event_data()}},
                 )
                 finish = lambda current: fail_turn(current, False, failure.message)
             # Make the terminal status and turn-slot release one observable
@@ -293,9 +258,7 @@ class TurnExecutor:
                 if terminal_event is not None:
                     self._emit(session_id, terminal_event, finish)
                 else:
-                    self._store.update_session(
-                        session_id, lambda current: finish_turn(current, status)
-                    )
+                    self._store.update_session(session_id, lambda current: finish_turn(current, status))
                 self._running.pop(session_id, None)
                 reservation_released = True
         except Exception as exc:  # noqa: BLE001 - engine adapters may surface arbitrary SDK failures.
@@ -314,10 +277,7 @@ class TurnExecutor:
                         pass
             finally:
                 with self._state_lock:
-                    self._record_failure(
-                        session_id,
-                        classify_engine_failure(str(exc), credentials, model),
-                    )
+                    self._record_failure(session_id, classify_engine_failure(str(exc), credentials, model))
                     self._running.pop(session_id, None)
                     reservation_released = True
         finally:
@@ -410,10 +370,7 @@ class TurnExecutor:
                 buffer.add(event)
         buffer.flush()
         with self._state_lock:
-            cancelled = bool(
-                self._running.get(session_id)
-                and self._running[session_id].cancel_requested
-            )
+            cancelled = bool(self._running.get(session_id) and self._running[session_id].cancel_requested)
         return terminal_status(final_status, cancelled), terminal_event, error_text
 
     def _record_failure(self, session_id: str, failure: EngineFailure) -> None:
@@ -432,9 +389,7 @@ class TurnExecutor:
             CodingEvent(
                 type=EventType.session if cancelled else EventType.error,
                 title="Task stopped" if cancelled else "Coding agent failed",
-                text="The active coding turn was cancelled."
-                if cancelled
-                else failure.message,
+                text="The active coding turn was cancelled." if cancelled else failure.message,
                 phase="completed" if cancelled else "failed",
                 data={} if cancelled else failure.event_data(),
             ),

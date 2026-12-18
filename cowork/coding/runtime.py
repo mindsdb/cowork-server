@@ -8,12 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from cowork import capability_tokens
-from cowork.coding.contracts import (
-    CodingSession,
-    TerminalPage,
-    TerminalShellPreference,
-    WorkspaceKind,
-)
+from cowork.coding.contracts import CodingSession, TerminalPage, TerminalShellPreference, WorkspaceKind
 from cowork.coding.engines.base import (
     EngineCredentials,
     EngineSession,
@@ -46,9 +41,7 @@ def _zdr_known_on(credentials: EngineCredentials) -> bool:
     if not credentials.reads_zdr:
         return False
     return zdr_known_on_blocking(
-        bearer_token=credentials.minds_api_key,
-        org_id=credentials.org_id,
-        user_id=credentials.user_id,
+        bearer_token=credentials.minds_api_key, org_id=credentials.org_id, user_id=credentials.user_id,
     )
 
 
@@ -74,9 +67,7 @@ class RuntimeManager:
         self._registry = registry
         self._approval_request = approval_request
         self._lock = threading.RLock()
-        self._session_locks: weakref.WeakValueDictionary[str, threading.RLock] = (
-            weakref.WeakValueDictionary()
-        )
+        self._session_locks: weakref.WeakValueDictionary[str, threading.RLock] = weakref.WeakValueDictionary()
         self._runtimes: dict[str, EngineSession] = {}
         # Sessions whose runtime started with web search on, re-checked for ZDR when a turn reuses it.
         self._web_search_live: set[str] = set()
@@ -89,22 +80,12 @@ class RuntimeManager:
         with self._lock:
             return self._session_locks.setdefault(session_id, threading.RLock())
 
-    def open(
-        self,
-        session: CodingSession,
-        credentials: EngineCredentials,
-        *,
-        recheck_zdr: bool = False,
-    ) -> EngineSession:
+    def open(self, session: CodingSession, credentials: EngineCredentials, *, recheck_zdr: bool = False) -> EngineSession:
         with self.session_lock(session.id):
             return self.open_locked(session, credentials, recheck_zdr=recheck_zdr)
 
     def open_locked(
-        self,
-        session: CodingSession,
-        credentials: EngineCredentials,
-        *,
-        recheck_zdr: bool = False,
+        self, session: CodingSession, credentials: EngineCredentials, *, recheck_zdr: bool = False,
     ) -> EngineSession:
         """Open or reuse a runtime while the caller owns ``session_lock``.
 
@@ -143,10 +124,7 @@ class RuntimeManager:
         workspaces = session.workspaces or [session]
         isolated = {WorkspaceKind.git_worktree, WorkspaceKind.local_copy}
         web_search = session.web_search and not (zdr_on or _zdr_known_on(credentials))
-        inference_token = capability_tokens.mint(
-            purpose="inference", session_id=session.id
-        )
-
+        inference_token = capability_tokens.mint(purpose="inference", session_id=session.id)
         def open_engine(existing_session_id: str | None) -> EngineSession:
             return engine.open_session(
                 cowork_root=str(self._root),
@@ -157,42 +135,26 @@ class RuntimeManager:
                     permission_mode=session.permission_mode,
                     task_mode=session.task_mode,
                     reasoning_effort=session.reasoning_effort,
-                    service_tier=None
-                    if session.service_tier == "standard"
-                    else session.service_tier,
+                    service_tier=None if session.service_tier == "standard" else session.service_tier,
                     personality=session.personality,
                     network_access=session.network_access,
                     web_search=web_search,
                     additional_dirs=tuple(session.additional_dirs),
-                    managed_workspaces=tuple(
-                        item.workspace_path
-                        for item in workspaces
-                        if item.workspace_kind in isolated
-                    ),
-                    backing_repositories=tuple(
-                        item.repository_root
-                        for item in workspaces
-                        if item.repository_root
-                    ),
+                    managed_workspaces=tuple(item.workspace_path for item in workspaces if item.workspace_kind in isolated),
+                    backing_repositories=tuple(item.repository_root for item in workspaces if item.repository_root),
                     writes_allowed=session.writes_allowed,
                     developer_instructions=session.developer_instructions,
-                    skill_roots=None
-                    if session.skill_roots is None
-                    else tuple(session.skill_roots),
+                    skill_roots=None if session.skill_roots is None else tuple(session.skill_roots),
                     environment=tuple(session.environment.items()),
                     session_id=session.id,
                     cowork_root=str(self._root),
                     project_linked=bool(session.project_id),
-                    workspace_label=session.project_name
-                    or Path(session.source_path).name
-                    or "Workspace",
+                    workspace_label=session.project_name or Path(session.source_path).name or "Workspace",
                     inference_api_key=inference_token,
                 ),
                 credentials=credentials,
                 existing_session_id=existing_session_id,
-                approval_handler=lambda method, params: self._approval_request(
-                    session.id, method, params
-                ),
+                approval_handler=lambda method, params: self._approval_request(session.id, method, params),
             )
 
         try:
@@ -263,9 +225,7 @@ class RuntimeManager:
                 # the pop keeps the token it mints.
                 capability_tokens.revoke_session(session_id=session_id)
 
-    def terminal_page(
-        self, session_id: str, terminal_id: str, after: int = 0
-    ) -> TerminalPage:
+    def terminal_page(self, session_id: str, terminal_id: str, after: int = 0) -> TerminalPage:
         with self._lock:
             terminal = self._terminals.get((session_id, terminal_id))
         return terminal.page(after) if terminal is not None else TerminalPage()
@@ -281,15 +241,9 @@ class RuntimeManager:
     ) -> TerminalPage:
         with self._lock:
             terminal = self._terminals.get((session_id, terminal_id))
-        return (
-            terminal.wait(after, timeout, stop=stop)
-            if terminal is not None
-            else TerminalPage()
-        )
+        return terminal.wait(after, timeout, stop=stop) if terminal is not None else TerminalPage()
 
-    def terminal_is_running(
-        self, session_id: str, terminal_id: str | None = None
-    ) -> bool:
+    def terminal_is_running(self, session_id: str, terminal_id: str | None = None) -> bool:
         with self._lock:
             if terminal_id is not None:
                 terminal = self._terminals.get((session_id, terminal_id))
@@ -320,24 +274,18 @@ class RuntimeManager:
             with self._lock:
                 self._terminals[(session.id, terminal_id)] = terminal
             try:
-                runtime.start_terminal(
-                    process_id, cols, rows, shell, terminal.append, terminal.finish
-                )
+                runtime.start_terminal(process_id, cols, rows, shell, terminal.append, terminal.finish)
             except Exception:
                 terminal.finish(None, "Terminal process failed to start")
                 raise
             return terminal.page()
 
-    def write_terminal(
-        self, session_id: str, terminal_id: str, data_base64: str
-    ) -> TerminalPage:
+    def write_terminal(self, session_id: str, terminal_id: str, data_base64: str) -> TerminalPage:
         runtime, terminal = self._active_terminal(session_id, terminal_id)
         runtime.write_terminal(terminal.process_id, data_base64)
         return terminal.page()
 
-    def resize_terminal(
-        self, session_id: str, terminal_id: str, cols: int, rows: int
-    ) -> TerminalPage:
+    def resize_terminal(self, session_id: str, terminal_id: str, cols: int, rows: int) -> TerminalPage:
         runtime, terminal = self._active_terminal(session_id, terminal_id)
         runtime.resize_terminal(terminal.process_id, cols, rows)
         return terminal.page()
@@ -392,9 +340,7 @@ class RuntimeManager:
             if terminal.is_running:
                 terminal.finish(None, None)
 
-    def _active_terminal(
-        self, session_id: str, terminal_id: str
-    ) -> tuple[EngineSession, TerminalBuffer]:
+    def _active_terminal(self, session_id: str, terminal_id: str) -> tuple[EngineSession, TerminalBuffer]:
         with self._lock:
             runtime = self._runtimes.get(session_id)
             terminal = self._terminals.get((session_id, terminal_id))

@@ -1,5 +1,4 @@
 """Windows Local is opt-in per folder. Never elevate while enumerating modes."""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -10,9 +9,7 @@ from contextlib import contextmanager
 from cowork.coding.contracts import PermissionMode
 
 _SETUP = threading.Lock()
-_ERROR = (
-    "Windows sandbox setup did not complete. Check the Windows prompt and try again."
-)
+_ERROR = "Windows sandbox setup did not complete. Check the Windows prompt and try again."
 
 
 def on_windows() -> bool:
@@ -29,23 +26,18 @@ def profile(writable: bool) -> tuple[str, ...]:
     return (
         'default_permissions="cowork_local"',
         f'permissions.cowork_local.filesystem={{":minimal"="read",":workspace_roots"="{access}"}}',
-        "permissions.cowork_local.network={enabled=false}",
+        'permissions.cowork_local.network={enabled=false}',
     )
 
 
 def check_controls(mode: PermissionMode, network: bool, extra) -> None:
     if mode == PermissionMode.full_access or network or extra:
-        raise ValueError(
-            "Windows Local requires a single folder, sandboxed permissions and network off."
-        )
+        raise ValueError("Windows Local requires a single folder, sandboxed permissions and network off.")
 
 
 def ready(client) -> bool:
     from openai_codex.generated.v2_all import WindowsSandboxReadinessResponse
-
-    result = client.request(
-        "windowsSandbox/readiness", {}, response_model=WindowsSandboxReadinessResponse
-    )
+    result = client.request("windowsSandbox/readiness", {}, response_model=WindowsSandboxReadinessResponse)
     return result.status.value == "ready"
 
 
@@ -60,18 +52,10 @@ def _client(root: Path):
     cwd = home.parent / "setup"
     cwd.mkdir(exist_ok=True)
     # Never load a project's config, start a thread or send a model credential for setup.
-    with PatchFilesCodexClient(
-        config=CodexConfig(
-            cwd=str(cwd),
-            env={
-                "CODEX_HOME": str(home),
-                "CODEX_API_KEY": "",
-                "CODEX_ACCESS_TOKEN": "",
-            },
-            config_overrides=profile(False)
-            + ("analytics.enabled=false", "feedback.enabled=false"),
-        )
-    ) as client:
+    with PatchFilesCodexClient(config=CodexConfig(
+        cwd=str(cwd), env={"CODEX_HOME": str(home), "CODEX_API_KEY": "", "CODEX_ACCESS_TOKEN": ""},
+        config_overrides=profile(False) + ("analytics.enabled=false", "feedback.enabled=false"),
+    )) as client:
         timer = threading.Timer(100, client.close)
         timer.daemon = True
         timer.start()
@@ -90,8 +74,7 @@ def _setup(root: Path) -> None:
         if ready(client):
             return
         response = client.request(
-            "windowsSandbox/setupStart",
-            {"mode": "elevated", "cwd": str(cwd)},
+            "windowsSandbox/setupStart", {"mode": "elevated", "cwd": str(cwd)},
             response_model=WindowsSandboxSetupStartResponse,
         )
         if not response.started:
@@ -117,12 +100,8 @@ def folder_key(folder: Path, root: Path) -> tuple[Path, int, int]:
     if folder.is_relative_to(Path.home()):
         first = folder.relative_to(Path.home()).parts[0]
         if first.startswith(".") or first.lower() == "appdata":
-            raise ValueError(
-                "Choose a project folder outside private application data."
-            )
-    if folder.drive.startswith("\\\\") or any(
-        p.is_junction() or p.is_symlink() for p in (folder, *folder.parents)
-    ):
+            raise ValueError("Choose a project folder outside private application data.")
+    if folder.drive.startswith("\\\\") or any(p.is_junction() or p.is_symlink() for p in (folder, *folder.parents)):
         raise ValueError("Choose a local folder without redirects.")
     info = folder.stat()
     return folder, info.st_dev, info.st_ino

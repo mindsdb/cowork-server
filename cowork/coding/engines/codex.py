@@ -27,10 +27,7 @@ from cowork.coding.contracts import (
     RuntimePlatformStatus,
     TerminalShellPreference,
 )
-from cowork.coding.control_errors import (
-    ModelDiscoveryAuthenticationError,
-    ModelDiscoveryUnavailableError,
-)
+from cowork.coding.control_errors import ModelDiscoveryAuthenticationError, ModelDiscoveryUnavailableError
 from cowork.coding.engines import codex_config, codex_events
 from cowork.coding.engines.base import (
     ApprovalHandler,
@@ -106,86 +103,18 @@ class CodexEngine:
                 "questions": "supported",
             },
             commands=[
-                EngineCommand(
-                    name="goal",
-                    label="Goal",
-                    description="View it alone, or set, edit, pause, resume, or clear a durable objective",
-                    argument_hint="set|edit|pause|resume|clear",
-                    action="goal",
-                ),
-                EngineCommand(
-                    name="review",
-                    label="Review",
-                    description="Review the current working changes",
-                    action="turn",
-                ),
-                EngineCommand(
-                    name="compact",
-                    label="Compact",
-                    description="Compact this task's Codex context",
-                    action="compact",
-                ),
-                EngineCommand(
-                    name="status",
-                    label="Status",
-                    description="Show task, model, workspace, and goal status",
-                    action="status",
-                ),
-                EngineCommand(
-                    name="permissions",
-                    label="Permissions",
-                    description="Change filesystem, approval, and network access",
-                    action="client",
-                    client_action="controls",
-                ),
-                EngineCommand(
-                    name="model",
-                    label="Model",
-                    description="Choose the model for future turns",
-                    action="client",
-                    client_action="controls",
-                ),
-                EngineCommand(
-                    name="reasoning",
-                    label="Reasoning",
-                    description="Choose reasoning effort and speed",
-                    action="client",
-                    client_action="controls",
-                ),
-                EngineCommand(
-                    name="skills",
-                    label="Skills",
-                    description="Browse skills available to this task",
-                    action="client",
-                    client_action="skills",
-                ),
-                EngineCommand(
-                    name="mcp",
-                    label="MCP",
-                    description="Inspect connected MCP servers and tools",
-                    action="client",
-                    client_action="mcp",
-                ),
-                EngineCommand(
-                    name="init",
-                    label="Init",
-                    description="Create or improve AGENTS.md instructions",
-                    action="turn",
-                ),
-                EngineCommand(
-                    name="fork",
-                    label="Fork",
-                    description="Fork this coding task from its current history",
-                    action="client",
-                    client_action="fork",
-                ),
-                EngineCommand(
-                    name="processes",
-                    label="Processes",
-                    description="Show and control task-owned processes",
-                    action="client",
-                    client_action="terminal",
-                ),
+                EngineCommand(name="goal", label="Goal", description="View it alone, or set, edit, pause, resume, or clear a durable objective", argument_hint="set|edit|pause|resume|clear", action="goal"),
+                EngineCommand(name="review", label="Review", description="Review the current working changes", action="turn"),
+                EngineCommand(name="compact", label="Compact", description="Compact this task's Codex context", action="compact"),
+                EngineCommand(name="status", label="Status", description="Show task, model, workspace, and goal status", action="status"),
+                EngineCommand(name="permissions", label="Permissions", description="Change filesystem, approval, and network access", action="client", client_action="controls"),
+                EngineCommand(name="model", label="Model", description="Choose the model for future turns", action="client", client_action="controls"),
+                EngineCommand(name="reasoning", label="Reasoning", description="Choose reasoning effort and speed", action="client", client_action="controls"),
+                EngineCommand(name="skills", label="Skills", description="Browse skills available to this task", action="client", client_action="skills"),
+                EngineCommand(name="mcp", label="MCP", description="Inspect connected MCP servers and tools", action="client", client_action="mcp"),
+                EngineCommand(name="init", label="Init", description="Create or improve AGENTS.md instructions", action="turn"),
+                EngineCommand(name="fork", label="Fork", description="Fork this coding task from its current history", action="client", client_action="fork"),
+                EngineCommand(name="processes", label="Processes", description="Show and control task-owned processes", action="client", client_action="terminal"),
             ],
         )
 
@@ -238,18 +167,13 @@ class CodexEngine:
                     response.headers.get("content-encoding"),
                     response.content[:8],
                 )
-                raise ModelDiscoveryUnavailableError(
-                    "Couldn't load models from MindsHub. Try again."
-                ) from exc
+                raise ModelDiscoveryUnavailableError("Couldn't load models from MindsHub. Try again.") from exc
         models: list[str] = []
         for row in payload.get("data", []) if isinstance(payload, dict) else []:
             if not isinstance(row, dict) or not isinstance(row.get("id"), str):
                 continue
             # Image models share the listing too and cannot run a coding task, nor can a router.
-            if (
-                row.get("kind") in ("decision", "image", "router")
-                or row.get("embedding") is True
-            ):
+            if row.get("kind") in ("decision", "image", "router") or row.get("embedding") is True:
                 continue
             # Discovery describes what the MindsHub Responses API can run, not
             # what the current wallet can start right now. Keep disabled rows
@@ -291,14 +215,11 @@ class CodexEngineSession:
         # CODEX_HOME (or the user's unrelated Codex Desktop state).
         if config.windows_local:
             from cowork.coding.windows_local import local_home
-
             cowork_root = local_home(cowork_root)
         codex_home = codex_config.prepare_home(cowork_root=cowork_root)
         self._config_path = codex_home / "config.toml"
         self._config_path.touch(exist_ok=True)
-        endpoint = config.inference_base_url or codex_config.local_inference_base_url(
-            get_app_settings().port
-        )
+        endpoint = config.inference_base_url or codex_config.local_inference_base_url(get_app_settings().port)
         launch = codex_config.prepare_launch(config, workspace, endpoint)
         client_config = CodexConfig(
             cwd=str(workspace),
@@ -315,9 +236,7 @@ class CodexEngineSession:
             client_name="mindshub_cowork",
             client_title="MindsHub Cowork",
         )
-        self._client = PatchFilesCodexClient(
-            config=client_config, approval_handler=approval_handler
-        )
+        self._client = PatchFilesCodexClient(config=client_config, approval_handler=approval_handler)
         self._workspace = workspace
         self._terminal_workspace = codex_config.terminal_workspace(
             cowork_root,
@@ -325,9 +244,7 @@ class CodexEngineSession:
             workspace,
             config.workspace_label,
         )
-        self._skill_roots = (
-            None if config.skill_roots is None else tuple(config.skill_roots)
-        )
+        self._skill_roots = None if config.skill_roots is None else tuple(config.skill_roots)
         self._model = config.model
         self._task_mode = config.task_mode
         self._reasoning_effort = config.reasoning_effort
@@ -336,17 +253,10 @@ class CodexEngineSession:
         self._approval_policy = launch.approval_policy
         self._approvals_reviewer = launch.approvals_reviewer
         self._sandbox_policy = launch.sandbox_policy
-        self._secrets = tuple(
-            value
-            for value in (credentials.minds_api_key, config.inference_api_key)
-            if value
-        )
+        self._secrets = tuple(value for value in (credentials.minds_api_key, config.inference_api_key) if value)
         # The MCP servers Codex runs for this thread; they live under the
         # app-server next to the turn's commands and must outlive the turn.
-        self._mcp_servers = tuple(
-            (server.command, tuple(server.args))
-            for server in (config.mcp_servers or ())
-        )
+        self._mcp_servers = tuple((server.command, tuple(server.args)) for server in (config.mcp_servers or ()))
         self._closed = threading.Event()
         self._cancel_watchdogs: dict[str, _CancelWatch] = {}
         self._cancel_lock = threading.Lock()
@@ -358,47 +268,34 @@ class CodexEngineSession:
         self._goal_states: dict[str, Any] = {}
         self._catalog_resources = contextlib.ExitStack()
         try:
-            catalog_path = self._catalog_resources.enter_context(
-                model_catalog(
-                    endpoint,
-                    config.inference_api_key,
-                    client_config.client_version,
-                    config.model,
-                )
-            )
+            catalog_path = self._catalog_resources.enter_context(model_catalog(
+                endpoint,
+                config.inference_api_key,
+                client_config.client_version,
+                config.model,
+            ))
             if catalog_path:
                 client_config.config_overrides += (
                     f"model_catalog_json={codex_config.toml_string(str(catalog_path))}",
                 )
-            compact_limit = codex_config.auto_compact_token_limit(
-                has_catalog=bool(catalog_path)
-            )
+            compact_limit = codex_config.auto_compact_token_limit(has_catalog=bool(catalog_path))
             if compact_limit:
-                client_config.config_overrides += (
-                    f"model_auto_compact_token_limit={compact_limit}",
-                )
+                client_config.config_overrides += (f"model_auto_compact_token_limit={compact_limit}",)
             thread_params = launch.thread_params
             self._client.start()
             self._client.initialize()
             if config.windows_local:
                 from cowork.coding.windows_local import ready
-
                 if not ready(self._client):
-                    raise RuntimeError(
-                        "The Windows sandbox is not ready. Set up Local again."
-                    )
+                    raise RuntimeError("The Windows sandbox is not ready. Set up Local again.")
             self._register_skill_roots()
             if existing_session_id:
-                response = self._client.thread_resume(
-                    existing_session_id, thread_params
-                )
+                response = self._client.thread_resume(existing_session_id, thread_params)
             else:
                 # A thread that can ask sends the model's raw items, so the client names a patch's files on the
                 # request to approve it (PatchFilesCodexClient). Codex takes this on a new thread only.
                 raw_events = thread_params.get("approvalPolicy") != "never"
-                response = self._client.thread_start(
-                    {**thread_params, "experimentalRawEvents": raw_events}
-                )
+                response = self._client.thread_start({**thread_params, "experimentalRawEvents": raw_events})
         except Exception:
             try:
                 self._client.close()
@@ -466,23 +363,17 @@ class CodexEngineSession:
         if status == "active":
             raise RuntimeError("The goal is already active")
         if status == "complete":
-            raise RuntimeError(
-                "The goal is complete. Set a new objective to continue goal work"
-            )
+            raise RuntimeError("The goal is complete. Set a new objective to continue goal work")
 
         state = self._client.reserve_goal_operation(self._session_id)
         activated = False
         try:
             state.activate_turn_routing()
-            self._client.thread_goal_set(
-                self._session_id, status=ThreadGoalStatus.active
-            )
+            self._client.thread_goal_set(self._session_id, status=ThreadGoalStatus.active)
             activated = True
             turn_id = state.wait_for_start(30.0)
             if not turn_id:
-                raise RuntimeError(
-                    "Timed out waiting for the resumed goal turn to start"
-                )
+                raise RuntimeError("Timed out waiting for the resumed goal turn to start")
             self._goal_states[turn_id] = state
             return turn_id
         except BaseException:
@@ -492,9 +383,7 @@ class CodexEngineSession:
             self._client.unregister_goal_operation(state)
             raise
 
-    def update_goal(
-        self, action: str, objective: str | None = None
-    ) -> dict[str, Any] | None:
+    def update_goal(self, action: str, objective: str | None = None) -> dict[str, Any] | None:
         if action == "clear":
             self._client.thread_goal_clear(self._session_id)
             return None
@@ -538,9 +427,7 @@ class CodexEngineSession:
         try:
             while True:
                 notification = self._client.next_turn_notification(turn_id)
-                event = codex_events.map_codex_notification(
-                    notification.method, notification.payload
-                )
+                event = codex_events.map_codex_notification(notification.method, notification.payload)
                 if event is not None:
                     event = codex_events.redact_event(event, self._secrets)
                     event.turn_id = event.turn_id or turn_id
@@ -571,9 +458,7 @@ class CodexEngineSession:
             return True
         if any("cowork.coding.integration_mcp" in part for part in cmdline):
             return True
-        return any(
-            runs_command(cmdline, command, args) for command, args in self._mcp_servers
-        )
+        return any(runs_command(cmdline, command, args) for command, args in self._mcp_servers)
 
     def _reap_turn_commands(self) -> None:
         """End the command trees a finished turn left running.
@@ -589,9 +474,7 @@ class CodexEngineSession:
         if self._closed.is_set():
             return
         with contextlib.suppress(Exception):
-            terminate_command_trees(
-                self._app_server_pid(), protected=self._is_persistent_helper
-            )
+            terminate_command_trees(self._app_server_pid(), protected=self._is_persistent_helper)
 
     def steer(
         self,
@@ -600,13 +483,9 @@ class CodexEngineSession:
         attachments: tuple[EngineInputReference, ...] = (),
     ) -> SteerOutcome | None:
         goal_state = self._goal_states.get(turn_id)
-        expected_turn_id = (
-            goal_state.current_turn() if goal_state is not None else turn_id
-        )
+        expected_turn_id = goal_state.current_turn() if goal_state is not None else turn_id
         if not expected_turn_id:
-            raise RuntimeError(
-                "The goal is between turns; queue this guidance for the next turn"
-            )
+            raise RuntimeError("The goal is between turns; queue this guidance for the next turn")
         turn_input = codex_config.turn_input(prompt, attachments)
         if goal_state is None:
             return self._steer_bounded(expected_turn_id, turn_input)
@@ -643,12 +522,8 @@ class CodexEngineSession:
         steer for the same turn is refused until that one has settled, so an
         instruction is never delivered twice.
         """
-        registry: dict[str, SteerOutcome] = self.__dict__.setdefault(
-            "_pending_steers", {}
-        )
-        registry_lock: threading.Lock = self.__dict__.setdefault(
-            "_pending_steers_lock", threading.Lock()
-        )
+        registry: dict[str, SteerOutcome] = self.__dict__.setdefault("_pending_steers", {})
+        registry_lock: threading.Lock = self.__dict__.setdefault("_pending_steers_lock", threading.Lock())
         with registry_lock:
             pending = registry.get(turn_id)
             if pending is not None and pending.settled is None:
@@ -675,9 +550,7 @@ class CodexEngineSession:
                         registry.pop(turn_id, None)
                 outcome.settle(result[0], result[1])
 
-        worker = threading.Thread(
-            target=send, name=f"codex-steer-{turn_id[:8]}", daemon=True
-        )
+        worker = threading.Thread(target=send, name=f"codex-steer-{turn_id[:8]}", daemon=True)
         worker.start()
         worker.join(_STEER_TIMEOUT_SECONDS)
         with state_lock:
@@ -745,49 +618,18 @@ class CodexEngineSession:
 
         inventory = ExtensionInventory(config_path=str(self._config_path))
         calls = (
-            (
-                "skills",
-                "skills/list",
-                {"cwds": [str(self._workspace)], "forceReload": True},
-                SkillsListResponse,
-            ),
-            (
-                "mcp",
-                "mcpServerStatus/list",
-                {"threadId": self._session_id, "detail": "full"},
-                ListMcpServerStatusResponse,
-            ),
-            (
-                "hooks",
-                "hooks/list",
-                {"cwds": [str(self._workspace)]},
-                HooksListResponse,
-            ),
-            (
-                "apps",
-                "app/installed",
-                {"threadId": self._session_id, "forceRefresh": False},
-                AppsInstalledResponse,
-            ),
-            (
-                "plugins",
-                "plugin/installed",
-                {"cwds": [str(self._workspace)]},
-                PluginInstalledResponse,
-            ),
+            ("skills", "skills/list", {"cwds": [str(self._workspace)], "forceReload": True}, SkillsListResponse),
+            ("mcp", "mcpServerStatus/list", {"threadId": self._session_id, "detail": "full"}, ListMcpServerStatusResponse),
+            ("hooks", "hooks/list", {"cwds": [str(self._workspace)]}, HooksListResponse),
+            ("apps", "app/installed", {"threadId": self._session_id, "forceRefresh": False}, AppsInstalledResponse),
+            ("plugins", "plugin/installed", {"cwds": [str(self._workspace)]}, PluginInstalledResponse),
         )
         for kind, method, params, response_model in calls:
             try:
-                response = self._client.request(
-                    method, params, response_model=response_model
-                )
-                add_extension_response(
-                    inventory, kind, response, skill_roots=self._skill_roots or ()
-                )
+                response = self._client.request(method, params, response_model=response_model)
+                add_extension_response(inventory, kind, response, skill_roots=self._skill_roots or ())
             except Exception as exc:  # noqa: BLE001 - one unavailable extension must not hide the rest.
-                inventory.errors.append(
-                    f"{kind}: {redact_text(str(exc), self._secrets)[:1_000]}"
-                )
+                inventory.errors.append(f"{kind}: {redact_text(str(exc), self._secrets)[:1_000]}")
         return inventory
 
     def fork(self, workspace: str, additional_dirs: tuple[str, ...] = ()) -> str:
@@ -822,10 +664,7 @@ class CodexEngineSession:
             {},
             response_model=WindowsSandboxReadinessResponse,
         )
-        return RuntimePlatformStatus(
-            platform=sys.platform,
-            windows_sandbox=codex_events.enum_value(response.status),
-        )
+        return RuntimePlatformStatus(platform=sys.platform, windows_sandbox=codex_events.enum_value(response.status))
 
     def setup_windows_sandbox(self) -> RuntimePlatformStatus:
         if os.name != "nt":
@@ -855,9 +694,7 @@ class CodexEngineSession:
             code_root.mkdir(parents=True, exist_ok=True)
             roots.append(code_root)
         user_root = codex_config.user_skills_root()
-        if user_root.is_dir() and all(
-            user_root.resolve() != root.resolve() for root in roots
-        ):
+        if user_root.is_dir() and all(user_root.resolve() != root.resolve() for root in roots):
             roots.append(user_root)
         self._client.request(
             "skills/extraRoots/set",
@@ -916,15 +753,10 @@ class CodexEngineSession:
                 )
                 return
             except InvalidRequestError as exc:
-                if (
-                    _TERMINAL_NOT_READY not in str(exc).lower()
-                    or time.monotonic() >= deadline
-                ):
+                if _TERMINAL_NOT_READY not in str(exc).lower() or time.monotonic() >= deadline:
                     raise
                 if self._closed.wait(_TERMINAL_WRITE_RETRY_SECONDS):
-                    raise RuntimeError(
-                        "The coding runtime is no longer connected"
-                    ) from exc
+                    raise RuntimeError("The coding runtime is no longer connected") from exc
 
     def resize_terminal(self, process_id: str, cols: int, rows: int) -> None:
         from openai_codex.generated.v2_all import CommandExecResizeResponse
@@ -1011,9 +843,7 @@ class CodexEngineSession:
                     "command": command,
                     "cwd": str(self._terminal_workspace),
                     "env": {
-                        **codex_config.interactive_shell_environment(
-                            command, self._terminal_workspace
-                        ),
+                        **codex_config.interactive_shell_environment(command, self._terminal_workspace),
                         # Marks the shell (and everything started in it) as the
                         # user's, so finishing a turn never reaps a terminal tab
                         # or a Run action.
@@ -1041,10 +871,7 @@ class CodexEngineSession:
             self._emit_buffered_terminal_output(process_id, response.stderr, "stderr")
         except Exception as exc:  # noqa: BLE001 - SDK/background failures are surfaced through terminal state.
             if not self.is_closed:
-                error = (
-                    redact_text(str(exc), self._secrets)[:4_000]
-                    or "Terminal process failed"
-                )
+                error = redact_text(str(exc), self._secrets)[:4_000] or "Terminal process failed"
         finally:
             with self._terminal_lock:
                 self._terminal_handlers.pop(process_id, None)
@@ -1056,24 +883,17 @@ class CodexEngineSession:
             while True:
                 notification = self._client.next_goal_notification(state)
                 if notification.method == "turn/completed":
-                    mapped = codex_events.map_codex_notification(
-                        notification.method, notification.payload
-                    )
+                    mapped = codex_events.map_codex_notification(notification.method, notification.payload)
                     if mapped is not None:
                         last_completion = mapped
                     if state.is_finished():
                         break
                     continue
-                if notification.method in {
-                    "thread/goal/updated",
-                    "thread/goal/cleared",
-                }:
+                if notification.method in {"thread/goal/updated", "thread/goal/cleared"}:
                     raw = codex_events.payload_dict(notification.payload)
                     goal = raw.get("goal") if isinstance(raw.get("goal"), dict) else {}
                     status = codex_events.string(goal.get("status")) or (
-                        "cleared"
-                        if notification.method.endswith("cleared")
-                        else "active"
+                        "cleared" if notification.method.endswith("cleared") else "active"
                     )
                     yield CodingEvent(
                         type=EventType.plan,
@@ -1086,9 +906,7 @@ class CodexEngineSession:
                     if state.is_finished():
                         break
                     continue
-                mapped = codex_events.map_codex_notification(
-                    notification.method, notification.payload
-                )
+                mapped = codex_events.map_codex_notification(notification.method, notification.payload)
                 if mapped is not None:
                     mapped = codex_events.redact_event(mapped, self._secrets)
                     mapped.turn_id = logical_turn_id
@@ -1115,23 +933,17 @@ class CodexEngineSession:
             if notification.method != "command/exec/outputDelta":
                 continue
             raw = codex_events.payload_dict(notification.payload)
-            process_id = codex_events.string(
-                raw.get("processId") or raw.get("process_id")
-            )
+            process_id = codex_events.string(raw.get("processId") or raw.get("process_id"))
             with self._terminal_lock:
                 handler = self._terminal_handlers.get(process_id)
             if handler is not None:
                 handler(
-                    codex_events.string(
-                        raw.get("deltaBase64") or raw.get("delta_base64")
-                    ),
+                    codex_events.string(raw.get("deltaBase64") or raw.get("delta_base64")),
                     codex_events.string(raw.get("stream")),
                     bool(raw.get("capReached") or raw.get("cap_reached")),
                 )
 
-    def _emit_buffered_terminal_output(
-        self, process_id: str, value: str, stream: str
-    ) -> None:
+    def _emit_buffered_terminal_output(self, process_id: str, value: str, stream: str) -> None:
         if not value:
             return
         with self._terminal_lock:
