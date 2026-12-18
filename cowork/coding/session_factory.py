@@ -455,17 +455,16 @@ class CodingSessionFactory:
         return pending
 
     def windows_folder(self, project: CodeProject | None, path: str | None) -> Path:
-        if project is not None and len(project.resources) != 1:
-            raise ValueError("Windows Local supports one folder per task.")
-        roots = self.in_place_roots(project, None, path)
-        if len(roots) != 1:
-            raise ValueError("Choose one local folder.")
-        folder = next(iter(roots))
+        if project is not None:
+            if len(project.resources) != 1:
+                raise ValueError("Windows Local supports one folder per task.")
+            [(resource, folder)] = self.project_workspaces.in_place_roots(project)
+            path = resource.path
+        else:
+            folder = self.workspaces.in_place_root(path or "")
         # Do not silently widen permission from a subdirectory to its repository.
-        selected = self.project_workspaces.in_place_roots(project)[0][0].path if project else path
-        if not selected or Path(selected).expanduser().resolve(strict=True) != folder:
+        if not path or windows_local.folder_key(Path(path).expanduser(), self.workspaces.root)[0] != folder:
             raise ValueError("Choose the project root.")
-        windows_local.folder_key(folder, self.workspaces.root)
         return folder
 
     def in_place_roots(

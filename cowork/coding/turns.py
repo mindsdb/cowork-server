@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import ExitStack
 import threading
 import time
 from collections.abc import Callable
@@ -190,9 +191,6 @@ class TurnExecutor:
         *,
         restart_runtime: bool = False,
     ) -> None:
-        from contextlib import ExitStack
-        from pathlib import Path
-        from cowork.coding import windows_local
         access = ExitStack()
         engine_session: EngineSession | None = None
         turn_id = ""
@@ -206,12 +204,7 @@ class TurnExecutor:
             session = self._get_session(session_id)
             model = session.model
             if session.windows_local_identity:
-                from cowork.coding.windows_ancestors import access as windows_access
-                folder = Path(session.workspace_path)
-                windows_local.check_controls(session.permission_mode, session.network_access, session.additional_dirs)
-                if not windows_local.on_windows() or windows_local.folder_key(folder, self._runtimes._root)[1:] != session.windows_local_identity:
-                    raise RuntimeError("The Windows Local folder has changed.")
-                access.enter_context(windows_access(folder))
+                access.enter_context(self._runtimes.turn_access(session))
             # A new turn re-reads ZDR, so a runtime opened before ZDR came on loses web search.
             engine_session = self._runtimes.open(session, credentials, recheck_zdr=True)
             self._store.update_session(
@@ -276,12 +269,15 @@ class TurnExecutor:
                         # final teardown fallback.
                         pass
             finally:
+                try:
+                    access.close()
+                except Exception as cleanup_error:
+                    exc = cleanup_error
                 with self._state_lock:
                     self._record_failure(session_id, classify_engine_failure(str(exc), credentials, model))
                     self._running.pop(session_id, None)
                     reservation_released = True
         finally:
-            access.close()
             if not reservation_released:
                 with self._state_lock:
                     self._running.pop(session_id, None)

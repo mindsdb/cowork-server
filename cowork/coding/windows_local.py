@@ -21,11 +21,16 @@ def local_home(root: Path) -> Path:
     return root / "windows-local"
 
 
-def profile(writable: bool) -> tuple[str, ...]:
+def profile(writable: bool, workspace: Path | None = None) -> tuple[str, ...]:
+    from cowork.coding.engines.codex_config import toml_string
+
+    protected = ""
+    if workspace and (workspace / ".git").exists():
+        protected = f',{toml_string(str(workspace / ".git"))}="read"'
     access = "write" if writable else "read"
     return (
         'default_permissions="cowork_local"',
-        f'permissions.cowork_local.filesystem={{":minimal"="read",":workspace_roots"="{access}"}}',
+        f'permissions.cowork_local.filesystem={{":minimal"="read",":workspace_roots"="{access}"{protected}}}',
         'permissions.cowork_local.network={enabled=false}',
     )
 
@@ -92,6 +97,8 @@ def _setup(root: Path) -> None:
 
 
 def folder_key(folder: Path, root: Path) -> tuple[Path, int, int]:
+    if folder.drive.startswith("\\\\") or any(p.is_junction() or p.is_symlink() for p in (folder, *folder.parents)):
+        raise ValueError("Choose a local folder without redirects.")
     folder = folder.resolve(strict=True)
     if not folder.is_dir() or folder == folder.parent or folder == Path.home():
         raise ValueError("Choose a dedicated local project folder.")
@@ -101,8 +108,6 @@ def folder_key(folder: Path, root: Path) -> tuple[Path, int, int]:
         first = folder.relative_to(Path.home()).parts[0]
         if first.startswith(".") or first.lower() == "appdata":
             raise ValueError("Choose a project folder outside private application data.")
-    if folder.drive.startswith("\\\\") or any(p.is_junction() or p.is_symlink() for p in (folder, *folder.parents)):
-        raise ValueError("Choose a local folder without redirects.")
     info = folder.stat()
     return folder, info.st_dev, info.st_ino
 

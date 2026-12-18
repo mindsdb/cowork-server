@@ -375,9 +375,8 @@ def prepare_launch(
     if config.windows_local:
         from cowork.coding.windows_local import check_controls, profile as windows_profile
         check_controls(config.permission_mode, config.network_access, config.additional_dirs)
-        profile = list(windows_profile(permission != PermissionMode.read_only))
-        if (workspace / ".git").exists():
-            profile[1] = profile[1][:-1] + f',{toml_string(str(workspace / ".git"))}="read"}}'
+        profile = list(windows_profile(permission != PermissionMode.read_only, workspace))
+        profile.append('windows.sandbox="elevated"')
         resolved_policy = None
     elif uses_permissions_profile(permission, platform):
         private_rules, managed_writes = task_private_rules(config, workspace)

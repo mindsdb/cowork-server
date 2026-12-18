@@ -170,8 +170,7 @@ def _shared(path: Path):
 @contextmanager
 def access(folder: Path):
     with ExitStack() as stack:
-        if _parents(folder):
-            stack.enter_context(_pin(folder))
+        stack.enter_context(_pin(folder))
         for path in _parents(folder):
             stack.enter_context(_shared(path))
         yield
@@ -192,5 +191,5 @@ def recover() -> None:
                     if expected == record:
                         with _pin(path):
                             _revoke(path, record)
-        except (OSError, ValueError, KeyError, RuntimeError):
+        except Exception:  # A damaged journal or Win32 error must not block app startup.
             log.warning("Windows Local cleanup deferred for %s", record.stem)

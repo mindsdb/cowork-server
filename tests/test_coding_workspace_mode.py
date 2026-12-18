@@ -474,3 +474,70 @@ def test_missing_git_does_not_remove_local_mode_on_mac(
     assert options.supported == [WorkspaceMode.in_place]
     assert options.default == WorkspaceMode.in_place
     assert options.worktree_unavailable_code == WorkspaceReasonCode.not_a_repository
+
+
+@pytest.mark.parametrize("in_project", [False, True])
+def test_windows_local_consent_is_bound_to_one_folder_and_retries_safely(tmp_path, monkeypatch, in_project):
+    from types import SimpleNamespace
+    from cowork.coding import service as service_module, windows_local, workspace, workspace_mode
+
+    windows = SimpleNamespace(platform="win32")
+    for module in (service_module, windows_local, workspace_mode):
+        monkeypatch.setattr(module, "sys", windows)
+    folder = tmp_path / "new folder"
+    folder.mkdir()
+    service = service_with(tmp_path, FakeEngine())
+    project = service.projects.create(ProjectCreateRequest(
+        name="New project", folders=[ProjectFolder(id="app", name="App", path=str(folder))],
+        default_engine_id="fake", default_model="fake-model",
+    )) if in_project else None
+    project_id = project.id if project else None
+    path = None if project else str(folder)
+    monkeypatch.setattr(workspace, "_git_executable", lambda: str(tmp_path / "missing-git"))
+    calls = []
+
+    def setup(root):
+        calls.append(root)
+        if len(calls) == 1:
+            raise RuntimeError("Cancelled")
+
+    monkeypatch.setattr(windows_local, "_setup", setup)
+    before = service.workspace_mode_options(project_id, None, path)
+    assert before.windows_local_setup and not before.supported and not calls
+    with pytest.raises(RuntimeError, match="did not complete"):
+        service.setup_windows_local(path, project_id)
+    assert not service.workspace_mode_options(project_id, None, path).supported
+    options = service.setup_windows_local(path, project_id)
+    assert options.windows_local_ready and not options.windows_local_setup
+    assert options.supported == [WorkspaceMode.in_place]
+    assert options.default == WorkspaceMode.in_place
+    assert not service.workspace_mode_options(project_id, "another-machine", path).windows_local_ready
+    assert not (folder / ".git").exists()
+    assert not service.list_sessions().items
+    folder.rename(tmp_path / "old")
+    folder.mkdir()
+    assert service.workspace_mode_options(project_id, None, path).windows_local_setup
+
+
+def test_windows_parent_grants_are_shared_and_released_after_failure(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from cowork.coding import windows_ancestors as acl
+
+    calls = []
+
+    @contextmanager
+    def grant(path):
+        calls.append(("grant", path))
+        try:
+            yield
+        finally:
+            calls.append(("restore", path))
+
+    monkeypatch.setattr(acl, "_grant", grant)
+    with pytest.raises(RuntimeError, match="cancel"):
+        with acl._shared(tmp_path):
+            with acl._shared(tmp_path):
+                assert calls == [("grant", tmp_path)]
+            assert calls == [("grant", tmp_path)]
+            raise RuntimeError("cancel")
+    assert calls == [("grant", tmp_path), ("restore", tmp_path)]
