@@ -42,6 +42,8 @@ from cowork.services.projects import (
     ProjectPathNotAllowedError,
     ProjectService,
     display_label,
+    is_builtin_personal,
+    is_org_general,
 )
 from cowork.services.shared_resources import (
     PROJECT,
@@ -298,10 +300,12 @@ def _project_response(
     pending = snapshot is not None and snapshot.pending
     creator_id = project.created_by
     audience = viewing.audiences.get(project.id) if viewing.per_person else None
-    # The org's General, or (MindsHub mode) a person's own: immutable.
-    is_general = ProjectService(access.session).is_immutable_default(project)
+    # The org's General is immutable. A person's built-in "My workspace" is
+    # renamed by its label alone and never deleted (ENG-5823).
+    org_general = is_org_general(project)
+    builtin = is_builtin_personal(project)
     can_change_project = access.can_change_project(project, creator_id=creator_id, audience=audience)
-    can_change = not pending and not is_general and can_change_project
+    can_change = not pending and not org_general and can_change_project
     # A viewer reads the project; running tasks and changing its files and
     # instructions take its owner or an editor (ENG-5283).
     edits = project_sharing.edits_project(access.session, project, audience=audience)
@@ -317,7 +321,7 @@ def _project_response(
             # A rename moves the directory, which is only defined inside the
             # projects root. A folder the user chose is theirs, not ours to move.
             can_rename=can_change and not directory_is_external,
-            can_delete=can_change,
+            can_delete=can_change and not builtin,
             can_edit_instructions=not pending and access.can_edit_project_instructions(project, audience=audience),
             can_run=edits,
             can_write_files=edits,
@@ -325,16 +329,24 @@ def _project_response(
             can_share=bool(
                 audience is not None and not pending and project_sharing.can_share(project, audience, viewing.user_id)
             ),
+            can_set_default=bool(
+                audience is not None
+                and not pending
+                and project_sharing.can_set_default(project, audience, viewing.user_id)
+            ),
         ),
     }
     if audience is None:
         payload["access"] = project_sharing.local_access_view(project)
         payload["display_label"] = display_label(project)
         payload["is_default"] = project.name == GENERAL_PROJECT
+        payload["is_personal"] = False
         return payload
     payload["access"] = project_sharing.access_view(audience, project_sharing.current_viewer(access.session.scope))
     payload["display_label"] = display_label(project)
-    payload["is_default"] = audience.is_default and audience.owner_user_id == viewing.user_id
+    mine = bool(viewing.user_id) and audience.owner_user_id == viewing.user_id
+    payload["is_default"] = audience.is_default and mine
+    payload["is_personal"] = builtin and mine
     payload["is_active"] = project.id == viewing.selected_id
     return payload
 
@@ -366,12 +378,12 @@ def _list_projects(
     # local disk, so it is checked here as before.
     service = ProjectService(session)
     if visibility_applies(session.scope):
-        # MindsHub mode (ENG-4943): the person's own General, and their
+        # MindsHub mode (ENG-4943): the person's default project, and their
         # conversations in projects they no longer see given back to their
         # own `personal-<project>`. Both are file store work.
         from cowork.services.project_give_back import give_back_stranded, stranded_project_ids
 
-        # The person's own General: its row here, its folder on first use,
+        # The person's built-in project and default: rows here, folder on first use,
         # so a listing stays a database unit (ENG-4943).
         service.ensure_own_default(make_dir=provision)
         stranded = stranded_project_ids(service, {p.id for p in service.list_projects()})
@@ -531,12 +543,13 @@ def _update_project(
         current = service.get_project(project_id)
         if (
             body.name is not None
-            and service.is_immutable_default(current)
+            and (is_org_general(current) or is_builtin_personal(current))
             and body.name.strip().lower()
             in {current.name.lower(), display_label(current).lower(), GENERAL_PROJECT}
         ):
-            # A client selecting a General echoes its name: its slug, its
-            # label or `general`. Nothing to rename (ENG-4943).
+            # A client selecting a General or the built-in project echoes its
+            # name: its slug, its label or `general`. Nothing to rename
+            # (ENG-4943).
             body = body.model_copy(update={"name": None})
         resource_key = project_resource_key(current.id)
         access.recover_stale_claim(
@@ -579,7 +592,13 @@ def _update_project(
                 locks.enter_context(
                     access.coordination_lock(SKILL_PROJECT_REFERENCES, "all")
                 )
-                resolved_name = service.resolve_update_name(current, body.name)
+                resolved_name = (
+                    # The built-in project's folder never moves: a rename is
+                    # its label alone (ENG-5823).
+                    current.name
+                    if is_builtin_personal(current)
+                    else service.resolve_update_name(current, body.name)
+                )
                 label_target = service.resolve_display_label(current, body.name)
                 label_changes = label_target != (
                     current.display_name or current.name
@@ -602,10 +621,10 @@ def _update_project(
                     # must clear the same creator/admin gate as a slug rename
                     # rather than riding the unprotected active-selection path
                     # above.
-                    if service.is_immutable_default(current):
+                    if is_org_general(current):
                         raise HTTPException(
                             status_code=status.HTTP_403_FORBIDDEN,
-                            detail="The General project is immutable",
+                            detail=ORG_GENERAL_IMMUTABLE,
                         )
                     access.require_change_project(
                         current,
@@ -633,10 +652,10 @@ def _update_project(
                         session.rollback()
                         raise
                 else:
-                    if service.is_immutable_default(current):
+                    if is_org_general(current):
                         raise HTTPException(
                             status_code=status.HTTP_403_FORBIDDEN,
-                            detail="The General project is immutable",
+                            detail=ORG_GENERAL_IMMUTABLE,
                         )
                     access.require_change_project(
                         current,
@@ -778,6 +797,19 @@ async def delete_project(
     return await run_efs_unit(partial(_delete_project, project_id=project_id, principal=principal), scope=scope)
 
 
+ORG_GENERAL_IMMUTABLE = "The General project is immutable"
+BUILTIN_PERSONAL_UNDELETABLE = "Your built-in project can't be deleted"
+
+
+def _refuse_undeletable(project: Project) -> None:
+    """403 for a project nobody deletes: the org's General, or a person's
+    built-in "My workspace" (ENG-5823)."""
+    if is_org_general(project):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ORG_GENERAL_IMMUTABLE)
+    if is_builtin_personal(project):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=BUILTIN_PERSONAL_UNDELETABLE)
+
+
 def _deletable_project(session: ScopedSession, *, project_id: UUID, principal: Principal | None) -> Project:
     """The project, once the caller may delete it: the checks `_take_down_plan`
     makes first."""
@@ -786,11 +818,7 @@ def _deletable_project(session: ScopedSession, *, project_id: UUID, principal: P
         project = service.get_project(project_id)
     except ProjectNotFoundError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
-    if service.is_immutable_default(project):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="The General project is immutable",
-        )
+    _refuse_undeletable(project)
     SharedResourceAccess(session, principal).require_change_project(
         project,
         detail="Only the project creator or an organization admin can delete this project",
@@ -864,11 +892,7 @@ def _take_down_plan(session: ScopedSession, *, project_id: UUID, principal: Prin
     service = ProjectService(session)
     try:
         project = service.get_project(project_id)
-        if service.is_immutable_default(project):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="The General project is immutable",
-            )
+        _refuse_undeletable(project)
         if session.scope.org_mode:
             SharedResourceAccess(session, principal).require_change_project(
                 project,
@@ -1027,11 +1051,7 @@ def _delete_project(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Project creation is still being finalized",
             )
-        if service.is_immutable_default(project):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="The General project is immutable",
-            )
+        _refuse_undeletable(project)
         access.require_change_project(
             project,
             detail="Only the project creator or an organization admin can delete this project",
@@ -1270,6 +1290,7 @@ def _delete_project(
 PROJECT_SHARING_UNAVAILABLE = "Project sharing is available in organizations only"
 PROJECT_SHARING_OWNER_REFUSAL = "Only the project's owner can change who it is shared with."
 PROJECT_GENERAL_SHARING_REFUSAL = "The General project's sharing can't be changed"
+PROJECT_BUILTIN_SHARING_REFUSAL = "Your built-in project is always private. Create a project to share."
 PEOPLE_OUTSIDE_ORG_REFUSAL = "Projects can only be shared with people in your organization"
 
 
@@ -1305,8 +1326,10 @@ def _owned_project(session: ScopedSession, project_id: UUID) -> Project:
     project = _visible_project_or_404(session, project_id)
     if not project_sharing.owns_project(session, project):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=PROJECT_SHARING_OWNER_REFUSAL)
-    if ProjectService(session).is_immutable_default(project):
+    if is_org_general(project):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=PROJECT_GENERAL_SHARING_REFUSAL)
+    if is_builtin_personal(project):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=PROJECT_BUILTIN_SHARING_REFUSAL)
     return project
 
 
@@ -1315,6 +1338,33 @@ async def get_project_sharing(project_id: UUID, scope: TenantScopeDep):
     """Who the project is shared with, as the caller reads it, and whether
     they may change it (its owner). 404 for a project they can't see."""
     return await run_db(partial(_get_project_sharing, project_id=project_id), scope=scope)
+
+
+@router.put("/{project_id}/default", response_model=ProjectResponse)
+async def set_default_project(
+    project_id: UUID,
+    scope: TenantScopeDep,
+    principal: Principal | None = Depends(get_principal),
+):
+    """Make the project the caller's default for new tasks (ENG-5823): where
+    a task started with no project goes, from voice, Home, a channel or a
+    schedule. MindsHub mode only (404 elsewhere, where the one General stays
+    everyone's default). The caller must own it (403) and it must be private,
+    shared with nobody (409); the org's General is never a default (400). A
+    project the caller can't see is 404. Returns the project, now
+    ``is_default``; the previous default stops being one in the same
+    transaction. Idempotent."""
+    return await run_db(partial(_set_default_project, project_id=project_id, principal=principal), scope=scope)
+
+
+def _set_default_project(session: ScopedSession, *, project_id: UUID, principal: Principal | None) -> dict:
+    try:
+        project = ProjectService(session).set_default_project(project_id)
+    except ProjectNotFoundError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
+    except project_sharing.DefaultProjectRefused as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e)) from e
+    return _project_response(project, SharedResourceAccess(session, principal))
 
 
 def _get_project_sharing(session: ScopedSession, *, project_id: UUID) -> dict:
@@ -1391,6 +1441,9 @@ async def set_project_sharing(
     team_ids = teams.team_ids
     me = (viewer.user_id or "").lower()
     user_ids = tuple(u for u in user_ids if u != me)
+    if stored.is_default and (org_allowed or team_ids or user_ids):
+        # The owner's default project stays private (ENG-5823).
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=project_sharing.DEFAULT_SHARING_REFUSAL)
     sent_roles = dict(body.roles) if body.roles is not None else None
     if sent_roles is not None:
         # The owner is the owner, whatever the save names them.
@@ -1464,6 +1517,10 @@ def _save_project_sharing(
             PROJECT, project_resource_key(project.id), action=SHARE_ACTION
         )
         session.commit()
+    except project_sharing.DefaultProjectRefused as e:
+        # Made the default since the check before MindsHub was asked.
+        session.rollback()
+        raise HTTPException(status_code=e.status_code, detail=str(e)) from e
     except Exception:
         session.rollback()
         raise

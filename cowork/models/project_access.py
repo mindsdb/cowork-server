@@ -18,8 +18,9 @@ A project with no row is private to its ``Project.created_by``
 (cowork.services.project_access.audience_for). One row per project, removed
 with it.
 
-``is_default`` marks a person's own General, one per person per org
-(``uq_project_access_default_per_owner``). ``shared_notice`` is set by the
+``is_default`` marks a person's current default project for new tasks, one
+per person per org (``uq_project_access_default_per_owner``): their built-in
+"My workspace" until they pick another private project (ENG-5823). ``shared_notice`` is set by the
 migration that made an existing project org-wide, until its owner reads it.
 
 ``ProjectSelection`` is the project a person has selected, one per person per
@@ -101,7 +102,7 @@ class ProjectAccess(BaseSQLModel, table=True):
         default=False,
         description="The migration made this project org-wide and its owner has not read that yet",
     )
-    is_default: bool = Field(default=False, description="The owner's own General project")
+    is_default: bool = Field(default=False, description="The owner's current default project for new tasks")
 
 
 class ProjectSelection(BaseSQLModel, table=True):
