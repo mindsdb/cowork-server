@@ -257,11 +257,12 @@ async def test_a_linear_team_set_after_the_sign_off_opened_opens_it_again_on_the
     assert _open_agents(scope.db_uri, item.id) == []
 
 
-async def test_a_suggestion_turned_off_after_the_sign_off_opened_opens_it_again_on_the_kinds_pick(
+async def test_a_suggestion_turned_off_after_the_sign_off_opened_signs_off_at_once_and_opens_on_the_kinds_pick(
     api, body, factory_home, work_settings_store,  # noqa: F811
 ):
     """``next_pick`` is the pick as the sign-off opened. A pick that changed after, as when the person turns off
-    "Suggest each agent's picks", opens the sign-off again, so the pill shows the pick that Start would send."""
+    "Suggest each agent's picks", names no other button (``sign_off_buttons``), so the click signs off at once, and the
+    next agent's ask proposes the pick as it stands."""
     db_uri = factory_home.db_uri
     async with api as client:
         await _general_on_claude_code(client)
@@ -270,9 +271,9 @@ async def test_a_suggestion_turned_off_after_the_sign_off_opened_opens_it_again_
         suggested = sign_off.handoff.then.next_pick
         assert (sign_off.handoff.then.next_agent, suggested.model, suggested.effort) == ("answer", SONNET, "max")
         await put_work_settings(client, suggest_picks=False)
-        reopened = await _refused_as_reopened(client, _row(db_uri, sign_off.ask_id), db_uri)
-        then = _then(reopened)
-        assert then.next_agent == "answer" and then.next_pick != suggested
-        signed = await _answer(client, reopened, "sign_off")
+        signed = await _answer(client, _row(db_uri, sign_off.ask_id), "sign_off")
         assert signed.status_code == 200, signed.text
-    assert _open_picks(db_uri, item_id) == [then.next_pick]
+    row = _row(db_uri, sign_off.ask_id)
+    assert (row.state, row.decision, row.launch_failure_reason) == ("answered", "sign_off", None)
+    [opened] = _open_picks(db_uri, item_id)
+    assert opened != suggested

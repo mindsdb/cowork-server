@@ -845,6 +845,14 @@ def sign_off_then(
     return SignOffThen(goes_on=goes_on, send_back_to=send_back_to)
 
 
+def sign_off_buttons(then: SignOffThen | None) -> SignOffThen | None:
+    """What the buttons of a sign-off with ``then`` name: all of it but ``next_pick``, the pick the window's picks
+    pill opens on. The one-click Start sends the pick the pill shows, so a pick that changed after the sign-off
+    opened, as when the person turned off "Suggest each agent's picks", changes no button, and the answer takes the
+    click as it is. The next agent's ask then proposes the pick as it stands."""
+    return then.model_copy(update={"next_pick": None}) if then is not None else None
+
+
 #: The agents whose sign-off takes Stop here (``handoff_answers``) on a work item whose kind has an agent after them:
 #: it signs the agent off, opens no next agent's ask, and offers the work item's close at once
 #: (``close_after_sign_off``). Mirrored in cowork's ``STOP_HERE_AGENTS`` in
@@ -873,8 +881,8 @@ SIGN_OFF_THEN_CHANGED = "sign_off_then_changed"
 
 def reopen_sign_off(*, session: Session, row: AskRow, then: SignOffThen | None) -> None:
     """Open the sign-off ``row`` again with ``then``, what its answers lead to now, in the caller's write. The work
-    item changed after the sign-off opened, such as its kind, its Project's Linear team or the person's "Suggest each
-    agent's picks", so its buttons named what a click no longer does. It opens under a new ``opened_seq``, as a
+    item changed after the sign-off opened, such as its kind or its Project's Linear team, so its buttons named what a
+    click no longer does (``sign_off_buttons``). It opens under a new ``opened_seq``, as a
     next-agent ask does when its work item changes (``ask_broker.reopen_launch_ask``), so the window draws the new
     buttons, and only a click on them answers it."""
     row.handoff = Handoff.model_validate(row.handoff).model_copy(update={"then": then}).model_dump(mode="json")

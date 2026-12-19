@@ -507,10 +507,11 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
                 raise AskError(status_code=409, body={"reason": "wrong_agent"})
             then = handoffs.sign_off_then(session=session, item=item, flow_agent=handoff.flow_agent,
                                           launch=subject[0], suggested=handoff.suggested)
-            if handoff.then is not None and then != handoff.then:
+            if handoff.then is not None and handoffs.sign_off_buttons(then) != handoffs.sign_off_buttons(handoff.then):
                 # The work item changed after the buttons were named, as by a change of its kind or of its Project's
                 # Linear team, so the click would do what no button said. The sign-off opens again with the new
-                # ``then``, and the click is refused once that write commits.
+                # ``then``, and the click is refused once that write commits. A changed pick alone names no other
+                # button, so the click goes on (``sign_off_buttons``).
                 handoffs.reopen_sign_off(session=session, row=row, then=then)
                 return _Decided(settled=ask_from_row(row=row), opened=None, reopened=True)
             if choice.decision == "sign_off" and then is not None:
