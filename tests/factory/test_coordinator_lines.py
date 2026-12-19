@@ -294,7 +294,8 @@ def test_the_start_line_keeps_its_rules_and_says_what_each_typed_line_asks():
     assert ("Read linked Linear tickets with linear_issue_get. When a Linear tool's refusal gives setup steps, "
             "tell the user those steps and wait for the project's Linear setup before retrying.") in line
     for words in ("propose it with session_propose", "propose it with work_item_propose",
-                  "Start and change nothing yourself.", "library_read as project:state, project:log and project:context",
+                  "When the user asks you for new work, add it as a to-do with work_item_create",
+                  "add it only after the user says yes. Apart from that, start and change nothing yourself.", "library_read as project:state, project:log and project:context",
                   "never write the README."):
         assert words in line
     assert (

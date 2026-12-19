@@ -90,6 +90,11 @@ class Origin(WorkItemFields):
     session_id: str | None = None
     url: str | None = None
     line: int | None = None
+    #: ``coordinator`` when the project's coordinator added the to-do with ``work_item_create``
+    #: (``cowork.factory.todos.add_coordinator_todo``), whose ``session_id`` the origin names. Only that tool writes
+    #: it: the window's capture refuses it (``TodoCapture``). Left out when empty, so an origin stores and sends as
+    #: it did before. Mirrored as added_by in cowork's src/renderer/cowork/factory/workItems.ts.
+    added_by: Literal["coordinator"] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class RepositorySelection(WorkItemFields):
@@ -331,6 +336,8 @@ class TodoCapture(WorkItemFields):
         writes an origin, so a work item's read never fails on an origin stored before them."""
         if origin is None:
             return None
+        if origin.added_by is not None:
+            raise ValueError("only the coordinator's work_item_create marks a to-do as the coordinator's")
         if sum(value is not None for value in (origin.page_id, origin.session_id, origin.url)) != 1:
             raise ValueError("an origin names one source: a page, a session or a web address")
         if any(len(value) > ORIGIN_ID_MAX_CHARS for value in (origin.page_id, origin.session_id) if value is not None):
