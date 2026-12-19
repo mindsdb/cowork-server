@@ -658,7 +658,10 @@ class AntonChannelRuntime:
         the next message starts in."""
         ChannelBindingService(scoped).detach_conversation(binding)
         project = scoped.get(Project, binding.anton_project_id or self._resolve_default_project_id(scoped))
-        return project.name if project else "general"
+        from cowork.services.projects import display_label
+
+        # The label the person reads, never a built-in project's slug.
+        return display_label(project) if project else "general"
 
     @staticmethod
     def _find_binding(scoped: ScopedSession, *, channel_type: str, event: Any) -> ChannelBinding | None:

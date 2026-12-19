@@ -518,6 +518,16 @@ def stage_default(session: ScopedSession, project: Project, user_id: str) -> Pro
     return row
 
 
+def lock_project_row(session: ScopedSession, project_id: UUID) -> None:
+    """Hold ``project_id``'s row until the transaction ends, as
+    ProjectRepositoryService locks it: making a project the default and
+    saving its sharing both take it first, before they read its access row,
+    so on PostgreSQL one waits for the other and then sees what it wrote.
+    SQLAlchemy renders no FOR UPDATE on SQLite, where there is no per-person
+    mode."""
+    session.exec(session.select(Project).where(Project.id == project_id).with_for_update()).first()
+
+
 def refuse_default_change(session: ScopedSession, project: Project) -> None:
     """DefaultProjectRefused unless the session's person may make
     ``project`` their default: never the org's General (400), only its owner

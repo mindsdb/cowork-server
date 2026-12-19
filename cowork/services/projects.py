@@ -34,6 +34,7 @@ from cowork.db.scoped import (
     unsafe_unscoped_session,
 )
 from cowork.models.project import Project
+from cowork.services.project_access import is_org_general
 from cowork.services.shared_resources import RESOURCE_LOCK_TIMEOUT_SECONDS
 from cowork.turnqueue.redis_client import SYNC_CALL_BUDGET_S, redis_deadline
 
@@ -69,18 +70,6 @@ OWN_GENERAL_PREFIX = "_general-"
 def is_own_general(name: str | None) -> bool:
     """Whether a project name is a person's built-in private project."""
     return bool(name) and name.startswith(OWN_GENERAL_PREFIX)
-
-
-def is_org_general(project: "Project") -> bool:
-    """The org's General (or the desktop's one General): never renamed,
-    deleted, shared, or anyone's default project."""
-    return project.name == GENERAL_PROJECT
-
-
-def is_builtin_personal(project: "Project") -> bool:
-    """A person's built-in "My workspace" (ENG-5823): renamed by label only,
-    never deleted or shared."""
-    return is_own_general(project.name)
 
 
 def is_comparison_sandbox(name: str | None) -> bool:
@@ -491,19 +480,31 @@ class ProjectService:
         from cowork.services.project_access import (
             DEFAULT_UNAVAILABLE,
             DefaultProjectRefused,
+            lock_project_row,
             refuse_default_change,
             stage_default,
         )
 
         if not self._per_person():
             raise DefaultProjectRefused(DEFAULT_UNAVAILABLE, 404)
+        # Provisions the built-in project first, so it is there to fall back
+        # to. It may commit, so it comes before the lock below.
+        self.ensure_own_default(make_dir=False)
+        # Before anything reads its access row: a sharing save of the same
+        # project takes the same lock (_save_project_sharing), so the check
+        # below and the save never interleave on PostgreSQL.
+        lock_project_row(self.session, project_id)
         project = self.get_project(project_id)
         refuse_default_change(self.session, project)
-        # Provisions the built-in project first, so it is there to fall back to.
-        self.ensure_own_default(make_dir=False)
         try:
             stage_default(self.session, project, self.session.scope.user_id)
             self.session.commit()
+        except sa.exc.IntegrityError:
+            # Another PUT of the same person's default committed first
+            # (uq_project_access_default_per_owner): theirs stands, and the
+            # caller reads the resulting state.
+            self.session.rollback()
+            return self.own_default_or_none() or project
         except Exception:
             self.session.rollback()
             raise
@@ -1001,14 +1002,25 @@ class ProjectService:
 
         `general` is lazily created per org, so a plain by-name lookup can 404 before the
         org's first `GET /projects/` provisions its row. Every other name stays exact.
-        In MindsHub mode `general` here is the person's default, their own General
-        (ENG-4943); the org's is addressed by its id like any shared project.
+        In MindsHub mode `general` here is the person's built-in "My workspace"
+        (ENG-4943), whichever project they picked as their default (ENG-5823): a
+        reference by that name keeps its target, as a skill scoped to `general` does
+        (cowork.services.skills._used_in). Only work naming no project goes to the
+        picked default (`default_project_id`). The org's General is addressed by its
+        id like any shared project.
         The single home for this self-heal: callers that must not auto-provision stay on
         the plain primitives, and it can't fold into those (`ensure_general_for_scope`
         calls `get_project_by_name_or_none`, so self-healing there would recurse).
         """
         if name == GENERAL_PROJECT:
-            return self.ensure_default_for_caller()
+            if not self._per_person():
+                return self.ensure_general_for_scope()
+            # Provisions the built-in project when it is missing.
+            self.ensure_own_default(make_dir=False)
+            builtin = self.builtin_personal_or_none()
+            if builtin is not None:
+                self.ensure_dir_exists(builtin)
+            return builtin
         return self.get_project_by_name_or_none(name)
 
     def get_or_provision_by_name(self, name: str) -> Project:
@@ -1363,7 +1375,7 @@ class ProjectService:
             if resolved_name is not None and resolved_name != project.name:
                 if is_org_general(project):
                     raise ValueError("Cannot rename the General project")
-                if is_builtin_personal(project):
+                if is_own_general(project.name):
                     # Its label is renamed; its folder never moves (ENG-5823).
                     raise ValueError("Cannot move the folder of your built-in project")
                 if self.directory_is_external(project):
@@ -1497,7 +1509,7 @@ class ProjectService:
             resolved_name = (
                 self.resolve_update_name(project, name) if name is not None else None
             )
-            if is_builtin_personal(project):
+            if is_own_general(project.name):
                 # A rename of the built-in project is its label alone (ENG-5823).
                 resolved_name = None
             updated, stage = self.stage_project_update(
@@ -1524,7 +1536,7 @@ class ProjectService:
             return False
         if is_org_general(project):
             raise ValueError("Cannot delete the General project")
-        if is_builtin_personal(project):
+        if is_own_general(project.name):
             raise ValueError("Cannot delete your built-in project")
         self._refuse_while_others_use(project_id)
         # Cascade to the project's conversations FIRST (ENG-701). Deleting a

@@ -284,6 +284,42 @@ def test_a_person_picks_a_private_default_and_new_work_lands_there(db):
     assert _svc(db, ALICE).ensure_own_default(make_dir=False).id == research.id
 
 
+def test_general_names_the_builtin_project_and_no_project_names_the_default(db):
+    """ENG-5823: a reference to `general` keeps its target, the person's
+    built-in "My workspace", whichever default they picked; only work naming
+    no project goes to the picked default."""
+    from cowork.services.conversations import ConversationService
+
+    builtin = _svc(db, ALICE).ensure_default_for_caller()
+    research = _svc(db, ALICE).create_project("Research")
+    _svc(db, ALICE).set_default_project(research.id)
+
+    alice = _svc(db, ALICE)
+    assert alice.get_or_provision_by_name(GENERAL_PROJECT).id == builtin.id
+    session = ScopedSession(Session(db), _scope(ALICE))
+    conversations = ConversationService(session)
+    named = conversations.create_conversation(topic="named", project_id=conversations.project_by_name("general").id)
+    assert named.project_id == builtin.id
+    assert conversations.create_conversation(topic="unnamed").project_id == research.id
+    # Someone with no built-in project yet gets one by that name.
+    assert _svc(db, BOB).get_or_provision_by_name(GENERAL_PROJECT).name.startswith(OWN_GENERAL_PREFIX)
+
+
+def test_a_racing_default_pick_reads_the_winner_instead_of_failing(db, monkeypatch):
+    """Two PUTs of one person's default at once: the one that loses on the
+    unique index rolls back and answers with the default that won."""
+    winner = _svc(db, ALICE).create_project("winner")
+    loser = _svc(db, ALICE).create_project("loser")
+    _svc(db, ALICE).set_default_project(winner.id)
+
+    def lost(*args, **kwargs):
+        raise sa.exc.IntegrityError("INSERT", {}, Exception("uq_project_access_default_per_owner"))
+
+    monkeypatch.setattr(project_access, "stage_default", lost)
+    assert _svc(db, ALICE).set_default_project(loser.id).id == winner.id
+    assert [row.project_id for row in _default_access(db, ALICE)] == [winner.id]
+
+
 def test_a_default_is_the_owners_private_project_only(db):
     from cowork.services.project_access import DefaultProjectRefused
 
@@ -1058,6 +1094,25 @@ def test_the_builtin_project_is_renamed_and_the_orgs_general_is_not(client, org)
     assert res.status_code == 403, res.text
 
 
+def test_the_builtin_project_is_never_renamed_to_general_or_its_slug(client, org):
+    """ENG-5823: "General" names the team's project, and the slug is an id,
+    so renaming the built-in project to either is refused, not ignored. An
+    echo of its current label is still no rename, and so is a selection
+    (isActive) that echoes either (test_selecting_ones_general_...)."""
+    builtin = next(p for p in _listed(client, org, ALICE) if p["is_personal"])
+    path = f"/api/v1/projects/{builtin['id']}"
+    for name in ("General", "general"):
+        res = client.patch(path, json={"name": name}, headers=_h(org, ALICE))
+        assert res.status_code == 409, (name, res.text)
+        assert res.json()["detail"] == "General is your team's project name. Pick another name."
+    res = client.patch(path, json={"name": builtin["name"]}, headers=_h(org, ALICE))
+    assert res.status_code == 409, res.text
+    assert res.json()["detail"] == "That name is reserved. Pick another name."
+    echo = client.patch(path, json={"name": builtin["display_label"]}, headers=_h(org, ALICE))
+    assert echo.status_code == 200, echo.text
+    assert echo.json()["display_label"] == builtin["display_label"]
+
+
 def test_the_owner_dismisses_the_migrations_notice(client, org):
     pid = _create(client, org, ALICE)["id"]
     _share_row(org, pid, ALICE, everyone=True, notice=True)
@@ -1083,7 +1138,8 @@ def test_selecting_a_project_changes_only_ones_own_selection(client, org):
 
 def test_selecting_ones_general_echoing_its_name_is_not_a_rename(client, org):
     own = next(p for p in _listed(client, org, ALICE) if p["is_default"])
-    for name in ("general", "General", own["name"]):
+    # Its label, or (clients from before ENG-5823) `general` or its slug.
+    for name in (own["display_label"], own["display_label"].upper(), "general", "General", own["name"]):
         res = client.patch(f"/api/v1/projects/{own['id']}", json={"name": name, "isActive": True}, headers=_h(org, ALICE))
         assert res.status_code == 200, res.text
         assert res.json()["name"] == own["name"]

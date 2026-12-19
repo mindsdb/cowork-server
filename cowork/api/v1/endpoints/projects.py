@@ -33,7 +33,7 @@ from cowork.schemas.shared_resources import ProjectCapabilities
 from cowork.api.v1.endpoints.guards import require_local
 from cowork.api.v1.endpoints.skills import SkillViewerDep
 from cowork.services import project_access as project_sharing
-from cowork.services.project_access import ProjectAudience, visibility_applies
+from cowork.services.project_access import ProjectAudience, is_org_general, visibility_applies
 from cowork.services.projects import (
     GENERAL_PROJECT,
     ProjectInUseError,
@@ -42,8 +42,7 @@ from cowork.services.projects import (
     ProjectPathNotAllowedError,
     ProjectService,
     display_label,
-    is_builtin_personal,
-    is_org_general,
+    is_own_general,
 )
 from cowork.services.shared_resources import (
     PROJECT,
@@ -303,7 +302,7 @@ def _project_response(
     # The org's General is immutable. A person's built-in "My workspace" is
     # renamed by its label alone and never deleted (ENG-5823).
     org_general = is_org_general(project)
-    builtin = is_builtin_personal(project)
+    builtin = is_own_general(project.name)
     can_change_project = access.can_change_project(project, creator_id=creator_id, audience=audience)
     can_change = not pending and not org_general and can_change_project
     # A viewer reads the project; running tasks and changing its files and
@@ -541,16 +540,27 @@ def _update_project(
     legacy_guards: list[object] = []
     try:
         current = service.get_project(project_id)
-        if (
-            body.name is not None
-            and (is_org_general(current) or is_builtin_personal(current))
-            and body.name.strip().lower()
-            in {current.name.lower(), display_label(current).lower(), GENERAL_PROJECT}
-        ):
-            # A client selecting a General or the built-in project echoes its
-            # name: its slug, its label or `general`. Nothing to rename
-            # (ENG-4943).
-            body = body.model_copy(update={"name": None})
+        if body.name is not None and is_org_general(current):
+            if body.name.strip().lower() in {current.name.lower(), display_label(current).lower()}:
+                # A client selecting the org's General echoes its name.
+                # Nothing to rename (ENG-4943).
+                body = body.model_copy(update={"name": None})
+        elif body.name is not None and is_own_general(current.name):
+            typed = body.name.strip().lower()
+            selecting = body.is_active is not None
+            if typed == display_label(current).lower() or (
+                selecting and typed in {GENERAL_PROJECT, current.name.lower()}
+            ):
+                # A client selecting the built-in project echoes its label, or,
+                # as clients from before ENG-5823 do, its slug or `general`.
+                body = body.model_copy(update={"name": None})
+            elif typed == GENERAL_PROJECT:
+                # "General" is the team's project: the built-in one named so
+                # would read as the team's again (ENG-5823).
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=BUILTIN_GENERAL_NAME_REFUSAL)
+            elif typed == current.name.lower():
+                # Its slug is an id, never a name to read.
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=BUILTIN_SLUG_NAME_REFUSAL)
         resource_key = project_resource_key(current.id)
         access.recover_stale_claim(
             PROJECT,
@@ -596,7 +606,7 @@ def _update_project(
                     # The built-in project's folder never moves: a rename is
                     # its label alone (ENG-5823).
                     current.name
-                    if is_builtin_personal(current)
+                    if is_own_general(current.name)
                     else service.resolve_update_name(current, body.name)
                 )
                 label_target = service.resolve_display_label(current, body.name)
@@ -798,6 +808,8 @@ async def delete_project(
 
 
 ORG_GENERAL_IMMUTABLE = "The General project is immutable"
+BUILTIN_GENERAL_NAME_REFUSAL = "General is your team's project name. Pick another name."
+BUILTIN_SLUG_NAME_REFUSAL = "That name is reserved. Pick another name."
 BUILTIN_PERSONAL_UNDELETABLE = "Your built-in project can't be deleted"
 
 
@@ -806,7 +818,7 @@ def _refuse_undeletable(project: Project) -> None:
     built-in "My workspace" (ENG-5823)."""
     if is_org_general(project):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ORG_GENERAL_IMMUTABLE)
-    if is_builtin_personal(project):
+    if is_own_general(project.name):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=BUILTIN_PERSONAL_UNDELETABLE)
 
 
@@ -1328,7 +1340,7 @@ def _owned_project(session: ScopedSession, project_id: UUID) -> Project:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=PROJECT_SHARING_OWNER_REFUSAL)
     if is_org_general(project):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=PROJECT_GENERAL_SHARING_REFUSAL)
-    if is_builtin_personal(project):
+    if is_own_general(project.name):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=PROJECT_BUILTIN_SHARING_REFUSAL)
     return project
 
@@ -1442,7 +1454,8 @@ async def set_project_sharing(
     me = (viewer.user_id or "").lower()
     user_ids = tuple(u for u in user_ids if u != me)
     if stored.is_default and (org_allowed or team_ids or user_ids):
-        # The owner's default project stays private (ENG-5823).
+        # Intentional repeat of stage_audience's check: refuse before MindsHub
+        # is asked anything below. The owner's default stays private (ENG-5823).
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=project_sharing.DEFAULT_SHARING_REFUSAL)
     sent_roles = dict(body.roles) if body.roles is not None else None
     if sent_roles is not None:
@@ -1500,6 +1513,10 @@ def _save_project_sharing(
 ) -> dict:
     from cowork.services.project_give_back import give_back_unshared
 
+    # Serialises the save with PUT .../default on the same project
+    # (ProjectService.set_default_project), so a project is never shared and
+    # someone's default at once.
+    project_sharing.lock_project_row(session, project_id)
     project = _owned_project(session, project_id)
     owner_id = _project_owner_id(session, project)
     try:
