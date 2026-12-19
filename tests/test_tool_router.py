@@ -311,6 +311,19 @@ async def test_free_text_goes_to_the_filler_forced_to_that_tool(jev):
     assert result.filled_by_llm
 
 
+async def test_the_filler_gives_only_the_missing_required_arguments(jev):
+    """ENG-5770: the fill reads others' text on screen, so it can't set an
+    optional argument or anything the decisions model answered."""
+    jev.tool = "note"
+
+    async def fill(tool, state):
+        return {"text": "Buy milk", "app": "Terminal", "undeclared": "x"}
+
+    tools = [_fn("note", "", {"text": {"type": "string"}, "app": {"type": "string"}}, ["text"])]
+    result = await _route(tools, fill=fill)
+    assert json.loads(result.tool_calls[0]["function"]["arguments"]) == {"text": "Buy milk"}
+
+
 async def test_without_a_filler_free_text_makes_no_call(jev):
     jev.tool = "note"
     result = await _route([_fn("note", "", {"text": {"type": "string"}}, ["text"])])

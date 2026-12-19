@@ -93,6 +93,14 @@ def held_out(case_id: str) -> bool:
     return int(hashlib.sha256(unit.encode()).hexdigest()[:8], 16) % 100 < HELD_OUT * 100
 
 
+async def _inputs_filled(tool: dict, state: dict) -> dict | None:
+    """The eval's stand-in for the server's LLM fill (``voice_operator.llm_filler``):
+    operate_computer's required ``inputs`` as if filled, so a picked
+    operate_computer counts as acted, as it does once the fill succeeds. Any
+    other argument the model can't answer stays unfilled, as before."""
+    return {"inputs": {}} if tool["function"]["name"] == voice_operator.OPERATE_COMPUTER else None
+
+
 async def ask(case, *, target, model, timeout, images: list[str] | None = None) -> tool_router.RouterResult:
     """One case, asked as POST /decide asks its purpose (with *images*, as a
     frame re-ask sends them)."""
@@ -103,6 +111,7 @@ async def ask(case, *, target, model, timeout, images: list[str] | None = None) 
             tool_router.Access(target=target, model=model),
             [voice_operator.OperatorMessage(**m) for m in case.messages()], case.screen,
             capabilities=list(datasets.CAPABILITY_SETS[case.capabilities]), task_state=case.task,
+            fill=_inputs_filled,
         )
         return result or tool_router.RouterResult(tool_calls=[], model=model, ms=0, fast_path=True, error="not_asked")
     state = case.state()

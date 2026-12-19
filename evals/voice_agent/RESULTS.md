@@ -19,6 +19,8 @@ The desktop client records steps (`COWORK_VOICE_RECORD_DIR`, format `voice_agent
 - **Intent, fresh:** `intent_fresh.jsonl`, 40 utterances, 5 for each intent. They were written after the wording iteration and never tuned on.
 - **Steps:** `steps/recorded_mac.jsonl` holds 199 labelled steps in 80 episodes, recorded by the cowork agent: System Settings 72, Browser 44, Finder 33, Calendar 22, Zoom 18, Notes 10. By expected tool: click 117, done 43, type 21, ask_person 11, press_key 6, none 1. On 2026-12-18 the Finder, System Settings, Zoom and four web episodes were recorded again with the client's ranked cut (cowork#2055): the controls offered changed, so the iterations below, which ran on the earlier 198 steps, are not comparable row for row. A step may carry a `note` (why it is labelled so) and `also_right` (other calls just as right, with arguments); the loader ignores both and grades alternatives through `accept`, which names tools only.
 
+- **Route and operate_computer:** since `operate_computer.inputs` became required (ENG-5770, the quick-switcher change), the server fills a picked call's `inputs` with one LLM call. The eval doesn't make that call: it stands in an empty `inputs` (`run._inputs_filled`), so a picked operate_computer still counts as acted. The fill's own latency and failures aren't measured here.
+
 ## Iterations
 
 How to read the tables:
