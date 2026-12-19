@@ -172,6 +172,7 @@ ASK_PERSON = "ask_person"
 READ = "read"
 LIST_TABS = "list_tabs"
 SWITCH_TAB = "switch_tab"
+SWITCH_APP = "switch_app"
 #: The keys a step may press, none of them destructive (the client's delete
 #: guard still applies). The plain keys are the same on every computer.
 _PLAIN_KEYS = ("return", "escape", "tab", "down", "up", "space", "pagedown", "pageup")
@@ -205,7 +206,9 @@ KEYS = keys_for(DARWIN)
 #: A key's name as the helper's ``press`` takes it (modifiers cmd ctrl alt shift fn).
 _HELPER_KEY = {"opt": "alt"}
 DIRECTIONS = ("up", "down")
-STEP_NAMES = frozenset({CLICK, TYPE, PRESS_KEY, SCROLL, DONE, ASK_PERSON, READ, LIST_TABS, SWITCH_TAB})
+STEP_NAMES = frozenset({CLICK, TYPE, PRESS_KEY, SCROLL, DONE, ASK_PERSON, READ, LIST_TABS, SWITCH_TAB, SWITCH_APP})
+#: The apps switch_app offers, at most: the ones the objective points at.
+MAX_SWITCH_APPS = 8
 #: The browsers whose tabs the client lists and switches (the helper reads their tab strip).
 BROWSERS = frozenset({"google chrome", "chrome", "safari", "arc", "microsoft edge", "brave browser", "brave"})
 MAX_TABS = 60
@@ -283,6 +286,30 @@ def finish_call(name: str, arguments: dict) -> dict:
     return arguments
 
 
+def switch_targets(objective: str, front: str, apps: list[str] | None) -> list[str]:
+    """The apps a step may switch to (ENG-5822): of *apps* (the client's
+    running or installed apps, as open_app takes them), the ones the
+    *objective* names or points at ("the terminal", "my browser"), matched
+    as open_app matches (``voice_apps``, Mac and PC names alike), likeliest
+    first, never the app in *front*. [] when it points at no other app."""
+    from cowork.services import voice_apps  # voice_apps imports this module
+
+    listed = voice_apps.clean_installed(apps)
+    if not listed:
+        return []
+    by_lower = {name.lower(): name for name in listed}
+    out: list[str] = []
+    named = voice_apps.named_app(objective, listed)
+    for app in ([named] if named else []) + voice_apps._purposes(objective):
+        if (name := by_lower.get(app.lower())) and name not in out:
+            out.append(name)
+    words = {w for w in hint_words(objective) if len(w) >= 4}
+    scored = sorted(((relevance(name, words), name) for name in listed if name not in out), key=lambda t: -t[0])
+    out.extend(name for score, name in scored if score > 0)
+    here = " ".join(str(front or "").split()).lower()
+    return [name for name in out if name.lower() != here][:MAX_SWITCH_APPS]
+
+
 def candidate_line(candidate: dict) -> str:
     """A control as its value's description: ``role 'label' (value) in path``,
     and whether it is off or focused."""
@@ -316,7 +343,7 @@ _INPUT_NAME = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 
 def step_tools(
     controls: list[tuple[str, str]], inputs: list[str], *, tabs: list[dict] | None = None, browser: bool = False,
-    reading: bool = False, platform: str = DARWIN,
+    reading: bool = False, platform: str = DARWIN, switch_apps: list[str] | None = None,
 ) -> list[dict]:
     """The next step's tools over the window's *controls* (``(id,
     description)``, the description ``candidate_line``'s) and the names of
@@ -325,7 +352,8 @@ def step_tools(
     list), switch_tab picks one by its title; in a *browser* whose tabs
     aren't listed yet, list_tabs asks for them. For an objective that asks
     for content (*reading*), read ends the task by reading it out. press_key
-    offers *platform*'s keys (``keys_for``)."""
+    offers *platform*'s keys (``keys_for``). With *switch_apps*
+    (``switch_targets``), switch_app brings one of them to the front."""
     platform = computer_platform.normalize(platform)
     keys = {name: by_platform[platform] for name, by_platform in SHORTCUTS.items()}
     target = {
@@ -388,6 +416,17 @@ def step_tools(
             "List the browser's open tabs by title, when the objective needs a page that may be open in another "
             "tab and the tabs aren't listed yet.",
         ))
+    if switch_apps:
+        tools.append(_tool(
+            SWITCH_APP,
+            "Bring another app to the front and continue there: use when the objective needs an app other than "
+            "the one in front (e.g. read Terminal, then go back to Chrome).",
+            {"app": {
+                "description": "The app the objective needs next.",
+                "oneOf": [{"const": name, "description": f"the app {name}"} for name in switch_apps],
+            }},
+            ["app"],
+        ))
     if reading:
         tools.append(_tool(
             READ,
@@ -415,7 +454,7 @@ def step_line(step: dict) -> str:
 
 def step_state(
     *, objective: str, app: str, window: str, candidates: list[dict], inputs: list[str], steps: list[str],
-    tabs: list[dict] | None = None,
+    tabs: list[dict] | None = None, apps: list[str] | None = None,
 ) -> dict:
     """What the step reads, as the client sends it (cowork
     lib/voice/computerNav.js ``stepState``): the objective, the app and
@@ -429,6 +468,7 @@ def step_state(
         "inputs": list(inputs),
         "last_steps": list(steps),
         **({"tabs": list(tabs)} if tabs else {}),
+        **({"apps": list(apps)} if apps else {}),
     }
 
 
@@ -605,6 +645,7 @@ def candidates_from_observe(elements: dict | None, hint: str = "", most: int = M
 
 def step_state_from_observe(
     *, objective: str, observe: dict, inputs: list[str], steps: list[str], tabs: list[dict] | None = None,
+    apps: list[str] | None = None,
 ) -> dict:
     """``step_state`` for the helper's ``/observe`` answer: its app, and its
     element table ranked against the objective and the inputs' names."""
@@ -613,7 +654,7 @@ def step_state_from_observe(
     return step_state(
         objective=objective, app=str(app), window="",
         candidates=candidates_from_observe(elements, " ".join([objective, *inputs])), inputs=inputs, steps=steps,
-        tabs=tabs,
+        tabs=tabs, apps=apps,
     )
 
 
@@ -627,7 +668,8 @@ def act_request(
     input's text is the client's: with *input_text* it is filled in
     (``text``), else the command names the input (``"input": <name>``) for
     the client to put its text in place. None for done, read, ask_person,
-    list_tabs and switch_tab, which the client does itself or act on nothing.
+    list_tabs, switch_tab and switch_app, which the client does itself or
+    act on nothing.
     A key is pressed only when it is one of *platform*'s (``keys_for``)."""
     frame, elements = observe.get("frame") or {}, observe.get("elements") or {}
     by_id = {f"c{i['n']}": i for i in elements.get("items") or [] if isinstance(i, dict) and isinstance(i.get("n"), int)}
@@ -729,7 +771,7 @@ def readable_lines(observe: dict | None = None, controls: list[str] | None = Non
 
 
 def observe_step_state(state: dict) -> tuple[dict, dict]:
-    """A voice_step request's ``{observe, objective, inputs, last_steps}``
+    """A voice_step request's ``{observe, objective, inputs, last_steps, tabs?, apps?}``
     as the step state (``step_state_from_observe``) and the observe answer
     its steps act on. Raises ToolSchemaError on another shape."""
     observe = state.get("observe")
@@ -741,8 +783,20 @@ def observe_step_state(state: dict) -> tuple[dict, dict]:
     steps = _strings(state.get("last_steps"), "last_steps", most=MAX_STEP_LINES, longest=MAX_STEP_LINE_CHARS)
     built = step_state_from_observe(
         objective=state["objective"], observe=observe, inputs=inputs, steps=steps, tabs=clean_tabs(state.get("tabs")),
+        apps=_apps(state),
     )
     return built, observe
+
+
+#: The apps a step state may list, at most, and each name's length (as open_app's installed_apps).
+MAX_STEP_APPS = 400
+MAX_STEP_APP_CHARS = 120
+
+
+def _apps(state: dict) -> list[str]:
+    """A step state's ``apps``: the client's running or installed apps
+    (ENG-5822), the list open_app takes. Raises ToolSchemaError on another shape."""
+    return _strings(state.get("apps"), "apps", most=MAX_STEP_APPS, longest=MAX_STEP_APP_CHARS)
 
 
 def _strings(value: Any, what: str, *, most: int, longest: int) -> list[str]:
@@ -789,6 +843,7 @@ def tools_for(purpose: str, state: Any, *, platform: str = DARWIN) -> list[dict]
         return step_tools(
             *_step_controls(state), tabs=clean_tabs(state.get("tabs")), browser=is_browser(str(state.get("app") or "")),
             reading=reads_content(state["objective"]), platform=platform,
+            switch_apps=switch_targets(state["objective"], str(state.get("app") or ""), _apps(state)),
         )
     raise ToolSchemaError(f"unknown purpose {purpose!r}")
 
@@ -880,8 +935,19 @@ def model_state(purpose: str, state: dict) -> dict:
     }
 
 
-def router_options(purpose: str, model: str = "") -> dict[str, Any]:
+#: What a step's instructions add when switch_app is offered (ENG-5822).
+MOVES_BETWEEN_APPS = (
+    " A task may move between apps: \"the terminal\", \"my browser\" and the like name apps, and an objective "
+    "that needs an app other than the one on screen switches to it first."
+)
+
+
+def router_options(purpose: str, model: str = "", tools: list[dict] | None = None) -> dict[str, Any]:
     """The tool router's options for *purpose* on *model*: its threshold,
     ``__tool`` instructions and ``none`` description (as ``POST /decide`` and
-    the eval ask it)."""
-    return {"threshold": threshold_for(purpose, model), **WORDING.get(purpose, {})}
+    the eval ask it). A step whose *tools* offer switch_app is told that a
+    task may move between apps; any other step reads as before."""
+    options = {"threshold": threshold_for(purpose, model), **WORDING.get(purpose, {})}
+    if purpose == VOICE_STEP and any(t["function"]["name"] == SWITCH_APP for t in tools or ()):
+        options["instructions"] += MOVES_BETWEEN_APPS
+    return options

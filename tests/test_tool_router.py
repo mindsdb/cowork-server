@@ -1135,6 +1135,88 @@ async def test_a_tab_that_isnt_listed_is_no_call(jev, monkeypatch):
     assert body["tool_calls"] == [] and body["act"] is None
 
 
+# ── switch_app: a task that moves between apps (ENG-5822) ────────────────
+
+APPS = ["Google Chrome", "Terminal", "Slack", "Notes", "Contacts", "Finder", "Microsoft Edge"]
+
+
+@pytest.mark.parametrize(("objective", "front", "offered"), [
+    ("Open the Terminal app.", "Google Chrome", ["Terminal"]),
+    ("Read the name and email in the terminal, then fill the form in Chrome", "Google Chrome", ["Terminal"]),
+    ("Fill the form in my browser with the details from the terminal", "Terminal", ["Google Chrome", "Microsoft Edge"]),
+    # Nothing points at another app: no switch_app at all.
+    ("Start a Zoom call with Alejandro", "zoom.us", []),
+    # The app it names is the one in front.
+    ("Open the Terminal app.", "Terminal", []),
+])
+def test_switch_app_offers_the_apps_the_objective_points_at_but_never_the_one_in_front(objective, front, offered):
+    assert voice_tools.switch_targets(objective, front, APPS) == offered
+    tools = voice_tools.tools_for("voice_step", _step_state(objective=objective, app=front, apps=APPS))
+    switch = [t for t in tools if t["function"]["name"] == "switch_app"]
+    if offered:
+        assert [c["const"] for c in switch[0]["function"]["parameters"]["properties"]["app"]["oneOf"]] == offered
+        assert "use when the objective needs an app other than the one in front" in switch[0]["function"]["description"]
+    else:
+        assert switch == []
+
+
+def test_switch_app_matches_a_pcs_apps_as_open_app_does():
+    pc = ["Microsoft Edge", "Windows Terminal", "File Explorer", "Notepad"]
+    assert voice_tools.switch_targets("Open my terminal on my computer", "Microsoft Edge", pc) == ["Windows Terminal"]
+    assert voice_tools.switch_targets("go back to my browser", "Windows Terminal", pc) == ["Microsoft Edge"]
+
+
+def test_a_step_with_no_apps_listed_offers_no_switch_and_a_bad_list_is_refused():
+    names = [t["function"]["name"] for t in voice_tools.tools_for("voice_step", _step_state(objective="Open the Terminal app."))]
+    assert "switch_app" not in names
+    with pytest.raises(voice_tools.ToolSchemaError):
+        voice_tools.tools_for("voice_step", _step_state(apps="Terminal"))
+
+
+async def test_the_decisions_model_picks_the_app_to_switch_to_and_nothing_is_acted(jev):
+    jev.tool = "switch_app"
+    jev.answers = {"switch_app__app": {"type": "choice", "choice": "Google Chrome", "probabilities": {"Google Chrome": 0.9}}}
+    observe = _observe()
+    observe["elements"]["app"] = "Terminal"
+    body = (await _decide({"purpose": "voice_step", "state": {
+        "observe": observe, "objective": "Fill the form in my browser with the details from the terminal",
+        "inputs": [], "last_steps": ['1. read "Terminal": found name, email'], "apps": APPS,
+    }})).json()
+    [call] = body["tool_calls"]
+    assert call["function"]["name"] == "switch_app"
+    assert json.loads(call["function"]["arguments"]) == {"app": "Google Chrome"}
+    assert body["act"] is None
+    # Asked as switch_tab's tab is: one choice among the listed apps.
+    asked = jev.seen[0]["questions"]["switch_app__app"]
+    assert asked["type"] == "choice" and set(asked["criteria"]) == {"Google Chrome", "Microsoft Edge"}
+    assert "A task may move between apps" in json.dumps(jev.seen[0])
+
+
+async def test_one_app_to_switch_to_is_taken_without_a_question(jev):
+    jev.tool = "switch_app"
+    observe = _observe()
+    observe["elements"]["app"] = "Google Chrome"
+    body = (await _decide({"purpose": "voice_step", "state": {
+        "observe": observe, "objective": "Open the Terminal app.", "inputs": [], "last_steps": [], "apps": APPS,
+    }})).json()
+    [call] = body["tool_calls"]
+    assert json.loads(call["function"]["arguments"]) == {"app": "Terminal"}
+    assert "switch_app__app" not in jev.seen[0]["questions"]
+
+
+def test_the_step_wording_says_a_task_may_move_between_apps_only_when_it_can():
+    before = (
+        "You operate an app on a person's computer, one step at a time, through its accessibility controls. "
+        "Which one of these is the single next step toward the objective, given the steps so far and the "
+        "controls on screen now?"
+    )
+    plain = voice_tools.tools_for("voice_step", _step_state())
+    assert voice_tools.router_options("voice_step", "d1.3", plain)["instructions"] == before
+    moving = voice_tools.tools_for("voice_step", _step_state(objective="Open the Terminal app.", app="Google Chrome", apps=APPS))
+    said = voice_tools.router_options("voice_step", "d1.3", moving)["instructions"]
+    assert said.startswith(before + " ") and '"the terminal", "my browser"' in said and "switches to it first" in said
+
+
 @pytest.mark.parametrize(("key", "keys"), [
     ("cmd+1", ["cmd", "1"]), ("cmd+9", ["cmd", "9"]), ("cmd+opt+left", ["cmd", "alt", "left"]),
     ("cmd+opt+right", ["cmd", "alt", "right"]), ("cmd+l", ["cmd", "l"]), ("cmd+f", ["cmd", "f"]),

@@ -63,6 +63,7 @@ PURPOSES: dict[str, tuple[str, ...]] = {
     "map": ("Maps", "Google Maps"), "direction": ("Maps",), "weather": ("Weather",),
     "calculat": ("Calculator",), "math": ("Calculator",), "contact": ("Contacts",),
     "brows": ("Safari", "Google Chrome", "Firefox", "Arc", "Microsoft Edge"),
+    "browser": ("Safari", "Google Chrome", "Firefox", "Arc", "Microsoft Edge"),
     "web": ("Safari", "Google Chrome", "Firefox", "Arc", "Microsoft Edge"),
     "search": ("Safari", "Google Chrome", "Microsoft Edge"), "file": ("Finder", "File Explorer"),
     "folder": ("Finder", "File Explorer"),

@@ -95,16 +95,19 @@ class StepCase:
     observe: dict | None = None
     #: The computer the step ran on (ENG-5822): its press_key keys.
     platform: str = computer_platform.DARWIN
+    #: The apps the client listed (ENG-5822): what switch_app may bring to the front.
+    apps: tuple[str, ...] = ()
     purpose = voice_tools.VOICE_STEP
 
     def state(self) -> dict:
         if self.observe is not None:
             return voice_tools.step_state_from_observe(
                 objective=self.objective, observe=self.observe, inputs=self.inputs, steps=self.history,
+                apps=list(self.apps),
             )
         return voice_tools.step_state(
             objective=self.objective, app=self.app, window=self.window, candidates=self.candidates,
-            inputs=self.inputs, steps=self.history,
+            inputs=self.inputs, steps=self.history, apps=list(self.apps),
         )
 
     @property
@@ -252,6 +255,7 @@ def load_steps(directory: Path | None = None, *, include_synthetic: bool = False
                     {"name": c["name"], "arguments": dict(c.get("arguments") or {})} for c in row.get("also_right") or ()
                 ),
                 observe=observe, platform=row.get("platform") or computer_platform.DARWIN,
+                apps=tuple(row.get("apps") or ()),
             )
             if case.platform not in computer_platform.PLATFORMS:
                 raise DatasetError(f"{where}: platform isn't one of {sorted(computer_platform.PLATFORMS)}")
@@ -267,6 +271,11 @@ def load_steps(directory: Path | None = None, *, include_synthetic: bool = False
                 key = call["arguments"].get("key")
                 if call["name"] == voice_tools.PRESS_KEY and key not in voice_tools.keys_for(case.platform):
                     raise DatasetError(f"{where}: key {key!r} isn't one of a {case.platform} step's keys")
+                app = call["arguments"].get("app")
+                if call["name"] == voice_tools.SWITCH_APP and app not in voice_tools.switch_targets(
+                    case.objective, case.state()["app"], list(case.apps),
+                ):
+                    raise DatasetError(f"{where}: switch_app's app {app!r} isn't one it offers")
                 target = call["arguments"].get("target")
                 if target is not None and target not in ids:
                     raise DatasetError(f"{where}: target {target!r} isn't a candidate")

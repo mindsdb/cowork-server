@@ -119,11 +119,11 @@ async def ask(case, *, target, model, timeout, images: list[str] | None = None) 
         )
         return result or tool_router.RouterResult(tool_calls=[], model=model, ms=0, fast_path=True, error="not_asked")
     state = case.state()
+    tools = voice_tools.tools_for(case.purpose, state, platform=getattr(case, "platform", "darwin"))
     return await tool_router.route(
-        target=target, model=model,
-        tools=voice_tools.tools_for(case.purpose, state, platform=getattr(case, "platform", "darwin")),
+        target=target, model=model, tools=tools,
         state=voice_tools.model_state(case.purpose, state), images=images,
-        timeout_seconds=timeout, purpose=case.purpose, **voice_tools.router_options(case.purpose, model),
+        timeout_seconds=timeout, purpose=case.purpose, **voice_tools.router_options(case.purpose, model, tools),
     )
 
 

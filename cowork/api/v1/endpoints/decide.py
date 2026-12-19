@@ -134,7 +134,7 @@ async def decide(body: DecideRequest, request: Request, scope: TenantScope = Dep
         if body.purpose == voice_tools.VOICE_STEP:
             raise HTTPException(403, detail={"code": "computer_unavailable", "message": "Computer control is off."})
         images = []
-    options = voice_tools.router_options(body.purpose, model) if named else {"threshold": tool_router.DEFAULT_THRESHOLD}
+    options = voice_tools.router_options(body.purpose, model, tools) if named else {"threshold": tool_router.DEFAULT_THRESHOLD}
     if body.threshold is not None:
         options["threshold"] = body.threshold
     try:

@@ -331,7 +331,22 @@ def test_the_windows_rows_get_a_pcs_keys():
         if t["function"]["name"] == "press_key"
     ]
     assert "ctrl+l" in press["function"]["parameters"]["properties"]["key"]["enum"]
-    assert all(c.platform == "darwin" for c in datasets.load_steps(include_synthetic=True) if c.episode != "synthetic_windows")
+    pc = {"synthetic_windows", "synthetic_switch_app_windows"}
+    assert all(c.platform == "darwin" for c in datasets.load_steps(include_synthetic=True) if c.episode not in pc)
+
+
+def test_the_switch_app_rows_offer_it_only_for_another_app():
+    """ENG-5822: Chrome to Terminal, Terminal to Chrome, the amended "open the Terminal app", a PC; and
+    no switch_app (or none chosen) when the app it needs is in front."""
+    steps = {c.id: c for c in datasets.load_steps(include_synthetic=True) if c.episode.startswith("synthetic_switch_app")}
+    picks = {k: (c.tool, c.args.get("app")) for k, c in steps.items()}
+    assert picks["synthetic_switch_app_amended#1"] == ("switch_app", "Terminal")
+    assert picks["synthetic_switch_app_terminal_to_chrome#1"] == ("switch_app", "Google Chrome")
+    assert picks["synthetic_switch_app_windows#1"] == ("switch_app", "Windows Terminal")
+    front = steps["synthetic_switch_app_already_front#1"]
+    names = [t["function"]["name"] for t in voice_tools.tools_for(front.purpose, front.state(), platform=front.platform)]
+    assert "switch_app" not in names and front.tool == "done"
+    assert steps["synthetic_switch_app_terminal_to_chrome#2"].tool == "type"
 
 
 def test_a_macs_key_on_a_windows_row_is_refused(tmp_path):
