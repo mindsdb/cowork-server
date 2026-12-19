@@ -6,9 +6,10 @@ differs, and it says which it is when the desktop app registers the bridge
 (``platform``: ``"darwin"`` or ``"win32"``, held by
 ``cowork.common.settings.runtime_credential``). The few words that must differ
 between the two (what the computer is called, a key's name) come from the one
-small table here; everything else is shared. A bridge that names no platform,
-or one this server doesn't know, reads as a Mac: the only helper there was
-before Windows.
+small table here; everything else is shared. A bridge that names no platform
+reads as a Mac: the only helper there was before Windows. One that names a
+platform this server doesn't know is unsupported (``known`` answers None),
+and the computer stays off for it (``cowork.services.computer``).
 """
 
 from __future__ import annotations
@@ -36,9 +37,20 @@ WORDS: dict[str, Words] = {
 }
 
 
+def known(platform: str | None) -> str | None:
+    """*platform*, lowercased, when this server knows it; ``darwin`` when it
+    is empty (a Mac helper from before Windows); None for any other value."""
+    value = (platform or "").strip().lower()
+    if not value:
+        return DARWIN
+    return value if value in PLATFORMS else None
+
+
 def normalize(platform: str | None) -> str:
-    """*platform* when this server knows it, else ``darwin``."""
-    return platform if platform in PLATFORMS else DARWIN
+    """``known(platform)``, or ``darwin`` for words only: only ever
+    ``darwin`` or ``win32``. Whether the computer may run on an unknown
+    platform is ``known``'s None, never this."""
+    return known(platform) or DARWIN
 
 
 def current() -> str:

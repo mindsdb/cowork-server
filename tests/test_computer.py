@@ -676,7 +676,9 @@ class _PlatformComputerConfig(_AntonComputerConfig):
     platform: Literal["darwin", "win32"] | None = None
 
 
-@pytest.mark.parametrize(("registered", "platform"), [("win32", "win32"), ("darwin", "darwin"), ("", "darwin")])
+@pytest.mark.parametrize(("registered", "platform"), [
+    ("win32", "win32"), ("Win32", "win32"), ("darwin", "darwin"), ("DARWIN", "darwin"), ("", "darwin"),
+])
 def test_the_helpers_platform_reaches_a_config_that_takes_it(monkeypatch, registered, platform):
     """ENG-5822: anton learns which computer it drives; normalize only ever says darwin or win32."""
     _install_anton_computer(monkeypatch, _PlatformComputerConfig)
@@ -684,11 +686,41 @@ def test_the_helpers_platform_reaches_a_config_that_takes_it(monkeypatch, regist
     assert isinstance(config, _PlatformComputerConfig) and config.platform == platform
 
 
-def test_a_config_without_platform_is_given_none(anton_has_computer):
-    """An older anton's config refuses unknown fields: platform isn't passed to it."""
+def test_a_mac_bridge_with_a_config_without_platform_is_given_none(anton_has_computer):
+    """An older anton's config refuses unknown fields: a Mac's bridge gets its config, without platform."""
     assert "platform" not in anton_has_computer.model_fields
-    config = svc.desktop_computer_config(BRIDGE.model_copy(update={"platform": "win32"}))
-    assert config is not None and config.url == REGISTRATION["url"]
+    for platform in ("darwin", "", "DARWIN"):
+        config = svc.desktop_computer_config(BRIDGE.model_copy(update={"platform": platform}))
+        assert config is not None and config.url == REGISTRATION["url"]
+
+
+@pytest.mark.parametrize("platform", ["win32", "Win32", "linux", "darwin2"])
+def test_a_pc_or_unknown_bridge_with_a_config_without_platform_fails_closed(anton_has_computer, platform):
+    """ENG-5822: an anton that can't be told it drives a PC would drive it as a
+    Mac: no computer at all, and the status says why."""
+    bridge = BRIDGE.model_copy(update={"platform": platform})
+    assert svc.desktop_computer_config(bridge) is None
+    expected = "agent_unsupported_platform" if platform.lower() == "win32" else "unsupported_platform"
+    assert svc.platform_reason(bridge, anton_has_computer) == expected
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin2", "WINDOWS"])
+def test_an_unknown_platform_fails_closed_even_for_a_platform_aware_anton(monkeypatch, platform):
+    _install_anton_computer(monkeypatch, _PlatformComputerConfig)
+    bridge = BRIDGE.model_copy(update={"platform": platform})
+    assert svc.desktop_computer_config(bridge) is None
+    # Voice steps run on the helper, not anton: an unknown platform keeps them off too.
+    assert svc.platform_reason(bridge, None, agent=False) == "unsupported_platform"
+    assert svc.platform_reason(BRIDGE.model_copy(update={"platform": "win32"}), None, agent=False) is None
+
+
+def test_the_status_says_a_pc_needs_a_newer_agent(client, zdr, live_voice, anton_has_computer):
+    client.put("/api/v1/settings/computer_control_enabled", json={"value": "true"})
+    runtime_credential.set_computer_bridge(BRIDGE.model_copy(update={"platform": "win32"}))
+    answer = _status(client)
+    assert (answer["available"], answer["reason"]) == (False, "agent_unsupported_platform")
+    runtime_credential.set_computer_bridge(BRIDGE.model_copy(update={"platform": "linux"}))
+    assert _status(client)["reason"] == "unsupported_platform"
 
 
 def _turn_config(user, *, channel_context=None, zdr=ZdrState.OFF):

@@ -267,10 +267,15 @@ def test_a_macs_purpose_words_pick_as_before():
     assert voice_apps.candidates("turn bluetooth off", installed)[0] == "System Settings"
 
 
-@pytest.mark.parametrize("value", [None, "", "darwin", "win32", "linux", "Win32", "DARWIN", "x" * 32])
-def test_normalize_only_ever_answers_darwin_or_win32(value):
-    assert computer_platform.normalize(value) in {"darwin", "win32"}
-    assert computer_platform.normalize(value) == ("win32" if value == "win32" else "darwin")
+@pytest.mark.parametrize(("value", "known"), [
+    (None, "darwin"), ("", "darwin"), ("darwin", "darwin"), ("DARWIN", "darwin"), ("win32", "win32"),
+    ("Win32", "win32"), (" win32 ", "win32"), ("linux", None), ("windows", None), ("x" * 32, None),
+])
+def test_only_an_empty_platform_means_a_mac(value, known):
+    """Lowercased first; an unknown value is unsupported, not a Mac (the computer fails closed on it)."""
+    assert computer_platform.known(value) == known
+    # normalize, for words only, only ever answers darwin or win32.
+    assert computer_platform.normalize(value) == (known or "darwin")
 
 
 def test_the_voice_sessions_say_nothing_about_a_mac_on_a_pc():

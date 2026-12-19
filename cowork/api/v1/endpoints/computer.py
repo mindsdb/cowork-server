@@ -7,7 +7,10 @@ turn's tool is built on (``computer.computer_reason``): ``not_desktop`` off
 the desktop app (org tenancy, or a server that serves several people),
 ``agent_unsupported`` on an anton without the computer tool, ``disabled``
 while ``computer_control_enabled`` is off, ``not_registered`` until the app
-registers its bridge (``PUT /runtime-credential/computer``), ``org_disabled``
+registers its bridge (``PUT /runtime-credential/computer``),
+``unsupported_platform`` for a bridge whose platform this server doesn't
+know, ``agent_unsupported_platform`` for a PC's bridge with an anton whose
+computer can't be told it is a PC (ENG-5822), ``org_disabled``
 where the organization turned the agent's browser off (its switch stands for
 the computer's for now), and ``zdr_restricted`` under zero data retention,
 since the tool sends screenshots of the computer to the model. The organization's

@@ -54,7 +54,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 ComputerUnavailableReason = Literal[
-    "not_desktop", "agent_unsupported", "disabled", "not_registered", "org_disabled", "zdr_restricted",
+    "not_desktop", "agent_unsupported", "disabled", "not_registered", "unsupported_platform",
+    "agent_unsupported_platform", "org_disabled", "zdr_restricted",
 ]
 
 #: The voice routes' own reasons: ZDR (an unreadable answer included), or
@@ -116,9 +117,30 @@ def unavailable_reason(user_settings: "UserSettings", *, agent: bool = True) -> 
         return "agent_unsupported"
     if not user_settings.computer_control_enabled:
         return "disabled"
-    if get_computer_bridge() is None:
+    bridge = get_computer_bridge()
+    if bridge is None:
         return "not_registered"
+    return platform_reason(bridge, computer_config_class() if agent else None, agent=agent)
+
+
+def platform_reason(
+    bridge: LocalComputerBridge, config_cls: Any | None, *, agent: bool = True,
+) -> ComputerUnavailableReason | None:
+    """Why the bridge's platform keeps the computer off, or None (ENG-5822).
+    Fails closed: a platform this server doesn't know is
+    ``unsupported_platform``; for the agent (*agent*), a PC's helper with an
+    anton whose ComputerConfig has no ``platform`` field (it would drive the
+    PC as a Mac) is ``agent_unsupported_platform``."""
+    platform = computer_platform.known(bridge.platform)
+    if platform is None:
+        return "unsupported_platform"
+    if agent and platform != computer_platform.DARWIN and not _takes_platform(config_cls):
+        return "agent_unsupported_platform"
     return None
+
+
+def _takes_platform(config_cls: Any | None) -> bool:
+    return "platform" in (getattr(config_cls, "model_fields", None) or {})
 
 
 async def organization_off() -> bool:
@@ -330,7 +352,8 @@ def desktop_computer_config(
     (``darwin`` or ``win32``, ENG-5822) where the config takes them. The key goes
     as the SecretStr anton's config holds it as, so its repr stays masked.
     ``confirmations`` stays anton's default (on). None when the
-    app registered none or anton has no computer tool. A config anton
+    app registered none, anton has no computer tool, or the bridge's
+    platform is one it can't drive (``platform_reason``). A config anton
     refuses is logged without the key and the turn runs without the tool."""
     bridge = bridge if bridge is not None else get_computer_bridge()
     if bridge is None:
@@ -338,14 +361,20 @@ def desktop_computer_config(
     config_cls = computer_config_class()
     if config_cls is None:
         return None
+    if (reason := platform_reason(bridge, config_cls)) is not None:
+        logger.warning(
+            "the desktop app's computer bridge runs on a platform this agent can't drive",
+            extra={"event": "desktop_computer_platform_unsupported", "reason": reason},
+        )
+        return None
     try:
         return config_cls(
             url=bridge.url, key=bridge.key, version=bridge.version,
             **_decisions_kwargs(config_cls, decisions), **_ask_before_kwargs(config_cls, user_settings),
             # The helper's computer (ENG-5822), for a config that declares it:
-            # an older anton refuses a field it doesn't know.
-            **({"platform": computer_platform.normalize(bridge.platform)}
-               if "platform" in (getattr(config_cls, "model_fields", None) or {}) else {}),
+            # an older anton refuses a field it doesn't know (and drives only
+            # a Mac: platform_reason refused any other above).
+            **({"platform": computer_platform.normalize(bridge.platform)} if _takes_platform(config_cls) else {}),
         )
     except Exception as exc:
         logger.warning(
