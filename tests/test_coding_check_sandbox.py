@@ -988,13 +988,21 @@ def test_a_filtered_diff_behind_options_still_streams_its_patch(tmp_path: Path, 
     assert "+CHANGED" in patch.read_text()
 
 
+def pretend_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Report Windows as the platform. The logger's filter imports anthropic on its first warning, and aiohttp can't
+    load its certificates under a faked win32, so anthropic loads first."""
+    import anthropic  # noqa: F401
+
+    monkeypatch.setattr(sys, "platform", "win32")
+
+
 def test_windows_filtered_git_reads_reuse_the_cowork_sandbox_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from cowork.coding import check_sandbox
 
     repo = repository(tmp_path / "repo")
     git(repo, "config", "filter.normalize.clean", "cat")
     manager = WorkspaceManager(tmp_path / "coding")
-    monkeypatch.setattr(sys, "platform", "win32")
+    pretend_windows(monkeypatch)
     # Windows shutil.which needs _winapi, which this host lacks.
     monkeypatch.setattr(shutil, "which", lambda _name: "git")
     monkeypatch.setattr(check_sandbox, "sandbox_codex", lambda: Path("codex"))
@@ -1023,7 +1031,7 @@ def test_windows_filtered_git_reads_name_the_account_to_the_sandbox(tmp_path: Pa
     repo = repository(tmp_path / "repo")
     git(repo, "config", "filter.normalize.clean", "cat")
     manager = WorkspaceManager(tmp_path / "coding")
-    monkeypatch.setattr(sys, "platform", "win32")
+    pretend_windows(monkeypatch)
     # Windows shutil.which needs _winapi, which this host lacks.
     monkeypatch.setattr(shutil, "which", lambda _name: "git")
     monkeypatch.setattr(check_sandbox, "sandbox_codex", lambda: Path("codex"))

@@ -28,6 +28,7 @@ from cowork.factory.work_items import create_work_item, record_branch
 from cowork.factory.worktree_roots import legacy_root, prepare_managed_root
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_work_item_branch import Repository, api, git  # noqa: F401 (shared endpoint fixture)
+from tests.test_coding_check_sandbox import pretend_windows
 
 
 @pytest.fixture(autouse=True)
@@ -1581,7 +1582,7 @@ def test_the_closes_sandboxed_status_reuses_factorys_sandbox_home_on_windows(mak
     args, repos = make_item("api")
     repo = repos["api"]
     _filter_through(repo, "cat")
-    monkeypatch.setattr(sys, "platform", "win32")
+    pretend_windows(monkeypatch)
     # Windows shutil.which needs _winapi, which this host lacks.
     monkeypatch.setattr(shutil, "which", lambda _name: "git")
     monkeypatch.setattr(check_sandbox, "sandbox_codex", lambda: Path("codex"))
