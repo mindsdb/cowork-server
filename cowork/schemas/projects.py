@@ -72,8 +72,16 @@ class ProjectResponse(BaseModel):
     # What the person reads: the project's label. Who it is shared with is
     # `access` (the app shows "Everyone at <org>" for an org-wide one).
     display_label: str | None = None
-    # The caller's own General.
+    # The caller's current default project for new tasks (ENG-5823): where a
+    # task started with no project goes (voice, Home, channels, schedules).
+    # Their built-in project until they pick another private one (PUT
+    # /api/v1/projects/{id}/default). Always private, so it can't be shared
+    # while it is the default. Outside MindsHub mode, the one General.
     is_default: bool = False
+    # The caller's built-in private project, "My workspace" until they rename
+    # it (slug `_general-<id>`). Can be renamed, never deleted or shared.
+    # False outside MindsHub mode.
+    is_personal: bool = False
 
 
 class ProjectAccessView(BaseModel):
