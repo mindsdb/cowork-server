@@ -196,6 +196,8 @@ def test_shared_resource_authorization_and_contract_through_http(client):
         "directoryIsExternal": False,
         # Its creator owns it and may share it (ENG-4943).
         "canShare": True,
+        # Not in per-person mode here, so nobody picks a default (ENG-5823).
+        "canSetDefault": False,
     }
 
     denied = client.patch(
