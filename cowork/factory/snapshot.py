@@ -61,7 +61,8 @@ from cowork.factory.permission_setting import claude_mindshub_skips_asks, projec
 from cowork.factory.rule_decisions import rule_card_undone, save_pending
 from cowork.factory.schemas import (
     FACTORY_STATE_INCLUDES, INBOX_ORDER_ONLY_KINDS, INBOX_USER_FIELDS, RECENT_CHANGE_CARDS_LIMIT, AnswerCursor,
-    AnsweredAsk, AnswerHistory, AnswerHistoryQuery, ChangeCard, FactoryState, FactoryStateInclude, LatestPage,
+    AnsweredAsk, AnswerHistory, AnswerHistoryQuery, ChangeCard, FactoryStartedRows, FactoryState, FactoryStateInclude,
+    LatestPage,
     SnapshotSessionRow, SnapshotWorkItem, StartSignOff,
 )
 from cowork.factory.session_launches import latest_page_ids_in_transaction, start_lines_owed_in_transaction
@@ -679,18 +680,18 @@ def handoffs_under_way(*, session: Session, owner_user_id: str, starts: set[str]
 
 
 def _work_items(
-    *, session: Session, owner_user_id: str | None, include: Collection[FactoryStateInclude],
+    *, session: Session, owner_user_id: str | None, include: Collection[FactoryStateInclude], only: str | None = None,
 ) -> list[SnapshotWorkItem]:
     """The owner's work items as the snapshot carries them. Without ``dropped`` in ``include`` it leaves out the
     dropped ones with no pending close, and without ``repositories`` it reads no repository and sends each item's
-    ``repositories`` as None."""
+    ``repositories`` as None. ``only`` reads the one work item with that ID."""
     if owner_user_id is None:
         return []
     changed = _changed_seqs(session=session, owner_user_id=owner_user_id)
     with_repositories = "repositories" in include
     items = read_owner_work_items(
         session=session, owner_user_id=owner_user_id, with_repositories=with_repositories,
-        with_dropped="dropped" in include,
+        with_dropped="dropped" in include, only=only,
     )
     suggestions = window_suggestions(session=session, owner=owner_user_id, items=items)
     starts = starts_on_their_way(session=session, owner_user_id=owner_user_id)
@@ -777,6 +778,23 @@ def _read_snapshot(
                 unavailable=[cost.session_id for cost in costs if cost.cost_unavailable],
             ),
         )
+
+
+def read_started_rows(*, db_uri: str, owner_user_id: str, work_item_id: str) -> FactoryStartedRows:
+    """``work_item_id``'s row and open asks as the lean snapshot carries them (``FactoryStartedRows``)."""
+    now = datetime.now(UTC)
+    broker = get_ask_broker(db_uri=db_uri)
+    with read_transaction(db_uri=db_uri) as session:
+        position = read_stream_position(session=session)
+        items = _work_items(session=session, owner_user_id=owner_user_id, include=(), only=work_item_id)
+        asks = _open_asks(
+            session=session, now=now, owner=owner_user_id,
+            stopped_waiting=lambda ask_id: broker.stopped_waiting(ask_id=ask_id),
+        )
+    return FactoryStartedRows(
+        epoch=position.epoch, as_of_seq=position.last_seq, work_items=items,
+        open_asks=[ask for ask in asks if ask.work_item_id == work_item_id],
+    )
 
 
 def read_factory_state(

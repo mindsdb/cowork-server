@@ -301,7 +301,9 @@ def test_event_failure_rolls_back_the_item_membership_and_prompt(store, monkeypa
             create_work_item(**scope, project_id=project, item=draft)
     item = create_work_item(**scope, project_id=project, item=draft)
     with read_transaction(db_uri=scope["db_uri"]) as session:
-        assert read_owner_work_items(session=session, owner_user_id="primary") == [item]
+        assert read_owner_work_items(
+            session=session, owner_user_id="primary", with_repositories=True, with_dropped=True,
+        ) == [item]
     args = {**scope, "work_item_id": item.id}
     with monkeypatch.context() as m:
         m.setattr(event_stream, "_store_event", fail)

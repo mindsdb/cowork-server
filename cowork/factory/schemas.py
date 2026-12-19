@@ -297,6 +297,19 @@ class ChangeCard(OpenAsk):
     undo_available: list[int]
 
 
+class FactoryStartedRows(BaseModel):
+    """A new work item as the lean snapshot carries it, with its open asks, read just after the Start box's create
+    in its own transaction, so the window that started it draws its row before its next read of the state. The
+    window keeps these rows until it reads a snapshot at or past ``as_of_seq``. Mirrored in cowork's
+    src/shared/factory-contract.ts."""
+
+    epoch: int
+    as_of_seq: int
+    #: The new work item, or none when the owner no longer holds it.
+    work_items: list[SnapshotWorkItem]
+    open_asks: list[OpenAsk]
+
+
 class FactoryState(BaseModel):
     """The snapshot a consumer loads before it subscribes to the stream."""
 

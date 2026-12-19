@@ -194,13 +194,16 @@ def _read(*, session: Session, row: FactoryWorkItemRow) -> WorkItem:
 
 
 def read_owner_work_items(
-    *, session: Session, owner_user_id: str, with_repositories: bool, with_dropped: bool,
+    *, session: Session, owner_user_id: str, with_repositories: bool, with_dropped: bool, only: str | None = None,
 ) -> list[WorkItem]:
     """The owner's work items, oldest first by creation time and then by ID, read in the caller's transaction.
     Without ``with_dropped`` it leaves out each work item whose ``closed_reason`` is ``dropped`` and whose close is
     settled; a dropped item with a ``pending_close`` stays, since the window finishes that close from it. Without
-    ``with_repositories`` each record's ``repositories`` is empty and unread (``_read_many``)."""
+    ``with_repositories`` each record's ``repositories`` is empty and unread (``_read_many``). ``only`` reads the one
+    work item with that ID."""
     query = select(FactoryWorkItemRow).where(FactoryWorkItemRow.owner_user_id == owner_user_id)
+    if only is not None:
+        query = query.where(FactoryWorkItemRow.id == only)
     if not with_dropped:
         # The close writes ``state`` and ``closed_reason`` together, and Reopen clears ``closed_reason``.
         query = query.where(or_(
