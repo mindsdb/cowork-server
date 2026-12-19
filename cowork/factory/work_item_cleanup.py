@@ -35,7 +35,7 @@ from cowork.factory import branch_worktrees, worktrees
 from cowork.factory.branch_names import is_factory_branch_key
 from cowork.factory.branch_ownership import branch_generation, record_lifetime
 from cowork.factory.contract import session_key
-from cowork.factory.git_worktree_list import checked_out_branches
+from cowork.factory.git_worktree_list import checked_out_branches, worktree_folders
 from cowork.factory.lifecycle_contracts import CompareError
 from cowork.factory.models import FactoryBranchLease, FactoryBranchWorktree, FactoryHostedTab, FactoryWorkItemRepositoryRow, FactoryWorktree
 from cowork.factory.work_item_branch import FETCH_TIMEOUT_SECONDS, GIT_TIMEOUT_SECONDS, REPOSITORY_VARIABLES, checkout_identity
@@ -470,7 +470,7 @@ def _release_guard(location: _Location, common: Path) -> None:
                     raise
         if dir_exists(parent, "releasing"):
             listing = _git(source, "worktree", "list", "--porcelain", "-z").stdout
-            if any(entry.split("\0", 1)[0] == f"worktree {guard}" for entry in listing.split("\0\0")):
+            if guard in worktree_folders(listing):
                 if dir_exists(parent, "checkout"):
                     raise WorkspaceError("The branch reservation was replaced during cleanup.")
                 _git(source, "worktree", "remove", "--force", "--force", "--", str(guard))

@@ -562,6 +562,7 @@ def test_an_untracked_nested_repository_with_its_own_history_is_left_in_place(ma
     assert cleanup.apply_item(**args, confirmed=inventory).status == "unavailable"
     assert git(nested, "rev-parse", "HEAD") == tip
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows refuses to move a folder while a file in it is open, so no write follows the move")
 def test_failed_final_check_restores_ignored_files_with_their_checkout(make_item, monkeypatch):
     args, repos = make_item("api")
     _, folder = make_folder(args, repos["api"])
@@ -586,6 +587,20 @@ def test_failed_final_check_restores_ignored_files_with_their_checkout(make_item
     assert (cache / "saved").read_text() == "preserve"
     assert git(folder, "branch", "--show-current") == "factory-test"
     assert cleanup.apply_item(**args, confirmed=cleanup.inspect_item(**args)).status == "complete"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Only Windows refuses to move a folder while a file in it is open")
+def test_an_open_file_keeps_its_folder_until_it_closes(make_item):
+    args, repos = make_item("api")
+    _, folder = make_folder(args, repos["api"])
+    edited = folder / "unfinished"
+    edited.write_text("confirmed")
+    consent = cleanup.inspect_item(**args)
+    with edited.open("r+b", buffering=0):
+        assert cleanup.apply_item(**args, confirmed=consent).status == "unavailable"
+    assert edited.read_text() == "confirmed" and git(folder, "branch", "--show-current") == "factory-test"
+    assert cleanup.apply_item(**args, confirmed=cleanup.inspect_item(**args)).status == "complete"
+    assert not folder.exists()
 
 
 def test_removal_timestamp_is_scoped_to_the_owner_and_item(make_item):
@@ -622,6 +637,7 @@ def test_nonempty_uninitialized_submodule_is_protected(make_item):
     assert local.read_text() == "only copy"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows refuses to move a folder while a file in it is open, so no write follows the move")
 def test_recovery_preserves_mixed_ignored_files_and_writes_after_final_check(make_item, monkeypatch):
     args, repos = make_item("api")
     _, folder = make_folder(args, repos["api"])
