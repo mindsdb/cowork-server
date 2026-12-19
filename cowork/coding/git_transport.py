@@ -80,3 +80,28 @@ def is_valid_branch_name(name: str) -> bool:
         and not _INVALID_REF.search(name)
         and all(part and not part.startswith(".") and not part.endswith(".lock") for part in name.split("/"))
     )
+
+
+#: The options of ``git`` before its command that read the next word as their value, as Git 2.54 parses them.
+GIT_OPTIONS_WITH_A_VALUE = frozenset({
+    "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--attr-source", "--shallow-file",
+})
+
+
+class GitCommandLine(NamedTuple):
+    """A ``git`` command line, split where Git's command starts."""
+
+    #: The options Git reads before its command, with their values, such as ``--no-replace-objects`` and
+    #: ``-c core.fsmonitor=false``.
+    options: tuple[str, ...]
+    #: The command and its own arguments, such as ``("status", "--porcelain")``. Empty when only options follow
+    #: ``git``, as in ``git --version``.
+    command: tuple[str, ...]
+
+
+def split_git_command(arguments: Sequence[str]) -> GitCommandLine:
+    """``arguments``, the words after ``git``, split into the options before Git's command and the command."""
+    position = 0
+    while position < len(arguments) and arguments[position].startswith("-"):
+        position += 2 if arguments[position] in GIT_OPTIONS_WITH_A_VALUE else 1
+    return GitCommandLine(options=tuple(arguments[:position]), command=tuple(arguments[position:]))

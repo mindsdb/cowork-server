@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from itertools import takewhile
 from typing import Literal, NamedTuple
 
+from cowork.coding.git_transport import split_git_command
 from cowork.coding.redaction import REDACTED
 from cowork.factory.claude_permission_grants import displayable_tool_command
 
@@ -172,8 +173,6 @@ _INTERPRETERS: dict[str, _Interpreter] = {
 _SCRIPT_FILE_READS = re.compile(
     r"readFileSync|require\(\s*['\"`]\.\.?/|\bopen\(|\.read_(?:text|bytes)\(|\b(?:File|IO)\.read"
 )
-#: The options of ``git`` before its command that read the next word as their argument.
-_GIT_OPTIONS_WITH_AN_ARGUMENT = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"})
 #: The words with which ``git cat-file`` prints a file's text: ``-p``, the type ``blob``, and the options that
 #: print a blob through its filters.
 _GIT_CAT_FILE_READS = frozenset({"-p", "blob", "--textconv", "--filters"})
@@ -684,10 +683,8 @@ def _git_runs(arguments: list[str]) -> _Runs:
     ``git show <rev>:<path>``, ``git cat-file -p``, ``git cat-file blob`` and ``git blame`` print a file's text.
     ``git status`` runs nothing that checks: it exits 0 whatever the working tree holds, and it names the changed
     files without their text."""
-    position = 0
-    while position < len(arguments) and arguments[position].startswith("-"):
-        position += 2 if arguments[position] in _GIT_OPTIONS_WITH_AN_ARGUMENT else 1
-    subcommand, rest = arguments[position:position + 1], arguments[position + 1:]
+    command = list(split_git_command(arguments).command)
+    subcommand, rest = command[:1], command[1:]
     if subcommand in (["blame"], ["grep"]) or (subcommand == ["cat-file"] and _GIT_CAT_FILE_READS & set(rest)):
         return "read"
     if subcommand == ["show"] and any(":" in word and not word.startswith("-") for word in rest):
