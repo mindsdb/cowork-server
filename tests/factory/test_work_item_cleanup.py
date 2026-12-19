@@ -1201,7 +1201,7 @@ def _api_with_two_branches_and_web_with_one(make_item):
     return args, folders, cleanup.inspect_item(**args)
 
 
-def test_a_folder_that_fails_in_one_repository_stops_the_next_folder_in_another(make_item, monkeypatch):
+def test_a_folder_that_fails_in_one_repository_stops_the_next_folder_in_another(make_item, monkeypatch, caplog):
     args, folders, granted = _api_with_two_branches_and_web_with_one(make_item)
     remove = cleanup._retire_folder
     web_failed = threading.Event()
@@ -1218,9 +1218,13 @@ def test_a_folder_that_fails_in_one_repository_stops_the_next_folder_in_another(
         return remove(**kwargs)
 
     monkeypatch.setattr(cleanup, "_retire_folder", retire)
-    result = cleanup.apply_item(**args, confirmed=granted)
+    with caplog.at_level(logging.WARNING, logger=cleanup.__name__):
+        result = cleanup.apply_item(**args, confirmed=granted)
     assert waited == [True]
     assert result.status == "unavailable"
+    # The answer names no cause, so the log does, with the folder's repository.
+    [logged] = [record for record in caplog.records if record.getMessage() == "A work item's folder could not be cleaned up"]
+    assert logged.exc_info[1].args == ("Simulated unavailable volume",) and logged.reason == "WorkspaceError"
     assert {target.key for target in result.remaining.targets} == {("api", "factory-test-a"), ("web", "factory-test")}
     assert not folders[("api", "factory-test")].exists()
     # The api repository's second folder never started once the web folder failed.
