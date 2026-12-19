@@ -9,15 +9,17 @@ import re
 import shutil
 import sqlite3
 import stat
+import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal, NamedTuple
 from uuid import UUID, uuid4
 
-from sqlalchemy import ColumnElement, String, and_, case, cast, func, or_
+from sqlalchemy import ColumnElement, and_, case, func, or_
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, col, select
 from sqlmodel.sql.expression import Select
@@ -67,6 +69,7 @@ from cowork.factory.library_contracts import (
 from cowork.factory.findings_asks import sync_page_asks_in_transaction, withdraw_page_asks_in_transaction
 from cowork.factory.findings_section import read_needs_your_word, unclosed_block_end, with_answer
 from cowork.factory.library_listing import listed
+from cowork.factory.library_text_index import drop_page_text, kick_text_index, page_text_matches, replace_page_text
 from cowork.factory.library_update import granted_page, granted_read
 from cowork.factory.mail import write_notice_in_transaction
 from cowork.factory.measurement_contracts import EventSource
@@ -95,12 +98,14 @@ from cowork.factory.session_rows import agents_row_name
 from cowork.factory.shared_context import SHARED_PAGE_KINDS, shared_context_enabled
 from cowork.factory.source_page_body import inline_text
 from cowork.factory.tray_joins import answer_sends_with_outside_edit, answer_sends_with_version
+from cowork.factory.watch_inventory import FileStamp, child_stamp
 from cowork.factory.watched_files import (
     FileRead,
     NamedFileSnapshot,
     _check_parts,
     is_link,
     named_folder,
+    read_child_file_snapshot,
     read_named_file,
     read_named_file_snapshot,
 )
@@ -193,6 +198,53 @@ def save_body_blob(*, session: Session, body: bytes) -> str:
     return digest
 
 
+#: The integers a SQLite column holds.
+_SQLITE_INTEGERS = range(-(2**63), 2**63)
+
+
+def store_file_stamp(*, session: Session, page: LibraryPageRow, stamp: FileStamp | None) -> None:
+    """Keep ``stamp`` as the page file's stamp, in the caller's write, or
+    keep none with None. Every write and clear of a page's stamp goes
+    through here: the listing's from its walk, a read's that proved the file
+    holds the head (``_proven_stamp``), the watcher's and the start check's
+    for a page whose text Cowork hasn't read yet, and each new head's clear
+    (``_save_version``). A stamp with a number no SQLite column holds, such
+    as a time past the year 2262 in nanoseconds, is kept as none, so the
+    file's next check reads it.
+
+    On a page whose text Cowork hasn't read yet (``head_version`` 0), a
+    stamp other than the one the page keeps deletes the page's words from
+    the word index, since they are the file's as that stamp named it, so
+    the index's next pass reads the file again
+    (``cowork.factory.library_text_index``). A page not yet written has
+    no words to delete."""
+    if stamp is not None and not all(
+        number in _SQLITE_INTEGERS for number in (stamp.links, stamp.mode, stamp.size, stamp.modified, stamp.changed)
+    ):
+        stamp = None
+    if page.head_version == 0 and sa_inspect(page).has_identity and stamp != stored_file_stamp(page=page):
+        drop_page_text(session=session, page_id=page.page_id)
+    page.file_device = None if stamp is None else str(stamp.device)
+    page.file_inode = None if stamp is None else str(stamp.inode)
+    page.file_links = None if stamp is None else stamp.links
+    page.file_mode = None if stamp is None else stamp.mode
+    page.file_size = None if stamp is None else stamp.size
+    page.file_mtime_ns = None if stamp is None else stamp.modified
+    page.file_ctime_ns = None if stamp is None else stamp.changed
+    session.add(page)
+
+
+def stored_file_stamp(*, page: LibraryPageRow) -> FileStamp | None:
+    """The page file's stamp the page keeps (``store_file_stamp``), or None while it keeps none."""
+    if (page.file_device is None or page.file_inode is None or page.file_links is None or page.file_mode is None
+            or page.file_size is None or page.file_mtime_ns is None or page.file_ctime_ns is None):
+        return None
+    return FileStamp(
+        device=int(page.file_device), inode=int(page.file_inode), links=page.file_links, mode=page.file_mode,
+        size=page.file_size, modified=page.file_mtime_ns, changed=page.file_ctime_ns,
+    )
+
+
 def _save_version(
     *, session: Session, page: LibraryPageRow, body: bytes, actor: PageActor,
     base_version: int | None, at: datetime, restored_from: int | None = None, summary: str | None = None,
@@ -210,6 +262,11 @@ def _save_version(
 
     A session's save marks the page unread, unless ``keep_read`` keeps its
     read mark as it was, as the coordinator's saves of the project's pages do.
+
+    The page's file stamp goes, since the file doesn't hold the new head
+    yet. A caller that knows the file holds it keeps the stamp again after.
+    The new head's text replaces the page's words in the word index
+    (``replace_page_text``).
     """
     digest = save_body_blob(session=session, body=body)
     page.head_version += 1
@@ -217,7 +274,7 @@ def _save_version(
     page.pending_version = page.head_version
     if actor.kind == "session" and restored_from is None and not keep_read:
         page.read_at = None
-    session.add(page)
+    store_file_stamp(session=session, page=page, stamp=None)
     # Make the parent keys visible before inserting the version's two foreign keys.
     session.flush()
     session.add(PageVersionRow(
@@ -226,6 +283,7 @@ def _save_version(
     ))
     version = page.head_version
     markdown = _markdown(body=body)
+    replace_page_text(session=session, page_id=page.page_id, text=markdown)
     synced = sync_page_asks_in_transaction(
         session=session, page=page, markdown=markdown, crossing_base=base_version if writer_save else None,
     )
@@ -847,11 +905,14 @@ class WatchedFolder(NamedTuple):
 
 class WatchedPage(NamedTuple):
     """The page a registered file belongs to, that page's project, read from
-    the page record, and the folder that holds the file."""
+    the page record, the folder that holds the file, and the file's stamp
+    the page keeps (``store_file_stamp``), which the watcher's first look at
+    the file compares instead of reading it."""
 
     page_id: str
     project_id: str
     folder: WatchedFolder
+    stamp: FileStamp | None
 
 
 class WatchTargets(NamedTuple):
@@ -880,6 +941,7 @@ def page_watch_targets(*, db_uri: str) -> WatchTargets:
                     project_id=page.project_id, folder=location.folder,
                     relative=PurePosixPath(page.path).parent.as_posix(),
                 ),
+                stamp=stored_file_stamp(page=page),
             )
             for page, location in placement.placed
         })
@@ -972,7 +1034,13 @@ _NoFileBody = Literal["missing", "link", "too_large"]
 _FileRead = bytes | _NoFileBody
 
 
-def _page_snapshot(*, location: PageLocation) -> NamedFileSnapshot:
+def _page_snapshot(*, location: PageLocation, folder: PinnedDir | None = None) -> NamedFileSnapshot:
+    """The page file as one read found it: through ``folder``, the page's folder already open, when given, else by
+    a walk of its folders from the base."""
+    if folder is not None:
+        return read_child_file_snapshot(
+            folder=folder, name=location.name, base=location.folder.base, limit=LIBRARY_MAX_BODY_BYTES,
+        )
     return read_named_file_snapshot(
         base=location.folder.base, parts=(*location.folder.names, location.name), limit=LIBRARY_MAX_BODY_BYTES,
         host_root=location.folder.host_root,
@@ -993,6 +1061,54 @@ def store_file_holds_only(*, location: PageLocation, digests: frozenset[str]) ->
 def _read_page_file(*, location: PageLocation) -> _FileRead:
     read = _page_snapshot(location=location).body
     return "missing" if read == "not_regular" else read
+
+
+def _page_file_stamp(*, location: PageLocation) -> FileStamp | None:
+    """The page file's stamp as the watcher takes it (``child_stamp``),
+    through its folder opened following no link, or None when no file is
+    there: no entry by its name, or a folder on the way that is missing, not
+    a folder or a link. Any other error raises."""
+    try:
+        with _page_folder(folder=location.folder, create=False) as folder:
+            return child_stamp(folder=folder, name=location.name)
+    except OSError as error:
+        if error.errno in (*_ABSENT_ERRNOS, errno.ELOOP):
+            return None
+        raise
+
+
+class _StampedSnapshot(NamedTuple):
+    """A page file as one read found it, and the file's stamp, taken right
+    before the read and the same right after it, or None when it changed
+    meanwhile or no file was there."""
+
+    snapshot: NamedFileSnapshot
+    stamp: FileStamp | None
+
+
+def _stamped_snapshot(*, location: PageLocation) -> _StampedSnapshot:
+    """Read the page file between two stamps of it, all three through one
+    open of its folder, so the stamps describe the file read even when a
+    folder on the way is swapped meanwhile. Only a stamp that the one after
+    the read matches is kept, so an edit made while the file was read is
+    never stamped as the bytes read. A folder on the way that can't be
+    opened leaves the read to a walk from the base (``_page_snapshot``)
+    with no stamp, and so does a stamp that can't be taken; the read answers
+    what is there. A file that can't be read raises ``OSError``."""
+    with ExitStack() as stack:
+        try:
+            folder = stack.enter_context(_page_folder(folder=location.folder, create=False))
+            before = child_stamp(folder=folder, name=location.name)
+        except OSError:
+            return _StampedSnapshot(snapshot=_page_snapshot(location=location), stamp=None)
+        snapshot = _page_snapshot(location=location, folder=folder)
+        if before is None:
+            return _StampedSnapshot(snapshot=snapshot, stamp=None)
+        try:
+            after = child_stamp(folder=folder, name=location.name)
+        except OSError:
+            return _StampedSnapshot(snapshot=snapshot, stamp=None)
+        return _StampedSnapshot(snapshot=snapshot, stamp=before if before == after else None)
 
 
 class _ListedFile(NamedTuple):
@@ -1052,7 +1168,11 @@ def _file_states(*, roots: LibraryRoots, pages: Sequence[LibraryPageRow]) -> dic
     return states
 
 
-def _head_sha256(*, session: Session, page: LibraryPageRow) -> str:
+def _head_sha256(*, session: Session, page: LibraryPageRow) -> str | None:
+    """The SHA-256 of the page's head, or None for a page whose text Cowork
+    hasn't read yet (``head_version`` 0), which has no version."""
+    if page.head_version == 0:
+        return None
     return session.exec(
         select(PageVersionRow.sha256)
         .where(PageVersionRow.page_id == page.page_id, PageVersionRow.version == page.head_version)
@@ -1168,18 +1288,18 @@ def _log_outside_edit(*, page_id: str, version: int) -> None:
 
 
 def _capture_outside_edit(*, session: Session, location: PageLocation, page: LibraryPageRow, at: datetime,
-                          snapshot: NamedFileSnapshot | None = None) -> OutsideCheck:
+                          read: _StampedSnapshot | None = None) -> OutsideCheck:
     """Keep the page's file as an ``external`` version when it holds a body
     Cowork didn't write there (``_keep_outside_edit``), and log the kept
     version."""
-    outside = _keep_outside_edit(session=session, location=location, page=page, at=at, snapshot=snapshot)
+    outside = _keep_outside_edit(session=session, location=location, page=page, at=at, read=read)
     if outside == "kept":
         _log_outside_edit(page_id=page.page_id, version=page.head_version)
     return outside
 
 
 def _keep_outside_edit(*, session: Session, location: PageLocation, page: LibraryPageRow, at: datetime,
-                       snapshot: NamedFileSnapshot | None = None) -> OutsideCheck:
+                       read: _StampedSnapshot | None = None) -> OutsideCheck:
     """Keep the page's file as an ``external`` version when it holds a body
     Cowork didn't write there, and log nothing, for a caller whose write may
     still roll the version back. The project's one working session, when one
@@ -1192,20 +1312,37 @@ def _keep_outside_edit(*, session: Session, location: PageLocation, page: Librar
     head, pending or not, and clears the pending marker, since the file
     already holds its body. So a pending write never renames over someone's
     edit. A file that isn't valid UTF-8 is never kept, and answers
-    ``not_text``. A file that can't be read raises ``OSError``.
+    ``not_text``. A file that can't be read raises ``OSError``. ``read`` is
+    the caller's own read of the file, else the file is read here
+    (``_stamped_snapshot``).
+
+    A page whose text Cowork hasn't read yet (``head_version`` 0) takes the
+    file as its version 1 instead (``_keep_first_read``). Every reader's
+    first read reaches it through here, under the same lock, so two first
+    reads keep one version 1.
+
+    A file that holds the head, as the kept version or with nothing
+    pending, keeps the stamp the read took (``_proven_stamp``).
     """
-    read = snapshot.body if snapshot is not None else _read_page_file(location=location)
-    if not isinstance(read, bytes):
-        return "missing" if read == "not_regular" else read
-    if _written_by_cowork(session=session, page=page, body=read):
+    if read is None:
+        read = _stamped_snapshot(location=location)
+    if page.head_version == 0:
+        return _keep_first_read(session=session, location=location, page=page, at=at, read=read)
+    body = read.snapshot.body
+    if not isinstance(body, bytes):
+        return "missing" if body == "not_regular" else body
+    if _written_by_cowork(session=session, page=page, body=body):
+        if page.pending_version is None:
+            _proven_stamp(session=session, page=page, stamp=read.stamp)
         return "unchanged"
-    if not _is_text(body=read):
+    if not _is_text(body=body):
         _log_not_text(page_id=page.page_id)
         return "not_text"
     actor = _outside_actor(session=session, owner_user_id=page.owner_user_id, project_id=page.project_id)
-    _save_version(session=session, page=page, body=read, actor=actor, base_version=page.head_version, at=at)
+    _save_version(session=session, page=page, body=body, actor=actor, base_version=page.head_version, at=at)
     # The file already holds this body, so nothing waits to be published.
     page.pending_version = None
+    _proven_stamp(session=session, page=page, stamp=read.stamp)
     # A writer that answers its notes with its Edit tool saves no version of
     # its own, so its edit inside its reading turn answers them as a save
     # would.
@@ -1213,6 +1350,67 @@ def _keep_outside_edit(*, session: Session, location: PageLocation, page: Librar
         session=session, page=page, file=location.path(), version=page.head_version, edited_at=at,
     )
     return "kept"
+
+
+def _keep_first_read(*, session: Session, location: PageLocation, page: LibraryPageRow, at: datetime,
+                     read: _StampedSnapshot) -> OutsideCheck:
+    """Keep the file of a page whose text Cowork hasn't read yet
+    (``head_version`` 0) as its version 1, in the caller's write, which
+    holds the writer lock. The version is an outside writer's no session is
+    named for (``external`` with no id), since nobody can tell who wrote the
+    file. It is dated by the file's
+    modification time, as the read found it unchanged, else ``at``. The
+    page's title becomes the file's first heading (``markdown_title``), the
+    page keeps its read mark, and the file keeps the stamp the read took.
+    A file that is missing, a link, over the size limit or not valid UTF-8
+    keeps nothing, and the page stays at ``head_version`` 0."""
+    from cowork.factory.library_folder import _file_time, markdown_title
+
+    body = read.snapshot.body
+    if not isinstance(body, bytes):
+        return "missing" if body == "not_regular" else body
+    if not _is_text(body=body):
+        _log_not_text(page_id=page.page_id)
+        return "not_text"
+    modified_ns = read.snapshot.modified_ns
+    _save_version(
+        session=session, page=page, body=body, actor=PageActor(kind="external", id=None), base_version=None,
+        at=at if modified_ns is None else _file_time(ns=modified_ns),
+    )
+    # The file already holds this body, so nothing waits to be published.
+    page.pending_version = None
+    page.title = markdown_title(markdown=_markdown(body=body), name=location.name)
+    _proven_stamp(session=session, page=page, stamp=read.stamp)
+    return "kept"
+
+
+#: A volume that keeps modification times in coarse steps (FAT's 2 s,
+#: HFS+'s 1 s, exFAT's 10 ms) gives an edit of the same size made within one
+#: step the stamp of the file a read just found, as git's "racily clean"
+#: files. Such a volume's times are whole multiples of this step, which a
+#: time on a volume with finer ones almost never is.
+_COARSE_TIME_STEP_NS = 10_000_000
+
+#: How recent a coarse modification time may be for its stamp to prove
+#: nothing yet: FAT's step, the coarsest.
+_RACY_STAMP_NS = 2_000_000_000
+
+
+def _racily_proven(*, stamp: FileStamp) -> bool:
+    """Whether ``stamp`` came from a coarse-time volume within one step of
+    now, so the same stamp may hide an edit made after the read."""
+    return stamp.modified % _COARSE_TIME_STEP_NS == 0 and stamp.modified > time.time_ns() - _RACY_STAMP_NS
+
+
+def _proven_stamp(*, session: Session, page: LibraryPageRow, stamp: FileStamp | None) -> None:
+    """Keep the stamp a read took of a file it found holding the page's
+    head, in the caller's write, unless the page keeps it already. A read
+    that found the file changing took none, and a stamp that proves nothing
+    yet (``_racily_proven``) isn't kept: the page keeps the stamp it had,
+    which no longer matches the file, so the next check reads it."""
+    if stamp is None or stored_file_stamp(page=page) == stamp or _racily_proven(stamp=stamp):
+        return
+    store_file_stamp(session=session, page=page, stamp=stamp)
 
 
 def page_file_path(*, session: Session, page: LibraryPageRow) -> Path:
@@ -1423,59 +1621,90 @@ def recover_pending_pages(*, db_uri: str) -> None:
 
 
 class _PageHead(NamedTuple):
-    """A page's file and the hash of its head, read without a lock."""
+    """A page's file, its head and the stamp the page keeps, read without a lock."""
 
     page_id: str
     location: PageLocation
-    sha256: str
+    #: The page's head version, 0 for a page whose text Cowork hasn't read yet.
+    version: int
+    #: The SHA-256 of the head, None at version 0.
+    sha256: str | None
+    stamp: FileStamp | None
 
 
-def _changed_files(*, folder: LibraryFolder, heads: Sequence[_PageHead]) -> list[_PageHead]:
-    """Of ``heads``, each a page whose file is in ``folder``, those whose
-    file holds other bytes than its head, read whole with no lock through
-    the folder opened once, following no link (``_whole_file``), so a start
-    opens each folder on the way to many files once rather than once per
-    file. A file that changed while it was read, as one an editor or a sync
-    is writing, counts as changed too, so the check under the writer reads
-    it again, as it reads any changed file. A folder or a file that isn't
-    there, a link, a file over the size limit and anything but a regular
-    file holds no edit to keep. A file or a folder that can't be read is
-    logged for each of its pages and left out."""
-    changed = []
+class _StartCheck(NamedTuple):
+    """What the start check found for one page whose file's stamp differs from the page's."""
+
+    head: _PageHead
+    #: Whether the file holds other bytes than the head, which the check under the writer reads again.
+    changed: bool
+    #: The stamp the page keeps from now on: one a read proved for a file that holds the head, or, for a page whose
+    #: text Cowork hasn't read yet, the file's own, None once the file is gone.
+    stamp: FileStamp | None
+
+
+def _start_checks(*, folder: LibraryFolder, heads: Sequence[_PageHead]) -> list[_StartCheck]:
+    """Of ``heads``, each a page whose file is in ``folder``, a check of
+    each one whose file's stamp differs from the stamp the page keeps
+    (``_start_check``), through the folder opened once, following no link,
+    so a start opens each folder on the way to many files once rather than
+    once per file. A file or a folder that can't be read is logged for each
+    of its pages and left out."""
+    checks = []
     try:
         with _page_folder(folder=folder, create=False) as pinned:
             for head in heads:
                 try:
-                    differs = _differs_from_head(folder=pinned, head=head)
+                    check = _start_check(folder=pinned, head=head)
                 except FileNotFoundError:
                     continue
                 except OSError as error:
                     _log_start_check_failure(page_id=head.page_id, error=error)
                     continue
-                if differs:
-                    changed.append(head)
+                if check is not None:
+                    checks.append(check)
     except OSError as error:
         if error.errno not in (*_ABSENT_ERRNOS, errno.ELOOP):
             for head in heads:
                 _log_start_check_failure(page_id=head.page_id, error=error)
-    return changed
+    return checks
 
 
-def _differs_from_head(*, folder: PinnedDir, head: _PageHead) -> bool:
-    """Whether the page's file in the pinned folder holds other bytes than
-    its head, read whole and unchanged following no link (``_whole_file``),
-    or is a regular file within the size limit that changed while it was
-    read. A link, a folder and a file over the limit answer False. A name no
-    entry has raises FileNotFoundError, and any other error raises too."""
+def _start_check(*, folder: PinnedDir, head: _PageHead) -> _StartCheck | None:
+    """Check the page's file in the pinned folder, following no link. None
+    when its stamp is the one the page keeps, which reads nothing, and when
+    there is nothing to keep. A page whose text Cowork hasn't read yet
+    reads nothing either: it takes the file's stamp, and no version.
+
+    Otherwise the file is read whole and unchanged (``_whole_file``)
+    between two stamps of it. A file that holds other bytes than the head,
+    or a regular file within the size limit that changed while it was read,
+    counts as changed, so the check under the writer reads it again, as it
+    reads any changed file. A file that holds the head keeps the stamp taken
+    before the read, when the stamp after it is the same, so an edit made
+    while the file was read is never stamped as the head. A link, a folder
+    and a file over the limit hold no edit to keep. A name no entry has
+    raises FileNotFoundError, and any other error raises too."""
     from cowork.factory.library_purge import _whole_file
 
-    body = _whole_file(folder=folder, name=head.location.name)
-    if body is not None:
-        return hashlib.sha256(body).hexdigest() != head.sha256
-    # A link, a folder, a file over the size limit, or a regular file that changed while it was read: only that
-    # last one is a regular file within the limit now.
-    info = dir_lstat(folder, head.location.name)
-    return stat.S_ISREG(info.st_mode) and info.st_size <= LIBRARY_MAX_BODY_BYTES
+    name = head.location.name
+    before = child_stamp(folder=folder, name=name)
+    if before == head.stamp:
+        return None
+    if head.version == 0:
+        return _StartCheck(head=head, changed=False, stamp=before)
+    if before is None:
+        return None
+    body = _whole_file(folder=folder, name=name)
+    if body is None:
+        # A link, a folder, a file over the size limit, or a regular file that changed while it was read: only that
+        # last one is a regular file within the limit now.
+        info = dir_lstat(folder, name)
+        changed = stat.S_ISREG(info.st_mode) and info.st_size <= LIBRARY_MAX_BODY_BYTES
+        return _StartCheck(head=head, changed=True, stamp=None) if changed else None
+    if hashlib.sha256(body).hexdigest() != head.sha256:
+        return _StartCheck(head=head, changed=True, stamp=None)
+    return _StartCheck(head=head, changed=False, stamp=before) if child_stamp(folder=folder, name=name) == before else None
 
 
 def _log_start_check_failure(*, page_id: str, error: OSError) -> None:
@@ -1485,25 +1714,62 @@ def _log_start_check_failure(*, page_id: str, error: OSError) -> None:
     )
 
 
+def _keep_start_stamps(*, session: Session, checks: Sequence[_StartCheck]) -> None:
+    """Keep each stamp the start check took, in the caller's write, on a page
+    whose head is still the version the check read: a stamp a read proved
+    while nothing waits to be published, and, for a page whose text Cowork
+    hasn't read yet, the file's own."""
+    for check in checks:
+        page = session.get(LibraryPageRow, check.head.page_id)
+        if page is None or page.trashed_at is not None or page.head_version != check.head.version:
+            continue
+        if page.head_version == 0:
+            store_file_stamp(session=session, page=page, stamp=check.stamp)
+        elif page.pending_version is None:
+            _proven_stamp(session=session, page=page, stamp=check.stamp)
+
+
+def _keep_start_stamps_or_go_on(*, session: Session, checks: Sequence[_StartCheck]) -> None:
+    """Keep the start check's stamps in one write (``_keep_start_stamps``).
+    The stamps only spare a later check its read, so a full disk
+    (``SQLITE_FULL``) leaves them unkept, logs once and lets the start go on.
+    A busy writer and every other error raise."""
+    try:
+        with session.begin():
+            _keep_start_stamps(session=session, checks=checks)
+    except OperationalError as error:
+        if _sqlite_code(error=error) != sqlite3.SQLITE_FULL:
+            raise
+        logger.warning("Could not keep the Library start check's stamps", extra={
+            "event": "factory_library_start_stamps_unkept", "pages": len(checks),
+            "reason": failure_reason(error=error.orig or error),
+        })
+
+
 def capture_outside_edits(*, db_uri: str) -> None:
     """At start, after ``recover_pending_pages``: keep each page file that
     changed while the sidecar was down as an ``external`` version.
 
-    Each file is hashed against its head with no lock first, as
+    A file whose stamp is the one its page keeps is not read. Every other
+    file is hashed against its head with no lock first, as
     ``check_page_file`` does, through its folder, which is opened once for
-    all the files in it (``_changed_files``), and the writer is taken only
-    for a file that differs or changed while it was read. A file that can't
-    be read is logged and skipped. When another process holds the writer,
-    the check logs once with the count of pages it left unchecked and stops,
-    so a busy store never holds up the start. Each page skipped or left is
-    checked again at its next open, read or save.
+    all the files in it (``_start_checks``), and the writer is taken only
+    for a file that differs or changed while it was read. A file that holds
+    the head keeps the stamp its read proved, in one write per folder, so
+    the next start reads it no more. A page whose text Cowork hasn't read
+    yet reads nothing: it takes its file's stamp in that write, and no
+    version. A file that can't be read is logged and skipped. When another
+    process holds the writer, the check logs once with the count of pages
+    it left unchecked and stops, so a busy store never holds up the start.
+    Each page skipped or left is checked again at its next open, read or
+    save.
     """
     with startup_sessions(db_uri=db_uri) as (reader, writer):
         with reader.begin():
             roots = library_roots(session=reader, db_uri=db_uri)
             rows = reader.exec(
                 select(LibraryPageRow, PageVersionRow.sha256)
-                .join(PageVersionRow, and_(
+                .outerjoin(PageVersionRow, and_(
                     col(PageVersionRow.page_id) == col(LibraryPageRow.page_id),
                     col(PageVersionRow.version) == col(LibraryPageRow.head_version),
                 ))
@@ -1515,41 +1781,55 @@ def capture_outside_edits(*, db_uri: str) -> None:
             for page, location in _placed_pages(
                 roots=roots, pages=(page for page, _ in rows), event="factory_library_start_check_unplaced",
             ):
-                folders.setdefault(location.folder, []).append(
-                    _PageHead(page_id=page.page_id, location=location, sha256=head_sha256[page.page_id]),
-                )
+                folders.setdefault(location.folder, []).append(_PageHead(
+                    page_id=page.page_id, location=location, version=page.head_version,
+                    sha256=head_sha256[page.page_id], stamp=stored_file_stamp(page=page),
+                ))
         unchecked = sum(len(heads) for heads in folders.values())
         for folder, heads in folders.items():
-            changed = _changed_files(folder=folder, heads=heads)
+            checks = _start_checks(folder=folder, heads=heads)
+            changed = [check.head for check in checks if check.changed]
+            stamps = [check for check in checks if not check.changed]
             unchecked -= len(heads) - len(changed)
-            for head in changed:
-                try:
-                    with writer.begin():
-                        page = writer.get(LibraryPageRow, head.page_id)
-                        if page is not None and page.trashed_at is None:
-                            _capture_outside_edit(
-                                session=writer, location=head.location, page=page, at=datetime.now(UTC),
-                            )
-                except OSError as error:
-                    _log_start_check_failure(page_id=head.page_id, error=error)
-                except OperationalError as error:
-                    if not _sqlite_busy(error=error):
-                        raise
-                    logger.warning(
-                        "Stopped the Library start check because another process holds the writer",
-                        extra={"event": "factory_library_start_check_busy", "unchecked_pages": unchecked},
-                    )
-                    return
-                unchecked -= 1
+            try:
+                if stamps:
+                    _keep_start_stamps_or_go_on(session=writer, checks=stamps)
+                for head in changed:
+                    try:
+                        with writer.begin():
+                            page = writer.get(LibraryPageRow, head.page_id)
+                            if page is not None and page.trashed_at is None:
+                                _capture_outside_edit(
+                                    session=writer, location=head.location, page=page, at=datetime.now(UTC),
+                                )
+                    except OSError as error:
+                        _log_start_check_failure(page_id=head.page_id, error=error)
+                    unchecked -= 1
+            except OperationalError as error:
+                if not _sqlite_busy(error=error):
+                    raise
+                logger.warning(
+                    "Stopped the Library start check because another process holds the writer",
+                    extra={"event": "factory_library_start_check_busy", "unchecked_pages": unchecked},
+                )
+                return
 
 
-def check_page_file(*, db_uri: str, page_id: str, notify: bool = True) -> OutsideCheck:
+def check_page_file(*, db_uri: str, page_id: str, notify: bool = True, keep_unread: bool = False) -> OutsideCheck:
     """Finish the page's pending write, then keep its file as an ``external``
     version when it changed outside Cowork. Runs on every open and read.
 
     An unchanged file costs one hash and no lock. The writer lock is taken to
     publish a pending write, or when the file differs from the head, and the
-    check is then made again under it.
+    check is then made again under it. A file found holding the head keeps
+    the stamp the read took, so the watcher's first look and the start check
+    read it no more while it stays as it is (``_keep_proven_stamp``).
+
+    A page whose text Cowork hasn't read yet (``head_version`` 0) goes to
+    the writer at once, where its file becomes version 1
+    (``_keep_first_read``). With ``keep_unread``, as the watcher checks, it
+    stays unread instead: nothing reads the file, and the page's stamp
+    follows the file (``_follow_unread_file``).
     """
     with read_transaction(db_uri=db_uri) as session:
         page = session.get(LibraryPageRow, page_id)
@@ -1564,28 +1844,36 @@ def check_page_file(*, db_uri: str, page_id: str, notify: bool = True) -> Outsid
             return "missing"
         still_pending = page.pending_version is not None
         location = _location(session=session, page=page)
+        head_version = page.head_version
         head_sha256 = _head_sha256(session=session, page=page)
-    read = _read_page_file(location=location)
-    if read == "too_large":
-        logger.warning(
-            "A Library page file is over the size limit, so it was not kept as a version",
-            extra={"event": "factory_library_file_too_large", "page_id": page_id, "max_bytes": LIBRARY_MAX_BODY_BYTES},
-        )
-    if still_pending:
-        # The publish left its marker: another process holds the writer, or
-        # the file holds what Cowork can't keep.
-        if read == "link" or read == "too_large":
+        stored = stored_file_stamp(page=page)
+    if head_version == 0 and keep_unread:
+        return _follow_unread_file(db_uri=db_uri, page_id=page_id, location=location, stored=stored)
+    if head_version != 0:
+        snapshot, stamp = _stamped_snapshot(location=location)
+        read = "missing" if snapshot.body == "not_regular" else snapshot.body
+        if read == "too_large":
+            logger.warning(
+                "A Library page file is over the size limit, so it was not kept as a version",
+                extra={"event": "factory_library_file_too_large", "page_id": page_id, "max_bytes": LIBRARY_MAX_BODY_BYTES},
+            )
+        if still_pending:
+            # The publish left its marker: another process holds the writer, or
+            # the file holds what Cowork can't keep.
+            if read == "link" or read == "too_large":
+                return read
+            if isinstance(read, bytes) and not _is_text(body=read):
+                return "not_text"
+            return "pending"
+        if not isinstance(read, bytes):
             return read
-        if isinstance(read, bytes) and not _is_text(body=read):
+        if hashlib.sha256(read).hexdigest() == head_sha256:
+            if stamp is not None and stamp != stored:
+                _keep_proven_stamp(db_uri=db_uri, page_id=page_id, version=head_version, stamp=stamp)
+            return "kept" if published == "kept" else "unchanged"
+        if not _is_text(body=read):
+            _log_not_text(page_id=page_id)
             return "not_text"
-        return "pending"
-    if not isinstance(read, bytes):
-        return read
-    if hashlib.sha256(read).hexdigest() == head_sha256:
-        return "kept" if published == "kept" else "unchanged"
-    if not _is_text(body=read):
-        _log_not_text(page_id=page_id)
-        return "not_text"
     with write_transaction(db_uri=db_uri) as session:
         page = session.get(LibraryPageRow, page_id)
         outcome = (
@@ -1602,6 +1890,62 @@ def check_page_file(*, db_uri: str, page_id: str, notify: bool = True) -> Outsid
     return outcome
 
 
+def _keep_proven_stamp(*, db_uri: str, page_id: str, version: int, stamp: FileStamp) -> None:
+    """Keep ``stamp``, which a read with no lock took of a file it found
+    holding the page's head ``version``, in a write of its own, while the
+    page's head is still that version with nothing pending. The stamp only
+    spares the next check a read, so any SQLite error (a busy writer, a full
+    disk, a read-only or damaged store) leaves the page with the stamp it
+    had, logs and lets the read go on."""
+    try:
+        with write_transaction(db_uri=db_uri) as session:
+            page = session.get(LibraryPageRow, page_id)
+            if (page is not None and page.trashed_at is None and page.head_version == version
+                    and page.pending_version is None):
+                _proven_stamp(session=session, page=page, stamp=stamp)
+    except OperationalError as error:
+        logger.warning("Could not keep a Library page file's stamp", extra={
+            "event": "factory_library_stamp_unkept", "page_id": page_id, "error_class": type(error).__name__,
+            "reason": failure_reason(error=error.orig or error),
+        })
+
+
+def _unread_file_state(*, stamp: FileStamp | None) -> OutsideCheck:
+    """What the file of a page whose text Cowork hasn't read yet is, by its
+    stamp alone: ``missing`` with no file there (``_page_file_stamp``) or
+    with something other than a file, ``link``, ``too_large`` past
+    ``LIBRARY_MAX_BODY_BYTES``, else ``unchanged``. Only a read tells whether
+    it is text."""
+    if stamp is None:
+        return "missing"
+    if stat.S_ISLNK(stamp.mode):
+        return "link"
+    if not stat.S_ISREG(stamp.mode):
+        return "missing"
+    return "too_large" if stamp.size > LIBRARY_MAX_BODY_BYTES else "unchanged"
+
+
+def _follow_unread_file(
+    *, db_uri: str, page_id: str, location: PageLocation, stored: FileStamp | None,
+) -> OutsideCheck:
+    """For a page whose text Cowork hasn't read yet (``head_version`` 0),
+    keep the file's stamp as the page's when it differs from ``stored``, in
+    a write of its own, while the page is still unread, and read nothing.
+    The page stays at ``head_version`` 0, so an edit nobody has opened the
+    page since takes no version: its version 1 is the file as its first
+    read finds it. A new stamp deletes the page's words from the word
+    index (``store_file_stamp``), and the index's next pass, which this
+    asks for, reads the file again."""
+    stamp = _page_file_stamp(location=location)
+    if stamp != stored:
+        with write_transaction(db_uri=db_uri) as session:
+            page = session.get(LibraryPageRow, page_id)
+            if page is not None and page.trashed_at is None and page.head_version == 0:
+                store_file_stamp(session=session, page=page, stamp=stamp)
+        kick_text_index(db_uri=db_uri)
+    return _unread_file_state(stamp=stamp)
+
+
 def _keep_outside_edit_before_save(*, session: Session, page: LibraryPageRow, at: datetime) -> NamedFileSnapshot:
     """Before a save replaces the page's file, keep whatever an editor or a
     command wrote there as its own version, under the same lock and stamped no
@@ -1614,8 +1958,8 @@ def _keep_outside_edit_before_save(*, session: Session, page: LibraryPageRow, at
     except PageLocationError as error:
         raise LibraryError("page_file_unreadable") from error
     try:
-        snapshot = _page_snapshot(location=location)
-        outside = _capture_outside_edit(session=session, location=location, page=page, at=at, snapshot=snapshot)
+        read = _stamped_snapshot(location=location)
+        outside = _capture_outside_edit(session=session, location=location, page=page, at=at, read=read)
     except OSError as error:
         # A file this save can't read may hold someone's words, so it isn't replaced.
         raise LibraryError("page_file_unreadable") from error
@@ -1626,7 +1970,7 @@ def _keep_outside_edit_before_save(*, session: Session, page: LibraryPageRow, at
     if outside == "not_text":
         # Bytes that aren't text can't be kept as a version, so a save doesn't replace them.
         raise LibraryError("page_file_not_text")
-    return snapshot
+    return read.snapshot
 
 
 class NoteAppended(NamedTuple):
@@ -2346,14 +2690,8 @@ def list_pages(
             query = query.where(col(LibraryPageRow.kind).in_(kinds))
         if unread_only:
             query = query.where(col(LibraryPageRow.read_at).is_(None))
-        needle = q.strip().casefold()
-        if needle:
-            query = query.join(PageVersionRow, and_(
-                PageVersionRow.page_id == LibraryPageRow.page_id, PageVersionRow.version == LibraryPageRow.head_version,
-            )).join(PageBlobRow, PageBlobRow.sha256 == PageVersionRow.sha256).where(or_(
-                func.instr(func.casefold(LibraryPageRow.title), needle) > 0,
-                func.instr(func.casefold(cast(PageBlobRow.body, String)), needle) > 0,
-            ))
+        if q.strip():
+            query = query.where(page_text_matches(q=q))
         rows = session.exec(query.order_by(col(LibraryPageRow.updated_at).desc(), LibraryPageRow.page_id)).all()
         roots = library_roots(session=session, db_uri=db_uri)
         # An archived page keeps its pending write until a Restore.
@@ -2553,44 +2891,87 @@ _FILE_STATES: dict[OutsideCheck, PageFileState] = {
 }
 
 
-def _check_page_file_for_a_read(*, db_uri: str, page_id: str) -> PageFileState:
+class _ReadCheck(NamedTuple):
+    """What the check before a read found: the file's state, and the SQLite
+    error that stopped the check, or None when none did."""
+
+    state: PageFileState
+    store_error: OperationalError | None = None
+
+
+def _check_page_file_for_a_read(*, db_uri: str, page_id: str) -> _ReadCheck:
     """Keep the page's pending write and any outside edit of its file before a
     read, and say what the file held. A read changes nothing, so whatever
     stops the check (an unreadable file, a busy writer, a full disk or a
     read-only store), it serves the last version Cowork kept. A file it
-    couldn't read is ``unreadable``. A SQLite error leaves the file unchecked,
-    so the page shows no file line, and its next open checks again. A save
+    couldn't read is ``unreadable``. A SQLite error leaves the file unchecked
+    and ``ok``, so the page shows no file line, and its next open checks
+    again; the error comes back beside the state, since a page with no
+    version has nothing to serve in its place (``_read_page``). A save
     makes the same check on its own path and fails there instead:
     ``page_file_link`` for a linked path, ``page_file_unreadable`` for a file it can't read, ``page_file_not_text``
     or ``page_file_too_large`` for one it can't keep, and the SQLite error
     itself otherwise. A page whose stored path no Library folder holds has
     no file to read, so it reads as ``unreadable`` too."""
     try:
-        return _FILE_STATES[check_page_file(db_uri=db_uri, page_id=page_id)]
+        return _ReadCheck(state=_FILE_STATES[check_page_file(db_uri=db_uri, page_id=page_id)])
     except (OSError, OperationalError, PageLocationError) as error:
         logger.warning(
             "Could not check a Library page file",
             extra={"event": "factory_library_check_failed", "page_id": page_id, "error_class": type(error).__name__},
         )
-        return "ok" if isinstance(error, OperationalError) else "unreadable"
+        if isinstance(error, OperationalError):
+            return _ReadCheck(state="ok", store_error=error)
+        return _ReadCheck(state="unreadable")
+
+
+def _unread_refusal(*, state: str | None) -> LibraryError:
+    """The refusal of a read, or of Restore file, of a page whose text Cowork
+    hasn't read yet (``head_version`` 0) once the check kept none of its
+    file: ``page_file_missing`` when no file is there, or something other
+    than a file, ``page_file_link``, ``page_file_too_large`` or
+    ``page_file_not_text`` by what the file is, else
+    ``page_file_unreadable``, for a file that can't be read."""
+    if state == "missing":
+        return LibraryError("page_file_missing")
+    if state == "link":
+        return LibraryError("page_file_link")
+    if state == "too_large":
+        return LibraryError("page_file_too_large", max_bytes=LIBRARY_MAX_BODY_BYTES)
+    if state == "not_text":
+        return LibraryError("page_file_not_text")
+    return LibraryError("page_file_unreadable")
 
 
 def _read_page(*, db_uri: str, page_id: str, query: Select) -> PageDetail:
     """The page's head, after its pending write and any outside edit of its
     file are kept (the window's open, MCP ``library_read`` and a work item's
-    note all read through here)."""
+    note all read through here). A page whose text Cowork hasn't read yet
+    takes its file as version 1 here (``check_page_file``), and one whose
+    file the check can't keep has no text to answer, so the read refuses
+    (``_unread_refusal``). When SQLite stopped that check, the read refuses
+    as a save does (``_store_refusal``), or raises the error, since the
+    file may be fine and a later read may keep it."""
     if not page_id.isascii():
         raise LibraryError("not_found")
     query = query.where(LibraryPageRow.page_id == page_id)
     with read_transaction(db_uri=db_uri) as session:
         if session.exec(query).one_or_none() is None:
             raise LibraryError("not_found")
-    file_state = _check_page_file_for_a_read(db_uri=db_uri, page_id=page_id)
+    check = _check_page_file_for_a_read(db_uri=db_uri, page_id=page_id)
+    file_state = check.state
     with read_transaction(db_uri=db_uri) as session:
         row = session.exec(query).one_or_none()
         if row is None:
             raise LibraryError("not_found")
         page = row[0]
+        if page.head_version == 0:
+            if check.store_error is not None:
+                refusal = _store_refusal(error=check.store_error, page_id=page_id)
+                if refusal is None:
+                    raise check.store_error
+                raise refusal from check.store_error
+            raise _unread_refusal(state=file_state)
         # A read selects a listed page, which Delete for good refuses, so no dialog reads ``delete_keeps_file``.
         item, = _list_items(
             session=session, rows=[row], owner_user_id=page.owner_user_id, include_note_body=False, file_states={},
@@ -2854,28 +3235,38 @@ def _refuse_a_file_the_save_cannot_write(*, session: Session, page: LibraryPageR
         _refuse_without_room(folder=store, needed=size)
 
 
+def _store_refusal(*, error: OperationalError, page_id: str) -> LibraryError | None:
+    """The refusal of a write to the page that SQLite failed with ``error``:
+    ``disk_full`` for ``SQLITE_FULL``, as SQLite answers when the store's
+    disk fills while a write transaction writes, and ``store_busy`` when
+    another process held SQLite's writer for the whole busy timeout, so the
+    transaction never began. None for any other error. A busy store logs a
+    warning that names SQLite's result code, since the request's own log
+    line names only a 503."""
+    if _sqlite_code(error=error) == sqlite3.SQLITE_FULL:
+        return LibraryError("disk_full")
+    if _sqlite_busy(error=error):
+        logger.warning(
+            "Another process held the Library's store, so a write to a page was refused",
+            extra={"event": "factory_library_store_busy", "page_id": page_id, "reason": failure_reason(error=error.orig)},
+        )
+        return LibraryError("store_busy")
+    return None
+
+
 @contextmanager
 def _refuse_a_store_that_cannot_write(*, page_id: str) -> Iterator[None]:
-    """Refuse with ``disk_full`` when SQLite answers ``SQLITE_FULL``, as it
-    does when the store's disk fills while a write transaction writes, and
-    with ``store_busy`` when another process held SQLite's writer for the
-    whole busy timeout, so the transaction never began. A busy store logs a
-    warning that names SQLite's result code, since the request's own log
-    line names only a 503. Put it outside the ``write_transaction``, so the
+    """Refuse a write that SQLite fails as ``_store_refusal`` names it, and
+    raise any other error. Put it outside the ``write_transaction``, so the
     commit's own error comes here after the rollback, and nothing the
     transaction wrote is kept."""
     try:
         yield
     except OperationalError as error:
-        if _sqlite_code(error=error) == sqlite3.SQLITE_FULL:
-            raise LibraryError("disk_full") from error
-        if _sqlite_busy(error=error):
-            logger.warning(
-                "Another process held the Library's store, so a save from the window was refused",
-                extra={"event": "factory_library_store_busy", "page_id": page_id, "reason": failure_reason(error=error.orig)},
-            )
-            raise LibraryError("store_busy") from error
-        raise
+        refusal = _store_refusal(error=error, page_id=page_id)
+        if refusal is None:
+            raise
+        raise refusal from error
 
 
 def _earlier_save(*, session: Session, page: LibraryPageRow, save_id: str, body: bytes) -> PageWriteResult | None:
@@ -3018,7 +3409,9 @@ def take_out_of_trash(*, session: Session, db_uri: str, roots: LibraryRoots, pag
     a project with its own Library folder, the pasted
     images the page's head links that the folder lacks are copied there
     (``_copy_linked_images``), unless a pending write waits, whose publish
-    copies them once the caller publishes it."""
+    copies them once the caller publishes it. A page whose text Cowork
+    hasn't read yet (``head_version`` 0) has no head, so it only leaves
+    Archived."""
     from cowork.factory.library_purge import return_set_aside_files_in_transaction
 
     with _warn_and_go_on(
@@ -3028,6 +3421,8 @@ def take_out_of_trash(*, session: Session, db_uri: str, roots: LibraryRoots, pag
         return_set_aside_files_in_transaction(session=session, page=page, walk=False)
     page.trashed_at = None
     session.add(page)
+    if page.head_version == 0:
+        return
     head = _head_body(session=session, page=page)
     sync_page_asks_in_transaction(session=session, page=page, markdown=_markdown(body=head), crossing_base=None)
     own = _own_library_folder(roots=roots, project_id=page.project_id)
@@ -3168,7 +3563,11 @@ def restore_page_file(*, db_uri: str, owner_user_id: str, page_id: str, confirme
     too (``_copy_linked_images``), as a save's publish does. A rename that
     fails refuses with ``page_file_unwritable``
     and changes nothing, and so does a page whose stored path no Library
-    folder holds, which has nowhere to write its file.
+    folder holds, which has nowhere to write its file. A page whose text
+    Cowork hasn't read yet (``head_version`` 0) has no head to write back:
+    the check keeps its file as version 1 and refuses with ``file_changed``,
+    or, for a file it can't keep, refuses as a read does
+    (``_unread_refusal``).
     """
     kept = False
     with write_transaction(db_uri=db_uri) as session:
@@ -3186,6 +3585,9 @@ def restore_page_file(*, db_uri: str, owner_user_id: str, page_id: str, confirme
             outside = None
         if outside == "kept":
             kept = True
+        elif page.head_version == 0:
+            # The page's text was never read, so it has no head to write back.
+            raise _unread_refusal(state=outside)
         elif outside not in ("missing", "unchanged") and not confirmed:
             # The window asked about another state of the file, or about none.
             raise LibraryError("file_state_changed")
@@ -3209,31 +3611,36 @@ def restore_page_file(*, db_uri: str, owner_user_id: str, page_id: str, confirme
 
 
 def list_folder_file_in_transaction(
-    *, session: Session, owner_user_id: str, project_id: str, path: str, kind: str, title: str, body: bytes,
-    changed_at: datetime, at: datetime,
+    *, session: Session, owner_user_id: str, project_id: str, path: str, kind: str, title: str, body: bytes | None,
+    changed_at: datetime, at: datetime, stamp: FileStamp | None = None,
 ) -> LibraryPageRow:
     """Add a page, in the caller's write, for a Markdown file a listing found
     at ``path`` in the project's own Library folder.
 
     The page has no writer, ``file_origin`` ``folder``, and ``path`` as its
-    path. Its version 1 holds ``body``, the file's bytes, by an outside
-    writer no session is named for (``external`` with no id): a listing
-    can't know who wrote a file it finds on disk, the person, their editor,
-    a sync or an agent, only that Cowork didn't. Only what the person does
-    through Cowork's window, such as a save or a restore, is ``user``. The
-    version is dated ``changed_at``, the file's last change, which the page's
-    own dates take too, and the page starts read at ``at``. Nothing waits to
-    be published, since the file already holds the body. Only a save
-    through Cowork later publishes over the file: the person's save or
-    restore in the window, and the current coordinator's save of a
-    top-level context.md, state.md or log.md that is the project's Context,
-    State or Log (``_write_project_page``).
+    path. A listing reads no file: with no ``body``, the page has no version
+    (``head_version`` 0) and keeps ``stamp``, the file's stamp from the
+    listing's walk, until Cowork first reads the file, which then becomes
+    its version 1 (``_keep_first_read``). With ``body``, as the hand-over at
+    a Save passes the file's bytes, its version 1 holds them now. Either
+    way, version 1 is an outside writer's no session is named for
+    (``external`` with no id): a listing can't know who wrote a file it
+    finds on disk, the person, their editor, a sync or an agent, only that
+    Cowork didn't. Only what the person does through Cowork's window, such
+    as a save or a restore, is ``user``. The page's dates are
+    ``changed_at``, the file's last change, which a version 1 written here
+    takes too, and the page starts read at ``at``. Nothing waits to be
+    published, since the file already holds the body. Only a save through
+    Cowork later publishes over the file: the person's save or restore in
+    the window, and the current coordinator's save of a top-level
+    context.md, state.md or log.md that is the project's Context, State or
+    Log (``_write_project_page``).
 
     Refuses with ``LibraryError``: ``invalid_argument`` for a kind outside
     ``PAGE_KINDS``, a project with no Library folder of its own, a path that
     folder can't hold (``folder_page_location``) and a path or title that
     isn't valid Unicode; ``page_file_too_large`` and ``page_file_not_text``
-    for a body no version keeps; and ``page_path_taken``, naming the path,
+    for a ``body`` no version keeps; and ``page_path_taken``, naming the path,
     when a page of the project, an archived one too, has the path's key,
     or a deleted listed page left the file unlisted
     (``record_unlisted_file_in_transaction``). The key is the path under the
@@ -3258,9 +3665,9 @@ def list_folder_file_in_transaction(
         folder_page_location(folder=Path(folder.folder), path=path)
     except PageLocationError as error:
         raise LibraryError("invalid_argument") from error
-    if len(body) > LIBRARY_MAX_BODY_BYTES:
+    if body is not None and len(body) > LIBRARY_MAX_BODY_BYTES:
         raise LibraryError("page_file_too_large", max_bytes=LIBRARY_MAX_BODY_BYTES)
-    if not _is_text(body=body):
+    if body is not None and not _is_text(body=body):
         raise LibraryError("page_file_not_text")
     names = NameFolding.of(folder)
     key = names.key(path=path)
@@ -3276,14 +3683,15 @@ def list_folder_file_in_transaction(
         owner_user_id=owner_user_id, project_id=project_id, work_item_id=None, title=title, kind=kind, at=changed_at,
         path=path, file_origin="folder", names=names,
     )
-    _save_version(
-        session=session, page=page, body=body, actor=PageActor(kind="external", id=None), base_version=None,
-        at=changed_at,
-    )
+    if body is not None:
+        _save_version(
+            session=session, page=page, body=body, actor=PageActor(kind="external", id=None), base_version=None,
+            at=changed_at,
+        )
     page.read_at = at
     # The file already holds this body, so nothing waits to be published.
     page.pending_version = None
-    session.add(page)
+    store_file_stamp(session=session, page=page, stamp=stamp)
     return page
 
 
@@ -3945,13 +4353,14 @@ def _keep_store_file_edit(*, session: Session, store: Path, page: LibraryPageRow
     except PageLocationError:
         return None
     try:
-        snapshot = _page_snapshot(location=location)
-        outside = _keep_outside_edit(session=session, location=location, page=page, at=at, snapshot=snapshot)
+        # No stamp: the page's file moves to the new folder, so a stamp of this one would stand for no file of it.
+        read = _StampedSnapshot(snapshot=_page_snapshot(location=location), stamp=None)
+        outside = _keep_outside_edit(session=session, location=location, page=page, at=at, read=read)
     except OSError as error:
         raise LibraryError("library_folder_page_file_unkept", path=page.path) from error
     if outside in ("link", "too_large", "not_text"):
         raise LibraryError("library_folder_page_file_unkept", path=page.path)
-    return _StoreFile(snapshot=snapshot, kept=outside == "kept")
+    return _StoreFile(snapshot=read.snapshot, kept=outside == "kept")
 
 
 def _copy_modified_ns(

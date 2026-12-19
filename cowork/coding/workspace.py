@@ -198,7 +198,7 @@ def _platform_config_args() -> tuple[str, ...]:
 _NO_FILTER_COMMANDS = {
     "config", "rev-parse", "var", "init", "symbolic-ref", "check-ref-format", "update-ref", "for-each-ref",
     "show-ref", "merge-base", "rev-list", "branch", "remote", "ls-remote", "fetch", "write-tree", "commit-tree",
-    "stripspace", "check-attr", "pack-objects", "unpack-objects",
+    "stripspace", "check-attr", "pack-objects", "unpack-objects", "--version",
 }
 _FILTER_KEY = re.compile(r"^filter\..+\.(clean|smudge|process)$")
 
@@ -268,6 +268,27 @@ def _without_command_config(environment: dict[str, str] | None) -> dict[str, str
 
 #: What ``GitRunner.run`` answers, for a caller that keeps the result without importing ``subprocess`` itself.
 GitResult = subprocess.CompletedProcess[str]
+
+
+def _git_executable() -> str:
+    if sys.platform != "win32" or shutil.which("git"):
+        return "git"
+    # A new installer updates the registry PATH, not the running app's copy.
+    # Recheck standard Git for Windows locations while Git is missing, and put
+    # the one found on this process's PATH: that also reaches sandboxed steps
+    # that run a plain "git", and every process started afterwards.
+    locations = [
+        (os.environ.get("ProgramFiles"), Path("Git/cmd")),
+        (os.environ.get("ProgramFiles(x86)"), Path("Git/cmd")),
+        (os.environ.get("LOCALAPPDATA"), Path("Programs/Git/cmd")),
+    ]
+    for parent, relative in locations:
+        if parent:
+            folder = Path(parent) / relative
+            if folder.is_absolute() and (folder / "git.exe").is_file():
+                os.environ["PATH"] = os.pathsep.join(filter(None, [str(folder), os.environ.get("PATH")]))
+                break
+    return "git"
 
 
 class GitRunner:
@@ -421,7 +442,7 @@ class GitRunner:
                 # A read keeps the repository's filters, so a required one
                 # still converts content. It runs them inside the sandbox.
                 drivers = ()
-            argv = ["git", *_platform_config_args(), *_host_safety_args(args), *drivers, *args]
+            argv = [_git_executable(), *_platform_config_args(), *_host_safety_args(args), *drivers, *args]
             with ExitStack() as resources:
                 output = subprocess.PIPE
                 if sandboxed_read:
@@ -464,9 +485,17 @@ class GitRunner:
                         self.filter_storage(working_directory, (working_directory / common.stdout.strip()).resolve(), reads)
                         if common.returncode == 0 else []
                     )
+                    if sys.platform == "win32":
+                        # The runner starts under a different account whose search
+                        # path may not find Git. A Git installed under the user's
+                        # profile may still be unreadable to that account.
+                        executable = shutil.which("git.exe")
+                        if executable and os.path.isabs(executable):
+                            argv[0] = executable
                     argv = check_sandbox.sandboxed_argv(argv, policy, (), storage=storage)
-                if started is None:
-                    result = subprocess.run(
+
+                def run_once(remaining: float) -> subprocess.CompletedProcess[str]:
+                    return subprocess.run(
                         argv,
                         # The directory is an explicit desktop capability selected by
                         # the user and validated above. Git is fixed, arguments are an
@@ -481,9 +510,15 @@ class GitRunner:
                         stdout=output,
                         stderr=subprocess.PIPE,
                         check=False,
-                        timeout=timeout,
+                        timeout=remaining,
                         shell=False,
                     )
+
+                if started is None:
+                    if sandboxed_read and sys.platform == "win32" and output == subprocess.PIPE and stdin is None:
+                        result = check_sandbox.run_windows_read(working_directory, timeout, run_once)
+                    else:
+                        result = run_once(timeout)
                 else:
                     with subprocess.Popen(
                         argv,
@@ -528,6 +563,16 @@ class GitRunner:
             raise WorkspaceError(f"Git could not run: {exc}") from exc
         if check and result.returncode != 0:
             detail = (result.stderr or result.stdout or "Git command failed").strip()
+            if (
+                sandboxed_read
+                and sys.platform == "win32"
+                and check_sandbox.is_runner_directory_error(result)
+            ):
+                raise WorkspaceError(
+                    "Windows sandbox could not start in this folder (error 267). "
+                    "Check that the folder is available locally and retry. "
+                    "If it persists, try another local folder or ask your administrator to check folder access."
+                )
             raise WorkspaceError(detail[:4_000])
         return result
 

@@ -1115,6 +1115,63 @@ def prepare_worktrees(
         )
 
 
+class AddedFolder(BaseModel):
+    """The folder a running agent got in a repository that its ``repository_add`` added to its work item: a detached
+    worktree for an agent that writes no code (``add_reader_worktree``), or the branch's folder for a writer
+    (``branch_worktrees.add_branch_folder``)."""
+
+    worktree: WorktreeEntry
+    #: The branch the folder is on, or the branch or base branch it is detached at.
+    ref: str
+
+
+def add_reader_worktree(
+    *, db_uri: str, owner_user_id: str, session_id: str, work_item_id: str, resource_id: str,
+) -> AddedFolder:
+    """Make a detached worktree of one of the work item's repositories for a running agent that writes no code, after
+    its other folders, as ``prepare_worktrees`` makes a reader's: at the work item's branch where the branch step made
+    it there, and at the repository's base branch otherwise. Its row joins the session's, so ``release_worktrees``
+    removes it when the agent ends and a restore makes it again. It gets no ``.worktreeinclude`` copy and no setup
+    now, since those run in desktop main's environment: the session's next restore runs both."""
+    _check_session_id(session_id)
+    with session_worktree_lock(session_id), ExitStack() as preparation:
+        item = get_work_item(db_uri=db_uri, owner_user_id=owner_user_id, work_item_id=work_item_id)
+        with read_transaction(db_uri=db_uri) as session:
+            if session.exec(select(FactoryBranchLease.worktree_id).where(FactoryBranchLease.session_id == session_id)).first():
+                raise WorktreeRefused("checkout_failed", "The session works in its branch's folders")
+            existing = _session_rows(session, owner_user_id=owner_user_id, session_id=session_id)
+            retired = retired_branch_tips(session=session, work_item_id=item.id)
+            project = _project(session, project_id=item.project_id)
+        if any(row.work_item_id != item.id for row in existing):
+            raise WorktreeRefused("checkout_failed", _OTHER_OWNER)
+        repository = next((repo for repo in item.repositories if repo.resource_id == resource_id), None)
+        resource = _repositories(project.code).get(resource_id)
+        if repository is None or resource is None:
+            raise WorktreeRefused("checkout_failed", f"Repository {resource_id} is not one of the work item's repositories")
+        if any(row.resource_id == resource_id for row in existing):
+            raise WorktreeRefused("checkout_failed", f"The session already has a folder of {resource.name}")
+        ref = reader_revision(item=item, repository=repository, retired=retired)
+        reads_base = resource_id in retired or not (item.branch and repository.branch_created_at)
+        root = preparation.enter_context(folder_at_start(db_uri=db_uri, owner=owner_user_id, project_id=item.project_id))
+        manager = _manager(root)
+        _private_folders(root, "workspaces", session_id)
+        made = _make(
+            manager, session_id=session_id, position=max((row.position for row in existing), default=-1) + 1,
+            resource=resource, base_branch=ref,
+            fallback_branch=repository.base_branch if retired.get(resource_id) else None,
+            base_remote=resource.remote_for_branch(repository.base_branch) if reads_base else None,
+        )
+        try:
+            [row] = _record(db_uri=db_uri, owner_user_id=owner_user_id, session_id=session_id,
+                            owner=_RowOwner.of_work_item(item), made=[made], root=root)
+        except BaseException:
+            _undo(manager, session_id=session_id, made=[
+                _MadeFolder(name=resource.id, checkout=made.source_path, path=made.path),
+            ])
+            raise
+    return AddedFolder(worktree=_entry(row, source_dirty=made.source_dirty, reused=False), ref=ref)
+
+
 class AgentFolders:
     """The folder each next-agent ask's agent would work in first on Claude Code, for the ask to read the Claude
     settings that apply there. One read transaction names them all, reading each Project's folders once."""

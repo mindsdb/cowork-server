@@ -744,7 +744,7 @@ def test_the_start_check_opens_each_folder_on_the_way_once_for_all_its_files(
     library.capture_outside_edits(db_uri=db_uri)
 
     assert opened[:4] == [folder.name, *DEEP.split("/")]
-    # The edited file's own check under the writer lock opens the way once more.
+    # The edited file's own check under the writer lock opens the way once more, to stamp it and read it.
     assert len(opened) == 8
     assert _versions(home=factory_home, page_id=edited_id) == [(1, "external"), (2, "external")]
     assert all(_versions(home=factory_home, page_id=page_id) == [(1, "external")] for page_id, _ in pages[:2])

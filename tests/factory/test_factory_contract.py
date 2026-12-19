@@ -38,7 +38,7 @@ def test_the_mirrored_values():
     assert contract.LIBRARY_FOLDER_FILE_LIMIT == 50_000
     assert contract.LIBRARY_FOLDER_WALK_ENTRY_LIMIT == 1_000_000
     assert get_args(contract.LibraryFolderLimit) == ("markdown_files", "entries")
-    assert get_args(contract.LibrarySkipReason) == ("too_large", "not_utf8", "unreadable", "name")
+    assert get_args(contract.LibrarySkipReason) == ("too_large", "unreadable", "name")
     assert contract.LIBRARY_SKIPPED_FILES_LIMIT == 1000
     assert get_args(contract.LibraryFolderRefusal) == (
         "library_folder_not_found", "library_folder_link", "library_folder_data_folder",
@@ -90,6 +90,10 @@ def test_the_mirrored_values():
         "page_file_unreadable", "page_file_link", "page_file_too_large", "page_file_not_text", "page_file_read_only",
         "too_large", "store_busy", "disk_full",
     )
+    assert get_args(contract.FirstReadRefusal) == (
+        "page_file_unreadable", "page_file_link", "page_file_too_large", "page_file_not_text", "page_file_missing",
+        "store_busy", "disk_full",
+    )
     assert get_args(contract.PastedImageRefusal) == (
         "too_large", "unsupported_image", "images_folder_link", "images_folder_not_a_folder", "images_folder_read_only",
         "images_folder_missing",
@@ -135,6 +139,12 @@ def test_every_save_refusal_has_its_status():
     from cowork.factory.library_routes import _SAVE_REFUSALS
 
     assert set(_SAVE_REFUSALS) == set(get_args(contract.SaveRefusal))
+
+
+def test_every_first_read_refusal_has_its_status():
+    from cowork.factory.library_routes import _FIRST_READ_REFUSALS
+
+    assert set(_FIRST_READ_REFUSALS) == set(get_args(contract.FirstReadRefusal))
 
 
 def test_every_pasted_image_refusal_has_its_status():
@@ -1042,10 +1052,7 @@ def test_the_launch_routes_and_codes():
     assert contract.SIDELOAD_PATH == "/api/v1/factory/sideload"
     assert get_args(contract.CoworkTools) == ("flags", "local_entry", "none")
     assert contract.DRAFT_PR_TOOL == "pr_create_draft"
-    assert contract.COWORK_WRITE_TOOLS == (
-        "pr_create_draft", "linear_issue_create", "linear_issue_update",
-        "pr_request_reviewers", "pr_thread_reply", "pr_thread_resolve",
-    )
+    assert contract.COWORK_WRITE_TOOLS == ("pr_create_draft", "linear_issue_create", "linear_issue_update")
     assert contract.OTLP_PATH == "/api/v1/factory/otlp"
     assert get_args(contract.TelemetryChoice) == ("cowork", "user_exporter")
     # The 409 reasons of an Inbox answer the agent no longer waits on.
@@ -1740,7 +1747,7 @@ def test_the_coordinator_prepares_new_work_values():
     assert list(StartOwnPicks.model_fields) == ["harness", "model", "effort"]
     assert Proposal.model_fields["own_picks"].default is None
     assert list(CoordinatorSuggestion.model_fields) == [
-        "work_kind", "model", "depth", "reason", "coordinator_name", "stored_at",
+        "work_kind", "model", "depth", "reason", "coordinator_name", "repositories", "repositories_from", "stored_at",
     ]
     assert get_args(Depth) == ("lean", "thorough")
     assert SnapshotWorkItem.model_fields["suggestion"].default is None
@@ -1765,25 +1772,3 @@ def test_the_wrap_up_causes_and_receipt_reasons_the_desktop_mirrors():
     assert LineArguments.model_fields["cause"].annotation == contract.WrapUpCause | None
     assert StopAttempt.model_fields["overdue"].annotation == contract.WrapUpCause | None
     assert get_args(StopReceiptReason) == ("draft",)
-
-
-def test_review_write_cards_carry_the_shape_the_desktop_reads():
-    """Each of Review's GitHub write cards, as cowork's src/shared/factory-contract.ts reads it
-    (readReviewWrite). ReviewWriteCard.test.tsx reads these same three literals, so a field
-    renamed or added on either side fails one of the two tests."""
-    from pydantic import TypeAdapter
-
-    from cowork.factory.review_write_contracts import ReviewWriteAction, ReviewWriteCard
-
-    pr = {"repo": "acme/api", "number": 7, "url": "https://github.com/acme/api/pull/7", "login": "review-bot"}
-    thread = {"thread_id": "T_1", "path": "sync/retry.py", "line": 12,
-              "thread_url": "https://github.com/acme/api/pull/7#discussion_r1"}
-    desktop_literals = [
-        {**pr, **thread, "action": "reply", "body": "Fixed: the retry backs off.\n\nIt stops after three tries."},
-        {**pr, **thread, "action": "resolve"},
-        {**pr, "action": "reviewers", "reviewers": ["dana", "lee"], "team_reviewers": ["sync-owners"]},
-    ]
-    adapter = TypeAdapter(ReviewWriteCard)
-    for literal in desktop_literals:
-        assert adapter.dump_python(adapter.validate_python(literal), mode="json") == literal
-    assert ReviewWriteAction.__args__ == ("reviewers", "reply", "resolve")

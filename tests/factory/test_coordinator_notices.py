@@ -33,6 +33,7 @@ from tests.factory import test_start_box as start_box
 from tests.factory.test_coordinator import _start as coordinator_card
 from tests.factory.test_handoffs import asks, end_event
 from tests.factory.test_launch_go import DESKTOP, OWNER, check
+from tests.factory.test_work_item_lifecycle import sweep_after_the_toast
 from tests.factory.test_mail import Agent
 from tests.factory.test_mail_wake import _arm, _tab
 from tests.factory.test_pr_records import REPO, _confirm, _launch, _pr, scope  # noqa: F401
@@ -289,7 +290,10 @@ async def test_a_deferred_cleanup_tells_the_coordinator_nothing(api, factory_hom
     asked = drop(choice=Confirmation())
     assert asked.needs_confirm
     dropped = drop(choice=Confirmation(confirm=True, confirmation_token=asked.confirmation_token))
-    assert dropped.dropped and dropped.results[0].pending_close == "cleanup"
+    assert dropped.dropped and dropped.results[0].pending_close is None
+    # The removal runs after the Undo toast, and the changed folder asks again from there.
+    sweep_after_the_toast(uri, owner=OWNER)
+    assert get_work_item(db_uri=uri, owner_user_id=OWNER, work_item_id=item.id).pending_close == "cleanup"
     cleanup["status"] = "complete"
     again = drop(choice=Confirmation())
     assert again.needs_confirm

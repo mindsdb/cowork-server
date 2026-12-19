@@ -1,5 +1,6 @@
 """Factory global search through the real search router, with two accounts in one store."""
 
+import unicodedata
 from datetime import UTC, datetime, timedelta
 from typing import get_args
 from uuid import UUID, uuid4
@@ -143,6 +144,27 @@ def test_four_groups_match_only_their_fields_across_the_signed_in_accounts_proje
     assert [hit["id"] for hit in _search(client=library_api, q=short_work_item_id(foreign.id))] == [foreign.id, "agent-b"]
     assert _search(client=library_api, q=short_work_item_id(item.id)) == []
     assert [hit["id"] for hit in _search(client=library_api, q="Login flake") if hit["type"] == "message"] == ["mail-b"]
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_each_group_matches_a_title_in_nfd_by_a_query_in_nfc_and_the_other_way_round(
+    factory_home, factory_work_item_project, library_api,
+):
+    """The search composes each title and its needle in NFC before it folds their case (``write_path.casefold``),
+    so a title that macOS or git wrote in NFD matches what the person types."""
+    uri, project = factory_home.db_uri, factory_work_item_project
+    nfd = unicodedata.normalize("NFD", "Résumé ガイド")
+    item = create_work_item(db_uri=uri, owner_user_id="owner", project_id=project,
+                            item=WorkItemCreate(title=f"Fix the {nfd}"))
+    _launch(db_uri=uri, owner="owner", project=project, item=item.id, session_id="agent-a", name=f"Agent for {nfd}")
+    with write_transaction(db_uri=uri) as db:
+        _mail(db=db, owner="owner", project=project, sender="agent-a", recipient="user", subject=f"About the {nfd}",
+              message_id="mail-a")
+
+    for q in ("résumé ガイド", nfd.upper()):
+        assert [(hit["type"], hit["id"]) for hit in _search(client=library_api, q=q)] == [
+            ("work_item", item.id), ("agent", "agent-a"), ("message", "mail-a"),
+        ], q
 
 
 @pytest.mark.usefixtures("handoff_held")
@@ -354,9 +376,9 @@ def test_pages_identify_the_writer_at_creation_and_the_project_of_a_personal_sou
 def test_a_listed_source_is_never_the_persons_own_and_one_added_through_cowork_is(
     factory_home, factory_work_item_project, write_report, library_api, tmp_path,
 ):
-    """A Library folder's listing records each file's version 1 as an outside writer's, since it can't know who
-    wrote the file, so search never names the person as a listed source's writer, even after the person saves it
-    through Cowork. A source the person adds through Cowork's window is theirs."""
+    """A listed file's first read records its version 1 as an outside writer's, since nobody can know who wrote
+    the file, so search never names the person as a listed source's writer, before its first read, after it, or
+    even after the person saves it through Cowork. A source the person adds through Cowork's window is theirs."""
     uri, project = factory_home.db_uri, factory_work_item_project
     notes = tmp_path / "notes"
     notes.mkdir()
@@ -370,9 +392,12 @@ def test_a_listed_source_is_never_the_persons_own_and_one_added_through_cowork_i
     def writers() -> dict[str, bool]:
         return {hit["title"]: hit["writer_is_user"] for hit in _search(client=library_api, q="Onboarding")}
 
-    assert writers() == {"Onboarding notes": False, "Onboarding checklist": True}
+    # Until its first read, a listed page's title is its file's name.
+    assert writers() == {"onboarding": False, "Onboarding checklist": True}
     with read_transaction(db_uri=uri) as db:
         listed = db.exec(select(LibraryPageRow.page_id).where(LibraryPageRow.page_id != added.page_id)).one()
+    assert library_api.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{listed}").json()["version"] == 1
+    assert writers() == {"Onboarding notes": False, "Onboarding checklist": True}
     saved = library_api.post(f"{FACTORY_LIBRARY_PAGES_PATH}/{listed}/versions", headers=WINDOW, json={
         "base_version": 1, "body_markdown": "# Onboarding notes\n\nA line from Cowork's editor.\n",
         "save_id": str(uuid4()),

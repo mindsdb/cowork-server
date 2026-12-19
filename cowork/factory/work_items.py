@@ -2,9 +2,10 @@
 
 from collections.abc import Callable
 from datetime import UTC, datetime
+from typing import Literal
 from uuid import UUID
 
-from sqlmodel import Session, col, delete, func, select
+from sqlmodel import Session, col, delete, func, or_, select
 
 from cowork.coding.project_models import RepositoryResource
 from cowork.factory import measurement_rollup_tables as totals
@@ -121,9 +122,10 @@ def stored_work_item_id(*, session: Session, work_item_id: str) -> str | None:
     return canonical
 
 
-def _read_many(*, session: Session, rows: list[FactoryWorkItemRow]) -> list[WorkItem]:
+def _read_many(*, session: Session, rows: list[FactoryWorkItemRow], with_repositories: bool = True) -> list[WorkItem]:
     """Build each row's record with one query per child table, whatever the number of rows, and one read of each
-    Project's repositories for their tier keys."""
+    Project's repositories for their tier keys. Without ``with_repositories`` it reads no repository row and no
+    Project, and each record's ``repositories`` is empty, so only a caller that drops the field passes False."""
     ids = [row.id for row in rows]
     session_ids: dict[str, list[str]] = {row_id: [] for row_id in ids}
     for work_item_id, session_id in session.exec(
@@ -133,12 +135,13 @@ def _read_many(*, session: Session, rows: list[FactoryWorkItemRow]) -> list[Work
     ):
         session_ids[work_item_id].append(session_id)
     repositories: dict[str, list[FactoryWorkItemRepositoryRow]] = {row_id: [] for row_id in ids}
-    for repo in session.exec(
-        select(FactoryWorkItemRepositoryRow)
-        .where(col(FactoryWorkItemRepositoryRow.work_item_id).in_(ids))
-        .order_by(col(FactoryWorkItemRepositoryRow.position))
-    ):
-        repositories[repo.work_item_id].append(repo)
+    if with_repositories:
+        for repo in session.exec(
+            select(FactoryWorkItemRepositoryRow)
+            .where(col(FactoryWorkItemRepositoryRow.work_item_id).in_(ids))
+            .order_by(col(FactoryWorkItemRepositoryRow.position))
+        ):
+            repositories[repo.work_item_id].append(repo)
     rollups = {
         key: {"outcome": outcome or "open", "finished_at": finished_at, "took_hours": took,
               "first_estimate_high_hours": high if took is not None else None}
@@ -162,6 +165,7 @@ def _read_many(*, session: Session, rows: list[FactoryWorkItemRow]) -> list[Work
         WorkItem.model_validate({
             **row.model_dump(exclude={"first_session_id", "first_launch_id", "line_key",
                                      "cleanup_consent", "dropped_from", "undo_token", "merge_check_due", "lifecycle_receipt", "last_merge_prs"}),
+            "dropped_from": _dropped_from(row),
             **rollups.get(row.id, {}),
             "session_ids": session_ids[row.id],
             "repositories": [
@@ -189,15 +193,26 @@ def _read(*, session: Session, row: FactoryWorkItemRow) -> WorkItem:
     return _read_many(session=session, rows=[row])[0]
 
 
-def read_owner_work_items(*, session: Session, owner_user_id: str) -> list[WorkItem]:
-    """Every work item the owner has, oldest first by creation time and then by
-    ID, read in the caller's transaction."""
-    rows = list(session.exec(
-        select(FactoryWorkItemRow)
-        .where(FactoryWorkItemRow.owner_user_id == owner_user_id)
-        .order_by(col(FactoryWorkItemRow.created_at), col(FactoryWorkItemRow.id))
-    ))
-    return _read_many(session=session, rows=rows)
+def read_owner_work_items(
+    *, session: Session, owner_user_id: str, with_repositories: bool, with_dropped: bool, only: str | None = None,
+) -> list[WorkItem]:
+    """The owner's work items, oldest first by creation time and then by ID, read in the caller's transaction.
+    Without ``with_dropped`` it leaves out each work item whose ``closed_reason`` is ``dropped`` and whose close is
+    settled; a dropped item with a ``pending_close`` stays, since the window finishes that close from it. Without
+    ``with_repositories`` each record's ``repositories`` is empty and unread (``_read_many``). ``only`` reads the one
+    work item with that ID."""
+    query = select(FactoryWorkItemRow).where(FactoryWorkItemRow.owner_user_id == owner_user_id)
+    if only is not None:
+        query = query.where(FactoryWorkItemRow.id == only)
+    if not with_dropped:
+        # The close writes ``state`` and ``closed_reason`` together, and Reopen clears ``closed_reason``.
+        query = query.where(or_(
+            col(FactoryWorkItemRow.closed_reason).is_(None),
+            col(FactoryWorkItemRow.closed_reason) != "dropped",
+            col(FactoryWorkItemRow.pending_close).is_not(None),
+        ))
+    rows = list(session.exec(query.order_by(col(FactoryWorkItemRow.created_at), col(FactoryWorkItemRow.id))))
+    return _read_many(session=session, rows=rows, with_repositories=with_repositories)
 
 
 def _add_repositories(
@@ -380,6 +395,9 @@ def _changed(
         if after.state == "draft":
             # A Draft's first start opens again on the new kind, or on Start work when the kind was cleared.
             reopen_for_kind(session=session, item=after)
+    elif before.repositories != after.repositories and after.state == "draft":
+        # A Draft's first start opens again on the new repositories, so its card names the folders Plan gets.
+        reopen_for_kind(session=session, item=after, reason="repositories_changed")
     if before.state != after.state and after.state in CLOSED_WORK_ITEM_STATES:
         # The work is finished, so mark each MindsHub-served member's total due.
         from cowork.factory.mindshub_reads import mark_work_item_reads_due
@@ -514,11 +532,7 @@ def _patch(*, patch: WorkItemPatch) -> Apply:
                 # Fix my PR works in its PR's repository alone.
                 if _branch_created(session=session, row=row) or row.work_kind == PR_FIX:
                     raise RepositoriesFixed
-                openings = session.exec(select(AskRow).where(
-                    AskRow.work_item_id == row.id, AskRow.user_id == row.owner_user_id,
-                    AskRow.kind == "next_agent", col(AskRow.handoff).is_not(None), col(AskRow.go_used_at).is_(None),
-                    (AskRow.state == "open") | (AskRow.decision == "start"),
-                )).all()
+                openings = _unused_openings(session=session, row=row)
                 # A live hosted claim is already preparing these folders. A retried
                 # edit can proceed when its process starts or its claim is cancelled.
                 if any(gate.launch_session_id for gate in openings):
@@ -527,10 +541,7 @@ def _patch(*, patch: WorkItemPatch) -> Apply:
                     delete(FactoryWorkItemRepositoryRow).where(FactoryWorkItemRepositoryRow.work_item_id == row.id)
                 )
                 _add_repositories(session=session, row=row, repositories=repositories)
-                for gate in openings:
-                    if gate.proposal:
-                        proposal = Proposal.model_validate(gate.proposal).model_copy(update={"repositories": repositories})
-                        reopen_launch_ask(session=session, row=gate, reason="repositories_changed", proposal=proposal)
+                _reopen_on_repositories(session=session, openings=openings, repositories=repositories)
         for field, value in patch.model_dump(exclude_unset=True, exclude={"repositories"}).items():
             setattr(row, field, value)
         if "priority" in patch.model_fields_set:
@@ -549,10 +560,69 @@ def _patch(*, patch: WorkItemPatch) -> Apply:
     return apply
 
 
+def _unused_openings(*, session: Session, row: FactoryWorkItemRow) -> list[AskRow]:
+    """The work item's hand-off openings whose go no agent used yet: open, or answered with Start."""
+    return list(session.exec(select(AskRow).where(
+        AskRow.work_item_id == row.id, AskRow.user_id == row.owner_user_id,
+        AskRow.kind == "next_agent", col(AskRow.handoff).is_not(None), col(AskRow.go_used_at).is_(None),
+        (AskRow.state == "open") | (AskRow.decision == "start"),
+    )).all())
+
+
+def _reopen_on_repositories(
+    *, session: Session, openings: list[AskRow], repositories: list[WorkItemRepository],
+) -> None:
+    """Open each opening's card again on ``repositories``, so its Start prepares the folders the work item has now."""
+    for gate in openings:
+        if gate.proposal:
+            proposal = Proposal.model_validate(gate.proposal).model_copy(update={"repositories": repositories})
+            reopen_launch_ask(session=session, row=gate, reason="repositories_changed", proposal=proposal)
+
+
+def add_repository_in_transaction(
+    *, session: Session, owner_user_id: str, work_item_id: str, repository: WorkItemRepository,
+) -> WorkItem:
+    """Add ``repository`` after the work item's last repository, with the work item's changed event, in the caller's
+    write, which notifies after its commit and publishes the work item's Auto decision log (``publish_auto_log``).
+
+    A running agent's ``repository_add`` calls this on the person's Allow once (``cowork.factory.repository_asks``).
+    That Allow is the person's own go, so it adds the repository even once the branch exists, which a PATCH refuses
+    with ``RepositoriesFixed``. Each unused hand-off opening opens again on the new list, as after a PATCH, but one
+    whose go a launch already claimed keeps its folders. Raises ``WorkItemClosed`` for a closed work item."""
+
+    def apply(session: Session, row: FactoryWorkItemRow) -> None:
+        if row.state in CLOSED_WORK_ITEM_STATES:
+            raise WorkItemClosed
+        last = session.exec(select(func.max(FactoryWorkItemRepositoryRow.position)).where(
+            FactoryWorkItemRepositoryRow.work_item_id == row.id,
+        )).one()
+        session.add(FactoryWorkItemRepositoryRow(
+            work_item_id=row.id, position=0 if last is None else last + 1, **repository.model_dump(),
+        ))
+        session.flush()
+        openings = [gate for gate in _unused_openings(session=session, row=row) if not gate.launch_session_id]
+        _reopen_on_repositories(session=session, openings=openings,
+                                repositories=_read(session=session, row=row).repositories)
+
+    return _change_in_transaction(
+        session=session, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=apply,
+    )
+
+
+def _dropped_from(row: FactoryWorkItemRow) -> Literal["draft", "in_progress"] | None:
+    """The open state a dropped ``row`` left, which its Reopen gives back (``work_item_lifecycle._commit``), or None
+    when ``row`` isn't dropped. A row that kept no ``dropped_from`` left In progress once it started, else a Draft."""
+    if row.state != "dropped":
+        return None
+    if row.dropped_from in ("draft", "in_progress"):
+        return row.dropped_from
+    return "in_progress" if row.first_launch_id else "draft"
+
+
 def _reopens_as_draft(row: FactoryWorkItemRow) -> bool:
     """Whether ``row`` is a dropped Draft, which Reopen returns to a Draft (``work_item_lifecycle._commit``). It takes
     a kind as a Draft does: Reopen restores its first start, whose go moves it to the kind the work item has then."""
-    return row.state == "dropped" and (row.dropped_from or ("in_progress" if row.first_launch_id else "draft")) == "draft"
+    return _dropped_from(row) == "draft"
 
 
 def _selected(repository: WorkItemRepository) -> tuple[str, str, str]:

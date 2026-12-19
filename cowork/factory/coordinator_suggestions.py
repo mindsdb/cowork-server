@@ -7,6 +7,10 @@ suggestion, and it goes with its work item by its foreign key. Storing one opens
 event, starts no agent and changes no kind, pick or mode: the window reads it in the snapshot
 (``SnapshotWorkItem.suggestion``), and only the person's Start applies it.
 
+The one exception is the repositories the coordinator picks for a work item. They become the work item's repositories
+at once, so the Start card lists them and Plan gets folders only there, while the person hasn't changed the list: the
+list still holds every repository a new work item takes, or the coordinator's previous pick (``_apply_pick``).
+
 With "Suggest each agent's picks" off (``cowork.factory.work_settings``) the sidecar still stores a suggestion and
 serves it to ``work_item_get``, but serves none to the window, and a start records none. A start of a work item's first
 agent with a suggestion records the picks the Start box or Plan's card opened on as the proposer's
@@ -29,13 +33,17 @@ from cowork.factory.events import HarnessPick
 from cowork.factory.kind_of_work import resolve_start_prefill
 from cowork.factory.kind_pick_contract import CODEX_START_EFFORTS
 from cowork.factory.model_menu import model_levels, model_menu
-from cowork.factory.models import FactoryCoordinatorSuggestionRow
+from cowork.factory.models import FactoryCoordinatorSuggestionRow, FactoryWorkItemRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import active_agent_launch_in_transaction, agent_names
 from cowork.factory.work_item_contracts import (
-    CLOSED_WORK_ITEM_STATES, PR_FIX, CoordinatorSuggestion, Depth, WorkItem, WorkKind,
+    CLOSED_WORK_ITEM_STATES, PR_FIX, CoordinatorSuggestion, Depth, RepositoriesFrom, RepositorySelection, WorkItem,
+    WorkItemPatch, WorkKind,
 )
-from cowork.factory.work_items import WorkItemNotFound, _owned_row
+from cowork.factory.work_item_repositories import UnknownRepositoryName, branchable_repositories, resources_by_name
+from cowork.factory.work_items import (
+    RepositoriesFixed, WorkItemNotFound, _owned_row, get_work_item_in_transaction, patch_work_item_in_transaction,
+)
 from cowork.factory.work_settings import work_settings_in_transaction
 from cowork.factory.write_path import read_transaction, write_transaction
 
@@ -69,7 +77,8 @@ def _model_refusal(*, db_uri: str, owner: str, model: str) -> WorkItemSuggestRef
 
 def store_suggestion(
     *, db_uri: str, owner: str, project_id: str, session_id: str, work_item_id: str, work_kind: WorkKind | None,
-    model: str | None, depth: Depth | None, reason: str,
+    model: str | None, depth: Depth | None, reason: str, repositories: list[str] | None = None,
+    repositories_from: RepositoriesFrom | None = None,
 ) -> None:
     """Store the coordinator ``session_id``'s suggestion for the owner's work item or to-do in ``project_id``, in
     place of any older one, and ask the window to read the snapshot again.
@@ -79,7 +88,10 @@ def store_suggestion(
     default harness's model menu doesn't list, for any model while no menu is known, for Fix my PR, which starts only
     from the Start box, and for a kind other than the one the work item already has; ``not_found`` for a work item
     that is gone or belongs to another project or owner; and ``not_open`` for one that is done, dropped or combined.
-    The write reads the work item and the current coordinator, so the row is stored beside the facts it checked."""
+    ``invalid_argument`` also names the project's repositories when ``repositories`` names one it lacks or none.
+    The write reads the work item and the current coordinator, so the row is stored beside the facts it checked.
+    ``repositories``, names as Project settings or owner/name give them, become the work item's own while the person
+    hasn't changed its list (``_apply_pick``)."""
     with write_transaction(db_uri=db_uri) as session:
         current = active_agent_launch_in_transaction(
             session=session, user_id=owner, project_id=project_id, flow_agent="coordinator",
@@ -105,13 +117,69 @@ def store_suggestion(
             raise WorkItemSuggestRefused(
                 "invalid_argument: the work item already has a kind of work, which stays. Leave work_kind out."
             )
+        picked = None if repositories is None else _picked_ids(session=session, project_id=project_id, names=repositories)
+        applied = picked is not None and _apply_pick(
+            session=session, owner=owner, row=item, picked=picked,
+            previous=session.get(FactoryCoordinatorSuggestionRow, item.id),
+        )
         # Merged on the work item's id, so a newer suggestion replaces every field of the older one.
         session.merge(FactoryCoordinatorSuggestionRow(
             work_item_id=item.id, work_kind=work_kind, model=model, depth=depth, reason=reason, session_id=session_id,
-            stored_at=datetime.now(UTC),
+            stored_at=datetime.now(UTC), repositories=picked,
+            repositories_from=repositories_from if picked is not None else None,
         ))
-    # No event: the suggestion changes nothing the event stream carries, so the window reads the snapshot again.
-    notifier_for(db_uri=db_uri).publish_state_change()
+    if applied:
+        # The pick changed the work item's repositories, which its event carries.
+        notifier_for(db_uri=db_uri).publish()
+    else:
+        # No event: the suggestion changes nothing the event stream carries, so the window reads the snapshot again.
+        notifier_for(db_uri=db_uri).publish_state_change()
+
+
+def _picked_ids(*, session: Session, project_id: str, names: list[str]) -> list[str]:
+    """The resource ids of the repositories ``names`` names, in their order. Raises ``WorkItemSuggestRefused``."""
+    try:
+        resources = resources_by_name(session=session, project_id=project_id, names=names)
+    except UnknownRepositoryName as unknown:
+        raise WorkItemSuggestRefused(f"invalid_argument: {unknown}") from None
+    if not resources:
+        raise WorkItemSuggestRefused(
+            "invalid_argument: name at least one repository the work needs, or leave repositories out."
+        )
+    return [resource.id for resource in resources]
+
+
+def _apply_pick(
+    *, session: Session, owner: str, row: FactoryWorkItemRow, picked: list[str],
+    previous: FactoryCoordinatorSuggestionRow | None,
+) -> bool:
+    """Make ``picked`` the work item's repositories, and say whether they changed. A pick applies only to a work item,
+    not a to-do, whose Start sends its own, and not to Fix my PR, which works in its PR's repository. It applies only
+    while the person hasn't changed the list: the list still holds every repository a new work item takes, or the
+    coordinator's previous pick. It applies only until a launch prepares the work item's folders or its branch exists
+    (``work_items.RepositoriesFixed``), as the person's own change does."""
+    if row.item_type != "work_item" or row.work_kind == PR_FIX:
+        return False
+    current = [repo.resource_id for repo in get_work_item_in_transaction(
+        session=session, owner_user_id=owner, work_item_id=row.id,
+    ).repositories]
+    if current == picked:
+        return False
+    untouched = [resource.id for resource in branchable_repositories(session=session, project_id=row.project_id)]
+    if current != untouched and (previous is None or current != previous.repositories):
+        logger.info("The coordinator's repository pick waits: the person changed the work item's repositories",
+                    extra={"work_item_id": row.id})
+        return False
+    try:
+        patch_work_item_in_transaction(
+            session=session, owner_user_id=owner, work_item_id=row.id,
+            patch=WorkItemPatch(repositories=[RepositorySelection(resource_id=resource_id) for resource_id in picked]),
+        )
+    except RepositoriesFixed:
+        logger.info("The coordinator's repository pick waits: the work item's repositories are fixed",
+                    extra={"work_item_id": row.id})
+        return False
+    return True
 
 
 def suggestions_in_transaction(
@@ -137,7 +205,8 @@ def suggestions_in_transaction(
             work_kind=row.work_kind, model=row.model, depth=row.depth, reason=row.reason,
             # A coordinator whose records were deleted keeps its suggestions, named by their session.
             coordinator_name=names[by_id[row.work_item_id].project_id].get(row.session_id, row.session_id),
-            stored_at=row.stored_at,
+            stored_at=row.stored_at, repositories=row.repositories,
+            repositories_from=row.repositories_from,
         )
         for row in rows
     }

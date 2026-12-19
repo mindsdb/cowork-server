@@ -81,6 +81,7 @@ from cowork.factory.library import (
     _sqlite_busy,
     _store_folder,
     _stored_path,
+    _unread_file_state,
     copy_pages_into_folder_in_transaction,
     folder_page_location,
     hand_over_project_page_in_transaction,
@@ -106,6 +107,7 @@ from cowork.factory.library_folder_runs import (
     drop_run,
     library_folder_run,
 )
+from cowork.factory.library_text_index import kick_text_index
 from cowork.factory.library_watcher import WatchRefresh, refresh_watch_targets, wait_for_watch_targets
 from cowork.factory.models import (
     AskRow,
@@ -124,6 +126,7 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.other_stores import OtherStoresFolders, ProjectFolder, other_stores_folders
 from cowork.factory.project_extra_folders import claude_config_folders, other_user_config_folders
 from cowork.factory.source_page_body import SourceTitleInvalid, normalize_source_title
+from cowork.factory.watch_inventory import FileStamp
 from cowork.factory.watched_files import _check_parts, is_link
 from cowork.factory.work_item_repositories import in_place_folder, in_place_kind
 from cowork.factory.worktree_folder_settings import all_worktree_roots
@@ -141,8 +144,6 @@ logger = logging.getLogger(__name__)
 #: never holds the writer for long, and a run's count of written pages moves
 #: within a second.
 LISTING_BATCH_PAGES = 100
-#: The most file bytes a listing holds in memory for one batch.
-_LISTING_BATCH_BYTES = 64 * 1024 * 1024
 
 #: A top-level file a Save may hand over as one of the project's own pages, by
 #: its name in lowercase, and the kind it would take. No listing takes a kind:
@@ -533,6 +534,9 @@ class FolderFile:
     path: str
     #: Its last change, as its modification time gives it.
     changed_at: datetime
+    #: Its stamp as the watcher takes it, from an lstat of its name: a page
+    #: listed from the file keeps it, so the watcher's first look reads nothing.
+    stamp: FileStamp
 
 
 @dataclass
@@ -935,11 +939,15 @@ class _Walker:
             found.skipped.append(_skipped(path=path, reason="name"))
             return True
         try:
-            changed = entry.stat(follow_symlinks=False).st_mtime_ns
+            # An lstat of the name, as the watcher stamps a file (``child_stamp``), not the scanned entry, whose stat
+            # on Windows comes from the folder's listing with ``st_dev`` and ``st_ino`` as 0.
+            info = dir_lstat(pinned, name)
         except OSError:
             found.skipped.append(_skipped(path=path, reason="unreadable"))
             return True
-        found.files.append(FolderFile(path=path, changed_at=_file_time(ns=changed)))
+        found.files.append(FolderFile(
+            path=path, changed_at=_file_time(ns=info.st_mtime_ns), stamp=FileStamp.from_stat(info=info),
+        ))
         return True
 
 
@@ -1665,9 +1673,10 @@ class _ReadCandidate(NamedTuple):
 
 
 def _read_candidate(*, folder: Path, file: FolderFile) -> _ReadCandidate | None:
-    """``file``'s bytes, read following no link as a listing reads them
-    (``_read_batches``), or None for a file no page could keep: gone, a link,
-    over the size limit, not valid UTF-8, or one the sidecar can't read."""
+    """``file``'s bytes, read following no link as a page's first read reads
+    them (``_page_snapshot``), or None for a file no page could keep: gone, a
+    link, over the size limit, not valid UTF-8, or one the sidecar can't
+    read."""
     try:
         snapshot = _page_snapshot(location=folder_page_location(folder=folder, path=file.path))
     except (OSError, PageLocationError):
@@ -1985,6 +1994,9 @@ def _list_after_save(*, db_uri: str, project_id: UUID, owner_user_id: str, run: 
         )
         run.fail(reason=reason)
     finally:
+        # Once the run has stopped, never during it, so the Save reads no file's text. A failed run's committed
+        # batches have pages too.
+        kick_text_index(db_uri=db_uri)
         try:
             # The windows read the run's end from the folder's GET.
             notifier_for(db_uri=db_uri).publish_state_change()
@@ -2140,26 +2152,19 @@ def _new_files(*, folder: Path, walk: FolderWalk, known: _Known, names: NameFold
     return new
 
 
-class _ReadFile(NamedTuple):
-    file: FolderFile
-    body: bytes
-    #: The file's last change, as its read found it (``_read_batches``).
-    changed_at: datetime
-
-
 @dataclass
 class _ListingCount:
-    #: The files the listing reads, once ``_new_files`` has picked them; None while the walk goes.
+    #: The files the listing takes up, once ``_new_files`` has picked them; None while the walk goes.
     total: int | None = None
-    #: The files of ``total`` taken up so far, before their batch's write: read, skipped, or gone since the walk.
-    read: int = 0
+    #: The files of ``total`` taken up so far, before their batch's write: put in a batch or skipped. The run's
+    #: ``done`` counts them, so it reaches ``total`` before the run waits for its watches.
+    prepared: int = 0
     listed: int = 0
     #: The pages whose batch's write committed.
     committed: int = 0
-    #: Files that were links or over the size limit when read, or couldn't be read. A file gone or replaced by
-    #: something other than a file since the walk is in neither list: the folder no longer holds it.
+    #: Files over the size limit by the walk's stat, which the listing never opens.
     unread: list[SkippedFile] = field(default_factory=list)
-    #: Files no page keeps: not valid UTF-8, over the size limit, or a path or title a page can't hold.
+    #: Files no page keeps: a path or title a page can't hold.
     refused: list[SkippedFile] = field(default_factory=list)
     #: Files another listing added first.
     taken: int = 0
@@ -2169,70 +2174,49 @@ class _ListingCount:
     watch_refresh: WatchRefresh | None = None
 
 
-#: What a read that found no bytes to list answers, as the reason a listing
-#: skipped the file. A file the read found gone (``missing``) or replaced
-#: by something other than a file (``not_regular``) is no skip.
-_UNREAD_REASONS: Mapping[str, LibrarySkipReason] = {"too_large": "too_large", "link": "unreadable"}
-
-
-def _read_batches(
-    *, folder: Path, files: list[FolderFile], count: _ListingCount, stop: threading.Event | None,
-) -> Iterator[list[_ReadFile]]:
-    """The files' bytes, read following no link through the resolver's
-    pinned folders (``_page_snapshot``), in batches of at most
-    ``LISTING_BATCH_PAGES`` files and ``_LISTING_BATCH_BYTES`` bytes. Each
-    file is dated by the modification time its read found unchanged across
-    the read, so the date is that of the bytes read, else by the walk's. A
-    set ``stop`` ends the reads before the next file and drops the batch
-    read so far."""
-    batch: list[_ReadFile] = []
-    size = 0
+def _batches(
+    *, files: list[FolderFile], count: _ListingCount, stop: threading.Event | None,
+) -> Iterator[list[FolderFile]]:
+    """The files to list, in batches of at most ``LISTING_BATCH_PAGES``, from
+    the walk alone: no file is opened. A file whose walk found it over the
+    size limit a page's first read refuses (``_unread_file_state``) is
+    skipped as ``too_large``. A set ``stop`` ends the batches before the
+    next file and drops the batch so far."""
+    batch: list[FolderFile] = []
     for file in files:
         if stop is not None and stop.is_set():
             count.stopped = True
             return
-        count.read += 1
-        try:
-            snapshot = _page_snapshot(location=folder_page_location(folder=folder, path=file.path))
-        except (OSError, PageLocationError):
-            count.unread.append(_skipped(path=file.path, reason="unreadable"))
+        count.prepared += 1
+        if _unread_file_state(stamp=file.stamp) == "too_large":
+            count.unread.append(_skipped(path=file.path, reason="too_large"))
             continue
-        body = snapshot.body
-        if not isinstance(body, bytes):
-            # A file gone, or replaced by something other than a file or a link, since the walk is no skip.
-            reason = _UNREAD_REASONS.get(body)
-            if reason is not None:
-                count.unread.append(_skipped(path=file.path, reason=reason))
-            continue
-        changed_at = file.changed_at if snapshot.modified_ns is None else _file_time(ns=snapshot.modified_ns)
-        if batch and (len(batch) == LISTING_BATCH_PAGES or size + len(body) > _LISTING_BATCH_BYTES):
+        batch.append(file)
+        if len(batch) == LISTING_BATCH_PAGES:
             yield batch
-            batch, size = [], 0
-        batch.append(_ReadFile(file=file, body=body, changed_at=changed_at))
-        size += len(body)
+            batch = []
     if batch:
         yield batch
 
 
-#: The refusals of ``list_folder_file_in_transaction`` that leave a file
-#: unlisted rather than stop the listing, each with the reason the answer
-#: names it by. Each one writes nothing. ``page_path_taken`` leaves a file
-#: unlisted too, but another listing added it first, so it is no skip.
-_SKIPPED_REFUSALS: Mapping[str, LibrarySkipReason] = {
-    "page_file_not_text": "not_utf8", "page_file_too_large": "too_large", "invalid_argument": "name",
-}
+#: The refusal of ``list_folder_file_in_transaction`` that leaves a file
+#: unlisted rather than stop the listing, with the reason the answer names it
+#: by. It writes nothing. ``page_path_taken`` leaves a file unlisted too, but
+#: another listing added it first, so it is no skip.
+_SKIPPED_REFUSALS: Mapping[str, LibrarySkipReason] = {"invalid_argument": "name"}
 
 
 def _list_batch(
-    *, session: Session, row: FactoryProjectLibraryFolder, batch: list[_ReadFile], at: datetime,
+    *, session: Session, row: FactoryProjectLibraryFolder, batch: list[FolderFile], at: datetime,
     count: _ListingCount,
 ) -> None:
     project_id = str(row.project_id)
-    for read in batch:
+    for file in batch:
         try:
             list_folder_file_in_transaction(
-                session=session, owner_user_id=row.owner_user_id, project_id=project_id, path=read.file.path,
-                kind="source", title=_read_title(read=read), body=read.body, changed_at=read.changed_at, at=at,
+                session=session, owner_user_id=row.owner_user_id, project_id=project_id, path=file.path,
+                kind="source", title=markdown_title(markdown="", name=file.path.rsplit("/", 1)[-1]), body=None,
+                changed_at=file.changed_at, at=at, stamp=file.stamp,
             )
         except LibraryError as error:
             if error.code == "page_path_taken":
@@ -2241,13 +2225,13 @@ def _list_batch(
             reason = _SKIPPED_REFUSALS.get(error.code)
             if reason is None:
                 raise
-            count.refused.append(_skipped(path=read.file.path, reason=reason))
+            count.refused.append(_skipped(path=file.path, reason=reason))
             continue
         count.listed += 1
 
 
-def _read_title(*, read: "_ReadFile") -> str:
-    """A read file's page title (``markdown_title``)."""
+def _read_title(*, read: _ReadCandidate) -> str:
+    """A handed-over file's page title (``markdown_title``)."""
     name = read.file.path.rsplit("/", 1)[-1]
     return markdown_title(markdown=read.body.decode("utf-8", errors="replace"), name=name)
 
@@ -2307,9 +2291,9 @@ def _listed_only(*, session: Session, page_ids: list[str]) -> list[LibraryPageRo
     """The pages among ``page_ids`` that hold nothing of Cowork's own, read
     in the caller's write: a ``source`` page a listing made
     (``made_by_a_listing``) that isn't archived, whose every version is an
-    outside writer's (``external``), the listing's version 1 and each
-    outside edit the watcher kept, with no save or restore by the person
-    and no agent's write, no writer, no work item, no reminder, no Docs
+    outside writer's (``external``), the file as its first read found it and
+    each outside edit the watcher kept, or that has no version yet, with no
+    save or restore by the person and no agent's write, no writer, no work item, no reminder, no Docs
     copy, no set-aside file, no tray note or highlight, no send, no
     comment and no open ask, its own or one that lets an agent update it."""
     pages = [page for page in session.exec(select(LibraryPageRow).where(
@@ -2391,17 +2375,19 @@ def list_library_folder(
     A folder over a limit lists nothing and sets ``over_limit_at``, with the
     limit it passed as ``over_limit`` (``FolderWalk.over_limit``); a folder
     under both limits clears the two. Otherwise each
-    file the walk found and ``_new_files`` keeps is read, a batch at a time
-    and before the batch's write, and listed in that write
-    (``list_folder_file_in_transaction``) as the folder row's owner's page,
-    its version 1 by an outside writer (``external``), since the listing
-    can't know who wrote a file it finds.
+    file the walk found and ``_new_files`` keeps is listed, a batch at a
+    time (``_batches``), as the folder row's owner's page
+    (``list_folder_file_in_transaction``), from the walk alone: the listing
+    opens no Markdown file. The page has no version until Cowork first
+    reads its file (``head_version`` 0), and keeps the file's stamp from
+    the walk, so the watcher's first look reads nothing either.
     Every file is a ``source``, a top-level README.md, context.md, state.md
     or log.md too: only the person's hand-over at Save makes one of those the
-    project's own page (``_take_handed_over``). Its title is
-    ``markdown_title``'s, and its date is the file's modification time as
-    its read found it (``_read_batches``). A file another listing added
-    first, or one no page keeps, is skipped. Every listing that ends sets
+    project's own page (``_take_handed_over``). Its title is its file's
+    name (``markdown_title`` with no text) until its first read gives it the
+    file's first heading, and its date is the file's modification time as
+    the walk found it. A file the walk found over the size limit is skipped,
+    and so is one another listing added first, or one no page keeps. Every listing that ends sets
     ``listed_at``. ``walk`` is a Save's own walk of the folder, which the
     listing takes instead of walking the folder again. ``run`` is the run
     whose GET reports the listing: the walk fills its ``walk`` and the
@@ -2413,7 +2399,7 @@ def list_library_folder(
     it is (``_remove_ignored_listed_pages``). The watcher's targets are
     refreshed after a listing that added or deleted a page.
 
-    A set ``stop`` ends the walk at its next entry or folder, the reads
+    A set ``stop`` ends the walk at its next entry or folder, the batches
     before their next file, and the deletes before their next batch. A listing whose walk it ends writes nothing,
     since that walk can't tell whether the folder is over a limit. One it
     ends after the walk keeps each batch it wrote, writes no other, and
@@ -2422,14 +2408,16 @@ def list_library_folder(
 
     The answer counts the pages added (``listed``), the Markdown files found
     that no page could be made for (``unlisted_files``): a name a page can't
-    hold, a file over the size limit or not valid UTF-8, or one that couldn't
-    be read, and the folders below that couldn't be read
+    hold, a file over the size limit, or one whose stamp the walk couldn't
+    take, and the folders below that couldn't be read
     (``unread_folders``). ``skipped_files`` names the first
     ``LIBRARY_SKIPPED_FILES_LIMIT`` of the files ``unlisted_files`` counts,
-    by path, each with its reason. A file gone or replaced by something
-    other than a file between the walk and its read is in neither, and
-    neither is one another listing added first. A folder over a limit
-    answers all three counts as 0 and names no file.
+    by path, each with its reason. A file that isn't valid UTF-8, one the
+    sidecar can't open and a link that replaced a file since the walk are
+    listed, and answer their reason at their first read
+    (``library._unread_refusal``). A file another listing added first is in
+    neither. A folder over a limit answers all three counts as 0 and names
+    no file.
 
     Raises ``LibraryFolderProjectNotFound`` when the project has no Library
     folder of its own, and ``LibraryFolderError``
@@ -2447,7 +2435,7 @@ def list_library_folder(
             known = _known(session=session, project_id=project_id, walk=walk)
         new_files = _new_files(folder=saved.folder, walk=walk, known=known, names=saved.names)
         count.total = len(new_files)
-        for batch in _read_batches(folder=saved.folder, files=new_files, count=count, stop=stop):
+        for batch in _batches(files=new_files, count=count, stop=stop):
             if stop is not None and stop.is_set():
                 count.stopped = True
                 break
@@ -2517,8 +2505,11 @@ def list_project_library_folder(*, db_uri: str, project_id: UUID, owner_user_id:
         listed = list_library_folder(db_uri=db_uri, project_id=project_id, owner_user_id=owner_user_id, run=run)
     except BaseException:
         drop_run(db_uri=db_uri, project_id=str(project_id), run=run)
+        # A failed listing's committed batches have pages too.
+        kick_text_index(db_uri=db_uri)
         raise
     run.ended = listed
+    kick_text_index(db_uri=db_uri)
     return _listing(db_uri=db_uri, project_id=project_id, listed=listed)
 
 
@@ -2570,11 +2561,14 @@ def list_library_folders_at_start(*, db_uri: str, stop: threading.Event | None =
                     "reason": error.code if isinstance(error, LibraryFolderError) else None,
                 },
             )
+            # A failed listing's committed batches have pages too.
+            kick_text_index(db_uri=db_uri)
             continue
         if run.count.stopped:
             run.fail(reason=None)
         else:
             run.ended = listed
+        kick_text_index(db_uri=db_uri)
 
 
 async def list_library_folders_after_start(*, db_uri: str) -> None:

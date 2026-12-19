@@ -245,7 +245,9 @@ def test_openapi_publishes_the_answer_shapes(sidecar):
     assert permission["properties"]["note"]["anyOf"][0]["maxLength"] == PLAN_NOTE_MAX_CHARS
     assert proposal["required"] == ["decision", "opened_seq", "pick"]
     assert handoff["required"] == ["decision", "opened_seq"]
-    assert handoff["properties"]["decision"]["enum"] == ["start", "not_now", "sign_off", "send_back", "rerun"]
+    assert handoff["properties"]["decision"]["enum"] == [
+        "start", "not_now", "sign_off", "send_back", "rerun", "stop_here",
+    ]
     for start in (first, proposal):
         assert start["properties"]["pick"]["required"] == ["model", "effort", "ultracode"]
     assert not_now["required"] == ["decision", "opened_seq"]

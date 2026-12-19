@@ -58,6 +58,7 @@ from cowork.factory.mail import write_notice_in_transaction
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryLaunchCancellation
 from cowork.factory.notifier import notifier_for
 from cowork.factory.pr_fix_start import PrFixRefused, PrFixTarget, check_own_pr
+from cowork.factory.schemas import FactoryStartedRows
 from cowork.factory.work_item_contracts import (
     CLOSED_WORK_ITEM_STATES, FLOW_AGENT_LABELS, PR_FIX, FlowAgent, RepositorySelection, SourceLink, WorkItem,
     WorkItemCreate, WorkItemMode, WorkItemPatch, WorkKind,
@@ -191,6 +192,13 @@ class FactoryStartReceipt(BaseModel):
     proposal_ask_id: str
     #: The seq of the create's last event, through which the window writes the open.
     last_seq: int
+
+
+class FactoryStartAnswer(FactoryStartReceipt):
+    """The Start box's receipt with the new work item's row (``FactoryStartedRows``). Mirrored in cowork's
+    src/shared/factory-contract.ts."""
+
+    started: FactoryStartedRows
 
 
 class FactoryCoordinatorStartRequest(BaseModel):

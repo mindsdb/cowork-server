@@ -444,6 +444,7 @@ async def test_reopen_allows_a_detached_reader_then_review_on_the_published_bran
     from tests.factory.test_handoff_answers import _answer, _launch_writer, _release
     from tests.factory.test_start_box import START
     from tests.factory.test_work_item_branch import Repository
+    from tests.factory.test_work_item_lifecycle import sweep_after_the_toast
 
     repo = Repository(tmp_path, "parser")
     add_work_item_project_resources(RepositoryResource(
@@ -470,6 +471,7 @@ async def test_reopen_allows_a_detached_reader_then_review_on_the_published_bran
             "confirm": True, "confirmation_token": preview.json()["confirmation_token"],
         })
         assert done.status_code == 200 and done.json()["closed"], done.text
+        sweep_after_the_toast(factory_home.db_uri, owner=OWNER)
         assert not git(repo.checkout, "branch", "--list", branch)
         assert (await client.post(url + "/reopen", headers=START, json={})).status_code == 200
 

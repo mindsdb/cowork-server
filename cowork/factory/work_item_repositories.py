@@ -3,6 +3,8 @@
 import re
 from uuid import UUID
 
+from pydantic import BaseModel, ConfigDict
+
 from sqlmodel import Session
 
 from cowork.coding.git_transport import is_local_git_source, is_valid_branch_name
@@ -11,6 +13,7 @@ from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.factory.contract import LibraryFolderClashKind, RepositoryWithoutRemoteDetail
 from cowork.factory.repository_memory import resource_tier
 from cowork.factory.work_item_contracts import RepositorySelection, WorkItemRepository
+from cowork.factory.write_path import read_transaction
 from cowork.models.project import Project
 from cowork.services.project_repositories import ProjectRepositoryService
 from cowork.services.projects import ProjectNotFoundError, ProjectService
@@ -107,6 +110,12 @@ def _snapshot(resource: RepositoryResource, branch: str | None) -> WorkItemRepos
                               tier_key=tier_key(resource=resource, repo=repo))
 
 
+def work_item_repository(*, resource: RepositoryResource) -> WorkItemRepository:
+    """The work item's record of the Project's ``resource`` at its default branch, as a new work item takes it.
+    Raises ``WorkItemRepositoryError`` naming the repository when it has no remote or no valid default branch."""
+    return _snapshot(resource, None)
+
+
 def _default_branch(resource: RepositoryResource) -> str:
     """The repository's default branch. Raises ``WorkItemRepositoryError`` naming the repository when the branch
     is missing or invalid."""
@@ -167,3 +176,65 @@ def resolve_work_item_repositories(
         selected.append(_snapshot(resource, entry.base_branch))
         seen.add(entry.resource_id)
     return selected
+
+
+class ProjectRepositoryName(BaseModel):
+    """One repository a work item can take, as an agent names it: its name in Project settings and owner/name."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    repo: str
+
+
+class UnknownRepositoryName(WorkItemRepositoryError):
+    """A name that matches none of the Project's repositories a work item can take."""
+
+    def __init__(self, name: str, listed: list[ProjectRepositoryName]) -> None:
+        self.name = name
+        names = ", ".join(entry.name for entry in listed) or "none"
+        super().__init__(f"{name!r} is not a repository of this project. Name one of: {names}.")
+
+
+def branchable_repositories(*, session: Session, project_id: str) -> list[RepositoryResource]:
+    """The Project's repositories a work item can take, in the Project's order: each with a remote, as a new work
+    item with no selection takes them (``resolve_work_item_repositories``). Raises ``WorkItemProjectNotFound``."""
+    return [
+        resource for resource in project_repository_resources(session=session, project_id=project_id).values()
+        if not runs_as_folder(resource=resource)
+    ]
+
+
+def repository_names(resources: list[RepositoryResource]) -> list[ProjectRepositoryName]:
+    return [ProjectRepositoryName(name=resource.name, repo=resource.repository or "") for resource in resources]
+
+
+def resources_by_name(
+    *, session: Session, project_id: str, names: list[str],
+) -> list[RepositoryResource]:
+    """The Project's repositories ``names`` names, in that order and once each: a name matches a repository's name in
+    Project settings or its owner/name, with case ignored. Raises ``UnknownRepositoryName`` for a name that matches
+    none of the repositories a work item can take, and ``WorkItemProjectNotFound``."""
+    resources = branchable_repositories(session=session, project_id=project_id)
+    picked: list[RepositoryResource] = []
+    for name in names:
+        wanted = name.strip().casefold()
+        match = next((
+            resource for resource in resources
+            if wanted in (resource.name.casefold(), (resource.repository or "").casefold())
+        ), None)
+        if match is None:
+            raise UnknownRepositoryName(name, repository_names(resources))
+        if match not in picked:
+            picked.append(match)
+    return picked
+
+
+def read_repository_names(*, db_uri: str, project_id: str) -> list[ProjectRepositoryName]:
+    """The names of the Project's repositories a work item can take, for an agent to name one; none for a Project
+    that is gone."""
+    with read_transaction(db_uri=db_uri) as session:
+        try:
+            return repository_names(branchable_repositories(session=session, project_id=project_id))
+        except WorkItemProjectNotFound:
+            return []

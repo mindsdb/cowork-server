@@ -47,7 +47,7 @@ from cowork.factory.coordinator_suggestions import window_suggestions
 from cowork.factory.library_contracts import ANALYSIS_KINDS
 from cowork.factory.event_stream import read_stream_position
 from cowork.factory.handoffs import (
-    approved_start_draft, close_after_sign_off, current_flow_session,
+    STOP_HERE_AGENTS, approved_start_draft, close_after_sign_off, current_flow_session,
     latest_sign_off, linear_ticket_pending, starts_on_their_way, takes_linear_ticket,
 )
 from cowork.factory.inbox_new import marked_seqs, read_unread
@@ -60,8 +60,10 @@ from cowork.factory.permission_contracts import AgentFolder, AntonWriteApproval,
 from cowork.factory.permission_setting import claude_mindshub_skips_asks, project_permission_mode
 from cowork.factory.rule_decisions import rule_card_undone, save_pending
 from cowork.factory.schemas import (
-    INBOX_ORDER_ONLY_KINDS, INBOX_USER_FIELDS, RECENT_CHANGE_CARDS_LIMIT, AnswerCursor, AnsweredAsk, AnswerHistory,
-    AnswerHistoryQuery, ChangeCard, FactoryState, LatestPage, SnapshotSessionRow, SnapshotWorkItem, StartSignOff,
+    FACTORY_STATE_INCLUDES, INBOX_ORDER_ONLY_KINDS, INBOX_USER_FIELDS, RECENT_CHANGE_CARDS_LIMIT, AnswerCursor,
+    AnsweredAsk, AnswerHistory, AnswerHistoryQuery, ChangeCard, FactoryStartedRows, FactoryState, FactoryStateInclude,
+    LatestPage,
+    SnapshotSessionRow, SnapshotWorkItem, StartSignOff,
 )
 from cowork.factory.session_launches import latest_page_ids_in_transaction, start_lines_owed_in_transaction
 from cowork.factory.session_rows import agents_row_name, read_session_rows
@@ -642,10 +644,19 @@ def handoff_choices(
     """Read the current Plan's sign-off and the forward hand-off the person may close. The Done route reads
     these same choices again in its closing transaction, after any concurrent Start or new sign-off."""
     if (item.item_type != "work_item" or item.state != "in_progress"
-            or item.flow_step not in ("start_work", "build")):
+            or item.flow_step not in STOP_HERE_AGENTS):
         return None, None
     subject = current_flow_session(session=session, item=item)
     if subject is None:
+        return None, None
+    latest = latest_sign_off(session=session, item=item, subject_session_id=subject)
+    if latest is not None and latest.state == "answered" and latest.decision == "stop_here":
+        # The person's Stop here opened no next agent, so its close is offered at once. A Plan stopped here has no
+        # Sign off that Build's Start counts (``approved_start_draft``), so no ``start_sign_off`` either.
+        return None, (None if start_pending
+                      else close_after_sign_off(session=session, item=item, subject=subject, signed=latest))
+    if item.flow_step not in ("start_work", "build"):
+        # Only Plan's and Build's Sign off offer the close at the hand-off they open.
         return None, None
     plan = None
     if item.flow_step == "start_work":
@@ -655,7 +666,7 @@ def handoff_choices(
                 session=session, item=item, signed=signed,
             ))
     else:
-        signed = latest_sign_off(session=session, item=item, subject_session_id=subject)
+        signed = latest
     if (signed is None or signed.state != "answered" or signed.decision != "sign_off" or start_pending
             or (plan is not None and plan.linear_ticket_due)):
         return plan, None
@@ -677,11 +688,20 @@ def handoffs_under_way(*, session: Session, owner_user_id: str, starts: set[str]
     return items - set(closed)
 
 
-def _work_items(*, session: Session, owner_user_id: str | None) -> list[SnapshotWorkItem]:
+def _work_items(
+    *, session: Session, owner_user_id: str | None, include: Collection[FactoryStateInclude], only: str | None = None,
+) -> list[SnapshotWorkItem]:
+    """The owner's work items as the snapshot carries them. Without ``dropped`` in ``include`` it leaves out the
+    dropped ones with no pending close, and without ``repositories`` it reads no repository and sends each item's
+    ``repositories`` as None. ``only`` reads the one work item with that ID."""
     if owner_user_id is None:
         return []
     changed = _changed_seqs(session=session, owner_user_id=owner_user_id)
-    items = read_owner_work_items(session=session, owner_user_id=owner_user_id)
+    with_repositories = "repositories" in include
+    items = read_owner_work_items(
+        session=session, owner_user_id=owner_user_id, with_repositories=with_repositories,
+        with_dropped="dropped" in include, only=only,
+    )
     suggestions = window_suggestions(session=session, owner=owner_user_id, items=items)
     starts = starts_on_their_way(session=session, owner_user_id=owner_user_id)
     under_way = handoffs_under_way(session=session, owner_user_id=owner_user_id, starts=starts)
@@ -689,7 +709,9 @@ def _work_items(*, session: Session, owner_user_id: str | None) -> list[Snapshot
     for item in items:
         plan, close = handoff_choices(session=session, item=item, start_pending=item.id in starts)
         result.append(SnapshotWorkItem(
-            **item.model_dump(), changed_seq=changed.get(item.id, 0), suggestion=suggestions.get(item.id),
+            **item.model_dump(exclude={"repositories"}),
+            repositories=item.repositories if with_repositories else None,
+            changed_seq=changed.get(item.id, 0), suggestion=suggestions.get(item.id),
             # Only an item in progress at Plan waits for its ticket, so no other item's Project is read.
             takes_linear_ticket=(item.state == "in_progress" and item.flow_step == "start_work"
                                  and takes_linear_ticket(session=session, item=item)),
@@ -726,7 +748,9 @@ def _latest_pages(
 
 
 def _read_snapshot(
-    *, db_uri: str, now: datetime, owner_user_id: str | None, stopped_waiting: Callable[[str], bool] = lambda _: False,
+    *, db_uri: str, now: datetime, owner_user_id: str | None,
+    include: Collection[FactoryStateInclude] = FACTORY_STATE_INCLUDES,
+    stopped_waiting: Callable[[str], bool] = lambda _: False,
 ) -> FactoryState:
     with read_transaction(db_uri=db_uri) as session:
         position = read_stream_position(session=session)
@@ -742,7 +766,7 @@ def _read_snapshot(
         )
         costs = read_session_costs(session=session, rows=rows, owner_user_id=owner_user_id, now=now)
         return FactoryState(
-            as_of_seq=position.last_seq, epoch=position.epoch,
+            as_of_seq=position.last_seq, epoch=position.epoch, included=sorted(set(include)),
             open_asks=_open_asks(session=session, now=now, owner=owner_user_id, stopped_waiting=stopped_waiting),
             recent_rule_saves=_recent_rule_saves(session=session, owner=owner_user_id, now=now),
             recent_change_cards=_recent_change_cards(session=session, owner=owner_user_id, now=now),
@@ -755,7 +779,7 @@ def _read_snapshot(
                                                                launch_seq=row.launch_seq))
                 for row in rows
             ],
-            work_items=_work_items(session=session, owner_user_id=owner_user_id),
+            work_items=_work_items(session=session, owner_user_id=owner_user_id, include=include),
             unread=read_unread(session=session, user_id=owner_user_id) if owner_user_id is not None else [],
             session_costs=costs,
             today=read_today(
@@ -765,20 +789,47 @@ def _read_snapshot(
         )
 
 
-def read_factory_state(*, db_uri: str, owner_user_id: str | None = None) -> FactoryState:
+def read_started_rows(*, db_uri: str, owner_user_id: str, work_item_id: str) -> FactoryStartedRows:
+    """``work_item_id``'s row and open asks as the lean snapshot carries them (``FactoryStartedRows``)."""
+    now = datetime.now(UTC)
+    broker = get_ask_broker(db_uri=db_uri)
+    with read_transaction(db_uri=db_uri) as session:
+        position = read_stream_position(session=session)
+        items = _work_items(session=session, owner_user_id=owner_user_id, include=(), only=work_item_id)
+        asks = _open_asks(
+            session=session, now=now, owner=owner_user_id,
+            stopped_waiting=lambda ask_id: broker.stopped_waiting(ask_id=ask_id),
+        )
+    return FactoryStartedRows(
+        epoch=position.epoch, as_of_seq=position.last_seq, work_items=items,
+        open_asks=[ask for ask in asks if ask.work_item_id == work_item_id],
+    )
+
+
+def read_factory_state(
+    *, db_uri: str, owner_user_id: str | None = None,
+    include: Collection[FactoryStateInclude] = FACTORY_STATE_INCLUDES,
+) -> FactoryState:
     """The snapshot; ``work_items``, ``session_costs``, ``today`` and each row's
     ``latest_page`` hold ``owner_user_id``'s work items, agents' costs and
-    totals and pages, and none without an owner."""
+    totals and pages, and none without an owner. ``include`` names what
+    ``work_items`` carries beyond the lean answer (``FactoryStateInclude``);
+    it holds every value unless the caller narrows it, as the state route
+    does from its ``?include=``."""
     now = datetime.now(UTC)
     broker = get_ask_broker(db_uri=db_uri)
 
     def stopped_waiting(ask_id: str) -> bool:
         return broker.stopped_waiting(ask_id=ask_id)
 
-    state = _read_snapshot(db_uri=db_uri, now=now, owner_user_id=owner_user_id, stopped_waiting=stopped_waiting)
+    state = _read_snapshot(
+        db_uri=db_uri, now=now, owner_user_id=owner_user_id, include=include, stopped_waiting=stopped_waiting,
+    )
     due = [ask.ask_id for ask in state.open_asks if (action := deadline_action(row=ask, now=now)) is not None
            and (action != "engine_overdue" or stopped_waiting(ask.ask_id))]
     if due:
         broker.settle_deadlines(ask_ids=due, now=now)
-        return _read_snapshot(db_uri=db_uri, now=now, owner_user_id=owner_user_id, stopped_waiting=stopped_waiting)
+        return _read_snapshot(
+            db_uri=db_uri, now=now, owner_user_id=owner_user_id, include=include, stopped_waiting=stopped_waiting,
+        )
     return state

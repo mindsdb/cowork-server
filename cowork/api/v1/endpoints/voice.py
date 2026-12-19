@@ -1,8 +1,9 @@
 """/voice: voice calls with the agent (ENG-4138, prototype).
 
 GET  /voice/status   whether this deployment's MindsHub Inference serves live voice
-POST /voice/session  the browser's SDP offer in, GPT-Live's answer out (cowork.services.voice); mode "dictation" for the composer mic
-POST /voice/operate  a request from the call in, the app actions to take out (cowork.services.voice_operator)
+POST /voice/session  the browser's SDP offer in, GPT-Live's answer out (cowork.services.voice); mode "dictation" for the composer mic, "computer" for the widget's push-to-talk
+POST /voice/operate  a request from the call in, the app actions to take out (cowork.services.voice_operator),
+                     with the round's route, model and time in X-Operator-Route / -Model / -Ms
 
 All three act as the caller, with their own MindsHub credential. Status
 answers ``available: false`` for any refusal or failure. Session keeps
@@ -19,20 +20,23 @@ be read counts as on, with a neutral sentence rather than the ZDR one.
 
 from __future__ import annotations
 
+import asyncio
+import time
+import json
 import logging
 from functools import partial
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import BaseModel, Field, field_validator
 
-from cowork.api.v1.permissions import AuthenticatedInOrgMode, require
+from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, require
 from cowork.common.settings.user_settings import get_user_settings
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.units import FilesystemBusy, run_efs
 from cowork.harnesses.memory.policy import memory_reads_off
-from cowork.principal import hub_credential_for, mindshub_credential
-from cowork.services import voice, voice_operator
+from cowork.principal import caller_bearer, hub_credential_for, mindshub_credential
+from cowork.services import tool_router, voice, voice_apps, voice_consult, voice_memory, voice_operator, voice_screen, voice_tools
 from cowork.services.memory import build_turn_memory
 from cowork.services.mindshub_zdr import ZdrState, zdr_state
 
@@ -51,6 +55,10 @@ _ZDR_MESSAGES = {
         "Dictation isn't available while zero data retention is on.",
         "Dictation is unavailable right now. Try again shortly.",
     ),
+    "computer": (
+        "Talking to your Mac isn't available while zero data retention is on.",
+        "Talking to your Mac is unavailable right now. Try again shortly.",
+    ),
 }
 
 
@@ -67,7 +75,7 @@ async def _zdr_state(request: Request, scope: TenantScope) -> ZdrState:
         return ZdrState.UNKNOWN
 
 
-def _refuse_under_zdr(state: ZdrState, mode: Literal["call", "dictation"] = "call") -> HTTPException:
+def _refuse_under_zdr(state: ZdrState, mode: Literal["call", "dictation", "computer"] = "call") -> HTTPException:
     on_message, unknown_message = _ZDR_MESSAGES[mode]
     message = on_message if state is ZdrState.ON else unknown_message
     return HTTPException(status_code=403, detail={"code": "zdr_restricted", "message": message})
@@ -79,7 +87,9 @@ class VoiceSessionRequest(BaseModel):
     # The person's IANA time zone, from their browser, so the call knows their date and time.
     timezone: str | None = Field(default=None, max_length=64)
     # "dictation": the composer's mic, which only listens (ENG-4630).
-    mode: Literal["call", "dictation"] = "call"
+    # "computer": the floating widget's push-to-talk (ENG-5748), which only
+    # listens too, with a hint that the speech is a command for the computer.
+    mode: Literal["call", "dictation", "computer"] = "call"
 
 
 def _person_memory(scope: TenantScope) -> dict[str, str]:
@@ -105,6 +115,44 @@ class VoiceOperateRequest(BaseModel):
     widgets: list[voice_operator.ScreenWidget] = Field(
         default_factory=list, max_length=voice_operator.MAX_WIDGETS * 2
     )
+    # The client's own tools it can run (ENG-5766): the desktop app on a Mac
+    # sends ["open_app", "call_contact"]. Unknown names are ignored; none
+    # (older clients, the web) means none.
+    capabilities: list[str] = Field(default_factory=list, max_length=16)
+    # The running computer task, the client's compact TaskState (ENG-5770):
+    # context for the operator's model. None when no task runs.
+    task_state: dict | None = None
+    # The call's own id (any client string; only letters, digits, - and _
+    # are kept): the session its actions are remembered under. Without it,
+    # the call's first message names the session (voice_memory.session_key).
+    session_id: str | None = Field(default=None, max_length=128)
+    # The active window as the desktop app reads it (elements only, no
+    # picture), and Anton's work as the client sees it (ENG-5748): the
+    # operator's "Right now" block. The server reads the work itself too,
+    # and its own read wins.
+    screen: voice_screen.ScreenContext | None = None
+    work: voice_screen.WorkContext | None = None
+    # The window's picture, only on the round that answers look_at_screen,
+    # for a client that doesn't send it as the tool result's image part: a
+    # JPEG data URL, long side at most 1024. Never kept.
+    frame: str | None = Field(default=None, max_length=voice_screen.MAX_FRAME_CHARS)
+    # The names of the apps installed on the Mac (ENG-5748): the desktop app
+    # opens any of them, running or not, and the server picks the one a
+    # request is for ("set an alarm" -> Clock).
+    installed_apps: list[str] = Field(default_factory=list, max_length=voice_apps.MAX_INSTALLED * 2)
+
+    @field_validator("task_state")
+    @classmethod
+    def _task_state_within_bounds(cls, value: dict | None) -> dict | None:
+        if value is not None and len(json.dumps(value, default=str)) > voice_operator.MAX_TASK_STATE_CHARS * 2:
+            raise ValueError(f"task_state must be at most {voice_operator.MAX_TASK_STATE_CHARS * 2} characters of JSON")
+        return value
+
+
+def _round_headers(model: str, ms: int, route: str = voice_operator.LLM_ROUTE) -> dict[str, str]:
+    """The round's route (``decision`` or ``llm``), model and time, for
+    the client to log beside its own."""
+    return {"X-Operator-Route": route, "X-Operator-Model": model, "X-Operator-Ms": str(ms)}
 
 
 @router.get("/status", response_model=voice.VoiceStatus, dependencies=[Depends(require(AuthenticatedInOrgMode))])
@@ -118,34 +166,225 @@ async def voice_status(request: Request, scope: TenantScope = Depends(get_tenant
 async def voice_session(
     body: VoiceSessionRequest, request: Request, scope: TenantScope = Depends(get_tenant_scope)
 ) -> dict:
-    if (zdr := await _zdr_state(request, scope)) is not ZdrState.OFF:
-        raise _refuse_under_zdr(zdr, body.mode)
-    context = ""
-    if body.mode == "call":
-        # Memory lives on the shared file store: read it in run_efs's slots and the
-        # person's share of them. A busy store starts the call without memory.
-        # Dictation only transcribes, so it reads none.
-        try:
-            memory = await run_efs(partial(_person_memory, scope), scope=scope)
-        except FilesystemBusy:
-            logger.warning("voice: the file store is busy, so the call starts without memory")
-            memory = {}
-        context = voice.voice_context(tz_name=body.timezone, memory=memory)
+    if body.mode != "call":
+        # Dictation and computer mode only transcribe, so they read no memory.
+        if (zdr := await _zdr_state(request, scope)) is not ZdrState.OFF:
+            raise _refuse_under_zdr(zdr, body.mode)
+        context = ""
+    else:
+        # ZDR, the person's memory and whether the Mac can be operated are
+        # read at once: nothing leaves the server until ZDR says off.
+        others = asyncio.gather(_call_memory(scope), _computer_usable_for_call(scope))
+        zdr = await _zdr_state(request, scope)
+        if zdr is not ZdrState.OFF:
+            # Refuse at once: the other reads are dropped, never awaited.
+            others.cancel()
+            others.add_done_callback(lambda done: done.cancelled() or done.exception())
+            raise _refuse_under_zdr(zdr, body.mode)
+        memory, computer_on = await others
+        context = voice.voice_context(tz_name=body.timezone, memory=memory, computer=computer_on)
     try:
         return await voice.start_session(mindshub_credential(request), body.sdp, body.voice, context, body.mode)
     except voice.VoiceError as exc:
         raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": exc.message}) from exc
 
 
+async def _call_memory(scope: TenantScope) -> dict[str, str]:
+    """The person's memory for the call. Memory lives on the shared file
+    store: read it in run_efs's slots and the person's share of them. A busy
+    store starts the call without memory."""
+    try:
+        return await run_efs(partial(_person_memory, scope), scope=scope)
+    except FilesystemBusy:
+        logger.warning("voice: the file store is busy, so the call starts without memory")
+        return {}
+
+
+async def _computer_usable_for_call(scope: TenantScope) -> bool:
+    """``_computer_usable`` with ZDR off (the caller refuses the call
+    otherwise), cached per person (``computer.CALL_CACHE_S``)."""
+    from cowork.services import computer
+
+    now = time.monotonic()
+    cached = computer.cached_for_call(scope, now)
+    if cached is not None:
+        return cached
+    usable = await _computer_usable(scope, ZdrState.OFF)
+    computer.cache_for_call(scope, now, usable)
+    return usable
+
+
+async def _computer_usable(scope: TenantScope, zdr: ZdrState) -> bool:
+    """Whether the Mac can be operated for this call (ENG-5748): the same
+    check as ``GET /computer/status`` (``computer.computer_reason``: the
+    desktop app, ``computer_control_enabled``, a registered helper bridge,
+    the organization's switch, ZDR), except anton's own computer tool, which
+    the voice loop doesn't use. Never raises."""
+    from cowork.db.units import run_on_unit_threads
+    from cowork.services import computer
+
+    async def read_zdr() -> ZdrState:
+        return zdr
+
+    try:
+        user = await run_on_unit_threads(partial(get_user_settings, scope))
+        reason, _zdr = await computer.computer_reason(user, read_zdr=read_zdr, agent=False)
+    except Exception:
+        logger.warning("voice: couldn't tell whether the computer can be operated", exc_info=True)
+        return False
+    return reason is None
+
+
+def _screen_round(scope: TenantScope, body: VoiceOperateRequest) -> voice_screen.ScreenRound | None:
+    """The round's screen: for a client that sends its window or work, with
+    the server's own read of the work started beside the round."""
+    pictured = bool(body.messages and body.messages[-1].image)
+    if body.screen is None and body.work is None and body.frame is None and not pictured:
+        return None
+    from cowork.api.v1.endpoints.responses import in_flight_list
+
+    work_task = asyncio.create_task(voice_screen.work_now(scope, in_flight_list))
+    _BACKGROUND.add(work_task)
+    work_task.add_done_callback(_BACKGROUND.discard)
+    return voice_screen.ScreenRound(scope=scope, screen=body.screen, work=body.work, work_task=work_task, frame=body.frame)
+
+
+_BACKGROUND: set[asyncio.Task] = set()
+
+
 @router.post("/operate", dependencies=[Depends(require(AuthenticatedInOrgMode))])
 async def voice_operate(
-    body: VoiceOperateRequest, request: Request, scope: TenantScope = Depends(get_tenant_scope)
+    body: VoiceOperateRequest, request: Request, response: Response, scope: TenantScope = Depends(get_tenant_scope)
 ) -> dict:
+    """One operator round (``voice_operator.run_round``): the caller's
+    decisions model picks among the round's own tools first, and the LLM
+    (``voice_operator_model``) answers when it isn't sure. The person's
+    intent about a running computer task is the client's own POST /decide
+    (purpose ``voice_intent``); here the task is context only."""
     if (zdr := await _zdr_state(request, scope)) is not ZdrState.OFF:
         raise _refuse_under_zdr(zdr)
+    bearer = mindshub_credential(request)
+    # The caller's decisions model (their settings' and provider's): it picks
+    # the round's tool first, and runs operate_computer's steps; without one
+    # there's no such tool and the LLM runs every round.
+    access = await tool_router.access_for(scope, bearer=bearer, org_bearer=caller_bearer(request))
+    usable = await _computer_usable(scope, zdr)
+    capabilities = voice_operator.usable_capabilities(body.capabilities, jev=access.target is not None, computer=usable)
+    if not usable:
+        # The frontmost window and its picture are read only with computer
+        # control on (the setting, a registered bridge, the organization's
+        # switch); Anton's own work is still the call's context.
+        body = body.model_copy(update={"screen": None, "frame": None, "messages": [
+            m.model_copy(update={"image": None}) if m.image else m for m in body.messages
+        ]})
     try:
-        return await voice_operator.operate(
-            mindshub_credential(request), body.messages, body.snapshot, body.timezone, body.widgets
+        done = await voice_operator.run_round(
+            bearer, body.messages, body.snapshot, body.timezone, body.widgets,
+            capabilities=capabilities, task_state=body.task_state,
+            decisions=access if access.target is not None else None,
+            memory=voice_memory.VoiceMemory(
+                scope, voice_memory.session_key(body.session_id, body.messages),
+                access if access.target is not None else None, write=voice_operator.lesson_writer(bearer),
+            ),
+            screen=_screen_round(scope, body),
+            installed_apps=voice_apps.clean_installed(body.installed_apps),
         )
     except voice_operator.OperatorError as exc:
-        raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": exc.message}) from exc
+        raise HTTPException(
+            status_code=exc.status, detail={"code": exc.code, "message": exc.message},
+            headers=_round_headers(exc.model, exc.ms) if exc.model else None,
+        ) from exc
+    response.headers.update(_round_headers(done.model, done.ms, done.route))
+    return done.answer
+
+
+
+class VoiceConsultRequest(BaseModel):
+    """The stuck step loop's question (``voice_consult``): its objective,
+    app, last steps and the helper's elements-only ``/observe`` answer;
+    ``help`` adds the window's picture."""
+
+    mode: Literal["plan", "help"]
+    objective: str = Field(min_length=1, max_length=voice_tools.MAX_OBJECTIVE_CHARS)
+    app: str = Field(default="", max_length=200)
+    last_steps: list[str] = Field(default_factory=list, max_length=voice_tools.MAX_STEP_LINES)
+    inputs: list[str] = Field(default_factory=list, max_length=voice_tools.MAX_INPUTS)
+    observe: dict
+    images: list[str] = Field(default_factory=list, max_length=2)
+
+    @field_validator("observe")
+    @classmethod
+    def _observe_within_bounds(cls, value: dict) -> dict:
+        # Elements only: a frame's picture goes in ``images``, never here.
+        if isinstance(value.get("frame"), dict):
+            value = {**value, "frame": {k: v for k, v in value["frame"].items() if k != "jpeg_b64"}}
+        if len(json.dumps(value, default=str)) > 512_000:
+            raise ValueError("observe must be at most 512000 characters of JSON")
+        return value
+
+    @field_validator("images")
+    @classmethod
+    def _images_within_bounds(cls, value: list[str]) -> list[str]:
+        if sum(len(i) for i in value) > 4_000_000:
+            raise ValueError("images must be at most 4000000 characters in all")
+        return value
+
+
+@router.post("/consult", dependencies=[Depends(require(AuthenticatedInOrgMode))])
+async def voice_consult_route(
+    body: VoiceConsultRequest, request: Request, response: Response, scope: TenantScope = Depends(get_tenant_scope)
+) -> dict:
+    """``{id, plan, next, confident, where}`` from the person's own agent
+    model (``voice_consult.consult``); ``next`` is a voice_step tool call
+    over the observed table, or null. Not confident on a timeout (6 s) or
+    a model failure; 400 on an observe answer it can't read; 403 under ZDR."""
+    if (zdr := await _zdr_state(request, scope)) is not ZdrState.OFF:
+        raise _refuse_under_zdr(zdr)
+    if not await _computer_usable(scope, zdr):
+        raise HTTPException(status_code=403, detail={"code": "computer_unavailable", "message": "Computer control is off."})
+    from cowork.services import quick_edit
+
+    try:
+        backend = await quick_edit.resolve_backend(scope)
+    except Exception:
+        logger.warning("voice consult: no model to ask", exc_info=True)
+        return voice_consult.Consulted(error="no_model").as_response()
+    try:
+        done = await voice_consult.consult(
+            scope, mode=body.mode, objective=body.objective, app=body.app, last_steps=body.last_steps,
+            observe=body.observe, inputs=body.inputs, images=body.images if body.mode == "help" else [],
+            llm=backend.llm,
+        )
+    except tool_router.ToolSchemaError as exc:
+        raise HTTPException(status_code=400, detail={"code": "bad_state", "message": str(exc)}) from exc
+    finally:
+        await backend.close()
+    response.headers["X-Consult-Ms"] = str(done.ms)
+    if done.model:
+        response.headers["X-Consult-Model"] = done.model
+    return done.as_response()
+
+
+class VoiceConsultOutcome(BaseModel):
+    """The client's word that a consult's fix worked, or didn't."""
+
+    id: str = Field(min_length=1, max_length=64)
+    worked: bool
+
+
+@router.post(
+    "/consult/outcome", status_code=204, dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))],
+)
+async def voice_consult_outcome(
+    body: VoiceConsultOutcome, request: Request, scope: TenantScope = Depends(get_tenant_scope)
+) -> Response:
+    """A consult whose fix worked is a lesson candidate: the decisions model
+    says save or skip and the LLM words it, in the background
+    (``voice_memory.consider_lesson``). Always 204."""
+    action = voice_consult.outcome_action(scope, body.id)
+    if body.worked and action is not None:
+        bearer = mindshub_credential(request)
+        access = await tool_router.access_for(scope, bearer=bearer, org_bearer=caller_bearer(request))
+        if access.target is not None:
+            voice_memory.learn_from(scope, access, action, voice_operator.lesson_writer(bearer))
+    return Response(status_code=204)

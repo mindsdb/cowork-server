@@ -73,9 +73,9 @@ def test_watcher_matches_path_spellings_that_refer_to_the_same_file(
     opened = []
     check = library_watcher.check_page_file
 
-    def observed_check(*, db_uri, page_id, notify):
+    def observed_check(*, db_uri, page_id, notify, keep_unread):
         opened.append(page_id)
-        return check(db_uri=db_uri, page_id=page_id, notify=notify)
+        return check(db_uri=db_uri, page_id=page_id, notify=notify, keep_unread=keep_unread)
 
     monkeypatch.setattr(library_watcher, "check_page_file", observed_check)
 
@@ -386,9 +386,9 @@ def test_two_folders_that_share_a_key_but_not_a_folder_keep_their_own_events(
     opened = []
     check = library_watcher.check_page_file
 
-    def observed_check(*, db_uri, page_id, notify):
+    def observed_check(*, db_uri, page_id, notify, keep_unread):
         opened.append(page_id)
-        return check(db_uri=db_uri, page_id=page_id, notify=notify)
+        return check(db_uri=db_uri, page_id=page_id, notify=notify, keep_unread=keep_unread)
 
     monkeypatch.setattr(library_watcher, "check_page_file", observed_check)
     (b / "new.md").write_bytes(b"")
@@ -620,9 +620,9 @@ def test_on_macos_a_page_folder_gone_after_the_discovery_is_checked_until_it_ret
     checked = []
     check = library_watcher.check_page_file
 
-    def observed_check(*, db_uri, page_id, notify):
+    def observed_check(*, db_uri, page_id, notify, keep_unread):
         checked.append(page_id)
-        return check(db_uri=db_uri, page_id=page_id, notify=notify)
+        return check(db_uri=db_uri, page_id=page_id, notify=notify, keep_unread=keep_unread)
 
     def discover_then_switch():
         found = discover()

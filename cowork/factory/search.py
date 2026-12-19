@@ -4,7 +4,7 @@ from typing import Annotated, Literal, get_args
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import AwareDatetime, BaseModel, Field
-from sqlalchemy import CTE, String, and_, case, cast, func, or_, select, tuple_
+from sqlalchemy import CTE, and_, case, func, or_, select, tuple_
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session
 
@@ -14,11 +14,11 @@ from cowork.factory.ask_records import NONBLOCKING_ASK_KINDS, AskKind, Harness
 from cowork.factory.library import page_writer_name, project_labels
 from cowork.factory.library_contracts import PageKind
 from cowork.factory.library_listing import listed
+from cowork.factory.library_text_index import contains, page_text_matches
 from cowork.factory.mail import USER_RECIPIENT
 from cowork.factory.measurement_contracts import Effort
 from cowork.factory.models import (
-    AskRow, FactorySessionRow, FactoryWorkItemMember, FactoryWorkItemRow, LibraryPageRow, MailMessage, PageBlobRow,
-    PageVersionRow,
+    AskRow, FactorySessionRow, FactoryWorkItemMember, FactoryWorkItemRow, LibraryPageRow, MailMessage, PageVersionRow,
 )
 from cowork.factory.session_state import SessionState, StateGroup, state_group
 from cowork.factory.snapshot import handoffs_under_way
@@ -26,7 +26,7 @@ from cowork.factory.start_routes import start_owner
 from cowork.factory.work_item_contracts import (
     CLOSED_WORK_ITEM_STATES, SHORT_WORK_ITEM_ID_CHARS, FlowAgent, ItemType, WorkItemState, WorkKind,
 )
-from cowork.factory.write_path import read_transaction
+from cowork.factory.write_path import casefold, read_transaction
 
 # The desktop mirrors the route and these four hit kinds.
 FACTORY_SEARCH_PATH = "/api/v1/search/factory"
@@ -89,11 +89,6 @@ FactorySearchHit = Annotated[WorkItemHit | AgentHit | PageHit | MessageHit, Fiel
 
 class FactorySearchResponse(BaseModel):
     results: list[FactorySearchHit]
-
-
-def _contains(*, field: ColumnElement, needle: str) -> ColumnElement[bool]:
-    # SQLite's instr treats LIKE's wildcard characters as literal search text.
-    return func.instr(func.casefold(func.coalesce(field, "")), needle) > 0
 
 
 _items = FactoryWorkItemRow.__table__.c
@@ -164,7 +159,7 @@ def _work_items(*, session: Session, owner: str, needle: str) -> list[WorkItemHi
         item.flow_step, item.agent_step, item.created_at, item.updated_at, item.snoozed_until,
         needs_you.label("needs_you"), has_agent(agents=active).label("running"),
     ).where(item.owner_user_id == owner, or_(
-        _contains(field=item.title, needle=needle), exact_id,
+        contains(field=item.title, needle=needle), exact_id,
     )).order_by(
         exact_id.desc(), item.updated_at.desc(), item.created_at.desc(), item.id.desc(),
     ).limit(_GROUP_LIMIT)
@@ -185,19 +180,17 @@ def _agents(*, session: Session, owner: str, needle: str) -> list[AgentHit]:
     ).select_from(_sessions.outerjoin(_members, _members.c.session_id == agent.session_id).outerjoin(FactoryWorkItemRow.__table__, _item_link(
         owner=owner, project=agent.project_id, item_id=projection["work_item_id"].as_string(), include_membership=True,
     ))).where(agent.user_id == owner, or_(
-        _contains(field=name, needle=needle), _contains(field=_items.title, needle=needle),
+        contains(field=name, needle=needle), contains(field=_items.title, needle=needle),
         _id_match(item_id=_items.id, needle=needle),
     )).order_by(projection["last_signal_at"].as_string().desc(), agent.session_id).limit(_GROUP_LIMIT)
     return [AgentHit(**row, group=state_group(state=row["state"])) for row in session.execute(query).mappings()]
 
 
-def _pages(*, session: Session, owner: str, needle: str) -> list[PageHit]:
-    """The owner's listed pages whose title or head version's text holds ``needle``. A page with no version
-    yet matches by its title alone."""
+def _pages(*, session: Session, owner: str, q: str) -> list[PageHit]:
+    """The owner's listed pages that match ``q`` by their title or the words of their current text
+    (``page_text_matches``)."""
     page = LibraryPageRow.__table__
     first_version = PageVersionRow.__table__.c
-    head = PageVersionRow.__table__.alias("head")
-    blob = PageBlobRow.__table__
     user_authored = select(first_version.page_id).where(
         first_version.page_id == page.c.page_id, first_version.version == 1,
         first_version.actor["kind"].as_string() == "user", first_version.actor["id"].as_string() == owner,
@@ -208,11 +201,8 @@ def _pages(*, session: Session, owner: str, needle: str) -> list[PageHit]:
         _items.title.label("work_item_title"),
     ).select_from(page.outerjoin(FactoryWorkItemRow.__table__, _item_link(
         owner=owner, project=page.c.project_id, item_id=page.c.work_item_id,
-    )).outerjoin(head, and_(
-        head.c.page_id == page.c.page_id, head.c.version == page.c.head_version,
-    )).outerjoin(blob, blob.c.sha256 == head.c.sha256)).where(
-        page.c.owner_user_id == owner, listed(), page.c.kind.not_in(("note", "resume")),
-        or_(_contains(field=page.c.title, needle=needle), _contains(field=cast(blob.c.body, String), needle=needle)),
+    ))).where(
+        page.c.owner_user_id == owner, listed(), page.c.kind.not_in(("note", "resume")), page_text_matches(q=q),
     ).order_by(page.c.updated_at.desc(), page.c.page_id).limit(_GROUP_LIMIT)
     return [PageHit.model_validate(row) for row in session.execute(query).mappings()]
 
@@ -236,7 +226,7 @@ def _messages(*, session: Session, owner: str, needle: str) -> list[MessageHit]:
     )).outerjoin(_members, _members.c.session_id == sender.c.session_id).outerjoin(FactoryWorkItemRow.__table__, _item_link(
         owner=owner, project=mail.c.project_id, item_id=sender.c.projection["work_item_id"].as_string(), include_membership=True,
     ))).where(
-        mail.c.user_id == owner, _contains(field=mail.c.subject, needle=needle),
+        mail.c.user_id == owner, contains(field=mail.c.subject, needle=needle),
     ).order_by(mail.c.created_at.desc(), mail.c.id).limit(_GROUP_LIMIT)
     return [MessageHit.model_validate(row) for row in session.execute(query).mappings()]
 
@@ -247,14 +237,14 @@ router = APIRouter(dependencies=[Depends(require(LoopbackDesktopOnly)), Depends(
 @router.get(FACTORY_SEARCH_PATH.removeprefix("/api/v1/search"), response_model=FactorySearchResponse)
 def search_factory(*, request: Request, q: str = "") -> FactorySearchResponse:
     owner = start_owner(request=request)
-    needle = q.strip().casefold()
+    needle = casefold(q.strip())
     if not needle:
         return FactorySearchResponse(results=[])
     with read_transaction(db_uri=get_app_settings().database.uri) as session:
         results = [
             *_work_items(session=session, owner=owner, needle=needle),
             *_agents(session=session, owner=owner, needle=needle),
-            *_pages(session=session, owner=owner, needle=needle),
+            *_pages(session=session, owner=owner, q=q),
             *_messages(session=session, owner=owner, needle=needle),
         ]
         names = project_labels(session=session, project_ids={hit.project_id for hit in results if hit.project_id})

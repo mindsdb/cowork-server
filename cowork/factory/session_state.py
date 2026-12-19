@@ -85,7 +85,7 @@ _ENGINE_TASK_END_LINES: dict[str, LineCode] = {"archived": "archived", "deleted"
 #: The ask kinds that hold their agent until answered, so the Agents row shows it needs you. The sub-issues' card,
 #: which opens before Build waits on it, holds nothing (``ask_records.opened_ahead``) until a part's hook or call waits
 #: on it, which its ``ask.returned`` says (``linear_writes._part_ask``).
-WAITING_ASK_KINDS = frozenset({"permission", "question", "plan_review", "sign_off", "reaches_people"})
+WAITING_ASK_KINDS = frozenset({"permission", "question", "plan_review", "sign_off", "reaches_people", "repository_add"})
 #: A harness's permission mode name, such as ``acceptEdits`` or ``read_only``.
 #: Anything else, a redacted or cut value included, leaves the row's mode as it was.
 _PERMISSION_MODE = re.compile(PERMISSION_MODE_PATTERN)

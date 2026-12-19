@@ -13,7 +13,8 @@ class LibraryActionPage(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     page_id: str = Field(min_length=1)
-    head_version: int = Field(ge=1, strict=True)
+    #: The head the window showed: 0 for a page whose text Cowork hasn't read yet.
+    head_version: int = Field(ge=0, strict=True)
 
 
 class LibraryActionRequest(BaseModel):

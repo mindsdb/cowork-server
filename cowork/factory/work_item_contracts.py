@@ -193,6 +193,8 @@ class WorkItem(WorkItemFields):
     created_at: AwareDatetime
     updated_at: AwareDatetime
     closed_reason: Literal["done", "dropped"] | None = None
+    #: The open state a dropped work item left, which its Reopen gives back. None unless the work item is dropped.
+    dropped_from: Literal["draft", "in_progress"] | None = None
     pending_close: Literal["merge", "cleanup"] | None = None
     outcome: Literal["open", "accepted", "abandoned", "merged", "combined"] = "open"
     finished_at: AwareDatetime | None = None
@@ -207,6 +209,9 @@ class WorkItem(WorkItemFields):
 Depth = Literal["lean", "thorough"]
 #: The most characters a suggestion's reason keeps, one sentence.
 SUGGESTION_REASON_MAX_CHARS = 300
+#: What the coordinator read to pick a work item's repositories: the ticket, the user's Start text or the project's
+#: Context. Mirrored in cowork's src/shared/factory-contract.ts as REPOSITORIES_FROM.
+RepositoriesFrom = Literal["ticket", "start_text", "context"]
 
 
 class CoordinatorSuggestion(WorkItemFields):
@@ -223,6 +228,12 @@ class CoordinatorSuggestion(WorkItemFields):
     reason: str
     #: The coordinator's name, as Agents shows it, such as ``coord-auth``.
     coordinator_name: str
+    #: The resource ids of the repositories the coordinator picked, in its order; None where it picked none. The
+    #: sidecar sets them as the work item's repositories while the user hasn't changed them
+    #: (``coordinator_suggestions.store_suggestion``).
+    repositories: list[str] | None = None
+    #: What the pick came from; None with no pick.
+    repositories_from: RepositoriesFrom | None = None
     stored_at: AwareDatetime
 
 

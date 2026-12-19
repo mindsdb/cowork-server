@@ -16,8 +16,8 @@ from cowork.factory.ask_broker import (
     finish_in_transaction, pending_start_draft, record_opening_in_transaction, reopen_launch_ask,
 )
 from cowork.factory.ask_records import (
-    CODEX_HARNESSES, Ask, Handoff, Harness, NextStagePick, Proposal, ProposedPart, SentBack, SignOffThen, SuggestedPicks,
-    ask_from_row, proposal_of,
+    CODEX_HARNESSES, Ask, Handoff, Harness, NextStagePick, Proposal, ProposedPart, SentBack, SignOffGoesOn, SignOffThen,
+    SuggestedPicks, ask_from_row, proposal_of,
 )
 from cowork.factory.contract import (
     DRAFT_PR_TOOL, FINAL_HANDOFF_WITHDRAWAL, LINEAR_CREATE_TOOL, START_DRAFT_MAX_CHARS, ClaudeStartEffort, CodexEffort, LaunchFailedReason,
@@ -47,10 +47,13 @@ from cowork.factory.session_state import SessionProjection
 from cowork.factory.starter_skills import approval_instruction, review_facts_instruction, skills_instruction
 from cowork.factory.suggested_picks import SuggestionRefused, runs_on_mindshub, suggested_pick
 from cowork.factory.work_item_contracts import (
-    CODE_FIRST_AGENTS, FLOW_AGENT_LABELS, PR_FIX, WRITERS, CloseHandoff, FlowAgent, WorkItem, WorkKind, short_work_item_id,
+    CODE_FIRST_AGENTS, FLOW_AGENT_LABELS, PR_FIX, WRITERS, CloseHandoff, FlowAgent, RepositorySelection, WorkItem,
+    WorkItemPatch, WorkKind, short_work_item_id,
 )
+from cowork.factory.work_item_repositories import UnknownRepositoryName, resources_by_name
 from cowork.factory.work_items import (
-    WorkItemNotFound, WorkKindFixed, get_work_item_in_transaction, report_agent_step, set_agent_kind_pick,
+    RepositoriesFixed, WorkItemNotFound, WorkKindFixed, get_work_item_in_transaction, patch_work_item_in_transaction,
+    report_agent_step, set_agent_kind_pick,
 )
 from cowork.factory.work_settings import work_settings_in_transaction
 from cowork.factory.write_path import read_transaction, startup_sessions, write_transaction
@@ -89,6 +92,9 @@ class StepDoneInput(BaseModel):
     recommended_model: ModelId | None = None
     recommended_effort: ClaudeStartEffort | CodexEffort | None = None
     recommended_ultracode: bool | None = None
+    #: The repositories Start work's plan names that the work item lacks, by name or owner/name, sent with its
+    #: sign-off. ``_take_repositories`` adds them, so Build and every later agent get folders there too.
+    repositories: list[str] | None = Field(default=None, min_length=1, max_length=24)
 
     @field_validator("findings", mode="before")
     @classmethod
@@ -408,12 +414,17 @@ def outstanding_handoff(*, session: Session, item: WorkItem, subject_session_id:
 
 
 def close_after_sign_off(*, session: Session, item: WorkItem, subject: str, signed: AskRow) -> CloseHandoff | None:
-    """The forward offer that can close the signed work, either on its open ask or on the page after Not now."""
+    """The forward offer that can close the signed work, either on its open ask or on the page after Not now, or at
+    once after the person's Stop here."""
     if item.work_kind is None or item.flow_step is None or item.flow_step not in flow_agents(item.work_kind):
         return None
     successor = following_agent(work_kind=item.work_kind, flow_agent=item.flow_step)
     if successor is None:
         return None
+    if signed.decision == "stop_here":
+        # Stop here opened no next agent's ask and sent the agent no line (``handoff_answers``), so nothing holds the
+        # hand-off. The person chose to stop, so the close is offered whatever the signed agent's turn.
+        return CloseHandoff(session_id=subject, sign_off_seq=signed.opened_seq, next_agent=successor, handoff_seq=None)
     held = outstanding_handoff(session=session, item=item, subject_session_id=subject)
     # A declined forward offer leaves Start on the page. A consumed, withdrawn or replaced one cannot grant Close.
     offer = held or session.exec(_subject_asks(item=item, subject_session_id=subject).where(
@@ -696,6 +707,9 @@ def _open(
         item.owner_user_id, item.project_id, item.id, item.flow_step,
     ):
         raise HandoffError("wrong_agent")
+    if kind == "next" and redo_of is None:
+        # Every forward hand-off opens here: the agent's own ``step_done``, the page's Start and an ended card's Start.
+        _refuse_after_stop_here(session=session, item=item, subject_session_id=subject_session_id)
     # A hand-off often leaves its agent idle and never ended, so mark its MindsHub total due.
     mark_read_due(session=session, session_id=subject_session_id)
     opening = proposal = None
@@ -724,8 +738,7 @@ def _open(
                                 draft=summary if kind == "sign_off" else "",
                             ),
                             suggested=kept, sent_back=sent_back_mark,
-                            then=sign_off_then(session=session, item=item, flow_agent=item.flow_step,
-                                               harness=launch.harness, launch=launch,
+                            then=sign_off_then(session=session, item=item, flow_agent=item.flow_step, launch=launch,
                                                suggested=kept) if kind == "sign_off" else None),
         ),
     )
@@ -776,7 +789,7 @@ def sign_off_successor(*, item: WorkItem, flow_agent: FlowAgent, harness: Harnes
     return following_agent(work_kind=item.work_kind, flow_agent=flow_agent)
 
 
-def offers_linear_ticket(*, session: Session, item: WorkItem, harness: Harness | None) -> bool:
+def _offers_linear_ticket(*, session: Session, item: WorkItem, harness: Harness | None) -> bool:
     """Whether Plan's draft Sign off leaves a Linear ticket due: the Plan has the tool that creates it, and the work
     item can take the ticket now (``takes_linear_ticket``)."""
     from cowork.factory.mcp_tools import TOOLS
@@ -795,31 +808,77 @@ def send_back_target(*, item: WorkItem, flow_agent: FlowAgent) -> FlowAgent | No
 
 
 def sign_off_then(
-    *, session: Session, item: WorkItem, flow_agent: FlowAgent, harness: Harness | None,
-    launch: FactoryEventRow | None = None, suggested: SuggestedPicks | None = None,
+    *, session: Session, item: WorkItem, flow_agent: FlowAgent, launch: FactoryEventRow,
+    suggested: SuggestedPicks | None,
 ) -> SignOffThen | None:
-    """What a sign-off of ``flow_agent`` leads to now (``SignOffThen``), by the rules its answer follows
-    (``handoff_answers``). None while the work item has no kind, since no agent follows Plan yet. With the
-    signed-off agent's ``launch``, a next agent's ``next_pick`` is the pick the opened ask would propose: the
-    hand-off's opening with ``suggested`` laid over it, as ``_open`` lays it."""
+    """What a sign-off of ``flow_agent`` leads to now (``SignOffThen``): the one rule that names the sign-off's
+    buttons and that its answer acts on (``handoff_answers``). ``launch`` is the signed-off agent's newest launch,
+    whose harness decides what its Sign off leaves due, and ``suggested`` is the suggestion the sign-off keeps. A
+    next agent's ``next_pick`` is the pick its opened ask would propose: the hand-off's opening with ``suggested``
+    laid over it, as ``_open`` lays it.
+
+    None while the work item has no kind, since no agent follows Plan yet. None too where the agent's own work goes
+    on and only Cowork's line would carry it there, on a harness Cowork has no sender for
+    (``sign_off_line.LINE_HARNESSES``), such as an Anton Review's: its click sends nothing, so the window keeps Sign
+    off's own name rather than name a step the click doesn't start."""
+    from cowork.factory.sign_off_line import LINE_HARNESSES
+
     if item.work_kind is None:
         return None
     send_back_to = send_back_target(item=item, flow_agent=flow_agent)
-    if flow_agent == "start_work" and offers_linear_ticket(session=session, item=item, harness=harness):
+    if flow_agent == "start_work" and _offers_linear_ticket(session=session, item=item, harness=launch.harness):
+        # Plan's ticket has a line on every harness, an Anton Plan's by its own sender (``anton_ticket_line``).
         return SignOffThen(goes_on="linear_ticket", send_back_to=send_back_to)
-    if _offers_draft_pr(item=item, flow_agent=flow_agent, harness=harness):
-        return SignOffThen(goes_on="draft_pr", send_back_to=send_back_to)
-    next_agent = following_agent(work_kind=item.work_kind, flow_agent=flow_agent)
-    if next_agent is None:
-        return SignOffThen(goes_on="own_work", send_back_to=send_back_to)
-    next_pick = None
-    if launch is not None:
-        opening = _handoff_opening(session=session, item=item)
-        suggestion = _suggestion(session=session, launch=launch, flow_agent=flow_agent, opening=opening,
-                                 suggested=suggested, signed_off=True)
-        pick = suggestion.pick if suggestion else opening.prefill
-        next_pick = NextStagePick.model_validate(pick.model_dump(include=set(NextStagePick.model_fields)))
-    return SignOffThen(next_agent=next_agent, send_back_to=send_back_to, next_pick=next_pick)
+    goes_on: SignOffGoesOn = "draft_pr"
+    if not _offers_draft_pr(item=item, flow_agent=flow_agent, harness=launch.harness):
+        next_agent = following_agent(work_kind=item.work_kind, flow_agent=flow_agent)
+        if next_agent is not None:
+            opening = _handoff_opening(session=session, item=item)
+            suggestion = _suggestion(session=session, launch=launch, flow_agent=flow_agent, opening=opening,
+                                     suggested=suggested, signed_off=True)
+            pick = suggestion.pick if suggestion else opening.prefill
+            next_pick = NextStagePick.model_validate(pick.model_dump(include=set(NextStagePick.model_fields)))
+            return SignOffThen(next_agent=next_agent, send_back_to=send_back_to, next_pick=next_pick)
+        goes_on = "own_work"
+    if launch.harness not in LINE_HARNESSES:
+        return None
+    return SignOffThen(goes_on=goes_on, send_back_to=send_back_to)
+
+
+#: The agents whose sign-off takes Stop here (``handoff_answers``) on a work item whose kind has an agent after them:
+#: it signs the agent off, opens no next agent's ask, and offers the work item's close at once
+#: (``close_after_sign_off``). Mirrored in cowork's ``STOP_HERE_AGENTS`` in
+#: ``src/renderer/cowork/factory/asks/SignOffControls.tsx``.
+STOP_HERE_AGENTS: frozenset[FlowAgent] = frozenset({"start_work", "build", "debug"})
+
+#: What an agent's hand-off after the person's Stop here tells it (``_refuse_after_stop_here``).
+STOPPED_HERE_HINT = ("The person chose Stop here on your sign-off: they are closing the work item at this hand-off, so "
+                     "no agent follows yours. Don't hand off. End your turn.")
+
+
+def _refuse_after_stop_here(*, session: Session, item: WorkItem, subject_session_id: str) -> None:
+    """Refuse a forward hand-off from the subject once the person answered its newest sign-off with Stop here. Stop
+    here opens no next agent and sends the agent no line (``handoff_answers``), but an agent still in its turn could
+    hand off by itself, and the ask that opened would let Auto or a window start the next agent before the close
+    lands. The refusal reads ``not_open``, as a hand-off on a closed work item does, since the person is closing this
+    one. A later sign-off of the agent, as one the person opens from the work item's page, lifts it."""
+    signed = latest_sign_off(session=session, item=item, subject_session_id=subject_session_id)
+    if signed is not None and signed.state == "answered" and signed.decision == "stop_here":
+        raise HandoffError("not_open", hint=STOPPED_HERE_HINT)
+
+#: Why a sign-off opened again at its answer: what its answers lead to changed after it opened (``reopen_sign_off``).
+#: The window reads it as a reopen whose reason it names nowhere.
+SIGN_OFF_THEN_CHANGED = "sign_off_then_changed"
+
+
+def reopen_sign_off(*, session: Session, row: AskRow, then: SignOffThen | None) -> None:
+    """Open the sign-off ``row`` again with ``then``, what its answers lead to now, in the caller's write. The work
+    item changed after the sign-off opened, such as its kind, its Project's Linear team or the person's "Suggest each
+    agent's picks", so its buttons named what a click no longer does. It opens under a new ``opened_seq``, as a
+    next-agent ask does when its work item changes (``ask_broker.reopen_launch_ask``), so the window draws the new
+    buttons, and only a click on them answers it."""
+    row.handoff = Handoff.model_validate(row.handoff).model_copy(update={"then": then}).model_dump(mode="json")
+    reopen_launch_ask(session=session, row=row, reason=SIGN_OFF_THEN_CHANGED)
 
 
 def _check_sign_off(*, item: WorkItem) -> None:
@@ -1110,6 +1169,41 @@ def _take_kind_pick(*, session: Session, item: WorkItem, args: StepDoneInput) ->
     return set_agent_kind_pick(session=session, item=item, work_kind=args.work_kind)
 
 
+def _take_repositories(*, session: Session, item: WorkItem, args: StepDoneInput) -> WorkItem:
+    """Add the repositories Start work's plan names, sent with its sign-off, to the work item's, after its own, and
+    return the work item as the rest of the call reads it. Names the work item already has change nothing. The list
+    is fixed once the work item's branch exists, as for the person's own change (``work_items.RepositoriesFixed``)."""
+    if args.repositories is None:
+        return item
+    if args.agent_step != "sign_off" or args.summary is None or item.flow_step != "start_work":
+        raise HandoffError("invalid_argument", hint=(
+            "Send repositories only with the Plan agent's sign-off. To work in another repository later, ask for it"
+            " with repository_add."
+        ))
+    try:
+        named = resources_by_name(session=session, project_id=item.project_id, names=args.repositories)
+    except UnknownRepositoryName as unknown:
+        raise HandoffError("invalid_argument", hint=str(unknown)) from None
+    held = {repository.resource_id for repository in item.repositories}
+    added = [resource for resource in named if resource.id not in held]
+    if not added:
+        return item
+    selection = [
+        RepositorySelection(resource_id=repository.resource_id, base_branch=repository.base_branch)
+        for repository in item.repositories
+    ] + [RepositorySelection(resource_id=resource.id) for resource in added]
+    try:
+        return patch_work_item_in_transaction(
+            session=session, owner_user_id=item.owner_user_id, work_item_id=item.id,
+            patch=WorkItemPatch(repositories=selection),
+        )
+    except RepositoriesFixed:
+        raise HandoffError("invalid_argument", hint=(
+            "The work item's repositories are fixed now. Sign off without repositories, and ask for another"
+            " repository with repository_add when an agent needs it."
+        )) from None
+
+
 def _submit(
     *, session: Session, item: WorkItem, session_id: str, launch_name: str, scope: SessionScope, args: StepDoneInput,
 ) -> tuple[dict, Literal["event", "refresh"] | None]:
@@ -1126,6 +1220,7 @@ def _submit(
             "your sign-off or your hand-off: they suggest the next agent's picks."
         ))
     item = _take_kind_pick(session=session, item=item, args=args)
+    item = _take_repositories(session=session, item=item, args=args)
     if args.next and args.agent_step is None and args.next == following_agent(work_kind=item.work_kind, flow_agent=item.flow_step):
         _require_start_draft(session=session, item=item, subject_session_id=session_id)
     sign_off_digest = None
@@ -1222,14 +1317,19 @@ def _submit(
             )})
             if sign_off_digest:
                 handoff = handoff.model_copy(update={"report_digest": sign_off_digest})
-            kept = None
-            if kind == "sign_off" and suggested is not None:
+            if kind == "sign_off":
                 subject = last_launch_state_in_transaction(session=session, session_id=session_id)
                 assert subject is not None
                 kept = _sign_off_suggestion(session=session, item=item, launch=subject[0], suggested=suggested)
-            if kept is not None:
-                # The sign-off the person opened from the window keeps the suggestion its report arrives with.
-                handoff = handoff.model_copy(update={"suggested": kept})
+                if kept is not None:
+                    # The sign-off the person opened from the window keeps the suggestion its report arrives with.
+                    handoff = handoff.model_copy(update={"suggested": kept})
+                # The report can bring Plan's kind and the agent's suggestion, so what the sign-off leads to is read
+                # again from them and the work item as it stands, as ``_open`` reads it.
+                handoff = handoff.model_copy(update={"then": sign_off_then(
+                    session=session, item=item, flow_agent=item.flow_step, launch=subject[0],
+                    suggested=handoff.suggested,
+                )})
             existing.handoff = handoff.model_dump(mode="json")
             _notify_handoff(session=session, item=item, launch_name=launch_name, kind=kind, next_agent=target)
             if kind == "final":
@@ -1444,15 +1544,15 @@ class SignedDraft(BaseModel):
 
 
 def signed_draft_in_transaction(*, session: Session, item: WorkItem, excluding: str | None = None) -> SignedDraft | None:
-    """The draft of the work item's newest Start work sign-off that the person signed off, leaving out the ask
-    ``excluding`` names, in the caller's transaction, or None before any Sign off. Each such sign-off holds a draft,
-    since Sign off refuses one with none (``draft_required``), and its Sign off added that draft to the description
-    (``handoff_answers``)."""
+    """The draft of the work item's newest Start work sign-off that the person signed off, with Sign off or Stop here,
+    leaving out the ask ``excluding`` names, in the caller's transaction, or None before any. Each such sign-off holds
+    a draft, since both answers refuse one with none (``draft_required``), and the answer added that draft to the
+    description (``handoff_answers``)."""
     query = select(AskRow).where(
         AskRow.user_id == item.owner_user_id, AskRow.project_id == item.project_id,
         AskRow.work_item_id == item.id, AskRow.kind == "sign_off",
         col(AskRow.handoff)["flow_agent"].as_string() == "start_work",
-        AskRow.state == "answered", AskRow.decision == "sign_off", AskRow.summary != "",
+        AskRow.state == "answered", col(AskRow.decision).in_(("sign_off", "stop_here")), AskRow.summary != "",
     )
     if excluding is not None:
         query = query.where(AskRow.ask_id != excluding)

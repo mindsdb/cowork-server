@@ -541,12 +541,16 @@ async def test_a_page_deleted_between_the_list_and_its_read_is_left_out(shared, 
 
 @pytest.fixture
 def search_notes(shared, tmp_path):
-    """A project's own notes: a page that decides how a search command behaves, beside its other pages."""
+    """A project's own notes: a page that decides how a search command behaves, beside its other pages. Each
+    listed page was opened once, so its title is its file's first heading."""
     shared.folder(path=tmp_path / "notes", files={
         "README.md": "# Notes\n", "design/search.md": "# How search works\n",
         "design/export.md": "# How export works\n", "log.md": "# Log\n", "logbook.md": "# Logbook\n",
     })
-    return shared.pages()
+    pages = shared.pages()
+    for path in ("design/search.md", "design/export.md", "logbook.md"):
+        library.get_page(db_uri=shared.db_uri, owner_user_id=OWNER, page_id=pages[path])
+    return pages
 
 
 @pytest.mark.parametrize(("address", "nearest"), [

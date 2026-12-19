@@ -65,6 +65,7 @@ from cowork.factory.library import (
 )
 from cowork.factory.library_contracts import path_key
 from cowork.factory.library_folder import walk_skips_folder
+from cowork.factory.library_text_index import kick_text_index
 from cowork.factory.models import LibraryPageRow, LibraryTraySendRow, MemorySlotVersion, PageBlobRow, PageVersionRow
 from cowork.factory.write_path import startup_sessions, write_transaction
 
@@ -1479,7 +1480,11 @@ def remove_dropped_store_file(*, dropped: DroppedTemplate) -> None:
 def _delete_rows(*, session: Session, page: LibraryPageRow, digests: frozenset[str]) -> None:
     """Delete the page's versions, its row and each of its blobs, of
     ``digests``, that no other version and no memory slot version names, in
-    the caller's write."""
+    the caller's write. The page's row in the word index goes with its row
+    (``LibraryPageTextRow``), and its words stay in the index's pages until
+    a merge rewrites them, so this asks the index's worker for an
+    ``optimize`` (``kick_text_index``). The optimize's write waits for the
+    writer this write holds, so it runs once this write ends."""
     from cowork.factory.tray_reopen import withdraw_reopen
 
     for send in session.exec(select(LibraryTraySendRow).where(
@@ -1496,3 +1501,4 @@ def _delete_rows(*, session: Session, page: LibraryPageRow, digests: frozenset[s
     session.exec(delete(PageBlobRow).where(
         col(PageBlobRow.sha256).in_(digests), col(PageBlobRow.sha256).not_in(page_refs.union_all(memory_refs)),
     ))
+    kick_text_index(db_uri=str(session.get_bind().url), optimize=True)

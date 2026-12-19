@@ -376,10 +376,9 @@ class AskRow(FactoryModel, table=True):
     # Private binding and approved text; the event contains only the proposed public card.
     linear_binding: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     draft_pr: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
-    #: Review's GitHub write that a ``reaches_people`` ask shows (``review_write_contracts.ReviewWriteCard``), and its
-    #: private binding (``ReviewBinding``), which no event carries. NULL on every other ask.
-    review_write: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
-    review_binding: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    #: A running agent's ask to add one of the Project's repositories to its work item
+    #: (``cowork.factory.repository_asks``), on an ask of kind ``repository_add``.
+    repository_add: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     #: A ``kept_ask`` card's ``ask_records.KeptAsk``; NULL on every other ask.
     kept: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     #: The id of the ask a ``kept_ask`` card copies, the same value as ``kept["kept_from"]``; NULL on every other ask.
@@ -774,6 +773,10 @@ class FactoryCoordinatorSuggestionRow(FactoryModel, table=True):
     model: str | None = None
     depth: str | None = None
     reason: str
+    #: The resource ids of the repositories the coordinator picked for the work item, in its order; None for no pick.
+    repositories: list[str] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    #: What the pick came from (``RepositoriesFrom``); None with no pick.
+    repositories_from: str | None = None
     #: The coordinator session that stored it.
     session_id: str
     stored_at: datetime = Field(sa_type=UTCDateTime)
@@ -1482,6 +1485,22 @@ class LibraryPageRow(FactoryModel, table=True):
     #: The hidden file's path in ``set_aside_root``, ``/``-separated, ending
     #: in the hidden name; None with ``set_aside_root``.
     set_aside_path: str | None = None
+    #: The page file's stamp, the watcher's ``FileStamp``
+    #: (``cowork.factory.watch_inventory``), field by field: for a page whose
+    #: text Cowork has read, the file as it was when a read proved it holds
+    #: the head, byte for byte; for a page whose text Cowork hasn't read yet
+    #: (``head_version`` 0), the file as its listing or the watcher last saw
+    #: it. All seven are None while no stamp is kept, as after each new head.
+    #: Only ``cowork.factory.library.store_file_stamp`` writes them. The
+    #: device and inode are text, since a volume may number either past what
+    #: a signed 64-bit column holds.
+    file_device: str | None = None
+    file_inode: str | None = None
+    file_links: int | None = None
+    file_mode: int | None = None
+    file_size: int | None = Field(default=None, sa_type=sa.BigInteger)  # type: ignore[call-overload]
+    file_mtime_ns: int | None = Field(default=None, sa_type=sa.BigInteger)  # type: ignore[call-overload]
+    file_ctime_ns: int | None = Field(default=None, sa_type=sa.BigInteger)  # type: ignore[call-overload]
 
 
 class LibraryUnlistedFile(FactoryModel, table=True):
@@ -1582,6 +1601,39 @@ class PageVersionRow(FactoryModel, table=True):
     #: with one holds the person's own word on its text
     #: (``outside_edit_in_own_folder``).
     save_id: str | None = None
+
+
+#: The FTS5 table that holds the words of each page ``LibraryPageTextRow``
+#: indexes, under the row's ``id`` as its rowid: contentless, so it keeps no
+#: copy of the text, tokenized by ``unicode61`` with diacritics folded. Its
+#: revision makes it, and a trigger that deletes a row's words when the row
+#: goes, by hand, since no model holds a virtual table.
+LIBRARY_TEXT_INDEX_TABLE = "library_page_text_index"
+
+#: The word index and the shadow tables FTS5 keeps beside it, which the
+#: app's Alembic autogenerate leaves alone (``cowork.factory.autogenerate``).
+#: A contentless table has no ``_content`` table; it is named in case a
+#: later revision gives it one.
+LIBRARY_TEXT_INDEX_TABLES = frozenset({
+    LIBRARY_TEXT_INDEX_TABLE,
+    *(f"{LIBRARY_TEXT_INDEX_TABLE}_{shadow}" for shadow in ("data", "idx", "docsize", "config", "content")),
+})
+
+
+class LibraryPageTextRow(FactoryModel, table=True):
+    """A page whose current text the word index holds: its head version's,
+    or, for a page whose text Cowork hasn't read yet (``head_version`` 0),
+    its file's as the stamp the page keeps names it. Each new head replaces
+    the row, and a new stamp on an unread page deletes it, so the
+    background pass (``cowork.factory.library_text_index``) indexes the file
+    again. The words go with the row, by the revision's trigger, and the row
+    goes with its page."""
+
+    __tablename__ = "library_page_texts"
+
+    #: The rowid of the page's words in ``LIBRARY_TEXT_INDEX_TABLE``.
+    id: int | None = Field(default=None, primary_key=True)
+    page_id: str = Field(foreign_key="library_pages.page_id", unique=True, ondelete="CASCADE")
 
 
 class LibraryTrayNoteRow(FactoryModel, table=True):
