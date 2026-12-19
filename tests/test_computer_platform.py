@@ -254,3 +254,9 @@ def test_a_macs_purpose_words_pick_as_before():
     installed = ["Finder", "System Settings", "Notes", "Safari", "Calculator"]
     assert voice_apps.candidates("open a folder", installed)[0] == "Finder"
     assert voice_apps.candidates("turn bluetooth off", installed)[0] == "System Settings"
+
+
+@pytest.mark.parametrize("value", [None, "", "darwin", "win32", "linux", "Win32", "DARWIN", "x" * 32])
+def test_normalize_only_ever_answers_darwin_or_win32(value):
+    assert computer_platform.normalize(value) in {"darwin", "win32"}
+    assert computer_platform.normalize(value) == ("win32" if value == "win32" else "darwin")

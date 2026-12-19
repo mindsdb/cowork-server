@@ -45,6 +45,7 @@ from pydantic import BaseModel
 
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.settings.runtime_credential import LocalComputerBridge, get_computer_bridge
+from cowork.services import computer_platform
 from cowork.services.mindshub_teams import ZdrState
 
 if TYPE_CHECKING:
@@ -324,9 +325,9 @@ def desktop_computer_config(
 ) -> Any | None:
     """An in-process turn's computer: the bridge the desktop app registered,
     as anton's ``ComputerConfig(url, key, version)``, with the decisions
-    model (``computer_decisions``) and the person's "Ask before" switches
-    (*user_settings*' ``computer_ask_before_*``) where the config takes
-    them. The key goes
+    model (``computer_decisions``), the person's "Ask before" switches
+    (*user_settings*' ``computer_ask_before_*``) and the helper's platform
+    (``darwin`` or ``win32``, ENG-5822) where the config takes them. The key goes
     as the SecretStr anton's config holds it as, so its repr stays masked.
     ``confirmations`` stays anton's default (on). None when the
     app registered none or anton has no computer tool. A config anton
@@ -341,6 +342,10 @@ def desktop_computer_config(
         return config_cls(
             url=bridge.url, key=bridge.key, version=bridge.version,
             **_decisions_kwargs(config_cls, decisions), **_ask_before_kwargs(config_cls, user_settings),
+            # The helper's computer (ENG-5822), for a config that declares it:
+            # an older anton refuses a field it doesn't know.
+            **({"platform": computer_platform.normalize(bridge.platform)}
+               if "platform" in (getattr(config_cls, "model_fields", None) or {}) else {}),
         )
     except Exception as exc:
         logger.warning(

@@ -17,6 +17,7 @@ import sys
 import types
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal
 
 import pytest
 from fastapi import FastAPI
@@ -667,6 +668,27 @@ def test_an_older_config_without_decisions_still_gets_the_bridge(anton_without_d
     runtime_credential.set_computer_bridge(BRIDGE)
     config = _turn_config(_settings(computer_control_enabled=True))
     assert config == anton_without_decisions(url=REGISTRATION["url"], key=KEY, version=1)
+
+
+class _PlatformComputerConfig(_AntonComputerConfig):
+    """anton's ``ComputerConfig`` with ``platform`` (mindsdb/anton#1000)."""
+
+    platform: Literal["darwin", "win32"] | None = None
+
+
+@pytest.mark.parametrize(("registered", "platform"), [("win32", "win32"), ("darwin", "darwin"), ("", "darwin")])
+def test_the_helpers_platform_reaches_a_config_that_takes_it(monkeypatch, registered, platform):
+    """ENG-5822: anton learns which computer it drives; normalize only ever says darwin or win32."""
+    _install_anton_computer(monkeypatch, _PlatformComputerConfig)
+    config = svc.desktop_computer_config(BRIDGE.model_copy(update={"platform": registered}))
+    assert isinstance(config, _PlatformComputerConfig) and config.platform == platform
+
+
+def test_a_config_without_platform_is_given_none(anton_has_computer):
+    """An older anton's config refuses unknown fields: platform isn't passed to it."""
+    assert "platform" not in anton_has_computer.model_fields
+    config = svc.desktop_computer_config(BRIDGE.model_copy(update={"platform": "win32"}))
+    assert config is not None and config.url == REGISTRATION["url"]
 
 
 def _turn_config(user, *, channel_context=None, zdr=ZdrState.OFF):
