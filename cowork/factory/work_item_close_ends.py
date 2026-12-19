@@ -5,7 +5,8 @@ Claude Code or Codex whose process still ran, with its launch (``ends``). Deskto
 due in each Stop batch (``stop_commands.StopBatch.ending_agents``) and ends each one through End agent's path, which
 stores ``session.ended`` with ``events.CLOSE_END_REASON`` (``session_end.end_session``).
 
-Nothing ends while the close's Undo toast shows (``CLOSE_UNDO_GRACE``). After it, an agent is due:
+Nothing ends while the close's Undo toast shows (``undo_toast_ends``), and a close that shows no toast, such as a
+merge check's, holds nothing for one. After the toast, an agent is due:
 
 - once it is Stopped, Interrupted or Failed, when it was so at the close, or when the close asked it to stop;
 - once it stops, or ``CLOSE_NOTE_WAIT`` after the close without its note, when the close asked it to stop or it
@@ -18,7 +19,8 @@ Nothing ends while the close's Undo toast shows (``CLOSE_UNDO_GRACE``). After it
 A relaunch since the close, such as a Library note's reopen of the writer, is a new launch the close never ends, and
 Undo reopens the item, which drops the receipt. Engine and Anton agents run no process of their own. The close of an
 answered Answer ends the ones it counted done with their step at once, through End's path (``processless_ends``), since
-that close shows no Undo toast and keeps no process alive. Any other close ends none of them.
+that close shows no Undo toast and keeps no process alive, and desktop main ends a hosted one at once. Any other close
+ends none of them.
 """
 
 from datetime import datetime, timedelta
@@ -29,16 +31,31 @@ from sqlalchemy import func
 from sqlmodel import Session, col, select
 
 from cowork.factory.contract import HOSTED_HARNESSES
+from cowork.factory.lifecycle_receipt import LifecycleReceipt, read_receipt, stored_receipt
 from cowork.factory.models import FactoryHostedTab, FactorySessionRow, FactoryWorkItemRow
 from cowork.factory.session_state import SessionProjection
 
-#: How long the close's Undo toast shows: cowork's WorkItemLifecycleHost.tsx gives it ``timeout: 10000``.
-CLOSE_UNDO_GRACE = timedelta(seconds=10)
+#: How long after a close its Undo keeps the work item's folders and agents. The close answers that time as
+#: ``undo_until`` (``LifecycleResult``), and ``showUndo`` in cowork's
+#: src/renderer/cowork/factory/inbox/WorkItemLifecycleHost.tsx closes the Undo toast a second before it, so an Undo
+#: the toast offers always finds every folder.
+CLOSE_UNDO_GRACE = timedelta(seconds=15)
 #: How long after the close an agent the close asked to stop gets to write its note before it ends without one.
 CLOSE_NOTE_WAIT = timedelta(seconds=45)
 #: The states in which an agent's turn is over while its process may still run.
 _ENDED_TURN_STATES = frozenset({"stopped", "interrupted", "failed"})
 _CLOSED_STATES = ("done", "dropped")
+
+
+def undo_toast_ends(*, receipt: LifecycleReceipt, undo_token: str | None) -> datetime | None:
+    """When the Undo toast of the close that wrote ``receipt`` ends: ``CLOSE_UNDO_GRACE`` after its ``closed_at``. The
+    background removal keeps the close's folders until then (``work_item_lifecycle.follow_pending_cleanup``), a hosted
+    agent's end waits for it, and the close answers it as ``undo_until``. None when that close shows no toast: a close
+    with no ``undo_token``, such as a merge check's close, a close from a pending prompt or the close of an answered
+    Answer; a cleanup-only retry, whose receipt keeps its ``cleanup``; and a receipt with no ``closed_at``."""
+    if undo_token is None or receipt.closed_at is None or receipt.cleanup is not None:
+        return None
+    return receipt.closed_at + CLOSE_UNDO_GRACE
 
 
 class ClosingAgent(BaseModel):
@@ -78,28 +95,27 @@ def close_ends(*, session: Session, owner: str, project_id: str, session_ids: li
 def _owed(*, session: Session, item: FactoryWorkItemRow, session_id: str, launch_seq: int) -> OwedEnd | None:
     """The end the close of ``item`` owes ``session_id``'s launch ``launch_seq``, or None when it owes none: the
     agent ended, relaunched or left the item, or Undo reopened the item."""
-    receipt = item.lifecycle_receipt or {}
-    closed_at = receipt.get("closed_at")
+    receipt = read_receipt(stored=item.lifecycle_receipt)
     record = session.get(FactorySessionRow, session_id)
-    if item.state not in _CLOSED_STATES or closed_at is None or record is None:
+    if item.state not in _CLOSED_STATES or receipt.closed_at is None or record is None:
         return None
     row = SessionProjection.model_validate(record.projection)
     if row.launch_seq != launch_seq:
         return None
-    closed = datetime.fromisoformat(closed_at)
+    closed = receipt.closed_at
     agent = ClosingAgent(session_id=session_id, work_item_id=item.id, launch_seq=launch_seq)
-    finished = receipt.get("finished", {}).get(session_id) == launch_seq and row.state == "idle"
+    finished = receipt.finished.get(session_id) == launch_seq and row.state == "idle"
     if row.harness not in HOSTED_HARNESSES:
         return OwedEnd(agent=agent, due_at=closed) if finished else None
     tab = session.get(FactoryHostedTab, session_id)
-    if receipt.get("ends", {}).get(session_id) != launch_seq or tab is None or tab.closed_at is not None:
+    if (receipt.ends or {}).get(session_id) != launch_seq or tab is None or tab.closed_at is not None:
         # The agent ended, or its process exited alone and the agent keeps its Resume.
         return None
-    after_toast = closed + CLOSE_UNDO_GRACE
-    running_at_close = session_id in receipt.get("launches", {})
-    requested = receipt.get("requested_stops", {}).get(session_id)
-    asked_to_stop = requested is not None and requested["launch_seq"] == launch_seq
-    capability = receipt.get("stop_capabilities", {}).get(session_id)
+    after_toast = undo_toast_ends(receipt=receipt, undo_token=item.undo_token) or closed
+    running_at_close = session_id in receipt.launches
+    requested = receipt.requested_stops.get(session_id)
+    asked_to_stop = requested is not None and requested.launch_seq == launch_seq
+    capability = receipt.stop_capabilities.get(session_id)
     if row.state == "stopped" or finished or (row.state in _ENDED_TURN_STATES and (not running_at_close or asked_to_stop)):
         return OwedEnd(agent=agent, due_at=after_toast)
     if asked_to_stop or (running_at_close and capability is None and row.stop_attempt is not None):
@@ -122,10 +138,14 @@ def owed_end(*, session: Session, owner: str, work_item_id: str | None, session_
 
 
 def processless_ends(*, session: Session, item: FactoryWorkItemRow, at: datetime) -> list[ClosingAgent]:
-    """The agents the close of ``item`` counted done with their step whose end is due at ``at``. An engine or Anton
-    agent's end is due at the close, and a hosted agent's only once desktop main ends it after the Undo toast."""
+    """The engine and Anton agents, which run no process of their own, that the close of ``item`` counted done with
+    their step and whose end is due at ``at``: each one's end is due at the close. Desktop main ends a hosted agent
+    together with its process (``ending_agents``)."""
     ending = []
-    for session_id, launch_seq in sorted((item.lifecycle_receipt or {}).get("finished", {}).items()):
+    for session_id, launch_seq in sorted(read_receipt(stored=item.lifecycle_receipt).finished.items()):
+        record = session.get(FactorySessionRow, session_id)
+        if record is None or SessionProjection.model_validate(record.projection).harness in HOSTED_HARNESSES:
+            continue
         owed = _owed(session=session, item=item, session_id=session_id, launch_seq=launch_seq)
         if owed is not None and owed.due_at is not None and owed.due_at <= at:
             ending.append(owed.agent)
@@ -142,7 +162,7 @@ def ending_agents(*, session: Session, owner: str, at: datetime) -> tuple[list[C
     due: list[ClosingAgent] = []
     later = False
     for item in items:
-        for session_id, launch_seq in sorted((item.lifecycle_receipt or {}).get("ends", {}).items()):
+        for session_id, launch_seq in sorted((read_receipt(stored=item.lifecycle_receipt).ends or {}).items()):
             owed = _owed(session=session, item=item, session_id=session_id, launch_seq=launch_seq)
             if owed is None or owed.due_at is None:
                 continue
@@ -160,14 +180,9 @@ def settle_in_transaction(*, session: Session, owner: str, work_item_id: str | N
     item = session.get(FactoryWorkItemRow, work_item_id)
     if item is None or item.owner_user_id != owner:
         return
-    receipt = dict(item.lifecycle_receipt or {})
-    ends = dict(receipt.get("ends", {}))
-    if session_id not in ends:
+    receipt = read_receipt(stored=item.lifecycle_receipt)
+    if receipt.ends is None or session_id not in receipt.ends:
         return
-    del ends[session_id]
-    if ends:
-        receipt["ends"] = ends
-    else:
-        receipt.pop("ends")
-    item.lifecycle_receipt = receipt
+    receipt.ends = {key: seq for key, seq in receipt.ends.items() if key != session_id} or None
+    item.lifecycle_receipt = stored_receipt(receipt=receipt)
     session.add(item)

@@ -277,7 +277,8 @@ async def test_a_deferred_cleanup_tells_the_coordinator_nothing(api, factory_hom
     item = started_item(uri, factory_work_item_project)
     target = CleanupTarget(resource_id="repo", repo="org/code", branch="fix", paths=["scratch.txt"],
                            unpushed=True, tip="head", fingerprint="first")
-    monkeypatch.setattr(lifecycle, "inspect_item", lambda **_: CleanupInventory(targets=[target]))
+    monkeypatch.setattr(lifecycle, "inspect_items",
+                        lambda *, work_item_ids, **_: {key: CleanupInventory(targets=[target]) for key in work_item_ids})
     cleanup = {"status": "changed"}
 
     def apply(*, confirmed, **_):
