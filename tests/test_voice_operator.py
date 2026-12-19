@@ -1450,6 +1450,27 @@ async def test_when_no_installed_app_fits_the_llm_says_so_and_nothing_opens(infe
     assert "No installed app on this Mac fits this request" in _system(inference.seen[0])
 
 
+async def test_on_a_pc_the_round_says_pc_not_mac(inference, decisions_model, no_server_work):
+    """ENG-5822: the same round on a registered Windows helper words the computer as a PC."""
+    import json as _json
+    from pathlib import Path
+
+    from cowork.common.settings import runtime_credential
+
+    registration = _json.loads((Path(__file__).parent / "fixtures" / "computer_contract" / "runtime-credential.json").read_text())
+    runtime_credential.set_computer_bridge(runtime_credential.LocalComputerBridge(**{**registration, "platform": "win32"}))
+    try:
+        decisions_model.answers = {**_decision_answers("open_app", 0.95, name="Alarms"), **_app_answer("none_fits")}
+        await _ask("set an alarm at 7am", capabilities=["open_app"], installed_apps=["Notepad", "Microsoft Edge"])
+    finally:
+        runtime_credential.clear_computer_bridge()
+
+    prompt = _system(inference.seen[0])
+    assert operator.apps_rule("win32") in prompt
+    assert "No installed app on this PC fits this request" in prompt
+    assert "Mac" not in prompt
+
+
 async def test_a_request_naming_an_app_asks_nothing_about_apps(inference, decisions_model, no_server_work):
     await _ask("open Slack", capabilities=["open_app"], installed_apps=INSTALLED)
     assert not [q for q in decisions_model.seen if "app" in q["questions"]]

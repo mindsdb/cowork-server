@@ -1,8 +1,9 @@
-"""Talk to your Mac (ENG-5748): the server's half of the agent's `computer` tool.
+"""Talk to your Mac or PC (ENG-5748, ENG-5822): the server's half of the agent's `computer` tool.
 
-The desktop app runs a loopback bridge that sees and drives the Mac
+The desktop app runs a loopback bridge that sees and drives the computer
 (tests/fixtures/computer_contract/README.md, section 1). Its main process
-registers the bridge's address, bearer key and protocol version with this
+registers the bridge's address, bearer key, protocol version and platform
+(``darwin`` or ``win32``, ``cowork.services.computer_platform``) with this
 server (``PUT /runtime-credential/computer``, held in memory by
 ``cowork.common.settings.runtime_credential``), the same way it registers its
 browser. This module answers whether a turn may use it and builds the config
@@ -15,7 +16,7 @@ tool, the person turned ``computer_control_enabled`` on, the app registered a
 bridge, the turn is no channel turn, the organization didn't turn the agent's
 browser off (its switch stands for the computer's too, for now), and the
 account is not under zero data retention, since the tool sends screenshots of
-the Mac to the model. Such a turn always goes to the agent: the route gate
+the computer to the model. Such a turn always goes to the agent: the route gate
 never answers it directly.
 
 anton's config class, ``anton.core.computer.ComputerConfig``, is newer
@@ -145,7 +146,7 @@ async def computer_reason(
     return ("zdr_restricted" if zdr_blocks(user_settings, zdr) else None), zdr
 
 
-#: Whether the Mac can be operated, per person, for a voice call's
+#: Whether the computer can be operated, per person, for a voice call's
 #: instructions only (/voice/session): CALL_CACHE_S old at most, and
 #: forgotten when the person's computer setting or the bridge changes.
 #: /voice/operate and the screen reads always check afresh.

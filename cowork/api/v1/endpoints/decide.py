@@ -9,7 +9,7 @@ Two forms:
 * **With tools**: any other caller sends OpenAI tool schemas itself (and an
   optional free-form ``purpose`` tag for the log, e.g. ``objective_rewrite``).
 
-A ``voice_step`` may send the Mac helper's ``/observe`` answer instead of
+A ``voice_step`` may send the computer helper's ``/observe`` answer instead of
 a prebuilt state: ``{"observe", "objective", "inputs", "last_steps"}``
 (ENG-5748 contract). The server ranks and cuts its element table to 25
 controls (``voice_tools.candidates_from_observe``) and answers the decided
@@ -36,7 +36,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, require
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.principal import caller_bearer, mindshub_credential
-from cowork.services import computer, tool_router, voice_operator, voice_tools
+from cowork.services import computer, computer_platform, tool_router, voice_operator, voice_tools
 from cowork.services.quick_edit import ZDR_ON_REASON
 
 logger = logging.getLogger(__name__)
@@ -109,12 +109,14 @@ class DecideRequest(BaseModel):
 async def decide(body: DecideRequest, request: Request, scope: TenantScope = Depends(get_tenant_scope)) -> dict:
     named = body.purpose in voice_tools.PURPOSES
     state, observe = body.state, None
+    # The registered helper's computer (ENG-5822): its key names for press_key.
+    platform = computer_platform.current()
     try:
         if body.purpose == voice_tools.VOICE_STEP and isinstance(state, dict) and "observe" in state:
             # The helper's /observe answer: the server ranks and cuts its
             # element table, and answers the step's /act body.
             state, observe = voice_tools.observe_step_state(state)
-        tools = voice_tools.tools_for(body.purpose, state) if named else body.tools
+        tools = voice_tools.tools_for(body.purpose, state, platform=platform) if named else body.tools
     except tool_router.ToolSchemaError as exc:
         raise HTTPException(400, detail={"code": "bad_state", "message": str(exc)}) from exc
     bearer = mindshub_credential(request)
@@ -161,7 +163,7 @@ async def decide(body: DecideRequest, request: Request, scope: TenantScope = Dep
             answer["result"] = await voice_operator.read_out(bearer, state["objective"], lines)
     if observe is not None:
         try:
-            answer["act"] = _act(result, observe)
+            answer["act"] = _act(result, observe, platform)
         except (ValueError, KeyError, TypeError):
             # A model-filled id that isn't in the table: not sure, not a 500.
             logger.info("decide: a step's target isn't in the element table", extra={"event": "decide_bad_target"})
@@ -185,11 +187,13 @@ def _reads(answer: dict, state: dict) -> bool:
     )
 
 
-def _act(result: tool_router.RouterResult, observe: dict) -> dict | None:
+def _act(result: tool_router.RouterResult, observe: dict, platform: str = computer_platform.DARWIN) -> dict | None:
     """The decided step's ``POST /act`` body for the helper, or None (no
     call, done, ask_person). A typed input is named, not written: the client
     holds its text."""
     for call in result.tool_calls:
         fn = call["function"]
-        return voice_tools.act_request(fn["name"], json.loads(fn["arguments"] or "{}"), observe=observe)
+        return voice_tools.act_request(
+            fn["name"], json.loads(fn["arguments"] or "{}"), observe=observe, platform=platform,
+        )
     return None

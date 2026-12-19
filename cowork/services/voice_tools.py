@@ -19,6 +19,8 @@ import json
 import re
 from typing import Any
 
+from cowork.services import computer_platform
+from cowork.services.computer_platform import DARWIN, WIN32
 from cowork.services.tool_router import NO_TOOL, ToolSchemaError
 
 VOICE_INTENT = "voice_intent"
@@ -171,17 +173,35 @@ READ = "read"
 LIST_TABS = "list_tabs"
 SWITCH_TAB = "switch_tab"
 #: The keys a step may press, none of them destructive (the client's delete
-#: guard still applies): cmd+1-9 picks a browser tab, cmd+opt+left/right the
-#: tab beside, cmd+l the address bar, cmd+f find.
-KEYS = (
-    "return", "escape", "tab", "down", "up", "space", "pagedown", "pageup", "cmd+l", "cmd+f",
-    "cmd+opt+left", "cmd+opt+right", *(f"cmd+{n}" for n in range(1, 10)),
-)
+#: guard still applies). The plain keys are the same on every computer.
+_PLAIN_KEYS = ("return", "escape", "tab", "down", "up", "space", "pagedown", "pageup")
+#: The browser shortcuts a step may press, by what they do, as each
+#: platform's helper presses them (ENG-5822): the address bar, find, the tab
+#: beside, and the first to ninth tab.
+SHORTCUTS: dict[str, dict[str, str]] = {
+    "address_bar": {DARWIN: "cmd+l", WIN32: "ctrl+l"},
+    "find": {DARWIN: "cmd+f", WIN32: "ctrl+f"},
+    "previous_tab": {DARWIN: "cmd+opt+left", WIN32: "ctrl+shift+tab"},
+    "next_tab": {DARWIN: "cmd+opt+right", WIN32: "ctrl+tab"},
+    **{f"tab_{n}": {DARWIN: f"cmd+{n}", WIN32: f"ctrl+{n}"} for n in range(1, 10)},
+}
+#: How press_key's description names the tab beside, per platform.
+_TAB_BESIDE = {DARWIN: "cmd+opt+left/right", WIN32: "ctrl+shift+tab/ctrl+tab"}
+
+
+def keys_for(platform: str = DARWIN) -> tuple[str, ...]:
+    """The keys a step may press on *platform*'s computer."""
+    platform = computer_platform.normalize(platform)
+    return (*_PLAIN_KEYS, *(keys[platform] for keys in SHORTCUTS.values()))
+
+
+#: A Mac's keys, as they were before Windows.
+KEYS = keys_for(DARWIN)
 #: A key's name as the helper's ``press`` takes it (modifiers cmd ctrl alt shift fn).
 _HELPER_KEY = {"opt": "alt"}
 DIRECTIONS = ("up", "down")
 STEP_NAMES = frozenset({CLICK, TYPE, PRESS_KEY, SCROLL, DONE, ASK_PERSON, READ, LIST_TABS, SWITCH_TAB})
-#: The browsers whose tabs the client lists and switches (AppleScript).
+#: The browsers whose tabs the client lists and switches (the helper reads their tab strip).
 BROWSERS = frozenset({"google chrome", "chrome", "safari", "arc", "microsoft edge", "brave browser", "brave"})
 MAX_TABS = 60
 MAX_TAB_TITLE_CHARS = 120
@@ -291,7 +311,7 @@ _INPUT_NAME = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 
 def step_tools(
     controls: list[tuple[str, str]], inputs: list[str], *, tabs: list[dict] | None = None, browser: bool = False,
-    reading: bool = False,
+    reading: bool = False, platform: str = DARWIN,
 ) -> list[dict]:
     """The next step's tools over the window's *controls* (``(id,
     description)``, the description ``candidate_line``'s) and the names of
@@ -299,7 +319,10 @@ def step_tools(
     on a control only with controls. With the browser's *tabs* (the client's
     list), switch_tab picks one by its title; in a *browser* whose tabs
     aren't listed yet, list_tabs asks for them. For an objective that asks
-    for content (*reading*), read ends the task by reading it out."""
+    for content (*reading*), read ends the task by reading it out. press_key
+    offers *platform*'s keys (``keys_for``)."""
+    platform = computer_platform.normalize(platform)
+    keys = {name: by_platform[platform] for name, by_platform in SHORTCUTS.items()}
     target = {
         "description": "The listed control the step acts on: the one that leads toward the objective.",
         "oneOf": [{"const": cid, "description": about} for cid, about in controls],
@@ -328,9 +351,10 @@ def step_tools(
     tools.append(_tool(
         PRESS_KEY,
         "Press a key: return right after typing into a search or form field, to submit it; escape to close; tab "
-        "to move on; down or up in a list; space, pagedown or pageup to page through; cmd+f to find on the page; "
-        "cmd+l for a browser's address bar; cmd+1 to cmd+9 or cmd+opt+left/right for a browser's tabs.",
-        {"key": {"type": "string", "enum": list(KEYS), "description": "The key."}},
+        f"to move on; down or up in a list; space, pagedown or pageup to page through; {keys['find']} to find on "
+        f"the page; {keys['address_bar']} for a browser's address bar; {keys['tab_1']} to {keys['tab_9']} or "
+        f"{_TAB_BESIDE[platform]} for a browser's tabs.",
+        {"key": {"type": "string", "enum": list(keys_for(platform)), "description": "The key."}},
         ["key"],
     ))
     if controls:
@@ -403,7 +427,7 @@ def step_state(
 
 # ── the computer helper's observe / act (ENG-5748 contract, v1.1) ───────
 #
-# The step loop runs on the Mac helper's bridge (tests/fixtures/
+# The step loop runs on the computer helper's bridge (tests/fixtures/
 # computer_contract): ``POST /observe`` gives the element table (``frame:
 # false`` for the table alone), the step's state is built from it
 # (``step_state_from_observe``), POST /decide picks the step (with the
@@ -586,7 +610,9 @@ def step_state_from_observe(
     )
 
 
-def act_request(name: str, arguments: dict, *, observe: dict, input_text: dict[str, str] | None = None) -> dict | None:
+def act_request(
+    name: str, arguments: dict, *, observe: dict, input_text: dict[str, str] | None = None, platform: str = DARWIN,
+) -> dict | None:
     """The bridge's ``POST /act`` body for a step's call (*name*,
     *arguments*), against the frame and element table it was decided on:
     click is ``el_press``, type ``el_type``, press_key ``press``, scroll a
@@ -594,7 +620,8 @@ def act_request(name: str, arguments: dict, *, observe: dict, input_text: dict[s
     input's text is the client's: with *input_text* it is filled in
     (``text``), else the command names the input (``"input": <name>``) for
     the client to put its text in place. None for done, read, ask_person,
-    list_tabs and switch_tab, which the client does itself or act on nothing."""
+    list_tabs and switch_tab, which the client does itself or act on nothing.
+    A key is pressed only when it is one of *platform*'s (``keys_for``)."""
     frame, elements = observe.get("frame") or {}, observe.get("elements") or {}
     by_id = {f"c{i['n']}": i for i in elements.get("items") or [] if isinstance(i, dict) and isinstance(i.get("n"), int)}
 
@@ -612,7 +639,7 @@ def act_request(name: str, arguments: dict, *, observe: dict, input_text: dict[s
         else:
             command["input"] = arguments["input"]
     elif name == PRESS_KEY:
-        if arguments.get("key") not in KEYS:
+        if arguments.get("key") not in keys_for(platform):
             raise ValueError("press_key's key isn't an allowed key")
         command = {"op": "press", "keys": [_HELPER_KEY.get(k, k) for k in arguments["key"].split("+")]}
     elif name == SCROLL:
@@ -737,9 +764,9 @@ def _step_controls(state: dict) -> tuple[list[tuple[str, str]], list[str]]:
     return controls, inputs
 
 
-def tools_for(purpose: str, state: Any) -> list[dict]:
-    """*purpose*'s tools, built from its *state*. Raises ToolSchemaError on
-    a state that isn't the purpose's shape."""
+def tools_for(purpose: str, state: Any, *, platform: str = DARWIN) -> list[dict]:
+    """*purpose*'s tools, built from its *state*, for *platform*'s computer.
+    Raises ToolSchemaError on a state that isn't the purpose's shape."""
     if not isinstance(state, dict):
         raise ToolSchemaError(f"a {purpose} state is a JSON object")
     if purpose == VOICE_INTENT:
@@ -754,7 +781,7 @@ def tools_for(purpose: str, state: Any) -> list[dict]:
             raise ToolSchemaError("state.tabs is a list of {window, tab, title, active?}")
         return step_tools(
             *_step_controls(state), tabs=clean_tabs(state.get("tabs")), browser=is_browser(str(state.get("app") or "")),
-            reading=reads_content(state["objective"]),
+            reading=reads_content(state["objective"]), platform=platform,
         )
     raise ToolSchemaError(f"unknown purpose {purpose!r}")
 

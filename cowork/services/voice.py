@@ -130,7 +130,7 @@ DICTATION_PROMPT = (
     "answer, never ask anything and never delegate: stay silent the whole session, whatever they say, even when "
     "it sounds like a question or a request to you."
 )
-#: Talk to your Mac (ENG-5748): the floating widget's push-to-talk. It only
+#: Talk to your computer (ENG-5748): the floating widget's push-to-talk. It only
 #: transcribes, as dictation does; the transcript goes to the agent as a
 #: command for the computer, so the hint keeps app names and keys intact.
 COMPUTER_PROMPT = (

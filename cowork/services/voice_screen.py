@@ -200,7 +200,7 @@ class Display(BaseModel):
 
 
 class BrowserTab(BaseModel):
-    """An open browser tab, as the client lists it (AppleScript): its title is all that's read."""
+    """An open browser tab, as the client lists it: its title is all that's read."""
 
     model_config = ConfigDict(extra="ignore")
     app: Name = ""
@@ -216,7 +216,7 @@ class BrowserTab(BaseModel):
 
 
 class ScreenContext(FrontWindow):
-    """What is visible on the person's Mac, as the desktop app reads it each
+    """What is visible on the person's computer, as the desktop app reads it each
     round: the front window's own fields (flat), ``own`` when that window is
     Cowork itself with ``cowork`` saying what it shows, the other visible
     windows front to back, and the displays. All optional, and lenient: a

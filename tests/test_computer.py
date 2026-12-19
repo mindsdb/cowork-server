@@ -273,6 +273,17 @@ def test_the_contract_fixture_registers_and_delete_clears(handoff_held):
     assert runtime_credential.get_computer_bridge() is None
 
 
+def test_a_windows_helper_registers_as_win32(handoff_held):
+    """ENG-5822: the Windows helper registers the same body with platform
+    win32; it is held, and the voice agent's words and keys follow it."""
+    from cowork.services import computer_platform
+
+    response = _loopback_client(headers=_proof_headers()).put(ROUTE, json={**REGISTRATION, "platform": "win32"})
+    assert response.status_code == 200, response.text
+    assert runtime_credential.get_computer_bridge().platform == "win32"
+    assert computer_platform.current() == "win32" and computer_platform.words().computer == "PC"
+
+
 def test_the_key_is_never_logged(handoff_held, caplog):
     with caplog.at_level(logging.DEBUG):
         assert _loopback_client(headers=_proof_headers()).put(ROUTE, json=REGISTRATION).status_code == 200
