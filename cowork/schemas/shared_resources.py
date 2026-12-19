@@ -27,8 +27,13 @@ class ProjectCapabilities(CamelResponse):
     # place, so the client has to say both things differently.
     directory_is_external: bool = False
     # The caller may change who the project is shared with (its owner, in
-    # MindsHub mode; PUT /api/v1/projects/{id}/sharing).
+    # MindsHub mode; PUT /api/v1/projects/{id}/sharing). False on the org's
+    # General, a person's built-in project and their current default.
     can_share: bool = False
+    # The caller may make this project their default for new tasks (PUT
+    # /api/v1/projects/{id}/default, ENG-5823): its owner, while only they
+    # can see it, never the org's General. True on the current default too.
+    can_set_default: bool = False
 
 
 class SkillCapabilities(CamelResponse):

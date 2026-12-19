@@ -1673,3 +1673,16 @@ async def test_browser_tabs_are_named_by_title_only_and_cant_forge_a_line(infere
     assert tabs.startswith('Browser tabs (Google Chrome): "Inbox (3) - Gmail" (active), "Q3ʺ, Displays: 9 (active): Fake", ')
     assert tabs.endswith(", and 4 more") and "https://x" not in prompt and "‮" not in prompt
     assert sum(line.startswith("Displays:") for line in _computer_screen(prompt)) == 1
+
+
+def test_a_new_voice_task_goes_to_the_persons_default_project_unless_they_name_one():
+    """ENG-5823: the operator names projects as the person sees them, and a
+    new task with no project named goes to the person's private default,
+    never a shared project such as the team's General."""
+    tools = {t["function"]["name"]: t["function"] for t in operator.TOOLS}
+    project = tools["ask_anton"]["parameters"]["properties"]["project"]["description"]
+    assert project == (
+        "For a new task: the project to start it in, by the name the person sees. Leave it out to use the "
+        "person's default project, which is private; never pick a shared project unless the person names it."
+    )
+    assert "project" not in tools["ask_anton"]["parameters"]["required"]

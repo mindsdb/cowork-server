@@ -16,7 +16,9 @@ from cowork.api.v1.permissions import WindowProof, require
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE, tenant_scope_required
 from cowork.db.units import busy_retry_seconds, run_to_completion
-from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER, LIBRARY_MAX_FILE_BYTES, PastedImageRefusal, SaveRefusal
+from cowork.factory.contract import (
+    FACTORY_SIGNED_IN_HEADER, LIBRARY_MAX_FILE_BYTES, FirstReadRefusal, PastedImageRefusal, SaveRefusal,
+)
 from cowork.factory.environment import factory_owner_user_id, require_signed_in_owner
 from cowork.factory.library import (
     LibraryError,
@@ -243,7 +245,7 @@ _SAVE_REFUSALS: dict[SaveRefusal, int] = {
 
 #: The status of each refusal the first read of a page with no version answers with its code and details: a file
 #: it can't keep, no file there (``page_file_missing``), and a store that couldn't write the file's version 1.
-_FIRST_READ_REFUSALS: dict[str, int] = {
+_FIRST_READ_REFUSALS: dict[FirstReadRefusal, int] = {
     **dict.fromkeys(_PAGE_FILE_CONFLICTS, 409), "page_file_missing": 409, "disk_full": 507, "store_busy": 503,
 }
 
@@ -343,7 +345,7 @@ def restore_library_page_file(request: Request, page_id: str, restore: FileResto
                 confirmed=restore is not None and restore.confirmed,
             )
     except LibraryError as error:
-        raise HTTPException(status_code=409, detail={"error": error.code}) from None
+        raise _refused(error=error, status_code=409) from None
     return Response(status_code=204)
 
 

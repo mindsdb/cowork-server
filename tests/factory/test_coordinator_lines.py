@@ -301,7 +301,9 @@ def test_the_start_line_keeps_its_rules_and_says_what_each_typed_line_asks():
     assert (
         'When the user types "Prepare work item <short id> for Plan", the user just created that work item: '
         "read it with work_item_get, add what you know about it to its description with work_item_note_append, and "
-        "store your suggestion with work_item_suggest."
+        "store your suggestion with work_item_suggest, with the repositories its work needs from work_item_get's "
+        "project_repositories: read its linked ticket, its Start text and the project's Context, pick the fewest "
+        "repositories the work changes, and say which you read in repositories_from."
     ) in line
     assert (
         'When the user types "Suggest a kind of work, a model and a depth for to-do <short id>", the user just added '

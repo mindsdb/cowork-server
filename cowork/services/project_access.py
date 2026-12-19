@@ -28,9 +28,13 @@ is checked, from the database unit's worker thread. Where they can't be read
 the caller is in no team, which fails closed: they still see their own
 projects, the org-wide ones and the ones naming them.
 
-Each person also has their own General (``is_default``) and their own
-selected project (``project_selections``), instead of the org-wide
-``Project.is_active`` flag.
+Each person also has a built-in private project of their own, "My
+workspace" (``projects.name`` ``_general-<id>``, ENG-4943, renamed in
+ENG-5823), a default project for new tasks (``is_default``: the built-in one
+until they pick another private project), and their own selected project
+(``project_selections``), instead of the org-wide ``Project.is_active`` flag.
+A person's default is always private: only its owner picks it, never a
+shared project, and it can't be shared while it is the default.
 """
 
 from __future__ import annotations
@@ -68,8 +72,9 @@ logger = logging.getLogger(__name__)
 
 AccessMode = Literal["private", "org", "specific"]
 
-# What a person's own General reads as.
-OWN_DEFAULT_LABEL = "General"
+# What a person's built-in private project reads as until they rename it
+# (ENG-5823). The org's General keeps its name.
+OWN_DEFAULT_LABEL = "My workspace"
 
 
 def visibility_applies(scope: TenantScope | None) -> bool:
@@ -456,16 +461,84 @@ def owns_project(session: ScopedSession, project: Project) -> bool:
     return current_viewer(session.scope).owns(project_audience(session, project))
 
 
-# ── the caller's own General ──────────────────────────────────────────────
+# ── each person's default project ─────────────────────────────────────────
+
+DEFAULT_SHARING_REFUSAL = (
+    "This project is your default for new tasks, which stay private. "
+    "Pick another default project before you share it."
+)
+DEFAULT_MUST_BE_PRIVATE = (
+    "Only a project that only you can see can be your default. Stop sharing it first."
+)
+DEFAULT_OWNER_REFUSAL = "Only the project's owner can make it their default."
+DEFAULT_ORG_GENERAL_REFUSAL = "The organization's General project can't be a default project."
+DEFAULT_UNAVAILABLE = "A default project is chosen in organizations only"
+
+
+class DefaultProjectRefused(ValueError):
+    """A default-project rule refused a change: making a project the
+    default, or sharing the current default. ``status_code`` is what a
+    route answers, ``str()`` its detail."""
+
+    def __init__(self, detail: str, status_code: int) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
 
 
 def own_default_row(session: ScopedSession, user_id: str) -> ProjectAccess | None:
+    """The access row of ``user_id``'s current default project, one per
+    person per org (``uq_project_access_default_per_owner``)."""
     return session.exec(
         session.select(ProjectAccess).where(
             ProjectAccess.owner_user_id == user_id,  # type: ignore[arg-type]
             ProjectAccess.is_default.is_(True),  # type: ignore[union-attr]
         )
     ).first()
+
+
+def stage_default(session: ScopedSession, project: Project, user_id: str) -> ProjectAccess:
+    """Make ``project`` ``user_id``'s default; the caller checks the project
+    may be one and commits. The old default's flag is cleared and flushed
+    before the new one is set, so the partial unique index never sees two.
+    A private project with no access row gets one naming its owner."""
+    current = own_default_row(session, user_id)
+    if current is not None and current.project_id == project.id:
+        return current
+    if current is not None:
+        current.is_default = False
+        session.add(current)
+        session.flush()
+    row = access_rows(session, [project.id]).get(project.id)
+    if row is None:
+        row = ProjectAccess(project_id=project.id, owner_user_id=user_id)
+    row.owner_user_id = row.owner_user_id or user_id
+    row.is_default = True
+    session.add(row)
+    session.flush()
+    return row
+
+
+def lock_project_row(session: ScopedSession, project_id: UUID) -> None:
+    """Hold ``project_id``'s row until the transaction ends, as
+    ProjectRepositoryService locks it: making a project the default and
+    saving its sharing both take it first, before they read its access row,
+    so on PostgreSQL one waits for the other and then sees what it wrote.
+    SQLAlchemy renders no FOR UPDATE on SQLite, where there is no per-person
+    mode."""
+    session.exec(session.select(Project).where(Project.id == project_id).with_for_update()).first()
+
+
+def refuse_default_change(session: ScopedSession, project: Project) -> None:
+    """DefaultProjectRefused unless the session's person may make
+    ``project`` their default: never the org's General (400), only its owner
+    (403), and only while it is private (409)."""
+    if is_org_general(project):
+        raise DefaultProjectRefused(DEFAULT_ORG_GENERAL_REFUSAL, 400)
+    audience = project_audience(session, project)
+    if not current_viewer(session.scope).owns(audience):
+        raise DefaultProjectRefused(DEFAULT_OWNER_REFUSAL, 403)
+    if audience.mode != "private":
+        raise DefaultProjectRefused(DEFAULT_MUST_BE_PRIVATE, 409)
 
 
 # ── writes ────────────────────────────────────────────────────────────────
@@ -483,8 +556,12 @@ def stage_audience(
 ) -> ProjectAccess:
     """Stage ``project``'s audience and each principal's role (by principal
     key, sharing_contract.checked_roles); the caller commits. Any save
-    clears the migration's notice: the owner has chosen."""
+    clears the migration's notice: the owner has chosen. The owner's default
+    project stays private (DefaultProjectRefused, 409)."""
+    team_ids, user_ids = tuple(team_ids), tuple(user_ids)
     row = access_rows(session, [project.id]).get(project.id)
+    if row is not None and row.is_default and (org_allowed or team_ids or user_ids):
+        raise DefaultProjectRefused(DEFAULT_SHARING_REFUSAL, 409)
     if row is None:
         row = ProjectAccess(project_id=project.id, owner_user_id=owner_user_id)
     row.owner_user_id = row.owner_user_id or owner_user_id
@@ -532,7 +609,7 @@ def stage_selection(session: ScopedSession, project: Project, active: bool) -> N
 
 def selected_project_id(session: ScopedSession, *, default_id: UUID | None) -> UUID | None:
     """The project the session's person selected, while they can still see
-    it; else ``default_id``, their own General."""
+    it; else ``default_id``, their default project."""
     user_id = session.scope.user_id
     row = selection_for(session, user_id) if user_id else None
     if row is not None and visible_project_or_none(session, row.project_id) is not None:
@@ -545,14 +622,29 @@ def selected_project_id(session: ScopedSession, *, default_id: UUID | None) -> U
 
 def can_share(project: Project, audience: ProjectAudience, user_id: str | None) -> bool:
     """Whether ``user_id`` may change who ``project`` is shared with: its
-    owner, on any project but a General (the org's or a person's own)."""
-    from cowork.services.projects import GENERAL_PROJECT, is_own_general
+    owner, on any project but the org's General, a person's built-in "My
+    workspace" and their current default (ENG-5823), which all stay as they
+    are."""
+    from cowork.services.projects import is_own_general
 
     return bool(
         user_id
         and audience.owner_user_id == user_id
-        and project.name != GENERAL_PROJECT
+        and not is_org_general(project)
         and not is_own_general(project.name)
+        and not audience.is_default
+    )
+
+
+def can_set_default(project: Project, audience: ProjectAudience, user_id: str | None) -> bool:
+    """Whether ``user_id`` may make ``project`` their default (ENG-5823):
+    its owner, while only they can see it, never the org's General. True
+    for the current default too."""
+    return bool(
+        user_id
+        and audience.owner_user_id == user_id
+        and not is_org_general(project)
+        and audience.mode == "private"
     )
 
 

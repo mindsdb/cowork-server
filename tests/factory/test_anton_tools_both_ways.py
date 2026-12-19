@@ -13,8 +13,8 @@ At the head, each Claude Code agent lists each tool as a fresh interpreter that 
 from the registry, so the bridge changes no tool's text for the other harnesses.
 
 At the head, each Anton chat against its Claude Code twin in the same run:
-- It lists its twin's tools but ``ask_user`` and ``memory_propose``, with the same description and input schema, and
-  adds the Library line. It reads each answer its twin reads, leaves the pages and denials its twin leaves, and writes
+- It lists its twin's tools but ``ask_user``, ``memory_propose`` and ``repository_add``, with the same description
+  and input schema, and adds the Library line. It reads each answer its twin reads, leaves the pages and denials its twin leaves, and writes
   as its own session. A second Anton agent can't overwrite the first one's page.
 - Only a project's current coordinator, its newest open coordinator launch, saves its Context, State and Log pages.
   Both coordinators work in one project and the Anton one launches last, so its Claude Code twin gets
@@ -65,9 +65,10 @@ CLAUDE_CODE_CHATS = ("claude_code", "claude_code_coordinator", "claude_code_upda
 #: below that lists each tool in a fresh interpreter holds their text to the registry.
 ADDED_AFTER_BASE: dict[str, tuple[str, ...]] = {
     # These work-item agents are Plan. They can propose a Linear ticket or an update and append to the note. Every
-    # agent reads the project's pages and the other agents' notes and findings once the project shares them.
+    # agent reads the project's pages and the other agents' notes and findings once the project shares them, and
+    # asks to add one of the project's repositories to its work item.
     **{chat: ("linear_issue_create", "linear_issue_update", "work_item_note_append", "project_context",
-              "session_findings")
+              "session_findings", "repository_add")
        for chat in ("claude_code", "claude_code_updater", "claude_code_ended")},
     # The coordinator proposes a change to a work item's card. The coordinator also stores its suggestion
     # for a work item or a to-do, and adds a to-do the user asks it for.
@@ -76,9 +77,10 @@ ADDED_AFTER_BASE: dict[str, tuple[str, ...]] = {
 }
 #: The Anton chats with a launch that stays open, each with its Claude Code twin.
 LIVE_TWINS = {chat: twin for chat, twin in TWINS.items() if chat != "anton_ended"}
-#: The registry tools an Anton chat doesn't get: it asks with Anton's own ``ask_user``, and ``memory_propose`` serves
-#: only the harnesses that propose memory over MCP (``Tool.allowed_harnesses``), since Anton keeps its own memory.
-OTHER_HARNESSES_ONLY = frozenset({"ask_user", "memory_propose"})
+#: The registry tools an Anton chat doesn't get: it asks with Anton's own ``ask_user``, ``memory_propose`` serves
+#: only the harnesses that propose memory over MCP (``Tool.allowed_harnesses``), since Anton keeps its own memory, and
+#: ``repository_add`` holds its MCP request while its ask waits, which an Anton agent's call doesn't carry.
+OTHER_HARNESSES_ONLY = frozenset({"ask_user", "memory_propose", "repository_add"})
 #: The refusals the ticket names, which every chat on a launch gets, but the current coordinator's writes below.
 NAMED_REFUSALS = {
     "write_other_writer": "not_your_page", **{f"write_protected_{kind}": "not_your_page" for kind in (

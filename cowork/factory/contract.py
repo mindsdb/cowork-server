@@ -57,6 +57,16 @@ SaveRefusal = Literal[
     "too_large", "store_busy", "disk_full",
 ]
 
+#: The code of each refusal that the first read of a Library page with no
+#: version yet (``head_version`` 0) answers with a status of its own: a file it
+#: won't keep as version 1 (409), no file there (409 ``page_file_missing``), a
+#: store another process holds (503), and a disk without room (507).
+#: Mirrored in cowork's src/renderer/cowork/factory/library/pages.ts.
+FirstReadRefusal = Literal[
+    "page_file_unreadable", "page_file_link", "page_file_too_large", "page_file_not_text", "page_file_missing",
+    "store_busy", "disk_full",
+]
+
 #: The code of each refusal that storing an image pasted into a page answers
 #: with a status of its own: an image over ``LIBRARY_MAX_FILE_BYTES`` (413),
 #: bytes that are no PNG, JPEG, GIF or WebP (415), a link, a file in place of
@@ -275,8 +285,6 @@ LibraryFolderLimit = Literal[
 LibrarySkipReason = Literal[
     # The file holds more than ``LIBRARY_MAX_BODY_BYTES``.
     "too_large",
-    # The file's bytes aren't valid UTF-8 text.
-    "not_utf8",
     # The sidecar could not read the file, or found a link where the walk found the file.
     "unreadable",
     # A page's path can't hold the file's name or path.
@@ -1335,6 +1343,10 @@ COWORK_MCP_SERVER = "cowork"
 #: ``mcp_bridge`` keeps its own literal, since it runs on the standard library
 #: alone, and a test pins it to this one.
 DRAFT_PR_TOOL = "pr_create_draft"
+#: The Cowork MCP tool a running agent calls to add one of the Project's repositories to its work item, on the
+#: person's Allow once (``cowork.factory.repository_asks``). ``mcp_bridge`` keeps its own literal, as it does for
+#: ``DRAFT_PR_TOOL``.
+REPOSITORY_ADD_TOOL = "repository_add"
 LINEAR_CREATE_TOOL = "linear_issue_create"
 LINEAR_UPDATE_TOOL = "linear_issue_update"
 LINEAR_WRITE_TOOLS = (LINEAR_CREATE_TOOL, LINEAR_UPDATE_TOOL)

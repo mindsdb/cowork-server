@@ -208,7 +208,10 @@ def coordinator_start_line(*, label: str) -> str:
         "project.repositories, and never write the README. "
         f'When the user types "{prepare}", the user just created that work item: read it with work_item_get, add '
         "what you know about it to its description with work_item_note_append, and store your suggestion with "
-        f'work_item_suggest. When the user types "{suggest}", the user just added that to-do: read it with '
+        "work_item_suggest, with the repositories its work needs from work_item_get's project_repositories: read "
+        "its linked ticket, its Start text and the project's Context, pick the fewest repositories the work changes, "
+        "and say which you read in repositories_from. "
+        f'When the user types "{suggest}", the user just added that to-do: read it with '
         "work_item_get and store your suggestion with work_item_suggest. Each line names the item by its short id, "
         "the first eight characters of the id work_item_list gives, and neither asks you to start anything. "
         "On either line, first store a suggestion with work_item_suggest for every open to-do of this project that "

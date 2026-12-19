@@ -1188,10 +1188,20 @@ async def test_changed_base_branch_refuses_prepared_engine_launch(
             "work_item_id": receipt["id"], "session_id": session_id, "flow_agent": "start_work", "env": {},
         })
         assert repeat.status_code == 422 and "base branches or folders changed" in repeat.json()["git"]
+        # The edit reopens the first start on the new base branch, so the old go is gone, as after a kind change.
         go = _go(receipt=receipt, session_id=session_id)
         result = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
-        assert (result.status_code, result.json()["detail"]) == (409, "engine_worktree_not_ready")
+        assert (result.status_code, result.json()["detail"]) == (404, "go_not_found")
         assert not engine.prompts and not service.list_sessions().items
+        card, = (ask for ask in read_factory_state(db_uri=factory_home.db_uri).open_asks
+                 if ask.ask_id == receipt["proposal_ask_id"])
+        assert card.launch_failure_reason == "repositories_changed"
+        assert [repo.base_branch for repo in card.proposal.repositories] == ["other"]
+        started = await client.post(f"/api/v1/factory/asks/{card.ask_id}/answer", headers=START, json={
+            "decision": "start", "opened_seq": card.opened_seq, "memory_level": None,
+            "pick": {"harness": "codex_engine", "model": "gpt", "effort": "ultra", "ultracode": False},
+        })
+        assert started.status_code == 200, started.text
         released = await client.post("/api/v1/factory/worktrees/release", headers=WINDOW, json={"session_id": session_id})
         assert released.status_code == 200, released.text
         await _prepare(client=client, receipt=receipt, session_id=session_id)

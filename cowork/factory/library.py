@@ -9,6 +9,7 @@ import re
 import shutil
 import sqlite3
 import stat
+import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from datetime import UTC, datetime
@@ -104,6 +105,7 @@ from cowork.factory.watched_files import (
     _check_parts,
     is_link,
     named_folder,
+    read_child_file_snapshot,
     read_named_file,
     read_named_file_snapshot,
 )
@@ -1032,7 +1034,13 @@ _NoFileBody = Literal["missing", "link", "too_large"]
 _FileRead = bytes | _NoFileBody
 
 
-def _page_snapshot(*, location: PageLocation) -> NamedFileSnapshot:
+def _page_snapshot(*, location: PageLocation, folder: PinnedDir | None = None) -> NamedFileSnapshot:
+    """The page file as one read found it: through ``folder``, the page's folder already open, when given, else by
+    a walk of its folders from the base."""
+    if folder is not None:
+        return read_child_file_snapshot(
+            folder=folder, name=location.name, base=location.folder.base, limit=LIBRARY_MAX_BODY_BYTES,
+        )
     return read_named_file_snapshot(
         base=location.folder.base, parts=(*location.folder.names, location.name), limit=LIBRARY_MAX_BODY_BYTES,
         host_root=location.folder.host_root,
@@ -1079,26 +1087,27 @@ class _StampedSnapshot(NamedTuple):
 
 
 def _stamped_snapshot(*, location: PageLocation) -> _StampedSnapshot:
-    """Read the page file (``_page_snapshot``) between two stamps of it, as
-    ``_page_file_stamp`` takes them, through one open of its folder. Only a
-    stamp that the second one matches is kept, so an edit made while the
-    file was read is never stamped as the bytes read. A folder on the way
-    that can't be opened, or a stamp that can't be taken, leaves the read
-    with no stamp, and the read answers what is there. A file that can't
-    be read raises ``OSError``."""
+    """Read the page file between two stamps of it, all three through one
+    open of its folder, so the stamps describe the file read even when a
+    folder on the way is swapped meanwhile. Only a stamp that the one after
+    the read matches is kept, so an edit made while the file was read is
+    never stamped as the bytes read. A folder on the way that can't be
+    opened leaves the read to a walk from the base (``_page_snapshot``)
+    with no stamp, and so does a stamp that can't be taken; the read answers
+    what is there. A file that can't be read raises ``OSError``."""
     with ExitStack() as stack:
         try:
             folder = stack.enter_context(_page_folder(folder=location.folder, create=False))
             before = child_stamp(folder=folder, name=location.name)
         except OSError:
             return _StampedSnapshot(snapshot=_page_snapshot(location=location), stamp=None)
-        snapshot = _page_snapshot(location=location)
+        snapshot = _page_snapshot(location=location, folder=folder)
         if before is None:
             return _StampedSnapshot(snapshot=snapshot, stamp=None)
         try:
             after = child_stamp(folder=folder, name=location.name)
         except OSError:
-            after = None
+            return _StampedSnapshot(snapshot=snapshot, stamp=None)
         return _StampedSnapshot(snapshot=snapshot, stamp=before if before == after else None)
 
 
@@ -1375,13 +1384,33 @@ def _keep_first_read(*, session: Session, location: PageLocation, page: LibraryP
     return "kept"
 
 
+#: A volume that keeps modification times in coarse steps (FAT's 2 s,
+#: HFS+'s 1 s, exFAT's 10 ms) gives an edit of the same size made within one
+#: step the stamp of the file a read just found, as git's "racily clean"
+#: files. Such a volume's times are whole multiples of this step, which a
+#: time on a volume with finer ones almost never is.
+_COARSE_TIME_STEP_NS = 10_000_000
+
+#: How recent a coarse modification time may be for its stamp to prove
+#: nothing yet: FAT's step, the coarsest.
+_RACY_STAMP_NS = 2_000_000_000
+
+
+def _racily_proven(*, stamp: FileStamp) -> bool:
+    """Whether ``stamp`` came from a coarse-time volume within one step of
+    now, so the same stamp may hide an edit made after the read."""
+    return stamp.modified % _COARSE_TIME_STEP_NS == 0 and stamp.modified > time.time_ns() - _RACY_STAMP_NS
+
+
 def _proven_stamp(*, session: Session, page: LibraryPageRow, stamp: FileStamp | None) -> None:
     """Keep the stamp a read took of a file it found holding the page's
     head, in the caller's write, unless the page keeps it already. A read
-    that found the file changing took none, and the page keeps the stamp it
-    had, which no longer matches the file."""
-    if stamp is not None and stored_file_stamp(page=page) != stamp:
-        store_file_stamp(session=session, page=page, stamp=stamp)
+    that found the file changing took none, and a stamp that proves nothing
+    yet (``_racily_proven``) isn't kept: the page keeps the stamp it had,
+    which no longer matches the file, so the next check reads it."""
+    if stamp is None or stored_file_stamp(page=page) == stamp or _racily_proven(stamp=stamp):
+        return
+    store_file_stamp(session=session, page=page, stamp=stamp)
 
 
 def page_file_path(*, session: Session, page: LibraryPageRow) -> Path:
@@ -1700,6 +1729,23 @@ def _keep_start_stamps(*, session: Session, checks: Sequence[_StartCheck]) -> No
             _proven_stamp(session=session, page=page, stamp=check.stamp)
 
 
+def _keep_start_stamps_or_go_on(*, session: Session, checks: Sequence[_StartCheck]) -> None:
+    """Keep the start check's stamps in one write (``_keep_start_stamps``).
+    The stamps only spare a later check its read, so a full disk
+    (``SQLITE_FULL``) leaves them unkept, logs once and lets the start go on.
+    A busy writer and every other error raise."""
+    try:
+        with session.begin():
+            _keep_start_stamps(session=session, checks=checks)
+    except OperationalError as error:
+        if _sqlite_code(error=error) != sqlite3.SQLITE_FULL:
+            raise
+        logger.warning("Could not keep the Library start check's stamps", extra={
+            "event": "factory_library_start_stamps_unkept", "pages": len(checks),
+            "reason": failure_reason(error=error.orig or error),
+        })
+
+
 def capture_outside_edits(*, db_uri: str) -> None:
     """At start, after ``recover_pending_pages``: keep each page file that
     changed while the sidecar was down as an ``external`` version.
@@ -1747,8 +1793,7 @@ def capture_outside_edits(*, db_uri: str) -> None:
             unchecked -= len(heads) - len(changed)
             try:
                 if stamps:
-                    with writer.begin():
-                        _keep_start_stamps(session=writer, checks=stamps)
+                    _keep_start_stamps_or_go_on(session=writer, checks=stamps)
                 for head in changed:
                     try:
                         with writer.begin():
@@ -1848,17 +1893,21 @@ def check_page_file(*, db_uri: str, page_id: str, notify: bool = True, keep_unre
 def _keep_proven_stamp(*, db_uri: str, page_id: str, version: int, stamp: FileStamp) -> None:
     """Keep ``stamp``, which a read with no lock took of a file it found
     holding the page's head ``version``, in a write of its own, while the
-    page's head is still that version with nothing pending. A busy writer
-    or a full disk leaves the page with the stamp it had, which costs its
-    next check a read and nothing more."""
-    with _warn_and_go_on(
-        message="Could not keep a Library page file's stamp", event="factory_library_stamp_unkept", page_id=page_id,
-        sqlite_codes=_SQLITE_BUSY_CODES | {sqlite3.SQLITE_FULL},
-    ), write_transaction(db_uri=db_uri) as session:
-        page = session.get(LibraryPageRow, page_id)
-        if (page is not None and page.trashed_at is None and page.head_version == version
-                and page.pending_version is None):
-            _proven_stamp(session=session, page=page, stamp=stamp)
+    page's head is still that version with nothing pending. The stamp only
+    spares the next check a read, so any SQLite error (a busy writer, a full
+    disk, a read-only or damaged store) leaves the page with the stamp it
+    had, logs and lets the read go on."""
+    try:
+        with write_transaction(db_uri=db_uri) as session:
+            page = session.get(LibraryPageRow, page_id)
+            if (page is not None and page.trashed_at is None and page.head_version == version
+                    and page.pending_version is None):
+                _proven_stamp(session=session, page=page, stamp=stamp)
+    except OperationalError as error:
+        logger.warning("Could not keep a Library page file's stamp", extra={
+            "event": "factory_library_stamp_unkept", "page_id": page_id, "error_class": type(error).__name__,
+            "reason": failure_reason(error=error.orig or error),
+        })
 
 
 def _unread_file_state(*, stamp: FileStamp | None) -> OutsideCheck:
