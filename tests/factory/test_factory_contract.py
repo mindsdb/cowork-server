@@ -204,7 +204,7 @@ def test_every_snapshot_agent_row_names_the_restart_a_held_plan_approval_waits_f
         "plan_restart, the effort and Ultracode of that restart, in place of plan_go_held.\n"
     )
     assert list(contract.HeldPlanGo.model_fields) == ["permission_mode", "line", "note"]
-    assert get_args(contract.HeldPlanGo.model_fields["permission_mode"].annotation) == ("default", "acceptEdits")
+    assert get_args(contract.HeldPlanGo.model_fields["permission_mode"].annotation) == ("default", "acceptEdits", "auto")
     note = contract.HeldPlanGo.model_fields["note"]
     assert (note.annotation, note.default) == (str | None, None)
     go = contract.HeldPlanGo(permission_mode="default", line=contract.PLAN_GO_LINE)

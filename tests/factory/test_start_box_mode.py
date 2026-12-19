@@ -1,13 +1,18 @@
-"""The Start box's Mode pill: the first Start sets the work item's mode before its go, and only the window sets it."""
+"""The Start box's Mode pill: the first Start sets the work item's mode before its go, only the window sets it, and
+the pick stays for the project's next work item."""
 
 from uuid import uuid4
 
 import pytest
-from sqlmodel import select
+from sqlmodel import Session, select
 
+from cowork.db import session as db_session
 from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER, FACTORY_WORK_ITEMS_PATH
+from cowork.factory.kind_pick_contract import FACTORY_START_PREFILL_PATH
 from cowork.factory.models import AskRow
+from cowork.factory.project_modes import remembered_mode
 from cowork.factory.write_path import read_transaction
+from cowork.models.project import Project
 from tests.factory import test_start_box
 from tests.factory.test_launch_go import BEARER
 from tests.factory.test_start_box import START, _todo, _work_item_rows
@@ -124,3 +129,50 @@ async def test_a_replay_keeps_its_mode_and_another_mode_is_a_conflict(api, body,
     item_id = first.json()["id"]
     assert _mode(factory_home, item_id) == "auto"
     assert [recorded for _, recorded in _mode_changes(factory_home, item_id)] == [{"old": "manual", "new": "auto"}]
+
+
+async def _starts_in(client, body, *, project_id: str, work_kind: str) -> str:
+    """The mode the Start box shows for a new work item of ``work_kind`` in the project."""
+    opened = await client.get(FACTORY_START_PREFILL_PATH, headers=START,
+                              params={"work_kind": work_kind, "project_id": project_id, "harness": "claude_code"})
+    assert opened.status_code == 200, opened.text
+    return opened.json()["prefill"]["mode"]
+
+
+async def test_the_projects_next_work_item_starts_in_its_last_picked_mode(api, body, factory_home):
+    """The Mode pill's pick stays for the project: its next work item starts in it, whatever its kind's row holds,
+    and a start with no pick keeps it. Another project's work items still start in their kind's mode."""
+    other = _project(factory_home, name="beta")
+    async with api as client:
+        await _start(client, body, work_kind="small_fix", mode="auto")
+        assert [await _starts_in(client, body, project_id=body["project_id"], work_kind=kind)
+                for kind in ("small_fix", "general", "docs")] == ["auto", "auto", "auto"]
+        assert await _starts_in(client, body, project_id=other, work_kind="small_fix") == "manual"
+        unpicked = await _start(client, body, work_kind="general", mode=None)
+        assert _mode(factory_home, unpicked["id"]) == "auto"
+        assert _proposal(factory_home, unpicked["proposal_ask_id"]).go_pick["permission_mode"] == "auto"
+        await _start(client, body, work_kind="docs", mode="manual")
+        assert await _starts_in(client, body, project_id=body["project_id"], work_kind="docs") == "manual"
+    assert _remembered(factory_home, body["project_id"]) == "manual"
+    assert _remembered(factory_home, other) is None
+
+
+async def test_a_start_with_no_pick_keeps_nothing_for_the_project(api, body, factory_home):
+    async with api as client:
+        await _start(client, body, work_kind="docs", mode=None)
+        assert await _starts_in(client, body, project_id=body["project_id"], work_kind="small_fix") == "manual"
+    assert _remembered(factory_home, body["project_id"]) is None
+
+
+def _project(home, *, name: str) -> str:
+    engine = db_session.get_engine(home.db_uri)
+    with Session(engine) as session:
+        project = Project(name=name, path=str(home.home / "projects" / name))
+        session.add(project)
+        session.commit()
+        return str(project.id)
+
+
+def _remembered(home, project_id: str) -> str | None:
+    with read_transaction(db_uri=home.db_uri) as db:
+        return remembered_mode(session=db, project_id=project_id)

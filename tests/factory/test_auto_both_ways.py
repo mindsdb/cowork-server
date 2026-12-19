@@ -315,6 +315,10 @@ CODE_SPANS = Reason(may_change={"log"}, why=(
     "Auto's log shows each value an agent or the person wrote, such as Claude's model, a question and its option, "
     "as a code span. The base wrote it as text with its Markdown punctuation escaped."
 ))
+CODE_SPANS_IN_AUTO_MODE = Reason(may_change={"log", "go_pick"}, why=(
+    CODE_SPANS.why + " The work item is in Auto, so Auto's go starts the Claude Code agent with "
+    "``--permission-mode auto`` (``first_start.claude_permission``), where the base recorded no permission mode."
+))
 PLAN_BUILD = Reason(may_change={"log"}, why=(
     "Auto's line for a plan it approved with no restart names the effort the build goes on at, and on Claude Code "
     "its Ultracode, from the agent's running process or its launch. The base wrote \"as written\" for each such plan."
@@ -377,7 +381,7 @@ ARGUMENTS_SHOWN = Reason(may_change={"auto"}, why=(
     "couldn't show these tools' arguments, so only the tab answered, and a click and Auto's send both found no hold."
 ), click=SendResult(status=200, ask=AskAfter(state="open", decision="allow_once", sent=True),
                     delivered={"behavior": "allow"}))
-REASONS = (ANY_ANTON_AGENT, CODE_SPANS, PLAN_BUILD, QUEUED, EDITED_WHILE_WAITING, ASKED_AGAIN, PLAN_AS_SHOWN,
+REASONS = (ANY_ANTON_AGENT, CODE_SPANS, CODE_SPANS_IN_AUTO_MODE, PLAN_BUILD, QUEUED, EDITED_WHILE_WAITING, ASKED_AGAIN, PLAN_AS_SHOWN,
            AUTO_TAKES_NO_ROWS, ARGUMENTS_SHOWN, PERMISSIONS_ANY_ORDER, DIALOG_HOLDS_NO_QUESTION, DIALOG_HOLDS_NO_PLAN)
 
 
@@ -415,7 +419,9 @@ def why_changed(cell: AutoCell) -> Reason | None:
         return AUTO_TAKES_NO_ROWS
     if _wrong_send(cell):
         return None
-    if (expected.decision == "start" and cell.next_path == "claude_mindshub") or expected.decision == "answer":
+    if expected.decision == "start" and cell.next_path == "claude_mindshub":
+        return CODE_SPANS_IN_AUTO_MODE
+    if expected.decision == "answer":
         return CODE_SPANS
     if cell.opener == "restart_plan_hook":
         return PLAN_AS_SHOWN
@@ -577,15 +583,16 @@ def test_each_reason_names_a_cell():
 
 def test_a_reason_explains_only_the_fields_it_changes():
     """A named change passes bar (b) only in the fields its reason may change: a reason that changes the log's
-    words alone explains no move of the go."""
+    words and the go's permission mode explains no move of the branch."""
     cell = AutoCell(opener="hand_off_review", asker="claude_mindshub", next_path="claude_mindshub",
                     prefill="claude_mindshub", mode="auto")
-    assert why_changed(cell) == CODE_SPANS
+    assert why_changed(cell) == CODE_SPANS_IN_AUTO_MODE
     base = AutoOutcome(cell=cell, kind="next_agent", go_pick={"harness": "claude_code"}, log=["Started at the base."])
-    head = base.model_copy(update={"log": ["Started at the head."]})
+    head = base.model_copy(update={"log": ["Started at the head."],
+                                   "go_pick": {"harness": "claude_code", "permission_mode": "auto"}})
     assert _explained(head, base) == []
     assert _explained(base, base) != []
-    assert _explained(head.model_copy(update={"go_pick": {"harness": "codex_engine"}}), base) != []
+    assert _explained(head.model_copy(update={"branch": True}), base) != []
 
 
 def test_fixture_holds_every_cell():

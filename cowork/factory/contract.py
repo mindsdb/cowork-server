@@ -23,6 +23,7 @@ without a mirror.
 """
 
 import os
+import re
 import unicodedata
 from collections.abc import Mapping
 from enum import StrEnum
@@ -766,10 +767,6 @@ FACTORY_MODEL_MENU_PATH = "/api/v1/factory/model-menu"
 #: The person's "Suggest each agent's picks" and "Mode for new work items": GET reads them and PUT stores both.
 #: Mirrored in cowork src/shared/factory-contract.ts.
 FACTORY_WORK_SETTINGS_PATH = "/api/v1/factory/work-settings"
-
-#: The person's "Ask in the Inbox for this agent" for Claude Code, kept for every new Claude Code agent: GET reads it
-#: and PUT stores it. Mirrored in cowork src/shared/factory-contract.ts.
-FACTORY_CLAUDE_ASK_FIRST_PATH = "/api/v1/factory/claude-ask-first"
 
 #: Harnesses the Start box in this build can launch: Claude Code and Codex
 #: (``codex_tab``) in a hosted tab on the user's own sign-in, and a Codex
@@ -2294,9 +2291,37 @@ class RelaunchAnswerFields(BaseModel):
 #: The first prompt of a Claude Code writer's process that starts again after a held approval of its plan.
 PLAN_GO_LINE = "Your plan is approved. Go on to Code."
 
+#: Claude's model ids name their generation after the family, as in ``claude-opus-5-5``.
+_MODEL_GENERATION = re.compile(r"claude-(?:opus|sonnet|haiku|fable)-([0-9]+)(?:[-.][0-9]+)*(?:\[[a-z0-9]+\])?")
+#: The first generation whose agents Claude Code 2.1.348 offers auto mode to: claude-haiku-4-5's prompts offer none.
+_AUTO_MODE_GENERATION = 5
+
+
+def claude_model_generation(*, model: str | None) -> int | None:
+    """The generation a full Claude model id names, or None for no model, an alias or any other id."""
+    match = _MODEL_GENERATION.fullmatch(model or "")
+    return int(match[1]) if match is not None else None
+
+
+def runs_auto_mode(*, model: str | None) -> bool:
+    """Whether Claude Code's prompt offers auto mode to an agent on ``model``: only a full id of a generation that
+    runs it, so an unknown model reads as no."""
+    generation = claude_model_generation(model=model)
+    return generation is not None and generation >= _AUTO_MODE_GENERATION
+
+
+def lacks_auto_mode(*, model: str | None) -> bool:
+    """Whether a launch on ``model`` can't run auto mode: a full id of an older generation, such as
+    ``claude-haiku-4-5``. No model, or an alias such as ``sonnet``, gets Claude Code's current model, which runs it."""
+    generation = claude_model_generation(model=model)
+    return generation is not None and generation < _AUTO_MODE_GENERATION
+
+
 #: The modes Approve plan sets. Claude Code ignores a ``setMode`` of ``bypassPermissions`` unless the launch
-#: allowed it, and ``plan`` would keep the agent planning, so only these two are ever sent.
-GoMode = Literal["default", "acceptEdits"]
+#: allowed it, and ``plan`` would keep the agent planning, so only these three are ever sent. ``auto`` goes only to
+#: an agent that started in auto mode, as a work item in Auto starts its Claude Code agents. Mirrored as
+#: HELD_PLAN_GO_MODES in cowork's src/shared/factory-contract.ts.
+GoMode = Literal["default", "acceptEdits", "auto"]
 
 
 class HeldPlanGo(BaseModel):

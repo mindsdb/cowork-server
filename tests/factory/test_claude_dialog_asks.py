@@ -15,9 +15,11 @@ from cowork.factory.contract import ASK_PLAN_MAX_CHARS
 from cowork.factory.event_stream import events_after
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import FactoryHostedTab
-from cowork.factory.work_item_contracts import FlowAgent
+from cowork.factory.work_item_contracts import FlowAgent, WorkItemCreate, WorkItemPatch
+from cowork.factory.work_items import create_work_item, patch_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.claude_hook_driver import hook_asks, launch, stored_ask_text
+from tests.factory.test_launch_go import OWNER
 
 START = datetime.now(UTC).replace(microsecond=0) - timedelta(days=1)
 SESSION = "dialog-asks-session"
@@ -406,3 +408,34 @@ def test_the_flag_the_go_passed_is_the_start_mode(home, pick, reported, mode):
     agent.start(permission_mode=reported)
     with read_transaction(db_uri=home.db_uri) as session:
         assert go_mode(db=session, session_id=SESSION, flow_agent="review") == mode
+
+
+@pytest.mark.parametrize("flow_agent", ["build", "start_work"])
+@pytest.mark.parametrize(("item_mode", "mode"), [(None, "auto"), ("auto", "auto"), ("manual", "default")])
+def test_an_agent_that_started_in_auto_goes_back_to_auto_while_its_work_item_holds_auto(
+    home, factory_work_item_project, flow_agent, item_mode, mode,
+):
+    """A work item in Auto starts its Claude Code agents with ``--permission-mode auto``, so Approve plan keeps a
+    writer, or an agent that writes no code, in that mode. A switch of the work item to Manual before the approval
+    sends the agent on in ``default``, as a Manual agent goes on. A tab on no work item keeps the mode it started in."""
+    item_id = None
+    if item_mode is not None:
+        item_id = create_work_item(db_uri=home.db_uri, owner_user_id=OWNER, project_id=factory_work_item_project,
+                                   item=WorkItemCreate(title="Fix the flaky login test")).id
+        patch_work_item(db_uri=home.db_uri, owner_user_id=OWNER, work_item_id=item_id, patch=WorkItemPatch(mode=item_mode))
+    agent = Agent(home, work_item_id=item_id)
+    agent.spawn(permission_pick="auto")
+    agent.start(permission_mode="auto")
+    agent.hook(2.5, "UserPromptSubmit", prompt="Plan it", prompt_id="p2", permission_mode="plan")
+    with read_transaction(db_uri=home.db_uri) as session:
+        assert go_mode(db=session, session_id=SESSION, flow_agent=flow_agent) == mode
+
+
+def test_an_agent_whose_settings_turned_auto_mode_off_goes_on_in_default(home):
+    """The go picked ``auto``, and a settings file's ``disableAutoMode`` started the agent in ``default``, as its first
+    hook reports, so Approve plan never sets a mode Claude Code won't run."""
+    agent = Agent(home, work_item_id=None)
+    agent.spawn(permission_pick="auto")
+    agent.start(permission_mode="default")
+    with read_transaction(db_uri=home.db_uri) as session:
+        assert go_mode(db=session, session_id=SESSION, flow_agent="build") == "default"

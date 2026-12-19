@@ -1239,8 +1239,8 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
             assert {"taken_at", "typed_at", "text"} <= {
                 column["name"] for column in inspect(connection).get_columns("factory_send_records")
             }
-            # The UUID, standards', lifecycle's, repository facts', send checks', change turns', Library folder's and
-            # Shared context's revisions sit above the send records', so the same downgrade drops their tables and columns and brings
+            # The UUID, standards', lifecycle's, repository facts', send checks', change turns', Library folder's,
+            # Shared context's and project modes' revisions sit above the send records', so the same downgrade drops their tables and columns and brings
             # back the work
             # item counters.
             command.downgrade(config, "63ab4ed912fc")
@@ -1251,7 +1251,7 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
                                "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
                                "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings",
                                "factory_coordinator_suggestions", "factory_linear_writes",
-                               "factory_project_shared_contexts"} | {"factory_work_item_counters"})
+                               "factory_project_shared_contexts", "factory_project_modes"} | {"factory_work_item_counters"})
             assert send_columns(connection) == head_send_columns - {
                 "release_attempt_id", "check_due_at", "recipient_kind", "recipient_reason", "intent", "summary",
                 "writer_context", "engine_instruction_id", "transfer_attempt_id", "reopen_ask_id",
@@ -1631,7 +1631,7 @@ def test_factory_tables_stay_out_of_the_apps_metadata():
         "factory_coordinator_suggestions", "factory_pull_requests", "asks",
         "factory_project_linear_teams", "factory_linear_writes",
         "factory_project_worktree_folders", "factory_project_extra_folders", "factory_project_shared_contexts",
-        "factory_session_records", "factory_conversation_records", "factory_intervention_records",
+        "factory_project_modes", "factory_session_records", "factory_conversation_records", "factory_intervention_records",
         "library_pages", "page_versions", "page_blobs", "library_page_texts", "library_source_requests", "library_action_receipts", "library_action_keys", "factory_worktrees",
         *THREAD_TABLES,
         "library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_send_records",
@@ -2120,10 +2120,10 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
     ``3f6c2a9d8e14@-1`` leaves ``825d18dd80a9`` as the one head, drops
     ``factory_mindshub_reads`` and keeps every other table. The Library tray's revision
     ``e3005ebe55c5``, the Project extra folders' revision ``af65798f277f``, the send records'
-    ``b4e7d2a91c06``, the Library folder's ``bd938e5909bb`` and Shared context's ``e7c4b1a95d32`` come after
-    ``3f6c2a9d8e14`` in the chain, so the first downgrade also drops the tray's three tables,
-    ``factory_project_extra_folders``, ``factory_send_records``, the Library folder's two and
-    ``factory_project_shared_contexts``. The work item UUID revision ``38b1a02451e9``,
+    ``b4e7d2a91c06``, the Library folder's ``bd938e5909bb``, Shared context's ``e7c4b1a95d32`` and the project
+    modes' ``7d3d4991bc6c`` come after ``3f6c2a9d8e14`` in the chain, so the first downgrade also drops the tray's
+    three tables, ``factory_project_extra_folders``, ``factory_send_records``, the Library folder's two,
+    ``factory_project_shared_contexts`` and ``factory_project_modes``. The work item UUID revision ``38b1a02451e9``,
     the standards' revision ``3c7a9e1d5b20`` and the repository facts' revision ``9137e8a10e7d`` come
     after ``3f6c2a9d8e14`` too, so the downgrade brings back ``factory_work_item_counters`` and drops
     ``factory_memory_folders`` and ``factory_memory_sources``. The next upgrade creates each dropped table
@@ -2136,7 +2136,7 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
     later_tables = {
         "library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_project_extra_folders",
         "factory_send_records", "factory_project_library_folders", "library_unlisted_files",
-        "factory_project_shared_contexts",
+        "factory_project_shared_contexts", "factory_project_modes",
     }
     engine = migration_engine(db_uri=factory_home.db_uri)
     try:
@@ -2175,9 +2175,10 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
     """FACTORY.md's rollback of the cost lines: downgrading the lineage to ``91ce472d89ce``, the
     revision below them, leaves it as the one head and drops ``factory_work_item_rollups.cost_line``.
     The Library tray's revisions, the Project extra folders' revision, the send records', the Library
-    folder's ``bd938e5909bb`` and Shared context's ``e7c4b1a95d32`` sit above the cost lines, so the same
-    downgrade drops the tray's three tables, ``factory_project_extra_folders``, ``factory_send_records``, the
-    repository facts' table, the Library folder's two and ``factory_project_shared_contexts``, the standards' revision's downgrade drops ``factory_memory_folders``, and the work item
+    folder's ``bd938e5909bb``, Shared context's ``e7c4b1a95d32`` and the project modes' ``7d3d4991bc6c`` sit
+    above the cost lines, so the same downgrade drops the tray's three tables, ``factory_project_extra_folders``,
+    ``factory_send_records``, the repository facts' table, the Library folder's two,
+    ``factory_project_shared_contexts`` and ``factory_project_modes``, the standards' revision's downgrade drops ``factory_memory_folders``, and the work item
     UUID revision's downgrade brings back ``factory_work_item_counters``. The next upgrade adds the column,
     creates each dropped table again with no row and drops the counters again."""
     from alembic import command
@@ -2188,7 +2189,7 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
     tray_tables = {
         "library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_project_extra_folders",
         "factory_send_records", "factory_project_library_folders", "library_unlisted_files",
-        "factory_project_shared_contexts",
+        "factory_project_shared_contexts", "factory_project_modes",
     }
     engine = migration_engine(db_uri=factory_home.db_uri)
 

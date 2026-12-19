@@ -132,6 +132,17 @@ class FactoryProjectSharedContext(FactoryModel, table=True):
     enabled: bool
 
 
+class FactoryProjectMode(FactoryModel, table=True):
+    """The Mode the Start box's Mode pill last picked in the Project, which the Project's next work item starts in
+    (``cowork.factory.project_modes``). A Project with no row never had a pick."""
+
+    __tablename__ = "factory_project_modes"
+
+    project_id: UUID = Field(primary_key=True)
+    #: A ``WorkItemMode``; the revision's check holds the column to its values.
+    mode: str
+
+
 class FactoryLineageCommit(FactoryModel, table=True):
     """One row per start that moved either lineage: the checkout's commit and
     the head each lineage reached. A build that finds a factory revision it

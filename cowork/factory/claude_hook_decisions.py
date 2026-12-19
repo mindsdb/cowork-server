@@ -54,7 +54,7 @@ class AddDirectories(_Output):
 
 class SetMode(_Output):
     type: Literal["setMode"] = "setMode"
-    mode: GoMode | Literal["auto"]
+    mode: GoMode
     destination: Literal["session"] = "session"
 
 
@@ -234,14 +234,16 @@ def question_decision(*, tool_input: dict[str, JsonValue], answer: QuestionAnswe
 def plan_decision(
     *, tool_input: dict[str, JsonValue], answer: PlanAnswer, go_mode: GoMode, edit_rules: WorktreeEditRules,
 ) -> HookAnswer:
-    """Approve plan: an allow that ends plan mode in ``go_mode``, or in ``default`` for Auto's approval, which
-    never sets ``acceptEdits``. The user's own approval also adds ``edit_rules``, the writer's worktree rules under
+    """Approve plan: an allow that ends plan mode in ``go_mode``, or for Auto's approval in ``default`` where
+    ``go_mode`` is ``acceptEdits``, which Auto never sets. An agent that started in auto mode goes back to it on
+    either approval, since it ran in that mode before its plan. The user's own approval also adds ``edit_rules``, the writer's worktree rules under
     Ask in the Inbox (``worktree_edit_rules``), which are empty for any other agent. Auto's adds none: Auto never
     grants a permission. An approval that changed the Effort or Ultracode row gets the same allow, and the call's
     PostToolUse then stops the agent (``restart_stop``) so the window can start its process again with them. Keep
     planning: a deny with the person's input."""
     if answer.decision == "plan_accepted":
-        updates: list[PermissionUpdate] = [SetMode(mode="default" if answer.by_auto else go_mode)]
+        mode: GoMode = "default" if answer.by_auto and go_mode == "acceptEdits" else go_mode
+        updates: list[PermissionUpdate] = [SetMode(mode=mode)]
         if edit_rules.allow and not answer.by_auto:
             updates += [
                 AddRules(behavior="allow", rules=[AllowedRule(toolName=RULE_TOOL, ruleContent=rule) for rule in edit_rules.allow]),
