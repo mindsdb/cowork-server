@@ -38,7 +38,7 @@ def test_the_mirrored_values():
     assert contract.LIBRARY_FOLDER_FILE_LIMIT == 50_000
     assert contract.LIBRARY_FOLDER_WALK_ENTRY_LIMIT == 1_000_000
     assert get_args(contract.LibraryFolderLimit) == ("markdown_files", "entries")
-    assert get_args(contract.LibrarySkipReason) == ("too_large", "not_utf8", "unreadable", "name")
+    assert get_args(contract.LibrarySkipReason) == ("too_large", "unreadable", "name")
     assert contract.LIBRARY_SKIPPED_FILES_LIMIT == 1000
     assert get_args(contract.LibraryFolderRefusal) == (
         "library_folder_not_found", "library_folder_link", "library_folder_data_folder",
@@ -90,6 +90,10 @@ def test_the_mirrored_values():
         "page_file_unreadable", "page_file_link", "page_file_too_large", "page_file_not_text", "page_file_read_only",
         "too_large", "store_busy", "disk_full",
     )
+    assert get_args(contract.FirstReadRefusal) == (
+        "page_file_unreadable", "page_file_link", "page_file_too_large", "page_file_not_text", "page_file_missing",
+        "store_busy", "disk_full",
+    )
     assert get_args(contract.PastedImageRefusal) == (
         "too_large", "unsupported_image", "images_folder_link", "images_folder_not_a_folder", "images_folder_read_only",
         "images_folder_missing",
@@ -135,6 +139,12 @@ def test_every_save_refusal_has_its_status():
     from cowork.factory.library_routes import _SAVE_REFUSALS
 
     assert set(_SAVE_REFUSALS) == set(get_args(contract.SaveRefusal))
+
+
+def test_every_first_read_refusal_has_its_status():
+    from cowork.factory.library_routes import _FIRST_READ_REFUSALS
+
+    assert set(_FIRST_READ_REFUSALS) == set(get_args(contract.FirstReadRefusal))
 
 
 def test_every_pasted_image_refusal_has_its_status():

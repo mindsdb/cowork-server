@@ -693,6 +693,24 @@ def test_a_case_only_rename_of_a_listed_files_folder_lists_its_new_spelling_as_a
     assert _look(db_uri=db, project_id=project) == 0
 
 
+def test_an_unread_page_whose_folder_was_renamed_by_case_alone_refuses_its_first_read_and_the_new_spelling_lists(
+    folder_api, factory_home, factory_work_item_project, case_sensitive,
+):
+    """A page nobody has opened has no version to fall back on, so once a case-only rename takes its file away its
+    first read refuses with ``page_file_missing``, and "Look for new files" lists the file under its new spelling."""
+    db, project = factory_home.db_uri, factory_work_item_project
+    _write(case_sensitive / "Reports" / "q4.md", b"# Q4\n")
+    assert _save(folder_api, project_id=project, folder=case_sensitive).status_code == 200
+    old = _pages(db_uri=db, project_id=project)["Reports/q4.md"]
+    os.rename(case_sensitive / "Reports", case_sensitive / "reports")
+
+    with pytest.raises(library.LibraryError, match="page_file_missing"):
+        library.get_page(db_uri=db, owner_user_id=OWNER, page_id=old.page_id)
+    assert _look(db_uri=db, project_id=project) == 1
+    new = _pages(db_uri=db, project_id=project)["reports/q4.md"]
+    assert library.get_page(db_uri=db, owner_user_id=OWNER, page_id=new.page_id).body_markdown == "# Q4\n"
+
+
 def test_a_deleted_listed_page_leaves_only_its_own_spelling_unlisted_where_the_volume_tells_case_apart(
     folder_api, factory_home, factory_work_item_project, case_sensitive,
 ):
