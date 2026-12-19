@@ -149,13 +149,36 @@ def open_named_file(*, base: Path, parts: tuple[str, ...], host_root: bool = Fal
             yield stream.fileno()
         return
     with named_folder(base=base, parts=parts[:-1], host_root=host_root) as folder:
-        fd = dir_open(folder, parts[-1], os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise NotRegularFile("Factory file is not regular")
+        with _open_regular_child(folder=folder, name=parts[-1]) as fd:
             yield fd
-        finally:
-            os.close(fd)
+
+
+@contextmanager
+def _open_regular_child(*, folder: PinnedDir, name: str) -> Iterator[int]:
+    """Pin the regular file ``name`` in the open ``folder``, following no link at ``name``. POSIX only."""
+    fd = dir_open(folder, name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise NotRegularFile("Factory file is not regular")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def open_child_file(*, folder: PinnedDir, name: str, base: Path) -> Iterator[int]:
+    """Pin the regular file ``name`` in ``folder``, a folder ``named_folder`` opened below ``base``, following no
+    link at ``name``. The file is the one in the folder as that open found it, even when a folder on the way was
+    swapped since; on Windows, which holds the folder open by its path, it is opened by its path below ``base``."""
+    (name,) = _check_parts(parts=(name,), host_root=False)
+    if os.name == "nt":
+        from cowork.factory.windows_hunk_file import open_workspace_file
+
+        with open_workspace_file(folder.path / name, base=base) as stream:
+            yield stream.fileno()
+        return
+    with _open_regular_child(folder=folder, name=name) as fd:
+        yield fd
 
 
 class NamedFileSnapshot(NamedTuple):
@@ -165,8 +188,18 @@ class NamedFileSnapshot(NamedTuple):
 
 def read_named_file_snapshot(*, base: Path, parts: tuple[str, ...], limit: int, host_root: bool = False) -> NamedFileSnapshot:
     """Read the bounded body and its modification time from the same pinned file."""
+    return _read_snapshot(opened=open_named_file(base=base, parts=parts, host_root=host_root), limit=limit)
+
+
+def read_child_file_snapshot(*, folder: PinnedDir, name: str, base: Path, limit: int) -> NamedFileSnapshot:
+    """``read_named_file_snapshot`` of the file ``name`` in the open ``folder`` (``open_child_file``)."""
+    return _read_snapshot(opened=open_child_file(folder=folder, name=name, base=base), limit=limit)
+
+
+def _read_snapshot(*, opened: AbstractContextManager[int], limit: int) -> NamedFileSnapshot:
+    """Read the bounded body and its modification time from the file ``opened`` pins as it enters."""
     try:
-        with open_named_file(base=base, parts=parts, host_root=host_root) as fd:
+        with opened as fd:
             before = os.fstat(fd)
             if before.st_size > limit:
                 return NamedFileSnapshot("too_large")

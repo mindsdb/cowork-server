@@ -1,5 +1,6 @@
 """Factory global search through the real search router, with two accounts in one store."""
 
+import unicodedata
 from datetime import UTC, datetime, timedelta
 from typing import get_args
 from uuid import UUID, uuid4
@@ -143,6 +144,27 @@ def test_four_groups_match_only_their_fields_across_the_signed_in_accounts_proje
     assert [hit["id"] for hit in _search(client=library_api, q=short_work_item_id(foreign.id))] == [foreign.id, "agent-b"]
     assert _search(client=library_api, q=short_work_item_id(item.id)) == []
     assert [hit["id"] for hit in _search(client=library_api, q="Login flake") if hit["type"] == "message"] == ["mail-b"]
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_each_group_matches_a_title_in_nfd_by_a_query_in_nfc_and_the_other_way_round(
+    factory_home, factory_work_item_project, library_api,
+):
+    """The search composes each title and its needle in NFC before it folds their case (``write_path.casefold``),
+    so a title that macOS or git wrote in NFD matches what the person types."""
+    uri, project = factory_home.db_uri, factory_work_item_project
+    nfd = unicodedata.normalize("NFD", "Résumé ガイド")
+    item = create_work_item(db_uri=uri, owner_user_id="owner", project_id=project,
+                            item=WorkItemCreate(title=f"Fix the {nfd}"))
+    _launch(db_uri=uri, owner="owner", project=project, item=item.id, session_id="agent-a", name=f"Agent for {nfd}")
+    with write_transaction(db_uri=uri) as db:
+        _mail(db=db, owner="owner", project=project, sender="agent-a", recipient="user", subject=f"About the {nfd}",
+              message_id="mail-a")
+
+    for q in ("résumé ガイド", nfd.upper()):
+        assert [(hit["type"], hit["id"]) for hit in _search(client=library_api, q=q)] == [
+            ("work_item", item.id), ("agent", "agent-a"), ("message", "mail-a"),
+        ], q
 
 
 @pytest.mark.usefixtures("handoff_held")
