@@ -270,6 +270,10 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/projects/{project_id}/extra-folders", ("PUT",)): (
         "change which folders outside the Project every agent of the Project can read and write"
     ),
+    ("/api/v1/factory/projects/{project_id}/claude-trust", ("PUT",)): (
+        "answer for the person whether Claude Code trusts a repository or extra folder of the Project, which desktop"
+        " main then records in Claude Code's own settings at the next Claude Code launch"
+    ),
     ("/api/v1/factory/projects/{project_id}/library-folder", ("PATCH",)): (
         "point a Cowork project's Library at a folder on this computer, so Cowork writes every page's file there"
         " and lists its Markdown files as source pages, recorded as outside versions rather than the person's,"

@@ -1251,7 +1251,7 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
                                "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
                                "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings",
                                "factory_coordinator_suggestions", "factory_linear_writes",
-                               "factory_project_shared_contexts"} | {"factory_work_item_counters"})
+                               "factory_project_shared_contexts", "factory_project_claude_trust"} | {"factory_work_item_counters"})
             assert send_columns(connection) == head_send_columns - {
                 "release_attempt_id", "check_due_at", "recipient_kind", "recipient_reason", "intent", "summary",
                 "writer_context", "engine_instruction_id", "transfer_attempt_id", "reopen_ask_id",
@@ -1585,6 +1585,42 @@ def test_hook_state_upgrade_attributes_only_unambiguous_legacy_process_rows(fact
         engine.dispose()
 
 
+def test_the_trust_folders_revision_gives_each_hosted_tab_an_empty_list_and_its_rollback_drops_the_column_alone(
+    factory_home,
+):
+    """A tab registered before the revision names no folder its Claude Code process asks to trust, and rolling the
+    revision back drops ``factory_hosted_tabs.trust_folders`` and nothing else."""
+    from sqlalchemy import inspect
+
+    def all_columns(connection) -> set[tuple[str, str]]:
+        schema = inspect(connection)
+        return {(table, column["name"]) for table in schema.get_table_names() for column in schema.get_columns(table)}
+
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    try:
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            command.upgrade(config, "c41d7e2a9b6f")
+            connection.exec_driver_sql(
+                """INSERT INTO factory_hosted_tabs
+                   (tab_id, user_id, project_id, harness, name, flow_agent, cwd, extra_dirs, launch_mode,
+                    ultracode, state, opened_at, tab_open)
+                   VALUES ('waiting', 'user', 'project', 'claude_code', 'tab', 'start_work', '/repo', '[]',
+                           'own_login', 0, 'starting', CURRENT_TIMESTAMP, 1)""",
+            )
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        assert factory_home.rows(sql="SELECT tab_id, trust_folders FROM factory_hosted_tabs") == [("waiting", "[]")]
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            before = all_columns(connection)
+            command.downgrade(config, "f9385735928f@-1")
+            assert all_columns(connection) == before - {("factory_hosted_tabs", "trust_folders")}
+    finally:
+        engine.dispose()
+
+
 def test_legacy_restore_migration_preserves_existing_hook_and_exit_receipts(factory_home):
     from alembic import command
     from cowork.factory.connection_rules import migration_engine
@@ -1631,6 +1667,7 @@ def test_factory_tables_stay_out_of_the_apps_metadata():
         "factory_coordinator_suggestions", "factory_pull_requests", "asks",
         "factory_project_linear_teams", "factory_linear_writes",
         "factory_project_worktree_folders", "factory_project_extra_folders", "factory_project_shared_contexts",
+        "factory_project_claude_trust",
         "factory_session_records", "factory_conversation_records", "factory_intervention_records",
         "library_pages", "page_versions", "page_blobs", "library_page_texts", "library_source_requests", "library_action_receipts", "library_action_keys", "factory_worktrees",
         *THREAD_TABLES,
@@ -2136,7 +2173,7 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
     later_tables = {
         "library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_project_extra_folders",
         "factory_send_records", "factory_project_library_folders", "library_unlisted_files",
-        "factory_project_shared_contexts",
+        "factory_project_shared_contexts", "factory_project_claude_trust",
     }
     engine = migration_engine(db_uri=factory_home.db_uri)
     try:
@@ -2188,7 +2225,7 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
     tray_tables = {
         "library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_project_extra_folders",
         "factory_send_records", "factory_project_library_folders", "library_unlisted_files",
-        "factory_project_shared_contexts",
+        "factory_project_shared_contexts", "factory_project_claude_trust",
     }
     engine = migration_engine(db_uri=factory_home.db_uri)
 
@@ -2295,6 +2332,7 @@ def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(facto
             # but the UUID revision and brings back the work item counters.
             assert set(inspect(connection).get_table_names()) == tables - HARNESS_MEASUREMENT_TABLES - {
                 "factory_project_worktree_folders", "factory_project_extra_folders", "factory_send_records",
+                "factory_project_claude_trust",
                 "factory_memory_folders", "factory_lifecycle_operations", "factory_memory_sources", "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
                 "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings", "factory_coordinator_suggestions",
             } | {"factory_work_item_counters"}

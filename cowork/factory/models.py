@@ -122,6 +122,21 @@ class FactoryProjectExtraFolders(FactoryModel, table=True):
     updated_at: datetime = Field(sa_type=sa.DateTime(timezone=True))  # type: ignore[call-overload]
 
 
+class FactoryProjectClaudeTrust(FactoryModel, table=True):
+    """The person's answer to whether Claude Code agents may work in one of the Project's repositories or extra
+    folders (``cowork.factory.claude_trust``). A target with no row has no answer yet."""
+
+    __tablename__ = "factory_project_claude_trust"
+
+    project_id: UUID = Field(primary_key=True)
+    #: A ``ClaudeTrustTargetKind`` value.
+    target_kind: str = Field(primary_key=True)
+    #: The repository's resource id, or the extra folder's resolved path as stored.
+    target: str = Field(primary_key=True)
+    trusted: bool
+    answered_at: datetime = Field(sa_type=sa.DateTime(timezone=True))  # type: ignore[call-overload]
+
+
 class FactoryProjectSharedContext(FactoryModel, table=True):
     """Whether the Project's agents may read its pages and each other's notes and findings. A Project with no row
     never saved the setting and reads as on (``cowork.factory.shared_context``)."""
@@ -578,6 +593,12 @@ class FactoryHostedTab(FactoryModel, table=True):
     #: from the launcher's ``adapter.degraded`` with reason
     #: ``events.TRUST_STEP_REASON``, which the spawn's registration stores.
     trust_step: bool = Field(default=False, sa_column_kwargs={"server_default": sa.false()})
+    #: The folders this launch's Claude Code process asks to trust, in Claude Code's order, each a
+    #: ``contract.ClaudeTrustWaitFolder`` as its spawn record named it (``HostedTabSpawned.trust_folders``). The
+    #: agent's row names the first while the agent waits on trust (``claude_agent_view``). Empty on Codex.
+    trust_folders: list[dict[str, Any]] = Field(
+        default_factory=list, sa_column=sa.Column(sa.JSON, nullable=False, server_default=sa.text("'[]'")),
+    )
     #: Whether an editor tab shows the agent; closing the tab changes nothing else.
     tab_open: bool
     closed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)

@@ -1528,7 +1528,7 @@ def agent_ended(*, session: Session, event: SessionEnded, row: FactoryEventRow) 
         return
     users_end = event.source == "launcher" and event.data.reason == END_AGENT_REASON
     launch, tab = subject[0], session.get(FactoryHostedTab, event.session_id)
-    if not users_end and started_no_agent(launch=launch, tab=tab):
+    if not users_end and started_no_agent(session=session, launch=launch, tab=tab):
         # No agent ran in this launch: Codex's trust step sends no start line, a Start again that no process
         # registered on started nothing, and the trust step desktop main opened in place of a resume resumed
         # nothing. The user's Start again starts or resumes this agent, and an ended card's Run again would start

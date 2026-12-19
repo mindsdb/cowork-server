@@ -27,10 +27,12 @@ from cowork.factory.ask_routes import router as ask_router
 from cowork.factory.branch_routes import router as branch_router
 from cowork.factory.checkout import read_checkout_revision
 from cowork.factory.contract import (
+    CLAUDE_TRUST_SESSION_UNKNOWN,
     CONTINUE_NOT_DUE,
     CONTINUE_ON_ITS_WAY,
     CONTINUE_UNAVAILABLE,
     ERROR_CODE_HEADER,
+    FACTORY_PROJECT_CLAUDE_TRUST_PATH,
     FACTORY_PROJECT_EXTRA_FOLDERS_PATH,
     FACTORY_SIGNED_IN_HEADER,
     SESSION_CONTINUE_PATH,
@@ -41,6 +43,8 @@ from cowork.factory.contract import (
     SESSION_PICKS_LOCKED,
     SESSION_PICKS_PATH,
     SIGNED_IN_ACCOUNT_REQUIRED,
+    ClaudeTrustAnswers,
+    ClaudeTrustWrite,
     ExtraFolders,
     ExtraFoldersWrite,
     SessionContinue,
@@ -79,6 +83,9 @@ from cowork.factory.project_connections import (
     ProjectConnectionsPatch,
     get_connections,
     update_connections,
+)
+from cowork.factory.claude_trust import (
+    ClaudeTrustSessionUnknown, ClaudeTrustTargetUnknown, get_claude_trust, save_claude_trust,
 )
 from cowork.factory.project_extra_folders import (
     ExtraFolderRefused,
@@ -261,6 +268,53 @@ def edit_project_extra_folders(
         raise HTTPException(
             status_code=422, detail=refused.detail.model_dump(mode="json"),
             headers=refusal_headers(code=refused.detail.code, folder=refused.detail.folder),
+        ) from None
+
+
+_CLAUDE_TRUST_ROUTE = factory_route(FACTORY_PROJECT_CLAUDE_TRUST_PATH)
+
+
+@router.get(
+    _CLAUDE_TRUST_ROUTE,
+    dependencies=[Depends(require_single_user)],
+    response_model=ClaudeTrustAnswers,
+    responses={404: {"description": "project_not_found, or CLAUDE_TRUST_SESSION_UNKNOWN for a session_id the read "
+                                    "can't use"}},
+)
+def project_claude_trust(*, project_id: UUID, session_id: SessionIdText | None = None) -> ClaudeTrustAnswers:
+    """The Project's folders and answers. With ``session_id``, the folders are only those that agent waits to trust
+    and the question answers, as the wait form of Answer lists them."""
+    try:
+        return get_claude_trust(db_uri=_db_uri(), project_id=project_id, session_id=session_id)
+    except ProjectNotFoundError:
+        raise HTTPException(status_code=404, detail="project_not_found") from None
+    except ClaudeTrustSessionUnknown:
+        raise HTTPException(status_code=404, detail=CLAUDE_TRUST_SESSION_UNKNOWN) from None
+
+
+@router.put(
+    _CLAUDE_TRUST_ROUTE,
+    dependencies=[Depends(require(WindowProof)), Depends(require_single_user)],
+    response_model=ClaudeTrustAnswers,
+    responses={422: {"description": "ClaudeTrustRefusalDetail: a target the Project doesn't hold; nothing changed"}},
+)
+def edit_project_claude_trust(
+    *, project_id: UUID, write: ClaudeTrustWrite, request: Request,
+    signed_in: str | None = Header(default=None, alias=FACTORY_SIGNED_IN_HEADER),
+) -> ClaudeTrustAnswers:
+    """Save the person's answers to whether Claude Code agents may work in the Project's repositories and extra
+    folders. Only the window's own request carries the window proof, so no agent can answer for the person."""
+    if app_secret.held_handoff() is None:
+        raise WindowProof.refusal(request=request)
+    require_signed_in_owner(request=request, signed_in=signed_in)
+    try:
+        return save_claude_trust(db_uri=_db_uri(), project_id=project_id, write=write)
+    except ProjectNotFoundError:
+        raise HTTPException(status_code=404, detail="project_not_found") from None
+    except ClaudeTrustTargetUnknown as refused:
+        raise HTTPException(
+            status_code=422, detail=refused.detail.model_dump(mode="json"),
+            headers={ERROR_CODE_HEADER: refused.detail.code},
         ) from None
 
 

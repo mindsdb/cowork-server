@@ -33,12 +33,13 @@ from types import MappingProxyType
 from typing import Annotated, Any, Literal
 
 from pydantic import (
-    AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, RootModel, StringConstraints, TypeAdapter, model_validator,
+    AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, NonNegativeInt, RootModel, StringConstraints, TypeAdapter,
+    model_validator,
 )
 
 from cowork.factory.ask_records import AskKind, AskOpenedData, Harness
 from cowork.factory.contract import LaunchMode as LaunchMode
-from cowork.factory.contract import RelaunchIntent, StopHow
+from cowork.factory.contract import ClaudeTrustWaitFolder, RelaunchIntent, StopHow
 from cowork.factory.library_contracts import PageActorKind, PageId
 from cowork.factory.measurement_contracts import Effort, EventSource, RequestRecord, TurnOpener
 from cowork.factory.send_record_contracts import SendBox, SendRecordReason, SendRecordState
@@ -217,6 +218,11 @@ class SessionTrustPendingData(EventData):
     #: unfinished (``SessionLaunchingData.first_run_setup``), which shows before
     #: the folder-trust prompt.
     prompt: Literal["workspace_trust", "server_managed_settings", "first_run_setup"] = "workspace_trust"
+    #: With ``workspace_trust``, the first folder the launch's Claude Code process asks to trust, as its spawn record
+    #: named it (``HostedTabSpawned.trust_folders``). None when the spawn named none, as from an older desktop.
+    trust_folder: ClaudeTrustWaitFolder | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: How many more folders that process asks to trust after ``trust_folder``.
+    more_folders: NonNegativeInt = Field(default=0, exclude_if=lambda value: value == 0)
 
 
 class ConversationStartedData(EventData):
