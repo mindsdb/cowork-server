@@ -136,11 +136,13 @@ class StartSignOff(BaseModel):
 
 
 #: What ``GET /api/v1/factory/state`` leaves out unless its ``?include=`` names it. ``repositories`` sends each work
-#: item's repositories. ``dropped`` sends each work item whose ``closed_reason`` is ``dropped`` and whose close is
-#: settled; a dropped item with a ``pending_close`` is sent either way, since the window finishes that close from the
-#: snapshot. The parameter repeats, so ``?include=repositories&include=dropped`` sends both. cowork's
-#: ``src/shared/factory-contract.ts`` mirrors them as ``FACTORY_STATE_INCLUDES`` and ``FactoryStateInclude``; change
-#: both sides together.
+#: item's repositories. ``dropped`` sends each work item whose ``closed_reason`` is ``dropped``, whose
+#: ``pending_close`` is null and none of whose agents still runs. A dropped item is sent either way while its
+#: ``pending_close`` is set, since the window finishes that close from the snapshot. It is also sent while one of its
+#: agents still runs, as the close's checks count them, since the Inbox keeps it In progress until the close ends that
+#: agent (``work_items.read_owner_work_items``). The parameter repeats, so ``?include=repositories&include=dropped``
+#: sends both. cowork's ``src/shared/factory-contract.ts`` mirrors them as ``FACTORY_STATE_INCLUDES`` and
+#: ``FactoryStateInclude``; change both sides together.
 FactoryStateInclude = Literal["repositories", "dropped"]
 FACTORY_STATE_INCLUDES: tuple[FactoryStateInclude, ...] = get_args(FactoryStateInclude)
 
@@ -342,7 +344,8 @@ class FactoryState(BaseModel):
     sessions: list[SnapshotSessionRow] = Field(default_factory=list)
     #: The signed-in owner's work items, open and closed, oldest first by
     #: creation time and then by ID; empty when no owner is signed in. The
-    #: dropped ones only when the read includes ``dropped``
+    #: dropped ones whose ``pending_close`` is set or whose agent still runs,
+    #: and every other dropped one only when the read includes ``dropped``
     #: (``FactoryStateInclude``), while other lists can still name them.
     work_items: list[SnapshotWorkItem] = Field(default_factory=list)
     #: The signed-in owner's New Inbox entries at ``as_of_seq``, each with its

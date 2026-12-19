@@ -198,7 +198,9 @@ class FactoryStartAnswer(FactoryStartReceipt):
     """The Start box's receipt with the new work item's row (``FactoryStartedRows``). Mirrored in cowork's
     src/shared/factory-contract.ts."""
 
-    started: FactoryStartedRows
+    #: The rows read after the Start committed, or None when that read failed. The Start stands either way, and the
+    #: window then draws the row at its next read of the state.
+    started: FactoryStartedRows | None = None
 
 
 class FactoryCoordinatorStartRequest(BaseModel):
