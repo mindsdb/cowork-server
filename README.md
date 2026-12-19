@@ -860,7 +860,7 @@ depends on the resource:
   skills, and project memory. Every member reads them.
 - **Private to whoever created it:** conversations and their history, scheduled tasks, personal memory, uploaded files, and everything under a conversation's own workspace at `conversations/<conversation_id>/`. Live artifacts are in that last group, because the agent writes them into the conversation it is running in. Cloud OAuth connections are also user-private, held in MindsHub's Data Vault rather than here. cowork-server stores none of it and relays the caller's own credential to MindsHub for the whole lifecycle: the connect handshake and its status poll, the connection catalog, one connection's detail, the Google Picker file grant, a short-lived picker access token, and disconnect. MindsHub resolves the caller from that credential, so each route only ever reaches that user's own connections.
 
-Shared visibility does not imply shared destructive access. Project creators and organization admins can rename or delete a project; the General project is immutable. Any member can create a skill, while only its creator or an admin can edit, disable, or delete it. Packaged skills are immutable in MindsHub mode for every role (desktop keeps its existing editable-copy behavior). The first member to write a non-empty project-memory slot becomes its author, and only that author or an admin can subsequently change it. Project instructions follow the project creator/admin rule. Empty memory writes do not claim a slot, and ordinary project files remain member-writeable.
+Shared visibility does not imply shared destructive access. Project creators and organization admins can rename or delete a project; the organization's General project is immutable, and each person's built-in "My workspace" can be renamed but not deleted ([Each person's default project](#each-persons-default-project-in-mindshub-mode)). Any member can create a skill, while only its creator or an admin can edit, disable, or delete it. Packaged skills are immutable in MindsHub mode for every role (desktop keeps its existing editable-copy behavior). The first member to write a non-empty project-memory slot becomes its author, and only that author or an admin can subsequently change it. Project instructions follow the project creator/admin rule. Empty memory writes do not claim a slot, and ordinary project files remain member-writeable.
 
 The API derives these decisions from the trusted principal and returns typed
 `attribution` and `capabilities` objects for the client. Stable user IDs drive
@@ -1292,6 +1292,18 @@ The branding's Advanced fields are `houseStyle` (a style slug, or null) and `all
 | MindsHub couldn't be asked | 503 `mindshub_unreachable` | `MindsHubUnreachable` (`cowork/services/mindshub_client.py`) |
 | The cloud turn's skills block | `skills`, each entry `files` and `always_on` | `TurnSkillEntry` |
 | A principal's role | `roles` (`principal_roles` in MindsHub's artifact rule), by principal key | `ShareRole`, `checked_roles` |
+
+### Each person's default project in MindsHub mode
+
+Each person has a built-in private project, "My workspace" (slug `_general-<id>`, the folder it keeps), apart from the organization's General, which everyone sees. It read as "General" before ENG-5823; migration `e5823c4d9a1f` relabels a built-in project that reads "General" or "Personal", or has no label, and leaves one its person renamed. The person can rename it (its label only: the slug and folder stay), but never delete or share it. A rename to "General" answers 409 ("General is your team's project name. Pick another name."), and so does one to its slug. A project named `general`, as in `POST /api/v1/conversations/ {"project": "general"}`, a skill scoped to `general` or `cowork.ops.skills --project general`, is always the person's built-in project, whichever default they picked.
+
+A person's default project is where a task started with no project goes: from voice, Home, a channel or a schedule (`ProjectService.default_project_id`). It is their built-in project until they pick another, and it is always private. `ProjectAccess.is_default` marks it, one per person per organization.
+
+- `PUT /api/v1/projects/{project_id}/default` (no body) makes the project the caller's default and returns the project, with `is_default: true`. The old default stops being one in the same transaction. It and a sharing save of the same project lock the project's row first, so on PostgreSQL a project is never shared and someone's default at once. Two picks by one person at once answer with whichever default won. Only its owner may (403), only while it is shared with nobody (409), never the organization's General (400). A project the caller can't see is 404, and outside MindsHub mode the route answers 404.
+- While a project is someone's default, a save of its sharing that names anyone answers 409. Deleting the default makes the built-in project the default again.
+- In each project payload, `is_default` is the caller's current default, `is_personal` the caller's built-in project, and `display_label` the name to show. `capabilities.canSetDefault` says whether the caller may make it their default (true on the current default too), and `capabilities.canShare` is false on the default, the built-in project and the organization's General.
+
+Desktop and every other mode keep one General, which stays everyone's default.
 
 ### Sharing roles
 

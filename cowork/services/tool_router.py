@@ -419,8 +419,9 @@ async def route(
     One decisions call; a chosen tool at or above *threshold* comes back as
     one tool call with its arguments. A required argument the model can't
     answer (free text on a model without ``text``) is filled by *fill*, one
-    fast LLM call forced to that tool; with no *fill*, or when it fails, no
-    call. *images* go along only when the model takes them. Raises
+    fast LLM call forced to that tool, which supplies only the missing
+    required arguments (never one the model answered, nor an optional one);
+    with no *fill*, or when it fails, no call. *images* go along only when the model takes them. Raises
     ToolSchemaError on tools it can't ask about; never on the model's
     failures, which come back as ``error`` with ``fast_path``."""
     compiled = compile_tools(tools, model=model, instructions=instructions, none=none)
@@ -448,11 +449,13 @@ async def route(
         if decoded.tool is not None and decoded.sure >= threshold:
             plan = compiled.tools[decoded.tool]
             arguments = dict(decoded.arguments)
-            if _missing(plan, arguments):
+            if missing := _missing(plan, arguments):
                 schema = next(t for t in tools if _function(t)["name"] == decoded.tool)
                 filled = await fill(schema, state) if fill is not None else None
                 if isinstance(filled, dict):
-                    arguments = {**filled, **arguments}
+                    # Only what was missing: the fill reads others' text on
+                    # screen, so it never sets or overrides anything else.
+                    arguments.update({name: filled[name] for name in missing if name in filled})
                     result.filled_by_llm = True
             if not _missing(plan, arguments):
                 result.tool_calls = [_call(decoded.tool, arguments, decoded.sure)]

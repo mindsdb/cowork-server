@@ -58,13 +58,15 @@ MAC_WIDGET_CONTEXT = (
     "`computer` tool. Keep every reply to one or two short sentences: it shows in a small answer card."
 )
 MAC_KEYS = (
-    "return", "escape", "tab", "down", "up", "space", "pagedown", "pageup", "cmd+l", "cmd+f",
+    "return", "escape", "tab", "down", "up", "space", "pagedown", "pageup", "cmd+l", "cmd+f", "cmd+k", "cmd+p",
     "cmd+opt+left", "cmd+opt+right", *(f"cmd+{n}" for n in range(1, 10)),
 )
 MAC_PRESS_KEY = (
     "Press a key: return right after typing into a search or form field, to submit it; escape to close; tab "
     "to move on; down or up in a list; space, pagedown or pageup to page through; cmd+f to find on the page; "
-    "cmd+l for a browser's address bar; cmd+1 to cmd+9 or cmd+opt+left/right for a browser's tabs."
+    "cmd+l for a browser's address bar; cmd+1 to cmd+9 or cmd+opt+left/right for a browser's tabs. To go to a "
+    "channel, conversation or file by name, use the app's quick switcher rather than a sidebar: cmd+k in Slack "
+    "or Discord, cmd+p in VS Code; then type the name (its input) into the switcher's field and press return."
 )
 MAC_ZDR = (
     "Talking to your Mac isn't available while zero data retention is on.",
@@ -166,6 +168,7 @@ def test_a_pc_registration_has_no_mac_wording():
     assert "installed on this PC" in prompts["apps_rule"]
     assert prompts["zdr_on"] == "Talking to your PC isn't available while zero data retention is on."
     assert "ctrl+f to find on the page; ctrl+l for a browser's address bar; ctrl+1 to ctrl+9" in prompts["press_key"]
+    assert "ctrl+k in Slack or Discord, ctrl+p in VS Code" in prompts["press_key"]
 
 
 def test_the_shared_wording_is_the_same_on_both():
@@ -187,12 +190,15 @@ def test_the_shared_wording_is_the_same_on_both():
 def test_a_pcs_keys_are_the_macs_with_ctrl():
     keys = voice_tools.keys_for("win32")
     assert keys == (
-        "return", "escape", "tab", "down", "up", "space", "pagedown", "pageup", "ctrl+l", "ctrl+f",
-        "ctrl+shift+tab", "ctrl+tab", *(f"ctrl+{n}" for n in range(1, 10)),
+        "return", "escape", "tab", "down", "up", "space", "pagedown", "pageup", "ctrl+l", "ctrl+f", "ctrl+k",
+        "ctrl+p", "ctrl+shift+tab", "ctrl+tab", *(f"ctrl+{n}" for n in range(1, 10)),
     )
     assert _press_key("win32")["parameters"]["properties"]["key"]["enum"] == list(keys)
     # Each shortcut does the same thing on both: one intent, two key names.
-    assert set(voice_tools.SHORTCUTS) == {"address_bar", "find", "previous_tab", "next_tab", *(f"tab_{n}" for n in range(1, 10))}
+    assert set(voice_tools.SHORTCUTS) == {
+        "address_bar", "find", "quick_switcher", "quick_open", "previous_tab", "next_tab",
+        *(f"tab_{n}" for n in range(1, 10)),
+    }
 
 
 def test_a_tools_for_step_on_a_pc_offers_its_keys():
@@ -204,6 +210,7 @@ def test_a_tools_for_step_on_a_pc_offers_its_keys():
 @pytest.mark.parametrize(("key", "keys"), [
     ("ctrl+1", ["ctrl", "1"]), ("ctrl+9", ["ctrl", "9"]), ("ctrl+l", ["ctrl", "l"]), ("ctrl+f", ["ctrl", "f"]),
     ("ctrl+tab", ["ctrl", "tab"]), ("ctrl+shift+tab", ["ctrl", "shift", "tab"]), ("return", ["return"]),
+    ("ctrl+k", ["ctrl", "k"]), ("ctrl+p", ["ctrl", "p"]),
 ])
 def test_a_pcs_keys_press_as_the_helper_takes_them(key, keys):
     act = voice_tools.act_request("press_key", {"key": key}, observe=_observe(), platform="win32")
@@ -219,6 +226,7 @@ def test_a_pcs_keys_press_as_the_helper_takes_them(key, keys):
     # Contract v1.6's Windows key names and the chords its helper refuses.
     ("win32", "backspace"), ("win32", "del"), ("win32", "win+l"), ("win32", "ctrl+alt+delete"),
     ("win32", "ctrl+shift+escape"), ("win32", "win"), ("darwin", "forwarddelete"),
+    ("win32", "cmd+k"), ("darwin", "ctrl+k"), ("darwin", "cmd+e"), ("win32", "ctrl+e"),
 ])
 def test_any_other_key_is_refused(platform, key):
     assert key not in voice_tools.keys_for(platform)

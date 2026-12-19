@@ -643,6 +643,9 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     # Project sharing (ENG-4943): MindsHub mode only, for a signed-in person.
     ("/api/v1/projects/{project_id}/sharing", ("PUT",)): SIGNED_IN_ONLY,
     ("/api/v1/projects/{project_id}/sharing/notice/dismiss", ("POST",)): SIGNED_IN_ONLY,
+    # The person's default project for new tasks (ENG-5823): MindsHub mode
+    # only, and only a private project of their own.
+    ("/api/v1/projects/{project_id}/default", ("PUT",)): SIGNED_IN_ONLY,
     ("/api/v1/projects/{project_id}/artifacts/{slug}/remove", ("POST",)): SIGNED_IN_ONLY,
     ("/api/v1/projects/{project_name}/files/upload", ("POST",)): CHANGES_THE_PERSONS_OWN_WORK,
     ("/api/v1/projects/{project_name}/files/import/sharepoint", ("POST",)): CHANGES_THE_PERSONS_OWN_WORK,

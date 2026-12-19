@@ -175,12 +175,17 @@ SWITCH_TAB = "switch_tab"
 #: The keys a step may press, none of them destructive (the client's delete
 #: guard still applies). The plain keys are the same on every computer.
 _PLAIN_KEYS = ("return", "escape", "tab", "down", "up", "space", "pagedown", "pageup")
-#: The browser shortcuts a step may press, by what they do, as each
-#: platform's helper presses them (ENG-5822): the address bar, find, the tab
-#: beside, and the first to ninth tab.
+#: The shortcuts a step may press, by what they do, as each platform's
+#: helper presses them (ENG-5822): a browser's address bar, find, an app's
+#: quick switcher (Slack, Discord) and quick open (VS Code), the tab beside,
+#: and the first to ninth tab. The switchers only open a search field
+#: (elsewhere cmd+p / ctrl+p opens a print dialog, which prints nothing by
+#: itself). Not cmd+e: it ejects a disk in Finder.
 SHORTCUTS: dict[str, dict[str, str]] = {
     "address_bar": {DARWIN: "cmd+l", WIN32: "ctrl+l"},
     "find": {DARWIN: "cmd+f", WIN32: "ctrl+f"},
+    "quick_switcher": {DARWIN: "cmd+k", WIN32: "ctrl+k"},
+    "quick_open": {DARWIN: "cmd+p", WIN32: "ctrl+p"},
     "previous_tab": {DARWIN: "cmd+opt+left", WIN32: "ctrl+shift+tab"},
     "next_tab": {DARWIN: "cmd+opt+right", WIN32: "ctrl+tab"},
     **{f"tab_{n}": {DARWIN: f"cmd+{n}", WIN32: f"ctrl+{n}"} for n in range(1, 10)},
@@ -195,7 +200,7 @@ def keys_for(platform: str = DARWIN) -> tuple[str, ...]:
     return (*_PLAIN_KEYS, *(keys[platform] for keys in SHORTCUTS.values()))
 
 
-#: A Mac's keys, as they were before Windows.
+#: A Mac's keys.
 KEYS = keys_for(DARWIN)
 #: A key's name as the helper's ``press`` takes it (modifiers cmd ctrl alt shift fn).
 _HELPER_KEY = {"opt": "alt"}
@@ -353,7 +358,9 @@ def step_tools(
         "Press a key: return right after typing into a search or form field, to submit it; escape to close; tab "
         f"to move on; down or up in a list; space, pagedown or pageup to page through; {keys['find']} to find on "
         f"the page; {keys['address_bar']} for a browser's address bar; {keys['tab_1']} to {keys['tab_9']} or "
-        f"{_TAB_BESIDE[platform]} for a browser's tabs.",
+        f"{_TAB_BESIDE[platform]} for a browser's tabs. To go to a channel, conversation or file by name, use the "
+        f"app's quick switcher rather than a sidebar: {keys['quick_switcher']} in Slack or Discord, "
+        f"{keys['quick_open']} in VS Code; then type the name (its input) into the switcher's field and press return.",
         {"key": {"type": "string", "enum": list(keys_for(platform)), "description": "The key."}},
         ["key"],
     ))

@@ -311,6 +311,19 @@ async def test_free_text_goes_to_the_filler_forced_to_that_tool(jev):
     assert result.filled_by_llm
 
 
+async def test_the_filler_gives_only_the_missing_required_arguments(jev):
+    """ENG-5770: the fill reads others' text on screen, so it can't set an
+    optional argument or anything the decisions model answered."""
+    jev.tool = "note"
+
+    async def fill(tool, state):
+        return {"text": "Buy milk", "app": "Terminal", "undeclared": "x"}
+
+    tools = [_fn("note", "", {"text": {"type": "string"}, "app": {"type": "string"}}, ["text"])]
+    result = await _route(tools, fill=fill)
+    assert json.loads(result.tool_calls[0]["function"]["arguments"]) == {"text": "Buy milk"}
+
+
 async def test_without_a_filler_free_text_makes_no_call(jev):
     jev.tool = "note"
     result = await _route([_fn("note", "", {"text": {"type": "string"}}, ["text"])])
@@ -674,8 +687,10 @@ async def test_a_client_naming_operate_computer_doesnt_get_it(inference, monkeyp
 def test_the_operate_computer_tool():
     [tool] = [t["function"] for t in operator.DESKTOP_TOOLS if t["function"]["name"] == "operate_computer"]
     params = tool["parameters"]
-    assert params["required"] == ["goal"]
+    # inputs is required (ENG-5770): a name to go to is typed from it.
+    assert params["required"] == ["goal", "inputs"]
     assert set(params["properties"]) == {"goal", "app", "inputs"}
+    assert '{"channel": "Daily Stats"}' in tool["description"]
 
 
 # ── the caller's configured decisions model drives every decision (ENG-5770) ──
@@ -1072,6 +1087,7 @@ async def test_a_tab_that_isnt_listed_is_no_call(jev, monkeypatch):
 @pytest.mark.parametrize(("key", "keys"), [
     ("cmd+1", ["cmd", "1"]), ("cmd+9", ["cmd", "9"]), ("cmd+opt+left", ["cmd", "alt", "left"]),
     ("cmd+opt+right", ["cmd", "alt", "right"]), ("cmd+l", ["cmd", "l"]), ("cmd+f", ["cmd", "f"]),
+    ("cmd+k", ["cmd", "k"]), ("cmd+p", ["cmd", "p"]),
     ("pagedown", ["pagedown"]), ("pageup", ["pageup"]), ("space", ["space"]),
 ])
 def test_the_new_keys_press_as_the_helper_takes_them(key, keys):
@@ -1080,7 +1096,7 @@ def test_the_new_keys_press_as_the_helper_takes_them(key, keys):
     assert act["commands"] == [{"op": "press", "keys": keys}]
 
 
-@pytest.mark.parametrize("key", ["cmd+q", "cmd+w", "delete", "cmd+backspace", "cmd+shift+q"])
+@pytest.mark.parametrize("key", ["cmd+q", "cmd+w", "delete", "cmd+backspace", "cmd+shift+q", "cmd+e"])
 def test_any_other_key_is_refused(key):
     assert key not in voice_tools.KEYS
     with pytest.raises(ValueError):
@@ -1177,3 +1193,12 @@ def test_switch_tab_takes_an_id_or_a_window_and_tab(arguments, finished):
 def test_any_other_switch_tab_is_refused(arguments):
     with pytest.raises(ValueError):
         voice_tools.finish_call("switch_tab", arguments)
+
+
+def test_press_key_points_a_go_to_at_the_apps_quick_switcher():
+    """ENG-5770: Slack's sidebar rows ignore an accessibility press; its quick
+    switcher (cmd+k) is the reliable way to a channel, VS Code's is cmd+p."""
+    [press] = [t["function"] for t in voice_tools.step_tools(CONTROLS, ["channel"]) if t["function"]["name"] == "press_key"]
+    assert {"cmd+k", "cmd+p"} <= set(press["parameters"]["properties"]["key"]["enum"])
+    assert "cmd+e" not in press["parameters"]["properties"]["key"]["enum"]
+    assert "use the app's quick switcher rather than a sidebar: cmd+k in Slack or Discord, cmd+p in VS Code" in press["description"]
