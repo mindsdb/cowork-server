@@ -319,3 +319,29 @@ def test_a_step2_row_is_asked_on_the_servers_own_cut_of_its_observe_answer(tmp_p
     (tmp_path / "rec.jsonl").write_text(json.dumps(row) + "\n")
     with pytest.raises(datasets.DatasetError):
         datasets.load_steps(tmp_path)
+
+
+def test_the_windows_rows_get_a_pcs_keys():
+    """ENG-5822: a win32 step row is built with the PC's keys; a Mac's key there is refused."""
+    steps = [c for c in datasets.load_steps(include_synthetic=True) if c.episode == "synthetic_windows"]
+    assert [c.platform for c in steps] == ["win32"] * 3
+    assert [c.tool for c in steps] == ["press_key", "type", "click"]
+    [press] = [
+        t for t in voice_tools.tools_for(steps[0].purpose, steps[0].state(), platform=steps[0].platform)
+        if t["function"]["name"] == "press_key"
+    ]
+    assert "ctrl+l" in press["function"]["parameters"]["properties"]["key"]["enum"]
+    assert all(c.platform == "darwin" for c in datasets.load_steps(include_synthetic=True) if c.episode != "synthetic_windows")
+
+
+def test_a_macs_key_on_a_windows_row_is_refused(tmp_path):
+    row = {
+        "format": "voice_agent.step/1", "episode": "w", "n": 1, "platform": "win32", "app": "Microsoft Edge",
+        "objective": {"text": "Go to the wiki"}, "candidates": [], "expected": {"name": "press_key", "arguments": {"key": "cmd+l"}},
+    }
+    (tmp_path / "w.jsonl").write_text(json.dumps(row) + "\n")
+    with pytest.raises(datasets.DatasetError, match="isn't one of a win32 step's keys"):
+        datasets.load_steps(tmp_path)
+    (tmp_path / "w.jsonl").write_text(json.dumps({**row, "platform": "linux"}) + "\n")
+    with pytest.raises(datasets.DatasetError, match="platform"):
+        datasets.load_steps(tmp_path)

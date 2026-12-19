@@ -34,7 +34,9 @@ Only labelled steps (``expected`` set by a person) are cases. The state is
 rebuilt with ``voice_tools.step_state`` (``history`` as ``last_steps``) and
 the tools by the server, ``voice_tools.tools_for("voice_step", state)``, as
 ``POST /decide`` builds them. ``"synthetic": true`` lines are hand-written,
-left out of reported numbers.
+left out of reported numbers. ``"platform": "win32"`` (ENG-5822) is a step on
+a PC: its tools offer the PC's keys (``voice_tools.keys_for``); a row
+without it is a Mac's.
 """
 from __future__ import annotations
 
@@ -43,7 +45,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from cowork.services import voice_tools
+from cowork.services import computer_platform, voice_tools
 
 HERE = Path(__file__).parent / "datasets"
 INTENT_CHOICES = voice_tools.INTENT_NAMES | {voice_tools.NONE}
@@ -91,6 +93,8 @@ class StepCase:
     #: built from it with the server's own ranking and cut, as POST /decide
     #: builds it (``step_state_from_observe``).
     observe: dict | None = None
+    #: The computer the step ran on (ENG-5822): its press_key keys.
+    platform: str = computer_platform.DARWIN
     purpose = voice_tools.VOICE_STEP
 
     def state(self) -> dict:
@@ -247,10 +251,12 @@ def load_steps(directory: Path | None = None, *, include_synthetic: bool = False
                 also_right=tuple(
                     {"name": c["name"], "arguments": dict(c.get("arguments") or {})} for c in row.get("also_right") or ()
                 ),
-                observe=observe,
+                observe=observe, platform=row.get("platform") or computer_platform.DARWIN,
             )
+            if case.platform not in computer_platform.PLATFORMS:
+                raise DatasetError(f"{where}: platform isn't one of {sorted(computer_platform.PLATFORMS)}")
             try:
-                tools = {t["function"]["name"] for t in voice_tools.tools_for(case.purpose, case.state())}
+                tools = {t["function"]["name"] for t in voice_tools.tools_for(case.purpose, case.state(), platform=case.platform)}
             except ValueError as exc:
                 raise DatasetError(f"{where}: {exc}") from None
             if not case.accept <= tools | {voice_tools.NONE}:
@@ -258,6 +264,9 @@ def load_steps(directory: Path | None = None, *, include_synthetic: bool = False
             for call in ({"name": case.tool, "arguments": case.args}, *case.also_right):
                 if call["name"] not in tools | {voice_tools.NONE}:
                     raise DatasetError(f"{where}: {call['name']!r} isn't one of this step's tools {sorted(tools)}")
+                key = call["arguments"].get("key")
+                if call["name"] == voice_tools.PRESS_KEY and key not in voice_tools.keys_for(case.platform):
+                    raise DatasetError(f"{where}: key {key!r} isn't one of a {case.platform} step's keys")
                 target = call["arguments"].get("target")
                 if target is not None and target not in ids:
                     raise DatasetError(f"{where}: target {target!r} isn't a candidate")

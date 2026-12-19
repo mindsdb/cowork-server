@@ -216,6 +216,9 @@ def test_a_pcs_keys_press_as_the_helper_takes_them(key, keys):
     # Nothing destructive on either (the client's delete guard still applies).
     ("win32", "delete"), ("win32", "shift+delete"), ("win32", "ctrl+w"), ("win32", "alt+f4"),
     ("win32", "ctrl+backspace"), ("darwin", "cmd+backspace"), ("darwin", "cmd+q"),
+    # Contract v1.6's Windows key names and the chords its helper refuses.
+    ("win32", "backspace"), ("win32", "del"), ("win32", "win+l"), ("win32", "ctrl+alt+delete"),
+    ("win32", "ctrl+shift+escape"), ("win32", "win"), ("darwin", "forwarddelete"),
 ])
 def test_any_other_key_is_refused(platform, key):
     assert key not in voice_tools.keys_for(platform)
@@ -260,3 +263,15 @@ def test_a_macs_purpose_words_pick_as_before():
 def test_normalize_only_ever_answers_darwin_or_win32(value):
     assert computer_platform.normalize(value) in {"darwin", "win32"}
     assert computer_platform.normalize(value) == ("win32" if value == "win32" else "darwin")
+
+
+def test_the_voice_sessions_say_nothing_about_a_mac_on_a_pc():
+    """The GPT-Live session's instructions are one text for both computers (ENG-5822)."""
+    from cowork.services import voice
+
+    _register("win32")
+    context = voice.voice_context(tz_name="UTC", memory=None, computer=True)
+    for mode in sorted(voice.MODES):
+        instructions = voice.session_body("v=0", context=context, mode=mode)["session"]["instructions"]
+        assert not MAC_WORDING.search(instructions), mode
+    assert not MAC_WORDING.search(voice.VOICE_PROMPT + voice.COMPUTER_PROMPT + voice.COMPUTER_SCREEN)
