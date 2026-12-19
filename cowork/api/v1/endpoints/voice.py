@@ -4,6 +4,8 @@ GET  /voice/status   whether this deployment's MindsHub Inference serves live vo
 POST /voice/session  the browser's SDP offer in, GPT-Live's answer out (cowork.services.voice); mode "dictation" for the composer mic, "computer" for the widget's push-to-talk
 POST /voice/operate  a request from the call in, the app actions to take out (cowork.services.voice_operator),
                      with the round's route, model and time in X-Operator-Route / -Model / -Ms
+POST /voice/extract  between a computer task's read and its act: the values the act needs, from the read
+                     text and the person's words only (ENG-5822)
 
 All three act as the caller, with their own MindsHub credential. Status
 answers ``available: false`` for any refusal or failure. Session keeps
