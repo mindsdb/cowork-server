@@ -114,6 +114,11 @@ class ArgPlan:
     #: The one value an argument with a single allowed value takes: no
     #: question (a choice needs two options), no fallback.
     fixed: str | None = None
+    #: An optional object of named strings (kind ``named``): its fields,
+    #: and the text question for each one the model can answer. Whether it
+    #: is given at all is ``question``, a yes/no.
+    fields: tuple[str, ...] = ()
+    field_questions: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -142,6 +147,16 @@ def _function(tool: dict) -> dict:
     if fn["name"] in (TOOL_QUESTION, NO_TOOL) or "__" in fn["name"]:
         raise ToolSchemaError(f"a tool can't be called {fn['name']!r}")
     return fn
+
+
+def _named_strings(schema: dict) -> tuple[str, ...]:
+    """The fields of an object whose every property is a string, else ()."""
+    properties = schema.get("properties") if schema.get("type") == "object" else None
+    if not isinstance(properties, dict) or not properties:
+        return ()
+    if not all(isinstance(s, dict) and s.get("type") == "string" for s in properties.values()):
+        return ()
+    return tuple(properties)
 
 
 def _enum_options(schema: dict) -> dict[str, str] | None:
@@ -214,6 +229,21 @@ def compile_tools(
             elif schema.get("type") == "string" and "text" in types:
                 questions[qname] = {"type": "text", "instructions": asked}
                 args.append(ArgPlan(arg, "text", arg in required, qname))
+            elif arg not in required and (fields := _named_strings(schema)):
+                # An optional object of named strings: whether it is given
+                # (yes/no), and each field as text where the model reads
+                # text; a field it can't answer is the fallback's.
+                questions[qname] = {"type": "noul", "instructions": f"{asked} Is it given?"}
+                field_questions = []
+                for name_ in fields:
+                    if "text" in types:
+                        about_field = str(schema["properties"][name_].get("description") or name_)
+                        fq = f"{qname}__{name_}"
+                        questions[fq] = {"type": "text", "instructions": f"For {arg} ({asked}): {about_field}"}
+                        field_questions.append((name_, fq))
+                args.append(ArgPlan(
+                    arg, "named", False, qname, fields=fields, field_questions=tuple(field_questions),
+                ))
             else:
                 args.append(ArgPlan(arg, str(schema.get("type") or "any"), arg in required))
         plans[name] = ToolPlan(name, tuple(args))
@@ -274,13 +304,24 @@ def decode(compiled: Compiled, answers: dict) -> Decoded:
                 raise ValueError(f"unexpected {arg.question} {value!r}")
             arguments[arg.name] = value
             arg_p[arg.name] = _probability(got, value)
-        elif arg.kind == "noul":
+        elif arg.kind in ("noul", "named"):
             # {"type": "noul", "noul": <p of yes>} on Jev and Liquid alike.
             yes = got.get("noul")
             if isinstance(yes, bool) or not isinstance(yes, (int, float)):
                 raise ValueError(f"{arg.question} has no probability")
-            arguments[arg.name] = yes >= 0.5
             arg_p[arg.name] = float(yes if yes >= 0.5 else 1 - yes)
+            if arg.kind == "noul":
+                arguments[arg.name] = yes >= 0.5
+            elif yes >= 0.5:
+                # Given: the fields the model found; the rest are the fallback's.
+                value: dict[str, str] = {}
+                for field_name, fq in arg.field_questions:
+                    text = (answers.get(fq) or {}).get("text")
+                    found = (answers.get(fq) or {}).get("found")
+                    if isinstance(text, str) and text.strip() and isinstance(found, (int, float)) \
+                            and not isinstance(found, bool) and found >= FOUND_MIN:
+                        value[field_name] = text.strip()
+                arguments[arg.name] = value
         else:
             # Liquid's extractions: {"type": "number", "number": 3, "found": 0.9, ...}
             # and {"type": "text", "text": "Alejandro", "span": [85, 94],
@@ -299,13 +340,32 @@ def decode(compiled: Compiled, answers: dict) -> Decoded:
                     continue
                 arguments[arg.name] = int(value) if arg.kind == "integer" else value
             arg_p[arg.name] = float(found)
-    picked = [arg_p[a.name] for a in compiled.tools[chosen].args if a.kind in ("choice", "noul") and a.name in arg_p]
+    picked = [
+        arg_p[a.name] for a in compiled.tools[chosen].args if a.kind in ("choice", "noul", "named") and a.name in arg_p
+    ]
     return Decoded(tool=chosen, p=p, arguments=arguments, arg_p=arg_p, sure=min([p, *picked]))
 
 
 def _missing(plan: ToolPlan, arguments: dict) -> list[str]:
-    """The required arguments the decisions model didn't answer."""
-    return [arg.name for arg in plan.args if arg.required and arg.name not in arguments]
+    """The required arguments the decisions model didn't answer, and each
+    given object of named strings with a field it didn't answer."""
+    return [
+        arg.name for arg in plan.args
+        if (arg.required and arg.name not in arguments)
+        or (arg.kind == "named" and isinstance(arguments.get(arg.name), dict)
+            and any(not arguments[arg.name].get(f) for f in arg.fields))
+    ]
+
+
+def _filled(plan: ToolPlan, name: str, value: Any) -> Any:
+    """The fallback's *value* for argument *name*: an object of named
+    strings only with every field a non-empty string, else None."""
+    arg = next((a for a in plan.args if a.name == name), None)
+    if arg is None or arg.kind != "named":
+        return value
+    if not isinstance(value, dict) or not all(isinstance(value.get(f), str) and value[f].strip() for f in arg.fields):
+        return None
+    return {f: value[f].strip() for f in arg.fields}
 
 
 #: Fills a chosen tool's arguments: ``(tool schema, state) -> arguments``.
@@ -420,8 +480,9 @@ async def route(
     one tool call with its arguments. A required argument the model can't
     answer (free text on a model without ``text``) is filled by *fill*, one
     fast LLM call forced to that tool, which supplies only the missing
-    required arguments (never one the model answered, nor an optional one);
-    with no *fill*, or when it fails, no call. *images* go along only when the model takes them. Raises
+    required arguments and the missing fields of an optional object the
+    model said is given (never anything the model answered, nor another
+    optional argument); with no *fill*, or when it fails, no call. *images* go along only when the model takes them. Raises
     ToolSchemaError on tools it can't ask about; never on the model's
     failures, which come back as ``error`` with ``fast_path``."""
     compiled = compile_tools(tools, model=model, instructions=instructions, none=none)
@@ -455,7 +516,11 @@ async def route(
                 if isinstance(filled, dict):
                     # Only what was missing: the fill reads others' text on
                     # screen, so it never sets or overrides anything else.
-                    arguments.update({name: filled[name] for name in missing if name in filled})
+                    for name in missing:
+                        if name in filled and (value := _filled(plan, name, filled[name])) is not None:
+                            # A field the model answered stays its own.
+                            given = arguments.get(name)
+                            arguments[name] = {**value, **given} if isinstance(given, dict) else value
                     result.filled_by_llm = True
             if not _missing(plan, arguments):
                 result.tool_calls = [_call(decoded.tool, arguments, decoded.sure)]

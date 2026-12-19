@@ -844,10 +844,13 @@ MAX_ROUTE_RECENT = 4
 MAX_ROUTE_SCREEN_CHARS = 8_000
 
 
-def route_state(*, request: str, recent: list[str], screen: str, task: dict | None = None) -> dict:
+def route_state(
+    *, request: str, recent: list[str], screen: str, task: dict | None = None, earlier: list[str] | None = None,
+) -> dict:
     """The route question's state: the person's latest request, the call's
-    last turns before it (oldest first), the screen (the client's snapshot)
-    and the running computer task, if any."""
+    last turns before it (oldest first), the screen (the client's snapshot),
+    the running computer task, if any, and the computer tasks that finished
+    earlier (*earlier*, newest first, ``voice_memory.earlier_tasks``)."""
     state = {
         "the person's request": request[:MAX_UTTERANCE_CHARS],
         "the call so far, oldest first": [line[:MAX_UTTERANCE_CHARS] for line in recent[-MAX_ROUTE_RECENT:]] or ["nothing yet"],
@@ -855,6 +858,8 @@ def route_state(*, request: str, recent: list[str], screen: str, task: dict | No
     }
     if task:
         state["the computer task running now"] = json.dumps(task, ensure_ascii=False)[:MAX_TASK_STATE_CHARS]
+    if earlier:
+        state["computer tasks that finished earlier, newest first"] = list(earlier)
     return state
 
 

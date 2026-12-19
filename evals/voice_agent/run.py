@@ -96,9 +96,13 @@ def held_out(case_id: str) -> bool:
 async def _inputs_filled(tool: dict, state: dict) -> dict | None:
     """The eval's stand-in for the server's LLM fill (``voice_operator.llm_filler``):
     operate_computer's required ``inputs`` as if filled, so a picked
-    operate_computer counts as acted, as it does once the fill succeeds. Any
-    other argument the model can't answer stays unfilled, as before."""
-    return {"inputs": {}} if tool["function"]["name"] == voice_operator.OPERATE_COMPUTER else None
+    operate_computer counts as acted, as it does once the fill succeeds (and
+    a read_first the model said is given, its fields). Any other argument
+    the model can't answer stays unfilled, as before."""
+    if tool["function"]["name"] != voice_operator.OPERATE_COMPUTER:
+        return None
+    # read_first, when the model said it is given: its fields as if filled.
+    return {"inputs": {}, "read_first": {"app": "(filled)", "what": "(filled)"}}
 
 
 async def ask(case, *, target, model, timeout, images: list[str] | None = None) -> tool_router.RouterResult:

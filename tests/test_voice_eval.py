@@ -354,3 +354,21 @@ def test_the_slack_rows_go_to_a_channel_through_the_quick_switcher():
         ("press_key", "cmd+k"), ("type", "channel"), ("press_key", "return"),
     ]
     assert all(c.inputs == ["channel"] for c in steps)
+
+
+def test_the_read_first_route_set_loads_and_grades_both_ways():
+    """ENG-5822: read-then-act rows must carry read_first with the source app; plain read and plain
+    act rows must not."""
+    cases = {c.id: c for c in datasets.load_routes(datasets.HERE / "route_read_first.jsonl")}
+    assert {c.args["read_first"]["app"] for c in cases.values() if c.args["read_first"]} == {"Terminal", "Notes", "Slack"}
+    assert sum(c.args["read_first"] is None for c in cases.values()) >= 3
+    form = cases["rf_00"]
+    accept, tool = form.accept, form.tool
+    given = {"goal": "fill the form", "read_first": {"app": "Terminal", "what": "name"}}
+    assert metrics.is_correct(tool, given, accept=accept, expect_tool=tool, expect_args=form.args)
+    assert not metrics.is_correct(tool, {"goal": "read the terminal"}, accept=accept, expect_tool=tool, expect_args=form.args)
+    assert not metrics.is_correct(tool, {**given, "read_first": {"app": "Notes", "what": "x"}}, accept=accept,
+                                  expect_tool=tool, expect_args=form.args)
+    plain = cases["rf_03"]
+    assert metrics.is_correct(tool, {"goal": "read the error"}, accept=accept, expect_tool=tool, expect_args=plain.args)
+    assert not metrics.is_correct(tool, given, accept=accept, expect_tool=tool, expect_args=plain.args)

@@ -29,11 +29,14 @@ class Words:
 
     #: What the computer is called: "on their Mac", "Talking to your PC".
     computer: str
+    #: The built-in terminal and browser, for the prompts' examples.
+    terminal: str
+    browser: str
 
 
 WORDS: dict[str, Words] = {
-    DARWIN: Words(computer="Mac"),
-    WIN32: Words(computer="PC"),
+    DARWIN: Words(computer="Mac", terminal="Terminal", browser="Safari"),
+    WIN32: Words(computer="PC", terminal="Windows Terminal", browser="Microsoft Edge"),
 }
 
 

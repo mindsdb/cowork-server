@@ -324,6 +324,55 @@ async def test_the_filler_gives_only_the_missing_required_arguments(jev):
     assert json.loads(result.tool_calls[0]["function"]["arguments"]) == {"text": "Buy milk"}
 
 
+READ_FIRST_TOOL = _fn("act", "", {
+    "goal": {"type": "string"},
+    "read_first": {"type": "object", "description": "The app to read first, when named.", "properties": {
+        "app": {"type": "string", "description": "Which app."}, "what": {"type": "string", "description": "What."},
+    }},
+}, ["goal"])
+
+
+def test_an_optional_object_of_strings_is_asked_whether_it_is_given():
+    """ENG-5822: the decisions model says whether read_first is given; its
+    fields are text questions where the model reads text, else the fill's."""
+    jev = tool_router.compile_tools([READ_FIRST_TOOL], model="jev-test")
+    assert jev.questions["act__read_first"]["type"] == "noul"
+    assert "act__read_first__app" not in jev.questions
+    liquid = tool_router.compile_tools([READ_FIRST_TOOL], model="d1.3")
+    assert liquid.questions["act__read_first__app"]["type"] == "text"
+    assert liquid.questions["act__read_first__what"]["type"] == "text"
+
+
+async def test_a_given_object_is_filled_and_an_absent_one_is_not_asked_for(jev):
+    jev.tool = "act"
+    asked = []
+
+    async def fill(tool, state):
+        asked.append(tool["function"]["name"])
+        return {"goal": "fill the form", "read_first": {"app": "Terminal", "what": "the name and email"}}
+
+    jev.answers = {"act__read_first": {"type": "noul", "noul": 0.95}}
+    result = await _route([READ_FIRST_TOOL], fill=fill)
+    assert json.loads(result.tool_calls[0]["function"]["arguments"]) == {
+        "goal": "fill the form", "read_first": {"app": "Terminal", "what": "the name and email"},
+    }
+    # Not given: the fill's read_first (an optional argument) is never taken.
+    jev.answers = {"act__read_first": {"type": "noul", "noul": 0.05}}
+    result = await _route([READ_FIRST_TOOL], fill=fill)
+    assert json.loads(result.tool_calls[0]["function"]["arguments"]) == {"goal": "fill the form"}
+
+
+async def test_a_given_object_the_fill_cant_complete_makes_no_call(jev):
+    jev.tool = "act"
+
+    async def fill(tool, state):
+        return {"goal": "fill the form", "read_first": {"app": "Terminal"}}
+
+    jev.answers = {"act__read_first": {"type": "noul", "noul": 0.95}}
+    result = await _route([READ_FIRST_TOOL], fill=fill)
+    assert result.tool_calls == []
+
+
 async def test_without_a_filler_free_text_makes_no_call(jev):
     jev.tool = "note"
     result = await _route([_fn("note", "", {"text": {"type": "string"}}, ["text"])])
@@ -689,7 +738,9 @@ def test_the_operate_computer_tool():
     params = tool["parameters"]
     # inputs is required (ENG-5770): a name to go to is typed from it.
     assert params["required"] == ["goal", "inputs"]
-    assert set(params["properties"]) == {"goal", "app", "inputs"}
+    # read_first (ENG-5822): the app to read before acting, optional.
+    assert set(params["properties"]) == {"goal", "app", "inputs", "read_first"}
+    assert set(params["properties"]["read_first"]["properties"]) == {"app", "what"}
     assert '{"channel": "Daily Stats"}' in tool["description"]
 
 

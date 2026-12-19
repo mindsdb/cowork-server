@@ -25,7 +25,7 @@ import time
 import json
 import logging
 from functools import partial
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field, field_validator
@@ -43,6 +43,10 @@ from cowork.services.mindshub_zdr import ZdrState, zdr_state
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+#: What /voice/extract reads of a window, at most (terminal text included).
+MAX_EXTRACT_LINES = 400
+MAX_EXTRACT_LINE_CHARS = 1_000
 
 
 # Per mode: (ZDR on, ZDR unreadable). The unreadable one keeps voice off without saying ZDR is on.
@@ -366,6 +370,42 @@ async def voice_consult_route(
     if done.model:
         response.headers["X-Consult-Model"] = done.model
     return done.as_response()
+
+
+class ExtractRead(BaseModel):
+    """The window a computer task read: its app and its text lines."""
+
+    app: str = Field(default="", max_length=200)
+    lines: list[Annotated[str, Field(max_length=MAX_EXTRACT_LINE_CHARS)]] = Field(
+        default_factory=list, max_length=MAX_EXTRACT_LINES,
+    )
+
+
+class VoiceExtractRequest(BaseModel):
+    """Between a computer task's read and its act (ENG-5822): the act's
+    goal, what was read, and the person's recent words."""
+
+    goal: str = Field(min_length=1, max_length=voice_tools.MAX_OBJECTIVE_CHARS)
+    read: ExtractRead
+    recent: list[Annotated[str, Field(max_length=1_000)]] = Field(default_factory=list, max_length=12)
+
+
+@router.post("/extract", dependencies=[Depends(require(AuthenticatedInOrgMode))])
+async def voice_extract(
+    body: VoiceExtractRequest, request: Request, scope: TenantScope = Depends(get_tenant_scope)
+) -> dict:
+    """``{found: {field: value}, missing: [field], note}``: the values the
+    act needs, from the read text and the person's words only
+    (``voice_operator.extract``). 200 with nothing found and note
+    ``unavailable`` when there is no model or it takes too long; 403 under
+    ZDR or with computer control off, as /consult."""
+    if (zdr := await _zdr_state(request, scope)) is not ZdrState.OFF:
+        raise _refuse_under_zdr(zdr)
+    if not await _computer_usable(scope, zdr):
+        raise HTTPException(status_code=403, detail={"code": "computer_unavailable", "message": "Computer control is off."})
+    return await voice_operator.extract(
+        mindshub_credential(request), body.goal, body.read.app, body.read.lines, body.recent,
+    )
 
 
 class VoiceConsultOutcome(BaseModel):
