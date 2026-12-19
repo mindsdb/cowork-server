@@ -1556,8 +1556,8 @@ WORK_ITEM_CREATE = Tool(
     description=(
         "Add a to-do to the Inbox of the project you coordinate, when the user asks you for new work, such as"
         " \"make a to-do for the flaky export test\". The user's ask is the go. When you find new work yourself, at a"
-        " hand-off, in an agent's message or in the Log, suggest it in your reply first and call this only after"
-        " the user says yes. The to-do is a Draft that no agent works on, marked as added by you. The user starts"
+        " hand-off, in an agent's message or in the Log, ask the user with ask_user whether to add it, and call this"
+        " only after the user says yes. The to-do is a Draft that no agent works on, marked as added by you. The user starts"
         " it or drops it as any other to-do, and adding it starts no agent and opens no ask. After it's added,"
         " store your suggestion for it with work_item_suggest. Returns its work_item_id and short_id."
         f" {_DESCRIPTION_GUIDANCE}"

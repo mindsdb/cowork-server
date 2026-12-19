@@ -124,3 +124,6 @@ async def test_the_coordinators_tool_list_and_start_line_name_the_tool_and_when_
     line = coordinator_start_line(label="alpha")
     assert "add it as a to-do with work_item_create" in line
     assert "add it only after the user says yes" in line
+    # A to-do the coordinator finds itself waits on a yes to an ask_user, never on a question in chat text.
+    assert "ask the user with ask_user whether to add the to-do" in line
+    assert "ask the user with ask_user whether to add it" in described["description"]

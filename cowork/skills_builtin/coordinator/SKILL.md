@@ -59,7 +59,7 @@ If a Context, State or Log save returns `page_file_unreadable`, the page's file 
 ## New work
 
 - Asked for new work: add a to-do with `work_item_create`, then `work_item_suggest` it.
-- Work you find: suggest it in your reply; add it only on the user's yes.
+- Work you find: ask with `ask_user` whether to add it; add it only on a yes.
 
 ## Preparing a work item
 
