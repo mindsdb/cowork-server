@@ -9,7 +9,8 @@ import os
 import re
 import time
 from collections import OrderedDict
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Optional, TypedDict
 from urllib.parse import urlparse
 
@@ -418,6 +419,14 @@ class MindsModelListing(NamedTuple):
     router_models: tuple[str, ...] = ()
     # False when the `?kind=router` fetch failed: the listing then says nothing about routers.
     routers_known: bool = True
+    # Every `kind: "decision"` row (Jev, and Liquid's d1 models once the catalog
+    # publishes them), in the gateway's order -> whether the caller may use it
+    # (True when the row publishes no `enabled`). Never in ``ids``: a decisions
+    # model can't chat. The decision-model picker's whole list, and what the
+    # chosen ``decision_model`` is checked against (``jev_route.decision_model_for``).
+    # Read-only and defaulted to an immutable empty map, so the shared-default
+    # hazard above does not apply.
+    decision_models: Mapping[str, bool] = MappingProxyType({})
 
 
 def _empty_listing() -> MindsModelListing:
@@ -434,6 +443,8 @@ def _empty_listing() -> MindsModelListing:
 
 # The `kind` a `/v1/models` row carries for an image-generation model.
 _IMAGE_KIND = "image"
+# The `kind` of a decisions model (Jev, d1), asked at /v1/decisions, never for chat.
+DECISION_KIND = "decision"
 # The `kind` of a smart router (`auto`), which picks a model per request.
 ROUTER_KIND = "router"
 # The router fetch's own budget, inside the listing's, so a slow one costs only the routers.
@@ -858,6 +869,7 @@ async def fetch_minds_models(
     role_defaults: dict[str, str] = {}
     disabled_reasons: dict[str, str] = {}
     image_models: dict[str, bool] = {}
+    decision_models: dict[str, bool] = {}
     covered_by_tier: dict[str, str] = {}
     router_models: list[str] = []
 
@@ -889,6 +901,13 @@ async def fetch_minds_models(
         # `image_models`: the image picker lists them and the image role resolves
         # against them.
         kind = row.get("kind")
+        if kind == DECISION_KIND:
+            # Decisions models are recorded apart (`decision_models`), with their
+            # label for the picker, and never reach a chat role.
+            decision_models[model_id] = bool(row.get("enabled")) if "enabled" in row else True
+            if label := _text(row, "label"):
+                labels[model_id] = label
+            continue
         is_image = kind == _IMAGE_KIND
         # A locked router is parsed like any locked row; the picker hides it (recommended_models).
         is_router = kind == ROUTER_KIND
@@ -973,6 +992,7 @@ async def fetch_minds_models(
         (ids if has_chat else None), efforts, enabled, labels, providers, families, role_defaults,
         disabled_reasons, image_models, covered_by_tier, tuple(router_models),
         routers_known=router_fetch is None or router_rows is not None,
+        decision_models=decision_models,
     )
     if mindshub and not has_chat:
         # A readable MindsHub answer with no chat model (`{"data": []}`, or only
@@ -1398,6 +1418,7 @@ def persist_org_model_availability(
     changed = persist_image_model_map(
         session, scope, prior.minds_image_model_enabled, listing, member_restricted=restricted,
     ) or changed
+    changed = persist_decision_model_map(session, scope, prior.minds_decision_model_enabled, listing) or changed
     # No member in scope (a channel turn's refresh): only the org rows are written.
     if not scope.user_id:
         return changed
@@ -1505,6 +1526,27 @@ def persist_image_model_map(
     return persist_enabled_model_map(
         session, scope, prior_json, listing.image_models, list(listing.image_models),
         member_restricted=member_restricted, key="minds_image_model_enabled",
+    )
+
+
+def persist_decision_model_map(session, scope, prior_json: str | None, listing: MindsModelListing) -> bool:
+    """``persist_image_model_map`` for the decisions models' own map
+    (``minds_decision_model_enabled``), which ``jev_route.decision_model_for``
+    checks the chosen ``decision_model`` against without a network call.
+
+    A failed fetch leaves the stored map alone. A good one that lists no
+    decisions model empties it, so the choice is then trusted as stored.
+    """
+    if not listing.decision_models:
+        if not (listing.ids or listing.enabled) or _parsed_map(prior_json) == {}:
+            return False
+        from cowork.services.settings import SettingService
+
+        SettingService(session, scope).upsert_setting("minds_decision_model_enabled", "{}")
+        return True
+    return persist_enabled_model_map(
+        session, scope, prior_json, dict(listing.decision_models), list(listing.decision_models),
+        key="minds_decision_model_enabled",
     )
 
 
@@ -1624,6 +1666,7 @@ async def warm_enabled_model_map(session, scope=None) -> bool:
         carried=carried_router_ids(s, listing),
     )
     changed = persist_image_model_map(session, scope, s.minds_image_model_enabled, listing) or changed
+    changed = persist_decision_model_map(session, scope, s.minds_decision_model_enabled, listing) or changed
     changed = persist_zdr_blocked(
         session, scope, s.minds_model_zdr_blocked, listing, carried=carried_router_ids(s, listing)
     ) or changed

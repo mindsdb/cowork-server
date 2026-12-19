@@ -31,6 +31,7 @@ from cowork.services.providers import (
     carried_router_ids,
     fetch_minds_models,
     persist_enabled_model_map,
+    persist_decision_model_map,
     persist_image_model_map,
     persist_member_restrictions,
     persist_org_model_availability,
@@ -104,6 +105,7 @@ def persist_catalog_maps(
                 carried=carried_router_ids(prior, listing),
             )
             persist_image_model_map(raw, scope, prior.minds_image_model_enabled, listing)
+            persist_decision_model_map(raw, scope, prior.minds_decision_model_enabled, listing)
             persist_member_restrictions(raw, scope, prior=prior, listing=listing)
         persist_zdr_blocked(
             raw, scope, prior.minds_model_zdr_blocked, listing, carried=carried_router_ids(prior, listing)

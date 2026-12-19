@@ -165,6 +165,7 @@ def test_pending_claims_hide_attribution_and_fail_capabilities_closed(org_engine
         "canWriteFiles": True,
         "directoryIsExternal": False,
         "canShare": False,
+        "canSetDefault": False,
     }
 
     instruction_claim, instruction_token = access.reserve_claim(
@@ -376,6 +377,7 @@ def test_project_creator_admin_and_general_policy(org_engine):
         "canWriteFiles",
         "directoryIsExternal",
         "canShare",
+        "canSetDefault",
     }
     assert encoded_project["capabilities"]["canRun"] is True
     assert encoded_project["capabilities"]["canWriteFiles"] is True

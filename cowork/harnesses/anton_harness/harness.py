@@ -2307,6 +2307,14 @@ class AntonHarness:
             conversation_id=str(conversation.id), project_id=conversation.project_id, zdr=zdr,
         )
         desktop_platform = _desktop_sandbox_platform()
+        # The desktop app's computer bridge, for a turn the floating widget
+        # sent with `computer: true` (ENG-5748): anton registers its
+        # `computer` tool only then. Dropped, with its prompt note, by an
+        # anton without the field.
+        turn_computer = await _computer_config(user, channel_context=channel_context, zdr=zdr)
+        computer_kwargs = (
+            supported_kwargs(ChatSessionConfig, computer=turn_computer) if turn_computer is not None else {}
+        )
         project_context = (
             # Conversational only. The next line hands the agent the real path,
             # so the name here never has to resolve to anything (ENG-1676).
@@ -2705,6 +2713,7 @@ class AntonHarness:
                         + f"{output_context}"
                         + f"{skill_output_context}"
                         + f"{integration_guidance}"
+                        + (_COMPUTER_WIDGET_CONTEXT if computer_kwargs else "")
                     ),
                 ),
                 workspace=workspace,
@@ -2764,6 +2773,9 @@ class AntonHarness:
                 # Read above, with the prompt line it brings. Passed directly:
                 # every anton the floor admits has the field.
                 browser=turn_browser,
+                # The Mac's computer bridge (ENG-5748), read above with the
+                # prompt note it brings; {} for most turns.
+                **computer_kwargs,
                 proactive_dashboards=anton_settings.proactive_dashboards,
                 act_first=anton_settings.act_first,
                 # Hosted web search stays off when COWORK_OPENAI_COMPATIBLE_API
@@ -2844,6 +2856,48 @@ class AntonHarness:
         return build_llm_client(effort_override=effort, model_override=model, settings=settings)
 
 
+#: What a turn with the `computer` tool hears about where it is (ENG-5748):
+#: the person spoke from the floating widget, and its answer card is small.
+_COMPUTER_WIDGET_CONTEXT = (
+    "\n\nThe user is talking to you from the floating voice widget on their Mac. Act on the Mac with the "
+    "`computer` tool. Keep every reply to one or two short sentences: it shows in a small answer card."
+)
+
+
+async def _computer_config(
+    user, *, channel_context: ChannelContext | None, zdr: ZdrState | None = None,
+):
+    """anton's computer for an in-process turn: the desktop app's bridge, or None.
+
+    None for a channel turn, whose chat people other than the Mac's owner can
+    write to; and whenever cowork.services.computer.computer_reason gives a
+    reason, the same check /computer/status answers with: an anton without
+    the tool, computer_control_enabled off (as it is for every turn that
+    didn't ask for the computer: the handler runs those on a copy with it
+    off), no bridge registered (always so where more than one person shares
+    this process), the organization's switch off, or zero data retention,
+    since the tool sends the screen to the model.
+    """
+    from cowork.services.computer import computer_decisions, computer_reason, desktop_computer_config
+
+    if channel_context is not None:
+        return None
+
+    async def read_zdr() -> ZdrState:
+        # The turn's read, when it has one; else read here.
+        return zdr if zdr is not None else await _turn_zdr_state(user)
+
+    reason, turn_zdr = await computer_reason(user, read_zdr=read_zdr)
+    if reason is not None:
+        return None
+    # The browser's decisions model scores the steps' risk; under ZDR only
+    # the organization's own. The fast planner is the session's coding model,
+    # from the same provider settings as every turn: nothing overrides it here.
+    return desktop_computer_config(
+        decisions=computer_decisions(user, zdr_on=turn_zdr is not ZdrState.OFF), user_settings=user,
+    )
+
+
 async def _browser_config(
     user, *, channel_context: ChannelContext | None, conversation_id: str, project_id,
     zdr: ZdrState | None = None,
@@ -2877,11 +2931,10 @@ async def _browser_config(
     # *zdr*: the turn's read, when it has one; else read here.
     if browser_needs_zdr(user) and (zdr is not ZdrState.OFF if zdr is not None else await _turn_zdr_on(user)):
         return None
-    from cowork.common.settings.app_settings import TurnQueueSettings
-    from cowork.handlers.jev_route import own_decision_target
+    from cowork.handlers.jev_route import decision_model_for, own_decision_target
 
     target = own_decision_target(user)
-    decisions = (target, user.decision_model or TurnQueueSettings().jev_route_model) if target else None
+    decisions = (target, decision_model_for(user)) if target else None
     config = desktop_browser_config(conversation_id=conversation_id, project_id=project_id, decisions=decisions)
     if config is None or await desktop_organization_off():
         return None
