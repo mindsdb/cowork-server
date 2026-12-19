@@ -327,19 +327,27 @@ DESKTOP_TOOLS.append(_tool(
     OPERATE_COMPUTER,
     "Do something in an app on the person's computer that open_app and call_contact can't, a step at a "
     "time: say in words what to achieve (\"start a Zoom call with Alejandro\"). Text that has to be typed "
-    "goes in inputs, by name (e.g. {\"contact\": \"Alejandro\"}), never in the goal alone. Returns one line: "
-    "what was done, or where it stopped and why. Don't ask before calling it: the app asks the person once, at "
-    "the risky click.",
+    "goes in inputs, by name (e.g. {\"contact\": \"Alejandro\"}), never in the goal alone; so does a name "
+    "to go to (a channel, a conversation, a file: {\"channel\": \"Daily Stats\"}), or the app has nothing "
+    "to type. Returns one line: what was done, or where it stopped and why. Don't ask before calling it: the "
+    "app asks the person once, at the risky click.",
     {
         "goal": {"type": "string", "description": "What to achieve, in words."},
         "app": {"type": "string", "description": "Optional: the app to do it in; else the one in front."},
         "inputs": {
             "type": "object",
             "additionalProperties": {"type": "string"},
-            "description": "Optional: text to type, by a short name.",
+            "description": (
+                "Text to type, by a short name, including any name to go to (a channel, a contact, a file). "
+                "Always given: {} when nothing is typed."
+            ),
         },
     },
-    ["goal"],
+    # inputs is required, so a decided call (the decisions model has no
+    # question for an object) gets it from one LLM fill (``llm_filler``):
+    # without it the steps have no name to type (ENG-5770: "go to the Daily
+    # Stats channel" ran with no inputs).
+    ["goal", "inputs"],
 ))
 #: Reads the person's active window (ENG-5748): the client answers with the
 #: window's picture, and the server answers the question from it

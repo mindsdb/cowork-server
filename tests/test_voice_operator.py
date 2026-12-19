@@ -1400,6 +1400,8 @@ async def test_a_decided_call_for_a_purpose_goes_to_the_app_the_decisions_model_
     decisions_model.answers = {
         **_decision_answers("operate_computer", 0.95, goal="Set an alarm for 7am"), **_app_answer("Clock"),
     }
+    # inputs is required: one LLM call forced to operate_computer fills it.
+    inference.answer = _tool_call("operate_computer", goal="Set an alarm", inputs={})
     answered = await _ask("set an alarm at 7am", capabilities=["open_app"], installed_apps=INSTALLED)
 
     assert answered.status_code == 200, answered.text
@@ -1411,6 +1413,39 @@ async def test_a_decided_call_for_a_purpose_goes_to_the_app_the_decisions_model_
     [asked] = [q for q in decisions_model.seen if "app" in q["questions"]]
     assert list(asked["questions"]["app"]["criteria"])[:1] == ["Clock"]
     assert {"no_app_needed", "none_fits"} <= set(asked["questions"]["app"]["criteria"])
+
+
+async def test_a_decided_go_to_a_channel_carries_the_channel_as_its_input(inference, decisions_model, mac, no_server_work):
+    """ENG-5770: "go to the Daily Stats channel in Slack" ran with no inputs, so
+    the steps had no name to type into Slack's quick switcher. inputs is
+    required: the decisions model has no question for it, so one LLM call
+    forced to operate_computer fills it, and the decided goal and app stay."""
+    decisions_model.answers = {
+        **_decision_answers("operate_computer", 0.95, goal="Go to the Daily Stats channel"), **_app_answer("Slack"),
+    }
+    inference.answer = _tool_call(
+        "operate_computer", goal="go to a channel", app="Slack", inputs={"channel": "Daily Stats"},
+    )
+    answered = await _ask("open Slack and go to the Daily Stats channel", capabilities=["open_app"], installed_apps=INSTALLED)
+
+    assert answered.status_code == 200, answered.text
+    assert answered.headers["X-Operator-Route"] == "decision"
+    [call] = answered.json()["tool_calls"]
+    assert call["name"] == "operate_computer"
+    assert call["arguments"]["goal"] == "Go to the Daily Stats channel"
+    assert call["arguments"]["app"] == "Slack"
+    assert call["arguments"]["inputs"] == {"channel": "Daily Stats"}
+    [fill] = [json.loads(r.content) for r in inference.seen if "tool_choice" in json.loads(r.content)]
+    assert fill["tool_choice"]["function"]["name"] == "operate_computer"
+
+
+async def test_a_decided_computer_task_whose_inputs_cant_be_filled_goes_to_the_llm(inference, decisions_model, mac, no_server_work):
+    """No call without its inputs: when the fill fails, the LLM runs the round."""
+    decisions_model.answers = {
+        **_decision_answers("operate_computer", 0.95, goal="Go to the Daily Stats channel"), **_app_answer("Slack"),
+    }
+    answered = await _ask("open Slack and go to the Daily Stats channel", capabilities=["open_app"], installed_apps=INSTALLED)
+    assert answered.headers["X-Operator-Route"] == "llm"
 
 
 async def test_the_llm_gets_the_installed_apps_and_the_pick_and_its_call_names_the_app(inference, decisions_model, no_server_work):
@@ -1598,6 +1633,7 @@ async def test_after_a_decided_call_the_next_round_gives_only_the_result(
     decisions_model.answers = {
         **_decision_answers("operate_computer", 0.95, goal="Set an alarm for 7am"), **_app_answer("Clock"),
     }
+    inference.answer = _tool_call("operate_computer", goal="Set an alarm", inputs={})
     decided = (await _ask("set an alarm at 7am", capabilities=["open_app"], installed_apps=INSTALLED)).json()
     assert decided["content"] == "Let me open Clock."
     [call] = decided["tool_calls"]

@@ -319,3 +319,12 @@ def test_a_step2_row_is_asked_on_the_servers_own_cut_of_its_observe_answer(tmp_p
     (tmp_path / "rec.jsonl").write_text(json.dumps(row) + "\n")
     with pytest.raises(datasets.DatasetError):
         datasets.load_steps(tmp_path)
+
+
+def test_the_slack_rows_go_to_a_channel_through_the_quick_switcher():
+    """ENG-5770: cmd+k, type the channel (the objective's input), return."""
+    steps = [c for c in datasets.load_steps(include_synthetic=True) if c.episode == "synthetic_slack"]
+    assert [(c.tool, c.args.get("key") or c.args.get("input")) for c in steps] == [
+        ("press_key", "cmd+k"), ("type", "channel"), ("press_key", "return"),
+    ]
+    assert all(c.inputs == ["channel"] for c in steps)

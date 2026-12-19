@@ -172,9 +172,12 @@ LIST_TABS = "list_tabs"
 SWITCH_TAB = "switch_tab"
 #: The keys a step may press, none of them destructive (the client's delete
 #: guard still applies): cmd+1-9 picks a browser tab, cmd+opt+left/right the
-#: tab beside, cmd+l the address bar, cmd+f find.
+#: tab beside, cmd+l the address bar, cmd+f find, cmd+k / cmd+p an app's
+#: quick switcher (Slack, Discord / VS Code), which only opens a search
+#: field (elsewhere cmd+p opens a print dialog, which prints nothing by
+#: itself). Not cmd+e: it ejects a disk in Finder.
 KEYS = (
-    "return", "escape", "tab", "down", "up", "space", "pagedown", "pageup", "cmd+l", "cmd+f",
+    "return", "escape", "tab", "down", "up", "space", "pagedown", "pageup", "cmd+l", "cmd+f", "cmd+k", "cmd+p",
     "cmd+opt+left", "cmd+opt+right", *(f"cmd+{n}" for n in range(1, 10)),
 )
 #: A key's name as the helper's ``press`` takes it (modifiers cmd ctrl alt shift fn).
@@ -329,7 +332,9 @@ def step_tools(
         PRESS_KEY,
         "Press a key: return right after typing into a search or form field, to submit it; escape to close; tab "
         "to move on; down or up in a list; space, pagedown or pageup to page through; cmd+f to find on the page; "
-        "cmd+l for a browser's address bar; cmd+1 to cmd+9 or cmd+opt+left/right for a browser's tabs.",
+        "cmd+l for a browser's address bar; cmd+1 to cmd+9 or cmd+opt+left/right for a browser's tabs. To go to a "
+        "channel, conversation or file by name, use the app's quick switcher rather than a sidebar: cmd+k in Slack "
+        "or Discord, cmd+p in VS Code; then type the name (its input) into the switcher's field and press return.",
         {"key": {"type": "string", "enum": list(KEYS), "description": "The key."}},
         ["key"],
     ))
