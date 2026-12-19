@@ -106,7 +106,7 @@ class ColumnPair(BaseModel):
 
 
 #: The head column captured at its commit, and the base it was measured against.
-HEAD_COLUMN_PAIR = ColumnPair(base="f051eb6bd", head="53fd047d8")
+HEAD_COLUMN_PAIR = ColumnPair(base="69d28e41e", head="c0243f79e")
 
 
 class Permission(NamedTuple):
