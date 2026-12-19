@@ -312,8 +312,10 @@ def undo(
     from cowork.services.artifact_revisions import (
         RevisionConflict,
         _append_revision,
+        _bundle_state,
         _current_source_locked,
         _read_manifest,
+        _same_bundle,
     )
 
     with artifact_lock(folder):
@@ -370,19 +372,23 @@ def undo(
         revision = None
         source_path = source.path
         restored_source = next((r for p, r, _c in plan if p == source_path), None)
-        if restored_source is not None:
-            manifest = _read_manifest(folder)
-            head = manifest.head(source_path)
+        manifest = _read_manifest(folder)
+        head = manifest.head(source_path)
+        # A multi-file page (ENG-5509): putting back only its other files
+        # (a script, an image) is a revision too.
+        bundle = _bundle_state(folder, metadata, source_path)
+        if restored_source is not None or (plan and not _same_bundle(head, bundle)):
             revision = _append_revision(
                 folder,
                 manifest,
                 artifact_id=artifact_id,
                 rel_path=source_path,
-                content=restored_source.content,
+                content=restored_source.content if restored_source is not None else source.data,
                 actor_kind="manual",
                 actor_id=actor_id,
                 summary="Undid quick edit",
                 base_revision_id=head.id if head is not None else None,
+                bundle=bundle,
             ).to_json()
 
         record["undone"] = True

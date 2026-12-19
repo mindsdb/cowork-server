@@ -439,9 +439,6 @@ async def test_a_run_reaped_after_its_check_never_links_or_starts_its_turn(sched
 async def test_a_run_another_replica_reaped_stops_renewing_and_says_so_once(schedule_id, turns, monkeypatch, caplog):
     started, release = turns
     monkeypatch.setattr(scheduler, "_LEASE_RENEW_SECONDS", 0.05)
-    # The migration tests' alembic env calls fileConfig, which disables every
-    # logger that existed before it for the rest of the session.
-    monkeypatch.setattr(scheduler.logger, "disabled", False)
     caplog.set_level(logging.WARNING, logger=scheduler.logger.name)
 
     run = asyncio.create_task(scheduler.execute_schedule(schedule_id, slot_at=SLOT))

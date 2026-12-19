@@ -215,3 +215,162 @@ async def test_a_remote_run_loses_codex_web_search_only_when_zdr_is_known_on(
 
     assert out.execution.web_search is web_search
     assert leased.execution.web_search is True
+
+
+async def test_a_remote_runs_zdr_read_names_the_desktops_organization(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The worker's request carries no org, so the read uses the desktop's mounted one.
+    from types import SimpleNamespace
+
+    from cowork.common.settings import runtime_credential, user_settings
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.services import mindshub_zdr
+    from cowork.services.mindshub_teams import ZdrState
+    from tests.test_coding_runtime_caches import lease
+
+    asked = []
+
+    async def zdr_state_for(*, scope, **_kwargs):
+        asked.append(scope.org_id)
+        return ZdrState.ON
+
+    monkeypatch.setattr(mindshub_zdr, "zdr_state_for", zdr_state_for)
+    monkeypatch.setattr(user_settings, "get_user_settings", lambda *_args, **_kwargs: SimpleNamespace())
+    monkeypatch.setattr(runtime_credential, "_organization_id", "org-a")
+    leased = lease()
+    leased.execution.web_search = True
+
+    out = await coding_runtime._without_zdr_web_search(leased, LOCAL_SCOPE)
+
+    assert asked == ["org-a"]
+    assert out.execution.web_search is False
+
+
+async def test_a_remote_runs_zdr_read_keeps_an_org_scopes_own_organization(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from cowork.common.settings import runtime_credential, user_settings
+    from cowork.db.scoped import TenantScope
+    from cowork.services import mindshub_zdr
+    from cowork.services.mindshub_teams import ZdrState
+    from tests.test_coding_runtime_caches import lease
+
+    asked = []
+
+    async def zdr_state_for(*, scope, **_kwargs):
+        asked.append(scope.org_id)
+        return ZdrState.OFF
+
+    monkeypatch.setattr(mindshub_zdr, "zdr_state_for", zdr_state_for)
+    monkeypatch.setattr(user_settings, "get_user_settings", lambda *_args, **_kwargs: SimpleNamespace())
+    monkeypatch.setattr(runtime_credential, "_organization_id", "org-a")
+    leased = lease()
+    leased.execution.web_search = True
+
+    await coding_runtime._without_zdr_web_search(leased, TenantScope(org_mode=True, org_id="org-b", user_id="u"))
+
+    assert asked == ["org-b"]
+
+
+def _start_and_operation(run_id: str = "run-zdr"):
+    from cowork.coding.control_models import RuntimeCommand
+
+    return [
+        RuntimeCommand(id="start", run_id=run_id, epoch=1, kind="start", payload={"prompt": "Next"}),
+        RuntimeCommand(id="operation", run_id=run_id, epoch=1, kind="operation", payload={"operation": "git_state"}),
+    ]
+
+
+@pytest.mark.parametrize(("state", "dropped"), [("on", True), ("off", False), ("unknown", False)])
+async def test_a_remote_runs_next_turn_drops_web_search_only_when_zdr_is_known_on(
+    monkeypatch: pytest.MonkeyPatch, state: str, dropped: bool,
+) -> None:
+    from types import SimpleNamespace
+
+    from cowork.common.settings import user_settings
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.services import mindshub_zdr
+    from cowork.services.mindshub_teams import ZdrState
+
+    async def zdr_state_for(**_kwargs):
+        return ZdrState(state)
+
+    monkeypatch.setattr(mindshub_zdr, "zdr_state_for", zdr_state_for)
+    monkeypatch.setattr(user_settings, "get_user_settings", lambda *_args, **_kwargs: SimpleNamespace())
+    monkeypatch.setattr(coding_runtime, "_run_wants_web_search", lambda _run_id: True)
+
+    out = await coding_runtime._starts_without_zdr_web_search("run-zdr", _start_and_operation(), LOCAL_SCOPE)
+
+    assert [command.drop_web_search for command in out] == [dropped, False]
+
+
+async def test_a_remote_turn_reads_zdr_only_for_a_start_of_a_run_with_web_search(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cowork.db.scoped import LOCAL_SCOPE
+
+    reads = []
+
+    async def zdr_known_on(_scope):
+        reads.append(True)
+        return True
+
+    monkeypatch.setattr(coding_runtime, "_zdr_known_on", zdr_known_on)
+    monkeypatch.setattr(coding_runtime, "_run_wants_web_search", lambda _run_id: False)
+    start, operation = _start_and_operation()
+
+    assert await coding_runtime._starts_without_zdr_web_search("run-zdr", [start, operation], LOCAL_SCOPE) == [
+        start, operation,
+    ]
+    monkeypatch.setattr(coding_runtime, "_run_wants_web_search", lambda _run_id: True)
+    assert await coding_runtime._starts_without_zdr_web_search("run-zdr", [operation], LOCAL_SCOPE) == [operation]
+    assert reads == []
+
+
+def test_a_claimed_turn_of_a_remote_run_with_web_search_drops_it_once_zdr_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from cowork.common.settings import user_settings
+    from cowork.services import mindshub_zdr
+    from cowork.services.mindshub_teams import ZdrState
+    from tests.test_coding_remote_lifecycle import connected_task
+
+    async def zdr_state_for(**_kwargs):
+        return ZdrState.ON
+
+    monkeypatch.setattr(mindshub_zdr, "zdr_state_for", zdr_state_for)
+    monkeypatch.setattr(user_settings, "get_user_settings", lambda *_args, **_kwargs: SimpleNamespace())
+    service, computer, task = connected_task(tmp_path, FakeEngine())
+    service.store.update_session(task.id, lambda current: setattr(current, "web_search", True))
+    lease = service.remote.acquire_lease(computer.id)
+    monkeypatch.setattr(coding_runtime, "get_coding_service", lambda: service)
+    monkeypatch.setattr(coding_runtime, "_authenticate", lambda *_args: None)
+    app = FastAPI()
+    app.include_router(coding_runtime.router, prefix="/api/v1/coding/runtime")
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/v1/coding/runtime/runs/{lease.run.id}/commands/claim",
+            params={"computer_id": computer.id},
+            json={"protocol_version": "1.0", "lease_id": lease.lease_id, "epoch": lease.run.epoch},
+        )
+
+    assert response.status_code == 200
+    [start] = response.json()["items"]
+    assert (start["kind"], start["drop_web_search"]) == ("start", True)
+    # The flag rides on the reply only; the stored command stays as queued.
+    assert service.control.store.get_command(start["id"]).drop_web_search is False
+
+
+async def test_a_remote_turn_keeps_web_search_when_its_setting_cannot_be_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cowork.db.scoped import LOCAL_SCOPE
+
+    def unreadable(_run_id):
+        raise KeyError("run-zdr")
+
+    monkeypatch.setattr(coding_runtime, "_run_wants_web_search", unreadable)
+    commands = _start_and_operation()
+
+    assert await coding_runtime._starts_without_zdr_web_search("run-zdr", commands, LOCAL_SCOPE) == commands

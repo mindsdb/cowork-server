@@ -13,6 +13,7 @@ from typing import Any
 
 from collections.abc import Callable
 
+from .diagram import DIAGRAM_CSS, DIAGRAM_JS, has_diagram, is_diagram
 from .markdown import block_to_markdown
 from .highlight import code_css, highlight as highlight_code
 from .model import (
@@ -21,13 +22,14 @@ from .model import (
     Block,
     Doc,
     Tab,
+    chart_columns,
     chart_source_table,
     find_tab,
     image_src_ok,
     is_web_image,
-    name_key,
     to_number,
 )
+from .theme import theme_scheme
 
 _SHORT = {
     "paragraph": "p", "heading": "h", "bullet": "bullet", "numbered": "numbered",
@@ -409,26 +411,28 @@ def inline_html(text: str) -> str:
     return "".join(out)
 
 
+_INLINE_TAG = re.compile(r"<[^>]*>")
+
+
+def inline_plain(text: str) -> str:
+    """Inline Markdown as the words it shows, on one line."""
+    return html.unescape(_INLINE_TAG.sub("", inline_html(text.replace("\n", " "))))
+
+
 def chart_rows(doc_tab: dict[str, Any], b: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]]:
-    """A chart's labels and series, from its own data or its source table."""
+    """A chart's labels (plain text) and series, from its own data or its source table."""
     src = b.get("source")
     if not src:
         return list(b.get("x", [])), list(b.get("series", []))
     table = chart_source_table(doc_tab, b)
     if table is None:
         return [], []
-    cols = {name_key(c["name"]): c for c in table["columns"]}
-    xcol = cols.get(name_key(src["x"]))
+    xcol, ycols = chart_columns(table, src)
     if xcol is None:
         return [], []
-    labels = [r["cells"].get(xcol["id"], "") for r in table["rows"]]
-    series = []
-    for name in src["y"]:
-        c = cols.get(name_key(name))
-        if c is None:
-            continue
-        series.append({"name": c["name"], "values": [to_number(r["cells"].get(c["id"], "")) for r in table["rows"]]})
-    return labels, series
+    labels = [inline_plain(r["cells"].get(xcol["id"], "")) for r in table["rows"]]
+    return labels, [{"name": c["name"], "values": [to_number(r["cells"].get(c["id"], "")) for r in table["rows"]]}
+                    for c in ycols]
 
 
 def _chart_table_html(labels: list[str], series: list[dict[str, Any]]) -> str:
@@ -795,8 +799,10 @@ def _callout_html(tab: Tab, b: Block, rich: bool) -> str:
     return f"<div class='callout callout-{b['tone']}'><p>{title}{inline_html(b['text'])}</p></div>"
 
 
-def _code_html(b: Block, *, highlight: bool) -> str:
+def _code_html(b: Block, *, rich: bool, highlight: bool) -> str:
     code = b.get("code", "")
+    if rich and is_diagram(b):
+        return f"<figure class='diagram'><pre><code>{html.escape(code)}</code></pre></figure>"
     found = highlight_code(code, b.get("language")) if highlight else None
     if found is None:
         return f"<pre><code>{html.escape(code)}</code></pre>"
@@ -899,7 +905,7 @@ def blocks_html(
             continue
         if blocks[i]["type"] == "code":
             # Word gets no spans: each is a node in its converter's budget.
-            markup = _code_html(blocks[i], highlight=highlight)
+            markup = _code_html(blocks[i], rich=rich, highlight=highlight)
         elif blocks[i]["type"] == "image":
             markup = _image_html(tab, blocks[i], rich, images)
         else:
@@ -918,37 +924,75 @@ _PAGE_FONTS = Path(__file__).with_name("page_fonts")
 FONT_STACK = 'Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif'
 
 
-def _font_face(style: str, name: str) -> str:
+def _font_face(style: str, name: str, family: str = "Inter") -> str:
     data = base64.b64encode((_PAGE_FONTS / name).read_bytes()).decode("ascii")
-    return (f"@font-face{{font-family:Inter;font-style:{style};font-weight:400 700;font-display:swap;"
+    return (f"@font-face{{font-family:{family};font-style:{style};font-weight:400 700;font-display:swap;"
             f"src:url(data:font/woff2;base64,{data}) format('woff2')}}")
 
 
 FONT_CSS = _font_face("normal", "inter.woff2") + _font_face("italic", "inter-italic.woff2")
+# Nunito, cut the same way, for a doc whose theme picks it (theme_css). OFL 1.1 (page_fonts/Nunito-OFL.txt).
+_NUNITO_CSS = _font_face("normal", "nunito.woff2", "Nunito") + _font_face("italic", "nunito-italic.woff2", "Nunito")
 # The PDF has no page palette of its own: code takes the light one, and the
 # variables it names (the page's light values).
 PDF_CSS = (FONT_CSS + ":root{--ink:#0e0f10;--ink-2:#3a3d40;--ink-4:#9b9fa3}" + code_css("light")
            + f"body{{font-family:{FONT_STACK}}}")
 
+# The page's colour tokens per scheme. PAGE_CSS declares both (light, then dark
+# under prefers-color-scheme), and a doc theme with colours declares its
+# scheme's again (theme_css), so the two can't drift apart.
+PAGE_PALETTES: dict[str, dict[str, str]] = {
+    "light": {
+        "--bg": "#fafafa", "--surface": "#fff", "--surface-2": "#f4f4f4", "--line": "#e4e4e1",
+        "--ink": "#0e0f10", "--ink-2": "#3a3d40", "--ink-3": "#6b6f73", "--accent": "#1f9cb0",
+        "--accent-ink": "#115562", "--gray-bg": "#eeeff0", "--gray": "#4a4f55", "--blue-bg": "#e3eefb",
+        "--blue": "#1c5296", "--green-bg": "#e1f3e6", "--green": "#1c6236", "--yellow-bg": "#fbf0d5",
+        "--yellow": "#6e5010", "--red-bg": "#fbe5e2", "--red": "#922b20", "--purple-bg": "#eee7fa",
+        "--purple": "#553789", "--ink-4": "#9b9fa3", "--accent-glow": "rgba(31,156,176,.3)",
+        "--hover": "color-mix(in srgb,var(--ink) 7%,transparent)",
+        "--press": "color-mix(in srgb,var(--ink) 11%,transparent)",
+    },
+    "dark": {
+        "--bg": "#0f1113", "--surface": "#16191c", "--surface-2": "#1d2125", "--line": "#2a2f34",
+        "--ink": "#f2f4f5", "--ink-2": "#c9cdd2", "--ink-3": "#8f969d", "--accent": "#22d3ee",
+        "--accent-ink": "#7fe3f3", "--gray-bg": "#2c2f33", "--gray": "#c9cdd2", "--blue-bg": "#18304d",
+        "--blue": "#a9cbf5", "--green-bg": "#173826", "--green": "#9fdcb2", "--yellow-bg": "#3b3014",
+        "--yellow": "#f0d08a", "--red-bg": "#45201c", "--red": "#f4ada4", "--purple-bg": "#2e2346",
+        "--purple": "#cdb8f3", "--ink-4": "#6f777f", "--accent-glow": "rgba(34,211,238,.45)",
+        "--hover": "color-mix(in srgb,var(--ink) 8%,transparent)",
+        "--press": "color-mix(in srgb,var(--ink) 12%,transparent)",
+    },
+}
+
+
+def _declarations(values: dict[str, str]) -> str:
+    return ";".join(f"{name}:{value}" for name, value in values.items())
+
+
+# The rail on the right: the nav stays first in the markup, so row-reverse moves it.
+# Folded it only shrinks: a shift to the right would widen the page past the window.
+_TABS_RIGHT_CSS = ("@media screen{body.tabbed.tabs-right{flex-direction:row-reverse}"
+                   ".tabs-right .doc-tabs{border-right:0;border-left:1px solid var(--line);transform-origin:right center}"
+                   ".tabs-hidden .tabs-right .doc-tabs{border-left-color:transparent;transform:scale(.985)}"
+                   ".tabs-right .doc-tabs__show{left:auto;right:12px}}")
+# The strip above the page at every width, its first tab on the text's left edge:
+# the page's own width (theme_css) and gutter. Tabs can't be hidden there, so the
+# folded state _TABS_EARLY_JS restores shows no "Show tabs" button.
+_TABS_TOP_CSS = ("@media screen{body.tabbed.tabs-top{display:block}"
+                 "body.tabs-top .doc-tabs,.js body.tabs-top .doc-tabs__show{display:none}"
+                 "body.tabs-top .doc-tabstrip{--doc-gutter:56px;display:flex;margin:0 auto;padding-inline:var(--doc-gutter)}}"
+                 "@media screen and (max-width:619.98px){body.tabs-top .doc-tabstrip{--doc-gutter:48px}}")
+
+
 # The page a doc opens as in a browser and is shared as: the editor's look,
-# standalone (no external assets; a small script only for tabs), light and dark,
+# standalone (a small script only for tabs, and nothing from outside but Mermaid on
+# a page with a diagram: docs/diagram.py), light and dark,
 # and printable.
 # The editor (cowork, components/doc/doc.css) is the reference: the numbers
 # both share are pinned in tests/fixtures/docs_typography/rules.json.
-PAGE_CSS = FONT_CSS + """
-:root{color-scheme:light dark;--bg:#fafafa;--surface:#fff;--surface-2:#f4f4f4;--line:#e4e4e1;--ink:#0e0f10;--ink-2:#3a3d40;
---ink-3:#6b6f73;--accent:#1f9cb0;--accent-ink:#115562;
---gray-bg:#eeeff0;--gray:#4a4f55;--blue-bg:#e3eefb;--blue:#1c5296;--green-bg:#e1f3e6;--green:#1c6236;
---yellow-bg:#fbf0d5;--yellow:#6e5010;--red-bg:#fbe5e2;--red:#922b20;--purple-bg:#eee7fa;--purple:#553789;
---ink-4:#9b9fa3;--accent-glow:rgba(31,156,176,.3);--hover:color-mix(in srgb,var(--ink) 7%,transparent);
---press:color-mix(in srgb,var(--ink) 11%,transparent);--ease:cubic-bezier(.22,1,.36,1)}
-@media (prefers-color-scheme:dark){:root{--bg:#0f1113;--surface:#16191c;--surface-2:#1d2125;--line:#2a2f34;--ink:#f2f4f5;
---ink-2:#c9cdd2;--ink-3:#8f969d;--accent:#22d3ee;--accent-ink:#7fe3f3;
---gray-bg:#2c2f33;--gray:#c9cdd2;--blue-bg:#18304d;--blue:#a9cbf5;--green-bg:#173826;--green:#9fdcb2;
---yellow-bg:#3b3014;--yellow:#f0d08a;--red-bg:#45201c;--red:#f4ada4;--purple-bg:#2e2346;--purple:#cdb8f3;
---ink-4:#6f777f;--accent-glow:rgba(34,211,238,.45);--hover:color-mix(in srgb,var(--ink) 8%,transparent);
---press:color-mix(in srgb,var(--ink) 12%,transparent)}}
-*{box-sizing:border-box}
+PAGE_CSS = (FONT_CSS + "\n:root{color-scheme:light dark;" + _declarations(PAGE_PALETTES["light"])
+            + ";--ease:cubic-bezier(.22,1,.36,1)}\n"
+            + "@media (prefers-color-scheme:dark){:root{" + _declarations(PAGE_PALETTES["dark"]) + "}}\n") + """*{box-sizing:border-box}
 html{background:var(--bg)}
 body{margin:0;color:var(--ink-2);font:15px/1.65 """ + FONT_STACK + """;font-optical-sizing:auto;
 -webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
@@ -1021,7 +1065,7 @@ vertical-align:baseline;background:var(--gray-bg);color:var(--gray);white-space:
 .tone-blue{background:var(--blue-bg);color:var(--blue)}.tone-green{background:var(--green-bg);color:var(--green)}
 .tone-yellow{background:var(--yellow-bg);color:var(--yellow)}.tone-red{background:var(--red-bg);color:var(--red)}
 .tone-purple{background:var(--purple-bg);color:var(--purple)}.tone-gray{background:var(--gray-bg);color:var(--gray)}
-.tab>pre{margin:8px 0;border-radius:10px;background:var(--surface-2);border:1px solid var(--line);overflow:hidden}
+.tab>pre,figure.diagram>pre{margin:8px 0;border-radius:10px;background:var(--surface-2);border:1px solid var(--line);overflow:hidden}
 pre code{display:block;padding:12px 14px;font-size:12.5px;line-height:1.6;tab-size:2;background:none;border-radius:0;
 white-space:pre;overflow-x:auto}
 .tab>figure.image{margin:10px 0}
@@ -1052,7 +1096,7 @@ body.tabbed{display:block}.doc-tabs,.js.tabs-hidden .doc-tabs__show{display:none
 .doc-tabs,.doc-tabstrip,.js.tabs-hidden .doc-tabs__show{display:none}
 .js section.tab:not(.is-active),.js .tab-title{display:block}
 .js section.tab+section.tab{margin-top:48px;padding-top:28px;border-top:1px solid var(--line)}}
-""" + code_css("light") + "@media (prefers-color-scheme:dark){" + code_css("dark") + "}"
+""" + DIAGRAM_CSS + code_css("light") + "@media (prefers-color-scheme:dark){" + code_css("dark") + "}" + _TABS_RIGHT_CSS + _TABS_TOP_CSS
 
 # The tabs as the editor shows them, one at a time. Without the script every
 # tab stays on the page and the links scroll to it. The rail's folded state is
@@ -1080,6 +1124,54 @@ d.querySelector('.doc-tabs__show').addEventListener('click',function(){fold(fals
 _PANEL_LEFT = "<rect width='18' height='18' x='3' y='3' rx='2'/><path d='M9 3v18'/>"
 _PANEL_LEFT_CLOSE = _PANEL_LEFT + "<path d='m16 15-3-3 3-3'/>"
 _PANEL_LEFT_OPEN = _PANEL_LEFT + "<path d='m14 9 3 3-3 3'/>"
+_PANEL_RIGHT = "<rect width='18' height='18' x='3' y='3' rx='2'/><path d='M15 3v18'/>"
+_PANEL_RIGHT_CLOSE = _PANEL_RIGHT + "<path d='m8 9 3 3-3 3'/>"
+_PANEL_RIGHT_OPEN = _PANEL_RIGHT + "<path d='m10 15-3-3 3-3'/>"
+
+# A doc theme's colour tokens: each one's share of the text colour mixed into
+# the background (tests/fixtures/doc_themes/doc_themes.json, "tokens").
+PAGE_TOKEN_MIX: dict[str, int] = {
+    "--bg": 0, "--surface": 0, "--surface-2": 4, "--ink": 100, "--ink-2": 85, "--ink-3": 62, "--ink-4": 45, "--line": 12,
+}
+_THEME_FONTS = {
+    "inter": FONT_STACK,
+    # Inter next: it has the few marks Nunito lacks, such as arrows.
+    "nunito": "Nunito," + FONT_STACK,
+    "sans": 'system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif',
+    # JetBrains Mono is not embedded: a reader without it gets their system's monospace.
+    "mono": '"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace',
+}
+
+
+def _mix(text: str, background: str, share: int) -> str:
+    if share == 0:
+        return background
+    if share == 100:
+        return text
+    return f"color-mix(in srgb,{text} {share}%,{background})"
+
+
+def theme_css(theme: dict[str, Any] | None) -> str:
+    """The rules a doc's theme adds after PAGE_CSS; empty without a theme.
+
+    ``theme`` is one ``validate_theme`` built: hex colours, names from fixed
+    lists and an integer, so nothing in it needs escaping here.
+    """
+    if not theme:
+        return ""
+    parts = []
+    scheme = theme_scheme(theme)
+    if scheme is not None:
+        # Screen only: print keeps the light page PAGE_CSS gives it.
+        palette = _declarations(PAGE_PALETTES[scheme])
+        tokens = _declarations({name: _mix(theme["text"], theme["background"], share)
+                                for name, share in PAGE_TOKEN_MIX.items()})
+        parts.append(f"@media screen{{:root{{color-scheme:{scheme};{palette};{tokens}}}{code_css(scheme)}}}")
+    if theme["font"] == "nunito":
+        parts.append(_NUNITO_CSS)
+    width = f"{theme['pageWidth']}px" if theme["pageWidth"] else "100%"
+    parts.append(f"body{{font-family:{_THEME_FONTS[theme['font']]}}}.page,body.tabs-top .doc-tabstrip{{max-width:{width}}}")
+    return "".join(parts)
 
 
 def _tab_links(doc: Doc) -> str:
@@ -1114,17 +1206,25 @@ def doc_html(doc: Doc) -> str:
     meta = f"<p class='meta'>Updated {html.escape(_date_label(updated))}</p>" if updated else ""
     main = (f"<main class='page'><h1 class='page-title'>{html.escape(doc['title'])}</h1>{meta}"
             + "".join(sections) + "<footer>Made with MindsHub Cowork</footer></main>")
+    theme = doc.get("theme")
+    extra = theme_css(theme)
     head = ("<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width, initial-scale=1'>"
-            f"<title>{html.escape(doc['title'])}</title><style>{PAGE_CSS}</style>")
+            f"<title>{html.escape(doc['title'])}</title><style>{PAGE_CSS}</style>"
+            + (f"<style>{extra}</style>" if extra else ""))
+    draw = DIAGRAM_JS if has_diagram(doc) else ""
     if not multi:
-        return head + f"</head><body>{main}</body></html>"
+        return head + f"</head><body>{main}{draw}</body></html>"
+    tabs = (theme or {}).get("tabs", "left")
+    hide_icon, show_icon = (_PANEL_RIGHT_CLOSE, _PANEL_RIGHT_OPEN) if tabs == "right" else (
+        _PANEL_LEFT_CLOSE, _PANEL_LEFT_OPEN)
+    body_class = "tabbed" + {"right": " tabs-right", "top": " tabs-top"}.get(tabs, "")
     links = _tab_links(doc)
     rail = ("<nav class='doc-tabs' aria-label='Tabs'><div class='doc-tabs__head'><div class='doc-tabs__label'>Tabs</div>"
             "<button type='button' class='doc-tabs__hide' aria-label='Hide tabs' title='Hide tabs'>"
-            f"{_icon(_PANEL_LEFT_CLOSE)}</button></div><div class='doc-tabs__list'>{links}</div></nav>")
+            f"{_icon(hide_icon)}</button></div><div class='doc-tabs__list'>{links}</div></nav>")
     show = (f"<button type='button' class='doc-tabs__show' aria-label='Show tabs' title='Show tabs'>"
-            f"{_icon(_PANEL_LEFT_OPEN)}</button>")
+            f"{_icon(show_icon)}</button>")
     strip = f"<nav class='doc-tabstrip' aria-label='Tabs'>{links}</nav>"
-    return (head + _TABS_EARLY_JS + "</head><body class='tabbed'>" + rail
-            + f"<div class='doc-content'>{show}{strip}{main}</div>" + _TABS_JS + "</body></html>")
+    return (head + _TABS_EARLY_JS + f"</head><body class='{body_class}'>" + rail
+            + f"<div class='doc-content'>{show}{strip}{main}</div>" + _TABS_JS + draw + "</body></html>")

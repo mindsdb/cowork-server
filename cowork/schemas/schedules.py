@@ -127,6 +127,10 @@ class AttemptOutcome(str, Enum):
     # automatic continuations) with nobody there to say "keep going".
     stopped_at_limit = "stopped_at_limit"
     waiting_for_user = "waiting_for_user"
+    # At least one requested result was delivered and another declined.
+    partial_refusal = "partial_refusal"
+    # The assistant declined the request without delivering any requested result.
+    task_refused = "task_refused"
     # The turn ended on its own, but a change it asked approval for was
     # refused: nobody approved it while the run waited, so it wasn't made.
     writes_refused = "writes_refused"
@@ -268,6 +272,9 @@ class ScheduleRunResponse(CamelResponse):
     outcome: AttemptOutcome | None = None
     # The pinned model that could not be served before using the account default.
     unavailable_model: str | None = None
+    # The database connections this run no longer had since the last run that
+    # knew its set, as {id, name}; the app names them. None before it was recorded.
+    datasource_lost: list[dict] | None = None
     # Posting the result to the owner's Teams chat: sending, delivered, failed or unknown (the server
     # stopped while sending, so it isn't sent again); None when the schedule doesn't post to Teams.
     teams_delivery: str | None = None

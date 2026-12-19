@@ -4,7 +4,7 @@ import uuid
 from enum import Enum
 from uuid import UUID
 
-from pydantic import BaseModel, Field, StrictBool, StringConstraints, model_serializer, model_validator
+from pydantic import BaseModel, Field, StrictBool, StringConstraints, field_validator, model_serializer, model_validator
 
 from cowork.schemas.connectors import DisabledConnection
 from cowork.schemas.figure_sources import FigureSources
@@ -95,8 +95,9 @@ class IncompleteDetails(BaseModel):
             "`handback_stuck` (the completion check judged the task stuck), "
             "`time_limit` (the task's time limit, after Stop here or no answer), "
             "`retry_exhausted` (repeated errors), `content_filter` (the model "
-            "provider's content filter blocked a reply) or `question_unanswered` "
-            "(an `ask_user` question timed out or was skipped). Treat any other "
+            "provider's content filter blocked a reply), `task_refused` (the task was declined), "
+            "`partial_refusal` (part of the task was delivered and the rest declined) or `question_unanswered` "
+            "(a question was left unanswered). Treat any other "
             "value as a stop for an unlisted reason."
         ),
     )
@@ -272,6 +273,20 @@ class ResponsesRequest(BaseModel):
         ),
     )
 
+    # Talk to your Mac (ENG-5748): the floating widget's turns say true. Only
+    # such a turn may get the agent's `computer` tool, and only while the
+    # person's computer_control_enabled is on, the desktop app registered its
+    # bridge and the account is not under zero data retention
+    # (cowork.services.computer). False, the default, runs the turn as
+    # computer_control_enabled=false does, whatever the setting says.
+    computer: StrictBool = Field(
+        default=False,
+        description=(
+            "true lets this turn control the user's computer through the desktop app's bridge, "
+            "where the user turned computer control on. false, the default, never does."
+        ),
+    )
+
     @model_validator(mode="after")
     def disconnect_requires_streaming(self) -> "ResponsesRequest":
         if self.cancel_on_disconnect and self.stream is not True:
@@ -305,6 +320,20 @@ class ResponsesRequest(BaseModel):
         default=False,
         description="The client shows docs, so the agent may write them",
     )
+    # Where the message came from, when not typed (ENG-5766): "voice" for a
+    # request a voice call handed to the agent. Stored on the user message and
+    # returned with it (``origin``), so the chat can leave it out. Any other
+    # value is dropped, as if none were sent.
+    origin: Literal["voice"] | None = Field(
+        default=None,
+        description='"voice": a request a voice call handed to the agent. Anything else is ignored.',
+    )
+
+    @field_validator("origin", mode="before")
+    @classmethod
+    def _known_origin_only(cls, value: Any) -> str | None:
+        return value if value == "voice" else None
+
     # The composer's Output choice: "doc" asks for the answer as a doc.
     output: Literal["doc"] | None = Field(
         default=None,

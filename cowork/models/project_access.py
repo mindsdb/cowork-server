@@ -7,12 +7,20 @@ widen its audience. Field names mirror skills' SkillAccess and MindsHub's
 artifact rule (cowork.services.sharing_contract.AudienceField):
 ``org_allowed``, ``allowed_team_ids`` and ``allowed_user_ids``.
 
+Each principal of the audience has a role (cowork.services.sharing_contract
+.ShareRole): ``viewer`` reads, ``editor`` also runs tasks and changes files
+and instructions. ``org_role`` is everyone's, ``team_roles`` and
+``user_roles`` each team's and person's by id. A principal with no role reads
+as ``viewer``; the migration that added them gave every existing one
+``editor``, what they could do before.
+
 A project with no row is private to its ``Project.created_by``
 (cowork.services.project_access.audience_for). One row per project, removed
 with it.
 
-``is_default`` marks a person's own General, one per person per org
-(``uq_project_access_default_per_owner``). ``shared_notice`` is set by the
+``is_default`` marks a person's current default project for new tasks, one
+per person per org (``uq_project_access_default_per_owner``): their built-in
+"My workspace" until they pick another private project (ENG-5823). ``shared_notice`` is set by the
 migration that made an existing project org-wide, until its owner reads it.
 
 ``ProjectSelection`` is the project a person has selected, one per person per
@@ -32,6 +40,9 @@ import sqlalchemy as sa
 from sqlmodel import Field
 
 from cowork.models.base import BaseSQLModel
+from cowork.services.sharing_contract import DEFAULT_SHARE_ROLE, SharedKind
+
+_DEFAULT_ORG_ROLE = DEFAULT_SHARE_ROLE[SharedKind.PROJECT].value
 
 
 class ProjectAccess(BaseSQLModel, table=True):
@@ -71,11 +82,27 @@ class ProjectAccess(BaseSQLModel, table=True):
         sa_column=sa.Column(sa.JSON, nullable=False, server_default="[]"),
         description="User ids of people in the organization",
     )
+    org_role: str = Field(
+        default=_DEFAULT_ORG_ROLE,
+        max_length=16,
+        sa_column_kwargs={"server_default": _DEFAULT_ORG_ROLE},
+        description="Everyone's role, when shared with everyone",
+    )
+    team_roles: dict[str, str] = Field(
+        default_factory=dict,
+        sa_column=sa.Column(sa.JSON, nullable=False, server_default="{}"),
+        description="Each team's role, by team id",
+    )
+    user_roles: dict[str, str] = Field(
+        default_factory=dict,
+        sa_column=sa.Column(sa.JSON, nullable=False, server_default="{}"),
+        description="Each person's role, by user id",
+    )
     shared_notice: bool = Field(
         default=False,
         description="The migration made this project org-wide and its owner has not read that yet",
     )
-    is_default: bool = Field(default=False, description="The owner's own General project")
+    is_default: bool = Field(default=False, description="The owner's current default project for new tasks")
 
 
 class ProjectSelection(BaseSQLModel, table=True):

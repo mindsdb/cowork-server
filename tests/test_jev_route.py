@@ -461,6 +461,31 @@ async def test_a_hosted_server_dials_an_own_endpoint_at_its_vetted_address(monke
 
 
 @pytest.mark.asyncio
+async def test_an_international_host_is_resolved_and_named_in_its_ascii_form(monkeypatch):
+    # Python encodes a Unicode name with IDNA 2003, which turns straße.de into
+    # strasse.de, another domain.
+    seen, asked = {}, []
+
+    def handler(request):
+        seen.update(sni=request.extensions.get("sni_hostname"), header=request.headers["host"])
+        return httpx.Response(200, json=_body())
+
+    _hosted(monkeypatch, ["93.184.216.34"])
+    resolve = jev_route._RESOLVER
+    monkeypatch.setattr(jev_route, "_RESOLVER", lambda host, port, type=None: asked.append(host) or resolve(host, port))
+    monkeypatch.setattr(jev_route, "_PINNED_TRANSPORT", httpx.MockTransport(handler))
+
+    route = await jev_route.decide(
+        target=jev_route.JevTarget(url="https://xn--strae-oqa.de/v1/systemone", api_key="own"),
+        messages=MESSAGES, model="jev", timeout_seconds=1.0, min_p_direct=0.5,
+    )
+
+    assert route.direct and not route.error
+    assert asked == ["xn--strae-oqa.de"]
+    assert seen == {"sni": "xn--strae-oqa.de", "header": "xn--strae-oqa.de"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("url", "addresses"), [
     ("https://decide.example.com/v1/systemone", ["10.0.0.5"]),
     ("https://decide.example.com/v1/systemone", ["93.184.216.34", "169.254.169.254"]),

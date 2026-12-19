@@ -305,7 +305,6 @@ async def browse_decisions(request: Request, holder: Annotated[Any, Depends(requ
     gave it. 404 ``no_decision_model`` once the organization removed it; 504
     when the endpoint took longer than ``UPSTREAM_TIMEOUT_S``; 502 for any
     other failure, with the gate's error class."""
-    from cowork.common.settings.app_settings import TurnQueueSettings
     from cowork.db.scoped import scope_for_identity
     from cowork.handlers import jev_route
     from cowork.services.decisions_proxy import UPSTREAM_TIMEOUT_S
@@ -316,7 +315,7 @@ async def browse_decisions(request: Request, holder: Annotated[Any, Depends(requ
     target = jev_route.own_decision_target(settings)
     if target is None:
         raise _proxy_error(404, "no_decision_model", "The organization has no decision model of its own.")
-    model = (settings.decision_model or "").strip() or TurnQueueSettings().jev_route_model
+    model = jev_route.decision_model_for(settings)
     payload = {"model": model, "state": body["state"], "questions": body["questions"]}
     try:
         answer = await jev_route.forward_decision(target, payload, timeout_seconds=UPSTREAM_TIMEOUT_S)

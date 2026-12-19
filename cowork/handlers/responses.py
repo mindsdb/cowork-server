@@ -5,9 +5,9 @@ import base64
 import json
 import re
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import aclosing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import cache, partial
 from pathlib import Path
@@ -104,6 +104,8 @@ from cowork.turnqueue.redis_client import (
 from cowork.docs.prompt import CONTEXT_PREFIXES, DOC_OUTPUT_NOTE, doc_context_block
 from cowork.schedule_timing import RUN_CLOCK_TAG, run_clock_block
 from anton.core.artifacts.models import ARTIFACT_ID_SLUG_PREFIX_LEN
+from cowork.services.artifact_adopt import adopt_before_turn, adopt_staged_artifacts
+from cowork.services.artifact_writable import writable_artifacts_for_turn
 from cowork.docs.remote import RemoteDocTools, start_remote_doc_tools, with_docs_skill
 from cowork.turnqueue.schedule_tools import RemoteScheduleTools, start_remote_schedule_tools
 from cowork.turnqueue.share_tools import RemoteShareTools, start_remote_share_tools
@@ -143,6 +145,7 @@ from cowork.handlers.turn_errors import (
     TURN_LOST_CODE,
     TURN_LOST_MESSAGE,
     WINDOW_ALLOWANCE_EXHAUSTED_CODE,
+    ZDR_RESTRICTED_CODE,
     auth_error_detail,
     friendly_turn_error,
     gate_budget_model,
@@ -168,7 +171,7 @@ from cowork.db.scoped import (
     scope_from_principal,
     unsafe_unscoped_session,
 )
-from cowork.principal import Principal, identity_trace_metadata
+from cowork.principal import Principal, identity_trace_metadata, select_hub_credential
 from cowork.services.connectors.custom_connectors import turn_connector_cards
 from cowork.schemas.connectors import DisabledConnection
 from cowork.services.comparisons import (
@@ -185,9 +188,11 @@ from cowork.services.product_permissions import (
     ProductPermissionDenied, ProductPermissionUnavailable, require_product_permission,
 )
 from cowork.services import mindshub_zdr
+from cowork.services import model_list_refresh
 from cowork.services.mindshub_teams import ZdrState
 from cowork.services.memory import TurnMemoryWrite, apply_turn_memory, build_turn_memory, turn_memory_write
 from cowork.services.memory_compaction import start_compaction
+from cowork.services.org_branding import fetch_turn_brand
 from cowork.services.projects import ProjectNotFoundError, ProjectService, is_comparison_sandbox
 from cowork.services.queued_repairs import QueuedRepairs
 from cowork.services.settings import SettingService
@@ -204,7 +209,25 @@ logger = logging.getLogger(__name__)
 
 # Every block the server puts ahead of what the person typed: the doc ones
 # and a scheduled run's clock.
-_TURN_CONTEXT_PREFIXES = (*CONTEXT_PREFIXES, f"<{RUN_CLOCK_TAG}>")
+# The label right before each image a turn carries (ENG-5498): the app puts
+# `[image 1]`, `[image 2]` in the text where the person pasted them, numbered
+# by the images' order in `attachment_ids`; this line tells the model which
+# image is which, and which attached file (by id, which is in its path in the
+# prompt's attachment list: pasted screenshots all arrive as `image.png`).
+# Context, never part of what the person typed or a title.
+ATTACHED_IMAGE_TAG = "attached-image"
+
+
+def attached_image_label(n: int, filename: str, file_id: str) -> dict:
+    """The text block that goes right before the turn's ``n``th image."""
+    return {
+        "type": "text",
+        "text": f"<{ATTACHED_IMAGE_TAG}>[image {n}] is the image right after this line: "
+        f"the attached file {filename!r} (file id {file_id}).</{ATTACHED_IMAGE_TAG}>",
+    }
+
+
+_TURN_CONTEXT_PREFIXES = (*CONTEXT_PREFIXES, f"<{RUN_CLOCK_TAG}>", f"<{ATTACHED_IMAGE_TAG}>")
 
 
 def _typed_text(blocks: list[dict]) -> str:
@@ -228,8 +251,13 @@ def _pod_input_text(blocks: list[dict]) -> str:
 def _title_text(blocks: list[dict]) -> str:
     """What the person typed, for a new conversation's title; titled from the
     doc blocks, the sidebar showed "<doc-view-context>{"artifactId"…" instead
-    of the question. With nothing typed, the blocks, rather than an empty row."""
-    return _typed_text(blocks) or prompt_text(blocks)
+    of the question. With nothing typed, the blocks, rather than an empty row,
+    but never an image's label: a message of only pictures keeps its empty
+    title, as before the labels (ENG-5498)."""
+    labels = f"<{ATTACHED_IMAGE_TAG}>"
+    return _typed_text(blocks) or prompt_text(
+        b for b in blocks if not str(b.get("text", "")).startswith(labels)
+    )
 
 
 _DOC_REF_FOR_LOG = re.compile(
@@ -653,8 +681,15 @@ def _conversation_for_harness(session: ScopedSession, *, conversation_id: UUID) 
     return conversation
 
 
+def _origin_kw(origin: str | None) -> dict[str, str]:
+    """``save_user_message``'s ``origin`` keyword, only when the message has
+    one: a typed message saves as it always did."""
+    return {"origin": origin} if origin else {}
+
+
 def _start_turn(
     session: ScopedSession, *, lifecycle: TurnLifecycle, conversation_id: UUID, content, sent_at: datetime,
+    origin: str | None = None,
 ) -> _StartedTurn | None:
     """A streamed turn's first unit: load the conversation, then save the
     question as pending (ENG-1231), so a refresh mid-turn shows it while
@@ -666,7 +701,7 @@ def _start_turn(
     if lifecycle.question_id is not None:
         return _StartedTurn(conversation=conversation, question_id=lifecycle.question_id)
     question = ConversationService(session).save_user_message(
-        conversation_id, content, created_at=sent_at, pending=True,
+        conversation_id, content, created_at=sent_at, pending=True, **_origin_kw(origin),
     )
     lifecycle.question_id = question.id
     return _StartedTurn(conversation=conversation, question_id=question.id)
@@ -717,6 +752,8 @@ class _RemoteArtifactsDir:
     # The conversation's creator, recorded in org mode as the owner of each
     # artifact the turn creates.
     creator: str | None
+    # The project's folder, below which the conversation's staging folder lies.
+    project_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -788,11 +825,62 @@ class _RemoteTurnArtifacts:
     # repair is queued before its turn starts. None when they couldn't be read.
     repairs: QueuedRepairs | None = None
     writes_allowed: bool = False
+    # The controller mounted the project's artifacts root read-only for this
+    # turn's pod; False when it said "rw" or (an older controller) nothing.
+    root_read_only: bool = False
     recorded: bool = False
+    # What the adoption before the turn moved into the shared root: this
+    # turn's end records it as new (index row, card, publish).
+    adopted_before: frozenset[str] = frozenset()
+    # False when the pod's workspace is not this directory's project: its
+    # staging folder lies in another project, so nothing is adopted from here.
+    pod_in_project: bool = True
+    # The writable list the job carried, when it carried one (org mode, the
+    # pod in this project); None otherwise. With the controller's read-only
+    # root the pod can change only these and what is adopted.
+    writable: frozenset[str] | None = None
+    # Staging folders of the adoptions, by project path: the saved answer's
+    # image and figure-source events name where each one is or will be
+    # (_with_moved_paths).
+    moved_folders: dict[str, str] = field(default_factory=dict)
+
+
+def _with_moved_paths(events: Sequence[dict], moved: dict[str, str]) -> list[dict]:
+    """``events`` with each generated image and figure-source step under a
+    moved staging folder named at its new place, so a reload fetches a file
+    that exists. Events that change are copied; the streamed ones are left
+    as they were."""
+    if not moved:
+        return list(events)
+
+    def moved_path(path: object) -> object:
+        if isinstance(path, str):
+            for folder, target in moved.items():
+                if path.startswith(f"{folder}/"):
+                    return target + path[len(folder):]
+        return path
+
+    result: list[dict] = []
+    for event in events:
+        images = event.get("generated_images")
+        if isinstance(images, list) and images:
+            event = {**event, "generated_images": [
+                {**image, "path": moved_path(image.get("path"))} if isinstance(image, dict) else image
+                for image in images
+            ]}
+        steps = event.get("steps") if event.get("type") == "response.figure_sources" else None
+        if isinstance(steps, list) and steps:
+            event = {**event, "steps": [
+                {**step, "path": moved_path(step.get("path"))} if isinstance(step, dict) else step
+                for step in steps
+            ]}
+        result.append(event)
+    return result
 
 
 def _save_remote_question(
     session: ScopedSession, *, lifecycle: TurnLifecycle, conversation_id: UUID, content,
+    origin: str | None = None,
 ) -> UUID | None:
     """A remote turn's first write: the question, saved as pending
     so a refresh mid-turn shows it while replayed history
@@ -807,7 +895,7 @@ def _save_remote_question(
     if lifecycle.question_id is not None:
         return lifecycle.question_id
     try:
-        saved = ConversationService(session).save_user_message(conversation_id, content, pending=True)
+        saved = ConversationService(session).save_user_message(conversation_id, content, pending=True, **_origin_kw(origin))
     except IntegrityError as exc:
         if not refused_by_foreign_key(exc):
             raise
@@ -951,6 +1039,8 @@ class ResponsesHandler:
     interactive: bool = True
     # Same reason: no language line unless a request named one.
     ui_locale: str | None = None
+    # Same reason: a typed message unless the request said otherwise.
+    origin: str | None = None
     schedule_id: str | None = None
     schedule_timezone: str | None = None
 
@@ -986,6 +1076,9 @@ class ResponsesHandler:
         # direct context responses must never build the Anton harness.
         self.harness_name: str | None = None
         self.harness = None
+        # Where the request's message came from when not typed ("voice"),
+        # saved on its user message (ResponsesRequest.origin). Set by handle().
+        self.origin = None
         self.last_conversation_id: str | None = None
         self.last_run_handle: RunHandle | None = None
         # Whether a person is watching this turn and can answer ask_user cards.
@@ -1004,6 +1097,9 @@ class ResponsesHandler:
         self.routing_history: list[dict] | None = None
         # The org's ZDR state read once the turn is routed, recorded on its lifecycle for the push.
         self.turn_zdr: ZdrState | None = None
+        # The org's brand for the turn's artifact builders (_turn_brand), read
+        # beside routing so the turn rarely waits for it; None until started.
+        self.turn_brand: asyncio.Task[dict | None] | None = None
 
     def _get_harness(self):
         if self.harness is None:
@@ -1049,6 +1145,7 @@ class ResponsesHandler:
             # Server-derived, so it wins over a client key, like the build stamp.
             trace_metadata["ui_locale"] = self.ui_locale
         original_content = self._extract_original_content(request)
+        self.origin = request.origin
         disabled = (
             [dc.model_dump() for dc in request.disabled_connections]
             if request.disabled_connections else None
@@ -1071,13 +1168,19 @@ class ResponsesHandler:
         # checked there, so either waits for a file store slot, as a
         # conversation create without a project id does.
         read_unit = run_efs_unit if _carries_attachments(request) or request.project_id is None else run_db
-        start = await read_unit(
-            partial(
-                self._read_turn_start, request=request, has_disabled_connections=bool(disabled),
-                remote_docs=remote_docs,
-            ),
-            scope=self.scope,
-        )
+        from cowork.services.project_access import ProjectRoleRefused
+
+        try:
+            start = await read_unit(
+                partial(
+                    self._read_turn_start, request=request, has_disabled_connections=bool(disabled),
+                    remote_docs=remote_docs,
+                ),
+                scope=self.scope,
+            )
+        except ProjectRoleRefused as exc:
+            # A viewer of the project (ENG-5283): its owner and editors run tasks there.
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         first_take = bool(request.stream) and self.interactive and start.settings.first_take_enabled
         if start.always_on_unread:
             start = await self._settle_always_on(start, read_history=first_take)
@@ -1122,11 +1225,17 @@ class ResponsesHandler:
         # two empty tiers in its scratch folder and no background passes.
         # A task with its browser switched off gets a copy with it off, so the
         # turn neither offers anton the browser nor scopes the router for it.
+        # A turn that didn't ask for the computer gets a copy with it off.
         off: dict = {}
         if request.memory == "off":
             off["memory_enabled"] = False
         if request.browser == "off":
             off["browser_enabled"] = False
+        # The computer is the other way round: only a turn that asks for it
+        # (`computer: true`, the floating widget's) may get it, so every other
+        # turn runs with the switch off.
+        if not request.computer and getattr(start.settings, "computer_control_enabled", False):
+            off["computer_control_enabled"] = False
         turn_settings = start.settings.model_copy(update=off) if off else start.settings
         # Read once, here, and threaded through: a direct call to the
         # remote producer (tests included) has no ambient settings to read.
@@ -1134,6 +1243,8 @@ class ResponsesHandler:
             memory_enabled=turn_settings.memory_enabled, memory_mode=turn_settings.memory_mode,
         )
         with use_turn_settings(self.scope, turn_settings):
+            # Never raises, and its read is bounded (fetch_turn_brand).
+            self.turn_brand = asyncio.create_task(self._turn_brand())
             try:
                 route, turn_llm = await self._route_request(
                     conversation_id=start.conversation_id,
@@ -1149,6 +1260,7 @@ class ResponsesHandler:
                     first_take=first_take,
                     has_doc=_turn_needs_doc_agent(request, remote_docs=remote_docs),
                     doc_open=_turn_has_doc(request, remote_docs=remote_docs),
+                    is_computer=request.computer,
                 )
                 self.turn_zdr = await self._zdr_state_quietly(turn_llm)
             except BaseException:
@@ -1229,12 +1341,12 @@ class ResponsesHandler:
                         metadata={**trace_metadata, **({"correlation_id": cid} if (cid := (turn_llm or {}).get("correlation_id")) else {})},
                     ))
                     try:
-                        text = await direct_answer.complete_answer(
+                        completed = await direct_answer.complete_answer(
                             answer_binding, history=answer_history, needs_search=route.needs_search,
                         )
                     finally:
                         reset_trace_context(token)
-                    if text is not None:
+                    if completed is not None:
                         try:
                             return await self._handle_direct_response(
                                 request=request,
@@ -1242,7 +1354,10 @@ class ResponsesHandler:
                                 turn_id=start.turn_id,
                                 original_content=original_content,
                                 question=prompt_text(start.harness_input),
-                                route=replace(route, text=text, model=answer_binding.model),
+                                route=replace(
+                                    route, text=completed.text, model=answer_binding.model,
+                                    served_model=completed.served_model,
+                                ),
                             )
                         finally:
                             # Answered without the agent: no turn runs on the gate's key.
@@ -1394,6 +1509,7 @@ class ResponsesHandler:
                     schedule_id=self.schedule_id,
                     docs=_client_shows_docs(request),
                     zdr=self.turn_zdr,
+                    brand=await self._started_turn_brand(),
                 )
                 return await self._collect(stream, start.conversation_id, request.model, original_content)
 
@@ -1486,13 +1602,23 @@ class ResponsesHandler:
         # MindsHub mode (ENG-4943): a conversation in a project its owner
         # stopped sharing with this person takes no more turns there. Their
         # next project listing gives it back to their own personal-<project>.
-        from cowork.services.project_access import has_lost_access, visibility_applies
+        from cowork.services.project_access import (
+            VIEWER_RUN_REFUSAL,
+            has_lost_access,
+            require_project_editor,
+            visibility_applies,
+        )
 
-        if visibility_applies(session.scope) and has_lost_access(session, conversation.project_id):
-            raise HTTPException(
-                status_code=404,
-                detail="This conversation's project is no longer shared with you",
-            )
+        if visibility_applies(session.scope):
+            if has_lost_access(session, conversation.project_id):
+                raise HTTPException(
+                    status_code=404,
+                    detail="This conversation's project is no longer shared with you",
+                )
+            # ENG-5283: a viewer of the project takes no turns in it, in a
+            # conversation from before their role changed included.
+            # create_conversation refuses a new one the same way.
+            require_project_editor(session, conversation.project_id, refusal=VIEWER_RUN_REFUSAL)
 
         conversation_id = conversation.id
         side = ComparisonService(session).contained_side(conversation)
@@ -1520,6 +1646,7 @@ class ResponsesHandler:
             is_comparison_side=comparison_pin is not None,
             is_pinned_schedule=self.schedule_id is not None and request.model is not None,
             has_doc=_turn_needs_doc_agent(request, remote_docs=remote_docs),
+            is_computer=request.computer,
         ) is None
         attached_files = False
         project_path = None
@@ -1680,6 +1807,7 @@ class ResponsesHandler:
         first_take: bool = False,
         has_doc: bool = False,
         doc_open: bool = False,
+        is_computer: bool = False,
     ) -> tuple[RouteDecision, dict | None]:
         """Run Cowork's narrow pre-Anton gate with only safe text context.
 
@@ -1709,6 +1837,7 @@ class ResponsesHandler:
             is_comparison_side=is_comparison_side,
             is_pinned_schedule=is_pinned_schedule,
             has_doc=has_doc,
+            is_computer=is_computer,
         )
         if reason:
             return RouteDecision(route=DELEGATED_AGENTIC, reason=reason), None
@@ -1901,6 +2030,41 @@ class ResponsesHandler:
             return True
         return not await self.zdr_on(turn_llm, settings)
 
+    async def _turn_brand(self) -> dict | None:
+        """The org's brand for this turn's artifact builders (ENG-5738,
+        cowork.services.org_branding.fetch_turn_brand), read as the caller:
+        in hosted org mode with the Authorization the gateway validated, on
+        the desktop with the MindsHub credential the app handed over. None
+        without one (a scheduled run in org mode, a signed-out desktop), on a
+        self-hosted server, which asks MindsHub nothing, and whenever it
+        can't be read: the turn runs without a brand, never fails for it."""
+        scope = getattr(self, "scope", None)
+        if scope is None:
+            return None
+        from cowork.common.settings import runtime_credential
+
+        # The desktop app sends no MindsHub credential with /responses (it is
+        # no hub call, and Electron overwrites its Authorization), so a
+        # desktop turn reads with the one the app handed over at sign-in
+        # (runtime_credential), as its in-process MindsHub calls do.
+        bearer = select_hub_credential(
+            org_mode=scope.org_mode,
+            org_id=scope.org_id,
+            org_bearer=getattr(self, "mindshub_bearer", "") or "",
+            local_credential=runtime_credential.get_minds_credential() or "",
+        )
+        if not bearer:
+            return None
+        return await fetch_turn_brand(
+            bearer_token=bearer, org_id=scope.org_id or "", user_id=scope.user_id or "",
+        )
+
+    async def _started_turn_brand(self) -> dict | None:
+        """The brand handle() started reading at the turn's start, or None
+        for a turn that didn't come through it."""
+        task = getattr(self, "turn_brand", None)
+        return await task if task is not None else None
+
     async def _zdr_state_quietly(self, turn_llm: dict | None) -> ZdrState | None:
         """``zdr_state`` for a path that must not fail the turn: None when it can't be asked
         without a settings read, which the producer then makes from the turn's snapshot."""
@@ -1949,6 +2113,8 @@ class ResponsesHandler:
             if not bearer:
                 if settings is None:
                     settings = await run_on_unit_threads(partial(get_user_settings, self.scope))
+                if mindshub_zdr.self_hosted_skips_zdr(settings):
+                    return ZdrState.UNKNOWN
                 bearer = inference_api_key_str(settings, Provider.MINDS_CLOUD)
         return await mindshub_zdr.zdr_state(
             bearer_token=bearer or "", org_id=self.scope.org_id or "", user_id=self.scope.user_id or "",
@@ -1975,7 +2141,7 @@ class ResponsesHandler:
             return "off"
         if mode == "own":
             target = jev_route.own_decision_target(settings)
-            model = settings.decision_model or queue_settings.jev_route_model
+            model = jev_route.decision_model_for(settings, queue_settings)
         else:
             block = _gate_block(turn_llm)
             if block.get("base_url") and block.get("api_key"):
@@ -1986,7 +2152,8 @@ class ResponsesHandler:
                 if not key:
                     return None
                 target = jev_route.JevTarget.mindshub(minds_chat_base_url(settings.minds_url), key)
-            model = queue_settings.jev_route_model
+            # The decisions model chosen in Settings, while MindsHub lists it; else Jev.
+            model = jev_route.decision_model_for(settings, queue_settings)
 
         async def ask(messages: list[dict]) -> jev_route.JevRoute:
             return await jev_route.decide(
@@ -1998,6 +2165,30 @@ class ResponsesHandler:
             )
 
         return ask
+
+    async def _direct_served_events(
+        self, model: str | None, served: str | None, **fields,
+    ) -> list[dict]:
+        """A direct answer's ``response.served_models`` event, when a router wrote it."""
+        from cowork.harnesses.anton_harness.served_models import served_models_event, served_models_payload
+
+        if not model or not served:
+            return []
+        payload = served_models_payload((("planning", model, served),), await self._router_ids())
+        return [] if payload is None else [served_models_event(payload, **fields)]
+
+    async def _router_ids(self, *, bound_scope: bool = False) -> frozenset[str]:
+        """The router ids (`auto`) whose replies get a served-model label (ENG-5543).
+
+        ``bound_scope`` reads the scope the remote producer binds, so its turn snapshot answers.
+        """
+        try:
+            # A thread: outside a turn's snapshot this reads the database.
+            settings = await asyncio.to_thread(get_user_settings, None if bound_scope else self.scope)
+            return settings._minds_router_ids()
+        except Exception:
+            logger.info("Could not read the router ids; no served-model label", exc_info=True)
+            return frozenset()
 
     def _answer_binding(
         self, *, model: str | None, reasoning_effort: str | None = None, turn_llm: dict | None,
@@ -2056,16 +2247,18 @@ class ResponsesHandler:
                 or provider_api_key(settings, Provider.MINDS_CLOUD) is not None):
             return None, None
         from anton.core.llm.openai import OpenAIProvider
-        from cowork.turnqueue.producer import mint_turn_llm, turn_coding_model
+        from cowork.turnqueue.producer import mint_turn_llm, turn_coding_model, turn_zdr_blocked
 
         corr = str(uuid4())
+        zdr_blocked = turn_zdr_blocked(settings, self.scope.org_id)
         gate = await mint_turn_llm(
             org_id=self.scope.org_id,
             user_id=self.scope.user_id,
             correlation_id=corr,
             settings=TurnQueueSettings(),
             workspace_id=getattr(settings, "hub_workspace_id", "") or None,
-            coding_model=turn_coding_model(settings, self.scope.org_id),
+            coding_model=turn_coding_model(settings, self.scope.org_id, zdr_blocked),
+            zdr_blocked=zdr_blocked,
         )
         provider = OpenAIProvider(
             api_key=gate.block["api_key"],
@@ -2114,14 +2307,16 @@ class ResponsesHandler:
                 "delta": text,
                 "response_route": route.route,
                 "response_route_reason": route.reason,
-            }, _DIRECT_MEMORY_READ.payload(), *([] if sources is None else [{
-                "type": "response.figure_sources",
-                **sources.model_dump(mode="json"),
-            }]), {"type": "response.completed"}]
+            }, _DIRECT_MEMORY_READ.payload(), *await self._direct_served_events(route.model, route.served_model), *(
+                [] if sources is None else [{
+                    "type": "response.figure_sources",
+                    **sources.model_dump(mode="json"),
+                }]
+            ), {"type": "response.completed"}]
 
             def save_turn(session: ScopedSession) -> UUID:
                 service = ConversationService(session)
-                user_message = service.save_user_message(conversation_id, original_content)
+                user_message = service.save_user_message(conversation_id, original_content, **_origin_kw(self.origin))
                 assistant_message = service.save_assistant_turn(
                     conversation_id, text, events, harness=DIRECT_HARNESS,
                 )
@@ -2240,7 +2435,7 @@ class ResponsesHandler:
                 # cut.
                 return None
             service = ConversationService(session)
-            user_message = service.save_user_message(conv_id, original_content)
+            user_message = service.save_user_message(conv_id, original_content, **_origin_kw(self.origin))
             assistant_message = service.save_assistant_turn(
                 conv_id, route.text, events, harness=DIRECT_HARNESS,
             )
@@ -2415,7 +2610,7 @@ class ResponsesHandler:
                 started = await run_db(
                     partial(
                         _start_turn, lifecycle=lifecycle, conversation_id=conv_id,
-                        content=original_content, sent_at=datetime.now(timezone.utc),
+                        content=original_content, sent_at=datetime.now(timezone.utc), origin=self.origin,
                     ),
                     scope=scope,
                 )
@@ -2546,9 +2741,12 @@ class ResponsesHandler:
             text = "".join(parts)
             sources = await self._direct_figure_sources(conversation_id=conv_id, answer=text, question=question)
             memory_frame = _DIRECT_MEMORY_READ.payload(sequence_number=sequence + 1)
+            served_frames = await self._direct_served_events(
+                binding.model, answer.served_model, sequence_number=sequence + 2, item_id=item_id,
+            )
             sources_frame = None if sources is None else {
                 "type": "response.figure_sources",
-                "sequence_number": sequence + 2,
+                "sequence_number": sequence + 2 + len(served_frames),
                 "item_id": item_id,
                 **sources.model_dump(mode="json"),
             }
@@ -2557,6 +2755,7 @@ class ResponsesHandler:
             saved_events = [
                 text_delta(text, sequence_number=2),
                 memory_frame,
+                *served_frames,
                 *([] if sources_frame is None else [sources_frame]),
                 {"type": "response.completed"},
             ]
@@ -2570,11 +2769,13 @@ class ResponsesHandler:
                     await buffer.close("error")
                     return
                 await buffer.append("sse", {"sse": sse_frame("response.memory_read", memory_frame)})
+                for served_frame in served_frames:
+                    await buffer.append("sse", {"sse": sse_frame("response.served_models", served_frame)})
                 if sources_frame is not None:
                     await buffer.append("sse", {"sse": sse_frame("response.figure_sources", sources_frame)})
                 completed_frame = {
                     "type": "response.completed",
-                    "sequence_number": sequence + (3 if sources_frame is not None else 2),
+                    "sequence_number": sequence + (3 if sources_frame is not None else 2) + len(served_frames),
                     "response": Response(
                         id=response.id,
                         created_at=response.created_at,
@@ -2895,6 +3096,7 @@ class ResponsesHandler:
                 project_id=str(conversation.project_id) if conversation.project_id else None,
                 project_name=conversation.project.name,
                 creator=conversation.created_by,
+                project_path=Path(conversation.project.path),
             )
         except Exception:
             logger.exception(
@@ -3186,6 +3388,8 @@ class ResponsesHandler:
         question_id: UUID | None = None
         turn_artifacts: _RemoteTurnArtifacts | None = None
         failure: dict = {}
+        # "Not saved" lines for the answer: the model never saw these outcomes.
+        not_saved: list[str] = []
         # The pod's doc tools, run here, when the request's remote_docs gives them.
         doc_tools: RemoteDocTools | None = None
         schedule_tools: RemoteScheduleTools | None = None
@@ -3221,6 +3425,30 @@ class ResponsesHandler:
             # replayed durations are approximate under consumer lag.
             collected_events.append(data)
             accumulate_answer_text(collected_text, event_type, data)
+
+        def take_not_saved() -> str | None:
+            """The pending "Not saved" lines as one answer delta, taken once."""
+            if not not_saved:
+                return None
+            text = "\n\n" + "\n".join(not_saved)
+            not_saved.clear()
+            return text
+
+        def note_not_saved() -> None:
+            """Put the "Not saved" lines no stream frame carried into the saved
+            answer, ahead of the turn's terminal event."""
+            text = take_not_saved()
+            if text is None:
+                return
+            from cowork.schemas.responses import StreamingResponseEvent
+
+            at = len(collected_events)
+            if collected_events and collected_events[-1].get("type") in (STOPPED_EVENT, "response.failed"):
+                at -= 1
+            collected_events.insert(at, {
+                "type": StreamingResponseEvent.output_text_delta.value, "delta": text, "at_ms": event_at_ms(),
+            })
+            collected_text.append(text)
 
         async def record_artifacts(
             *, completed_cleanly: bool, touched: set[str] | None = None,
@@ -3283,7 +3511,10 @@ class ResponsesHandler:
                 # On every pass, not only the first: each pass records with its own `touched`.
                 if touched is not None:
                     touched = touched | doc_tools.writes.slugs()
-            if turn_artifacts is None or not turn_artifacts.writes_allowed or turn_artifacts.recorded:
+            if turn_artifacts is None or turn_artifacts.recorded:
+                return None
+            # A turn that may not write still records what the adoption before it moved.
+            if not turn_artifacts.writes_allowed and not turn_artifacts.adopted_before:
                 return None
             turn_artifacts.recorded = True
             directory = turn_artifacts.directory
@@ -3292,6 +3523,39 @@ class ResponsesHandler:
             repairs = turn_artifacts.repairs if touched is not None else None
 
             async def record() -> ArtifactChanges | None:
+                adopted = set(turn_artifacts.adopted_before)
+                if turn_artifacts.writes_allowed and turn_artifacts.pod_in_project:
+                    # First: what it moves into the shared root joins this turn's new artifacts.
+                    try:
+                        outcome = await adopt_staged_artifacts(
+                            scope=scope, project_path=directory.project_path,
+                            project_id=directory.project_id, conversation_id=conv_id,
+                            creator=directory.creator,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "[responses] could not adopt the turn's staged artifacts; they stay staged",
+                            exc_info=True, extra=log_context(request_id=corr, conversation_id=conv_id),
+                        )
+                    else:
+                        adopted |= outcome.adopted
+                        not_saved.extend(outcome.lines())
+                        turn_artifacts.moved_folders.update(outcome.moved_folders(conv_id))
+                if not turn_artifacts.writes_allowed:
+                    tracked: set[str] | None = adopted
+                elif touched is None:
+                    # Provenance claims the adopted folders: their metadata names this conversation.
+                    tracked = None
+                else:
+                    tracked = set(touched) | adopted
+                tracked_edits = tracked
+                if tracked is None and turn_artifacts.root_read_only and turn_artifacts.writable is not None:
+                    # Without the pod's list (a Stop), diffing every folder would record
+                    # another member's concurrent edit as this conversation's revision.
+                    # Only a read-only root limits the pod to the list; a writable root
+                    # keeps the full diff, so a member's own edit outside it still counts.
+                    doc_writes = doc_tools.writes.slugs() if doc_tools is not None else set()
+                    tracked_edits = set(turn_artifacts.writable) | adopted | doc_writes
                 try:
                     # It waits on each touched artifact's lock and parses its
                     # journal, so it runs off the event loop the server shares.
@@ -3312,8 +3576,8 @@ class ResponsesHandler:
                             # a folder whose provenance names this conversation
                             # is its own.
                             attribute_by_provenance=True,
-                            tracked_new=touched,
-                            tracked_edits=touched,
+                            tracked_new=tracked,
+                            tracked_edits=tracked_edits,
                             completed_cleanly=completed_cleanly,
                             repair_slugs=repairs.slugs if repairs is not None else None,
                             schedule_id=self.schedule_id,
@@ -3461,7 +3725,9 @@ class ResponsesHandler:
                 conversation_id=conv_id,
                 question_id=question_id,
                 text="".join(collected_text),
-                events=tuple(collected_events),
+                events=tuple(_with_moved_paths(
+                    collected_events, turn_artifacts.moved_folders if turn_artifacts is not None else {},
+                )),
                 tool_rows=tuple(turn_rows) if clean else (),
                 harness=harness_id,
             )
@@ -3507,6 +3773,7 @@ class ResponsesHandler:
             try:
                 await record_artifacts(completed_cleanly=False)
             finally:
+                note_not_saved()
                 saved = await persist(clean=False)
             return saved
 
@@ -3555,6 +3822,7 @@ class ResponsesHandler:
                     partial(
                         _save_remote_question,
                         lifecycle=lifecycle, conversation_id=conv_id, content=original_content,
+                        origin=self.origin,
                     ),
                     scope=scope,
                 )
@@ -3613,6 +3881,15 @@ class ResponsesHandler:
                             "folder; its pod gets no doc tools",
                             extra=log_context(request_id=corr, conversation_id=conv_id),
                         )
+            # The turn user's own artifacts, which the controller may mount writable.
+            writable_artifacts: list[str] = []
+            # Without the turn's workspace the job falls back to the default
+            # project, so this project's staging folder and writable list
+            # would point at a folder the pod does not run in.
+            pod_in_project = (
+                artifacts is not None and seed.workspace is not None
+                and seed.workspace.project_id == artifacts.project_id
+            )
             if artifacts is not None:
                 # The worker writes artifacts into the shared tree while this
                 # turn runs, so cowork-server does the same before/after diff
@@ -3628,7 +3905,64 @@ class ResponsesHandler:
                 turn_artifacts = _RemoteTurnArtifacts(
                     directory=artifacts, before_slugs=before_slugs, before_mtimes=before_mtimes,
                     repairs=await queued_repair_folders(conversation_id=conv_id, scope=scope),
+                    pod_in_project=pod_in_project,
                 )
+                if artifacts.project_path is not None and pod_in_project:
+                    retrying = turn_artifacts
+
+                    async def adopt_left_staged() -> None:
+                        try:
+                            # Adopting creates artifacts, which only artifact.manage
+                            # may do; an unavailable answer (it raises) skips too.
+                            if not await product_permissions.has_product_permission(scope, "artifact.manage"):
+                                return
+                            retried = await adopt_before_turn(
+                                scope=scope, project_path=artifacts.project_path,
+                                project_id=artifacts.project_id, conversation_id=conv_id,
+                                creator=artifacts.creator,
+                            )
+                        except Exception:
+                            logger.warning(
+                                "[responses] could not adopt the artifacts an earlier turn left staged",
+                                exc_info=True, extra=log_context(request_id=corr, conversation_id=conv_id),
+                            )
+                        else:
+                            retrying.adopted_before = retried.adopted
+                            not_saved.extend(retried.lines())
+                            retrying.moved_folders.update(retried.moved_folders(conv_id))
+
+                    # Before the pass, so a busy pool ends the turn before anything moves.
+                    listed = False
+                    try:
+                        writable_artifacts = await writable_artifacts_for_turn(
+                            scope=scope, project_path=artifacts.project_path,
+                            project_id=artifacts.project_id, artifacts_base=artifacts.base,
+                        )
+                        listed = True
+                    except PoolTimeoutError:
+                        # The busy frame with its Retry-After, rather than a turn
+                        # whose owner finds their own artifacts read-only.
+                        raise
+                    except Exception:
+                        # Fail closed: the pod then writes no existing artifact.
+                        logger.warning(
+                            "[responses] could not list the artifacts this turn may write; the pod gets none",
+                            exc_info=True, extra=log_context(request_id=corr, conversation_id=conv_id),
+                        )
+                    # After the snapshot: what it moves counts as this turn's new
+                    # artifacts. A cancel waits for the pass, so the turn's end
+                    # still records what it moved.
+                    await run_to_completion(adopt_left_staged())
+                    if (
+                        listed and scope.org_mode and turn_artifacts.adopted_before and scope.user_id
+                        and str(scope.user_id) == str(artifacts.creator)
+                    ):
+                        # The pass made the creator the owner of what it moved.
+                        writable_artifacts = [
+                            *sorted(turn_artifacts.adopted_before - set(writable_artifacts)), *writable_artifacts,
+                        ]
+                    if scope.org_mode:
+                        turn_artifacts.writable = frozenset(writable_artifacts)
             if remote_docs and artifacts is not None:
                 # On the folder the pod writes, with this turn's owner and provenance.
                 doc_tools = start_remote_doc_tools(
@@ -3729,6 +4063,8 @@ class ResponsesHandler:
                 # The tools this server runs for the pod: docs (cowork/docs/remote.py)
                 # and scheduled tasks (cowork/turnqueue/schedule_tools.py).
                 host_tools=host_tools or None,
+                # The turn user's own artifacts (artifact_writable).
+                writable_artifacts=writable_artifacts,
                 # This handler serves the cowork UI (scheduled turns show
                 # there too), which renders a tool's message whether or
                 # not it can answer questions. Channel turns build their
@@ -3738,6 +4074,8 @@ class ResponsesHandler:
                 connector_drafts=True,
                 # Rides the queued job, so the pod's anton gets it (ENG-4149).
                 ui_locale=self.ui_locale,
+                # The org's brand for the pod's artifact builders (ENG-5738).
+                brand=await self._started_turn_brand(),
             ):
                 if kind == "progress" and data.get("phase") == WORKER_ALIVE_PHASE:
                     # The controller relays on a timer, busy or not. Shown
@@ -3754,6 +4092,7 @@ class ResponsesHandler:
                 if kind == "progress" and data.get("phase") == "workspace_authorized":
                     if turn_artifacts is not None:
                         turn_artifacts.writes_allowed = data.get("workspace_mode") == "persistent"
+                        turn_artifacts.root_read_only = data.get("artifacts_mount") == "ro"
                 elif kind == "turn_delta":
                     # The pod writes nothing while a question waits, so text
                     # means it's answered, even if that reply was lost.
@@ -3898,6 +4237,10 @@ class ResponsesHandler:
             # the in-process path, where Stop/error produce no cards. Outside
             # org mode the next turn in the project reconciles the publish.
             changes = await record_artifacts(completed_cleanly=completed_cleanly, touched=pod_touched)
+            not_saved_text = take_not_saved()
+            if not_saved_text is not None:
+                # One delta, so the saved answer (collected_text) carries the lines too.
+                yield StreamTextDelta(text=not_saved_text)
             if changes is not None:
                 for card in await publish_and_card_turn_artifacts(
                     turn_artifacts.directory.base,
@@ -3913,6 +4256,12 @@ class ResponsesHandler:
                     only_touched=pod_touched is not None,
                 ):
                     yield ArtifactCreated(card)
+                from cowork.services.artifact_rename import sync_turn_link_titles
+
+                await sync_turn_link_titles(
+                    turn_artifacts.directory.base, scope,
+                    project_id=turn_artifacts.directory.project_id, tracked=pod_touched,
+                )
                 # Last, once the cards are out: the rows only spare the next
                 # turn end a folder check, so a full pool delays nothing the
                 # person waits for.
@@ -3934,7 +4283,7 @@ class ResponsesHandler:
             first = True
             completed_frame: str | None = None
             async for sse in format_responses_stream(
-                replies_as_stream_events(), model or "", event_sink,
+                replies_as_stream_events(), model or "", event_sink, routers=await self._router_ids(bound_scope=True),
             ):
                 event_type = self._sse_event_type(sse)
                 if first_take is not None and first_take_clears(event_type, sse):
@@ -3962,6 +4311,9 @@ class ResponsesHandler:
         except _RemoteTurnFailed:
             message = failure.get("message") or GENERIC_TURN_ERROR_MESSAGE
             code = failure.get("code") or GENERIC_TURN_ERROR_CODE
+            if code == ZDR_RESTRICTED_CODE:
+                # The saved list still offers the refused model; refresh it for the next turn.
+                model_list_refresh.schedule_refresh_after_zdr_refusal(scope)
             # At WARNING because that is the floor the deployed environments
             # run at: the id below is what the client shows the user as a
             # Reference, so a line carrying it has to survive prod's log level
@@ -4254,7 +4606,7 @@ class ResponsesHandler:
                 started = await run_db(
                     partial(
                         _start_turn, lifecycle=lifecycle, conversation_id=conv_id,
-                        content=original_content, sent_at=sent_at,
+                        content=original_content, sent_at=sent_at, origin=self.origin,
                     ),
                     scope=scope,
                 )
@@ -4287,13 +4639,17 @@ class ResponsesHandler:
                 docs=docs,
                 # Read at the turn's start with the caller's bearer, as the remote producer gets it.
                 zdr=lifecycle.zdr if lifecycle is not None else None,
+                # The org's brand for anton's artifact builders (ENG-5738).
+                brand=await self._started_turn_brand(),
             )
             event_count = 0
             completed_frame: str | None = None
             # The ticker stops before finish() or any branch below closes the
             # buffer, so it can never write after the terminal record.
             async with model_wait.running(buffer=buffer):
-                async for sse_string in harness.formatter(stream, model, event_sink, form_blocks=True):
+                async for sse_string in harness.formatter(
+                    stream, model, event_sink, form_blocks=True, routers=await self._router_ids(),
+                ):
                     if lifecycle.discarded:
                         # A frame sent after a turn delete's cancel landed, such
                         # as the turn's memory record: the delete removed this
@@ -4388,6 +4744,9 @@ class ResponsesHandler:
                     "[responses] turn failed",
                     extra=log_context(request_id=corr, conversation_id=conv_id),
                 )
+            if code == ZDR_RESTRICTED_CODE:
+                # The saved list still offers the refused model; refresh it for the next turn.
+                model_list_refresh.schedule_refresh_after_zdr_refusal(scope)
             # For an auth failure, tell the client which provider failed so it
             # offers the right action: "Reconnect" only for MindsHub (we can
             # re-provision the key in place), "Open Settings" for a BYOK key the
@@ -4692,7 +5051,7 @@ class ResponsesHandler:
                 figure_sources = FigureSources.model_validate(data)
 
         try:
-            async for _ in self._get_harness().formatter(stream, model, event_sink):
+            async for _ in self._get_harness().formatter(stream, model, event_sink, routers=await self._router_ids()):
                 pass
         except PoolTimeoutError:
             # No database connection freed in time: the app answers 503 with
@@ -4714,6 +5073,9 @@ class ResponsesHandler:
                     "[responses] user-facing turn error: %s", exc,
                     extra={"request_id": corr},
                 )
+                if code == ZDR_RESTRICTED_CODE:
+                    # The saved list still offers the refused model; refresh it for the next turn.
+                    model_list_refresh.schedule_refresh_after_zdr_refusal(self.scope)
                 if code in CONTENT_REPAIR_CODES:
                     # ENG-1992: see the streaming path's twin for the full
                     # rationale — repair the conversation's stored history
@@ -4774,7 +5136,7 @@ class ResponsesHandler:
         def save_turn(session: ScopedSession) -> UUID:
             service = ConversationService(session)
             user_message = service.save_user_message(
-                conversation_id, original_content, created_at=sent_at,
+                conversation_id, original_content, created_at=sent_at, **_origin_kw(self.origin),
             )
             assistant_message = service.save_assistant_turn(
                 conversation_id, assistant_text, collected_events,
@@ -4802,7 +5164,10 @@ class ResponsesHandler:
     ) -> list[dict]:
         blocks: list[dict] = []
 
-        # Resolve attachment_ids to image/file blocks
+        # Resolve attachment_ids to image/file blocks. Each image is labeled
+        # `[image n]`, n counting images only in attachment_ids order, the
+        # numbering the app's composer puts in the text (ENG-5498).
+        images = 0
         if request.attachment_ids:
             file_svc = FileService(session)
             for aid in request.attachment_ids:
@@ -4815,6 +5180,8 @@ class ResponsesHandler:
                 except Exception:
                     continue
                 if stored.content_type and stored.content_type.startswith("image/"):
+                    images += 1
+                    blocks.append(attached_image_label(images, stored.filename, aid))
                     blocks.append(self._image_block(stored.path, stored.content_type))
                 else:
                     blocks.append({"type": "file", "path": str(stored.path), "filename": stored.filename})
@@ -4855,6 +5222,8 @@ class ResponsesHandler:
                                     except ValueError:
                                         raise HTTPException(status_code=404, detail=f"File {item.file_id!r} not found")
                                     if stored.content_type and stored.content_type.startswith("image/"):
+                                        images += 1
+                                        blocks.append(attached_image_label(images, stored.filename, item.file_id))
                                         blocks.append(self._image_block(stored.path, stored.content_type))
                                     else:
                                         blocks.append({"type": "file", "path": str(stored.path), "filename": stored.filename})

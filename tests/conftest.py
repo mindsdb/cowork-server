@@ -19,6 +19,13 @@ from types import SimpleNamespace
 from typing import Literal
 from unittest.mock import AsyncMock
 
+# Before the environment below is set: a cowork module that already read the
+# settings keeps the database this process started with
+# (tests/_isolation_guard.py).
+import _isolation_guard
+
+_isolation_guard.refuse_settings_loaded_before_isolation()
+
 # Resolved: macOS links /var to /private/var, and a COWORK_HOME under that
 # link takes branches a Linux run doesn't, so the blocking guard
 # (tests/_blocking_guard.py) would find different sites on each.
@@ -96,6 +103,8 @@ def db_schema():
     from cowork.models.project import Project
     from cowork.services.projects import GENERAL_PROJECT, GENERAL_PROJECT_ID
 
+    # No table is created in a database outside this run's temp folder.
+    _isolation_guard.refuse_a_database_outside(test_folder=TMP)
     engine = get_engine(get_app_settings().database.uri)
     SQLModel.metadata.create_all(engine)
 
@@ -804,7 +813,6 @@ def owned_logger(monkeypatch, caplog, tmp_path):
         logger = logging.getLogger(name)
         monkeypatch.setattr(logger, "handlers", [handler, caplog.handler])
         monkeypatch.setattr(logger, "propagate", False)
-        monkeypatch.setattr(logger, "disabled", False)
         # setLevel, not an attribute patch: it also clears the cached
         # isEnabledFor answers, which would otherwise keep the old level.
         levels.append((logger, logger.level))
@@ -960,3 +968,23 @@ def with_and_without_key_file(request, monkeypatch):
     yield request.param
     sealing_keys.cache_clear()
     get_fernet.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_link_title_sync(request):
+    """Turn-end tests don't reach the publisher for link titles; tests of the
+    sync itself opt out with the `link_title_sync` marker.
+
+    Uses its own MonkeyPatch: requesting the shared `monkeypatch` fixture here
+    would set it up before every other fixture and undo it last, after their
+    teardowns."""
+    if request.node.get_closest_marker("link_title_sync"):
+        yield
+        return
+
+    async def _noop(*_args, **_kwargs):
+        return None
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("cowork.services.artifact_rename.sync_turn_link_titles", _noop)
+        yield

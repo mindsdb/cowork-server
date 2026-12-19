@@ -709,6 +709,8 @@ def test_settings_are_told_which_gate_decides_turns(monkeypatch):
     assert payload["routing"] == {
         "mode": "jev", "routerProvider": "minds-cloud", "decisions": "mindshub", "canSetDecisionModel": True, "zdr": False,
         "zdrState": "off",
+        # The decisions model decisions ask: nothing chosen and listed, so Jev (ENG-5770).
+        "decisionModel": "jev",
     }
     # Kept for UIs that predate `routing`.
     assert "gate" in payload

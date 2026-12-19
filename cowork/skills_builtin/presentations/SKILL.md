@@ -28,14 +28,22 @@ A new presentation is a **web presentation** unless the user asks for a file:
   `generate_artifact`. The generator already knows how a deck works and
   looks: one slide per view at 16:9, keyboard and click navigation, a
   counter, full screen, one slide per printed page, hidden speaker notes, the
-  palettes and font pairings, and the design rules. Your job is to give it
-  the story, the outline and the direction (section 4).
+  catalog of named styles and their fonts, the org's brand, and the design
+  rules. Your job is to give it the story, the outline and the direction
+  (section 4).
 - **PowerPoint (.pptx).** Only when the user names PowerPoint or .pptx, wants
   a file to open in PowerPoint or Keynote, or gives a .pptx to edit or follow
   as a template. Write the file yourself into a `document` artifact, with
   the same story and outline, and the file rules in section 5.
 - **Google Slides.** When the user asks for Google Slides, use the
   google-slides skill.
+- **A copy of a web presentation.** When the user asks for a PowerPoint or
+  Google Slides copy of a web presentation that already exists, it is a copy,
+  not a new deck: skip sections 2 to 4 and reproduce the deck as it is, the
+  same slides, text, look and speaker notes, as an editable .pptx. Text stays
+  text, never a picture of a slide. For Google Slides, upload the .pptx to
+  Drive with mimeType `application/vnd.google-apps.presentation`; if that
+  fails, deliver the .pptx and say so.
 
 ## 2. Classify the request
 
@@ -97,21 +105,20 @@ prose: the generator writes the slide text from it.
 
 ## 4. Pick the direction, then brief the generator
 
-Choose **one** palette and **one** type pairing and say why in a line
-(audience, setting). A brand, template or colours the user gave win.
+The look is one **style** from the generator's catalog of named styles
+(Swiss, Editorial, Luxury Editorial, Bauhaus, ISOTYPE and many more). The
+org's brand, when it has one, reaches the generator on its own: its colours,
+type and logo win over the style's, and only the styles the org allows are
+offered. A brand, template, colours or style the user named win too.
 
-Palettes (the generator holds the exact colours; name one):
-- **Sheet and biro**: crisp and neutral, any business deck.
-- **Frost and slate**: calm, technical, health, data.
-- **Stone and blueprint**: considered; architecture, strategy.
-- **Oxblood and grey**: editorial, bold statements, finance.
-- **Charcoal and sage**: dark; a stage or dim room, quiet confidence.
-- **Graphite and orange**: dark; a launch, energetic.
-
-Type pairings (the generator holds the font stacks; name one): **Editorial**
-(serif titles, humanist sans text), **Classic** (old-style serif
-throughout), **Modern** (geometric sans throughout), **Bold** (condensed
-sans titles, humanist sans text).
+- **The user named a style, or described a look**: name that style, or the
+  one closest to the look.
+- **Otherwise, before building**: call `show_style_options` with the deck's
+  title and `page_kind: "deck"`. It shows the user a few styles that fit, as
+  cards in the chat, already limited to the org's house and allowed styles,
+  and their pick (or "Just pick for me") comes back as their next message.
+- **When the user asked you to act without questions**: name the style that
+  fits the audience and setting, in a line, and go.
 
 Name the look this kind of deck usually gets and say to avoid it: for a
 startup pitch, a blue-purple gradient with glowing cards; for a report, a
@@ -122,8 +129,7 @@ Then call `generate_artifact` with a request that carries:
 1. that it is a slide presentation, and the number of slides, each of which
    fits the screen without scrolling;
 2. the audience, setting, tone and takeaway;
-3. the palette and type pairing by name (or the user's brand), and the look
-   to avoid;
+3. the style by name, and the look to avoid;
 4. the outline from section 3, with data, units and sources.
 
 ## 5. A .pptx file
@@ -145,7 +151,9 @@ only concrete defects, in one pass: text that overflows or is cut off, a
 slide taller than the screen (each slide must fit the window's height, so
 nobody scrolls up or down to read it; split a slide that doesn't fit rather
 than shrink its text), navigation or print that doesn't work, data that is
-wrong or missing, or a placeholder left in. Don't run cosmetic rewrite rounds. Then tell the user
+wrong or missing, or a placeholder left in. Don't run cosmetic rewrite rounds.
+For a .pptx, check each slide's text boxes the same way: at 0.6 × the font
+size per character, every text fits its box at the size written in the file. Then tell the user
 what you assumed, any fact you couldn't confirm, and where you cut detail.
 
 ## Editing an existing deck
