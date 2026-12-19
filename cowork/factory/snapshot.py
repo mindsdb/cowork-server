@@ -23,7 +23,7 @@ from datetime import UTC, datetime, timedelta
 from typing import get_args
 
 from pydantic import ValidationError
-from sqlalchemy import Select, and_, case, exists, func, or_
+from sqlalchemy import Select, and_, case, exists, func, or_, tuple_
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
@@ -466,7 +466,10 @@ def _kept_send_holds(*, session: Session, ask_ids: list[str]) -> dict[str, str]:
 
 def _open_asks(
     *, session: Session, now: datetime, owner: str | None = None, stopped_waiting: Callable[[str], bool] = lambda _: False,
+    work_item_id: str | None = None,
 ) -> list[OpenAsk]:
+    """The open asks the Inbox lists, oldest first. ``work_item_id`` lists only that work item's: the query reads
+    them and the other open asks of their agents, which can hold them (``ask_holders``), and builds only the item's."""
     # Count received openings, including asks already closed. A producer's
     # own clock cannot make its stream of arrivals disappear from the fold.
     # A Codex engine's own approvals and questions follow the person's approval
@@ -497,16 +500,23 @@ def _open_asks(
             .where(recent.c.rank == 11)
         )
     }
+    listed = _asks_with_agent_name().where(
+        AskRow.state == "open",
+        or_(col(AskRow.kind).not_in(OWNER_ONLY_ASK_KINDS), AskRow.user_id == owner),
+        # A tray send's reopen go shows on that send's Sent row alone.
+        NOT_IN_INBOX,
+    )
+    if work_item_id is not None:
+        item_agents = select(AskRow.user_id, AskRow.project_id, AskRow.session_id).where(
+            col(AskRow.state) == "open", col(AskRow.work_item_id) == work_item_id, col(AskRow.session_id).is_not(None),
+        )
+        listed = listed.where(or_(
+            col(AskRow.work_item_id) == work_item_id,
+            tuple_(col(AskRow.user_id), col(AskRow.project_id), col(AskRow.session_id)).in_(item_agents),
+        ))
     rows = [
         (row, name, proposal_of(row=row), None if row.handoff is None else Handoff.model_validate(row.handoff))
-        for row, name in session.exec(
-            _asks_with_agent_name().where(
-                AskRow.state == "open",
-                or_(col(AskRow.kind).not_in(OWNER_ONLY_ASK_KINDS), AskRow.user_id == owner),
-                # A tray send's reopen go shows on that send's Sent row alone.
-                NOT_IN_INBOX,
-            ).order_by(AskRow.opened_at, AskRow.opened_seq, AskRow.ask_id)
-        )
+        for row, name in session.exec(listed.order_by(AskRow.opened_at, AskRow.opened_seq, AskRow.ask_id))
     ]
     titles = _page_titles(session=session, page_ids={row.page_id for row, *_ in rows if row.page_id is not None})
     # A coordinator's proposal of a later agent starts through that agent's open hand-off on its work item.
@@ -523,6 +533,9 @@ def _open_asks(
     holders = ask_holders(rows=[row for row, *_ in rows], stopped_waiting=stopped_waiting)
     result: list[OpenAsk] = []
     for row, name, proposal, handoff in rows:
+        if work_item_id is not None and row.work_item_id != work_item_id:
+            # An ask of the item's agents that isn't the item's own, read only because it can hold theirs.
+            continue
         agent = (row.user_id, row.project_id, row.session_id)
         queue_blocked_by = holders.get(row.ask_id)
         queue_blocked = queue_blocked_by is not None
@@ -683,14 +696,14 @@ def _work_items(
     *, session: Session, owner_user_id: str | None, include: Collection[FactoryStateInclude], only: str | None = None,
 ) -> list[SnapshotWorkItem]:
     """The owner's work items as the snapshot carries them. Without ``dropped`` in ``include`` it leaves out the
-    dropped ones with no pending close, and without ``repositories`` it reads no repository and sends each item's
-    ``repositories`` as None. ``only`` reads the one work item with that ID."""
+    dropped ones whose ``pending_close`` is null and none of whose agents still runs, and without ``repositories`` it
+    reads no repository and sends each item's ``repositories`` as None (``read_owner_work_items``). ``only`` reads the
+    one work item with that ID."""
     if owner_user_id is None:
         return []
-    changed = _changed_seqs(session=session, owner_user_id=owner_user_id)
-    with_repositories = "repositories" in include
+    changed = _changed_seqs(session=session, owner_user_id=owner_user_id, work_item_id=only)
     items = read_owner_work_items(
-        session=session, owner_user_id=owner_user_id, with_repositories=with_repositories,
+        session=session, owner_user_id=owner_user_id, with_repositories="repositories" in include,
         with_dropped="dropped" in include, only=only,
     )
     suggestions = window_suggestions(session=session, owner=owner_user_id, items=items)
@@ -700,8 +713,7 @@ def _work_items(
     for item in items:
         plan, close = handoff_choices(session=session, item=item, start_pending=item.id in starts)
         result.append(SnapshotWorkItem(
-            **item.model_dump(exclude={"repositories"}),
-            repositories=item.repositories if with_repositories else None,
+            **item.model_dump(exclude={"repositories"}), repositories=item.repositories,
             changed_seq=changed.get(item.id, 0), suggestion=suggestions.get(item.id),
             # Only an item in progress at Plan waits for its ticket, so no other item's Project is read.
             takes_linear_ticket=(item.state == "in_progress" and item.flow_step == "start_work"
@@ -780,21 +792,43 @@ def _read_snapshot(
         )
 
 
-def read_started_rows(*, db_uri: str, owner_user_id: str, work_item_id: str) -> FactoryStartedRows:
-    """``work_item_id``'s row and open asks as the lean snapshot carries them (``FactoryStartedRows``)."""
-    now = datetime.now(UTC)
+def _read_settled[R: (FactoryState, FactoryStartedRows)](
+    *, db_uri: str, now: datetime, read: Callable[[Callable[[str], bool]], R],
+) -> R:
+    """``read`` with the ask broker's ``stopped_waiting``. When an open ask it read is past its deadline, the broker
+    settles each such ask and ``read`` runs again, so the answer shows those asks closed."""
     broker = get_ask_broker(db_uri=db_uri)
-    with read_transaction(db_uri=db_uri) as session:
-        position = read_stream_position(session=session)
-        items = _work_items(session=session, owner_user_id=owner_user_id, include=(), only=work_item_id)
-        asks = _open_asks(
-            session=session, now=now, owner=owner_user_id,
-            stopped_waiting=lambda ask_id: broker.stopped_waiting(ask_id=ask_id),
-        )
-    return FactoryStartedRows(
-        epoch=position.epoch, as_of_seq=position.last_seq, work_items=items,
-        open_asks=[ask for ask in asks if ask.work_item_id == work_item_id],
-    )
+
+    def stopped_waiting(ask_id: str) -> bool:
+        return broker.stopped_waiting(ask_id=ask_id)
+
+    result = read(stopped_waiting)
+    due = [ask.ask_id for ask in result.open_asks if (action := deadline_action(row=ask, now=now)) is not None
+           and (action != "engine_overdue" or stopped_waiting(ask.ask_id))]
+    if not due:
+        return result
+    broker.settle_deadlines(ask_ids=due, now=now)
+    return read(stopped_waiting)
+
+
+def read_started_rows(*, db_uri: str, owner_user_id: str, work_item_id: str) -> FactoryStartedRows:
+    """``work_item_id``'s row and open asks as the lean snapshot carries them (``FactoryStartedRows``), with each of
+    those asks past its deadline settled as ``read_factory_state`` settles it."""
+    now = datetime.now(UTC)
+
+    def read(stopped_waiting: Callable[[str], bool]) -> FactoryStartedRows:
+        with read_transaction(db_uri=db_uri) as session:
+            position = read_stream_position(session=session)
+            return FactoryStartedRows(
+                epoch=position.epoch, as_of_seq=position.last_seq,
+                work_items=_work_items(session=session, owner_user_id=owner_user_id, include=(), only=work_item_id),
+                open_asks=_open_asks(
+                    session=session, now=now, owner=owner_user_id, stopped_waiting=stopped_waiting,
+                    work_item_id=work_item_id,
+                ),
+            )
+
+    return _read_settled(db_uri=db_uri, now=now, read=read)
 
 
 def read_factory_state(
@@ -808,19 +842,6 @@ def read_factory_state(
     it holds every value unless the caller narrows it, as the state route
     does from its ``?include=``."""
     now = datetime.now(UTC)
-    broker = get_ask_broker(db_uri=db_uri)
-
-    def stopped_waiting(ask_id: str) -> bool:
-        return broker.stopped_waiting(ask_id=ask_id)
-
-    state = _read_snapshot(
+    return _read_settled(db_uri=db_uri, now=now, read=lambda stopped_waiting: _read_snapshot(
         db_uri=db_uri, now=now, owner_user_id=owner_user_id, include=include, stopped_waiting=stopped_waiting,
-    )
-    due = [ask.ask_id for ask in state.open_asks if (action := deadline_action(row=ask, now=now)) is not None
-           and (action != "engine_overdue" or stopped_waiting(ask.ask_id))]
-    if due:
-        broker.settle_deadlines(ask_ids=due, now=now)
-        return _read_snapshot(
-            db_uri=db_uri, now=now, owner_user_id=owner_user_id, include=include, stopped_waiting=stopped_waiting,
-        )
-    return state
+    ))

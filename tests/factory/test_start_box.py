@@ -14,7 +14,7 @@ from sqlmodel import select
 from cowork import app_secret
 from cowork.coding.project_models import RepositoryResource
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.factory import first_start, library, start_box
+from cowork.factory import first_start, library, start_box, start_routes
 from cowork.factory.ask_broker import get_ask_broker, reopen_launch_ask
 from cowork.factory.ask_records import Ask, Proposal
 from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER, FACTORY_WORK_ITEMS_PATH, LAUNCH_FAILED_PATH
@@ -1124,11 +1124,21 @@ async def test_each_todo_refusal_the_routes_answer_is_one_of_the_todo_refusals(a
     assert sorted(codes) == sorted(TODO_REFUSALS)
 
 
-async def test_the_answer_carries_the_new_work_items_row_as_the_lean_state_does(api, body, factory_home):
+@pytest.mark.parametrize("prepares", [False, True])
+async def test_the_answer_carries_the_new_work_items_row_as_the_lean_state_does(api, body, factory_home, prepares):
     """The window draws a Start's new row from the answer, before its next read of the state: the answer's started
-    rows hold the work item and its open asks as the lean state then carries them, at a position the state reaches."""
+    rows hold the work item and its open asks as the lean state then carries them, at a position the state reaches.
+    The box's own Start answers its first agent's card in the same write, so only a Start the coordinator prepares
+    leaves that card open in the answer."""
+    request = body
+    if prepares:
+        # Imported here, since that module imports this one as it loads.
+        from tests.factory.test_coordinator_prepares import _launch_coordinator
+
+        _launch_coordinator(factory_home.db_uri, body["project_id"])
+        request = {**body, "coordinator_prepares": True}
     async with api as client:
-        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body)
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)
         assert posted.status_code == 201, posted.text
         state = await client.get("/api/v1/factory/state", headers=START)
         assert state.status_code == 200, state.text
@@ -1137,5 +1147,27 @@ async def test_the_answer_carries_the_new_work_items_row_as_the_lean_state_does(
     assert started["work_items"] == [row for row in lean["work_items"] if row["id"] == receipt["id"]]
     assert started["work_items"][0]["repositories"] is None
     assert started["open_asks"] == [ask for ask in lean["open_asks"] if ask["work_item_id"] == receipt["id"]]
+    assert [ask["ask_id"] for ask in started["open_asks"]] == ([receipt["proposal_ask_id"]] if prepares else [])
     assert started["epoch"] == lean["epoch"]
     assert receipt["last_seq"] <= started["as_of_seq"] <= lean["as_of_seq"]
+
+
+async def test_a_start_whose_rows_cannot_be_read_answers_its_receipt_with_no_started_rows(
+    api, body, factory_home, monkeypatch, caplog,
+):
+    """The rows are read after the Start commits, so a read that fails logs a warning that names the work item and
+    answers ``started`` as None, rather than failing a Start that stands."""
+    def unreadable(**_):
+        raise RuntimeError("the read failed")
+
+    monkeypatch.setattr(start_routes, "read_started_rows", unreadable)
+    async with api as client:
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body)
+    assert posted.status_code == 201, posted.text
+    answer = posted.json()
+    assert set(answer) == {"id", "proposal_ask_id", "last_seq", "started"} and answer["started"] is None
+    assert get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=answer["id"]).id == answer["id"]
+    with read_transaction(db_uri=factory_home.db_uri) as session:
+        assert session.get(AskRow, answer["proposal_ask_id"]) is not None
+    (warning,) = [record for record in caplog.records if record.name == start_routes.logger.name]
+    assert (warning.levelname, warning.work_item_id) == ("WARNING", answer["id"])
