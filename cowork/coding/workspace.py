@@ -404,28 +404,52 @@ class GitRunner:
                             break
                     common = self.run(working_directory, "rev-parse", "--git-common-dir", check=False, environment=environment)
                     storage = self.filter_storage(working_directory, (working_directory / common.stdout.strip()).resolve()) if common.returncode == 0 else []
+                    if sys.platform == "win32":
+                        # The runner starts under a different account whose search
+                        # path may not find Git. A Git installed under the user's
+                        # profile may still be unreadable to that account.
+                        executable = shutil.which("git.exe")
+                        if executable and os.path.isabs(executable):
+                            argv[0] = executable
                     argv = check_sandbox.sandboxed_argv(argv, policy, (), storage=storage)
-                result = subprocess.run(
-                    argv,
-                    cwd=str(working_directory),  # lgtm[py/path-injection]
-                    env=child_environment,
-                    input=input_text,
-                    stdin=stdin,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    stdout=output,
-                    stderr=subprocess.PIPE,
-                    check=False,
-                    timeout=timeout,
-                    shell=False,
-                )
+
+                def run_once(remaining: float) -> subprocess.CompletedProcess[str]:
+                    return subprocess.run(
+                        argv,
+                        cwd=str(working_directory),  # lgtm[py/path-injection]
+                        env=child_environment,
+                        input=input_text,
+                        stdin=stdin,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        stdout=output,
+                        stderr=subprocess.PIPE,
+                        check=False,
+                        timeout=remaining,
+                        shell=False,
+                    )
+
+                if sandboxed_read and sys.platform == "win32" and output == subprocess.PIPE and stdin is None:
+                    result = check_sandbox.run_windows_read(working_directory, timeout, run_once)
+                else:
+                    result = run_once(timeout)
         except FileNotFoundError as exc:
             raise GitUnavailableError("Git is not installed or is not available on PATH") from exc
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise WorkspaceError(f"Git could not run: {exc}") from exc
         if check and result.returncode != 0:
             detail = (result.stderr or result.stdout or "Git command failed").strip()
+            if (
+                sandboxed_read
+                and sys.platform == "win32"
+                and check_sandbox.is_runner_directory_error(result)
+            ):
+                raise WorkspaceError(
+                    "Windows sandbox could not start in this folder (error 267). "
+                    "Check that the folder is available locally and retry. "
+                    "If it persists, try another local folder or ask your administrator to check folder access."
+                )
             raise WorkspaceError(detail[:4_000])
         return result
 
