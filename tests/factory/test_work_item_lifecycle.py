@@ -14,6 +14,7 @@ from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import events_after
 from cowork.factory.launches import hosted_skill_runtime
 from cowork.factory.lifecycle_contracts import Confirmation
+from cowork.factory.lifecycle_receipt import LifecycleReceipt, read_receipt, stored_receipt
 from cowork.factory.lifecycle_wake import cleanup_wake
 from cowork.factory.linear_contracts import LinearTicketCard
 from cowork.factory.models import FactoryBranchWorktree, FactoryWorkItemRow
@@ -57,6 +58,18 @@ def sweep_after_the_toast(db_uri, *, owner="owner"):
         return lifecycle._pending(db_uri, at=datetime.now(UTC) + CLOSE_UNDO_GRACE)
 
 
+def inspect_each(patch, inspect):
+    """Stand ``inspect`` in for the check of one work item's checkouts, called for each item that the close's one check
+    of every selected item (``inspect_items``) reads."""
+    patch.setattr(lifecycle, "inspect_items", lambda *, work_item_ids, **kw: {
+        key: inspect(work_item_id=key, **kw) for key in sorted(set(work_item_ids))})
+
+
+def _row(db_uri, item_id):
+    with read_transaction(db_uri=db_uri) as db:
+        return db.get(FactoryWorkItemRow, item_id)
+
+
 def consent(db_uri, item_id):
     with read_transaction(db_uri=db_uri) as db:
         return db.get(FactoryWorkItemRow, item_id).cleanup_consent
@@ -65,8 +78,8 @@ def consent(db_uri, item_id):
 def toast_ends(db_uri, item_id):
     """When the Undo toast of the item's latest close ends: its receipt's ``closed_at`` plus the grace."""
     with read_transaction(db_uri=db_uri) as db:
-        closed_at = db.get(FactoryWorkItemRow, item_id).lifecycle_receipt["closed_at"]
-    return datetime.fromisoformat(closed_at) + CLOSE_UNDO_GRACE
+        closed_at = read_receipt(stored=db.get(FactoryWorkItemRow, item_id).lifecycle_receipt).closed_at
+    return closed_at + CLOSE_UNDO_GRACE
 
 
 def test_clean_close_and_group_undo(work_item_api, factory_home):
@@ -270,7 +283,7 @@ def test_dirty_fingerprint_and_deferred_cleanup_require_fresh_consent(work_item_
     target = CleanupTarget(resource_id="repo", repo="org/code", branch="fix", paths=["scratch.txt"],
                            unpushed=True, tip="head", fingerprint="first")
     current = CleanupInventory(targets=[target])
-    monkeypatch.setattr(lifecycle, "inspect_item", lambda **_: current)
+    inspect_each(monkeypatch, lambda **_: current)
     seen = []
     def apply(*, confirmed, **_):
         seen.append(confirmed.targets[0].fingerprint)
@@ -348,7 +361,7 @@ def test_bulk_cleanup_retry_skips_settled_siblings_and_keeps_grouped_undo(work_i
     def inspect(*, work_item_id, **_):
         inspected.append(work_item_id)
         return inventory if work_item_id == other.id else CleanupInventory()
-    monkeypatch.setattr(lifecycle, "inspect_item", inspect)
+    inspect_each(monkeypatch, inspect)
     monkeypatch.setattr(lifecycle, "apply_item", lambda *, confirmed, **_: CleanupResult(status="changed", remaining=confirmed))
     selected = {"ids": [draft.id, other.id], "action": "drop"}
     check = client.post(f"{ROOT}/bulk", headers=PROVED, json=selected).json()
@@ -538,7 +551,7 @@ def test_new_bulk_cannot_consume_an_unrelated_pending_cleanup_or_undo_group(work
         db.get(FactoryWorkItemRow, first.id).pending_close = "cleanup"
     before = events_after(db_uri=uri, after=0)[-1].seq
     with monkeypatch.context() as check:
-        check.setattr(lifecycle, "inspect_item", lambda **_: pytest.fail("inspected an unrelated cleanup group"))
+        inspect_each(check, lambda **_: pytest.fail("inspected an unrelated cleanup group"))
         response = client.post(f"{ROOT}/bulk", headers=PROVED, json={"action": "drop", "ids": [first.id, second.id]})
     assert response.status_code == 409 and response.json() == {"error": "invalid_transition", "state": "dropped"}
     assert events_after(db_uri=uri, after=before) == []
@@ -688,7 +701,7 @@ def test_two_disjoint_selections_cannot_share_an_operation_during_inspection(wor
         examining.set()
         assert proceed.wait(10)
         return CleanupInventory()
-    monkeypatch.setattr(lifecycle, "inspect_item", inspect)
+    inspect_each(monkeypatch, inspect)
     def drop(key):
         return lifecycle.transition(db_uri=uri, owner="owner", ids=[key], action="drop",
                                     choice=Confirmation(operation_id="same-request"))
@@ -711,7 +724,7 @@ FOLDER = CleanupTarget(resource_id="repo", repo="org/code", branch="fix", worktr
 
 def _removals(monkeypatch):
     """Inspect one clean folder at each close, and record each item whose folders the removal takes."""
-    monkeypatch.setattr(lifecycle, "inspect_item", lambda **_: CleanupInventory(targets=[FOLDER]))
+    inspect_each(monkeypatch, lambda **_: CleanupInventory(targets=[FOLDER]))
     removed = []
 
     def apply(*, work_item_id, **_):
@@ -725,7 +738,7 @@ def test_a_close_answers_once_its_state_is_saved_and_leaves_its_folders(work_ite
     client, item = work_item_api
     uri = factory_home.db_uri
     running(uri, item.id)
-    monkeypatch.setattr(lifecycle, "inspect_item", lambda **_: CleanupInventory(targets=[FOLDER]))
+    inspect_each(monkeypatch, lambda **_: CleanupInventory(targets=[FOLDER]))
     monkeypatch.setattr(lifecycle, "apply_item", lambda **_: pytest.fail("the close removed a folder before it answered"))
     woken = []
 
@@ -805,18 +818,29 @@ def test_a_held_folder_waits_for_its_holders_release_after_the_toast(make_item, 
     assert not folder.exists() and consent(uri, item_id) is None
 
 
-@pytest.mark.parametrize("case", ["merge_check", "cleanup_retry", "no_closed_at"])
+@pytest.mark.parametrize("case", ["merge_check", "answered", "cleanup_retry", "no_closed_at"])
 def test_a_cleanup_that_gave_no_undo_is_due_at_once(work_item_api, factory_home, monkeypatch, case):
     client, item = work_item_api
     uri = factory_home.db_uri
     url = f"{ROOT}/{item.id}/done"
     running(uri, item.id)
     removed = _removals(monkeypatch)
-    if case == "merge_check":
-        with write_transaction(db_uri=uri) as db:
-            db.get(FactoryWorkItemRow, item.id).merge_check_due = True
-        lifecycle.check_merged_item(db_uri=uri, owner="owner", work_item_id=item.id)
+    transition = lifecycle.transition
+    answers = []
+    monkeypatch.setattr(lifecycle, "transition", lambda **kw: answers.append(transition(**kw)) or answers[-1])
+    if case in ("merge_check", "answered"):
+        if case == "merge_check":
+            with write_transaction(db_uri=uri) as db:
+                db.get(FactoryWorkItemRow, item.id).merge_check_due = True
+            lifecycle.check_merged_item(db_uri=uri, owner="owner", work_item_id=item.id)
+        else:
+            # Answer wrote its answer as its closing note, and the person ended it.
+            with write_transaction(db_uri=uri) as db:
+                db.get(FactoryWorkItemRow, item.id).flow_step = "answer"
+            monkeypatch.setattr(lifecycle, "wrote_closing_note", lambda **_: True)
+            lifecycle.close_answered(db_uri=uri, owner="owner", work_item_id=item.id, session_id="answer")
         assert get_work_item(db_uri=uri, owner_user_id="owner", work_item_id=item.id).state == "done"
+        assert [(answer.closed, answer.undo_token, answer.undo_until) for answer in answers] == [(True, None, None)]
         # The moment of the close, when a toast would show.
         at = toast_ends(uri, item.id) - CLOSE_UNDO_GRACE
     elif case == "cleanup_retry":
@@ -829,19 +853,73 @@ def test_a_cleanup_that_gave_no_undo_is_due_at_once(work_item_api, factory_home,
         check = client.post(url, headers=PROVED).json()
         assert check["needs_confirm"]
         confirmed = {"confirm": True, "confirmation_token": check["confirmation_token"]}
-        assert client.post(url, headers=PROVED, json=confirmed).json()["kind"] == "cleanup"
+        retried = client.post(url, headers=PROVED, json=confirmed).json()
+        assert (retried["kind"], retried["undo_until"]) == ("cleanup", None)
         # Still inside the original close's toast.
         at = toast_ends(uri, item.id) - timedelta(seconds=1)
     else:
         # A consent stored before closes recorded when they closed.
         with write_transaction(db_uri=uri) as db:
             row = db.get(FactoryWorkItemRow, item.id)
-            row.state, row.undo_token, row.lifecycle_receipt = "done", "older-group", {"selection": "older"}
+            row.state, row.undo_token = "done", "older-group"
+            row.lifecycle_receipt = stored_receipt(receipt=LifecycleReceipt(selection="older"))
             row.cleanup_consent = CleanupInventory(targets=[FOLDER]).model_dump(mode="json")
         at = datetime.now(UTC)
     assert removed == []
     assert lifecycle._pending(uri, at=at) is None
     assert removed == [item.id] and consent(uri, item.id) is None
+
+
+@pytest.mark.parametrize("action", ["done", "drop"])
+def test_a_close_answers_when_its_undo_stops_keeping_the_folders(work_item_api, factory_home, monkeypatch, action):
+    client, item = work_item_api
+    uri = factory_home.db_uri
+    running(uri, item.id)
+    removed = _removals(monkeypatch)
+    url = f"{ROOT}/{item.id}/{action}"
+    closed = client.post(url, headers=PROVED, json={"operation_id": "the-close"}).json()
+    undo_until = datetime.fromisoformat(closed["undo_until"])
+    assert closed["undo_token"] and undo_until.utcoffset() == timedelta(0)
+    assert undo_until == read_receipt(stored=_row(uri, item.id).lifecycle_receipt).closed_at + timedelta(seconds=15)
+    # A retry of the same close, whose answer the window lost, answers the same time.
+    replayed = client.post(url, headers=PROVED, json={"operation_id": "the-close"}).json()
+    assert (replayed["undo_token"], replayed["undo_until"]) == (closed["undo_token"], closed["undo_until"])
+    # Nothing goes before ``undo_until``, and the pass answers that time; the folders go once it comes.
+    assert lifecycle._pending(uri, at=undo_until - timedelta(microseconds=1)) == undo_until
+    assert removed == [] and consent(uri, item.id)
+    assert lifecycle._pending(uri, at=undo_until) is None
+    assert removed == [item.id] and consent(uri, item.id) is None
+
+
+def test_a_bulk_close_answers_one_undo_until_for_every_item(work_item_api, factory_home, monkeypatch):
+    client, first = work_item_api
+    uri = factory_home.db_uri
+    second = create_work_item(db_uri=uri, owner_user_id="owner", project_id=first.project_id,
+                              item=WorkItemCreate(title="Closed beside it"))
+    for key in (first.id, second.id):
+        running(uri, key)
+    _removals(monkeypatch)
+    closed = client.post(f"{ROOT}/bulk", headers=PROVED, json={"ids": [first.id, second.id], "action": "done"}).json()
+    assert closed["closed"] and closed["undo_token"]
+    assert datetime.fromisoformat(closed["undo_until"]) == toast_ends(uri, first.id) == toast_ends(uri, second.id)
+
+
+def test_an_unreadable_receipt_leaves_the_other_items_cleanup_to_the_pass(work_item_api, factory_home, monkeypatch):
+    client, first = work_item_api
+    uri = factory_home.db_uri
+    second = create_work_item(db_uri=uri, owner_user_id="owner", project_id=first.project_id,
+                              item=WorkItemCreate(title="Closed beside a broken receipt"))
+    for key in (first.id, second.id):
+        running(uri, key)
+    removed = _removals(monkeypatch)
+    for key in (first.id, second.id):
+        assert client.post(f"{ROOT}/{key}/done", headers=PROVED).json()["closed"]
+    with write_transaction(db_uri=uri) as db:
+        db.get(FactoryWorkItemRow, first.id).lifecycle_receipt = {"closed_at": "not a time"}
+    assert sweep_after_the_toast(uri) is None
+    assert removed == [second.id] and consent(uri, second.id) is None
+    # The broken item keeps its consent for a later pass.
+    assert consent(uri, first.id)
 
 
 def test_a_close_that_lands_while_the_pass_waits_for_the_lock_keeps_its_folders_through_its_own_toast(
@@ -942,10 +1020,16 @@ def test_a_todo_is_done_reopened_dropped_and_undone_with_no_checks(work_item_api
     client, item = work_item_api
     todo = _todo(client, item.project_id)
     inspected = []
-    monkeypatch.setattr(lifecycle, "inspect_item", lambda **kw: inspected.append(kw["work_item_id"]) or CleanupInventory())
+    inspect_each(monkeypatch, lambda **kw: inspected.append(kw["work_item_id"]) or CleanupInventory())
+
+    def closed_at():
+        return read_receipt(stored=_row(factory_home.db_uri, todo["id"]).lifecycle_receipt).closed_at
+
     done = client.post(f"{ROOT}/{todo['id']}/done", headers=PROVED).json()
     _close_check(done, item_id=todo["id"], state="done")
     assert done["undo_token"] and done["results"][0]["closed_reason"] == "done"
+    # Mark done offers Undo, so its answer says when the Undo toast ends.
+    assert datetime.fromisoformat(done["undo_until"]) == closed_at() + timedelta(seconds=15)
     for action in ("done", "drop"):
         again = client.post(f"{ROOT}/{todo['id']}/{action}", headers=PROVED)
         assert (again.status_code, again.json()) == (409, {"error": "invalid_transition", "state": "done"})
@@ -956,8 +1040,11 @@ def test_a_todo_is_done_reopened_dropped_and_undone_with_no_checks(work_item_api
     dropped = client.post(f"{ROOT}/{todo['id']}/drop", headers=PROVED).json()
     _close_check(dropped, item_id=todo["id"], state="dropped", dropped=True)
     assert dropped["undo_token"]
-    undone = client.post(f"{ROOT}/bulk/undo", headers=PROVED, json={"undo_token": dropped["undo_token"]})
-    assert [(i["id"], i["state"], i["closed_reason"]) for i in undone.json()["results"]] == [(todo["id"], "draft", None)]
+    assert datetime.fromisoformat(dropped["undo_until"]) == closed_at() + timedelta(seconds=15)
+    undone = client.post(f"{ROOT}/bulk/undo", headers=PROVED, json={"undo_token": dropped["undo_token"]}).json()
+    assert [(i["id"], i["state"], i["closed_reason"]) for i in undone["results"]] == [(todo["id"], "draft", None)]
+    # The Undo offers no Undo of its own.
+    assert undone["undo_until"] is None
     client.post(f"{ROOT}/{todo['id']}/drop", headers=PROVED)
     assert client.post(f"{ROOT}/{todo['id']}/reopen", headers=PROVED).json()["results"][0]["state"] == "draft"
     # A to-do has no checkout to inspect and no agent whose outcome counts.
@@ -969,7 +1056,7 @@ def test_a_dropped_work_item_names_the_open_state_its_reopen_gives_back(work_ite
     """The window moves a dropped work item on the click of Reopen, so the work item names the state it left."""
     client, item = work_item_api
     db_uri = factory_home.db_uri
-    monkeypatch.setattr(lifecycle, "inspect_item", lambda **kw: CleanupInventory())
+    inspect_each(monkeypatch, lambda **kw: CleanupInventory())
     assert get_work_item(db_uri=db_uri, owner_user_id="owner", work_item_id=item.id).dropped_from is None
     dropped = client.post(f"{ROOT}/{item.id}/drop", headers=PROVED).json()["results"][0]
     assert (dropped["state"], dropped["dropped_from"]) == ("dropped", "draft")
@@ -1002,7 +1089,7 @@ def test_a_work_item_keeps_its_checks_beside_a_todo(work_item_api, factory_home,
     join_work_item(db_uri=db_uri, owner_user_id="owner", work_item_id=item.id, session_id=agent_id)
     permission = open_ask(store, agent_id, "permission")
     inspected = []
-    monkeypatch.setattr(lifecycle, "inspect_item", lambda **kw: inspected.append(kw["work_item_id"]) or CleanupInventory())
+    inspect_each(monkeypatch, lambda **kw: inspected.append(kw["work_item_id"]) or CleanupInventory())
     body = {"action": "done", "ids": [todo["id"], item.id]}
     first = client.post(f"{ROOT}/bulk", headers=PROVED, json=body).json()
     assert first["needs_confirm"] and [a["ask_id"] for a in first["open_asks"]] == [permission]
@@ -1034,7 +1121,7 @@ def test_a_todo_that_start_converts_between_the_checks_answers_stale(work_item_a
             row.item_type, row.flow_step = "work_item", "start_work"
         return CleanupInventory()
 
-    monkeypatch.setattr(lifecycle, "inspect_item", start_the_todo_then_inspect)
+    inspect_each(monkeypatch, start_the_todo_then_inspect)
     position = events_after(db_uri=db_uri, after=0)[-1].seq
     result = client.post(f"{ROOT}/bulk", headers=PROVED, json={"action": action, "ids": [item.id, todo["id"]]}).json()
     assert result["kind"] == "stale"

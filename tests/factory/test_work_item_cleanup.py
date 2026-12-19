@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import subprocess
 import threading
 import time
 from datetime import UTC, datetime
@@ -25,9 +27,21 @@ from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_work_item_branch import Repository, api, git  # noqa: F401 (shared endpoint fixture)
 
 
+@pytest.fixture(autouse=True)
+def no_ls_remote_retry_pause(monkeypatch):
+    """A remote that refuses to list its branches is asked again at once, so the tests of an unreachable remote don't
+    wait out the pause. The tests of the second ask set the pause back."""
+    monkeypatch.setattr(cleanup, "_LS_REMOTE_RETRY_PAUSE", 0)
+
+
 @pytest.fixture
 def make_item(tmp_path, factory_home, factory_work_item_project, add_work_item_project_resources, monkeypatch):
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    # A worktree folder sits about 200 characters deep under pytest's temporary folder, and a Codex copy of a skill
+    # inside it passes Windows' 260-character limit. The app's own Git runs opt into long paths there; this config
+    # gives the tests' own Git runs the same, since the system config, which may set it, stays out.
+    config = tmp_path / "gitconfig"
+    config.write_text("[core]\n\tlongpaths = true\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
     def make(*names):
@@ -290,12 +304,17 @@ def test_partial_multi_repo_cleanup_rechecks_tip_after_interrupt(make_item, monk
         make_folder(args, repo)
     confirmed = cleanup.inspect_item(**args)
     remove = cleanup._retire_folder
-    calls = []
+    api_retired = threading.Event()
+
     def interrupt(**kwargs):
-        calls.append(kwargs["location"].key)
-        if len(calls) == 2:
+        if kwargs["location"].key == ("web", "factory-test"):
+            # The web folder fails once the api folder is gone, whichever repository's thread runs first.
+            assert api_retired.wait(timeout=10)
             raise WorkspaceError("Simulated unavailable volume")
-        return remove(**kwargs)
+        try:
+            return remove(**kwargs)
+        finally:
+            api_retired.set()
     with monkeypatch.context() as patch:
         patch.setattr(cleanup, "_retire_folder", interrupt)
         partial = cleanup.apply_item(**args, confirmed=confirmed)
@@ -914,6 +933,7 @@ def test_an_unreachable_remote_offers_the_branch_counted_against_its_tracking_re
     assert closed is not None and closed.closed
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows reads a file whose POSIX mode is 000")
 def test_a_failed_fetch_offers_the_branch_with_its_reason(make_item):
     if os.geteuid() == 0:
         pytest.skip("root reads a mode-000 directory")
@@ -1076,7 +1096,7 @@ def test_the_close_checks_each_repository_at_once_and_answers_what_a_serial_chec
         _, folder = make_folder(args, repo)
         (folder / f"{name}.txt").write_text("an uncommitted file\n")
     with monkeypatch.context() as one_at_a_time:
-        one_at_a_time.setattr(cleanup, "_PARALLEL_CHECKOUTS", 1)
+        one_at_a_time.setattr(cleanup, "MAX_PROJECT_RESOURCES", 1)
         serial = cleanup.inspect_item(**args)
     overlap = Overlap(monkeypatch)
     parallel = cleanup.inspect_item(**args)
@@ -1166,3 +1186,260 @@ def test_a_failure_in_one_repository_starts_no_further_location_and_raises(tmp_p
     with pytest.raises(OSError, match="the disk went away"):
         cleanup._by_checkout([first, second, third], work)
     assert third.key not in ran
+
+
+def _api_with_two_branches_and_web_with_one(make_item):
+    """An item whose api repository holds two folders, ``factory-test`` and ``factory-test-a``, and whose web
+    repository holds one, with the grant that a close stored for all three."""
+    args, repos = make_item("api", "web")
+    git(repos["api"].checkout, "branch", "factory-test-a", "factory-test")
+    folders = {
+        ("api", "factory-test"): make_folder(args, repos["api"])[1],
+        ("api", "factory-test-a"): make_folder(args, repos["api"], branch="factory-test-a")[1],
+        ("web", "factory-test"): make_folder(args, repos["web"])[1],
+    }
+    return args, folders, cleanup.inspect_item(**args)
+
+
+def test_a_folder_that_fails_in_one_repository_stops_the_next_folder_in_another(make_item, monkeypatch):
+    args, folders, granted = _api_with_two_branches_and_web_with_one(make_item)
+    remove = cleanup._retire_folder
+    web_failed = threading.Event()
+    waited = []
+
+    def retire(**kwargs):
+        key = kwargs["location"].key
+        if key == ("web", "factory-test"):
+            web_failed.set()
+            raise WorkspaceError("Simulated unavailable volume")
+        if key == ("api", "factory-test"):
+            # The api repository's first folder is still on its way out when the web folder fails beside it.
+            waited.append(web_failed.wait(timeout=10))
+        return remove(**kwargs)
+
+    monkeypatch.setattr(cleanup, "_retire_folder", retire)
+    result = cleanup.apply_item(**args, confirmed=granted)
+    assert waited == [True]
+    assert result.status == "unavailable"
+    assert {target.key for target in result.remaining.targets} == {("api", "factory-test-a"), ("web", "factory-test")}
+    assert not folders[("api", "factory-test")].exists()
+    # The api repository's second folder never started once the web folder failed.
+    assert folders[("api", "factory-test-a")].is_dir() and folders[("web", "factory-test")].is_dir()
+
+
+def test_two_repositories_retire_their_folders_at_once_and_a_change_in_one_stops_the_other(make_item, monkeypatch):
+    args, folders, granted = _api_with_two_branches_and_web_with_one(make_item)
+    remove = cleanup._retire_folder
+    together = threading.Barrier(2, timeout=10)
+    web_changed = threading.Event()
+
+    def retire(**kwargs):
+        key = kwargs["location"].key
+        if key in {("api", "factory-test"), ("web", "factory-test")}:
+            # Each repository's first folder waits for the other's, so the two pass only when they run at once.
+            together.wait()
+        if key == ("web", "factory-test"):
+            web_changed.set()
+            raise cleanup._InventoryChanged
+        if key == ("api", "factory-test"):
+            assert web_changed.wait(timeout=10)
+        return remove(**kwargs)
+
+    monkeypatch.setattr(cleanup, "_retire_folder", retire)
+    result = cleanup.apply_item(**args, confirmed=granted)
+    assert result.status == "changed"
+    assert {target.key for target in result.remaining.targets} == {("api", "factory-test-a"), ("web", "factory-test")}
+    assert not folders[("api", "factory-test")].exists()
+    assert folders[("api", "factory-test-a")].is_dir() and folders[("web", "factory-test")].is_dir()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Creating a symlink takes a privilege that Windows accounts may lack")
+def test_a_checkout_whose_path_loops_reads_as_a_problem_of_its_repository(make_item):
+    args, repos = make_item("api", "web")
+    checkout = repos["api"].checkout
+    checkout.rename(checkout.with_name("api-moved"))
+    checkout.symlink_to(checkout)
+    inventory = cleanup.inspect_item(**args)
+    problems = {target.resource_id: target.problem for target in inventory.targets}
+    assert problems["api"] and problems["web"] is None
+
+
+@pytest.mark.parametrize("failure", ["once", "twice", "timeout"])
+def test_a_remote_that_refuses_its_branches_once_is_asked_again(make_item, monkeypatch, failure):
+    args, _ = make_item("api")
+    run_git = cleanup._git
+    asked = []
+
+    def flaky(cwd, *argv, **kwargs):
+        if "ls-remote" in argv:
+            # Windows' monotonic clock ticks every 15.6 ms, which could read the pause as shorter than it was.
+            asked.append(time.perf_counter())
+            if failure == "timeout":
+                raise WorkspaceError("Git could not run") from subprocess.TimeoutExpired(argv, 20)
+            if failure == "twice" or len(asked) == 1:
+                raise WorkspaceError("Git could not verify the work item's local checkout or remote.")
+        return run_git(cwd, *argv, **kwargs)
+
+    monkeypatch.setattr(cleanup, "_git", flaky)
+    monkeypatch.setattr(cleanup, "_LS_REMOTE_RETRY_PAUSE", 0.5)
+    inventory = cleanup.inspect_item(**args)
+    assert not inventory.unavailable
+    if failure == "once":
+        # The second ask finds the branch published.
+        assert len(asked) == 2 and asked[1] - asked[0] >= 0.5
+        assert inventory.branches == [] and inventory.targets[0].compare_error is None
+    else:
+        # An ask that ran out of time isn't asked again, since a second one would double the close's wait.
+        assert len(asked) == (2 if failure == "twice" else 1)
+        assert inventory.branches == [
+            {"repo": "example/api", "branch": "factory-test", "commits": 0, "compare_error": "remote_unreachable"},
+        ]
+
+
+def test_the_pool_runs_every_checkout_at_once_up_to_the_most_repositories_a_project_holds(tmp_path, monkeypatch):
+    sizes = []
+    pool = cleanup.ThreadPoolExecutor
+
+    class Sized(pool):
+        def __init__(self, max_workers=None, *args, **kwargs):
+            sizes.append(max_workers)
+            super().__init__(max_workers, *args, **kwargs)
+
+    monkeypatch.setattr(cleanup, "ThreadPoolExecutor", Sized)
+    many = [_location(f"repo-{n}", tmp_path / f"repo-{n}") for n in range(20)]
+    assert cleanup._by_checkout(many, lambda location: location.key) == [location.key for location in many]
+    # Two branches of one checkout share its thread.
+    shared = [*many[:3], _location("repo-0", tmp_path / "repo-0", "factory-test-a")]
+    assert cleanup._by_checkout(shared, lambda location: location.key) == [location.key for location in shared]
+    monkeypatch.setattr(cleanup, "MAX_PROJECT_RESOURCES", 4)
+    cleanup._by_checkout(many, lambda location: location.key)
+    assert sizes == [20, 3, 4]
+
+
+def test_two_repositories_at_one_checkout_path_share_its_thread(tmp_path, monkeypatch):
+    sizes = []
+    pool = cleanup.ThreadPoolExecutor
+
+    class Sized(pool):
+        def __init__(self, max_workers=None, *args, **kwargs):
+            sizes.append(max_workers)
+            super().__init__(max_workers, *args, **kwargs)
+
+    monkeypatch.setattr(cleanup, "ThreadPoolExecutor", Sized)
+    checkout = tmp_path / "api"
+    checkout.mkdir()
+    first, mirror = _location("api", checkout), _location("api-mirror", checkout)
+    first_returned = threading.Event()
+    seen = []
+
+    def work(location):
+        if location is first:
+            first_returned.set()
+        else:
+            seen.append(first_returned.is_set())
+        return location.key
+
+    assert cleanup._by_checkout([first, mirror], work) == [first.key, mirror.key]
+    # Both repositories run Git on the one checkout, so the mirror's turn starts only once the first one's returned.
+    assert sizes == [1] and seen == [True]
+
+
+@pytest.mark.parametrize("error", [OSError, RuntimeError, ValueError])
+def test_a_location_whose_checkout_path_does_not_resolve_takes_its_repositorys_thread(tmp_path, error):
+    class Unresolvable(type(tmp_path)):
+        def resolve(self, strict=False):
+            # A symlink loop raises RuntimeError here.
+            raise error("The checkout path does not resolve")
+
+    checkout = tmp_path / "api"
+    checkout.mkdir()
+    assert cleanup._checkout_key(location=_location("api", Unresolvable(checkout))) == "api"
+    assert cleanup._checkout_key(location=_location("api", None)) == "api"
+    assert cleanup._checkout_key(location=_location("api", checkout)) == str(checkout.resolve())
+
+
+def test_every_failed_checkout_is_logged_and_the_first_one_raises(tmp_path, caplog):
+    locations = [_location("api", tmp_path / "api"), _location("web", tmp_path / "web")]
+    both = threading.Barrier(2, timeout=10)
+
+    def work(location):
+        # Both checkouts start before either fails, so neither failure keeps the other from running.
+        both.wait()
+        raise OSError(f"{location.repository.resource_id} went away")
+
+    with caplog.at_level(logging.ERROR, logger=cleanup.__name__), pytest.raises(OSError, match="api went away"):
+        cleanup._by_checkout(locations, work)
+    logged = [record for record in caplog.records if record.name == cleanup.__name__]
+    assert sorted(str(record.exc_info[1]) for record in logged) == ["api went away", "web went away"]
+
+
+def test_a_bulk_close_checks_every_items_checkouts_in_one_pool(make_item, monkeypatch):
+    from cowork.factory.lifecycle_contracts import Confirmation
+    from cowork.factory.work_item_lifecycle import transition
+    from tests.factory.test_work_item_lifecycle import running
+
+    first, _ = make_item("api")
+    second, _ = make_item("web")
+    for args in (first, second):
+        running(args["db_uri"], args["work_item_id"])
+    pools = []
+    pool = cleanup.ThreadPoolExecutor
+
+    class Counted(pool):
+        def __init__(self, *args, **kwargs):
+            pools.append(self)
+            super().__init__(*args, **kwargs)
+
+    snapshot = cleanup._snapshot
+    together = threading.Barrier(2, timeout=10)
+
+    def at_once(location):
+        # Each item's check waits for the other's, so the two pass only when they run at once.
+        together.wait()
+        return snapshot(location)
+
+    monkeypatch.setattr(cleanup, "ThreadPoolExecutor", Counted)
+    monkeypatch.setattr(cleanup, "_snapshot", at_once)
+    closed = transition(db_uri=first["db_uri"], owner="owner", ids=[first["work_item_id"], second["work_item_id"]],
+                        action="done", choice=Confirmation())
+    assert closed.closed and closed.undo_token and len(pools) == 1
+
+
+def test_two_items_on_one_checkout_each_keep_their_own_findings(make_item, factory_work_item_project):
+    from cowork.factory.lifecycle_contracts import Confirmation, LocalBranch, LocalFile
+    from cowork.factory.work_item_lifecycle import transition
+    from tests.factory.test_work_item_lifecycle import running
+
+    first, repos = make_item("api")
+    repo = repos["api"]
+    item = create_work_item(db_uri=first["db_uri"], owner_user_id="owner", project_id=factory_work_item_project,
+                            item=WorkItemCreate(title="Another close on the same checkout"))
+    git(repo.checkout, "branch", "--no-track", "factory-other", "staging")
+    record_branch(db_uri=first["db_uri"], owner_user_id="owner", work_item_id=item.id, branch="factory-other",
+                  created={"api": datetime.now(UTC)},
+                  generations={"api": branch_generation(repo.checkout / ".git", "factory-other")},
+                  checkout_receipts={"api": checkout_identity(repo.checkout / ".git")})
+    second = {**first, "work_item_id": item.id}
+    _, folder = make_folder(first, repo)
+    (folder / "draft.txt").write_text("an uncommitted file\n")
+    make_folder(second, repo, branch="factory-other")
+    commit_locally(repo.checkout, "factory-other")
+
+    both = cleanup.inspect_items(db_uri=first["db_uri"], owner="owner",
+                                 work_item_ids=[second["work_item_id"], first["work_item_id"]])
+    assert both == {key: cleanup.inspect_item(**args) for key, args in ((first["work_item_id"], first),
+                                                                         (second["work_item_id"], second))}
+    assert [(t.branch, t.paths, t.unpushed) for t in both[first["work_item_id"]].targets] == [
+        ("factory-test", ["draft.txt"], False)]
+    assert [(t.branch, t.paths, t.commits) for t in both[second["work_item_id"]].targets] == [("factory-other", [], 1)]
+
+    # A bulk close of the two asks about each finding under the work item that holds it.
+    for args in (first, second):
+        running(args["db_uri"], args["work_item_id"])
+    review = transition(db_uri=first["db_uri"], owner="owner", ids=[first["work_item_id"], second["work_item_id"]],
+                        action="done", choice=Confirmation())
+    assert review.needs_confirm and not review.closed
+    assert review.uncommitted_files == [LocalFile(work_item_id=first["work_item_id"], repo="example/api",
+                                                  branch="factory-test", path="draft.txt")]
+    assert review.unpushed_branches == [LocalBranch(work_item_id=second["work_item_id"], repo="example/api",
+                                                    branch="factory-other", commits=1)]

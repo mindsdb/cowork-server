@@ -1,5 +1,6 @@
 """Window requests and the findings confirmed before a work item closes."""
 
+from datetime import datetime
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -107,6 +108,11 @@ class LifecycleResult(BaseModel):
     needs_confirm: bool = False
     confirmation_token: str | None = None
     undo_token: str | None = None
+    #: When the Undo of a close that offers one stops keeping the work item's folders: the background removal takes
+    #: them from then on (``work_item_close_ends.undo_toast_ends``). ``showUndo`` in cowork's
+    #: src/renderer/cowork/factory/inbox/WorkItemLifecycleHost.tsx closes the Undo toast a second before it, so an
+    #: Undo the toast offers always finds every folder. None when the answer offers no Undo.
+    undo_until: datetime | None = None
     results: list[WorkItem] = Field(default_factory=list)
     open_asks: list[OpenAsk] = Field(default_factory=list)
     running_agents: list[RunningAgent] = Field(default_factory=list)

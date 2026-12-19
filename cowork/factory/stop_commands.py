@@ -23,6 +23,7 @@ from cowork.factory.events import (
     StopUpdatedData,
 )
 from cowork.factory.lifecycle_contracts import StopCapability
+from cowork.factory.lifecycle_receipt import read_receipt
 from cowork.factory.models import AskRow, FactorySessionRow, FactoryWorkItemRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import LaunchSequenceError, last_launch_state_in_transaction, launch_for_sequence
@@ -335,13 +336,14 @@ def request_stops(*, db_uri: str, owner: str, request: StopRequest | None = None
                     session, record, item_id=request.close_work_item_id, seq=expected_seq, operation_id=request.close_operation_id,
                 )
                 projection = SessionProjection.model_validate(record.projection)
-                previous = closed_item.lifecycle_receipt.get("requested_stops", {}).get(record.session_id)
+                receipt = read_receipt(stored=closed_item.lifecycle_receipt)
+                previous = receipt.requested_stops.get(record.session_id)
                 if previous is not None:
-                    if previous["how"] != request.how or previous["launch_seq"] != expected_seq:
+                    if previous.how != request.how or previous.launch_seq != expected_seq:
                         raise LaunchSequenceError(status_code=409, detail="selected Stop changed")
                     continue
                 capability = lifecycle_stop_capability(projection)
-                original = closed_item.lifecycle_receipt.get("stop_capabilities", {}).get(record.session_id, capability)
+                original = receipt.stop_capabilities.get(record.session_id, capability)
                 if capability is None or original != capability or request.force or request.interrupt_pending:
                     raise LaunchSequenceError(status_code=409, detail="this launch cannot accept the selected Stop")
             command, updated = claim_stop(session, record, request=request, ready_only=ready_only, at=at, how=how,

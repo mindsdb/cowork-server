@@ -32,6 +32,7 @@ from cowork.factory.ask_broker import (
 from cowork.factory.ask_records import Ask, ask_from_row
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import SessionLaunching, SessionLaunchingData
+from cowork.factory.lifecycle_receipt import read_receipt, stored_receipt
 from cowork.factory.measurement_contracts import EventSource
 from cowork.factory.models import (
     AskRow, FactoryEventRow, FactoryHostedTab, FactorySessionRow, FactoryWorkItemRow, FactoryWorktree, LibraryTraySendRow,
@@ -154,10 +155,10 @@ def retain_followup_skills(*, session: Session, launch: FactoryEventRow) -> None
     if (item is None or (item.owner_user_id, item.project_id) != (launch.user_id, launch.project_id)
             or item.state != "done" or item.cleanup_consent is None):
         return
-    receipt = item.lifecycle_receipt or {}
-    kept = receipt.get("retained_skills", [])
-    if launch.session_id not in kept:
-        item.lifecycle_receipt = {**receipt, "retained_skills": [*kept, launch.session_id]}
+    receipt = read_receipt(stored=item.lifecycle_receipt)
+    if launch.session_id not in receipt.retained_skills:
+        receipt.retained_skills = [*receipt.retained_skills, launch.session_id]
+        item.lifecycle_receipt = stored_receipt(receipt=receipt)
 
 
 def _matching_launch(*, session: Session, send: LibraryTraySendRow) -> FactoryEventRow | None:
