@@ -288,3 +288,16 @@ def test_the_voice_sessions_say_nothing_about_a_mac_on_a_pc():
         instructions = voice.session_body("v=0", context=context, mode=mode)["session"]["instructions"]
         assert not MAC_WORDING.search(instructions), mode
     assert not MAC_WORDING.search(voice.VOICE_PROMPT + voice.COMPUTER_PROMPT + voice.COMPUTER_SCREEN)
+
+
+def test_a_terminals_read_is_its_output_lines_first():
+    """Contract v1.7 (ENG-5770): a terminal's output comes first in elements.text, masked by the desktop."""
+    observe = json.loads((CONTRACT / "observe-terminal.json").read_text())
+    lines = voice_tools.readable_lines(observe)
+    assert lines[:4] == [
+        "$ cat card.txt (in terminal)", "name: Ada Lovelace (in terminal)",
+        "email: ada@example.com (in terminal)", "company: Acme (in terminal)",
+    ]
+    assert "$ export OPENAI_API_KEY=[redacted] (in terminal)" in lines
+    state = voice_tools.step_state_from_observe(objective="read the card", observe=observe, inputs=[], steps=[])
+    assert state["app"] == "Terminal"
