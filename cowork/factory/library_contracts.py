@@ -482,6 +482,44 @@ class PageListItem(LibraryPage):
     delete_keeps_file: bool = False
 
 
+class FolderNode(BaseModel):
+    """A folder inside a level of a project's own Library folder, as the
+    Library list's folder group shows it folded: its name as the disk spells
+    it, its path from the Library folder's root, and how many of the folder
+    group's pages it holds at any depth, and how many of those are unread."""
+
+    name: str
+    path: str
+    total: int = Field(ge=0)
+    unread: int = Field(ge=0)
+
+
+class FolderLevel(BaseModel):
+    """One level of a project's own Library folder, as the Library list's
+    folder group reads it when the folder opens
+    (``cowork.factory.library_folder_tree``). The group holds the folder's
+    listed Sources that belong to no work item and wait for no reminder: an
+    archived page shows in Archived and a reminded one in Reminders instead.
+    ``total`` and ``unread`` count the level's pages at any depth, so the
+    group's bar shows the whole folder's count before a row loads.
+    ``folders`` lists the level's folders by name, and ``pages`` holds a part
+    of the level's own files, unread first and then the newest change first.
+    ``next`` reads the part after it, and is None after the last part.
+    ``folder_name`` is the Library folder's own name, which the group's bar
+    shows, or None for a project whose pages live in Cowork's data folder.
+    ``away`` says the Library folder isn't there, as on a drive the person
+    unplugged, so every page in it counts as missing."""
+
+    dir: str
+    folder_name: str | None
+    total: int = Field(ge=0)
+    unread: int = Field(ge=0)
+    away: bool
+    folders: list[FolderNode]
+    pages: list[PageListItem]
+    next: str | None
+
+
 class LibraryAttachment(BaseModel):
     """The attachment and directory verified when the source page was created."""
 
