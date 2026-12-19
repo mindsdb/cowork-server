@@ -356,7 +356,7 @@ async def test_a_replay_of_a_start_that_waited_answers_its_first_opening_after_t
         await _start_the_card(client, factory_home, receipt, body["pick"])
         assert _kinds(factory_home).count("ask.opened") == 2 and "ask.answered" in _kinds(factory_home)
         replay = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)
-        assert (replay.status_code, replay.json()) == (201, receipt)
+        assert (replay.status_code, test_start_box.receipt_of(replay.json())) == (201, test_start_box.receipt_of(receipt))
 
 
 #: Rows of three harnesses: Feature on Claude Code at high, Architecture at xhigh with Ultracode, a Codex tab, and the
