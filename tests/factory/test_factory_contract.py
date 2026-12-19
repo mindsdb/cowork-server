@@ -1747,7 +1747,7 @@ def test_the_coordinator_prepares_new_work_values():
     assert list(StartOwnPicks.model_fields) == ["harness", "model", "effort"]
     assert Proposal.model_fields["own_picks"].default is None
     assert list(CoordinatorSuggestion.model_fields) == [
-        "work_kind", "model", "depth", "reason", "coordinator_name", "stored_at",
+        "work_kind", "model", "depth", "reason", "coordinator_name", "repositories", "repositories_from", "stored_at",
     ]
     assert get_args(Depth) == ("lean", "thorough")
     assert SnapshotWorkItem.model_fields["suggestion"].default is None

@@ -269,7 +269,9 @@ async def test_the_tool_tells_the_coordinator_to_leave_out_each_pick_that_equals
     scope, token, client = coordinator
     tools = {tool["name"]: tool for tool in (await rpc(client, token, "tools/list"))["result"]["tools"]}
     suggest = tools["work_item_suggest"]
-    assert set(suggest["inputSchema"]["properties"]) == {"work_item_id", "work_kind", "model", "depth", "reason"}
+    assert set(suggest["inputSchema"]["properties"]) == {
+        "work_item_id", "work_kind", "model", "depth", "reason", "repositories", "repositories_from",
+    }
     assert set(suggest["inputSchema"]["required"]) == {"work_item_id", "reason"}
     assert suggest["inputSchema"]["additionalProperties"] is False
     assert suggest["annotations"] == {"destructiveHint": False, "openWorldHint": False}
@@ -292,7 +294,7 @@ async def test_the_window_reads_each_suggestion_and_none_while_suggestions_are_o
 
     assert served() == {
         todo.id: {"work_kind": "small_fix", "model": None, "depth": "lean", "reason": REASON,
-                  "coordinator_name": COORDINATOR},
+                  "coordinator_name": COORDINATOR, "repositories": None, "repositories_from": None},
         item.id: None,
     }
     _suggest_picks(scope, on=False)

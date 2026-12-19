@@ -380,9 +380,10 @@ def prompt_gone_in_transaction(*, session: Session, row: AskRow, at: datetime, s
 
 def held_by_tool_call(*, row: AskRow | OpenAsk) -> bool:
     """Whether the agent's own Cowork tool call holds the ask and waits for its answer: an ``ask_user``
-    question, a draft PR ask that ``pr_create_draft`` opened or took over (``cowork.factory.draft_prs``), or the
-    card of a ticket or an update in Linear (``cowork.factory.linear_writes``)."""
-    return row.source == "mcp" and row.kind in ("question", "reaches_people")
+    question, a draft PR ask that ``pr_create_draft`` opened or took over (``cowork.factory.draft_prs``), the
+    card of a ticket or an update in Linear (``cowork.factory.linear_writes``), or a ``repository_add`` ask
+    (``cowork.factory.repository_asks``)."""
+    return row.source == "mcp" and row.kind in ("question", "reaches_people", "repository_add")
 
 
 def awaits_draft_pr_call(*, row: AskRow) -> bool:
@@ -999,9 +1000,9 @@ class AskBroker:
             raise _in_chat()
         mcp_question = row.source == "mcp" and row.kind == "question"
         # A draft PR ask's allow pushes with the signed-in account's GitHub connection, and a change card's answer
-        # changes the signed-in account's work items.
+        # and a repository ask's allow change the signed-in account's work items.
         if mcp_question or row.kind in {
-            "rule_proposal", "memory_change", "reaches_people", "work_item_change", "kept_ask",
+            "rule_proposal", "memory_change", "reaches_people", "work_item_change", "kept_ask", "repository_add",
         }:
             if owner_for_mcp is None:
                 raise AskError(status_code=401, body={"detail": "signed_in_account_required"})

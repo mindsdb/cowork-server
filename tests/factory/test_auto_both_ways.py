@@ -56,7 +56,7 @@ from pydantic import BaseModel, ConfigDict
 
 from cowork.db import session as db_session
 from cowork.factory.ask_answers import invalid_answer
-from cowork.factory.ask_records import AskKind, Harness
+from cowork.factory.ask_records import Ask, AskKind, Harness, RepositoryAddRequest
 from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.auto_mode import auto_answer
 from cowork.factory.contract import FACTORY_WORK_SETTINGS_PATH
@@ -140,9 +140,11 @@ HANDOFF_STARTS: dict[Opener, FlowAgent] = {
 #: go shows on its Sent row alone (``snapshot.read_factory_state``). No cell opens one, so neither column holds an
 #: outcome for it, and ``test_auto_never_answers_a_reopen_go`` holds Auto's bar for it at the head.
 INBOX_LESS_KINDS = {"writer_reopen"}
-#: The kinds Auto never answers and no cell opens: a kept card waits on the user's Ask again, Answer or Dismiss, and the
-#: base commit the capture measures has no such kind. ``test_auto_never_answers_a_kept_card`` holds Auto's bar for it.
-AUTO_LESS_KINDS = {"kept_ask"}
+#: The kinds Auto never answers and no cell opens, since the base commit the capture measures has neither kind: a kept
+#: card waits on the user's Ask again, Answer or Dismiss, and a running agent's ask to add a repository to its work item
+#: waits on the user's Allow once or Deny (``auto_mode.auto_offer`` offers nothing for either).
+#: ``test_auto_never_answers_a_kept_card`` holds Auto's bar for the kept card.
+AUTO_LESS_KINDS = {"kept_ask", "repository_add"}
 #: The lines Auto wrote while the opener set its ask up: Auto's own Sign off of Build.
 SETUP_LOG: dict[Opener, list[str]] = {"auto_sign_off_opens_review": ["Signed off Build's work."]}
 
@@ -839,6 +841,42 @@ async def test_auto_never_answers_a_kept_card(api, bench_parts: BenchParts):
 
         sent = await client.post(f"/api/v1/factory/asks/{opened.ask_id}/answer", headers=START,
                                  json={"decision": "dismiss", "by_auto": True})
+        assert (sent.status_code, sent.json()) == (422, {"detail": "Invalid answer for this ask"})
+
+    with read_transaction(db_uri=bench.db_uri) as db:
+        row = db.get(AskRow, opened.ask_id)
+        assert (row.state, row.decision) == ("open", None)
+        assert auto_answer(session=db, row=row) is None
+    assert auto_log(bench, agent.item_id) == []
+
+
+async def test_auto_never_answers_an_ask_to_add_a_repository(api, bench_parts: BenchParts):
+    """An agent's ask to add a repository on a work item in Auto waits on the user, since a new repository widens what
+    the work touches. The snapshot serves it with no Auto answer, and an Allow marked ``by_auto`` is refused before
+    anything is written: the ask stays open, and the work item's Auto decision log holds no line."""
+    async with api as client:
+        bench = Bench(web=client, db_uri=bench_parts.home.db_uri, project_id=bench_parts.project_id,
+                      folder=bench_parts.folder / "transcripts")
+        agent = plant(bench, kind="feature", flow_agent="build", asker="claude_mindshub")
+        set_mode(bench, agent.item_id, "auto")
+        opened = get_ask_broker(db_uri=bench.db_uri).open(
+            ask=Ask(
+                ask_id="mcp-repository-add-auto", kind="repository_add", session_id=agent.session_id,
+                work_item_id=agent.item_id, harness="claude_code", summary="Add example/web to this work item",
+                repository_add=RepositoryAddRequest(resource_id="r-web", name="web", repo="example/web",
+                                                    reason="The page this changes lives there."),
+                answerable_in=["inbox"], expiry_effect="no_answer",
+            ),
+            user_id=OWNER, project_id=bench.project_id, source="sidecar",
+        )
+        assert opened is not None
+
+        (served,) = [ask for ask in read_factory_state(db_uri=bench.db_uri, owner_user_id=OWNER).open_asks
+                     if ask.ask_id == opened.ask_id]
+        assert served.auto is None
+
+        sent = await client.post(f"/api/v1/factory/asks/{opened.ask_id}/answer", headers=START,
+                                 json={"decision": "allow_once", "by_auto": True})
         assert (sent.status_code, sent.json()) == (422, {"detail": "Invalid answer for this ask"})
 
     with read_transaction(db_uri=bench.db_uri) as db:

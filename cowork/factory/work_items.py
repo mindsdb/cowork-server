@@ -395,6 +395,9 @@ def _changed(
         if after.state == "draft":
             # A Draft's first start opens again on the new kind, or on Start work when the kind was cleared.
             reopen_for_kind(session=session, item=after)
+    elif before.repositories != after.repositories and after.state == "draft":
+        # A Draft's first start opens again on the new repositories, so its card names the folders Plan gets.
+        reopen_for_kind(session=session, item=after, reason="repositories_changed")
     if before.state != after.state and after.state in CLOSED_WORK_ITEM_STATES:
         # The work is finished, so mark each MindsHub-served member's total due.
         from cowork.factory.mindshub_reads import mark_work_item_reads_due
@@ -529,11 +532,7 @@ def _patch(*, patch: WorkItemPatch) -> Apply:
                 # Fix my PR works in its PR's repository alone.
                 if _branch_created(session=session, row=row) or row.work_kind == PR_FIX:
                     raise RepositoriesFixed
-                openings = session.exec(select(AskRow).where(
-                    AskRow.work_item_id == row.id, AskRow.user_id == row.owner_user_id,
-                    AskRow.kind == "next_agent", col(AskRow.handoff).is_not(None), col(AskRow.go_used_at).is_(None),
-                    (AskRow.state == "open") | (AskRow.decision == "start"),
-                )).all()
+                openings = _unused_openings(session=session, row=row)
                 # A live hosted claim is already preparing these folders. A retried
                 # edit can proceed when its process starts or its claim is cancelled.
                 if any(gate.launch_session_id for gate in openings):
@@ -542,10 +541,7 @@ def _patch(*, patch: WorkItemPatch) -> Apply:
                     delete(FactoryWorkItemRepositoryRow).where(FactoryWorkItemRepositoryRow.work_item_id == row.id)
                 )
                 _add_repositories(session=session, row=row, repositories=repositories)
-                for gate in openings:
-                    if gate.proposal:
-                        proposal = Proposal.model_validate(gate.proposal).model_copy(update={"repositories": repositories})
-                        reopen_launch_ask(session=session, row=gate, reason="repositories_changed", proposal=proposal)
+                _reopen_on_repositories(session=session, openings=openings, repositories=repositories)
         for field, value in patch.model_dump(exclude_unset=True, exclude={"repositories"}).items():
             setattr(row, field, value)
         if "priority" in patch.model_fields_set:
@@ -562,6 +558,55 @@ def _patch(*, patch: WorkItemPatch) -> Apply:
             reopen_handoffs_for_kind(session=session, item=item)
 
     return apply
+
+
+def _unused_openings(*, session: Session, row: FactoryWorkItemRow) -> list[AskRow]:
+    """The work item's hand-off openings whose go no agent used yet: open, or answered with Start."""
+    return list(session.exec(select(AskRow).where(
+        AskRow.work_item_id == row.id, AskRow.user_id == row.owner_user_id,
+        AskRow.kind == "next_agent", col(AskRow.handoff).is_not(None), col(AskRow.go_used_at).is_(None),
+        (AskRow.state == "open") | (AskRow.decision == "start"),
+    )).all())
+
+
+def _reopen_on_repositories(
+    *, session: Session, openings: list[AskRow], repositories: list[WorkItemRepository],
+) -> None:
+    """Open each opening's card again on ``repositories``, so its Start prepares the folders the work item has now."""
+    for gate in openings:
+        if gate.proposal:
+            proposal = Proposal.model_validate(gate.proposal).model_copy(update={"repositories": repositories})
+            reopen_launch_ask(session=session, row=gate, reason="repositories_changed", proposal=proposal)
+
+
+def add_repository_in_transaction(
+    *, session: Session, owner_user_id: str, work_item_id: str, repository: WorkItemRepository,
+) -> WorkItem:
+    """Add ``repository`` after the work item's last repository, with the work item's changed event, in the caller's
+    write, which notifies after its commit and publishes the work item's Auto decision log (``publish_auto_log``).
+
+    A running agent's ``repository_add`` calls this on the person's Allow once (``cowork.factory.repository_asks``).
+    That Allow is the person's own go, so it adds the repository even once the branch exists, which a PATCH refuses
+    with ``RepositoriesFixed``. Each unused hand-off opening opens again on the new list, as after a PATCH, but one
+    whose go a launch already claimed keeps its folders. Raises ``WorkItemClosed`` for a closed work item."""
+
+    def apply(session: Session, row: FactoryWorkItemRow) -> None:
+        if row.state in CLOSED_WORK_ITEM_STATES:
+            raise WorkItemClosed
+        last = session.exec(select(func.max(FactoryWorkItemRepositoryRow.position)).where(
+            FactoryWorkItemRepositoryRow.work_item_id == row.id,
+        )).one()
+        session.add(FactoryWorkItemRepositoryRow(
+            work_item_id=row.id, position=0 if last is None else last + 1, **repository.model_dump(),
+        ))
+        session.flush()
+        openings = [gate for gate in _unused_openings(session=session, row=row) if not gate.launch_session_id]
+        _reopen_on_repositories(session=session, openings=openings,
+                                repositories=_read(session=session, row=row).repositories)
+
+    return _change_in_transaction(
+        session=session, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=apply,
+    )
 
 
 def _dropped_from(row: FactoryWorkItemRow) -> Literal["draft", "in_progress"] | None:

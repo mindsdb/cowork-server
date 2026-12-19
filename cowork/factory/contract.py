@@ -1343,6 +1343,10 @@ COWORK_MCP_SERVER = "cowork"
 #: ``mcp_bridge`` keeps its own literal, since it runs on the standard library
 #: alone, and a test pins it to this one.
 DRAFT_PR_TOOL = "pr_create_draft"
+#: The Cowork MCP tool a running agent calls to add one of the Project's repositories to its work item, on the
+#: person's Allow once (``cowork.factory.repository_asks``). ``mcp_bridge`` keeps its own literal, as it does for
+#: ``DRAFT_PR_TOOL``.
+REPOSITORY_ADD_TOOL = "repository_add"
 LINEAR_CREATE_TOOL = "linear_issue_create"
 LINEAR_UPDATE_TOOL = "linear_issue_update"
 LINEAR_WRITE_TOOLS = (LINEAR_CREATE_TOOL, LINEAR_UPDATE_TOOL)
