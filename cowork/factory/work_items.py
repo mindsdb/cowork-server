@@ -5,6 +5,8 @@ from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID
 
+from sqlalchemy import exists
+from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, delete, func, or_, select
 
 from cowork.coding.project_models import RepositoryResource
@@ -20,12 +22,14 @@ from cowork.factory.models import (
     AskRow,
     FactoryCoordinatorSuggestionRow,
     FactoryEventRow,
+    FactorySessionRow,
     FactoryWorkItemMember,
     FactoryWorkItemPrompt,
     FactoryWorkItemRepositoryRow,
     FactoryWorkItemRow,
 )
 from cowork.factory.notifier import notifier_for
+from cowork.factory.session_state import INACTIVE_SESSION_STATES
 from cowork.factory.work_item_contracts import (
     CLOSED_WORK_ITEM_STATES,
     PR_FIX,
@@ -122,10 +126,20 @@ def stored_work_item_id(*, session: Session, work_item_id: str) -> str | None:
     return canonical
 
 
-def _read_many(*, session: Session, rows: list[FactoryWorkItemRow], with_repositories: bool = True) -> list[WorkItem]:
-    """Build each row's record with one query per child table, whatever the number of rows, and one read of each
+class ListedWorkItem(WorkItem):
+    """A work item as ``read_owner_work_items`` lists it."""
+
+    #: The work item's repositories, or None when the read left them unread. An empty list means the work item has
+    #: no repository.
+    repositories: list[WorkItemRepository] | None
+
+
+def _read_many[R: WorkItem](
+    *, session: Session, rows: list[FactoryWorkItemRow], record: type[R], with_repositories: bool = True,
+) -> list[R]:
+    """Build each row's ``record`` with one query per child table, whatever the number of rows, and one read of each
     Project's repositories for their tier keys. Without ``with_repositories`` it reads no repository row and no
-    Project, and each record's ``repositories`` is empty, so only a caller that drops the field passes False."""
+    Project, and each record's ``repositories`` is None, which only a ``ListedWorkItem`` takes."""
     ids = [row.id for row in rows]
     session_ids: dict[str, list[str]] = {row_id: [] for row_id in ids}
     for work_item_id, session_id in session.exec(
@@ -162,7 +176,7 @@ def _read_many(*, session: Session, rows: list[FactoryWorkItemRow], with_reposit
     ):
         prompts[work_item_id].append(SavedPrompt(text=prompt.text, session_id=session_id, saved_at=prompt.saved_at))
     return [
-        WorkItem.model_validate({
+        record.model_validate({
             **row.model_dump(exclude={"first_session_id", "first_launch_id", "line_key",
                                      "cleanup_consent", "dropped_from", "undo_token", "merge_check_due", "lifecycle_receipt", "last_merge_prs"}),
             "dropped_from": _dropped_from(row),
@@ -174,7 +188,7 @@ def _read_many(*, session: Session, rows: list[FactoryWorkItemRow], with_reposit
                  "tier_key": repo.tier_key if repo.tier_key == tier_key(
                      resource=resources[row.project_id].get(repo.resource_id), repo=repo.repo) else None}
                 for repo in repositories[row.id]
-            ],
+            ] if with_repositories else None,
             "prompts": prompts[row.id],
         })
         for row in rows
@@ -190,29 +204,48 @@ def _project_resources(*, session: Session, project_id: str) -> dict[str, Reposi
 
 
 def _read(*, session: Session, row: FactoryWorkItemRow) -> WorkItem:
-    return _read_many(session=session, rows=[row])[0]
+    return _read_many(session=session, rows=[row], record=WorkItem)[0]
+
+
+def _agent_runs() -> ColumnElement[bool]:
+    """Whether an agent of the work item still runs, as the close's checks count its agents
+    (``work_item_lifecycle._agents``): a session that joined the item, of its owner and Project, whose row names this
+    item or none and whose state is not inactive (``INACTIVE_SESSION_STATES``)."""
+    projection = col(FactorySessionRow.projection)
+    named = projection["work_item_id"].as_string()
+    return exists().where(
+        col(FactoryWorkItemMember.work_item_id) == col(FactoryWorkItemRow.id),
+        col(FactorySessionRow.session_id) == col(FactoryWorkItemMember.session_id),
+        col(FactorySessionRow.user_id) == col(FactoryWorkItemRow.owner_user_id),
+        col(FactorySessionRow.project_id) == col(FactoryWorkItemRow.project_id),
+        or_(named.is_(None), named == col(FactoryWorkItemRow.id)),
+        projection["state"].as_string().not_in(sorted(INACTIVE_SESSION_STATES)),
+    )
 
 
 def read_owner_work_items(
     *, session: Session, owner_user_id: str, with_repositories: bool, with_dropped: bool, only: str | None = None,
-) -> list[WorkItem]:
+) -> list[ListedWorkItem]:
     """The owner's work items, oldest first by creation time and then by ID, read in the caller's transaction.
-    Without ``with_dropped`` it leaves out each work item whose ``closed_reason`` is ``dropped`` and whose close is
-    settled; a dropped item with a ``pending_close`` stays, since the window finishes that close from it. Without
-    ``with_repositories`` each record's ``repositories`` is empty and unread (``_read_many``). ``only`` reads the one
-    work item with that ID."""
+    Without ``with_dropped`` it leaves out each work item whose ``closed_reason`` is ``dropped``, whose
+    ``pending_close`` is null and none of whose agents still runs. A dropped item with a ``pending_close`` stays,
+    since the window finishes that close from it, and so does one whose agent still runs, which the Inbox keeps In
+    progress until the close ends that agent. Without ``with_repositories`` each record's ``repositories`` is None,
+    since the read left them unread (``_read_many``). ``only`` reads the one work item with that ID."""
     query = select(FactoryWorkItemRow).where(FactoryWorkItemRow.owner_user_id == owner_user_id)
     if only is not None:
         query = query.where(FactoryWorkItemRow.id == only)
     if not with_dropped:
-        # The close writes ``state`` and ``closed_reason`` together, and Reopen clears ``closed_reason``.
+        # The close writes ``state`` and ``closed_reason`` together, and Reopen clears ``closed_reason``. The drop
+        # clears ``pending_close`` and leaves its agents running until the close ends them.
         query = query.where(or_(
             col(FactoryWorkItemRow.closed_reason).is_(None),
             col(FactoryWorkItemRow.closed_reason) != "dropped",
             col(FactoryWorkItemRow.pending_close).is_not(None),
+            _agent_runs(),
         ))
     rows = list(session.exec(query.order_by(col(FactoryWorkItemRow.created_at), col(FactoryWorkItemRow.id))))
-    return _read_many(session=session, rows=rows, with_repositories=with_repositories)
+    return _read_many(session=session, rows=rows, record=ListedWorkItem, with_repositories=with_repositories)
 
 
 def _add_repositories(
