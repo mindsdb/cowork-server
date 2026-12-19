@@ -211,6 +211,17 @@ _ELSEWHERE_OPTIONS = ("-C", "--git-dir", "--work-tree")
 _FILTER_KEY = re.compile(r"^filter\..+\.(clean|smudge|process)$")
 
 
+def _own_config_sets_a_filter(options: tuple[str, ...], environment: dict[str, str] | None) -> bool:
+    """Whether a run sets a filter driver in its own config, which its filter-settings read leaves out: a ``-c`` or
+    ``--config-env`` option before Git's command, or Git's config variables in the caller's ``environment``."""
+    settings = [value for name, value in zip(options, options[1:]) if name in {"-c", "--config-env"}]
+    settings += [option.partition("=")[2] for option in options if option.startswith("--config-env=")]
+    environment = environment or {}
+    settings += [value for name, value in environment.items() if name.startswith("GIT_CONFIG_KEY_")]
+    settings += re.findall(r"'([^']*)'", environment.get("GIT_CONFIG_PARAMETERS", ""))
+    return any(_FILTER_KEY.match(setting.partition("=")[0].lower()) for setting in settings)
+
+
 def names_task_file(command: str, root: Path) -> bool:
     """Whether a configured command runs a file inside ``root``.
 
@@ -441,13 +452,20 @@ class GitRunner:
         if _org_mode():
             raise WorkspaceError("Local coding workspaces are not available on this deployment")
         working_directory = self._working_directory(cwd)
+        # The checks below go by Git's command, which options such as
+        # ``--no-replace-objects`` and ``-c <name>=<value>`` may precede.
+        line = split_git_command(args)
+        if line.command[:1] in {("status",), ("diff",)} and any(
+            option.startswith(_ELSEWHERE_OPTIONS) for option in line.options
+        ):
+            # The sandbox and its grants are set up for the working directory's
+            # filters, submodules and repository, and a relative --output names a
+            # file there, so a status or diff runs only in its own folder.
+            raise WorkspaceError("Git status and diff run in the folder they are given, not behind -C, --git-dir or --work-tree")
         try:
             child_environment = self._child_environment(environment=environment, unset=unset)
             # Git's own reads for this run see the repository and settings it will.
             reads = GitReadOptions(environment=_without_command_config(environment), unset=unset, timeout=timeout)
-            # The checks below go by Git's command, which options such as
-            # ``--no-replace-objects`` and ``-c <name>=<value>`` may precede.
-            line = split_git_command(args)
             drivers, active_filters = (), False
             if (
                 line.command
@@ -455,9 +473,9 @@ class GitRunner:
                 and line.command[:2] not in _NO_FILTER_SUBCOMMANDS
             ):
                 drivers, active_filters = self._filter_settings(working_directory, reads)
-            elsewhere = any(option.startswith(_ELSEWHERE_OPTIONS) for option in line.options)
             sandboxed_read = line.command[:1] in {("status",), ("diff",)} and bool(
-                drivers or active_filters or elsewhere or (working_directory / ".gitmodules").exists()
+                drivers or active_filters or _own_config_sets_a_filter(line.options, environment)
+                or (working_directory / ".gitmodules").exists()
             )
             if sandboxed_read:
                 # A read keeps the repository's filters, so a required one
