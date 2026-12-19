@@ -35,7 +35,7 @@ from cowork.factory import branch_worktrees, worktrees
 from cowork.factory.branch_names import is_factory_branch_key
 from cowork.factory.branch_ownership import branch_generation, record_lifetime
 from cowork.factory.contract import session_key
-from cowork.factory.git_worktree_list import checked_out_branches
+from cowork.factory.git_worktree_list import checked_out_branches, worktree_folders
 from cowork.factory.lifecycle_contracts import CompareError
 from cowork.factory.models import FactoryBranchLease, FactoryBranchWorktree, FactoryHostedTab, FactoryWorkItemRepositoryRow, FactoryWorktree
 from cowork.factory.work_item_branch import FETCH_TIMEOUT_SECONDS, GIT_TIMEOUT_SECONDS, REPOSITORY_VARIABLES, checkout_identity
@@ -470,7 +470,7 @@ def _release_guard(location: _Location, common: Path) -> None:
                     raise
         if dir_exists(parent, "releasing"):
             listing = _git(source, "worktree", "list", "--porcelain", "-z").stdout
-            if any(entry.split("\0", 1)[0] == f"worktree {guard}" for entry in listing.split("\0\0")):
+            if guard in worktree_folders(listing):
                 if dir_exists(parent, "checkout"):
                     raise WorkspaceError("The branch reservation was replaced during cleanup.")
                 _git(source, "worktree", "remove", "--force", "--force", "--", str(guard))
@@ -1069,6 +1069,15 @@ def _retire_folder(*, db_uri: str, owner: str, work_item_id: str, location: _Loc
         _finish_folder(db_uri=db_uri, owner=owner, work_item_id=work_item_id, location=location, parent=parent, private=private)
 
 
+def _unavailable(location: _Location, why: str | BaseException) -> Literal["unavailable"]:
+    """Log why a location's cleanup stops as unavailable, which the answer leaves out, and answer that status."""
+    error = why if isinstance(why, BaseException) else None
+    logger.warning("A work item's folder could not be cleaned up", exc_info=error, extra={
+        "resource_id": location.repository.resource_id, "reason": why if error is None else type(error).__name__,
+    })
+    return "unavailable"
+
+
 #: What retiring one location did: ``retired`` leaves the grant, ``held`` and ``skipped`` keep it, and the last two
 #: stop the cleanup for fresh consent or a later retry.
 _Step = Literal["retired", "held", "skipped", "changed", "unavailable"]
@@ -1092,7 +1101,7 @@ def apply_item(*, db_uri: str, owner: str, work_item_id: str, confirmed: Cleanup
             if current is None:
                 remaining.pop(location.key, None)
             elif current.problem:
-                return result("unavailable")
+                return result(_unavailable(location, current.problem))
             elif location.key not in original or not _same_or_partially_removed(original[location.key], current):
                 return result("changed")
             else:
@@ -1112,7 +1121,7 @@ def apply_item(*, db_uri: str, owner: str, work_item_id: str, confirmed: Cleanup
                 _mark_retired(db_uri=db_uri, work_item_id=work_item_id, location=location)
                 return "retired"
             if current.problem:
-                return "unavailable"
+                return _unavailable(location, current.problem)
             if not _same_or_partially_removed(old, current):
                 return "changed"
             if current.held_by:
@@ -1122,10 +1131,10 @@ def apply_item(*, db_uri: str, owner: str, work_item_id: str, confirmed: Cleanup
                     try:
                         common = Path(_git(location.source, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.rstrip("\n"))
                         if checkout_identity(common) != location.checkout_receipt:
-                            return "unavailable"
+                            return _unavailable(location, "The checkout's identity changed.")
                         _release_guard(location, common)
-                    except (WorkspaceError, WorktreeFolderError, OSError):
-                        return "unavailable"
+                    except (WorkspaceError, WorktreeFolderError, OSError) as error:
+                        return _unavailable(location, error)
                 _mark_retired(db_uri=db_uri, work_item_id=work_item_id, location=location)
                 return "retired"
             try:
@@ -1139,8 +1148,8 @@ def apply_item(*, db_uri: str, owner: str, work_item_id: str, confirmed: Cleanup
                 deleted = _delete_owned_ref(location, current)
             except _InventoryChanged:
                 return "changed"
-            except (WorkspaceError, WorktreeFolderError, RestoreRefused, OSError, worktrees.WorktreeRefused, worktrees.WorktreeNotFound):
-                return "unavailable"
+            except (WorkspaceError, WorktreeFolderError, RestoreRefused, OSError, worktrees.WorktreeRefused, worktrees.WorktreeNotFound) as error:
+                return _unavailable(location, error)
             _mark_retired(db_uri=db_uri, work_item_id=work_item_id, location=location, grant=current if deleted else None)
             return "retired"
 

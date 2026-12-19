@@ -562,6 +562,7 @@ def test_an_untracked_nested_repository_with_its_own_history_is_left_in_place(ma
     assert cleanup.apply_item(**args, confirmed=inventory).status == "unavailable"
     assert git(nested, "rev-parse", "HEAD") == tip
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows refuses to move a folder while a file in it is open, so no write follows the move")
 def test_failed_final_check_restores_ignored_files_with_their_checkout(make_item, monkeypatch):
     args, repos = make_item("api")
     _, folder = make_folder(args, repos["api"])
@@ -586,6 +587,20 @@ def test_failed_final_check_restores_ignored_files_with_their_checkout(make_item
     assert (cache / "saved").read_text() == "preserve"
     assert git(folder, "branch", "--show-current") == "factory-test"
     assert cleanup.apply_item(**args, confirmed=cleanup.inspect_item(**args)).status == "complete"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Only Windows refuses to move a folder while a file in it is open")
+def test_an_open_file_keeps_its_folder_until_it_closes(make_item):
+    args, repos = make_item("api")
+    _, folder = make_folder(args, repos["api"])
+    edited = folder / "unfinished"
+    edited.write_text("confirmed")
+    consent = cleanup.inspect_item(**args)
+    with edited.open("r+b", buffering=0):
+        assert cleanup.apply_item(**args, confirmed=consent).status == "unavailable"
+    assert edited.read_text() == "confirmed" and git(folder, "branch", "--show-current") == "factory-test"
+    assert cleanup.apply_item(**args, confirmed=cleanup.inspect_item(**args)).status == "complete"
+    assert not folder.exists()
 
 
 def test_removal_timestamp_is_scoped_to_the_owner_and_item(make_item):
@@ -622,6 +637,7 @@ def test_nonempty_uninitialized_submodule_is_protected(make_item):
     assert local.read_text() == "only copy"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows refuses to move a folder while a file in it is open, so no write follows the move")
 def test_recovery_preserves_mixed_ignored_files_and_writes_after_final_check(make_item, monkeypatch):
     args, repos = make_item("api")
     _, folder = make_folder(args, repos["api"])
@@ -1201,7 +1217,7 @@ def _api_with_two_branches_and_web_with_one(make_item):
     return args, folders, cleanup.inspect_item(**args)
 
 
-def test_a_folder_that_fails_in_one_repository_stops_the_next_folder_in_another(make_item, monkeypatch):
+def test_a_folder_that_fails_in_one_repository_stops_the_next_folder_in_another(make_item, monkeypatch, caplog):
     args, folders, granted = _api_with_two_branches_and_web_with_one(make_item)
     remove = cleanup._retire_folder
     web_failed = threading.Event()
@@ -1218,9 +1234,13 @@ def test_a_folder_that_fails_in_one_repository_stops_the_next_folder_in_another(
         return remove(**kwargs)
 
     monkeypatch.setattr(cleanup, "_retire_folder", retire)
-    result = cleanup.apply_item(**args, confirmed=granted)
+    with caplog.at_level(logging.WARNING, logger=cleanup.__name__):
+        result = cleanup.apply_item(**args, confirmed=granted)
     assert waited == [True]
     assert result.status == "unavailable"
+    # The answer names no cause, so the log does, with the folder's repository.
+    [logged] = [record for record in caplog.records if record.getMessage() == "A work item's folder could not be cleaned up"]
+    assert logged.exc_info[1].args == ("Simulated unavailable volume",) and logged.reason == "WorkspaceError"
     assert {target.key for target in result.remaining.targets} == {("api", "factory-test-a"), ("web", "factory-test")}
     assert not folders[("api", "factory-test")].exists()
     # The api repository's second folder never started once the web folder failed.

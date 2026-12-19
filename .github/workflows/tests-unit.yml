@@ -288,7 +288,9 @@ jobs:
         # planted credential helper through Git for Windows' shell. A work
         # item's close moves its worktree folders through Windows' rename and
         # removes them with Git for Windows; its symlink and POSIX mode cases
-        # skip here.
+        # skip here, and so do its writes through a file open across the move,
+        # which Windows refuses. Git for Windows lists a worktree with forward
+        # slashes, which test_git_worktree_list.py reads as paths.
         run: >-
           uv run python -m pytest -rs
           tests/test_artifact_files.py
@@ -312,6 +314,7 @@ jobs:
           tests/test_coding_codex_adapter.py::test_a_verbatim_path_codex_reports_for_the_bundled_skill_stays_visible
           tests/factory/test_draft_prs.py
           tests/factory/test_work_item_cleanup.py
+          tests/factory/test_git_worktree_list.py
           -p scripts.pytest_inventory --test-cohort=desktop-export
           --test-inventory="$TEST_REPORT_DIR/inventory.json"
           --junitxml="$TEST_REPORT_DIR/junit.xml"

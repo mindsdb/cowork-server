@@ -334,13 +334,18 @@ class GitRunner:
         """Open the local Git protocol used to hold a prepared reference transaction."""
         if _org_mode():
             raise WorkspaceError("Local coding workspaces are not available on this deployment")
-        return subprocess.Popen(
+        proc = subprocess.Popen(
             ["git", *_platform_config_args(), "--no-replace-objects", "-c", f"core.hooksPath={os.devnull}",
              f"--git-dir={self._working_directory(git_dir)}", "update-ref", "--no-deref", "--stdin"],
             cwd=self._working_directory(cwd), env=self._child_environment(environment={}, unset=unset),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace",
         )
+        # A text pipe on Windows writes each "\n" as "\r\n", and update-ref reads the CR as part of the command,
+        # so Git refuses "start" as unknown. Write the protocol's line ends as they are.
+        assert proc.stdin is not None
+        proc.stdin.reconfigure(newline="\n")
+        return proc
 
     def _read(
         self, cwd: Path, *args: str, options: GitReadOptions, input_text: str | None = None,

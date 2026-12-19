@@ -1,4 +1,4 @@
-"""Read which folder has each local branch checked out."""
+"""Read the folders of ``git worktree list --porcelain -z`` and which local branch each has checked out."""
 
 from pathlib import Path
 
@@ -17,3 +17,12 @@ def checked_out_branches(listing: str) -> dict[str, list[Path]]:
             if field.startswith("branch refs/heads/"):
                 branches.setdefault(field.removeprefix("branch refs/heads/"), []).append(Path(fields[0].removeprefix("worktree ")))
     return branches
+
+
+def worktree_folders(listing: str) -> set[Path]:
+    """Every folder Git lists in ``git worktree list --porcelain -z``.
+
+    Compare them as paths, since Git on Windows writes a folder with forward slashes.
+    """
+    return {Path(entry.split("\0", 1)[0].removeprefix("worktree ")) for entry in listing.split("\0\0")
+            if entry.startswith("worktree ")}
