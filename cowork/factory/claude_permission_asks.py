@@ -13,11 +13,11 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from threading import Event, Lock
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, NamedTuple
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from pydantic import JsonValue
+from pydantic import JsonValue, TypeAdapter, ValidationError
 from sqlalchemy import or_
 from sqlmodel import Session, col, select
 
@@ -40,21 +40,23 @@ from cowork.factory.claude_permission_grants import permission_grant
 from cowork.factory.claude_transcript import (
     TranscriptCalls, TranscriptUnreadable, read_transcript_calls, subagent_transcript, transcript_conversation,
 )
-from cowork.factory.contract import CLAUDE_CODE_INBOX_ANSWERS_VERSION, DIALOG_PROMPT_GRACE_SECONDS
+from cowork.factory.contract import CLAUDE_CODE_INBOX_ANSWERS_VERSION, DIALOG_PROMPT_GRACE_SECONDS, PermissionModeFlag
 from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL, ask_summary, hook_draft_pr, hook_refusal
 from cowork.factory.draft_prs import hook_decision as draft_pr_hook_decision
-from cowork.factory.go_records import go_asked_first, launch_go
+from cowork.factory.go_records import GoPick, launch_go, recorded_pick
 from cowork.factory.hook_inputs import (
     ClaudeHook, Elicitation, Interrupt, Notification, PermissionRequest, PostToolUse, PostToolUseFailure,
     SessionEnd, Stop, StopFailure, SubagentStop, ToolHook, UserPromptSubmit, tool_key,
 )
-from cowork.factory.models import AskRow, ClaudeHookReceipt, FactoryEventRow, FactoryHostedTab, FactoryWorkItemRow
+from cowork.factory.models import AskRow, ClaudeHookReceipt, FactoryEventRow, FactoryHostedTab
 from cowork.factory.linear_permission_hooks import LINEAR_HOOK_TOOLS, LinearHookWait, shows_linear_prompt
 from cowork.factory.notifier import notifier_for
 from cowork.factory.plan_estimates import plan_estimate_text
 from cowork.factory.plan_picks import plan_go_held
 from cowork.factory.work_item_contracts import WRITERS, FlowAgent
+from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
 from cowork.factory.worktree_edit_rules import NO_EDIT_RULES, WorktreeEditRules, worktree_edit_rules, writer_worktrees
+from cowork.factory.write_path import read_transaction
 
 if TYPE_CHECKING:
     from sqlmodel.sql.expression import SelectOfScalar
@@ -76,6 +78,7 @@ _ELICITATION_ORIGINS = {"Elicitation", *_ELICITATION_NOTICES}
 # Claude Code's idle reminder, which it sends only while no dialog is on screen.
 _IDLE_NOTICE = "idle_prompt"
 _PROMPT_GRACE = timedelta(seconds=DIALOG_PROMPT_GRACE_SECONDS)
+_PERMISSION_FLAG = TypeAdapter(PermissionModeFlag)
 
 
 class ClaudePermissions:
@@ -270,46 +273,98 @@ class QuestionWait(HookWait):
         return question_decision(tool_input=self.tool_input, answer=answer)
 
 
-class PlanWait(HookWait):
-    """An ExitPlanMode dialog: Approve plan ends plan mode in ``go_mode`` and, from the user, adds ``edit_rules``.
-    Keep planning denies with the person's input."""
+class PlanApproval(NamedTuple):
+    """What Approve plan sends an agent (``plan_approval``)."""
 
-    def __init__(self, broker: AskBroker, ask_id: str, tool_input: dict[str, JsonValue], go_mode: GoMode,
-                 edit_rules: WorktreeEditRules, observer: ClaudePermissions, key: tuple[int, str]):
+    #: The mode the agent goes on in (``go_mode``).
+    go_mode: GoMode
+    #: The worktree rules the user's approval adds (``approval_edit_rules``).
+    edit_rules: WorktreeEditRules
+    #: Whether the agent's go picked auto mode and the approval sends it on in another mode (``_left_auto``).
+    left_auto: bool
+
+
+class PlanWait(HookWait):
+    """An ExitPlanMode dialog: Approve plan ends plan mode in ``plan_approval``'s mode and, from the user, adds its
+    rules. Keep planning denies with the person's input.
+
+    The mode and the rules are read once per answer, as the answer arrives, so a switch of the work item's Mode
+    while the card is open reaches the approval. The broker asks ``records_plan_approval`` inside the answer's
+    write and then delivers the same answer, and both use that one read."""
+
+    def __init__(self, broker: AskBroker, ask_id: str, tool_input: dict[str, JsonValue], observer: ClaudePermissions,
+                 key: tuple[int, str], *, session_id: str, flow_agent: FlowAgent, from_subagent: bool):
         super().__init__(broker, ask_id, observer, key)
         self.tool_input = tool_input
-        self.go_mode = go_mode
-        self.edit_rules = edit_rules
+        self.session_id = session_id
+        self.flow_agent = flow_agent
+        self.from_subagent = from_subagent
+        #: The answer the last read served, and what it read.
+        self._read: tuple[PlanAnswer, PlanApproval] | None = None
 
-    def grants_worktree_edits(self, *, answer: WindowAnswer) -> bool:
-        return (isinstance(answer, PlanAnswer) and answer.decision == "plan_accepted" and not answer.by_auto
-                and bool(self.edit_rules.allow))
+    def _approval(self, answer: PlanAnswer) -> PlanApproval:
+        if self._read is None or self._read[0] is not answer:
+            with read_transaction(db_uri=self.observer.db_uri) as db:
+                read = plan_approval(db=db, session_id=self.session_id, flow_agent=self.flow_agent,
+                                     from_subagent=self.from_subagent)
+            self._read = (answer, read)
+        return self._read[1]
+
+    def records_plan_approval(self, *, answer: WindowAnswer) -> bool:
+        """The user's approval that adds the writer's worktree rules, or that sends an agent whose go picked auto
+        mode on in another mode, which a relaunch keeps (``relaunch``). Auto's approval grants nothing, so it records
+        nothing."""
+        if not (isinstance(answer, PlanAnswer) and answer.decision == "plan_accepted" and not answer.by_auto):
+            return False
+        approval = self._approval(answer)
+        return bool(approval.edit_rules.allow) or approval.left_auto
 
     def _decide(self, answer: WindowAnswer) -> HookAnswer:
         if not isinstance(answer, PlanAnswer):
             raise HoldLost
-        return plan_decision(tool_input=self.tool_input, answer=answer, go_mode=self.go_mode, edit_rules=self.edit_rules)
+        approval = self._approval(answer)
+        return plan_decision(tool_input=self.tool_input, answer=answer, go_mode=approval.go_mode,
+                             edit_rules=approval.edit_rules)
 
 
-def _started(tab: FactoryHostedTab | None) -> str | None:
-    """The flag the go passed, or with none the user's own setting, as the agent's first hook reported it."""
-    return (tab.permission_pick or tab.start_permission_mode) if tab is not None else None
+def _started(tab: FactoryHostedTab | None) -> PermissionModeFlag | None:
+    """The flag the go passed, or with none the user's own setting, as the agent's first hook reported it. A mode
+    this build doesn't know reads as None."""
+    started = (tab.permission_pick or tab.start_permission_mode) if tab is not None else None
+    if started is None:
+        return None
+    try:
+        return _PERMISSION_FLAG.validate_python(started)
+    except ValidationError:
+        return None
+
+
+def _launch_pick(*, db: Session, session_id: str) -> GoPick | None:
+    """The pick of the go that launched the session, which every relaunch of it keeps (``go_records.launch_go``)."""
+    return recorded_pick(go=launch_go(session=db, session_id=session_id))
 
 
 def _keeps_auto(*, db: Session, tab: FactoryHostedTab | None) -> bool:
     """Whether Approve plan sends the agent back to auto mode: it started there, as its first hook reported, and its
-    work item isn't in Manual now, from the switch on its page. A settings file that turns auto mode off starts an
-    agent the go picked ``auto`` for in ``default``, and its first hook reports that, so it doesn't keep auto."""
+    work item holds Auto as the answer arrives, after any switch on its page, or it has no work item. A settings
+    file that turns auto mode off starts an agent the go picked ``auto`` for in ``default``, and its first hook
+    reports that, so it doesn't keep auto."""
     if tab is None or _started(tab) != "auto" or tab.start_permission_mode not in (None, "auto"):
         return False
-    item = db.get(FactoryWorkItemRow, tab.work_item_id) if tab.work_item_id else None
-    return item is None or item.mode != "manual"
+    if tab.work_item_id is None:
+        return True
+    try:
+        item = get_work_item_in_transaction(session=db, owner_user_id=tab.user_id, work_item_id=tab.work_item_id)
+    except WorkItemNotFound:
+        return True
+    return item.mode == "auto"
 
 
-def _left_auto(*, db: Session, tab: FactoryHostedTab | None) -> bool:
-    """Whether the go picked auto mode for the agent and its approval doesn't keep it there: its work item is in
-    Manual now, or auto mode never turned on. It goes on as a Manual agent does."""
-    return _started(tab) == "auto" and not _keeps_auto(db=db, tab=tab)
+def _left_auto(*, db: Session, tab: FactoryHostedTab, pick: GoPick) -> bool:
+    """Whether the go picked auto mode for the agent and Approve plan doesn't keep it there (``_keeps_auto``): its
+    work item is in Manual as the answer arrives, auto mode never turned on, or a relaunch after such an approval
+    started the agent in ``default`` (``relaunch``). It goes on as a Manual agent does."""
+    return pick.permission_mode == "auto" and not _keeps_auto(db=db, tab=tab)
 
 
 def go_mode(*, db: Session, session_id: str, flow_agent: FlowAgent) -> GoMode:
@@ -338,10 +393,29 @@ def approval_edit_rules(*, db: Session, session_id: str, flow_agent: FlowAgent) 
     picked Ask in the Inbox, as Manual's does, or when its go picked auto mode and the approval doesn't keep it there
     (``_left_auto``), so it goes on as a Manual writer does. Any other agent gets none and keeps asking for each edit as before."""
     tab = db.get(FactoryHostedTab, session_id)
-    if (flow_agent not in WRITERS or tab is None or tab.harness != "claude_code"
-            or not (go_asked_first(go=launch_go(session=db, session_id=session_id)) or _left_auto(db=db, tab=tab))):
+    if flow_agent not in WRITERS or tab is None or tab.harness != "claude_code":
+        return NO_EDIT_RULES
+    pick = _launch_pick(db=db, session_id=session_id)
+    if pick is None or not (pick.ask_first or _left_auto(db=db, tab=tab, pick=pick)):
         return NO_EDIT_RULES
     return worktree_edit_rules(folders=writer_worktrees(tab=tab))
+
+
+def plan_approval(*, db: Session, session_id: str, flow_agent: FlowAgent, from_subagent: bool) -> PlanApproval:
+    """What Approve plan sends the agent as the answer arrives: the mode it goes on in (``go_mode``), the worktree
+    rules the user's approval adds (``approval_edit_rules``), and whether the go picked auto mode and the approval
+    sends the agent on in another mode (``_left_auto``). A subagent's plan grants no rule, since the rules would
+    reach the whole session; its approval still sets the session's mode. The approval's record on the tab, which a
+    relaunch reads (``relaunch``), comes from the same read (``PlanWait``)."""
+    tab = db.get(FactoryHostedTab, session_id)
+    pick = _launch_pick(db=db, session_id=session_id)
+    return PlanApproval(
+        go_mode=go_mode(db=db, session_id=session_id, flow_agent=flow_agent),
+        edit_rules=NO_EDIT_RULES if from_subagent else approval_edit_rules(
+            db=db, session_id=session_id, flow_agent=flow_agent,
+        ),
+        left_auto=tab is not None and pick is not None and _left_auto(db=db, tab=tab, pick=pick),
+    )
 
 
 def id_digest(value: str | None) -> str | None:
@@ -1073,12 +1147,8 @@ def _observe_hook(
         elif kind == "question":
             hold = QuestionWait(broker, ask.ask_id, payload.tool_input, observer, key)
         elif kind == "plan_review":
-            mode = go_mode(db=db, session_id=session_id, flow_agent=scope.flow_agent)
-            # A subagent's plan grants nothing: the rules would reach the whole session.
-            rules = NO_EDIT_RULES if payload.agent_id is not None else approval_edit_rules(
-                db=db, session_id=session_id, flow_agent=scope.flow_agent,
-            )
-            hold = PlanWait(broker, ask.ask_id, payload.tool_input, mode, rules, observer, key)
+            hold = PlanWait(broker, ask.ask_id, payload.tool_input, observer, key, session_id=session_id,
+                            flow_agent=scope.flow_agent, from_subagent=payload.agent_id is not None)
     mark = HookMatch(
         launch=scope.launch_seq, conversation=id_digest(payload.session_id), prompt=id_digest(payload.prompt_id),
         form=id_digest(getattr(payload, "elicitation_id", None)),

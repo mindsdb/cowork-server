@@ -887,6 +887,77 @@ def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow
         ])
 
 
+def add_branch_folder(*, db_uri: str, owner: str, session_id: str, work_item_id: str, resource_id: str) -> wt.AddedFolder:
+    """Give a running writer the work item's branch's folder in a repository that its ``repository_add`` added to the
+    work item, beside the folders its go gave it, and hold it as it holds those: a lease under the same opening, after
+    theirs. The writer's restore then brings it back, ``pr_create_draft`` pushes from it, and the writer's release
+    hands it on with the others. The branch must already be made in that repository
+    (``work_item_branch.create_repository_branches``). A Build part works only in its part's repositories, so it gets
+    none. The folder gets its ``.worktreeinclude`` copy and setup at the next prepare that takes it, since both run
+    in desktop main's environment."""
+    with wt.session_worktree_lock(session_id), ExitStack() as preparation:
+        with branch_operation_lock(db_uri=db_uri, work_item_id=work_item_id):
+            with read_transaction(db_uri=db_uri) as session:
+                item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=work_item_id)
+                leases = branch_leases(session=session, session_id=session_id)
+                if not leases or not _authorized(session=session, session_id=session_id, leases=leases):
+                    raise WorktreeHeld("worktree_not_acquired")
+                branch = item.branch
+                if not branch or any(entry.tree.work_item_id != item.id or entry.tree.branch != branch
+                                     for entry in leases):
+                    raise wt.WorktreeRefused(
+                        "checkout_failed", "Only a writer on the work item's own branch gets a folder in another repository",
+                    )
+                repository = next((repo for repo in item.repositories if repo.resource_id == resource_id), None)
+                if repository is None or repository.branch_created_at is None:
+                    raise wt.WorktreeRefused("base_branch_missing", "The work item's branch isn't made in this repository")
+                if _trees(session=session, item=item, branch=branch, repos=[repository]):
+                    raise wt.WorktreeRefused("checkout_failed", "The work item's branch already has a folder in this repository")
+                project = wt._project(session, project_id=item.project_id)
+                opening = leases[0].lease
+                session.expunge_all()
+            resource = wt._repositories(project.code).get(resource_id)
+            if resource is None:
+                raise wt.WorktreeRefused("checkout_failed", "The work item's repository is no longer in the Project")
+            root = preparation.enter_context(wt.folder_at_start(db_uri=db_uri, owner=owner, project_id=item.project_id))
+            manager = wt._manager(root)
+            checkout = _checkout(manager=manager, db_uri=db_uri, item=item, repository=repository, resource=resource,
+                                 branch=branch, part=False, position=item.repositories.index(repository))
+            try:
+                with write_transaction(db_uri=db_uri) as session:
+                    current = branch_leases(session=session, session_id=session_id)
+                    if ([entry.lease.worktree_id for entry in current] != [entry.lease.worktree_id for entry in leases]
+                            or not _authorized(session=session, session_id=session_id, leases=current)):
+                        raise WorktreeHeld("worktree_not_acquired")
+                    row = checkout.row
+                    session.add(row)
+                    session.flush()
+                    session.add(FactoryBranchWorktree(worktree_id=row.id, work_item_id=item.id, resource_id=resource.id,
+                                                     branch=branch, holder_session_id=session_id))
+                    session.flush()
+                    now = datetime.now(UTC)
+                    confirmed = all(entry.lease.confirmed for entry in current)
+                    session.add(FactoryBranchLease(
+                        session_id=session_id, worktree_id=row.id, position=max(entry.lease.position for entry in current) + 1,
+                        ask_id=opening.ask_id, opened_seq=opening.opened_seq, acquired_at=now, confirmed=confirmed,
+                    ))
+                    if confirmed:
+                        # An unconfirmed lease gets its record when the launch confirms them all (``confirm``).
+                        confirm_session_worktrees(
+                            session=session, owner_user_id=owner, session_id=session_id, project_id=item.project_id,
+                            work_item_id=item.id,
+                            assignments=[ConfirmedWorktree(repo=repository.repo, branch=branch, confirmed_at=now)],
+                        )
+            except BaseException:
+                _compensate(made=[checkout])
+                raise
+        notifier_for(db_uri=db_uri).publish()
+    return wt.AddedFolder(ref=branch, worktree=wt.WorktreeEntry(
+        worktree_id=row.public_id, path=row.path, resource_id=resource.id, commit=row.commit,
+        source_dirty=checkout.source_dirty, reused=False,
+    ))
+
+
 def release_in_transaction(*, session: Session, session_id: str, owner: str,
                            unconfirmed_opening: tuple[str, int] | None = None) -> bool:
     leases = branch_leases(session=session, session_id=session_id)

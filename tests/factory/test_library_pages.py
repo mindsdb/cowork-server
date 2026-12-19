@@ -230,6 +230,25 @@ def test_matching_with_and_without_work_items_keeps_projects_and_writers_separat
         get_page(**query, page_id=root.page_id, project_id="other")
 
 
+def test_the_folder_tree_and_path_reads_of_a_store_project(factory_home, store):
+    """A project that keeps its pages in the store's Library folder holds no
+    page of the list's folder group, so ``folder_tree`` leaves its list as it
+    is, and ``path`` finds a page by its path under that folder's rule,
+    which folds case."""
+    report = write_page(**store)
+    other = write_page(**{**store, "title": "Another report", "work_item_id": None})
+    query = {"db_uri": factory_home.db_uri, "owner_user_id": OWNER, "project_id": PROJECT}
+    listed = list_pages(**query)
+    assert {page.page_id for page in listed} == {report.page_id, other.page_id}
+    assert list_pages(**query, folder_tree=True) == listed
+    path = _detail(home=factory_home, page_id=report.page_id).path
+    assert [page.page_id for page in list_pages(**query, path=path)] == [report.page_id]
+    assert [page.page_id for page in list_pages(**query, path=path.upper(), folder_tree=True)] == [report.page_id]
+    assert list_pages(**query, path=f"{path}.md") == []
+    with pytest.raises(LibraryError, match="project_required"):
+        list_pages(db_uri=factory_home.db_uri, owner_user_id=OWNER, path=path)
+
+
 @pytest.mark.parametrize("change,code", [
     ({"session_id": "peer", "base_version": 1}, "not_your_page"),
     ({"kind": "context", "base_version": 1}, "not_your_page"),

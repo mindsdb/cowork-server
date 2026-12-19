@@ -156,7 +156,9 @@ class SavedPrompt(WorkItemFields):
 #: A to-do is the person's own note of work: a Draft no agent works on until Start makes it a work item.
 ItemType = Literal["work_item", "todo"]
 #: A work item's mode: Manual waits on the person for every ask, and Auto answers what it may
-#: (``cowork.factory.auto_mode``).
+#: (``cowork.factory.auto_mode``). It also sets the permission mode each Claude Code agent of the work item starts
+#: in: Manual starts it in Claude Code's ``default`` mode, and Auto in its ``auto`` mode on a model that runs it
+#: (``first_start.claude_permission``).
 WorkItemMode = Literal["manual", "auto"]
 
 
@@ -209,6 +211,9 @@ class WorkItem(WorkItemFields):
 Depth = Literal["lean", "thorough"]
 #: The most characters a suggestion's reason keeps, one sentence.
 SUGGESTION_REASON_MAX_CHARS = 300
+#: What the coordinator read to pick a work item's repositories: the ticket, the user's Start text or the project's
+#: Context. Mirrored in cowork's src/shared/factory-contract.ts as REPOSITORIES_FROM.
+RepositoriesFrom = Literal["ticket", "start_text", "context"]
 
 
 class CoordinatorSuggestion(WorkItemFields):
@@ -225,6 +230,12 @@ class CoordinatorSuggestion(WorkItemFields):
     reason: str
     #: The coordinator's name, as Agents shows it, such as ``coord-auth``.
     coordinator_name: str
+    #: The resource ids of the repositories the coordinator picked, in its order; None where it picked none. The
+    #: sidecar sets them as the work item's repositories while the user hasn't changed them
+    #: (``coordinator_suggestions.store_suggestion``).
+    repositories: list[str] | None = None
+    #: What the pick came from; None with no pick.
+    repositories_from: RepositoriesFrom | None = None
     stored_at: AwareDatetime
 
 
@@ -383,7 +394,10 @@ class WorkItemPatch(WorkItemFields):
     priority: Priority | None = None
     due: CalendarDate | None = None
     #: The switch on the work item's page: Manual or Auto from the agent's next ask on. Auto answers only an ask
-    #: that opens after the switch (``cowork.factory.auto_mode``).
+    #: that opens after the switch (``cowork.factory.auto_mode``). Each later Claude Code agent starts in the
+    #: permission mode the new mode sets at its go (``first_start.claude_permission``). A running one that started in
+    #: auto mode goes on in ``default`` at its plan's approval once the work item is in Manual
+    #: (``claude_permission_asks.go_mode``).
     mode: WorkItemMode | None = None
 
     @field_validator("title", "repositories", "priority", "mode", mode="before")

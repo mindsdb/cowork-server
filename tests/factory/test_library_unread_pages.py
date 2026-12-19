@@ -6,6 +6,7 @@ import os
 import sqlite3
 import sys
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -16,12 +17,13 @@ from sqlmodel import select
 
 from cowork.factory import library, library_actions, library_folder, library_purge, library_watcher, lineage
 from cowork.factory.connection_rules import migration_engine
-from cowork.factory.contract import FACTORY_LIBRARY_PAGES_PATH
+from cowork.factory.contract import FACTORY_LIBRARY_PAGES_PATH, LIBRARY_MAX_BODY_BYTES
 from cowork.factory.library import LibraryError
 from cowork.factory.library_action_contracts import LibraryActionPage, LibraryActionRequest
 from cowork.factory.models import LibraryPageRow
 from cowork.factory.watch_inventory import FileStamp
 from cowork.factory.write_path import read_transaction
+from tests.factory.test_library_file_state import WINDOW
 from tests.factory.test_library_own_folder_files import _edit, _own_folder
 from tests.factory.test_library_project_folder import OWNER, _put
 from tests.factory.test_library_watcher import _configured
@@ -139,8 +141,8 @@ def test_an_edit_while_the_first_read_reads_keeps_the_bytes_read_and_no_stamp(
     file = notes / "plan.md"
     page_snapshot = library._page_snapshot
 
-    def edited_during_the_read(*, location):
-        snapshot = page_snapshot(location=location)
+    def edited_during_the_read(*, location, **options):
+        snapshot = page_snapshot(location=location, **options)
         file.write_bytes(b"# Plan\n\nWritten while Cowork read the file.\n")
         return snapshot
 
@@ -184,9 +186,9 @@ def test_the_start_check_reads_only_a_file_whose_stamp_changed(
         read.append(name)
         return whole_file(folder=folder, name=name)
 
-    def recorded(*, location):
+    def recorded(*, location, **options):
         read.append(location.name)
-        return page_snapshot(location=location)
+        return page_snapshot(location=location, **options)
 
     monkeypatch.setattr(library_purge, "_whole_file", recorded_whole)
     monkeypatch.setattr(library, "_page_snapshot", recorded)
@@ -429,3 +431,204 @@ def test_the_stamps_rollback_deletes_each_unread_page_and_the_next_upgrade_adds_
     finally:
         engine.dispose()
     assert (notes / "unread.md").read_bytes() == b"# Unread\n"
+
+
+def _sqlite_failure(code: int) -> OperationalError:
+    """An ``OperationalError`` whose SQLite result code is ``code``."""
+    failure = sqlite3.OperationalError("the store refused the write")
+    failure.sqlite_errorcode = code
+    return OperationalError("UPDATE library_pages", {}, failure)
+
+
+def test_a_full_disk_leaves_the_start_checks_stamps_unkept_and_the_start_goes_on(
+    factory_home, factory_work_item_project, notes, monkeypatch, caplog,
+):
+    """The stamps only spare a later check its read, so a write of them that SQLite refuses with SQLITE_FULL logs
+    once and the start still keeps the edit made while the sidecar was down."""
+    db_uri = factory_home.db_uri
+    pages = _list(db_uri=db_uri, project_id=factory_work_item_project, folder=notes, files={
+        "touched.md": b"# Touched\n", "edited.md": b"# Edited\n",
+    })
+    for page_id in pages.values():
+        assert library.get_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id).version == 1
+    os.utime(notes / "touched.md", ns=(10**18, 10**18))
+    _edit(file=notes / "edited.md", body=b"# Edited\n\nWhile the sidecar was down.\n")
+
+    def full(*, session, checks):
+        raise _sqlite_failure(sqlite3.SQLITE_FULL)
+
+    monkeypatch.setattr(library, "_keep_start_stamps", full)
+
+    library.capture_outside_edits(db_uri=db_uri)
+
+    assert _versions(home=factory_home, page_id=pages["edited.md"]) == [(1, "external", None), (2, "external", None)]
+    assert [record.event for record in caplog.records if getattr(record, "event", None) == (
+        "factory_library_start_stamps_unkept"
+    )] == ["factory_library_start_stamps_unkept"]
+
+
+@pytest.mark.parametrize("code", [sqlite3.SQLITE_BUSY, sqlite3.SQLITE_FULL, sqlite3.SQLITE_READONLY, sqlite3.SQLITE_IOERR])
+def test_a_stamp_the_store_refuses_to_keep_never_fails_the_read(
+    factory_home, factory_work_item_project, notes, monkeypatch, caplog, code,
+):
+    """A touched file that still holds the head is read, and its stamp is kept in a write of its own; any SQLite
+    error in that write is logged, and the read answers the head."""
+    db_uri = factory_home.db_uri
+    page_id = _list(db_uri=db_uri, project_id=factory_work_item_project, folder=notes, files={
+        "plan.md": b"# Plan\n",
+    })["plan.md"]
+    assert library.get_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id).version == 1
+    os.utime(notes / "plan.md", ns=(10**18, 10**18))
+
+    def refused(*, session, page, stamp):
+        raise _sqlite_failure(code)
+
+    monkeypatch.setattr(library, "_proven_stamp", refused)
+
+    assert library.get_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id).body_markdown == "# Plan\n"
+    assert any(getattr(record, "event", None) == "factory_library_stamp_unkept" for record in caplog.records)
+    assert library.stored_file_stamp(page=_page(db_uri=db_uri, page_id=page_id)) != _stamp(notes / "plan.md")
+
+
+def test_a_stamp_from_a_coarse_time_volume_proves_nothing_within_its_step(
+    factory_home, factory_work_item_project, notes,
+):
+    """A modification time on a whole 10 ms step, as FAT, HFS+ and exFAT keep them, within 2 s of now may hide a
+    same-size edit, so its stamp isn't kept and the next check reads the file again. An older one, or a fine time,
+    is kept."""
+    db_uri = factory_home.db_uri
+    file = notes / "plan.md"
+    page_id = _list(db_uri=db_uri, project_id=factory_work_item_project, folder=notes, files={
+        "plan.md": b"# Plan\n",
+    })["plan.md"]
+    assert library.get_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id).version == 1
+    now = time.time_ns()
+    step = now - now % 10_000_000
+
+    os.utime(file, ns=(step, step))
+    assert library.check_page_file(db_uri=db_uri, page_id=page_id) == "unchanged"
+    assert library.stored_file_stamp(page=_page(db_uri=db_uri, page_id=page_id)) != _stamp(file)
+
+    os.utime(file, ns=(step - 10**10, step - 10**10))
+    assert library.check_page_file(db_uri=db_uri, page_id=page_id) == "unchanged"
+    assert library.stored_file_stamp(page=_page(db_uri=db_uri, page_id=page_id)) == _stamp(file)
+
+    os.utime(file, ns=(step - 1_234_567, step - 1_234_567))
+    assert library.check_page_file(db_uri=db_uri, page_id=page_id) == "unchanged"
+    assert library.stored_file_stamp(page=_page(db_uri=db_uri, page_id=page_id)) == _stamp(file)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="folder descriptors on POSIX")
+def test_the_first_read_reads_the_file_its_stamps_describe_when_a_folder_on_the_way_is_swapped(
+    factory_home, factory_work_item_project, notes, monkeypatch,
+):
+    """The read and both its stamps go through one open of the page's folder. A folder swapped in on the way after
+    that open holds another file by the page's name, and the page keeps the first file's bytes and stamp."""
+    db_uri = factory_home.db_uri
+    page_id = _list(db_uri=db_uri, project_id=factory_work_item_project, folder=notes, files={
+        "plan.md": b"# Plan\n",
+    })["plan.md"]
+    moved = notes.with_name("notes-moved")
+    stamped_snapshot, stamp = library._stamped_snapshot, library.child_stamp
+    reading: list[bool] = []
+
+    def read(*, location):
+        reading.append(True)
+        return stamped_snapshot(location=location)
+
+    def swapped_after_the_open(*, folder, name):
+        if reading and not moved.exists():
+            notes.rename(moved)
+            notes.mkdir()
+            (notes / "plan.md").write_bytes(b"# Other\n")
+        return stamp(folder=folder, name=name)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(library, "_stamped_snapshot", read)
+        patch.setattr(library, "child_stamp", swapped_after_the_open)
+        assert library.get_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id).body_markdown == "# Plan\n"
+    assert moved.exists()
+    assert library.stored_file_stamp(page=_page(db_uri=db_uri, page_id=page_id)) == _stamp(moved / "plan.md")
+
+
+def test_the_watcher_keeps_no_new_stamp_on_a_page_its_first_read_opened_meanwhile(
+    factory_home, factory_work_item_project, notes, monkeypatch,
+):
+    """The watcher stamps an unread page with no read. A first read that lands between its stamp and its write
+    makes the page version 1 with the stamp it proved, and the watcher's newer stamp would hide the later edit."""
+    db_uri = factory_home.db_uri
+    file = notes / "plan.md"
+    page_id = _list(db_uri=db_uri, project_id=factory_work_item_project, folder=notes, files={
+        "plan.md": b"# Plan\n",
+    })["plan.md"]
+    listed = library.stored_file_stamp(page=_page(db_uri=db_uri, page_id=page_id))
+    page_file_stamp = library._page_file_stamp
+    first_read: list[FileStamp] = []
+
+    def opened_then_edited(*, location):
+        if first_read:
+            return page_file_stamp(location=location)
+        first_read.append(_stamp(file))
+        assert library.get_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id).version == 1
+        _edit(file=file, body=b"# Plan\n\nEdited after the first read.\n")
+        return page_file_stamp(location=location)
+
+    with read_transaction(db_uri=db_uri) as session:
+        location = library._location(session=session, page=session.get(LibraryPageRow, page_id))
+    monkeypatch.setattr(library, "_page_file_stamp", opened_then_edited)
+
+    library._follow_unread_file(db_uri=db_uri, page_id=page_id, location=location, stored=listed)
+
+    assert _versions(home=factory_home, page_id=page_id) == [(1, "external", None)]
+    assert library.stored_file_stamp(page=_page(db_uri=db_uri, page_id=page_id)) == first_read[0]
+
+
+def test_the_start_check_keeps_no_stamp_on_a_page_whose_head_moved_after_its_read(
+    factory_home, factory_work_item_project, notes, monkeypatch,
+):
+    """The start check reads with no lock, so a save between its read and its write gives the page a head the
+    stamp never proved; the write leaves that page's stamp alone."""
+    db_uri = factory_home.db_uri
+    page_id = _list(db_uri=db_uri, project_id=factory_work_item_project, folder=notes, files={
+        "plan.md": b"# Plan\n",
+    })["plan.md"]
+    assert library.get_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id).version == 1
+    os.utime(notes / "plan.md", ns=(10**18, 10**18))
+    start_checks = library._start_checks
+    checked: list[FileStamp | None] = []
+
+    def saved_meanwhile(*, folder, heads):
+        checks = start_checks(folder=folder, heads=heads)
+        checked.extend(check.stamp for check in checks if check.head.page_id == page_id)
+        library.save_page_version(
+            db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, base_version=1, markdown="# Plan\n\nMine.\n",
+            summary=None, save_id=str(uuid4()),
+        )
+        return checks
+
+    monkeypatch.setattr(library, "_start_checks", saved_meanwhile)
+
+    library.capture_outside_edits(db_uri=db_uri)
+
+    assert checked and checked[0] is not None
+    assert _page(db_uri=db_uri, page_id=page_id).head_version == 2
+    assert library.stored_file_stamp(page=_page(db_uri=db_uri, page_id=page_id)) != checked[0]
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_restore_file_of_an_unread_page_answers_the_refusals_details(
+    factory_home, factory_work_item_project, notes, library_api,
+):
+    """A file over the size limit names the limit, as the first read's refusal does."""
+    page_id = _list(db_uri=factory_home.db_uri, project_id=factory_work_item_project, folder=notes, files={
+        "plan.md": b"# Plan\n",
+    })["plan.md"]
+    (notes / "plan.md").write_bytes(b"#" * (LIBRARY_MAX_BODY_BYTES + 1))
+
+    refused = library_api.post(
+        f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}/file", headers=WINDOW, json={"confirmed": True},
+    )
+
+    assert (refused.status_code, refused.json()) == (409, {"detail": {
+        "error": "page_file_too_large", "max_bytes": LIBRARY_MAX_BODY_BYTES,
+    }})

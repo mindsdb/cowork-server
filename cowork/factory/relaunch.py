@@ -89,13 +89,14 @@ from cowork.factory.contract import (
 from cowork.factory.coordinator import coordinator_project
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import SessionLaunching, SessionLaunchingData
-from cowork.factory.go_records import go_asked_first, launch_go
+from cowork.factory.go_records import go_asked_first, launch_go, recorded_pick
 from cowork.factory.launch_frame import launch_part_label
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
 from cowork.factory.repository_memory import work_item_repository_tiers
 from cowork.factory.launches import (
     GoRefused, TeamSourcesUnreadable, check_skill_delivery, hosted_prompt_memory, hosted_skill_names, hosted_skill_runtime,
-    launch_read_folders, reinstall_mcp_shim_if_missing, relaunch_plugin_skills, skill_refusal_headers, unique_launch_name,
+    launch_read_folders, part_takes_worktree_rules, reinstall_mcp_shim_if_missing, relaunch_plugin_skills,
+    skill_refusal_headers, unique_launch_name,
 )
 from cowork.factory.library import AfterResponse, create_project_pages_in_transaction, publish_new_pages_after
 from cowork.factory.kept_asks import (
@@ -558,6 +559,7 @@ def _relaunch_in_transaction(
     # keeps a Codex tab's flags and a Claude Code tab's settings.
     go = launch_go(session=session, session_id=session_id)
     ask_first = go_asked_first(go=go)
+    go_pick = recorded_pick(go=go)
     if not codex:
         go = None
     start_line = None
@@ -575,16 +577,21 @@ def _relaunch_in_transaction(
     plan_approved = False
     claude_plan_check = False
     part_label = None if codex else launch_part_label(session=session, session_id=session_id)
-    if (ask_first and request.intent in ("restore", "resume") and not trust_step and tab.harness_session_id
+    if (request.intent in ("restore", "resume") and not trust_step and tab.harness_session_id
             and item is not None and item.flow_step == started.flow_agent and item.flow_step in handoffs.PLAN_STEPS):
         if part_label is not None:
-            # A Build part never plans: the user's approval of the split plan that started it stands for its own.
-            plan_approved = (handoffs.current_flow_session(session=session, item=item, same_part_as=session_id) == session_id
+            # A Build part never plans: the user's approval of the split plan that started it stands for its own,
+            # under either Mode's pick (``launches.part_takes_worktree_rules``).
+            plan_approved = (go_pick is not None and part_takes_worktree_rules(pick=go_pick)
+                             and handoffs.current_flow_session(
+                                 session=session, item=item, same_part_as=session_id,
+                             ) == session_id
                              and handoffs.split_plan_approved_by_user(session=session, item=item))
         elif handoffs.current_flow_session(session=session, item=item) == session_id:
             if codex:
                 plan = handoffs.latest_writer_plan(session=session, item=item, session_id=session_id)
-                plan_approved = (plan is not None and Handoff.model_validate(plan.handoff).flow_agent == started.flow_agent
+                plan_approved = (ask_first and plan is not None
+                                 and Handoff.model_validate(plan.handoff).flow_agent == started.flow_agent
                                  and handoffs.hosted_plan_approved(session=session, tab=tab, plan=plan))
             else:
                 claude_plan_check = True
@@ -632,7 +639,20 @@ def _relaunch_in_transaction(
                                       reason=RELAUNCH_WITHDRAW_REASON)
         keep_relaunch_closes_in_transaction(session=session, previous=launch, relaunch_seq=launched.row.seq)
     withdrawn += _withdraw_ended_recovery(session=session, launch=launch)
-    if claude_plan_check:
+    left_auto = False
+    if not codex:
+        # Under a go that picked auto mode, the tab records the user's approval of a plan only when it sent the agent
+        # on in another mode (``claude_permission_asks.PlanWait.records_plan_approval``), and keeps the record across
+        # restores and resumes alone (``hosted_tabs._record_spawned``). A newer plan the agent opened in that process
+        # leaves it in that mode. So the agent comes back as a Manual agent does: in ``default``, with Ask in the
+        # Inbox, and a writer with its rules while that plan is the newest. Desktop main registers the pick this
+        # answer sends, so a pick of ``default`` under such a go marks an earlier relaunch that sent the agent on that
+        # way, and every later one keeps it.
+        left_auto = go_pick is not None and go_pick.permission_mode == "auto" and (
+            tab.approved_plan_seq is not None or tab.permission_pick == "default"
+        )
+        ask_first = ask_first or left_auto
+    if claude_plan_check and ask_first:
         # Read after this relaunch's withdrawals: an approval whose PostToolUse never confirmed it before the process
         # ended is withdrawn with the plan, so it grants nothing, while a held approval the relaunch carries out stays.
         plan_approved = _claude_plan_approved(session=session, tab=tab)
@@ -729,7 +749,7 @@ def _relaunch_in_transaction(
             resume_model=_known(adapter=_MODEL_ID, value=_model_picked_since_turn(
                 session=session, session_id=session_id, harness_session_id=tab.harness_session_id, model=pick.model,
             )),
-            permission_pick=_known(adapter=_PERMISSION_FLAG, value=tab.permission_pick),
+            permission_pick="default" if left_auto else _known(adapter=_PERMISSION_FLAG, value=tab.permission_pick),
             ask_first=ask_first, plan_approved=plan_approved,
             permission_mode=_known(adapter=_PERMISSION_FLAG, value=tab.permission_mode),
             # The conversation this start resumes, as the plan ask's mark names its own.
@@ -746,7 +766,7 @@ def _relaunch_in_transaction(
 
 def _claude_plan_approved(*, session: Session, tab: FactoryHostedTab) -> bool:
     """Whether a Claude Code writer's relaunch keeps the worktree edit rules the user's approval of its plan added.
-    The broker records that approval on the tab (``AskHold.grants_worktree_edits``) as it records an approved Codex
+    The broker records that approval on the tab (``AskHold.records_plan_approval``) as it records an approved Codex
     plan. The record must name the newest plan the agent itself opened, in the conversation the tab runs now, and
     the tab has only been restored or resumed since."""
     if tab.approved_plan_seq is None or not tab.harness_session_id:

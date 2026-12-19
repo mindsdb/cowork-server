@@ -125,9 +125,10 @@ class AskHold(ABC):
     def check(self, *, answer: WindowAnswer) -> None:
         return None
 
-    def grants_worktree_edits(self, *, answer: WindowAnswer) -> bool:
-        """Whether delivering ``answer`` adds the writer's worktree edit rules, which a relaunch of the agent must
-        carry, so the broker records the approval in the answer's transaction."""
+    def records_plan_approval(self, *, answer: WindowAnswer) -> bool:
+        """Whether delivering ``answer`` is an approval of the agent's plan that a relaunch of the agent must carry,
+        so the broker records it on the tab in the answer's transaction: one that adds the writer's worktree edit
+        rules, or one that sends an agent whose go picked auto mode on in another mode."""
         return False
 
     def waiting(self) -> bool:
@@ -380,9 +381,10 @@ def prompt_gone_in_transaction(*, session: Session, row: AskRow, at: datetime, s
 
 def held_by_tool_call(*, row: AskRow | OpenAsk) -> bool:
     """Whether the agent's own Cowork tool call holds the ask and waits for its answer: an ``ask_user``
-    question, a draft PR ask that ``pr_create_draft`` opened or took over (``cowork.factory.draft_prs``), or the
-    card of a ticket or an update in Linear (``cowork.factory.linear_writes``)."""
-    return row.source == "mcp" and row.kind in ("question", "reaches_people")
+    question, a draft PR ask that ``pr_create_draft`` opened or took over (``cowork.factory.draft_prs``), the
+    card of a ticket or an update in Linear (``cowork.factory.linear_writes``), or a ``repository_add`` ask
+    (``cowork.factory.repository_asks``)."""
+    return row.source == "mcp" and row.kind in ("question", "reaches_people", "repository_add")
 
 
 def awaits_draft_pr_call(*, row: AskRow) -> bool:
@@ -999,9 +1001,9 @@ class AskBroker:
             raise _in_chat()
         mcp_question = row.source == "mcp" and row.kind == "question"
         # A draft PR ask's allow pushes with the signed-in account's GitHub connection, and a change card's answer
-        # changes the signed-in account's work items.
+        # and a repository ask's allow change the signed-in account's work items.
         if mcp_question or row.kind in {
-            "rule_proposal", "memory_change", "reaches_people", "work_item_change", "kept_ask",
+            "rule_proposal", "memory_change", "reaches_people", "work_item_change", "kept_ask", "repository_add",
         }:
             if owner_for_mcp is None:
                 raise AskError(status_code=401, body={"detail": "signed_in_account_required"})
@@ -1080,8 +1082,9 @@ class AskBroker:
             hold_plan_go_in_transaction(
                 session=session, row=row, restart=validated.body.restart, note=validated.body.note,
             )
-        if hold is not None and row.session_id is not None and hold.grants_worktree_edits(answer=validated.body):
-            # The record a relaunch reads (relaunch.claude_plan_approved), as an approved Codex plan's.
+        if hold is not None and row.session_id is not None and hold.records_plan_approval(answer=validated.body):
+            # The record a relaunch reads (relaunch._claude_plan_approved and the mode it restores the agent in), as
+            # an approved Codex plan's.
             tab = session.get(FactoryHostedTab, row.session_id)
             if tab is not None:
                 tab.approved_plan_seq = row.opened_seq

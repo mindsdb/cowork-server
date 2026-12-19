@@ -3067,8 +3067,8 @@ def test_a_file_dated_past_year_9999_lists_at_the_latest_time_and_the_rest_of_th
         info = lstat(pinned, name)
         return _far_future(info) if name == "future.md" else info
 
-    def far_future_read(*, location):
-        snapshot = page_snapshot(location=location)
+    def far_future_read(*, location, **options):
+        snapshot = page_snapshot(location=location, **options)
         return snapshot._replace(modified_ns=FAR_FUTURE_NS) if location.name == "future.md" else snapshot
 
     monkeypatch.setattr(library_folder, "dir_lstat", far_future_lstat)

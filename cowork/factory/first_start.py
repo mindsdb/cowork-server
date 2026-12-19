@@ -41,7 +41,8 @@ class FactoryStartPick(BaseModel):
     launch_mode: LaunchMode | None = Field(default=None, exclude_if=lambda value: value != "mindshub")
     # Both permission fields are left out at their defaults, so a click from an
     # older window still hashes to its stored digest and reads back unchanged.
-    #: "Ask in the Inbox for this agent".
+    #: "Ask in the Inbox for this agent", which a Codex tab's and the Codex engine's cards offer. A Claude Code
+    #: agent's go ignores it and takes Ask in the Inbox from its work item's Mode (``claude_permission``).
     ask_first: StrictBool = Field(default=False, exclude_if=lambda value: not value)
     #: Codex engine only: the permission mode the next-agent ask showed for the agent (its ``permission``'s
     #: ``engine_mode``). None from a window that showed none.
@@ -271,9 +272,10 @@ def _proposal_on_row(
     )
 
 
-def reopen_for_kind(*, session: Session, item: WorkItem) -> None:
-    """Reopen a work item's first agent's card on its current kind's row. The picks the user made in the Start box
-    stay (``Proposal.own_picks``), and a harness of theirs reads its own row, as the box did."""
+def reopen_for_kind(*, session: Session, item: WorkItem, reason: str = "work_kind_changed") -> None:
+    """Reopen a work item's first agent's card on its current kind's row and repositories. The picks the user made
+    in the Start box stay (``Proposal.own_picks``), and a harness of theirs reads its own row, as the box did.
+    ``reason`` says what changed: the kind, or the repositories (``repositories_changed``)."""
     row = first_start_row(session=session, owner=item.owner_user_id, work_item_id=item.id)
     if row is None or row.state not in ("open", "answered") or row.go_used_at is not None:
         return
@@ -289,4 +291,4 @@ def reopen_for_kind(*, session: Session, item: WorkItem) -> None:
         update_page_id=row.update_page_id,
     )
     row.summary = FIRST_AGENT_LABELS[proposal.flow_agent]
-    reopen_launch_ask(session=session, row=row, reason="work_kind_changed", proposal=proposal)
+    reopen_launch_ask(session=session, row=row, reason=reason, proposal=proposal)

@@ -31,6 +31,7 @@ from cowork.factory.contract import (
     HOSTED_HARNESSES,
     LIBRARY_MAX_BODY_BYTES,
     NO_COORDINATOR,
+    START_MODE_CHANGED,
     ClaudeStartEffort,
     CodexEffort,
     ModelId,
@@ -59,6 +60,7 @@ from cowork.factory.models import AskRow, FactoryEventRow, FactoryLaunchCancella
 from cowork.factory.notifier import notifier_for
 from cowork.factory.pr_fix_start import PrFixRefused, PrFixTarget, check_own_pr
 from cowork.factory.project_modes import remember_mode
+from cowork.factory.schemas import FactoryStartedRows
 from cowork.factory.work_item_contracts import (
     CLOSED_WORK_ITEM_STATES, FLOW_AGENT_LABELS, PR_FIX, FlowAgent, RepositorySelection, SourceLink, WorkItem,
     WorkItemCreate, WorkItemMode, WorkItemPatch, WorkKind,
@@ -130,9 +132,17 @@ class FactoryStartRequest(BaseModel):
     note_base_version: Annotated[int, Field(strict=True, ge=1)] | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
-    #: The mode the Start box's Mode pill picked. None keeps the kind's own mode. Only the window sends it: the
-    #: route takes the window proof, so an agent's call can't turn Auto on.
+    #: The mode the Start box's Mode pill picked, which the project keeps for its next work items
+    #: (``project_modes.remember_mode``). None starts the work item in the mode ``kind_of_work.starting_mode``
+    #: reads: the project's last pick, else its kind's row's, else the person's mode for new work items. Only the
+    #: window sends it: the route takes the window proof, so an agent's call can't turn Auto on.
     mode: WorkItemMode | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The mode the Mode pill showed, sent when the person picked none. When the work item would start in another
+    #: mode (``kind_of_work.starting_mode``), as after a pick in another Start box of the project, the Start
+    #: answers 409 ``START_MODE_CHANGED`` with that mode and writes nothing, so the box shows it before a Start.
+    #: A request that sends ``mode`` starts in ``mode`` and ignores this, and the project keeps only ``mode``.
+    #: Left out when None, so a retry from an older window still hashes to its stored digest.
+    shown_mode: WorkItemMode | None = Field(default=None, exclude_if=lambda value: value is None)
     #: True while the project's coordinator takes the prepare line the window types after this Start: the Start then
     #: creates the Draft and opens Plan's card with no go, and the user's Start on that card starts it.
     #: False records the click as the go and starts the agent at once. The window decides it from the coordinator's
@@ -192,6 +202,15 @@ class FactoryStartReceipt(BaseModel):
     proposal_ask_id: str
     #: The seq of the create's last event, through which the window writes the open.
     last_seq: int
+
+
+class FactoryStartAnswer(FactoryStartReceipt):
+    """The Start box's receipt with the new work item's row (``FactoryStartedRows``). Mirrored in cowork's
+    src/shared/factory-contract.ts."""
+
+    #: The rows read after the Start committed, or None when that read failed. The Start stands either way, and the
+    #: window then draws the row at its next read of the state.
+    started: FactoryStartedRows | None = None
 
 
 class FactoryCoordinatorStartRequest(BaseModel):
@@ -647,6 +666,10 @@ def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) ->
             mode = starting_mode(
                 session=session, owner=owner, project_id=str(request.project_id), work_kind=request.work_kind,
             )
+            if request.mode is None and request.shown_mode is not None and request.shown_mode != mode:
+                # The pill read the project's mode before a pick in another Start box landed, so this Start would
+                # make a work item in a mode the person never saw.
+                raise AskError(status_code=409, body={"reason": START_MODE_CHANGED, "mode": mode})
             if request.work_item_id is None:
                 item = create_work_item_in_transaction(
                     session=session, owner_user_id=owner, project_id=str(request.project_id), item=draft,
@@ -661,7 +684,7 @@ def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) ->
                     session=session, owner_user_id=owner, work_item_id=item.id, patch=WorkItemPatch(mode=request.mode),
                 )
                 # The project's next work item starts in this pick.
-                remember_mode(session=session, project_id=str(request.project_id), mode=request.mode)
+                remember_mode(session=session, project_id=request.project_id, mode=request.mode)
             row, proposal = _open_start(session=session, item=item, ask_id=ask_id, request=request, digest=digest)
             if not request.waits_for_the_coordinator:
                 _record_click(

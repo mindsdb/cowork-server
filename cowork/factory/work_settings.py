@@ -6,12 +6,9 @@ the picks the agent that hands off suggests, and a plan ask on the effort and Ul
 where it arrives. It still stores the project coordinator's suggestions for work items and to-dos, but the window shows
 none and a start records none (``cowork.factory.coordinator_suggestions``).
 
-"Mode for new work items" is Manual until the person picks Auto. A work item started with no kind of work starts
-in it (``cowork.factory.kind_of_work.starting_mode``).
-
-"Ask in the Inbox for this agent" is on for Claude Code until the person turns it off on a start card. Each Claude
-Code start card, and the Start box, read it, so a click on one card holds for every later Claude Code agent. Its own
-route stores it alone, so a save of the Work settings never writes back a value a card changed meanwhile.
+"Mode for new work items" is Manual until the person picks Auto. A work item started with no kind of work, or with
+a kind whose row the person removed, starts in it, unless the Start box kept a Mode pick for its project, which
+comes first (``cowork.factory.kind_of_work.starting_mode``).
 
 Each is set only from the window: the Work routes (``cowork.factory.work_settings_routes``) and the settings
 routes that write any user setting (``cowork.api.v1.endpoints.settings``) both take the window's proof, so an

@@ -164,8 +164,9 @@ def starting_mode(
     """The mode a new work item starts in: the Mode the Start box last picked in its project
     (``project_modes.remembered_mode``), else its kind's row's, the project's row over the user's. A work item with
     no pick in its project and no kind, or a kind whose row the user removed, starts in the person's mode for new
-    work items."""
-    remembered = None if project_id is None else remembered_mode(session=session, project_id=project_id)
+    work items. ``project_id`` is a Project's id as text: ``start_box.start_work_item`` and
+    ``kind_of_work_routes.start_prefill`` write it from their request's UUID."""
+    remembered = None if project_id is None else remembered_mode(session=session, project_id=UUID(project_id))
     if remembered is not None:
         return remembered
     rows = [] if work_kind is None else list_kind_of_work(

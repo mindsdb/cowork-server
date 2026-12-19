@@ -14,7 +14,7 @@ from sqlmodel import select
 from cowork import app_secret
 from cowork.coding.project_models import RepositoryResource
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.factory import first_start, library, start_box
+from cowork.factory import first_start, library, start_box, start_routes
 from cowork.factory.ask_broker import get_ask_broker, reopen_launch_ask
 from cowork.factory.ask_records import Ask, Proposal
 from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER, FACTORY_WORK_ITEMS_PATH, LAUNCH_FAILED_PATH
@@ -37,6 +37,11 @@ from tests.factory.test_launch_go import BEARER, DESKTOP, HANDOFF, OWNER, WINDOW
 
 START = {**WINDOW, FACTORY_SIGNED_IN_HEADER: "1"}
 PICK = {"model": "claude-opus-5-5", "effort": "high", "ultracode": False}
+
+
+def receipt_of(answer: dict) -> dict:
+    """A Start answer without its started rows, which a replay reads again (``FactoryStartAnswer``)."""
+    return {key: value for key, value in answer.items() if key != "started"}
 
 
 @pytest.fixture
@@ -91,8 +96,8 @@ async def test_one_click_records_the_source_and_launches_once(api, body, factory
         ])
         assert posted.status_code == replay.status_code == 201, posted.text
         receipt = posted.json()
-        assert replay.json() == receipt
-        assert set(receipt) == {"id", "proposal_ask_id", "last_seq"}
+        assert receipt_of(replay.json()) == receipt_of(receipt)
+        assert set(receipt) == {"id", "proposal_ask_id", "last_seq", "started"}
         assert receipt["last_seq"] == _events(home=factory_home)[-1].seq
         assert canonical_work_item_id(work_item_id=receipt["id"]) == receipt["id"]
         assert [event.kind for event in _events(home=factory_home)] == ["work_item.created", "ask.opened", "ask.answered"]
@@ -142,7 +147,7 @@ async def test_the_work_items_mode_sets_claude_codes_permission_mode(
         posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)
         assert posted.status_code == 201, posted.text
         replay = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)
-        assert replay.json() == posted.json()
+        assert receipt_of(replay.json()) == receipt_of(posted.json())
         receipt = posted.json()
         stage = (await client.get(f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}/first-start", headers=START)).json()
         assert (stage["state"], stage["pick"]) == (
@@ -198,7 +203,7 @@ async def test_failed_launch_retains_picks_and_needs_a_new_click_on_its_opening(
         (card,) = read_factory_state(db_uri=factory_home.db_uri).open_asks
         assert (card.ask_id, card.proposal.model, card.launch_failure_reason) == (ask, PICK["model"], "spawn_failed")
         repeated = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body)
-        assert repeated.json() == posted.json()
+        assert receipt_of(repeated.json()) == receipt_of(posted.json())
         assert (await check(client, session_id=str(uuid4()), ask_id=ask)).status_code == 404
         encoded = "~" + base64.urlsafe_b64encode(ask.encode()).decode().rstrip("=")
         path = f"/api/v1/factory/asks/{encoded}/answer?id_encoding=base64url"
@@ -284,7 +289,7 @@ async def test_a_pending_legacy_click_replays_across_the_opening_upgrade(api, bo
             row = session.get(AskRow, created["proposal_ask_id"])
             assert row.start_request_digest == old_digest
         replay = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, "opening": None})
-        assert replay.status_code == 201 and replay.json() == created
+        assert replay.status_code == 201 and receipt_of(replay.json()) == receipt_of(created)
     assert sum(event.kind == "ask.answered" for event in _events(home=factory_home)) == 1
 
 
@@ -320,7 +325,7 @@ async def test_changing_kind_resolves_a_new_opening_and_a_failed_launch_preserve
         assert failed.status_code == 204
         recovered = (await client.get(status_path, headers=START)).json()
         assert (recovered["state"], recovered["opening"], recovered["pick"]) == ("open", docs, {**PICK, "harness": "claude_code"})
-        assert (await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)).json() == receipt
+        assert receipt_of((await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)).json()) == receipt_of(receipt)
         retry = {**answer, "opened_seq": recovered["opened_seq"]}
         assert (await client.post(answer_path, headers=START, json=retry)).status_code == 200
         second = str(uuid4())
@@ -690,7 +695,7 @@ async def test_a_start_that_names_a_page_lets_its_first_agent_update_that_page(a
         posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)
         assert posted.status_code == 201, posted.text
         receipt = posted.json()
-        assert (await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)).json() == receipt
+        assert receipt_of((await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)).json()) == receipt_of(receipt)
         launch = await check(client, session_id=session_id, ask_id=receipt["proposal_ask_id"])
         assert launch.status_code == 200, launch.text
     # The start line sends the agent to the page, so it saves a version there rather than a new page.
@@ -1133,3 +1138,52 @@ async def test_each_todo_refusal_the_routes_answer_is_one_of_the_todo_refusals(a
         codes.append(payload.get("error") or payload.get("reason") or payload.get("detail"))
     assert [response.status_code for response in refusals] == [409, 409, 409, 422]
     assert sorted(codes) == sorted(TODO_REFUSALS)
+
+
+@pytest.mark.parametrize("prepares", [False, True])
+async def test_the_answer_carries_the_new_work_items_row_as_the_lean_state_does(api, body, factory_home, prepares):
+    """The window draws a Start's new row from the answer, before its next read of the state: the answer's started
+    rows hold the work item and its open asks as the lean state then carries them, at a position the state reaches.
+    The box's own Start answers its first agent's card in the same write, so only a Start the coordinator prepares
+    leaves that card open in the answer."""
+    request = body
+    if prepares:
+        # Imported here, since that module imports this one as it loads.
+        from tests.factory.test_coordinator_prepares import _launch_coordinator
+
+        _launch_coordinator(factory_home.db_uri, body["project_id"])
+        request = {**body, "coordinator_prepares": True}
+    async with api as client:
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)
+        assert posted.status_code == 201, posted.text
+        state = await client.get("/api/v1/factory/state", headers=START)
+        assert state.status_code == 200, state.text
+    receipt, lean = posted.json(), state.json()
+    started = receipt["started"]
+    assert started["work_items"] == [row for row in lean["work_items"] if row["id"] == receipt["id"]]
+    assert started["work_items"][0]["repositories"] is None
+    assert started["open_asks"] == [ask for ask in lean["open_asks"] if ask["work_item_id"] == receipt["id"]]
+    assert [ask["ask_id"] for ask in started["open_asks"]] == ([receipt["proposal_ask_id"]] if prepares else [])
+    assert started["epoch"] == lean["epoch"]
+    assert receipt["last_seq"] <= started["as_of_seq"] <= lean["as_of_seq"]
+
+
+async def test_a_start_whose_rows_cannot_be_read_answers_its_receipt_with_no_started_rows(
+    api, body, factory_home, monkeypatch, caplog,
+):
+    """The rows are read after the Start commits, so a read that fails logs a warning that names the work item and
+    answers ``started`` as None, rather than failing a Start that stands."""
+    def unreadable(**_):
+        raise RuntimeError("the read failed")
+
+    monkeypatch.setattr(start_routes, "read_started_rows", unreadable)
+    async with api as client:
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body)
+    assert posted.status_code == 201, posted.text
+    answer = posted.json()
+    assert set(answer) == {"id", "proposal_ask_id", "last_seq", "started"} and answer["started"] is None
+    assert get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=answer["id"]).id == answer["id"]
+    with read_transaction(db_uri=factory_home.db_uri) as session:
+        assert session.get(AskRow, answer["proposal_ask_id"]) is not None
+    (warning,) = [record for record in caplog.records if record.name == start_routes.logger.name]
+    assert (warning.levelname, warning.work_item_id) == ("WARNING", answer["id"])

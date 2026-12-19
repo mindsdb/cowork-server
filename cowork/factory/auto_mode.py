@@ -73,7 +73,8 @@ AUTO_DECLINED = "auto_declined"
 #: closed the ask once its work item closed (``launches.drop_closed_auto_go``). ``end_agent`` is
 #: ``events.END_AGENT_REASON``, and the three ``anton_`` reasons are ``anton_launch.AntonReopenReason``.
 NotStartedReason = Literal[
-    "mode_changed", "permission_changed", "own_login_changed", "repositories_changed", "work_kind_changed",
+    "mode_changed", "permission_changed", "work_item_mode_changed", "own_login_changed", "repositories_changed",
+    "work_kind_changed",
     "end_agent", "go_work_item_closed", "anton_too_old", "anton_git_source_unwritable", "anton_port_name_not_supported",
 ]
 NOT_STARTED_REASONS: tuple[NotStartedReason, ...] = get_args(NotStartedReason)
@@ -88,11 +89,16 @@ GO_WORK_ITEM_CLOSED: NotStartedReason = "go_work_item_closed"
 #: on the person's own sign-in or provider key, such as Anton after the person saved their own key
 #: (``launches.reopen_changed_permission``).
 GO_OWN_LOGIN_CHANGED: NotStartedReason = "own_login_changed"
+#: Why a next-agent ask opened again: a Claude Code go recorded a permission mode other than the one its work item's
+#: Mode gives at the go check, as after the person switched between Manual and Auto since the click
+#: (``launches._claude_mode_changed``). Auto leaves the ask to the user, as it does a go whose permission changed.
+GO_WORK_ITEM_MODE_CHANGED: NotStartedReason = "work_item_mode_changed"
 
 #: The words the decision log gives each reason a start Auto recorded did not happen.
 NOT_STARTED_BECAUSE: dict[NotStartedReason, str] = {
     GO_MODE_CHANGED: "the work item went back to Manual",
     "permission_changed": "its permission settings changed",
+    GO_WORK_ITEM_MODE_CHANGED: "the work item's Mode changed",
     GO_OWN_LOGIN_CHANGED: "its harness now runs on your own sign-in or key",
     "repositories_changed": "the work item's repositories changed",
     "work_kind_changed": "the work item's kind of work changed",

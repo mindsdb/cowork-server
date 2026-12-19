@@ -6,7 +6,7 @@ import re
 from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal, Self
+from typing import Literal, Self, get_args
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, NonNegativeInt, StrictBool, model_validator
 
@@ -18,7 +18,7 @@ from cowork.factory.inbox_new import UnreadEntry
 from cowork.factory.library_contracts import PageId
 from cowork.factory.measurement_contracts import CoverageUnpricedReason, Effort, Maker, TurnSource
 from cowork.factory.session_state import SessionRow
-from cowork.factory.work_item_contracts import CloseHandoff, CoordinatorSuggestion, WorkItem
+from cowork.factory.work_item_contracts import CloseHandoff, CoordinatorSuggestion, WorkItem, WorkItemRepository
 
 #: The folder of contract markers, one ``<marker>.md`` file for each change to
 #: the factory API. It ships in the wheel with the rest of the ``cowork`` package.
@@ -135,8 +135,24 @@ class StartSignOff(BaseModel):
     linear_ticket_due: bool
 
 
+#: What ``GET /api/v1/factory/state`` leaves out unless its ``?include=`` names it. ``repositories`` sends each work
+#: item's repositories. ``dropped`` sends each work item whose ``closed_reason`` is ``dropped``, whose
+#: ``pending_close`` is null and none of whose agents still runs. A dropped item is sent either way while its
+#: ``pending_close`` is set, since the window finishes that close from the snapshot. It is also sent while one of its
+#: agents still runs, as the close's checks count them, since the Inbox keeps it In progress until the close ends that
+#: agent (``work_items.read_owner_work_items``). The parameter repeats, so ``?include=repositories&include=dropped``
+#: sends both. cowork's ``src/shared/factory-contract.ts`` mirrors them as ``FACTORY_STATE_INCLUDES`` and
+#: ``FactoryStateInclude``; change both sides together.
+FactoryStateInclude = Literal["repositories", "dropped"]
+FACTORY_STATE_INCLUDES: tuple[FactoryStateInclude, ...] = get_args(FactoryStateInclude)
+
+
 class SnapshotWorkItem(WorkItem):
     """A work item as the snapshot carries it, with where its Inbox entry last changed."""
+
+    #: The work item's repositories, or None when the read left them out: ``GET /api/v1/factory/state`` sends them
+    #: only with ``?include=repositories``. An empty list means the work item has no repository.
+    repositories: list[WorkItemRepository] | None
 
     #: The seq of the item's newest New mark (``inbox_new``), or of its last
     #: event of a kind in ``INBOX_ORDER_ONLY_KINDS``, its own or one of its
@@ -283,6 +299,19 @@ class ChangeCard(OpenAsk):
     undo_available: list[int]
 
 
+class FactoryStartedRows(BaseModel):
+    """A new work item as the lean snapshot carries it, with its open asks, read just after the Start box's create
+    in its own transaction, so the window that started it draws its row before its next read of the state. The
+    window keeps these rows until it reads a snapshot at or past ``as_of_seq``. Mirrored in cowork's
+    src/shared/factory-contract.ts."""
+
+    epoch: int
+    as_of_seq: int
+    #: The new work item, or none when the owner no longer holds it.
+    work_items: list[SnapshotWorkItem]
+    open_asks: list[OpenAsk]
+
+
 class FactoryState(BaseModel):
     """The snapshot a consumer loads before it subscribes to the stream."""
 
@@ -293,6 +322,9 @@ class FactoryState(BaseModel):
     #: ``Last-Event-ID: <epoch>:<as_of_seq>``, and get **409** if a restore
     #: moved the epoch between the two calls.
     epoch: int
+    #: The parts beyond the lean answer this read sent (``FactoryStateInclude``), sorted and each once, so a consumer
+    #: can tell a snapshot with no dropped work item from one that left them out. Empty when the read named none.
+    included: list[FactoryStateInclude] = Field(default_factory=list)
     open_asks: list[OpenAsk] = Field(default_factory=list)
     #: Today’s saved rule cards whose effective slot versions can still be undone.
     recent_rule_saves: list[OpenAsk] = Field(default_factory=list)
@@ -311,7 +343,10 @@ class FactoryState(BaseModel):
     recent_restarted_asks: list[OpenAsk] = Field(default_factory=list)
     sessions: list[SnapshotSessionRow] = Field(default_factory=list)
     #: The signed-in owner's work items, open and closed, oldest first by
-    #: creation time and then by ID; empty when no owner is signed in.
+    #: creation time and then by ID; empty when no owner is signed in. The
+    #: dropped ones whose ``pending_close`` is set or whose agent still runs,
+    #: and every other dropped one only when the read includes ``dropped``
+    #: (``FactoryStateInclude``), while other lists can still name them.
     work_items: list[SnapshotWorkItem] = Field(default_factory=list)
     #: The signed-in owner's New Inbox entries at ``as_of_seq``, each with its
     #: line's code and values; empty when no owner is signed in.

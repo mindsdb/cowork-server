@@ -58,8 +58,8 @@ from cowork.factory.session_state import SessionProjection
 from cowork.factory.skill_layer_contract import FACTORY_SESSION_SKILL_FILES_PATH
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.starter_skills import starter_skill_names
-from cowork.factory.work_item_contracts import short_work_item_id
-from cowork.factory.work_items import get_work_item
+from cowork.factory.work_item_contracts import WorkItemPatch, short_work_item_id
+from cowork.factory.work_items import get_work_item, patch_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_factory_mcp import kept_versions, library_call
 from tests.factory.test_launch_go import (  # noqa: F401
@@ -1354,6 +1354,8 @@ async def test_an_agent_is_relaunched_in_the_permission_mode_its_work_items_mode
     """The work item's mode starts Claude Code with ``--permission-mode default`` and Ask in the Inbox in Manual,
     and with ``--permission-mode auto`` in Auto, whatever the window sent as Ask in the Inbox. Desktop main
     registers the go's permission mode as the row's ``permission_pick``, so a relaunch passes it again."""
+    patch_work_item(db_uri=store.db_uri, owner_user_id=OWNER, work_item_id=store.work_item_id,
+                    patch=WorkItemPatch(mode=mode))
     recorded_go(store, pick=FactoryStartPick(
         model=PICK.model, effort=PICK.effort, ultracode=PICK.ultracode, ask_first=True,
     ).go_pick(flow_agent="start_work", mode=mode))

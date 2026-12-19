@@ -17,25 +17,12 @@ from cowork.factory.work_item_contracts import WorkItemMode
 _MODE = TypeAdapter(WorkItemMode)
 
 
-def _project_key(*, project_id: str) -> UUID | None:
-    """The key of the Project's row, or None for an id that isn't a UUID, which names no Project."""
-    try:
-        return UUID(project_id)
-    except ValueError:
-        return None
-
-
-def remembered_mode(*, session: Session, project_id: str) -> WorkItemMode | None:
+def remembered_mode(*, session: Session, project_id: UUID) -> WorkItemMode | None:
     """The Mode the Start box last picked in the Project, or None when it never picked one there."""
-    key = _project_key(project_id=project_id)
-    if key is None:
-        return None
-    row = session.get(FactoryProjectMode, key)
+    row = session.get(FactoryProjectMode, project_id)
     return None if row is None else _MODE.validate_python(row.mode)
 
 
-def remember_mode(*, session: Session, project_id: str, mode: WorkItemMode) -> None:
+def remember_mode(*, session: Session, project_id: UUID, mode: WorkItemMode) -> None:
     """Keep ``mode`` as the Project's last pick, in the caller's transaction."""
-    key = _project_key(project_id=project_id)
-    if key is not None:
-        session.merge(FactoryProjectMode(project_id=key, mode=mode))
+    session.merge(FactoryProjectMode(project_id=project_id, mode=mode))

@@ -66,6 +66,16 @@ LIBRARY_FOLDER_ROLLBACK = f"{LIBRARY_FOLDER_REVISION}@a6e9c78b1510"
 #: The heads that rollback leaves, sorted: the base's own, the coordinator suggestions join ``33340991466e``, which
 #: the preceding sidecar starts on.
 LIBRARY_FOLDER_ROLLBACK_HEADS = ("33340991466e",)
+#: The Start box's kept Mode picks' revision, on the Library page text index's ``2692017a9f83`` beside two siblings,
+#: the work item repository picks' ``5761a1c0e7d2`` and the Library page text's ``9423255bc7fe``, which their own join
+#: ``d4b45f5b380d`` closes.
+PROJECT_MODES_REVISION = "7d3d4991bc6c"
+#: FACTORY.md's rollback of the kept Mode picks alone: the branch that holds ``7d3d4991bc6c``, the join
+#: ``0cf4dd3ce92c`` above it included, down to its parent ``2692017a9f83``. A plain downgrade to ``2692017a9f83``
+#: would drop the siblings too, and ``7d3d4991bc6c@-1`` is an ambiguous walk, since the join has two parents.
+PROJECT_MODES_ROLLBACK = f"{PROJECT_MODES_REVISION}@2692017a9f83"
+#: The heads that rollback leaves: the siblings' join, which the sidecar before the kept picks starts on.
+PROJECT_MODES_ROLLBACK_HEADS = ("d4b45f5b380d",)
 THREAD_TABLES = {"library_threads", "library_thread_replies"}
 #: The word index's tables, which its revision makes: the companion table, and the FTS5 table with the shadow
 #: tables a contentless index keeps.
@@ -2417,6 +2427,63 @@ def test_the_repository_facts_downgrade_deletes_what_the_code_before_it_cant_par
             assert connection.exec_driver_sql("SELECT ask_id FROM asks ORDER BY ask_id").fetchall() == [
                 ("lesson-rule-card",), ("rules-card",),
             ]
+    finally:
+        engine.dispose()
+
+
+def test_the_project_modes_rollback_drops_only_the_kept_picks_and_leaves_the_siblings_as_heads(
+    factory_home, factory_work_item_project,
+):
+    """FACTORY.md's rollback of the Start box's kept Mode picks (``PROJECT_MODES_ROLLBACK``) steps down the branch
+    that holds ``7d3d4991bc6c``: the join ``0cf4dd3ce92c``, then ``7d3d4991bc6c`` with ``factory_project_modes`` and
+    every project's pick. It leaves the siblings' join ``d4b45f5b380d`` as the head (``PROJECT_MODES_ROLLBACK_HEADS``)
+    with every other table, column and row: the work item repository picks' ``asks.repository_add`` and the
+    coordinator suggestions' ``repositories`` and ``repositories_from``, and the Library page text index. A plain
+    downgrade to ``2692017a9f83`` would drop those columns too. The next start creates the table again with no row."""
+    from uuid import UUID
+
+    from alembic import command
+    from sqlalchemy import inspect
+
+    from cowork.factory.connection_rules import migration_engine
+
+    def columns(connection, table: str) -> set[str]:
+        return {column["name"] for column in inspect(connection).get_columns(table)}
+
+    lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "INSERT INTO factory_project_modes (project_id, mode) VALUES (?, 'auto')",
+                (UUID(factory_work_item_project).hex,),
+            )
+            connection.exec_driver_sql(_rule_card(ask_id="repository-card", scopes=["project"]))
+            connection.exec_driver_sql(
+                "UPDATE asks SET repository_add = '{\"name\": \"svc\"}' WHERE ask_id = 'repository-card'",
+            )
+
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            head_tables = set(inspect(connection).get_table_names())
+            assert {"factory_project_modes", *TEXT_INDEX_TABLES} <= head_tables
+
+            command.downgrade(config, PROJECT_MODES_ROLLBACK)
+
+            assert lineage.factory_heads(connection=connection) == PROJECT_MODES_ROLLBACK_HEADS
+            assert set(inspect(connection).get_table_names()) == head_tables - {"factory_project_modes"}
+            assert "repository_add" in columns(connection, "asks")
+            assert {"repositories", "repositories_from"} <= columns(connection, "factory_coordinator_suggestions")
+            assert connection.exec_driver_sql(
+                "SELECT ask_id, repository_add FROM asks",
+            ).fetchall() == [("repository-card", '{"name": "svc"}')]
+
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        with engine.connect() as connection:
+            assert lineage.factory_heads(connection=connection) == _factory_heads()
+            assert set(inspect(connection).get_table_names()) == head_tables
+            assert connection.exec_driver_sql("SELECT COUNT(*) FROM factory_project_modes").scalar() == 0
     finally:
         engine.dispose()
 

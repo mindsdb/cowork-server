@@ -579,8 +579,9 @@ def reaches_project(skill: Skill, *, project_name: str | None) -> bool:
         return not skill.projects
     if project_name in skill.projects:
         return True
-    # A person's own General answers to `general`, the default project's
-    # name (ENG-4943).
+    # A person's built-in "My workspace" answers to `general` (ENG-4943), as
+    # ProjectService.get_or_provision_by_name_or_none resolves it, whichever
+    # project they picked as their default (ENG-5823).
     from cowork.services.projects import GENERAL_PROJECT, is_own_general
 
     return is_own_general(project_name) and GENERAL_PROJECT in skill.projects

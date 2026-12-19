@@ -774,7 +774,7 @@ class UserSettings(Settings):
     )
     factory_branch_prefix: str | None = Field(default=None, title="Branch Prefix", description="The Factory's branch prefix: null until filled once, empty when the person cleared it.")
     factory_suggest_picks: bool = Field(default=True, title="Suggest each agent's picks", description="The Factory opens a next-agent ask on the picks the agent that hands off suggests, and a plan ask on the effort and Ultracode its plan suggests.")
-    factory_new_work_item_mode: Literal["manual", "auto"] = Field(default="manual", title="Mode for new work items", description="The mode a Factory work item started with no kind of work starts in.")
+    factory_new_work_item_mode: Literal["manual", "auto"] = Field(default="manual", title="Mode for new work items", description="The mode a Factory work item started with no kind of work starts in, unless its project's Start box kept a Mode pick.")
     show_dots: bool = Field(
         default=True,
         title="Show Dots",

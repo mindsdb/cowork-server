@@ -387,6 +387,9 @@ class AskRow(FactoryModel, table=True):
     # Private binding and approved text; the event contains only the proposed public card.
     linear_binding: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     draft_pr: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    #: A running agent's ask to add one of the Project's repositories to its work item
+    #: (``cowork.factory.repository_asks``), on an ask of kind ``repository_add``.
+    repository_add: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     #: A ``kept_ask`` card's ``ask_records.KeptAsk``; NULL on every other ask.
     kept: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     #: The id of the ask a ``kept_ask`` card copies, the same value as ``kept["kept_from"]``; NULL on every other ask.
@@ -563,7 +566,9 @@ class FactoryHostedTab(FactoryModel, table=True):
     start_permission_mode: str | None = None
     #: The ``--permission-mode`` the go picked for this agent; NULL keeps the user's own setting.
     permission_pick: str | None = None
-    #: Opening of the hosted Codex writer plan approved in the Inbox.
+    #: Opening of the plan whose approval a relaunch keeps: a hosted Codex writer's plan approved in the Inbox, or a
+    #: Claude Code plan whose approval by the user added the writer's worktree rules or sent an agent whose go picked
+    #: auto mode on in another mode (``claude_permission_asks.PlanWait.records_plan_approval``).
     approved_plan_seq: int | None = None
     #: The Codex home the tab's process runs with, as desktop main resolved it
     #: from the tab's login shell; NULL for Claude Code. The rollout reader
@@ -781,6 +786,10 @@ class FactoryCoordinatorSuggestionRow(FactoryModel, table=True):
     model: str | None = None
     depth: str | None = None
     reason: str
+    #: The resource ids of the repositories the coordinator picked for the work item, in its order; None for no pick.
+    repositories: list[str] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    #: What the pick came from (``RepositoriesFrom``); None with no pick.
+    repositories_from: str | None = None
     #: The coordinator session that stored it.
     session_id: str
     stored_at: datetime = Field(sa_type=UTCDateTime)

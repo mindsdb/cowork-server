@@ -11,9 +11,9 @@ from functools import partial
 from hashlib import sha256
 from io import StringIO
 from itertools import accumulate, islice
-from typing import Any, Literal, NamedTuple, get_args
+from typing import Annotated, Any, Literal, NamedTuple, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from cowork.capability_tokens import CapabilityRecord, SessionScope
 from cowork.coding.integrations import DeveloperIntegrationService
@@ -25,7 +25,8 @@ from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, tenant_scope_required
 from cowork.factory.change_proposals import ChangeProposalInput, ChangeRefusal, propose_change
 from cowork.factory.connector_reads import FactoryConnectorReader, FactoryConnectorRefusal
 from cowork.factory.contract import (
-    ASK_USER_TIMEOUT_SECONDS, LIBRARY_MAX_BODY_BYTES, LINEAR_CREATE_TOOL, LINEAR_UPDATE_TOOL, START_DRAFT_MAX_CHARS, WORK_ITEM_CHANGES_PER_CARD, ModelId,
+    ASK_USER_TIMEOUT_SECONDS, LIBRARY_MAX_BODY_BYTES, LINEAR_CREATE_TOOL, LINEAR_UPDATE_TOOL, REPOSITORY_ADD_TOOL,
+    START_DRAFT_MAX_CHARS, WORK_ITEM_CHANGES_PER_CARD, ModelId,
 )
 from cowork.factory.coordinator_suggestions import (
     WorkItemSuggestRefused, read_kind_rows, read_suggestion, store_suggestion,
@@ -80,6 +81,7 @@ from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
 from cowork.factory.memory_reads import REPOSITORY_READ_BYTES, REPOSITORY_READ_LINES, MemoryReadInput, read_memory
 from cowork.factory.model_menu import model_menu
 from cowork.factory.notifier import notifier_for
+from cowork.factory.repository_asks import FOLDER_ALLOWANCE_SECONDS, RepositoryAddRefusal, repository_add_calls
 from cowork.factory.rule_proposals import RuleProposalInput, RuleRefusal, propose
 from cowork.factory.mcp_questions import QuestionError, QuestionInput, QuestionRequest, question_calls
 from cowork.factory.plan_estimates import EstimateInput, EstimateRefusal, store_estimate
@@ -104,12 +106,13 @@ from cowork.factory.tray import (
 )
 from cowork.factory.tray_message import tray_text
 from cowork.factory.work_item_contracts import (
-    SUGGESTION_REASON_MAX_CHARS, Depth, WorkItem, WorkItemState, WorkItemSummary, WorkKind,
+    SUGGESTION_REASON_MAX_CHARS, Depth, RepositoriesFrom, WorkItem, WorkItemState, WorkItemSummary, WorkKind,
 )
 from cowork.factory.work_item_repositories import (
     WorkItemProjectNotFound,
     has_remote_identity,
     local_project_in_transaction,
+    read_repository_names,
 )
 from cowork.factory.work_items import (
     WorkItemNotFound, get_agent_work_item, get_work_item_in_transaction, list_project_work_items,
@@ -355,6 +358,46 @@ class WorkItemSuggestInput(ToolInput):
         min_length=1, max_length=SUGGESTION_REASON_MAX_CHARS,
         description="One sentence on why. Line breaks become spaces.",
     )
+    repositories: list[Annotated[str, Field(min_length=1, max_length=200)]] | None = Field(
+        default=None, min_length=1, max_length=24, description=(
+            "Only for a work item: the repositories its work needs, each named as work_item_get's"
+            " project_repositories lists it, by name or owner/name. Plan and each later agent get folders only there."
+        ),
+    )
+    repositories_from: RepositoriesFrom | None = Field(default=None, description=(
+        "With repositories: what you picked them from, ticket for the linked ticket, start_text for the user's"
+        " Start text, context for the project's Context."
+    ))
+
+    @field_validator("reason")
+    @classmethod
+    def _one_line(cls, value: str) -> str:
+        line = " ".join(strip_hidden_characters(text=value).split())
+        if not line:
+            raise ValueError("The reason must contain text")
+        return line
+
+    @model_validator(mode="after")
+    def _pick_with_source(self) -> "WorkItemSuggestInput":
+        if (self.repositories is None) != (self.repositories_from is None):
+            raise ValueError("Send repositories and repositories_from together")
+        return self
+
+
+class WorkItemSuggestResult(ToolResult):
+    #: The suggestion is stored, in place of any older one.
+    stored: Literal[True] = True
+
+
+class RepositoryAddInput(ToolInput):
+    repository: str = Field(min_length=1, max_length=200, description=(
+        "One of the project's repositories, named as work_item_get's project_repositories lists it, by name or"
+        " owner/name."
+    ))
+    reason: str = Field(
+        min_length=1, max_length=SUGGESTION_REASON_MAX_CHARS,
+        description="One sentence on why the work needs it, which the person reads. Line breaks become spaces.",
+    )
 
     @field_validator("reason")
     @classmethod
@@ -365,9 +408,14 @@ class WorkItemSuggestInput(ToolInput):
         return line
 
 
-class WorkItemSuggestResult(ToolResult):
-    #: The suggestion is stored, in place of any older one.
-    stored: Literal[True] = True
+class RepositoryAddResult(ToolResult):
+    added: Literal[True] = True
+    #: The repository as owner/name.
+    repository: str
+    #: The caller's folder there, as an absolute path.
+    path: str
+    #: The branch the folder is on, or the branch or base branch it is detached at.
+    ref: str
 
 
 class GitHubItemInput(ToolInput):
@@ -791,6 +839,9 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
         "repositories": [
             repo.model_dump(include={"resource_id", "repo", "base_branch"}) for repo in item.repositories
         ],
+        "project_repositories": [
+            entry.model_dump() for entry in read_repository_names(db_uri=scope.db_uri, project_id=item.project_id)
+        ],
         "prs": [pr.model_dump(include={"repo", "number", "state", "ci", "merge_after"}) for pr in item.prs],
     })
     after = _without_hidden_text({
@@ -887,7 +938,7 @@ def _work_item_suggest(caller: Caller, args: WorkItemSuggestInput) -> WorkItemSu
         store_suggestion(
             db_uri=scope.db_uri, owner=scope.user_id, project_id=scope.project_id, session_id=caller.session_id,
             work_item_id=args.work_item_id, work_kind=args.work_kind, model=args.model, depth=args.depth,
-            reason=args.reason,
+            reason=args.reason, repositories=args.repositories, repositories_from=args.repositories_from,
         )
     except WorkItemSuggestRefused as refusal:
         raise ToolRefusal(str(refusal)) from None
@@ -1258,6 +1309,8 @@ WORK_ITEM_GET = Tool(
         " also gets signed_draft: send that text as the ticket's description."
         " A long note or draft comes in parts: while next is not null, call again with"
         " cursor set to next, and join the parts of note's markdown and of each draft in order."
+        " repositories are the work item's, where its agents get folders, and project_repositories every"
+        " repository of the project a work item can take, by name and owner/name."
         " suggestion is the coordinator's newest work_item_suggest for it, or null. The"
         " coordinator also gets kind_rows: for each kind of work, the harness, model, effort and Ultracode the Start"
         " box opens its first agent on, where a null model or effort is the harness's own, and"
@@ -1304,7 +1357,9 @@ STEP_DONE = Tool(
         "item's description and opens the next prompt, or sends the Plan agent on to Create the ticket when a Linear "
         "ticket is due. On a work item with no kind of work, the Plan agent also "
         "sends work_kind, one kind other than pr_review or pr_fix, with that sign-off; on a work item with a kind, work_kind "
-        "changes nothing. Build and Debug also end their turn at sign-off "
+        "changes nothing. When the Plan agent's plan names a repository the work item lacks, it also sends "
+        "repositories with that sign-off, each named as work_item_get's project_repositories lists it: Cowork adds "
+        "them, so Build and every later agent get folders there too. Build and Debug also end their turn at sign-off "
         "when no draft PR request is due. Terminal agents can read their decision with work_item_get. "
         "To hand off, send summary and next, using explicit null after the last agent. "
         "Review and PR Review must also send findings with raised, confirmed and refuted counts, including zeros. "
@@ -1422,8 +1477,12 @@ WORK_ITEM_SUGGEST = Tool(
         " each pick that equals that row: work_kind when the item has a kind, model when the row's model fits, and"
         " depth when the row's effort and Ultracode fit. Send only the reason when every pick fits. Pick"
         " thorough for a change across several modules, a security change, or work you can't size, and"
-        " lean otherwise. A newer call replaces your older suggestion. Storing changes nothing: no"
-        " kind, pick or mode changes, no agent starts and no ask opens, and only the user's Start applies it."
+        " lean otherwise. For a work item, also pick the repositories its work needs from the ticket, the Start text"
+        " and the project's Context, with repositories_from naming which: Plan and each later agent get folders only"
+        " in them, so pick the fewest the work needs, and an agent can ask to add one later. A newer call replaces"
+        " your older suggestion. Your repositories become the work item's at once while the user hasn't changed its"
+        " list, and the Start card lists them. Storing changes nothing else: no kind, pick or mode changes, no agent"
+        " starts and no ask opens, and only the user's Start applies the rest."
     ),
     input_model=WorkItemSuggestInput,
     allowed_agents=frozenset({"coordinator"}),
@@ -1622,6 +1681,54 @@ async def _pr_create_draft(caller: Caller, args: DraftPrInput) -> dict:
     return result.model_dump(mode="json")
 
 
+async def _repository_add(caller: Caller, args: RepositoryAddInput) -> dict:
+    if caller.request is None:
+        raise ToolRefusal("invalid_request")
+    scope = caller.scope
+    assert scope.work_item_id is not None
+    item = await asyncio.to_thread(_agent_work_item, caller=caller, work_item_id=scope.work_item_id)
+    try:
+        added = await repository_add_calls(db_uri=scope.db_uri).add(
+            session_id=caller.session_id, scope=scope, request=caller.request, item=item, repository=args.repository,
+            reason=args.reason,
+        )
+    except RepositoryAddRefusal as refusal:
+        raise ToolRefusal(str(refusal)) from None
+    return RepositoryAddResult(
+        repository=added.repository, path=added.folder.worktree.path, ref=added.folder.ref,
+    ).model_dump(mode="json")
+
+
+#: How long the repository ask waits at most: the harness's tool timeout, less the time its folder takes.
+_REPOSITORY_ADD_WAIT_MINUTES = (ASK_USER_TIMEOUT_SECONDS - FOLDER_ALLOWANCE_SECONDS) / 60
+#: It writes only to Cowork's own records and the agent's folders, so it is no write tool (``COWORK_WRITE_TOOLS``),
+#: and a hosted session's settings allow it with Cowork's other tools. The person's answer in the Inbox is its go.
+REPOSITORY_ADD = Tool(
+    name=REPOSITORY_ADD_TOOL,
+    description=(
+        "Ask to add one of the project's repositories to your work item when the work needs a repository the work"
+        " item lacks: work_item_get lists the work item's repositories and every repository of the project in"
+        " project_repositories. The Plan agent names the repositories its plan needs at its sign-off, so call this"
+        " only for one that the work turns out to need later. Send the repository and a one-sentence reason. The"
+        " person sees both in Cowork's Inbox and answers Allow once or Deny, and the call waits for the answer."
+        " Allow once adds the repository to the work item, so every later agent gets a folder there, and gives you"
+        " a folder there now: returns added, repository, path, the folder's absolute path, and ref, the branch or"
+        " base branch it is at. A writer's folder is on the work item's branch, and an agent that writes no code"
+        " gets one detached at ref. Work there by that absolute path: the folder is outside your working directory,"
+        " so your first read or edit there may ask the person for permission. Returns ask_denied on a deny: don't"
+        " ask for that repository again unless the person asks for it. Returns no_answer when nobody answers within"
+        f" {_REPOSITORY_ADD_WAIT_MINUTES:g} minutes. Returns already_added when the work item has the repository,"
+        " with your folder there when you have one, invalid_argument with the project's repository names when the"
+        " name matches none, and folder_failed when the repository joined the work item but your folder failed."
+    ),
+    input_model=RepositoryAddInput, allowed_agents=_EVERY_AGENT - {"coordinator"},
+    annotations={"destructiveHint": False, "openWorldHint": False}, handler=_repository_add,
+    requires_work_item=True, scope_refusal="not_your_work_item", explains_invalid_arguments=True,
+    # The call holds its MCP request while its ask waits, and an Anton agent's call carries none.
+    allowed_harnesses=frozenset({"claude_code", "codex_tab", "codex_engine"}),
+)
+
+
 #: How long the draft PR ask waits at most: the harness's tool timeout, less the push allowance.
 _DRAFT_PR_WAIT_MINUTES = (ASK_USER_TIMEOUT_SECONDS - PUSH_ALLOWANCE_SECONDS) / 60
 #: It changes an outside system, as the two Linear tools do, so it declares neither destructiveHint nor openWorldHint
@@ -1683,5 +1790,6 @@ TOOLS = {
         LIBRARY_READ, PROJECT_CONTEXT, SESSION_FINDINGS, LIBRARY_WRITE, RESUME_CARD_WRITE, WORK_ITEM_NOTE_APPEND, WORK_ITEM_SUGGEST, TRAY_READ,
         MEMORY_PROPOSE, MEMORY_READ,
         *CONNECTOR_READS, SESSION_CLOSE, *MAIL_TOOLS, ASK_USER, PR_CREATE_DRAFT, *LINEAR_WRITES, ESTIMATE_SET,
+        REPOSITORY_ADD,
     )
 }

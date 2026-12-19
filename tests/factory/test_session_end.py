@@ -19,7 +19,7 @@ from cowork.factory import events as ev
 from cowork.factory import session_end
 from cowork.factory.ask_broker import finish_in_transaction, get_ask_broker, settle_in_transaction
 from cowork.factory.ask_records import (
-    Ask, AskKind, DraftPr, Grant, MemoryChange, Proposal, RuleItem, WorkItemChange,
+    Ask, AskKind, DraftPr, Grant, MemoryChange, Proposal, RepositoryAddRequest, RuleItem, WorkItemChange,
 )
 from cowork.factory.claude_hook_adapter import store_hook_with_permissions
 from cowork.factory.claude_permission_asks import ClaudePermissions
@@ -147,6 +147,11 @@ def open_ask(store: Store, session_id: str | None, kind: str, *, harness: str = 
     elif kind == "question" and fields.get("expiry_effect") == "no_answer":
         # An agent's ``ask_user`` question, which the Factory MCP server opens.
         source = "mcp"
+    elif kind == "repository_add":
+        # An agent's ``repository_add`` call, which the Factory MCP server opens and waits on.
+        source = "mcp"
+        extra = {"repository_add": RepositoryAddRequest(resource_id="r-web", name="web", repo="example/web",
+                                                        reason="The page this changes lives there.")}
     opened = get_ask_broker(db_uri=store.db_uri).open(
         ask=Ask(ask_id=ask_id, kind=kind, session_id=session_id, work_item_id=store.work_item_id,
                 harness=harness if session_id is not None else None,
@@ -259,7 +264,7 @@ class FakeCoding:
 #: The ask kinds an agent opens that hold it.
 HOLD_KINDS = ["permission", "question", "plan_review", "sign_off", "reaches_people"]
 COORDINATOR_CARDS = ["coordinator_replace", "coordinator_restart"]
-HOLDS = [*HOLD_KINDS, "engine_hold", "hold_after_failure", "agent_question", "kept_card"]
+HOLDS = [*HOLD_KINDS, "engine_hold", "hold_after_failure", "agent_question", "agent_repository_add", "kept_card"]
 FREE = ["no_ask", "rule_card", "library_question", "answered", "expired", "expired_agent_question", "other_agent",
         "other_agents_close_request",
         "next_agent", "sessionless_next_agent", "work_item_change", "memory_change", "own_close_request",
@@ -285,6 +290,10 @@ def plant(store: Store, case: str, session_id: str, launch_seq: int) -> str | No
     if case == "agent_question":
         # The agent's ``ask_user`` call waits on the question until the user answers.
         return open_ask(store, session_id, "question", expiry_effect="no_answer",
+                        expires_at=datetime.now(UTC) + timedelta(minutes=10))
+    if case == "agent_repository_add":
+        # The agent's ``repository_add`` call waits on its ask until the user allows or denies it.
+        return open_ask(store, session_id, "repository_add", expiry_effect="no_answer",
                         expires_at=datetime.now(UTC) + timedelta(minutes=10))
     if case == "hold_after_failure":
         # Claude's StopFailure fails the agent and settles only its own prompt's dialogs. It
@@ -402,7 +411,7 @@ async def test_ending_the_coordinator_retires_its_card_without_a_blocking_ask(co
 
 def test_the_both_ways_table_covers_every_ask_kind():
     planted = {*HOLD_KINDS, *COORDINATOR_CARDS, "rule_proposal", "question", "next_agent", "work_item_change",
-               "memory_change", "session_close", "writer_reopen", "kept_ask"}
+               "memory_change", "session_close", "writer_reopen", "kept_ask", "repository_add"}
     assert planted == set(get_args(AskKind))
     assert len(HOLDS) + len(FREE) >= 12
 
