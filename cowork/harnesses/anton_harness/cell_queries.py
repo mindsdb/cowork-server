@@ -105,7 +105,7 @@ import textwrap
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from functools import partial
+from functools import cached_property, partial
 from itertools import islice, pairwise
 from types import MappingProxyType
 
@@ -256,9 +256,14 @@ class _SqlReading:
     rule, as a token for a string, a quoted name, a dollar-quoted string, a
     comment or a ;. Each one is a linear scan."""
 
-    token: re.Pattern[str]
+    pattern: str
     # The marks of each of its forms that is not its rule's first form.
     marks: tuple[frozenset[str], ...]
+
+    @cached_property
+    def token(self) -> re.Pattern[str]:
+        """Compile this dialect only when a cell needs its reading."""
+        return re.compile(self.pattern, re.DOTALL)
 
     def can_differ(self, *, held: frozenset[str]) -> bool:
         """Whether this reading may split a string that holds the marks
@@ -275,13 +280,10 @@ class _SqlReading:
 # every string. A form with no pattern adds no branch to the token.
 _SQL_READINGS = tuple(
     _SqlReading(
-        token=re.compile(
-            "|".join(
-                pattern
-                for pattern in (quote.pattern, name.pattern, dollar.pattern, comment.pattern, r"/\*.*?(?:\*/|\Z)", ";")
-                if pattern
-            ),
-            re.DOTALL,
+        pattern="|".join(
+            pattern
+            for pattern in (quote.pattern, name.pattern, dollar.pattern, comment.pattern, r"/\*.*?(?:\*/|\Z)", ";")
+            if pattern
         ),
         marks=tuple(rule.marks for rule in (quote, comment, name, dollar) if rule.marks),
     )

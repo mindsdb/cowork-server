@@ -18,7 +18,10 @@ from cowork.coding.project_models import (
     ProjectFolder,
 )
 
-pytestmark = pytest.mark.skipif(os.name == "nt", reason="the hooks under test are POSIX shell scripts")
+pytestmark = [
+    pytest.mark.usefixtures("desktop_project_catalogue"),
+    pytest.mark.skipif(os.name == "nt", reason="the hooks under test are POSIX shell scripts"),
+]
 
 DUMMY_CREDENTIAL = "cowork-dummy-credential"
 

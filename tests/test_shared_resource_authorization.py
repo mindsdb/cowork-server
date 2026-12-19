@@ -52,6 +52,7 @@ from cowork.services.shared_resources import (
     project_memory_resource_key,
     project_resource_key,
 )
+from cowork.factory.starter_skills import FACTORY_SKILL_SLUGS
 from cowork.services.skills import (
     BUILTIN_SKILLS_DIR,
     BUILTIN_SKILL_SLUGS,
@@ -1628,10 +1629,12 @@ def test_local_mode_keeps_project_and_builtin_mutations(org_engine):
     )
 
     service = SkillService(LOCAL_SCOPE)
+    # A Factory built-in as shipped takes no edit on the desktop: the person adapts
+    # it instead (tests/test_skill_adaptation.py).
     victim = next(
         entry.name
         for entry in sorted(BUILTIN_SKILLS_DIR.iterdir())
-        if entry.is_dir() and (entry / "SKILL.md").is_file()
+        if entry.is_dir() and (entry / "SKILL.md").is_file() and entry.name not in FACTORY_SKILL_SLUGS
     )
     target = service.root / victim
     target.parent.mkdir(parents=True, exist_ok=True)

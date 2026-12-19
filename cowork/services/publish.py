@@ -92,8 +92,6 @@ from cowork.services.providers import (
 )
 from cowork.common.settings.user_settings import Provider, get_user_settings, provider_api_key
 from anton.core.artifacts.internal_files import REVISIONS_DIRNAME
-from anton.minds_client import describe_minds_connection_error
-from anton.publisher import PUBLISH_JOB_BUDGET_S, PublishJobFailed, PublishJobTimeout
 from anton.publish_access import access_from_owner_side
 from anton.publish_access import resolve_access as _resolve_access
 from anton.publish_access import resolve_publish_target as _anton_resolve_publish_target
@@ -560,6 +558,7 @@ def classify_upload_error(
     itself, and a 403 share_org_required or permission_denied comes back as an
     UploadError.
     """
+    from anton.publisher import PublishJobFailed
     from cowork.services.product_permissions import ProductPermissionDenied, ProductPermissionUnavailable
 
     if isinstance(
@@ -2038,7 +2037,7 @@ def publish_artifact(
     stored: ArtifactRule | None = None,
     owner_save: bool = False,
     notices: list[ShareNotice] | None = None,
-    job_budget_s: float = PUBLISH_JOB_BUDGET_S,
+    job_budget_s: float | None = None,
     on_job_accepted: Callable[[dict], None] | None = None,
     approved_datasources: frozenset[DatasourceKey] | None = None,
 ) -> dict:
@@ -2188,7 +2187,10 @@ def publish_artifact(
         raise ValueError(ROLES_OWNER_SAVE_ONLY)
 
     try:
-        from anton.publisher import ArtifactOwnedByOtherUserError, StatePublishBlocked, publish
+        from anton.publisher import (
+            PUBLISH_JOB_BUDGET_S, ArtifactOwnedByOtherUserError, PublishJobFailed, PublishJobTimeout,
+            StatePublishBlocked, publish,
+        )
     except Exception as exc:
         raise PublisherUnavailable("Anton publisher is unavailable") from exc
 
@@ -2401,7 +2403,7 @@ def publish_artifact(
                 # While the password is unchanged anton re-sends the hash stored
                 # here, so a content-only re-publish keeps viewers' password grants.
                 previous_access=previous if isinstance(previous, dict) else None,
-                job_budget_s=job_budget_s,
+                job_budget_s=PUBLISH_JOB_BUDGET_S if job_budget_s is None else job_budget_s,
                 on_job_accepted=on_job_accepted,
                 **title_kwargs,
             )
@@ -2452,6 +2454,8 @@ def publish_artifact(
             # before any request went out. urllib.error HTTPError is a URLError
             # subclass, so this covers both.
             if isinstance(exc, urllib.error.URLError):
+                from anton.minds_client import describe_minds_connection_error
+
                 headline, advice = describe_minds_connection_error(exc)
                 raise PublishRejected(f"Publishing failed. {headline} {advice}") from exc
             # These texts come from the upload service or anton, never local paths.

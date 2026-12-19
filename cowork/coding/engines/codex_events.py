@@ -42,7 +42,11 @@ def map_codex_notification(method: str, payload: object) -> CodingEvent | None:
     if method == "error":
         nested = raw.get("error") if isinstance(raw.get("error"), dict) else {}
         message = raw.get("message") or nested.get("message") or nested.get("additionalDetails") or "The coding agent reported an error."
-        return CodingEvent(type=EventType.error, title="Agent error", text=redact_text(string(message)), phase="failed", turn_id=turn_id)
+        will_retry = raw.get("willRetry")
+        return CodingEvent(
+            type=EventType.error, title="Agent error", text=redact_text(string(message)), phase="failed",
+            turn_id=turn_id, data={"willRetry": will_retry} if isinstance(will_retry, bool) else {},
+        )
     if method == "turn/completed":
         turn = raw.get("turn") if isinstance(raw.get("turn"), dict) else {}
         status = string(turn.get("status")) or "completed"
@@ -56,7 +60,9 @@ def map_codex_notification(method: str, payload: object) -> CodingEvent | None:
             data={"status": status},
         )
     if method == "turn/started":
-        return CodingEvent(type=EventType.session, title="Agent started", phase="started", turn_id=turn_id)
+        turn = raw.get("turn") if isinstance(raw.get("turn"), dict) else {}
+        return CodingEvent(type=EventType.session, title="Agent started", phase="started",
+                           turn_id=string(turn.get("id")) or turn_id)
     if method == "item/autoApprovalReview/completed":
         return auto_review_event(raw, turn_id)
     return None

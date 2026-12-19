@@ -1805,7 +1805,9 @@ async def test_a_side_reads_memory_in_process_but_never_writes_it(monkeypatch, t
             assert turn.learns is True
 
 
-def test_a_side_never_writes_memory_remotely(canonical_client):
+def test_a_side_never_writes_memory_remotely(canonical_client, monkeypatch):
+    # This turn saves memory, which is off by default.
+    monkeypatch.setenv("MEMORY_MODE", "autopilot")
     from cowork.handlers.responses import ResponsesHandler
 
     side = _create(canonical_client).json()["sides"][0]

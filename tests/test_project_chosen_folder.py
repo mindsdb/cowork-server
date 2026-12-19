@@ -34,9 +34,12 @@ ORG = "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
 @pytest.fixture()
 def projects_root(tmp_path, monkeypatch):
     root = tmp_path / "projects"
-    monkeypatch.setenv("COWORK_HOME", str(tmp_path))
+    # Cowork's home sits beside the folders a test picks, never above them: a
+    # Location inside Cowork's own data is refused (`project_location`).
+    home = tmp_path / "cowork-home"
+    monkeypatch.setenv("COWORK_HOME", str(home))
     monkeypatch.setenv("COWORK_PROJECTS_DIR", str(root))
-    monkeypatch.setenv("COWORK_SHARED_DIR", str(tmp_path))
+    monkeypatch.setenv("COWORK_SHARED_DIR", str(home))
     monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
     from cowork.common.settings.app_settings import get_app_settings
 
@@ -484,7 +487,12 @@ def test_a_folder_can_be_chosen_from_loopback(projects_root, tmp_path):
     assert res.status_code == 201, res.text
     assert Path(res.json()["path"]) == folder.resolve()
     assert res.json()["capabilities"]["directoryIsExternal"] is True
-    assert res.json()["capabilities"]["canRename"] is False
+    assert res.json()["capabilities"]["canRename"] is True
+    renamed = _loopback_client().patch(f"/api/v1/projects/{res.json()['id']}", json={"name": "New display label"})
+    assert renamed.status_code == 200, renamed.text
+    assert renamed.json()["display_name"] == "New display label"
+    assert renamed.json()["name"] == res.json()["name"]
+    assert Path(renamed.json()["path"]) == folder.resolve()
 
 
 def test_a_non_loopback_caller_cannot_choose_a_folder(projects_root, tmp_path):

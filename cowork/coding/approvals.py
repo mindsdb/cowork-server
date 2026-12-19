@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import json
+import logging
 import posixpath
 import shlex
 import threading
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
-from typing import Any
+from concurrent.futures import Future
+from dataclasses import dataclass, field
+from time import monotonic
+from typing import Any, Literal
 
-from cowork.coding.command_approvals import APPROVAL_DETAIL_CHARS, command_rule
+from cowork.coding.command_approvals import APPROVAL_DETAIL_CHARS, command_rule, runs_only_the_command
 from cowork.coding.contracts import (
     ApprovalDecision,
     ApprovalGrant,
@@ -19,9 +22,11 @@ from cowork.coding.contracts import (
     GrantedPath,
     PendingApproval,
 )
+from cowork.coding.input_request import InputRequest
 from cowork.coding.redaction import redact_text
 
 
+logger = logging.getLogger(__name__)
 #: How Codex asks before an MCP tool call. Its reply carries ``action``, not ``decision``.
 MCP_ELICITATION_METHOD = "mcpServer/elicitation/request"
 #: How Codex asks to widen its sandbox. Its reply grants a permission profile, not a decision.
@@ -30,130 +35,161 @@ FILE_CHANGE_METHOD = "item/fileChange/requestApproval"
 #: Cowork's own key on a file change's request: the files of the patch it asks to apply. Codex's request names no
 #: files, so the client adds them from the model's ``apply_patch`` call (``codex_client.PatchFilesCodexClient``).
 PATCH_FILES = "coworkPatchFiles"
+#: "cancelled" is Stop's own deny: the engine gets a decline, and Code records it as a deny tagged as no one's answer.
+ApprovalOutcome = ApprovalDecision | Literal["expired", "withdrawn", "failed", "cancelled"]
 _TRUNCATED = " [truncated]"
 #: The most paths, or files, one card lists. The rest show under ``ApprovalGrant.other``.
 GRANT_PATHS = 100
+ApprovalRequest = InputRequest[dict[str, str]]
 
 
 @dataclass
 class _Waiter:
     session_id: str
     pending: PendingApproval
-    event: threading.Event
-    command_grant: str | None = None
-    decision: ApprovalDecision | None = None
+    command_grant: str | None
+    withdrawn: threading.Event | None
+    future: Future[dict[str, str]] = field(default_factory=Future)
+    lock: threading.RLock = field(default_factory=threading.RLock)
+    timer: threading.Timer | None = None
+    deadline: float = float("inf")
     closed: bool = False
 
 
 class ApprovalBroker:
-    """Blocks the Codex reader thread until the user resolves an approval."""
+    """Own one visible approval per task until it is answered, cancelled, or expires."""
 
     def __init__(
         self,
         on_open: Callable[[str, PendingApproval], None],
-        on_close: Callable[[str, PendingApproval, ApprovalDecision, str | None], None],
+        on_close: Callable[[str, PendingApproval, ApprovalOutcome, str | None], None],
         get_command_grants: Callable[[str], list[str]],
         is_read_only: Callable[[str], bool] = lambda _session_id: False,
         on_refuse: Callable[[str, PendingApproval], None] = lambda _session_id, _pending: None,
+        *,
+        timeout: float = 60 * 60,
     ) -> None:
         self._on_open = on_open
         self._on_close = on_close
         self._get_command_grants = get_command_grants
         self._is_read_only = is_read_only
         self._on_refuse = on_refuse
+        self._timeout = timeout
         self._lock = threading.RLock()
         self._waiters: dict[str, _Waiter] = {}
 
+    @property
+    def timeout(self) -> float:
+        """Seconds an open approval waits before it expires as a decline."""
+        return self._timeout
+
     def request(self, session_id: str, method: str, params: dict | None) -> dict[str, str]:
+        return self.begin_request(session_id, method, params).future.result()
+
+    def begin_request(
+        self, session_id: str, method: str, params: dict | None, *, withdrawn: threading.Event | None = None,
+    ) -> ApprovalRequest:
+        if withdrawn is not None and withdrawn.is_set():
+            return InputRequest.answered(result={"decision": "decline"})
         pending = self._describe(method, params or {})
         if self._is_read_only(session_id):
             # Under on-request, Codex runs an accepted request outside the
             # read-only sandbox, so no answer on a card can keep Read only.
             # Decline before any card or remembered grant is consulted.
             self._on_refuse(session_id, pending)
-            return {"decision": "decline"}
+            return InputRequest.answered(result={"decision": "decline"})
         rule = command_rule(method, params or {})
         waiter = _Waiter(
-            session_id=session_id, pending=pending, event=threading.Event(),
-            command_grant=rule.grant if rule else None,
+            session_id=session_id, pending=pending,
+            command_grant=rule.grant if rule else None, withdrawn=withdrawn,
         )
-        with self._lock:
-            if any(item.session_id == session_id and not item.closed for item in self._waiters.values()):
-                # CodingSession intentionally exposes one approval card. Fail a
-                # concurrent request closed instead of replacing the visible
-                # approval and leaving the first operation impossible to resume.
-                return {"decision": "decline"}
-            if rule and rule.matches(self._get_command_grants(session_id)):
-                # Authorize this request only. The engine must consult us
-                # again, so a permission change can revoke remembered rules.
-                return {"decision": "accept"}
-            self._waiters[pending.id] = waiter
-        try:
-            self._on_open(session_id, pending)
-        except Exception:
-            # Do not retain an unreachable approval if persisting its open
-            # state fails. The engine request fails closed with the turn.
+        # A concurrent cancel must see the open before it can persist a close.
+        # Other tasks can publish and settle their approvals independently.
+        with waiter.lock:
             with self._lock:
-                self._waiters.pop(pending.id, None)
-            raise
-        # A forgotten approval must not leave a hidden command process alive
-        # indefinitely. One hour is long enough for a deliberate pause while
-        # still failing closed if the UI disappears.
-        waiter.event.wait(timeout=60 * 60)
-        with self._lock:
-            self._waiters.pop(pending.id, None)
-            decision = waiter.decision or ApprovalDecision.deny
-            close_now = not waiter.closed
-            waiter.closed = True
-        if close_now:
-            self._on_close(session_id, pending, decision, None)
-        if decision in {ApprovalDecision.approve_once, ApprovalDecision.approve_session}:
-            return {"decision": "accept"}
-        return {"decision": "decline"}
+                if session_id in self._waiters:
+                    return InputRequest.answered(result={"decision": "decline"})
+                if rule and rule.matches(self._get_command_grants(session_id)):
+                    return InputRequest.answered(result={"decision": "accept"})
+                self._waiters[session_id] = waiter
+            try:
+                self._on_open(session_id, pending)
+            except Exception:
+                waiter.closed = True
+                with self._lock:
+                    if self._waiters.get(session_id) is waiter:
+                        del self._waiters[session_id]
+                raise
+            if not waiter.closed:
+                waiter.deadline = monotonic() + self._timeout
+                waiter.timer = threading.Timer(self._timeout, self._expire, args=(waiter,))
+                waiter.timer.daemon = True
+                try:
+                    waiter.timer.start()
+                except Exception:
+                    self._finish(waiter=waiter, outcome="failed")
+                    raise
+
+        def withdraw() -> None:
+            self._finish(waiter=waiter, outcome="withdrawn")
+
+        return InputRequest(future=waiter.future, abandon=withdraw, withdraw=withdraw)
 
     def resolve(self, session_id: str, approval_id: str, decision: ApprovalDecision) -> PendingApproval:
         with self._lock:
-            waiter = self._waiters.get(approval_id)
-            if waiter is None or waiter.session_id != session_id or waiter.closed:
-                raise KeyError("approval is no longer pending")
-            waiter.decision = decision
-            waiter.closed = True
-        try:
-            # Persist the decision before waking Codex so the approval response
-            # cannot still describe the task as awaiting the same decision.
-            self._on_close(
-                session_id, waiter.pending, decision,
-                waiter.command_grant if decision == ApprovalDecision.approve_session else None,
-            )
-        except Exception:
-            # An approval that the local store could not record must never
-            # authorize the underlying action. Wake Codex with a denial while
-            # preserving the persistence error for the HTTP caller.
-            with self._lock:
-                waiter.decision = ApprovalDecision.deny
-            waiter.event.set()
-            raise
-        waiter.event.set()
+            waiter = self._waiters.get(session_id)
+        if waiter is None or waiter.pending.id != approval_id:
+            raise KeyError("approval is no longer pending")
+        if self._finish(waiter=waiter, outcome=decision) != decision:
+            raise KeyError("approval is no longer pending")
         return waiter.pending
 
-    def cancel_session(self, session_id: str) -> None:
-        cancelled: list[_Waiter] = []
+    def is_waiting(self, *, session_id: str, approval_id: str) -> bool:
+        """Whether the task's open approval is ``approval_id`` and still takes an answer."""
         with self._lock:
-            for waiter in self._waiters.values():
-                if waiter.session_id == session_id and not waiter.closed:
-                    waiter.decision = ApprovalDecision.deny
-                    waiter.closed = True
-                    cancelled.append(waiter)
-        first_error: Exception | None = None
-        for waiter in cancelled:
-            try:
-                self._on_close(session_id, waiter.pending, ApprovalDecision.deny, None)
-            except Exception as exc:  # noqa: BLE001 - every waiter still needs to be released.
-                first_error = first_error or exc
-            finally:
-                waiter.event.set()
-        if first_error is not None:
-            raise first_error
+            waiter = self._waiters.get(session_id)
+        return waiter is not None and waiter.pending.id == approval_id and not waiter.closed
+
+    def _finish(self, *, waiter: _Waiter, outcome: ApprovalOutcome) -> ApprovalOutcome | None:
+        with waiter.lock:
+            if waiter.closed:
+                return None
+            waiter.closed = True
+            if waiter.timer is not None:
+                waiter.timer.cancel()
+            # The reader marks withdrawal immediately, even when the worker is
+            # still persisting the card and cannot close it yet.
+            if waiter.withdrawn is not None and waiter.withdrawn.is_set():
+                outcome = "withdrawn"
+            elif isinstance(outcome, ApprovalDecision) and monotonic() >= waiter.deadline:
+                outcome = "expired"
+        reply = "decline"
+        try:
+            # Winning the race reserves the decision. Only a successful save
+            # authorizes the action, even if the deadline passes during I/O.
+            self._on_close(
+                waiter.session_id, waiter.pending, outcome,
+                waiter.command_grant if outcome == ApprovalDecision.approve_session else None,
+            )
+            if outcome in (ApprovalDecision.approve_once, ApprovalDecision.approve_session):
+                reply = "accept"
+        finally:
+            with self._lock:
+                del self._waiters[waiter.session_id]
+            waiter.future.set_result({"decision": reply})
+        return outcome
+
+    def _expire(self, waiter: _Waiter) -> None:
+        try:
+            self._finish(waiter=waiter, outcome="expired")
+        except Exception:
+            logger.exception("Could not record expired approval %s in task %s", waiter.pending.id, waiter.session_id)
+
+    def cancel_session(self, session_id: str, *, shutdown: bool = False) -> None:
+        with self._lock:
+            waiter = self._waiters.get(session_id)
+        if waiter is not None:
+            self._finish(waiter=waiter, outcome="withdrawn" if shutdown else "cancelled")
 
     @staticmethod
     def describe(method: str, params: dict | None) -> PendingApproval:
@@ -167,6 +203,7 @@ class ApprovalBroker:
         detail = "Codex requested elevated access."
         cwd = ApprovalBroker._string(params.get("cwd") or params.get("workingDirectory"))
         session_rule = None
+        command_only = False
 
         if method == MCP_ELICITATION_METHOD:
             meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
@@ -191,6 +228,7 @@ class ApprovalBroker:
             # Always allow shows the words it keeps, so a rule the card would show redacted isn't offered.
             shown_rule = shlex.join(rule.prefix) if rule else None
             session_rule = shown_rule if shown_rule and redact_text(shown_rule) == shown_rule else None
+            command_only = runs_only_the_command(method, params)
         elif "fileChange" in method:
             kind = "file_change"
             title = "Modify protected files"
@@ -203,18 +241,23 @@ class ApprovalBroker:
             detail = ApprovalBroker._string(params.get("reason")) or "Codex asks for more access."
             risk = "This may access the network or expand the agent's permissions."
 
+        shown_detail = ApprovalBroker._fit(redact_text(detail))
+        shown_cwd = redact_text(cwd)[:32_768] if cwd else None
+        # Only a card that shows the command and its folder exactly as they run says it runs only its command.
+        command_only = command_only and shown_detail == params.get("command") and shown_cwd == cwd
         return PendingApproval(
             id=str(uuid.uuid4()),
             method=method[:256],
             kind=kind,
             title=title,
-            detail=redact_text(detail)[:8_192],
-            cwd=redact_text(cwd)[:32_768] if cwd else None,
+            detail=shown_detail,
+            cwd=shown_cwd,
             risk=risk,
             scope="This task only",
             grant=approval_grant(method, params),
             allow_session=session_rule is not None,
             session_rule=session_rule,
+            command_only=command_only,
         )
 
     @staticmethod
@@ -349,12 +392,14 @@ def engine_reply(method: str, decision: str, params: dict | None = None) -> dict
     return {"decision": decision}
 
 
-def read_only_refusal(pending: PendingApproval) -> CodingEvent:
+def read_only_refusal(pending: PendingApproval, *, factory_reads_only: bool = False) -> CodingEvent:
     """Tell the person a request was declined because the task is Read only."""
+    # A Factory agent that writes no code can't switch, so its refusal offers no switch.
+    remedy = "This Factory agent reads only." if factory_reads_only else "Switch the task to Ask for approval to allow changes."
     return CodingEvent(
         type=EventType.command_result,
         title="Declined: this task is Read only",
-        text=f"Cowork declined the agent's request ({pending.title}). Switch the task to Ask for approval to allow changes.",
+        text=f"Cowork declined the agent's request ({pending.title}). {remedy}",
         phase="failed",
         data={"kind": pending.kind, "detail": pending.detail, "permissionMode": "read_only"},
     )

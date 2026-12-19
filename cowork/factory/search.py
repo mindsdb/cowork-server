@@ -1,0 +1,254 @@
+"""Find the signed-in desktop user's Factory records from Cowork's search box."""
+
+from typing import Annotated, Literal, get_args
+
+from fastapi import APIRouter, Depends, Request
+from pydantic import AwareDatetime, BaseModel, Field
+from sqlalchemy import CTE, and_, case, func, or_, select, tuple_
+from sqlalchemy.sql.elements import ColumnElement
+from sqlmodel import Session
+
+from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
+from cowork.common.settings.app_settings import get_app_settings
+from cowork.factory.ask_records import NONBLOCKING_ASK_KINDS, AskKind, Harness
+from cowork.factory.library import page_writer_name, project_labels
+from cowork.factory.library_contracts import PageKind
+from cowork.factory.library_listing import listed
+from cowork.factory.library_text_index import contains, page_text_matches
+from cowork.factory.mail import USER_RECIPIENT
+from cowork.factory.measurement_contracts import Effort
+from cowork.factory.models import (
+    AskRow, FactorySessionRow, FactoryWorkItemMember, FactoryWorkItemRow, LibraryPageRow, MailMessage, PageVersionRow,
+)
+from cowork.factory.session_state import SessionState, StateGroup, state_group
+from cowork.factory.snapshot import handoffs_under_way
+from cowork.factory.start_routes import start_owner
+from cowork.factory.work_item_contracts import (
+    CLOSED_WORK_ITEM_STATES, SHORT_WORK_ITEM_ID_CHARS, FlowAgent, ItemType, WorkItemState, WorkKind,
+)
+from cowork.factory.write_path import casefold, read_transaction
+
+# The desktop mirrors the route and these four hit kinds.
+FACTORY_SEARCH_PATH = "/api/v1/search/factory"
+_GROUP_LIMIT = 25
+# A session-close prompt and a kept card still need the user's answer while their agent keeps running.
+SEARCH_BLOCKING_ASK_KINDS = frozenset(get_args(AskKind)) - NONBLOCKING_ASK_KINDS | {"session_close", "kept_ask"}
+
+
+class _Hit(BaseModel):
+    id: str
+    title: str
+    project_id: str | None = None
+    project_name: str | None = None
+
+
+class WorkItemHit(_Hit):
+    type: Literal["work_item"] = "work_item"
+    item_type: ItemType
+    state: WorkItemState
+    work_kind: WorkKind | None
+    flow_step: FlowAgent | None
+    agent_step: str | None
+    needs_you: bool
+    running: bool
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
+    snoozed_until: AwareDatetime | None
+
+
+class AgentHit(_Hit):
+    type: Literal["agent"] = "agent"
+    work_item_title: str | None
+    harness: Harness
+    model: str | None
+    effort: Effort | None
+    state: SessionState
+    group: StateGroup
+
+
+class PageHit(_Hit):
+    type: Literal["page"] = "page"
+    kind: PageKind
+    writer: FlowAgent | None
+    writer_name: str | None = None
+    writer_is_user: bool = False
+    work_item_title: str | None
+
+
+class MessageHit(_Hit):
+    type: Literal["message"] = "message"
+    sender_id: str
+    sender_name: str
+    recipient_name: str | None
+    work_item_title: str | None
+    created_at: AwareDatetime
+
+
+FactorySearchHit = Annotated[WorkItemHit | AgentHit | PageHit | MessageHit, Field(discriminator="type")]
+
+
+class FactorySearchResponse(BaseModel):
+    results: list[FactorySearchHit]
+
+
+_items = FactoryWorkItemRow.__table__.c
+_sessions = FactorySessionRow.__table__
+_members = FactoryWorkItemMember.__table__
+_RUNNING_STATES = tuple(state for state in get_args(SessionState) if state_group(state=state) in {"working", "needs_you"})
+# An agent in these states waits on the user: on a trust or approval prompt in its terminal, or on a blocking ask.
+_NEEDS_YOU_STATES = tuple(state for state in get_args(SessionState) if state_group(state=state) == "needs_you")
+
+
+def _item_link(*, owner: str, project: ColumnElement, item_id: ColumnElement, include_membership: bool = False):
+    # The stored ID is the work item's primary key. An agent whose projection names no work item takes its
+    # membership row's.
+    if include_membership:
+        item_id = case((item_id.is_(None), _members.c.work_item_id), else_=item_id)
+    return and_(_items.id == item_id, _items.owner_user_id == owner, _items.project_id == project)
+
+
+def _id_match(*, item_id: ColumnElement, needle: str) -> ColumnElement[bool]:
+    """Whether ``needle`` is exactly the work item's full ID or its short ID. No other prefix matches, so a
+    query such as ``3`` finds work items by their titles alone."""
+    if len(needle) == SHORT_WORK_ITEM_ID_CHARS:
+        return func.substr(item_id, 1, SHORT_WORK_ITEM_ID_CHARS) == needle
+    return item_id == needle
+
+
+def _work_items(*, session: Session, owner: str, needle: str) -> list[WorkItemHit]:
+    item = _items
+    ask = AskRow.__table__
+    agent = _sessions.c
+    # Inbox assigns an ask without an explicit item to its own agent's work item.
+    ask_item_id = func.coalesce(ask.c.work_item_id, agent.projection["work_item_id"].as_string())
+    waits = select(ask.c.project_id, ask_item_id).select_from(
+        ask.outerjoin(_sessions, and_(
+            agent.session_id == ask.c.session_id, agent.user_id == ask.c.user_id, agent.project_id == ask.c.project_id,
+        ))
+    ).where(
+        ask.c.user_id == owner, ask.c.state == "open", ask_item_id.is_not(None),
+        ask.c.kind.in_(SEARCH_BLOCKING_ASK_KINDS),
+    )
+    blocking = tuple_(item.project_id, item.id).in_(waits)
+    # Build account-scoped lists of projected and joined items, then match each work
+    # item by project and ID without scanning its agents again.
+    agent_state = agent.projection["state"].as_string()
+    active = select(
+        agent.project_id, agent.projection["work_item_id"].as_string().label("projected_id"),
+        _members.c.work_item_id.label("joined_id"), agent_state.label("state"),
+    ).select_from(_sessions.outerjoin(_members, _members.c.session_id == agent.session_id)).where(
+        # The account filter is defense in depth: a launch already refuses another account's work item
+        # (launches.approved_launch). The side bar's snapshot (snapshot.read_factory_state) does not scope agents by account.
+        agent.user_id == owner, agent_state.in_(_RUNNING_STATES),
+    ).cte("active_agents")
+    needs_you_agents = select(active).where(active.c.state.in_(_NEEDS_YOU_STATES)).cte("needs_you_agents")
+
+    def has_agent(*, agents: CTE) -> ColumnElement[bool]:
+        return or_(
+            tuple_(item.project_id, item.id).in_(select(agents.c.project_id, agents.c.projected_id).where(agents.c.projected_id.is_not(None))),
+            tuple_(item.project_id, item.id).in_(select(agents.c.project_id, agents.c.joined_id).where(agents.c.joined_id.is_not(None))),
+        )
+
+    # An open item needs the user while it holds a blocking ask or an agent that waits on the user.
+    # cowork's src/renderer/cowork/factory/inbox/inboxModel.ts holds the side bar's copy of this rule in
+    # buildEntries and workItemStanding: change both together.
+    needs_you = item.state.not_in(CLOSED_WORK_ITEM_STATES) & (blocking | has_agent(agents=needs_you_agents))
+    exact_id = _id_match(item_id=item.id, needle=needle)
+    query = select(
+        item.id, item.project_id, item.title, item.item_type, item.state, item.work_kind,
+        item.flow_step, item.agent_step, item.created_at, item.updated_at, item.snoozed_until,
+        needs_you.label("needs_you"), has_agent(agents=active).label("running"),
+    ).where(item.owner_user_id == owner, or_(
+        contains(field=item.title, needle=needle), exact_id,
+    )).order_by(
+        exact_id.desc(), item.updated_at.desc(), item.created_at.desc(), item.id.desc(),
+    ).limit(_GROUP_LIMIT)
+    hits = [WorkItemHit.model_validate(row) for row in session.execute(query).mappings()]
+    # An item between an answer and its next agent's launch or turn runs as the side bar shows it (buildEntries).
+    under_way = handoffs_under_way(session=session, owner_user_id=owner) if hits else set()
+    return [hit.model_copy(update={"running": True}) if hit.id in under_way else hit for hit in hits]
+
+
+def _agents(*, session: Session, owner: str, needle: str) -> list[AgentHit]:
+    agent = _sessions.c
+    projection = agent.projection
+    name = projection["name"].as_string()
+    query = select(
+        agent.session_id.label("id"), agent.project_id, name.label("title"), _items.title.label("work_item_title"),
+        projection["harness"].as_string().label("harness"), projection["state"].as_string().label("state"),
+        projection[("pick", "model")].as_string().label("model"), projection[("pick", "effort")].as_string().label("effort"),
+    ).select_from(_sessions.outerjoin(_members, _members.c.session_id == agent.session_id).outerjoin(FactoryWorkItemRow.__table__, _item_link(
+        owner=owner, project=agent.project_id, item_id=projection["work_item_id"].as_string(), include_membership=True,
+    ))).where(agent.user_id == owner, or_(
+        contains(field=name, needle=needle), contains(field=_items.title, needle=needle),
+        _id_match(item_id=_items.id, needle=needle),
+    )).order_by(projection["last_signal_at"].as_string().desc(), agent.session_id).limit(_GROUP_LIMIT)
+    return [AgentHit(**row, group=state_group(state=row["state"])) for row in session.execute(query).mappings()]
+
+
+def _pages(*, session: Session, owner: str, q: str) -> list[PageHit]:
+    """The owner's listed pages that match ``q`` by their title or the words of their current text
+    (``page_text_matches``)."""
+    page = LibraryPageRow.__table__
+    first_version = PageVersionRow.__table__.c
+    user_authored = select(first_version.page_id).where(
+        first_version.page_id == page.c.page_id, first_version.version == 1,
+        first_version.actor["kind"].as_string() == "user", first_version.actor["id"].as_string() == owner,
+    ).exists()
+    query = select(
+        page.c.page_id.label("id"), page.c.project_id, page.c.title, page.c.kind, page.c.writer_flow_agent.label("writer"),
+        page_writer_name().label("writer_name"), ((page.c.kind == "source") & user_authored).label("writer_is_user"),
+        _items.title.label("work_item_title"),
+    ).select_from(page.outerjoin(FactoryWorkItemRow.__table__, _item_link(
+        owner=owner, project=page.c.project_id, item_id=page.c.work_item_id,
+    ))).where(
+        page.c.owner_user_id == owner, listed(), page.c.kind.not_in(("note", "resume")), page_text_matches(q=q),
+    ).order_by(page.c.updated_at.desc(), page.c.page_id).limit(_GROUP_LIMIT)
+    return [PageHit.model_validate(row) for row in session.execute(query).mappings()]
+
+
+def _messages(*, session: Session, owner: str, needle: str) -> list[MessageHit]:
+    mail = MailMessage.__table__
+    sender = _sessions.alias("sender")
+    recipient = _sessions.alias("recipient")
+    # Only messages with an agent destination in the sender's own account and project
+    # can open in Factory. Notices and external peer messages have no sending agent.
+    query = select(
+        mail.c.id, mail.c.project_id, mail.c.subject.label("title"), mail.c.created_at, sender.c.session_id.label("sender_id"),
+        sender.c.projection["name"].as_string().label("sender_name"),
+        case((mail.c.to_session == USER_RECIPIENT, USER_RECIPIENT),
+             else_=recipient.c.projection["name"].as_string()).label("recipient_name"),
+        _items.title.label("work_item_title"),
+    ).select_from(mail.join(sender, and_(
+        sender.c.session_id == mail.c.from_session, sender.c.user_id == owner, sender.c.project_id == mail.c.project_id,
+    )).outerjoin(recipient, and_(
+        recipient.c.session_id == mail.c.to_session, recipient.c.user_id == owner, recipient.c.project_id == mail.c.project_id,
+    )).outerjoin(_members, _members.c.session_id == sender.c.session_id).outerjoin(FactoryWorkItemRow.__table__, _item_link(
+        owner=owner, project=mail.c.project_id, item_id=sender.c.projection["work_item_id"].as_string(), include_membership=True,
+    ))).where(
+        mail.c.user_id == owner, contains(field=mail.c.subject, needle=needle),
+    ).order_by(mail.c.created_at.desc(), mail.c.id).limit(_GROUP_LIMIT)
+    return [MessageHit.model_validate(row) for row in session.execute(query).mappings()]
+
+
+router = APIRouter(dependencies=[Depends(require(LoopbackDesktopOnly)), Depends(require(WindowProof))])
+
+
+@router.get(FACTORY_SEARCH_PATH.removeprefix("/api/v1/search"), response_model=FactorySearchResponse)
+def search_factory(*, request: Request, q: str = "") -> FactorySearchResponse:
+    owner = start_owner(request=request)
+    needle = casefold(q.strip())
+    if not needle:
+        return FactorySearchResponse(results=[])
+    with read_transaction(db_uri=get_app_settings().database.uri) as session:
+        results = [
+            *_work_items(session=session, owner=owner, needle=needle),
+            *_agents(session=session, owner=owner, needle=needle),
+            *_pages(session=session, owner=owner, q=q),
+            *_messages(session=session, owner=owner, needle=needle),
+        ]
+        names = project_labels(session=session, project_ids={hit.project_id for hit in results if hit.project_id})
+        for hit in results:
+            if hit.project_id is not None:
+                hit.project_name = names.get(hit.project_id)
+        return FactorySearchResponse(results=results)

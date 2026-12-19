@@ -193,6 +193,13 @@ def connection_display_name(fields: dict, engine: str = "") -> str | None:
     return None
 
 
+def connection_label(fields: dict) -> str | None:
+    """The name a saved connection was given: its ``_user_label``, else the older ``_label``, or None when it has
+    neither. ``ConnectionsService`` answers it as the connection's ``user_label``."""
+    f = fields or {}
+    return str(f.get("_user_label", "")).strip() or str(f.get("_label", "")).strip() or None
+
+
 def oauth_default_label(fields: dict, engine: str) -> str | None:
     """Default ``user_label`` for a brand-new OAuth connection, or None.
 

@@ -689,7 +689,7 @@ def test_rekey_moves_only_the_moved_folders_records(publisher):
     assert stored == {str(root / "moved" / "index.html"), paths["REPORT"], paths["report-2"]}
 
 
-def test_a_failed_rekey_is_logged_and_never_raises(publisher, monkeypatch, caplog):
+def test_a_failed_rekey_is_logged_and_never_raises(publisher, monkeypatch, caplog, owned_logger):
     page = publisher.page("before-move")
     publisher.send(page)
     moved = publisher.root / "after-move"
@@ -699,11 +699,9 @@ def test_a_failed_rekey_is_logged_and_never_raises(publisher, monkeypatch, caplo
         raise OperationalError("SELECT", {}, RuntimeError("unavailable"))
 
     monkeypatch.setattr(ownership, "get_engine", unavailable)
-    # The filter the server's handlers carry, on the capture handler itself:
-    # which handlers the root logger has depends on the tests run before.
-    from cowork.common.logger import DatabaseErrorFilter
-
-    caplog.handler.addFilter(DatabaseErrorFilter())
+    # error_type comes from the production handler's database filter; the test's own handler carries it, so a root
+    # console an earlier test replaced can't drop it.
+    owned_logger(ownership.logger.name, level=logging.WARNING)
     with caplog.at_level(logging.WARNING, logger=ownership.logger.name):
         ownership.rekey_published_page_paths(page.parent, moved)
     # The database-error filter names the call site in place of the message.

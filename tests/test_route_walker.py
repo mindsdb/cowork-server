@@ -23,6 +23,26 @@ def test_the_app_boots_with_every_route_declared():
     assert create_app() is not None
 
 
+def test_direct_v1_routes_match_the_standalone_router():
+    from fastapi.routing import APIRoute, APIWebSocketRoute
+
+    from cowork.api.v1.router import api_router
+    from cowork.server import app
+
+    expected = api_router.routes
+    paths = {route.path for route in expected}
+    mounted = [
+        route for route in app.routes
+        if isinstance(route, (APIRoute, APIWebSocketRoute)) and route.path in paths
+    ]
+    assert len(mounted) == len(expected)
+    for actual, standalone in zip(mounted, expected, strict=True):
+        assert route_key(actual) == route_key(standalone)
+        assert actual.endpoint is standalone.endpoint
+        assert actual.dependencies == standalone.dependencies
+        assert actual.dependency_overrides_provider is app
+
+
 def test_undeclared_routes_flags_a_route_with_no_permission():
     """undeclared_routes itself has no test proving it catches a real gap —
     everything else only asserts the current, fully-wired app has zero. A

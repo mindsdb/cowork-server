@@ -54,6 +54,7 @@ from cowork.services.skills import (
     SkillService,
     SkillSharingError,
     linked_turn_skills,
+    managed_turn_skill_dirs,
     shared_turn_skills,
 )
 from cowork.shared_skills import shared_skills_file
@@ -156,7 +157,7 @@ def snapshot_skills(*, person: Person, project: str) -> SkillSnapshot:
     managed = managed_folder()
     readonly: list[tuple[SkillSource, list[Path]]] = [
         ("host", list(readonly_skill_dirs(HOST_SKILLS_DIR).readable.values())),
-        ("managed", [] if managed is None else list(managed.skill_dirs().values())),
+        ("managed", [] if managed is None else list(managed_turn_skill_dirs(managed).values())),
         ("shared", [skill.path for skill in shared_turn_skills(service=service, project_name=project)]),
         ("anton", list(readonly_skill_dirs(SkillStore().builtin_root).readable.values())),
     ]

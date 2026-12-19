@@ -842,6 +842,19 @@ def test_inference_key_str_is_empty_when_pinned_without_a_key(monkeypatch):
     assert inference_api_key_str(_minds_settings(), Provider.MINDS_CLOUD) == ""
 
 
+def test_each_role_keeps_its_own_payment_route(build):
+    settings = UserSettings(
+        planning_provider=Provider.GEMINI, gemini_api_key=SecretStr("gemini-test-key"),
+        coding_provider=Provider.ANTHROPIC, anthropic_api_key=SecretStr("anthropic-test-key"),
+        router_provider=Provider.OPENAI_COMPATIBLE, openai_compatible_api_key=SecretStr("custom-test-key"),
+        router_model="custom-router", openai_base_url="https://custom.example/v1",
+    )
+    client, _ = build(settings)
+    assert client.planning_provider.usage_provider == "gemini"
+    assert client.coding_provider.usage_provider == "anthropic"
+    assert client.router_provider.usage_provider == "openai-compatible"
+
+
 # ── A router composer pick (`auto`) ─────────────────────────────────────
 
 @pytest.mark.parametrize("effort", [None, "low"])

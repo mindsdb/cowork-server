@@ -10,6 +10,7 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, select
 
+from cowork.common import paths
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope
 from cowork.models.conversation_folder import ConversationFolder
@@ -197,6 +198,106 @@ def test_a_case_variant_of_a_store_root_is_refused_on_macos(stores):
     root = stores["COWORK_VAULT_DIR"]
     variant = root.parent / root.name.upper()
     assert folder_refusal(str(variant), None) == "Choose a folder that does not hold Cowork's own data"
+
+
+@pytest.mark.parametrize("inside", ["factory", "accounts/other"])
+def test_a_second_accounts_chat_refuses_a_folder_in_the_desktops_shared_home(
+    stores, user_folders, tmp_path, monkeypatch, inside
+):
+    """Desktop main runs a second account's sidecar on ``accounts/<id>`` in its
+    shared home and names the shared home in COWORK_SHARED_HOME. The shared
+    home holds the first account's stores. Without the variable, the folder
+    above a home in a folder named ``accounts`` is the person's own."""
+    shared = tmp_path / "cowork"
+    account = shared / "accounts" / "me"
+    folder = shared / inside
+    account.mkdir(parents=True)
+    folder.mkdir(parents=True)
+    monkeypatch.setenv("COWORK_HOME", str(account))
+    monkeypatch.delenv("COWORK_SHARED_HOME", raising=False)
+    get_app_settings.cache_clear()
+    docs, _reports = user_folders
+
+    assert folder_refusal(str(folder), None) is None
+
+    monkeypatch.setenv("COWORK_SHARED_HOME", str(shared))
+
+    reason = "Choose a folder that does not hold Cowork's own data"
+    assert folder_refusal(str(folder), None) == reason
+    assert folder_refusal(str(shared), None) == reason
+    assert folder_refusal(str(docs), None) is None
+
+
+@pytest.fixture()
+def person(tmp_path, monkeypatch):
+    """The person's home folder, ``tmp_path / "user"``, with every build's data
+    in it at the names the build gives it (``cowork_data_locations``) and the
+    Preview build's agent worktree. The app-data folder is the platform's:
+    ~/Library/Application Support on macOS. ``tmp_path / "root"`` stands for
+    the disk's root, whose /Library holds the installer's system provision
+    folder."""
+    user = tmp_path / "user"
+    user.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(user))
+    monkeypatch.setenv("USERPROFILE", str(user))
+    monkeypatch.setenv("APPDATA", str(user / "AppData" / "Roaming"))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setattr(
+        paths, "SYSTEM_PROVISION",
+        tmp_path / "root" / "Library" / "Application Support" / "MindsHub Cowork" / ".provision",
+    )
+    for location in paths.cowork_data_locations(platform=sys.platform):
+        location.mkdir(parents=True, exist_ok=True)
+    (user / ".cowork-preview" / "factory" / "worktrees" / "workspaces" / "s1" / "app").mkdir(parents=True)
+    return user
+
+
+@pytest.mark.parametrize("location", [
+    ".cowork",
+    ".cowork-dev",
+    ".cowork-preview/factory/worktrees/workspaces/s1/app",
+    ".cowork-stable",
+    ".cowork-provision",
+    "app-data/anton",
+    "app-data/MindsHub Cowork (Preview)",
+    "app-data",
+])
+def test_a_chat_refuses_cowork_s_data_at_the_name_a_build_gives_it(stores, person, location):
+    """The chat's sidecar runs on its own store, so ~/.cowork and each other
+    build's home are another build's data here. A folder that holds a build's
+    Electron profile, such as the app-data folder, is refused too."""
+    app_data = paths.electron_app_data(platform=sys.platform)
+    folder = {
+        "app-data/anton": app_data / "anton",
+        "app-data/MindsHub Cowork (Preview)": app_data / "MindsHub Cowork (Preview)",
+        "app-data": app_data,
+    }.get(location, person / location)
+
+    assert folder_refusal(str(folder), None) == "Choose a folder that does not hold Cowork's own data"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the pkg's system provision folder is macOS only")
+def test_a_chat_refuses_the_folder_that_holds_the_pkg_s_system_provision_folder(stores, person, tmp_path):
+    """On macOS the installer's system provision folder is Cowork's data, so a
+    folder that holds it, such as /Library, is refused."""
+    folder = tmp_path / "root" / "Library"
+
+    assert folder_refusal(str(folder), None) == "Choose a folder that does not hold Cowork's own data"
+
+
+@pytest.mark.parametrize("location", [
+    ".cowork-notes",
+    "Projects/notes",
+    "Library/Mobile Documents/iCloud~md~obsidian/Documents/Vault",
+])
+def test_a_chat_takes_a_person_s_folder_beside_cowork_s_data(stores, person, location):
+    """Only Cowork's data by its exact name counts, so ~/.cowork-notes is the
+    person's own, as is a vault in iCloud Drive beside ~/Library/Application
+    Support on macOS."""
+    folder = person / location
+    folder.mkdir(parents=True)
+
+    assert folder_refusal(str(folder), None) is None
 
 
 @pytest.mark.parametrize(

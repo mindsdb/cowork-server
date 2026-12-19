@@ -1,13 +1,20 @@
 """Structured agent questions. Answers never grant command permissions."""
 from __future__ import annotations
 
+import logging
 import threading
 import uuid
 from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Annotated
 
 from pydantic import BaseModel, Field, StringConstraints, model_validator
+
+from cowork.coding.input_request import InputRequest
+
+logger = logging.getLogger(__name__)
 
 AnswerText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=8_000)]
 
@@ -59,16 +66,23 @@ class QuestionResponse(BaseModel):
 class _Waiter:
     session_id: str
     pending: PendingQuestion
-    event: threading.Event = field(default_factory=threading.Event)
-    response: QuestionResponse | None = None
+    withdrawn: threading.Event | None
+    future: Future[dict] = field(default_factory=Future)
+    timer: threading.Timer | None = None
     closed: bool = False
 
 
 class QuestionBroker:
+    """Own one open question per task until it is answered, canceled, or its timer ends it.
+
+    ``on_close`` takes the task, its question, the answer or None, and whether
+    this broker's own timer ended the question.
+    """
+
     def __init__(
         self,
         on_open: Callable[[str, PendingQuestion], None],
-        on_close: Callable[[str, PendingQuestion, QuestionResponse | None], None],
+        on_close: Callable[[str, PendingQuestion, QuestionResponse | None, bool], None],
         timeout: float = 3600,
     ) -> None:
         self._on_open, self._on_close = on_open, on_close
@@ -76,50 +90,88 @@ class QuestionBroker:
         self._lock = threading.RLock()
         self._waiters: dict[str, _Waiter] = {}
 
+    @property
+    def timeout(self) -> float:
+        """Seconds an open question waits before it is canceled with no answer."""
+        return self._timeout
+
     def request(self, session_id: str, params: dict) -> dict:
+        return self.begin_request(session_id, params).future.result()
+
+    def begin_request(
+        self, session_id: str, params: dict, *, withdrawn: threading.Event | None = None,
+    ) -> InputRequest[dict]:
+        if withdrawn is not None and withdrawn.is_set():
+            return InputRequest.answered(result={"answers": {}})
         pending = PendingQuestion.model_validate({"questions": params.get("questions")})
-        waiter = _Waiter(session_id, pending)
+        waiter = _Waiter(session_id, pending, withdrawn)
         with self._lock:
-            if any(item.session_id == session_id for item in self._waiters.values()):
-                return {"answers": {}}
-            self._waiters[pending.id] = waiter
+            if session_id in self._waiters:
+                return InputRequest.answered(result={"answers": {}})
+            self._waiters[session_id] = waiter
             try:
                 # Open and cancel are serialized; cancellation cannot miss a
                 # waiter whose pending state has not yet been persisted.
                 self._on_open(session_id, pending)
             except Exception:
-                self._waiters.pop(pending.id, None)
+                if self._waiters.get(session_id) is waiter:
+                    del self._waiters[session_id]
                 raise
-        try:
-            if not waiter.event.wait(self._timeout):
-                with self._lock:
-                    if not waiter.closed:
-                        self._close(waiter, None)
-            return waiter.response.engine_payload() if waiter.response else {"answers": {}}
-        finally:
-            with self._lock:
-                self._waiters.pop(pending.id, None)
+            if not waiter.closed:
+                waiter.timer = threading.Timer(self._timeout, self._expire, args=(waiter,))
+                waiter.timer.daemon = True
+                try:
+                    waiter.timer.start()
+                except Exception:
+                    self._close(waiter=waiter, response=None)
+                    raise
+        cancel = partial(self._close, waiter=waiter, response=None)
+        return InputRequest(future=waiter.future, abandon=cancel, withdraw=cancel)
 
     def resolve(self, session_id: str, question_id: str, response: QuestionResponse) -> None:
         with self._lock:
-            waiter = self._waiters.get(question_id)
-            if waiter is None or waiter.session_id != session_id or waiter.closed:
-                raise KeyError("This question is no longer waiting for an answer")
-            response.validate_for(waiter.pending)
-            self._close(waiter, response)
+            waiter = self._waiters.get(session_id)
+        if waiter is None or waiter.pending.id != question_id:
+            raise KeyError("This question is no longer waiting for an answer")
+        self._close(waiter=waiter, response=response)
 
-    def _close(self, waiter: _Waiter, response: QuestionResponse | None) -> None:
-        waiter.closed = True
+    def is_waiting(self, *, session_id: str, question_id: str) -> bool:
+        """Whether the task's open question is ``question_id`` and still takes an answer."""
+        with self._lock:
+            waiter = self._waiters.get(session_id)
+            return waiter is not None and waiter.pending.id == question_id and not waiter.closed
+
+    def _close(self, *, waiter: _Waiter, response: QuestionResponse | None, expired: bool = False) -> None:
+        with self._lock:
+            if self._waiters.get(waiter.session_id) is not waiter or waiter.closed:
+                if response is not None:
+                    raise KeyError("This question is no longer waiting for an answer")
+                return
+            if response is not None:
+                if waiter.withdrawn is not None and waiter.withdrawn.is_set():
+                    raise KeyError("This question is no longer waiting for an answer")
+                response.validate_for(waiter.pending)
+            waiter.closed = True
+            if waiter.timer is not None:
+                waiter.timer.cancel()
+        payload = {"answers": {}}
         try:
-            self._on_close(waiter.session_id, waiter.pending, response)
-            waiter.response = response
+            self._on_close(waiter.session_id, waiter.pending, response, expired)
+            if response is not None:
+                payload = response.engine_payload()
         finally:
-            # A failed write must not deliver an unrecorded answer or strand
-            # the Codex reader. Empty answers cancel, never authorize a tool.
-            waiter.event.set()
+            with self._lock:
+                del self._waiters[waiter.session_id]
+            waiter.future.set_result(payload)
+
+    def _expire(self, waiter: _Waiter) -> None:
+        try:
+            self._close(waiter=waiter, response=None, expired=True)
+        except Exception:
+            logger.exception("Could not record expired question %s in task %s", waiter.pending.id, waiter.session_id)
 
     def cancel_session(self, session_id: str) -> None:
         with self._lock:
-            for waiter in self._waiters.values():
-                if waiter.session_id == session_id and not waiter.closed:
-                    self._close(waiter, None)
+            waiter = self._waiters.get(session_id)
+        if waiter is not None:
+            self._close(waiter=waiter, response=None)

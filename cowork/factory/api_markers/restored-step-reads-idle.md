@@ -1,0 +1,1 @@
+A restored agent whose quit or crash cut a step reads idle with line interrupted_step and action resume, where it read interrupted, and takes the user's messages. Its resume preview answers state interrupted until the user's next turn, and mail waits for that turn.

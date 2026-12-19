@@ -12,7 +12,11 @@ from types import SimpleNamespace
 import pytest
 
 import _isolation_guard
-import conftest
+
+# factory-m0's tests folder is a package (tests/__init__.py), so pytest loaded the root
+# conftest as tests.conftest. A bare `import conftest` would load a second copy, whose
+# guard runs after cowork is imported and refuses.
+from tests import conftest
 from _isolation_guard import TestIsolationError
 from cowork.db import session
 

@@ -20,6 +20,9 @@ from cowork.coding.workspace_mode import (
 )
 
 
+pytestmark = pytest.mark.usefixtures("desktop_project_catalogue")
+
+
 @pytest.mark.parametrize("platform", ["darwin", "linux"])
 def test_a_task_here_works_in_the_folder_unless_it_asks_for_a_worktree(platform: str) -> None:
     assert resolve_workspace_mode(

@@ -13,8 +13,6 @@ import logging
 from typing import Annotated, Any
 
 import httpx2
-from anton.core.mcp.egress import check_server_url
-from anton.core.mcp.errors import McpEgressBlocked, McpHostUnresolved, McpTokenRejected
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from cowork.api.v1.endpoints.connectors.connections import require_app_secret
@@ -54,6 +52,9 @@ def canonical_server_url(url: str) -> str:
     """The one form of a custom server URL the app and the server use: https,
     the ASCII host, the port only when not 443, and a path of at least ``/``.
     Raises HTTPException 422 for a URL anton's check refuses."""
+    from anton.core.mcp.egress import check_server_url
+    from anton.core.mcp.errors import McpEgressBlocked
+
     try:
         host, port = check_server_url(url)
     except McpEgressBlocked as exc:
@@ -168,7 +169,8 @@ async def list_tools(name: str, scope: ScopeDep) -> dict[str, list[dict[str, Any
     entry = app_held.held_custom(own_vault_root(scope), name)
     if not entry.get("server_url"):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"error": "not_handed_over"})
-    # Loads the MCP SDK; kept out of server start, as oauth.py does for call_mcp_tool.
+    # Load the MCP SDK only when asked about a custom server.
+    from anton.core.mcp.errors import McpEgressBlocked, McpHostUnresolved, McpTokenRejected
     from anton.core.mcp.wiring import list_custom_server_tools
 
     try:

@@ -18,6 +18,7 @@ from types import ModuleType
 import pytest
 
 import cowork.services.skills as skills_mod
+from cowork.common import paths
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE, TenantScope
 from cowork.services.skills import (
@@ -196,6 +197,14 @@ def test_every_packaged_builtin_is_in_the_shipped_list():
         assert 1 <= entry["introduced"] <= entry["version"] <= store_version
 
 
+@pytest.mark.parametrize("slug", (
+    "answer-question", "find-and-fix", "kickoff-ticket", "pr-review", "review-own-pr", "start-work",
+))
+def test_shipped_factory_agent_skills_explain_separate_handoff(slug):
+    skill = (BUILTIN_SKILLS_DIR / slug / "SKILL.md").read_text(encoding="utf-8")
+    assert "When you hand off with `step_done(summary, next)`, omit `agent_step`." in skill
+
+
 def _shipped_script():
     path = Path(__file__).resolve().parents[1] / "scripts" / "builtin_skills_shipped.py"
     spec = importlib.util.spec_from_file_location("builtin_skills_shipped", path)
@@ -275,6 +284,28 @@ def test_the_heads_version_is_kept_only_above_the_baseline_and_not_above_the_sto
     assert script.entry_for("pdf", "pdf-v4", 5, {}, store_last=0, bootstrap_introduced=1, head={
         "pdf": {"introduced": 2, "version": 4, "current": "pdf-v4"}}) == {
         "introduced": 1, "version": 5, "current": "pdf-v4"}
+
+
+def test_an_edited_builtin_the_baseline_lacks_keeps_the_version_it_was_introduced_in():
+    # Staging's manifest holds no Factory builtin, so each one is absent from
+    # the baseline while the branch's own manifest records it.
+    script = _shipped_script()
+    staging = {"pdf": {"introduced": 1, "version": 6, "current": "pdf-v6"}}
+    head = {"start-work": {"introduced": 12, "version": 16, "current": "sw-v16"}}
+
+    edited = script.entry_for("start-work", "sw-edited", 25, staging, store_last=6, head=head)
+
+    assert edited == {"introduced": 12, "version": 25, "current": "sw-edited"}
+    # Unchanged content keeps what the head recorded, as before.
+    assert script.entry_for("start-work", "sw-v16", 25, staging, store_last=6, head=head) == {
+        "introduced": 12, "version": 16, "current": "sw-v16"}
+    # A builtin new on the branch still takes the store's version.
+    assert script.entry_for("brand-new", "b", 25, staging, store_last=6, head=head) == {
+        "introduced": 25, "version": 25, "current": "b"}
+    # A head value at or below the baseline's stores, or above the store's, is not kept.
+    for stale in (6, 26):
+        bad = {"start-work": {**head["start-work"], "introduced": stale}}
+        assert script.entry_for("start-work", "sw-edited", 25, staging, store_last=6, head=bad)["introduced"] == 25
 
 
 @pytest.fixture()
@@ -550,10 +581,120 @@ def test_a_skill_file_planted_as_a_link_is_not_written_through(skills_root, monk
     assert os.path.islink(copy / "SKILL.md")
 
 
-def test_a_temp_file_left_by_an_interrupted_write_does_not_block_the_update(skills_root, monkeypatch):
+@pytest.mark.parametrize("leftover", [
+    pytest.param(".SKILL.md.0123abcd.tmp", id="a-skill-write"),
+    pytest.param(f"{paths._staged_copy_prefix('SKILL.md')}{'0' * 16}.tmp", id="an-update-staged-copy"),
+])
+def test_a_temp_file_left_by_an_interrupted_write_does_not_block_the_update(skills_root, monkeypatch, leftover):
     copy = _seed_at_previous_version_with(OLD_BODY, shipped=True, monkeypatch=monkeypatch)
-    (copy / ".SKILL.md.0123abcd.tmp").write_text("half")
+    (copy / leftover).write_text("half")
 
     SkillService(_org()).ensure_builtin_skills()
 
     assert (copy / "SKILL.md").read_bytes() == (BUILTIN_SKILLS_DIR / SLUG / "SKILL.md").read_bytes()
+
+
+def test_a_dot_file_a_folder_visit_leaves_does_not_block_the_update(skills_root, monkeypatch):
+    """Finder writes ``.DS_Store`` on a plain visit to the folder, which edits nothing."""
+    copy = _seed_at_previous_version_with(OLD_BODY, shipped=True, monkeypatch=monkeypatch)
+    (copy / ".DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1")
+
+    SkillService(_org()).ensure_builtin_skills()
+
+    assert (copy / "SKILL.md").read_bytes() == (BUILTIN_SKILLS_DIR / SLUG / "SKILL.md").read_bytes()
+    assert (copy / ".DS_Store").read_bytes() == b"\x00\x00\x00\x01Bud1"
+
+
+@pytest.mark.parametrize("beside", [{"notes.md": "Mine."}, {".hidden": None}])
+def test_a_copy_holding_a_file_or_folder_of_its_own_is_left_as_it_is(skills_root, monkeypatch, beside):
+    copy = _seed_at_previous_version_with(OLD_BODY, shipped=True, monkeypatch=monkeypatch)
+    for name, text in beside.items():
+        if text is None:
+            (copy / name).mkdir()
+        else:
+            (copy / name).write_text(text)
+
+    SkillService(_org()).ensure_builtin_skills()
+
+    assert (copy / "SKILL.md").read_text() == OLD_BODY
+
+
+def test_a_chat_built_in_the_store_rewrote_with_a_switch_keeps_the_switch_and_its_text(skills_root, monkeypatch):
+    """The store's bookkeeping makes the copy no shipped version's bytes. The manifest keeps the skill of each
+    shipped version only for a Factory built-in (``shipped_skill_fingerprints``), so a chat built-in's copy stays as
+    it is, and a replace never turns the skill back on."""
+    from anton.core.tools.skill_format import dump_skill, parse_skill_text
+
+    switched = parse_skill_text(OLD_BODY, SLUG)
+    switched.metadata = {"enabled": "false", "updated_at": "2026-12-01T00:00:00+00:00"}
+    copy = _seed_at_previous_version_with(dump_skill(switched), shipped=False, monkeypatch=monkeypatch)
+    real = skills_mod.shipped_builtin_fingerprints
+    old = fingerprint_skill_files({"SKILL.md": OLD_BODY.encode()})
+    monkeypatch.setattr(
+        skills_mod, "shipped_builtin_fingerprints", lambda slug: real(slug) | {old} if slug == SLUG else real(slug),
+    )
+
+    SkillService(_org()).ensure_builtin_skills()
+
+    assert (copy / "SKILL.md").read_text() == dump_skill(switched)
+
+
+FACTORY_SLUG = "kickoff-ticket"
+
+
+@pytest.mark.parametrize("listed", [True, False])
+def test_a_factory_built_in_the_store_rewrote_with_a_switch_is_updated_and_keeps_the_switch(
+    skills_root, monkeypatch, listed,
+):
+    """A switch or a Projects pick rewrites the whole SKILL.md with the store's bookkeeping and edits nothing the
+    skill says. The copy still counts as the older version it was seeded from, so a newer version's update lands,
+    and the update keeps the switch, the Projects pick and the dates. A text no shipped version holds stays."""
+    from anton.core.tools.skill_format import dump_skill, parse_skill_text
+
+    packaged = (BUILTIN_SKILLS_DIR / FACTORY_SLUG / "SKILL.md").read_bytes()
+    older = packaged.decode("utf-8") + "\nAn earlier shipped step.\n"
+    bookkeeping = {"enabled": "false", "projects": "alpha", "updated_at": "2026-12-01T00:00:00+00:00"}
+    switched = parse_skill_text(older, FACTORY_SLUG)
+    switched.metadata = {**switched.metadata, **bookkeeping}
+    SkillService(_org()).ensure_builtin_skills()
+    copy = _store() / FACTORY_SLUG
+    (copy / "SKILL.md").write_text(dump_skill(switched), encoding="utf-8", newline="\n")
+    (_store() / BUILTIN_SKILLS_MARKER).write_text(f"{BUILTIN_SKILLS_VERSION - 1}\n")
+    real = skills_mod.shipped_builtin_fingerprints
+    older_bytes = fingerprint_skill_files({"SKILL.md": older.encode()})
+    monkeypatch.setattr(
+        skills_mod, "shipped_builtin_fingerprints",
+        lambda slug: real(slug) | {older_bytes} if slug == FACTORY_SLUG else real(slug),
+    )
+    skills = skills_mod.shipped_skill_fingerprints(slug=FACTORY_SLUG)
+    older_skill = skills_mod.shipped_skill_fingerprint(slug=FACTORY_SLUG, document=older.encode())
+    monkeypatch.setattr(
+        skills_mod, "shipped_skill_fingerprints", lambda *, slug: skills | ({older_skill} if listed else set()),
+    )
+
+    SkillService(_org()).ensure_builtin_skills()
+
+    if not listed:
+        assert (copy / "SKILL.md").read_text(encoding="utf-8") == dump_skill(switched)
+        return
+    updated = parse_skill_text((copy / "SKILL.md").read_text(encoding="utf-8"), FACTORY_SLUG)
+    shipped = parse_skill_text(packaged.decode("utf-8"), FACTORY_SLUG)
+    assert updated.instructions == shipped.instructions
+    assert updated.metadata == {**shipped.metadata, **bookkeeping}
+    assert SkillService(_org()).is_shipped_copy(slug=FACTORY_SLUG)
+    # The next start finds the update in place and writes nothing.
+    written = (copy / "SKILL.md").read_bytes()
+    (_store() / BUILTIN_SKILLS_MARKER).write_text(f"{BUILTIN_SKILLS_VERSION - 1}\n")
+    SkillService(_org()).ensure_builtin_skills()
+    assert (copy / "SKILL.md").read_bytes() == written
+
+
+def test_every_factory_built_in_lists_its_current_skill_among_the_shipped_ones():
+    """Run scripts/builtin_skills_shipped.py after changing a Factory built-in, or a copy a switch rewrote can never
+    count as the built-in again."""
+    shipped = json.loads(BUILTIN_SKILLS_SHIPPED.read_text())
+    for slug in sorted(skills_mod.FACTORY_SKILL_SLUGS):
+        current = skills_mod.shipped_skill_fingerprint(
+            slug=slug, document=(BUILTIN_SKILLS_DIR / slug / "SKILL.md").read_bytes(),
+        )
+        assert current in shipped[slug][skills_mod.SHIPPED_SKILLS_KEY], f"{slug}'s current skill is not listed"

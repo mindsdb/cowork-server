@@ -1,0 +1,1656 @@
+"""Claude Code's agent list, as desktop main posts it, against a test-owned store and clock."""
+
+import json
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from uuid import uuid4
+
+import httpx
+import pytest
+from sqlmodel import select
+
+from cowork import app_secret, capability_tokens
+from cowork.capability_tokens import CapabilityRecord, SessionScope
+from cowork.common.settings.app_settings import get_app_settings
+from cowork.factory import claude_agent_view, events, linear_permission_hooks
+from cowork.factory.ask_answers import AskError
+from cowork.factory.ask_broker import get_ask_broker
+from cowork.factory.ask_records import Ask, Grant, HookMatch, ask_from_row
+from cowork.factory.claude_agent_view import SEEN_TTL, observe_agent_view, record_sidecar_restart
+from cowork.factory.claude_hook_adapter import store_hook_with_permissions
+from cowork.factory.claude_hook_decisions import SetMode
+from cowork.factory.claude_permission_asks import ClaudePermissions, HookWait, inbox_answers
+from cowork.factory.contract import (
+    AGENT_VIEW_PATH, AGENT_VIEW_SESSIONS_MAX, AGENT_VIEW_WAITING_FOR_MAX_CHARS, AgentViewAnswer, AgentViewPoll,
+    AgentViewRow, AgentViewSession, HostedTabExit, HostedTabSpawned, PermissionModeFlag,
+)
+from cowork.factory.event_stream import append_event, events_after
+from cowork.factory.hook_inputs import HOOK_INPUT
+from cowork.factory.hooks import ReceivedHook
+from cowork.factory.hosted_tabs import record_exit, record_spawned
+from cowork.factory.linear_contracts import LinearPart, LinearPartsCard
+from cowork.factory.lineage import run_factory_migrations
+from cowork.factory.models import (
+    AskRow, FactoryClaudeHookState, FactoryEventRow, FactorySessionRow, FactoryTurnRecordRow, MeasurementGap,
+)
+from cowork.factory.notifier import StreamNotifier
+from cowork.factory.records import launch_pick
+from cowork.factory.session_state import SessionProjection
+from cowork.factory.snapshot import read_factory_state
+from cowork.factory.tray_turns import LaunchTurns, Place, typing_reads
+from cowork.factory.work_item_contracts import FlowAgent
+from cowork.factory.write_path import read_transaction
+from cowork.server import create_app
+
+from tests import test_router_probe_lifespan
+
+HANDOFF = app_secret.LaunchHandoff(app_secret="a" * 64, auth_token="b" * 64, window_proof="c" * 64)
+BEARER = {"Authorization": "Bearer " + HANDOFF.auth_token}
+#: A day back, so no poll's time runs ahead of the sidecar's clock.
+START = datetime.now(UTC).replace(microsecond=0) - timedelta(days=1)
+SESSION = "agent-list-session"
+CONVERSATION = "88db0200-6383-4954-a8d2-23dd4d6b2bf4"
+PID = 4242
+VERSION = "2.1.337"
+#: The server's real lifespan, with the start work this file doesn't test stubbed.
+boot = test_router_probe_lifespan.boot
+
+
+def at(seconds: float) -> datetime:
+    return START + timedelta(seconds=seconds)
+
+
+@pytest.fixture
+def home(factory_home, monkeypatch):
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
+    monkeypatch.setenv("COWORK_REQUIRE_AUTH", "true")
+    monkeypatch.setattr(app_secret, "_handoff", HANDOFF)
+    monkeypatch.setattr(capability_tokens, "_records", {})
+    monkeypatch.setattr(claude_agent_view, "_trackers", {})
+    get_app_settings.cache_clear()
+    run_factory_migrations(db_uri=factory_home.db_uri)
+    # This sidecar process started well before the agents launched.
+    record_sidecar_restart(db_uri=factory_home.db_uri, now=at(-3600))
+    return factory_home
+
+
+def _work_item(flow_agent: FlowAgent) -> str | None:
+    """The coordinator joins no work item."""
+    return None if flow_agent == "coordinator" else "item"
+
+
+def launch(home, *, session_id: str = SESSION, launched_at: datetime = START, harness_version: str | None = VERSION,
+           flow_agent: FlowAgent = "build", permission_pick: PermissionModeFlag | None = None,
+           first_run_setup: bool = False) -> int:
+    """Launch and spawn the agent, with the ``--permission-mode`` its go passed, as desktop main registers it."""
+    pick = events.HarnessPick(harness="claude_code", mode="manual", launch_mode="own_login")
+    seq = append_event(db_uri=home.db_uri, event=events.SessionLaunching(
+        user_id="owner", project_id="project", session_id=session_id, work_item_id=_work_item(flow_agent),
+        harness="claude_code", source="launcher", at=launched_at, data=events.SessionLaunchingData(
+            name="Agent list", mode="manual", flow_agent=flow_agent, launch_mode="own_login", harness_version=harness_version,
+            launch=launch_pick(launched=pick), started_by="user", first_run_setup=first_run_setup,
+        ),
+    )).row.seq
+    record_spawned(db_uri=home.db_uri, session_id=session_id, expected_seq=seq, spawned=HostedTabSpawned(
+        harness_session_id=CONVERSATION, pid=PID, cwd="/test/project", worktree=None, extra_dirs=[],
+        resume_effort=None, permission_pick=permission_pick, cowork_tools="flags",
+    ))
+    return seq
+
+
+def poll(home, seq: int, seconds: float, status=None, waiting_for=None, *, session_id: str = SESSION,
+         pid: int = PID, polled_at: datetime | None = None, spawned_at: datetime = START,
+         now: datetime | None = None) -> AgentViewAnswer:
+    """Post one poll. The spawn defaults to ``START``, so the launch's own time decides when its hooks are late."""
+    when = polled_at or at(seconds)
+    row = AgentViewRow(status=status, waiting_for=waiting_for) if status else None
+    return observe_agent_view(db_uri=home.db_uri, now=now or when, poll=AgentViewPoll(polled_at=when, sessions=[
+        AgentViewSession(session_id=session_id, launch_seq=seq, pid=pid, spawned_at=spawned_at, row=row),
+    ]))
+
+
+def hook(home, seq: int, seconds: float, kind: str, *, permissions: ClaudePermissions | None = None,
+         session_id: str = SESSION, flow_agent: FlowAgent = "build", **fields) -> HookWait | None:
+    """Store one hook. Returns the hold of a PermissionRequest the Inbox can answer."""
+    capability = CapabilityRecord(purpose="hooks", session_id=session_id, scope=SessionScope(
+        db_uri=home.db_uri, user_id="owner", project_id="project", work_item_id=_work_item(flow_agent),
+        harness="claude_code", flow_agent=flow_agent, launch_mode="own_login", launch_seq=seq,
+    ))
+    _, wait = store_hook_with_permissions(ReceivedHook(
+        capability=capability, received_at=at(seconds), payload=HOOK_INPUT.validate_python(
+            {"session_id": CONVERSATION, "hook_event_name": kind, "cwd": "/test/project", **fields},
+        ),
+    ), permissions=permissions)
+    return wait
+
+
+def bash(seconds: float, home, seq: int, permissions: ClaudePermissions, *, prompt: str = "p1",
+         command: str = "make test", tool: str = "Bash", **fields) -> None:
+    hook(home, seq, seconds, "PermissionRequest", permissions=permissions, prompt_id=prompt, tool_name=tool,
+         tool_input={"command": command} if tool == "Bash" else {"plan": "Ship it"}, **fields)
+
+
+def stored(home, *, session_id: str = SESSION, after: int = 0) -> list[tuple[str, str, dict]]:
+    return [(row.kind, row.source, row.data) for row in events_after(db_uri=home.db_uri, after=after)
+            if row.session_id == session_id and row.kind != "session.launching"]
+
+
+def kinds(home, **kwargs) -> list[tuple[str, str]]:
+    return [(kind, source) for kind, source, _ in stored(home, **kwargs)]
+
+
+def projection(home, *, session_id: str = SESSION) -> SessionProjection:
+    with read_transaction(db_uri=home.db_uri) as db:
+        return SessionProjection.model_validate(db.get(FactorySessionRow, session_id).projection)
+
+
+def asks(home) -> list[AskRow]:
+    with read_transaction(db_uri=home.db_uri) as db:
+        return list(db.exec(select(AskRow).order_by(AskRow.opened_seq)).all())
+
+
+def body(seq: int, *, row: dict | None = None, seconds: float = 12, **changes) -> dict:
+    session = {"session_id": SESSION, "launch_seq": seq, "pid": PID, "spawned_at": START.isoformat(), "row": row}
+    return {"polled_at": at(seconds).isoformat(), "sessions": [{**session, **changes}]}
+
+
+async def test_the_route_takes_the_bearer_and_refuses_a_malformed_body(home):
+    seq = launch(home)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Run it", prompt_id="p1")
+    idle = {"status": "idle", "waiting_for": None}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://127.0.0.1:8769") as client:
+        assert (await client.post(AGENT_VIEW_PATH, json=body(seq, row=idle))).status_code == 401
+        malformed = [
+            {"sessions": []},
+            {**body(seq), "polled_at": "2026-12-01T09:00:00"},
+            {**body(seq), "extra": True},
+            body(seq, row={"status": "asleep"}),
+            body(seq, row={"status": "waiting", "waiting_for": "x" * (AGENT_VIEW_WAITING_FOR_MAX_CHARS + 1)}),
+            body(seq, row={**idle, "name": "agent"}),
+            body(seq, pid=0),
+            body(seq, launch_seq=-1),
+            body(seq, session_id="x" * 256),
+            body(seq, spawned_at="2026-12-01T09:00:00"),
+            {**body(seq), "sessions": [{key: value for key, value in body(seq)["sessions"][0].items() if key != "spawned_at"}]},
+            {**body(seq), "sessions": body(seq)["sessions"] * 2},
+            {**body(seq), "sessions": [
+                {**body(seq)["sessions"][0], "session_id": str(index)} for index in range(AGENT_VIEW_SESSIONS_MAX + 1)
+            ]},
+        ]
+        for refused in malformed:
+            assert (await client.post(AGENT_VIEW_PATH, headers=BEARER, json=refused)).status_code == 422, refused
+        before = stored(home)
+        first = await client.post(AGENT_VIEW_PATH, headers=BEARER, json=body(seq, row=idle))
+        assert stored(home) == before
+        answer = await client.post(AGENT_VIEW_PATH, headers=BEARER, json=body(seq, row=idle, seconds=17))
+    assert first.status_code == answer.status_code == 200
+    assert answer.json() == {"sessions": [{"session_id": SESSION, "turn_index": 1, "harness_session_id": CONVERSATION}]}
+    # A second idle row with no hook since the first: the idle rows ended the turn the Stop never reported.
+    assert stored(home)[len(before):] == [
+        ("turn.ended", "agent_view", {"turn_index": 1, "reason": "unknown", "reply": None, "background_tasks": None,
+                                      "session_crons": None, "session_state_transition": None}),
+    ]
+
+
+def test_a_session_that_names_no_live_tab_of_its_launch_changes_nothing(home):
+    seq = launch(home)
+    ended = str(uuid4())
+    ended_seq = launch(home, session_id=ended)
+    record_exit(db_uri=home.db_uri, session_id=ended, expected_seq=ended_seq, exited=HostedTabExit(quitting=False, pid=PID))
+    before = events_after(db_uri=home.db_uri, after=0)[-1].seq
+    for session_id, launch_seq, pid in (
+        (SESSION, seq, PID + 1), (SESSION, seq - 1, PID), (SESSION, seq + 1, PID), ("unknown", seq, PID), (ended, ended_seq, PID),
+    ):
+        for status in (None, "busy", "waiting"):
+            answer = poll(home, launch_seq, 30, status, "permission prompt", session_id=session_id, pid=pid)
+            assert answer.sessions == []
+    assert events_after(db_uri=home.db_uri, after=before) == []
+    assert asks(home) == []
+    assert projection(home).state == "starting"
+
+
+def test_an_unlisted_session_with_no_hook_shows_its_trust_prompt_once(home):
+    seq = launch(home)
+    for seconds in (0, 5, 9.9):
+        assert poll(home, seq, seconds).sessions == []
+    assert kinds(home) == []
+    assert projection(home).state == "starting"
+    poll(home, seq, 12)
+    poll(home, seq, 17)
+    assert stored(home) == [("session.trust_pending", "agent_view", {"prompt": "workspace_trust"})]
+    with read_transaction(db_uri=home.db_uri) as db:
+        trust = db.exec(select(claude_agent_view.FactoryEventRow).where(
+            claude_agent_view.FactoryEventRow.kind == "session.trust_pending",
+        )).one()
+    assert trust.at == at(12)
+    row = projection(home)
+    assert (row.state, row.watch_level, row.action_code) == ("waiting_on_trust", "agent_list", "open_terminal")
+
+    # Accepting trust starts the hooks, and the first one moves the row on.
+    hook(home, seq, 20, "SessionStart", source="startup")
+    row = projection(home)
+    assert (row.state, row.watch_level) == ("working", "full")
+    poll(home, seq, 22, "idle")
+    assert kinds(home) == [("session.trust_pending", "agent_view"), ("session.started", "hook")]
+
+
+@pytest.mark.parametrize(("first_run_setup", "prompt", "state"), [
+    (False, "workspace_trust", "waiting_on_trust"), (True, "first_run_setup", "waiting_on_setup"),
+])
+def test_an_unlisted_session_shows_claude_codes_first_run_setup_when_its_launch_said_so(
+    home, first_run_setup, prompt, state,
+):
+    seq = launch(home, first_run_setup=first_run_setup)
+    poll(home, seq, 12)
+    poll(home, seq, 17)
+    assert stored(home) == [("session.trust_pending", "agent_view", {"prompt": prompt})]
+    row = projection(home)
+    assert (row.state, row.line_code, row.watch_level, row.action_code) == (state, state, "agent_list", "open_terminal")
+    # Past the setup and its trust prompt, the first hook moves the row on.
+    hook(home, seq, 20, "SessionStart", source="startup")
+    assert (projection(home).state, projection(home).watch_level) == ("working", "full")
+
+
+@pytest.mark.parametrize("trust_prompt", [False, True])
+def test_a_listed_session_with_no_hook_follows_its_turns_from_the_list(home, trust_prompt):
+    seq = launch(home)
+    if trust_prompt:
+        poll(home, seq, 10)
+        # Right after the trust prompt, the first hook can trail the first listing.
+        poll(home, seq, 12, "idle")
+        assert [kind for kind, _ in kinds(home)] == ["session.trust_pending"]
+        assert projection(home).state == "waiting_on_trust"
+    else:
+        # Hooks may still be on their way before the timeout.
+        poll(home, seq, 5, "idle")
+        assert kinds(home) == []
+    poll(home, seq, 15, "idle")
+    row = projection(home)
+    # A tab past its trust prompt accepted trust, since declining ends Claude Code.
+    assert (row.state, row.watch_level, row.watch_cause) == ("idle", "agent_list", "no_hooks")
+    poll(home, seq, 20, "busy")
+    assert projection(home).state == "working"
+    poll(home, seq, 25, "waiting", "permission prompt")
+    poll(home, seq, 30, "busy")
+    poll(home, seq, 35, "idle")
+    poll(home, seq, 40, "idle")
+    observed = [(kind, data) for kind, source, data in stored(home) if source == "agent_view" and not kind.startswith("ask.")]
+    assert observed == [
+        *([("session.trust_pending", {"prompt": "workspace_trust"})] if trust_prompt else []),
+        ("adapter.degraded", {"reason": "no_hooks", "watch_level": "agent_list", "gap": None}),
+        ("turn.started", {"turn_index": 1, "opened_by": "user", "engine_turn_id": None, "prompt": None, "spans": []}),
+        ("turn.ended", {"turn_index": 1, "reason": "unknown", "reply": None, "background_tasks": None,
+                        "session_crons": None, "session_state_transition": None}),
+    ]
+    row = projection(home)
+    assert (row.state, row.watch_level, row.turn_index) == ("idle", "agent_list", 1)
+    # The next busy opens the next turn.
+    poll(home, seq, 45, "busy")
+    assert [data["turn_index"] for kind, _, data in stored(home) if kind == "turn.started"] == [1, 2]
+    turns = home.rows(sql="SELECT turn_index, source, ended_at IS NOT NULL FROM factory_turn_records WHERE session_id=?",
+                      parameters=(SESSION,))
+    assert turns == [(1, "agent_view", 1)]
+
+
+def test_a_hook_that_trails_the_first_listing_after_trust_leaves_the_session_fully_watched(home):
+    seq = launch(home)
+    poll(home, seq, 10)
+    poll(home, seq, 14, "busy")
+    hook(home, seq, 15, "SessionStart", source="startup")
+    poll(home, seq, 19, "busy")
+    assert [kind for kind, _ in kinds(home)] == ["session.trust_pending", "session.started"]
+    assert not [kind for kind, source, _ in stored(home) if source == "agent_view" and kind != "session.trust_pending"]
+    row = projection(home)
+    assert (row.state, row.watch_level) == ("working", "full")
+
+
+def test_esc_in_a_hooked_session_ends_its_turn_once_and_the_next_prompt_ends_normally(home):
+    seq = launch(home)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Refactor", prompt_id="p1")
+    poll(home, seq, 3, "busy")
+    answer = poll(home, seq, 3.5, "idle")
+    assert answer.sessions[0].turn_index == 1 and answer.sessions[0].harness_session_id == CONVERSATION
+    assert [kind for kind, _ in kinds(home)] == ["session.started", "turn.started"]
+    assert projection(home).state == "working"
+
+    poll(home, seq, 5, "idle")
+    ended = [(source, data["turn_index"], data["reason"]) for kind, source, data in stored(home) if kind == "turn.ended"]
+    assert ended == [("agent_view", 1, "unknown")]
+    with read_transaction(db_uri=home.db_uri) as db:
+        escape = db.exec(select(claude_agent_view.FactoryEventRow).where(
+            claude_agent_view.FactoryEventRow.kind == "turn.ended",
+        )).one()
+    assert (escape.harness_session_id, escape.at) == (CONVERSATION, at(5))
+    assert projection(home).state == "idle"
+    with read_transaction(db_uri=home.db_uri) as db:
+        record, = db.exec(select(FactoryTurnRecordRow).where(FactoryTurnRecordRow.session_id == SESSION)).all()
+    assert (record.turn_index, record.source, record.ended_at) == (1, "agent_view", at(5))
+
+    # The late Stop keeps its receipt and stores no second end.
+    hook(home, seq, 6, "Stop", prompt_id="p1", last_assistant_message="late")
+    with read_transaction(db_uri=home.db_uri) as db:
+        assert db.get(FactoryClaudeHookState, SESSION).last_received_at == at(6)
+    poll(home, seq, 10, "idle")
+    hook(home, seq, 11, "UserPromptSubmit", prompt="Again", prompt_id="p2")
+    hook(home, seq, 12, "Stop", prompt_id="p2", last_assistant_message="done")
+    poll(home, seq, 20, "idle")
+    ended = [(source, data["turn_index"], data["reason"]) for kind, source, data in stored(home) if kind == "turn.ended"]
+    assert ended == [("agent_view", 1, "unknown"), ("hook", 2, "stop")]
+    assert [data["turn_index"] for kind, _, data in stored(home) if kind == "turn.started"] == [1, 2]
+    assert projection(home).state == "idle"
+    records = home.rows(sql="SELECT turn_index, source FROM factory_turn_records WHERE session_id=? ORDER BY turn_index",
+                        parameters=(SESSION,))
+    assert records == [(1, "agent_view"), (2, "hook")]
+
+
+def newest_received(home, *, session_id: str) -> datetime:
+    """When the sidecar's own clock received the session's newest stored event."""
+    return max(row.received_at for row in events_after(db_uri=home.db_uri, after=0)
+               if row.session_id == session_id and row.kind != "session.launching")
+
+
+def test_a_restart_marks_the_unwatched_gap_of_each_running_tab_once(home):
+    hooked = launch(home)
+    hook(home, hooked, 3, "SessionStart", source="startup")
+    quiet = str(uuid4())
+    launch(home, session_id=quiet, launched_at=at(1))
+    # A tab only the list follows: the list's own events show when the sidecar last heard of it.
+    listed = str(uuid4())
+    listed_seq = launch(home, session_id=listed, launched_at=at(2))
+    poll(home, listed_seq, 15, "idle", session_id=listed)
+    poll(home, listed_seq, 20, "busy", session_id=listed)
+    closed = str(uuid4())
+    closed_seq = launch(home, session_id=closed)
+    record_exit(db_uri=home.db_uri, session_id=closed, expected_seq=closed_seq, exited=HostedTabExit(quitting=False, pid=PID))
+    quit_ = str(uuid4())
+    quit_seq = launch(home, session_id=quit_)
+    record_exit(db_uri=home.db_uri, session_id=quit_, expected_seq=quit_seq, exited=HostedTabExit(quitting=True, pid=PID))
+    heard = {session_id: newest_received(home, session_id=session_id) for session_id in (SESSION, listed)}
+    # The writer stamps received_at with the wall clock, past the test's day-old hook times.
+    assert heard[SESSION] > at(3)
+
+    restarted = datetime.now(UTC)
+    record_sidecar_restart(db_uri=home.db_uri, now=restarted)
+    gaps = {}
+    for session_id in (SESSION, quiet, listed, closed, quit_):
+        gaps[session_id] = [(source, events.AdapterDegradedData.model_validate(data))
+                            for kind, source, data in stored(home, session_id=session_id)
+                            if kind == "adapter.degraded" and source == "sidecar"]
+    assert gaps == {
+        SESSION: [("sidecar", events.AdapterDegradedData(
+            reason="sidecar_restarted", watch_level="agent_list", gap=(heard[SESSION], restarted),
+        ))],
+        quiet: [("sidecar", events.AdapterDegradedData(
+            reason="sidecar_restarted", watch_level="agent_list", gap=(at(1), restarted),
+        ))],
+        listed: [("sidecar", events.AdapterDegradedData(
+            reason="sidecar_restarted", watch_level="agent_list", gap=(heard[listed], restarted),
+        ))],
+        closed: [], quit_: [],
+    }
+    row = projection(home)
+    assert (row.watch_level, row.watch_cause) == ("agent_list", "sidecar_restarted")
+    with read_transaction(db_uri=home.db_uri) as db:
+        assert [(gap.began_at, gap.ended_at) for gap in db.exec(
+            select(MeasurementGap).where(MeasurementGap.session_id == SESSION),
+        )] == [(heard[SESSION], restarted)]
+    # Each start writes its own gap once.
+    record_sidecar_restart(db_uri=home.db_uri, now=datetime.now(UTC))
+    assert [kind for kind, _ in kinds(home)].count("adapter.degraded") == 2
+    assert [kind for kind, _ in kinds(home, session_id=closed)].count("adapter.degraded") == 0
+
+    # The restart keeps the hookless tab's own cause, so its listed polls after the start need not name it again.
+    assert projection(home, session_id=listed).watch_cause == "no_hooks"
+    poll(home, listed_seq, 25, "busy", session_id=listed)
+    poll(home, listed_seq, 30, "busy", session_id=listed)
+    assert projection(home, session_id=listed).watch_cause == "no_hooks"
+    assert [data["reason"] for kind, source, data in stored(home, session_id=listed)
+            if kind == "adapter.degraded" and source == "agent_view"] == ["no_hooks"]
+
+
+@pytest.mark.parametrize(("tool", "kind", "answerable_in"), [
+    ("Bash", "permission", ["inbox", "tab"]), ("ExitPlanMode", "plan_review", ["inbox", "tab"]),
+])
+def test_a_row_that_moves_on_closes_the_ask_a_waiting_row_showed(home, tool, kind, answerable_in):
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1")
+    bash(3, home, seq, permissions, tool=tool)
+    ask, = asks(home)
+    assert (ask.kind, ask.answerable_in, ask.state) == (kind, answerable_in, "open")
+    # A busy row before any waiting one proves nothing about this ask.
+    poll(home, seq, 4, "busy")
+    assert asks(home)[0].state == "open"
+    poll(home, seq, 5, "waiting", "permission prompt")
+    poll(home, seq, 10, "busy")
+    ask, = asks(home)
+    assert (ask.state, ask.answered_in, ask.answered_at, ask.decision) == ("answered_in_tab", "tab", at(10), None)
+    assert not get_ask_broker(db_uri=home.db_uri).holding(ask_id=ask.ask_id)
+    assert ("ask.answered", "agent_view") in kinds(home)
+    assert projection(home).state == "working"
+
+
+def _closed_dialog(home, seq: int, permissions: ClaudePermissions) -> None:
+    """The writer's dialog that the list's waiting row showed, and its next row closed in the tab."""
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1")
+    bash(3, home, seq, permissions)
+    poll(home, seq, 5, "waiting", "permission prompt")
+    poll(home, seq, 10, "idle")
+    ask, = asks(home)
+    assert (ask.state, ask.hook_match.get("interrupted", False)) == ("answered_in_tab", False)
+
+
+@pytest.mark.parametrize("reason", ["permission_denied", "stop"])
+def test_a_late_interrupt_says_no_key_answered_the_dialog_the_list_closed(home, reason):
+    """The list read the row that stopped waiting as an answer in the tab
+    before the user's Esc reached the sidecar. The Esc rejected the dialog
+    or stopped its turn, so the tray reads a lone digit typed next as a
+    draft, not as the dialog's answer."""
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    _closed_dialog(home, seq, permissions)
+    hook(home, seq, 10.5, "Interrupt", permissions=permissions, prompt_id="p1", reason=reason, source="user",
+         via="terminal")
+    ask, = asks(home)
+    assert (ask.state, ask.hook_match["interrupted"]) == ("answered_in_tab", True)
+
+
+@pytest.mark.parametrize("case", ["other_prompt", "hook_answer"])
+def test_an_interrupt_leaves_a_dialog_of_another_prompt_or_one_its_tool_step_answered(home, case):
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    if case == "other_prompt":
+        _closed_dialog(home, seq, permissions)
+        hook(home, seq, 11, "UserPromptSubmit", permissions=permissions, prompt="Next", prompt_id="p2")
+        hook(home, seq, 12, "Interrupt", permissions=permissions, prompt_id="p2", reason="stop", source="user",
+             via="terminal")
+    else:
+        hook(home, seq, 1, "SessionStart", source="startup")
+        hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1")
+        bash(3, home, seq, permissions)
+        hook(home, seq, 4, "PostToolUse", permissions=permissions, prompt_id="p1", tool_name="Bash",
+             tool_input={"command": "make test"}, tool_use_id="t1", tool_response="ok")
+        hook(home, seq, 5, "Interrupt", permissions=permissions, prompt_id="p1", reason="stop", source="user",
+             via="terminal")
+    ask, = asks(home)
+    assert (ask.state, ask.hook_match.get("interrupted", False)) == ("answered_in_tab", False)
+
+
+def test_an_ask_from_before_this_sidecar_started_closes_on_a_row_that_moved_on(home):
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    bash(3, home, seq, permissions)
+    poll(home, seq, 4, "busy")
+    assert asks(home)[0].state == "open"
+    record_sidecar_restart(db_uri=home.db_uri, now=at(5))
+    poll(home, seq, 6, "busy")
+    assert asks(home)[0].state == "answered_in_tab"
+
+
+def test_a_plan_held_across_a_sidecar_restart_closes_in_the_tab_when_the_list_moves_on(home):
+    """The new sidecar process holds no hook, so the plan stays for the Terminal alone, and the agent list closes
+    it once Claude Code's prompt is answered there."""
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Plan it", prompt_id="p1", permission_mode="plan")
+    wait = hook(home, seq, 3, "PermissionRequest", permissions=permissions, prompt_id="p1", tool_name="ExitPlanMode",
+                tool_input={"plan": "# Plan\n\n1. Split the parser."}, permission_mode="plan")
+    plan, = asks(home)
+    assert (plan.kind, plan.answerable_in) == ("plan_review", ["inbox", "tab"])
+    broker = get_ask_broker(db_uri=home.db_uri)
+    record_sidecar_restart(db_uri=home.db_uri, now=at(5))
+    broker.recover()
+    # The previous process's hook gets no decision, and Claude Code's own prompt stays on screen.
+    assert wait is not None and wait.response.result(timeout=1) is None
+    restored, = asks(home)
+    assert (restored.state, restored.answerable_in) == ("open", ["tab"])
+    with pytest.raises(AskError) as refused:
+        broker.answer(ask_id=plan.ask_id, body={"decision": "plan_accepted"})
+    assert refused.value.status_code == 409
+    poll(home, seq, 6, "waiting", "permission prompt")
+    poll(home, seq, 8, "waiting", "permission prompt")
+    assert asks(home)[0].state == "open"
+    # Approve in the Terminal: the next row moves on.
+    poll(home, seq, 11, "busy")
+    closed, = asks(home)
+    assert (closed.ask_id, closed.state, closed.answered_in, closed.answered_at, closed.decision) == (
+        plan.ask_id, "answered_in_tab", "tab", at(11), None,
+    )
+    answered, = [(source, data) for kind, source, data in stored(home) if kind == "ask.answered"]
+    assert answered[0] == "agent_view" and answered[1]["ask_id"] == plan.ask_id
+
+
+@pytest.mark.parametrize(("permission_pick", "mode"), [("default", "default"), (None, "acceptEdits")])
+def test_the_flag_an_ask_first_go_passed_sets_default_after_the_plan(home, permission_pick, mode):
+    """Ask in the Inbox starts the writer with ``--permission-mode default``, which desktop main registers as the
+    tab's ``permission_pick``. That flag, not the mode the first hook reports, gives Approve plan ``default``. With
+    no flag, the reported mode decides."""
+    seq = launch(home, permission_pick=permission_pick)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Plan it", prompt_id="p1", permission_mode="acceptEdits")
+    wait = hook(home, seq, 3, "PermissionRequest", permissions=permissions, prompt_id="p1", tool_name="ExitPlanMode",
+                tool_input={"plan": "# Plan\n\n1. Split the parser."}, permission_mode="plan")
+    assert wait is not None
+    plan, = asks(home)
+    get_ask_broker(db_uri=home.db_uri).answer(ask_id=plan.ask_id, body={"decision": "plan_accepted"})
+    decided = wait.response.result(timeout=1)
+    assert decided is not None
+    assert decided.hook_specific_output.decision.updated_permissions == [SetMode(mode=mode)]
+
+
+def test_a_dialogs_reminder_takes_over_the_lists_card_for_the_dialog_it_reminds_of(home):
+    """Claude Code sends its permission_prompt notification about 6 s after the dialog opens, so the list's card for
+    that dialog can come first, and the reminder still reports the same wait."""
+    seq = launch(home)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1")
+    poll(home, seq, 5, "waiting", "permission prompt")
+    poll(home, seq, 8, "waiting", "permission prompt")
+    card, = asks(home)
+    hook(home, seq, 9, "Notification", permissions=ClaudePermissions(home.db_uri), notification_type="permission_prompt",
+         message="Claude needs your permission", prompt_id="p1", started_at=at(9).isoformat())
+    adopted, = asks(home)
+    assert (adopted.ask_id, adopted.source, adopted.state) == (card.ask_id, "hook", "open")
+
+
+@pytest.mark.parametrize(("version", "answers"), [
+    ("2.1.337", True), ("2.1.338", True), ("2.1.1000", True), ("2.2.0", True), ("3.0.0", True),
+    ("2.1.336", False), ("2.1.322", False), ("1.99.999", False), (None, False), ("", False),
+    ("2.1.337 (Claude Code)", False), ("2.1", False), ("2.1.337.1", False), ("2.1.337-beta.1", False),
+    ("\u0662.\u0661.\u0663\u0663\u0667", False),
+])
+def test_the_inbox_answers_claude_code_2_1_337_and_later(version, answers):
+    assert inbox_answers(version) is answers
+
+
+@pytest.mark.parametrize(("version", "answerable_in"), [
+    ("2.1.337", ["inbox", "tab"]), ("2.1.340", ["inbox", "tab"]), ("2.1.336", ["tab"]), (None, ["tab"]),
+])
+def test_a_permission_ask_is_held_for_the_inbox_from_claude_code_2_1_337(home, version, answerable_in):
+    seq = launch(home, harness_version=version)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    bash(3, home, seq, permissions)
+    ask, = asks(home)
+    assert ask.answerable_in == answerable_in
+    assert get_ask_broker(db_uri=home.db_uri).holding(ask_id=ask.ask_id) is ("inbox" in answerable_in)
+
+
+def test_a_held_inbox_ask_closes_and_releases_its_hook_when_the_terminal_answers(home):
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    bash(3, home, seq, permissions)
+    ask, = asks(home)
+    broker = get_ask_broker(db_uri=home.db_uri)
+    assert ask.answerable_in == ["inbox", "tab"]
+    assert broker.holding(ask_id=ask.ask_id)
+    # Claude Code's list shows the session waiting for as long as its hook holds the dialog.
+    poll(home, seq, 5, "waiting", "permission prompt")
+    poll(home, seq, 6, "waiting", "permission prompt")
+    assert asks(home)[0].state == "open"
+    # A Yes in the Terminal: the next poll grays the card, records no Inbox decision and frees the hook.
+    poll(home, seq, 10, "busy")
+    row, = asks(home)
+    assert (row.state, row.answered_in, row.decision, row.sent_at) == ("answered_in_tab", "tab", None, None)
+    assert not broker.holding(ask_id=ask.ask_id)
+    # An Allow from the card after that changes nothing.
+    with pytest.raises(AskError):
+        broker.answer(ask_id=ask.ask_id, body={"decision": "allow_once"})
+    assert asks(home)[0].state == "answered_in_tab"
+
+
+def test_a_held_inbox_ask_the_window_answered_stays_open_when_the_row_moves_on(home):
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1")
+    bash(3, home, seq, permissions)
+    ask, = asks(home)
+    poll(home, seq, 4, "waiting", "permission prompt")
+    get_ask_broker(db_uri=home.db_uri).answer(ask_id=ask.ask_id, body={"decision": "allow_once"})
+    # The Inbox allow moved the agent on, so the list doesn't count it as the Terminal's answer.
+    poll(home, seq, 9, "busy")
+    row, = asks(home)
+    assert (row.state, row.decision) == ("open", "allow_once")
+    assert row.sent_at is not None
+    hook(home, seq, 12, "PostToolUse", permissions=permissions, prompt_id="p1", tool_name="Bash", tool_use_id="t1",
+         tool_input={"command": "make test"}, tool_response={"stdout": ""})
+    assert asks(home)[0].state != "open"
+
+
+def test_the_list_opens_no_card_while_a_linear_hook_reads_what_its_own_card_shows(home, monkeypatch):
+    """Linear can take seconds to answer that read. Until it does, no card is open and the dialog is on the screen."""
+    seq = launch(home)
+    poll(home, seq, 10, "idle")
+    with monkeypatch.context() as hook_waits:
+        hook_waits.setitem(linear_permission_hooks._waiting, (home.db_uri, SESSION), 1)
+        poll(home, seq, 15, "waiting", "permission prompt")
+        assert asks(home) == []
+    # With no hook waiting, the same row gets the list's own card.
+    poll(home, seq, 17, "waiting", "permission prompt")
+    assert [ask.source for ask in asks(home)] == ["agent_view"]
+
+
+def test_a_dialog_beside_the_sub_issues_card_gets_its_own_card(home):
+    """Build works on while that card waits for the person, so the dialog on its screen is another one."""
+    seq = launch(home)
+    get_ask_broker(db_uri=home.db_uri).open(
+        ask=Ask(ask_id="linear", kind="reaches_people", summary="Create the Linear sub-issues", session_id=SESSION,
+                work_item_id=_work_item("build"), harness="claude_code", opened_at=at(3), answerable_in=["inbox", "tab"],
+                grant=Grant(type="mcp_tool", tool_name="mcp__cowork__linear_issue_create"), linear_write=LinearPartsCard(
+                    team="ENG", priority=2, parent="ENG-12",
+                    parts=[LinearPart(label="a", title="Retry the sync job", description="Part a of ENG-12.")])),
+        user_id="owner", project_id="project", source="sidecar", tool_name="mcp__cowork__linear_issue_create",
+    )
+    poll(home, seq, 10, "idle")
+    poll(home, seq, 15, "waiting", "permission prompt")
+    assert {ask.source: ask.state for ask in asks(home)} == {"sidecar": "open", "agent_view": "open"}
+
+
+def test_a_waiting_row_with_no_ask_opens_a_terminal_card_until_the_agent_moves_on(home):
+    seq = launch(home)
+    poll(home, seq, 10, "idle")
+    poll(home, seq, 15, "waiting", "approval‮ for api_key=sk-test-123\nnow")
+    ask, = asks(home)
+    assert (ask.source, ask.kind, ask.answerable_in, ask.harness, ask.work_item_id) == (
+        "agent_view", "question", ["tab"], "claude_code", "item",
+    )
+    assert ask.summary == "approval for api_key=[redacted] now"
+    assert projection(home).state == "needs_you"
+    poll(home, seq, 17, "waiting", "approval for api_key=sk-test-123 now")
+    assert len(asks(home)) == 1
+    poll(home, seq, 20, "busy")
+    ask, = asks(home)
+    assert (ask.state, ask.answered_in) == ("answered_in_tab", "tab")
+    assert projection(home).state == "working"
+
+
+def test_a_hooked_session_waits_a_poll_for_its_hook_and_a_later_hook_report_takes_over_the_lists_card(home):
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1")
+    poll(home, seq, 5, "waiting", "permission prompt")
+    assert asks(home) == []
+    poll(home, seq, 10, "waiting", "permission prompt")
+    ask, = asks(home)
+    # The same label as the Notification's generic card, not Claude Code's English wording.
+    assert (ask.source, ask.kind, ask.summary, ask.answerable_in) == ("agent_view", "permission", "Permission", ["tab"])
+    assert projection(home).state == "needs_you"
+    # The hook's shim started as the dialog opened at 4, and the relay delivered it after the list's card.
+    bash(11, home, seq, permissions, started_at=at(4).isoformat())
+    # One wait, one card: the hook's report keeps the list's ask id, with no second opening or withdrawal.
+    adopted, = asks(home)
+    assert (adopted.ask_id, adopted.source, adopted.state, adopted.summary, adopted.answerable_in) == (
+        ask.ask_id, "hook", "open", "Bash", ["inbox", "tab"],
+    )
+    assert [kind for kind, _ in kinds(home) if kind.startswith("ask.")] == ["ask.opened"]
+    assert projection(home).state == "needs_you"
+    # Its tool's completion settles it as the hook's own card.
+    hook(home, seq, 12, "PostToolUse", permissions=permissions, prompt_id="p1", tool_name="Bash", tool_use_id="t1",
+         tool_input={"command": "make test"}, tool_response={"stdout": ""})
+    settled, = asks(home)
+    assert (settled.state, settled.answered_in) == ("answered_in_tab", "tab")
+    answered, = [data for kind, _, data in stored(home) if kind == "ask.answered"]
+    assert (answered["ask_id"], answered["display_kind"], answered["display_summary"]) == (ask.ask_id, "permission", "Bash")
+    assert projection(home).state == "working"
+
+
+@pytest.mark.parametrize(("tool", "tool_input", "kind", "body"), [
+    ("AskUserQuestion", {"questions": [{"question": "Which parser?", "options": [{"label": "streaming"}]}]}, "question",
+     {"answers": [{"index": 0, "values": ["streaming"]}]}),
+    ("ExitPlanMode", {"plan": "# Plan\n\n1. Split the parser."}, "plan_review", {"decision": "plan_accepted"}),
+])
+def test_a_dialogs_hook_takes_over_the_lists_card_with_its_questions_or_plan_and_its_hold(home, tool, tool_input,
+                                                                                          kind, body):
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1")
+    poll(home, seq, 5, "waiting", "permission prompt")
+    poll(home, seq, 10, "waiting", "permission prompt")
+    card, = asks(home)
+    assert (card.source, card.answerable_in, card.questions, card.plan) == ("agent_view", ["tab"], [], None)
+    hook(home, seq, 11, "PermissionRequest", permissions=permissions, prompt_id="p1", tool_name=tool,
+         tool_input=tool_input, started_at=at(4).isoformat())
+    adopted, = asks(home)
+    assert (adopted.ask_id, adopted.source, adopted.kind, adopted.answerable_in) == (
+        card.ask_id, "hook", kind, ["inbox", "tab"],
+    )
+    if kind == "question":
+        assert [(question["text"], question["is_other"]) for question in adopted.questions] == [("Which parser?", True)]
+    else:
+        assert adopted.plan == tool_input["plan"]
+    broker = get_ask_broker(db_uri=home.db_uri)
+    assert broker.holding(ask_id=card.ask_id)
+    assert broker.answer(ask_id=card.ask_id, body=body).sent_at is not None
+    assert [kind for kind, _ in kinds(home) if kind.startswith("ask.")] == ["ask.opened", "ask.sent"]
+
+
+def test_a_question_only_the_tab_answers_takes_over_the_lists_card_with_its_questions_and_no_hold(home):
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1")
+    poll(home, seq, 5, "waiting", "permission prompt")
+    poll(home, seq, 10, "waiting", "permission prompt")
+    card, = asks(home)
+    # A multi-select answer joins its labels with ", ", so a label holding it keeps the question in the tab.
+    tool_input = {"questions": [{"question": "Which checks run?", "multiSelect": True,
+                                 "options": [{"label": "Lint, format"}, {"label": "Tests"}]}]}
+    assert hook(home, seq, 11, "PermissionRequest", permissions=permissions, prompt_id="p1", tool_name="AskUserQuestion",
+                tool_input=tool_input, started_at=at(4).isoformat()) is None
+    adopted, = asks(home)
+    assert (adopted.ask_id, adopted.source, adopted.kind, adopted.summary, adopted.answerable_in) == (
+        card.ask_id, "hook", "question", "AskUserQuestion", ["tab"],
+    )
+    assert [(question["text"], [option["label"] for option in question["options"]]) for question in adopted.questions] == [
+        ("Which checks run?", ["Lint, format", "Tests"]),
+    ]
+    assert not get_ask_broker(db_uri=home.db_uri).holding(ask_id=card.ask_id)
+    assert [kind for kind, _ in kinds(home) if kind.startswith("ask.")] == ["ask.opened"]
+
+
+def _transcript_path(tmp_path: Path) -> Path:
+    """Where Claude Code keeps the conversation: ``<config>/projects/<folder>/<session id>.jsonl``."""
+    path = tmp_path / "claude" / "projects" / "-test-project" / f"{CONVERSATION}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _stamp(moment: datetime) -> str:
+    return moment.isoformat().replace("+00:00", "Z")
+
+
+def _write_bash_call(path: Path, *, decided: datetime | None = None, settled: datetime | None = None,
+                     source: str = "hook", rejected: bool = False) -> None:
+    """Claude Code's lines for the Bash call the prompt at 3 asks about: the model's call, the hook's decision once
+    Claude Code read every hook's answer (``decided``), and the result with its decision's source once the tool ran or
+    the person rejected it (``settled``), in the shapes ``fixtures/claude_2_1_337/`` holds."""
+    lines: list[dict] = [{"type": "assistant", "timestamp": _stamp(at(2.9)), "sessionId": CONVERSATION, "message": {
+        "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_bash", "name": "Bash", "input": {"command": "make test"}}],
+    }}]
+    if decided is not None:
+        lines.append({"type": "attachment", "timestamp": _stamp(decided), "sessionId": CONVERSATION, "attachment": {
+            "type": "hook_permission_decision", "decision": "allow", "toolUseID": "toolu_bash", "hookEvent": "PermissionRequest",
+        }})
+    if settled is not None:
+        result: dict = {"type": "user", "timestamp": _stamp(settled), "sessionId": CONVERSATION, "promptId": "p1",
+                        "message": {"role": "user", "content": [
+                            {"type": "tool_result", "tool_use_id": "toolu_bash", "content": "done", "is_error": rejected},
+                        ]}}
+        if rejected:
+            result["toolDenialKind"] = "user-rejected"
+        else:
+            result["permissionDecision"] = {"decision": "accept", "source": source}
+        lines.append(result)
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+
+
+class HeldAllow:
+    """A Bash prompt at 3 that the Inbox allowed. Another PermissionRequest hook, such as a plugin's in the user's own
+    settings, can hold the prompt on screen for about 65 s, since Claude Code 2.1.348 waits for every hook before it
+    applies an answer."""
+
+    def __init__(self, home, tmp_path: Path) -> None:
+        self.home = home
+        self.transcript = _transcript_path(tmp_path)
+        self.seq = launch(home)
+        self.permissions = ClaudePermissions(home.db_uri)
+        self.hook(1, "SessionStart", source="startup")
+        self.hook(2, "UserPromptSubmit", prompt="Ship", prompt_id="p1")
+        self.hook(3, "PermissionRequest", prompt_id="p1", tool_name="Bash", tool_input={"command": "make test"})
+        self.ask_id = asks(home)[0].ask_id
+        self.broker = get_ask_broker(db_uri=home.db_uri)
+        self.sent = self.broker.answer(ask_id=self.ask_id, body={"decision": "allow_once"}).sent_at
+
+    def hook(self, seconds: float, kind: str, **fields) -> HookWait | None:
+        return hook(self.home, self.seq, seconds, kind, permissions=self.permissions,
+                    transcript_path=str(self.transcript), **fields)
+
+    def later(self, seconds: float) -> float:
+        """The test clock's reading ``seconds`` after the allow, which the window stamped on the wall clock."""
+        return (self.sent - START).total_seconds() + seconds
+
+    def poll(self, seconds: float, status: str, waiting_for: str | None = None) -> None:
+        poll(self.home, self.seq, 0, status, waiting_for, polled_at=self.sent + timedelta(seconds=seconds))
+
+    def returned(self) -> None:
+        """The agent list still shows the prompt 5 s after the allow."""
+        self.poll(5, "waiting", "permission prompt")
+
+    def reminder(self, seconds: float, *, fired: float | None = None) -> None:
+        """Claude Code's reminder of the prompt on screen, which names no tool, ``seconds`` after the allow. Its shim
+        started ``fired`` seconds after the allow, or then."""
+        started = self.sent + timedelta(seconds=seconds if fired is None else fired)
+        self.hook(self.later(seconds), "Notification", prompt_id="p1", notification_type="permission_prompt",
+                  message="Claude needs your permission", started_at=started.isoformat())
+
+    def ran(self, seconds: float) -> None:
+        self.hook(self.later(seconds), "PostToolUse", prompt_id="p1", tool_name="Bash", tool_use_id="toolu_bash",
+                  tool_input={"command": "make test"}, tool_response={"stdout": ""})
+
+    def row(self) -> AskRow:
+        row, = [row for row in asks(self.home) if row.ask_id == self.ask_id]
+        return row
+
+    def sends(self) -> list[tuple[str, datetime]]:
+        return [(event.source, event.at) for event in events_after(db_uri=self.home.db_uri, after=0)
+                if event.kind == "ask.sent" and event.data["ask_id"] == self.ask_id]
+
+
+def _seen(row: AskRow) -> tuple:
+    return row.state, row.answerable_in, row.sent_at, row.decision, ask_from_row(row=row).terminal_reason
+
+
+def test_an_allow_another_hook_holds_goes_back_to_the_terminal_with_its_answer(home, tmp_path):
+    held = HeldAllow(home, tmp_path)
+    held.poll(4.9, "waiting", "permission prompt")
+    assert _seen(held.row()) == ("open", ["inbox", "tab"], held.sent, "allow_once", None)
+    held.returned()
+    # Only the prompt that shows goes to the Terminal. The ask keeps the answer the hook holds for Claude Code.
+    assert _seen(held.row()) == ("open", ["tab"], held.sent, "allow_once", "still_asks")
+    assert held.broker.holding(ask_id=held.ask_id)
+    snapshot, = read_factory_state(db_uri=home.db_uri).open_asks
+    assert (snapshot.terminal_reason, snapshot.sent_at, snapshot.answerable_in) == ("still_asks", held.sent, ["tab"])
+    assert projection(home).state == "needs_you"
+    # Each later poll that still shows the prompt adds nothing.
+    for seconds in (10, 15, 20):
+        held.poll(seconds, "waiting", "permission prompt")
+    assert [kind for kind, _ in kinds(home) if kind.startswith("ask.")] == ["ask.opened", "ask.sent", "ask.returned"]
+    # A second Inbox answer is still refused, and the hook keeps the first.
+    with pytest.raises(AskError) as refused:
+        held.broker.answer(ask_id=held.ask_id, body={"decision": "deny"})
+    assert refused.value.status_code == 409
+    assert _seen(held.row()) == ("open", ["tab"], held.sent, "allow_once", "still_asks")
+
+
+def test_an_allow_another_hook_held_settles_as_the_inbox_answer_once_claude_code_applies_it(home, tmp_path):
+    held = HeldAllow(home, tmp_path)
+    held.returned()
+    # The other hook lets go 65 s after the prompt opened, Claude Code applies the allow, and the command ends before
+    # the list's next poll. Claude Code writes the tool's result after its PostToolUse returns.
+    _write_bash_call(held.transcript, decided=held.sent + timedelta(seconds=60))
+    held.ran(61)
+    assert _seen(held.row()) == ("open", ["inbox", "tab"], held.sent, "allow_once", None)
+    assert held.sends() == [("window", held.sent), ("hook", at(held.later(61)))]
+    assert projection(home).state == "working"
+    _write_bash_call(held.transcript, decided=held.sent + timedelta(seconds=60), settled=held.sent + timedelta(seconds=61))
+    held.hook(held.later(62), "Stop", prompt_id="p1", last_assistant_message="done")
+    settled = held.row()
+    assert (settled.state, settled.decision, settled.answered_in, settled.answered_at) == (
+        "answered", "allow_once", "inbox", held.sent,
+    )
+    assert settled.waited_seconds == (held.sent - at(3)).total_seconds()
+    assert not held.broker.holding(ask_id=held.ask_id)
+    # The same tool's next request keeps the Inbox.
+    held.hook(held.later(70), "UserPromptSubmit", prompt="Again", prompt_id="p2")
+    held.hook(held.later(71), "PermissionRequest", prompt_id="p2", tool_name="Bash", tool_input={"command": "make lint"})
+    _, again = asks(home)
+    assert (again.answerable_in, ask_from_row(row=again).terminal_reason) == (["inbox", "tab"], None)
+    assert held.broker.holding(ask_id=again.ask_id)
+
+
+def test_the_first_busy_poll_after_an_allow_went_back_ends_the_wait_and_keeps_the_ask_sent(home, tmp_path):
+    held = HeldAllow(home, tmp_path)
+    held.returned()
+    # Claude Code applied the allow and the command runs long.
+    held.poll(66, "busy")
+    assert _seen(held.row()) == ("open", ["inbox", "tab"], held.sent, "allow_once", None)
+    assert held.sends() == [("window", held.sent), ("agent_view", held.sent + timedelta(seconds=66))]
+    assert projection(home).state == "working"
+    assert held.broker.holding(ask_id=held.ask_id)
+    held.poll(71, "busy")
+    assert len(held.sends()) == 2
+    # The command's result settles it as the Inbox's answer.
+    _write_bash_call(held.transcript, decided=held.sent + timedelta(seconds=60), settled=held.sent + timedelta(seconds=90))
+    held.ran(91)
+    settled = held.row()
+    assert (settled.state, settled.decision, settled.answered_in) == ("answered", "allow_once", "inbox")
+
+
+def test_a_yes_in_the_terminal_on_an_allow_that_went_back_ends_it_answered_there(home, tmp_path):
+    held = HeldAllow(home, tmp_path)
+    held.returned()
+    # The person presses Yes in the Terminal, whose answer wins before the other hook lets go.
+    held.poll(9, "busy")
+    _write_bash_call(held.transcript, settled=held.sent + timedelta(seconds=8.5), source="user_temporary")
+    held.ran(10)
+    closed = held.row()
+    assert (closed.state, closed.answered_in, closed.decision) == ("answered_in_tab", "tab", None)
+    held.hook(held.later(20), "UserPromptSubmit", prompt="Again", prompt_id="p2")
+    held.hook(held.later(21), "PermissionRequest", prompt_id="p2", tool_name="Bash", tool_input={"command": "make lint"})
+    _, again = asks(home)
+    assert (again.answerable_in, ask_from_row(row=again).terminal_reason) == (["inbox", "tab"], None)
+
+
+@pytest.mark.parametrize("poll_first", [False, True])
+def test_an_esc_or_no_on_an_allow_that_went_back_is_never_recorded_as_an_allow(home, tmp_path, poll_first):
+    held = HeldAllow(home, tmp_path)
+    held.returned()
+    append_event(db_uri=home.db_uri, event=events.StopRequested(
+        user_id="owner", project_id="project", session_id=SESSION, work_item_id="item", harness="claude_code",
+        source="window", at=held.sent + timedelta(seconds=7), data=events.StopRequestedData(attempt_id="stop-1"),
+    ))
+    # The person rejects the prompt in the Terminal, which ends the turn.
+    _write_bash_call(held.transcript, settled=held.sent + timedelta(seconds=8), rejected=True)
+    if poll_first:
+        # The list reads the ended turn before its Interrupt lands. An idle row can't say the allow ran, so the ask
+        # still waits for the Terminal's answer, and the pending Stop waits for no allowed tool.
+        held.poll(9, "idle")
+        assert _seen(held.row()) == ("open", ["tab"], held.sent, "allow_once", "still_asks")
+        assert not projection(home).stop_attempt.allowed_tool
+    held.hook(held.later(9.5), "Interrupt", prompt_id="p1", reason="permission_denied", source="user", via="terminal")
+    closed = held.row()
+    assert (closed.state, closed.answered_in, closed.decision) == ("answered_in_tab", "tab", None)
+    assert [data["answered_in"] for kind, _, data in stored(home) if kind == "ask.answered"] == ["tab"]
+    assert held.sends() == [("window", held.sent)]
+    stop = projection(home).stop_attempt
+    assert stop is None or not stop.allowed_tool
+
+
+def test_an_idle_poll_before_a_held_allows_reports_leaves_it_to_them(home, tmp_path):
+    held = HeldAllow(home, tmp_path)
+    held.returned()
+    # Claude Code applies the allow at 60 s, the command and the turn end at once, and the list reads idle before
+    # the tool's report and the Stop reach the sidecar.
+    _write_bash_call(held.transcript, decided=held.sent + timedelta(seconds=60), settled=held.sent + timedelta(seconds=61))
+    held.poll(62, "idle")
+    assert _seen(held.row()) == ("open", ["tab"], held.sent, "allow_once", "still_asks")
+    held.ran(62.5)
+    held.hook(held.later(63), "Stop", prompt_id="p1", last_assistant_message="done")
+    settled = held.row()
+    assert (settled.state, settled.decision, settled.answered_in, settled.answered_at) == (
+        "answered", "allow_once", "inbox", held.sent,
+    )
+
+
+def test_a_sidecar_restart_between_the_return_and_the_tools_report_still_settles_the_inbox_answer(home, tmp_path):
+    held = HeldAllow(home, tmp_path)
+    held.returned()
+    # The next process holds no hook, and its own observer knows no sent answer.
+    record_sidecar_restart(db_uri=home.db_uri, now=held.sent + timedelta(seconds=30))
+    held.broker.recover()
+    held.permissions = ClaudePermissions(home.db_uri)
+    assert _seen(held.row()) == ("open", ["tab"], held.sent, "allow_once", "still_asks")
+    _write_bash_call(held.transcript, decided=held.sent + timedelta(seconds=60))
+    held.ran(61)
+    assert _seen(held.row()) == ("open", ["inbox", "tab"], held.sent, "allow_once", None)
+    _write_bash_call(held.transcript, decided=held.sent + timedelta(seconds=60), settled=held.sent + timedelta(seconds=61))
+    held.hook(held.later(62), "Stop", prompt_id="p1", last_assistant_message="done")
+    settled = held.row()
+    assert (settled.state, settled.decision, settled.answered_in) == ("answered", "allow_once", "inbox")
+
+
+def test_a_stop_pressed_while_an_allow_that_went_back_shows_waits_for_the_allowed_tool(home, tmp_path):
+    held = HeldAllow(home, tmp_path)
+    held.returned()
+    append_event(db_uri=home.db_uri, event=events.StopRequested(
+        user_id="owner", project_id="project", session_id=SESSION, work_item_id="item", harness="claude_code",
+        source="window", at=held.sent + timedelta(seconds=7), data=events.StopRequestedData(attempt_id="stop-1"),
+    ))
+    assert (projection(home).state, projection(home).stop_attempt.phase) == ("needs_you", "pending_ask")
+    held.poll(66, "busy")
+    row = projection(home)
+    assert (row.state, row.stop_attempt.phase, row.stop_attempt.allowed_tool, row.stop_attempt.tool_name) == (
+        "working", "pending_tool", True, "Bash",
+    )
+
+
+def test_a_reminder_after_a_quick_allow_shows_the_prompt_still_asks(home, tmp_path):
+    held = HeldAllow(home, tmp_path)
+    # The allow came 3 s after the prompt opened, and Claude Code's reminder of the prompt 3 s after the allow.
+    held.reminder(3)
+    held.returned()
+    assert _seen(held.row()) == ("open", ["tab"], held.sent, "allow_once", "still_asks")
+
+
+def test_an_allowed_command_that_runs_long_never_goes_back(home, tmp_path):
+    held = HeldAllow(home, tmp_path)
+    # A reminder Claude Code fired just before the allow arrives after it.
+    held.reminder(0.5, fired=-0.5)
+    for seconds in (5, 10, 60):
+        held.poll(seconds, "busy")
+    assert _seen(held.row()) == ("open", ["inbox", "tab"], held.sent, "allow_once", None)
+    assert HookMatch.model_validate(held.row().hook_match).reminded_at is None
+    assert "ask.returned" not in [kind for kind, _ in kinds(home)]
+    # Its report comes before Claude Code writes the result, and the allow that never went back is sent once.
+    _write_bash_call(held.transcript, decided=held.sent + timedelta(seconds=0.1))
+    held.ran(61)
+    assert (_seen(held.row()), held.sends()) == (
+        ("open", ["inbox", "tab"], held.sent, "allow_once", None), [("window", held.sent)],
+    )
+
+
+@pytest.mark.parametrize("other", ["subagent", "unsent_request", "parallel_prompt", "subagents_allow", "subagents_reminder"])
+def test_a_reminder_of_another_prompt_never_sends_an_allow_back(home, other):
+    subagent = {"agent_id": "subagent-1", "agent_type": "Explore"}
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1")
+    if other == "subagent":
+        # A subagent's question, which only its Terminal answers.
+        hook(home, seq, 2.5, "PermissionRequest", permissions=permissions, prompt_id="p1", tool_name="AskUserQuestion",
+             tool_input={"questions": [{"question": "Which parser?", "options": [{"label": "streaming"}]}]}, **subagent)
+    elif other == "unsent_request":
+        # A prompt only the Terminal answers, which holds none of the agent's later asks in the Inbox.
+        hook(home, seq, 2.5, "PermissionRequest", permissions=permissions, prompt_id="p1",
+             tool_name="mcp__fixture__confirm_deploy", tool_input={"path": "/test/project/deploy.yaml"},
+             permission_suggestions=[])
+    # The allow is a subagent's, the conversation's only open ask, so a reminder that names no agent can mean a
+    # dialog of the writer's own that no hook reported.
+    bash(3, home, seq, permissions, **(subagent if other == "subagents_allow" else {}))
+    allowed, = [row for row in asks(home) if row.summary == "Bash"]
+    sent = get_ask_broker(db_uri=home.db_uri).answer(ask_id=allowed.ask_id, body={"decision": "allow_once"}).sent_at
+    later = (sent - START).total_seconds()
+    if other == "parallel_prompt":
+        # The allowed command runs while another tool shows its own prompt.
+        bash(later + 1, home, seq, permissions, tool="Write")
+    # A reminder that names an agent is of that agent's dialog, never of the writer's allow.
+    hook(home, seq, later + 3, "Notification", permissions=permissions, prompt_id="p1",
+         notification_type="permission_prompt", message="Claude needs your permission",
+         **(subagent if other == "subagents_reminder" else {}))
+    poll(home, seq, 0, "waiting", "permission prompt", polled_at=sent + timedelta(seconds=5))
+    row, = [row for row in asks(home) if row.ask_id == allowed.ask_id]
+    assert _seen(row) == ("open", ["inbox", "tab"], sent, "allow_once", None)
+    assert HookMatch.model_validate(row.hook_match).reminded_at is None
+
+
+@pytest.mark.parametrize(("tool", "tool_input", "body"), [
+    ("Bash", {"command": "make test"}, {"decision": "deny"}),
+    ("AskUserQuestion", {"questions": [{"question": "Which parser?", "options": [{"label": "streaming"}]}]},
+     {"answers": [{"index": 0, "values": ["streaming"]}]}),
+])
+def test_a_reminder_after_an_inbox_deny_or_a_questions_answer_records_nothing(home, tmp_path, tool, tool_input, body):
+    """Only a permission's allow goes back to the Terminal (``_still_asks``), so a reminder marks no other sent
+    answer."""
+    transcript = _transcript_path(tmp_path)
+    _write_bash_call(transcript)
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1")
+    hook(home, seq, 3, "PermissionRequest", permissions=permissions, prompt_id="p1", tool_name=tool, tool_input=tool_input,
+         transcript_path=str(transcript))
+    answered, = asks(home)
+    sent = get_ask_broker(db_uri=home.db_uri).answer(ask_id=answered.ask_id, body=body).sent_at
+    hook(home, seq, (sent - START).total_seconds() + 3, "Notification", permissions=permissions, prompt_id="p1",
+         notification_type="permission_prompt", message="Claude needs your permission", transcript_path=str(transcript))
+    row, = asks(home)
+    assert (row.state, row.sent_at) == ("open", sent)
+    assert HookMatch.model_validate(row.hook_match).reminded_at is None
+
+
+@pytest.mark.parametrize("gone_by", ["poll", "report"])
+def test_each_move_of_a_held_allow_between_the_terminal_and_the_inbox_reloads_the_asks(home, tmp_path, monkeypatch,
+                                                                                         gone_by):
+    """No event carries where the ask is answered, so each move asks the window to reload its asks."""
+    reloads: list[str] = []
+    monkeypatch.setattr(StreamNotifier, "publish_state_change", lambda self: reloads.append("reload"))
+    held = HeldAllow(home, tmp_path)
+    reloads.clear()
+    held.returned()
+    assert (held.row().answerable_in, reloads) == (["tab"], ["reload"])
+    reloads.clear()
+    if gone_by == "poll":
+        held.poll(66, "busy")
+    else:
+        _write_bash_call(held.transcript, decided=held.sent + timedelta(seconds=60))
+        held.ran(61)
+    assert (held.row().answerable_in, reloads) == (["inbox", "tab"], ["reload"])
+
+
+def _coordinator(home) -> tuple[int, ClaudePermissions]:
+    """The project's coordinator, which joins no work item, in its first turn."""
+    seq = launch(home, flow_agent="coordinator")
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup", flow_agent="coordinator")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Plan the next step", prompt_id="p1", flow_agent="coordinator")
+    return seq, permissions
+
+
+def test_two_waiting_polls_beside_the_coordinators_held_request_leave_its_one_ask(home):
+    seq, permissions = _coordinator(home)
+    assert hook(home, seq, 3, "PermissionRequest", permissions=permissions, flow_agent="coordinator", prompt_id="p1",
+                tool_name="Bash", tool_input={"command": "make test"}) is not None
+    poll(home, seq, 5, "waiting", "permission prompt")
+    poll(home, seq, 10, "waiting", "permission prompt")
+    ask, = asks(home)
+    assert (ask.source, ask.kind, ask.summary, ask.work_item_id, ask.state, ask.answerable_in) == (
+        "hook", "permission", "Bash", None, "open", ["inbox", "tab"],
+    )
+    assert projection(home).state == "needs_you"
+
+
+def test_a_terminal_answer_to_the_coordinators_permission_reads_as_a_dialog_since_its_prompt(home):
+    """A wrap-up typed into the coordinator's tab, as a Replace asks for, reads a lone digit after that answer as the
+    dialog's (``tray_turns.asked_since_prompt``)."""
+    seq, permissions = _coordinator(home)
+    hook(home, seq, 3, "PermissionRequest", permissions=permissions, flow_agent="coordinator", prompt_id="p1",
+         tool_name="Bash", tool_input={"command": "make test"})
+    hook(home, seq, 4, "PostToolUse", permissions=permissions, flow_agent="coordinator", prompt_id="p1", tool_name="Bash",
+         tool_use_id="t1", tool_input={"command": "make test"}, tool_response={"stdout": ""})
+    ask, = asks(home)
+    assert (ask.state, ask.answered_in) == ("answered_in_tab", "tab")
+    with read_transaction(db_uri=home.db_uri) as db:
+        assert typing_reads(session=db, launch=db.get(FactoryEventRow, seq)).asked_since_prompt
+
+
+def test_a_row_that_disappears_changes_nothing(home):
+    hookless = launch(home)
+    poll(home, hookless, 10, "idle")
+    poll(home, hookless, 15, "busy")
+    hooked = str(uuid4())
+    hooked_seq = launch(home, session_id=hooked)
+    hook(home, hooked_seq, 1, "SessionStart", session_id=hooked, source="startup")
+    hook(home, hooked_seq, 2, "UserPromptSubmit", session_id=hooked, prompt="Go", prompt_id="p1")
+    before = events_after(db_uri=home.db_uri, after=0)[-1].seq
+    rows = (projection(home), projection(home, session_id=hooked))
+    for seconds in (20, 25, 30):
+        poll(home, hookless, seconds)
+        poll(home, hooked_seq, seconds, session_id=hooked)
+    assert events_after(db_uri=home.db_uri, after=before) == []
+    assert (projection(home), projection(home, session_id=hooked)) == rows
+    assert rows[0].state == "working"
+
+
+def turns(home) -> list[tuple[str, str, int]]:
+    return [(kind, source, data["turn_index"]) for kind, source, data in stored(home) if kind.startswith("turn.")]
+
+
+def test_turn_indexes_stay_unique_across_hooked_hookless_and_hooked_launches(home):
+    first = launch(home)
+    hook(home, first, 1, "SessionStart", source="startup")
+    hook(home, first, 2, "UserPromptSubmit", prompt="One", prompt_id="p1")
+    hook(home, first, 3, "Stop", prompt_id="p1", last_assistant_message="one done")
+    record_exit(db_uri=home.db_uri, session_id=SESSION, expected_seq=first, exited=HostedTabExit(quitting=True, pid=PID))
+    # The second launch's hooks never arrive, so the list follows two turns.
+    second = launch(home, launched_at=at(100))
+    for seconds, status in ((105, "busy"), (110, "busy"), (115, "idle"), (120, "busy"), (125, "idle")):
+        poll(home, second, seconds, status)
+    record_exit(db_uri=home.db_uri, session_id=SESSION, expected_seq=second, exited=HostedTabExit(quitting=True, pid=PID))
+    # The third launch's hooks work again: its prompt takes the next index, and its Stop ends that turn.
+    third = launch(home, launched_at=at(200))
+    hook(home, third, 201, "SessionStart", source="resume")
+    hook(home, third, 202, "UserPromptSubmit", prompt="Three", prompt_id="p3")
+    assert projection(home).turn_index == 4
+    hook(home, third, 210, "Stop", prompt_id="p3", last_assistant_message="three done")
+    assert turns(home) == [
+        ("turn.started", "hook", 1), ("turn.ended", "hook", 1),
+        ("turn.started", "agent_view", 2), ("turn.ended", "agent_view", 2),
+        ("turn.started", "agent_view", 3), ("turn.ended", "agent_view", 3),
+        ("turn.started", "hook", 4), ("turn.ended", "hook", 4),
+    ]
+    row = projection(home)
+    assert (row.state, row.turn_index, row.watch_level) == ("idle", 4, "full")
+
+
+def test_a_relaunch_whose_hooks_start_after_two_listed_polls_numbers_its_prompt_after_the_lists_turn(home):
+    first = launch(home)
+    hook(home, first, 1, "SessionStart", source="startup")
+    hook(home, first, 2, "UserPromptSubmit", prompt="One", prompt_id="p1")
+    hook(home, first, 3, "Stop", prompt_id="p1", last_assistant_message="one done")
+    second = launch(home, launched_at=at(100))
+    poll(home, second, 105, "busy")
+    # Ten seconds and two listed polls with no hook: the list opens turn 2.
+    poll(home, second, 110, "busy")
+    hook(home, second, 112, "SessionStart", source="resume")
+    hook(home, second, 113, "UserPromptSubmit", prompt="Two", prompt_id="p2")
+    # The next listed poll ends the list's turn, which the prompt's turn followed.
+    poll(home, second, 115, "busy")
+    row = projection(home)
+    assert (row.state, row.turn_index) == ("working", 3)
+    hook(home, second, 120, "Stop", prompt_id="p2", last_assistant_message="two done")
+    assert turns(home) == [
+        ("turn.started", "hook", 1), ("turn.ended", "hook", 1),
+        ("turn.started", "agent_view", 2), ("turn.started", "hook", 3),
+        ("turn.ended", "agent_view", 2), ("turn.ended", "hook", 3),
+    ]
+    row = projection(home)
+    assert (row.state, row.turn_index, row.watch_level) == ("idle", 3, "full")
+
+
+def test_an_esc_then_a_quick_prompt_ends_the_escaped_turn(home):
+    seq = launch(home)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="One", prompt_id="p1")
+    # Esc at 3 sends no Stop, and the next prompt comes before any poll.
+    hook(home, seq, 4, "UserPromptSubmit", prompt="Two", prompt_id="p2")
+    poll(home, seq, 5, "busy")
+    with read_transaction(db_uri=home.db_uri) as db:
+        escaped = db.exec(select(claude_agent_view.FactoryEventRow).where(
+            claude_agent_view.FactoryEventRow.kind == "turn.ended",
+        )).one()
+    assert (escaped.source, escaped.data["turn_index"], escaped.data["reason"], escaped.at) == ("agent_view", 1, "unknown", at(5))
+    assert projection(home).state == "working"
+    poll(home, seq, 10, "busy")
+    hook(home, seq, 12, "Stop", prompt_id="p2", last_assistant_message="done")
+    poll(home, seq, 15, "idle")
+    poll(home, seq, 20, "idle")
+    ended = [(source, data["turn_index"], data["reason"]) for kind, source, data in stored(home) if kind == "turn.ended"]
+    assert ended == [("agent_view", 1, "unknown"), ("hook", 2, "stop")]
+    row = projection(home)
+    assert (row.state, row.turn_index) == ("idle", 2)
+
+
+def test_after_a_restart_a_hooked_tab_follows_the_lists_turns_until_its_next_hook(home):
+    seq = launch(home)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="One", prompt_id="p1")
+    hook(home, seq, 3, "Stop", prompt_id="p1", last_assistant_message="done")
+    # No sidecar listened from 10 to 70, when the user's prompt at 20 sent its hook.
+    record_sidecar_restart(db_uri=home.db_uri, now=at(70))
+    poll(home, seq, 72, "busy")
+    row = projection(home)
+    assert (row.state, row.watch_level, row.watch_cause) == ("idle", "agent_list", "sidecar_restarted")
+    poll(home, seq, 77, "busy")
+    row = projection(home)
+    assert (row.state, row.turn_index) == ("working", 2)
+    # Its Stop ends the list's turn, and the hooks speak for the tab again.
+    hook(home, seq, 80, "Stop", prompt_id="p2", last_assistant_message="two done")
+    poll(home, seq, 85, "idle")
+    poll(home, seq, 90, "idle")
+    assert turns(home) == [
+        ("turn.started", "hook", 1), ("turn.ended", "hook", 1), ("turn.started", "agent_view", 2), ("turn.ended", "hook", 2),
+    ]
+    assert not [kind for kind, source in kinds(home) if source == "agent_view" and kind == "adapter.degraded"]
+    row = projection(home)
+    assert (row.state, row.turn_index, row.watch_level) == ("idle", 2, "full")
+
+
+def test_the_trust_clock_starts_at_the_spawn_not_the_go(home):
+    seq = launch(home)
+    # The worktree's setup ran 30 seconds between the go and the spawn.
+    for seconds in (32, 37):
+        poll(home, seq, seconds, spawned_at=at(30))
+    assert kinds(home) == []
+    assert projection(home).state == "starting"
+    poll(home, seq, 42, spawned_at=at(30))
+    with read_transaction(db_uri=home.db_uri) as db:
+        trust, = db.exec(select(claude_agent_view.FactoryEventRow).where(
+            claude_agent_view.FactoryEventRow.kind == "session.trust_pending",
+        )).all()
+    assert (trust.source, trust.at) == ("agent_view", at(42))
+    # A spawn time ahead of the poll counts as the poll's own time.
+    ahead = str(uuid4())
+    ahead_seq = launch(home, session_id=ahead)
+    poll(home, ahead_seq, 15, session_id=ahead, spawned_at=at(60))
+    poll(home, ahead_seq, 69, session_id=ahead, spawned_at=at(60))
+    assert kinds(home, session_id=ahead) == []
+    poll(home, ahead_seq, 70, session_id=ahead, spawned_at=at(60))
+    assert kinds(home, session_id=ahead) == [("session.trust_pending", "agent_view")]
+
+
+def test_an_idle_poll_alone_never_ends_a_hooked_turn(home):
+    seq = launch(home)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Go", prompt_id="p1")
+    hook(home, seq, 3, "PostToolUse", prompt_id="p1", tool_name="Bash", tool_use_id="t1",
+         tool_input={"command": "ls"}, tool_response={"stdout": ""})
+    # The model writes its reply for 20 seconds, and the list reads idle just before the Stop lands.
+    poll(home, seq, 23, "idle")
+    hook(home, seq, 23.3, "Stop", prompt_id="p1", last_assistant_message="Here is the summary")
+    poll(home, seq, 28, "idle")
+    ended = [(source, data["turn_index"], data["reason"]) for kind, source, data in stored(home) if kind == "turn.ended"]
+    assert ended == [("hook", 1, "stop")]
+    # A hook between two idle polls holds the end until a later pair of idle polls.
+    hook(home, seq, 30, "UserPromptSubmit", prompt="Again", prompt_id="p2")
+    poll(home, seq, 33, "idle")
+    hook(home, seq, 35, "PostToolUse", prompt_id="p2", tool_name="Bash", tool_use_id="t2",
+         tool_input={"command": "ls"}, tool_response={"stdout": ""})
+    poll(home, seq, 38, "idle")
+    assert [kind for kind, _ in kinds(home)].count("turn.ended") == 1
+    poll(home, seq, 43, "idle")
+    with read_transaction(db_uri=home.db_uri) as db:
+        escape = db.exec(select(claude_agent_view.FactoryEventRow).where(
+            claude_agent_view.FactoryEventRow.kind == "turn.ended", claude_agent_view.FactoryEventRow.source == "agent_view",
+        )).one()
+    assert (escape.data["turn_index"], escape.at) == (2, at(43))
+
+
+@pytest.mark.parametrize("hooked", [False, True])
+def test_a_wait_for_something_else_closes_the_card_the_last_wait_showed(home, hooked):
+    seq = launch(home)
+    if hooked:
+        hook(home, seq, 1, "SessionStart", source="startup")
+        hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1")
+        poll(home, seq, 5, "waiting", "permission prompt")
+    else:
+        poll(home, seq, 5, "idle")
+    poll(home, seq, 10, "waiting", "permission prompt")
+    first, = asks(home)
+    assert (first.source, first.kind, first.summary, first.state) == ("agent_view", "permission", "Permission", "open")
+    poll(home, seq, 15, "waiting", "Pick a database")
+    closed, *rest = asks(home)
+    assert (closed.ask_id, closed.state, closed.answered_in, closed.answered_at) == (first.ask_id, "answered_in_tab", "tab", at(15))
+    if hooked:
+        # A new wait gives the hook a poll to report its own card.
+        assert rest == []
+        poll(home, seq, 20, "waiting", "Pick a database")
+    _, second = asks(home)
+    assert (second.source, second.kind, second.summary, second.state) == ("agent_view", "question", "Pick a database", "open")
+    assert projection(home).state == "needs_you"
+    poll(home, seq, 25, "busy")
+    assert [ask.state for ask in asks(home)] == ["answered_in_tab", "answered_in_tab"]
+    assert projection(home).state == "working"
+
+
+def test_an_older_poll_changes_nothing_and_a_poll_from_the_future_counts_as_now(home):
+    seq = launch(home)
+    poll(home, seq, 10, "idle")
+    poll(home, seq, 20, "busy")
+    assert turns(home) == [("turn.started", "agent_view", 1)]
+    before = events_after(db_uri=home.db_uri, after=0)[-1].seq
+    # A poll that started before the last one arrives late.
+    poll(home, seq, 15, "idle")
+    assert events_after(db_uri=home.db_uri, after=before) == []
+    assert projection(home).state == "working"
+    poll(home, seq, 0, "idle", polled_at=at(1000), now=at(30))
+    with read_transaction(db_uri=home.db_uri) as db:
+        ended = db.exec(select(claude_agent_view.FactoryEventRow).where(
+            claude_agent_view.FactoryEventRow.kind == "turn.ended",
+        )).one()
+    assert (ended.data["turn_index"], ended.at) == (1, at(30))
+    # The clamped time is the session's last poll, so the next poll on the sidecar's clock still counts.
+    poll(home, seq, 35, "busy")
+    assert turns(home)[-1] == ("turn.started", "agent_view", 2)
+
+
+def test_the_tracker_forgets_a_session_no_poll_reported_for_ten_minutes(home):
+    seq = launch(home)
+    other = str(uuid4())
+    other_seq = launch(home, session_id=other)
+    poll(home, seq, 10, "idle")
+    poll(home, other_seq, 10, "idle", session_id=other)
+    tracker = claude_agent_view.agent_view_tracker(db_uri=home.db_uri)
+    assert set(tracker.seen) == {SESSION, other}
+    poll(home, seq, 10 + SEEN_TTL.total_seconds(), "idle")
+    assert set(tracker.seen) == {SESSION, other}
+    poll(home, seq, 11 + SEEN_TTL.total_seconds(), "idle")
+    assert set(tracker.seen) == {SESSION}
+
+
+def test_an_allow_whose_agent_moved_on_keeps_its_inbox(home, monkeypatch):
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1")
+    bash(3, home, seq, permissions)
+    first, = asks(home)
+    broker = get_ask_broker(db_uri=home.db_uri)
+    sent = broker.answer(ask_id=first.ask_id, body={"decision": "allow_once"}).sent_at
+    # The allowed command runs on while another tool, such as a subagent's, shows its own prompt.
+    bash(4, home, seq, permissions, tool="Write")
+    poll(home, seq, 0, "waiting", "permission prompt", polled_at=sent + timedelta(seconds=6))
+    allowed, other = asks(home)
+    assert (allowed.answerable_in, ask_from_row(row=allowed).terminal_reason) == (["inbox", "tab"], None)
+    assert ask_from_row(row=other).terminal_reason is None
+    assert broker.holding(ask_id=first.ask_id)
+
+
+def _two_dialogs(home) -> tuple[int, list[AskRow]]:
+    """Two parallel calls' PermissionRequests, 0.4 s apart, as Claude Code 2.1.351 fires them
+    (``fixtures/claude_2_1_351/two_reads_newer_first.jsonl``). Claude Code shows the older one's dialog."""
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1")
+    bash(3, home, seq, permissions, command="cat alpha/SKILL.md")
+    bash(3.4, home, seq, permissions, command="cat beta/SKILL.md")
+    return seq, asks(home)
+
+
+def _returned(home) -> list[str]:
+    return [data["ask_id"] for kind, _, data in stored(home) if kind == "ask.returned"]
+
+
+def test_an_allow_of_the_newer_dialog_while_the_older_one_shows_stays_with_the_inbox(home):
+    seq, (older, newer) = _two_dialogs(home)
+    broker = get_ask_broker(db_uri=home.db_uri)
+    sent = broker.answer(ask_id=newer.ask_id, body={"decision": "allow_once"}).sent_at
+    # The older call's dialog still shows, and the newer call ran on the hook's allow before any poll.
+    for seconds in (6, 11):
+        poll(home, seq, 0, "waiting", "permission prompt", polled_at=sent + timedelta(seconds=seconds))
+    assert [(row.answerable_in, ask_from_row(row=row).terminal_reason) for row in asks(home)] == [
+        (["inbox", "tab"], None), (["inbox", "tab"], None),
+    ]
+    assert _returned(home) == [] and broker.holding(ask_id=older.ask_id) and broker.holding(ask_id=newer.ask_id)
+
+
+def test_the_oldest_allow_whose_prompt_still_shows_goes_back_once_no_newer_dialog_waits_unanswered(home):
+    seq, (older, newer) = _two_dialogs(home)
+    broker = get_ask_broker(db_uri=home.db_uri)
+    broker.answer(ask_id=newer.ask_id, body={"decision": "allow_once"})
+    sent = broker.answer(ask_id=older.ask_id, body={"decision": "allow_once"}).sent_at
+    # Another hook of the user's holds the older call's prompt on screen after both allows.
+    poll(home, seq, 0, "waiting", "permission prompt", polled_at=sent + timedelta(seconds=4.9))
+    assert _returned(home) == []
+    poll(home, seq, 0, "waiting", "permission prompt", polled_at=sent + timedelta(seconds=6))
+    assert _returned(home) == [older.ask_id]
+    returned, allowed = asks(home)
+    assert (returned.answerable_in, ask_from_row(row=returned).terminal_reason) == (["tab"], "still_asks")
+    assert (allowed.answerable_in, ask_from_row(row=allowed).terminal_reason) == (["inbox", "tab"], None)
+    poll(home, seq, 0, "waiting", "permission prompt", polled_at=sent + timedelta(seconds=11))
+    assert _returned(home) == [older.ask_id]
+
+
+def test_a_newer_allow_whose_prompt_still_shows_goes_back_once_the_older_tool_reported(home, tmp_path):
+    """The older dialog's tool ran on its allow and reported, so its dialog is gone, though its ask stays open until
+    Claude Code writes the result. The prompt that shows is the newer one's."""
+    transcript = tmp_path / "projects" / "-test-project" / f"{CONVERSATION}.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text("")
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup", transcript_path=str(transcript))
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1", transcript_path=str(transcript))
+    bash(3, home, seq, permissions, command="cat alpha/SKILL.md", transcript_path=str(transcript))
+    bash(3.4, home, seq, permissions, command="cat beta/SKILL.md", transcript_path=str(transcript))
+    older, newer = asks(home)
+    broker = get_ask_broker(db_uri=home.db_uri)
+    sent_older = broker.answer(ask_id=older.ask_id, body={"decision": "allow_once"}).sent_at
+    # The report comes before the newer allow, so the agent hasn't moved on since that allow.
+    report = (sent_older - START).total_seconds() + 0.001
+    hook(home, seq, report, "PostToolUse", permissions=permissions,
+         prompt_id="p1", tool_name="Bash", tool_use_id="t-alpha", tool_input={"command": "cat alpha/SKILL.md"},
+         tool_response={"stdout": ""}, transcript_path=str(transcript))
+    reported, waiting = asks(home)
+    assert (reported.state, HookMatch.model_validate(reported.hook_match).reported_tool_id is not None) == ("open", True)
+    sent = broker.answer(ask_id=newer.ask_id, body={"decision": "allow_once"}).sent_at
+    assert sent > at(report)
+    # Another hook of the user's holds the newer call's prompt on screen after its allow.
+    poll(home, seq, 0, "waiting", "permission prompt", polled_at=sent + timedelta(seconds=6))
+    assert _returned(home) == [newer.ask_id]
+    reported, returned = asks(home)
+    assert (returned.answerable_in, ask_from_row(row=returned).terminal_reason) == (["tab"], "still_asks")
+    assert (reported.answerable_in, ask_from_row(row=reported).terminal_reason) == (["inbox", "tab"], None)
+
+
+def test_a_hook_since_the_allow_keeps_its_inbox(home, monkeypatch):
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1")
+    bash(3, home, seq, permissions)
+    first, = asks(home)
+    sent = get_ask_broker(db_uri=home.db_uri).answer(ask_id=first.ask_id, body={"decision": "allow_once"}).sent_at
+    # Another tool finished after the allow, so the prompt that shows is not this one.
+    hook(home, seq, (sent - START).total_seconds() + 1, "PostToolUse", prompt_id="p1", tool_name="Read",
+         tool_use_id="t9", tool_input={"file_path": "README.md"}, tool_response={"content": ""})
+    poll(home, seq, 0, "waiting", "permission prompt", polled_at=sent + timedelta(seconds=6))
+    allowed, = asks(home)
+    assert (allowed.state, allowed.answerable_in, ask_from_row(row=allowed).terminal_reason) == ("open", ["inbox", "tab"], None)
+
+
+def test_a_relaunch_after_an_allow_went_back_keeps_the_inbox_for_the_tool(home, tmp_path):
+    held = HeldAllow(home, tmp_path)
+    held.returned()
+    record_exit(db_uri=home.db_uri, session_id=SESSION, expected_seq=held.seq, exited=HostedTabExit(quitting=True, pid=PID))
+    # Only the prompt that showed went to the Terminal, so the relaunch's requests of the same tool keep the Inbox.
+    second = launch(home, launched_at=at(100))
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, second, 101, "SessionStart", source="resume")
+    hook(home, second, 102, "UserPromptSubmit", prompt="Again", prompt_id="p2")
+    bash(103, home, second, permissions, prompt="p2", command="make lint")
+    *_, again = asks(home)
+    assert (again.answerable_in, ask_from_row(row=again).terminal_reason) == (["inbox", "tab"], None)
+
+
+async def test_the_sidecar_start_marks_a_running_tab_unwatched_since_its_launch(home, boot, monkeypatch):
+    """Through the server's own lifespan, whose start writes each running tab's gap."""
+    from cowork import server
+
+    launch(home)
+    app, _order, _probe = boot()
+    monkeypatch.setattr(server, "run_dev_setup", lambda: home.db_uri)
+    before = datetime.now(UTC)
+    async with server.lifespan(app):
+        after = datetime.now(UTC)
+        gaps = [(source, events.AdapterDegradedData.model_validate(data))
+                for kind, source, data in stored(home) if kind == "adapter.degraded"]
+    (source, gap), = gaps
+    assert (source, gap.reason, gap.watch_level, gap.gap[0]) == ("sidecar", "sidecar_restarted", "agent_list", START)
+    assert before <= gap.gap[1] <= after
+    row = projection(home)
+    assert (row.watch_level, row.watch_cause) == ("agent_list", "sidecar_restarted")
+
+
+@contextmanager
+def _launch_turns(home, seq: int) -> Iterator[tuple[LaunchTurns, dict[int, Place]]]:
+    """The tray's replay of the launch, and where each hook prompt sits, for one read."""
+    with read_transaction(db_uri=home.db_uri) as db:
+        launch_row = db.get(FactoryEventRow, seq)
+        prompts = {row.data["turn_index"]: Place(at=row.at, seq=row.seq) for row in db.exec(select(FactoryEventRow).where(
+            FactoryEventRow.kind == "turn.started", FactoryEventRow.source == "hook", FactoryEventRow.session_id == SESSION,
+        )).all()}
+        yield LaunchTurns(session=db, launch=launch_row), prompts
+
+
+def test_a_late_users_esc_after_the_lists_end_still_puts_the_prompt_back_for_the_tray(home):
+    """The list ended the turn on two idle rows before Claude Code's Interrupt
+    landed. The tray still reads that Interrupt as the user's own stop before
+    a tool step, while the writer stays as the list left it."""
+    seq = launch(home)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Refactor", prompt_id="p1")
+    poll(home, seq, 3, "busy")
+    poll(home, seq, 3.5, "idle")
+    poll(home, seq, 5, "idle")
+    assert [(source, data["turn_index"]) for kind, source, data in stored(home) if kind == "turn.ended"] == [
+        ("agent_view", 1),
+    ]
+    hook(home, seq, 6, "Interrupt", prompt_id="p1", reason="stop", source="user", via="terminal")
+    ended = [(source, data["turn_index"], data.get("historical"), data.get("user_stop"))
+             for kind, source, data in stored(home) if kind == "turn.ended"]
+    assert ended == [("agent_view", 1, None, None), ("hook", 1, True, True)]
+    with _launch_turns(home, seq) as (turns, prompts):
+        assert turns.restores(turn_index=1, prompt=prompts[1])
+    assert projection(home).state == "idle"
+
+
+def test_a_prompt_queued_under_a_turn_the_list_ended_drains_at_the_late_hook_end(home):
+    """Claude Code submits the queue at the Esc. The tray reads the queued
+    prompt's drain at the Interrupt that lands after the list's end."""
+    seq = launch(home)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Refactor", prompt_id="p1")
+    hook(home, seq, 2.5, "UserPromptSubmit", prompt="Then lint", prompt_id="p1")
+    poll(home, seq, 3, "busy")
+    poll(home, seq, 3.5, "idle")
+    poll(home, seq, 5, "idle")
+    hook(home, seq, 6, "Interrupt", prompt_id="p1", reason="stop", source="user", via="terminal")
+    with _launch_turns(home, seq) as (turns, _):
+        assert turns.place(turn_index=2) == (True, at(6), None)
+
+
+def _turn_ends(home) -> list[tuple[str, int, bool | None]]:
+    return [(source, data["turn_index"], data.get("historical"))
+            for kind, source, data in stored(home) if kind == "turn.ended"]
+
+
+def test_a_stop_after_the_list_ended_a_turn_a_queued_prompt_skipped_still_drains_the_queue(home):
+    """The queued prompt took the next turn index, so the list's busy row
+    ended the running turn as skipped. Claude Code still drains the queue at
+    that turn's Stop, so the tray keeps the Stop."""
+    seq = launch(home)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="first", prompt_id="p1")
+    hook(home, seq, 4, "UserPromptSubmit", prompt="queued", prompt_id="p1")
+    poll(home, seq, 5, "busy")
+    assert _turn_ends(home) == [("agent_view", 1, None)]
+    hook(home, seq, 8, "Stop", prompt_id="p1", last_assistant_message="done")
+    assert _turn_ends(home) == [("agent_view", 1, None), ("hook", 1, True)]
+    with _launch_turns(home, seq) as (turns, _):
+        assert turns.place(turn_index=2) == (True, at(8), None)
+
+
+def test_a_drained_turns_own_late_stop_after_the_lists_end_ends_it_for_the_tray(home):
+    """The list's idle rows ended the drained turn before its Stop landed.
+    The tray still ends the drained turn at that Stop, so the writer's next
+    prompt is not queued under it."""
+    seq = launch(home)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="first", prompt_id="p1")
+    hook(home, seq, 2.5, "UserPromptSubmit", prompt="queued", prompt_id="p1")
+    hook(home, seq, 4, "Stop", prompt_id="p1", last_assistant_message="first done")
+    hook(home, seq, 5, "PostToolUse", prompt_id="d1", tool_name="Read", tool_input={"file_path": "a.md"},
+         tool_use_id="t1", tool_response="x")
+    poll(home, seq, 7, "idle")
+    poll(home, seq, 9.5, "idle")
+    assert _turn_ends(home)[-1] == ("agent_view", 2, None)
+    hook(home, seq, 10, "Stop", prompt_id="d1", last_assistant_message="queued done")
+    assert _turn_ends(home)[-1] == ("hook", 2, True)
+    hook(home, seq, 12, "UserPromptSubmit", prompt="next", prompt_id="p3")
+    with _launch_turns(home, seq) as (turns, _):
+        assert not turns.is_open(turn_index=2)
+        assert turns.place(turn_index=3).queued is False
+
+
+def _quit(home, seq: int) -> list[str]:
+    record_exit(db_uri=home.db_uri, session_id=SESSION, expected_seq=seq,
+                exited=HostedTabExit(quitting=True, pid=PID, exit_code=0))
+    return [kind for kind, source, _ in stored(home) if source == "launcher"]
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_a_quit_after_the_list_ended_the_writers_turn_interrupts_nothing(home, interrupt):
+    """An Esc fired no Stop, and the list's idle rows ended the turn. The
+    Interrupt hook that lands after that, when Claude Code has one, is
+    stored historical beside the list's end. The writer was idle at the
+    quit either way."""
+    seq = launch(home)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Refactor", prompt_id="p1")
+    poll(home, seq, 3, "busy")
+    poll(home, seq, 3.5, "idle")
+    poll(home, seq, 6, "idle")
+    if interrupt:
+        hook(home, seq, 7, "Interrupt", prompt_id="p1", reason="stop", source="user", via="terminal")
+        assert _turn_ends(home) == [("agent_view", 1, None), ("hook", 1, True)]
+    assert projection(home).state == "idle"
+    assert "interrupted" not in _quit(home, seq)
+
+
+def test_a_late_stop_after_the_lists_end_with_nothing_queued_stores_no_second_end(home):
+    """Only an end the tray reads is kept: a Stop that drains nothing and is no user's stop keeps its receipt."""
+    seq = launch(home)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Refactor", prompt_id="p1")
+    poll(home, seq, 3, "busy")
+    poll(home, seq, 3.5, "idle")
+    poll(home, seq, 5, "idle")
+    hook(home, seq, 6, "Stop", prompt_id="p1", last_assistant_message="late")
+    assert [(source, data["turn_index"]) for kind, source, data in stored(home) if kind == "turn.ended"] == [
+        ("agent_view", 1),
+    ]

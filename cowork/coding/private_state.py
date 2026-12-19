@@ -10,38 +10,33 @@ shell snapshots. Only those task paths are excepted inside a private home.
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Iterable
 from pathlib import Path
 
-from cowork.common.paths import cowork_home
-
-# Every build kind's data home (cowork's channels.ts), and the folder the
-# installer stages server credentials in for one account.
-_DATA_HOMES = (".cowork", ".cowork-dev", ".cowork-preview", ".cowork-stable", ".cowork-provision")
-# Electron's user data for every build kind. prod's is frozen to `anton`.
-_ELECTRON_PROFILES = (
-    "anton", "cowork", "MindsHub Cowork", "MindsHub Cowork (Dev)",
-    "MindsHub Cowork (Preview)", "MindsHub Cowork (Staging)",
-)
-# Where a pkg installed with nobody signed in stages server credentials for every account.
-_SYSTEM_PROVISION = Path("/Library/Application Support/MindsHub Cowork/.provision")
+from cowork.common.paths import cowork_data_by_prefix, cowork_data_locations, cowork_home, shared_cowork_home
 
 
-def private_roots() -> list[Path]:
+def private_roots(*, platform: str | None = None) -> list[Path]:
     """Every folder that holds Cowork's private state, present or not.
 
-    The sandbox denies a path that does not exist yet, so a home or profile
-    another build creates while a task runs is denied from the start. Homes a
-    developer made by hand are found by prefix.
+    Cowork's data at the names every build gives it comes from
+    ``cowork_data_locations``, for ``platform``, this machine's when None. A
+    sandbox profile built for a named platform (``prepare_launch``'s
+    ``platform``) names that platform, so it denies the folders that
+    platform keeps Cowork's data in whatever machine builds it. The sandbox
+    denies a path that does not exist yet, so a home or profile another
+    build creates while a task runs is denied from the start. Homes a
+    developer made by hand are found by prefix (``cowork_data_by_prefix``).
+    A second account's sidecar runs on its own root inside the desktop's
+    shared home, which holds the other accounts' data, so the shared home
+    desktop main names (``shared_cowork_home``) is private too, wherever a
+    developer put it.
     """
-    user = Path.home()
-    support = user / "Library" / "Application Support"
-    # ~/.anton/.env holds the CLI's provider keys.
-    roots = [cowork_home(), user / ".anton", _SYSTEM_PROVISION]
-    roots += [user / name for name in _DATA_HOMES]
-    roots += [support / name for name in _ELECTRON_PROFILES]
-    roots += sorted(user.glob(".cowork*"))
-    roots += sorted(support.glob("MindsHub Cowork*")) if support.is_dir() else []
+    platform = platform or sys.platform
+    shared = shared_cowork_home()
+    roots = [cowork_home(), *([] if shared is None else [shared])]
+    roots += [*cowork_data_locations(platform=platform), *cowork_data_by_prefix(platform=platform)]
     return list(dict.fromkeys(_real(root) for root in roots))
 
 
@@ -92,6 +87,13 @@ def _class_chars(chars: set[str]) -> str:
     return ("-" if "-" in chars else "") + "".join(sorted(chars - {"-"}))
 
 
+def _column_pattern(columns: list[set[str]]) -> str:
+    return "".join(
+        next(iter(chars)) if len(chars) == 1 else f"[{_class_chars(chars)}]"
+        for chars in columns
+    )
+
+
 def _other_child_patterns(names: set[str]) -> Iterable[str]:
     """Compile 'all children except these names' to Codex's macOS deny globs.
 
@@ -116,20 +118,37 @@ def _other_child_patterns(names: set[str]) -> Iterable[str]:
             yield from shorter
         else:
             # No grant has this length, so one pattern can cover all its prefixes.
-            pattern = ""
-            for column in zip(*shorter):
-                chars = set(column)
-                if len(chars) == 1:
-                    pattern += column[0]
-                else:
-                    pattern += f"[{_class_chars(chars)}]"
-            yield pattern
+            yield _column_pattern([set(column) for column in zip(*shorter)])
+
+    # A separate mismatch rule at every prefix of every cache key can make
+    # the Seatbelt profile too large to launch a command. Share a rule among
+    # equal-length prefixes with the same allowed continuations.
+    by_length: dict[int, dict[str, list[str]]] = {}
     for prefix, next_chars in prefixes.items():
-        if not next_chars:
-            yield prefix + "?**"
+        excluded = _class_chars(next_chars) + ("/" if prefix in names else "")
+        tail = f"[!{excluded}]**" if next_chars else "?**"
+        if len(names) <= 24:
+            # Keep the recorded rules for the previously supported project sizes.
+            yield prefix + tail
         else:
-            excluded = _class_chars(next_chars) + ("/" if prefix in names else "")
-            yield f"{prefix}[!{excluded}]**"
+            by_length.setdefault(len(prefix), {}).setdefault(tail, []).append(prefix)
+    for groups in by_length.values():
+        for tail, group in groups.items():
+            if len(group) == 1:
+                yield group[0] + tail
+                continue
+            columns = [set(column) for column in zip(*group)]
+            # The column pattern can also match combinations outside the group.
+            # An unknown prefix is already denied at its first mismatch. A
+            # known prefix with a different continuation must keep its own rule.
+            if any(
+                all(char in column for char, column in zip(other, columns))
+                for other_tail, others in groups.items() if other_tail != tail
+                for other in others
+            ):
+                yield from (prefix + tail for prefix in group)
+            else:
+                yield _column_pattern(columns) + tail
 
 
 def _real(path: Path) -> Path:

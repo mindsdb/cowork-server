@@ -4,11 +4,14 @@
 # dev-build-deploy.yml would re-run the whole build on every title edit.
 name: Migration freshness
 
-# A pull request that changes a migration or a builtin skill passes only when its
-# head contains the live tip of its base branch, so the checks below run on the
-# head itself, which is the tree the merge produces. The merge ref would hide a
-# stale head by merging today's base into it. migration-freshness-refresh.yml
-# marks open pull requests stale when their base moves. GitHub-hosted and
+# A pull request into staging or main (the action's default gated bases) that
+# changes a migration or a builtin skill passes only when its head contains the
+# live tip of its base branch, so the checks below run on the head itself, which
+# is the tree the merge produces. The merge ref would hide a stale head by
+# merging today's base into it. migration-freshness-refresh.yml marks open pull
+# requests stale when their base moves. A pull request into any other base, such
+# as factory-m0, passes the action at once and skips the checks below; the
+# builtin skills manifest check in tests-unit.yml covers it. GitHub-hosted and
 # secret-free, so it works on a fork PR.
 
 on:

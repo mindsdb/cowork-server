@@ -179,3 +179,26 @@ def test_two_writers_never_take_a_project_past_its_limit(postgres_engine):
 
     assert "refused" in outcome, outcome
     assert _count(postgres_engine, project.id) == MAX_PROJECT_RESOURCES
+
+
+def test_shared_postgres_lists_and_deletes_projects_without_the_factory_catalogue(postgres_engine, monkeypatch):
+    from cowork.coding import project_import
+    from cowork.coding.project_identity import lookup_project_alias, preferred_project_alias
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.factory.models import CodeProjectAlias
+
+    assert not inspect(postgres_engine).has_table(CodeProjectAlias.__tablename__)
+    monkeypatch.setattr(project_import, "_read_sources", lambda *_: pytest.fail("opened a desktop catalogue"))
+    assert project_import.import_code_projects() == project_import.consume_import_notice() == 0
+    project = _project(postgres_engine)
+    with Session(postgres_engine) as raw:
+        unpartitioned = ScopedSession(raw, LOCAL_SCOPE)
+        assert lookup_project_alias(unpartitioned, "legacy") is None
+        assert preferred_project_alias(unpartitioned, project.id) is None
+    session = _scoped(postgres_engine)
+    try:
+        service = ProjectService(session)
+        assert project.id in {row.id for row in service.list_visible_projects()}
+        assert service.delete_project(project.id)
+    finally:
+        session.close()

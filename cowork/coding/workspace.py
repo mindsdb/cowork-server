@@ -12,17 +12,18 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import IO, TYPE_CHECKING
+from typing import IO, TYPE_CHECKING, Protocol
 
 from cowork.coding.contracts import (
     DiffFile,
     GitIdentity,
     GitState,
     PermissionMode,
+    WorkspaceCleanupStatus,
     WorkspaceInspection,
     WorkspaceKind,
     WorkspaceReasonCode,
@@ -30,6 +31,7 @@ from cowork.coding.contracts import (
 from cowork.coding.git_transport import ALLOWED_GIT_PROTOCOLS
 from cowork.coding.local_copy import LocalCopyError, LocalCopyManager, force_remove
 from cowork.coding.pending_removals import PendingRemovals
+from cowork.coding.processes import terminate_descendants
 from cowork.coding.workspace_key import managed_key
 from cowork.common.paths import O_NOFOLLOW, open_fd
 from cowork.common.settings.app_settings import get_app_settings
@@ -195,7 +197,7 @@ def _platform_config_args() -> tuple[str, ...]:
 # through them and they skip the extra filter lookup.
 _NO_FILTER_COMMANDS = {
     "config", "rev-parse", "var", "init", "symbolic-ref", "check-ref-format", "update-ref", "for-each-ref",
-    "show-ref", "merge-base", "rev-list", "branch", "remote", "ls-remote", "write-tree", "commit-tree",
+    "show-ref", "merge-base", "rev-list", "branch", "remote", "ls-remote", "fetch", "write-tree", "commit-tree",
     "stripspace", "check-attr", "pack-objects", "unpack-objects", "--version",
 }
 _FILTER_KEY = re.compile(r"^filter\..+\.(clean|smudge|process)$")
@@ -239,6 +241,33 @@ def _host_safety_args(args: tuple[str, ...]) -> tuple[str, ...]:
         return ()
     # An fsmonitor setting names a program, which may live in the checkout.
     return ("-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false")
+
+
+@dataclass(frozen=True)
+class GitReadOptions:
+    """What a Git run passes on to the reads it makes for itself."""
+
+    environment: dict[str, str] | None = None
+    unset: Collection[str] = ()
+    timeout: int = 120
+
+
+def _without_command_config(environment: dict[str, str] | None) -> dict[str, str] | None:
+    """``environment`` without the settings Git takes for one command, such as a
+    fetch's auth header in ``GIT_CONFIG_KEY_0``. A run's own local reads leave
+    them to the command, so no read gets a credential."""
+    if environment is None:
+        return None
+    return {
+        name: value
+        for name, value in environment.items()
+        if name not in {"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"}
+        and not name.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+    }
+
+
+#: What ``GitRunner.run`` answers, for a caller that keeps the result without importing ``subprocess`` itself.
+GitResult = subprocess.CompletedProcess[str]
 
 
 def _git_executable() -> str:
@@ -286,9 +315,47 @@ class GitRunner:
             raise WorkspaceError("Choose an available local folder")
         return resolved
 
-    def _filter_settings(self, cwd: Path) -> tuple[tuple[str, ...], bool]:
+    @staticmethod
+    def _child_environment(*, environment: dict[str, str] | None, unset: Collection[str]) -> dict[str, str]:
+        """Git's environment: this process's, with no terminal prompt, the
+        caller's values and removals, and the protocol allowlist last."""
+        child_environment = os.environ.copy()
+        child_environment["GIT_TERMINAL_PROMPT"] = "0"
+        child_environment.update(environment or {})
+        for name in unset:
+            child_environment.pop(name, None)
+        # This is deliberately assigned after caller-provided values.
+        # Project configuration cannot re-enable command-capable helpers
+        # such as ``ext`` at the execution boundary.
+        child_environment["GIT_ALLOW_PROTOCOL"] = ALLOWED_GIT_PROTOCOLS
+        return child_environment
+
+    def open_ref_transaction(self, cwd: Path, *, git_dir: Path, unset: Collection[str]) -> subprocess.Popen[str]:
+        """Open the local Git protocol used to hold a prepared reference transaction."""
+        if _org_mode():
+            raise WorkspaceError("Local coding workspaces are not available on this deployment")
+        return subprocess.Popen(
+            ["git", *_platform_config_args(), "--no-replace-objects", "-c", f"core.hooksPath={os.devnull}",
+             f"--git-dir={self._working_directory(git_dir)}", "update-ref", "--no-deref", "--stdin"],
+            cwd=self._working_directory(cwd), env=self._child_environment(environment={}, unset=unset),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace",
+        )
+
+    def _read(
+        self, cwd: Path, *args: str, options: GitReadOptions, input_text: str | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        """One of the Git reads a run makes for itself, unchecked, with the run's options."""
+        return self.run(
+            cwd, *args, check=False, input_text=input_text,
+            environment=options.environment, unset=options.unset, timeout=options.timeout,
+        )
+
+    def _filter_settings(
+        self, cwd: Path, options: GitReadOptions = GitReadOptions(),
+    ) -> tuple[tuple[str, ...], bool]:
         """Disable checkout-based drivers and report whether other filters can still run."""
-        listed = self.run(cwd, "config", "--null", "--get-regexp", r"^filter\.", check=False)
+        listed = self._read(cwd, "config", "--null", "--get-regexp", r"^filter\.", options=options)
         if listed.returncode not in (0, 1):
             raise WorkspaceError(listed.stderr.strip() or "Could not read Git filter configuration")
         overrides: list[str] = []
@@ -302,7 +369,7 @@ class GitRunner:
                     active = True
         return tuple(overrides), active
 
-    def filter_storage(self, cwd: Path, common: Path) -> list[Path]:
+    def filter_storage(self, cwd: Path, common: Path, options: GitReadOptions = GitReadOptions()) -> list[Path]:
         """Where an installed content filter may write, created if Git LFS will need it.
 
         Git LFS makes its ``lfs`` folder the first time it stores a file. The
@@ -312,14 +379,14 @@ class GitRunner:
         from cowork.coding import check_sandbox
 
         folder = common / "lfs"
-        if not os.path.lexists(folder) and self._tracks_lfs_files(cwd):
+        if not os.path.lexists(folder) and self._tracks_lfs_files(cwd, options):
             try:
                 folder.mkdir()
             except OSError:
                 logger.warning("Could not create Git LFS storage in %s", common, exc_info=True)
         return check_sandbox.filter_storage(common)
 
-    def _tracks_lfs_files(self, cwd: Path) -> bool:
+    def _tracks_lfs_files(self, cwd: Path, options: GitReadOptions) -> bool:
         """Whether Git assigns the ``lfs`` filter to any file in this checkout.
 
         Installing Git LFS configures its filter for every repository on the
@@ -328,13 +395,13 @@ class GitRunner:
         outside the checkout and a mention in a comment assigns nothing.
         Neither command runs a filter.
         """
-        configured = self.run(cwd, "config", "--get-regexp", r"^filter\.lfs\.(clean|smudge|process)$", check=False)
+        configured = self._read(cwd, "config", "--get-regexp", r"^filter\.lfs\.(clean|smudge|process)$", options=options)
         if configured.returncode != 0 or not configured.stdout.strip():
             return False
-        listed = self.run(cwd, "ls-files", "-z", "--cached", "--others", "--exclude-standard", check=False)
+        listed = self._read(cwd, "ls-files", "-z", "--cached", "--others", "--exclude-standard", options=options)
         if listed.returncode != 0 or not listed.stdout:
             return False
-        assigned = self.run(cwd, "check-attr", "-z", "--stdin", "filter", input_text=listed.stdout, check=False)
+        assigned = self._read(cwd, "check-attr", "-z", "--stdin", "filter", input_text=listed.stdout, options=options)
         # Each answer is a path, the attribute's name and its value.
         return assigned.returncode == 0 and "lfs" in assigned.stdout.split("\0")[2::3]
 
@@ -347,21 +414,27 @@ class GitRunner:
         stdin: IO[bytes] | None = None,
         environment: dict[str, str] | None = None,
         timeout: int = 120,
+        unset: Collection[str] = (),
+        started: Callable[[subprocess.Popen[str]], None] | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        """Run Git in ``cwd`` and return what it printed.
+
+        ``started``, when given, receives Git's process as soon as it starts,
+        so another thread can kill it. That run starts Git with the same
+        arguments and environment. Its timeout also ends the helpers Git
+        started, such as ``git-remote-https``, which a run without
+        ``started`` can't reach.
+        """
         if _org_mode():
             raise WorkspaceError("Local coding workspaces are not available on this deployment")
         working_directory = self._working_directory(cwd)
         try:
-            child_environment = os.environ.copy()
-            child_environment["GIT_TERMINAL_PROMPT"] = "0"
-            child_environment.update(environment or {})
-            # This is deliberately assigned after caller-provided values.
-            # Project configuration cannot re-enable command-capable helpers
-            # such as ``ext`` at the execution boundary.
-            child_environment["GIT_ALLOW_PROTOCOL"] = ALLOWED_GIT_PROTOCOLS
+            child_environment = self._child_environment(environment=environment, unset=unset)
+            # Git's own reads for this run see the repository and settings it will.
+            reads = GitReadOptions(environment=_without_command_config(environment), unset=unset, timeout=timeout)
             drivers, active_filters = (), False
             if args and args[0] not in _NO_FILTER_COMMANDS:
-                drivers, active_filters = self._filter_settings(working_directory)
+                drivers, active_filters = self._filter_settings(working_directory, reads)
             sandboxed_read = args[:1] in {("status",), ("diff",)} and bool(
                 drivers or active_filters or (working_directory / ".gitmodules").exists()
             )
@@ -392,18 +465,26 @@ class GitRunner:
                     child_environment.update({
                         "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": ALLOWED_GIT_PROTOCOLS,
                     })
+                    for name in unset:
+                        child_environment.pop(name, None)
                     child_environment = check_sandbox.sandbox_environment(child_environment, policy)
                     # Stream snapshot patches to the caller's output file. Git
                     # and its filters need no write access to the recovery folder.
-                    options = args[:args.index("--")] if "--" in args else args
+                    # Options end at the first ``--`` or ``--end-of-options``;
+                    # after it, ``--output=…`` is a revision or a path.
+                    ends = [index for index, arg in enumerate(args) if arg in {"--", "--end-of-options"}]
+                    options = args[:ends[0]] if ends else args
                     for option in options:
                         if args[0] == "diff" and option.startswith("--output="):
                             patch_path = working_directory / option.removeprefix("--output=")
                             output = resources.enter_context(patch_path.open("wb"))
                             argv.remove(option)
                             break
-                    common = self.run(working_directory, "rev-parse", "--git-common-dir", check=False, environment=environment)
-                    storage = self.filter_storage(working_directory, (working_directory / common.stdout.strip()).resolve()) if common.returncode == 0 else []
+                    common = self._read(working_directory, "rev-parse", "--git-common-dir", options=reads)
+                    storage = (
+                        self.filter_storage(working_directory, (working_directory / common.stdout.strip()).resolve(), reads)
+                        if common.returncode == 0 else []
+                    )
                     if sys.platform == "win32":
                         # The runner starts under a different account whose search
                         # path may not find Git. A Git installed under the user's
@@ -416,6 +497,9 @@ class GitRunner:
                 def run_once(remaining: float) -> subprocess.CompletedProcess[str]:
                     return subprocess.run(
                         argv,
+                        # The directory is an explicit desktop capability selected by
+                        # the user and validated above. Git is fixed, arguments are an
+                        # argv array, and shell execution is disabled.
                         cwd=str(working_directory),  # lgtm[py/path-injection]
                         env=child_environment,
                         input=input_text,
@@ -430,10 +514,49 @@ class GitRunner:
                         shell=False,
                     )
 
-                if sandboxed_read and sys.platform == "win32" and output == subprocess.PIPE and stdin is None:
-                    result = check_sandbox.run_windows_read(working_directory, timeout, run_once)
+                if started is None:
+                    if sandboxed_read and sys.platform == "win32" and output == subprocess.PIPE and stdin is None:
+                        result = check_sandbox.run_windows_read(working_directory, timeout, run_once)
+                    else:
+                        result = run_once(timeout)
                 else:
-                    result = run_once(timeout)
+                    with subprocess.Popen(
+                        argv,
+                        # The same boundary as subprocess.run above: a validated
+                        # directory, a fixed program, an argv array and no shell.
+                        cwd=str(working_directory),  # lgtm[py/path-injection]
+                        env=child_environment,
+                        stdin=subprocess.PIPE if input_text is not None else stdin,
+                        stdout=output,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        shell=False,
+                    ) as process:
+                        try:
+                            started(process)
+                            stdout, stderr = process.communicate(input_text, timeout=timeout)
+                        except subprocess.TimeoutExpired:
+                            # A helper Git started, such as git-remote-https,
+                            # holds Git's output pipes, so the Windows read
+                            # below would wait for it, and on POSIX it would
+                            # keep running. The helpers end first, while Git
+                            # still parents them. Git then ends as
+                            # subprocess.run ends a run past its timeout, and
+                            # on POSIX the wait reaps Git without reading the
+                            # pipes.
+                            terminate_descendants(process.pid)
+                            process.kill()
+                            if sys.platform == "win32":
+                                process.communicate()
+                            else:
+                                process.wait()
+                            raise
+                        except BaseException:
+                            process.kill()
+                            raise
+                    result = subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
         except FileNotFoundError as exc:
             raise GitUnavailableError("Git is not installed or is not available on PATH") from exc
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -454,8 +577,25 @@ class GitRunner:
         return result
 
 
+def git_timed_out(*, error: WorkspaceError) -> bool:
+    """Whether GitRunner.run raised ``error`` because Git ran past its timeout."""
+    return isinstance(error.__cause__, subprocess.TimeoutExpired)
+
+
+class WorkspaceRemovalQueue(Protocol):
+    root: Path
+    on_drained: Callable[[], None]
+
+    def discard(self, path: Path) -> bool: ...
+    def status(self) -> WorkspaceCleanupStatus: ...
+    def retry(self) -> WorkspaceCleanupStatus: ...
+    def wait(self, timeout: float | None = None) -> bool: ...
+
+
 class WorkspaceManager:
-    def __init__(self, root: Path, git: GitRunner | None = None) -> None:
+    def __init__(
+        self, root: Path, git: GitRunner | None = None, *, pending_removals: WorkspaceRemovalQueue | None = None,
+    ) -> None:
         self.root = root
         # Git worktrees and local folder copies share a per-task parent. Codex
         # goal turns receive only a thread-level workspace root, so this layout
@@ -468,7 +608,7 @@ class WorkspaceManager:
             self.git.sandbox_home = root / "check-sandbox"
         self.local_copies = LocalCopyManager(root, self.worktrees_root)
         # Under the coding root so moving a task folder here is a same-disk rename.
-        self.pending_removals = PendingRemovals(root / "pending-removal")
+        self.pending_removals = pending_removals if pending_removals is not None else PendingRemovals(root / "pending-removal")
         self._mutation_lock = threading.RLock()
         self._refusals: dict[str, str] = {}
         self.worktrees_root.mkdir(parents=True, exist_ok=True)
@@ -661,6 +801,8 @@ class WorkspaceManager:
         base_branch: str | None = None,
         *,
         include_local_changes: bool = False,
+        preferred_commit: str | None = None,
+        base_remote: str | None = None,
     ) -> PreparedWorkspace:
         """Create an isolated worktree for a task."""
         with self._mutation_lock:
@@ -672,8 +814,16 @@ class WorkspaceManager:
 
             repo = Path(inspection.repository_root or inspection.path)
             revision = inspection.revision
-            if base_branch:
-                revision = self.branch_revision(repo, base_branch)
+            if preferred_commit and len(preferred_commit) in (40, 64) and all(c in "0123456789abcdef" for c in preferred_commit):
+                resolved = self.git.run(repo, "rev-parse", "--verify", "--end-of-options", f"{preferred_commit}^{{commit}}", check=False)
+                if resolved.returncode == 0 and resolved.stdout.strip() == preferred_commit:
+                    revision = preferred_commit
+                else:
+                    preferred_commit = None
+            else:
+                preferred_commit = None
+            if base_branch and not preferred_commit:
+                revision = self.branch_revision(repo, base_branch, remote=base_remote)
                 if revision is None:
                     raise WorkspaceError(f"Base branch is unavailable: {base_branch}")
             warning = inspection.warning
@@ -976,13 +1126,14 @@ class WorkspaceManager:
             self.git.run(root, "switch", "-c", name)
             return self.git_state(str(root), str(root))
 
-    def branch_revision(self, repository_root: str | Path, name: str) -> str | None:
+    def branch_revision(self, repository_root: str | Path, name: str, *, remote: str | None = None) -> str | None:
         """Resolve a validated branch name without allowing ref option injection."""
         root = Path(repository_root)
         valid = self.git.run(root, "check-ref-format", "--branch", name, check=False)
         if valid.returncode != 0 or valid.stdout.strip() != name:
             return None
-        for prefix in ("refs/heads/", "refs/remotes/", "refs/remotes/origin/"):
+        prefixes = (f"refs/remotes/{remote}/",) if remote is not None else ("refs/heads/", "refs/remotes/", "refs/remotes/origin/")
+        for prefix in prefixes:
             resolved = self.git.run(root, "rev-parse", "--verify", f"{prefix}{name}^{{commit}}", check=False)
             if resolved.returncode == 0:
                 return resolved.stdout.strip()
@@ -1734,6 +1885,10 @@ class WorkspaceManager:
         """Remove a managed folder in the background, or now if it cannot be moved aside."""
         if not self.pending_removals.discard(path):
             force_remove(path)
+
+    def discard_folder(self, path: Path) -> None:
+        """``_discard`` for a caller that checks ``path`` is its own and needs no wait for this manager's lock."""
+        self._discard(path)
 
     def prune_task_root(self, session_id: str) -> None:
         """Remove an empty project-task parent without discarding task files."""

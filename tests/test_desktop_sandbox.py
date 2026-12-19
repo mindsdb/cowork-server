@@ -124,6 +124,31 @@ def test_after_an_account_switch_cells_still_read_the_runtime_in_the_build_home(
     assert sandbox.allows_read(account / "projects" / "p" / "data.csv")
 
 
+@pytest.mark.parametrize("named", [False, True], ids=["unset", "named"])
+def test_a_second_accounts_cells_may_not_read_the_shared_home_desktop_main_names(desktop, tmp_path, monkeypatch, named):
+    """Desktop main runs a second account's sidecar on ``accounts/<id>`` in its shared home and names the
+    shared home in COWORK_SHARED_HOME. Every build's home is denied by its name. A home a developer put
+    elsewhere is denied through the variable alone, never through the shape of COWORK_HOME."""
+    shared = tmp_path / "qa-home"
+    account = shared / "accounts" / "second"
+    (account / "projects" / "p").mkdir(parents=True)
+    (shared / ".master_key").write_text("KEY")
+    monkeypatch.setenv("COWORK_HOME", str(account))
+    if named:
+        monkeypatch.setenv("COWORK_SHARED_HOME", str(shared))
+    else:
+        monkeypatch.delenv("COWORK_SHARED_HOME", raising=False)
+    get_app_settings.cache_clear()
+
+    sandbox = desktop_sandbox.build_seatbelt_sandbox(project_dir=account / "projects" / "p")
+
+    assert sandbox.allows_read(shared / ".master_key") is not named
+    assert not sandbox.allows_read(account / ".master_key")
+    assert sandbox.allows_read(account / "projects" / "p" / "data.csv")
+    # An AppContainer on Windows reads only what is granted; its denied roots guide anton's own helpers.
+    assert (shared in desktop_sandbox._windows_denied_roots(account)) is named
+
+
 @pytest.mark.parametrize(
     "setting",
     [("COWORK_CODE_SANDBOX", "landlock"), ("COWORK_TENANCY_MODE", "org"), ("platform", "linux")],

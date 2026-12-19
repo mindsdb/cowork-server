@@ -28,7 +28,7 @@ from cowork.handlers.responses import ResponsesHandler
 from cowork.streaming import backend as backend_mod
 from cowork.streaming import buffer as buffer_mod
 from cowork.streaming import cancellation, turn_claim, turn_index
-from cowork.streaming.answers import SubmitResult, broker
+from cowork.streaming.answers import AnswerPayload, SubmitResult, broker
 from cowork.streaming.buffer import stream_key
 from cowork.streaming.registry import RunHandle, RunRegistry, TurnLifecycle, discard_conversation, registry
 from cowork.streaming.turn_claim import CLAIMS_KEY, claim_key
@@ -167,7 +167,7 @@ async def test_discard_unblocks_the_turn_and_persists_nothing(monkeypatch):
     assert buffer.closed is None
     # The question is gone with the turn, so a late click cannot resolve a
     # future nobody is waiting on.
-    assert broker.submit(CID, QID, {"values": ["pg"]}) is SubmitResult.NOT_FOUND
+    assert broker.submit(CID, QID, AnswerPayload(values=("pg",))) is SubmitResult.NOT_FOUND
 
 
 async def test_stop_still_persists_a_blocked_turn(monkeypatch):

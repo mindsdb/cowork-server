@@ -119,6 +119,12 @@ class TestRuntimeReaders:
         scrubbed(COWORK_HOME=str(tmp_path / "account"))
         assert cowork_home() == tmp_path / "account"
 
+    def test_shared_cowork_home(self, scrubbed, tmp_path):
+        from cowork.common.paths import shared_cowork_home
+
+        scrubbed(COWORK_SHARED_HOME=str(tmp_path / "shared"))
+        assert shared_cowork_home() == tmp_path / "shared"
+
     def test_settings_built_after_the_scrub(self, scrubbed, tmp_path):
         from cowork.common.settings.app_settings import (
             CodingSettings,
@@ -324,6 +330,10 @@ _RAW_READS_ALLOWED: Mapping[_RawRead, str] = {
     _RawRead("cowork/coding/workspace.py", "WorkspaceManager._status_lines", _WHOLE_ENVIRONMENT): (
         "hands it to check_sandbox.check_environment, which keeps only platform and proxy names"
     ),
+    _RawRead("cowork/factory/repository_asks.py", "_make_branch", _WHOLE_ENVIRONMENT): (
+        "hands it to work_item_branch's Git, which drops every COWORK_* and MINDSHUB_* name: an agent's "
+        "repository_add carries no environment of desktop main's, and the base's fetch needs the SSH agent"
+    ),
     _RawRead("cowork/coding/runtime_worker.py", "main", "COWORK_RUNTIME_SERVER"): (
         "the cowork-code-runtime command's own process, which never scrubs"
     ),
@@ -338,6 +348,9 @@ _RAW_READS_ALLOWED: Mapping[_RawRead, str] = {
     ),
     _RawRead("cowork/ops/reseal.py", "_legacy_key_left", "COWORK_MASTER_KEY"): (
         "the cowork.ops re-seal command's own process, which never scrubs"
+    ),
+    _RawRead("cowork/factory/mcp_bridge.py", "<module>", "COWORK_SESSION_FOLDER"): (
+        "the cowork-mcp bridge's own process, which never scrubs: Claude Code starts it with the tab's environment"
     ),
 }
 

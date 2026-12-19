@@ -576,7 +576,7 @@ def _built_handlers(monkeypatch) -> list[object]:
             built.append(kwargs)
             raise AssertionError("the request got past the early refusal")
 
-    monkeypatch.setattr(responses_ep, "ResponsesHandler", _Handler)
+    monkeypatch.setattr("cowork.handlers.responses.ResponsesHandler", _Handler)
     return built
 
 

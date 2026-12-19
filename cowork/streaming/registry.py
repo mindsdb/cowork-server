@@ -21,17 +21,23 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any, Optional
 from weakref import WeakValueDictionary
 from uuid import UUID, uuid4
 
 from cowork.common.launch_environment import launch_value
 from cowork.common.logger import log_context
-from cowork.streaming import turn_claim
+from cowork.streaming import answers, turn_claim
 from cowork.streaming.buffer import RedisStreamBuffer, StreamBuffer
+from cowork.streaming.records import REASON_TO_TYPE
 from cowork.streaming.turn_claim import TurnClaim, TurnClaimUnavailable
+from cowork.factory.input_contracts import TrayInput
+from cowork.streaming.turn_observers import TurnContext, TurnObservation, TurnPicks, observe_turn
 from cowork.turnqueue.redis_client import DISCARDED_CANCEL_REASON, SYNC_CALL_BUDGET_S, redis_deadline
 
 if TYPE_CHECKING:
@@ -46,9 +52,11 @@ logger = logging.getLogger(__name__)
 # at runtime.
 #
 # IDLE, not total duration: `buffer.latest_seq` advances on every frame, so an
-# actively-streaming turn — or one blocked on an `ask_user` card (up to 300s,
-# within this window) — resets the window and is never reaped. A total-duration
-# cap would kill a long deliberate turn mid-conversation.
+# actively-streaming turn resets the window and is never reaped. A total-duration
+# cap would kill a long deliberate turn mid-conversation. A turn blocked on an
+# `ask_user` card writes nothing, and More time can keep the card open past this
+# window, so the wait counts as progress until the question's deadline
+# (AnswerBroker.awaits_answer).
 #
 # COWORK_MAX_TURN_IDLE_SECONDS widens the window for deployments with long silent
 # tool calls; a non-positive or unparseable value falls back to the default.
@@ -99,13 +107,19 @@ SHUTDOWN_FRAME_SECONDS_PAST_GRACE = 1.0
 class TurnInProgress(Exception):
     """A conversation already has a turn answering, so a new question is refused.
 
+    ``turn_id`` is the turn that answers. It is None when a person's send
+    that hasn't started its turn yet holds the conversation
+    (RunRegistry.pending_start). Only a Factory Stop's wrap-up start is
+    refused for such a send.
+
     The app answers it with 409 (cowork.server), which reads ``status_code``.
     """
 
     status_code = 409
 
-    def __init__(self, *, conversation_id: str, turn_id: int) -> None:
-        super().__init__(f"conversation {conversation_id} is still answering turn {turn_id}")
+    def __init__(self, *, conversation_id: str, turn_id: int | None) -> None:
+        holder = f"is still answering turn {turn_id}" if turn_id is not None else "has a send on its way to its turn"
+        super().__init__(f"conversation {conversation_id} {holder}")
         self.conversation_id = conversation_id
         self.turn_id = turn_id
 
@@ -180,8 +194,22 @@ class TurnLifecycle:
     scheduled run). Such a turn gets no "task finished" push from the
     registry; the scheduler sends its own.
 
+    ``harness`` is the harness the request picked for the turn
+    (``ResponsesHandler.harness_name``), which the turn's observers read
+    before its ``response.created`` names one. None when no request picked one.
+
+    ``picks`` is the model and effort the request picked for the turn, which
+    the turn's observers read too. None when the code that started the turn
+    read none.
+
     ``zdr`` is the org's ZDR state read at the turn's start, so its push needn't ask
     again when it ends; None when the turn couldn't read it.
+
+    ``wrap_up_attempt_id`` names the Factory Stop wrap-up this turn was
+    started for (``ResponsesHandler.wrap_up_attempt_id``), which the turn's
+    observers read. None for every turn an HTTP request starts.
+    ``RunRegistry.start`` refuses such a turn while a person's send into the
+    conversation is pending (``RunRegistry.pending_start``).
     """
 
     discarded: bool = False
@@ -195,8 +223,15 @@ class TurnLifecycle:
     stalled: bool = False
     cancel_requested: bool = False
     interactive: bool = True
+    harness: str | None = None
+    picks: TurnPicks | None = None
     identity: RunIdentity = field(default_factory=RunIdentity)
     zdr: ZdrState | None = None
+    wrap_up_attempt_id: str | None = None
+    # Created only when a launcher needs the producer's first durable write before replying.
+    question_or_end: asyncio.Event | None = field(default=None, repr=False, compare=False)
+    before_start: Callable[[], Awaitable[None]] | None = None
+    tray_input: TrayInput | None = None
 
     def note_zdr(self, state: ZdrState) -> None:
         """Record the ZDR state the turn read, unless one is recorded already."""
@@ -251,6 +286,16 @@ class RunHandle:
     def note_ended(self, task: asyncio.Task) -> None:
         """Done callback of ``task``: note when it ended."""
         self.ended_at_monotonic = task.get_loop().time()
+        if self.lifecycle.question_or_end is not None:
+            self.lifecycle.question_or_end.set()
+
+    async def wait_for_saved_question(self) -> bool:
+        """Wait for this run's first committed question, or return False when it ends before saving one."""
+        if not self.lifecycle.saved_question and not self.task.done():
+            if self.lifecycle.question_or_end is None:
+                self.lifecycle.question_or_end = asyncio.Event()
+            await self.lifecycle.question_or_end.wait()
+        return self.lifecycle.saved_question
 
     def request_cancel(self) -> bool:
         """Signal this captured task, without waiting for its persistence to finish."""
@@ -497,6 +542,8 @@ async def mark_question_saved(*, lifecycle: TurnLifecycle, conversation_id: str)
     conversation's turns, so it is not stamped.
     """
     lifecycle.saved_question = True
+    if lifecycle.question_or_end is not None:
+        lifecycle.question_or_end.set()
     from cowork.streaming.backend import get_backend
 
     if get_backend() != "redis" or lifecycle.discarded:
@@ -573,6 +620,83 @@ async def _seal_interrupted(handle: RunHandle) -> None:
         logger.exception("Could not seal the stream of a turn ended at shutdown", extra=context)
 
 
+def _observe_appends(*, buffer: StreamBuffer, observation: TurnObservation) -> None:
+    """Hand ``observation`` every record ``buffer`` writes, its terminal
+    record included.
+
+    Set on this one buffer object, as an attribute over its class's
+    ``append``, never as a wrapper object: code checks the buffer's concrete
+    type (``isinstance(buffer, RedisStreamBuffer)`` above,
+    addon_route.turn_response_ids) and calls its own methods (``refresh``).
+    Every writer of a turn's records calls ``buffer.append`` on this object:
+    the producers, the first take, the model-wait ticker, the preview
+    checker, ``close()`` and the shutdown seal. A record the buffer refused
+    (a closed file buffer, a failed write) returns the next seq rather than
+    its own, which is not below ``latest_seq``, and is not handed on. A
+    failure to hand one on is logged and never reaches the writer.
+    """
+    append = buffer.append
+
+    async def observed_append(type_: str, data: dict) -> int:
+        seq = await append(type_, data)
+        if seq < buffer.latest_seq:
+            try:
+                observation.record(type_=type_, data=data)
+            except Exception:
+                logger.exception(
+                    "Could not hand a turn's record to its observers.",
+                    extra={"event": "turn_observer_failed", **log_context(conversation_id=observation.context.conversation_id)},
+                )
+        return seq
+
+    buffer.append = observed_append  # type: ignore[method-assign]
+
+
+#: The observation of the turn whose producer runs in this context, set for its task by RunRegistry.start.
+_running_observation: ContextVar[TurnObservation | None] = ContextVar("running_observation", default=None)
+
+
+def running_observation() -> TurnObservation | None:
+    """The observation RunRegistry.start hands the records of the turn whose
+    producer runs in this context, so the producer can act on what the turn's
+    observers pinned at its start. None outside such a producer, and for a
+    turn that runs without observers: one no factory follows, or one whose
+    observers took too long to build."""
+    return _running_observation.get()
+
+
+@asynccontextmanager
+async def observe_collected_turn(*, context: TurnContext) -> AsyncIterator[TurnObservation | None]:
+    """Give a local, non-streaming agent turn its observers while the request collects its answer."""
+    observation = await observe_turn(context=context)
+    token = _running_observation.set(observation)
+    reason = "error"
+    try:
+        yield observation
+    except asyncio.CancelledError:
+        reason = "cancelled"
+        raise
+    else:
+        reason = "completed"
+    finally:
+        _running_observation.reset(token)
+        if observation is not None:
+            observation.record(type_=REASON_TO_TYPE[reason], data={"reason": reason})
+            _end_observation(observation=observation, lifecycle=TurnLifecycle())
+
+
+def _end_observation(*, observation: TurnObservation, lifecycle: TurnLifecycle) -> None:
+    """Done callback of an observed turn's task: tell its observers how it
+    ended. Never raises, as ``_turn_ended``."""
+    try:
+        observation.end(lifecycle=lifecycle)
+    except Exception:
+        logger.exception(
+            "Could not tell a turn's observers how it ended.",
+            extra={"event": "turn_observer_failed", **log_context(conversation_id=observation.context.conversation_id)},
+        )
+
+
 def _turn_ended(handle: RunHandle) -> None:
     """Hand a finished turn to the push hook, which decides on its own task
     whether the turn's owner gets a "task finished" push, and to the
@@ -598,7 +722,46 @@ class RunRegistry:
         self._by_cid: dict[str, RunHandle] = {}
         self._lock = asyncio.Lock()
         self._start_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        # Per conversation, the person's sends that passed the in-flight
+        # check and haven't started their turn yet (pending_start).
+        self._pending_starts: dict[str, int] = {}
         self._closed = False
+
+    @contextmanager
+    def pending_start(self, *, conversation_id: str | None) -> Iterator[None]:
+        """Count a person's send into ``conversation_id`` as pending while
+        the block runs.
+
+        The responses route opens the block once the send passes its
+        in-flight check and closes it once the send's turn has started or
+        the request ended without one, so the count covers the send's reads
+        and its routing gate. A Factory Stop's wrap-up turn, which the
+        sidecar starts in the same chat (cowork.factory.anton_wrap_up), goes
+        after a pending send: the sidecar checks the count before it starts,
+        and start() refuses the wrap-up turn while the count is above zero.
+        Otherwise the wrap-up could register first, and the person's turn
+        would be refused with TurnInProgress.
+
+        None, a send that starts a new conversation, counts nowhere. Runs on
+        the server's event loop, as start() does.
+        """
+        if conversation_id is None:
+            yield
+            return
+        self._pending_starts[conversation_id] = self._pending_starts.get(conversation_id, 0) + 1
+        try:
+            yield
+        finally:
+            remaining = self._pending_starts.get(conversation_id, 0) - 1
+            if remaining > 0:
+                self._pending_starts[conversation_id] = remaining
+            else:
+                self._pending_starts.pop(conversation_id, None)
+
+    def pending_start_count(self, *, conversation_id: str) -> int:
+        """How many of the person's sends into ``conversation_id`` are
+        pending (pending_start)."""
+        return self._pending_starts.get(conversation_id, 0)
 
     def close(self) -> None:
         """Refuse every later start() with ServerShuttingDown.
@@ -654,12 +817,20 @@ class RunRegistry:
         or the turn index. The last check runs with no await between it and
         the turn's registration, so shutdown() sees every turn that starts.
 
+        Raises TurnInProgress, with no turn number, for a Factory Stop's
+        wrap-up turn (``lifecycle.wrap_up_attempt_id``) while a person's send
+        into the conversation is pending (pending_start). That check runs
+        with the last one, so a send that passed the in-flight check while
+        the wrap-up turn started gets its turn, and the wrap-up goes after it.
+
         A start refused before it opens its buffer creates no buffer and no
         producer coroutine. One refused by that last check has opened an
         empty buffer, which the next start at that number opens clean again,
         and removes the run it published to the turn index. An accepted start
         opens its buffer clear of the records of an earlier turn at the same
-        number (backend.new_buffer).
+        number (backend.new_buffer). Its producer runs with the turn's
+        observation in its context (running_observation), or None when the
+        turn runs unobserved.
 
         On the Redis backend this process's memory is not the whole picture,
         since another replica may run the conversation's turn. After the
@@ -725,6 +896,7 @@ class RunRegistry:
                     )
                 if claimed.outcome is turn_claim.AcquireOutcome.HELD:
                     raise claim_held_refusal(conversation_id=conversation_id, holder=claimed.holder)
+            observation: TurnObservation | None = None
             try:
                 buffer = await open_buffer()
                 if published:
@@ -732,6 +904,21 @@ class RunRegistry:
                         conversation_id=conversation_id, turn_id=turn_id, lifecycle=lifecycle,
                         org_id=org_id, user_id=user_id,
                     )
+                # Before the producer starts, so its observers miss no frame.
+                # A start refused below drops them unfed (TurnObservation.drop):
+                # that turn never ran.
+                observation = await observe_turn(context=TurnContext(
+                    conversation_id=conversation_id, turn_id=turn_id, run_id=lifecycle.identity.run_id,
+                    interactive=lifecycle.interactive, harness=lifecycle.harness, user_id=user_id, org_id=org_id,
+                    picks=lifecycle.picks, wrap_up_attempt_id=lifecycle.wrap_up_attempt_id, tray_input=lifecycle.tray_input,
+                ))
+                if lifecycle.before_start is not None:
+                    try:
+                        await lifecycle.before_start()
+                    except BaseException:
+                        if published:
+                            await _forget_unstarted_run(conversation_id, lifecycle.identity.run_id)
+                        raise
                 # close() may have run during any await above. No await from this
                 # check to the registration below, so a shutdown that closed the
                 # registry either refuses this turn here or finds it in _by_cid.
@@ -739,7 +926,14 @@ class RunRegistry:
                     if published:
                         await _forget_unstarted_run(conversation_id, lifecycle.identity.run_id)
                     raise self._shutdown_refusal(conversation_id)
+                if lifecycle.wrap_up_attempt_id is not None and self._pending_starts.get(conversation_id):
+                    # A person's send goes before a Factory Stop's wrap-up turn (pending_start).
+                    if published:
+                        await _forget_unstarted_run(conversation_id, lifecycle.identity.run_id)
+                    raise TurnInProgress(conversation_id=conversation_id, turn_id=None)
             except BaseException as exc:
+                if observation is not None:
+                    observation.drop()
                 if claim is None:
                     raise
                 await turn_claim.release_quietly(conversation_id=conversation_id, run_id=claim.run_id)
@@ -748,10 +942,17 @@ class RunRegistry:
                 if isinstance(exc, (RedisError, TimeoutError)):
                     raise TurnClaimUnavailable(conversation_id=conversation_id) from exc
                 raise
-            task = asyncio.create_task(
-                self._run_bounded(produce(buffer), buffer, conversation_id, turn_id, lifecycle, claim=claim),
-                name=f"turn[{conversation_id}/{turn_id}]",
-            )
+            if observation is not None:
+                _observe_appends(buffer=buffer, observation=observation)
+            # The producer's task copies this context, so the producer reads the observation (running_observation).
+            observed = _running_observation.set(observation)
+            try:
+                task = asyncio.create_task(
+                    self._run_bounded(produce(buffer), buffer, conversation_id, turn_id, lifecycle, claim=claim),
+                    name=f"turn[{conversation_id}/{turn_id}]",
+                )
+            finally:
+                _running_observation.reset(observed)
             handle = RunHandle(
                 conversation_id=conversation_id,
                 turn_id=turn_id,
@@ -768,6 +969,8 @@ class RunRegistry:
             task.add_done_callback(handle.note_ended)
             self._by_cid[conversation_id] = handle
             task.add_done_callback(lambda _task: _turn_ended(handle))
+            if observation is not None:
+                task.add_done_callback(lambda _task: _end_observation(observation=observation, lifecycle=lifecycle))
             return handle
 
     async def _run_bounded(
@@ -806,9 +1009,15 @@ class RunRegistry:
                 while True:
                     await asyncio.sleep(_IDLE_POLL_SECONDS)
                     seq = buffer.latest_seq
+                    now = loop.time()
                     if seq != last_seq:
-                        last_seq, last_progress = seq, loop.time()
-                    elif loop.time() - last_progress >= _MAX_TURN_IDLE_SECONDS:
+                        last_seq, last_progress = seq, now
+                    elif answers.broker.awaits_answer(conversation_id=conversation_id):
+                        # A question waiting on the person writes nothing, and
+                        # More time can hold it past the bound: the wait counts
+                        # as progress until its deadline passes.
+                        last_progress = now
+                    elif now - last_progress >= _MAX_TURN_IDLE_SECONDS:
                         reaped = True
                         lifecycle.timed_out = True
                         logger.warning(
@@ -898,11 +1107,12 @@ class RunRegistry:
         lock is skipped because a delete never races a *start* for the same id.
 
         A delete CAN race a running turn, though — since ask_user a turn may
-        sit blocked on a question for up to 300 s, looking idle, which is
-        exactly when a user edits or deletes an earlier message. Popping alone
-        left that producer running against truncated history: its answer
-        endpoint 404s (it gates on a registered handle) with no retry that can
-        ever succeed, and it blocks to the full timeout before resuming. So
+        sit blocked on a question until its deadline, which More time can push
+        out without limit, looking idle, which is exactly when a user edits or
+        deletes an earlier message. Popping alone left that producer running
+        against truncated history: its answer endpoint 404s (it gates on a
+        registered handle) with no retry that can ever succeed, and it blocks
+        to the deadline before resuming. So
         flag the turn as discarded and cancel it.
 
         Order matters: ``discarded`` is set BEFORE the cancel is scheduled, so
@@ -914,15 +1124,25 @@ class RunRegistry:
         sync ``def``, so there is no running loop here) — hence
         ``call_soon_threadsafe`` on the task's own loop rather than a bare
         ``cancel()``, which is not thread-safe.
+
+        The turn's questions go with it, on the same loop, where every
+        answer broker call runs (AnswerBroker.discard): an open one closes
+        unanswered, and the closed ones' tombstones go. That runs before the
+        cancel reaches the producer, so the question's own close in anton's
+        ``elicit()`` finds nothing left to tombstone.
         """
         handle = self._by_cid.pop(conversation_id, None)
         if handle is None:
             return
         handle.lifecycle.discarded = True
-        if handle.task.done():
+        loop = handle.task.get_loop()
+        if handle.task.done() and loop.is_closed():
+            # Nothing runs on that loop again, the broker's calls included.
             return
         try:
-            handle.task.get_loop().call_soon_threadsafe(handle.task.cancel)
+            loop.call_soon_threadsafe(partial(answers.broker.discard, conversation_id=conversation_id))
+            if not handle.task.done():
+                loop.call_soon_threadsafe(handle.task.cancel)
         except RuntimeError:
             # Loop already closed (shutdown, or a test loop that outlived its
             # task): nothing is going to run this producer again anyway.
@@ -1025,9 +1245,10 @@ class RunRegistry:
         one test stays visible to the next. Deliberately does NOT cancel the
         tasks — the caller owns those, and cancelling here would make a
         cleanup helper a scheduling side effect. Admits starts again after
-        close(), for the same reason.
+        close(), for the same reason. Forgets the pending sends too.
         """
         self._by_cid.clear()
+        self._pending_starts.clear()
         self._closed = False
 
     async def gc_finished(self, max_age_seconds: float = 300.0) -> int:
@@ -1064,8 +1285,8 @@ def discard_conversation(conversation_id: str) -> None:
     This used to justify itself with "a delete never races an in-flight stream
     for the same conversation". That held only while a turn was always
     streaming: a user does not delete a message while the agent is visibly
-    typing. Since `ask_user` a turn can be alive but idle for up to 300 s,
-    which is precisely when a delete looks safe to the user — so the race is
+    typing. Since `ask_user` a turn can be alive but idle until its question's
+    deadline, which is precisely when a delete looks safe to the user, so the race is
     now normal, and `registry.discard` handles it by cancelling the producer
     and marking it discarded (see its docstring) before these files go away.
 
