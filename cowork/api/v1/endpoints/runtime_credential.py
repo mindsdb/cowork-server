@@ -223,7 +223,9 @@ class ComputerBridgeBody(BaseModel):
     key: SecretStr
     version: int
     platform: str = Field(default="", max_length=32)
-    # What macOS said about screen recording, accessibility and the
+    # The helper's computer (ENG-5822): "darwin" or "win32"
+    # (cowork.services.computer_platform; anything else reads as darwin).
+    # And what the OS said about screen recording, accessibility and the
     # microphone, as the bridge's /healthz reports them.
     permissions: dict[Annotated[str, Field(max_length=32)], bool] = Field(default_factory=dict, max_length=16)
 
@@ -251,7 +253,7 @@ class ComputerBridgeBody(BaseModel):
 
 
 def _forget_voice_computer() -> None:
-    """A bridge that comes or goes changes whether voice can operate the Mac."""
+    """A bridge that comes or goes changes whether voice can operate the computer."""
     from cowork.services.computer import forget_for_call
 
     forget_for_call()
@@ -265,7 +267,7 @@ def put_computer_bridge(body: ComputerBridgeBody) -> dict[str, bool]:
 
     Refused, 409 ``no_window_proof``, by a server that holds no launch
     hand-off (one started from a terminal or by an older desktop app), where
-    WindowProof checks nothing: driving the Mac is more than the browser,
+    WindowProof checks nothing: driving the computer is more than the browser,
     so it doesn't take the bearer token alone."""
     from cowork import app_secret
 

@@ -319,3 +319,81 @@ def test_a_step2_row_is_asked_on_the_servers_own_cut_of_its_observe_answer(tmp_p
     (tmp_path / "rec.jsonl").write_text(json.dumps(row) + "\n")
     with pytest.raises(datasets.DatasetError):
         datasets.load_steps(tmp_path)
+
+
+def test_the_windows_rows_get_a_pcs_keys():
+    """ENG-5822: a win32 step row is built with the PC's keys; a Mac's key there is refused."""
+    steps = [c for c in datasets.load_steps(include_synthetic=True) if c.episode == "synthetic_windows"]
+    assert [c.platform for c in steps] == ["win32"] * 3
+    assert [c.tool for c in steps] == ["press_key", "type", "click"]
+    [press] = [
+        t for t in voice_tools.tools_for(steps[0].purpose, steps[0].state(), platform=steps[0].platform)
+        if t["function"]["name"] == "press_key"
+    ]
+    assert "ctrl+l" in press["function"]["parameters"]["properties"]["key"]["enum"]
+    pc = {"synthetic_windows", "synthetic_switch_app_windows"}
+    assert all(c.platform == "darwin" for c in datasets.load_steps(include_synthetic=True) if c.episode not in pc)
+
+
+def test_the_switch_app_rows_offer_it_only_for_another_app():
+    """ENG-5822: Chrome to Terminal, Terminal to Chrome, the amended "open the Terminal app", a PC; and
+    no switch_app (or none chosen) when the app it needs is in front."""
+    steps = {c.id: c for c in datasets.load_steps(include_synthetic=True) if c.episode.startswith("synthetic_switch_app")}
+    picks = {k: (c.tool, c.args.get("app")) for k, c in steps.items()}
+    assert picks["synthetic_switch_app_amended#1"] == ("switch_app", "Terminal")
+    assert picks["synthetic_switch_app_terminal_to_chrome#1"] == ("switch_app", "Google Chrome")
+    assert picks["synthetic_switch_app_windows#1"] == ("switch_app", "Windows Terminal")
+    front = steps["synthetic_switch_app_already_front#1"]
+    names = [t["function"]["name"] for t in voice_tools.tools_for(front.purpose, front.state(), platform=front.platform)]
+    assert "switch_app" not in names and front.tool == "done"
+    assert steps["synthetic_switch_app_terminal_to_chrome#2"].tool == "type"
+
+
+def test_a_macs_key_on_a_windows_row_is_refused(tmp_path):
+    row = {
+        "format": "voice_agent.step/1", "episode": "w", "n": 1, "platform": "win32", "app": "Microsoft Edge",
+        "objective": {"text": "Go to the wiki"}, "candidates": [], "expected": {"name": "press_key", "arguments": {"key": "cmd+l"}},
+    }
+    (tmp_path / "w.jsonl").write_text(json.dumps(row) + "\n")
+    with pytest.raises(datasets.DatasetError, match="isn't one of a win32 step's keys"):
+        datasets.load_steps(tmp_path)
+    (tmp_path / "w.jsonl").write_text(json.dumps({**row, "platform": "linux"}) + "\n")
+    with pytest.raises(datasets.DatasetError, match="platform"):
+        datasets.load_steps(tmp_path)
+
+
+def test_the_slack_rows_go_to_a_channel_through_the_quick_switcher():
+    """ENG-5770: cmd+k, type the channel (the objective's input), return."""
+    steps = [c for c in datasets.load_steps(include_synthetic=True) if c.episode == "synthetic_slack"]
+    assert [(c.tool, c.args.get("key") or c.args.get("input")) for c in steps] == [
+        ("press_key", "cmd+k"), ("type", "channel"), ("press_key", "return"),
+    ]
+    assert all(c.inputs == ["channel"] for c in steps)
+
+
+def test_the_read_first_route_set_loads_and_grades_both_ways():
+    """ENG-5822: read-then-act rows must carry read_first with the source app; plain read and plain
+    act rows must not."""
+    cases = {c.id: c for c in datasets.load_routes(datasets.HERE / "route_read_first.jsonl")}
+    assert {c.args["read_first"]["app"] for c in cases.values() if c.args["read_first"]} == {"Terminal", "Notes", "Slack"}
+    assert sum(c.args["read_first"] is None for c in cases.values()) >= 3
+    form = cases["rf_00"]
+    accept, tool = form.accept, form.tool
+    given = {"goal": "fill the form", "read_first": {"app": "Terminal", "what": "name"}}
+    assert metrics.is_correct(tool, given, accept=accept, expect_tool=tool, expect_args=form.args)
+    assert not metrics.is_correct(tool, {"goal": "read the terminal"}, accept=accept, expect_tool=tool, expect_args=form.args)
+    assert not metrics.is_correct(tool, {**given, "read_first": {"app": "Notes", "what": "x"}}, accept=accept,
+                                  expect_tool=tool, expect_args=form.args)
+    plain = cases["rf_03"]
+    assert metrics.is_correct(tool, {"goal": "read the error"}, accept=accept, expect_tool=tool, expect_args=plain.args)
+    assert not metrics.is_correct(tool, given, accept=accept, expect_tool=tool, expect_args=plain.args)
+
+
+def test_the_open_apps_route_rows_carry_the_running_apps():
+    """ENG-5822: "what apps do I have open?" is answered by the operator (none); "switch to Slack" when
+    Slack only runs is open_app. The running apps reach the route state."""
+    cases = {c.id: c for c in datasets.load_routes(datasets.HERE / "route_open_apps.jsonl")}
+    assert {k: c.tool for k, c in cases.items()} == {"oa_00": "none", "oa_01": "none", "oa_02": "open_app", "oa_03": "open_app"}
+    assert "Slack" in cases["oa_02"].open_apps
+    state = voice_tools.route_state(request="Switch to Slack.", recent=[], screen="", open_apps=list(cases["oa_02"].open_apps))
+    assert state["apps open on their computer, front first"][1] == "Slack"

@@ -46,6 +46,9 @@ MAX_DISPLAY_WINDOWS = 6
 #: The browser tabs <computer_screen> names (titles only), and each title's length.
 MAX_TABS = 12
 MAX_TAB_CHARS = 80
+#: The apps running now (``running``: names only, front first), at most, and each name's length.
+MAX_RUNNING = 25
+MAX_RUNNING_CHARS = 60
 #: The most of a window title the block keeps.
 MAX_TITLE_CHARS = 120
 MAX_LABEL_CHARS = 120
@@ -200,7 +203,7 @@ class Display(BaseModel):
 
 
 class BrowserTab(BaseModel):
-    """An open browser tab, as the client lists it (AppleScript): its title is all that's read."""
+    """An open browser tab, as the client lists it: its title is all that's read."""
 
     model_config = ConfigDict(extra="ignore")
     app: Name = ""
@@ -216,7 +219,7 @@ class BrowserTab(BaseModel):
 
 
 class ScreenContext(FrontWindow):
-    """What is visible on the person's Mac, as the desktop app reads it each
+    """What is visible on the person's computer, as the desktop app reads it each
     round: the front window's own fields (flat), ``own`` when that window is
     Cowork itself with ``cowork`` saying what it shows, the other visible
     windows front to back, and the displays. All optional, and lenient: a
@@ -225,6 +228,10 @@ class ScreenContext(FrontWindow):
 
     own: bool = False
     cowork: CoworkView | None = None
+    #: The apps running now, names only, front first, then this Space's,
+    #: then other Spaces' and hidden ones (ENG-5822): "what apps do I have
+    #: open?", "switch to Slack".
+    running: list[str] = Field(default_factory=list)
     visible: list[VisibleWindow] = Field(default_factory=list)
     displays: list[Display] = Field(default_factory=list)
     tabs: list[BrowserTab] = Field(default_factory=list)
@@ -254,6 +261,16 @@ class ScreenContext(FrontWindow):
     @classmethod
     def _cowork(cls, value: Any) -> Any:
         return value if isinstance(value, dict) else None
+
+    @field_validator("running", mode="before")
+    @classmethod
+    def _cap_running(cls, value: Any) -> Any:
+        names: list[str] = []
+        for name in _entries(value, MAX_RUNNING * 4, strings=True):
+            name = " ".join(name.split())[:MAX_RUNNING_CHARS] if isinstance(name, str) else ""
+            if name and name.lower() not in {n.lower() for n in names}:
+                names.append(name)
+        return names[:MAX_RUNNING]
 
     @field_validator("visible", mode="before")
     @classmethod
@@ -318,8 +335,8 @@ def _window(app: str, title: str) -> str:
 def computer_screen_block(screen: ScreenContext | None) -> str:
     """The <computer_screen> block, as data: what is in front (Cowork itself,
     with its view, task, project and pane; or the app, window and controls),
-    then the other visible windows front to back, then the displays when
-    there are several; "" without any."""
+    then the other visible windows front to back, the apps running now, then
+    the displays when there are several; "" without any."""
     if screen is None:
         return ""
     lines: list[str] = []
@@ -348,6 +365,9 @@ def computer_screen_block(screen: ScreenContext | None) -> str:
         shown.append(_window(w.app, w.title) + part)
     if shown:
         lines.append("Also visible (front to back): " + ", ".join(shown))
+    running = [n for n in (_name(r) for r in screen.running) if n != "?"]
+    if running:
+        lines.append("Open apps (running now, front first): " + ", ".join(running))
     if len(screen.displays) > 1:
         parts = []
         for d in screen.displays:

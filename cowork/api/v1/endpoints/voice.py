@@ -4,6 +4,8 @@ GET  /voice/status   whether this deployment's MindsHub Inference serves live vo
 POST /voice/session  the browser's SDP offer in, GPT-Live's answer out (cowork.services.voice); mode "dictation" for the composer mic, "computer" for the widget's push-to-talk
 POST /voice/operate  a request from the call in, the app actions to take out (cowork.services.voice_operator),
                      with the round's route, model and time in X-Operator-Route / -Model / -Ms
+POST /voice/extract  between a computer task's read and its act: the values the act needs, from the read
+                     text and the person's words only (ENG-5822)
 
 All three act as the caller, with their own MindsHub credential. Status
 answers ``available: false`` for any refusal or failure. Session keeps
@@ -25,7 +27,7 @@ import time
 import json
 import logging
 from functools import partial
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field, field_validator
@@ -36,13 +38,17 @@ from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.units import FilesystemBusy, run_efs
 from cowork.harnesses.memory.policy import memory_reads_off
 from cowork.principal import caller_bearer, hub_credential_for, mindshub_credential
-from cowork.services import tool_router, voice, voice_apps, voice_consult, voice_memory, voice_operator, voice_screen, voice_tools
+from cowork.services import computer_platform, tool_router, voice, voice_apps, voice_consult, voice_memory, voice_operator, voice_screen, voice_tools
 from cowork.services.memory import build_turn_memory
 from cowork.services.mindshub_zdr import ZdrState, zdr_state
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+#: What /voice/extract reads of a window, at most (terminal text included).
+MAX_EXTRACT_LINES = 400
+MAX_EXTRACT_LINE_CHARS = 1_000
 
 
 # Per mode: (ZDR on, ZDR unreadable). The unreadable one keeps voice off without saying ZDR is on.
@@ -55,9 +61,10 @@ _ZDR_MESSAGES = {
         "Dictation isn't available while zero data retention is on.",
         "Dictation is unavailable right now. Try again shortly.",
     ),
+    # "{computer}": the registered helper's computer, "Mac" or "PC" (ENG-5822).
     "computer": (
-        "Talking to your Mac isn't available while zero data retention is on.",
-        "Talking to your Mac is unavailable right now. Try again shortly.",
+        "Talking to your {computer} isn't available while zero data retention is on.",
+        "Talking to your {computer} is unavailable right now. Try again shortly.",
     ),
 }
 
@@ -78,6 +85,8 @@ async def _zdr_state(request: Request, scope: TenantScope) -> ZdrState:
 def _refuse_under_zdr(state: ZdrState, mode: Literal["call", "dictation", "computer"] = "call") -> HTTPException:
     on_message, unknown_message = _ZDR_MESSAGES[mode]
     message = on_message if state is ZdrState.ON else unknown_message
+    if mode == "computer":
+        message = message.format(computer=computer_platform.words().computer)
     return HTTPException(status_code=403, detail={"code": "zdr_restricted", "message": message})
 
 
@@ -115,7 +124,7 @@ class VoiceOperateRequest(BaseModel):
     widgets: list[voice_operator.ScreenWidget] = Field(
         default_factory=list, max_length=voice_operator.MAX_WIDGETS * 2
     )
-    # The client's own tools it can run (ENG-5766): the desktop app on a Mac
+    # The client's own tools it can run (ENG-5766): the desktop app on a computer
     # sends ["open_app", "call_contact"]. Unknown names are ignored; none
     # (older clients, the web) means none.
     capabilities: list[str] = Field(default_factory=list, max_length=16)
@@ -136,7 +145,7 @@ class VoiceOperateRequest(BaseModel):
     # for a client that doesn't send it as the tool result's image part: a
     # JPEG data URL, long side at most 1024. Never kept.
     frame: str | None = Field(default=None, max_length=voice_screen.MAX_FRAME_CHARS)
-    # The names of the apps installed on the Mac (ENG-5748): the desktop app
+    # The names of the apps installed on the computer (ENG-5748): the desktop app
     # opens any of them, running or not, and the server picks the one a
     # request is for ("set an alarm" -> Clock).
     installed_apps: list[str] = Field(default_factory=list, max_length=voice_apps.MAX_INSTALLED * 2)
@@ -215,7 +224,7 @@ async def _computer_usable_for_call(scope: TenantScope) -> bool:
 
 
 async def _computer_usable(scope: TenantScope, zdr: ZdrState) -> bool:
-    """Whether the Mac can be operated for this call (ENG-5748): the same
+    """Whether the computer can be operated for this call (ENG-5748): the same
     check as ``GET /computer/status`` (``computer.computer_reason``: the
     desktop app, ``computer_control_enabled``, a registered helper bridge,
     the organization's switch, ZDR), except anton's own computer tool, which
@@ -363,6 +372,42 @@ async def voice_consult_route(
     if done.model:
         response.headers["X-Consult-Model"] = done.model
     return done.as_response()
+
+
+class ExtractRead(BaseModel):
+    """The window a computer task read: its app and its text lines."""
+
+    app: str = Field(default="", max_length=200)
+    lines: list[Annotated[str, Field(max_length=MAX_EXTRACT_LINE_CHARS)]] = Field(
+        default_factory=list, max_length=MAX_EXTRACT_LINES,
+    )
+
+
+class VoiceExtractRequest(BaseModel):
+    """Between a computer task's read and its act (ENG-5822): the act's
+    goal, what was read, and the person's recent words."""
+
+    goal: str = Field(min_length=1, max_length=voice_tools.MAX_OBJECTIVE_CHARS)
+    read: ExtractRead
+    recent: list[Annotated[str, Field(max_length=1_000)]] = Field(default_factory=list, max_length=12)
+
+
+@router.post("/extract", dependencies=[Depends(require(AuthenticatedInOrgMode))])
+async def voice_extract(
+    body: VoiceExtractRequest, request: Request, scope: TenantScope = Depends(get_tenant_scope)
+) -> dict:
+    """``{found: {field: value}, missing: [field], note}``: the values the
+    act needs, from the read text and the person's words only
+    (``voice_operator.extract``). 200 with nothing found and note
+    ``unavailable`` when there is no model or it takes too long; 403 under
+    ZDR or with computer control off, as /consult."""
+    if (zdr := await _zdr_state(request, scope)) is not ZdrState.OFF:
+        raise _refuse_under_zdr(zdr)
+    if not await _computer_usable(scope, zdr):
+        raise HTTPException(status_code=403, detail={"code": "computer_unavailable", "message": "Computer control is off."})
+    return await voice_operator.extract(
+        mindshub_credential(request), body.goal, body.read.app, body.read.lines, body.recent,
+    )
 
 
 class VoiceConsultOutcome(BaseModel):

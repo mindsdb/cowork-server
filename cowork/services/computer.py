@@ -1,8 +1,9 @@
-"""Talk to your Mac (ENG-5748): the server's half of the agent's `computer` tool.
+"""Talk to your Mac or PC (ENG-5748, ENG-5822): the server's half of the agent's `computer` tool.
 
-The desktop app runs a loopback bridge that sees and drives the Mac
+The desktop app runs a loopback bridge that sees and drives the computer
 (tests/fixtures/computer_contract/README.md, section 1). Its main process
-registers the bridge's address, bearer key and protocol version with this
+registers the bridge's address, bearer key, protocol version and platform
+(``darwin`` or ``win32``, ``cowork.services.computer_platform``) with this
 server (``PUT /runtime-credential/computer``, held in memory by
 ``cowork.common.settings.runtime_credential``), the same way it registers its
 browser. This module answers whether a turn may use it and builds the config
@@ -15,7 +16,7 @@ tool, the person turned ``computer_control_enabled`` on, the app registered a
 bridge, the turn is no channel turn, the organization didn't turn the agent's
 browser off (its switch stands for the computer's too, for now), and the
 account is not under zero data retention, since the tool sends screenshots of
-the Mac to the model. Such a turn always goes to the agent: the route gate
+the computer to the model. Such a turn always goes to the agent: the route gate
 never answers it directly.
 
 anton's config class, ``anton.core.computer.ComputerConfig``, is newer
@@ -44,6 +45,7 @@ from pydantic import BaseModel
 
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.settings.runtime_credential import LocalComputerBridge, get_computer_bridge
+from cowork.services import computer_platform
 from cowork.services.mindshub_teams import ZdrState
 
 if TYPE_CHECKING:
@@ -52,7 +54,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 ComputerUnavailableReason = Literal[
-    "not_desktop", "agent_unsupported", "disabled", "not_registered", "org_disabled", "zdr_restricted",
+    "not_desktop", "agent_unsupported", "disabled", "not_registered", "unsupported_platform",
+    "agent_unsupported_platform", "org_disabled", "zdr_restricted",
 ]
 
 #: The voice routes' own reasons: ZDR (an unreadable answer included), or
@@ -114,9 +117,30 @@ def unavailable_reason(user_settings: "UserSettings", *, agent: bool = True) -> 
         return "agent_unsupported"
     if not user_settings.computer_control_enabled:
         return "disabled"
-    if get_computer_bridge() is None:
+    bridge = get_computer_bridge()
+    if bridge is None:
         return "not_registered"
+    return platform_reason(bridge, computer_config_class() if agent else None, agent=agent)
+
+
+def platform_reason(
+    bridge: LocalComputerBridge, config_cls: Any | None, *, agent: bool = True,
+) -> ComputerUnavailableReason | None:
+    """Why the bridge's platform keeps the computer off, or None (ENG-5822).
+    Fails closed: a platform this server doesn't know is
+    ``unsupported_platform``; for the agent (*agent*), a PC's helper with an
+    anton whose ComputerConfig has no ``platform`` field (it would drive the
+    PC as a Mac) is ``agent_unsupported_platform``."""
+    platform = computer_platform.known(bridge.platform)
+    if platform is None:
+        return "unsupported_platform"
+    if agent and platform != computer_platform.DARWIN and not _takes_platform(config_cls):
+        return "agent_unsupported_platform"
     return None
+
+
+def _takes_platform(config_cls: Any | None) -> bool:
+    return "platform" in (getattr(config_cls, "model_fields", None) or {})
 
 
 async def organization_off() -> bool:
@@ -145,7 +169,7 @@ async def computer_reason(
     return ("zdr_restricted" if zdr_blocks(user_settings, zdr) else None), zdr
 
 
-#: Whether the Mac can be operated, per person, for a voice call's
+#: Whether the computer can be operated, per person, for a voice call's
 #: instructions only (/voice/session): CALL_CACHE_S old at most, and
 #: forgotten when the person's computer setting or the bridge changes.
 #: /voice/operate and the screen reads always check afresh.
@@ -323,12 +347,13 @@ def desktop_computer_config(
 ) -> Any | None:
     """An in-process turn's computer: the bridge the desktop app registered,
     as anton's ``ComputerConfig(url, key, version)``, with the decisions
-    model (``computer_decisions``) and the person's "Ask before" switches
-    (*user_settings*' ``computer_ask_before_*``) where the config takes
-    them. The key goes
+    model (``computer_decisions``), the person's "Ask before" switches
+    (*user_settings*' ``computer_ask_before_*``) and the helper's platform
+    (``darwin`` or ``win32``, ENG-5822) where the config takes them. The key goes
     as the SecretStr anton's config holds it as, so its repr stays masked.
     ``confirmations`` stays anton's default (on). None when the
-    app registered none or anton has no computer tool. A config anton
+    app registered none, anton has no computer tool, or the bridge's
+    platform is one it can't drive (``platform_reason``). A config anton
     refuses is logged without the key and the turn runs without the tool."""
     bridge = bridge if bridge is not None else get_computer_bridge()
     if bridge is None:
@@ -336,10 +361,20 @@ def desktop_computer_config(
     config_cls = computer_config_class()
     if config_cls is None:
         return None
+    if (reason := platform_reason(bridge, config_cls)) is not None:
+        logger.warning(
+            "the desktop app's computer bridge runs on a platform this agent can't drive",
+            extra={"event": "desktop_computer_platform_unsupported", "reason": reason},
+        )
+        return None
     try:
         return config_cls(
             url=bridge.url, key=bridge.key, version=bridge.version,
             **_decisions_kwargs(config_cls, decisions), **_ask_before_kwargs(config_cls, user_settings),
+            # The helper's computer (ENG-5822), for a config that declares it:
+            # an older anton refuses a field it doesn't know (and drives only
+            # a Mac: platform_reason refused any other above).
+            **({"platform": computer_platform.normalize(bridge.platform)} if _takes_platform(config_cls) else {}),
         )
     except Exception as exc:
         logger.warning(
