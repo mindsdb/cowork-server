@@ -387,3 +387,13 @@ def test_the_read_first_route_set_loads_and_grades_both_ways():
     plain = cases["rf_03"]
     assert metrics.is_correct(tool, {"goal": "read the error"}, accept=accept, expect_tool=tool, expect_args=plain.args)
     assert not metrics.is_correct(tool, given, accept=accept, expect_tool=tool, expect_args=plain.args)
+
+
+def test_the_open_apps_route_rows_carry_the_running_apps():
+    """ENG-5822: "what apps do I have open?" is answered by the operator (none); "switch to Slack" when
+    Slack only runs is open_app. The running apps reach the route state."""
+    cases = {c.id: c for c in datasets.load_routes(datasets.HERE / "route_open_apps.jsonl")}
+    assert {k: c.tool for k, c in cases.items()} == {"oa_00": "none", "oa_01": "none", "oa_02": "open_app", "oa_03": "open_app"}
+    assert "Slack" in cases["oa_02"].open_apps
+    state = voice_tools.route_state(request="Switch to Slack.", recent=[], screen="", open_apps=list(cases["oa_02"].open_apps))
+    assert state["apps open on their computer, front first"][1] == "Slack"

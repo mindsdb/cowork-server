@@ -2020,3 +2020,43 @@ async def test_extract_without_a_credential_is_unavailable():
 async def test_extract_needs_computer_control(inference):
     answered = await _extract({"goal": "fill the form", "read": READ, "recent": []})
     assert answered.status_code == 403 and answered.json()["detail"]["code"] == "computer_unavailable"
+
+
+# ── the apps running now (ENG-5822) ─────────────────────────────────────────
+
+RUNNING = ["Safari", "Slack", "Terminal", "Spotify"]
+
+
+async def test_the_apps_running_now_are_in_the_screen_and_the_decision(inference, decisions_model, mac, no_server_work):
+    """The client's ``running`` (names only, front first) answers "what apps do I have open?"."""
+    await _ask("What apps do I have open?", screen={**SCREEN, "running": RUNNING})
+
+    lines = _computer_screen(_system(inference.seen[-1]))
+    assert "Open apps (running now, front first): Safari, Slack, Terminal, Spotify" in lines
+    [asked] = [q for q in decisions_model.seen if "__tool" in q["questions"]]
+    assert asked["state"]["apps open on their computer, front first"] == RUNNING
+
+
+async def test_running_is_clipped_and_a_bad_entry_dropped(inference, mac, no_server_work):
+    running = ["Slack", 7, {"name": "x"}, "slack", "  Notes  ", "n" * 200, *[f"App {i}" for i in range(40)]]
+    answered = await _ask("What apps do I have open?", screen={**SCREEN, "running": running})
+    assert answered.status_code == 200, answered.text
+    [line] = [x for x in _computer_screen(_system(inference.seen[-1])) if x.startswith("Open apps")]
+    names = line.split(": ", 1)[1].split(", ")
+    assert names[:3] == ["Slack", "Notes", "n" * 60] and len(names) == 25
+    # Not a list: no line, never a refused round.
+    answered = await _ask("What apps do I have open?", screen={**SCREEN, "running": "Slack"})
+    assert answered.status_code == 200
+    assert not any(x.startswith("Open apps") for x in _computer_screen(_system(inference.seen[-1])))
+
+
+async def test_switch_to_an_app_that_only_runs_opens_it(inference, decisions_model, mac, no_server_work):
+    """Slack isn't in installed_apps, only in running: "switch to Slack" opens (brings forward) Slack."""
+    decisions_model.answers = _decision_answers("open_app", 0.95, name="Slack")
+    answered = await _ask(
+        "Switch to Slack", capabilities=["open_app"], installed_apps=["Safari", "Notes"],
+        screen={**SCREEN, "running": RUNNING},
+    )
+    assert answered.headers["X-Operator-Route"] == "decision"
+    [call] = answered.json()["tool_calls"]
+    assert call["name"] == "open_app" and call["arguments"]["name"] == "Slack"

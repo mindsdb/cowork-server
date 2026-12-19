@@ -1317,6 +1317,7 @@ async def decide(
     task_state: dict | None = None,
     fill: tool_router.Filler | None = None,
     earlier: list[str] | None = None,
+    open_apps: list[str] | None = None,
 ) -> tool_router.RouterResult | None:
     """The decisions model's pick among this round's own tools
     (``offered_tools``: the ones the LLM would get) for the person's latest
@@ -1331,6 +1332,7 @@ async def decide(
             target=access.target, model=access.model, tools=offered_tools(capabilities),
             state=voice_tools.route_state(
                 request=request, recent=recent, screen=_screen(snapshot), task=task_state, earlier=earlier,
+                open_apps=open_apps,
             ),
             fill=fill, purpose=voice_tools.VOICE_ROUTE,
             **voice_tools.router_options(voice_tools.VOICE_ROUTE, access.model),
@@ -1387,7 +1389,10 @@ async def run_round(
     remembered = ""
     looked: voice_screen.LookDecision | None = None
     app: voice_apps.AppChoice | None = None
-    installed = installed_apps or []
+    # The apps running now (the screen's ``running``, ENG-5822): the decision
+    # reads them, and one that runs is opened as an installed one is.
+    running = list(screen.screen.running) if screen is not None and screen.screen is not None else []
+    installed = voice_apps.clean_installed([*(installed_apps or []), *running])
     request = route_request(messages)
     if memory is not None:
         memory.start(messages, request[0] if request else None, request[1] if request else [])
@@ -1454,6 +1459,7 @@ async def run_round(
             decided = await decide(
                 decisions, messages, snapshot, task_state=task_state, fill=llm_filler(bearer),
                 capabilities=[c for c in capabilities or () if c != LOOK_AT_SCREEN], earlier=earlier,
+                open_apps=running,
             )
             if decided is not None and decided.tool_calls:
                 # The same checks as the LLM's calls: declared arguments only, a

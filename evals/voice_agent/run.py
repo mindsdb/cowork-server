@@ -115,7 +115,7 @@ async def ask(case, *, target, model, timeout, images: list[str] | None = None) 
             tool_router.Access(target=target, model=model),
             [voice_operator.OperatorMessage(**m) for m in case.messages()], case.screen,
             capabilities=list(datasets.CAPABILITY_SETS[case.capabilities]), task_state=case.task,
-            fill=_inputs_filled,
+            fill=_inputs_filled, open_apps=list(case.open_apps),
         )
         return result or tool_router.RouterResult(tool_calls=[], model=model, ms=0, fast_path=True, error="not_asked")
     state = case.state()

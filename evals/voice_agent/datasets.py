@@ -139,6 +139,8 @@ class RouteCase:
     accept: frozenset[str]
     ambiguous: bool
     task: dict | None = None
+    #: The apps running on the computer, front first (the screen's ``running``, ENG-5822).
+    open_apps: tuple[str, ...] = ()
     purpose = voice_tools.VOICE_ROUTE
 
     @property
@@ -179,7 +181,7 @@ def load_routes(path: Path | None = None) -> list[RouteCase]:
         cases.append(RouteCase(
             id=row["id"], capabilities=row["capabilities"], screen=row["screen_text"], recent=list(row.get("recent") or ()),
             utterance=row["utterance"], tool=row["tool"], args=row.get("args") or {}, accept=accept,
-            ambiguous=bool(row.get("ambiguous")), task=row.get("task"),
+            ambiguous=bool(row.get("ambiguous")), task=row.get("task"), open_apps=tuple(row.get("open_apps") or ()),
         ))
     return cases
 
