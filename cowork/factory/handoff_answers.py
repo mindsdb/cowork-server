@@ -481,6 +481,9 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
         if choice.decision != "sign_off":
             raise AskError(status_code=409, body={"reason": AUTO_DECLINED})
         auto = AutoAnswer(decision="sign_off")
+        # Before the sign-off's ``then`` is read again, so an answer Auto doesn't give writes nothing, not even the
+        # sign-off's reopen. ``_settle`` reads it again in the same write.
+        require_auto_answer(session=session, row=row, answer=auto)
     next_agent: FlowAgent | None = None
     redo_of = None
     update_page_id = None

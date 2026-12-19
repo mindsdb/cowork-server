@@ -47,8 +47,8 @@ from cowork.factory.session_state import SessionProjection
 from cowork.factory.starter_skills import approval_instruction, review_facts_instruction, skills_instruction
 from cowork.factory.suggested_picks import SuggestionRefused, runs_on_mindshub, suggested_pick
 from cowork.factory.work_item_contracts import (
-    CODE_FIRST_AGENTS, FLOW_AGENT_LABELS, PR_FIX, WRITERS, CloseHandoff, FlowAgent, RepositorySelection, WorkItem,
-    WorkItemPatch, WorkKind, short_work_item_id,
+    CLOSED_WORK_ITEM_STATES, CODE_FIRST_AGENTS, FLOW_AGENT_LABELS, PR_FIX, WRITERS, CloseHandoff, FlowAgent,
+    RepositorySelection, WorkItem, WorkItemPatch, WorkKind, short_work_item_id,
 )
 from cowork.factory.work_item_repositories import UnknownRepositoryName, resources_by_name
 from cowork.factory.work_items import (
@@ -301,6 +301,39 @@ def latest_sign_off(*, session: Session, item: WorkItem, subject_session_id: str
     ).limit(1)).first()
 
 
+def stop_in_force(*, session: Session, item: WorkItem, signed: AskRow) -> bool:
+    """Whether the person's Stop here on the sign-off ``signed`` still holds: ``signed`` is answered ``stop_here`` and
+    its work item hasn't reopened since that answer. Close's Undo reopens the work item (``work_item_lifecycle``),
+    which undoes the stop and not the Sign off it held, so from then on the answer counts as a Sign off
+    (``counts_as_sign_off``). Both are read by event seq: the sign-off's ``ask.answered`` and the reopen's
+    ``work_item.changed`` out of a closed state."""
+    if signed.state != "answered" or signed.decision != "stop_here":
+        return False
+    events = select(FactoryEventRow.seq).where(
+        FactoryEventRow.user_id == item.owner_user_id, FactoryEventRow.work_item_id == item.id,
+    )
+    answered = session.exec(events.where(
+        FactoryEventRow.kind == "ask.answered", FactoryEventRow.seq > signed.opened_seq,
+        col(FactoryEventRow.data)["ask_id"].as_string() == signed.ask_id,
+    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+    reopened = session.exec(events.where(
+        FactoryEventRow.kind == "work_item.changed", FactoryEventRow.seq > (answered or signed.opened_seq),
+        col(FactoryEventRow.data)[("state", "old")].as_string().in_(CLOSED_WORK_ITEM_STATES),
+    ).limit(1)).first()
+    return reopened is None
+
+
+def counts_as_sign_off(*, session: Session, item: WorkItem, signed: AskRow | None) -> bool:
+    """Whether the sign-off ``signed`` stands answered as a Sign off: the person's Sign off, or their Stop here once
+    the work item has reopened after it (``stop_in_force``). Every reader that asks whether an agent was signed off
+    asks this, so a reopened Stop here goes on as after a Sign off whose next agent hasn't started."""
+    if signed is None or signed.state != "answered":
+        return False
+    return signed.decision == "sign_off" or (
+        signed.decision == "stop_here" and not stop_in_force(session=session, item=item, signed=signed)
+    )
+
+
 def takes_linear_ticket(*, session: Session, item: WorkItem) -> bool:
     """Whether a signed draft of ``item`` can still become a Linear ticket: its kind of work has Start work's
     ``create_ticket`` step, it has no Linear issue yet, and its Project names one Linear connection with a team.
@@ -333,7 +366,7 @@ def hand_off_due_after_sign_off(*, session: Session, item: WorkItem, subject_ses
     ask has opened on the subject since. The agent hands off itself once that work is done. Start work goes on only
     for its Linear ticket, so nothing is due once that ticket can't be created (``takes_linear_ticket``)."""
     signed = latest_sign_off(session=session, item=item, subject_session_id=subject_session_id)
-    if signed is None or signed.state != "answered" or signed.decision != "sign_off":
+    if signed is None or not counts_as_sign_off(session=session, item=item, signed=signed):
         return False
     handoff = Handoff.model_validate(signed.handoff)
     if not handoff.continue_line or (
@@ -346,9 +379,9 @@ def hand_off_due_after_sign_off(*, session: Session, item: WorkItem, subject_ses
     return handed_off is None
 
 
-def _draft_signed_off(*, sign_off: AskRow) -> bool:
-    return bool(sign_off.state == "answered" and sign_off.decision == "sign_off"
-                and sign_off.summary and sign_off.answered_in == "inbox")
+def _draft_signed_off(*, session: Session, item: WorkItem, sign_off: AskRow) -> bool:
+    return bool(sign_off.summary and sign_off.answered_in == "inbox"
+                and counts_as_sign_off(session=session, item=item, signed=sign_off))
 
 
 def carried_start_draft(*, session: Session, item: WorkItem, subject_session_id: str) -> AskRow | None:
@@ -366,7 +399,8 @@ def carried_start_draft(*, session: Session, item: WorkItem, subject_session_id:
         col(AskRow.handoff).is_not(None),
     ).order_by(col(AskRow.opened_seq).desc()).limit(1)
     signed = session.exec(asks.where(AskRow.kind == "sign_off")).first()
-    if signed is None or signed.session_id == subject_session_id or not _draft_signed_off(sign_off=signed):
+    if (signed is None or signed.session_id == subject_session_id
+            or not _draft_signed_off(session=session, item=item, sign_off=signed)):
         return None
     handoff = Handoff.model_validate(signed.handoff)
     if handoff.flow_agent != "start_work" or not handoff.linear_ticket_due:
@@ -385,7 +419,7 @@ def approved_start_draft(*, session: Session, item: WorkItem, subject_session_id
     sign_off = latest_sign_off(session=session, item=item, subject_session_id=subject_session_id)
     if sign_off is None:
         return carried_start_draft(session=session, item=item, subject_session_id=subject_session_id)
-    return sign_off if _draft_signed_off(sign_off=sign_off) else None
+    return sign_off if _draft_signed_off(session=session, item=item, sign_off=sign_off) else None
 
 
 def _require_start_draft(*, session: Session, item: WorkItem, subject_session_id: str) -> AskRow | None:
@@ -421,9 +455,10 @@ def close_after_sign_off(*, session: Session, item: WorkItem, subject: str, sign
     successor = following_agent(work_kind=item.work_kind, flow_agent=item.flow_step)
     if successor is None:
         return None
-    if signed.decision == "stop_here":
+    if stop_in_force(session=session, item=item, signed=signed):
         # Stop here opened no next agent's ask and sent the agent no line (``handoff_answers``), so nothing holds the
-        # hand-off. The person chose to stop, so the close is offered whatever the signed agent's turn.
+        # hand-off. The person chose to stop, so the close is offered whatever the signed agent's turn. Once the work
+        # item reopens, the Stop here is a Sign off whose next agent hasn't started, and the offer below applies.
         return CloseHandoff(session_id=subject, sign_off_seq=signed.opened_seq, next_agent=successor, handoff_seq=None)
     held = outstanding_handoff(session=session, item=item, subject_session_id=subject)
     # A declined forward offer leaves Start on the page. A consumed, withdrawn or replaced one cannot grant Close.
@@ -869,9 +904,9 @@ def _refuse_after_stop_here(*, session: Session, item: WorkItem, subject_session
     here opens no next agent and sends the agent no line (``handoff_answers``), but an agent still in its turn could
     hand off by itself, and the ask that opened would let Auto or a window start the next agent before the close
     lands. The refusal reads ``not_open``, as a hand-off on a closed work item does, since the person is closing this
-    one. A later sign-off of the agent, as one the person opens from the work item's page, lifts it."""
+    one. It holds only while the stop does (``stop_in_force``): the work item's reopen, as Close's Undo, lifts it."""
     signed = latest_sign_off(session=session, item=item, subject_session_id=subject_session_id)
-    if signed is not None and signed.state == "answered" and signed.decision == "stop_here":
+    if signed is not None and stop_in_force(session=session, item=item, signed=signed):
         raise HandoffError("not_open", hint=STOPPED_HERE_HINT)
 
 #: Why a sign-off opened again at its answer: what its answers lead to changed after it opened (``reopen_sign_off``).
@@ -907,7 +942,7 @@ def open_manual_gate_in_transaction(*, session: Session, item: WorkItem, subject
         _check_sign_off(item=item)
         # A signed-off agent's work is accepted, so a second sign-off would only open another next-agent ask.
         latest = latest_sign_off(session=session, item=item, subject_session_id=subject_session_id)
-        if latest is not None and latest.state == "answered" and latest.decision == "sign_off":
+        if counts_as_sign_off(session=session, item=item, signed=latest):
             raise HandoffError("signed_off")
         target = None
         kind = "sign_off"
@@ -1117,7 +1152,7 @@ def finish_final_handoff(*, session: Session, item: WorkItem, row: AskRow) -> Wo
     if handoff.flow_agent in _SIGN_OFF_AGENTS:
         assert row.session_id is not None
         signed = latest_sign_off(session=session, item=item, subject_session_id=row.session_id)
-        if signed is None or signed.state != "answered" or signed.decision != "sign_off":
+        if not counts_as_sign_off(session=session, item=item, signed=signed):
             return item
     return report_agent_step(session=session, item=item, agent_step=last)
 
@@ -1155,7 +1190,7 @@ def _check_final_note(*, session: Session, item: WorkItem, session_id: str) -> N
     if item.flow_step not in _SIGN_OFF_AGENTS:
         return
     signed = latest_sign_off(session=session, item=item, subject_session_id=session_id)
-    if signed is None or signed.state != "answered" or signed.decision != "sign_off":
+    if not counts_as_sign_off(session=session, item=item, signed=signed):
         raise HandoffError("sign_off_required", hint=(
             'Open Sign-off with step_done(agent_step="sign_off", summary=...), omitting next, and wait for the '
             "person to sign off. Then write your closing note."
@@ -1350,7 +1385,7 @@ def _submit(
     if kind == "next":
         approved = (latest_sign_off(session=session, item=item, subject_session_id=session_id)
                     or carried_start_draft(session=session, item=item, subject_session_id=session_id))
-        if approved and approved.state == "answered" and approved.decision == "sign_off":
+        if counts_as_sign_off(session=session, item=item, signed=approved):
             # A delayed completion after Not now returns the proposal that the user's sign-off, or the ticket
             # created from it, already opened.
             successor = session.exec(_subject_asks(item=item, subject_session_id=session_id).where(
@@ -1675,4 +1710,10 @@ def agent_ended(*, session: Session, event: SessionEnded, row: FactoryEventRow) 
                 return
         if gate.state == "open":
             finish_in_transaction(session=session, row=gate, state="withdrawn", reason="Agent ended", source="sidecar")
+    signed = latest_sign_off(session=session, item=item, subject_session_id=event.session_id)
+    if signed is not None and stop_in_force(session=session, item=item, signed=signed):
+        # The person's Stop here offers the work item's close at once and refuses the next agent's Start while it
+        # holds, so an ended card would offer nothing the close doesn't. Once the work item reopens, the page offers
+        # the next agent's Start and the close, as after a Sign off whose next agent hasn't started.
+        return
     open_ended_card(session=session, item=item, subject_session_id=event.session_id)

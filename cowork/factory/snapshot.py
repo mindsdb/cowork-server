@@ -47,8 +47,8 @@ from cowork.factory.coordinator_suggestions import window_suggestions
 from cowork.factory.library_contracts import ANALYSIS_KINDS
 from cowork.factory.event_stream import read_stream_position
 from cowork.factory.handoffs import (
-    STOP_HERE_AGENTS, approved_start_draft, close_after_sign_off, current_flow_session,
-    latest_sign_off, linear_ticket_pending, starts_on_their_way, takes_linear_ticket,
+    STOP_HERE_AGENTS, approved_start_draft, close_after_sign_off, counts_as_sign_off, current_flow_session,
+    latest_sign_off, linear_ticket_pending, starts_on_their_way, stop_in_force, takes_linear_ticket,
 )
 from cowork.factory.inbox_new import marked_seqs, read_unread
 from cowork.factory.kind_of_work import personal_kind_behind_override
@@ -663,9 +663,10 @@ def handoff_choices(
     if subject is None:
         return None, None
     latest = latest_sign_off(session=session, item=item, subject_session_id=subject)
-    if latest is not None and latest.state == "answered" and latest.decision == "stop_here":
-        # The person's Stop here opened no next agent, so its close is offered at once. A Plan stopped here has no
-        # Sign off that Build's Start counts (``approved_start_draft``), so no ``start_sign_off`` either.
+    if latest is not None and stop_in_force(session=session, item=item, signed=latest):
+        # The person's Stop here opened no next agent, so its close is offered at once. While it holds, a Plan
+        # stopped here has no Sign off that Build's Start counts (``approved_start_draft``), so no
+        # ``start_sign_off`` either. Once the work item reopens, it reads below as a Sign off.
         return None, (None if start_pending
                       else close_after_sign_off(session=session, item=item, subject=subject, signed=latest))
     if item.flow_step not in ("start_work", "build"):
@@ -680,7 +681,7 @@ def handoff_choices(
             ))
     else:
         signed = latest
-    if (signed is None or signed.state != "answered" or signed.decision != "sign_off" or start_pending
+    if (not counts_as_sign_off(session=session, item=item, signed=signed) or start_pending
             or (plan is not None and plan.linear_ticket_due)):
         return plan, None
     return plan, close_after_sign_off(session=session, item=item, subject=subject, signed=signed)

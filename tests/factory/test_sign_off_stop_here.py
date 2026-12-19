@@ -5,10 +5,14 @@ opens for Auto or another window to start before the close lands."""
 import pytest
 
 from cowork.factory.ask_records import Handoff, SignOffThen
-from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH
+from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH, SESSION_END_PATH
 from cowork.factory.event_stream import events_after
-from cowork.factory.handoffs import STOPPED_HERE_HINT, hand_off_due_after_sign_off
+from cowork.capability_tokens import SessionScope
+from cowork.factory.handoffs import (
+    STOPPED_HERE_HINT, HandoffError, StepDoneInput, hand_off_due_after_sign_off, sign_off_buttons, step_done,
+)
 from cowork.factory.models import AskRow
+from cowork.factory.session_launches import active_launch_in_transaction
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.work_items import get_work_item
 from cowork.factory.write_path import read_transaction
@@ -18,7 +22,8 @@ from tests.factory.test_auto_mode import MINDSHUB, _set_mode
 from tests.factory.test_close_handoff import finish, reference, snapshot
 from tests.factory.test_handoff_answers import _answer, _next_gates, _set_state, _start_item, _submit_draft
 from tests.factory.test_handoffs import running
-from tests.factory.test_launch_go import OWNER
+from tests.factory.test_launch_go import DESKTOP, OWNER
+from tests.factory.test_next_agent_http import _next
 from tests.factory.test_start_box import START, api, body  # noqa: F401 - api and body are fixtures
 from tests.factory.test_work_item_note_append import note_text
 
@@ -198,3 +203,117 @@ async def test_stop_here_in_auto_opens_nothing_for_auto_to_start(api, body, fact
         await _stopped(web, sign_off)
     assert _open_asks(db_uri, item_id) == []
     assert snapshot(db_uri, item_id).close_handoff.model_dump() == reference(plan, sign_off.opened_seq, "answer", None)
+
+
+async def _close_and_undo(web, item_id: str, shown: dict) -> None:
+    """Close the work item at the stop's hand-off, as the window does after Stop here, then Undo that close, which
+    reopens it (``work_item_lifecycle.transition``)."""
+    closed = await finish(web, item_id, shown)
+    assert closed["results"][0]["closed_reason"] == "done"
+    undone = await web.post(f"{FACTORY_WORK_ITEMS_PATH}/bulk/undo", headers=START,
+                            json={"undo_token": closed["undo_token"]})
+    assert undone.status_code == 200, undone.text
+
+
+def _hand_off(db_uri: str, item_id: str, session_id: str, next_agent: str) -> None:
+    """The agent's own ``step_done`` hand-off to ``next_agent``, as its MCP call makes it."""
+    item = get_work_item(db_uri=db_uri, owner_user_id=OWNER, work_item_id=item_id)
+    with read_transaction(db_uri=db_uri) as db:
+        launch = active_launch_in_transaction(session=db, session_id=session_id)
+    scope = SessionScope(db_uri=db_uri, user_id=OWNER, project_id=item.project_id, work_item_id=item.id,
+                         harness=launch.harness, flow_agent=item.flow_step, launch_mode=launch.data.get("launch_mode"),
+                         launch_seq=launch.seq)
+    step_done(session_id=session_id, scope=scope, args=StepDoneInput(summary="Ready for the next agent.", next=next_agent))
+
+
+@pytest.mark.parametrize("reopened", [False, True], ids=["while the stop holds", "after Close and its Undo"])
+async def test_a_stop_here_on_build_holds_until_the_work_item_reopens(
+    caller, api, factory_work_item_project, reopened,  # noqa: F811
+):
+    item, scope, build, token, client = running(caller, factory_work_item_project, role="build", kind="refactor",
+                                                harness="anton")
+    async with api as web:
+        receipt = await mcp.library_call(client, token, "step_done", agent_step="sign_off",
+                                         summary="The refactor keeps every test green.")
+        sign_off = _row(scope.db_uri, receipt["gate_ask_id"])
+        assert sign_off_buttons(Handoff.model_validate(sign_off.handoff).then) == SignOffThen(
+            next_agent="review", send_back_to="build",
+        )
+        await _stopped(web, sign_off)
+        shown = reference(build, sign_off.opened_seq, "review", None)
+        assert snapshot(scope.db_uri, item.id).close_handoff.model_dump() == shown
+        if reopened:
+            # The person undid the stop, not the Sign off it held, so Review starts as after a Sign off.
+            await _close_and_undo(web, item.id, shown)
+            started = await _next(web, item.id, "review")
+            assert started.status_code == 201, started.text
+        else:
+            refused = await _next(web, item.id, "review")
+            assert (refused.status_code, refused.json()) == (409, {"error": "not_open"})
+            handed = await mcp.library_call(client, token, "step_done", summary="Ready for review.", next="review")
+            assert handed == f"not_open: {STOPPED_HERE_HINT}"
+            assert snapshot(scope.db_uri, item.id).close_handoff.model_dump() == shown
+    assert [(ask.kind, ask.proposal.flow_agent) for ask in _open_asks(scope.db_uri, item.id)] == (
+        [("next_agent", "review")] if reopened else []
+    )
+
+
+@pytest.mark.parametrize("reopened", [False, True], ids=["while the stop holds", "after Close and its Undo"])
+async def test_a_stop_here_on_plan_holds_until_the_work_item_reopens(api, body, factory_home, reopened):  # noqa: F811
+    db_uri = factory_home.db_uri
+    async with api as web:
+        item_id, plan = await _start_item(web, body, "feature")
+        item = get_work_item(db_uri=db_uri, owner_user_id=OWNER, work_item_id=item_id)
+        sign_off = _submit_draft(db_uri=db_uri, item=item, sid=plan, draft=DRAFT)
+        await _stopped(web, sign_off)
+        shown = reference(plan, sign_off.opened_seq, "build", None)
+        assert snapshot(db_uri, item_id).close_handoff.model_dump() == shown
+        if reopened:
+            # The reopened Stop here counts as the Sign off it held, so Build opens on its signed draft.
+            await _close_and_undo(web, item_id, shown)
+            started = await _next(web, item_id, "build")
+            assert started.status_code == 201, started.text
+            build, = _next_gates(db_uri, item_id)
+            assert (build.proposal.flow_agent, build.summary) == ("build", DRAFT)
+        else:
+            refused = await _next(web, item_id, "build")
+            assert (refused.status_code, refused.json()) == (409, {"error": "sign_off_required"})
+            with pytest.raises(HandoffError, match="sign_off_required"):
+                _hand_off(db_uri, item_id, plan, "build")
+            assert _next_gates(db_uri, item_id) == []
+            assert snapshot(db_uri, item_id).close_handoff.model_dump() == shown
+
+
+async def test_after_close_and_undo_the_snapshot_offers_what_a_sign_off_does(api, body, factory_home):  # noqa: F811
+    """Once the work item reopens, the Stop here reads as a Sign off whose next agent hasn't started: the page offers
+    Build's Start on the signed draft, and the close at that hand-off only while Plan is out of its turn."""
+    db_uri = factory_home.db_uri
+    async with api as web:
+        item_id, plan = await _start_item(web, body, "feature")
+        item = get_work_item(db_uri=db_uri, owner_user_id=OWNER, work_item_id=item_id)
+        sign_off = _submit_draft(db_uri=db_uri, item=item, sid=plan, draft=DRAFT)
+        await _stopped(web, sign_off)
+        shown = reference(plan, sign_off.opened_seq, "build", None)
+        await _close_and_undo(web, item_id, shown)
+    _set_state(factory_home, plan, "idle")
+    reopened = snapshot(db_uri, item_id)
+    assert reopened.state == "in_progress"
+    assert (reopened.start_sign_off.session_id, reopened.start_sign_off.linear_ticket_due) == (plan, False)
+    assert reopened.close_handoff.model_dump() == shown
+    # A Sign off's close waits for its agent's turn to end, which the Stop here's didn't.
+    _set_state(factory_home, plan, "working")
+    assert snapshot(db_uri, item_id).close_handoff is None
+
+
+async def test_end_agent_after_stop_here_opens_no_ended_card(api, body, factory_home):  # noqa: F811
+    """While the stop holds, the close is offered and the next agent's Start refused, so an ended card would offer
+    nothing the close doesn't."""
+    db_uri = factory_home.db_uri
+    async with api as web:
+        item_id, plan = await _start_item(web, body, "feature")
+        item = get_work_item(db_uri=db_uri, owner_user_id=OWNER, work_item_id=item_id)
+        sign_off = _submit_draft(db_uri=db_uri, item=item, sid=plan, draft=DRAFT)
+        await _stopped(web, sign_off)
+        assert (await web.post(SESSION_END_PATH.format(session_id=plan), headers=DESKTOP)).status_code == 204
+    assert _open_asks(db_uri, item_id) == []
+    assert snapshot(db_uri, item_id).close_handoff.model_dump() == reference(plan, sign_off.opened_seq, "build", None)

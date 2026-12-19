@@ -238,6 +238,26 @@ async def test_a_kind_changed_after_the_sign_off_opened_opens_it_again_on_the_ne
     assert _open_picks(db_uri, item_id) == [_then(reopened).next_pick]
 
 
+async def test_an_answer_auto_does_not_give_is_declined_before_the_sign_off_is_read_again(
+    api, body, factory_home,  # noqa: F811
+):
+    """Auto never signs Plan off, so Auto's mark on a Plan sign-off whose kind changed is declined, and the refusal
+    writes nothing: the sign-off keeps its ``then`` and its ``opened_seq``."""
+    db_uri = factory_home.db_uri
+    async with api as client:
+        item_id, first = await _start_item(client, body, None)
+        item = get_work_item(db_uri=db_uri, owner_user_id=OWNER, work_item_id=item_id)
+        picked = _submit_draft(db_uri=db_uri, item=item, sid=first, draft="Repair the sync worker.",
+                               work_kind="small_fix")
+        sign_off = _row(db_uri, picked.ask_id)
+        changed = await client.patch(f"{FACTORY_WORK_ITEMS_PATH}/{item_id}", headers=START, json={"work_kind": "debug"})
+        assert changed.status_code == 200, changed.text
+        declined = await _answer(client, sign_off, "sign_off", by_auto=True)
+    assert (declined.status_code, declined.json()) == (409, {"reason": "auto_declined"})
+    held = _row(db_uri, sign_off.ask_id)
+    assert (held.state, held.opened_seq, held.handoff["then"]) == ("open", sign_off.opened_seq, sign_off.handoff["then"])
+
+
 async def test_a_linear_team_set_after_the_sign_off_opened_opens_it_again_on_the_ticket(
     caller, api, factory_home, factory_work_item_project, linear_project,  # noqa: F811
 ):
