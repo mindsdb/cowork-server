@@ -209,6 +209,13 @@ READ = "read"
 LIST_TABS = "list_tabs"
 SWITCH_TAB = "switch_tab"
 SWITCH_APP = "switch_app"
+COPY = "copy"
+PASTE = "paste"
+CLIPBOARD_TEXT = "clipboard_text"
+#: What a client that sends ``can`` may do beyond the controls (cowork #2086):
+#: ``keyboard``, type where the keyboard is (a terminal's prompt) with no
+#: control; ``clipboard``, copy, paste and read the clipboard.
+CAN = frozenset({"keyboard", "clipboard"})
 #: The keys a step may press, none of them destructive (the client's delete
 #: guard still applies). The plain keys are the same on every computer.
 _PLAIN_KEYS = ("return", "escape", "tab", "down", "up", "space", "pagedown", "pageup")
@@ -227,6 +234,14 @@ SHORTCUTS: dict[str, dict[str, str]] = {
     "next_tab": {DARWIN: "cmd+opt+right", WIN32: "ctrl+tab"},
     **{f"tab_{n}": {DARWIN: f"cmd+{n}", WIN32: f"ctrl+{n}"} for n in range(1, 10)},
 }
+#: A browser's own keys, offered only in a browser (owner live test: "new tab", "close this tab",
+#: "go back"): the tab closes, never a window of another app.
+BROWSER_SHORTCUTS: dict[str, dict[str, str]] = {
+    "new_tab": {DARWIN: "cmd+t", WIN32: "ctrl+t"},
+    "close_tab": {DARWIN: "cmd+w", WIN32: "ctrl+w"},
+    "back": {DARWIN: "cmd+[", WIN32: "alt+left"},
+    "forward": {DARWIN: "cmd+]", WIN32: "alt+right"},
+}
 #: The front app's next window (contract v1.7 ``other_windows``): offered
 #: only while the app has other windows. A Mac's cmd+` only cycles the
 #: app's own windows. Windows has no such key (alt+tab leaves the app), so
@@ -239,12 +254,20 @@ MAX_WINDOW_TITLE_CHARS = 60
 _TAB_BESIDE = {DARWIN: "cmd+opt+left/right", WIN32: "ctrl+shift+tab/ctrl+tab"}
 
 
-def keys_for(platform: str = DARWIN, *, windows: bool = False) -> tuple[str, ...]:
+def keys_for(platform: str = DARWIN, *, windows: bool = False, browser: bool = False) -> tuple[str, ...]:
     """The keys a step may press on *platform*'s computer, with its next-window
-    key when the front app has other *windows*."""
+    key when the front app has other *windows*, and a browser's tab and history
+    keys in a *browser*."""
     platform = computer_platform.normalize(platform)
     extra = (NEXT_WINDOW[platform],) if windows and platform in NEXT_WINDOW else ()
-    return (*_PLAIN_KEYS, *(keys[platform] for keys in SHORTCUTS.values()), *extra)
+    tabs = tuple(keys[platform] for keys in BROWSER_SHORTCUTS.values()) if browser else ()
+    return (*_PLAIN_KEYS, *(keys[platform] for keys in SHORTCUTS.values()), *extra, *tabs)
+
+
+def step_can(value: Any) -> frozenset[str]:
+    """A step state's ``can``: what the client can do beyond the controls
+    (CAN). Anything else is dropped, never refused (an older server ignored it)."""
+    return frozenset(v for v in value if isinstance(v, str) and v in CAN) if isinstance(value, list) else frozenset()
 
 
 def other_windows(value: Any) -> list[str]:
@@ -267,7 +290,9 @@ KEYS = keys_for(DARWIN)
 #: A key's name as the helper's ``press`` takes it (modifiers cmd ctrl alt shift fn).
 _HELPER_KEY = {"opt": "alt"}
 DIRECTIONS = ("up", "down")
-STEP_NAMES = frozenset({CLICK, TYPE, PRESS_KEY, SCROLL, DONE, ASK_PERSON, READ, LIST_TABS, SWITCH_TAB, SWITCH_APP})
+STEP_NAMES = frozenset({
+    CLICK, TYPE, PRESS_KEY, SCROLL, DONE, ASK_PERSON, READ, LIST_TABS, SWITCH_TAB, SWITCH_APP, COPY, PASTE, CLIPBOARD_TEXT,
+})
 #: The apps switch_app offers, at most: the ones the objective points at.
 MAX_SWITCH_APPS = 8
 #: The browsers whose tabs the client lists and switches (the helper reads their tab strip).
@@ -422,7 +447,7 @@ def step_inputs(value: Any) -> list[str]:
 def step_tools(
     controls: list[tuple[str, str]], inputs: list[str], *, tabs: list[dict] | None = None, browser: bool = False,
     reading: bool = False, platform: str = DARWIN, switch_apps: list[str] | None = None,
-    windows: list[str] | None = None,
+    windows: list[str] | None = None, can: frozenset[str] = frozenset(),
 ) -> list[dict]:
     """The next step's tools over the window's *controls* (``(id,
     description)``, the description ``candidate_line``'s) and the names of
@@ -434,7 +459,10 @@ def step_tools(
     offers *platform*'s keys (``keys_for``). With *switch_apps*
     (``switch_targets``), switch_app brings one of them to the front. With
     the front app's other *windows*, press_key adds the app's next-window
-    key where the platform has one (``NEXT_WINDOW``)."""
+    key where the platform has one (``NEXT_WINDOW``); in a *browser*, its tab
+    and history keys. With *can* (``step_can``): ``keyboard``, type takes no
+    control (a terminal's prompt, the focused field); ``clipboard``, copy,
+    paste and clipboard_text."""
     platform = computer_platform.normalize(platform)
     keys = {name: by_platform[platform] for name, by_platform in SHORTCUTS.items()}
     target = {
@@ -450,19 +478,22 @@ def step_tools(
             {"target": target},
             ["target"],
         ))
-    if controls and inputs:
+    keyboard = "keyboard" in can
+    if inputs and (controls or keyboard):
         tools.append(_tool(
             TYPE,
             "Type one named input into a text field. The app holds the text of every named input (you never see "
             "it), so an empty field the objective needs is typed into, not asked about. An objective that names "
             "one of several values (\"with the personal email\") still fills every empty field from the named "
             "inputs. To replace a value already in a field, type the new input into it: typing replaces its "
-            "text. Never type an input the steps so far already typed into that field.",
+            "text. Never type an input the steps so far already typed into that field."
+            + (" In a terminal, or where the keyboard already is, leave out target: the text goes to the prompt or "
+               "the focused field, by keystrokes; press return after it to run a command." if keyboard else ""),
             {
-                "target": target,
+                **({"target": target} if controls else {}),
                 "input": {"type": "string", "enum": list(inputs), "description": "Which named input to type."},
             },
-            ["target", "input"],
+            ["input"] if keyboard else ["target", "input"],
         ))
     tools.append(_tool(
         PRESS_KEY,
@@ -472,10 +503,13 @@ def step_tools(
         f"{_TAB_BESIDE[platform]} for a browser's tabs. To go to a channel, conversation or file by name, use the "
         f"app's quick switcher rather than a sidebar: {keys['quick_switcher']} in Slack or Discord, "
         f"{keys['quick_open']} in VS Code; then type the name (its input) into the switcher's field and press return."
+        + (f" In this browser: {BROWSER_SHORTCUTS['new_tab'][platform]} for a new tab, "
+           f"{BROWSER_SHORTCUTS['close_tab'][platform]} to close the tab in front, {BROWSER_SHORTCUTS['back'][platform]} "
+           f"to go back a page, {BROWSER_SHORTCUTS['forward'][platform]} forward." if browser else "")
         + (f" {NEXT_WINDOW[platform]} to go to the app's next window, when the objective needs one of its other "
            "windows (listed by title): press it again until that window is on screen."
            if windows and platform in NEXT_WINDOW else ""),
-        {"key": {"type": "string", "enum": list(keys_for(platform, windows=bool(windows))), "description": "The key."}},
+        {"key": {"type": "string", "enum": list(keys_for(platform, windows=bool(windows), browser=browser)), "description": "The key."}},
         ["key"],
     ))
     if controls:
@@ -512,6 +546,30 @@ def step_tools(
                 "oneOf": [{"const": name, "description": f"the app {name}"} for name in switch_apps],
             }},
             ["app"],
+        ))
+    if "clipboard" in can:
+        tools.append(_tool(
+            COPY,
+            "Copy to the clipboard: text you can see on screen, exactly as shown (text: an email or a line in the "
+            "terminal's output, a page's address), or a listed field's whole text (target), or with neither, what "
+            "is selected now.",
+            {
+                **({"target": target} if controls else {}),
+                "text": {"type": "string", "description": "The exact text to copy, as it appears on screen."},
+            },
+            [],
+        ))
+        tools.append(_tool(
+            PASTE,
+            "Paste the clipboard: into a listed field (target), or with none, where the keyboard is (a terminal's "
+            "prompt, the focused field).",
+            {"target": target} if controls else {},
+            [],
+        ))
+        tools.append(_tool(
+            CLIPBOARD_TEXT,
+            "Read what the person copied, as the named input \"clipboard\" for the next steps (you never see it): "
+            "when the objective types or uses what they copied somewhere paste can't reach.",
         ))
     if reading:
         tools.append(_tool(
@@ -550,6 +608,7 @@ def step_line(step: dict) -> str:
 def step_state(
     *, objective: str, app: str, window: str, candidates: list[dict], inputs: list[str], steps: list[str],
     tabs: list[dict] | None = None, apps: list[str] | None = None, windows: list[str] | None = None,
+    can: frozenset[str] = frozenset(),
 ) -> dict:
     """What the step reads, as the client sends it (cowork
     lib/voice/computerNav.js ``stepState``): the objective, the app and
@@ -573,6 +632,7 @@ def step_state(
         **({"tabs": list(tabs)} if tabs else {}),
         **({"apps": list(apps)} if apps else {}),
         **({"other_windows": list(windows)} if windows else {}),
+        **({"can": sorted(can)} if can else {}),
     }
 
 
@@ -749,7 +809,7 @@ def candidates_from_observe(elements: dict | None, hint: str = "", most: int = M
 
 def step_state_from_observe(
     *, objective: str, observe: dict, inputs: list[str], steps: list[str], tabs: list[dict] | None = None,
-    apps: list[str] | None = None,
+    apps: list[str] | None = None, can: frozenset[str] = frozenset(),
 ) -> dict:
     """``step_state`` for the helper's ``/observe`` answer: its app, and its
     element table ranked against the objective and the inputs' names."""
@@ -758,7 +818,7 @@ def step_state_from_observe(
     return step_state(
         objective=objective, app=str(app), window="",
         candidates=candidates_from_observe(elements, " ".join([objective, *inputs])), inputs=inputs, steps=steps,
-        tabs=tabs, apps=apps, windows=other_windows(elements.get("other_windows")),
+        tabs=tabs, apps=apps, windows=other_windows(elements.get("other_windows")), can=can,
     )
 
 
@@ -771,9 +831,10 @@ def act_request(
     ``scroll`` at the element's centre (the table's ``x``/``y``). A typed
     input's text is the client's: with *input_text* it is filled in
     (``text``), else the command names the input (``"input": <name>``) for
-    the client to put its text in place. None for done, read, ask_person,
-    list_tabs, switch_tab and switch_app, which the client does itself or
-    act on nothing.
+    the client to put its text in place. Type with no target (a client that
+    ``can`` keyboard) is ``type``, where the keyboard is. None for done, read,
+    ask_person, list_tabs, switch_tab, switch_app, copy, paste and
+    clipboard_text, which the client does itself or act on nothing.
     A key is pressed only when it is one of *platform*'s (``keys_for``)."""
     frame, elements = observe.get("frame") or {}, observe.get("elements") or {}
     by_id = {f"c{i['n']}": i for i in elements.get("items") or [] if isinstance(i, dict) and isinstance(i.get("n"), int)}
@@ -786,13 +847,14 @@ def act_request(
     if name == CLICK:
         command: dict = {"op": "el_press", "n": element()["n"]}
     elif name == TYPE:
-        command = {"op": "el_type", "n": element()["n"]}
+        command = {"op": "el_type", "n": element()["n"]} if arguments.get("target") is not None else {"op": "type"}
         if input_text is not None:
             command["text"] = input_text[arguments["input"]]
         else:
             command["input"] = arguments["input"]
     elif name == PRESS_KEY:
-        if arguments.get("key") not in keys_for(platform, windows=True):
+        # A browser's tab keys (close_tab among them) only in a browser: elsewhere cmd+w closes a window.
+        if arguments.get("key") not in keys_for(platform, windows=True, browser=is_browser(str(elements.get("app") or ""))):
             raise ValueError("press_key's key isn't an allowed key")
         command = {"op": "press", "keys": [_HELPER_KEY.get(k, k) for k in arguments["key"].split("+")]}
     elif name == SCROLL:
@@ -887,7 +949,7 @@ def observe_step_state(state: dict) -> tuple[dict, dict]:
     steps = _strings(state.get("last_steps"), "last_steps", most=MAX_STEP_LINES, longest=MAX_STEP_LINE_CHARS)
     built = step_state_from_observe(
         objective=state["objective"], observe=observe, inputs=inputs, steps=steps, tabs=clean_tabs(state.get("tabs")),
-        apps=_apps(state),
+        apps=_apps(state), can=step_can(state.get("can")),
     )
     return built, observe
 
@@ -946,7 +1008,7 @@ def tools_for(purpose: str, state: Any, *, platform: str = DARWIN) -> list[dict]
             *_step_controls(state), tabs=clean_tabs(state.get("tabs")), browser=is_browser(str(state.get("app") or "")),
             reading=reads_content(state["objective"]), platform=platform,
             switch_apps=switch_targets(state["objective"], str(state.get("app") or ""), _apps(state)),
-            windows=other_windows(state.get("other_windows")),
+            windows=other_windows(state.get("other_windows")), can=step_can(state.get("can")),
         )
     raise ToolSchemaError(f"unknown purpose {purpose!r}")
 

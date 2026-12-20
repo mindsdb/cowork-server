@@ -1435,3 +1435,66 @@ def test_press_key_points_a_go_to_at_the_apps_quick_switcher():
     assert {"cmd+k", "cmd+p"} <= set(press["parameters"]["properties"]["key"]["enum"])
     assert "cmd+e" not in press["parameters"]["properties"]["key"]["enum"]
     assert "use the app's quick switcher rather than a sidebar: cmd+k in Slack or Discord, cmd+p in VS Code" in press["description"]
+
+
+# ── typing at a terminal's prompt, the clipboard, a browser's keys (cowork #2086) ──
+
+_OBSERVE = {
+    "frame": {"seq": 4},
+    "elements": {"table_id": "t4", "app": "Terminal", "items": [
+        {"n": 1, "role": "terminal", "name": "Terminal output", "enabled": True, "x": 10, "y": 10},
+        {"n": 2, "role": "textfield", "name": "Email", "enabled": True, "x": 20, "y": 20},
+    ]},
+}
+
+
+def _names(tools: list[dict]) -> list[str]:
+    return [t["function"]["name"] for t in tools]
+
+
+def test_a_client_that_cant_says_nothing_new_and_one_that_can_gets_keyboard_and_clipboard():
+    before = voice_tools.step_tools([("c1", "terminal")], ["command"])
+    assert voice_tools.COPY not in _names(before)
+    assert next(t for t in before if t["function"]["name"] == "type")["function"]["parameters"]["required"] == ["target", "input"]
+    can = voice_tools.step_can(["keyboard", "clipboard", "fly"])
+    assert can == {"keyboard", "clipboard"}
+    tools = voice_tools.step_tools([("c1", "terminal")], ["command"], can=can)
+    assert {"copy", "paste", "clipboard_text"} <= set(_names(tools))
+    typing = next(t for t in tools if t["function"]["name"] == "type")["function"]
+    assert typing["parameters"]["required"] == ["input"] and "leave out target" in typing["description"]
+    # With no controls at all, typing where the keyboard is still offered.
+    assert "type" in _names(voice_tools.step_tools([], ["command"], can=frozenset({"keyboard"})))
+    assert voice_tools.step_can("keyboard") == frozenset()
+
+
+def test_type_with_no_target_is_keystrokes_where_the_keyboard_is():
+    act = voice_tools.act_request("type", {"input": "command"}, observe=_OBSERVE)
+    assert act == {"frame_seq": 4, "table_id": "t4", "commands": [{"op": "type", "input": "command"}]}
+    act = voice_tools.act_request("type", {"target": "c1", "input": "command"}, observe=_OBSERVE, input_text={"command": "ls"})
+    assert act["commands"] == [{"op": "el_type", "n": 1, "text": "ls"}]
+    for name in ("copy", "paste", "clipboard_text"):
+        assert voice_tools.act_request(name, {}, observe=_OBSERVE) is None
+
+
+def test_the_browser_keys_only_in_a_browser():
+    def keys(tools: list[dict]) -> list[str]:
+        return next(t for t in tools if t["function"]["name"] == "press_key")["function"]["parameters"]["properties"]["key"]["enum"]
+    assert "cmd+w" not in keys(voice_tools.step_tools([("c1", "x")], []))
+    browser = keys(voice_tools.step_tools([("c1", "x")], [], browser=True))
+    assert {"cmd+t", "cmd+w", "cmd+[", "cmd+]"} <= set(browser)
+    assert {"ctrl+t", "ctrl+w", "alt+left"} <= set(keys(voice_tools.step_tools([("c1", "x")], [], browser=True, platform="win32")))
+    in_chrome = {**_OBSERVE, "elements": {**_OBSERVE["elements"], "app": "Google Chrome"}}
+    act = voice_tools.act_request("press_key", {"key": "cmd+["}, observe=in_chrome)
+    assert act["commands"] == [{"op": "press", "keys": ["cmd", "["]}]
+    assert voice_tools.act_request("press_key", {"key": "cmd+w"}, observe=in_chrome)["commands"] == [{"op": "press", "keys": ["cmd", "w"]}]
+    # Outside a browser cmd+w would close a window: refused.
+    with pytest.raises(ValueError):
+        voice_tools.act_request("press_key", {"key": "cmd+w"}, observe=_OBSERVE)
+
+
+def test_the_step_state_carries_can_from_the_client():
+    built, _ = voice_tools.observe_step_state({"observe": _OBSERVE, "objective": "type ls", "inputs": ["command"], "can": ["clipboard"]})
+    assert built["can"] == ["clipboard"]
+    assert "copy" in _names(voice_tools.tools_for(voice_tools.VOICE_STEP, built))
+    built, _ = voice_tools.observe_step_state({"observe": _OBSERVE, "objective": "type ls", "inputs": ["command"]})
+    assert "can" not in built

@@ -326,9 +326,9 @@ def test_the_front_apps_other_windows_reach_the_step_and_a_mac_may_cycle_to_them
 
     enum, about = keys(built, "darwin")
     assert "cmd+`" in enum and "cmd+` to go to the app's next window" in about
-    assert keys(built, "win32")[0] == list(voice_tools.keys_for("win32"))
+    assert keys(built, "win32")[0] == list(voice_tools.keys_for("win32", browser=True))
     alone = {k: v for k, v in built.items() if k != "other_windows"}
-    assert keys(alone, "darwin") == (list(voice_tools.KEYS), keys(alone, "darwin")[1])
+    assert keys(alone, "darwin") == (list(voice_tools.keys_for("darwin", browser=True)), keys(alone, "darwin")[1])
     assert "cmd+`" not in keys(alone, "darwin")[0] and "next window" not in keys(alone, "darwin")[1]
     # The bridge gets it as the helper's keys; Windows never presses it.
     assert voice_tools.act_request("press_key", {"key": "cmd+`"}, observe=observe)["commands"] == [
