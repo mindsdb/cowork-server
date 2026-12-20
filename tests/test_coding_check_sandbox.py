@@ -790,6 +790,27 @@ def filtered_repository(path: Path) -> Path:
     return repo
 
 
+def test_a_sandboxed_reads_codex_home_sits_beside_the_launchers_temp_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex on Linux won't make its helper links in a CODEX_HOME under its temp folder, and says so on stderr, which a
+    close reads as Git's. A read's own Codex home is not under the temp folder its launcher gets."""
+    repo = filtered_repository(tmp_path / "repo")
+    real_run = subprocess.run
+    launches: list[dict[str, str]] = []
+
+    def record(argv, **kwargs):
+        if argv[1:2] == ["sandbox"]:
+            launches.append(kwargs["env"])
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", record)
+    GitRunner().run(repo, *CLOSE_OPTIONS, "status", check=False)
+
+    [launch] = launches
+    assert not Path(launch["CODEX_HOME"]).is_relative_to(launch["TMPDIR"])
+
+
 def record_git_reads(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     """The command line of each ``status`` or ``diff`` that starts, in or out of the sandbox."""
     real_run = subprocess.run

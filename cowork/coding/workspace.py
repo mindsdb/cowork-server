@@ -489,12 +489,15 @@ class GitRunner:
                     # task operation, Git reads get no writes or network.
                     from cowork.coding import check_sandbox
 
+                    launcher_temp: Path | None = None
                     if sys.platform == "win32" and self.sandbox_home is not None:
                         # The offline account setup marker belongs to CODEX_HOME.
                         # Reuse it across reads to avoid repeating elevated setup.
                         home = self.sandbox_home
                     else:
-                        home = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="cowork-git-read-")))
+                        scratch = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="cowork-git-read-")))
+                        home, launcher_temp = scratch / "home", scratch / "tmp"
+                        launcher_temp.mkdir()
                     policy = check_sandbox.CheckPolicy.for_task(PermissionMode.read_only, False, sandbox_home=home)
                     child_environment = check_sandbox.check_environment(os.environ)
                     # Snapshot diffs use an isolated index and object store.
@@ -507,6 +510,13 @@ class GitRunner:
                     for name in unset:
                         child_environment.pop(name, None)
                     child_environment = check_sandbox.sandbox_environment(child_environment, policy)
+                    if launcher_temp is not None:
+                        # On Linux, Codex makes helper links in CODEX_HOME, and
+                        # refuses with a warning on stderr when CODEX_HOME sits
+                        # under its temp folder. A caller such as a close reads
+                        # any stderr as Git's, so the launcher's temp folder sits
+                        # beside the home rather than above it.
+                        child_environment["TMPDIR"] = str(launcher_temp)
                     # Stream snapshot patches to the caller's output file. Git
                     # and its filters need no write access to the recovery folder.
                     # Options end at the first ``--`` or ``--end-of-options``;

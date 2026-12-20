@@ -1491,6 +1491,7 @@ def _filter_through(repo, program: str) -> None:
     (info / "attributes").write_text("*.md filter=task\n")
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the Windows sandbox needs its own run; CI's Windows runner can't start it")
 @pytest.mark.parametrize("setup", ["filtered-change", "filtered-clean", "gitmodules"])
 def test_a_closes_status_runs_in_the_sandbox_where_a_filter_or_submodule_could_run(make_item, monkeypatch, setup):
     """Every repository on a computer with Git LFS has an active filter. The close's status there, and beside a
