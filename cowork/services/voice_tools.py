@@ -224,14 +224,39 @@ SHORTCUTS: dict[str, dict[str, str]] = {
     "next_tab": {DARWIN: "cmd+opt+right", WIN32: "ctrl+tab"},
     **{f"tab_{n}": {DARWIN: f"cmd+{n}", WIN32: f"ctrl+{n}"} for n in range(1, 10)},
 }
+#: The front app's next window (contract v1.7 ``other_windows``): offered
+#: only while the app has other windows. A Mac's cmd+` only cycles the
+#: app's own windows. Windows has no such key (alt+tab leaves the app), so
+#: there it isn't offered.
+NEXT_WINDOW: dict[str, str] = {DARWIN: "cmd+`"}
+#: The other windows a step reads, at most, and each title's length (as the helper caps them).
+MAX_OTHER_WINDOWS = 10
+MAX_WINDOW_TITLE_CHARS = 60
 #: How press_key's description names the tab beside, per platform.
 _TAB_BESIDE = {DARWIN: "cmd+opt+left/right", WIN32: "ctrl+shift+tab/ctrl+tab"}
 
 
-def keys_for(platform: str = DARWIN) -> tuple[str, ...]:
-    """The keys a step may press on *platform*'s computer."""
+def keys_for(platform: str = DARWIN, *, windows: bool = False) -> tuple[str, ...]:
+    """The keys a step may press on *platform*'s computer, with its next-window
+    key when the front app has other *windows*."""
     platform = computer_platform.normalize(platform)
-    return (*_PLAIN_KEYS, *(keys[platform] for keys in SHORTCUTS.values()))
+    extra = (NEXT_WINDOW[platform],) if windows and platform in NEXT_WINDOW else ()
+    return (*_PLAIN_KEYS, *(keys[platform] for keys in SHORTCUTS.values()), *extra)
+
+
+def other_windows(value: Any) -> list[str]:
+    """The helper's ``elements.other_windows`` (contract v1.7): the front
+    app's other window titles, at most MAX_OTHER_WINDOWS of
+    MAX_WINDOW_TITLE_CHARS, whitespace collapsed. Anything that isn't a
+    title is dropped, never refused."""
+    out: list[str] = []
+    for title in value if isinstance(value, list) else []:
+        title = " ".join(title.split())[:MAX_WINDOW_TITLE_CHARS] if isinstance(title, str) else ""
+        if title and title not in out:
+            out.append(title)
+        if len(out) == MAX_OTHER_WINDOWS:
+            break
+    return out
 
 
 #: A Mac's keys.
@@ -377,6 +402,7 @@ _INPUT_NAME = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 def step_tools(
     controls: list[tuple[str, str]], inputs: list[str], *, tabs: list[dict] | None = None, browser: bool = False,
     reading: bool = False, platform: str = DARWIN, switch_apps: list[str] | None = None,
+    windows: list[str] | None = None,
 ) -> list[dict]:
     """The next step's tools over the window's *controls* (``(id,
     description)``, the description ``candidate_line``'s) and the names of
@@ -386,7 +412,9 @@ def step_tools(
     aren't listed yet, list_tabs asks for them. For an objective that asks
     for content (*reading*), read ends the task by reading it out. press_key
     offers *platform*'s keys (``keys_for``). With *switch_apps*
-    (``switch_targets``), switch_app brings one of them to the front."""
+    (``switch_targets``), switch_app brings one of them to the front. With
+    the front app's other *windows*, press_key adds the app's next-window
+    key where the platform has one (``NEXT_WINDOW``)."""
     platform = computer_platform.normalize(platform)
     keys = {name: by_platform[platform] for name, by_platform in SHORTCUTS.items()}
     target = {
@@ -421,8 +449,11 @@ def step_tools(
         f"the page; {keys['address_bar']} for a browser's address bar; {keys['tab_1']} to {keys['tab_9']} or "
         f"{_TAB_BESIDE[platform]} for a browser's tabs. To go to a channel, conversation or file by name, use the "
         f"app's quick switcher rather than a sidebar: {keys['quick_switcher']} in Slack or Discord, "
-        f"{keys['quick_open']} in VS Code; then type the name (its input) into the switcher's field and press return.",
-        {"key": {"type": "string", "enum": list(keys_for(platform)), "description": "The key."}},
+        f"{keys['quick_open']} in VS Code; then type the name (its input) into the switcher's field and press return."
+        + (f" {NEXT_WINDOW[platform]} to go to the app's next window, when the objective needs one of its other "
+           "windows (listed by title): press it again until that window is on screen."
+           if windows and platform in NEXT_WINDOW else ""),
+        {"key": {"type": "string", "enum": list(keys_for(platform, windows=bool(windows))), "description": "The key."}},
         ["key"],
     ))
     if controls:
@@ -487,12 +518,13 @@ def step_line(step: dict) -> str:
 
 def step_state(
     *, objective: str, app: str, window: str, candidates: list[dict], inputs: list[str], steps: list[str],
-    tabs: list[dict] | None = None, apps: list[str] | None = None,
+    tabs: list[dict] | None = None, apps: list[str] | None = None, windows: list[str] | None = None,
 ) -> dict:
     """What the step reads, as the client sends it (cowork
     lib/voice/computerNav.js ``stepState``): the objective, the app and
     window, its controls as ``<id>: <candidate_line>`` lines, the input names
-    (never their text), and the last steps as ``step_line``'s lines."""
+    (never their text), the last steps as ``step_line``'s lines, and the
+    app's other window titles (``other_windows``), when it has any."""
     return {
         "objective": objective,
         "app": app,
@@ -502,6 +534,7 @@ def step_state(
         "last_steps": list(steps),
         **({"tabs": list(tabs)} if tabs else {}),
         **({"apps": list(apps)} if apps else {}),
+        **({"other_windows": list(windows)} if windows else {}),
     }
 
 
@@ -687,7 +720,7 @@ def step_state_from_observe(
     return step_state(
         objective=objective, app=str(app), window="",
         candidates=candidates_from_observe(elements, " ".join([objective, *inputs])), inputs=inputs, steps=steps,
-        tabs=tabs, apps=apps,
+        tabs=tabs, apps=apps, windows=other_windows(elements.get("other_windows")),
     )
 
 
@@ -721,7 +754,7 @@ def act_request(
         else:
             command["input"] = arguments["input"]
     elif name == PRESS_KEY:
-        if arguments.get("key") not in keys_for(platform):
+        if arguments.get("key") not in keys_for(platform, windows=True):
             raise ValueError("press_key's key isn't an allowed key")
         command = {"op": "press", "keys": [_HELPER_KEY.get(k, k) for k in arguments["key"].split("+")]}
     elif name == SCROLL:
@@ -877,6 +910,7 @@ def tools_for(purpose: str, state: Any, *, platform: str = DARWIN) -> list[dict]
             *_step_controls(state), tabs=clean_tabs(state.get("tabs")), browser=is_browser(str(state.get("app") or "")),
             reading=reads_content(state["objective"]), platform=platform,
             switch_apps=switch_targets(state["objective"], str(state.get("app") or ""), _apps(state)),
+            windows=other_windows(state.get("other_windows")),
         )
     raise ToolSchemaError(f"unknown purpose {purpose!r}")
 
@@ -969,6 +1003,8 @@ def model_state(purpose: str, state: dict) -> dict:
         "text the app can type, by name (the text itself is never shown)": state.get("inputs") or [],
         "steps so far, oldest first": state.get("last_steps") or ["none yet"],
         **({"the browser's open tabs": [tab_line(t) for t in clean_tabs(state["tabs"])]} if state.get("tabs") else {}),
+        **({f"other {state.get('app') or 'app'} windows (not on screen)": "; ".join(windows)}
+           if (windows := other_windows(state.get("other_windows"))) else {}),
     }
 
 

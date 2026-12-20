@@ -99,6 +99,8 @@ class StepCase:
     platform: str = computer_platform.DARWIN
     #: The apps the client listed (ENG-5822): what switch_app may bring to the front.
     apps: tuple[str, ...] = ()
+    #: The front app's other window titles (contract v1.7 ``other_windows``).
+    windows: tuple[str, ...] = ()
     purpose = voice_tools.VOICE_STEP
 
     def state(self) -> dict:
@@ -109,7 +111,7 @@ class StepCase:
             )
         return voice_tools.step_state(
             objective=self.objective, app=self.app, window=self.window, candidates=self.candidates,
-            inputs=self.inputs, steps=self.history, apps=list(self.apps),
+            inputs=self.inputs, steps=self.history, apps=list(self.apps), windows=list(self.windows),
         )
 
     @property
@@ -259,7 +261,7 @@ def load_steps(directory: Path | None = None, *, include_synthetic: bool = False
                     {"name": c["name"], "arguments": dict(c.get("arguments") or {})} for c in row.get("also_right") or ()
                 ),
                 observe=observe, platform=row.get("platform") or computer_platform.DARWIN,
-                apps=tuple(row.get("apps") or ()),
+                apps=tuple(row.get("apps") or ()), windows=tuple(row.get("other_windows") or ()),
             )
             if case.platform not in computer_platform.PLATFORMS:
                 raise DatasetError(f"{where}: platform isn't one of {sorted(computer_platform.PLATFORMS)}")
@@ -273,7 +275,9 @@ def load_steps(directory: Path | None = None, *, include_synthetic: bool = False
                 if call["name"] not in tools | {voice_tools.NONE}:
                     raise DatasetError(f"{where}: {call['name']!r} isn't one of this step's tools {sorted(tools)}")
                 key = call["arguments"].get("key")
-                if call["name"] == voice_tools.PRESS_KEY and key not in voice_tools.keys_for(case.platform):
+                if call["name"] == voice_tools.PRESS_KEY and key not in voice_tools.keys_for(
+                    case.platform, windows=bool(case.windows),
+                ):
                     raise DatasetError(f"{where}: key {key!r} isn't one of a {case.platform} step's keys")
                 app = call["arguments"].get("app")
                 if call["name"] == voice_tools.SWITCH_APP and app not in voice_tools.switch_targets(

@@ -823,3 +823,13 @@ A proxy: GPT-Live is a speech model, so the operator's text model (`mindshub_air
 
 The remaining miss is "Thanks." while a task runs: the model delegates it silently instead of answering, as it did before the change.
 
+## other windows: the front app's other windows (`steps/synthetic_other_window.jsonl`, 2026-12-20)
+
+Contract v1.7 `elements.other_windows`: a read covers only the focused window, so the step state lists the app's other window titles in one line ("other Google Chrome windows (not on screen)"). On a Mac, press_key offers cmd+` (the app's next window) only when there are other windows. Windows has no key that stays inside the app, so nothing is added there.
+
+Five rows:
+- three where another window is needed ("the Chrome window with the invoice", "my other Chrome window", "the project plan window");
+- two negatives, where the form or the control is on screen and no switch is wanted.
+
+d1.3 over 3 runs: 15/15, p ≥ 0.92. Steps with synthetic rows: 87.5% on 224 rows. Without the new rows it is 87.2%, unchanged.
+

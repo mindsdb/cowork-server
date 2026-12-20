@@ -301,3 +301,43 @@ def test_a_terminals_read_is_its_output_lines_first():
     assert "$ export OPENAI_API_KEY=[redacted] (in terminal)" in lines
     state = voice_tools.step_state_from_observe(objective="read the card", observe=observe, inputs=[], steps=[])
     assert state["app"] == "Terminal"
+
+
+def test_the_front_apps_other_windows_reach_the_step_and_a_mac_may_cycle_to_them():
+    """Contract v1.7 ``other_windows`` (ENG-5822): reads cover the focused
+    window alone, so the step is told the app's other windows by title, and
+    on a Mac press_key offers cmd+` (the app's next window) only then.
+    Windows has no key that stays inside the app: nothing is added there."""
+    observe = json.loads((CONTRACT / "observe-other-windows.json").read_text())
+    built = voice_tools.step_state_from_observe(objective="Go to the signup form window", observe=observe, inputs=[], steps=[])
+    titles = observe["elements"]["other_windows"]
+    assert built["other_windows"] == titles
+    line = voice_tools.model_state(voice_tools.VOICE_STEP, built)[f"other {built['app']} windows (not on screen)"]
+    assert line == "; ".join(titles)
+
+    def keys(state, platform):
+        [press] = [t for t in voice_tools.tools_for(voice_tools.VOICE_STEP, state, platform=platform)
+                   if t["function"]["name"] == voice_tools.PRESS_KEY]
+        return press["function"]["parameters"]["properties"]["key"]["enum"], press["function"]["description"]
+
+    enum, about = keys(built, "darwin")
+    assert "cmd+`" in enum and "cmd+` to go to the app's next window" in about
+    assert keys(built, "win32")[0] == list(voice_tools.keys_for("win32"))
+    alone = {k: v for k, v in built.items() if k != "other_windows"}
+    assert keys(alone, "darwin") == (list(voice_tools.KEYS), keys(alone, "darwin")[1])
+    assert "cmd+`" not in keys(alone, "darwin")[0] and "next window" not in keys(alone, "darwin")[1]
+    # The bridge gets it as the helper's keys; Windows never presses it.
+    assert voice_tools.act_request("press_key", {"key": "cmd+`"}, observe=observe)["commands"] == [
+        {"op": "press", "keys": ["cmd", "`"]},
+    ]
+    with pytest.raises(ValueError):
+        voice_tools.act_request("press_key", {"key": "cmd+`"}, observe=observe, platform="win32")
+
+
+def test_other_windows_are_clipped_and_never_refused():
+    messy = ["  Inbox   - Mail ", "Inbox - Mail", "", 7, None, "x" * 80, *[f"w{i}" for i in range(20)]]
+    assert voice_tools.other_windows(messy) == ["Inbox - Mail", "x" * 60, *[f"w{i}" for i in range(8)]]
+    assert voice_tools.other_windows("not a list") == []
+    assert "other_windows" not in voice_tools.step_state(
+        objective="o", app="Mail", window="", candidates=[], inputs=[], steps=[], windows=[],
+    )
