@@ -1136,7 +1136,7 @@ def claude_plan(writer: HostedWriter, *, conversation: str, approved: Literal["n
         if approved == "user":
             settle_in_transaction(session=db, row=row, decision="plan_accepted", source="hook", answered_in="inbox")
         elif approved == "auto":
-            # Auto's approval records nothing on the tab (AskHold.grants_worktree_edits).
+            # Auto's approval records nothing on the tab (AskHold.records_plan_approval).
             settle_in_transaction(session=db, row=row, decision="plan_accepted", source="sidecar", answered_in="auto")
         elif approved == "unconfirmed":
             # The answer reached the hook, and no PostToolUse confirmed it before the process ended.

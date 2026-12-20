@@ -23,6 +23,7 @@ without a mirror.
 """
 
 import os
+import re
 import unicodedata
 from collections.abc import Mapping
 from enum import StrEnum
@@ -783,10 +784,6 @@ FACTORY_MODEL_MENU_PATH = "/api/v1/factory/model-menu"
 #: Mirrored in cowork src/shared/factory-contract.ts.
 FACTORY_WORK_SETTINGS_PATH = "/api/v1/factory/work-settings"
 
-#: The person's "Ask in the Inbox for this agent" for Claude Code, kept for every new Claude Code agent: GET reads it
-#: and PUT stores it. Mirrored in cowork src/shared/factory-contract.ts.
-FACTORY_CLAUDE_ASK_FIRST_PATH = "/api/v1/factory/claude-ask-first"
-
 #: Harnesses the Start box in this build can launch: Claude Code and Codex
 #: (``codex_tab``) in a hosted tab on the user's own sign-in, and a Codex
 #: engine session, or an Anton conversation.
@@ -839,6 +836,11 @@ COORDINATOR_RUNNING = "coordinator_running"
 #: coordinator session at all (``coordinator.project_coordinator_launch``), so no coordinator could prepare the work.
 #: Nothing is created.
 NO_COORDINATOR = "no_coordinator"
+
+#: The 409 ``reason`` of a Start that sends no Mode pick and names the Mode its pill showed
+#: (``start_box.FactoryStartRequest.shown_mode``), when its work item would start in another Mode. The body's
+#: ``mode`` names that Mode. Nothing is created. Mirrored in cowork's src/shared/factory-contract.ts.
+START_MODE_CHANGED = "mode_changed"
 
 #: What the user's answer did with one row of a coordinator's change card: the
 #: row ran (``applied``), the sidecar refused it (``refused``), or the user
@@ -1866,8 +1868,9 @@ class GoCheckAnswer(BaseModel):
     #: The user's "Ask in the Inbox for this agent". On a Codex tab, desktop
     #: main then passes the agent's Codex recommendation flags.
     ask_first: bool = False
-    #: A Claude Code Build part's go under Ask in the Inbox, when the user
-    #: approved the split plan that started it in the Inbox
+    #: A Claude Code Build part's go under Ask in the Inbox or auto mode
+    #: (``launches.part_takes_worktree_rules``), when the user approved the
+    #: split plan that started it in the Inbox
     #: (``handoffs.split_plan_approved_by_user``): a part never plans, so
     #: desktop main writes the writer's worktree edit rules into its settings
     #: at once (``cowork.factory.worktree_edit_rules``). False on every other go.
@@ -1932,8 +1935,11 @@ class GoCheckAnswer(BaseModel):
     def _only_the_coordinator_has_no_work_item(self) -> Self:
         if (self.flow_agent == "coordinator") != (self.work_item_id is None):
             raise ValueError("the coordinator launches on no work item, and every other agent on one")
-        if self.plan_approved and (not self.ask_first or self.flow_agent != "build" or self.harness != "claude_code"):
-            raise ValueError("only a Claude Code Build part's go with Ask in the Inbox carries an approved plan")
+        if self.plan_approved and (not (self.ask_first or self.permission_mode == "auto") or self.flow_agent != "build"
+                                   or self.harness != "claude_code"):
+            raise ValueError(
+                "only a Claude Code Build part's go with Ask in the Inbox or auto mode carries an approved plan"
+            )
         return self
 
     @model_validator(mode="after")
@@ -2314,9 +2320,78 @@ class RelaunchAnswerFields(BaseModel):
 #: The first prompt of a Claude Code writer's process that starts again after a held approval of its plan.
 PLAN_GO_LINE = "Your plan is approved. Go on to Code."
 
+#: A full Claude model id names its family and then its version, as in ``claude-opus-5-5``. It may end in an
+#: 8-digit date, as in ``claude-sonnet-4-5-20250929``, or a context window, as in ``claude-opus-5-5[1m]``.
+#: Mirrored as CLAUDE_MODEL_VERSION in cowork's src/shared/factory-permission.ts.
+_MODEL_VERSION = re.compile(
+    r"claude-(?P<family>opus|sonnet|haiku|fable)-(?P<major>[0-9]+)(?P<rest>(?:[-.][0-9]+)*)(?:\[[a-z0-9]+\])?"
+)
+#: An older full Claude model id names its version and then its family, as in ``claude-3-7-sonnet-20250219``.
+#: Mirrored as CLAUDE_OLDER_MODEL_VERSION in cowork's src/shared/factory-permission.ts.
+_OLDER_MODEL_VERSION = re.compile(
+    r"claude-(?P<major>[0-9]+)(?P<rest>(?:-[0-9]+)?)-(?P<family>opus|sonnet|haiku|fable)(?:-[0-9]{8})?"
+)
+#: How many digits the date at the end of a dated model id has. A number of that length after the major version
+#: is the date, not a minor version.
+_MODEL_DATE_DIGITS = 8
+#: The oldest version of each Claude family that Claude Code runs auto mode on, as (major, minor): Opus 4.6,
+#: Sonnet 4.6 and Haiku 5.5, and every Fable model. Mirrored in cowork's src/shared/factory-permission.ts.
+CLAUDE_AUTO_MODE_MINIMUM: Mapping[str, tuple[int, int]] = MappingProxyType({
+    "opus": (4, 6), "sonnet": (4, 6), "haiku": (5, 5), "fable": (0, 0),
+})
+
+
+class ClaudeModelVersion(BaseModel):
+    """The family and version a full Claude model id names (``claude_model_version``)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    family: Literal["opus", "sonnet", "haiku", "fable"]
+    major: int
+    #: 0 for an id that names no minor version, such as ``claude-opus-6`` or ``claude-sonnet-4-20250514``.
+    minor: int
+
+    @property
+    def runs_auto_mode(self) -> bool:
+        """Whether Claude Code runs auto mode on this version: its family's minimum or later."""
+        return (self.major, self.minor) >= CLAUDE_AUTO_MODE_MINIMUM[self.family]
+
+
+def claude_model_version(*, model: str | None) -> ClaudeModelVersion | None:
+    """The family and version a full Claude model id names, or None for no model, an alias such as ``sonnet``, or
+    any other id. The minor version is the first number after the major one, and 0 when there is none or that
+    number is the id's date."""
+    match = _MODEL_VERSION.fullmatch(model or "") or _OLDER_MODEL_VERSION.fullmatch(model or "")
+    if match is None:
+        return None
+    # The rest starts with its separator, so the first item of the split is empty.
+    numbers = re.split(r"[-.]", match["rest"])[1:]
+    minor = numbers[0] if numbers and len(numbers[0]) != _MODEL_DATE_DIGITS else "0"
+    return ClaudeModelVersion(family=match["family"], major=int(match["major"]), minor=int(minor))
+
+
+def runs_auto_mode(*, model: str | None) -> bool:
+    """Whether Claude Code's prompt offers auto mode to an agent on ``model``: only a full id of a version that runs
+    it, so an unknown model reads as no."""
+    version = claude_model_version(model=model)
+    return version is not None and version.runs_auto_mode
+
+
+def lacks_auto_mode(*, model: str | None) -> bool:
+    """Whether a launch on ``model`` can't run auto mode: a full id older than its family's minimum, such as
+    ``claude-opus-4-5`` or ``claude-haiku-4-5``. No model, an alias such as ``sonnet``, or an id this can't read,
+    such as a provider's own id, counts as running it. Claude Code starts an agent on a model with no auto mode in
+    ``default``, its first hook reports that mode, and Approve plan reads it (``claude_permission_asks.go_mode``).
+    Mirrored as claudeLacksAutoMode in cowork's src/shared/factory-permission.ts."""
+    version = claude_model_version(model=model)
+    return version is not None and not version.runs_auto_mode
+
+
 #: The modes Approve plan sets. Claude Code ignores a ``setMode`` of ``bypassPermissions`` unless the launch
-#: allowed it, and ``plan`` would keep the agent planning, so only these two are ever sent.
-GoMode = Literal["default", "acceptEdits"]
+#: allowed it, and ``plan`` would keep the agent planning, so only these three are ever sent. ``auto`` goes only to
+#: an agent that started in auto mode, as a work item in Auto starts its Claude Code agents. Mirrored as
+#: HELD_PLAN_GO_MODES in cowork's src/shared/factory-contract.ts.
+GoMode = Literal["default", "acceptEdits", "auto"]
 
 
 class HeldPlanGo(BaseModel):
@@ -2375,16 +2450,18 @@ class ClaudeRelaunchAnswer(RelaunchAnswerFields):
     #: The go's Ask in the Inbox. Claude Code resumes its recorded permission flags, so this changes no flag:
     #: desktop main writes ``useAutoModeDuringPlan: false`` into the session's settings with it, as at the go.
     ask_first: bool = False
-    #: The user approved the writer's plan in this conversation, or the split plan that started this Build part,
-    #: under Ask in the Inbox, and the tab has only been restored or resumed since. Desktop main then writes the
-    #: writer's worktree edit rules into the session's settings (``cowork.factory.worktree_edit_rules``).
+    #: The user approved the writer's plan in this conversation under Ask in the Inbox, or the split plan that
+    #: started this Build part under Ask in the Inbox or auto mode (``launches.part_takes_worktree_rules``), and the
+    #: tab has only been restored or resumed since. Desktop main then writes the writer's worktree edit rules into
+    #: the session's settings (``cowork.factory.worktree_edit_rules``).
     plan_approved: bool = False
     pick_hint: None = None
 
     @model_validator(mode="after")
     def _approved_only_under_ask_first(self) -> Self:
-        if self.plan_approved and (not self.ask_first or self.flow_agent not in WRITERS):
-            raise ValueError("an approved Claude Code plan requires a writer with Ask in the Inbox")
+        if self.plan_approved and (not (self.ask_first or self.permission_pick == "auto")
+                                   or self.flow_agent not in WRITERS):
+            raise ValueError("an approved Claude Code plan requires a writer with Ask in the Inbox or auto mode")
         return self
 
 

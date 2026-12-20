@@ -1,29 +1,40 @@
-"""The Start box's Mode pill: the first Start sets the work item's mode before its go, and only the window sets it."""
+"""The Start box's Mode pill: the first Start sets the work item's mode before its go, only the window sets it, the
+pick stays for the project's next work item, and a Start with no pick refuses when the mode its pill showed isn't
+the one its work item would start in."""
 
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlmodel import select
 
-from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER, FACTORY_WORK_ITEMS_PATH
+from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER, FACTORY_WORK_ITEMS_PATH, START_MODE_CHANGED
+from cowork.factory.kind_pick_contract import FACTORY_START_PREFILL_PATH
 from cowork.factory.models import AskRow
+from cowork.factory.project_modes import remembered_mode
 from cowork.factory.write_path import read_transaction
 from tests.factory import test_start_box
 from tests.factory.test_launch_go import BEARER
 from tests.factory.test_start_box import START, _todo, _work_item_rows
+from tests.factory.test_suggested_picks import put_work_settings, work_settings_store  # noqa: F401 - the fixture.
 from tests.factory.test_work_item_mode import _mode, _mode_changes, _set_at
 
 api = test_start_box.api
 body = test_start_box.body
 
 
-async def _start(client, body, *, work_kind: str, mode: str | None, **fields) -> dict:
-    """The Start box's click for a new work item of ``work_kind`` with the Mode pill on ``mode``, or with no mode
-    where ``mode`` is None."""
+def _request(body, *, work_kind: str | None, mode: str | None, **fields) -> dict:
+    """The Start box's body for a new work item of ``work_kind``, or with no kind where it is None, with the Mode
+    pill on ``mode``, or with no mode where ``mode`` is None."""
     request = {**body, "request_id": str(uuid4()), "work_kind": work_kind, **fields}
     if mode is not None:
         request["mode"] = mode
-    posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)
+    return request
+
+
+async def _start(client, body, *, work_kind: str | None, mode: str | None, **fields) -> dict:
+    """The Start box's click, with the body ``_request`` builds."""
+    posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START,
+                               json=_request(body, work_kind=work_kind, mode=mode, **fields))
     assert posted.status_code == 201, posted.text
     return posted.json()
 
@@ -124,3 +135,106 @@ async def test_a_replay_keeps_its_mode_and_another_mode_is_a_conflict(api, body,
     item_id = first.json()["id"]
     assert _mode(factory_home, item_id) == "auto"
     assert [recorded for _, recorded in _mode_changes(factory_home, item_id)] == [{"old": "manual", "new": "auto"}]
+
+
+async def _starts_in(client, body, *, project_id: str, work_kind: str | None) -> str:
+    """The mode the Start box shows for a new work item of ``work_kind`` in the project, or with no kind where it is
+    None."""
+    params = {"project_id": project_id, "harness": "claude_code"}
+    if work_kind is not None:
+        params["work_kind"] = work_kind
+    opened = await client.get(FACTORY_START_PREFILL_PATH, headers=START, params=params)
+    assert opened.status_code == 200, opened.text
+    return opened.json()["prefill"]["mode"]
+
+
+async def test_the_projects_next_work_item_starts_in_its_last_picked_mode(api, body, factory_home, add_factory_project):
+    """The Mode pill's pick stays for the project: its next work item starts in it, whatever its kind's row holds,
+    and a start with no pick keeps it. Another project's work items still start in their kind's mode."""
+    other = add_factory_project(name="beta")
+    async with api as client:
+        await _start(client, body, work_kind="small_fix", mode="auto")
+        assert [await _starts_in(client, body, project_id=body["project_id"], work_kind=kind)
+                for kind in ("small_fix", "general", "docs")] == ["auto", "auto", "auto"]
+        assert await _starts_in(client, body, project_id=other, work_kind="small_fix") == "manual"
+        unpicked = await _start(client, body, work_kind="general", mode=None)
+        assert _mode(factory_home, unpicked["id"]) == "auto"
+        assert _proposal(factory_home, unpicked["proposal_ask_id"]).go_pick["permission_mode"] == "auto"
+        await _start(client, body, work_kind="docs", mode="manual")
+        assert await _starts_in(client, body, project_id=body["project_id"], work_kind="docs") == "manual"
+    assert _remembered(factory_home, body["project_id"]) == "manual"
+    assert _remembered(factory_home, other) is None
+
+
+async def test_a_start_with_no_pick_keeps_nothing_for_the_project(api, body, factory_home):
+    async with api as client:
+        await _start(client, body, work_kind="docs", mode=None)
+        assert await _starts_in(client, body, project_id=body["project_id"], work_kind="small_fix") == "manual"
+    assert _remembered(factory_home, body["project_id"]) is None
+
+
+#: The ``--permission-mode`` each mode's go starts a Claude Code agent on ``PICK``'s model in.
+PERMISSION_MODES = {"manual": "default", "auto": "auto"}
+
+
+@pytest.mark.parametrize(("setting", "pick"), [("auto", "manual"), ("manual", "auto")])
+async def test_a_start_with_no_kind_takes_the_projects_last_pick_over_the_mode_for_new_work_items(
+    api, body, factory_home, add_factory_project, work_settings_store, setting, pick,
+):
+    """A work item started with no kind of work starts in the person's mode for new work items until the project's
+    Start box keeps a pick, and from then on in that pick. Another project with no pick still starts in the
+    setting."""
+    other = add_factory_project(name="beta")
+    async with api as client:
+        await put_work_settings(client, new_work_item_mode=setting)
+        before = await _start(client, body, work_kind=None, mode=None)
+        await _start(client, body, work_kind=None, mode=pick)
+        after = await _start(client, body, work_kind=None, mode=None)
+        shown = [await _starts_in(client, body, project_id=project, work_kind=None)
+                 for project in (body["project_id"], other)]
+    assert [_mode(factory_home, item["id"]) for item in (before, after)] == [setting, pick]
+    assert [_proposal(factory_home, item["proposal_ask_id"]).go_pick["permission_mode"] for item in (before, after)] \
+        == [PERMISSION_MODES[setting], PERMISSION_MODES[pick]]
+    assert shown == [pick, setting]
+
+
+async def test_a_start_whose_shown_mode_is_not_the_projects_mode_refuses_and_creates_nothing(api, body, factory_home):
+    """A Start box that read the project's mode before another box's pick landed shows a mode its work item would
+    not start in. Its Start with no pick refuses with the mode the work item would start in and writes nothing, so
+    the box shows that mode before the person starts."""
+    async with api as client:
+        await _start(client, body, work_kind="small_fix", mode="auto")
+        before = (_work_item_rows(factory_home), _asks(factory_home), _remembered(factory_home, body["project_id"]))
+        refused = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START,
+                                    json=_request(body, work_kind="small_fix", mode=None, shown_mode="manual"))
+    assert (refused.status_code, refused.json()) == (409, {"reason": START_MODE_CHANGED, "mode": "auto"})
+    assert (_work_item_rows(factory_home), _asks(factory_home), _remembered(factory_home, body["project_id"])) == before
+
+
+#: Each row: the kind, whose shipped row starts Small fix in Manual and Docs in Auto, the Mode pill's pick or None,
+#: the mode the pill showed or None, and the mode the work item starts in.
+SHOWN_MODE_STARTS = [
+    ("the shown mode is the kind's own Manual", "small_fix", None, "manual", "manual"),
+    ("the shown mode is the kind's own Auto", "docs", None, "auto", "auto"),
+    ("no shown mode starts in the kind's mode", "docs", None, None, "auto"),
+    ("a pick starts in the pick, whatever mode it names as shown", "small_fix", "auto", "manual", "auto"),
+]
+
+
+@pytest.mark.parametrize(("case", "work_kind", "mode", "shown_mode", "starts_in"), SHOWN_MODE_STARTS,
+                         ids=[row[0] for row in SHOWN_MODE_STARTS])
+async def test_a_start_whose_shown_mode_matches_or_that_sends_a_pick_starts(
+    api, body, factory_home, case, work_kind, mode, shown_mode, starts_in,
+):
+    shown = {} if shown_mode is None else {"shown_mode": shown_mode}
+    async with api as client:
+        receipt = await _start(client, body, work_kind=work_kind, mode=mode, **shown)
+    assert _mode(factory_home, receipt["id"]) == starts_in
+    assert _proposal(factory_home, receipt["proposal_ask_id"]).go_pick["permission_mode"] == PERMISSION_MODES[starts_in]
+    # The project keeps only a pick, never the mode the pill showed.
+    assert _remembered(factory_home, body["project_id"]) == mode
+
+
+def _remembered(home, project_id: str) -> str | None:
+    with read_transaction(db_uri=home.db_uri) as db:
+        return remembered_mode(session=db, project_id=UUID(project_id))

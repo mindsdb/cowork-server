@@ -156,7 +156,9 @@ class SavedPrompt(WorkItemFields):
 #: A to-do is the person's own note of work: a Draft no agent works on until Start makes it a work item.
 ItemType = Literal["work_item", "todo"]
 #: A work item's mode: Manual waits on the person for every ask, and Auto answers what it may
-#: (``cowork.factory.auto_mode``).
+#: (``cowork.factory.auto_mode``). It also sets the permission mode each Claude Code agent of the work item starts
+#: in: Manual starts it in Claude Code's ``default`` mode, and Auto in its ``auto`` mode on a model that runs it
+#: (``first_start.claude_permission``).
 WorkItemMode = Literal["manual", "auto"]
 
 
@@ -392,7 +394,10 @@ class WorkItemPatch(WorkItemFields):
     priority: Priority | None = None
     due: CalendarDate | None = None
     #: The switch on the work item's page: Manual or Auto from the agent's next ask on. Auto answers only an ask
-    #: that opens after the switch (``cowork.factory.auto_mode``).
+    #: that opens after the switch (``cowork.factory.auto_mode``). Each later Claude Code agent starts in the
+    #: permission mode the new mode sets at its go (``first_start.claude_permission``). A running one that started in
+    #: auto mode goes on in ``default`` at its plan's approval once the work item is in Manual
+    #: (``claude_permission_asks.go_mode``).
     mode: WorkItemMode | None = None
 
     @field_validator("title", "repositories", "priority", "mode", mode="before")

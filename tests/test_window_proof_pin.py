@@ -294,7 +294,10 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/work-items/{work_item_id}/next-agent", ("POST",)): (
         "open the person's Start for the next agent or the current one again, settling an ended agent's card"
     ),
-    ("/api/v1/factory/work-items", ("POST",)): "create a work item, set its mode, Auto included, and authorize its first agent",
+    ("/api/v1/factory/work-items", ("POST",)): (
+        "create a work item, set its mode, Auto included, keep that pick for the project's next work items, and"
+        " authorize its first agent, which Auto starts in Claude Code's auto mode"
+    ),
     ("/api/v1/factory/work-items/{work_item_id}/done", ("POST",)): (
         "close the person's work item, withdraw its held asks and discard its approved local work"
     ),
@@ -315,7 +318,8 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/coordinator/lifecycle", ("POST",)): "approve or dismiss a coordinator replacement on the person's behalf",
     ("/api/v1/factory/work-items/{work_item_id}", ("PATCH",)): (
         "edit the person's work item, change which repositories and base branches its agents use, and switch it to"
-        " Auto, so Auto answers its agents' asks and starts its next agents with no click"
+        " Auto, so Auto answers its agents' asks, starts its next agents with no click and starts its Claude Code"
+        " agents in Claude Code's auto mode"
     ),
     ("/api/v1/factory/work-items/todos", ("POST",)): (
         "write a to-do and its note as the person, so plant text that a later Start hands an agent as the person's own"
@@ -386,9 +390,6 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/factory/work-settings", ("PUT",)): (
         "turn on Auto for the person's new work items, or decide whether each agent's suggested picks open its asks"
-    ),
-    ("/api/v1/factory/claude-ask-first", ("PUT",)): (
-        "start the person's next Claude Code agents on their own permission settings, so their asks skip the Inbox"
     ),
     ("/api/v1/factory/work-items/{work_item_id}/branch-check", ("POST",)): (
         "run Git in the person's repositories, against their remotes, with an environment it chose"

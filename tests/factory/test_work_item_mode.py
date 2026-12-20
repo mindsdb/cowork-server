@@ -129,10 +129,8 @@ async def test_a_start_never_changes_the_work_items_mode(api, body, factory_home
     # the pick below switches between.
     _remove_kind_row(factory_home, "general")
     async with api as client:
-        receipt = await _post_start(client, body, "general")
+        receipt = await _post_start(client, {**body, "mode": mode}, "general")
         item_id = receipt["id"]
-        if mode == "auto":
-            await _set_mode(client, item_id, "auto")
         before = _mode_changes(factory_home, item_id)
         first = str(uuid4())
         assert (await check(client, session_id=first, ask_id=receipt["proposal_ask_id"])).status_code == 200

@@ -1693,10 +1693,9 @@ async def test_a_read_of_the_users_own_linear_or_github_mcp_server_asks_in_manua
     is refused, and the person's click answers it."""
     async with api as client:
         created = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START,
-                                    json={**body, "work_kind": "general", "pick": MINDSHUB})
+                                    json={**body, "work_kind": "general", "pick": MINDSHUB, "mode": mode})
         assert created.status_code == 201, created.text
         item_id = created.json()["id"]
-        await _set_mode(client, item_id, mode)
         _, hooks, common = await _claude_agent_with_hooks(
             client, factory_home, ask_id=created.json()["proposal_ask_id"], flow_agent="start_work",
         )
@@ -1818,11 +1817,12 @@ async def test_auto_signs_off_the_work_of_the_work_items_current_agent_and_logs_
             assert _log(factory_home, item_id) == []
 
 
-@pytest.mark.parametrize(("by_auto", "launches"), [(True, False), (False, True)], ids=["Auto's go", "the person's click"])
-async def test_only_autos_go_stops_once_the_work_item_is_back_in_manual(api, body, factory_home, by_auto, launches):
+@pytest.mark.parametrize("by_auto", [True, False], ids=["Auto's go", "the person's click"])
+async def test_a_go_recorded_in_auto_stops_once_the_work_item_is_back_in_manual(api, body, factory_home, by_auto):
     """A go recorded while the work item was in Auto, and the switch back to Manual before the go launches. Auto's
-    go no longer stands, so its ask opens again for the person's own Start, and the write that opens it adds to
-    Auto's log that the agent did not start. A go the person clicked launches and writes no line."""
+    go does not stand, so its ask opens again for the person's own Start, and the write that opens it adds to
+    Auto's log that the agent did not start. A go the person clicked opens its card again too, since the permission
+    mode it recorded differs from the one Manual gives, and writes no line."""
     async with api as client:
         item_id, ask_id = await _auto_next_ask(client, body, factory_home)
         card = _card(factory_home, ask_id)
@@ -1830,11 +1830,13 @@ async def test_only_autos_go_stops_once_the_work_item_is_back_in_manual(api, bod
         assert (await _answer(client, card, "start", pick=_opened_on(card), **marked)).status_code == 200
         await _set_mode(client, item_id, "manual")
         checked = await check(client, session_id=str(uuid4()), ask_id=ask_id, expected_opened_seq=card.opened_seq)
-        if launches:
-            assert checked.status_code == 200, checked.text
-            assert _log(factory_home, item_id) == []
-            return
         assert (checked.status_code, checked.json()) == (409, {"detail": "go_changed"})
+        if not by_auto:
+            assert _log(factory_home, item_id) == []
+            reopened = _card(factory_home, ask_id)
+            assert reopened.opened_seq > card.opened_seq
+            assert reopened.launch_failure_reason == "work_item_mode_changed"
+            return
         logged = ["Answer did not start, because the work item went back to Manual.", STARTED_ANSWER]
         assert (_log(factory_home, item_id), _log_pending(factory_home, item_id)) == (logged, False)
         again = _card(factory_home, ask_id)
