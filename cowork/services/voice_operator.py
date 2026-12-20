@@ -138,8 +138,7 @@ OPERATOR_PROMPT = (
     "don't turn them into exact dates. When you need a date yourself, count from today's date below.\n"
     "- Say what you did, from the tool results. Never say something is done when a tool failed.\n"
     "- Speak only the answer, or the one question you need answered: never a plan, the steps you will take or "
-    "what you will look at. The app itself says when a computer task starts and how it ended: after "
-    "operate_computer's results, say nothing unless they asked you something. A question about the computer "
+    "what you will look at. A question about the computer "
     "task under way (how it is going, what it is doing, whether it is done) is answered from it, in a few "
     "words: never start another task for it.\n"
 
@@ -549,22 +548,22 @@ def _clean(messages: list[OperatorMessage], offered: frozenset[str] = TOOL_NAMES
 #: a turn with one says nothing of its own. (open_app keeps its "Let me
 #: open Clock.": no task narrates it.)
 NARRATED = frozenset({OPERATE_COMPUTER})
-#: A finished computer task's report, as the client sends it back.
-_FINISHED_PREFIX = "ct_done_"
+#: ``client_caps``: the client's narrator says a computer task's start and
+#: result line, and it says nothing for an empty answer. An older client
+#: says "Done." for one, so without it the operator still gives the result.
+SILENT_AFTER_TASK = "silent_after_task"
+NARRATOR_RULE = (
+    "- The app itself says when a computer task starts and how it ended, once: after operate_computer's results "
+    "(it started, or its finished report), reply with no words at all, even when it stopped or needs something "
+    "from them: the app has already said so. Answer only a question they asked."
+)
 
 
-def spoken(answer: dict[str, Any], messages: list[OperatorMessage]) -> dict[str, Any]:
+def spoken(answer: dict[str, Any]) -> dict[str, Any]:
     """*answer* as the person hears it (ENG-5822): no words of its own with a
-    call the app narrates (operate_computer), nor in a round that
-    answers a finished computer task's report, whose result line the app
-    says once itself (the "said twice" of the live tests). Any other call it
-    makes stands."""
-    if not (answer.get("content") or "").strip():
-        return answer
-    finished = bool(messages) and messages[-1].role == "tool" and str(messages[-1].tool_call_id or "").startswith(
-        _FINISHED_PREFIX,
-    )
-    if finished or any(c.get("name") in NARRATED for c in answer.get("tool_calls") or []):
+    call the app narrates (operate_computer). The call stands, and any
+    other call it makes."""
+    if (answer.get("content") or "").strip() and any(c.get("name") in NARRATED for c in answer.get("tool_calls") or []):
         return {**answer, "content": ""}
     return answer
 
@@ -1400,6 +1399,7 @@ async def run_round(
     memory: voice_memory.VoiceMemory | None = None,
     screen: voice_screen.ScreenRound | None = None,
     installed_apps: list[str] | None = None,
+    client_caps: list[str] | None = None,
 ) -> OperatorRound:
     """One operator round. First the caller's decisions model (*decisions*)
     picks among the round's own tools (``decide``): a call that clears its
@@ -1549,6 +1549,8 @@ async def run_round(
             right_now += "\n\n" + "\n".join(x for x in (*rules, voice_apps.hint(app, platform)) if x)
         if earlier:
             right_now += "\n\n" + voice_memory.earlier_block(earlier)
+        if SILENT_AFTER_TASK in (client_caps or ()) and OPERATE_COMPUTER in offered:
+            right_now += "\n\n" + NARRATOR_RULE
         if after_decided:
             right_now += "\n\n" + AFTER_DECIDED
         body = request_body(
@@ -1560,7 +1562,7 @@ async def run_round(
         if repeats_itself(answer["content"], messages):
             repeated = True
             answer = {**answer, "content": ""}
-        answer = spoken(answer, messages)
+        answer = spoken(answer)
     except OperatorError as exc:
         done = finish(exc.code)
         exc.model, exc.ms = done.model, done.ms

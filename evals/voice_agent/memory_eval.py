@@ -222,8 +222,9 @@ async def speech_set(env_file: str) -> dict:
         for case in _rows("speech.jsonl"):
             messages = [voice_operator.OperatorMessage.model_validate(m) for m in case["messages"]]
             right_now = "\n".join(
+                # As a client that sends client_caps ["silent_after_task"].
                 [voice_apps.installed_block(case["installed"]), voice_operator.APPS_RULE,
-                 voice_operator.read_first_rule()]
+                 voice_operator.read_first_rule(), voice_operator.NARRATOR_RULE]
             )
             body = voice_operator.request_body(
                 messages, "On screen: Home.", capabilities=case["capabilities"], task_state=case.get("task_state"),
@@ -240,7 +241,7 @@ async def speech_set(env_file: str) -> dict:
             calls = [{"name": c["function"]["name"]} for c in message.get("tool_calls") or []]
             # As a round does: the repeat guard, then what the app narrates itself.
             kept = "" if voice_operator.repeats_itself(raw, messages) else raw
-            said = voice_operator.spoken({"content": kept, "tool_calls": calls}, messages)["content"]
+            said = voice_operator.spoken({"content": kept, "tool_calls": calls})["content"]
             words, sentences = len(said.split()), _sentences(said) if said else 0
             plan = bool(PLAN_WORDS.search(said))
             expect = case["expect"]

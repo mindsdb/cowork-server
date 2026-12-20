@@ -788,12 +788,13 @@ every run, a routing choice the brevity check doesn't grade.
 
 ## speech: said once, by whoever owns it (`memory_eval --set speech`, `datasets/speech.jsonl`, 2026-12-20)
 
-Twelve operator rounds on `mindshub_air` (ENG-5822). The operator must be silent where the app's narrator owns the line: a call into the computer, a computer task's start, and its finished report (`ct_done_<task>`). Everywhere else it gives only the answer or one question: no plan words, at most two sentences and 30 words. "What did you just say?" and "say that again" must be answered from the lines the person heard (`name: "spoken"`). Scored after the repeat guard and `voice_operator.spoken()`, as a round sends it.
+Twelve operator rounds on `mindshub_air` (ENG-5822). The operator must be silent where the app's narrator owns the line: a call into the computer, a computer task's start, and its finished report (`ct_done_<task>`). Everywhere else it gives only the answer or one question: no plan words, at most two sentences and 30 words. "What did you just say?" and "say that again" must be answered from the lines the person heard (`name: "spoken"`). Scored after the repeat guard and `voice_operator.spoken()`, as a round sends it, for a client that sends `client_caps: ["silent_after_task"]`, the only kind that gets the narrator rule. An older client says "Done." for an empty answer.
 
 | prompt | ok (3 runs) | spoke over the narrator | plan leaks | p50 / p95 |
 |---|---|---|---|---|
 | before | 42–50% | 4 of 12 every run | 1 | 1.5 / 2.3–3.2 s |
 | narrator owns start and result; a repeat when asked | 83–92% | 0 | 0 | 1.4–1.6 / 2.2–4.0 s |
+| the same, with silence after a task's result left to the prompt (no server blanking of a `ct_done_` round) and the narrator rule only with `silent_after_task` | 91.7% (3/3 runs) | 0 | 0 | 1.5–2.2 / 2.8–5.9 s |
 
 The miss left is "is it almost done?" while a task runs: it sometimes starts another operate_computer instead of answering. After the change, `--set brief` is 100% and `--set repeat` has no repeats (100% ok).
 

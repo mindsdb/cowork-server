@@ -2066,13 +2066,29 @@ async def test_switch_to_an_app_that_only_runs_opens_it(inference, decisions_mod
 # ── what is said: once, by whoever owns it (ENG-5822) ───────────────────────
 
 
-async def test_a_round_answering_a_finished_task_says_nothing_the_narrator_says(inference, mac, no_server_work):
-    """The app's narrator says a computer task's result once: the operator's own words on that round go."""
+@pytest.mark.parametrize("caps", [[], ["silent_after_task"]])
+async def test_only_a_client_that_says_so_gets_silence_after_a_tasks_result(inference, decisions_model, mac, no_server_work, caps):
+    """The narrator rule ("say nothing after operate_computer's results") goes
+    only to a client sending client_caps ["silent_after_task"]: an older one
+    says "Done." for an empty answer, so it still gets the result line."""
     inference.answer = httpx.Response(200, json={"choices": [{"message": {"content": "Your Zoom call has started."}}]})
     history = [{"role": "user", "content": "Start a Zoom call with Alejandro"},
                *_finished_call("t1", "start a call with Alejandro", "Zoom", "done", "The call started.")]
-    answered = await _operate({"messages": history, "snapshot": HOME, "capabilities": ["open_app"]})
-    assert answered.status_code == 200 and answered.json()["content"] == ""
+    answered = await _operate({"messages": history, "snapshot": HOME, "capabilities": ["open_app"], "client_caps": caps})
+    assert answered.status_code == 200
+    # The server never blanks a final answer: it is the prompt's to stay silent.
+    assert answered.json()["content"] == "Your Zoom call has started."
+    prompt = _system(inference.seen[-1])
+    assert (operator.NARRATOR_RULE in prompt) == bool(caps)
+    assert "say nothing unless they asked you something" not in operator.OPERATOR_PROMPT
+
+
+async def test_unknown_client_caps_are_ignored_and_bounded(inference, no_server_work):
+    inference.answer = httpx.Response(200, json={"choices": [{"message": {"content": "Hi."}}]})
+    ok = await _operate({"messages": [{"role": "user", "content": "hi"}], "snapshot": HOME, "client_caps": ["future_thing"]})
+    assert ok.status_code == 200 and operator.NARRATOR_RULE not in _system(inference.seen[-1])
+    too_long = await _operate({"messages": [{"role": "user", "content": "hi"}], "snapshot": HOME, "client_caps": ["x" * 41]})
+    assert too_long.status_code == 422
 
 
 async def test_a_computer_task_call_carries_no_words_but_a_follow_up_call_stands(inference, decisions_model, mac, no_server_work):
@@ -2082,7 +2098,7 @@ async def test_a_computer_task_call_carries_no_words_but_a_follow_up_call_stands
     body = (await _ask(TERMINAL_FORM, capabilities=["open_app"])).json()
     assert body["content"] == "" and [c["name"] for c in body["tool_calls"]] == ["operate_computer"]
     # open_app keeps its words: no task narrates it.
-    assert operator.spoken({"content": "Opening Clock.", "tool_calls": [{"name": "open_app"}]}, []) == {
+    assert operator.spoken({"content": "Opening Clock.", "tool_calls": [{"name": "open_app"}]}) == {
         "content": "Opening Clock.", "tool_calls": [{"name": "open_app"}],
     }
 

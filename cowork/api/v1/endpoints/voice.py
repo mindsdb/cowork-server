@@ -149,6 +149,12 @@ class VoiceOperateRequest(BaseModel):
     # opens any of them, running or not, and the server picks the one a
     # request is for ("set an alarm" -> Clock).
     installed_apps: list[str] = Field(default_factory=list, max_length=voice_apps.MAX_INSTALLED * 2)
+    # What the client can do with an answer (ENG-5822): "silent_after_task"
+    # when its narrator says a computer task's start and result and an empty
+    # answer is silence. An older client says "Done." for one, so without it
+    # the operator still says the result. Names this server doesn't know are
+    # ignored.
+    client_caps: list[Annotated[str, Field(max_length=40)]] = Field(default_factory=list, max_length=16)
 
     @field_validator("task_state")
     @classmethod
@@ -297,6 +303,7 @@ async def voice_operate(
             ),
             screen=_screen_round(scope, body),
             installed_apps=voice_apps.clean_installed(body.installed_apps),
+            client_caps=body.client_caps,
         )
     except voice_operator.OperatorError as exc:
         raise HTTPException(
