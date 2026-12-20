@@ -1867,6 +1867,7 @@ def test_the_read_first_rule_names_the_platforms_own_apps(platform, terminal, br
     assert f"look at {terminal}, then fill the form in {browser}" in rule
     assert "Never drop the act" in rule and "with no read_first" in rule
     assert "never answer it with words alone, even when you can see what to read" in rule
+    assert "Never ask them to bring up or show the app to read: read_first brings it to the front itself" in rule
 
 
 async def test_the_llm_round_gets_the_read_first_rule_with_operate_computer(inference, decisions_model, mac, no_server_work):

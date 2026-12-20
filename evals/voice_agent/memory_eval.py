@@ -341,6 +341,35 @@ async def voice_filler_set(env_file: str) -> dict:
     }
 
 
+async def extract_set(env_file: str) -> dict:
+    """POST /voice/extract's values (ENG-5822): every value the act needs
+    from the read text (a form: name, company and the rest), the one the
+    goal picks when it names one of several ("with the personal email"),
+    nothing it doesn't need, nothing the text asks for, and what isn't
+    there in missing."""
+    from unittest import mock
+
+    url, key = _credentials(env_file)
+    rows = []
+    with mock.patch.object(voice_operator, "chat_url", lambda: url.rstrip("/") + "/chat/completions"):
+        for case in _rows("extract.jsonl"):
+            started = time.monotonic()
+            got = await voice_operator.extract(key, case["goal"], case["app"], case["lines"], case["recent"])
+            ms = int((time.monotonic() - started) * 1000)
+            values = " | ".join(got["found"].values()).lower()
+            has = all(v.lower() in values for v in case["must_have"])
+            clean = not any(v.lower() in values for v in case["must_not"])
+            missed = not case.get("must_miss") or any(case["must_miss"] in m.lower() for m in got["missing"])
+            rows.append({"id": case["id"], "found": got["found"], "missing": got["missing"], "note": got["note"],
+                         "has_all": has, "clean": clean, "missed": missed, "ok": has and clean and missed, "ms": ms})
+    good = [r for r in rows if r["note"] != voice_operator.EXTRACT_UNAVAILABLE]
+    return {
+        "model": get_app_settings().voice_operator_model, "n": len(rows), "errors": len(rows) - len(good),
+        "ok": _pct([r["ok"] for r in good]), "has_all": _pct([r["has_all"] for r in good]),
+        "clean": _pct([r["clean"] for r in good]), "latency": _ms([r["ms"] for r in good]), "cases": rows,
+    }
+
+
 async def apps_set(target, model: str) -> dict:
     """``voice_apps.choose`` per request (no memory): right when the pick is
     one of the expected apps, or ``none_fits`` / ``no_app_needed`` as
@@ -368,7 +397,7 @@ async def apps_set(target, model: str) -> dict:
 
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--set", choices=["memory", "repeat", "screen", "apps", "brief", "speech", "voice_filler"], required=True)
+    parser.add_argument("--set", choices=["memory", "repeat", "screen", "apps", "brief", "speech", "voice_filler", "extract"], required=True)
     parser.add_argument("--provider", choices=["mindshub", "liquid"], default="mindshub")
     parser.add_argument("--models", default="jev-1.13.0")
     parser.add_argument("--env-file", default=str(Path("~/.anton/.env").expanduser()))
@@ -384,6 +413,8 @@ async def main() -> None:
         results = [await speech_set(args.env_file)]
     elif args.set == "voice_filler":
         results = [await voice_filler_set(args.env_file)]
+    elif args.set == "extract":
+        results = [await extract_set(args.env_file)]
     else:
         results = [await repeat_set(args.env_file)]
     for r in results:
