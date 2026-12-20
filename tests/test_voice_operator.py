@@ -1014,6 +1014,7 @@ def test_the_desktop_tools_as_the_model_sees_them():
     operate = by_name["operate_computer"]["description"]
     assert "confirmed" not in operate and "Ask the person to confirm" not in operate
     assert "Don't ask before calling it: the app asks the person once, at the risky click." in operate
+    assert "moves between the person's desktops" in operate
 
 
 @pytest.mark.parametrize(("capabilities", "desktop"), [
@@ -2038,6 +2039,27 @@ async def test_the_apps_running_now_are_in_the_screen_and_the_decision(inference
     assert "Open apps (running now, front first): Safari, Slack, Terminal, Spotify" in lines
     [asked] = [q for q in decisions_model.seen if "__tool" in q["questions"]]
     assert asked["state"]["apps open on their computer, front first"] == RUNNING
+
+
+DESKTOPS = [
+    {"desktop": "Desktop 1", "current": True, "windows": [{"app": "Safari", "title": "Docs"}]},
+    {"desktop": "Desktop 2", "current": False, "windows": [{"app": "Terminal", "title": "build — zsh"}, {"app": "Slack", "title": ""}]},
+    {"desktop": "Terminal, full screen", "windows": []},
+]
+
+
+async def test_every_desktop_and_its_windows_are_in_the_screen(inference, mac, no_server_work):
+    """ENG-5822 owner retest: "not capable at looking across desktops": the client's ``desktops``
+    say what is on each, so "Terminal is on Desktop 2"; a bad entry is dropped, one desktop says nothing."""
+    await _ask("Where is my terminal?", screen={**SCREEN, "desktops": [*DESKTOPS, "bad", {"desktop": ""}]})
+    [line] = [x for x in _computer_screen(_system(inference.seen[-1])) if x.startswith("Desktops")]
+    assert line == (
+        "Desktops (operate_computer switches to one, reads a window on one, or checks them all): "
+        "Desktop 1 (they are on it): Safari — \"Docs\"; Desktop 2: Terminal — \"build — zsh\", Slack; "
+        "Terminal, full screen: nothing open"
+    )
+    await _ask("Where is my terminal?", screen={**SCREEN, "desktops": DESKTOPS[:1]})
+    assert not [x for x in _computer_screen(_system(inference.seen[-1])) if x.startswith("Desktops")]
 
 
 async def test_running_is_clipped_and_a_bad_entry_dropped(inference, mac, no_server_work):

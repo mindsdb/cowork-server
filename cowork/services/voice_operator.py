@@ -337,7 +337,9 @@ DESKTOP_TOOLS.append(_tool(
     "to type. When the person names another app to take information from first (\"look at the terminal, then "
     "fill the form in my browser\", \"using what's in Notes, write the email\"), that app goes in read_first "
     "and the goal and app are the act itself, so neither part is lost. Returns one line: what was done, or where "
-    "it stopped and why. Don't ask before calling it: the app asks the person once, at the risky click.",
+    "it stopped and why. Don't ask before calling it: the app asks the person once, at the risky click. It "
+    "also moves between the person's desktops (\"go to my other desktop\", \"desktop 2\") and checks them all "
+    "(\"scan my desktops\"), and reads or brings up a window on another desktop: never say it can't.",
     {
         "goal": {"type": "string", "description": (
             "What to achieve in the app it acts in, in words: the act, not the reading (\"fill the signup form in "
