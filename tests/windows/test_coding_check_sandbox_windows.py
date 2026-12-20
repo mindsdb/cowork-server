@@ -13,6 +13,7 @@ import pytest
 from cowork.coding import check_sandbox
 from cowork.coding.check_sandbox import CheckPolicy, check_environment, run_sandboxed
 from cowork.coding.contracts import PermissionMode
+from cowork.coding.workspace import WorkspaceManager
 
 
 def repository(path: Path) -> Path:
@@ -97,3 +98,35 @@ def test_windows_hook_uses_git_interpreter_dispatch(tmp_path: Path, monkeypatch:
     env = {**os.environ, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.hooksPath", "GIT_CONFIG_VALUE_0": os.devnull}
     subprocess.run(argv, cwd=repo, env=env, check=True)
     assert message.read_text() == "checked"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows access lists")
+def test_handoff_index_folder_keeps_its_parents_access(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The sandbox account reads the private index, so its folder must inherit
+    # access. This run has no filters, so Git stays outside the sandbox.
+    empty = tmp_path / "gitconfig"
+    empty.write_text("", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty))
+    repo = repository(tmp_path / "repo")
+    manager = WorkspaceManager(tmp_path / "coding")
+    prepared = manager.prepare("session-index-access", str(repo))
+    (prepared.workspace_path / "README.md").write_text("from task\n", encoding="utf-8")
+    access_lists: list[str] = []
+    run = manager.git.run
+
+    def record(cwd: Path, *args: str, **options):
+        index = (options.get("environment") or {}).get("GIT_INDEX_FILE")
+        if args[:1] == ("diff",) and index:
+            listed = subprocess.run(["icacls", str(Path(index).parent)], check=True, capture_output=True, text=True)
+            access_lists.append(listed.stdout)
+        return run(cwd, *args, **options)
+
+    monkeypatch.setattr(manager.git, "run", record)
+
+    manager.apply_to_source("session-index-access", str(repo), str(prepared.workspace_path), prepared.base_revision)
+
+    assert (repo / "README.md").read_text(encoding="utf-8") == "from task\n"
+    assert len(access_lists) == 1
+    # icacls marks an inherited entry with (I).
+    assert "(I)" in access_lists[0]
