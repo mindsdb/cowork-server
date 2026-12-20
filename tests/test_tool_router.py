@@ -564,9 +564,8 @@ async def test_decide_answers_switch_to_with_the_app_and_whether_it_is_back(jev)
     ("voice_step", {"objective": "o", "controls": ["c1: a", "c1: b"]}),
     ("voice_step", {"objective": "o", "controls": [f"c{i}: b" for i in range(26)]}),
     ("voice_step", {"objective": "o", "controls": ["c1: " + "x" * 1001]}),
-    ("voice_step", {"objective": "o", "inputs": ["a b"]}),
-    ("voice_step", {"objective": "o", "inputs": ["a", "a"]}),
-    ("voice_step", {"objective": "o", "inputs": [f"i{i}" for i in range(9)]}),
+    ("voice_step", {"objective": "o", "inputs": "a"}),
+    ("voice_step", {"objective": "o", "inputs": [1]}),
     ("voice_step", {"objective": "o", "last_steps": ["s"] * 10}),
     ("voice_intent", {"utterance": ""}),
     ("voice_intent", {"utterance": "hi", "task": {"not": "text"}}),
@@ -575,6 +574,17 @@ async def test_decide_answers_switch_to_with_the_app_and_whether_it_is_back(jev)
 def test_a_state_that_isnt_its_purposes_shape_is_refused(purpose, state):
     with pytest.raises(tool_router.ToolSchemaError):
         voice_tools.tools_for(purpose, state)
+
+
+def test_a_bad_input_name_is_left_out_never_the_whole_step(caplog):
+    """A name with a space or a dot, twice, or past MAX_INPUTS: that input is left out and logged."""
+    sent = ["terminal session", "log.file", "contact", "contact", "x" * 41, *[f"i{i}" for i in range(9)]]
+    assert voice_tools.step_inputs(sent) == ["contact", *[f"i{i}" for i in range(7)]]
+    assert "voice_step_bad_inputs" in [getattr(r, "event", "") for r in caplog.records]
+    tools = voice_tools.tools_for("voice_step", _step_state(inputs=["terminal session", "contact"]))
+    assert tools == voice_tools.step_tools(CONTROLS, ["contact"])
+    shown = voice_tools.model_state("voice_step", _step_state(inputs=["log.file"]))
+    assert shown["text the app can type, by name (the text itself is never shown)"] == []
 
 
 # ── POST /api/v1/decide ──────────────────────────────────────────────────

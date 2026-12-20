@@ -16,12 +16,15 @@ The eval (evals/voice_agent) builds the same states and asks the same way.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Any
 
 from cowork.services import computer_platform
 from cowork.services.computer_platform import DARWIN, WIN32
 from cowork.services.tool_router import NO_TOOL, ToolSchemaError
+
+logger = logging.getLogger(__name__)
 
 VOICE_INTENT = "voice_intent"
 VOICE_STEP = "voice_step"
@@ -397,6 +400,23 @@ _CONTROL = re.compile(r"^(c[0-9]{1,6}): (.+)$", re.DOTALL)
 MAX_CANDIDATE_FIELD_CHARS = 200
 #: An input's name, as the client's TaskState keeps them.
 _INPUT_NAME = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+
+
+def step_inputs(value: Any) -> list[str]:
+    """A step state's ``inputs``: its distinct valid names, at most MAX_INPUTS.
+    A name the client shouldn't have sent (a space, a dot, twice) is left out
+    and logged, so one bad name never refuses the whole step: that input just
+    can't be typed. Raises ToolSchemaError when it isn't a list of strings."""
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ToolSchemaError("state.inputs is a list of names")
+    kept = list(dict.fromkeys(name for name in value if _INPUT_NAME.match(name)))[:MAX_INPUTS]
+    if len(kept) != len(value):
+        logger.warning(
+            "voice step: input names left out", extra={"event": "voice_step_bad_inputs", "sent": len(value), "kept": len(kept)},
+        )
+    return kept
 
 
 def step_tools(
@@ -863,7 +883,7 @@ def observe_step_state(state: dict) -> tuple[dict, dict]:
         raise ToolSchemaError("state.observe is the helper's /observe answer")
     if not isinstance(state.get("objective"), str) or not state["objective"].strip():
         raise ToolSchemaError("state.objective is the task's objective")
-    inputs = _strings(state.get("inputs"), "inputs", most=MAX_INPUTS, longest=40)
+    inputs = step_inputs(state.get("inputs"))
     steps = _strings(state.get("last_steps"), "last_steps", most=MAX_STEP_LINES, longest=MAX_STEP_LINE_CHARS)
     built = step_state_from_observe(
         objective=state["objective"], observe=observe, inputs=inputs, steps=steps, tabs=clean_tabs(state.get("tabs")),
@@ -902,9 +922,7 @@ def _step_controls(state: dict) -> tuple[list[tuple[str, str]], list[str]]:
         controls.append((match.group(1), match.group(2)))
     if len({cid for cid, _ in controls}) != len(controls):
         raise ToolSchemaError("state.controls has an id twice")
-    inputs = _strings(state.get("inputs"), "inputs", most=MAX_INPUTS, longest=40)
-    if not all(_INPUT_NAME.match(name) for name in inputs) or len(set(inputs)) != len(inputs):
-        raise ToolSchemaError("state.inputs are distinct names: letters, digits, _ or -")
+    inputs = step_inputs(state.get("inputs"))
     _strings(state.get("last_steps"), "last_steps", most=MAX_STEP_LINES, longest=MAX_STEP_LINE_CHARS)
     return controls, inputs
 
@@ -1018,7 +1036,7 @@ def model_state(purpose: str, state: dict) -> dict:
         "objective": state.get("objective", ""),
         "screen": where,
         "controls on screen": state.get("controls") or [],
-        "text the app can type, by name (the text itself is never shown)": state.get("inputs") or [],
+        "text the app can type, by name (the text itself is never shown)": step_inputs(state.get("inputs")),
         "steps so far, oldest first": state.get("last_steps") or ["none yet"],
         **({"the browser's open tabs": [tab_line(t) for t in clean_tabs(state["tabs"])]} if state.get("tabs") else {}),
         **({f"other {state.get('app') or 'app'} windows (not on screen)": "; ".join(windows)}
