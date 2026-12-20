@@ -114,7 +114,8 @@ async def test_one_click_records_the_source_and_launches_once(api, body, factory
                 f"{SKILLS_LINE[kind]}. Then {task}{APPROVAL_LINE[kind]}")
         assert [skill["name"] for skill in launch.json()["plugin_skills"]] == skills
         assert launch.json()["start_line"] == line
-        assert launch.json()["permission_mode"] is None
+        # A work item in Manual starts its Claude Code agent in Claude Code's default permission mode.
+        assert launch.json()["permission_mode"] == "default"
         repeated = await check(client, session_id=str(uuid4()), ask_id=receipt["proposal_ask_id"])
         assert (repeated.status_code, repeated.json()["detail"]) == (409, "go_used")
     item = get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=receipt["id"])
@@ -127,14 +128,21 @@ async def test_one_click_records_the_source_and_launches_once(api, body, factory
     assert record.launch.prefill.model is None and record.launch.launched.model == PICK["model"]
 
 
-@pytest.mark.parametrize(("ask_first", "permission_mode"), [(False, None), (True, "default")])
-async def test_ask_in_the_inbox_starts_claude_code_in_its_default_permission_mode(
-    api, body, factory_home, ask_first, permission_mode,
+@pytest.mark.parametrize(("mode", "sent_ask_first", "ask_first", "permission_mode"), [
+    # The kind's own mode, Manual for a small fix, with the window's Ask in the Inbox off.
+    (None, False, True, "default"),
+    ("manual", False, True, "default"),
+    # Auto with the window's Ask in the Inbox on.
+    ("auto", True, False, "auto"),
+])
+async def test_the_work_items_mode_sets_claude_codes_permission_mode(
+    api, body, factory_home, mode, sent_ask_first, ask_first, permission_mode,
 ):
-    """Ask in the Inbox records Claude Code's ``default`` permission mode, so the launch passes it as the flag.
-    The recorded pick reads back as the window sent it, and a retried click replays."""
-    pick = {**PICK, "ask_first": True} if ask_first else PICK
-    request = {**body, "pick": pick}
+    """A Claude Code agent of a work item starts in the permission mode the work item's mode sets, whatever the
+    window sent as Ask in the Inbox: Manual records Ask in the Inbox and Claude Code's ``default`` mode, and Auto
+    records ``auto``, so the launch passes it as the flag. A retried click replays."""
+    pick = {**PICK, "ask_first": True} if sent_ask_first else PICK
+    request = {**body, "pick": pick, **({"mode": mode} if mode else {})}
     async with api as client:
         posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)
         assert posted.status_code == 201, posted.text
@@ -142,10 +150,12 @@ async def test_ask_in_the_inbox_starts_claude_code_in_its_default_permission_mod
         assert receipt_of(replay.json()) == receipt_of(posted.json())
         receipt = posted.json()
         stage = (await client.get(f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}/first-start", headers=START)).json()
-        assert (stage["state"], stage["pick"]) == ("approved", {**pick, "harness": "claude_code"})
+        assert (stage["state"], stage["pick"]) == (
+            "approved", {**PICK, "harness": "claude_code", **({"ask_first": True} if ask_first else {})},
+        )
         launch = await check(client, session_id=str(uuid4()), ask_id=receipt["proposal_ask_id"])
         assert launch.status_code == 200, launch.text
-        assert launch.json()["permission_mode"] == permission_mode
+        assert (launch.json()["permission_mode"], launch.json()["ask_first"]) == (permission_mode, ask_first)
 
 
 @pytest.mark.parametrize("payer", ["mindshub", "own_login"])
@@ -248,7 +258,9 @@ async def test_go_and_launch_keep_the_displayed_opening_separate_from_the_final_
         assert posted.status_code == 201, posted.text
         receipt = posted.json()
         stage = await client.get(f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}/first-start", headers=START)
-        assert (stage.json()["opening"], stage.json()["pick"]) == (opening, {**final, "harness": "claude_code"})
+        # Manual records Ask in the Inbox for a Claude Code agent, and Auto doesn't.
+        asked = {"ask_first": True} if starts_in == "manual" else {}
+        assert (stage.json()["opening"], stage.json()["pick"]) == (opening, {**final, "harness": "claude_code", **asked})
         answered = next(event.data for event in _events(home=factory_home) if event.kind == "ask.answered")
         assert {key: answered[key] for key in opening} == opening
         assert get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=receipt["id"]).mode == starts_in
@@ -556,7 +568,7 @@ async def test_editing_a_draft_kind_requires_a_new_click_and_dispatches_its_agen
         initial = (await client.get(status_path, headers=START)).json()
         assert initial == {
             "work_item_id": created["id"], "ask_id": ask, "work_kind": "small_fix", "flow_agent": "start_work",
-            "opened_seq": 2, "original_opening": True, "state": "approved", "pick": {**PICK, "harness": "claude_code"}, "session_id": None,
+            "opened_seq": 2, "original_opening": True, "state": "approved", "pick": {**PICK, "harness": "claude_code", "ask_first": True}, "session_id": None,
         }
         assert (await client.get(status_path, headers=BEARER)).status_code == 403
         with monkeypatch.context() as account:
@@ -580,7 +592,8 @@ async def test_editing_a_draft_kind_requires_a_new_click_and_dispatches_its_agen
         # The accepting response can go missing. The receipt still identifies the actual click.
         approved = (await client.get(status_path, headers=START)).json()
         assert opening.pop("launch_failure_reason") == "work_kind_changed"
-        assert approved == {**opening, "state": "approved", "pick": {**new_pick, "harness": "claude_code"}}
+        # The PR review row's Manual records Ask in the Inbox for its Claude Code agent.
+        assert approved == {**opening, "state": "approved", "pick": {**new_pick, "harness": "claude_code", "ask_first": True}}
         stale = await check(client, session_id=str(uuid4()), ask_id=ask, expected_opened_seq=initial["opened_seq"])
         assert (stale.status_code, stale.json()["detail"]) == (409, "go_changed")
         late = await client.post(LAUNCH_FAILED_PATH.format(session_id=str(uuid4())), headers=DESKTOP, json={
@@ -627,7 +640,10 @@ async def test_unchanged_reopened_pick_is_recorded_as_the_displayed_prefill(api,
         assert (await client.post(f"/api/v1/factory/asks/{ask}/answer", headers=START, json=answer)).status_code == 200
         approved = (await client.get(status_path, headers=START)).json()
         assert opening.pop("launch_failure_reason") == "spawn_failed"
-        assert approved == {**opening, "state": "approved", "original_opening": False}
+        # The go records Ask in the Inbox, which the work item's Manual sets.
+        assert approved == {
+            **opening, "state": "approved", "original_opening": False, "pick": {**opening["pick"], "ask_first": True},
+        }
         assert (approved["work_kind"], approved["pick"]) == (initial["work_kind"], initial["pick"])
         second = str(uuid4())
         assert (await check(client, session_id=second, ask_id=ask, expected_opened_seq=opening["opened_seq"])).status_code == 200

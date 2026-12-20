@@ -125,9 +125,10 @@ class AskHold(ABC):
     def check(self, *, answer: WindowAnswer) -> None:
         return None
 
-    def grants_worktree_edits(self, *, answer: WindowAnswer) -> bool:
-        """Whether delivering ``answer`` adds the writer's worktree edit rules, which a relaunch of the agent must
-        carry, so the broker records the approval in the answer's transaction."""
+    def records_plan_approval(self, *, answer: WindowAnswer) -> bool:
+        """Whether delivering ``answer`` is an approval of the agent's plan that a relaunch of the agent must carry,
+        so the broker records it on the tab in the answer's transaction: one that adds the writer's worktree edit
+        rules, or one that sends an agent whose go picked auto mode on in another mode."""
         return False
 
     def waiting(self) -> bool:
@@ -1081,8 +1082,9 @@ class AskBroker:
             hold_plan_go_in_transaction(
                 session=session, row=row, restart=validated.body.restart, note=validated.body.note,
             )
-        if hold is not None and row.session_id is not None and hold.grants_worktree_edits(answer=validated.body):
-            # The record a relaunch reads (relaunch.claude_plan_approved), as an approved Codex plan's.
+        if hold is not None and row.session_id is not None and hold.records_plan_approval(answer=validated.body):
+            # The record a relaunch reads (relaunch._claude_plan_approved and the mode it restores the agent in), as
+            # an approved Codex plan's.
             tab = session.get(FactoryHostedTab, row.session_id)
             if tab is not None:
                 tab.approved_plan_seq = row.opened_seq

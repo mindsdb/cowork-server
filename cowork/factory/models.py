@@ -132,6 +132,17 @@ class FactoryProjectSharedContext(FactoryModel, table=True):
     enabled: bool
 
 
+class FactoryProjectMode(FactoryModel, table=True):
+    """The Mode the Start box's Mode pill last picked in the Project, which the Project's next work item starts in
+    (``cowork.factory.project_modes``). A Project with no row never had a pick."""
+
+    __tablename__ = "factory_project_modes"
+
+    project_id: UUID = Field(primary_key=True)
+    #: A ``WorkItemMode``; the revision's check holds the column to its values.
+    mode: str
+
+
 class FactoryLineageCommit(FactoryModel, table=True):
     """One row per start that moved either lineage: the checkout's commit and
     the head each lineage reached. A build that finds a factory revision it
@@ -555,7 +566,9 @@ class FactoryHostedTab(FactoryModel, table=True):
     start_permission_mode: str | None = None
     #: The ``--permission-mode`` the go picked for this agent; NULL keeps the user's own setting.
     permission_pick: str | None = None
-    #: Opening of the hosted Codex writer plan approved in the Inbox.
+    #: Opening of the plan whose approval a relaunch keeps: a hosted Codex writer's plan approved in the Inbox, or a
+    #: Claude Code plan whose approval by the user added the writer's worktree rules or sent an agent whose go picked
+    #: auto mode on in another mode (``claude_permission_asks.PlanWait.records_plan_approval``).
     approved_plan_seq: int | None = None
     #: The Codex home the tab's process runs with, as desktop main resolved it
     #: from the tab's login shell; NULL for Claude Code. The rollout reader

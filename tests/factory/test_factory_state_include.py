@@ -153,7 +153,8 @@ def test_a_dropped_work_item_whose_cleanup_is_pending_stays_in_the_lean_state(
         db.get(FactoryWorkItemRow, kept).state = "in_progress"
     target = CleanupTarget(resource_id="remote", repo="example/repository", branch="fix", paths=["scratch.txt"],
                            unpushed=False, tip="head", fingerprint="first")
-    monkeypatch.setattr(lifecycle, "inspect_item", lambda **_: CleanupInventory(targets=[target]))
+    monkeypatch.setattr(lifecycle, "inspect_items",
+                        lambda *, work_item_ids, **_: {key: CleanupInventory(targets=[target]) for key in work_item_ids})
     monkeypatch.setattr(lifecycle, "apply_item", lambda *, confirmed, **_: CleanupResult(
         status="changed", remaining=confirmed,
     ))

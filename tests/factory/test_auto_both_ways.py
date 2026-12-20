@@ -10,8 +10,9 @@ The bar, per cell:
 - (b) Every change of what Auto did from the base is explained: Auto's side of the outcome (``AUTO_SIDE``) differs
   from the base's in exactly the cells ``why_changed`` names a reason for, and only in the fields that reason may
   change (``Reason.may_change``). A reason that changes only the log's words, or only the offer, allows no other
-  field to move. A reason that turns an answer into a wait, or a wait into an answer, may change all of Auto's
-  side, and bar (c) or (d) holds the head's side of its cell as it holds every other cell's.
+  field to move. A reason that names the keys it adds to Auto's go (``Reason.go_pick_adds``) allows exactly the
+  base's go with those keys. A reason that turns an answer into a wait, or a wait into an answer, may change all of
+  Auto's side, and bar (c) or (d) holds the head's side of its cell as it holds every other cell's.
 - (c) At the head, in exactly the cells ``auto_answers`` names, the snapshot serves the card and offers Auto's
   whole answer (its decision and its option), the send marked ``by_auto`` is accepted, the ask records
   Auto's decision with ``answered_in`` ``auto`` (and ``go_by`` ``auto`` for a start) in the state a click leaves it
@@ -301,6 +302,9 @@ class Reason(BaseModel):
     may_change: frozenset[str]
     #: The click's outcome at the head, where the change moves the click too. None holds the click to the base's.
     click: SendResult | None = None
+    #: The keys the change adds to the base's go, and their values, where it moves the go: the head's go must be the
+    #: base's with exactly these. None lets ``go_pick`` move as ``may_change`` says.
+    go_pick_adds: dict[str, str] | None = None
 
     def __hash__(self) -> int:
         # Each reason's words are its own, and a click's ``delivered`` dict can't be hashed.
@@ -316,6 +320,10 @@ ANY_ANTON_AGENT = Reason(may_change=AUTO_SIDE, why=(
 CODE_SPANS = Reason(may_change={"log"}, why=(
     "Auto's log shows each value an agent or the person wrote, such as Claude's model, a question and its option, "
     "as a code span. The base wrote it as text with its Markdown punctuation escaped."
+))
+CODE_SPANS_IN_AUTO_MODE = Reason(may_change={"log", "go_pick"}, go_pick_adds={"permission_mode": "auto"}, why=(
+    CODE_SPANS.why + " The work item is in Auto, so Auto's go starts the Claude Code agent with "
+    "``--permission-mode auto`` (``first_start.claude_permission``), where the base recorded no permission mode."
 ))
 PLAN_BUILD = Reason(may_change={"log"}, why=(
     "Auto's line for a plan it approved with no restart names the effort the build goes on at, and on Claude Code "
@@ -379,8 +387,9 @@ ARGUMENTS_SHOWN = Reason(may_change={"auto"}, why=(
     "couldn't show these tools' arguments, so only the tab answered, and a click and Auto's send both found no hold."
 ), click=SendResult(status=200, ask=AskAfter(state="open", decision="allow_once", sent=True),
                     delivered={"behavior": "allow"}))
-REASONS = (ANY_ANTON_AGENT, CODE_SPANS, PLAN_BUILD, QUEUED, EDITED_WHILE_WAITING, ASKED_AGAIN, PLAN_AS_SHOWN,
-           AUTO_TAKES_NO_ROWS, ARGUMENTS_SHOWN, PERMISSIONS_ANY_ORDER, DIALOG_HOLDS_NO_QUESTION, DIALOG_HOLDS_NO_PLAN)
+REASONS = (ANY_ANTON_AGENT, CODE_SPANS, CODE_SPANS_IN_AUTO_MODE, PLAN_BUILD, QUEUED, EDITED_WHILE_WAITING, ASKED_AGAIN,
+           PLAN_AS_SHOWN, AUTO_TAKES_NO_ROWS, ARGUMENTS_SHOWN, PERMISSIONS_ANY_ORDER, DIALOG_HOLDS_NO_QUESTION,
+           DIALOG_HOLDS_NO_PLAN)
 
 
 def _base_started_anton(cell: AutoCell) -> bool:
@@ -417,7 +426,10 @@ def why_changed(cell: AutoCell) -> Reason | None:
         return AUTO_TAKES_NO_ROWS
     if _wrong_send(cell):
         return None
-    if (expected.decision == "start" and cell.next_path == "claude_mindshub") or expected.decision == "answer":
+    if expected.decision == "start" and cell.next_path == "claude_mindshub":
+        # The go check refuses Auto's go once the item went back to Manual, so neither side records a go.
+        return CODE_SPANS if cell.variant == "manual_before_launch" else CODE_SPANS_IN_AUTO_MODE
+    if expected.decision == "answer":
         return CODE_SPANS
     if cell.opener == "restart_plan_hook":
         return PLAN_AS_SHOWN
@@ -497,8 +509,9 @@ def _changed_fields(head: AutoOutcome, base: AutoOutcome) -> set[str]:
 
 
 def _explained(head: AutoOutcome, base: AutoOutcome) -> list[str]:
-    """Bar (b): Auto's side changed from the base exactly where ``why_changed`` names a reason, and only in the
-    fields that reason may change."""
+    """Bar (b): Auto's side changed from the base exactly where ``why_changed`` names a reason, only in the fields
+    that reason may change, and for a reason that names what it adds to the go (``Reason.go_pick_adds``), the head's
+    go is the base's with exactly those keys."""
     reason = why_changed(head.cell)
     changed = _changed_fields(head, base)
     sides = f"{_auto_side(base)} at the base, {_auto_side(head)} at the head"
@@ -511,6 +524,9 @@ def _explained(head: AutoOutcome, base: AutoOutcome) -> list[str]:
     if beyond := changed - reason.may_change:
         return [f"(b) Auto's side changed in {sorted(beyond)}, which this reason doesn't change: {reason.why} "
                 f"{sides}"]
+    if reason.go_pick_adds is not None and head.go_pick != {**(base.go_pick or {}), **reason.go_pick_adds}:
+        return [f"(b) Auto's go is {head.go_pick} at the head, not the base's {base.go_pick} with exactly "
+                f"{reason.go_pick_adds}: {reason.why}"]
     return []
 
 
@@ -579,15 +595,29 @@ def test_each_reason_names_a_cell():
 
 def test_a_reason_explains_only_the_fields_it_changes():
     """A named change passes bar (b) only in the fields its reason may change: a reason that changes the log's
-    words alone explains no move of the go."""
+    words and adds ``--permission-mode auto`` to the go explains no move of the branch, and no other move of the go:
+    another harness, another model, or a go that adds nothing."""
     cell = AutoCell(opener="hand_off_review", asker="claude_mindshub", next_path="claude_mindshub",
                     prefill="claude_mindshub", mode="auto")
-    assert why_changed(cell) == CODE_SPANS
+    assert why_changed(cell) == CODE_SPANS_IN_AUTO_MODE
     base = AutoOutcome(cell=cell, kind="next_agent", go_pick={"harness": "claude_code"}, log=["Started at the base."])
-    head = base.model_copy(update={"log": ["Started at the head."]})
+    head = base.model_copy(update={"log": ["Started at the head."],
+                                   "go_pick": {"harness": "claude_code", "permission_mode": "auto"}})
     assert _explained(head, base) == []
     assert _explained(base, base) != []
-    assert _explained(head.model_copy(update={"go_pick": {"harness": "codex_engine"}}), base) != []
+    assert _explained(head.model_copy(update={"branch": True}), base) != []
+    assert _explained(head.model_copy(update={"go_pick": {"harness": "codex_engine", "permission_mode": "auto"}}),
+                      base) != []
+    assert _explained(head.model_copy(update={"go_pick": {
+        "harness": "claude_code", "permission_mode": "auto", "model": "claude-haiku-4-5",
+    }}), base) != []
+    assert _explained(head.model_copy(update={"go_pick": base.go_pick}), base) != []
+    # A go the go check refused starts nothing, so only the log's words may change.
+    refused = cell.model_copy(update={"variant": "manual_before_launch"})
+    assert why_changed(refused) == CODE_SPANS
+    no_go = AutoOutcome(cell=refused, kind="next_agent", log=["Started at the base."])
+    assert _explained(no_go.model_copy(update={"log": ["Started at the head."]}), no_go) == []
+    assert _explained(no_go.model_copy(update={"go_pick": {"permission_mode": "auto"}}), no_go) != []
 
 
 def test_fixture_holds_every_cell():

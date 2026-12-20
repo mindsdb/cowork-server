@@ -522,6 +522,27 @@ def test_git_runner_refuses_before_spawning_in_org_mode(monkeypatch, tmp_path: P
     get_app_settings.cache_clear()
 
 
+def test_a_ref_transaction_writes_lf_where_a_text_pipe_writes_crlf(monkeypatch, tmp_path: Path) -> None:
+    """A text pipe on Windows writes each newline as CRLF, and update-ref refuses "start\\r" as an unknown command,
+    so the transaction writes its commands with LF whatever the pipe's default."""
+    repo = repository(tmp_path)
+    head = git(repo, "rev-parse", "HEAD")
+
+    class WindowsPipes(subprocess.Popen):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            if self.stdin is not None:
+                self.stdin.reconfigure(newline="\r\n")
+
+    monkeypatch.setattr(subprocess, "Popen", WindowsPipes)
+    with GitRunner().open_ref_transaction(repo, git_dir=repo / ".git", unset=()) as proc:
+        assert proc.stdin and proc.stdout
+        proc.stdin.write(f"start\nverify HEAD {head}\nprepare\n")
+        proc.stdin.flush()
+        assert [proc.stdout.readline().strip() for _ in range(2)] == ["start: ok", "prepare: ok"]
+        proc.stdin.close()
+
+
 def test_a_started_git_run_gets_the_same_command_and_environment(monkeypatch, tmp_path: Path) -> None:
     """A run that hands out its process starts Git as subprocess.run does, so
     the prompt switch and the protocol allowlist reach both."""

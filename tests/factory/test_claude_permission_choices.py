@@ -138,11 +138,13 @@ def test_a_git_or_gh_command_no_ask_rule_names_offers_its_lasting_choice(command
     assert [choice.decision for choice in _choices(request)] == ["allow_rule", "allow_auto"]
 
 
-@pytest.mark.parametrize("model", ["claude-haiku-4-5", "claude-sonnet-4-6", None, "gpt-5.5", "claude-opus-5"])
+@pytest.mark.parametrize("model", [
+    "claude-haiku-4-5", "claude-opus-4-5", "claude-sonnet-4-6", None, "gpt-5.5", "claude-opus-5",
+])
 def test_auto_mode_is_offered_only_to_a_model_that_runs_it(model):
     request = _request("Bash", {"command": "npm run build"}, [_rules({"toolName": "Bash", "ruleContent": "npm run *"})],
                        model=model)
-    assert (AUTO in _choices(request)) == (model == "claude-opus-5")
+    assert (AUTO in _choices(request)) == (model in {"claude-sonnet-4-6", "claude-opus-5"})
 
 
 def test_plan_mode_offers_no_auto_mode():

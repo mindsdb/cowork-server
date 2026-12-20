@@ -208,7 +208,8 @@ async def test_held_auto_waits_and_manual_close_still_shows_the_unpushed_branch(
         shown = item.close_handoff.model_dump()
         inventory = CleanupInventory(targets=[CleanupTarget(resource_id="app", repo="example/app", branch="fix",
                                                             unpushed=True, commits=2)])
-        monkeypatch.setattr(work_item_lifecycle, "inspect_item", lambda **_: inventory)
+        monkeypatch.setattr(work_item_lifecycle, "inspect_items",
+                            lambda *, work_item_ids, **_: {key: inventory for key in work_item_ids})
         failed = await _answer(web, successor, "start", by_auto=True, pick=_opened_on(successor))
         assert failed.status_code == 409
         checked = await close(web, item_id, shown)

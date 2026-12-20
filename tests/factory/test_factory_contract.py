@@ -214,7 +214,7 @@ def test_every_snapshot_agent_row_names_the_restart_a_held_plan_approval_waits_f
         "plan_restart, the effort and Ultracode of that restart, in place of plan_go_held.\n"
     )
     assert list(contract.HeldPlanGo.model_fields) == ["permission_mode", "line", "note"]
-    assert get_args(contract.HeldPlanGo.model_fields["permission_mode"].annotation) == ("default", "acceptEdits")
+    assert get_args(contract.HeldPlanGo.model_fields["permission_mode"].annotation) == ("default", "acceptEdits", "auto")
     note = contract.HeldPlanGo.model_fields["note"]
     assert (note.annotation, note.default) == (str | None, None)
     go = contract.HeldPlanGo(permission_mode="default", line=contract.PLAN_GO_LINE)
@@ -1522,14 +1522,35 @@ def _go_answer(**fields):
     ({"ask_first": False}, False),
     ({"ask_first": True, "flow_agent": "review"}, False),
     ({"ask_first": True, "harness": "codex_tab", "launch_mode": None, "permission_mode": None}, False),
+    # An Auto Build part's go picked auto mode, whose split plan's approval gives it its worktree rules too
+    # (``launches.part_takes_worktree_rules``).
+    ({"ask_first": False, "permission_mode": "auto"}, True),
+    ({"ask_first": False, "permission_mode": "auto", "flow_agent": "review"}, False),
 ])
-def test_only_a_claude_code_build_parts_go_with_ask_first_carries_an_approved_plan(fields, valid):
+def test_only_a_claude_code_build_parts_go_with_ask_first_or_auto_mode_carries_an_approved_plan(fields, valid):
     body = _go_answer(**{"flow_agent": "build", "work_item_id": "wi_1", "plan_approved": True, **fields})
     if valid:
         assert contract.GoCheckAnswer.model_validate(body).plan_approved is True
     else:
         with pytest.raises(ValidationError):
             contract.GoCheckAnswer.model_validate(body)
+
+
+@pytest.mark.parametrize(("fields", "valid"), [
+    ({"ask_first": True, "permission_pick": "default"}, True),
+    ({"ask_first": False, "permission_pick": "default"}, False),
+    ({"ask_first": False, "permission_pick": None}, False),
+    # An Auto Build part's restore keeps the split plan's approval under the auto mode its go picked.
+    ({"ask_first": False, "permission_pick": "auto"}, True),
+    ({"ask_first": False, "permission_pick": "auto", "flow_agent": "start_work"}, False),
+])
+def test_only_a_claude_code_writers_relaunch_with_ask_first_or_auto_mode_carries_an_approved_plan(fields, valid):
+    body = {**CLAUDE_ANSWER, "work_item_id": "wi_1", "plan_approved": True, **fields}
+    if valid:
+        assert contract.ClaudeRelaunchAnswer.model_validate(body).plan_approved is True
+    else:
+        with pytest.raises(ValidationError):
+            contract.ClaudeRelaunchAnswer.model_validate(body)
 
 
 def test_only_the_coordinator_launches_on_no_work_item():

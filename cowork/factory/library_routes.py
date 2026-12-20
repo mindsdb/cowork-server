@@ -17,7 +17,13 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE, tenant_scope_required
 from cowork.db.units import busy_retry_seconds, run_to_completion
 from cowork.factory.contract import (
-    FACTORY_SIGNED_IN_HEADER, LIBRARY_MAX_FILE_BYTES, FirstReadRefusal, PastedImageRefusal, SaveRefusal,
+    FACTORY_SIGNED_IN_HEADER,
+    LIBRARY_FOLDER_LEVEL_MAX,
+    LIBRARY_FOLDER_LEVEL_PART,
+    LIBRARY_MAX_FILE_BYTES,
+    FirstReadRefusal,
+    PastedImageRefusal,
+    SaveRefusal,
 )
 from cowork.factory.environment import factory_owner_user_id, require_signed_in_owner
 from cowork.factory.library import (
@@ -38,6 +44,7 @@ from cowork.factory.library import (
 from cowork.factory.library_action_contracts import LibraryActionRequest, LibraryActionResult, LibraryUndoRequest
 from cowork.factory.library_actions import apply_action, undo_action
 from cowork.factory.library_contracts import (
+    FolderLevel,
     PageDetail,
     PageKind,
     PageListItem,
@@ -55,6 +62,7 @@ from cowork.factory.library_files import (
     store_pasted_image,
     store_project_image,
 )
+from cowork.factory.library_folder_tree import read_folder_level
 from cowork.factory.library_intake import attachment_available, create_attachment_page, create_source_page
 from cowork.factory.library_watcher import WatcherStopStatus, watcher_status
 from cowork.factory.tray import page_writer_context
@@ -66,6 +74,9 @@ pages_router = APIRouter(prefix="/library/pages")
 #: The Library's project folders, for a surface with no page yet. The project is read in the desktop's active
 #: store (``local_project_in_transaction``), so a deployment that scopes requests to tenants has none.
 projects_router = APIRouter(prefix="/library/projects", dependencies=[Depends(require_single_user)])
+#: One level of a project's own Library folder, which the Library list's folder group reads as each folder opens.
+#: Outside ``/library/pages``, whose ``/{page_id}`` would take it.
+folder_tree_router = APIRouter(prefix="/library/folder-tree")
 
 
 class PageList(BaseModel):
@@ -153,17 +164,46 @@ def _page_or_404():
 def read_library_pages(
     project_id: str | None = None, work_item_id: str | None = None, writer_session_id: str | None = None,
     q: str = "", kind: Annotated[list[PageKind] | None, Query()] = None, unread_only: bool = False,
-    include_trashed: bool = False, include_reminded: bool = False,
+    include_trashed: bool = False, include_reminded: bool = False, folder_tree: bool = False, path: str | None = None,
 ) -> PageList:
+    """The Library list. ``folder_tree`` leaves out the pages the list's
+    folder group reads a level at a time (``read_library_folder_level``),
+    and ``path`` answers only the project's page at that path, which needs
+    ``project_id`` (422 ``project_required``)."""
     db_uri = get_app_settings().database.uri
     owner = library_owner()
-    pages = list_pages(
-        db_uri=db_uri, owner_user_id=owner, project_id=project_id,
-        work_item_id=work_item_id, writer_session_id=writer_session_id, q=q, kinds=kind or (), unread_only=unread_only,
-        include_trashed=include_trashed, include_reminded=include_reminded,
-    )
+    try:
+        pages = list_pages(
+            db_uri=db_uri, owner_user_id=owner, project_id=project_id,
+            work_item_id=work_item_id, writer_session_id=writer_session_id, q=q, kinds=kind or (),
+            unread_only=unread_only, include_trashed=include_trashed, include_reminded=include_reminded,
+            folder_tree=folder_tree, path=path,
+        )
+    except LibraryError as error:
+        raise HTTPException(status_code=422, detail=error.code) from None
     stopped = watcher_status(db_uri=db_uri, owner=owner, project_id=project_id)
     return PageList(pages=pages, watcher_stopped=stopped) if stopped else PageList(pages=pages)
+
+
+@folder_tree_router.get("", response_model=FolderLevel)
+def read_library_folder_level(
+    project_id: str, level: Annotated[str, Query(alias="dir")] = "",
+    limit: Annotated[int, Query(ge=1, le=LIBRARY_FOLDER_LEVEL_MAX)] = LIBRARY_FOLDER_LEVEL_PART,
+    after: str | None = None,
+) -> FolderLevel:
+    """One level of the project's own Library folder: ``dir`` is its path
+    from the folder's root, ``""`` for the root, and ``after`` the ``next``
+    of the part before. A path with a leading or trailing ``/``, an empty
+    part, or a ``.`` or ``..`` part answers 422 ``invalid_dir``, and an
+    ``after`` that no part answered 422 ``invalid_cursor``."""
+    owner = library_owner()
+    try:
+        return read_folder_level(
+            db_uri=get_app_settings().database.uri, owner_user_id=owner, project_id=project_id, level=level,
+            limit=limit, after=after,
+        )
+    except LibraryError as error:
+        raise HTTPException(status_code=422, detail=error.code) from None
 
 
 @contextmanager
@@ -516,4 +556,5 @@ def read_library_page_file(page_id: str, path: str) -> Response:
 #: Every Library page and project route, which the Factory router mounts.
 router = APIRouter()
 router.include_router(pages_router)
+router.include_router(folder_tree_router)
 router.include_router(projects_router)

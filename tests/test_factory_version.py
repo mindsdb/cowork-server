@@ -86,6 +86,7 @@ def test_the_version_answers_with_the_token(auth_on, checkout):
     )
     assert "repository-facts" in response.json()["factory_api_markers"]
     assert "autopilot-saves" in response.json()["factory_api_markers"]
+    assert "work-item-undo-until" in response.json()["factory_api_markers"]
 
 
 def test_the_version_answers_null_branch_and_commit_outside_a_checkout(auth_on, monkeypatch):
