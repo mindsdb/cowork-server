@@ -12,8 +12,9 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections.abc import Callable
-from contextlib import ExitStack
+import uuid
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import IO, TYPE_CHECKING
@@ -167,6 +168,21 @@ class ApplyPlan:
             raise ValueError("a Git handoff plan cannot contain local-copy paths")
         if self.kind == WorkspaceKind.local_copy and self.git_patch is not None:
             raise ValueError("a local-copy handoff plan cannot contain a Git patch")
+
+
+@contextmanager
+def _shared_scratch(parent: Path) -> Iterator[Path]:
+    """A scratch folder that keeps its parent's access.
+
+    A sandboxed Git read runs under another Windows account, which cannot
+    open a ``tempfile`` folder.
+    """
+    scratch = parent / f"tmp-{uuid.uuid4().hex}"
+    scratch.mkdir()
+    try:
+        yield scratch
+    finally:
+        shutil.rmtree(scratch)
 
 
 def _truncate_at_file_boundary(patch: Path, limit: int) -> int:
@@ -1776,8 +1792,8 @@ class WorkspaceManager:
         snapshot_dir = self.snapshots_root / session_id
         snapshot_dir.mkdir(parents=True, exist_ok=True)
         snapshot = snapshot_dir / filename
-        with tempfile.TemporaryDirectory(dir=snapshot_dir) as temporary:
-            private = Path(temporary) / "index"
+        with _shared_scratch(snapshot_dir) as temporary:
+            private = temporary / "index"
             index_path = self.git.run(workspace, "rev-parse", "--path-format=absolute", "--git-path", "index")
             index = Path(index_path.stdout.rstrip("\r\n"))
             if index.is_file():
@@ -1793,7 +1809,7 @@ class WorkspaceManager:
                     workspace, "add", "-N", "--pathspec-from-file=-", "--pathspec-file-nul",
                     input_text=untracked, environment={**environment, "GIT_LITERAL_PATHSPECS": "1"},
                 )
-            patch = Path(temporary) / "snapshot.patch"
+            patch = temporary / "snapshot.patch"
             self.git.run(
                 workspace, "diff", "--no-ext-diff", "--no-textconv", "--binary", f"--output={patch.resolve()}", base_revision,
                 environment=environment,
