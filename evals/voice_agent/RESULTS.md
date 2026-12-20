@@ -803,3 +803,5 @@ The server's own calls, 12 each after one warm-up: Liquid d1.3 for decisions, th
 
 A decided operate_computer used to wait for the decision and then the fill: 1645 / 1910 ms. The fill now starts beside the decision (`fill_early`): 1435 / 1591 ms.
 
+A hedged LLM round was considered: start the LLM only when the decision chain hasn't answered within H ms, and cancel it if the decision acts. Simulated on the five route evals (381 d1.3 rounds, 255 acted; decision p50 / p95 314 / 606 ms), at H=250 ms it saves only 44–52 ms p50 on LLM-path rounds (308 ms p95) and costs 57–62 extra LLM calls per 100 rounds. Left out: the bar was ≥200 ms p50 for <25% extra calls.
+
