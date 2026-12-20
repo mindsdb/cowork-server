@@ -302,7 +302,10 @@ TOOL_NAMES = frozenset(t["function"]["name"] for t in TOOLS)
 DESKTOP_TOOLS: list[dict[str, Any]] = [
     _tool(
         "open_app",
-        "Open an installed app on the person's computer by its name, e.g. Zoom, Slack, Calendar.",
+        "Open an installed app on the person's computer by its name, e.g. Zoom, Slack, Calendar. Also for "
+        "\"bring up my terminal\", \"go to my browser\" (name \"browser\": the one they use): its window they "
+        "used last comes to the front, from any desktop, and stays there for what they say next. Answer in a few "
+        "words (\"Terminal's up.\"), never by reading it.",
         {"name": {"type": "string"}},
         ["name"],
     ),

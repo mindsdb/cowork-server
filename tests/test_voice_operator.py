@@ -985,7 +985,10 @@ def _tool_names(request: httpx.Request) -> list[str]:
 def test_the_desktop_tools_as_the_model_sees_them():
     by_name = {t["function"]["name"]: t["function"] for t in operator.DESKTOP_TOOLS}
     assert by_name["open_app"]["description"] == (
-        "Open an installed app on the person's computer by its name, e.g. Zoom, Slack, Calendar."
+        "Open an installed app on the person's computer by its name, e.g. Zoom, Slack, Calendar. Also for "
+        "\"bring up my terminal\", \"go to my browser\" (name \"browser\": the one they use): its window they "
+        "used last comes to the front, from any desktop, and stays there for what they say next. Answer in a few "
+        "words (\"Terminal's up.\"), never by reading it."
     )
     assert by_name["open_app"]["parameters"]["properties"] == {"name": {"type": "string"}}
     assert by_name["open_app"]["parameters"]["required"] == ["name"]
