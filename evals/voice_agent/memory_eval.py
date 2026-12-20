@@ -226,6 +226,8 @@ async def speech_set(env_file: str) -> dict:
                 [voice_apps.installed_block(case["installed"]), voice_operator.APPS_RULE,
                  voice_operator.read_first_rule(), voice_operator.NARRATOR_RULE]
             )
+            if "look_at_screen" in case["capabilities"]:
+                right_now = voice_operator.screen_rules("darwin") + "\n\n" + right_now
             if case.get("screen"):
                 # What the computer shows, as a round with screen context gives it.
                 block = voice_screen.computer_screen_block(voice_screen.ScreenContext.model_validate(case["screen"]))
@@ -242,7 +244,8 @@ async def speech_set(env_file: str) -> dict:
                 continue
             message = response.json()["choices"][0]["message"]
             raw = str(message.get("content") or "").strip()
-            calls = [{"name": c["function"]["name"]} for c in message.get("tool_calls") or []]
+            calls = [{"name": c["function"]["name"], "arguments": c["function"].get("arguments") or "{}"}
+                     for c in message.get("tool_calls") or []]
             # As a round does: the repeat guard, then what the app narrates itself.
             kept = "" if voice_operator.repeats_itself(raw, messages) else raw
             said = voice_operator.spoken({"content": kept, "tool_calls": calls})["content"]
@@ -251,6 +254,11 @@ async def speech_set(env_file: str) -> dict:
             expect = case["expect"]
             if expect == "silent":
                 ok = not said
+            elif expect == "look_app":
+                # A question about an app that isn't in front: look at it (its name as app), open it, or read it.
+                ok = any((c["name"] == "look_at_screen" and case["app"].lower() in c["arguments"].lower())
+                         or (c["name"] in ("open_app", "operate_computer")
+                             and case["app"].lower() in c["arguments"].lower()) for c in calls)
             elif expect == "silent_with_calls":
                 ok = bool(calls) and not said and (case["kind"] != "act_seen" or "operate_computer" in [c["name"] for c in calls])
             else:

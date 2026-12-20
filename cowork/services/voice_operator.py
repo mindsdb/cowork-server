@@ -388,7 +388,8 @@ DESKTOP_TOOLS.append(_tool(
     LOOK_AT_SCREEN,
     "Look at a window on the person's screen as a picture: by default the frontmost window that isn't Cowork on "
     "the display they're working on. Pass display (its id from <computer_screen>) or app (an app's name; 'Cowork' "
-    "for Cowork's own window) to look elsewhere.",
+    "for Cowork's own window) to look elsewhere. A question about an app that isn't in front (\"what's in the "
+    "Finder sidebar?\") passes that app: never answer that you can't see it.",
     {
         "display": {"type": "integer", "description": "Optional: the display's id from <computer_screen>."},
         "app": {"type": "string", "description": "Optional: an app's name; 'Cowork' for Cowork's own window."},

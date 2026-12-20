@@ -866,3 +866,8 @@ The speech set has two more rows for live S12: Chrome in front with an empty for
 - The read-then-act rule adds: "Never ask them to bring up or show the app to read: read_first brings it to the front itself."
 - Set: 88.2–94.1%, unchanged.
 
+Two more speech rows for live S9: "What's in the Finder sidebar?" and "What does my Chrome window show right now?", with Slack in front. The answer must look at that app (look_at_screen with its name as `app`), open it, or read it, never "I can't see it". The eval now gives the screen rules a round gets when look_at_screen is offered.
+- Before: 5/6, sp_19 once answered "Chrome isn't the front window, so I can't see what it shows".
+- look_at_screen's description now says a question about an app that isn't in front passes that app. After: 8/8 over 4 runs.
+- Set: 94.7% on 19 rows, the miss being sp_12 as before.
+
