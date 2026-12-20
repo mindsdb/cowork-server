@@ -756,6 +756,26 @@ def test_a_projects_own_outside_folder_comes_first_and_a_folder_named_twice_is_k
     assert [(entry["resource_id"], entry["path"]) for entry in entries] == [(None, str(own)), ("notes", str(notes))]
 
 
+def test_a_projects_own_folder_that_is_also_a_listed_checkout_carries_that_checkouts_resource_id(
+    api, tmp_path, add_work_item_project_resources,
+):
+    """A Project made from its repositories' folders has the first one as its own folder too. The agent's working
+    folder then carries that repository's id, so the repository's answers, such as its Claude Code trust, reach it."""
+    (tmp_path / "outside").mkdir()
+    first = make_repository(tmp_path / "outside", "repo-01")
+    second = make_repository(tmp_path / "outside", "repo-02")
+    api.move_project(first)
+    add_work_item_project_resources(
+        RepositoryResource(id="repo-01", name="repo-01", local_path=str(first), computer_id="this-mac"),
+        RepositoryResource(id="repo-02", name="repo-02", local_path=str(second), computer_id="this-mac"),
+    )
+
+    entries = api.prepare(api.work_item()).json()["worktrees"]
+
+    assert [(entry["resource_id"], entry["path"]) for entry in entries] == [("repo-01", str(first)), ("repo-02", str(second))]
+    assert api.restore().json()["worktrees"] == [{**entry, "reused": True} for entry in entries]
+
+
 @pytest.mark.parametrize(("where", "kept"), [
     ("inside_the_home", False), ("a_link_into_the_home", False),
     ("outside", True), ("the_homes_parent", True), ("a_sibling_with_the_homes_prefix", True),
