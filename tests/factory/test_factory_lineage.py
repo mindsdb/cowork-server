@@ -70,8 +70,8 @@ LIBRARY_FOLDER_ROLLBACK_HEADS = ("33340991466e",)
 #: the work item repository picks' ``5761a1c0e7d2`` and the Library page text's ``9423255bc7fe``, which their own join
 #: ``d4b45f5b380d`` closes.
 PROJECT_MODES_REVISION = "7d3d4991bc6c"
-#: FACTORY.md's rollback of the kept Mode picks alone: the branch that holds ``7d3d4991bc6c``, the join
-#: ``0cf4dd3ce92c`` above it included, down to its parent ``2692017a9f83``. A plain downgrade to ``2692017a9f83``
+#: FACTORY.md's rollback of the kept Mode picks alone: the branch that holds ``7d3d4991bc6c``, the joins
+#: ``e6a6db0fb956`` and ``0cf4dd3ce92c`` above it included, down to its parent ``2692017a9f83``. A plain downgrade to ``2692017a9f83``
 #: would drop the siblings too, and ``7d3d4991bc6c@-1`` is an ambiguous walk, since the join has two parents.
 PROJECT_MODES_ROLLBACK = f"{PROJECT_MODES_REVISION}@2692017a9f83"
 #: The heads that rollback leaves, sorted: the siblings' join, which the sidecar before the kept picks starts on, and
@@ -79,10 +79,11 @@ PROJECT_MODES_ROLLBACK = f"{PROJECT_MODES_REVISION}@2692017a9f83"
 PROJECT_MODES_ROLLBACK_HEADS = ("1904052ee95b", "d4b45f5b380d")
 #: Claude Code folder trust's head: the go's start line without Cowork's skills, ``1904052ee95b``, on the hosted tabs'
 #: trust folders ``f9385735928f``, on the Project's answers ``c41d7e2a9b6f``, a branch of its own on the Library page
-#: text index's ``2692017a9f83`` beside factory-m0's revisions on that parent.
+#: text index's ``2692017a9f83`` beside factory-m0's revisions on that parent, which the join ``e6a6db0fb956`` closes
+#: with factory-m0's join ``0cf4dd3ce92c``.
 CLAUDE_TRUST_REVISION = "1904052ee95b"
-#: FACTORY.md's rollback of Claude Code folder trust alone: the branch that holds ``1904052ee95b``, down to its root's
-#: parent ``2692017a9f83``. A plain downgrade to ``2692017a9f83`` would drop factory-m0's revisions on that parent
+#: FACTORY.md's rollback of Claude Code folder trust alone: the branch that holds ``1904052ee95b``, the join
+#: ``e6a6db0fb956`` above it included, down to its root's parent ``2692017a9f83``. A plain downgrade to ``2692017a9f83`` would drop factory-m0's revisions on that parent
 #: too, the kept Mode picks and the work item repository picks among them.
 CLAUDE_TRUST_ROLLBACK = f"{CLAUDE_TRUST_REVISION}@2692017a9f83"
 #: The heads that rollback leaves: factory-m0's, the kept Mode picks' join ``0cf4dd3ce92c``, which the sidecar before
@@ -1640,7 +1641,7 @@ def test_the_trust_folders_revision_gives_each_hosted_tab_an_empty_list_and_each
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
             before = all_columns(connection)
-            command.downgrade(config, f"{CLAUDE_TRUST_REVISION}@-1")
+            command.downgrade(config, f"{CLAUDE_TRUST_REVISION}@f9385735928f")
             assert all_columns(connection) == before - {("asks", "go_start_line_without_plugin")}
             command.downgrade(config, "f9385735928f@-1")
             assert all_columns(connection) == before - {
@@ -1654,7 +1655,8 @@ def test_the_claude_trust_rollback_drops_its_branch_alone_and_leaves_factory_m0s
     factory_home, factory_work_item_project,
 ):
     """FACTORY.md's rollback of Claude Code folder trust (``CLAUDE_TRUST_ROLLBACK``) steps down the branch that holds
-    ``1904052ee95b`` to ``2692017a9f83``: ``1904052ee95b`` with ``asks.go_start_line_without_plugin``,
+    ``1904052ee95b`` to ``2692017a9f83``: the join ``e6a6db0fb956``, then ``1904052ee95b`` with
+    ``asks.go_start_line_without_plugin``,
     ``f9385735928f`` with ``factory_hosted_tabs.trust_folders``, and ``c41d7e2a9b6f`` with
     ``factory_project_claude_trust`` and every answer. It leaves factory-m0's join ``0cf4dd3ce92c`` as the only head
     (``CLAUDE_TRUST_ROLLBACK_HEADS``), with every other table, column and row, so the sidecar before folder trust
@@ -2554,7 +2556,8 @@ def test_the_project_modes_rollback_drops_only_the_kept_picks_and_leaves_the_sib
     factory_home, factory_work_item_project,
 ):
     """FACTORY.md's rollback of the Start box's kept Mode picks (``PROJECT_MODES_ROLLBACK``) steps down the branch
-    that holds ``7d3d4991bc6c``: the join ``0cf4dd3ce92c``, then ``7d3d4991bc6c`` with ``factory_project_modes`` and
+    that holds ``7d3d4991bc6c``: the joins ``e6a6db0fb956`` and ``0cf4dd3ce92c``, then ``7d3d4991bc6c`` with
+    ``factory_project_modes`` and
     every project's pick. It leaves the siblings' join ``d4b45f5b380d`` as the head (``PROJECT_MODES_ROLLBACK_HEADS``)
     with every other table, column and row: the work item repository picks' ``asks.repository_add`` and the
     coordinator suggestions' ``repositories`` and ``repositories_from``, and the Library page text index. A plain
