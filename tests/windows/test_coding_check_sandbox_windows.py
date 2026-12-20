@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import tempfile
 import uuid
 from pathlib import Path
 
@@ -100,6 +101,14 @@ def test_windows_hook_uses_git_interpreter_dispatch(tmp_path: Path, monkeypatch:
     assert message.read_text() == "checked"
 
 
+def inherits_access(folder: Path) -> bool:
+    listed = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", "(Get-Acl -LiteralPath $env:FOLDER).AreAccessRulesProtected"],
+        env={**os.environ, "FOLDER": str(folder)}, check=True, capture_output=True, text=True,
+    )
+    return {"True": False, "False": True}[listed.stdout.strip()]
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows access lists")
 def test_handoff_index_folder_keeps_its_parents_access(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # The sandbox account reads the private index, so its folder must inherit
@@ -112,14 +121,13 @@ def test_handoff_index_folder_keeps_its_parents_access(tmp_path: Path, monkeypat
     manager = WorkspaceManager(tmp_path / "coding")
     prepared = manager.prepare("session-index-access", str(repo))
     (prepared.workspace_path / "README.md").write_text("from task\n", encoding="utf-8")
-    access_lists: list[str] = []
+    inherited: list[bool] = []
     run = manager.git.run
 
     def record(cwd: Path, *args: str, **options):
         index = (options.get("environment") or {}).get("GIT_INDEX_FILE")
         if args[:1] == ("diff",) and index:
-            listed = subprocess.run(["icacls", str(Path(index).parent)], check=True, capture_output=True, text=True)
-            access_lists.append(listed.stdout)
+            inherited.append(inherits_access(Path(index).parent))
         return run(cwd, *args, **options)
 
     monkeypatch.setattr(manager.git, "run", record)
@@ -127,6 +135,6 @@ def test_handoff_index_folder_keeps_its_parents_access(tmp_path: Path, monkeypat
     manager.apply_to_source("session-index-access", str(repo), str(prepared.workspace_path), prepared.base_revision)
 
     assert (repo / "README.md").read_text(encoding="utf-8") == "from task\n"
-    assert len(access_lists) == 1
-    # icacls marks an inherited entry with (I).
-    assert "(I)" in access_lists[0]
+    assert inherited == [True]
+    # Control: the probe reports the kind of folder that the sandbox cannot open.
+    assert not inherits_access(Path(tempfile.mkdtemp(dir=tmp_path)))
