@@ -274,6 +274,7 @@ def opening_line(calls: list[dict[str, Any]], choice: AppChoice | None) -> str:
     """"Let me open Clock." for a decided call into an app the person didn't name."""
     if choice is None or not choice.app or choice.source == "named":
         return ""
-    if any(c.get("name") in ("open_app", "operate_computer") for c in calls):
+    # Not for operate_computer: the app's narrator says a computer task's start line (ENG-5822).
+    if any(c.get("name") == "open_app" for c in calls):
         return f"Let me open {choice.app}."
     return ""

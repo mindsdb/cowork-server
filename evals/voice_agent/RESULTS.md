@@ -785,3 +785,15 @@ Before, the screen answers read out the other tabs ("flights to Lisbon") and the
 final wording they name the app in front and what it shows, and the others by app at most. The one miss left (run 1,
 br_06) named Notes as "on your other display". One unrelated question (the capital of Australia) went to Anton in
 every run, a routing choice the brevity check doesn't grade.
+
+## speech: said once, by whoever owns it (`memory_eval --set speech`, `datasets/speech.jsonl`, 2026-12-20)
+
+Twelve operator rounds on `mindshub_air` (ENG-5822). The operator must be silent where the app's narrator owns the line: a call into the computer, a computer task's start, and its finished report (`ct_done_<task>`). Everywhere else it gives only the answer or one question: no plan words, at most two sentences and 30 words. "What did you just say?" and "say that again" must be answered from the lines the person heard (`name: "spoken"`). Scored after the repeat guard and `voice_operator.spoken()`, as a round sends it.
+
+| prompt | ok (3 runs) | spoke over the narrator | plan leaks | p50 / p95 |
+|---|---|---|---|---|
+| before | 42–50% | 4 of 12 every run | 1 | 1.5 / 2.3–3.2 s |
+| narrator owns start and result; a repeat when asked | 83–92% | 0 | 0 | 1.4–1.6 / 2.2–4.0 s |
+
+The miss left is "is it almost done?" while a task runs: it sometimes starts another operate_computer instead of answering. After the change, `--set brief` is 100% and `--set repeat` has no repeats (100% ok).
+

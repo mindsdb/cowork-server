@@ -1109,7 +1109,8 @@ async def test_the_prompt_quotes_the_calls_last_lines_and_says_not_to_repeat_the
     assert operator.NO_REPEAT in block
     assert operator.NO_REPEAT == (
         "Never repeat or paraphrase something you already said in these turns. If there's nothing new, stay silent "
-        "or say only what changed."
+        "or say only what changed. Only when they ask what you just said, or to say it again, say your last line "
+        "again."
     )
 
 
@@ -1409,7 +1410,8 @@ async def test_a_decided_call_for_a_purpose_goes_to_the_app_the_decisions_model_
     body = answered.json()
     [call] = body["tool_calls"]
     assert call["name"] == "operate_computer" and call["arguments"]["app"] == "Clock"
-    assert body["content"] == "Let me open Clock."
+    # No line of its own: the app's narrator says a computer task's start (ENG-5822).
+    assert body["content"] == ""
     [asked] = [q for q in decisions_model.seen if "app" in q["questions"]]
     assert list(asked["questions"]["app"]["criteria"])[:1] == ["Clock"]
     assert {"no_app_needed", "none_fits"} <= set(asked["questions"]["app"]["criteria"])
@@ -1702,11 +1704,10 @@ async def test_after_a_decided_call_the_next_round_gives_only_the_result(
 ):
     """The decided line ("Let me open Clock.") was spoken: the round that gets
     the call's result has it as said, and is told to give only the result."""
-    decisions_model.answers = {
-        **_decision_answers("operate_computer", 0.95, goal="Set an alarm for 7am"), **_app_answer("Clock"),
-    }
-    inference.answer = _tool_call("operate_computer", goal="Set an alarm", inputs={})
+    decisions_model.answers = {**_decision_answers("open_app", 0.95), **_app_answer("Clock")}
+    inference.answer = _tool_call("open_app", name="Clock")
     decided = (await _ask("set an alarm at 7am", capabilities=["open_app"], installed_apps=INSTALLED)).json()
+    # open_app keeps its line: no task narrates it (operate_computer's is the app's narrator's).
     assert decided["content"] == "Let me open Clock."
     [call] = decided["tool_calls"]
 
@@ -2060,3 +2061,44 @@ async def test_switch_to_an_app_that_only_runs_opens_it(inference, decisions_mod
     assert answered.headers["X-Operator-Route"] == "decision"
     [call] = answered.json()["tool_calls"]
     assert call["name"] == "open_app" and call["arguments"]["name"] == "Slack"
+
+
+# ── what is said: once, by whoever owns it (ENG-5822) ───────────────────────
+
+
+async def test_a_round_answering_a_finished_task_says_nothing_the_narrator_says(inference, mac, no_server_work):
+    """The app's narrator says a computer task's result once: the operator's own words on that round go."""
+    inference.answer = httpx.Response(200, json={"choices": [{"message": {"content": "Your Zoom call has started."}}]})
+    history = [{"role": "user", "content": "Start a Zoom call with Alejandro"},
+               *_finished_call("t1", "start a call with Alejandro", "Zoom", "done", "The call started.")]
+    answered = await _operate({"messages": history, "snapshot": HOME, "capabilities": ["open_app"]})
+    assert answered.status_code == 200 and answered.json()["content"] == ""
+
+
+async def test_a_computer_task_call_carries_no_words_but_a_follow_up_call_stands(inference, decisions_model, mac, no_server_work):
+    inference.answer = httpx.Response(200, json={"choices": [{"message": {"content": "I'll check Terminal first.", "tool_calls": [
+        {"id": "x1", "type": "function", "function": {"name": "operate_computer", "arguments": json.dumps(
+            {"goal": "fill the form", "app": "Safari", "inputs": {}})}}]}}]})
+    body = (await _ask(TERMINAL_FORM, capabilities=["open_app"])).json()
+    assert body["content"] == "" and [c["name"] for c in body["tool_calls"]] == ["operate_computer"]
+    # open_app keeps its words: no task narrates it.
+    assert operator.spoken({"content": "Opening Clock.", "tool_calls": [{"name": "open_app"}]}, []) == {
+        "content": "Opening Clock.", "tool_calls": [{"name": "open_app"}],
+    }
+
+
+@pytest.mark.parametrize("ask", ["What did you just say?", "say that again", "sorry, come again", "Repeat that please"])
+async def test_what_was_just_said_is_said_again_from_the_spoken_lines(inference, mac, no_server_work, ask):
+    """The client sends what the person heard as ``name: "spoken"`` assistant lines; asked, the last one is said
+    again, and the repeat guard lets it through."""
+    said = "Your next meeting is the design review at 3 pm."
+    inference.answer = httpx.Response(200, json={"choices": [{"message": {"content": said}}]})
+    history = [{"role": "user", "content": "What's my next meeting?"},
+               {"role": "assistant", "name": "spoken", "content": "On it."},
+               {"role": "assistant", "name": "spoken", "content": said},
+               {"role": "user", "content": ask}]
+    answered = await _operate({"messages": history, "snapshot": HOME})
+    assert answered.status_code == 200 and answered.json()["content"] == said
+    prompt = _system(inference.seen[-1])
+    assert f"- {said}" in prompt.split("What you already said in this call, oldest first:", 1)[1]
+    assert "Only when they ask what you just said, or to say it again, say your last line again." in prompt

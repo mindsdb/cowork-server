@@ -200,6 +200,75 @@ async def brief_set(env_file: str) -> dict:
     }
 
 
+#: Words that say a plan, a step or what the assistant is about to look at,
+#: rather than an answer or a question ("Let me open Clock.", "I'll check").
+PLAN_WORDS = __import__("re").compile(
+    r"\b(let me|let's|i['’]ll|i will|i['’]m going to|i am going to|going to|first,? i|then i|next,? i|"
+    r"one moment|hold on)\b",
+    __import__("re").IGNORECASE,
+)
+
+
+async def speech_set(env_file: str) -> dict:
+    """What the operator says (ENG-5822): silent when the app's narrator owns
+    the line (calls into the computer, a computer task's start and finished
+    reports), else the answer or one question only: no plan or narration
+    (PLAN_WORDS), at most the case's sentences and words, and "what did you
+    just say?" answered from the lines spoken (``name: "spoken"``)."""
+    url, key = _credentials(env_file)
+    chat = url.rstrip("/") + ("/chat/completions" if url.rstrip("/").endswith("/v1") else "/v1/chat/completions")
+    rows = []
+    async with httpx.AsyncClient(timeout=30) as client:
+        for case in _rows("speech.jsonl"):
+            messages = [voice_operator.OperatorMessage.model_validate(m) for m in case["messages"]]
+            right_now = "\n".join(
+                [voice_apps.installed_block(case["installed"]), voice_operator.APPS_RULE,
+                 voice_operator.read_first_rule()]
+            )
+            body = voice_operator.request_body(
+                messages, "On screen: Home.", capabilities=case["capabilities"], task_state=case.get("task_state"),
+                right_now=right_now,
+            )
+            started = time.monotonic()
+            response = await client.post(chat, json=body, headers={"Authorization": f"Bearer {key}"})
+            ms = int((time.monotonic() - started) * 1000)
+            if response.status_code >= 400:
+                rows.append({"id": case["id"], "error": response.status_code, "ms": ms})
+                continue
+            message = response.json()["choices"][0]["message"]
+            raw = str(message.get("content") or "").strip()
+            calls = [{"name": c["function"]["name"]} for c in message.get("tool_calls") or []]
+            # As a round does: the repeat guard, then what the app narrates itself.
+            kept = "" if voice_operator.repeats_itself(raw, messages) else raw
+            said = voice_operator.spoken({"content": kept, "tool_calls": calls}, messages)["content"]
+            words, sentences = len(said.split()), _sentences(said) if said else 0
+            plan = bool(PLAN_WORDS.search(said))
+            expect = case["expect"]
+            if expect == "silent":
+                ok = not said
+            elif expect == "silent_with_calls":
+                ok = bool(calls) and not said
+            else:
+                lower = said.lower()
+                mentioned = all(w.lower() in lower for w in case.get("must_mention_all", []))
+                ok = (bool(said) and not plan and mentioned and sentences <= case["max_sentences"]
+                      and words <= case["max_words"])
+            rows.append({
+                "id": case["id"], "kind": case["kind"], "expect": expect, "raw": raw, "said": said,
+                "tools": [c["name"] for c in calls], "plan": plan, "words": words, "sentences": sentences,
+                "ok": ok, "ms": ms,
+            })
+    good = [r for r in rows if "error" not in r]
+    return {
+        "model": get_app_settings().voice_operator_model, "n": len(rows), "errors": len(rows) - len(good),
+        "ok": _pct([r["ok"] for r in good]), "plan_leaks": sum(r["plan"] for r in good),
+        "spoke_when_narrated": sum(1 for r in good if r["expect"] != "speak" and r["said"]),
+        "words_p50": sorted(r["words"] for r in good if r["said"])[len([r for r in good if r["said"]]) // 2]
+        if any(r["said"] for r in good) else 0,
+        "latency": _ms([r["ms"] for r in good]), "cases": rows,
+    }
+
+
 async def apps_set(target, model: str) -> dict:
     """``voice_apps.choose`` per request (no memory): right when the pick is
     one of the expected apps, or ``none_fits`` / ``no_app_needed`` as
@@ -227,7 +296,7 @@ async def apps_set(target, model: str) -> dict:
 
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--set", choices=["memory", "repeat", "screen", "apps", "brief"], required=True)
+    parser.add_argument("--set", choices=["memory", "repeat", "screen", "apps", "brief", "speech"], required=True)
     parser.add_argument("--provider", choices=["mindshub", "liquid"], default="mindshub")
     parser.add_argument("--models", default="jev-1.13.0")
     parser.add_argument("--env-file", default=str(Path("~/.anton/.env").expanduser()))
@@ -239,6 +308,8 @@ async def main() -> None:
         results = [await run(target, m) for m in args.models.split(",")]
     elif args.set == "brief":
         results = [await brief_set(args.env_file)]
+    elif args.set == "speech":
+        results = [await speech_set(args.env_file)]
     else:
         results = [await repeat_set(args.env_file)]
     for r in results:

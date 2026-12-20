@@ -38,9 +38,9 @@ MAC_SCREEN_RULES = (
 )
 MAC_APPS_RULE = (
     "- The app can open any app installed on this Mac, running or not: never say an app isn't open or isn't "
-    "running. When a request needs an app, pick it from <installed_apps>, say one short line first (\"Let me "
-    "open Clock.\"), and call open_app or operate_computer with it in the same turn. When no installed app fits, "
-    "say so plainly (\"I couldn't find an app for alarms on this Mac\")."
+    "running. When a request needs an app, pick it from <installed_apps> and call open_app or operate_computer "
+    "with it at once, with no words: the app says its own short start line. When no installed app fits, say so "
+    "plainly (\"I couldn't find an app for alarms on this Mac\")."
 )
 MAC_LESSON_PROMPT = (
     "A computer task on the person's Mac just ended. From it, write one short, reusable lesson for doing tasks in "
