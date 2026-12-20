@@ -1087,6 +1087,10 @@ def route_state(
     return state
 
 
+#: The step line the client leads with where the person was looking (cowork #2086's attention).
+ATTENTION_LEAD = "Attention: "
+
+
 def model_state(purpose: str, state: dict) -> dict:
     """The state as the decisions model reads it, from the client's
     (``step_state``'s or ``intent_state``'s shape): the step's fields under
@@ -1094,12 +1098,18 @@ def model_state(purpose: str, state: dict) -> dict:
     if purpose != VOICE_STEP:
         return state
     where = " - ".join(str(x) for x in (state.get("app"), state.get("window")) if x)
+    # The client leads the steps with where the person was looking as they asked (cowork #2086):
+    # "this", "here" and "them" mean what it names.
+    steps = [str(s) for s in state.get("last_steps") or []]
+    looking = [s[len(ATTENTION_LEAD):] for s in steps if s.startswith(ATTENTION_LEAD)][:1]
+    steps = [s for s in steps if not s.startswith(ATTENTION_LEAD)]
     return {
         "objective": state.get("objective", ""),
+        **({"where the person was looking as they asked (what \"this\", \"here\", \"them\" mean)": looking[0]} if looking else {}),
         "screen": where,
         "controls on screen": state.get("controls") or [],
         "text the app can type, by name (the text itself is never shown)": step_inputs(state.get("inputs")),
-        "steps so far, oldest first": state.get("last_steps") or ["none yet"],
+        "steps so far, oldest first": steps or ["none yet"],
         **({"the browser's open tabs": [tab_line(t) for t in clean_tabs(state["tabs"])]} if state.get("tabs") else {}),
         **({f"other {state.get('app') or 'app'} windows (not on screen)": "; ".join(windows)}
            if (windows := other_windows(state.get("other_windows"))) else {}),

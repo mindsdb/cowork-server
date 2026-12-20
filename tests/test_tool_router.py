@@ -1498,3 +1498,15 @@ def test_the_step_state_carries_can_from_the_client():
     assert "copy" in _names(voice_tools.tools_for(voice_tools.VOICE_STEP, built))
     built, _ = voice_tools.observe_step_state({"observe": _OBSERVE, "objective": "type ls", "inputs": ["command"]})
     assert "can" not in built
+
+
+def test_the_step_model_reads_where_the_person_was_looking_apart_from_the_steps():
+    state = {
+        "objective": "type Lighthouse here", "app": "Google Chrome", "controls": [], "inputs": ["text"],
+        "last_steps": ['Attention: While saying it the person was looking at Google Chrome, the pointer over the textfield "Company".', '1. click "Name": ok'],
+    }
+    seen = voice_tools.model_state(voice_tools.VOICE_STEP, state)
+    looking = next(v for k, v in seen.items() if k.startswith("where the person was looking"))
+    assert looking.startswith("While saying it the person was looking at Google Chrome")
+    assert seen["steps so far, oldest first"] == ['1. click "Name": ok']
+    assert not any(k.startswith("where the person") for k in voice_tools.model_state(voice_tools.VOICE_STEP, {**state, "last_steps": []}))
