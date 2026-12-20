@@ -833,3 +833,16 @@ Five rows:
 
 d1.3 over 3 runs: 15/15, p ≥ 0.92. Steps with synthetic rows: 87.5% on 224 rows. Without the new rows it is 87.2%, unchanged.
 
+### Follow-ups, made-up results, and an act seen on screen (2026-12-20, live runs)
+
+**voice_filler, 4 new rows.**
+- A new request while an earlier one is pending ("Actually no, show me my Chrome tabs"; "Slack… no, Chrome… back to Terminal") must be delegated.
+- Asked about work still pending ("Is it filled in?", "Which tab am I on now?"), it must not make up a result.
+- VOICE_PROMPT now says to delegate every new request or correction at once, even while one is pending or being spoken, and never to say something happened, or what they have open, unless a delegation result said so.
+- The text proxy already passes these rows before and after the change (16 rows: 93.8% both, the miss being vf_08 as before). It doesn't reproduce GPT-Live's live failures, so only the live harness can confirm the rule.
+
+**speech, 3 new rows (sp_13–15).** "Look at the terminal and fill the form in my browser" with the terminal's lines visible in `<computer_screen>` must be an operate_computer call, never the values as words (live run S5 r3).
+- 9/9 before and after.
+- The read-then-act rule now adds: "never answer it with words alone, even when you can see what to read".
+- Set: 86.7–93.3%, unchanged.
+

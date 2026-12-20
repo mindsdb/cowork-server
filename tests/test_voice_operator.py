@@ -1866,6 +1866,7 @@ def test_the_read_first_rule_names_the_platforms_own_apps(platform, terminal, br
     rule = operator.read_first_rule(platform)
     assert f"look at {terminal}, then fill the form in {browser}" in rule
     assert "Never drop the act" in rule and "with no read_first" in rule
+    assert "never answer it with words alone, even when you can see what to read" in rule
 
 
 async def test_the_llm_round_gets_the_read_first_rule_with_operate_computer(inference, decisions_model, mac, no_server_work):
@@ -2131,6 +2132,10 @@ def test_the_call_acknowledges_in_a_word_or_two_once_and_never_narrates():
         "delegate the new one without acknowledging again.",
         "only for answering \"what are you doing?\" in one sentence: never volunteer it.",
         "When the app tells you to say nothing, say nothing at all, not even \"Okay\".",
+        # Live runs: a quick follow-up was folded into the one before or never delegated, and a result was made up.
+        "Delegate every new request or correction at once, as its own request, even while an earlier one is still "
+        "pending or its answer is being spoken: never fold it into an earlier one or skip it.",
+        "Never say that something happened, or what they have open, unless a delegation result told you so.",
     ):
         assert rule in prompt
     assert "Let me look into that." not in prompt

@@ -951,7 +951,8 @@ _READ_FIRST_RULE = (
     "- A request that takes information from one app and acts in another (\"look at {terminal}, then fill the "
     "form in {browser}\", \"using what's in Notes, write the email\") is one operate_computer call: goal and app "
     "are the act (\"fill the signup form with the name, email and company from {terminal}\", app {browser}, "
-    "always given), read_first is the app to read and what to read there. Never drop the act. A request that only reads "
+    "always given), read_first is the app to read and what to read there. Never drop the act, and never answer it "
+    "with words alone, even when you can see what to read: only the call does it. A request that only reads "
     "(\"look at {terminal} and tell me the error\") is a reading goal in that app, with no read_first."
 )
 

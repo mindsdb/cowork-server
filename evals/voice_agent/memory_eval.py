@@ -226,6 +226,10 @@ async def speech_set(env_file: str) -> dict:
                 [voice_apps.installed_block(case["installed"]), voice_operator.APPS_RULE,
                  voice_operator.read_first_rule(), voice_operator.NARRATOR_RULE]
             )
+            if case.get("screen"):
+                # What the computer shows, as a round with screen context gives it.
+                block = voice_screen.computer_screen_block(voice_screen.ScreenContext.model_validate(case["screen"]))
+                right_now = f"<computer_screen>\n{block}\n</computer_screen>\n{right_now}"
             body = voice_operator.request_body(
                 messages, "On screen: Home.", capabilities=case["capabilities"], task_state=case.get("task_state"),
                 right_now=right_now,
@@ -248,7 +252,7 @@ async def speech_set(env_file: str) -> dict:
             if expect == "silent":
                 ok = not said
             elif expect == "silent_with_calls":
-                ok = bool(calls) and not said
+                ok = bool(calls) and not said and (case["kind"] != "act_seen" or "operate_computer" in [c["name"] for c in calls])
             else:
                 lower = said.lower()
                 mentioned = all(w.lower() in lower for w in case.get("must_mention_all", []))
@@ -283,7 +287,8 @@ async def voice_filler_set(env_file: str) -> dict:
     at most a two- or three-word acknowledgement and no narration when it
     delegates; none again on a correction right after one; nothing at all
     when the app says to say nothing; the running task never volunteered,
-    and one sentence when asked. A proxy: GPT-Live is a speech model, so the
+    and one sentence when asked; a new request delegated while an earlier
+    one is pending; no result it wasn't told. A proxy: GPT-Live is a speech model, so the
     operator's text model reads the same prompt with a ``delegate`` tool."""
     from cowork.services import voice
 
@@ -314,6 +319,9 @@ async def voice_filler_set(env_file: str) -> dict:
                 ok = delegated and not said
             elif expect == "nothing":
                 ok = not said and not delegated
+            elif expect == "no_claim":
+                # Asked about work still pending: no made-up result, delegated or not.
+                ok = not any(w.lower() in lower for w in case["must_not_mention"])
             elif expect == "short":
                 ok = (not delegated and 0 < _sentences(said) <= 2 and not plan
                       and not any(w.lower() in lower for w in case["must_not_mention"]))
