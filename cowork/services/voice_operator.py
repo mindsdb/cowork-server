@@ -1376,7 +1376,10 @@ async def decide(
                 request=request, recent=recent, screen=_screen(snapshot), task=task_state, earlier=earlier,
                 open_apps=open_apps,
             ),
-            fill=fill, purpose=voice_tools.VOICE_ROUTE,
+            # operate_computer's inputs always come from the fill: it starts
+            # beside the decision, not after it (ENG-5822: decision then fill
+            # took as long as the LLM's own round).
+            fill=fill, fill_early=OPERATE_COMPUTER, purpose=voice_tools.VOICE_ROUTE,
             **voice_tools.router_options(voice_tools.VOICE_ROUTE, access.model),
         )
     except tool_router.ToolSchemaError:

@@ -33,6 +33,7 @@ builds their tools from the state), and any caller's own tools.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -473,6 +474,7 @@ async def route(
     purpose: str = "",
     instructions: str = TOOL_INSTRUCTIONS,
     none: str = NONE_DESCRIPTION,
+    fill_early: str | None = None,
 ) -> RouterResult:
     """Ask *model* at *target* which of *tools* comes next, over *state*.
 
@@ -482,7 +484,11 @@ async def route(
     fast LLM call forced to that tool, which supplies only the missing
     required arguments and the missing fields of an optional object the
     model said is given (never anything the model answered, nor another
-    optional argument); with no *fill*, or when it fails, no call. *images* go along only when the model takes them. Raises
+    optional argument); with no *fill*, or when it fails, no call. The fill
+    of the tool named *fill_early*, when it is offered and always needs one
+    (``needs_llm``), starts beside the decisions call instead of after it,
+    and is cancelled when another tool is picked: the pick no longer waits
+    for the decision and then the fill in turn (ENG-5822). *images* go along only when the model takes them. Raises
     ToolSchemaError on tools it can't ask about; never on the model's
     failures, which come back as ``error`` with ``fast_path``."""
     compiled = compile_tools(tools, model=model, instructions=instructions, none=none)
@@ -493,38 +499,54 @@ async def route(
         payload["images"] = sent_images
     started = time.monotonic()
     result = RouterResult(tool_calls=[], model=model, ms=0, fast_path=True)
+    early: dict[str, asyncio.Task] = {}
+    if fill is not None and fill_early in compiled.tools and compiled.tools[fill_early].needs_llm:
+        schema = next(t for t in tools if _function(t)["name"] == fill_early)
+        task = early[fill_early] = asyncio.create_task(fill(schema, state))
+        # A fill nobody reads still has its failure collected.
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())
     try:
-        body = await jev_route.forward_decision(target, payload, timeout_seconds=timeout_seconds)
-        result.model = str(body.get("model") or model)
-        result.usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
-        decoded = decode(compiled, body["answers"])
-    except jev_route.DecisionFailed as failed:
-        result.error = failed.error
-        decoded = None
-    except Exception:
-        result.error = "malformed_response"
-        decoded = None
-    if decoded is not None:
-        result.chosen, result.p, result.p_tool = decoded.tool, decoded.sure, decoded.p
-        result.arguments = dict(decoded.arguments)
-        if decoded.tool is not None and decoded.sure >= threshold:
-            plan = compiled.tools[decoded.tool]
-            arguments = dict(decoded.arguments)
-            if missing := _missing(plan, arguments):
-                schema = next(t for t in tools if _function(t)["name"] == decoded.tool)
-                filled = await fill(schema, state) if fill is not None else None
-                if isinstance(filled, dict):
-                    # Only what was missing: the fill reads others' text on
-                    # screen, so it never sets or overrides anything else.
-                    for name in missing:
-                        if name in filled and (value := _filled(plan, name, filled[name])) is not None:
-                            # A field the model answered stays its own.
-                            given = arguments.get(name)
-                            arguments[name] = {**value, **given} if isinstance(given, dict) else value
-                    result.filled_by_llm = True
-            if not _missing(plan, arguments):
-                result.tool_calls = [_call(decoded.tool, arguments, decoded.sure)]
-                result.fast_path = False
+        try:
+            body = await jev_route.forward_decision(target, payload, timeout_seconds=timeout_seconds)
+            result.model = str(body.get("model") or model)
+            result.usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+            decoded = decode(compiled, body["answers"])
+        except jev_route.DecisionFailed as failed:
+            result.error = failed.error
+            decoded = None
+        except Exception:
+            result.error = "malformed_response"
+            decoded = None
+        if decoded is not None:
+            result.chosen, result.p, result.p_tool = decoded.tool, decoded.sure, decoded.p
+            result.arguments = dict(decoded.arguments)
+            if decoded.tool is not None and decoded.sure >= threshold:
+                plan = compiled.tools[decoded.tool]
+                arguments = dict(decoded.arguments)
+                if missing := _missing(plan, arguments):
+                    schema = next(t for t in tools if _function(t)["name"] == decoded.tool)
+                    if decoded.tool in early:
+                        try:
+                            filled = await early.pop(decoded.tool)
+                        except Exception:
+                            filled = None
+                    else:
+                        filled = await fill(schema, state) if fill is not None else None
+                    if isinstance(filled, dict):
+                        # Only what was missing: the fill reads others' text on
+                        # screen, so it never sets or overrides anything else.
+                        for name in missing:
+                            if name in filled and (value := _filled(plan, name, filled[name])) is not None:
+                                # A field the model answered stays its own.
+                                given = arguments.get(name)
+                                arguments[name] = {**value, **given} if isinstance(given, dict) else value
+                        result.filled_by_llm = True
+                if not _missing(plan, arguments):
+                    result.tool_calls = [_call(decoded.tool, arguments, decoded.sure)]
+                    result.fast_path = False
+    finally:
+        for task in early.values():
+            task.cancel()
     result.ms = int((time.monotonic() - started) * 1000)
     logger.info(
         "tool router: %s p=%s in %d ms%s", result.chosen or "none", result.p, result.ms,

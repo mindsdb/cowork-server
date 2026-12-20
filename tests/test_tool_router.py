@@ -4,8 +4,10 @@ tool calls, behind POST /api/v1/decide; and the voice call's step tools and
 operate_computer on top of it."""
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
+from unittest import mock
 import logging
 
 import httpx
@@ -322,6 +324,65 @@ async def test_the_filler_gives_only_the_missing_required_arguments(jev):
     tools = [_fn("note", "", {"text": {"type": "string"}, "app": {"type": "string"}}, ["text"])]
     result = await _route(tools, fill=fill)
     assert json.loads(result.tool_calls[0]["function"]["arguments"]) == {"text": "Buy milk"}
+
+
+async def test_an_early_fill_runs_beside_the_decision_and_is_dropped_for_another_pick(jev):
+    """ENG-5822: operate_computer's inputs always come from the fill, so it
+    starts with the decisions call instead of after it; picked, it is
+    awaited, not asked again; another pick cancels it."""
+    tools = [_fn("note", "", {"text": {"type": "string"}}, ["text"]), _fn("other")]
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def fill(tool, state):
+        calls.append(tool["function"]["name"])
+        started.set()
+        await release.wait()
+        return {"text": "Buy milk"}
+
+    real = jev_route.forward_decision
+
+    async def decision(*args, **kwargs):
+        # The fill is already under way when the decisions call goes out.
+        await asyncio.wait_for(started.wait(), 1)
+        release.set()
+        return await real(*args, **kwargs)
+
+    forward = mock.patch.object(jev_route, "forward_decision", decision)
+    jev.tool = "note"
+    with forward:
+        result = await _route(tools, fill=fill, fill_early="note")
+    assert calls == ["note"] and result.filled_by_llm
+    assert json.loads(result.tool_calls[0]["function"]["arguments"]) == {"text": "Buy milk"}
+
+    # Another pick: the early fill is cancelled, never used.
+    started.clear()
+    release.clear()
+    calls.clear()
+    jev.tool = "other"
+    cancelled = asyncio.Event()
+
+    async def slow_fill(tool, state):
+        calls.append(tool["function"]["name"])
+        started.set()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    with forward:
+        result = await _route(tools, fill=slow_fill, fill_early="note")
+    assert [c["function"]["name"] for c in result.tool_calls] == ["other"] and not result.filled_by_llm
+    await asyncio.wait_for(cancelled.wait(), 1)
+
+    # Named but asked by questions (no fill needed), or not offered: no early fill.
+    calls.clear()
+    jev.tool = "other"
+    await _route(tools, fill=fill, fill_early="other")
+    await _route(tools, fill=fill, fill_early="missing")
+    assert calls == []
 
 
 READ_FIRST_TOOL = _fn("act", "", {

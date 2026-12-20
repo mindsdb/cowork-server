@@ -797,3 +797,9 @@ Twelve operator rounds on `mindshub_air` (ENG-5822). The operator must be silent
 
 The miss left is "is it almost done?" while a task runs: it sometimes starts another operate_computer instead of answering. After the change, `--set brief` is 100% and `--set repeat` has no repeats (100% ok).
 
+## latency: decision, fill, extract, LLM round (2026-12-20)
+
+The server's own calls, 12 each after one warm-up: Liquid d1.3 for decisions, the operator model `mindshub_air` for the LLM. p50 / p95: voice_route decision 306–375 / 521–552 ms, voice_step decision 156–168 / 218–264 ms, app choice 129 / 627 ms, LLM round 1.4–1.7 / 1.8–2.3 s, operate_computer fill 1.29–1.37 / 1.46–1.94 s, /voice/extract 1.23–1.43 / 1.33–1.77 s.
+
+A decided operate_computer used to wait for the decision and then the fill: 1645 / 1910 ms. The fill now starts beside the decision (`fill_early`): 1435 / 1591 ms.
+
