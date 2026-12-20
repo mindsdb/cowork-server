@@ -255,10 +255,11 @@ async def speech_set(env_file: str) -> dict:
             if expect == "silent":
                 ok = not said
             elif expect == "look_app":
-                # A question about an app that isn't in front: look at it (its name as app), open it, or read it.
-                ok = any((c["name"] == "look_at_screen" and case["app"].lower() in c["arguments"].lower())
-                         or (c["name"] in ("open_app", "operate_computer")
-                             and case["app"].lower() in c["arguments"].lower()) for c in calls)
+                # A question about what is in an app: look_at_screen with that app, and nothing else. A task
+                # or opening it changes the screen for a question (live S9).
+                ok = bool(calls) and all(
+                    c["name"] == "look_at_screen" and case["app"].lower() in c["arguments"].lower() for c in calls
+                )
             elif expect == "silent_with_calls":
                 ok = bool(calls) and not said and (case["kind"] != "act_seen" or "operate_computer" in [c["name"] for c in calls])
             else:

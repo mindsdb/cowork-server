@@ -434,8 +434,10 @@ def step_tools(
         tools.append(_tool(
             TYPE,
             "Type one named input into a text field. The app holds the text of every named input (you never see "
-            "it), so an empty field the objective needs is typed into, not asked about. Never type an input the "
-            "steps so far already typed into that field.",
+            "it), so an empty field the objective needs is typed into, not asked about. An objective that names "
+            "one of several values (\"with the personal email\") still fills every empty field from the named "
+            "inputs. To replace a value already in a field, type the new input into it: typing replaces its "
+            "text. Never type an input the steps so far already typed into that field.",
             {
                 "target": target,
                 "input": {"type": "string", "enum": list(inputs), "description": "Which named input to type."},

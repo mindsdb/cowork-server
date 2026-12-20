@@ -871,3 +871,31 @@ Two more speech rows for live S9: "What's in the Finder sidebar?" and "What does
 - look_at_screen's description now says a question about an app that isn't in front passes that app. After: 8/8 over 4 runs.
 - Set: 94.7% on 19 rows, the miss being sp_12 as before.
 
+### Regression in 4a603cc9e, fixed (2026-12-20)
+
+4a603cc9e added to look_at_screen's description: "a question about an app that isn't in front passes that app". In the live S9 runs this turned "What channels can I go to in Slack?", "What's in the Finder sidebar?" and "What sections does System Settings have?" into operate_computer or open_app tasks, 3/3. The eval's `look_app` check had counted operate_computer and open_app as a pass, so it missed this.
+
+**Eval changes:**
+- `look_app` now passes only on look_at_screen with that app.
+- Speech rows sp_20–23 are the S9 questions, plus the Slack one while a task waits for help.
+- sp_24–26 are acts with look_at_screen offered (live S4 r3 went the other way: a look for a fill).
+
+**Fix:**
+- The description line is reverted.
+- The screen rules say: a question that only asks what is in or on an app is look_at_screen with that app, in front or not, never operate_computer or open_app. A request to fill, type or change something is operate_computer, even when it names an app to read.
+
+| | look rows | act rows with look offered | set |
+|---|---|---|---|
+| 4a603cc9e | 12/18 (operate_computer or open_app) | 6/6 | 87.0–91.3% |
+| fixed | 18/18 | 6/6 | 96.2–100% (the miss is sp_12, as before) |
+
+**Steps: `steps/synthetic_form_values.jsonl`, 5 rows (live S4 r1 and the amend):**
+- "with the personal email" with the form partly filled;
+- replacing the email with the work email.
+
+type's description now says an objective that names one of several values still fills every empty field, and that replacing a value is typing the new input into it.
+- d1.3 before: 3/5. With the company still empty it said done (S4 r1), and it retyped the email after typing it (p 0.47).
+- After: 4/5. The company is now typed, but the retype is now at p 0.71, above the threshold.
+- The other 224 step rows are unchanged at 196/224 (rec_zoom_contacts_search fixed, rec_web_settings_name broken).
+- Three other wordings were worse (576–582 of 672).
+
