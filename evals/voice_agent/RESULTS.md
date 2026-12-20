@@ -910,3 +910,29 @@ d1.3, one run (its answers repeat exactly):
 - qualifier_after_email: from retyping Email at 0.71 to typing name.
 - other step rows: 196 → 198 of 224 (rec_web_shop_search ×2 and rec_web_settings_name fixed, rec_web_contact#3 broken).
 
+
+## consult: a stuck step loop asks the person's reasoning model (`memory_eval --set consult`, `datasets/consult_stuck.jsonl`, 2026-12-20)
+
+When the step loop is stuck (no confident step, a done with an empty field, a failed act), the client calls `/voice/consult` in help mode.
+- The request carries what was tried, why it is stuck, the element table and 1–3 screenshots.
+- The person's own planning model answers (`quick_edit.resolve_backend`; no model is named here) with the same step tools.
+- A confident `next` comes with its `act`, the same body /decide gives, so the client runs it like a decided step.
+- In the eval, the operator model (mindshub_air) stands in for the person's model, with one drawn screenshot of the window.
+
+The six cases:
+- S4 after Email: done with empty fields; "no confident step".
+- the S4 amend: replace Email with the work email.
+- Slack: a channel not in the sidebar (cmd+k).
+- a disabled Send with an empty Message.
+- a Zoom passcode only the person has (no act).
+
+Three runs each, with and without the client's `stuck` reason:
+
+| prompt | with reason | without |
+|---|---|---|
+| as it was | 0/18 (it answered with a bare tool call and no JSON, which counted as not confident) | 0/18 |
+| a bare call is confident | 13/18 (S4 done, or a click on Full name first) | 12/18 |
+| + "Empty text fields: …" line, type rather than click | 15/18 (S4 "no confident step" still done) | 12/18 |
+| + every named input that fits an empty field goes in; done only when none does | **18/18** | 16/18 (Slack: typed the channel into the message box) |
+
+p50 is 1.9–3.8 s, so help's timeout is now 15 s (plan's stays 6 s).

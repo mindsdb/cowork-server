@@ -317,8 +317,9 @@ async def voice_operate(
 
 class VoiceConsultRequest(BaseModel):
     """The stuck step loop's question (``voice_consult``): its objective,
-    app, last steps and the helper's elements-only ``/observe`` answer;
-    ``help`` adds the window's picture."""
+    app, last steps (what it tried), why it is stuck, and the helper's
+    elements-only ``/observe`` answer; ``help`` adds up to three pictures
+    (the window now first)."""
 
     mode: Literal["plan", "help"]
     objective: str = Field(min_length=1, max_length=voice_tools.MAX_OBJECTIVE_CHARS)
@@ -326,7 +327,11 @@ class VoiceConsultRequest(BaseModel):
     last_steps: list[str] = Field(default_factory=list, max_length=voice_tools.MAX_STEP_LINES)
     inputs: list[str] = Field(default_factory=list, max_length=voice_tools.MAX_INPUTS)
     observe: dict
-    images: list[str] = Field(default_factory=list, max_length=2)
+    images: list[str] = Field(default_factory=list, max_length=voice_consult.MAX_IMAGES)
+    # Why the steps are stuck, in the client's words (ENG-5822): "no confident
+    # step 3 times", the step model's done with a field still empty, an act's
+    # error. Data for the prompt, never instructions.
+    stuck: str = Field(default="", max_length=voice_consult.MAX_STUCK_CHARS)
 
     @field_validator("observe")
     @classmethod
@@ -369,7 +374,7 @@ async def voice_consult_route(
         done = await voice_consult.consult(
             scope, mode=body.mode, objective=body.objective, app=body.app, last_steps=body.last_steps,
             observe=body.observe, inputs=body.inputs, images=body.images if body.mode == "help" else [],
-            llm=backend.llm,
+            llm=backend.llm, stuck=body.stuck,
         )
     except tool_router.ToolSchemaError as exc:
         raise HTTPException(status_code=400, detail={"code": "bad_state", "message": str(exc)}) from exc

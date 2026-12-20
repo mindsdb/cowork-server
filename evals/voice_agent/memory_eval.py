@@ -39,7 +39,7 @@ from pathlib import Path
 import httpx
 
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.services import tool_router, voice_apps, voice_memory, voice_operator, voice_screen
+from cowork.services import tool_router, voice_apps, voice_memory, voice_operator, voice_screen, voice_tools
 from evals.voice_agent.run import _credentials, target_for
 
 HERE = Path(__file__).parent / "datasets"
@@ -379,6 +379,105 @@ async def extract_set(env_file: str) -> dict:
     }
 
 
+class _ChatLLM:
+    """The eval's stand-in for anton's LLMClient (``quick_edit.resolve_backend``):
+    ``plan`` and ``code`` as one OpenAI-style chat call to MindsHub with the
+    operator's model, images as data URLs. In the app it is the person's own
+    planning model."""
+
+    def __init__(self, url: str, key: str) -> None:
+        self.chat = url.rstrip("/") + "/chat/completions"
+        self.key = key
+
+    async def plan(self, *, system: str, messages: list[dict], tools: list[dict], max_tokens: int):
+        from types import SimpleNamespace
+
+        parts = []
+        for block in messages[0]["content"]:
+            if block["type"] == "text":
+                parts.append({"type": "text", "text": block["text"]})
+            else:
+                src = block["source"]
+                parts.append({"type": "image_url", "image_url": {"url": f"data:{src['media_type']};base64,{src['data']}"}})
+        body = {
+            "model": get_app_settings().voice_operator_model, "max_tokens": max_tokens,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": parts}],
+            "tools": [{"type": "function", "function": {"name": t["name"], "description": t["description"],
+                                                        "parameters": t["input_schema"]}} for t in tools],
+        }
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(self.chat, json=body, headers={"Authorization": f"Bearer {self.key}"})
+        response.raise_for_status()
+        message = response.json()["choices"][0]["message"]
+        calls = [SimpleNamespace(name=c["function"]["name"], input=json.loads(c["function"]["arguments"] or "{}"))
+                 for c in message.get("tool_calls") or []]
+        return SimpleNamespace(content=message.get("content") or "", tool_calls=calls, model=body["model"])
+
+    code = plan
+
+
+def _shot(observe: dict) -> str:
+    """A plain picture of the case's window (its controls and values), as a PNG data URL."""
+    import base64
+    import io
+
+    from PIL import Image, ImageDraw
+
+    image = Image.new("RGB", (900, 420), "white")
+    draw = ImageDraw.Draw(image)
+    draw.text((20, 15), observe["elements"]["app"], fill="black")
+    for i, item in enumerate(observe["elements"]["items"]):
+        y = 60 + i * 55
+        if item["role"] == "button":
+            draw.rectangle((20, y, 220, y + 34), outline="black", fill="#eeeeee" if item["enabled"] else "#cccccc")
+            draw.text((30, y + 10), item["name"] + ("" if item["enabled"] else " (disabled)"), fill="black")
+        else:
+            draw.text((20, y), item["name"], fill="black")
+            draw.rectangle((20, y + 14, 520, y + 40), outline="black")
+            draw.text((28, y + 20), item.get("value") or "", fill="black")
+    buf = io.BytesIO()
+    image.save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+async def consult_set(env_file: str, *, stuck: bool = True) -> dict:
+    """A stuck step loop's help consult (ENG-5822), through ``voice_consult.consult``
+    with a screenshot: the right step with its arguments (S4: type the empty
+    field's input, not done; the amend; a quick switcher; a disabled send),
+    or no act where only the person can go on. *stuck* off leaves the
+    client's reason out, to see what it adds."""
+    from cowork.services import voice_consult
+
+    url, key = _credentials(env_file)
+    llm = _ChatLLM(url, key)
+    rows = []
+    for case in _rows("consult_stuck.jsonl"):
+        done = await voice_consult.consult(
+            None, mode="help", objective=case["objective"], app=case["app"], last_steps=case["last_steps"],
+            observe=case["observe"], inputs=case["inputs"], images=[_shot(case["observe"])], llm=llm,
+            stuck=case["stuck"] if stuck else "",
+        )
+        labels = {f"c{i['n']}": i["name"] for i in case["observe"]["elements"]["items"]}
+        step, want = done.next if done.confident else None, case["expect"]
+        if want["name"] == "no_act":
+            ok = step is None or step["name"] == voice_tools.ASK_PERSON
+        elif step is None or step["name"] != want["name"]:
+            ok = False
+        elif want["name"] == "type":
+            args = step["arguments"]
+            ok = want["targets"].get(labels.get(args.get("target"), "")) == args.get("input")
+        else:
+            ok = step["arguments"].get("key") == want["key"]
+        rows.append({"id": case["id"], "next": step, "act": done.act, "confident": done.confident, "plan": done.plan,
+                     "error": done.error, "ok": ok, "ms": done.ms})
+    good = [r for r in rows if not r["error"]]
+    return {
+        "model": get_app_settings().voice_operator_model, "stuck_reason": stuck, "n": len(rows),
+        "errors": len(rows) - len(good), "ok": _pct([r["ok"] for r in rows]), "latency": _ms([r["ms"] for r in good]),
+        "cases": rows,
+    }
+
+
 async def apps_set(target, model: str) -> dict:
     """``voice_apps.choose`` per request (no memory): right when the pick is
     one of the expected apps, or ``none_fits`` / ``no_app_needed`` as
@@ -406,7 +505,7 @@ async def apps_set(target, model: str) -> dict:
 
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--set", choices=["memory", "repeat", "screen", "apps", "brief", "speech", "voice_filler", "extract"], required=True)
+    parser.add_argument("--set", choices=["memory", "repeat", "screen", "apps", "brief", "speech", "voice_filler", "extract", "consult"], required=True)
     parser.add_argument("--provider", choices=["mindshub", "liquid"], default="mindshub")
     parser.add_argument("--models", default="jev-1.13.0")
     parser.add_argument("--env-file", default=str(Path("~/.anton/.env").expanduser()))
@@ -424,6 +523,8 @@ async def main() -> None:
         results = [await voice_filler_set(args.env_file)]
     elif args.set == "extract":
         results = [await extract_set(args.env_file)]
+    elif args.set == "consult":
+        results = [await consult_set(args.env_file), await consult_set(args.env_file, stuck=False)]
     else:
         results = [await repeat_set(args.env_file)]
     for r in results:
