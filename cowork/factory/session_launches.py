@@ -20,7 +20,7 @@ from cowork.factory.library_listing import listed
 from cowork.factory.models import (
     FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow, LibraryPageRow,
 )
-from cowork.factory.session_state import SessionProjection, SessionRow
+from cowork.factory.session_state import STARTING_SESSION_STATES, SessionProjection, SessionRow
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.write_path import read_transaction
 
@@ -112,8 +112,16 @@ def runs_the_trust_step(*, launch: FactoryEventRow, tab: FactoryHostedTab | None
     return opened_the_trust_step(launch=launch) or trust_step_in_place(launch=launch, tab=tab)
 
 
-def reached_harness(*, session: Session, launch: FactoryEventRow) -> bool:
+def stored_projection(*, session: Session, session_id: str) -> SessionProjection | None:
+    """The agent's row as its projection stores it (``FactorySessionRow.projection``), or None for a session with
+    no row. Raises ``ValidationError`` when the stored row no longer reads."""
+    stored = session.get(FactorySessionRow, session_id)
+    return SessionProjection.model_validate(stored.projection) if stored is not None else None
+
+
+def reached_harness(*, session: Session, launch: FactoryEventRow, projection: SessionProjection | None) -> bool:
     """Whether this launch's process reached its harness, so that its exit code alone says whether it failed.
+    ``projection`` is the agent's stored row (``stored_projection``), which the caller already read.
 
     A start or turn event after the launch shows it did, and so does any
     event a hook stored, since only the harness runs hooks, and a records
@@ -127,14 +135,11 @@ def reached_harness(*, session: Session, launch: FactoryEventRow) -> bool:
     keeps them, and a Claude Code launch's owed start line reads it too
     (``owes_start_line``).
     """
-    stored = session.get(FactorySessionRow, launch.session_id)
-    row = SessionProjection.model_validate(stored.projection) if stored is not None else None
     # A row still in a start state never reached the harness, so the delete removed no start there, and neither
     # did a Stopped row that its resume keeps Stopped until the new process's first start
     # (``awaiting_relaunch_start``).
-    reseeded = row is not None and row.reseeded_launch_seq == launch.seq and not row.starting and not (
-        row.state == "stopped" and row.awaiting_relaunch_start
-    )
+    reseeded = (projection is not None and projection.reseeded_launch_seq == launch.seq and not projection.starting
+                and not (projection.state == "stopped" and projection.awaiting_relaunch_start))
     if reseeded:
         return True
     if launch.harness == "codex_tab" and SessionLaunchingData.model_validate(launch.data).telemetry == "user_exporter":
@@ -170,30 +175,39 @@ def _claude_start_line_launch(*, session: Session, launch: FactoryEventRow) -> F
     return before if before is not None and before.data.get("relaunch") in _GIVES_START_LINE else None
 
 
-def owes_start_line(*, session: Session, launch: FactoryEventRow, tab: FactoryHostedTab | None) -> bool:
+def claude_line_unrun(*, session: Session, launch: FactoryEventRow, projection: SessionProjection | None) -> bool:
+    """Whether no process of the Claude Code launch ``launch``'s chain ran the go's start line: the launch that gave
+    its process the line as its launch prompt (``_claude_start_line_launch``), the go's first launch or the newest
+    Start again, has not reached Claude Code (``reached_harness``) through any process since, the restores and
+    Resumes that brought such a process back included. Claude Code runs that prompt only once its folder-trust
+    prompt clears. ``projection`` is the agent's stored row (``stored_projection``). False after a reopen, which
+    starts the agent on its own conversation, whatever ended the launch."""
+    origin = _claude_start_line_launch(session=session, launch=launch)
+    return origin is not None and not reached_harness(session=session, launch=origin, projection=projection)
+
+
+def owes_start_line(
+    *, session: Session, launch: FactoryEventRow, tab: FactoryHostedTab | None, projection: SessionProjection | None,
+) -> bool:
     """Whether the hosted launch ``launch`` still owes the agent its go's start line, which Start again sends.
 
     A Codex tab's launch owes it when it opened the trust step (``opened_the_trust_step``), or when it is a Start
     again whose start line no process received. Either no process registered on it (``registered_on``, with
     ``tab`` the session's hosted-tab row), as when desktop main lost the relaunch's answer or a step before its
     spawn failed, or the process that registered ran Codex's trust step in place of it (``trust_step_in_place``),
-    as desktop main does while Codex doesn't trust Cowork's hooks.
+    as desktop main does while Codex doesn't trust Cowork's hooks. End agent doesn't change it; the relaunch reads
+    End agent on its own (``ended_by_user_in_transaction``).
 
-    A Claude Code process gets the line as its launch prompt, which Claude Code runs only once its folder-trust
-    prompt clears. So a Claude Code launch owes it while no process since the go's first launch or the newest
-    Start again reached Claude Code (``reached_harness``), whether or not a process registered, and through the
-    restores and Resumes that brought such a process back (``_claude_start_line_launch``). Once any process of
-    the agent reached Claude Code, or after a reopen, it owes nothing, and desktop main resumes the agent instead.
-    A process that exited on its own, as when the person declined the prompt, ended the launch: its ended card's
-    Run again starts the step again, so the launch owes nothing either. Only desktop main's kept stop, a quit,
-    leaves it owing.
-
-    End agent doesn't change it; the relaunch reads End agent on its own (``ended_by_user_in_transaction``)."""
+    A Claude Code launch owes it while no process since the go or the newest Start again reached Claude Code
+    (``claude_line_unrun``) and no ``session.ended`` follows the launch, so its row reads a start state, as waiting
+    on trust. Desktop main's kept stop, a quit, leaves the launch owing. A process that exited on its own, as when
+    the person declined the prompt, and End agent both end the launch, so it owes nothing: the Failed row's Resume
+    sends the line instead (``relaunch``). ``projection`` is the agent's stored row (``stored_projection``), which
+    only a Claude Code launch reads."""
     if opened_the_trust_step(launch=launch):
         return True
     if launch.harness == "claude_code":
-        origin = _claude_start_line_launch(session=session, launch=launch)
-        return origin is not None and not reached_harness(session=session, launch=origin) and session.exec(
+        return claude_line_unrun(session=session, launch=launch, projection=projection) and session.exec(
             after_launch(launch=launch).where(FactoryEventRow.kind == "session.ended").limit(1),
         ).first() is None
     if launch.harness != "codex_tab":
@@ -211,16 +225,29 @@ def started_no_agent(*, session: Session, launch: FactoryEventRow, tab: FactoryH
     of the process the launch asked for (``trust_step_in_place``). Unless End agent ended the launch
     (``ended_by_user_in_transaction``), the user's Start again or Resume of the session starts or resumes the
     agent, so a run again of it would start a second agent beside it."""
-    return owes_start_line(session=session, launch=launch, tab=tab) or trust_step_in_place(launch=launch, tab=tab)
+    # Only a Claude Code launch reads the agent's stored row.
+    projection = (stored_projection(session=session, session_id=launch.session_id)
+                  if launch.harness == "claude_code" else None)
+    return (owes_start_line(session=session, launch=launch, tab=tab, projection=projection)
+            or trust_step_in_place(launch=launch, tab=tab))
+
+
+def _may_owe(row: SessionRow) -> bool:
+    """Whether the hosted agent's row can name a launch that owes the go's start line (``owes_start_line``): any
+    Codex tab's, and a Claude Code agent's only while it reads a start state or Stopped, since the first sign that a
+    process reached Claude Code moves the row on, and an end leaves it Failed or Done."""
+    if row.harness == "claude_code":
+        return row.state in STARTING_SESSION_STATES or row.state == "stopped"
+    return row.harness == "codex_tab"
 
 
 def start_lines_owed_in_transaction(*, session: Session, rows: Collection[SessionRow]) -> set[str]:
     """The sessions among ``rows`` whose newest launch, the one each row names in ``launch_seq``, owes the agent
     its go's start line (``owes_start_line``), read in the caller's transaction. Only a hosted agent's row, Claude
-    Code's or a Codex tab's, can be one. A launch whose data no longer reads is logged and left out, so the other
-    rows still read."""
-    named = {row.launch_seq: row.session_id for row in rows
-             if row.harness in ("claude_code", "codex_tab") and row.launch_seq is not None}
+    Code's or a Codex tab's, can be one, and a Claude Code agent's only while it can owe (``_may_owe``), so no
+    read runs for an agent that reached Claude Code or ended. A launch or row whose data no longer reads is logged
+    and left out, so the other rows still read."""
+    named = {row.launch_seq: row.session_id for row in rows if row.launch_seq is not None and _may_owe(row)}
     if not named:
         return set()
     launches = session.exec(select(FactoryEventRow).where(
@@ -235,7 +262,10 @@ def start_lines_owed_in_transaction(*, session: Session, rows: Collection[Sessio
         if launch.session_id is None or named[launch.seq] != launch.session_id:
             continue
         try:
-            if owes_start_line(session=session, launch=launch, tab=tabs.get(launch.session_id)):
+            # Only a Claude Code launch reads the agent's stored row.
+            projection = (stored_projection(session=session, session_id=launch.session_id)
+                          if launch.harness == "claude_code" else None)
+            if owes_start_line(session=session, launch=launch, tab=tabs.get(launch.session_id), projection=projection):
                 owed.add(launch.session_id)
         except ValidationError:
             logger.warning(

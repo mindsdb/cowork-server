@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlmodel import Session, col, select
 
 from cowork.factory.ask_records import AskKind
+from cowork.factory.contract import CLAUDE_TRUST_WAIT_FOLDER_MAX_CHARS
 from cowork.factory.events import SessionTrustPendingData
 from cowork.factory.models import (
     AskRow,
@@ -85,6 +86,19 @@ class NewLineParams(BaseModel):
     #: Held messages, the passes a cut chain made, or how many more folders a Claude Code agent waits to trust after
     #: ``target`` (``trust_pending``; None when none).
     count: int | None = None
+    #: With ``trust_pending``: the path of the folder the agent waits to trust (``ClaudeTrustWaitFolder.folder``), for a
+    #: folder the Project's trust question doesn't answer, which the window names by its path as the agent's row does.
+    #: Left out when None.
+    folder: str | None = Field(
+        default=None, min_length=1, max_length=CLAUDE_TRUST_WAIT_FOLDER_MAX_CHARS,
+        exclude_if=lambda value: value is None,
+    )
+    #: With ``trust_pending``, for a folder inside a repository's checkout: the name the window shows for that
+    #: checkout (``ClaudeTrustWaitFolder.inside_name``). Left out when None.
+    inside: str | None = Field(
+        default=None, min_length=1, max_length=CLAUDE_TRUST_WAIT_FOLDER_MAX_CHARS,
+        exclude_if=lambda value: value is None,
+    )
 
 
 class NewLine(BaseModel):
@@ -253,10 +267,15 @@ def new_line(*, session: Session, row: FactoryEventRow, work_item_id: str) -> Ne
             return NewLine(code="setup_pending", params=NewLineParams(agent=agent))
         case "session.trust_pending":
             waiting = SessionTrustPendingData.model_validate(data)
-            if waiting.trust_folder is None:
+            folder = waiting.trust_folder
+            if folder is None:
                 return NewLine(code="trust_pending", params=NewLineParams(agent=agent))
+            # As on the agent's row, a folder the Project's trust question doesn't answer goes by its path, which is how
+            # Claude Code's prompt in the agent's terminal names it, and a folder inside a checkout names the
+            # repository it sits in.
             return NewLine(code="trust_pending", params=NewLineParams(
-                agent=agent, target=waiting.trust_folder.name, count=waiting.more_folders or None,
+                agent=agent, target=folder.name, count=waiting.more_folders or None,
+                folder=None if folder.answerable else folder.folder, inside=folder.inside_name,
             ))
         case "waiting.user" if data.get("marked_new") is True:
             # A hand-off often leaves its agent waiting, and the hand-off's line keeps the next step's name. An agent

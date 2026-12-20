@@ -272,7 +272,7 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/factory/projects/{project_id}/claude-trust", ("PUT",)): (
         "answer for the person whether Claude Code trusts a repository or extra folder of the Project, which desktop"
-        " main then records in Claude Code's own settings at the next Claude Code launch"
+        " main then records in Claude Code's global config file at the next Claude Code launch"
     ),
     ("/api/v1/factory/projects/{project_id}/library-folder", ("PATCH",)): (
         "point a Cowork project's Library at a folder on this computer, so Cowork writes every page's file there"

@@ -219,10 +219,14 @@ class SessionTrustPendingData(EventData):
     #: the folder-trust prompt.
     prompt: Literal["workspace_trust", "server_managed_settings", "first_run_setup"] = "workspace_trust"
     #: With ``workspace_trust``, the first folder the launch's Claude Code process asks to trust, as its spawn record
-    #: named it (``HostedTabSpawned.trust_folders``). None when the spawn named none, as from an older desktop.
+    #: named it (``HostedTabSpawned.trust_folders``) and the Project's trust question showed it when the wait was
+    #: stored (``claude_trust.named_wait_folders``). None when the spawn named none, as from an older desktop.
     trust_folder: ClaudeTrustWaitFolder | None = Field(default=None, exclude_if=lambda value: value is None)
     #: How many more folders that process asks to trust after ``trust_folder``.
     more_folders: NonNegativeInt = Field(default=0, exclude_if=lambda value: value == 0)
+    #: Whether the Project's trust question can answer any folder that process asks to trust, as it stood when the
+    #: wait was stored (``ClaudeTrustWaitFolder.answerable``), the first or a later one. Left out when false.
+    answerable_any: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class ConversationStartedData(EventData):

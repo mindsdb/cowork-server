@@ -10,7 +10,9 @@ from sqlmodel import col, select
 from cowork import app_secret
 
 from cowork.coding.project_models import LocalFolderResource, RepositoryResource
-from cowork.factory.claude_trust import launch_claude_trust, save_claude_trust
+from cowork.factory.claude_trust import (
+    declined_worktrees, declines_repository, get_claude_trust, launch_claude_trust, save_claude_trust,
+)
 from cowork.factory.contract import (
     FACTORY_PROJECT_CLAUDE_TRUST_PATH,
     FACTORY_SIGNED_IN_HEADER,
@@ -21,12 +23,13 @@ from cowork.factory.contract import (
     ExtraFoldersWrite,
 )
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
-from cowork.factory.models import FactoryProjectClaudeTrust
-from cowork.factory.project_extra_folders import save_extra_folders
+from cowork.factory.models import FactoryProjectClaudeTrust, FactoryWorktree
+from cowork.factory.project_extra_folders import launch_extra_folders, save_extra_folders
 from cowork.factory.shared_context import SharedContextWrite, save_shared_context
 from cowork.factory.write_path import read_transaction
 from tests.factory import test_start_box
 from tests.factory.conftest import _set_folder
+from tests.factory.test_codex_tab import CODEX_PICK, codex_check
 from tests.factory.test_hosted_tab_relaunch import exited, launched, relaunch
 from tests.factory.test_launch_go import BEARER, OWNER, WINDOW, _client, check, recorded_go, store  # noqa: F401
 from tests.factory.test_start_box import START
@@ -235,6 +238,93 @@ def test_an_answer_for_a_removed_folder_is_left_out_of_reads_and_launches(
     assert trust == ClaudeTrust(trusted_folders=[str(shared)])
 
 
+def test_a_launch_names_the_checkout_of_each_declined_repository(
+    factory_home, factory_work_item_project, add_work_item_project_resources, user,
+):
+    """Desktop main refuses to trust a linked worktree of a declined repository by its checkout, which a relaunch
+    holds no worktree of."""
+    project_id = UUID(factory_work_item_project)
+    app = _repository(add_work_item_project_resources, user, "app")
+    api = _repository(add_work_item_project_resources, user, "api")
+    save_claude_trust(db_uri=factory_home.db_uri, project_id=project_id, write=ClaudeTrustWrite(answers=[
+        ClaudeTrustAnswer(kind=ClaudeTrustTargetKind.repository, target=app, trusted=True),
+        ClaudeTrustAnswer(kind=ClaudeTrustTargetKind.repository, target=api, trusted=False),
+    ]))
+    with read_transaction(db_uri=factory_home.db_uri) as session:
+        trust = launch_claude_trust(session=session, project_id=str(project_id))
+    assert trust == ClaudeTrust(trusted_resources=[app], declined_resources=[api], declined_checkouts=[str(user / api)])
+    assert trust.model_dump(mode="json")["declined_checkouts"] == [str(user / api)]
+    assert "declined_checkouts" not in ClaudeTrust(trusted_resources=[app]).model_dump(mode="json")
+
+
+def _answers_now(db_uri: str, project_id: UUID) -> list[tuple[str, bool]]:
+    return [(each.target, each.trusted) for each in get_claude_trust(db_uri=db_uri, project_id=project_id).answers]
+
+
+def test_a_folder_removed_and_added_back_is_asked_again(factory_home, factory_work_item_project, user):
+    project_id = UUID(factory_work_item_project)
+    notes, shared = _folder(user / "notes"), _folder(user / "shared")
+
+    def save(*folders: Path) -> None:
+        save_extra_folders(db_uri=factory_home.db_uri, project_id=project_id,
+                           write=ExtraFoldersWrite(folders=[str(folder) for folder in folders]))
+
+    save(notes, shared)
+    save_claude_trust(db_uri=factory_home.db_uri, project_id=project_id, write=ClaudeTrustWrite(answers=[
+        ClaudeTrustAnswer(kind=ClaudeTrustTargetKind.extra_folder, target=str(notes), trusted=True),
+        ClaudeTrustAnswer(kind=ClaudeTrustTargetKind.extra_folder, target=str(shared), trusted=False),
+    ]))
+    save(shared)
+    save(notes, shared)
+    assert _answers_now(factory_home.db_uri, project_id) == [(str(shared), False)]
+    with read_transaction(db_uri=factory_home.db_uri) as session:
+        assert launch_claude_trust(session=session, project_id=str(project_id)) == ClaudeTrust(
+            declined_folders=[str(shared)],
+        )
+
+
+def test_the_library_folder_keeps_its_answer_when_it_leaves_the_extra_folders(
+    factory_home, factory_work_item_project, user,
+):
+    project_id = UUID(factory_work_item_project)
+    notes = _folder(user / "Documents" / "notes")
+    _set_folder(db_uri=factory_home.db_uri, project_id=str(project_id), folder=notes, owner=OWNER)
+    save_extra_folders(db_uri=factory_home.db_uri, project_id=project_id, write=ExtraFoldersWrite(folders=[str(notes)]))
+    save_claude_trust(db_uri=factory_home.db_uri, project_id=project_id, write=ClaudeTrustWrite(answers=[
+        ClaudeTrustAnswer(kind=ClaudeTrustTargetKind.extra_folder, target=str(notes), trusted=False),
+    ]))
+    save_extra_folders(db_uri=factory_home.db_uri, project_id=project_id, write=ExtraFoldersWrite(folders=[]))
+    assert _answers_now(factory_home.db_uri, project_id) == [(str(notes), False)]
+
+
+def test_the_working_folder_is_never_among_the_declined_worktrees():
+    """A declined repository's worktree leaves the list, except the one the agent works in."""
+    folders = [FactoryWorktree(resource_id=resource, path=path) for resource, path in (
+        ("app", "/wt/app-1"), ("app", "/wt/app-2"), ("web", "/wt/web-1"), (None, "/project"),
+    )]
+    trust = ClaudeTrust(declined_resources=["app"])
+    assert declined_worktrees(trust=trust, cwd="/wt/app-1", folders=folders) == {"/wt/app-2"}
+    assert declined_worktrees(trust=trust, cwd="/wt/web-1", folders=folders) == {"/wt/app-1", "/wt/app-2"}
+
+
+def test_a_repository_is_declined_only_by_a_dont_trust_answer(
+    factory_home, factory_work_item_project, add_work_item_project_resources, user,
+):
+    app = _repository(add_work_item_project_resources, user, "app")
+    web = _repository(add_work_item_project_resources, user, "web")
+    _repository(add_work_item_project_resources, user, "docs")
+    save_claude_trust(db_uri=factory_home.db_uri, project_id=UUID(factory_work_item_project), write=ClaudeTrustWrite(
+        answers=[ClaudeTrustAnswer(kind=ClaudeTrustTargetKind.repository, target=app, trusted=False),
+                 ClaudeTrustAnswer(kind=ClaudeTrustTargetKind.repository, target=web, trusted=True)],
+    ))
+    with read_transaction(db_uri=factory_home.db_uri) as session:
+        assert {
+            resource: declines_repository(session=session, project_id=factory_work_item_project, resource_id=resource)
+            for resource in ("app", "web", "docs")
+        } == {"app": True, "web": False, "docs": False}
+        assert declines_repository(session=session, project_id="not-a-uuid", resource_id="app") is False
+
+
 def test_a_launch_with_no_project_or_an_unknown_one_carries_no_answers(factory_home):
     with read_transaction(db_uri=factory_home.db_uri) as session:
         assert launch_claude_trust(session=session, project_id=None) == ClaudeTrust()
@@ -261,6 +351,7 @@ async def test_the_go_and_a_relaunch_carry_the_answers_for_a_claude_code_tab(sto
     ]))
     expected = {
         "trusted_resources": [app], "declined_resources": [web], "trusted_folders": [], "declined_folders": [str(shared)],
+        "declined_checkouts": [str(user / web)],
     }
     recorded_go(store, ask_id="after-answers")
     async with _client() as client:
@@ -272,6 +363,108 @@ async def test_the_go_and_a_relaunch_carry_the_answers_for_a_claude_code_tab(sto
         relaunched = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
     assert relaunched.status_code == 200, relaunched.text
     assert relaunched.json()["claude_trust"] == expected
+    # Neither gives a Claude Code tab the extra folder the Project declined.
+    assert str(shared) not in answer.json()["extra_folders"]
+    assert str(shared) not in relaunched.json()["extra_folders"]
+
+
+def _moved_behind_a_link(folder: Path, user: Path) -> Path:
+    """Move ``folder`` elsewhere and leave a link at its path, as after the person moved it to another disk. Answers
+    the folder's new place."""
+    moved = user / "moved" / folder.name
+    moved.parent.mkdir(exist_ok=True)
+    folder.rename(moved)
+    folder.symlink_to(moved, target_is_directory=True)
+    return moved
+
+
+async def test_a_claude_code_go_leaves_out_a_declined_folder_and_names_each_folder_by_the_path_it_resolves_to(
+    store, user, monkeypatch,
+):
+    """Each answer names the folder by the path the Project stored, and a launch resolves the path again, so a folder
+    that turned into a link since its answer still meets it: the declined one stays off the launch, and the trusted
+    one carries the path desktop main gets."""
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, OWNER)
+    shared, notes = _folder(user / "shared"), _folder(user / "notes")
+    project_id = UUID(store.project_id)
+    save_extra_folders(
+        db_uri=store.db_uri, project_id=project_id, write=ExtraFoldersWrite(folders=[str(shared), str(notes)]),
+    )
+    save_claude_trust(db_uri=store.db_uri, project_id=project_id, write=ClaudeTrustWrite(answers=[
+        ClaudeTrustAnswer(kind=ClaudeTrustTargetKind.extra_folder, target=str(shared), trusted=False),
+        ClaudeTrustAnswer(kind=ClaudeTrustTargetKind.extra_folder, target=str(notes), trusted=True),
+    ]))
+    moved_shared, moved_notes = _moved_behind_a_link(shared, user), _moved_behind_a_link(notes, user)
+    recorded_go(store, ask_id="claude-go")
+    async with _client() as client:
+        answer = await check(client, session_id=str(uuid4()), ask_id="claude-go")
+    assert answer.status_code == 200, answer.text
+    assert str(moved_notes) in answer.json()["extra_folders"]
+    assert str(moved_shared) not in answer.json()["extra_folders"]
+    assert answer.json()["claude_trust"] == {
+        "trusted_resources": [], "declined_resources": [], "trusted_folders": [str(moved_notes)],
+        "declined_folders": [str(shared)],
+    }
+    # A relaunch's folders follow the same rule for a Claude Code tab alone.
+    for claude_code in (True, False):
+        folders = launch_extra_folders(db_uri=store.db_uri, project_id=store.project_id, claude_code=claude_code)
+        assert (str(moved_shared) in folders) is not claude_code
+
+
+async def test_a_trusted_library_folder_that_turned_into_a_link_loop_keeps_its_stored_path_and_the_go_starts(
+    store, user, monkeypatch,
+):
+    """A launch leaves out a Library folder that no longer opens, and its Trust names the folder as stored."""
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, OWNER)
+    library = user / "Documents" / "notes"
+    library.parent.mkdir(parents=True)
+    _set_folder(db_uri=store.db_uri, project_id=store.project_id, folder=library, owner=OWNER)
+    save_claude_trust(db_uri=store.db_uri, project_id=UUID(store.project_id), write=ClaudeTrustWrite(answers=[
+        ClaudeTrustAnswer(kind=ClaudeTrustTargetKind.extra_folder, target=str(library), trusted=True),
+    ]))
+    library.symlink_to(library)
+    recorded_go(store, ask_id="claude-go")
+    async with _client() as client:
+        answer = await check(client, session_id=str(uuid4()), ask_id="claude-go")
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["claude_trust"]["trusted_folders"] == [str(library)]
+    assert str(library) not in answer.json()["extra_folders"]
+
+
+async def test_a_codex_go_carries_no_claude_code_answers_and_keeps_a_declined_folder(
+    store, user, add_work_item_project_resources, monkeypatch,
+):
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, OWNER)
+    app = _repository(add_work_item_project_resources, user, "app")
+    web = _repository(add_work_item_project_resources, user, "web")
+    shared = _folder(user / "shared")
+    project_id = UUID(store.project_id)
+    save_extra_folders(db_uri=store.db_uri, project_id=project_id, write=ExtraFoldersWrite(folders=[str(shared)]))
+    save_claude_trust(db_uri=store.db_uri, project_id=project_id, write=ClaudeTrustWrite(answers=[
+        ClaudeTrustAnswer(kind=ClaudeTrustTargetKind.repository, target=app, trusted=True),
+        ClaudeTrustAnswer(kind=ClaudeTrustTargetKind.repository, target=web, trusted=False),
+        ClaudeTrustAnswer(kind=ClaudeTrustTargetKind.extra_folder, target=str(shared), trusted=False),
+    ]))
+    recorded_go(store, pick=CODEX_PICK, ask_id="codex-go")
+    async with _client() as client:
+        answer = await codex_check(client, session_id=str(uuid4()), ask_id="codex-go")
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["claude_trust"] == ClaudeTrust().model_dump(mode="json")
+    assert str(shared) in answer.json()["extra_folders"]
+
+
+async def test_a_library_folder_longer_than_an_extra_folder_saves_its_answer(api, body, factory_home):
+    """A Library folder may be 4096 characters long, so its answer saves past an extra folder's bound."""
+    library = "/" + "/".join(["l" * 199] * 10)
+    assert len(library) == 2000
+    _set_folder(db_uri=factory_home.db_uri, project_id=body["project_id"], folder=Path(library), owner=OWNER)
+    async with api as client:
+        saved = await client.put(_path(body["project_id"]), headers=START, json={
+            "answers": [_answer("extra_folder", library, True)],
+        })
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["answers"] == [_answer("extra_folder", library, True)]
+    assert [target["target"] for target in saved.json()["targets"]] == [library]
 
 
 @pytest.mark.parametrize("method", ["GET", "PUT"])

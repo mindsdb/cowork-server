@@ -25,19 +25,29 @@ which opened Codex with Cowork's hook definitions and no start line, and a
 Claude Code process that never reached Claude Code, as one desktop main
 stopped at its folder-trust prompt, keeping its folders, once the person
 answered the Project's trust question: Claude Code runs the start line it got
-as its launch prompt only once that prompt clears. A Claude Code agent's
-answer then has ``conversation_empty`` and the start line, so desktop main
-starts a fresh session. After a trust step desktop main opened in place of a
-restore's, Resume's or Reopen's ``codex resume``
-(``session_launches.trust_step_in_place``), or once any process of a Claude
-Code agent reached Claude Code, no start line is owed, so desktop main's Start
-again sends ``resume`` instead, with or without a tab of the agent: the
-process's own exit, or desktop main's stop, leaves its receipt, which
-``resume`` takes.
+as its launch prompt only once that prompt clears. A live Claude Code process
+that registered and left no exit receipt may still reach Claude Code, so
+Start again waits until its row reads ``waiting_on_trust``. A Claude Code
+agent's answer then has ``conversation_empty`` and the start line, beside the
+go's line for an agent without Cowork's skills, so desktop main starts a
+fresh session. A Claude Code restore or Resume answers the same lines, with
+``conversation_empty``, while no process since the go or the newest Start
+again reached Claude Code (``session_launches.claude_line_unrun``) and no held
+plan's go rides along: after desktop main's kept stop at the prompt, and after
+a process that exited there, whose Failed row only Resume brings back.
+After a trust step desktop main opened in place of a restore's, Resume's or
+Reopen's ``codex resume`` (``session_launches.trust_step_in_place``), or once
+any process of a Claude Code agent reached Claude Code, no start line is
+owed, so desktop main's Start again sends ``resume`` instead, with or without
+a tab of the agent: the process's own exit, or desktop main's stop, leaves
+its receipt, which ``resume`` takes.
 
-A Claude Code relaunch leaves off its ``--add-dir`` list each worktree whose
-repository the Project's trust answers now decline, as the go's spawn does,
-but never the working folder (``_claude_extra_dirs``).
+A relaunch reads the session's own folders (``worktrees.session_folder_rows``),
+so a worktree the go's spawn left off, or one ``repository_add`` gave the
+agent during its run, comes back. A Claude Code relaunch leaves off its
+``--add-dir`` list each worktree whose repository the Project's trust answers
+now decline, as the go's spawn does, but never the working folder, and names
+each folder's repository (``_relaunch_folders``).
 
 Desktop main sends the session's newest launch in ``X-Cowork-Launch-Seq``,
 so two relaunches of one session never both write. A relaunch whose process
@@ -46,13 +56,13 @@ launch (``hosted_tabs.record_exit``), which appends ``failed`` and
 ``session.ended``; a later ``resume`` brings it back. A Start again whose
 process never registered, or whose process ran the trust step in its place
 while Codex didn't trust Cowork's hooks, or whose Claude Code process never
-reached Claude Code, still owes the agent its start line
-(``session_launches.owes_start_line``): the next Start again sends it, and a
-Codex tab's restore, Resume or reopen opens the trust step again. A reopen with a tray
-send's notes is refused there with ``conversation_unknown`` instead, since
-the trust step would take its notes to no conversation. The agent's row in the
-state snapshot says so (``SnapshotSessionRow.owes_start_line``), so desktop
-main can offer Start again on it after a restart.
+reached Claude Code and didn't exit on its own, still owes the agent its
+start line (``session_launches.owes_start_line``): the next Start again sends
+it, and a Codex tab's restore, Resume or reopen opens the trust step again. A
+reopen with a tray send's notes is refused there with ``conversation_unknown``
+instead, since the trust step would take its notes to no conversation. The
+agent's row in the state snapshot says so (``SnapshotSessionRow.owes_start_line``),
+so desktop main can offer Start again on it after a restart.
 
 A relaunch whose answer desktop main lost leaves its new launch open with no
 process, as a crash leaves a launch. The next relaunch names the older
@@ -99,6 +109,7 @@ from cowork.factory.contract import (
     RestorableTab,
     RestorableTabs,
     SessionIdText,
+    WorktreeResource,
 )
 from cowork.factory.coordinator import coordinator_project
 from cowork.factory.event_stream import append_in_transaction
@@ -131,6 +142,7 @@ from cowork.factory.records import (
 )
 from cowork.factory.session_launches import (
     LaunchSequenceError,
+    claude_line_unrun,
     continued_predecessors,
     ended_by_user_in_transaction,
     hosted_launch_mode,
@@ -140,6 +152,7 @@ from cowork.factory.session_launches import (
     open_hosted_launches_in_transaction,
     owes_start_line,
     registered_on,
+    stored_projection,
 )
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.standards import desktop_library_folders, effective_memory_folder
@@ -227,11 +240,11 @@ class _NewestLaunch:
     #: No process received the go's start line on this launch
     #: (``session_launches.owes_start_line``): a Codex tab's trust step, or a
     #: Start again that no process registered on or whose process ran the
-    #: trust step in its place, and a Claude Code launch whose process never
-    #: reached Claude Code, as at its folder-trust prompt. A relaunch of a
-    #: Codex one opens the trust step again, and a restore or Resume of a
-    #: Claude Code one brings back a process that never ran the line, so the
-    #: owed line carries over a chain of them.
+    #: trust step in its place, and a Claude Code launch no ``session.ended``
+    #: follows whose chain's process never reached Claude Code, as at its
+    #: folder-trust prompt. Start again reads it. A relaunch of a Codex one
+    #: opens the trust step again, and a restore or Resume of a Claude Code one
+    #: sends the go's line again, so the owed line carries over a chain of them.
     owes_start_line: bool
 
     @property
@@ -245,19 +258,19 @@ class _NewestLaunch:
 def _newest_launch(*, session: Session, launch: FactoryEventRow, active: bool) -> _NewestLaunch:
     """Raises ``ValidationError`` when the launch's data or the agent's row no longer reads."""
     receipt = session.get(FactoryHostedExit, launch.session_id)
-    stored = session.get(FactorySessionRow, launch.session_id)
     data = SessionLaunchingData.model_validate(launch.data)
     tab = session.get(FactoryHostedTab, launch.session_id)
+    projection = stored_projection(session=session, session_id=launch.session_id)
     return _NewestLaunch(
         launch=launch, data=data, active=active, tab=tab,
         receipt=receipt if receipt is not None and receipt.launch_seq == launch.seq else None,
-        projection=SessionProjection.model_validate(stored.projection) if stored is not None else None,
+        projection=projection,
         ended_by_user=ended_by_user_in_transaction(session=session, launch=launch),
         holds_branch=_holds_branch(session=session, launch=launch, data=data),
         continued=bool(continued_predecessors(
             session=session, candidates=[(launch.user_id, launch.project_id, launch.session_id)],
         )),
-        owes_start_line=owes_start_line(session=session, launch=launch, tab=tab),
+        owes_start_line=owes_start_line(session=session, launch=launch, tab=tab, projection=projection),
     )
 
 
@@ -307,8 +320,14 @@ def _refusal(*, intent: RelaunchIntent, newest: _NewestLaunch, closed_followup: 
             # user quitting Codex's trust step, desktop main stopping a process
             # at its trust prompt, or a crash that left no receipt. A Start
             # again that no process registered on, or whose process stopped at
-            # Claude Code's trust prompt, may run again.
-            allowed = newest.owes_start_line and not newest.ended_by_user
+            # Claude Code's trust prompt, may run again. A Claude Code process
+            # that registered on the launch and left no exit still runs, and
+            # may yet reach Claude Code with the line, so only one that waits
+            # on its trust prompt, which desktop main stops first, starts again.
+            live = (newest.launch.harness == "claude_code" and newest.receipt is None
+                    and registered_on(launch=newest.launch, tab=newest.tab) and newest.tab.pid is not None)
+            allowed = (newest.owes_start_line and not newest.ended_by_user
+                       and not (live and newest.projection.state != "waiting_on_trust"))
     if not allowed:
         return _REFUSED_INTENT[intent]
     if not newest.holds_branch:
@@ -574,17 +593,26 @@ def _relaunch_in_transaction(
             raise RelaunchRefused(status_code=409, detail="relaunch_unsupported")
         launch_mode = request.launch_mode
     # The go that launched the session: its start line starts the agent again, and its pick's Ask in the Inbox
-    # keeps a Codex tab's flags and a Claude Code tab's settings. Only Start again reads a Claude Code agent's start line.
+    # keeps a Codex tab's flags and a Claude Code tab's settings. A Claude Code agent's start line rides Start again,
+    # and a restore or Resume whose chain's start line no process ran (``unrun_go``).
     go = launch_go(session=session, session_id=session_id)
     ask_first = go_asked_first(go=go)
     go_pick = recorded_pick(go=go)
+    # No process since the go or the newest Start again reached Claude Code, which runs the start line it got as its
+    # launch prompt only once its folder-trust prompt clears, so a restore or Resume sends the go's line again. That
+    # holds after a process that exited at the prompt too, which owes nothing (``owes_start_line``) but whose Failed
+    # row Resume brings back. The answer sends it only with no held plan's go, on a fresh conversation.
+    unrun_go = (go if not codex and request.intent in ("restore", "resume")
+                and claude_line_unrun(session=session, launch=launch, projection=projection) else None)
     if not codex and request.intent != "start_again":
         go = None
     start_line = None
+    start_line_without_plugin = None
     if request.intent == "start_again":
         if go is None or not go.go_start_line:
             raise RelaunchRefused(status_code=409, detail="not_startable_again")
         start_line = go.go_start_line
+        start_line_without_plugin = None if codex else go.go_start_line_without_plugin
     # A Codex tab's restore, Resume or reopen of the trust step, or of a Start again no process registered on,
     # opens the trust step again, and Start again leaves it. A reopen with a tray send's notes is refused there
     # instead: the trust step runs in place of ``codex resume``, so the notes would reach no conversation. Claude Code
@@ -596,17 +624,19 @@ def _relaunch_in_transaction(
     plan_approved = False
     claude_plan_check = False
     part_label = None if codex else launch_part_label(session=session, session_id=session_id)
-    if (request.intent in ("restore", "resume") and not trust_step and tab.harness_session_id
+    if (request.intent in ("restore", "resume", "start_again") and not trust_step and tab.harness_session_id
             and item is not None and item.flow_step == started.flow_agent and item.flow_step in handoffs.PLAN_STEPS):
         if part_label is not None:
             # A Build part never plans: the user's approval of the split plan that started it stands for its own,
-            # under either Mode's pick (``launches.part_takes_worktree_rules``).
+            # under either Mode's pick (``launches.part_takes_worktree_rules``), and Start again starts the part as
+            # its go did.
             plan_approved = (go_pick is not None and part_takes_worktree_rules(pick=go_pick)
                              and handoffs.current_flow_session(
                                  session=session, item=item, same_part_as=session_id,
                              ) == session_id
                              and handoffs.split_plan_approved_by_user(session=session, item=item))
-        elif handoffs.current_flow_session(session=session, item=item) == session_id:
+        elif (request.intent != "start_again"
+              and handoffs.current_flow_session(session=session, item=item) == session_id):
             if codex:
                 plan = handoffs.latest_writer_plan(session=session, item=item, session_id=session_id)
                 plan_approved = (ask_first and plan is not None
@@ -729,14 +759,30 @@ def _relaunch_in_transaction(
         part_label=launch_part_label(session=session, session_id=session_id) if not codex else None,
     )
     claude_trust = ClaudeTrust() if codex else launch_claude_trust(session=session, project_id=launch.project_id)
+    folders = _relaunch_folders(session=session, launch=launch, tab=tab, trust=claude_trust, codex=codex)
+    conversation_empty = latest_conversation_empty_in_transaction(session=session, session_id=session_id)
+    held = None
+    if not codex:
+        assert tab.harness_session_id is not None
+        # The conversation this start resumes, as the plan ask's mark names its own.
+        held = held_plan_go(
+            session=session, session_id=session_id, conversation=id_digest(tab.harness_session_id),
+            flow_agent=started.flow_agent,
+            go_mode=go_mode(db=session, session_id=session_id, flow_agent=started.flow_agent),
+        )
+        if unrun_go is not None and unrun_go.go_start_line and held is None:
+            start_line = unrun_go.go_start_line
+            start_line_without_plugin = unrun_go.go_start_line_without_plugin
+        if start_line is not None:
+            # Start again, a restore and a Resume send the line only while no process since the go or the newest
+            # Start again reached Claude Code (``owes_start_line``, ``claude_line_unrun``), so no conversation of
+            # this chain holds a turn, though the session's record may be missing.
+            conversation_empty = True
     shared = RelaunchAnswerFields(
         session_id=session_id, launch_seq=launched.row.seq, name=name, flow_agent=started.flow_agent,
-        work_item_id=launch.work_item_id, cwd=tab.cwd, worktree=tab.worktree,
-        extra_dirs=tab.extra_dirs if codex else _claude_extra_dirs(
-            session=session, launch=launch, tab=tab, trust=claude_trust,
-        ),
+        work_item_id=launch.work_item_id, cwd=tab.cwd, worktree=tab.worktree, extra_dirs=folders.extra_dirs,
         model=_known(adapter=_MODEL_ID, value=pick.model),
-        conversation_empty=latest_conversation_empty_in_transaction(session=session, session_id=session_id),
+        conversation_empty=conversation_empty,
         memory_md=answer_memory, memory_without_plugin=memory_without_plugin,
         # Only Claude Code has a memory folder setting, as at the go.
         auto_memory_directory=None if codex else auto_memory_directory,
@@ -776,33 +822,47 @@ def _relaunch_in_transaction(
             permission_pick="default" if left_auto else _known(adapter=_PERMISSION_FLAG, value=tab.permission_pick),
             ask_first=ask_first, plan_approved=plan_approved,
             permission_mode=_known(adapter=_PERMISSION_FLAG, value=tab.permission_mode),
-            # The conversation this start resumes, as the plan ask's mark names its own.
-            held_plan_go=held_plan_go(
-                session=session, session_id=session_id, conversation=id_digest(tab.harness_session_id),
-                flow_agent=started.flow_agent,
-                go_mode=go_mode(db=session, session_id=session_id, flow_agent=started.flow_agent),
-            ),
-            start_line=start_line,
+            held_plan_go=held, start_line=start_line, start_line_without_plugin=start_line_without_plugin,
+            worktree_resources=folders.worktree_resources,
         )
     return _Relaunched(
         answer=answer, withdrawn=withdrawn, created_page_ids=created_page_ids, reopened=reopened,
     )
 
 
-def _claude_extra_dirs(
-    *, session: Session, launch: FactoryEventRow, tab: FactoryHostedTab, trust: ClaudeTrust,
-) -> list[str]:
-    """The worktrees a Claude Code relaunch passes as ``--add-dir``: the tab's, less each one whose repository the
-    Project declines now (``claude_trust.declined_worktrees``). The working folder ``cwd`` always stays. A writer a
-    go approved starts in exactly the branch folders it leases, the first as its working folder, less those
-    (``hosted_tabs.record_spawned``), so its list comes from its leases, and a repository the Project trusts again comes back."""
+class _RelaunchFolders(NamedTuple):
+    """The folders a relaunch answers beside the tab's working folder ``cwd``: the worktrees it passes as
+    ``--add-dir``, and on Claude Code each of ``cwd`` and those that is a worktree of one of the Project's
+    repositories, with its resource id."""
+
+    extra_dirs: list[str]
+    worktree_resources: list[WorktreeResource]
+
+
+def _relaunch_folders(
+    *, session: Session, launch: FactoryEventRow, tab: FactoryHostedTab, trust: ClaudeTrust, codex: bool,
+) -> _RelaunchFolders:
+    """The relaunch's folders, from the session's own (``worktrees.session_folder_rows``), in their order: a writer's
+    branch folders, the first its working folder, which an approved writer's spawn must name
+    (``hosted_tabs.record_spawned``), or the folders Cowork made for any other agent. A folder ``repository_add``
+    gave the agent during its run is among them, though no spawn named it yet, and so is a folder End agent's
+    release removed, since desktop main's restore route brings it back before the spawn. A session with no folder
+    of Cowork's keeps the folders its tab's spawn named.
+
+    A Claude Code relaunch leaves off each worktree whose repository the Project declines now
+    (``claude_trust.declined_worktrees``), as the go's spawn does, but never the working folder, so a repository the
+    Project trusts again comes back."""
     folders = wt.session_folder_rows(session=session, owner=launch.user_id, session_id=launch.session_id)
-    dropped = declined_worktrees(trust=trust, cwd=tab.cwd, folders=folders)
-    if branch_worktrees.approved_writer(
-        session=session, session_id=launch.session_id, flow_agent=launch.data["flow_agent"],
-    ):
-        return [row.path for row in folders[1:] if row.path not in dropped]
-    return [folder for folder in tab.extra_dirs if folder not in dropped]
+    if not folders:
+        return _RelaunchFolders(extra_dirs=list(tab.extra_dirs), worktree_resources=[])
+    dropped = set() if codex else declined_worktrees(trust=trust, cwd=tab.cwd, folders=folders)
+    extra_dirs = [row.path for row in folders if row.path != tab.cwd and row.path not in dropped]
+    if codex:
+        return _RelaunchFolders(extra_dirs=extra_dirs, worktree_resources=[])
+    resources = {row.path: row.resource_id for row in folders if row.resource_id is not None}
+    return _RelaunchFolders(extra_dirs=extra_dirs, worktree_resources=[
+        WorktreeResource(path=path, resource_id=resources[path]) for path in (tab.cwd, *extra_dirs) if path in resources
+    ])
 
 
 def _claude_plan_approved(*, session: Session, tab: FactoryHostedTab) -> bool:
@@ -946,6 +1006,7 @@ def _relaunch(
     )
     extra_folders = launch_extra_folders(
         db_uri=db_uri, project_id=launch.project_id, besides=own_folders, others=others,
+        claude_code=launch.harness == "claude_code",
     )
     read_folders = launch_read_folders(db_uri=db_uri, project_id=launch.project_id)
     with writer_lock(db_uri=db_uri), ExitStack() as rollback:

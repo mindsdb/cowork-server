@@ -3,8 +3,11 @@ Allow once in Cowork's window.
 
 The call checks its arguments before any ask opens: the name must name one of the Project's repositories a work item
 can take, with a checkout on this computer, the work item must be open, and the repository must not be one of the
-work item's already. Its ask, of kind ``repository_add``, holds the call until the window's Allow once or Deny, or
-until its deadline, as a draft PR's ask does (``cowork.factory.draft_prs``). No terminal prompt answers it.
+work item's already. A Claude Code agent's repository must not be one the Project declined for Claude Code
+(``claude_trust.declines_repository``): that answer outweighs an Allow once, as each relaunch leaves a declined
+repository's folder off the agent's folders. Its ask, of kind ``repository_add``, holds the call until the window's
+Allow once or Deny, or until its deadline, as a draft PR's ask does (``cowork.factory.draft_prs``). No terminal prompt
+answers it.
 
 The Allow adds the repository after the work item's last one, at its default branch, and gives the asking agent a
 folder there. Once the work item's branch exists, the Allow also makes it in the added repository, so every later
@@ -35,6 +38,7 @@ from cowork.coding.workspace import WorkspaceError
 from cowork.factory.ask_answers import ReachesPeopleAnswer, WindowAnswer, prepare_opening
 from cowork.factory.ask_broker import AskHold, HoldLost, call_cancel_reason, get_ask_broker
 from cowork.factory.ask_records import Ask, RepositoryAddRequest
+from cowork.factory.claude_trust import declines_repository
 from cowork.factory.contract import REPOSITORY_ADD_TOOL
 from cowork.factory.mcp_questions import QuestionRequest
 from cowork.factory.models import FactoryWorktree
@@ -153,10 +157,19 @@ def _check(*, session_id: str, scope: SessionScope, item: WorkItem, repository: 
             raise RepositoryAddRefusal(f"invalid_argument: {error}") from None
         except WorkItemProjectNotFound:
             raise RepositoryAddRefusal("not_your_work_item") from None
+        declined = scope.harness == "claude_code" and declines_repository(
+            session=session, project_id=item.project_id, resource_id=resource.id,
+        )
     listed = next((repo for repo in item.repositories if repo.resource_id == resource.id), None)
     if listed is not None:
         raise _already_added(db_uri=scope.db_uri, session_id=session_id, repository=listed)
     added = _repository(resource=resource)
+    if declined:
+        raise RepositoryAddRefusal(
+            f"claude_trust_declined: the person answered Don't trust for {added.repo} for this Project's Claude Code"
+            " agents, so Cowork gives you no folder there. Ask the person to trust it with Trust on the Repositories"
+            " card first, then call again."
+        )
     if scope.flow_agent in WRITERS and item.work_kind == PR_FIX:
         raise RepositoryAddRefusal(
             "not_allowed: a Fix my PR work item's branch is its PR's head branch, which no other repository has."

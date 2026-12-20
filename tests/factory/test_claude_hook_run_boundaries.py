@@ -16,10 +16,10 @@ from cowork.factory.hooks import ReceivedHook
 from cowork.factory.hosted_tabs import record_exit, record_spawned
 from cowork.factory.launches import use_go
 from cowork.factory.models import (
-    FactoryClaudeHookState, FactoryConversationRecordRow, FactoryHostedExit, FactoryHostedTab, FactorySessionRow, MeasurementClock,
+    AskRow, FactoryClaudeHookState, FactoryConversationRecordRow, FactoryHostedExit, FactoryHostedTab, FactorySessionRow, MeasurementClock,
     MeasurementToolObservation,
 )
-from cowork.factory.write_path import read_transaction
+from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_launch_go import ASK, OWNER, START_LINE, recorded_go, store  # noqa: F401
 
 
@@ -446,6 +446,17 @@ def test_the_start_line_opens_the_first_hook_turn_after_an_agent_list_turn(proce
         "turn.started", "hook", 2, "start_line",
     )
 
+
+
+def test_the_start_line_without_cowork_skills_opens_the_first_hook_turn(process, store):
+    """An agent started without Cowork's skills gets the go's line without them."""
+    without = "Start the work item without Cowork's skills."
+    with write_transaction(db_uri=store.db_uri) as db:
+        db.get(AskRow, ASK).go_start_line_without_plugin = without
+    send(process, "SessionStart", source="startup")
+    send(process, "UserPromptSubmit", prompt=without, prompt_id="start")
+    opener = events_after(db_uri=process.scope.db_uri, after=process.scope.launch_seq)[-1]
+    assert (opener.kind, opener.data["opened_by"]) == ("turn.started", "start_line")
 
 def _quit(capability) -> list[str]:
     record_exit(db_uri=capability.scope.db_uri, session_id=capability.session_id, expected_seq=capability.scope.launch_seq,

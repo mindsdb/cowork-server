@@ -1113,6 +1113,7 @@ def go_write_in_transaction(
             flow_agent=pick.flow_agent, role=role, names=names, locked=locked,
         )
     row.go_start_line = start_line
+    row.go_start_line_without_plugin = start_line_without_plugin
 
     # The PTY still needs setup and a process. Reserve this exact click first,
     # leaving the predecessor in charge until the desktop confirms the spawn.

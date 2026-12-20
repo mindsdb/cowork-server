@@ -286,6 +286,8 @@ def record_go_in_transaction(
     row.launch_failure_reason = None
     row.go_pick = pick.model_dump(mode="json")
     row.go_start_line = start_line
+    # The go check writes the line without Cowork's skills beside the line it rewrites.
+    row.go_start_line_without_plugin = None
     row.go_by = go_by
     row.go_recorded_at = datetime.now(UTC)
     settle_in_transaction(

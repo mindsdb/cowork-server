@@ -262,6 +262,11 @@ _WAIT_FOLDER = ClaudeTrustWaitFolder(
     kind=ClaudeTrustTargetKind.repository, target="parser", name="parser", folder="/work/parser", working=True,
     answerable=True,
 )
+#: An extra folder inside a repository's checkout, which only the agent's terminal answers, as the row shows it.
+_INSIDE_FOLDER = ClaudeTrustWaitFolder(
+    kind=ClaudeTrustTargetKind.extra_folder, target="/code/sync-app/docs", name="docs", folder="/code/sync-app/docs",
+    working=False, answerable=False, inside="/code/sync-app", inside_name="Sync app",
+)
 
 
 @pytest.mark.parametrize(("event", "line"), [
@@ -279,6 +284,15 @@ _WAIT_FOLDER = ClaudeTrustWaitFolder(
     (lambda s: ev.SessionTrustPending(**s.scope(), source="agent_view", data=ev.SessionTrustPendingData(
         trust_folder=_WAIT_FOLDER, more_folders=3,
     )), ("trust_pending", {"agent": "build", "target": "parser", "count": 3})),
+    # A folder the Project's trust question doesn't answer goes by its path, as on the agent's row, and one inside a
+    # checkout names the repository it sits in.
+    (lambda s: ev.SessionTrustPending(**s.scope(), source="agent_view", data=ev.SessionTrustPendingData(
+        trust_folder=_INSIDE_FOLDER, more_folders=1,
+    )), ("trust_pending", {"agent": "build", "target": "docs", "count": 1, "folder": "/code/sync-app/docs",
+                           "inside": "Sync app"})),
+    (lambda s: ev.SessionTrustPending(**s.scope(), source="agent_view", data=ev.SessionTrustPendingData(
+        trust_folder=_WAIT_FOLDER.model_copy(update={"answerable": False}),
+    )), ("trust_pending", {"agent": "build", "target": "parser", "folder": "/work/parser"})),
     (lambda s: ev.WaitingUser(**s.scope(), source="hook", data=ev.WaitingUserData(marked_new=True)),
      ("waiting", {"agent": "build"})),
     (lambda s: ev.LimitResumeNeeded(**s.scope(), source="hook",

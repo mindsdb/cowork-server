@@ -1492,6 +1492,11 @@ FACTORY_PROJECT_EXTRA_FOLDERS_PATH = "/api/v1/factory/projects/{project_id}/extr
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 EXTRA_FOLDERS_MAX = 16
 
+#: The most extra folders one launch gets: the Project's saved ones, and its own Library folder while its Shared
+#: context is on (``project_extra_folders.launch_extra_folders``).
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+LAUNCH_EXTRA_FOLDERS_MAX = EXTRA_FOLDERS_MAX + 1
+
 #: The longest path an extra folder may have, in characters.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 EXTRA_FOLDER_MAX_CHARS = 1024
@@ -1586,11 +1591,13 @@ class ExtraFoldersWrite(BaseModel):
 #: Where the window reads and saves a Project's answers.
 FACTORY_PROJECT_CLAUDE_TRUST_PATH = "/api/v1/factory/projects/{project_id}/claude-trust"
 
-#: The longest target: an extra folder's resolved path.
-CLAUDE_TRUST_TARGET_MAX_CHARS = EXTRA_FOLDER_MAX_CHARS
+#: The longest target: the Project's own Library folder's path, which its Save bounds at 4096 characters
+#: (``library_folder.ProjectLibraryFolderSave.folder``). An extra folder's path is at most
+#: ``EXTRA_FOLDER_MAX_CHARS``, and a resource id is shorter still.
+CLAUDE_TRUST_TARGET_MAX_CHARS = 4096
 
 #: The most answers one Project holds: each repository, each extra folder, and the Project's own Library folder.
-CLAUDE_TRUST_ANSWERS_MAX = MAX_PROJECT_RESOURCES + EXTRA_FOLDERS_MAX + 1
+CLAUDE_TRUST_ANSWERS_MAX = MAX_PROJECT_RESOURCES + LAUNCH_EXTRA_FOLDERS_MAX
 
 #: The 422 ``detail.code`` of a save that names a target the Project doesn't hold. The save stored nothing.
 CLAUDE_TRUST_TARGET_UNKNOWN = "claude_trust_target_unknown"
@@ -1632,12 +1639,15 @@ class ClaudeTrustTarget(BaseModel):
     folder: str
     #: The Project's own Library folder.
     library: bool = False
+    #: The target is the working folder, Claude Code's cwd, of the agent that a read with ``session_id`` names. Only
+    #: that read sets it. Left out when false.
+    working: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class ClaudeTrustAnswers(BaseModel):
-    """The folders a Claude Code agent of the Project gets, in the order a launch lists them, and the Project's
-    answers for the folders it holds, in the order they were first given. A target with no answer is absent from
-    ``answers``."""
+    """The folders a Claude Code agent of the Project may get, in the Project's order, and the Project's answers for
+    the folders it holds, ordered by when each answer last changed, then by target. A target with no answer is absent
+    from ``answers``."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -1674,11 +1684,18 @@ class ClaudeTrust(BaseModel):
     declined_resources: list[str] = Field(default_factory=list, max_length=MAX_PROJECT_RESOURCES)
     trusted_folders: list[str] = Field(default_factory=list, max_length=CLAUDE_TRUST_ANSWERS_MAX)
     declined_folders: list[str] = Field(default_factory=list, max_length=CLAUDE_TRUST_ANSWERS_MAX)
+    #: The folder on this computer of each repository in ``declined_resources``, its checkout as the Project stores
+    #: it. Desktop main records no trust for a trusted folder that is a linked worktree of one of them, since Claude
+    #: Code keys a linked worktree's trust on its main checkout. A relaunch leaves out a declined repository's
+    #: worktree, so the launch holds no other folder of it. Left out when empty.
+    declined_checkouts: list[str] = Field(
+        default_factory=list, max_length=MAX_PROJECT_RESOURCES, exclude_if=lambda value: not value,
+    )
 
 
-#: The most folders one Claude Code launch waits to trust (``HostedTabSpawned.trust_folders``). Each folder a launch
-#: gets is one of the Project's trust targets, so a launch never names more of them than the Project holds. Mirrored
-#: in cowork's src/shared/factory-contract.ts.
+#: The most folders one Claude Code launch's spawn names as waiting to trust (``HostedTabSpawned.trust_folders``),
+#: one per repository, extra folder and Library folder of the Project. A launch that waits on more, as on the
+#: Project's own folder, names the first this many. Mirrored in cowork's src/shared/factory-contract.ts.
 CLAUDE_TRUST_WAIT_FOLDERS_MAX = CLAUDE_TRUST_ANSWERS_MAX
 
 #: The longest folder Claude Code asks to trust: the bound a Project's own folder paths take
@@ -1706,14 +1723,21 @@ class ClaudeTrustWaitFolder(BaseModel):
     #: The launch's working folder, Claude Code's cwd.
     working: bool
     #: The Project's trust question can answer it. False for a folder inside a repository, which gets no lasting
-    #: trust, so only the agent's terminal answers it.
+    #: trust, and for a folder the Project declined, so only the agent's terminal answers it. The row's and the
+    #: event's copy read the question as it stood when the wait was stored (``claude_trust.named_wait_folders``), so
+    #: there it is also False for a folder whose target the Project no longer holds.
     answerable: bool
-    #: Only for a folder inside a repository's checkout, which gets no lasting trust. On the spawn receipt, desktop
-    #: main sends that checkout's folder, git's top level. The row's and the event's copy
-    #: (``events.SessionTrustPendingData.trust_folder``) carry the name the window shows in its place
-    #: (``claude_trust.named_wait_folder``): the Project's repository whose folder is that checkout, or the
-    #: checkout's last part. Left out when None.
+    #: Only for a folder inside a repository's checkout, which gets no lasting trust: that checkout's folder, git's
+    #: top level, as desktop main sends it on the spawn receipt. It stays that path on the row's and the event's copy
+    #: (``events.SessionTrustPendingData.trust_folder``). Left out when None.
     inside: str | None = Field(
+        default=None, min_length=1, max_length=CLAUDE_TRUST_WAIT_FOLDER_MAX_CHARS,
+        exclude_if=lambda value: value is None,
+    )
+    #: Only with ``inside``, on the row's and the event's copy: the name the window shows for that checkout
+    #: (``claude_trust.named_wait_folders``), which is the Project's repository whose folder is that checkout, or the
+    #: checkout's last part. Left out when None.
+    inside_name: str | None = Field(
         default=None, min_length=1, max_length=CLAUDE_TRUST_WAIT_FOLDER_MAX_CHARS,
         exclude_if=lambda value: value is None,
     )
@@ -2030,9 +2054,11 @@ class GoCheckAnswer(BaseModel):
     auto_memory_directory: str | None
     #: The Project's extra folders, which desktop main passes as ``--add-dir``:
     #: checked again at the go, and none that is the agent's working folder or
-    #: one of its ``extra_dirs``. Empty for a Codex engine session, whose
+    #: one of its ``extra_dirs``. They are the saved ones and the Project's own
+    #: Library folder while its Shared context is on, so at most
+    #: ``LAUNCH_EXTRA_FOLDERS_MAX``. Empty for a Codex engine session, whose
     #: runtime reads the list itself when it opens.
-    extra_folders: list[str] = Field(default_factory=list, max_length=EXTRA_FOLDERS_MAX)
+    extra_folders: list[str] = Field(default_factory=list, max_length=LAUNCH_EXTRA_FOLDERS_MAX)
     #: The Project's Claude Code trust answers (``cowork.factory.claude_trust.launch_claude_trust``), which desktop
     #: main acts on for a Claude Code tab alone. Empty for every Codex launch.
     claude_trust: ClaudeTrust = Field(default_factory=ClaudeTrust)
@@ -2213,7 +2239,10 @@ class HostedTabSpawned(BaseModel):
     #: The folders the Claude Code process will ask to trust, in Claude Code's order (the working folder first, then
     #: the ``--add-dir`` folders in their order), read after Cowork's own trust write. The agent's row names the
     #: first while the agent waits on trust (``claude_agent_view``). Empty on Codex, and from a desktop that predates
-    #: the ``claude-trust-wait`` marker, which never sends it: this model refuses fields it doesn't know.
+    #: the ``claude-trust-wait`` marker, which never sends it: this model refuses fields it doesn't know. The row
+    #: keeps only the entries whose folder is the spawn's own, ``working`` only on ``cwd`` and a repository's folder
+    #: in ``cwd`` or ``extra_dirs``, and logs and leaves out the rest without refusing the receipt
+    #: (``hosted_tabs.record_spawned``).
     trust_folders: list[ClaudeTrustWaitFolder] = Field(default_factory=list, max_length=CLAUDE_TRUST_WAIT_FOLDERS_MAX)
 
 
@@ -2447,7 +2476,7 @@ class RelaunchAnswerFields(BaseModel):
     auto_memory_directory: str | None
     #: The Project's extra folders as the list stands now, as
     #: ``GoCheckAnswer.extra_folders`` carries them.
-    extra_folders: list[str] = Field(default_factory=list, max_length=EXTRA_FOLDERS_MAX)
+    extra_folders: list[str] = Field(default_factory=list, max_length=LAUNCH_EXTRA_FOLDERS_MAX)
     #: As ``GoCheckAnswer.claude_trust``, read when the relaunch writes. Always empty on a Codex tab.
     claude_trust: ClaudeTrust = Field(default_factory=ClaudeTrust)
     #: As ``GoCheckAnswer.library_folders``, read when the relaunch writes. A
@@ -2564,9 +2593,24 @@ class HeldPlanGo(BaseModel):
     note: str | None = None
 
 
+class WorktreeResource(BaseModel):
+    """One folder of a Claude Code relaunch that is a worktree of one of the Project's repositories, with that
+    repository's resource id (``worktrees.session_folder_rows``), so desktop main matches the folder with the
+    Project's trust answers without a tab of the agent. Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: The worktree's folder, as ``cwd`` or an ``extra_dirs`` entry names it. It takes the bound of a folder Claude
+    #: Code asks to trust (``ClaudeTrustWaitFolder.folder``).
+    path: str = Field(min_length=1, max_length=CLAUDE_TRUST_WAIT_FOLDER_MAX_CHARS)
+    #: The repository's resource id, as a trust answer names it (``ClaudeTrustAnswer.target``).
+    resource_id: str = Field(min_length=1, max_length=CLAUDE_TRUST_TARGET_MAX_CHARS)
+
+
 class ClaudeRelaunchAnswer(RelaunchAnswerFields):
     """A Claude Code agent's relaunch: ``claude --resume`` on its recorded
-    session, or Start again's fresh start with the go's start line. It carries
+    session, or a fresh start with the go's start line when the launch's
+    process never ran it (``start_line``). It carries
     a Codex tab's fields too, always empty, so both answers name the same
     fields. Mirrored in cowork's src/shared/factory-contract.ts."""
 
@@ -2598,18 +2642,29 @@ class ClaudeRelaunchAnswer(RelaunchAnswerFields):
     #: plan's conversation carries it until a prompt starts a turn in a launch after the plan's: a Resume
     #: after a start again that failed carries it too. Left out otherwise.
     held_plan_go: HeldPlanGo | None = Field(default=None, exclude_if=lambda value: value is None)
-    #: The go's start line on Start again, after a process that stopped at Claude Code's folder-trust prompt, which
-    #: never ran the line it got as its launch prompt. ``conversation_empty`` is then true, so desktop main starts a
-    #: fresh session with this line as its prompt, as the first launch did, and ``harness_session_id`` is the
-    #: stopped process's. None on every relaunch that resumes a conversation.
+    #: The go's start line, on a relaunch of a launch whose process never ran it: Start again after a process that
+    #: stopped at Claude Code's folder-trust prompt, and a restore or Resume of a launch whose start line never ran,
+    #: such as one whose process waited on that prompt when Cowork quit, or exited at it. ``conversation_empty`` is
+    #: then true and no held plan's go rides along, so desktop main starts a fresh session with this line as its
+    #: prompt, as the first launch did, and ``harness_session_id`` is the stopped process's. None on every relaunch
+    #: that resumes a conversation.
     start_line: str | None = None
+    #: The go's ``start_line_without_plugin``, which desktop main sends in place of ``start_line`` when the agent
+    #: runs without Cowork's skills, as the go's answer does. Set only with ``start_line``, and left out when None, as
+    #: when the go carried none.
+    start_line_without_plugin: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Each of ``cwd`` and ``extra_dirs`` that is a worktree of one of the Project's repositories, with its resource
+    #: id, in the relaunch's folder order. Left out when empty.
+    worktree_resources: list[WorktreeResource] = Field(
+        default_factory=list, max_length=MAX_PROJECT_RESOURCES, exclude_if=lambda value: not value,
+    )
     trust_step: Literal[False] = False
     #: The go's Ask in the Inbox. Claude Code resumes its recorded permission flags, so this changes no flag:
     #: desktop main writes ``useAutoModeDuringPlan: false`` into the session's settings with it, as at the go.
     ask_first: bool = False
     #: The user approved the writer's plan in this conversation under Ask in the Inbox, or the split plan that
     #: started this Build part under Ask in the Inbox or auto mode (``launches.part_takes_worktree_rules``), and the
-    #: tab has only been restored or resumed since. Desktop main then writes the writer's worktree edit rules into
+    #: tab has only been restored or resumed since, or, for a Build part, started again. Desktop main then writes the writer's worktree edit rules into
     #: the session's settings (``cowork.factory.worktree_edit_rules``).
     plan_approved: bool = False
     pick_hint: None = None
@@ -2618,6 +2673,12 @@ class ClaudeRelaunchAnswer(RelaunchAnswerFields):
     def _start_again_starts_fresh(self) -> Self:
         if self.start_line is not None and (not self.conversation_empty or self.held_plan_go is not None):
             raise ValueError("Start again starts a fresh session with its start line and resumes no plan")
+        return self
+
+    @model_validator(mode="after")
+    def _without_plugin_line_only_with_start_line(self) -> Self:
+        if self.start_line_without_plugin is not None and self.start_line is None:
+            raise ValueError("a start line without the plugin goes only with the start line it replaces")
         return self
 
     @model_validator(mode="after")

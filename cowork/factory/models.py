@@ -454,6 +454,10 @@ class AskRow(FactoryModel, table=True):
     #: The prior session's launch whose reviewed resume note supplies this opening.
     note_continuation: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     go_start_line: str | None = Field(default=None, sa_type=sa.Text)
+    #: The go check's start line for an agent that runs without Cowork's skills
+    #: (``GoCheckAnswer.start_line_without_plugin``), which a Claude Code relaunch that sends ``go_start_line``
+    #: answers beside it. Set and cleared with ``go_start_line``; NULL when the go answered none.
+    go_start_line_without_plugin: str | None = Field(default=None, sa_type=sa.Text)
     #: ``click`` or ``auto``.
     go_by: str | None = None
     go_recorded_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
