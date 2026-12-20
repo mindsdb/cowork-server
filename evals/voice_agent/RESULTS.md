@@ -899,3 +899,14 @@ type's description now says an objective that names one of several values still 
 - The other 224 step rows are unchanged at 196/224 (rec_zoom_contacts_search fixed, rec_web_settings_name broken).
 - Three other wordings were worse (576–582 of 672).
 
+### Typed fields marked (live S4 "no confident step", 2026-12-20)
+
+After the read and Email typed, the step model leaned to done (0.60) with Full name and Company empty, or aimed type back at Email.
+- A control the steps so far typed into (a `N. type "<label>": ok` line) now reads ", typed in an earlier step". It comes from the step lines alone, with no contract change.
+- Two more rows: the live state, and the amend with the work email.
+
+d1.3, one run (its answers repeat exactly):
+- form rows: 5/7 → 7/7. The live state: done 0.60 → type name 0.61. The amend: type 0.57 → 0.88.
+- qualifier_after_email: from retyping Email at 0.71 to typing name.
+- other step rows: 196 → 198 of 224 (rec_web_shop_search ×2 and rec_web_settings_name fixed, rec_web_contact#3 broken).
+

@@ -512,6 +512,15 @@ def step_tools(
     return tools
 
 
+#: A step line that typed into a field: ``2. type "Email": ok`` (``step_line``).
+_TYPED = re.compile(r'^[0-9]+\. type "(.+)": ok$')
+
+
+def _typed_labels(steps: list[str]) -> set[str]:
+    """The labels of the fields the steps so far typed into, lowercased."""
+    return {m.group(1).strip().lower() for s in steps if (m := _TYPED.match(s.strip()))}
+
+
 def step_line(step: dict) -> str:
     """A step as the client's TaskState words it: ``2. click "Contacts": ok``."""
     label = f' "{step["target_label"]}"' if step.get("target_label") else ""
@@ -527,11 +536,18 @@ def step_state(
     window, its controls as ``<id>: <candidate_line>`` lines, the input names
     (never their text), the last steps as ``step_line``'s lines, and the
     app's other window titles (``other_windows``), when it has any."""
+    typed = _typed_labels(steps)
     return {
         "objective": objective,
         "app": app,
         "window": window,
-        "controls": [f"{c['id']}: {candidate_line(c)}" for c in candidates],
+        # A field the steps so far typed into says so (ENG-5822 S4): the step
+        # model aimed type back at it instead of the next empty field.
+        "controls": [
+            f"{c['id']}: {candidate_line(c)}"
+            + (", typed in an earlier step" if (c.get("label") or "").strip().lower() in typed else "")
+            for c in candidates
+        ],
         "inputs": list(inputs),
         "last_steps": list(steps),
         **({"tabs": list(tabs)} if tabs else {}),

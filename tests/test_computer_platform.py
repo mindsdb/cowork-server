@@ -356,3 +356,19 @@ def test_a_named_value_still_fills_every_field_and_replacing_is_typing():
             "field from the named inputs.") in about
     assert "To replace a value already in a field, type the new input into it: typing replaces its text." in about
     assert about.endswith("Never type an input the steps so far already typed into that field.")
+
+
+def test_a_field_the_steps_typed_into_is_marked_in_the_step_state():
+    """Live S4: after typing Email the step model aimed type back at it; the
+    control now says so, from the step lines alone (no contract change)."""
+    fields = [{"id": f"c{n}", "role": "textfield", "label": label, "value": value}
+              for n, (label, value) in enumerate([("Your name", ""), ("Email", "dana@home.example"), ("Company", "")], 4)]
+    state = voice_tools.step_state(
+        objective="Fill the form", app="Google Chrome", window="", candidates=fields, inputs=["name", "email"],
+        steps=['1. read "Terminal": found email, name', '2. type "email": ok', '3. type "Company": element_disabled'],
+    )
+    assert state["controls"] == [
+        "c4: textfield 'Your name'",
+        "c5: textfield 'Email' (dana@home.example), typed in an earlier step",
+        "c6: textfield 'Company'",
+    ]
