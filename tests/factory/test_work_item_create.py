@@ -139,4 +139,8 @@ async def test_the_coordinators_tool_list_and_start_line_name_the_tool_and_when_
     assert "add it only after the user says yes" in line
     # Work the coordinator finds itself waits on a yes to an ask_user, never on a question in chat text.
     assert "ask the user with ask_user whether to add the work item" in line
-    assert "ask the user with ask_user whether to add it" in described["description"]
+    assert "ask the user with ask_user whether to add it, never only in your reply" in described["description"]
+    assert "ask the user with ask_user whether to add the work item, never only in your reply" in line
+    # The user's word for the work doesn't change the tool: a to-do ask still adds a work item.
+    assert "An ask for a to-do, a task or a follow-up is an ask for new work too" in described["description"]
+    assert "also when the user calls it a to-do, a task or a follow-up" in line

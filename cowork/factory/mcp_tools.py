@@ -1557,9 +1557,10 @@ WORK_ITEM_CREATE = Tool(
     name="work_item_create",
     description=(
         "Add a work item to the Inbox of the project you coordinate, when the user asks you for new work, such as"
-        " \"make a work item for the flaky export test\". The user's ask is the go. When you find new work yourself, at"
-        " a hand-off, in an agent's message or in the Log, ask the user with ask_user whether to add it, and call this"
-        " only after the user says yes. The work item is a Draft with the project's repositories and no kind of work,"
+        " \"make a work item for the flaky export test\". An ask for a to-do, a task or a follow-up is an ask for new"
+        " work too: add it as a work item. The user's ask is the go. When you find new work yourself, at a hand-off, in"
+        " an agent's message or in the Log, ask the user with ask_user whether to add it, never only in your reply, and"
+        " call this only after the user says yes. The work item is a Draft with the project's repositories and no kind of work,"
         " marked as added by you, and its Plan card waits in Needs you for the user's Start: adding it starts no"
         " agent. After it's added, store your suggestion for it with work_item_suggest, which fills in the card's"
         " picks and can pick its repositories. Returns its work_item_id and short_id."
