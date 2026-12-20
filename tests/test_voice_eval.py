@@ -17,9 +17,21 @@ from evals.voice_agent import datasets, metrics, run
 def test_the_intent_set_is_at_least_120_labelled_utterances_over_every_intent():
     cases = datasets.load_intents()
     assert len(cases) >= 120
-    assert set(Counter(c.tool for c in cases)) == datasets.INTENT_CHOICES
+    # switch_to (ENG-5822) is offered only with the apps listed: its rows are intent_interrupt.jsonl's.
+    assert set(Counter(c.tool for c in cases)) == datasets.INTENT_CHOICES - {voice_tools.SWITCH_TO}
     assert any(c.ambiguous for c in cases)
     assert all(c.tool in c.accept for c in cases)
+
+
+def test_the_interruption_set_covers_every_verdict_mid_task():
+    """ENG-5822: one verdict per utterance mid-task: question, amend, new goal, stop, switch, small talk."""
+    cases = datasets.load_intents(datasets.HERE / "intent_interrupt.jsonl")
+    counts = Counter(c.tool for c in cases)
+    assert set(counts) == datasets.INTENT_CHOICES and min(counts[t] for t in ("answer_question", "update_objective",
+        "new_objective", "stop_task", "switch_to", "none")) >= 5
+    assert all(c.apps for c in cases)
+    said = {c.utterance for c in cases}
+    assert {"wait, what are you doing?", "no, the other one", "go back to what I had before", "never mind"} <= said
 
 
 def test_every_intent_case_has_a_running_task_as_the_client_only_routes_then():

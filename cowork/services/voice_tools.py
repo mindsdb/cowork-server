@@ -87,6 +87,7 @@ APPEND_TO_OBJECTIVE = "append_to_objective"
 UPDATE_OBJECTIVE = "update_objective"
 NEW_OBJECTIVE = "new_objective"
 STOP_TASK = "stop_task"
+SWITCH_TO = "switch_to"
 CONFIRM = "confirm"
 END_CALL = "end_call"
 #: The router's own "nothing fits": chit-chat, which the voice answers itself.
@@ -123,6 +124,20 @@ INTENT_TOOLS: list[dict] = [
         "conversation.",
     ),
     _tool(
+        SWITCH_TO,
+        "The person wants another app, window or browser tab in front right now, or what was in front before "
+        "(\"switch to Slack\", \"back to Terminal\", \"go back to what I had before\"): only bringing it "
+        "forward, with nothing to do there.",
+        {
+            "app": {"type": "string", "description": "The app, window or tab to bring forward, in the person's words."},
+            "back": {"type": "boolean", "description": (
+                "Whether they ask for what was in front before without naming it (\"go back\", \"the previous "
+                "window\"); false when they name the app."
+            )},
+        },
+        ["back"],
+    ),
+    _tool(
         CONFIRM,
         "The task's status is waiting_confirm and the person answers its question: yes, go ahead; or no, don't, "
         "not yet, hold off.",
@@ -142,14 +157,31 @@ MAX_RECENT_UTTERANCES = 4
 MAX_UTTERANCE_CHARS = 500
 
 
-def intent_tools() -> list[dict]:
-    return INTENT_TOOLS
+#: What stop_task adds beside switch_to (ENG-5822): "actually, forget that,
+#: show me my tabs" read as a stop when it is a new goal.
+_STOP_ONLY = ", and asks for nothing else"
 
 
-def intent_state(*, utterance: str, recent: list[str], task: dict | None) -> dict:
-    """What the intent reads: the latest words, the few before them, and the
+def intent_tools(*, apps: bool = False) -> list[dict]:
+    """The intent's choices. A client that lists the apps running (*apps*,
+    ENG-5822) also gets switch_to, and a stop_task that asks for nothing
+    else (a new goal may follow dropping the task); one that predates it
+    gets today's choices, word for word."""
+    if not apps:
+        return [t for t in INTENT_TOOLS if t["function"]["name"] != SWITCH_TO]
+    out = []
+    for t in INTENT_TOOLS:
+        if t["function"]["name"] == STOP_TASK:
+            fn = t["function"]
+            t = {**t, "function": {**fn, "description": fn["description"].removesuffix(".") + _STOP_ONLY + "."}}
+        out.append(t)
+    return out
+
+
+def intent_state(*, utterance: str, recent: list[str], task: dict | None, apps: list[str] | None = None) -> dict:
+    """What the intent reads: the latest words, the few before them, the
     running computer task (the client's TaskState, compact), or that there
-    is none."""
+    is none, and the apps running now (*apps*, front first), if listed."""
     task_text = (
         json.dumps(task, ensure_ascii=False, separators=(",", ":"))[:MAX_TASK_STATE_CHARS]
         if task else "No computer task is running."
@@ -158,6 +190,7 @@ def intent_state(*, utterance: str, recent: list[str], task: dict | None) -> dic
         "utterance": utterance[:MAX_UTTERANCE_CHARS],
         "recent_utterances": [u[:MAX_UTTERANCE_CHARS] for u in recent[-MAX_RECENT_UTTERANCES:]],
         "task": task_text,
+        **({"apps": list(apps)} if apps else {}),
     }
 
 
@@ -836,7 +869,7 @@ def tools_for(purpose: str, state: Any, *, platform: str = DARWIN) -> list[dict]
         _strings(state.get("recent_utterances"), "recent_utterances", most=MAX_RECENT_UTTERANCES * 2, longest=MAX_UTTERANCE_CHARS * 2)
         if not isinstance(state.get("task", ""), str) or len(state.get("task", "")) > MAX_TASK_STATE_CHARS * 2:
             raise ToolSchemaError("state.task is the running task's compact state as JSON text")
-        return intent_tools()
+        return intent_tools(apps=bool(_apps(state)))
     if purpose == VOICE_STEP:
         if state.get("tabs") is not None and not isinstance(state["tabs"], list):
             raise ToolSchemaError("state.tabs is a list of {window, tab, title, active?}")

@@ -466,6 +466,35 @@ def test_the_intent_tools_are_the_architectures():
     ]
 
 
+def test_switch_to_is_offered_only_to_a_client_that_lists_its_apps():
+    """ENG-5822: "switch to Slack", "go back to what I had before"; a client that predates it never gets it."""
+    with_apps = voice_tools.tools_for("voice_intent", {**INTENT_STATE, "apps": ["Google Chrome", "Slack"]})
+    assert [t["function"]["name"] for t in with_apps] == [
+        "answer_question", "append_to_objective", "update_objective", "new_objective", "stop_task", "switch_to",
+        "confirm", "end_call",
+    ]
+    [switch] = [t for t in with_apps if t["function"]["name"] == "switch_to"]
+    assert switch["function"]["parameters"]["required"] == ["back"]
+    # A client that predates it gets today's choices word for word.
+    assert voice_tools.tools_for("voice_intent", INTENT_STATE) == [
+        t for t in voice_tools.INTENT_TOOLS if t["function"]["name"] != "switch_to"
+    ]
+    [stop] = [t for t in with_apps if t["function"]["name"] == "stop_task"]
+    assert stop["function"]["description"].endswith("and asks for nothing else.")
+    with pytest.raises(voice_tools.ToolSchemaError):
+        voice_tools.tools_for("voice_intent", {**INTENT_STATE, "apps": "Slack"})
+
+
+async def test_decide_answers_switch_to_with_the_app_and_whether_it_is_back(jev):
+    jev.tool, jev.p = "switch_to", 0.95
+    jev.answers = {"switch_to__back": {"type": "noul", "noul": 0.97}}
+    state = {**voice_tools.intent_state(utterance="go back to what I had before", recent=[], task=None,
+                                        apps=["Google Chrome", "Slack"])}
+    body = (await _decide({"purpose": "voice_intent", "state": state})).json()
+    [call] = body["tool_calls"]
+    assert call["function"]["name"] == "switch_to" and json.loads(call["function"]["arguments"]) == {"back": True}
+
+
 @pytest.mark.parametrize(("purpose", "state"), [
     ("voice_step", "a string"),
     ("voice_step", {"controls": []}),

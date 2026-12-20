@@ -66,10 +66,12 @@ class IntentCase:
     args: dict[str, Any]
     accept: frozenset[str]
     ambiguous: bool
+    #: The apps running, front first (ENG-5822): a client that lists them is offered switch_to.
+    apps: tuple[str, ...] = ()
     purpose = voice_tools.VOICE_INTENT
 
     def state(self) -> dict:
-        return voice_tools.intent_state(utterance=self.utterance, recent=self.recent, task=self.task)
+        return voice_tools.intent_state(utterance=self.utterance, recent=self.recent, task=self.task, apps=list(self.apps))
 
 
 @dataclass(frozen=True)
@@ -207,7 +209,7 @@ def load_intents(path: Path | None = None, tasks_path: Path | None = None) -> li
         cases.append(IntentCase(
             id=row["id"], utterance=row["utterance"], recent=list(row.get("recent") or ()),
             task=tasks[row["task"]] if row.get("task") else None, tool=tool, args=row["expect"].get("args") or {},
-            accept=accept, ambiguous=bool(row.get("ambiguous")),
+            accept=accept, ambiguous=bool(row.get("ambiguous")), apps=tuple(row.get("apps") or ()),
         ))
     return cases
 
