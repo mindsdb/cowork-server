@@ -1781,7 +1781,7 @@ def test_the_coordinator_prepares_new_work_values():
         "and coordinator_suggest lines.\n"
     )
     assert "start-own-picks" in factory_api_markers()
-    assert "coordinator-creates-todo" in factory_api_markers()
+    assert "coordinator-creates-work-item" in factory_api_markers()
     assert list(Origin.model_fields) == ["page_id", "session_id", "url", "line", "added_by"]
     assert get_args(get_args(Origin.model_fields["added_by"].annotation)[0]) == ("coordinator",)
 

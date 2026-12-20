@@ -96,7 +96,7 @@ def test_a_capture_with_neither_note_nor_quote_starts_its_note_with_the_title(wo
         f"Fix the flaky login test\n\n[First title](library:{item.notes_page_id})")
     session = _capture(client, item.project_id, note="From an agent", origin={"session_id": "s-1"})
     assert (session["origin"]["session_id"], _note(factory_home.db_uri, session)) == ("s-1", "From an agent")
-    # A capture's origin carries no added_by: only a to-do the coordinator added holds one.
+    # A capture's origin carries no added_by: only a work item the coordinator added holds one.
     assert "added_by" not in session["origin"]
     web = _capture(client, item.project_id, quote="a line", origin={"url": "https://example.test/a"})
     assert web["origin"]["url"] == "https://example.test/a"

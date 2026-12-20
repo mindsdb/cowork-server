@@ -99,8 +99,9 @@ from cowork.factory.shared_context_reads import (
     session_findings, shared_page_marker,
 )
 from cowork.factory.source_text import strip_hidden_characters
-from cowork.factory.start_box import AgentProposal, ProposalRefused, propose_agent, source_link
-from cowork.factory.todos import CoordinatorTodoRefused, add_coordinator_todo
+from cowork.factory.start_box import (
+    AgentProposal, CoordinatorWorkItemRefused, ProposalRefused, add_coordinator_work_item, propose_agent, source_link,
+)
 from cowork.factory.tray import (
     TRAY_ASCII_TOKENS_PER_CHAR, TRAY_READ_CURSOR_MAX_CHARS, TRAY_READ_PART_TOKENS, estimated_tokens, read_send_notes,
     send_key,
@@ -422,13 +423,14 @@ class RepositoryAddResult(ToolResult):
 
 
 class WorkItemCreateInput(ToolInput):
-    title: TodoTitle = Field(description="The to-do's title: one line, as the user would write it.")
+    # A work item's title also names its note page, so it takes a to-do's title rules.
+    title: TodoTitle = Field(description="The work item's title: one line, as the user would write it.")
     description: str = Field(min_length=1, max_length=TODO_TEXT_MAX_CHARS, description=(
-        "The to-do's note in Markdown: what the user asked for, in their words, and what you know about it."
+        "The work item's description in Markdown: what the user asked for, in their words, and what you know about it."
     ))
     source_url: str | None = Field(default=None, min_length=1, max_length=ORIGIN_URL_MAX_CHARS, description=(
-        "Optional: an https link to the Linear issue, or the GitHub issue or pull request, the to-do is about."
-        " It becomes the to-do's source. Put any other link in the description."
+        "Optional: an https link to the Linear issue, or the GitHub issue or pull request, the work item is about."
+        " It becomes the work item's source. Put any other link in the description."
     ))
 
     @field_validator("description")
@@ -453,11 +455,11 @@ class WorkItemCreateInput(ToolInput):
 
 
 class WorkItemCreateResult(ToolResult):
-    #: The new to-do's ID.
+    #: The new work item's ID.
     work_item_id: str
     #: Its short ID, the first 8 characters of the ID, which people read.
     short_id: str
-    item_type: Literal["todo"] = "todo"
+    item_type: Literal["work_item"] = "work_item"
 
 
 class GitHubItemInput(ToolInput):
@@ -990,16 +992,16 @@ def _work_item_suggest(caller: Caller, args: WorkItemSuggestInput) -> WorkItemSu
 def _work_item_create(caller: Caller, args: WorkItemCreateInput) -> WorkItemCreateResult:
     scope = caller.scope
     try:
-        created = add_coordinator_todo(
+        created = add_coordinator_work_item(
             db_uri=scope.db_uri, owner=scope.user_id, project_id=scope.project_id, session_id=caller.session_id,
             title=args.title, description=args.description, source=args.source(),
         )
-    except CoordinatorTodoRefused as refusal:
+    except CoordinatorWorkItemRefused as refusal:
         raise ToolRefusal(str(refusal)) from None
     except WorkItemProjectNotFound:
         raise ToolRefusal("project_not_found") from None
     except WorkItemRepositoryError as error:
-        # The Project's repositories, not the call, keep a to-do from starting there, as the window's capture
+        # The Project's repositories, not the call, keep a work item from starting there, as the window's Start
         # answers 422 for them.
         raise ToolRefusal(f"repository_unavailable: {error}") from None
     return WorkItemCreateResult(work_item_id=created.id, short_id=short_work_item_id(work_item_id=created.id))
@@ -1554,12 +1556,13 @@ WORK_ITEM_SUGGEST = Tool(
 WORK_ITEM_CREATE = Tool(
     name="work_item_create",
     description=(
-        "Add a to-do to the Inbox of the project you coordinate, when the user asks you for new work, such as"
-        " \"make a to-do for the flaky export test\". The user's ask is the go. When you find new work yourself, at a"
-        " hand-off, in an agent's message or in the Log, ask the user with ask_user whether to add it, and call this"
-        " only after the user says yes. The to-do is a Draft that no agent works on, marked as added by you. The user starts"
-        " it or drops it as any other to-do, and adding it starts no agent and opens no ask. After it's added,"
-        " store your suggestion for it with work_item_suggest. Returns its work_item_id and short_id."
+        "Add a work item to the Inbox of the project you coordinate, when the user asks you for new work, such as"
+        " \"make a work item for the flaky export test\". The user's ask is the go. When you find new work yourself, at"
+        " a hand-off, in an agent's message or in the Log, ask the user with ask_user whether to add it, and call this"
+        " only after the user says yes. The work item is a Draft with the project's repositories and no kind of work,"
+        " marked as added by you, and its Plan card waits in Needs you for the user's Start: adding it starts no"
+        " agent. After it's added, store your suggestion for it with work_item_suggest, which fills in the card's"
+        " picks and can pick its repositories. Returns its work_item_id and short_id."
         f" {_DESCRIPTION_GUIDANCE}"
     ),
     input_model=WorkItemCreateInput,
