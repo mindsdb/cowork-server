@@ -2102,3 +2102,19 @@ async def test_what_was_just_said_is_said_again_from_the_spoken_lines(inference,
     prompt = _system(inference.seen[-1])
     assert f"- {said}" in prompt.split("What you already said in this call, oldest first:", 1)[1]
     assert "Only when they ask what you just said, or to say it again, say your last line again." in prompt
+
+
+def test_the_call_acknowledges_in_a_word_or_two_once_and_never_narrates():
+    """ENG-5822 harness transcripts: GPT-Live narrated from the task context
+    and its fillers ("Sure thing: Finder's open and I'm pulling up your Chrome
+    tabs now.") and acknowledged every redirect."""
+    prompt = " ".join(voice.VOICE_PROMPT.split())
+    for rule in (
+        "When you delegate, say at most an acknowledgement of two or three words (\"On it.\", \"Sure.\"), or nothing.",
+        "Never describe what you will do, are doing or are waiting for, and never give progress.",
+        "delegate the new one without acknowledging again.",
+        "only for answering \"what are you doing?\" in one sentence: never volunteer it.",
+        "When the app tells you to say nothing, say nothing at all, not even \"Okay\".",
+    ):
+        assert rule in prompt
+    assert "Let me look into that." not in prompt

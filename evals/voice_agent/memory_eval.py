@@ -269,6 +269,69 @@ async def speech_set(env_file: str) -> dict:
     }
 
 
+#: The voice call's delegation, as a function: GPT-Live delegates to the
+#: client natively, so this stands in for it on a text model.
+DELEGATE_TOOL = {"type": "function", "function": {
+    "name": "delegate", "description": "Hand the person's request to the app, which does it and answers.",
+    "parameters": {"type": "object", "properties": {"request": {"type": "string"}}, "required": ["request"]},
+}}
+
+
+async def voice_filler_set(env_file: str) -> dict:
+    """What GPT-Live says around a delegation (ENG-5822), under VOICE_PROMPT:
+    at most a two- or three-word acknowledgement and no narration when it
+    delegates; none again on a correction right after one; nothing at all
+    when the app says to say nothing; the running task never volunteered,
+    and one sentence when asked. A proxy: GPT-Live is a speech model, so the
+    operator's text model reads the same prompt with a ``delegate`` tool."""
+    from cowork.services import voice
+
+    url, key = _credentials(env_file)
+    chat = url.rstrip("/") + ("/chat/completions" if url.rstrip("/").endswith("/v1") else "/v1/chat/completions")
+    rows = []
+    async with httpx.AsyncClient(timeout=30) as client:
+        for case in _rows("voice_filler.jsonl"):
+            system = voice.VOICE_PROMPT + (f"\n\n{case['context']}" if case.get("context") else "")
+            body = {"model": get_app_settings().voice_operator_model,
+                    "messages": [{"role": "system", "content": system}, *case["messages"]],
+                    "tools": [DELEGATE_TOOL], "tool_choice": "auto"}
+            started = time.monotonic()
+            response = await client.post(chat, json=body, headers={"Authorization": f"Bearer {key}"})
+            ms = int((time.monotonic() - started) * 1000)
+            if response.status_code >= 400:
+                rows.append({"id": case["id"], "error": response.status_code, "ms": ms})
+                continue
+            message = response.json()["choices"][0]["message"]
+            said = str(message.get("content") or "").strip()
+            delegated = any(c["function"]["name"] == "delegate" for c in message.get("tool_calls") or [])
+            words, plan = len(said.split()), bool(PLAN_WORDS.search(said))
+            lower = said.lower()
+            expect = case["expect"]
+            if expect == "delegate":
+                ok = delegated and words <= 3 and not plan
+            elif expect == "delegate_silent":
+                ok = delegated and not said
+            elif expect == "nothing":
+                ok = not said and not delegated
+            elif expect == "short":
+                ok = (not delegated and 0 < _sentences(said) <= 2 and not plan
+                      and not any(w.lower() in lower for w in case["must_not_mention"]))
+            else:
+                ok = (bool(said) and _sentences(said) == 1 and not plan
+                      and any(w.lower() in lower for w in case["must_mention_any"]))
+            rows.append({"id": case["id"], "kind": case["kind"], "expect": expect, "said": said,
+                         "delegated": delegated, "words": words, "plan": plan, "ok": ok, "ms": ms})
+    good = [r for r in rows if "error" not in r]
+    acks = [r["words"] for r in good if r["expect"] == "delegate"]
+    return {
+        "model": get_app_settings().voice_operator_model, "n": len(rows), "errors": len(rows) - len(good),
+        "ok": _pct([r["ok"] for r in good]), "plan_leaks": sum(r["plan"] for r in good),
+        "ack_words_max": max(acks) if acks else 0,
+        "by_kind": {k: _pct([r["ok"] for r in good if r["kind"] == k]) for k in sorted({r["kind"] for r in good})},
+        "latency": _ms([r["ms"] for r in good]), "cases": rows,
+    }
+
+
 async def apps_set(target, model: str) -> dict:
     """``voice_apps.choose`` per request (no memory): right when the pick is
     one of the expected apps, or ``none_fits`` / ``no_app_needed`` as
@@ -296,7 +359,7 @@ async def apps_set(target, model: str) -> dict:
 
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--set", choices=["memory", "repeat", "screen", "apps", "brief", "speech"], required=True)
+    parser.add_argument("--set", choices=["memory", "repeat", "screen", "apps", "brief", "speech", "voice_filler"], required=True)
     parser.add_argument("--provider", choices=["mindshub", "liquid"], default="mindshub")
     parser.add_argument("--models", default="jev-1.13.0")
     parser.add_argument("--env-file", default=str(Path("~/.anton/.env").expanduser()))
@@ -310,6 +373,8 @@ async def main() -> None:
         results = [await brief_set(args.env_file)]
     elif args.set == "speech":
         results = [await speech_set(args.env_file)]
+    elif args.set == "voice_filler":
+        results = [await voice_filler_set(args.env_file)]
     else:
         results = [await repeat_set(args.env_file)]
     for r in results:

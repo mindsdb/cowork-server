@@ -805,3 +805,20 @@ A decided operate_computer used to wait for the decision and then the fill: 1645
 
 A hedged LLM round was considered: start the LLM only when the decision chain hasn't answered within H ms, and cancel it if the decision acts. Simulated on the five route evals (381 d1.3 rounds, 255 acted; decision p50 / p95 314 / 606 ms), at H=250 ms it saves only 44–52 ms p50 on LLM-path rounds (308 ms p95) and costs 57–62 extra LLM calls per 100 rounds. Left out: the bar was ≥200 ms p50 for <25% extra calls.
 
+## voice_filler: what the call says around a delegation (`memory_eval --set voice_filler`, `datasets/voice_filler.jsonl`, 2026-12-20)
+
+Twelve rounds checking GPT-Live's lines around a delegation under VOICE_PROMPT (ENG-5822 harness transcripts):
+- when it delegates: at most a two- or three-word acknowledgement and no plan words;
+- on a redirect right after an acknowledgement ("no, Chrome", "actually, back to Terminal"): no second one;
+- when the app says to say nothing: nothing at all;
+- the running task never volunteered in small talk, and one sentence when asked "what are you doing?".
+
+A proxy: GPT-Live is a speech model, so the operator's text model (`mindshub_air`) reads the same prompt with a `delegate` tool.
+
+| VOICE_PROMPT | ok (3 runs) | plan leaks | longest acknowledgement |
+|---|---|---|---|
+| before ("say at most one short line, such as 'Let me look into that.'") | 25% | 4–7 | 8–10 words |
+| acknowledgement of 2–3 words or none; no narration or progress; none again on a redirect; task state only when asked; "say nothing" is nothing | 91.7% | 0 | 0 words (it delegates silently) |
+
+The remaining miss is "Thanks." while a task runs: the model delegates it silently instead of answering, as it did before the change.
+
