@@ -279,9 +279,9 @@ def test_the_start_check_skips_a_page_in_the_trash_without_reading_its_file(fact
     read, read_whole = library._page_snapshot, library_purge._whole_file
     names = []
 
-    def recorded(*, location):
+    def recorded(*, location, **options):
         names.append(location.name)
-        return read(location=location)
+        return read(location=location, **options)
 
     def recorded_whole(*, folder, name):
         names.append(name)

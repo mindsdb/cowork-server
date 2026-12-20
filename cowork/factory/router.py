@@ -100,7 +100,9 @@ from cowork.factory.records_delete_routes import router as records_delete_router
 from cowork.factory.redirects import router as redirect_router
 from cowork.factory.repository_import_routes import router as repository_import_router
 from cowork.factory.repository_memory_routes import router as repository_memory_router
-from cowork.factory.schemas import FactoryState, FactoryVersion, SessionPicks, SessionPicksWrite, StreamRefusal
+from cowork.factory.schemas import (
+    FactoryState, FactoryStateInclude, FactoryVersion, SessionPicks, SessionPicksWrite, StreamRefusal,
+)
 from cowork.factory.session_end_routes import router as session_end_router
 from cowork.factory.session_picks import EffortRequired, PicksLocked, save_session_picks
 from cowork.factory.session_resume_routes import router as session_resume_router
@@ -349,9 +351,16 @@ async def get_factory_version() -> FactoryVersion:
 
 
 @router.get("/state", response_model=FactoryState)
-async def get_factory_state() -> FactoryState:
-    """The snapshot a consumer loads before it follows the stream."""
-    return await asyncio.to_thread(read_factory_state, db_uri=_db_uri(), owner_user_id=factory_owner_user_id())
+async def get_factory_state(*, include: list[FactoryStateInclude] = Query(default=[])) -> FactoryState:
+    """The snapshot a consumer loads before it follows the stream.
+
+    It is lean unless ``?include=`` names more (``FactoryStateInclude``): each work item's ``repositories`` is null
+    without ``include=repositories``, and dropped work items with no pending close are left out without
+    ``include=dropped``. The parameter repeats, and an unknown value gets **422**. ``included`` names what was sent.
+    """
+    return await asyncio.to_thread(
+        read_factory_state, db_uri=_db_uri(), owner_user_id=factory_owner_user_id(), include=frozenset(include),
+    )
 
 
 @router.get(

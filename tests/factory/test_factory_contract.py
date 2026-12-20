@@ -38,7 +38,7 @@ def test_the_mirrored_values():
     assert contract.LIBRARY_FOLDER_FILE_LIMIT == 50_000
     assert contract.LIBRARY_FOLDER_WALK_ENTRY_LIMIT == 1_000_000
     assert get_args(contract.LibraryFolderLimit) == ("markdown_files", "entries")
-    assert get_args(contract.LibrarySkipReason) == ("too_large", "not_utf8", "unreadable", "name")
+    assert get_args(contract.LibrarySkipReason) == ("too_large", "unreadable", "name")
     assert contract.LIBRARY_SKIPPED_FILES_LIMIT == 1000
     assert get_args(contract.LibraryFolderRefusal) == (
         "library_folder_not_found", "library_folder_link", "library_folder_data_folder",
@@ -90,6 +90,10 @@ def test_the_mirrored_values():
         "page_file_unreadable", "page_file_link", "page_file_too_large", "page_file_not_text", "page_file_read_only",
         "too_large", "store_busy", "disk_full",
     )
+    assert get_args(contract.FirstReadRefusal) == (
+        "page_file_unreadable", "page_file_link", "page_file_too_large", "page_file_not_text", "page_file_missing",
+        "store_busy", "disk_full",
+    )
     assert get_args(contract.PastedImageRefusal) == (
         "too_large", "unsupported_image", "images_folder_link", "images_folder_not_a_folder", "images_folder_read_only",
         "images_folder_missing",
@@ -135,6 +139,12 @@ def test_every_save_refusal_has_its_status():
     from cowork.factory.library_routes import _SAVE_REFUSALS
 
     assert set(_SAVE_REFUSALS) == set(get_args(contract.SaveRefusal))
+
+
+def test_every_first_read_refusal_has_its_status():
+    from cowork.factory.library_routes import _FIRST_READ_REFUSALS
+
+    assert set(_FIRST_READ_REFUSALS) == set(get_args(contract.FirstReadRefusal))
 
 
 def test_every_pasted_image_refusal_has_its_status():
@@ -204,7 +214,7 @@ def test_every_snapshot_agent_row_names_the_restart_a_held_plan_approval_waits_f
         "plan_restart, the effort and Ultracode of that restart, in place of plan_go_held.\n"
     )
     assert list(contract.HeldPlanGo.model_fields) == ["permission_mode", "line", "note"]
-    assert get_args(contract.HeldPlanGo.model_fields["permission_mode"].annotation) == ("default", "acceptEdits")
+    assert get_args(contract.HeldPlanGo.model_fields["permission_mode"].annotation) == ("default", "acceptEdits", "auto")
     note = contract.HeldPlanGo.model_fields["note"]
     assert (note.annotation, note.default) == (str | None, None)
     go = contract.HeldPlanGo(permission_mode="default", line=contract.PLAN_GO_LINE)
@@ -1513,14 +1523,35 @@ def _go_answer(**fields):
     ({"ask_first": False}, False),
     ({"ask_first": True, "flow_agent": "review"}, False),
     ({"ask_first": True, "harness": "codex_tab", "launch_mode": None, "permission_mode": None}, False),
+    # An Auto Build part's go picked auto mode, whose split plan's approval gives it its worktree rules too
+    # (``launches.part_takes_worktree_rules``).
+    ({"ask_first": False, "permission_mode": "auto"}, True),
+    ({"ask_first": False, "permission_mode": "auto", "flow_agent": "review"}, False),
 ])
-def test_only_a_claude_code_build_parts_go_with_ask_first_carries_an_approved_plan(fields, valid):
+def test_only_a_claude_code_build_parts_go_with_ask_first_or_auto_mode_carries_an_approved_plan(fields, valid):
     body = _go_answer(**{"flow_agent": "build", "work_item_id": "wi_1", "plan_approved": True, **fields})
     if valid:
         assert contract.GoCheckAnswer.model_validate(body).plan_approved is True
     else:
         with pytest.raises(ValidationError):
             contract.GoCheckAnswer.model_validate(body)
+
+
+@pytest.mark.parametrize(("fields", "valid"), [
+    ({"ask_first": True, "permission_pick": "default"}, True),
+    ({"ask_first": False, "permission_pick": "default"}, False),
+    ({"ask_first": False, "permission_pick": None}, False),
+    # An Auto Build part's restore keeps the split plan's approval under the auto mode its go picked.
+    ({"ask_first": False, "permission_pick": "auto"}, True),
+    ({"ask_first": False, "permission_pick": "auto", "flow_agent": "start_work"}, False),
+])
+def test_only_a_claude_code_writers_relaunch_with_ask_first_or_auto_mode_carries_an_approved_plan(fields, valid):
+    body = {**CLAUDE_ANSWER, "work_item_id": "wi_1", "plan_approved": True, **fields}
+    if valid:
+        assert contract.ClaudeRelaunchAnswer.model_validate(body).plan_approved is True
+    else:
+        with pytest.raises(ValidationError):
+            contract.ClaudeRelaunchAnswer.model_validate(body)
 
 
 def test_only_the_coordinator_launches_on_no_work_item():
@@ -1738,7 +1769,7 @@ def test_the_coordinator_prepares_new_work_values():
     assert list(StartOwnPicks.model_fields) == ["harness", "model", "effort"]
     assert Proposal.model_fields["own_picks"].default is None
     assert list(CoordinatorSuggestion.model_fields) == [
-        "work_kind", "model", "depth", "reason", "coordinator_name", "stored_at",
+        "work_kind", "model", "depth", "reason", "coordinator_name", "repositories", "repositories_from", "stored_at",
     ]
     assert get_args(Depth) == ("lean", "thorough")
     assert SnapshotWorkItem.model_fields["suggestion"].default is None

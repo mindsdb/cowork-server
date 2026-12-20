@@ -10,8 +10,9 @@ The bar, per cell:
 - (b) Every change of what Auto did from the base is explained: Auto's side of the outcome (``AUTO_SIDE``) differs
   from the base's in exactly the cells ``why_changed`` names a reason for, and only in the fields that reason may
   change (``Reason.may_change``). A reason that changes only the log's words, or only the offer, allows no other
-  field to move. A reason that turns an answer into a wait, or a wait into an answer, may change all of Auto's
-  side, and bar (c) or (d) holds the head's side of its cell as it holds every other cell's.
+  field to move. A reason that names the keys it adds to Auto's go (``Reason.go_pick_adds``) allows exactly the
+  base's go with those keys. A reason that turns an answer into a wait, or a wait into an answer, may change all of
+  Auto's side, and bar (c) or (d) holds the head's side of its cell as it holds every other cell's.
 - (c) At the head, in exactly the cells ``auto_answers`` names, the snapshot serves the card and offers Auto's
   whole answer (its decision and its option), the send marked ``by_auto`` is accepted, the ask records
   Auto's decision with ``answered_in`` ``auto`` (and ``go_by`` ``auto`` for a start) in the state a click leaves it
@@ -56,7 +57,7 @@ from pydantic import BaseModel, ConfigDict
 
 from cowork.db import session as db_session
 from cowork.factory.ask_answers import invalid_answer
-from cowork.factory.ask_records import AskKind, Harness
+from cowork.factory.ask_records import Ask, AskKind, Harness, RepositoryAddRequest
 from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.auto_mode import auto_answer
 from cowork.factory.contract import FACTORY_WORK_SETTINGS_PATH
@@ -140,9 +141,11 @@ HANDOFF_STARTS: dict[Opener, FlowAgent] = {
 #: go shows on its Sent row alone (``snapshot.read_factory_state``). No cell opens one, so neither column holds an
 #: outcome for it, and ``test_auto_never_answers_a_reopen_go`` holds Auto's bar for it at the head.
 INBOX_LESS_KINDS = {"writer_reopen"}
-#: The kinds Auto never answers and no cell opens: a kept card waits on the user's Ask again, Answer or Dismiss, and the
-#: base commit the capture measures has no such kind. ``test_auto_never_answers_a_kept_card`` holds Auto's bar for it.
-AUTO_LESS_KINDS = {"kept_ask"}
+#: The kinds Auto never answers and no cell opens, since the base commit the capture measures has neither kind: a kept
+#: card waits on the user's Ask again, Answer or Dismiss, and a running agent's ask to add a repository to its work item
+#: waits on the user's Allow once or Deny (``auto_mode.auto_offer`` offers nothing for either).
+#: ``test_auto_never_answers_a_kept_card`` holds Auto's bar for the kept card.
+AUTO_LESS_KINDS = {"kept_ask", "repository_add"}
 #: The lines Auto wrote while the opener set its ask up: Auto's own Sign off of Build.
 SETUP_LOG: dict[Opener, list[str]] = {"auto_sign_off_opens_review": ["Signed off Build's work."]}
 
@@ -299,6 +302,9 @@ class Reason(BaseModel):
     may_change: frozenset[str]
     #: The click's outcome at the head, where the change moves the click too. None holds the click to the base's.
     click: SendResult | None = None
+    #: The keys the change adds to the base's go, and their values, where it moves the go: the head's go must be the
+    #: base's with exactly these. None lets ``go_pick`` move as ``may_change`` says.
+    go_pick_adds: dict[str, str] | None = None
 
     def __hash__(self) -> int:
         # Each reason's words are its own, and a click's ``delivered`` dict can't be hashed.
@@ -314,6 +320,10 @@ ANY_ANTON_AGENT = Reason(may_change=AUTO_SIDE, why=(
 CODE_SPANS = Reason(may_change={"log"}, why=(
     "Auto's log shows each value an agent or the person wrote, such as Claude's model, a question and its option, "
     "as a code span. The base wrote it as text with its Markdown punctuation escaped."
+))
+CODE_SPANS_IN_AUTO_MODE = Reason(may_change={"log", "go_pick"}, go_pick_adds={"permission_mode": "auto"}, why=(
+    CODE_SPANS.why + " The work item is in Auto, so Auto's go starts the Claude Code agent with "
+    "``--permission-mode auto`` (``first_start.claude_permission``), where the base recorded no permission mode."
 ))
 PLAN_BUILD = Reason(may_change={"log"}, why=(
     "Auto's line for a plan it approved with no restart names the effort the build goes on at, and on Claude Code "
@@ -377,8 +387,9 @@ ARGUMENTS_SHOWN = Reason(may_change={"auto"}, why=(
     "couldn't show these tools' arguments, so only the tab answered, and a click and Auto's send both found no hold."
 ), click=SendResult(status=200, ask=AskAfter(state="open", decision="allow_once", sent=True),
                     delivered={"behavior": "allow"}))
-REASONS = (ANY_ANTON_AGENT, CODE_SPANS, PLAN_BUILD, QUEUED, EDITED_WHILE_WAITING, ASKED_AGAIN, PLAN_AS_SHOWN,
-           AUTO_TAKES_NO_ROWS, ARGUMENTS_SHOWN, PERMISSIONS_ANY_ORDER, DIALOG_HOLDS_NO_QUESTION, DIALOG_HOLDS_NO_PLAN)
+REASONS = (ANY_ANTON_AGENT, CODE_SPANS, CODE_SPANS_IN_AUTO_MODE, PLAN_BUILD, QUEUED, EDITED_WHILE_WAITING, ASKED_AGAIN,
+           PLAN_AS_SHOWN, AUTO_TAKES_NO_ROWS, ARGUMENTS_SHOWN, PERMISSIONS_ANY_ORDER, DIALOG_HOLDS_NO_QUESTION,
+           DIALOG_HOLDS_NO_PLAN)
 
 
 def _base_started_anton(cell: AutoCell) -> bool:
@@ -415,7 +426,10 @@ def why_changed(cell: AutoCell) -> Reason | None:
         return AUTO_TAKES_NO_ROWS
     if _wrong_send(cell):
         return None
-    if (expected.decision == "start" and cell.next_path == "claude_mindshub") or expected.decision == "answer":
+    if expected.decision == "start" and cell.next_path == "claude_mindshub":
+        # The go check refuses Auto's go once the item went back to Manual, so neither side records a go.
+        return CODE_SPANS if cell.variant == "manual_before_launch" else CODE_SPANS_IN_AUTO_MODE
+    if expected.decision == "answer":
         return CODE_SPANS
     if cell.opener == "restart_plan_hook":
         return PLAN_AS_SHOWN
@@ -495,8 +509,9 @@ def _changed_fields(head: AutoOutcome, base: AutoOutcome) -> set[str]:
 
 
 def _explained(head: AutoOutcome, base: AutoOutcome) -> list[str]:
-    """Bar (b): Auto's side changed from the base exactly where ``why_changed`` names a reason, and only in the
-    fields that reason may change."""
+    """Bar (b): Auto's side changed from the base exactly where ``why_changed`` names a reason, only in the fields
+    that reason may change, and for a reason that names what it adds to the go (``Reason.go_pick_adds``), the head's
+    go is the base's with exactly those keys."""
     reason = why_changed(head.cell)
     changed = _changed_fields(head, base)
     sides = f"{_auto_side(base)} at the base, {_auto_side(head)} at the head"
@@ -509,6 +524,9 @@ def _explained(head: AutoOutcome, base: AutoOutcome) -> list[str]:
     if beyond := changed - reason.may_change:
         return [f"(b) Auto's side changed in {sorted(beyond)}, which this reason doesn't change: {reason.why} "
                 f"{sides}"]
+    if reason.go_pick_adds is not None and head.go_pick != {**(base.go_pick or {}), **reason.go_pick_adds}:
+        return [f"(b) Auto's go is {head.go_pick} at the head, not the base's {base.go_pick} with exactly "
+                f"{reason.go_pick_adds}: {reason.why}"]
     return []
 
 
@@ -577,15 +595,29 @@ def test_each_reason_names_a_cell():
 
 def test_a_reason_explains_only_the_fields_it_changes():
     """A named change passes bar (b) only in the fields its reason may change: a reason that changes the log's
-    words alone explains no move of the go."""
+    words and adds ``--permission-mode auto`` to the go explains no move of the branch, and no other move of the go:
+    another harness, another model, or a go that adds nothing."""
     cell = AutoCell(opener="hand_off_review", asker="claude_mindshub", next_path="claude_mindshub",
                     prefill="claude_mindshub", mode="auto")
-    assert why_changed(cell) == CODE_SPANS
+    assert why_changed(cell) == CODE_SPANS_IN_AUTO_MODE
     base = AutoOutcome(cell=cell, kind="next_agent", go_pick={"harness": "claude_code"}, log=["Started at the base."])
-    head = base.model_copy(update={"log": ["Started at the head."]})
+    head = base.model_copy(update={"log": ["Started at the head."],
+                                   "go_pick": {"harness": "claude_code", "permission_mode": "auto"}})
     assert _explained(head, base) == []
     assert _explained(base, base) != []
-    assert _explained(head.model_copy(update={"go_pick": {"harness": "codex_engine"}}), base) != []
+    assert _explained(head.model_copy(update={"branch": True}), base) != []
+    assert _explained(head.model_copy(update={"go_pick": {"harness": "codex_engine", "permission_mode": "auto"}}),
+                      base) != []
+    assert _explained(head.model_copy(update={"go_pick": {
+        "harness": "claude_code", "permission_mode": "auto", "model": "claude-haiku-4-5",
+    }}), base) != []
+    assert _explained(head.model_copy(update={"go_pick": base.go_pick}), base) != []
+    # A go the go check refused starts nothing, so only the log's words may change.
+    refused = cell.model_copy(update={"variant": "manual_before_launch"})
+    assert why_changed(refused) == CODE_SPANS
+    no_go = AutoOutcome(cell=refused, kind="next_agent", log=["Started at the base."])
+    assert _explained(no_go.model_copy(update={"log": ["Started at the head."]}), no_go) == []
+    assert _explained(no_go.model_copy(update={"go_pick": {"permission_mode": "auto"}}), no_go) != []
 
 
 def test_fixture_holds_every_cell():
@@ -839,6 +871,42 @@ async def test_auto_never_answers_a_kept_card(api, bench_parts: BenchParts):
 
         sent = await client.post(f"/api/v1/factory/asks/{opened.ask_id}/answer", headers=START,
                                  json={"decision": "dismiss", "by_auto": True})
+        assert (sent.status_code, sent.json()) == (422, {"detail": "Invalid answer for this ask"})
+
+    with read_transaction(db_uri=bench.db_uri) as db:
+        row = db.get(AskRow, opened.ask_id)
+        assert (row.state, row.decision) == ("open", None)
+        assert auto_answer(session=db, row=row) is None
+    assert auto_log(bench, agent.item_id) == []
+
+
+async def test_auto_never_answers_an_ask_to_add_a_repository(api, bench_parts: BenchParts):
+    """An agent's ask to add a repository on a work item in Auto waits on the user, since a new repository widens what
+    the work touches. The snapshot serves it with no Auto answer, and an Allow marked ``by_auto`` is refused before
+    anything is written: the ask stays open, and the work item's Auto decision log holds no line."""
+    async with api as client:
+        bench = Bench(web=client, db_uri=bench_parts.home.db_uri, project_id=bench_parts.project_id,
+                      folder=bench_parts.folder / "transcripts")
+        agent = plant(bench, kind="feature", flow_agent="build", asker="claude_mindshub")
+        set_mode(bench, agent.item_id, "auto")
+        opened = get_ask_broker(db_uri=bench.db_uri).open(
+            ask=Ask(
+                ask_id="mcp-repository-add-auto", kind="repository_add", session_id=agent.session_id,
+                work_item_id=agent.item_id, harness="claude_code", summary="Add example/web to this work item",
+                repository_add=RepositoryAddRequest(resource_id="r-web", name="web", repo="example/web",
+                                                    reason="The page this changes lives there."),
+                answerable_in=["inbox"], expiry_effect="no_answer",
+            ),
+            user_id=OWNER, project_id=bench.project_id, source="sidecar",
+        )
+        assert opened is not None
+
+        (served,) = [ask for ask in read_factory_state(db_uri=bench.db_uri, owner_user_id=OWNER).open_asks
+                     if ask.ask_id == opened.ask_id]
+        assert served.auto is None
+
+        sent = await client.post(f"/api/v1/factory/asks/{opened.ask_id}/answer", headers=START,
+                                 json={"decision": "allow_once", "by_auto": True})
         assert (sent.status_code, sent.json()) == (422, {"detail": "Invalid answer for this ask"})
 
     with read_transaction(db_uri=bench.db_uri) as db:

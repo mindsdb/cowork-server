@@ -62,7 +62,8 @@ from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, tenant_scope_required
 from cowork.factory.ask_broker import finish_in_transaction, get_ask_broker, reopen_launch_ask, withdraw_in_transaction
 from cowork.factory.ask_records import Harness, Proposal, proposal_of
 from cowork.factory.auto_mode import (
-    GO_MODE_CHANGED, GO_OWN_LOGIN_CHANGED, GO_WORK_ITEM_CLOSED, log_auto_not_started_in_transaction,
+    GO_MODE_CHANGED, GO_OWN_LOGIN_CHANGED, GO_WORK_ITEM_CLOSED, GO_WORK_ITEM_MODE_CHANGED,
+    log_auto_not_started_in_transaction,
 )
 from cowork.factory.contract import (
     COORDINATOR_RUNNING,
@@ -97,7 +98,7 @@ from cowork.factory.events import (
     SuggestedModelEffort,
 )
 from cowork.factory.environment import factory_owner_user_id
-from cowork.factory.first_start import first_agent, is_original_opening, reopen_for_kind
+from cowork.factory.first_start import claude_permission, first_agent, is_original_opening, reopen_for_kind
 from cowork.factory.go_records import GO_DECISION, GoPick, auto_may_start, auto_needs_click, engine_go_holds
 from cowork.factory.hook_listener import install_mcp_shim
 from cowork.factory.kind_of_work import resolve_start_prefill
@@ -754,24 +755,57 @@ def refresh_changed_checkout(*, db_uri: str, ask_id: str, opened_seq: int) -> No
     _publish_auto_log(db_uri=db_uri, page_id=auto_log_page_id)
 
 
+def coordinator_go_pick(*, pick: GoPick) -> GoPick:
+    """The pick a coordinator's go launches. The coordinator holds no work item, so on Claude Code it starts as
+    Manual starts an agent (``first_start.claude_permission``), whatever its go holds: a replacement's go copies the
+    pick of the go it replaces (``note_continuation``), and a go an older build recorded can hold Ask in the Inbox
+    off. A Codex tab's pick stays as it is."""
+    if pick.harness != "claude_code":
+        return pick
+    manual = claude_permission(mode="manual", model=pick.model)
+    return GoPick.model_validate({
+        **pick.model_dump(), "permission_mode": manual.permission_mode, "ask_first": manual.ask_first,
+    })
+
+
+def _go_work_item(*, session: Session, row: AskRow) -> WorkItem | None:
+    """The work item ``row``'s go joins, or None for the coordinator's go and for a work item that is gone."""
+    if row.work_item_id is None:
+        return None
+    try:
+        return get_work_item_in_transaction(session=session, owner_user_id=row.user_id, work_item_id=row.work_item_id)
+    except WorkItemNotFound:
+        return None
+
+
 def _auto_go_left_auto(*, session: Session, row: AskRow) -> bool:
     """Whether ``row``'s go is one Auto recorded for a work item that is no longer in Auto. The person took
     the work item back, so the start is theirs to click."""
-    if row.go_by != "auto" or row.work_item_id is None:
+    if row.go_by != "auto":
         return False
-    try:
-        item = get_work_item_in_transaction(session=session, owner_user_id=row.user_id, work_item_id=row.work_item_id)
-    except WorkItemNotFound:
+    item = _go_work_item(session=session, row=row)
+    return item is not None and item.mode != "auto"
+
+
+def _claude_mode_changed(*, row: AskRow, pick: GoPick, item: WorkItem | None) -> bool:
+    """Whether ``row``'s Claude Code go recorded another permission mode than the one its work item's Mode gives the
+    pick's model at the go check (``first_start.claude_permission``), as after a switch on the work item's page. Its
+    card opens again, so the next click binds the Mode the card shows. A continuation keeps the mode its agent
+    started in, the coordinator holds no work item, and a go recorded with no permission mode, as an older build
+    recorded it, launches as it was clicked."""
+    if (pick.harness != "claude_code" or pick.permission_mode is None or item is None
+            or row.note_continuation is not None):
         return False
-    return item.mode != "auto"
+    return pick.permission_mode != claude_permission(mode=item.mode, model=pick.model).permission_mode
 
 
 def reopen_changed_permission(*, db_uri: str, ask_id: str, opened_seq: int) -> None:
     """Give an unused go that no longer stands a fresh card, so the user's next click binds what the card shows
-    then: a go whose Code Project's permission mode changed, a go Auto recorded for a work item that went back to
-    Manual, and a go Auto recorded whose agent would no longer run on MindsHub or would no longer ask before it
-    writes. A go whose work item is gone or closed (``go_item_closed``) gets no card, as in ``fail_launch``, since
-    no go on that work item can start. Each is read again here, in the write."""
+    then: a go whose Code Project's permission mode changed, a Claude Code go whose work item's Mode changed since
+    the click (``_claude_mode_changed``), a go Auto recorded for a work item that went back to Manual, and a go Auto
+    recorded whose agent would not run on MindsHub or would not ask before it writes. A go whose work
+    item is gone or closed (``go_item_closed``) gets no card, as in ``fail_launch``, since no go on that work item
+    can start. Each is read again here, in the write."""
     with write_transaction(db_uri=db_uri) as db:
         row = db.get(AskRow, ask_id)
         if (row is None or row.opened_seq != opened_seq or row.state != "answered" or row.decision != GO_DECISION
@@ -782,6 +816,8 @@ def reopen_changed_permission(*, db_uri: str, ask_id: str, opened_seq: int) -> N
             reason = GO_MODE_CHANGED
         elif row.go_by == "auto" and not auto_may_start(session=db, pick=pick):
             reason = GO_OWN_LOGIN_CHANGED
+        elif _claude_mode_changed(row=row, pick=pick, item=_go_work_item(session=db, row=row)):
+            reason = GO_WORK_ITEM_MODE_CHANGED
         elif engine_go_holds(session=db, project_id=row.project_id, pick=pick) and not (
                 row.go_by == "auto" and auto_needs_click(project_id=row.project_id, pick=pick)):
             return
@@ -945,6 +981,13 @@ def go_write_in_transaction(
     too; a Codex engine session and an Anton agent grant theirs where their runtime opens, so their callers pass
     none."""
     row, pick, work_item = approved_launch(session=session, request=request)
+    if pick.flow_agent == "coordinator":
+        # A coordinator, a replacement included, starts as Manual starts an agent (``coordinator_go_pick``). The go
+        # keeps the pick it launches, which each relaunch and the next replacement read.
+        launched = coordinator_go_pick(pick=pick)
+        if launched != pick:
+            pick = launched
+            row.go_pick = pick.model_dump(mode="json")
     proposal = proposal_of(row=row)
     if pick.flow_agent == "coordinator" and row.note_continuation is None:
         from cowork.factory.coordinator_lifecycle import stale_start
@@ -986,6 +1029,11 @@ def go_write_in_transaction(
         if row.start_opening is None and not is_original_opening(session=session, row=row):
             # Older starts kept the displayed pick only on a reopened proposal.
             prefill = HarnessPick.model_validate({**proposal.model_dump(), "mode": "manual"})
+    # A Claude Code go binds the permission mode its work item's Mode gave it at the click. After a switch of the
+    # Mode, its card opens again (``reopen_changed_permission``), after the refusals above that close the go or
+    # reopen its card for a changed kind.
+    if _claude_mode_changed(row=row, pick=pick, item=work_item):
+        raise PermissionChanged(row.opened_seq)
     if row.start_opening is not None:
         opening = StartPrefill.model_validate(row.start_opening)
         prefill, prefill_source = opening.prefill, opening.prefill_source
@@ -1143,12 +1191,21 @@ def go_write_in_transaction(
     ), created_page_ids=created_page_ids)
 
 
+def part_takes_worktree_rules(*, pick: GoPick) -> bool:
+    """Whether the user's approval of a split plan gives the Build part this pick starts its worktree edit rules: a
+    Claude Code Build whose go picked Ask in the Inbox, as Manual's does, or auto mode, as Auto's does, since a
+    settings file that turns auto mode off starts that part in ``default``. A part never plans, so no approval of
+    its own adds them. A go an older build recorded with neither keeps asking for each edit."""
+    return (pick.harness == "claude_code" and pick.flow_agent == "build"
+            and (pick.ask_first or pick.permission_mode == "auto"))
+
+
 def _part_plan_approved(*, session: Session, pick: GoPick, proposal: Proposal | None, item: WorkItem | None) -> bool:
-    """Whether a Claude Code Build part starts with its worktree edit rules: its go picked Ask in the Inbox, and the
-    user approved the split plan that started it."""
+    """Whether a Claude Code Build part starts with its worktree edit rules: its pick takes them
+    (``part_takes_worktree_rules``), and the user approved the split plan that started it."""
     from cowork.factory.handoffs import split_plan_approved_by_user
 
-    return (pick.harness == "claude_code" and pick.ask_first and pick.flow_agent == "build" and item is not None
+    return (part_takes_worktree_rules(pick=pick) and item is not None
             and proposal is not None and proposal.part_label is not None
             and split_plan_approved_by_user(session=session, item=item))
 

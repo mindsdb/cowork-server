@@ -47,6 +47,7 @@ import logging
 import sqlite3
 import threading
 import time
+import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import NamedTuple
@@ -98,13 +99,20 @@ class _FactoryEngines:
         self.readers.dispose()
 
 
+def casefold(text: str) -> str:
+    """``text`` in NFC and case folded, as the readers' SQL function
+    ``casefold`` folds a column, so a search folds its needle here and a
+    column there alike, a name macOS keeps in NFD included."""
+    return unicodedata.normalize("NFC", text).casefold()
+
+
 def _query_only(dbapi_connection, connection_record) -> None:
     """Make a reader refuse every write at once. Without it, a write in a read
     batch commits on a quiet database and fails with "database is locked"
     only when a writer committed after the batch's snapshot."""
     dbapi_connection.execute("PRAGMA query_only=ON").close()
     # SQLite's built-in lower() folds ASCII only. Library searches can match any language.
-    dbapi_connection.create_function("casefold", 1, str.casefold, deterministic=True)
+    dbapi_connection.create_function("casefold", 1, casefold, deterministic=True)
 
 
 def _engine(*, db_uri: str, begin: str, pool_size: int) -> Engine:

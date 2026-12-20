@@ -164,7 +164,7 @@ def test_the_plan_card_shows_the_plan_and_refuses_an_empty_one():
     assert plan_text({"plan": 3}) is None
 
 
-@pytest.mark.parametrize("mode", ["default", "acceptEdits"])
+@pytest.mark.parametrize("mode", ["default", "acceptEdits", "auto"])
 def test_approve_plan_ends_plan_mode_with_the_original_input(mode):
     for note in (None, "Also keep the cookie read."):
         decision = _decision(plan_decision(tool_input=PLAN, answer=PlanAnswer(decision="plan_accepted", note=note), go_mode=mode, edit_rules=NO_EDIT_RULES))
@@ -200,6 +200,16 @@ def test_autos_approval_and_keep_planning_add_no_rule():
         tool_input=PLAN, answer=PlanAnswer(decision="send_back"), go_mode="default", edit_rules=RULES,
     ))
     assert "updatedPermissions" not in kept
+
+
+@pytest.mark.parametrize(("go_mode", "mode"), [("default", "default"), ("acceptEdits", "default"), ("auto", "auto")])
+def test_autos_approval_never_sets_accept_edits_and_keeps_auto_mode(go_mode, mode):
+    """Auto's approval ends plan mode in ``default`` where the user's would set ``acceptEdits``, and sends an agent
+    that started in auto mode back to it, as the user's approval does."""
+    decision = _decision(plan_decision(
+        tool_input=PLAN, answer=PlanAnswer(decision="plan_accepted", by_auto=True), go_mode=go_mode, edit_rules=RULES,
+    ))
+    assert decision["updatedPermissions"] == [{"type": "setMode", "mode": mode, "destination": "session"}]
 
 
 def test_keep_planning_denies_with_the_persons_input_or_the_fixed_line():

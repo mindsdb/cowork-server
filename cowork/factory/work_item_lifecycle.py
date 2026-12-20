@@ -10,7 +10,6 @@ from collections.abc import Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
 from uuid import uuid4
 
 from sqlalchemy import or_
@@ -31,6 +30,9 @@ from cowork.factory.inbox_new import read_waiting_line
 from cowork.factory.lifecycle_contracts import (
     Action, BulkChange, Confirmation, LifecycleResult, LocalBranch, LocalFile, OpenAsk, RunningAgent, Unavailable,
 )
+from cowork.factory.lifecycle_receipt import (
+    CleanupReceipt, FirstStart, LifecycleReceipt, ReceiptFolder, read_receipt, stored_receipt,
+)
 from cowork.factory.lifecycle_wake import cleanup_wake
 from cowork.factory.mail import notify_coordinator_in_transaction
 from cowork.factory.measurement_rollups import ensure_work_item_rollup, set_work_item_outcome
@@ -40,8 +42,8 @@ from cowork.factory.models import (
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_state import INACTIVE_SESSION_STATES, SessionProjection
 from cowork.factory.stop_commands import lifecycle_stop_capability
-from cowork.factory.work_item_cleanup import CleanupInventory, apply_item, inspect_item, restore_item
-from cowork.factory.work_item_close_ends import CLOSE_UNDO_GRACE, close_ends, processless_ends
+from cowork.factory.work_item_cleanup import CleanupInventory, apply_item, inspect_items, restore_item
+from cowork.factory.work_item_close_ends import close_ends, processless_ends, undo_toast_ends
 from cowork.factory.work_item_contracts import WorkItem, short_work_item_id
 from cowork.factory.work_item_lock import work_item_lock
 from cowork.factory.work_items import (
@@ -197,10 +199,10 @@ def _commit(db: Session, *, check: Check, action: Action, group: str | None, whe
                     row.state = "draft"
                 else:
                     row.state = _dropped_from(row) or "in_progress"
-                first = (row.lifecycle_receipt or {}).get("first_start")
+                first = read_receipt(stored=row.lifecycle_receipt).first_start
                 if first:
-                    ask = session.get(AskRow, first["ask_id"])
-                    if (ask and ask.opened_seq == first["opened_seq"] and ask.state == "withdrawn"
+                    ask = session.get(AskRow, first.ask_id)
+                    if (ask and ask.opened_seq == first.opened_seq and ask.state == "withdrawn"
                             and ask.user_id == row.owner_user_id and ask.project_id == row.project_id and ask.work_item_id == row.id
                             and ask.start_request_digest and ask.proposal):
                         reopen_launch_ask(session=session, row=ask, reason=ask.launch_failure_reason)
@@ -214,23 +216,23 @@ def _commit(db: Session, *, check: Check, action: Action, group: str | None, whe
                 # A to-do has no agent and no cost, so it keeps no outcome rollup.
                 _manual_outcome(session, check.item, action, when, members)
             if action == "reopen":
-                row.lifecycle_receipt = ({"operation_id": operation_id, "selection": selection, "launches": {}}
-                                         if operation_id else None)
+                row.lifecycle_receipt = stored_receipt(
+                    receipt=LifecycleReceipt(operation_id=operation_id, selection=selection) if operation_id else None)
             else:
-                row.lifecycle_receipt = {
-                    "selection": selection, "confirmation_token": confirmed, "operation_id": operation_id,
-                    "first_start": next(({"ask_id": a.ask_id, "opened_seq": a.opened_seq} for a in check.asks
-                                         if action == "drop" and a.start_request_digest), None),
-                    "folders": [[t.resource_id, t.branch, t.worktree_id] for t in check.inventory.targets if t.worktree_id]
-                               if check.inventory else [],
-                    "launches": {a.session_id: a.launch_seq for a in check.agents},
-                    "finished": {a.session_id: a.launch_seq for a in check.finished},
-                    "stop_capabilities": {a.session_id: lifecycle_stop_capability(a) for a in check.agents},
+                row.lifecycle_receipt = stored_receipt(receipt=LifecycleReceipt(
+                    selection=selection, confirmation_token=confirmed, operation_id=operation_id,
+                    first_start=next((FirstStart(ask_id=a.ask_id, opened_seq=a.opened_seq) for a in check.asks
+                                      if action == "drop" and a.start_request_digest), None),
+                    folders=[ReceiptFolder(t.resource_id, t.branch, t.worktree_id)
+                             for t in check.inventory.targets if t.worktree_id] if check.inventory else [],
+                    launches={a.session_id: a.launch_seq for a in check.agents},
+                    finished={a.session_id: a.launch_seq for a in check.finished},
+                    stop_capabilities={a.session_id: lifecycle_stop_capability(a) for a in check.agents},
                     # The agents whose process the close ends, and when it closed (``work_item_close_ends``).
-                    "closed_at": when.isoformat(),
-                    "ends": close_ends(session=session, owner=row.owner_user_id, project_id=row.project_id,
-                                       session_ids=list(check.item.session_ids)) if row.item_type == "work_item" else {},
-                }
+                    closed_at=when,
+                    ends=close_ends(session=session, owner=row.owner_user_id, project_id=row.project_id,
+                                    session_ids=list(check.item.session_ids)) if row.item_type == "work_item" else {},
+                ))
         row.pending_close = None
         row.merge_check_due = False
         # The user's keep choice joins the grant after the token was computed, so the token stays the one shown.
@@ -261,18 +263,6 @@ def _notify_coordinators(*, session: Session, items: Sequence[WorkItem], action:
         )
 
 
-def _undo_toast_ends(*, undo_token: str | None, receipt: dict[str, Any] | None) -> datetime | None:
-    """When the Undo toast of the close that stored the item's cleanup consent ends: ``CLOSE_UNDO_GRACE`` after the
-    receipt's ``closed_at``. None when that consent came with no Undo: a merge check's close or a close from a
-    pending prompt, which store no ``undo_token``, a cleanup-only retry, which leaves its ``cleanup`` receipt, or a
-    receipt with no ``closed_at``."""
-    receipt = receipt or {}
-    closed_at = receipt.get("closed_at")
-    if undo_token is None or closed_at is None or "cleanup" in receipt:
-        return None
-    return datetime.fromisoformat(closed_at) + CLOSE_UNDO_GRACE
-
-
 def _cleanup_locked(*, db_uri: str, owner: str, item_id: str, at: datetime) -> None:
     """Run under the item's lifecycle lock; a concurrent Reopen cannot race the removal. Nothing goes while the Undo
     toast of the close that stored the consent still shows at ``at``, so an Undo finds every folder on disk."""
@@ -282,7 +272,7 @@ def _cleanup_locked(*, db_uri: str, owner: str, item_id: str, at: datetime) -> N
         if consent is None or row.pending_close is not None:
             return
         # A Reopen and a new close can land while this waited on the lock, so the toast is read again here.
-        toast_ends = _undo_toast_ends(undo_token=row.undo_token, receipt=row.lifecycle_receipt)
+        toast_ends = undo_toast_ends(receipt=read_receipt(stored=row.lifecycle_receipt), undo_token=row.undo_token)
         if toast_ends is not None and toast_ends > at:
             return
         approved = CleanupInventory.model_validate(consent)
@@ -321,7 +311,7 @@ def _cleanup_locked(*, db_uri: str, owner: str, item_id: str, at: datetime) -> N
         with writer_lock(db_uri=db_uri):
             with read_transaction(db_uri=db_uri) as session:
                 item_row = _owned_row(session=session, owner_user_id=owner, work_item_id=item_id)
-                retained = set((item_row.lifecycle_receipt or {}).get("retained_skills", []))
+                retained = set(read_receipt(stored=item_row.lifecycle_receipt).retained_skills)
             for session_id in (members.keys() | former) - retained:
                 remove_skill_snapshot(coding_root=desktop_coding_root(), session_id=session_id,
                                       factory_only=session_id not in known_snapshots)
@@ -339,20 +329,32 @@ def _selection_key(action: Action, ordered: list[str]) -> str:
     return hashlib.sha256(json.dumps([action, ordered]).encode()).hexdigest()
 
 
+def _undo_until(*, rows: list[FactoryWorkItemRow], group: str | None) -> datetime | None:
+    """When the Undo of the close that gave ``rows`` the Undo token ``group`` stops keeping their folders, as the
+    background removal reads it for each row (``follow_pending_cleanup``). The rows of one close share its
+    ``closed_at``. None when the close offers no Undo."""
+    row = next((row for row in rows if group is not None and row.undo_token == group), None)
+    if row is None:
+        return None
+    return undo_toast_ends(receipt=read_receipt(stored=row.lifecycle_receipt), undo_token=group)
+
+
 def _receipt(db: Session, rows: list[FactoryWorkItemRow], ids: list[str], action: Action,
              group: str | None) -> LifecycleResult:
-    result = LifecycleResult(closed=action == "done", dropped=action == "drop", undo_token=group)
+    """The answer of the operation that committed ``rows``, read from their stored receipts."""
+    result = LifecycleResult(closed=action == "done", dropped=action == "drop", undo_token=group,
+                             undo_until=_undo_until(rows=rows, group=group))
     items = {row.id: _read(session=db, row=row) for row in rows}
     result.results = [items[i] for i in ids]
     for row in rows:
-        receipt = row.lifecycle_receipt
+        receipt = read_receipt(stored=row.lifecycle_receipt)
         for agent in _agents(db, items[row.id]):
-            if agent.session_id not in receipt["launches"] or agent.launch_seq != receipt["launches"][agent.session_id]:
+            if agent.session_id not in receipt.launches or agent.launch_seq != receipt.launches[agent.session_id]:
                 continue
             running = _running(row.id, agent)
-            original = receipt.get("stop_capabilities", {}).get(agent.session_id, running.stop_capability)
-            accepted = receipt.get("requested_stops", {}).get(agent.session_id)
-            if accepted and accepted["launch_seq"] == agent.launch_seq:
+            original = receipt.stop_capabilities.get(agent.session_id, running.stop_capability)
+            accepted = receipt.requested_stops.get(agent.session_id)
+            if accepted and accepted.launch_seq == agent.launch_seq:
                 # The original Stop may have committed before its response was lost. Its retry
                 # only acknowledges that attempt, even when the agent is now stopping.
                 running.stop_capability = original
@@ -402,10 +404,11 @@ def _replay(db: Session, rows: list[FactoryWorkItemRow], ids: list[str], action:
             # A delayed original request must not commit after recovery reports that it never completed.
             operation.kind = "stale"
             return LifecycleResult(kind="stale")
-        receipts = [row.lifecycle_receipt or {} for row in rows]
-        if operation.kind == "transition" and all(r.get("operation_id") == choice.operation_id for r in receipts):
+        receipts = [read_receipt(stored=row.lifecycle_receipt) for row in rows]
+        if operation.kind == "transition" and all(r.operation_id == choice.operation_id for r in receipts):
             return _receipt(db, rows, ids, action, rows[0].undo_token)
-        if operation.kind == "cleanup" and all(r.get("cleanup", {}).get("operation_id") == choice.operation_id for r in receipts):
+        if operation.kind == "cleanup" and all(r.cleanup is not None and r.cleanup.operation_id == choice.operation_id
+                                               for r in receipts):
             items = {row.id: _read(session=db, row=row) for row in rows}
             return LifecycleResult(kind="cleanup", closed=action == "done", dropped=action == "drop",
                                    results=[items[i] for i in ids])
@@ -413,12 +416,16 @@ def _replay(db: Session, rows: list[FactoryWorkItemRow], ids: list[str], action:
 
 
 def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choice: Confirmation,
-               merge_check: bool = False, undo_token: str | None = None, end_idle_agents: bool = False) -> LifecycleResult:
+               merge_check: bool = False, undo_token: str | None = None, end_idle_agents: bool = False,
+               offers_undo: bool = True) -> LifecycleResult:
     """Close, drop or reopen the work items ``ids`` once their checks pass or the user confirms what they found.
-    A close stores the user's cleanup consent and answers; the folders go later, in ``follow_pending_cleanup``.
+    A close stores the user's cleanup consent and answers; the folders go later, in ``follow_pending_cleanup``. The
+    check before a close reads every selected item's checkouts together (``inspect_items``).
 
     ``end_idle_agents`` counts an Idle agent as done with its step: the close ends it with the work item
-    (``work_item_close_ends``) instead of listing it as running."""
+    (``work_item_close_ends``) instead of listing it as running. ``offers_undo`` False stores no Undo token, for a
+    close that no window offers an Undo for, as a merge check's close does, so its folders and agents wait for no
+    toast."""
     if choice.close_handoff is not None and (
         len(ids) != 1 or action != "done" or isinstance(choice, BulkChange) or choice.pending is not None
     ):
@@ -444,25 +451,24 @@ def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choic
             if merge_check and not rows[0].merge_check_due:
                 return LifecycleResult()
             group = rows[0].undo_token if action in {"drop", "done"} else None
+            receipts = {row.id: read_receipt(stored=row.lifecycle_receipt) for row in rows}
             if undo_token is not None and any(
-                row.undo_token != undo_token or (row.lifecycle_receipt or {}).get("selection") != _selection_key(
+                row.undo_token != undo_token or receipts[row.id].selection != _selection_key(
                     "drop" if row.state == "dropped" else "done", ordered)
                 for row in rows
             ):
                 raise InvalidTransition("undo_expired")
             # A deferred cleanup has its own consent. Its replay reports the settled state
             # without authorizing any of the agents named by the original Close or Drop.
-            cleanup_receipt = {"selection": selection, "confirmation_token": choice.confirmation_token}
-            if choice.operation_id:
-                cleanup_receipt["operation_id"] = choice.operation_id
+            cleanup_receipt = CleanupReceipt(selection=selection, confirmation_token=choice.confirmation_token,
+                                             operation_id=choice.operation_id)
             if not choice.operation_id and choice.confirm and choice.confirmation_token and all(
-                (row.lifecycle_receipt or {}).get("cleanup") == cleanup_receipt for row in rows
+                receipts[row.id].cleanup == cleanup_receipt for row in rows
             ):
                 items = {row.id: _read(session=db, row=row) for row in rows}
                 return LifecycleResult(kind="cleanup", closed=action == "done", dropped=action == "drop",
                                        results=[items[i] for i in ids])
-            same_selection = action != "reopen" and all(
-                (row.lifecycle_receipt or {}).get("selection") == selection for row in rows)
+            same_selection = action != "reopen" and all(receipts[row.id].selection == selection for row in rows)
             if len(rows) > 1 and action != "reopen" and not same_selection:
                 # A terminal item may retry its own cleanup or its original group's cleanup.
                 # Including it in a different bulk action would mix two independent Undo groups.
@@ -470,7 +476,7 @@ def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choic
                 if previous is not None:
                     raise InvalidTransition(previous.state)
             if same_selection and not choice.operation_id and choice.confirmation_token and all(
-                row.lifecycle_receipt["confirmation_token"] == choice.confirmation_token for row in rows
+                receipts[row.id].confirmation_token == choice.confirmation_token for row in rows
             ):
                 # The durable commit succeeded but the window may have lost its response. Report only
                 # agents still on exactly the launch the user agreed to affect.
@@ -492,8 +498,8 @@ def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choic
         # Restore it before clearing the receipt that locates it; a collision leaves the receipt intact.
         for item_id, approved in restores.items():
             restore_item(db_uri=db_uri, owner=owner, work_item_id=item_id, confirmed=approved)
-        inventories = ({i: inspect_item(db_uri=db_uri, owner=owner, work_item_id=i) for i in checkouts}
-                       if action != "reopen" else {})
+        # One pool checks every selected item's checkouts together, on this thread, which holds each item's locks.
+        inventories = inspect_items(db_uri=db_uri, owner=owner, work_item_ids=checkouts) if action != "reopen" else {}
         with write_transaction(db_uri=db_uri) as db:
             current_rows = [_owned_row(session=db, owner_user_id=owner, work_item_id=i) for i in ordered]
             replay = _replay(db, current_rows, ids, action, choice, request_scope)
@@ -531,7 +537,7 @@ def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choic
             if choice.operation_id:
                 db.get(FactoryLifecycleOperation, (owner, choice.operation_id)).kind = result.kind
             group = (uuid4().hex if action in {"drop", "done"} and not cleanup_only
-                     and not merge_check and not choice.pending else None)
+                     and not merge_check and not choice.pending and offers_undo else None)
             when = datetime.now(UTC)
             result.results = [_commit(db, check=check, action=action, group=group, when=when,
                                       selection=selection, confirmed=choice.confirmation_token,
@@ -548,8 +554,12 @@ def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choic
                 # Preserve its original Drop group, state, timestamps and asks.
                 for item_id in ordered:
                     row = _owned_row(session=db, owner_user_id=owner, work_item_id=item_id)
-                    row.lifecycle_receipt = {**(row.lifecycle_receipt or {}), "cleanup": cleanup_receipt}
+                    receipt = read_receipt(stored=row.lifecycle_receipt)
+                    receipt.cleanup = cleanup_receipt
+                    row.lifecycle_receipt = stored_receipt(receipt=receipt)
             result.closed, result.dropped, result.undo_token = action == "done", action == "drop", group
+            result.undo_until = _undo_until(rows=[_owned_row(session=db, owner_user_id=owner, work_item_id=i)
+                                                  for i in active_ids], group=group)
         released = [ask.ask_id for check in checks for ask in check.asks]
         if released:
             get_ask_broker(db_uri=db_uri).release_closed(ask_ids=released)
@@ -575,9 +585,10 @@ def undo_group(*, db_uri: str, owner: str, undo_token: str) -> LifecycleResult:
 def close_answered(*, db_uri: str, owner: str, work_item_id: str, session_id: str) -> None:
     """Close a General work item as Done after the person's End of its Answer, once Answer wrote its answer as its
     closing note: no agent follows Answer, and its hand-off tells the person that End closes the question. An Answer
-    that Run again replaced holds the Run again's ask as its newest hand-off, so its End closes nothing. The close
-    ends the agents that sit Idle with it, such as the Plan that signed off: desktop main ends a hosted one once the
-    Undo toast would be over, and an engine or Anton agent, which runs no process, ends here with reason
+    that Run again replaced holds the Run again's ask as its newest hand-off, so its End closes nothing. No window
+    shows an Undo toast for this close, so it stores no Undo token, and nothing it owes waits for a toast: the next
+    background pass removes its folders, desktop main ends a hosted agent that sits Idle with it, such as the Plan
+    that signed off, at once, and an engine or Anton agent, which runs no process, ends here with reason
     ``work_item_closed``. Anything else Close finds, such as an open ask, an agent in a turn or uncommitted files,
     leaves the work item open for the person's own Close. The end a close owes Answer, once the work item is Done,
     closes nothing more."""
@@ -590,7 +601,8 @@ def close_answered(*, db_uri: str, owner: str, work_item_id: str, session_id: st
         if (item.state != "in_progress" or item.flow_step != "answer"
                 or not wrote_closing_note(session=db, session_id=session_id)):
             return
-    transition(db_uri=db_uri, owner=owner, ids=[work_item_id], action="done", choice=Confirmation(), end_idle_agents=True)
+    transition(db_uri=db_uri, owner=owner, ids=[work_item_id], action="done", choice=Confirmation(), end_idle_agents=True,
+               offers_undo=False)
     with read_transaction(db_uri=db_uri) as db:
         ending = processless_ends(session=db, item=db.get(FactoryWorkItemRow, work_item_id), at=datetime.now(UTC))
     for agent in ending:
@@ -629,18 +641,19 @@ def _pending(db_uri: str, *, at: datetime) -> datetime | None:
     for work_item_id, merge, undo_token, receipt in items:
         if owner != factory_owner_user_id() or db_uri != get_app_settings().database.uri or tenant_scope_required():
             return None
-        # A merge check runs on an In progress item, which holds no undo token, so it never waits.
-        toast_ends = _undo_toast_ends(undo_token=undo_token, receipt=receipt)
-        if toast_ends is not None and toast_ends > at:
-            next_due = toast_ends if next_due is None else min(next_due, toast_ends)
-            continue
         try:
+            # A merge check runs on an In progress item, which holds no undo token, so it never waits.
+            toast_ends = undo_toast_ends(receipt=read_receipt(stored=receipt), undo_token=undo_token)
+            if toast_ends is not None and toast_ends > at:
+                next_due = toast_ends if next_due is None else min(next_due, toast_ends)
+                continue
             if merge:
                 check_merged_item(db_uri=db_uri, owner=owner, work_item_id=work_item_id)
             else:
                 retry_cleanup(db_uri=db_uri, owner=owner, work_item_id=work_item_id, at=at)
         except Exception as error:
-            # Disk or a checkout may be unavailable. Preserve the exact consent for the next pass.
+            # Disk or a checkout may be unavailable, or the item's receipt may not read. Preserve the exact consent for
+            # the next pass, and go on to the other items.
             logger.warning("Factory lifecycle check for %s will retry (%s)", work_item_id, type(error).__name__)
     return next_due
 

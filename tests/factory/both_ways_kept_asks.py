@@ -65,6 +65,7 @@ from cowork.factory.events import HarnessPick, SessionLaunching, SessionLaunchin
 from cowork.factory.handoffs import StepDoneInput, step_done
 from cowork.factory.hook_inputs import HOOK_INPUT
 from cowork.factory.hooks import ReceivedHook, create_hook_app
+from cowork.factory.lifecycle_receipt import read_receipt, stored_receipt
 from cowork.factory.linear_contracts import LinearPart, LinearPartsCard, LinearTicketCard
 from cowork.factory.mcp_bridge import QUESTION_DELIVERED, QUESTION_DISCONNECTED, QUESTION_RECEIPT_HEADER
 from cowork.factory.mcp_bridge import QUESTION_RECEIPTS_SUPPORTED
@@ -535,9 +536,9 @@ class World:
         with write_transaction(db_uri=self.db_uri) as db:
             # The note's wait passes, as the ready poll measures it from the close.
             item = db.get(FactoryWorkItemRow, item_id)
-            receipt = dict(item.lifecycle_receipt)
-            receipt["closed_at"] = (datetime.fromisoformat(receipt["closed_at"]) - CLOSE_NOTE_WAIT).isoformat()
-            item.lifecycle_receipt = receipt
+            receipt = read_receipt(stored=item.lifecycle_receipt)
+            receipt.closed_at -= CLOSE_NOTE_WAIT
+            item.lifecycle_receipt = stored_receipt(receipt=receipt)
         ready = (await self.desk.post(STOP_READY_PATH, headers=DESKTOP)).json()
         by_session = {tab.session_id: tab for tab in tabs}
         for due in ready.get("ending_agents", []):

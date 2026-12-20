@@ -5,7 +5,7 @@ agent through the end route with the close's body. Time passes by moving the clo
 toast's grace and the note's wait are measured as the poll measures them.
 """
 
-from datetime import datetime, timedelta
+from datetime import timedelta
 from uuid import uuid4
 
 import pytest
@@ -13,6 +13,7 @@ import pytest
 from cowork.factory import events
 from cowork.factory.contract import HOSTED_TAB_EXIT_PATH, HOSTED_TAB_PATH, SESSION_END_PATH, STOP_NOW_PATH, STOP_READY_PATH
 from cowork.factory.event_stream import append_event, events_after
+from cowork.factory.lifecycle_receipt import LifecycleReceipt, read_receipt, stored_receipt
 from cowork.factory.models import FactoryHostedTab, FactorySessionRow, FactoryWorkItemRow
 from cowork.factory.records import read_interventions
 from cowork.factory.relaunch import restorable_tabs
@@ -42,18 +43,18 @@ def _row(uri: str, session_id: str) -> dict:
         return dict(db.get(FactorySessionRow, session_id).projection)
 
 
-def _receipt(uri: str, item_id: str) -> dict:
+def _receipt(uri: str, item_id: str) -> LifecycleReceipt:
     with read_transaction(db_uri=uri) as db:
-        return dict(db.get(FactoryWorkItemRow, item_id).lifecycle_receipt or {})
+        return read_receipt(stored=db.get(FactoryWorkItemRow, item_id).lifecycle_receipt)
 
 
 def _closed_ago(uri: str, item_id: str, elapsed: timedelta) -> None:
     """Move the close back by ``elapsed``, as if that much time passed since it."""
     with write_transaction(db_uri=uri) as db:
         item = db.get(FactoryWorkItemRow, item_id)
-        receipt = dict(item.lifecycle_receipt)
-        receipt["closed_at"] = (datetime.fromisoformat(receipt["closed_at"]) - elapsed).isoformat()
-        item.lifecycle_receipt = receipt
+        receipt = read_receipt(stored=item.lifecycle_receipt)
+        receipt.closed_at -= elapsed
+        item.lifecycle_receipt = stored_receipt(receipt=receipt)
 
 
 async def _close(client, item_id: str, *, stop: list[str] = ()) -> dict:
@@ -112,7 +113,7 @@ async def test_close_ends_an_agent_stopped_before_it_once_the_toast_is_gone(
         assert _row(uri, sid)["state"] == "stopped"
         seq = _row(uri, sid)["launch_seq"]
         await _close(client, item_id)
-        assert _receipt(uri, item_id)["ends"] == {sid: seq}
+        assert _receipt(uri, item_id).ends == {sid: seq}
 
         waiting = await _ready(client)
         assert "ending_agents" not in waiting and waiting["pending"]
@@ -144,7 +145,7 @@ async def test_close_ends_an_agent_stopped_before_it_once_the_toast_is_gone(
     assert (end.source, end.data["reason"]) == ("launcher", events.CLOSE_END_REASON)
     with read_transaction(db_uri=uri) as db:
         assert db.get(FactoryHostedTab, sid).closed_at is not None
-    assert "ends" not in _receipt(uri, item_id)
+    assert _receipt(uri, item_id).ends is None
     # The close is no click on the agent, so Records counts no End.
     assert [entry.kind for entry in read_interventions(db_uri=uri, session_id=sid) if entry.kind == "end"] == []
 
@@ -234,7 +235,7 @@ async def test_undo_and_a_relaunch_leave_the_agent_to_the_user(api, body, factor
         check = await _close(client, item_id)
         undone = await client.post("/api/v1/factory/work-items/bulk/undo", headers=START, json={"undo_token": check["undo_token"]})
         assert undone.status_code == 200, undone.text
-        assert "closed_at" not in _receipt(uri, item_id) and "ends" not in _receipt(uri, item_id)
+        assert _receipt(uri, item_id).closed_at is None and _receipt(uri, item_id).ends is None
         assert "ending_agents" not in await _ready(client)
         assert (await _close_end(client, sid, item_id, seq)).status_code == 409
 

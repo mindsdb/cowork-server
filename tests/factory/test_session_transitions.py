@@ -79,7 +79,7 @@ def test_stop_uses_signal_fields_only(event, state, line):
     assert agent.apply("session.launching", "launcher", name="new", mode="manual", flow_agent="build").state == "starting"
 
 
-BLOCKING_KINDS = {"permission", "question", "plan_review", "sign_off", "reaches_people"}
+BLOCKING_KINDS = {"permission", "question", "plan_review", "sign_off", "reaches_people", "repository_add"}
 NONBLOCKING_KINDS = {
     "next_agent", "rule_proposal", "work_item_change", "memory_change", "session_close",
     "coordinator_replace", "coordinator_restart", "writer_reopen", "kept_ask",

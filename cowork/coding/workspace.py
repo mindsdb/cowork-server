@@ -334,13 +334,18 @@ class GitRunner:
         """Open the local Git protocol used to hold a prepared reference transaction."""
         if _org_mode():
             raise WorkspaceError("Local coding workspaces are not available on this deployment")
-        return subprocess.Popen(
+        proc = subprocess.Popen(
             ["git", *_platform_config_args(), "--no-replace-objects", "-c", f"core.hooksPath={os.devnull}",
              f"--git-dir={self._working_directory(git_dir)}", "update-ref", "--no-deref", "--stdin"],
             cwd=self._working_directory(cwd), env=self._child_environment(environment={}, unset=unset),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace",
         )
+        # A text pipe on Windows writes each "\n" as "\r\n", and update-ref reads the CR as part of the command,
+        # so Git refuses "start" as unknown. Write the protocol's line ends as they are.
+        assert proc.stdin is not None
+        proc.stdin.reconfigure(newline="\n")
+        return proc
 
     def _read(
         self, cwd: Path, *args: str, options: GitReadOptions, input_text: str | None = None,
@@ -485,9 +490,17 @@ class GitRunner:
                         self.filter_storage(working_directory, (working_directory / common.stdout.strip()).resolve(), reads)
                         if common.returncode == 0 else []
                     )
+                    if sys.platform == "win32":
+                        # The runner starts under a different account whose search
+                        # path may not find Git. A Git installed under the user's
+                        # profile may still be unreadable to that account.
+                        executable = shutil.which("git.exe")
+                        if executable and os.path.isabs(executable):
+                            argv[0] = executable
                     argv = check_sandbox.sandboxed_argv(argv, policy, (), storage=storage)
-                if started is None:
-                    result = subprocess.run(
+
+                def run_once(remaining: float) -> subprocess.CompletedProcess[str]:
+                    return subprocess.run(
                         argv,
                         # The directory is an explicit desktop capability selected by
                         # the user and validated above. Git is fixed, arguments are an
@@ -502,9 +515,15 @@ class GitRunner:
                         stdout=output,
                         stderr=subprocess.PIPE,
                         check=False,
-                        timeout=timeout,
+                        timeout=remaining,
                         shell=False,
                     )
+
+                if started is None:
+                    if sandboxed_read and sys.platform == "win32" and output == subprocess.PIPE and stdin is None:
+                        result = check_sandbox.run_windows_read(working_directory, timeout, run_once)
+                    else:
+                        result = run_once(timeout)
                 else:
                     with subprocess.Popen(
                         argv,
@@ -549,6 +568,16 @@ class GitRunner:
             raise WorkspaceError(f"Git could not run: {exc}") from exc
         if check and result.returncode != 0:
             detail = (result.stderr or result.stdout or "Git command failed").strip()
+            if (
+                sandboxed_read
+                and sys.platform == "win32"
+                and check_sandbox.is_runner_directory_error(result)
+            ):
+                raise WorkspaceError(
+                    "Windows sandbox could not start in this folder (error 267). "
+                    "Check that the folder is available locally and retry. "
+                    "If it persists, try another local folder or ask your administrator to check folder access."
+                )
             raise WorkspaceError(detail[:4_000])
         return result
 

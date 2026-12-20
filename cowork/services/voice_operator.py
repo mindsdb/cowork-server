@@ -168,7 +168,12 @@ TOOLS: list[dict[str, Any]] = [
         {
             "request": {"type": "string", "description": "The request, in the person's words, complete."},
             "task_id": {"type": "string", "description": "A task id from the snapshot, or 'new'."},
-            "project": {"type": "string", "description": "For a new task: the project to start it in."},
+            "project": {
+                "type": "string",
+                "description": "For a new task: the project to start it in, by the name the person sees. Leave "
+                "it out to use the person's default project, which is private; never pick a shared project unless "
+                "the person names it.",
+            },
         },
         ["request", "task_id"],
     ),

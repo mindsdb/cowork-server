@@ -9,6 +9,7 @@ import re
 import shutil
 import sqlite3
 import stat
+import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from datetime import UTC, datetime
@@ -67,7 +68,7 @@ from cowork.factory.library_contracts import (
 )
 from cowork.factory.findings_asks import sync_page_asks_in_transaction, withdraw_page_asks_in_transaction
 from cowork.factory.findings_section import read_needs_your_word, unclosed_block_end, with_answer
-from cowork.factory.library_listing import listed
+from cowork.factory.library_listing import folder_tree_page, listed
 from cowork.factory.library_text_index import drop_page_text, kick_text_index, page_text_matches, replace_page_text
 from cowork.factory.library_update import granted_page, granted_read
 from cowork.factory.mail import write_notice_in_transaction
@@ -104,6 +105,7 @@ from cowork.factory.watched_files import (
     _check_parts,
     is_link,
     named_folder,
+    read_child_file_snapshot,
     read_named_file,
     read_named_file_snapshot,
 )
@@ -1032,7 +1034,13 @@ _NoFileBody = Literal["missing", "link", "too_large"]
 _FileRead = bytes | _NoFileBody
 
 
-def _page_snapshot(*, location: PageLocation) -> NamedFileSnapshot:
+def _page_snapshot(*, location: PageLocation, folder: PinnedDir | None = None) -> NamedFileSnapshot:
+    """The page file as one read found it: through ``folder``, the page's folder already open, when given, else by
+    a walk of its folders from the base."""
+    if folder is not None:
+        return read_child_file_snapshot(
+            folder=folder, name=location.name, base=location.folder.base, limit=LIBRARY_MAX_BODY_BYTES,
+        )
     return read_named_file_snapshot(
         base=location.folder.base, parts=(*location.folder.names, location.name), limit=LIBRARY_MAX_BODY_BYTES,
         host_root=location.folder.host_root,
@@ -1079,26 +1087,27 @@ class _StampedSnapshot(NamedTuple):
 
 
 def _stamped_snapshot(*, location: PageLocation) -> _StampedSnapshot:
-    """Read the page file (``_page_snapshot``) between two stamps of it, as
-    ``_page_file_stamp`` takes them, through one open of its folder. Only a
-    stamp that the second one matches is kept, so an edit made while the
-    file was read is never stamped as the bytes read. A folder on the way
-    that can't be opened, or a stamp that can't be taken, leaves the read
-    with no stamp, and the read answers what is there. A file that can't
-    be read raises ``OSError``."""
+    """Read the page file between two stamps of it, all three through one
+    open of its folder, so the stamps describe the file read even when a
+    folder on the way is swapped meanwhile. Only a stamp that the one after
+    the read matches is kept, so an edit made while the file was read is
+    never stamped as the bytes read. A folder on the way that can't be
+    opened leaves the read to a walk from the base (``_page_snapshot``)
+    with no stamp, and so does a stamp that can't be taken; the read answers
+    what is there. A file that can't be read raises ``OSError``."""
     with ExitStack() as stack:
         try:
             folder = stack.enter_context(_page_folder(folder=location.folder, create=False))
             before = child_stamp(folder=folder, name=location.name)
         except OSError:
             return _StampedSnapshot(snapshot=_page_snapshot(location=location), stamp=None)
-        snapshot = _page_snapshot(location=location)
+        snapshot = _page_snapshot(location=location, folder=folder)
         if before is None:
             return _StampedSnapshot(snapshot=snapshot, stamp=None)
         try:
             after = child_stamp(folder=folder, name=location.name)
         except OSError:
-            after = None
+            return _StampedSnapshot(snapshot=snapshot, stamp=None)
         return _StampedSnapshot(snapshot=snapshot, stamp=before if before == after else None)
 
 
@@ -1375,13 +1384,33 @@ def _keep_first_read(*, session: Session, location: PageLocation, page: LibraryP
     return "kept"
 
 
+#: A volume that keeps modification times in coarse steps (FAT's 2 s,
+#: HFS+'s 1 s, exFAT's 10 ms) gives an edit of the same size made within one
+#: step the stamp of the file a read just found, as git's "racily clean"
+#: files. Such a volume's times are whole multiples of this step, which a
+#: time on a volume with finer ones almost never is.
+_COARSE_TIME_STEP_NS = 10_000_000
+
+#: How recent a coarse modification time may be for its stamp to prove
+#: nothing yet: FAT's step, the coarsest.
+_RACY_STAMP_NS = 2_000_000_000
+
+
+def _racily_proven(*, stamp: FileStamp) -> bool:
+    """Whether ``stamp`` came from a coarse-time volume within one step of
+    now, so the same stamp may hide an edit made after the read."""
+    return stamp.modified % _COARSE_TIME_STEP_NS == 0 and stamp.modified > time.time_ns() - _RACY_STAMP_NS
+
+
 def _proven_stamp(*, session: Session, page: LibraryPageRow, stamp: FileStamp | None) -> None:
     """Keep the stamp a read took of a file it found holding the page's
     head, in the caller's write, unless the page keeps it already. A read
-    that found the file changing took none, and the page keeps the stamp it
-    had, which no longer matches the file."""
-    if stamp is not None and stored_file_stamp(page=page) != stamp:
-        store_file_stamp(session=session, page=page, stamp=stamp)
+    that found the file changing took none, and a stamp that proves nothing
+    yet (``_racily_proven``) isn't kept: the page keeps the stamp it had,
+    which no longer matches the file, so the next check reads it."""
+    if stamp is None or stored_file_stamp(page=page) == stamp or _racily_proven(stamp=stamp):
+        return
+    store_file_stamp(session=session, page=page, stamp=stamp)
 
 
 def page_file_path(*, session: Session, page: LibraryPageRow) -> Path:
@@ -1700,6 +1729,23 @@ def _keep_start_stamps(*, session: Session, checks: Sequence[_StartCheck]) -> No
             _proven_stamp(session=session, page=page, stamp=check.stamp)
 
 
+def _keep_start_stamps_or_go_on(*, session: Session, checks: Sequence[_StartCheck]) -> None:
+    """Keep the start check's stamps in one write (``_keep_start_stamps``).
+    The stamps only spare a later check its read, so a full disk
+    (``SQLITE_FULL``) leaves them unkept, logs once and lets the start go on.
+    A busy writer and every other error raise."""
+    try:
+        with session.begin():
+            _keep_start_stamps(session=session, checks=checks)
+    except OperationalError as error:
+        if _sqlite_code(error=error) != sqlite3.SQLITE_FULL:
+            raise
+        logger.warning("Could not keep the Library start check's stamps", extra={
+            "event": "factory_library_start_stamps_unkept", "pages": len(checks),
+            "reason": failure_reason(error=error.orig or error),
+        })
+
+
 def capture_outside_edits(*, db_uri: str) -> None:
     """At start, after ``recover_pending_pages``: keep each page file that
     changed while the sidecar was down as an ``external`` version.
@@ -1747,8 +1793,7 @@ def capture_outside_edits(*, db_uri: str) -> None:
             unchecked -= len(heads) - len(changed)
             try:
                 if stamps:
-                    with writer.begin():
-                        _keep_start_stamps(session=writer, checks=stamps)
+                    _keep_start_stamps_or_go_on(session=writer, checks=stamps)
                 for head in changed:
                     try:
                         with writer.begin():
@@ -1848,17 +1893,21 @@ def check_page_file(*, db_uri: str, page_id: str, notify: bool = True, keep_unre
 def _keep_proven_stamp(*, db_uri: str, page_id: str, version: int, stamp: FileStamp) -> None:
     """Keep ``stamp``, which a read with no lock took of a file it found
     holding the page's head ``version``, in a write of its own, while the
-    page's head is still that version with nothing pending. A busy writer
-    or a full disk leaves the page with the stamp it had, which costs its
-    next check a read and nothing more."""
-    with _warn_and_go_on(
-        message="Could not keep a Library page file's stamp", event="factory_library_stamp_unkept", page_id=page_id,
-        sqlite_codes=_SQLITE_BUSY_CODES | {sqlite3.SQLITE_FULL},
-    ), write_transaction(db_uri=db_uri) as session:
-        page = session.get(LibraryPageRow, page_id)
-        if (page is not None and page.trashed_at is None and page.head_version == version
-                and page.pending_version is None):
-            _proven_stamp(session=session, page=page, stamp=stamp)
+    page's head is still that version with nothing pending. The stamp only
+    spares the next check a read, so any SQLite error (a busy writer, a full
+    disk, a read-only or damaged store) leaves the page with the stamp it
+    had, logs and lets the read go on."""
+    try:
+        with write_transaction(db_uri=db_uri) as session:
+            page = session.get(LibraryPageRow, page_id)
+            if (page is not None and page.trashed_at is None and page.head_version == version
+                    and page.pending_version is None):
+                _proven_stamp(session=session, page=page, stamp=stamp)
+    except OperationalError as error:
+        logger.warning("Could not keep a Library page file's stamp", extra={
+            "event": "factory_library_stamp_unkept", "page_id": page_id, "error_class": type(error).__name__,
+            "reason": failure_reason(error=error.orig or error),
+        })
 
 
 def _unread_file_state(*, stamp: FileStamp | None) -> OutsideCheck:
@@ -2610,10 +2659,28 @@ def _own_folder_is_away(*, roots: LibraryRoots, project_id: str) -> bool:
         return False
 
 
+def own_folder_row(*, session: Session, project_id: str) -> FactoryProjectLibraryFolder | None:
+    """The project's own Library folder row, read in the caller's
+    transaction, or None for a project that keeps its pages in the store's
+    Library folder and for an id that names no Project."""
+    try:
+        return session.get(FactoryProjectLibraryFolder, UUID(project_id))
+    except ValueError:
+        # Only a Project's id, a UUID, names a folder row.
+        return None
+
+
+def page_names(*, folder: FactoryProjectLibraryFolder | None) -> NameFolding:
+    """How a project's Library folder compares names: the rule its Save
+    learned, or the store's Library folder's rule for a project with no
+    folder of its own (``folder`` None)."""
+    return NameFolding.of(folder) if folder is not None else NameFolding()
+
+
 def list_pages(
     *, db_uri: str, owner_user_id: str, project_id: str | None = None, work_item_id: str | None = None,
     writer_session_id: str | None = None, q: str = "", kinds: Sequence[str] = (), unread_only: bool = False,
-    include_trashed: bool = False, include_reminded: bool = False,
+    include_trashed: bool = False, include_reminded: bool = False, folder_tree: bool = False, path: str | None = None,
 ) -> list[PageListItem]:
     """The owner's pages, newest first. Archived pages come back only with
     ``include_trashed``. Each listed page with no pending write says whether
@@ -2622,11 +2689,28 @@ def list_pages(
     project whose own Library folder isn't there, as on a drive the person
     unplugged (``_own_folder_away``): each of those publishes would take the
     writer only to fail, at every list, so they wait for the folder, and the
-    first list, open or start after it is back publishes them."""
+    first list, open or start after it is back publishes them.
+
+    ``folder_tree`` leaves out the pages the Library list's folder group
+    reads a folder at a time (``folder_tree_page``), and still publishes
+    their pending writes under the same rule. ``path`` answers only the
+    project's page at that path in its Library folder, as the folder's
+    volume compares names (``page_names``), whatever ``folder_tree`` says,
+    so the window finds the page a relative link names. It needs
+    ``project_id``, and raises ``LibraryError`` ``project_required``
+    without one."""
+    if path is not None and project_id is None:
+        raise LibraryError("project_required")
     with read_transaction(db_uri=db_uri) as session:
         query = _page_query(
             owner_user_id=owner_user_id, project_id=project_id, include_trashed=include_trashed,
         ).where(LibraryPageRow.kind != "resume")
+        if path is not None:
+            assert project_id is not None
+            names = page_names(folder=own_folder_row(session=session, project_id=project_id))
+            query = query.where(LibraryPageRow.path_key == names.key(path=path))
+        elif folder_tree:
+            query = query.where(~folder_tree_page())
         # A reminder hides a page only in the Library. Its agent, work item,
         # file recovery and direct page links can still reach it.
         if not include_reminded:
@@ -2645,12 +2729,22 @@ def list_pages(
             query = query.where(page_text_matches(q=q))
         rows = session.exec(query.order_by(col(LibraryPageRow.updated_at).desc(), LibraryPageRow.page_id)).all()
         roots = library_roots(session=session, db_uri=db_uri)
-        # An archived page keeps its pending write until a Restore.
-        waiting = [page for page, _, _ in rows if page.pending_version is not None and page.trashed_at is None]
-        away = {project for project in {page.project_id for page in waiting} if _own_folder_is_away(
-            roots=roots, project_id=project,
-        )}
-        pending = [page.page_id for page in waiting if page.project_id not in away]
+        # An archived page keeps its pending write until a Restore. Each waiting page's project, by its id.
+        waiting = {
+            page.page_id: page.project_id for page, _, _ in rows
+            if page.pending_version is not None and page.trashed_at is None
+        }
+        if folder_tree and path is None:
+            # The folder group's pages are out of this list, and their reads publish only the part they answer.
+            tree_waiting = select(LibraryPageRow.page_id, LibraryPageRow.project_id).where(
+                LibraryPageRow.owner_user_id == owner_user_id, folder_tree_page(),
+                col(LibraryPageRow.pending_version).is_not(None),
+            )
+            if project_id is not None:
+                tree_waiting = tree_waiting.where(LibraryPageRow.project_id == project_id)
+            waiting.update(session.exec(tree_waiting).all())
+        away = {project for project in set(waiting.values()) if _own_folder_is_away(roots=roots, project_id=project)}
+        pending = [page_id for page_id, project in waiting.items() if project not in away]
         # A pending write puts a missing file back right after this list.
         file_states = _file_states(roots=roots, pages=[page for page, _, _ in rows if page.trashed_at is None])
         from cowork.factory.library_purge import delete_keeps_files

@@ -1,5 +1,6 @@
 """Accept a Start click only from the active desktop account's window."""
 
+import logging
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -21,10 +22,11 @@ from cowork.factory.environment import factory_owner_user_id, require_signed_in_
 from cowork.factory.first_start import FactoryFirstStart, FactoryLaunchOpening
 from cowork.factory.launch_routes import LaunchRoute
 from cowork.factory.model_menu import FactoryModelMenu, record_model_menu
+from cowork.factory.snapshot import read_started_rows
 from cowork.factory.start_box import (
     FactoryCoordinatorStartReceipt,
     FactoryCoordinatorStartRequest,
-    FactoryStartReceipt,
+    FactoryStartAnswer,
     FactoryStartRequest,
     get_first_start,
     get_launch_opening,
@@ -33,6 +35,8 @@ from cowork.factory.start_box import (
 )
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound, WorkItemRepositoryError, refusal_detail
 
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(route_class=LaunchRoute)
 
@@ -48,19 +52,31 @@ def start_owner(*, request: Request) -> str:
 
 @router.post(
     FACTORY_WORK_ITEMS_PATH.removeprefix("/api/v1/factory"), dependencies=[Depends(require(WindowProof))],
-    response_model=FactoryStartReceipt, status_code=201,
+    response_model=FactoryStartAnswer, status_code=201,
 )
-def start_from_box(*, request: Request, body: FactoryStartRequest) -> FactoryStartReceipt | JSONResponse:
+def start_from_box(*, request: Request, body: FactoryStartRequest) -> FactoryStartAnswer | JSONResponse:
     """The Start box's click. The window's proof gates it, so only the person's window picks the mode a new work
-    item starts in: an agent that holds the bearer token alone can't start work in Auto."""
+    item starts in: an agent that holds the bearer token alone can't start work in Auto. The answer carries the new
+    work item's row, so the window draws it without waiting on its next read of the state. That read runs after the
+    Start committed, on every replay too, so a read that fails logs a warning and answers ``started`` as None rather
+    than failing a Start that stands."""
+    db_uri = get_app_settings().database.uri
+    owner = start_owner(request=request)
     try:
-        return start_work_item(db_uri=get_app_settings().database.uri, owner=start_owner(request=request), request=body)
+        receipt = start_work_item(db_uri=db_uri, owner=owner, request=body)
     except WorkItemProjectNotFound:
         raise HTTPException(status_code=404, detail="project_not_found") from None
     except WorkItemRepositoryError as error:
         raise HTTPException(status_code=422, detail=refusal_detail(error=error)) from None
     except AskError as error:
         return JSONResponse(error.body, status_code=error.status_code)
+    try:
+        started = read_started_rows(db_uri=db_uri, owner_user_id=owner, work_item_id=receipt.id)
+    except Exception as error:
+        logger.warning("Could not read a started work item's rows for the Start box's answer",
+                       extra={"work_item_id": receipt.id, "error_type": type(error).__name__})
+        started = None
+    return FactoryStartAnswer(**receipt.model_dump(), started=started)
 
 
 @router.get(

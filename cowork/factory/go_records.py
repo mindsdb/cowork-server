@@ -97,9 +97,15 @@ def launch_go(*, session: Session, session_id: str) -> AskRow | None:
     return session.exec(select(AskRow).where(AskRow.launch_session_id == session_id)).first()
 
 
+def recorded_pick(*, go: AskRow | None) -> GoPick | None:
+    """The pick ``go`` recorded for its agent, or None with no go or no pick."""
+    return GoPick.model_validate(go.go_pick) if go is not None and go.go_pick is not None else None
+
+
 def go_asked_first(*, go: AskRow | None) -> bool:
     """Whether ``go`` picked Ask in the Inbox for its agent."""
-    return go is not None and go.go_pick is not None and GoPick.model_validate(go.go_pick).ask_first
+    pick = recorded_pick(go=go)
+    return pick is not None and pick.ask_first
 
 
 class GoAskClosed(GoNotRecorded, ValueError):

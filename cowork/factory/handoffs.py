@@ -46,10 +46,13 @@ from cowork.factory.session_state import SessionProjection
 from cowork.factory.starter_skills import approval_instruction, review_facts_instruction, skills_instruction
 from cowork.factory.suggested_picks import SuggestionRefused, runs_on_mindshub, suggested_pick
 from cowork.factory.work_item_contracts import (
-    CODE_FIRST_AGENTS, FLOW_AGENT_LABELS, PR_FIX, WRITERS, CloseHandoff, FlowAgent, WorkItem, WorkKind, short_work_item_id,
+    CODE_FIRST_AGENTS, FLOW_AGENT_LABELS, PR_FIX, WRITERS, CloseHandoff, FlowAgent, RepositorySelection, WorkItem,
+    WorkItemPatch, WorkKind, short_work_item_id,
 )
+from cowork.factory.work_item_repositories import UnknownRepositoryName, resources_by_name
 from cowork.factory.work_items import (
-    WorkItemNotFound, WorkKindFixed, get_work_item_in_transaction, report_agent_step, set_agent_kind_pick,
+    RepositoriesFixed, WorkItemNotFound, WorkKindFixed, get_work_item_in_transaction, patch_work_item_in_transaction,
+    report_agent_step, set_agent_kind_pick,
 )
 from cowork.factory.work_settings import work_settings_in_transaction
 from cowork.factory.write_path import read_transaction, startup_sessions, write_transaction
@@ -88,6 +91,9 @@ class StepDoneInput(BaseModel):
     recommended_model: ModelId | None = None
     recommended_effort: ClaudeStartEffort | CodexEffort | None = None
     recommended_ultracode: bool | None = None
+    #: The repositories Start work's plan names that the work item lacks, by name or owner/name, sent with its
+    #: sign-off. ``_take_repositories`` adds them, so Build and every later agent get folders there too.
+    repositories: list[str] | None = Field(default=None, min_length=1, max_length=24)
 
     @field_validator("findings", mode="before")
     @classmethod
@@ -1055,6 +1061,41 @@ def _take_kind_pick(*, session: Session, item: WorkItem, args: StepDoneInput) ->
     return set_agent_kind_pick(session=session, item=item, work_kind=args.work_kind)
 
 
+def _take_repositories(*, session: Session, item: WorkItem, args: StepDoneInput) -> WorkItem:
+    """Add the repositories Start work's plan names, sent with its sign-off, to the work item's, after its own, and
+    return the work item as the rest of the call reads it. Names the work item already has change nothing. The list
+    is fixed once the work item's branch exists, as for the person's own change (``work_items.RepositoriesFixed``)."""
+    if args.repositories is None:
+        return item
+    if args.agent_step != "sign_off" or args.summary is None or item.flow_step != "start_work":
+        raise HandoffError("invalid_argument", hint=(
+            "Send repositories only with the Plan agent's sign-off. To work in another repository later, ask for it"
+            " with repository_add."
+        ))
+    try:
+        named = resources_by_name(session=session, project_id=item.project_id, names=args.repositories)
+    except UnknownRepositoryName as unknown:
+        raise HandoffError("invalid_argument", hint=str(unknown)) from None
+    held = {repository.resource_id for repository in item.repositories}
+    added = [resource for resource in named if resource.id not in held]
+    if not added:
+        return item
+    selection = [
+        RepositorySelection(resource_id=repository.resource_id, base_branch=repository.base_branch)
+        for repository in item.repositories
+    ] + [RepositorySelection(resource_id=resource.id) for resource in added]
+    try:
+        return patch_work_item_in_transaction(
+            session=session, owner_user_id=item.owner_user_id, work_item_id=item.id,
+            patch=WorkItemPatch(repositories=selection),
+        )
+    except RepositoriesFixed:
+        raise HandoffError("invalid_argument", hint=(
+            "The work item's repositories are fixed now. Sign off without repositories, and ask for another"
+            " repository with repository_add when an agent needs it."
+        )) from None
+
+
 def _submit(
     *, session: Session, item: WorkItem, session_id: str, launch_name: str, scope: SessionScope, args: StepDoneInput,
 ) -> tuple[dict, Literal["event", "refresh"] | None]:
@@ -1071,6 +1112,7 @@ def _submit(
             "your sign-off or your hand-off: they suggest the next agent's picks."
         ))
     item = _take_kind_pick(session=session, item=item, args=args)
+    item = _take_repositories(session=session, item=item, args=args)
     if args.next and args.agent_step is None and args.next == following_agent(work_kind=item.work_kind, flow_agent=item.flow_step):
         _require_start_draft(session=session, item=item, subject_session_id=session_id)
     sign_off_digest = None
