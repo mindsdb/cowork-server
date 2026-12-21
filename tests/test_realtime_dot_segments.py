@@ -48,4 +48,4 @@ async def test_org_mode_refuses_dot_segments(org_app, path):
 
 
 async def test_a_plain_path_is_not_refused(org_app):
-    assert await _status(org_app, "/api/v1/health/") != 400
+    assert await _status(org_app, "/api/v1/projects") != 400

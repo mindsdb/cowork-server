@@ -191,6 +191,9 @@ def health() -> dict:
         # GET /computer/status, `computer: true` on /responses and voice
         # mode "computer" (ENG-5748); listed only with an anton that has
         # the computer tool.
+        # websocket: the realtime WebSocket at /api/v1/ws and its ticket
+        # route; off with COWORK_WS_ENABLED=false or a launch without the
+        # hand-off.
         "capabilities": [
             "coding", "pending-credential-clear", "health-proof",
             app_secret.STDIN_WATCH_CAPABILITY, app_secret.CONNECTOR_SECRETS_CAPABILITY,

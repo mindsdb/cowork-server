@@ -261,7 +261,7 @@ def test_setup_logging_adds_each_uvicorn_filter_once_in_either_configuration_ord
     )
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout.splitlines()[-1])
-    expected = ["ServerDiagnosticFilter", "DatabaseErrorFilter", "ProviderErrorFilter"]
+    expected = ["ServerDiagnosticFilter", "DatabaseErrorFilter", "ProviderErrorFilter", "WebSocketQueryFilter"]
     assert report["logger_filters"] == {
         "uvicorn": expected, "uvicorn.error": expected, "uvicorn.access": [*expected, "AccessQueryFilter"],
         "uvicorn.asgi": expected,

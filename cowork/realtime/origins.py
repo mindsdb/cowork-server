@@ -1,9 +1,11 @@
 """Which pages may open the realtime WebSocket.
 
-CORS does not apply to WebSockets, so the server checks Origin itself. A
-browser sets Origin and Host on the handshake and a page cannot change
-either, so "Origin names the Host it was sent to" is a safe same-origin rule
-and covers hosts no setting names (PR environments).
+CORS does not apply to WebSockets, so the server checks Origin itself. The
+check stops cross-site pages in a browser: a page cannot change Origin or
+Host, and "Origin names the Host" covers hosts no setting names (PR
+environments). It is not a defence against DNS rebinding or a sandboxed page
+(which sends "null"): on the desktop the guard is the ticket, which needs the
+bearer and the window proof.
 """
 from __future__ import annotations
 

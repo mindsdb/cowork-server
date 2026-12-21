@@ -6,6 +6,7 @@ import json
 import logging
 import random
 import time
+from functools import cache
 from importlib.metadata import PackageNotFoundError, version
 
 from starlette.websockets import WebSocketDisconnect
@@ -24,6 +25,7 @@ _PING_MAX_CHARS = 64
 _NORMAL_CLOSE_CODES = frozenset({1000, 1001, 4401, 1012})
 
 
+@cache
 def _server_version() -> str | None:
     try:
         return version("cowork-server")
