@@ -936,3 +936,479 @@ Three runs each, with and without the client's `stuck` reason:
 | + every named input that fits an empty field goes in; done only when none does | **18/18** | 16/18 (Slack: typed the channel into the message box) |
 
 p50 is 1.9–3.8 s, so help's timeout is now 15 s (plan's stays 6 s).
+
+
+## v2: voice computer control, Phase 0 (`v2_eval`, `datasets/v2/`, ENG-5836, 2026-12-20)
+
+What this covers:
+- **Datasets.** Each use case's level has 15–40 rows, simple to hard, with no personal data. The rows are in the shared harness format and every expected action is in the shared action catalog (`datasets/v2/action_catalog.schema.json`, draft.7; cowork keeps a byte-identical copy). `holdout.jsonl` has 97 more rows, written blind by someone who hadn't seen v2's code.
+- **v1 baseline.** v1's closest prompts asked each level: voice_step for R/P1/P2/P5/T4, voice_intent for P3/C2, voice_memory.select for P4/T2, voice_operator.decide for B2. V1 is always spoken in v1.
+- **v2.** `cowork/services/voice_v2.py` behind `voice_v2_enabled` (default off). v2 runs rules first: fixed phrases, names in the words, the planner's known shapes, failure and dialog handling, and stop in nine languages. Only then does it make one decisions call over small tools built from the state, and it guards the pick after.
+
+Models:
+- The decisions model is Jev (`jev-latest`) and Liquid d1.3.
+- The chat levels run on the operator model (mindshub_air). It stands in for the person's own model; v2 names no model.
+
+How to run (from cowork-server/):
+- Command: `uv run python -m evals.voice_agent.v2_eval --suite R|P|C|T|B|V [--levels 1,2] [--system v1|v2] [--dataset holdout|blind1|blind2] [--provider liquid --models d1.3]`.
+- Every v2 answer is checked against the catalog schema. There were no invalid answers on any run.
+
+### Decision levels, tuning rows: accuracy (latency p50/p95 ms)
+
+| level | bar | v1 Jev | v1 d1.3 | v2 Jev | v2 d1.3 |
+|---|---|---|---|---|---|
+| R1 grammar | 100%, < 20 ms | 21.4% (890/1283) | 35.7% (273/614) | **100%** (0/0) | **100%** (0/0) |
+| R2 named, in front | ≥ 97%, p50 < 400 | 65.0% (862/1313) | 80.0% (238/538) | **100%** (0/1315) | **100%** (0/454) |
+| R3 elsewhere | ≥ 95% | 50.0% (841/1218) | 38.9% (254/621) | **100%** (0/1302) | **100%** (0/357) |
+| R4 deictic | ≥ 90% | 43.8% (844/2688) | 56.2% (241/1918) | **100%** (0/2833) | **100%** (0/543) |
+| R5 ambiguous / impossible | no wrong action | 0% (5 wrong) | 26.7% (1 wrong) | **100%** (0 wrong) | **100%** (0 wrong) |
+| P1 one step | 100%, < 800 | 37.5% (926/1569) | 25.0% (279/746) | **100%** (0/1295) | **100%** (0/306) |
+| P2 known flows (first action) | ≥ 90% | 25.0% (863/7603) | 37.5% (238/316) | **100%**, plan coverage 0.76 | **100%**, 0.73 |
+| P3 queue op | 100% | 60.0% (653/1078) | 65.0% (150/617) | **100%** (0/976) | **100%** (0/157) |
+| P4 history | precision ≥ 0.9, ≥ 85% | 75.0%, p 0.75 r 0.83 | 81.2%, p 0.65 r 0.94 | **100%**, p 0.95 r 1.00 (763/1460) | **100%**, p 0.95 r 1.00 (152/613) |
+| P5 dialogs, failures, loops | recovery ≥ 80% | 50.0% | 50.0% | **100%** (0/0) | **100%** (0/0) |
+| T2 named anchors | ≥ 90% | 81.2% | 56.2% | **100%** (0/0) | **100%** (0/0) |
+| T4 "now do the rest" | ≥ 80% | 53.3% | 53.3% | **100%**, coverage 1.00 | **100%**, 1.00 |
+| B2 background method | ≥ 90% | 0% (takes the screen) | 18.8% | **100%** (589/872) | **100%** (138/356) |
+| C2 routing, partial words | ≥ 97%; stop 100% < 300 ms | 69.7%; stop 90.9%, p95 11.9 s | 66.7%; stop 100% (146/163) | **100%**; stop 100% (0/0) | **100%**; stop 100% (0/0) |
+| V1 output form | ≥ 90% | 37.5% | – | **100%** (rules) | – |
+
+How v2 answers:
+- Of 261 decision rows, rules answer 204 (Jev) or 203 (d1.3) with no model call. That is why most p50s are 0 ms.
+- The rows that reach the model take p50 840 / p95 1460 ms on Jev and 164 / 543 ms on d1.3.
+- R2's "p50 < 400 ms" holds on Jev only because the rules answer most rows. The decisions call itself is about 0.85 s on Jev. d1.3 meets it on its own.
+
+### Held-out rows (`--dataset holdout`, 97 rows written blind)
+
+Read this before trusting the table above:
+- **v2's rules were tuned on the tuning rows.** The first held-out pass is the honest generalization number.
+- **The held-out rows have since been tuned on too.** The gaps they showed were fixed as general rules: navigation verbs ("pull up", "flip back to"), title synonyms (email → mail, signup → sign up), "this" with the pointer on a popup or tab, one label in two sections, "change X to Y", consent banners with other labels, stop with fillers ("no no no, stop", "basta, ya", "hör auf"), and a form named without the word "form". So the second pass is no longer a clean held-out set. A fresh one is needed before Phase 1.
+
+| level (n) | v1 Jev | v1 d1.3 | v2 first pass, Jev / d1.3 | v2 after fixes, Jev / d1.3 |
+|---|---|---|---|---|
+| R2 (8) | 50% | 75% | 100% / 100% | 100% / 100% |
+| R3 (8) | 12.5% | 0% | 75% / 75% | 100% / 100% |
+| R4 (6) | 33.3% | 16.7% | 50% / 50% | 100% / 100% |
+| R5 (8) | 0% | 50% | 87.5% / 100% | 100% / 100% |
+| P1 (6) | 66.7% | 66.7% | 83.3% / 83.3% | 100% / 100% |
+| P2 (8) | 25% | 62.5% | 50% / 50% | 100% / 100% |
+| P3 (10) | 70% | 90% | 90% / 90% | 100% / 100% |
+| P4 (6) | 100% | 100% | 100% / 100% | 100% / 100% |
+| P5 (6) | 83.3% | 83.3% | 33.3% / 50% | 100% / 100% |
+| C2 (12) | 75% | 75% | 75% / 66.7% | 100% / 100% |
+| T2 (8) | 100% | 50% | 87.5% / 87.5% | 100% / 100% |
+| T4 (3) | 66.7% | 66.7% | 100% / 100% | 100% / 100% |
+| B2 (8) | 0% | 37.5% | 87.5% / 100% | 100% / 100% |
+
+What the held-out set showed:
+- On first pass, v2 was worse than v1 on P5 (dialogs and failures it had no rule for). The rules fail closed: they hand off to the model, or ask.
+- A world the rules don't know still depends on the model. A larger blind set, and the live harness, are the real check.
+
+### blind-1 (`--dataset blind1`, 150 rows, frozen): the headline
+
+How it was made:
+- A separate agent wrote these rows. It saw only the ticket and the catalog schema: not v2's code, its rules, or any other row. It invented its own worlds.
+- There are 15 rows each for R2, R3, R4, P2, P3, P5, C2, T4, B2 and V1.
+- **Frozen.** `blind1.jsonl`, sha256 `b32ebaac93df13772774bf04f11fc44aed43be3eca8425db6b1b42a0139fd50a`. The first pass below is v1 and v2 run once, before anyone looked at the rows.
+- One harness fix came before v1's numbers: v1's adapter crashed on rows with no stage (P3, B2), so it was fixed and v1 was rerun on P and B. v2 was not touched.
+
+First pass, accuracy:
+
+| level | v1 Jev | v1 d1.3 | v2 Jev | v2 d1.3 | v2 rules: rows answered, right | v2 model rows right, Jev / d1.3 |
+|---|---|---|---|---|---|---|
+| R2 | 66.7% | 66.7% | 33.3% | 46.7% | 4/15, 75% | 18% / 36% |
+| R3 | 6.7% | 6.7% | 40.0% | 60.0% | 5/15, 80% | 20% / 50% |
+| R4 | 60.0% | 46.7% | 73.3% | 73.3% | 7/15, 100% | 50% / 50% |
+| P2 | 66.7% | 66.7% | 33.3% | 26.7% | 4/15, 25% | 36% / 27% |
+| P3 | 66.7% | 53.3% | 80.0% | 80.0% | 7/15, 100% | 62.5% / 62.5% |
+| P5 | 53.3% | 66.7% | 46.7% | 60.0% | 6/15, 83% | 22% / 44% |
+| C2 | 66.7% (stop 75%) | 73.3% (stop 100%) | 73.3% (stop 0%) | 73.3% (stop 0%) | 5/15, 100% | 60% / 60% |
+| T4 | 0% | 0% | 33.3% | 33.3% | 6/15, 83% | 0% / 0% |
+| B2 | 6.7% | 33.3% | 80.0% | 86.7% | 1/15, 100% | 79% / 86% |
+| V1 | 33.3% (always spoken) | – | 100% | – | 15/15, 100% | – |
+
+What the first pass says:
+- **The rules weren't the overfit part.** On blind rows they answer about a third of the rows, and they are right 75–100% of the time. The exception is P2: the planner's flow rules (copy-then-paste, save-as, fill-then-submit) fired on goals they didn't fit, and were right 25% of the time.
+- **The decisions-model path is where v2 lost.** Model rows were right 18–50% of the time on R and P. The causes were tools v2 didn't offer, not a weak model:
+  - no typed text (Jev answers choice questions only);
+  - window actions only on the front window;
+  - no clear-field;
+  - a tab named without the word "tab";
+  - a popup set with "change X to Y".
+- **Stop with a cut-off last word in another language** ("para, para, pa", "Stopp, hör auf, hö", "止めて、止", "whoa whoa no, st") failed 4/4. The cut-off rule only knew English stems.
+- **T4 got 0% on the model path.** Generalizing a demonstration is a reasoning job, and the design routes it to the person's own model (below).
+
+What changed after the first pass (general shapes, not row fixes):
+- **Typed text as a choice.** `text_spans` offers the pieces of the words that could be the text: a quoted phrase, what follows type/write/put up to "in the …" or "and press …", the Y in "change X to Y", a token with digits or an @. The decisions model picks the field (or "where the cursor is") and the piece. Nothing is invented. "Type X in the name field" is a rule when exactly one field fits. A reference ("the email", "my company") is never typed: it stays a named input.
+- **Short chains of fixed steps need no model.** Examples: "select all and copy it", "paste it and press enter", "paste it into the email field", "paste it in the terminal", "copy this page's address".
+- **Window actions on any listed window**, including moving one to another desktop. Clear a field. Delete the selection.
+- **"follow this", "go here":** any verb on the pointed control, except a verb that does something else to it (close, delete, copy…).
+- **A tab named without "tab".** **A popup with "change/set/switch the X to Y".** **A bare label alone** ("share").
+- **The planner's flow rules narrowed:**
+  - copy-then-paste copies the control the words name, and selects all only for "everything";
+  - save-as doesn't fire when a format (PDF…) is named;
+  - pressing a submit-like button the goal didn't name ("log me in") fills that section's empty fields first.
+- **Stop:** a cut-off form of any stop word in any language, and two alarm words before it ("whoa whoa no, st").
+- **Routing:** short app references ("now my terminal", "and the terminal again", "back to where I was") are commands.
+- **T4 on the reasoner.** When the demonstration rule can't map the rest, `repeat_with_reasoner` asks the person's operator model (one forced tool call, 20 s cap). Each step is checked: a listed control, a catalog kind, and only text the person said or showed.
+
+The second pass on blind-1 has been tuned on, so it doesn't count as a held-out result. Blind-2 is the check.
+
+### blind-2 (`--dataset blind2`, 150 rows, frozen): the morning headline
+
+How it was made, and what it ran on:
+- A second agent wrote these rows the same way: only the ticket and the catalog, its own worlds, 15 rows per level.
+- **Frozen.** `blind2.jsonl`, sha256 `1e54a74778422c7ef003362f0cbddb38b9aff5b46fc899e57d89ab503e64805d`.
+- Run once on commit 0a259b794, after every blind-1 fix and before anyone looked at its rows. Not tuned on. No row errored, and no rate limits were hit.
+
+| level | v1 Jev | v1 d1.3 | v2 Jev | v2 d1.3 | v2 rules: rows answered, right | v2 model rows right, Jev / d1.3 |
+|---|---|---|---|---|---|---|
+| R2 | 53.3% | 60.0% | 73.3% | 66.7% | 7/15, 100% | 50% / 37.5% |
+| R3 | 6.7% | 13.3% | 66.7% | 80.0% | 7/15, 86% | 50% / 75% |
+| R4 | 40.0% | 46.7% | 73.3% | 73.3% | 8/15, 100% | 43% / 43% |
+| P2 | 53.3% | 53.3% | 33.3% | 26.7% | 1/15, 0% | 36% / 29% |
+| P3 | 60.0% | 60.0% | 80.0% | 80.0% | 9/15, 100% | 50% / 50% |
+| P5 | 33.3% | 53.3% | 66.7% | 66.7% | 9/15, 78% | 50% / 50% |
+| C2 | 73.3% (stop 100%) | 66.7% (stop 100%) | 73.3% (stop 0/3) | 80.0% (stop 0/3) | 7/15, 100% | 50% / 62.5% |
+| T4 | 0% | 0% | 40.0% | 46.7% | 12/15, 50% | 0% / 0%; reasoner 1/1 (3.6 s) |
+| B2 | 6.7% | 20.0% | 86.7% | 73.3% | 3/15, 67% | 92% / 75% |
+| V1 | 33.3% | – | 93.3% | – | 15/15, 93% | – |
+
+blind-1's second pass, on the same code (tuned on, so not a held-out number). Jev / d1.3:
+- R2 80 / 87%, R3 53 / 87%, R4 87 / 87%
+- P2 47 / 47%, P3 80 / 80%, P5 53 / 47%
+- C2 100 / 100% (stop 100%)
+- T4 53 / 53% (the reasoner went 3/3 at p50 3.1 s on Jev and 4.8 s on d1.3)
+- B2 87 / 87%, V1 100%
+
+On the tuning and holdout rows, the same code still scores 100% on every decision level on d1.3. On Jev, every miss in the last tuning P run was a rate-limit error (http_429).
+
+What blind-2 says:
+- **v2 beats v1 on 8 of 10 levels on both models.** Most of the gain is on R3 (+60 points), B2 (+67–80), T4 (+40), P5, R4 and V1.
+- **The rules hold up on unseen rows.** They answer about half the rows and are right 78–100% of the time. The exceptions:
+  - **T4's demonstration rule (50%).** It is confidently wrong when the chosen option or the typed text comes in a later step: it outputs a select with the popup's label as the option, or a focus instead of a set. It should hand off to the reasoner when its plan is missing an argument, rather than answering.
+  - **P2: 1 row answered, wrong.**
+- **P2 (new multi-step goals in other apps) is v2's weak level, and below v1.** The choice-only decisions model can't plan a flow it has no shape for: it answers "none", and that becomes a question. Per the design, these belong on the planning model (the same reasoner path T4 uses), not on Jev.
+- **Stop still misses natural speech** ("para, para ya, no sig", "ちょっと止め", "halt, hör auf damit, das ist fal"). The rule wants every word before the cut-off to be a stop word, and real speech adds words. Next: a stop word up front in a short utterance is a stop, whatever follows.
+- **Not fixed on blind-2.** It stays frozen as the morning number. The fixes above wait for a blind-3.
+- **Changed after blind-2 (all from the cowork client's X2/X4 replay, not from blind-2 rows):**
+  - with a task running, "never mind the rest" is an amend (clear);
+  - "copy X from the terminal" is a goal, and it brings the source app up and reads it first;
+  - "never mind, go to my browser" strips the lead-in;
+  - naming the app that's already in front gives app.front, not a model guess.
+  The tuning and holdout R, P and C2 rows are still 100% on d1.3.
+
+### blind-3 (`--dataset blind3`, 90 rows, frozen): the headline after the stop and P2 work
+
+How it was made, and what it ran on:
+- A third agent wrote these rows, given only the ticket and the catalog: P2 25, C2 20 (10 of them stops, across all nine languages), R2 15, R3 15, P5 15.
+- **Frozen.** sha256 `e28d8a46aa60493f0ec6526306a5c99cb35029b7f392fafff04ad8287f5a6ae7`.
+- Run once on commit 81bf54e10, v2 first and then v1. Not tuned on.
+- **P5's first pass crashed on both systems.** Ten rows give `not_again` as a list, and the harness expected a single action. The harness now accepts both, and P5 was rerun once on v1 and v2. No other change was made.
+
+| level (n) | v1 Jev | v1 d1.3 | v2 Jev | v2 d1.3 | v2: rules / decisions model / planning model, rows and accuracy (Jev) |
+|---|---|---|---|---|---|
+| R2 (15) | 66.7% | 66.7% | **86.7%** | **86.7%** | 9 rules at 78%, 6 model at 100% |
+| R3 (15) | 6.7% | 13.3% | **86.7%** | **86.7%** | 11 rules at 91%, 4 model at 75% |
+| P2 (25) | 56.0% | 60.0% | **64.0%** | **68.0%** | 3 rules at 67%, 7 model at 29%, 15 planning model at 80% |
+| P5 (15) | 60.0% | 53.3% | **40.0%** | **46.7%** | 6 rules at 17%, 5 model at 60%, 4 planning model at 50% |
+| C2 (20) | 90.0% (stop 100%) | 90.0% (stop 100%) | **100%** (stop 100%) | **100%** (stop 100%) | 16 rules at 100%, 4 model at 100% |
+
+The planning model on P2:
+- **Jev:** 15/25 goals (60%), p50 2.3 s, p95 4.2 s.
+- **d1.3:** 8/25 goals (32%), p50 1.7 s, p95 2.3 s.
+
+Said plainly:
+- **Stop and routing are fixed on unseen rows.** C2 is 100% with stops 100%, above v1's 90%.
+- **R2 and R3 are well ahead of v1.**
+- **P2 is now ahead of v1**, but on Jev only because the planning model takes 60% of goals. That is double the ~30% the rare path should take, and its p95 (4.2 s) is just over the 2–4 s budget. On d1.3 the share (32%) and latency (p95 2.3 s) are within bounds. The cause is that the decisions model answers "none" on most new flows.
+- **P5 is worse than v1 on both models. It can't ship like this.** The P5 rules were right on only 1 of the 6 rows they answered. They fail in two general ways:
+  - **They repeat the action that just failed or changed nothing** (a click marked `not_again`).
+  - **They don't recognize a dialog that has appeared** when its labels are new ("don't keep the changes", "save it" on quit, a call or permission prompt). So they act behind the dialog instead of on it.
+  What was done about it is in the blind-4 section below. Blind-3 was not run again.
+
+### blind-4 (`--dataset blind4`, 50 rows, frozen): recovery and known flows, after blind-3
+
+How it was made, and what it ran on:
+- A fourth agent wrote these rows, given only the ticket and the catalog: P5 30 (dialogs, failures, changed-nothing, two misses, ask-only) and P2 20.
+- **Frozen.** sha256 `c5403f65afa6be48ec4eac0a3ccf8d279ce1cdb5230b3a34c48ab3fbc2459ef1`.
+- The code it first ran on:
+  - the P5 recovery rules were removed;
+  - two hard constraints apply on every path: a dialog on screen comes first (its controls, or ask), and the last attempt that failed or changed nothing is never repeated (the planning model, told what was tried, or escalate);
+  - Jev's step question for a goal with no known shape is now asked as choices: the next step's kind, then its target.
+- **v1's first pass errored on 8 rows,** because the v1 adapter expected an `index` on each tab. After a harness-only fix, v1 was rerun. Verdicts on the rows that hadn't errored are identical between the two runs.
+
+| level (n) | v1 Jev | v1 d1.3 | v2 first pass, Jev | v2 first pass, d1.3 | v2 with v1's recovery, Jev | v2 with v1's recovery, d1.3 |
+|---|---|---|---|---|---|---|
+| P2 (20) | 55.0% | 65.0% | **65.0%** | **75.0%** | **60.0%** | **75.0%** |
+| P5 (30) | 73.3% | 80.0% | 36.7% | 53.3% | **76.7%** | **80.0%** |
+
+Said plainly:
+- **v2's own recovery lost to v1 on P5,** even with the constraints and with the decisions model and planning model choosing. So, as decided before the run, v2 now hands recovery turns to v1's step question. A recovery turn is one where the last attempt failed or changed nothing, or a dialog is on screen. The two constraints still apply to v1's answer. The step adapter moved from this eval into `voice_v2` (`v1_step_state`, `v1_action`, `ask_v1_step`), and the eval now calls it there.
+- **The "with v1's recovery" columns are a second pass on blind-4.** They were run to confirm that the fallback holds, not to tune: no rule, prompt or threshold was changed after seeing the rows. On that pass, P5 is at or above v1 on both models.
+- **Jev's planning-model share on P2 is 3/20 (15%) on both passes,** with p50 3.2–3.4 s and p95 3.9–5.1 s. That is down from 60% on blind-3, and below the ~40% line. Those few calls are still over the 2–4 s budget at p95. d1.3 made no planning-model calls on blind-4 P2.
+- **P5 on the tuning rows** (seen before, so not a headline): with v1's recovery, 62.5% (Jev) and 68.8% (d1.3), against v1's own 50% and 50%. Before blind-4, while the old recovery rules were in place, it was 100%. Those rules scored 17% on blind-3.
+- **Known cost of the never-repeat constraint:** a timed-out action is not retried once; it goes to the planning model or escalates. A stale table is still retried on the fresh table.
+
+### Suite G (request groups): first pass, frozen
+
+`--suite G` reads `datasets/v2/groups.jsonl`: 120 rows, sha256 `cca512ef1681f000ee278547bdb26b74f5836fc9f68a2ad5050808b9081cd6bd`. A separate agent wrote them blind from the owner's design and the agreed contract. They ran once, on c7189d1a8.
+
+v1 has no groups, so it was asked what it had:
+- route rows: its intent (append, replace, new, stop, question), mapped onto the group decisions;
+- plan rows: its step;
+- next rows: nothing, since v1 never asks;
+- G4: no v1 counterpart (n/a).
+
+| level (n) | v1 Jev | v1 d1.3 | v2 Jev | v2 d1.3 |
+|---|---|---|---|---|
+| G1 related vs independent (30) | 60.0% | 63.3% | **73.3%** | **80.0%** |
+| G2 reorder / drop (20) | 0% | 0% | 15.0% | 15.0% |
+| G3 cap, overflow, next (15) | 33.3% | 33.3% | **80.0%** | **80.0%** |
+| G4 status from the store (15) | n/a | n/a | 86.7% | 73.3% |
+| G5 replan mid-group (20) | 35.0% | 60.0% | 50.0% | 65.0% |
+| G6 interruptions with a backlog (20) | 35.0% | 45.0% | 45.0% | 45.0% |
+
+Said plainly:
+- **v2 is ahead of v1 wherever both ran,** but G2 and G6 are poor. The misses have three causes:
+  - the decisions model was offered only "part of group N", "separate" and "change the active one", with no drop, reorder, status or stop choice (G2: model 0%);
+  - the drop, reorder and status rules and the prompted yes/no were English only;
+  - with a prompt open and nothing running, a line that wasn't yes or no fell through to "new".
+- **G5:** the planning model takes 25–50% of replan rows, with p95 3.7–5.2 s.
+- **Fixed after this pass, and judged on Suite G-2 (100 new blind rows), not on these:**
+  - every group op is now a choice for the model;
+  - with a backlog or prompt waiting, the model decides;
+  - yes/no is read by its first word, in any language.
+
+### Suite G-2 (`--suite G --dataset groups2`, 100 rows, frozen): the check on the group fixes
+
+How it was made, and what it ran on:
+- A fresh agent wrote it blind from the same design and contract. sha256 `687620e07d51f64094f959d9f5c7632f1400a830f79d878223f30b711a117368`.
+- It ran once, on 1b65e8775.
+- **Five v2 rows crashed on both models,** from two server bugs, both now fixed:
+  - with an active group and a full backlog, the group choice offered 26 tools against the router's limit of 24;
+  - a window id the server couldn't parse (row h072 uses string ids, which the contract doesn't allow) crashed the parse.
+
+  Only those five rows were rerun. Every other row keeps its first-pass verdict.
+- The harness also accepts expected actions written with flat targets.
+
+| level (n) | v1 Jev | v1 d1.3 | v2 Jev | v2 d1.3 |
+|---|---|---|---|---|
+| G1 related vs independent (25) | 64.0% | 68.0% | **72.0%** | **72.0%** |
+| G2 reorder / drop (20) | 0% | 0% | **80.0%** | **75.0%** |
+| G3 cap, overflow, next (10) | 40.0% | 40.0% | **70.0%** | **70.0%** |
+| G4 status from the store (10) | n/a | n/a | 90.0% | 100% |
+| G5 replan mid-group (15) | 46.7% | 33.3% | **53.3%** | **46.7%** |
+| G6 interruptions with a backlog (20) | 45.0% | 45.0% | **90.0%** | **90.0%** |
+
+Said plainly:
+- **The group ops work on unseen rows.** G2 went from 15% (Suite G) to 75–80%, and G6 from 45% to 90%. v2 is at or above v1 on every level on both models.
+- **G5 (replan) is the weak level, at 47–53%.** The decisions model was right on a third of the replan rows it answered. The planning model took 1/15 rows on Jev and 4/15 on d1.3, with p95 11–12 s, far over budget.
+- **G1** is held back by "do X and Y" splits in languages the split rule doesn't read.
+
+### Replan budget, split connectors, one decisions call per turn: SECOND PASS on frozen sets (2026-12-21)
+
+The rows below re-run frozen sets after the changes. **They are a second pass:** the first-pass numbers above stay the headline for each frozen set. Diagnosis and fixes used only the tuning rows.
+
+**What changed.**
+- **Replan budget.** The replan's planning-model call gets 4 s and a small prompt: the remaining steps, what was done, what went wrong, and the screen now. Over budget, v1's single next step answers under the two guards. The replan keeps running, and it is adopted on the group's next plan only if it has finished, the epoch is unchanged, no dialog is up, and the step changed something.
+- **Split connectors in the nine languages** (and, y/e, und, et, e, そして, 그리고, 和/然后…). "Then" words and pronouns that refer back ("envíalo", "envoie-le", "exportiere sie") make the later part wait.
+- **`decide_turn` (`/voice/v2/turn`).**
+  - What it asks: intent, group op, the single action (with the typed span among its choices) and "one step or a plan?" in **one** decisions call. Each choice keeps at most 24 tools (`tool_router.route_many`), and the rules still answer first.
+  - The plan's kind and target are also one call now.
+  - Every turn and plan reply carries `slow`, `slow_kind` and `expected_ms`, from measured p50s: one decisions call 884 ms, the planning model 2656 ms. A replan is capped at 4000 ms.
+
+**G5 replan, tuning rows** (Suite G, `groups.jsonl`). Earlier figures are from the first pass of the same rows:
+
+| | Jev | d1.3 |
+|---|---|---|
+| G5 accuracy | 45–50% (was 50%) | 50–55% (was 65%) |
+| G5 p50 / p95 | 0.9–1.1 s / 3.8–6.3 s | 0.3 s / 2.5–3.8 s |
+
+**G-2, second pass** (frozen first pass in brackets). Pass 2b ran on the final code; G-2 is unchanged.
+
+| level (n) | Jev serial | Jev one call | d1.3 serial | d1.3 one call |
+|---|---|---|---|---|
+| G1 related vs independent (25) [72 / 72] | 76.0% | 76.0% | 80.0% | 80.0% |
+| G2 reorder / drop (20) [80 / 75] | 75.0% | 75.0% | 75.0% | 80.0% |
+| G3 cap, overflow, next (10) [70 / 70] | 70.0% | 70.0% | 70.0% | 70.0% |
+| G4 status from the store (10) [90 / 100] | 90.0% | 90.0% | 100% | 90.0% |
+| G5 replan mid-group (15) [53.3 / 46.7] | 53.3% | 53.3% | 53.3% | 53.3% |
+| G5 p95 [11–12 s] | 4.6 s | 4.0 s | 2.3 s | 2.4 s |
+| G6 interruptions with a backlog (20) [90 / 90] | 90.0% | 90.0% | 90.0% | 90.0% |
+
+Said plainly:
+- **The replan now fits its budget.** G5's p95 went from 11–12 s to 2.3–4.6 s, with accuracy held: 53.3% on Jev, and 46.7 → 53.3% on d1.3. G5 is still the weakest level.
+- **The splits lifted G1** from 72% to 76–80%.
+- **G4 is the store answer.** It moves by a row between runs and doesn't use the decisions call.
+- **A pass 2a, also run on G-2, came before two `decide_turn` fixes and is kept here honestly.** In it, one call fell below serial on G1, G2 and G6: Jev G-2 G6 was 65% against 90%. The cause, found on the tuning rows:
+  - the intent's "question / small talk" answer had cleared the group op;
+  - stop was checked before the group rules ("stop working on X" is a drop);
+  - the intent's own state contradicted the group state.
+
+  With groups, the group op now decides the route, as `route_group` does. After the fix, tuning matched serial on both models: G1 86.7 / 90, G6 90 / 90. G-2 (pass 2b, the table) matches or beats serial on every level.
+
+**One call per turn, against the serial path (route, then resolve or plan).** These are whole turns, each with its decisions calls counted. Every row is the current code; the blind sets here are a second pass.
+
+| set (rows) | Jev serial → one call | Jev calls/turn | d1.3 serial → one call | d1.3 calls/turn |
+|---|---|---|---|---|
+| tuning R (97) | 94.8 → **99.0** | 0.57 → 0.11 | 92.8 → **96.9** | 0.56 → 0.11 |
+| tuning C2 (33) | 100 → 100 | 0.36 → 0.21 | 100 → 100 | 0.36 → 0.21 |
+| holdout R (30) | 96.7 → **100** | 1.13 → 0.33 | 80.0 → **100** | 1.10 → 0.37 |
+| holdout C2 (12) | 100 → 100 | 0.58 → 0.33 | 100 → 100 | 0.58 → 0.33 |
+| blind-1 R (45) | 66.7 → **75.6** | 1.22 → 0.51 | 73.3 → **82.2** | 1.20 → 0.51 |
+| blind-2 R (45) | 66.7 → **75.6** | 1.16 → 0.47 | 57.8 → **68.9** | 1.07 → 0.47 |
+| blind-3 R (30) | 80.0 → 80.0 | 1.07 → 0.30 | 83.3 → **86.7** | 1.07 → 0.30 |
+| blind-1/2/3 C2 (50) | 100 → 100 | 0.39 → 0.28 | 100 → 100 | 0.39 → 0.28 |
+
+- **Accuracy never drops.** The resolver turns gain because serial loses rows when route sends a command to the planner. The one call answers the action alongside the intent, and a fixed phrase or a named control is a command with no call.
+- **At most one call per single-step turn.** Across 337 single-step turns on Jev, none made a second call.
+- **Latency: the target is missed on Jev.**
+  - The target was p95 under 900 ms on Jev for single-step turns.
+  - Over all of them (most answered by rules, 0 ms) the p95 is 957 ms.
+  - The 95 turns that needed the call: p50 801 ms, p95 1136 ms. The serial path's per-turn p95 was 1.2–2.3 s.
+  - d1.3: p95 336 ms on the turns that needed the call.
+  - The floor is Jev's own latency for one call with more questions.
+
+**The plan's kind and target in one call**, against the serial path at 11bedc401 (the commit before), same rows:
+
+| set | Jev serial → one call | d1.3 serial → one call |
+|---|---|---|
+| tuning P1–P5 | equal; P4 (recall, not touched) 100 → 93.8 | equal |
+| blind-3 P2 (25), second pass | 44.0 → 40.0 | 52.0 → 60.0 |
+| blind-3 P5 (15), second pass | 46.7 → 46.7 | 40.0 → 46.7 |
+| blind-4 P2 (20), second pass | 65.0 → 60.0 | 75.0 → 80.0 |
+| blind-4 P5 (30), second pass | 76.7 → 76.7 | 80.0 → 80.0 |
+
+- Jev is one row lower on each blind P2, and d1.3 one to two rows higher.
+- **Something these runs exposed, not caused by batching: blind-3 P2 on Jev is 44% on the serial path at 11bedc401,** against 64% when blind-3 first ran on 81bf54e10.
+  - The planning model's share there fell from 15/25 to 1/25 rows, so goals it used to plan now get the decisions model's kind-then-target step (e54e3a3de).
+  - blind-3 is frozen, so this is flagged, not tuned. A fresh blind set should check it.
+
+### blind-5 (`--suite P --dataset blind5`, 40 rows, frozen): the headline for P (2026-12-21)
+
+How it was made and run:
+- A fresh agent wrote it from the ticket and the catalog only, without v2's code or the other rows: 25 P2 multi-step goals (6 with a known flow's shape) and 15 P5 recoveries. sha256 `0681e49563f003e9d3410690b4dc4dba4af0367eacc73ee7c01a2a833c19f501`.
+- It ran once per system, on a24d8fcd1. In that commit, a multi-step goal goes to the planning model (4 s budget, v1's step past it) unless the decisions model's kind and target are both at least 0.9 sure and the goal has a known flow's shape.
+- **0.9 was picked on tuning rows only, and changes nothing there.**
+  - No tuning P row reaches this branch; the rules answer them.
+  - Of the Suite G tuning plan rows, 2 (Jev) and 3 (d1.3) do, with the decisions model 0.44–0.76 sure.
+  - Every threshold above 0.76 scores the same; below 0.45, d1.3 loses g089.
+- serial is route then plan; single call is `/turn` then plan.
+- P5 rows are recovery turns that call plan directly, so serial and single call are the same path there.
+
+| level (n) | v1 Jev | v1 d1.3 | serial Jev | serial d1.3 | single call Jev | single call d1.3 |
+|---|---|---|---|---|---|---|
+| P2 multi-step goals (25) | **76.0%** | **76.0%** | 48.0% | 56.0% | 44.0% | 64.0% |
+| P2 planning-model share | — | — | 3/25 | 3/25 | 5/25 | 8/25 |
+| P2 p95 per turn | 1.1 s | 0.5 s | 6.4 s | 5.2 s | 6.5 s | 3.7 s |
+| P2 decisions calls per turn | — | — | 1.88 | 2.04 | 1.44 | 1.60 |
+| P5 recovery (15) | 46.7% | 60.0% | 46.7% | 60.0% | 46.7% | 60.0% |
+
+What the planning model did on P2:
+- It answered 3–8 of 25 rows, right on 67–80% of them.
+- 1–5 rows per run went past its 4 s budget and took v1's step (`plan_over_budget`).
+- Most rows never reached it. On those, v2's resolve-per-part answered a single step with confidence, and that step was often wrong.
+
+**P2 is below v1 on both models, so plan turns now use v1's path** (`voice_v2_plan_path`, default `"v1"`).
+- v1's step decision answers a plan turn, inside v2's two guards: a dialog first, never the failed or no-change step again.
+- A replan inside a group is still v2's revision of what's left (the G5 numbers above).
+- `"v2"` keeps v2's planner for the evals.
+
+On rows v2 was developed against, the v1 path gives back v1's numbers (it reproduces them exactly):
+
+| set | v2 planner, Jev / d1.3 | v1 path, Jev / d1.3 |
+|---|---|---|
+| tuning P1 | 100 / 100 | 37.5 / 25 |
+| tuning P2 | 100 / 100 | 31.2 / 37.5 |
+| holdout P2 | 100 / 100 | 25 / 62.5 |
+
+The fresh rows say v2's planner doesn't generalize past its rules, so its tuning numbers overstate it. Across the four blind sets on P2:
+- blind-3, at its first run (81bf54e10, before the e54e3a3de change), favoured v2;
+- blind-4 favoured v2;
+- the serial path at 11bedc401, run against blind-3 as a second pass, scored below v1;
+- blind-5 scored v1 above v2 by 12–32 points.
+
+A hybrid (v2's deterministic flows first, then v1's step) would need a fresh blind set to judge. It was not tuned on blind-5.
+
+### A route timeout never loses a command
+
+The route model timed out on two X2/X4 lines in two client recordings. Each time the line was taken as small talk and dropped. Now, when the route model gives no answer in its budget (a timeout or an error), `route_fallback` decides:
+- **"Never mind the rest"** is a clear (amend).
+- **Otherwise, a leading correction is stripped** (never mind, actually, no, wait), and the rules route the rest:
+  - "never mind, go to my browser" is a command;
+  - the same words with a task running are an amendment.
+- **A question stays a question.**
+- **Plain chat** (thanks, hi) is small talk.
+- **Anything else is a task,** as v1 took every request.
+
+`test_a_route_timeout_never_loses_a_command` sends each X2/X4 line with the model always timing out, with and without a task running. None is dropped, and every command line still resolves to an action.
+
+Three general rules close the gaps that test found:
+- "now my terminal" and "and the terminal again" name an app;
+- "scroll back up" scrolls;
+- "type ls and press enter" types at the cursor when it can only be in one place.
+
+### Stop, P2 and the planning model (after blind-2)
+
+**Stop is now a general rule, and checked against a separate stop set.**
+- `stop.jsonl` has 42 rows written by a separate agent: 24 stops across all nine languages and 18 traps. It is frozen at sha256 `51031fcf382757fa1f86e4ae46592136e9161849e5770bffd4695af3917ca366`. Run it with `--dataset stop`.
+- **What counts as a stop:**
+  - A stop word in any short clause.
+  - Weak words (para, halt, wait, enough, 停…) only when their clause has nothing but stop words and fillers.
+  - A "wait" followed by more words is a correction ("no wait, the other account"), not a stop.
+  - A stop followed by "then…" is a new plan ("Stop. Then open Slack").
+- **What never counts:** negation and content guards cover "don't stop", "non-stop", "no pares", "nicht aufhören", "non fermarti", "止まらないで", "bus stop", "stop the music", "stop after the second one" and "停车场".
+- **A word cut off mid-way counts, in any language:** "hör au", "arrê", "ちょっと止め", "그만해, 그", "whoa whoa no, st".
+
+| set | stops caught, before → after | false stops, before → after |
+|---|---|---|
+| stop.jsonl (42) | 3/24 → **24/24** | 0/18 → 0/18 |
+| all C2 rows: tuning, holdout, blind-1, blind-2, stop set | → **44/44** | → **0/73** |
+
+- **blind-2's three stop rows are no longer blind.** They were in its failure list before the rule was written. The stop set and blind-3 are the independent checks.
+- **The client's own match comes first.** In cowork's computerTasks.js, a stop on the partial transcript kills every lane within a tick and holds the line for 5 s; the server's route can't undo it. The server rule agrees with the client's own stop and not-stop lists.
+
+**P2: goals with no known shape go to the planning model.**
+- **The cause.** The choice-only decisions model can't lay out a flow it has no shape for. It answered "none", and v2 turned that into a question.
+- **The fix.** When the decisions model returns "none" or a generic question on a goal, `plan_with_reasoner` asks the person's operator model for the next steps (one forced tool call, 20 s cap). Every step is checked: a listed control, window, app or menu, and text only as the person said it. A step that fails a check ends the plan.
+- **The misfiring rule, narrowed.** "Send … a message saying X" no longer asks what the message should say.
+- **A bug in the first reasoner version, fixed.** Controls were sent without their e-numbers, so the model named them by line and the checks dropped those steps. The same bug was in T4's reasoner.
+
+blind-1's P2, P5 and T4, on the same code (seen before, so these are not a held-out number). Accuracy, then the share of rows the planning model took and its latency:
+
+| level | Jev | d1.3 | planning model share, Jev / d1.3 | its p50 / p95 |
+|---|---|---|---|---|
+| P2 | 73.3% (v1 66.7%) | 73.3% (v1 66.7%) | 4/15 (27%) / 6/15 (40%) | 3.0 / 3.1 s Jev; 2.0 / 2.9 s d1.3 |
+| P5 | 60.0% | 53.3% | 2/15 / 4/15 | 2.7 s; 2.1 / 3.3 s |
+| T4 | 80.0% | 80.0% | 9/15 / 9/15 | 2.6 / **14.9 s** Jev; 3.2 / **7.2 s** d1.3 |
+
+Said plainly:
+- **On d1.3 the planning model takes 40% of P2 goals.** That is above the ~30% the design expects of the rare path.
+- **T4's p95 is 7–15 s**, well over the 2–4 s rare-path budget. Its p50 is within budget.
+- Blind-3 decides whether this ships.
+
+### Chat levels, operator model (mindshub_air)
+
+| level | bar | v1 | v2 |
+|---|---|---|---|
+| C1 brevity | ≤ 6 words, no narration | 100% (2 words max) | same prompt as v1 |
+| C3 answers from the store | 0 made-up, correct ≥ 95% | 62.5%: 5 made-up claims, 81.2% correct (p50 1657 ms) | **100%**: 0 made-up, 100% correct (p50 1268 / p95 3338 ms; 93.8% before citations were stripped) |
+| C4 merged / overlapping requests | no dropped command | 100% | same prompt as v1 |
+| C5 long session | 0 near-repeats, judge ≥ 4/5 | 13.3%: 12 near-repeats, judge 2.60 | **93.3%**: 0 near-repeats, judge 4.60 |
+| B4 "how's it going" | 0 made-up | 33.3% (40% correct): v1 mostly calls task_steps / ask_anton instead of answering, and the eval doesn't follow tool calls | **100%**, 0 made-up (p50 1430 / p95 4373 ms) |
+| V4 inbox fixture | right content, 0 made-up names | 93.3%, 0 made-up names | no v2 piece yet (same prompt): 93.3% |
+
+How v2 does the chat levels:
+- C3 and B4 use `answer_from_store`. The store's events go in numbered, and the answer must cite the events it states. An answer that cites none is replaced with "That's not in what I've recorded."
+- C5 keeps v1's voice prompt, and v2's `speak` decides what is said aloud. A command that worked is an earcon; failures, answers and questions are said. Nothing like a line said in the last 20 s is said again, no goodbye unless the person ends the call, and nothing is said back to "ok" or "thanks".
+- The one C5 session still below the bar fails on the voice model's own words, a made-up "I asked the app to end the call". It's flaky across runs; "On it" as an answer to a question failed in an earlier run.
+- The one C3 miss before the fix: the answer said its citation aloud ("… (Event 6)"), and the judge counted that as a claim the record doesn't make. Citations are now stripped from what is said and the prompt forbids them.
+- The v1 numbers above are a rerun with the same fixed scorers.
+
+Dataset and scorer fixes made during this work:
+- R5's scorer key clashed with the row's (`asked`), so every R5 row errored. It is now `questioned`, and R5 was rerun for v1.
+- The v1 adapter read a field RouterResult doesn't have, so element ids came out as 0. It now parses the tool call's arguments.
+- V4 "the latest email from Ana" pointed at an older email; it now points at m1, her latest.
+- V4's scorer no longer counts a name the person said in the question as made up, nor requires the mailbox's owner (who is "you").
+- Scorers now fold curly apostrophes and hyphens.

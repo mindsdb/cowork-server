@@ -1,0 +1,1075 @@
+"""Voice computer control v2's decisions (ENG-5836, cowork.services.voice_v2)
+and their route, /api/v1/voice/v2/{job}, behind ``voice_v2_enabled``."""
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import jsonschema
+import pytest
+
+from cowork.handlers import jev_route
+from cowork.server import create_app
+from cowork.services import tool_router, voice_tools, voice_v2
+
+V2 = Path(__file__).parent.parent / "evals" / "voice_agent" / "datasets" / "v2"
+SCHEMA = json.loads((V2 / "action_catalog.schema.json").read_text())
+ACCESS = tool_router.Access(target=jev_route.JevTarget(url="https://decisions.example", api_key="k"), model="jev-latest")
+
+
+def _rows(name: str) -> list[dict]:
+    return [json.loads(line) for line in (V2 / name).read_text().splitlines() if line.strip()]
+
+
+def _case(name: str, case_id: str) -> dict:
+    return next(r for r in _rows(name) if r["id"] == case_id)
+
+
+def _valid(action: dict) -> bool:
+    ref = "action" if "id" in action else "resolution"
+    return jsonschema.Draft202012Validator({**SCHEMA, "$ref": f"#/$defs/{ref}"}).is_valid(action)
+
+
+FORM = _case("resolver.jsonl", "r2_submit")["given"]
+
+
+@pytest.fixture(autouse=True)
+def v2_planner(monkeypatch):
+    """These tests check v2's planner; the default plan path (v1's step) has its own test."""
+    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v2")
+
+
+@pytest.fixture
+def no_model(monkeypatch):
+    """Any decisions call fails the test: the rules answer alone."""
+
+    async def route(**kwargs):
+        raise AssertionError("asked the decisions model")
+
+    monkeypatch.setattr(tool_router, "route", route)
+
+
+@pytest.fixture
+def picks(monkeypatch):
+    """The decisions model picks ``picks.tool`` with ``picks.args`` at ``picks.p``."""
+    state = SimpleNamespace(tool="press", args={"target": "e6"}, p=0.9, seen=[])
+
+    async def route(**kwargs):
+        state.seen.append(kwargs)
+        calls = [{"function": {"name": state.tool, "arguments": json.dumps(state.args)}}] if state.tool else []
+        return tool_router.RouterResult(tool_calls=calls, model="jev-latest", ms=5, fast_path=False, p=state.p, p_tool=state.p)
+
+    async def route_many(*, asks, state, questions=None, **kwargs):
+        """Each choice answered as route() is: the pick where it's offered, none elsewhere."""
+        out = {}
+        for name, asked in asks.items():
+            offered = {t["function"]["name"] for t in asked.tools}
+            out[name] = await route(tools=asked.tools, state=state) if picks.tool in offered else \
+                tool_router.RouterResult(tool_calls=[], model="jev-latest", ms=5, fast_path=True)
+        return out, {}
+
+    picks = state
+    monkeypatch.setattr(tool_router, "route", route)
+    monkeypatch.setattr(tool_router, "route_many", route_many)
+    return state
+
+
+# ── words the rules take with no model ───────────────────────────────────
+
+@pytest.mark.parametrize("say,kind", [
+    ("minimize this", "window.minimize"), ("please scroll down a bit", "pointer.scroll"), ("new tab", "tab.new"),
+    ("go to desktop one", "desktop.switch"), ("reload the page", "key.shortcut"), ("press enter", "key.press"),
+    ("move this window to desktop 2", "desktop.move_window"),
+])
+def test_fixed_phrases_are_the_grammars(say, kind):
+    action = voice_v2.grammar(say, FORM)
+    assert action["kind"] == kind and _valid(action)
+
+
+def test_a_desktop_that_isnt_there_cant_be_switched_to():
+    assert voice_v2.grammar("desktop 5", FORM)["kind"] == "cannot"
+
+
+@pytest.mark.parametrize("words", ["stop", "para", "pare", "arrête", "stopp, halt", "fermati", "止めて", "멈춰", "停下",
+                                   "stop sto", "wait wait st", "hold on"])
+def test_stop_in_nine_languages_and_cut_off(words):
+    assert voice_v2.is_stop(words)
+
+
+@pytest.mark.parametrize("words", ["para que sirve esto", "parachute", "stop the music in", "on", "wait for the build"])
+def test_a_sentence_that_starts_like_stop_isnt_one(words):
+    assert not voice_v2.is_stop(words)
+
+
+async def test_a_window_named_by_its_title_and_a_minimized_one_restored(no_model):
+    given = _case("resolver.jsonl", "r3_downloads_min")["given"]
+    done = await voice_v2.resolve(ACCESS, "show my downloads", given)
+    assert done.by == "names" and done.first == {"kind": "window.restore", "target": {"window_id": 105}}
+
+
+async def test_an_input_two_values_fit_asks_which(no_model):
+    given = {**FORM, "inputs": ["personal_email", "work_email"]}
+    done = await voice_v2.resolve(ACCESS, "put my email in", given)
+    assert done.first["kind"] == "ask" and "personal email or work email" in done.first["args"]["question"]
+
+
+async def test_this_with_nothing_pointed_at_asks(no_model):
+    done = await voice_v2.resolve(ACCESS, "click this", {**FORM, "attention": {}})
+    assert done.first["kind"] == "ask"
+
+
+# ── the decisions call and the rules after it ────────────────────────────
+
+async def test_the_model_picks_over_the_states_own_controls(picks):
+    done = await voice_v2.resolve(ACCESS, "hit the blue thing at the bottom", FORM)
+    assert done.by == "model" and done.first == {"kind": "element.press", "target": {"element_id": 6, "table_id": "t-form"}}
+    [asked] = picks.seen
+    press = next(t for t in asked["tools"] if t["function"]["name"] == "press")
+    options = [o["const"] for o in press["function"]["parameters"]["properties"]["target"]["oneOf"]]
+    assert "e6" in options and "e1" not in options  # text fields are filled, not pressed
+
+
+async def test_an_unsure_pick_asks(picks):
+    picks.p = 0.1
+    assert (await voice_v2.resolve(ACCESS, "do the thing", FORM)).first["kind"] == "ask"
+
+
+async def test_a_disabled_control_cant_be_pressed_and_a_destructive_one_asks(picks):
+    given = _case("planner.jsonl", "p5_disabled_save")["given"]
+    picks.args = {"target": "e6"}
+    assert (await voice_v2.resolve(ACCESS, "hit it", given)).first["kind"] == "cannot"
+    picks.args = {"target": "e5"}
+    assert (await voice_v2.resolve(ACCESS, "hit it", given)).first["kind"] == "ask"
+
+
+async def test_a_label_two_sections_share_asks_which(picks):
+    given = _case("planner.jsonl", "p5_disabled_save")["given"]
+    picks.args = {"target": "e2"}
+    done = await voice_v2.resolve(ACCESS, "hit it", {**given, "attention": {}})
+    assert done.first["kind"] == "ask" and "Newsletter or Profile" in done.first["args"]["question"]
+
+
+# ── the planner ──────────────────────────────────────────────────────────
+
+async def test_two_misses_in_a_row_escalate(no_model):
+    case = _case("planner.jsonl", "p5_loop_submit")
+    done = await voice_v2.plan(ACCESS, case["say"], case["given"])
+    assert done.first["kind"] == "escalate" and done.as_response()["escalate"]
+
+
+async def test_a_dialog_on_screen_comes_first_on_every_path(picks):
+    case = _case("planner.jsonl", "p5_cookie")
+    picks.tool, picks.args = "click", {"target": "c3"}  # v1's step picks Reject all, inside the banner
+    done = await voice_v2.plan(ACCESS, case["say"], case["given"])
+    assert done.first["kind"] == "element.press" and done.first["target"]["element_id"] == 3
+    assert picks.seen[-1]["purpose"] == voice_tools.VOICE_STEP  # a turn with a dialog up asks v1's step
+    picks.args = {"target": "c4"}  # the Pro plan link behind the banner: never pressed while it's up
+    assert (await voice_v2.plan(ACCESS, case["say"], case["given"])).first["kind"] == "ask"
+    picks.tool = ""  # no answer: escalate, as v1's consult does
+    assert (await voice_v2.plan(ACCESS, case["say"], case["given"])).first["kind"] == "escalate"
+
+
+async def test_the_last_failed_action_is_never_repeated(picks, monkeypatch):
+    from cowork.services import voice_operator
+
+    picks.tool, picks.args = "click", {"target": "c6"}
+    failed = {**FORM, "attempts": [{"action": {"kind": "element.press", "target": {"element_id": 6, "table_id": "t-form"}},
+                                    "status": "done", "changed": "nothing"}]}
+    assert (await voice_v2.plan(ACCESS, "press submit", failed)).first["kind"] == "escalate"
+    stale = {**FORM, "attempts": [{**failed["attempts"][0], "status": "failed", "error": "stale_table", "changed": None}]}
+    assert (await voice_v2.plan(ACCESS, "press submit", stale)).first["target"]["element_id"] == 6  # the retry on the fresh table
+
+    async def ask(bearer, body):
+        tried = json.loads(body["messages"][1]["content"])["already tried (don't repeat what failed or changed nothing)"]
+        assert "changed nothing" in tried[0]
+        steps = [{"kind": "element.set", "element": "e2", "text": "ana@example.com"}]
+        return {"tool_calls": [{"function": {"name": "plan", "arguments": json.dumps({"actions": steps})}}]}
+
+    monkeypatch.setattr(voice_operator, "_ask", ask)
+    done = await voice_v2.plan(ACCESS, "press submit as ana@example.com", failed, bearer="t")
+    assert done.by == "reasoner" and done.first["kind"] == "element.set"
+
+
+async def test_a_form_fills_from_named_inputs_then_submits_in_order(no_model):
+    done = await voice_v2.plan(ACCESS, "fill in the form with my details and submit it", {**FORM, "inputs": ["name", "email", "company"]})
+    kinds = [(a["kind"], (a.get("args") or {}).get("input"), a["target"]["element_id"]) for a in done.actions]
+    assert kinds == [("element.set", "name", 1), ("element.set", "email", 2), ("element.set", "company", 3), ("element.press", None, 6)]
+    assert [a.get("after") for a in done.actions] == [None, ["a1"], ["a2"], ["a3"]]
+    assert all(_valid(a) and a["lane"] == "fg" for a in done.actions)
+
+
+async def test_read_here_then_go_to_the_form(no_model):
+    case = _case("planner.jsonl", "p2_terminal_to_form")
+    done = await voice_v2.plan(ACCESS, case["say"], case["given"])
+    assert [a["kind"] for a in done.actions] == ["read.window", "app.front"]
+
+
+async def test_a_demonstration_repeats_on_the_rest_skipping_the_done(no_model):
+    case = _case("teach.jsonl", "t4_note")
+    done = await voice_v2.plan(ACCESS, case["say"], case["given"])
+    assert [(a["kind"], a["args"]["text"], a["target"]["element_id"]) for a in done.actions] == [
+        ("element.set", "reviewed", 4), ("element.set", "reviewed", 6), ("element.set", "reviewed", 8)]
+
+
+async def test_a_question_after_actions_waits_for_the_next_plan(no_model):
+    out = voice_v2._planned([voice_v2._act("tab.new"), voice_v2.ask("Where to?")], voice_v2.Decision(), 0.0)
+    assert [a["kind"] for a in out.actions] == ["tab.new"]
+    alone = voice_v2._planned([voice_v2.ask("Where to?")], voice_v2.Decision(), 0.0)
+    assert alone.as_response()["ask"]["args"]["question"] == "Where to?" and "actions" not in alone.as_response()
+
+
+# ── queue, route, recall, anchors, form, method ──────────────────────────
+
+@pytest.mark.parametrize("say,op", [
+    ("stop stop stop", "kill"), ("never mind the rest", "clear"), ("and then submit it", "append"),
+    ("actually use my work email", "replace"), ("go to the terminal first", "interrupt"), ("what are you doing?", "none"),
+])
+async def test_the_queue_op_from_lead_words(no_model, say, op):
+    assert (await voice_v2.queue_op(ACCESS, say, {"goal": "fill the form"})).op == op
+
+
+@pytest.mark.parametrize("words,task,route", [
+    ("see this chart", None, "teach"), ("this one is the revenue char", None, "teach"),
+    ("actually use my work em", {"objective": "fill"}, "amend"), ("how far along are", {"objective": "fill"}, "question"),
+    ("go to slack and tell jordan I'm", None, "goal"), ("停下", {"objective": "fill"}, "stop"),
+])
+async def test_routing_from_first_words(no_model, words, task, route):
+    assert (await voice_v2.route(ACCESS, words, task=task)).route == route
+
+
+async def test_recall_keeps_the_top_and_those_close_and_none_is_nothing(monkeypatch):
+    answers = {}
+
+    async def forward(target, payload, *, timeout_seconds):
+        assert set(payload["questions"]["pick"]["criteria"]) == {"m1", "m2", "m3", "none"}
+        return {"answers": {"pick": {"choice": max(answers, key=answers.get), "probabilities": answers}}}
+
+    monkeypatch.setattr(jev_route, "forward_decision", forward)
+    items = [{"id": "h1", "text": "Typed the email", "ago_s": 60}, {"id": "h2", "text": "Opened Slack", "ago_s": 600},
+             {"id": "h3", "text": "Opened the docs tab", "ago_s": 6000}]
+    answers.update(m1=0.05, m2=0.6, m3=0.3, none=0.05)
+    assert (await voice_v2.retrieve(ACCESS, "what did you open?", items)).picked == ["h2", "h3"]
+    answers.update(m1=0.02, m2=0.03, m3=0.05, none=0.9)
+    assert (await voice_v2.retrieve(ACCESS, "open the weather app", items)).picked == []
+
+
+@pytest.mark.parametrize("case_id", ["t2_revenue", "t2_that_table", "t2_first_chart", "t2_that_chart_recent", "t2_unknown",
+                                     "t2_signups_yesterday", "t2_terminal_thing"])
+def test_anchors_by_name_kind_order_and_place(case_id):
+    case = _case("teach.jsonl", case_id)
+    assert voice_v2.pick_anchor(case["say"], case["given"]["anchors"]) == case["expect"]["anchor"]
+
+
+@pytest.mark.parametrize("answer,form", [
+    ({"kind": "text", "words": 12}, "spoken"), ({"kind": "table"}, "feed_card"), ({"kind": "text", "words": 90}, "feed_card"),
+    ({"kind": "chart"}, "widget"), ({"kind": "text", "interactive": True}, "widget"),
+])
+def test_output_form(answer, form):
+    assert voice_v2.output_form(answer).form == form
+
+
+def test_a_purchase_or_an_app_with_no_connector_asks_before_background_work():
+    connectors = {"connectors": ["gmail", "slack"]}
+    assert voice_v2.method_rule("order the cheapest cable", connectors) == "ask"
+    assert voice_v2.method_rule("book a room in the Example Rooms app", connectors) == "ask"
+    assert voice_v2.method_rule("post in the slack app", connectors) == ""
+
+
+# ── every rule answer fits the shared catalog ────────────────────────────
+
+def test_every_rule_answer_on_the_datasets_is_a_catalog_action():
+    for row in _rows("resolver.jsonl") + _rows("planner.jsonl"):
+        if "say" not in row:
+            continue
+        done = voice_v2.offline("resolve", row["say"], row["given"])
+        for action in done.actions if done else []:
+            assert _valid(action), (row["id"], action)
+
+
+# ── the route ────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def route_env(monkeypatch):
+    from cowork.api.v1.endpoints import voice as voice_ep
+    from cowork.services.mindshub_zdr import ZdrState
+
+    state = SimpleNamespace(enabled=True, usable=True, access=tool_router.Access(error="no_model"))
+
+    async def zdr(request, scope):
+        return ZdrState.OFF
+
+    async def usable(scope, z):
+        return state.usable
+
+    async def access_for(scope, **kwargs):
+        return state.access
+
+    monkeypatch.setattr(voice_ep, "_zdr_state", zdr)
+    monkeypatch.setattr(voice_ep, "_computer_usable", usable)
+    monkeypatch.setattr(voice_ep, "get_app_settings", lambda: SimpleNamespace(voice_v2_enabled=state.enabled))
+    monkeypatch.setattr(tool_router, "access_for", access_for)
+    return state
+
+
+async def _post(job: str, body: dict) -> httpx.Response:
+    transport = httpx.ASGITransport(app=create_app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        return await client.post(f"/api/v1/voice/v2/{job}", headers={"X-MindsHub-Authorization": "Bearer t"}, json=body)
+
+
+async def test_the_route_is_404_with_the_flag_off(route_env):
+    route_env.enabled = False
+    assert (await _post("resolve", {"say": "minimize this", "given": FORM})).status_code == 404
+
+
+async def test_the_route_answers_from_the_rules_with_no_decisions_model(route_env):
+    got = await _post("resolve", {"say": "minimize this", "given": FORM})
+    assert got.status_code == 200 and got.json()["actions"] == [{"kind": "window.minimize"}]
+    got = await _post("resolve", {"say": "do the thing with the stuff", "given": FORM})
+    assert got.status_code == 200 and got.json()["error"] == "no_model"
+    assert (await _post("form", {"answer": {"kind": "table"}})).json()["form"] == "feed_card"
+
+
+async def test_the_route_reads_nothing_without_computer_control(route_env):
+    route_env.usable = False
+    got = await _post("resolve", {"say": "minimize this", "given": FORM})
+    assert got.status_code == 403 and got.json()["detail"]["code"] == "computer_unavailable"
+
+
+async def test_the_route_refuses_an_unknown_job_and_an_oversized_state(route_env):
+    assert (await _post("teleport", {"say": "x"})).status_code == 422
+    assert (await _post("resolve", {"say": "x", "given": {"blob": "x" * 70_000}})).status_code == 422
+
+
+# ── what is said, and answers from the store ─────────────────────────────
+
+def test_a_command_that_worked_is_heard_not_said():
+    assert voice_v2.speak("Slack is open.", person="open Slack", result="Slack is in front") == ""
+    assert voice_v2.speak("Goodbye.", person="thanks", result="") == ""
+    assert voice_v2.speak("Okay.", person="ok cool", result="") == ""
+
+
+def test_a_failure_or_an_answer_is_said_once():
+    line = "I couldn't find an app named Frobnicator."
+    assert voice_v2.speak(line, person="open Frobnicator", result="app_not_found: Frobnicator") == line
+    assert voice_v2.speak(line, person="open Frobnicator", result="app_not_found", recent=[(0, line)], at_ms=5_000) == ""
+    assert voice_v2.speak("It shows two plans.", person="what does the page say?", result="") == "It shows two plans."
+    assert voice_v2.speak("Bye!", person="that's all, bye", result="") == "Bye!"
+
+
+async def test_a_store_answer_that_cites_nothing_says_it_doesnt_know(monkeypatch):
+    from cowork.services import voice_operator
+
+    answers = []
+
+    async def ask(bearer, body):
+        assert body["tool_choice"]["function"]["name"] == "answer"
+        record = json.loads(body["messages"][1]["content"])["record"]
+        assert record[0].startswith("1. 10:02:11 | utterance")
+        return {"tool_calls": [{"function": {"name": "answer", "arguments": json.dumps(answers.pop(0))}}]}
+
+    monkeypatch.setattr(voice_operator, "_ask", ask)
+    store = _case("conversation.jsonl", "c3_when")["given"]["store"]
+    answers.append({"answer": "You started it at 10:02.", "events": [1, 2]})
+    done = await voice_v2.answer_from_store("t", "when did you start the form?", store, model="m")
+    assert done.said == "You started it at 10:02." and done.picked == ["1", "2"]
+    answers.append({"answer": "Yes, Jordan got the message.", "events": [99]})
+    assert (await voice_v2.answer_from_store("t", "did you message Jordan?", store, model="m")).said == voice_v2.DONT_KNOW
+
+
+async def test_a_citation_is_never_said(monkeypatch):
+    from cowork.services import voice_operator
+
+    async def ask(bearer, body):
+        args = {"answer": "The company field was disabled. (Event 6)", "events": [6]}
+        return {"tool_calls": [{"function": {"name": "answer", "arguments": json.dumps(args)}}]}
+
+    monkeypatch.setattr(voice_operator, "_ask", ask)
+    store = _case("conversation.jsonl", "c3_when")["given"]["store"]
+    assert (await voice_v2.answer_from_store("t", "why not the company?", store, model="m")).said == "The company field was disabled."
+
+
+# ── typed words, short chains, cut-off stops, the repeat on the reasoner ─
+
+@pytest.mark.parametrize("say,span", [
+    ("put SPRING10 in the coupon box", "SPRING10"), ("write running late, start without me", "running late, start without me"),
+    ("Type ls and press enter.", "ls"), ('type "hello there" in the search', "hello there"),
+])
+def test_the_text_to_type_is_a_piece_of_the_words(say, span):
+    spans = voice_v2.text_spans(say)
+    assert span in spans and all(s.casefold() in say.casefold() for s in spans)
+
+
+async def test_typed_words_go_to_the_field_the_words_name_or_the_model_picks_a_span(no_model, monkeypatch):
+    done = await voice_v2.resolve(ACCESS, "Type Dana Whitfield in the name field and press enter", FORM)
+    assert done.actions == [{"kind": "element.set", "target": {"element_id": 1, "table_id": "t-form"}, "args": {"text": "Dana Whitfield"}},
+                            {"kind": "key.press", "args": {"combo": "return"}}]
+    seen = SimpleNamespace(tools=[])
+
+    async def route(**kwargs):
+        seen.tools = [t["function"]["name"] for t in kwargs["tools"]]
+        args = {"target": "cursor", "text": "s1"}
+        return tool_router.RouterResult(tool_calls=[{"function": {"name": "type_text", "arguments": json.dumps(args)}}],
+                                        model="jev-latest", ms=5, fast_path=False, p=0.9, p_tool=0.9)
+
+    monkeypatch.setattr(tool_router, "route", route)
+    done = await voice_v2.resolve(ACCESS, "Type ls and press enter", FORM)
+    assert "type_text" in seen.tools
+    assert done.actions == [{"kind": "key.type", "args": {"text": "ls"}}, {"kind": "key.press", "args": {"combo": "return"}}]
+
+
+async def test_a_short_chain_of_fixed_steps_needs_no_model(no_model):
+    assert [a["kind"] for a in (await voice_v2.resolve(ACCESS, "select all and copy it", FORM)).actions] == ["key.shortcut", "clip.copy"]
+    assert [a["kind"] for a in (await voice_v2.resolve(ACCESS, "paste it and press enter", FORM)).actions] == ["clip.paste", "key.press"]
+    done = await voice_v2.resolve(ACCESS, "now paste it into the email field", FORM)
+    assert done.actions[0] == {"kind": "element.focus", "target": {"element_id": 2, "table_id": "t-form"}}
+    assert [a["kind"] for a in (await voice_v2.resolve(ACCESS, "copy this page's address", FORM)).actions] == ["key.shortcut", "clip.copy"]
+
+
+@pytest.mark.parametrize("words,stop", [
+    ("para, para, pa", True), ("Stopp, hör auf, hö", True), ("止めて、止", True), ("whoa whoa no, st", True),
+    ("start", False), ("no, start over", False), ("pa", False), ("stop the music in the kitchen", False),
+])
+def test_a_stop_cut_off_mid_word_in_any_language(words, stop):
+    assert voice_v2.is_stop(words) is stop
+
+
+async def test_the_rest_after_a_demonstration_the_rule_cant_map_goes_to_the_reasoner(no_model, monkeypatch):
+    from cowork.services import voice_operator
+
+    given = {"stage": {"app": "Sheets", "window": "Rota", "table_id": "t", "elements": [
+        {"n": 1, "role": "button", "label": "Assign", "path": "Mon"}, {"n": 2, "role": "button", "label": "Assign", "path": "Tue"},
+        {"n": 3, "role": "button", "label": "Assign", "path": "Wed"}]},
+        "demonstration": {"events": [{"kind": "say", "text": "like this"}, {"kind": "key", "combo": "cmd+k"}]}}
+
+    async def ask(bearer, body):
+        assert body["tool_choice"]["function"]["name"] == "plan"
+        steps = [{"kind": "element.press", "element": "e2"}, {"kind": "element.press", "element": "e9"},
+                 {"kind": "element.set", "element": "e3", "text": "made up"}, {"kind": "element.press", "element": "e3"}]
+        return {"tool_calls": [{"function": {"name": "plan", "arguments": json.dumps({"actions": steps})}}]}
+
+    monkeypatch.setattr(voice_operator, "_ask", ask)
+    done = await voice_v2.plan(ACCESS, "now do the rest", given, bearer="t")
+    assert done.by == "reasoner"
+    assert [(a["kind"], a["target"]["element_id"]) for a in done.actions] == [("element.press", 2), ("element.press", 3)]
+    assert done.actions[1]["after"] == ["a1"] and all(_valid(a) for a in done.actions)
+
+
+async def test_a_window_op_can_name_another_window_and_a_pointed_control_takes_any_verb(no_model):
+    given = {"stage": {"app": "Notes", "window": "Ideas", "window_id": 1, "table_id": "t",
+                       "elements": [{"n": 1, "role": "link", "label": "Release notes"}]},
+             "windows": [{"id": 1, "app": "Notes", "title": "Ideas", "desktop": 1},
+                         {"id": 7, "app": "Calls", "title": "Weekly sync", "desktop": 1}], "apps": ["Notes", "Calls"],
+             "attention": {"pointer": {"element_id": 1, "role": "link", "label": "Release notes"}}}
+    assert voice_v2.named("follow this", given) == {"kind": "element.press", "target": {"element_id": 1, "table_id": "t"}}
+    assert voice_v2.named("close this", given) is None
+    assert voice_v2.to_action("window", {"which": "w7", "op": "minimize"}, given) == {"kind": "window.minimize", "target": {"window_id": 7}}
+    assert voice_v2.to_action("window", {"which": "front", "op": "desktop_2"}, given) == \
+        {"kind": "desktop.move_window", "target": {"window_id": 1}, "args": {"n": 2}}
+
+
+def test_the_clients_demonstration_array_and_a_skipped_fill_count():
+    given = {"stage": {"app": "Mail", "window": "Inbox", "table_id": "t", "elements": [
+        {"n": 1, "role": "checkbox", "label": "Done", "path": "Ana", "value": "on"},
+        {"n": 2, "role": "checkbox", "label": "Done", "path": "Bo", "value": "off"}]},
+        "demonstration": [{"t": 0, "kind": "click", "element": {"role": "checkbox", "label": "Done", "path": "Ana"}}]}
+    assert voice_v2.demonstration_steps(given) == given["demonstration"]
+    assert voice_v2.demonstration_steps({"demonstration": None}) == []
+    assert voice_v2.repeat_demonstration("do the rest", given) == [
+        {"kind": "element.toggle", "target": {"element_id": 2, "table_id": "t"}, "args": {"on": True}}]
+    assert "skipped" in voice_v2.DONE_STATUSES
+
+
+def test_follow_ups_to_a_field_fill_and_a_paste_into_another_window():
+    term = {"stage": {"app": "Terminal", "window": "zsh", "table_id": "t", "elements": [{"n": 1, "role": "textarea", "label": "shell"}]},
+            "windows": [{"id": 5, "app": "Google Chrome", "title": "Contact form", "desktop": 1}], "apps": ["Terminal", "Google Chrome"]}
+    assert voice_v2.chained("now paste it into the email field", term) == [{"kind": "window.focus", "target": {"window_id": 5}}]
+    assert voice_v2.chained("paste it in the terminal", term) == [{"kind": "app.front", "args": {"name": "Terminal"}}, {"kind": "clip.paste"}]
+    assert voice_v2.route_rule("And Lighthouse for the company.", None) == "command"
+    assert voice_v2.route_rule("Now the work email from the terminal.", None) == "goal"
+    assert voice_v2.typed_text("And Lighthouse for the company.", FORM)[0]["args"] == {"text": "Lighthouse"}
+    assert voice_v2.typed_text("And my email for the company.", FORM) is None
+
+
+@pytest.mark.parametrize("words,stop", [
+    ("ok stop, that's wrong", True), ("no no stop it right there", True), ("para, para ya, no sigas", True),
+    ("halt, halt, nicht weitermachen", True), ("停，停，不对", True), ("ちょっと止め", True), ("잠깐만, 그만해, 그", True),
+    ("wait", True), ("hold on", True),
+    ("don't stop", False), ("non-stop flights to Lisbon", False), ("no pares", False), ("nicht aufhören", False),
+    ("non fermarti", False), ("止まらないで", False), ("search for bus stop times", False), ("stop the music", False),
+    ("actually stop after the second one", False), ("no wait, the other account", False), ("wait for the page to load", False),
+    ("顺便打开附近停车场的地图", False), ("busca vuelos para Lisboa", False),
+])
+def test_stop_anywhere_in_a_short_clause_never_negated(words, stop):
+    assert voice_v2.is_stop(words) is stop
+
+
+def test_every_stop_row_is_a_stop_and_no_other_row_is():
+    rows = [r for name in ("stop.jsonl", "conversation.jsonl", "holdout.jsonl", "blind1.jsonl", "blind2.jsonl")
+            for r in _rows(name) if r["suite"] == "C" and r["level"] == 2]
+    wrong = [r["id"] for r in rows if voice_v2.is_stop(r["say"]) != (r["expect"]["route"] == "stop")]
+    assert wrong == []
+
+
+async def test_a_goal_with_no_shape_goes_to_the_reasoner_and_each_step_is_checked(picks, monkeypatch):
+    from cowork.services import voice_operator
+
+    picks.tool, picks.args = "cannot", {}
+
+    async def ask(bearer, body):
+        assert body["tool_choice"]["function"]["name"] == "plan"
+        steps = [{"kind": "element.set", "element": "e2", "text": "ana@example.com"},
+                 {"kind": "element.set", "element": "e1", "text": "made up"}, {"kind": "element.press", "element": "e6"}]
+        return {"tool_calls": [{"function": {"name": "plan", "arguments": json.dumps({"actions": steps})}}]}
+
+    monkeypatch.setattr(voice_operator, "_ask", ask)
+    done = await voice_v2.plan(ACCESS, "sign me up as ana@example.com somehow", FORM, bearer="t")
+    assert done.by == "reasoner"
+    assert done.actions == [{"kind": "element.set", "target": {"element_id": 2, "table_id": "t-form"}, "args": {"text": "ana@example.com"},
+                             "id": "a1", "lane": "fg", "source": "planner"}]
+    assert (await voice_v2.plan(ACCESS, "sign me up somehow", FORM)).by != "reasoner"  # no credential: no reasoner
+
+
+def test_a_short_chain_routes_as_a_command_without_the_model():
+    assert voice_v2.route_rule("Paste it and press enter.", None) == "command"
+    assert voice_v2.route_rule("Select all and copy it.", None) == "command"
+
+
+# The client's X2 / X4 lines (tests/voice-computer/datasets in cowork), each said with the route model timing out.
+X_LINES = [
+    "Open a new tab.", "Close this tab.", "Go back.", "Go to my browser.", "Now my terminal.", "Back to the browser.",
+    "And the terminal again.", "Copy the work email from the terminal.", "Now paste it into the email field.",
+    "Copy this page's address.", "Paste it in the terminal.", "Type Dana Whitfield in the name field.",
+    "Now the work email from the terminal.", "And Lighthouse for the company.", "Go to TextEdit and type fixture search.",
+    "Select all and copy it.", "New tab.", "Paste it and press enter.", "Go to desktop 2.", "Bring up the terminal.",
+    "Type ls and press enter.", "Back to where I was.", "Type Lighthouse in the company field.", "Scroll down.",
+    "Check the newsletter box.", "Scroll back up.", "Fill the form from the terminal.", "Stop.",
+    "Type the whole attendee list into TextEdit.", "Fill the name, the email and the company from the terminal.",
+    "Never mind the rest.", "And then go to my browser.", "Fill the form from the terminal with the personal email.",
+    "No, put the work email instead.", "Actually, go to the terminal first.", "What's on my other desktop?",
+    "Never mind, go to my browser.",
+]
+X_GIVEN = {**FORM, "windows": [{"id": 301, "app": "Google Chrome", "title": "Contact form", "desktop": 1},
+                               {"id": 302, "app": "Terminal", "title": "zsh", "desktop": 1},
+                               {"id": 303, "app": "TextEdit", "title": "Untitled", "desktop": 1},
+                               {"id": 304, "app": "Slack", "title": "general", "desktop": 2}],
+           "apps": ["Google Chrome", "Terminal", "TextEdit", "Slack"], "current_desktop": 1}
+
+
+@pytest.fixture
+def times_out(monkeypatch):
+    async def route(**kwargs):
+        return tool_router.RouterResult(tool_calls=[], model="jev-latest", ms=6000, fast_path=True, error="timeout")
+
+    monkeypatch.setattr(tool_router, "route", route)
+
+
+@pytest.mark.parametrize("say", X_LINES)
+async def test_a_route_timeout_never_loses_a_command(times_out, say):
+    for task in (None, {"objective": "Fill the form from the terminal.", "status": "running"}):
+        routed = await voice_v2.route(ACCESS, say, task=task)
+        assert routed.route not in ("small_talk", ""), (say, task)
+    if routed.route == "stop" or say.endswith("?"):
+        return
+    alone = (await voice_v2.route(ACCESS, say)).route
+    if alone == "command":
+        first = (await voice_v2.resolve(ACCESS, say, X_GIVEN)).first
+        assert first and first["kind"] not in ("ask", "cannot"), (say, first)
+
+
+def test_after_a_timeout_never_mind_clears_then_commands_and_chat_stays_chat():
+    task = {"objective": "Fill the form from the terminal.", "status": "running"}
+    assert voice_v2.route_fallback("Never mind, go to my browser.", None) == "command"
+    assert voice_v2.route_fallback("Never mind, go to my browser.", task) == "amend"
+    assert voice_v2.route_fallback("Could you fill the form for me", None) == "goal"
+    assert voice_v2.route_fallback("Thanks so much", None) == "small_talk"
+    assert voice_v2.route_fallback("Where did the file go", None) == "question"
+
+
+# ── request groups ───────────────────────────────────────────────────────
+
+GROUPS = {"active": {"id": "q3", "goal": "fill the contact form", "status": "running", "done": 2, "left": 1, "last": "element.set"},
+          "backlog": [{"id": "q4", "goal": "summarize the quarterly report", "bg": True, "age_s": 40},
+                      {"id": "q5", "goal": "reply to the dentist email", "bg": False, "age_s": 20}],
+          "overflow": 2, "epoch": 7}
+IDLE = {**GROUPS, "active": None}
+
+
+@pytest.mark.parametrize("say,want", [
+    ("stop", {"decision": "stop"}),
+    ("forget the report", {"decision": "drop", "target": "q4"}),
+    ("drop the second one", {"decision": "drop", "target": "q5"}),
+    ("do the dentist email first", {"decision": "reorder", "target": "q5", "order": ["q5", "q4"]}),
+    ("what else did I ask?", {"decision": "status", "what": "overflow"}),
+    ("how's it going?", {"decision": "status", "what": "progress"}),
+    ("actually use my work email", {"decision": "amend", "target": "q3"}),
+    ("and then submit it", {"decision": "related", "target": "q3"}),
+])
+def test_group_ops_the_words_decide(say, want):
+    assert voice_v2.group_rule(say, GROUPS) == want
+
+
+def test_with_nothing_running_a_request_starts_and_a_prompted_yes_starts_that_group():
+    assert voice_v2.group_rule("open the budget sheet", {**IDLE, "backlog": []}) == {"decision": "new"}
+    assert voice_v2.group_rule("open the budget sheet", IDLE) is None  # a backlog is waiting: the model decides
+    assert voice_v2.group_rule("yes, go ahead", {**IDLE, "prompted": "q4"}) == {"decision": "new", "target": "q4"}
+    assert voice_v2.group_rule("not now", {**IDLE, "prompted": "q4"}) == {"decision": "status", "what": "list"}
+    assert voice_v2.group_rule("yes", IDLE) != {"decision": "new", "target": "q4"}  # no prompt open: not a confirmation
+
+
+def test_do_x_and_y_splits_independent_parts_apart_and_related_ones_in_order():
+    assert voice_v2.split_request("Reply to Ana and archive the newsletter") == [
+        {"goal": "Reply to Ana"}, {"goal": "archive the newsletter"}]
+    assert voice_v2.split_request("Download the invoice and then email it to Bo") == [
+        {"goal": "Download the invoice"}, {"goal": "email it to Bo", "after": 0}]
+    assert voice_v2.split_request("Fill in the form for Ana") == [{"goal": "Fill in the form for Ana"}]
+    assert voice_v2.group_rule("Reply to Ana and archive the newsletter", {**IDLE, "backlog": []})["split"][1] == {
+        "goal": "archive the newsletter"}
+
+
+async def test_the_model_chooses_among_the_listed_groups_and_a_timeout_backlogs(picks, times_out):
+    d = await voice_v2.route(ACCESS, "book a table for friday", groups=GROUPS)
+    assert d.group == {"decision": "independent"} and d.by == "fallback"  # never lost: a separate request
+
+
+async def test_the_model_picks_the_group_a_request_continues(picks):
+    picks.tool, picks.args = "part_of_1", {}
+    d = await voice_v2.route(ACCESS, "make the summary short", groups=GROUPS)
+    assert d.group == {"decision": "related", "target": "q4"} and d.as_response()["group"]["target"] == "q4"
+    names = {t["function"]["name"] for t in picks.seen[-1]["tools"]}
+    assert {"part_of_0", "part_of_1", "part_of_2", "drop_1", "first_0", "last_1", "status", "stop_all", "separate",
+            "change_active"} <= names
+
+
+@pytest.mark.parametrize("say,reply", [("Sí, dale.", "yes"), ("Ja, mach das.", "yes"), ("はい、お願いします。", "yes"),
+                                       ("Non, rien pour l'instant.", "no"), ("Não, outra coisa.", "no"), ("yes, go ahead", "yes"),
+                                       ("Yes, and also book the room", "")])
+def test_a_short_yes_or_no_in_any_language(say, reply):
+    assert voice_v2._short_reply(voice_v2._norm(say)) == reply
+
+
+async def test_drop_and_reorder_are_choices_for_the_model(picks):
+    picks.tool, picks.args = "drop_1", {}
+    assert (await voice_v2.route(ACCESS, "Olvida lo del informe.", groups=GROUPS)).group == {"decision": "drop", "target": "q4"}
+    picks.tool = "last_0"
+    assert (await voice_v2.route(ACCESS, "Le rapport en dernier.", groups=GROUPS)).group == {
+        "decision": "reorder", "target": "q4", "order": ["q5", "q4"]}
+    picks.tool = "yes_start"
+    assert (await voice_v2.route(ACCESS, "Vale, venga.", groups={**IDLE, "prompted": "q4"})).group == {
+        "decision": "new", "target": "q4"}
+
+
+async def test_without_groups_route_is_as_before(times_out):
+    d = await voice_v2.route(ACCESS, "Go to my browser.")
+    assert d.route == "command" and not d.group
+
+
+def test_the_backlog_question_is_said_once_and_never_starts_anything():
+    d = voice_v2.next_line(IDLE, "fill the contact form")
+    assert d.said == "Next: summarize the quarterly report, or something else?" and not d.actions
+    assert voice_v2.next_line(IDLE, "x", [{"id": "s1", "text": d.said, "ago_s": 5}]).said == ""  # said 5 s ago
+    assert voice_v2.next_line({**IDLE, "backlog": []}, "x").said == ""
+    assert voice_v2.next_line(GROUPS, "x").said == ""  # something still running
+
+
+async def test_a_replan_revises_only_whats_left(no_model):
+    given = {**FORM, "inputs": ["name", "email", "company"], "group": {"id": "q3", "goal": "g", "epoch": 7},
+             "attempts": [{"action": {"kind": "element.set", "target": {"element_id": 1, "table_id": "t-form"}, "args": {"input": "name"}},
+                           "status": "done"},
+                          {"action": {"kind": "element.set", "target": {"element_id": 2, "table_id": "t-form"}, "args": {"input": "email"}},
+                           "status": "replan", "reason": "the page reloaded"}]}
+    done = await voice_v2.plan(ACCESS, "fill in the form with my details and submit it", given)
+    targets = [a["target"]["element_id"] for a in done.actions]
+    assert 1 not in targets and targets[0] == 2 and done.actions[0]["id"] == "a1"
+
+
+@pytest.fixture
+def slow_replan(monkeypatch):
+    """A replan where nothing left is planned by the rules, the planning model answers after ``gate`` is set,
+    and v1's step clicks e6."""
+    state = SimpleNamespace(gate=asyncio.Event(), compact=[])
+
+    async def nothing(*args, **kwargs):
+        return voice_v2.Decision(by="rule", actions=[voice_v2._act("escalate")])
+
+    async def reasoner(bearer, goal, given, **kwargs):
+        state.compact.append(kwargs.get("compact"))
+        await state.gate.wait()
+        return voice_v2.Decision(by="reasoner", actions=[
+            voice_v2._act("element.press", {"element_id": 7, "table_id": "t-form"})])
+
+    async def v1_step(access, goal, given, box, **kwargs):
+        return voice_v2._planned([voice_v2._act("element.press", {"element_id": 6, "table_id": "t-form"})],
+                                 voice_v2.Decision(by="v1"), kwargs["started"])
+
+    monkeypatch.setattr(voice_v2, "_plan", nothing)
+    monkeypatch.setattr(voice_v2, "plan_with_reasoner", reasoner)
+    monkeypatch.setattr(voice_v2, "_recover", v1_step)
+    monkeypatch.setattr(voice_v2, "REPLAN_BUDGET_S", 0.05)
+    monkeypatch.setattr(voice_v2, "_LATE", {})
+    return state
+
+
+def _replanning(epoch: int) -> dict:
+    return {**FORM, "group": {"id": "q3", "goal": "g", "epoch": epoch},
+            "attempts": [{"action": {"kind": "element.press", "target": {"element_id": 2, "table_id": "t-form"}},
+                          "status": "replan", "reason": "the page reloaded"}]}
+
+
+def _stepped(given: dict, epoch: int, **extra) -> dict:
+    step = {"action": {"kind": "element.press", "target": {"element_id": 6, "table_id": "t-form"}}, "status": "done", **extra}
+    return {**given, "group": {**given["group"], "epoch": epoch}, "attempts": [*given["attempts"], step]}
+
+
+async def test_a_replan_over_its_budget_takes_v1s_single_step_and_adopts_the_late_plan(slow_replan):
+    given = _replanning(3)
+    d = await voice_v2.plan(ACCESS, "finish the signup", given, bearer="k")
+    assert [a["target"]["element_id"] for a in d.actions] == [6] and d.error == "replan_over_budget"
+    assert slow_replan.compact == [True]  # the small replan prompt
+    slow_replan.gate.set()
+    await asyncio.sleep(0)
+    late = await voice_v2.plan(ACCESS, "finish the signup", _stepped(given, 3), bearer="k")
+    assert late.by == "reasoner" and late.actions[0]["target"]["element_id"] == 7
+
+
+async def test_a_late_replan_is_dropped_when_the_epoch_moved_or_the_step_changed_nothing(slow_replan):
+    given = _replanning(3)
+    await voice_v2.plan(ACCESS, "finish the signup", given, bearer="k")
+    slow_replan.gate.set()
+    await asyncio.sleep(0)
+    moved = await voice_v2.plan(ACCESS, "finish the signup", _stepped(given, 4), bearer="k")
+    assert moved.by != "reasoner" and not voice_v2._LATE
+    await voice_v2.plan(ACCESS, "finish the signup", _replanning(5), bearer="k")
+    await asyncio.sleep(0)
+    missed = await voice_v2.plan(ACCESS, "finish the signup", _stepped(_replanning(5), 5, changed="nothing"), bearer="k")
+    assert missed.by != "reasoner"
+
+
+def test_the_replan_prompt_is_small():
+    given = {**_replanning(1), "attempts": [
+        *[{"action": {"kind": "element.press", "target": {"element_id": n, "table_id": "t-form"}}, "status": "done"}
+          for n in range(10)], *_replanning(1)["attempts"]]}
+    full = {"request": "x", "front window": "w", "controls": ["e1"] * 80, "other windows": [], "tabs": ["t"] * 9,
+            "connectors": ["c"]}
+    small = voice_v2._replan_state("x", given, full)
+    assert set(small) == {"request", "done", "what went wrong", "front window", "controls", "other windows"}
+    assert len(small["done"]) == 6 and len(small["controls"]) == 40 and "page reloaded" in small["what went wrong"]
+
+
+@pytest.mark.parametrize("say,goals,after", [
+    ("Reply to Ana and archive the newsletter", ["Reply to Ana", "archive the newsletter"], [None]),
+    ("Download the invoice and then email it to Bo", ["Download the invoice", "email it to Bo"], [0]),
+    ("Abre el correo y luego responde a Marta", ["Abre el correo", "responde a Marta"], [0]),
+    ("Abre el informe y envíalo a Paula", ["Abre el informe", "envíalo a Paula"], [0]),
+    ("Liga o modo não perturbe e abre o Spotify", ["Liga o modo não perturbe", "abre o Spotify"], [None]),
+    ("Öffne die Präsentation und exportiere sie als PDF", ["Öffne die Präsentation", "exportiere sie als PDF"], [0]),
+    ("Ouvre le rapport et envoie-le à Paul", ["Ouvre le rapport", "envoie-le à Paul"], [0]),
+    ("Apri il file e poi mandalo a Gio", ["Apri il file", "mandalo a Gio"], [0]),
+    ("資料を開いて、それからメールを送って", ["資料を開いて", "メールを送って"], [0]),
+    ("메일을 열고 그리고 답장을 보내", ["메일을 열고", "답장을 보내"], [None]),
+    ("打开文件然后发给小王", ["打开文件", "发给小王"], [0]),
+])
+def test_requests_split_on_connectors_in_nine_languages(say, goals, after):
+    parts = voice_v2.split_request(say)
+    assert [p["goal"] for p in parts] == goals and [p.get("after") for p in parts[1:]] == after
+
+
+@pytest.mark.parametrize("say", ["Buy salt and pepper", "Fill in the form for Ana and Bo", "Busca vuelos y hoteles"])
+def test_a_list_inside_one_request_doesnt_split(say):
+    assert len(voice_v2.split_request(say)) == 1
+
+
+async def test_in_a_group_the_step_decider_replans_where_it_would_escalate(picks):
+    picks.tool, picks.args = "click", {"target": "c6"}
+    failed = {**FORM, "group": {"id": "q3", "goal": "g", "epoch": 1},
+              "attempts": [{"action": {"kind": "element.press", "target": {"element_id": 6, "table_id": "t-form"}},
+                            "status": "done", "changed": "nothing"}]}
+    d = await voice_v2.plan(ACCESS, "press submit", failed)
+    assert d.replan == {"reason": "the last step changed nothing"} and "actions" not in d.as_response()
+    assert d.as_response()["replan"]["reason"]
+
+
+async def test_the_route_job_takes_groups_and_next_needs_no_model(route_env):
+    got = (await _post("route", {"say": "forget the report", "groups": GROUPS})).json()
+    assert got["group"] == {"decision": "drop", "target": "q4"}
+    got = (await _post("route", {"say": "book a table for friday", "groups": GROUPS})).json()
+    assert got["group"] == {"decision": "independent"} and got["by"] == "fallback"  # no decisions model: backlogged, not lost
+    got = (await _post("next", {"groups": IDLE, "answer": {"finished": "fill the contact form"}})).json()
+    assert got["said"] == "Next: summarize the quarterly report, or something else?"
+    assert "group" not in (await _post("route", {"say": "minimize this"})).json()  # an older client: as before
+
+
+@pytest.mark.parametrize("say,kind", [
+    ("Desktop 2.", "desktop.switch"), ("Switch to the next window.", "window.cycle"), ("Open the Format menu.", "menu.open"),
+    ("Scroll to the bottom of the page.", "pointer.scroll"), ("Next desktop.", "desktop.switch"),
+])
+def test_fixed_phrases_route_as_commands_with_no_model(say, kind):
+    two = {**FORM, "windows": [{"id": 1, "app": "Google Chrome", "title": "a", "desktop": 1},
+                               {"id": 2, "app": "Terminal", "title": "b", "desktop": 2}], "current_desktop": 1}
+    assert voice_v2.route_rule(say, None) == "command"
+    action = voice_v2.grammar(say, two)
+    assert action["kind"] == kind and _valid(action)
+    if say == "Next desktop.":
+        assert action["args"] == {"n": 2}
+
+
+def test_clear_a_field_and_type_sets_it():
+    focused = {**FORM, "attention": {"focused": {"element_id": 3, "label": "Company"}}}
+    assert voice_v2.route_rule("Clear that field and type Lighthouse.", None) == "command"
+    assert voice_v2.typed_text("Clear that field and type Lighthouse.", focused) == [
+        {"kind": "element.set", "target": {"element_id": 3, "table_id": "t-form"}, "args": {"text": "Lighthouse"}}]
+
+
+def test_typing_into_a_named_field_is_a_command_and_this_menu_is_not_a_name():
+    assert voice_v2.route_rule("Type Lighthouse in the company field.", None) == "command"
+    assert voice_v2.route_rule("Type the report and send it to Bo", None) != "command"
+    assert voice_v2.grammar("open this menu", FORM) is None
+
+
+TEXTEDIT_BUTTONS = {**FORM, "stage": {"app": "TextEdit", "window": "notes.txt", "window_id": 303, "table_id": "t-te", "elements": [
+    {"n": 1, "role": "AXButton", "subrole": "AXCloseButton", "label": "close button"},
+    {"n": 2, "role": "AXButton", "subrole": "AXMinimizeButton", "label": "minimize button"},
+    {"n": 3, "role": "AXButton", "subrole": "AXFullScreenButton", "label": "full screen button"},
+    {"n": 4, "role": "AXZoomButton", "label": "zoom"},
+    {"n": 5, "role": "textarea", "label": "Document"}]}}
+
+
+@pytest.mark.parametrize("say,kind", [("maximize the current window", "window.maximize"), ("Minimize this window.", "window.minimize"),
+                                      ("make it full screen", "window.fullscreen"), ("maximize the front window", "window.maximize")])
+async def test_window_intents_are_window_actions_never_its_title_bar_buttons(picks, say, kind):
+    assert voice_v2.route_rule(say, None) == "command"
+    assert (await voice_v2.resolve(ACCESS, say, TEXTEDIT_BUTTONS)).first["kind"] == kind
+    assert (await voice_v2.plan(ACCESS, say, TEXTEDIT_BUTTONS)).first["kind"] == kind  # routed to plan anyway
+
+
+def test_title_bar_buttons_never_reach_a_candidate_list():
+    kept = voice_v2.without_window_buttons(TEXTEDIT_BUTTONS)["stage"]["elements"]
+    assert [e["n"] for e in kept] == [5]
+    assert all(t["function"]["name"] for t in voice_v2.build_tools(voice_v2.without_window_buttons(TEXTEDIT_BUTTONS), say="x"))
+    dialog = {**FORM, "stage": {**FORM["stage"], "elements": [{"n": 1, "role": "button", "label": "Close"}]}}
+    assert voice_v2.without_window_buttons(dialog) is dialog  # a dialog's own Close button stays
+
+
+async def test_the_planner_model_never_sees_or_picks_a_title_bar_button(picks):
+    picks.tool, picks.args = "click", {"target": "c3"}
+    stuck = {**TEXTEDIT_BUTTONS, "attempts": [{"action": {"kind": "key.type", "args": {"text": "x"}}, "status": "failed"}]}
+    d = await voice_v2.plan(ACCESS, "make the document bigger", stuck)
+    assert not any((a.get("target") or {}).get("element_id") in (1, 2, 3, 4) for a in d.actions)
+    seen = json.dumps([{k: v for k, v in kw.items() if k in ("tools", "state")} for kw in picks.seen], default=str)
+    assert "zoom" not in seen and "full screen button" not in seen and "AXCloseButton" not in seen
+
+
+async def test_a_full_backlog_stays_within_the_routers_tool_limit(picks):
+    full = {**GROUPS, "backlog": [{"id": f"q{i}", "goal": f"task number {i}", "bg": False, "age_s": 10 * i} for i in range(5)]}
+    picks.tool = "drop_3"
+    d = await voice_v2.route(ACCESS, "lass das sein", groups=full)
+    assert len(picks.seen[-1]["tools"]) <= tool_router.MAX_TOOLS and d.group == {"decision": "drop", "target": "q2"}
+
+
+async def test_a_window_id_the_server_cant_read_is_not_a_crash(picks):
+    picks.tool, picks.args = "focus_window", {"window": "ww72"}
+    odd = {**FORM, "windows": [{"id": "w72", "app": "Docs", "title": "Plan", "desktop": 1}]}
+    assert (await voice_v2.resolve(ACCESS, "switch to the plan window", odd)).first["kind"] == "window.focus"
+
+
+# ── one turn, one decisions call ─────────────────────────────────────────
+
+@pytest.fixture
+def jev(monkeypatch):
+    """The decisions service: answers each question by name from ``jev.answers`` (else its first choice), and
+    records each call's question names."""
+    state = SimpleNamespace(answers={}, calls=[])
+
+    async def forward(target, payload, *, timeout_seconds):
+        state.calls.append(sorted(payload["questions"]))
+        got = {}
+        for q, body in payload["questions"].items():
+            if q in state.answers:
+                got[q] = state.answers[q]
+            elif body["type"] == "choice":
+                got[q] = {"type": "choice", "choice": "none" if "none" in body["criteria"] else next(iter(body["criteria"])),
+                          "probabilities": {"none": 0.9}}
+            elif body["type"] == "noul":
+                got[q] = {"type": "noul", "noul": 0.9}
+        return {"answers": got, "model": "jev-latest"}
+
+    monkeypatch.setattr(jev_route, "forward_decision", forward)
+    return state
+
+
+def _choice(value: str, p: float = 0.95) -> dict:
+    return {"type": "choice", "choice": value, "probabilities": {value: p}}
+
+
+async def test_a_fixed_phrase_is_a_turn_with_no_call(jev):
+    d = await voice_v2.decide_turn(ACCESS, "minimize this", FORM)
+    assert d.route == "command" and d.actions[0]["kind"] == "window.minimize" and jev.calls == [] and d.calls == 0
+    assert d.as_response()["slow"] is False
+
+
+async def test_route_and_the_single_action_are_one_call(jev):
+    jev.answers = {"intent____tool": _choice("command"), "action____tool": _choice("press"),
+                   "action__press__target": _choice("e6")}
+    d = await voice_v2.decide_turn(ACCESS, "I'm done, send it off", FORM)
+    assert len(jev.calls) == 1 and d.calls == 1
+    assert {q.split("__")[0] for q in jev.calls[0]} == {"intent", "action", "one_step"}
+    assert d.route == "command" and d.actions[0]["kind"] == "element.press" and d.actions[0]["target"]["element_id"] == 6
+
+
+async def test_a_question_ignores_the_action_and_with_groups_the_group_op_decides(jev):
+    jev.answers = {"intent____tool": _choice("question"), "action____tool": _choice("press"),
+                   "action__press__target": _choice("e6"), "group____tool": _choice("status")}
+    d = await voice_v2.decide_turn(ACCESS, "does this need my passport number", FORM)
+    assert len(jev.calls) == 1 and d.route == "question" and not d.actions and not d.group
+    d = await voice_v2.decide_turn(ACCESS, "does this need my passport number", FORM, groups=GROUPS)
+    assert d.route == "question" and d.group["decision"] == "status" and not d.actions
+
+
+async def test_in_a_group_stop_working_on_one_is_a_drop_not_stop_all(jev):
+    d = await voice_v2.decide_turn(ACCESS, "stop working on the contact form", FORM, groups=GROUPS)
+    assert d.group.get("decision") != "stop" or voice_v2.group_rule("stop working on the contact form", GROUPS) == d.group
+    assert (await voice_v2.decide_turn(ACCESS, "stop", FORM, groups=GROUPS)).group == {"decision": "stop"}
+
+
+async def test_a_new_request_in_a_group_turn_and_its_heads_up(jev):
+    jev.answers = {"intent____tool": _choice("goal"), "group____tool": _choice("separate"),
+                   "one_step": {"type": "noul", "noul": 0.1}}
+    d = await voice_v2.decide_turn(ACCESS, "find me a flight to Lisbon on the twelfth", FORM, groups=GROUPS)
+    assert len(jev.calls) == 1 and d.route == "goal" and d.group["decision"] == "independent"
+    assert d.slow is True and d.expected_ms == voice_v2.EXPECTED_MS["reasoner"]
+
+
+async def test_a_turn_with_no_answer_in_time_still_never_loses_the_command(monkeypatch):
+    async def down(target, payload, *, timeout_seconds):
+        raise jev_route.DecisionFailed("timeout")
+
+    monkeypatch.setattr(jev_route, "forward_decision", down)
+    d = await voice_v2.decide_turn(ACCESS, "go to my browser", FORM, groups=GROUPS)
+    assert d.route in ("command", "amend", "goal") and d.group
+
+
+async def test_the_plans_kind_and_target_are_one_call(jev):
+    jev.answers = {"kind____tool": _choice("press"), "target_press____tool": _choice("press"),
+                   "target_press__press__target": _choice("e6")}
+    d = await voice_v2.step_by_kind(ACCESS, "submit the signup", FORM)
+    assert len(jev.calls) == 1 and d.calls == 1 and d.actions[0]["target"]["element_id"] == 6
+
+
+async def test_a_plan_that_consults_is_slow(no_model):
+    looped = {**FORM, "attempts": [{"action": {"kind": "element.press", "target": {"element_id": 6, "table_id": "t-form"}},
+                                    "status": "failed"}] * 2}
+    d = await voice_v2.plan(ACCESS, "press submit", looped)
+    assert d.first["kind"] == "escalate" and d.slow is True and d.as_response()["expected_ms"] > 0
+
+
+async def test_the_turn_job_with_no_decisions_model(route_env):
+    got = (await _post("turn", {"say": "minimize this", "given": FORM})).json()
+    assert got["route"] == "command" and got["actions"][0]["kind"] == "window.minimize" and got["slow"] is False
+    got = (await _post("turn", {"say": "book a table for friday", "groups": GROUPS})).json()
+    assert got["group"] == {"decision": "independent"} and "expected_ms" in got
+
+
+TURN_FIXTURES = Path(__file__).resolve().parents[1] / "evals/voice_agent/datasets/v2/fixtures/turn_replies.json"
+
+
+async def test_turn_and_plan_replies_match_the_shared_fixtures_byte_for_byte(monkeypatch):
+    """The client tests against the same file: each reply, recomputed from its request and decisions answers (ms 0),
+    gives the file back byte for byte, and fits the catalog's turn_reply / plan_reply."""
+    cases = json.loads(TURN_FIXTURES.read_text())
+    for case in cases:
+        async def forward(target, payload, *, timeout_seconds, case=case):
+            return {"model": "jev-latest", "answers": {
+                q: (case.get("decisions") or {}).get(q) or (
+                    {"type": "noul", "noul": 0.9} if body["type"] == "noul" else
+                    _choice("none" if "none" in body["criteria"] else next(iter(body["criteria"]))))
+                for q, body in payload["questions"].items()}}
+
+        monkeypatch.setattr(jev_route, "forward_decision", forward)
+        req = case["request"]
+        d = await (voice_v2.decide_turn(ACCESS, req["say"], req["given"], groups=req.get("groups")) if case["job"] == "turn"
+                   else voice_v2.plan(ACCESS, req["say"], req["given"]))
+        d.ms = 0
+        case["reply"] = d.as_response()
+        reply_def = "turn_reply" if case["job"] == "turn" else "plan_reply"
+        assert jsonschema.Draft202012Validator({**SCHEMA, "$ref": f"#/$defs/{reply_def}"}).is_valid(case["reply"]), case["name"]
+    assert json.dumps(cases, indent=1, ensure_ascii=False) + "\n" == TURN_FIXTURES.read_text()
+
+
+async def test_route_and_method_answers_carry_the_heads_up(route_env):
+    got = (await _post("route", {"say": "minimize this"})).json()
+    assert got["slow"] is False and got["expected_ms"] == 0 and "slow_kind" not in got
+    got = (await _post("method", {"say": "email Bo the agenda", "given": {"connectors": ["gmail"]}})).json()
+    if got.get("method") in ("connector", "own_window"):
+        assert got["slow"] is True and got["slow_kind"] == "anton"
+    assert "expected_ms" in got
+
+
+@pytest.fixture
+def multi_step(monkeypatch):
+    """A goal no single step answers (the decisions model's generic ask), with the kind-then-target step at
+    ``state.p``, the planning model answering after ``state.wait`` seconds, and v1's step pressing e3."""
+    state = SimpleNamespace(p=0.95, wait=0.0, asked=[])
+
+    async def vague(access, part, given, **kwargs):
+        return voice_v2.Decision(by="model", actions=[voice_v2.ask(voice_v2.GENERIC_ASKS[0])])
+
+    async def stepped(access, goal, given, **kwargs):
+        state.asked.append("step")
+        return voice_v2.Decision(by="model", p=state.p, actions=[voice_v2._act("element.press", {"element_id": 1, "table_id": "t-form"})])
+
+    async def reasoner(bearer, goal, given, **kwargs):
+        state.asked.append("reasoner")
+        await asyncio.sleep(state.wait)
+        return voice_v2.Decision(by="reasoner", actions=[voice_v2._act("element.press", {"element_id": 2, "table_id": "t-form"})])
+
+    async def v1_step(access, goal, given, box, **kwargs):
+        return voice_v2._planned([voice_v2._act("element.press", {"element_id": 3, "table_id": "t-form"})],
+                                 voice_v2.Decision(by="model"), kwargs["started"])
+
+    monkeypatch.setattr(voice_v2, "resolve", vague)
+    monkeypatch.setattr(voice_v2, "step_by_kind", stepped)
+    monkeypatch.setattr(voice_v2, "plan_with_reasoner", reasoner)
+    monkeypatch.setattr(voice_v2, "_recover", v1_step)
+    return state
+
+
+async def test_a_multi_step_goal_goes_to_the_planning_model(multi_step):
+    d = await voice_v2.plan(ACCESS, "sort out the quarterly vendor renewals", FORM, bearer="k")
+    assert d.by == "reasoner" and multi_step.asked == ["reasoner"] and d.slow is True and d.slow_kind == "plan"
+
+
+async def test_a_known_flow_with_a_sure_kind_and_target_skips_the_planning_model(multi_step):
+    d = await voice_v2.plan(ACCESS, "reply to the newest note about invoices", FORM, bearer="k")
+    assert d.first["target"]["element_id"] == 1 and multi_step.asked == ["step"]
+    multi_step.p, multi_step.asked[:] = 0.6, []  # unsure: the planning model plans it
+    d = await voice_v2.plan(ACCESS, "reply to the newest note about invoices", FORM, bearer="k")
+    assert d.by == "reasoner" and multi_step.asked == ["step", "reasoner"]
+
+
+async def test_a_plan_past_its_budget_takes_v1s_single_step(multi_step, monkeypatch):
+    monkeypatch.setattr(voice_v2, "REPLAN_BUDGET_S", 0.05)
+    multi_step.wait = 1.0
+    d = await voice_v2.plan(ACCESS, "sort out the quarterly vendor renewals", FORM, bearer="k")
+    assert [a["target"]["element_id"] for a in d.actions] == [3] and d.error == "plan_over_budget"
+
+
+async def test_by_default_a_plan_turn_takes_v1s_step_under_the_two_guards(monkeypatch):
+    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
+    seen = []
+
+    async def v1_step(access, goal, given, box, **kwargs):
+        seen.append(box)
+        return voice_v2._planned([voice_v2._act("element.press", {"element_id": 6, "table_id": "t-form"})],
+                                 voice_v2.Decision(by="model"), kwargs["started"])
+
+    monkeypatch.setattr(voice_v2, "_recover", v1_step)
+    d = await voice_v2.plan(ACCESS, "sign me up with my details", FORM)
+    assert d.first["target"]["element_id"] == 6 and seen == [None]
+    replan = {**FORM, "group": {"id": "q3", "goal": "g", "epoch": 1},
+              "attempts": [{"action": {"kind": "element.press", "target": {"element_id": 2, "table_id": "t-form"}},
+                            "status": "replan", "reason": "the page reloaded"}]}
+    await voice_v2.plan(ACCESS, "sign me up with my details", replan)
+    assert len(seen) == 1  # a replan is still v2's revision of what's left

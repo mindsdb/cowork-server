@@ -1510,3 +1510,34 @@ def test_the_step_model_reads_where_the_person_was_looking_apart_from_the_steps(
     assert looking.startswith("While saying it the person was looking at Google Chrome")
     assert seen["steps so far, oldest first"] == ['1. click "Name": ok']
     assert not any(k.startswith("where the person") for k in voice_tools.model_state(voice_tools.VOICE_STEP, {**state, "last_steps": []}))
+
+
+async def test_route_many_asks_several_choices_in_one_call(monkeypatch):
+    seen = []
+
+    async def forward(target, payload, *, timeout_seconds):
+        seen.append(payload["questions"])
+        return {"answers": {
+            "a____tool": {"type": "choice", "choice": "click", "probabilities": {"click": 0.9}},
+            "a__click__target": {"type": "choice", "choice": "c2", "probabilities": {"c2": 0.9}},
+            "b____tool": {"type": "choice", "choice": "none", "probabilities": {"none": 0.8}},
+            "extra": {"type": "noul", "noul": 0.2}}}
+
+    monkeypatch.setattr(jev_route, "forward_decision", forward)
+    click = {"type": "function", "function": {"name": "click", "parameters": {
+        "type": "object", "properties": {"target": {"type": "string", "enum": ["c1", "c2"]}}, "required": ["target"]}}}
+    results, raw = await tool_router.route_many(
+        target=jev_route.JevTarget(url="https://decisions.example", api_key="k"), model="jev-latest",
+        asks={"a": tool_router.Ask([click]), "b": tool_router.Ask([click])},
+        state={"say": "x"}, questions={"extra": {"type": "noul", "instructions": "?"}})
+    assert len(seen) == 1 and set(seen[0]) == {"a____tool", "a__click__target", "b____tool", "b__click__target", "extra"}
+    assert json.loads(results["a"].tool_calls[0]["function"]["arguments"]) == {"target": "c2"}
+    assert results["b"].tool_calls == [] and raw["extra"]["noul"] == 0.2
+
+
+async def test_route_many_refuses_more_questions_than_one_request_takes():
+    tools = [{"type": "function", "function": {"name": f"t{i}", "parameters": {"type": "object", "properties": {
+        "x": {"type": "string", "enum": ["a", "b"]}}}}} for i in range(24)]
+    with pytest.raises(tool_router.ToolSchemaError):
+        await tool_router.route_many(target=jev_route.JevTarget(url="https://decisions.example", api_key="k"),
+                                     model="jev-latest", asks={n: tool_router.Ask(tools) for n in "abc"}, state={})
