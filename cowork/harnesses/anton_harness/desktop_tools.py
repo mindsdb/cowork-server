@@ -94,7 +94,7 @@ async def run_desktop(tc_input: dict, *, conversation_id: str, owner: voice_desk
             from cowork.db.units import run_on_unit_threads
 
             user_settings = await run_on_unit_threads(get_user_settings)
-        off = voice_desktop.unavailable(user_settings)
+        off = voice_desktop.unavailable(user_settings, request["op"])
         reply = (
             voice_desktop.error(request["id"], request["op"], *off) if off is not None
             else await voice_desktop.send(owner, request)

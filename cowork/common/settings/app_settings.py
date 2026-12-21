@@ -1672,20 +1672,24 @@ class AppSettings(Settings):
         description=(
             "A voice call's hand-off to Anton (a turn sent with origin \"voice\") asks for the computer as the "
             "floating widget's turns do (computer: true), so Anton gets the computer while the person's computer "
-            "control is on and usable (cowork.services.computer.voice_handoff_computer). A stopgap while the "
-            "desktop tool (voice_anton_desktop_tool) is off by default. Off (default, ENG-5836 tiers): a voice hand-off "
+            "control is on and usable (cowork.services.computer.voice_handoff_computer). A stopgap from "
+            "before the desktop tool (voice_anton_desktop_tool, now on by default). Off (default, ENG-5836 tiers): a voice hand-off "
             "runs as any typed turn does; the computer stays with the voice call (the act tier), and Anton gets the "
             "agent tier's work (connectors, web, files, code, widgets)."
         ),
     )
     voice_anton_desktop_tool: bool = Field(
-        default=False,
+        default=True,
         validation_alias=AliasChoices("COWORK_VOICE_ANTON_DESKTOP_TOOL"),
         description=(
             "Give a turn that asked for the computer Anton's `desktop` tool instead of anton's own `computer` "
             "tool (one driver): look, do, tell, show and history, answered by the voice call on the desktop "
-            "app over its computer bridge (cowork.services.voice_desktop). Off (default): turns get the "
-            "`computer` tool as before and /api/v1/voice/anton/epoch is 404."
+            "app over its computer bridge (cowork.services.voice_desktop). On by default (ENG-5836), offered "
+            "exactly where the computer tool would be: the desktop runtime, a computer bridge registered, the "
+            "person's computer control on and usable, the organization's switch and ZDR (harness."
+            "_desktop_tool_offered), so cloud and web turns, and anyone with computer control off, never get it. "
+            "It doesn't need voice v2. False is the off switch: turns get the `computer` tool as before and "
+            "/api/v1/voice/anton/epoch is 404."
         ),
     )
 

@@ -96,20 +96,25 @@ MESSAGES = {
     "computer_off": "Computer control is off.",
     "stopped": "Stopped by the person.",
     "moved_on": "The voice call moved on (a new epoch).",
+    "v2_off": "Voice computer control v2 is off.",
 }
 #: Why the computer can't run (cowork.services.computer.unavailable_reason), as this tool's codes.
 _UNAVAILABLE = {"not_desktop": "no_desktop", "not_registered": "no_desktop"}
 
 
-def unavailable(user_settings: Any) -> tuple[str, str] | None:
+def unavailable(user_settings: Any, op: str = "") -> tuple[str, str] | None:
     """The error code and message when the desktop can't take a request now,
     by the local checks only (the organization's switch and ZDR were read
     when the tool was offered): ``no_desktop`` off the desktop or with no
     bridge registered, ``computer_off`` with computer control off or a
-    platform it can't drive. None when it can."""
+    platform it can't drive, and for ``do`` with voice v2 off (the client runs
+    do only through v2's queue; look, tell, show and history don't need it).
+    None when it can."""
     from cowork.services.computer import unavailable_reason
 
     reason = unavailable_reason(user_settings, agent=False)
+    if reason is None and op == "do" and not get_app_settings().voice_v2_enabled:
+        return "computer_off", MESSAGES["v2_off"]
     if reason is None:
         return None
     code = _UNAVAILABLE.get(reason, "computer_off")
