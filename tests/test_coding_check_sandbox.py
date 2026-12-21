@@ -327,6 +327,52 @@ def test_staging_is_sandboxed_and_the_commit_is_recorded_on_the_host(
     assert git(repo, "show", "HEAD:README.md") == "changed"
 
 
+def test_sandboxed_staging_writes_under_the_coding_root(
+    tmp_path: Path, checks: CheckPolicy, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # On Windows the sandbox runs as another account. What it writes in a
+    # tempfile folder belongs to that account, and the app cannot read it back.
+    from cowork.coding import check_sandbox
+
+    repo = repository(tmp_path / "repo")
+    (repo / "README.md").write_text("changed\n", encoding="utf-8")
+    manager = WorkspaceManager(tmp_path / "root")
+    objects: list[Path] = []
+
+    def run(argv, *, cwd, environment, **_kwargs):
+        if "GIT_OBJECT_DIRECTORY" in environment:
+            objects.append(Path(environment["GIT_OBJECT_DIRECTORY"]))
+        return subprocess.run(argv, cwd=cwd, env=environment, capture_output=True, text=True, check=False)
+
+    monkeypatch.setattr(check_sandbox, "run_sandboxed", run)
+
+    manager.commit(str(repo), "Change", checks)
+
+    assert objects
+    assert all(path.is_relative_to(manager.root.resolve()) for path in objects)
+    assert git(repo, "show", "HEAD:README.md") == "changed"
+    assert list(manager.scratch_root.iterdir()) == []
+
+
+def test_a_sandboxed_command_names_git_by_its_full_path_on_windows(
+    tmp_path: Path, checks: CheckPolicy, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The sandbox account does not search the app's PATH, so a per-user Git
+    # install is found only by its full path.
+    from cowork.coding import check_sandbox
+
+    executable = str((tmp_path / "AppData/Local/Programs/Git/cmd/git.exe").resolve())
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(shutil, "which", lambda name: executable if name == "git.exe" else None)
+
+    def command(argv: list[str]) -> list[str]:
+        wrapped = check_sandbox.sandboxed_argv(argv, checks, [tmp_path], codex=Path("codex"))
+        return wrapped[wrapped.index("--") + 1:]
+
+    assert command(["git", "add", "--all"]) == [executable, "add", "--all"]
+    assert command(["npm", "test"]) == ["npm", "test"]
+
+
 def test_a_read_only_task_cannot_commit(tmp_path: Path) -> None:
     repo = repository(tmp_path / "repo")
     (repo / "README.md").write_text("changed\n", encoding="utf-8")

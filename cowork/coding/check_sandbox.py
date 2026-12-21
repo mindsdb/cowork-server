@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -360,7 +361,19 @@ def sandboxed_argv(
         command += ["-c", 'windows.sandbox="elevated"']
     elif not policy.network_access:
         command += ["-c", "features.network_proxy=true"]
-    return [*command, "--", *argv]
+    return [*command, "--", *_git_by_full_path(argv)]
+
+
+def _git_by_full_path(argv: Sequence[str]) -> list[str]:
+    # On Windows the sandbox starts the command as another account, which
+    # does not search this process's PATH. A per-user Git install, the only
+    # kind a standard user can make, is then never found by name.
+    if sys.platform != "win32" or list(argv[:1]) != ["git"]:
+        return list(argv)
+    executable = shutil.which("git.exe")
+    if not executable or not os.path.isabs(executable):
+        return list(argv)
+    return [executable, *argv[1:]]
 
 
 def sandbox_environment(environment: Mapping[str, str], policy: CheckPolicy) -> dict[str, str]:

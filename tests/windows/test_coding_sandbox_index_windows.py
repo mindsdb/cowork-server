@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+from cowork.coding.contracts import PermissionMode
 from cowork.coding.workspace import WorkspaceManager, _shared_scratch
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows sandbox accounts and access lists")
@@ -124,3 +125,22 @@ def test_only_a_sandboxed_read_needs_its_index_outside_tempfile(
         monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty))
         assert not manager.git._filter_settings(repo)[1]
         assert staged_diff(manager, repo, Path(private)).returncode == 0
+
+
+def test_a_sandboxed_commit_records_what_the_sandbox_staged(manager: WorkspaceManager) -> None:
+    # Staging runs in the sandbox and writes Git objects the app copies in
+    # afterwards. Git marks them read-only, which Windows refuses to delete.
+    repo = repository(manager.root.parent / "commit")
+    (repo / "README.md").write_text("changed\n", encoding="utf-8")
+    (repo / "added.txt").write_text("new\n", encoding="utf-8")
+
+    manager.commit(str(repo), "Change", manager.check_policy("commit", PermissionMode.workspace, False))
+
+    def output(*args: str) -> str:
+        return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout
+
+    assert output("show", "HEAD:README.md") == "changed\n"
+    assert output("show", "HEAD:added.txt") == "new\n"
+    assert output("status", "--porcelain") == ""
+    output("fsck", "--no-dangling")
+    assert list(manager.scratch_root.iterdir()) == []
