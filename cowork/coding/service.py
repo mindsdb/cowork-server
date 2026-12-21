@@ -26,6 +26,7 @@ from cowork.coding.contracts import (
     EventPage,
     EventType,
     PendingApproval,
+    QueuedInstruction,
     PermissionMode,
     SessionPage,
     SessionStatus,
@@ -634,7 +635,9 @@ class CodingService(
         self.ensure_workspace(session_id)
         return self.project_tasks.diff(session_id)
 
-    def review_file_action(self, session_id: str, folder_id: str | None, path: str, action: str):
+    def review_file_action(
+        self, session_id: str, folder_id: str | None, path: str, action: str, review_version: str | None = None,
+    ):
         session = self.get_session(session_id)
         if self._is_remote(session):
             self.remote.require_idle(session, "changing review state")
@@ -642,9 +645,10 @@ class CodingService(
                 "folder_id": folder_id,
                 "path": path,
                 "action": action,
+                "review_version": review_version,
             }).get("files") or [])
         self.ensure_workspace(session_id)
-        return self.project_tasks.review_file_action(session_id, folder_id, path, action)
+        return self.project_tasks.review_file_action(session_id, folder_id, path, action, review_version)
 
     def create_branch(self, session_id: str, name: str):
         session = self.get_session(session_id)
@@ -662,12 +666,14 @@ class CodingService(
         self.ensure_workspace(session_id)
         return self.project_tasks.commit(session_id, message)
 
-    def apply_to_source(self, session_id: str) -> dict[str, str | None]:
+    def apply_to_source(
+        self, session_id: str, review_versions: dict[str, str] | None = None,
+    ) -> dict[str, str | None]:
         session = self.get_session(session_id)
         if self._is_remote(session):
             raise RuntimeError("Publish remote task changes with a branch or pull request")
         self.ensure_workspace(session_id)
-        return self.project_tasks.apply_to_source(session_id)
+        return self.project_tasks.apply_to_source(session_id, review_versions)
 
     def validate_project(self, session_id: str) -> list[dict]:
         session = self.get_session(session_id)

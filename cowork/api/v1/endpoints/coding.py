@@ -94,6 +94,7 @@ from cowork.coding.project_models import (
     ProjectUpdateRequest,
     PublishRequest,
     PullRequestActionRequest,
+    ApplyReviewRequest,
     ReviewFileActionRequest,
     SourceActionRequest,
     SourceContextRequest,
@@ -1204,6 +1205,7 @@ def review_file(session_id: str, body: ReviewFileActionRequest):
             body.folder_id,
             body.path,
             body.action,
+            body.review_version,
         )
     }
 
@@ -1231,8 +1233,8 @@ def set_git_identity(body: GitIdentityRequest):
 
 
 @router.post("/sessions/{session_id}/apply", dependencies=[Depends(require(WindowProof))])
-def apply_to_source(session_id: str):
-    return _call(_service().apply_to_source, session_id)
+def apply_to_source(session_id: str, body: ApplyReviewRequest | None = None):
+    return _call(_service().apply_to_source, session_id, body.review_versions if body else None)
 
 
 @router.post("/sessions/{session_id}/validate", dependencies=[Depends(require(WindowProof))])
