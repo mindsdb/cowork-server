@@ -18,7 +18,6 @@ from cowork.coding.context import classify_engine_failure, goal_status_text
 from cowork.coding.approvals import (
     MCP_ELICITATION_METHOD, ApprovalBroker, engine_reply, is_mcp_tool_approval, read_only_refusal,
 )
-from cowork.coding.questions import unavailable_answers
 from cowork.coding.contracts import PERMISSION_LABELS, ApprovalDecision, CodingEvent, EventType, PermissionMode
 from cowork.coding.control_models import RuntimeCommand
 from cowork.coding.engines.base import (
@@ -29,6 +28,7 @@ from cowork.coding.engines.base import (
 )
 from cowork.coding.engines.registry import CodingEngineRegistry, engine_registry
 from cowork.coding.project_workspaces import PreparedProjectWorkspace, ProjectWorkspaceManager
+from cowork.coding.questions import unavailable_answers
 from cowork.coding.remote_integration_mcp import (
     RemoteIntegrationConfig,
     write_remote_integration_config,
