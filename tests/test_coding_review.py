@@ -50,7 +50,9 @@ def test_review_detects_index_only_changes_and_reuses_status(tmp_path: Path) -> 
         row, = manager.diff(str(repo), base)
         commands = [call.args[2:] for call in run.call_args_list]
         assert sum(args[0] == "status" for args in commands) == 2
-        assert not any("--cached" in args for args in commands)
+        # Git LFS discovery legitimately uses ls-files --cached. The extra
+        # index diff is the redundant read that porcelain v2 replaces.
+        assert not any(args[0] == "diff" and "--cached" in args for args in commands)
     # Change only the staged blob while leaving both the worktree stat and XY codes intact.
     git(repo, "update-index", "--cacheinfo", "100644", first, "README.md")
     with pytest.raises(WorkspaceError, match="changed since review"):
