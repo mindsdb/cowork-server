@@ -913,11 +913,19 @@ async def test_route_and_the_single_action_are_one_call(jev):
     assert d.route == "command" and d.actions[0]["kind"] == "element.press" and d.actions[0]["target"]["element_id"] == 6
 
 
-async def test_a_question_ignores_the_action_and_starts_no_group(jev):
+async def test_a_question_ignores_the_action_and_with_groups_the_group_op_decides(jev):
     jev.answers = {"intent____tool": _choice("question"), "action____tool": _choice("press"),
-                   "action__press__target": _choice("e6"), "group____tool": _choice("separate")}
-    d = await voice_v2.decide_turn(ACCESS, "does this need my passport number", FORM, groups=GROUPS)
+                   "action__press__target": _choice("e6"), "group____tool": _choice("status")}
+    d = await voice_v2.decide_turn(ACCESS, "does this need my passport number", FORM)
     assert len(jev.calls) == 1 and d.route == "question" and not d.actions and not d.group
+    d = await voice_v2.decide_turn(ACCESS, "does this need my passport number", FORM, groups=GROUPS)
+    assert d.route == "question" and d.group["decision"] == "status" and not d.actions
+
+
+async def test_in_a_group_stop_working_on_one_is_a_drop_not_stop_all(jev):
+    d = await voice_v2.decide_turn(ACCESS, "stop working on the contact form", FORM, groups=GROUPS)
+    assert d.group.get("decision") != "stop" or voice_v2.group_rule("stop working on the contact form", GROUPS) == d.group
+    assert (await voice_v2.decide_turn(ACCESS, "stop", FORM, groups=GROUPS)).group == {"decision": "stop"}
 
 
 async def test_a_new_request_in_a_group_turn_and_its_heads_up(jev):

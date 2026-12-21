@@ -1617,24 +1617,29 @@ async def decide_turn(access: tool_router.Access, say: str, given: dict, *, task
     started = time.monotonic()
     given = without_window_buttons(given)
     out = Decision(by="grammar", p=1.0)
-    if is_stop(say):
-        out.route, out.group = "stop", ({"decision": "stop"} if groups is not None else {})
+    if is_stop(say) and groups is None:  # with groups, group_rule decides stop vs "stop working on X" (a drop)
+        out.route = "stop"
         out.ms = int((time.monotonic() - started) * 1000)
         return expect(out, "rule")
     fixed_group = group_rule(say, groups, items) if groups is not None else None
     route_now = _GROUP_ROUTE.get((fixed_group or {}).get("decision")) or route_rule(say, task) or None
+    if fixed_group is not None and route_now is None:
+        route_now = "goal"  # the rules placed it in the groups: no call just to tell command from goal (plan does)
     acted = resolve_rules(say, given) if route_now in (None, "command") else None
     if acted is not None and route_now is None and (groups is None or not groups.get("active")):
         route_now = "command"  # a fixed phrase or a named control: the one action, as route_rule takes grammar
     asks: dict[str, tool_router.Ask] = {}
     state: dict = {}
     picks: dict = {}
-    if route_now is None:
-        asks["intent"], intent_state = _intent_ask(say, task)
-        state.update(intent_state)
     if groups is not None and fixed_group is None:
         asks["group"], picks, group_state = _group_ask(say, groups)
         state.update(group_state)
+    if route_now is None:
+        asks["intent"], intent_state = _intent_ask(say, task)
+        if groups is None:  # with groups, the group state already says the words and what's running (one telling)
+            state.update(intent_state)
+        elif "group" not in asks:
+            state.update(_group_ask(say, groups)[2])
     if route_now in (None, "command") and acted is None and (given.get("stage") or {}).get("elements"):
         try:
             tools = build_tools(given, say=say)
@@ -1657,13 +1662,9 @@ async def decide_turn(access: tool_router.Access, say: str, given: dict, *, task
         if fixed_group is None:
             fixed_group, g = _group_read(got["group"], picks, say, groups, access)
             out.by = "fallback" if g.by == "fallback" and out.by != "model" else out.by
-        joined = _GROUP_ROUTE.get(fixed_group["decision"])
-        if joined:
-            out.route = joined
-        elif out.route in ("question", "small_talk", "teach"):
-            fixed_group = {}  # chat or a question starts no request group
-        elif out.route == "amend":
-            out.route = "goal"  # no running group to amend: a request of its own
+        # The group op decides the route, as route_group does; for a new or separate request the intent only
+        # says whether it's one command or a goal.
+        out.route = _GROUP_ROUTE.get(fixed_group["decision"]) or ("command" if out.route == "command" else "goal")
         out.group = fixed_group
     if out.route == "command":
         if acted is not None:

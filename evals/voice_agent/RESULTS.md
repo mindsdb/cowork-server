@@ -941,7 +941,7 @@ p50 is 1.9–3.8 s, so help's timeout is now 15 s (plan's stays 6 s).
 ## v2: voice computer control, Phase 0 (`v2_eval`, `datasets/v2/`, ENG-5836, 2026-12-20)
 
 What this covers:
-- **Datasets.** Each use case's level has 15–40 rows, simple to hard, with no personal data. The rows are in the shared harness format and every expected action is in the shared action catalog (`datasets/v2/action_catalog.schema.json`, draft.6; cowork keeps a byte-identical copy). `holdout.jsonl` has 97 more rows, written blind by someone who hadn't seen v2's code.
+- **Datasets.** Each use case's level has 15–40 rows, simple to hard, with no personal data. The rows are in the shared harness format and every expected action is in the shared action catalog (`datasets/v2/action_catalog.schema.json`, draft.7; cowork keeps a byte-identical copy). `holdout.jsonl` has 97 more rows, written blind by someone who hadn't seen v2's code.
 - **v1 baseline.** v1's closest prompts asked each level: voice_step for R/P1/P2/P5/T4, voice_intent for P3/C2, voice_memory.select for P4/T2, voice_operator.decide for B2. V1 is always spoken in v1.
 - **v2.** `cowork/services/voice_v2.py` behind `voice_v2_enabled` (default off). v2 runs rules first: fixed phrases, names in the words, the planner's known shapes, failure and dialog handling, and stop in nine languages. Only then does it make one decisions call over small tools built from the state, and it guards the pick after.
 
@@ -1205,6 +1205,85 @@ Said plainly:
 - **The group ops work on unseen rows.** G2 went from 15% (Suite G) to 75–80%, and G6 from 45% to 90%. v2 is at or above v1 on every level on both models.
 - **G5 (replan) is the weak level, at 47–53%.** The decisions model was right on a third of the replan rows it answered. The planning model took 1/15 rows on Jev and 4/15 on d1.3, with p95 11–12 s, far over budget.
 - **G1** is held back by "do X and Y" splits in languages the split rule doesn't read.
+
+### Replan budget, split connectors, one decisions call per turn: SECOND PASS on frozen sets (2026-12-21)
+
+The rows below re-run frozen sets after the changes. **They are a second pass:** the first-pass numbers above stay the headline for each frozen set. Diagnosis and fixes used only the tuning rows.
+
+**What changed.**
+- **Replan budget.** The replan's planning-model call gets 4 s and a small prompt: the remaining steps, what was done, what went wrong, and the screen now. Over budget, v1's single next step answers under the two guards. The replan keeps running, and it is adopted on the group's next plan only if it has finished, the epoch is unchanged, no dialog is up, and the step changed something.
+- **Split connectors in the nine languages** (and, y/e, und, et, e, そして, 그리고, 和/然后…). "Then" words and pronouns that refer back ("envíalo", "envoie-le", "exportiere sie") make the later part wait.
+- **`decide_turn` (`/voice/v2/turn`).**
+  - What it asks: intent, group op, the single action (with the typed span among its choices) and "one step or a plan?" in **one** decisions call. Each choice keeps at most 24 tools (`tool_router.route_many`), and the rules still answer first.
+  - The plan's kind and target are also one call now.
+  - Every turn and plan reply carries `slow`, `slow_kind` and `expected_ms`, from measured p50s: one decisions call 884 ms, the planning model 2656 ms. A replan is capped at 4000 ms.
+
+**G5 replan, tuning rows** (Suite G, `groups.jsonl`). Earlier figures are from the first pass of the same rows:
+
+| | Jev | d1.3 |
+|---|---|---|
+| G5 accuracy | 45–50% (was 50%) | 50–55% (was 65%) |
+| G5 p50 / p95 | 0.9–1.1 s / 3.8–6.3 s | 0.3 s / 2.5–3.8 s |
+
+**G-2, second pass** (frozen first pass in brackets). Pass 2b ran on the final code; G-2 is unchanged.
+
+| level (n) | Jev serial | Jev one call | d1.3 serial | d1.3 one call |
+|---|---|---|---|---|
+| G1 related vs independent (25) [72 / 72] | 76.0% | 76.0% | 80.0% | 80.0% |
+| G2 reorder / drop (20) [80 / 75] | 75.0% | 75.0% | 75.0% | 80.0% |
+| G3 cap, overflow, next (10) [70 / 70] | 70.0% | 70.0% | 70.0% | 70.0% |
+| G4 status from the store (10) [90 / 100] | 90.0% | 90.0% | 100% | 90.0% |
+| G5 replan mid-group (15) [53.3 / 46.7] | 53.3% | 53.3% | 53.3% | 53.3% |
+| G5 p95 [11–12 s] | 4.6 s | 4.0 s | 2.3 s | 2.4 s |
+| G6 interruptions with a backlog (20) [90 / 90] | 90.0% | 90.0% | 90.0% | 90.0% |
+
+Said plainly:
+- **The replan now fits its budget.** G5's p95 went from 11–12 s to 2.3–4.6 s, with accuracy held: 53.3% on Jev, and 46.7 → 53.3% on d1.3. G5 is still the weakest level.
+- **The splits lifted G1** from 72% to 76–80%.
+- **G4 is the store answer.** It moves by a row between runs and doesn't use the decisions call.
+- **A pass 2a, also run on G-2, came before two `decide_turn` fixes and is kept here honestly.** In it, one call fell below serial on G1, G2 and G6: Jev G-2 G6 was 65% against 90%. The cause, found on the tuning rows:
+  - the intent's "question / small talk" answer had cleared the group op;
+  - stop was checked before the group rules ("stop working on X" is a drop);
+  - the intent's own state contradicted the group state.
+
+  With groups, the group op now decides the route, as `route_group` does. After the fix, tuning matched serial on both models: G1 86.7 / 90, G6 90 / 90. G-2 (pass 2b, the table) matches or beats serial on every level.
+
+**One call per turn, against the serial path (route, then resolve or plan).** These are whole turns, each with its decisions calls counted. Every row is the current code; the blind sets here are a second pass.
+
+| set (rows) | Jev serial → one call | Jev calls/turn | d1.3 serial → one call | d1.3 calls/turn |
+|---|---|---|---|---|
+| tuning R (97) | 94.8 → **99.0** | 0.57 → 0.11 | 92.8 → **96.9** | 0.56 → 0.11 |
+| tuning C2 (33) | 100 → 100 | 0.36 → 0.21 | 100 → 100 | 0.36 → 0.21 |
+| holdout R (30) | 96.7 → **100** | 1.13 → 0.33 | 80.0 → **100** | 1.10 → 0.37 |
+| holdout C2 (12) | 100 → 100 | 0.58 → 0.33 | 100 → 100 | 0.58 → 0.33 |
+| blind-1 R (45) | 66.7 → **75.6** | 1.22 → 0.51 | 73.3 → **82.2** | 1.20 → 0.51 |
+| blind-2 R (45) | 66.7 → **75.6** | 1.16 → 0.47 | 57.8 → **68.9** | 1.07 → 0.47 |
+| blind-3 R (30) | 80.0 → 80.0 | 1.07 → 0.30 | 83.3 → **86.7** | 1.07 → 0.30 |
+| blind-1/2/3 C2 (50) | 100 → 100 | 0.39 → 0.28 | 100 → 100 | 0.39 → 0.28 |
+
+- **Accuracy never drops.** The resolver turns gain because serial loses rows when route sends a command to the planner. The one call answers the action alongside the intent, and a fixed phrase or a named control is a command with no call.
+- **At most one call per single-step turn.** Across 337 single-step turns on Jev, none made a second call.
+- **Latency: the target is missed on Jev.**
+  - The target was p95 under 900 ms on Jev for single-step turns.
+  - Over all of them (most answered by rules, 0 ms) the p95 is 957 ms.
+  - The 95 turns that needed the call: p50 801 ms, p95 1136 ms. The serial path's per-turn p95 was 1.2–2.3 s.
+  - d1.3: p95 336 ms on the turns that needed the call.
+  - The floor is Jev's own latency for one call with more questions.
+
+**The plan's kind and target in one call**, against the serial path at 11bedc401 (the commit before), same rows:
+
+| set | Jev serial → one call | d1.3 serial → one call |
+|---|---|---|
+| tuning P1–P5 | equal; P4 (recall, not touched) 100 → 93.8 | equal |
+| blind-3 P2 (25), second pass | 44.0 → 40.0 | 52.0 → 60.0 |
+| blind-3 P5 (15), second pass | 46.7 → 46.7 | 40.0 → 46.7 |
+| blind-4 P2 (20), second pass | 65.0 → 60.0 | 75.0 → 80.0 |
+| blind-4 P5 (30), second pass | 76.7 → 76.7 | 80.0 → 80.0 |
+
+- Jev is one row lower on each blind P2, and d1.3 one to two rows higher.
+- **Something these runs exposed, not caused by batching: blind-3 P2 on Jev is 44% on the serial path at 11bedc401,** against 64% when blind-3 first ran on 81bf54e10.
+  - The planning model's share there fell from 15/25 to 1/25 rows, so goals it used to plan now get the decisions model's kind-then-target step (e54e3a3de).
+  - blind-3 is frozen, so this is flagged, not tuned. A fresh blind set should check it.
 
 ### A route timeout never loses a command
 
