@@ -2177,3 +2177,13 @@ def test_the_call_acknowledges_in_a_word_or_two_once_and_never_narrates():
     ):
         assert rule in prompt
     assert "Let me look into that." not in prompt
+
+
+def test_ask_anton_marks_separate_work_without_changing_new():
+    """One task per call (cowork #2104): 'new' alone goes to the call's task in new desktops; separate work also
+    says separate: true, which older desktops ignore (they open a new task on 'new' as before)."""
+    tools = {t["function"]["name"]: t["function"] for t in operator.TOOLS}
+    params = tools["ask_anton"]["parameters"]
+    assert params["properties"]["separate"]["type"] == "boolean" and "separate" not in params["required"]
+    assert params["properties"]["task_id"]["description"] == "A task id from the snapshot, or 'new'."
+    assert "separate: true" in operator.OPERATOR_PROMPT and "task_id 'new'" in operator.OPERATOR_PROMPT
