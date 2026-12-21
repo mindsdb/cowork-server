@@ -1347,3 +1347,11 @@ async def test_a_new_note_on_the_v1_plan_path_is_its_shortcut(monkeypatch, picks
 ])
 def test_quoted_dictation_is_typed_without_its_quotes(say, first):
     assert voice_v2.text_spans(say)[0] == first
+
+
+async def test_words_only_typed_when_the_goal_says_type(monkeypatch, picks):
+    """A rename's new name isn't dictation: the step isn't offered a type tool for it."""
+    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
+    picks.tool = "none"
+    await voice_v2.plan(ACCESS, "rename draft-v2.txt to final.txt", _stage("Finder", [{"n": 1, "role": "row", "label": "draft-v2.txt"}]))
+    assert voice_tools.TYPE not in {t["function"]["name"] for t in picks.seen[0]["tools"]}

@@ -3397,7 +3397,9 @@ async def _recover_step(access: tool_router.Access, goal: str, given: dict, box:
     if strategy is not None:
         shown = _strategy_turn(goal, given, box, strategy)
     # Words the person dictated: typed as said (no LLM), offered as one more named input.
-    dictated = "" if task is not None or composes(goal) else next(iter(text_spans(goal)), "")
+    # Only for words led by "type/write/put" (a rename's or a setting's value isn't typed on this path: offering type
+    # on every goal with a span drew the step away from the press it needed, on the regression rows).
+    dictated = "" if task is not None or composes(goal) or not _typed_rest(_clean(goal)) else next(iter(text_spans(goal)), "")
     try:
         if shown is not None:
             result, relevant = await ask_v1_step_with(goal, given, shown.text(), target=access.target, model=access.model,
