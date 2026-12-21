@@ -418,12 +418,23 @@ _TOOL_PARAMS = {
 }
 
 
-def offered_tools(capabilities: list[str] | None = None) -> list[dict[str, Any]]:
+#: Anton's tools: not offered on a desktop v2 turn whose tier is act or think (draft.12): that request is the
+#: computer's or the person's LLM's, never a task for Anton.
+ANTON_TOOLS = frozenset({"ask_anton", "queue_for_anton"})
+
+
+def hidden_for(tier: str | None) -> frozenset[str]:
+    """The tools a turn's tier takes away: Anton's on act and think; none on agent or without a tier (the web)."""
+    return ANTON_TOOLS if tier in ("act", "think") else frozenset()
+
+
+def offered_tools(capabilities: list[str] | None = None, hidden: frozenset[str] = frozenset()) -> list[dict[str, Any]]:
     """The tools the model is offered: ``TOOLS``, and each desktop tool the
-    client named in ``capabilities``. Names this server doesn't know are
-    ignored."""
+    client named in ``capabilities``, less *hidden* (``hidden_for``). Names
+    this server doesn't know are ignored."""
     named = set(capabilities or ())
-    return [*TOOLS, *(t for t in DESKTOP_TOOLS if t["function"]["name"] in named)]
+    tools = [*TOOLS, *(t for t in DESKTOP_TOOLS if t["function"]["name"] in named)]
+    return [t for t in tools if t["function"]["name"] not in hidden] if hidden else tools
 
 
 def usable_capabilities(capabilities: list[str] | None, *, jev: bool, computer: bool) -> list[str]:
@@ -853,11 +864,12 @@ def request_body(
     task_state: dict | None = None,
     memory: str = "",
     right_now: str = "",
+    hidden: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """The chat request for one round, with the tools ``offered_tools``
     gives for *capabilities*, what the operator remembers (*memory*, the
     "What you did before" block), and the call's last lines verbatim."""
-    tools = offered_tools(capabilities)
+    tools = offered_tools(capabilities, hidden)
     prompt = system_prompt(
         snapshot, tz_name, widgets=widgets, task_state=task_state, memory=memory, messages=messages, right_now=right_now,
     )
@@ -1379,6 +1391,7 @@ async def decide(
     fill: tool_router.Filler | None = None,
     earlier: list[str] | None = None,
     open_apps: list[str] | None = None,
+    hidden: frozenset[str] = frozenset(),
 ) -> tool_router.RouterResult | None:
     """The decisions model's pick among this round's own tools
     (``offered_tools``: the ones the LLM would get) for the person's latest
@@ -1390,7 +1403,7 @@ async def decide(
     request, recent = asked
     try:
         return await tool_router.route(
-            target=access.target, model=access.model, tools=offered_tools(capabilities),
+            target=access.target, model=access.model, tools=offered_tools(capabilities, hidden),
             state=voice_tools.route_state(
                 request=request, recent=recent, screen=_screen(snapshot), task=task_state, earlier=earlier,
                 open_apps=open_apps,
@@ -1420,6 +1433,7 @@ async def run_round(
     screen: voice_screen.ScreenRound | None = None,
     installed_apps: list[str] | None = None,
     client_caps: list[str] | None = None,
+    tier: str | None = None,
 ) -> OperatorRound:
     """One operator round. First the caller's decisions model (*decisions*)
     picks among the round's own tools (``decide``): a call that clears its
@@ -1448,7 +1462,9 @@ async def run_round(
         raise OperatorError(401, "unauthorized", "Sign in to MindsHub.")
     started = time.monotonic()
     model = get_app_settings().voice_operator_model
-    offered = _names(offered_tools(capabilities))
+    # A desktop v2 turn's tier (draft.12): act or think never offers Anton's tools; none (the web) changes nothing.
+    hidden = hidden_for(tier)
+    offered = _names(offered_tools(capabilities, hidden))
     decided: tool_router.RouterResult | None = None
     repeated = False
     remembered = ""
@@ -1524,7 +1540,7 @@ async def run_round(
             decided = await decide(
                 decisions, messages, snapshot, task_state=task_state, fill=llm_filler(bearer),
                 capabilities=[c for c in capabilities or () if c != LOOK_AT_SCREEN], earlier=earlier,
-                open_apps=running,
+                open_apps=running, **({"hidden": hidden} if hidden else {}),
             )
             if decided is not None and decided.tool_calls:
                 # The same checks as the LLM's calls: declared arguments only, a
@@ -1575,7 +1591,7 @@ async def run_round(
             right_now += "\n\n" + AFTER_DECIDED
         body = request_body(
             messages, snapshot, tz_name, widgets, capabilities=capabilities, task_state=task_state, memory=remembered,
-            right_now=right_now.strip(),
+            right_now=right_now.strip(), **({"hidden": hidden} if hidden else {}),
         )
         message = await _ask(bearer, body)
         answer = _with_app(_turn(message, offered, widgets), app, installed)
