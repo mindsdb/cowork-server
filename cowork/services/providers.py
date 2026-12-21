@@ -21,7 +21,7 @@ from cowork.build_info import supported_kwargs, surface
 from cowork.coding.inference_trace import SURFACE_TAG_PREFIX
 from cowork.common.settings import runtime_credential
 from cowork.common.settings.app_settings import CATALOG_ROLE_NAMES, IMAGE_ROLE, default_minds_api_host
-from cowork.handlers.turn_errors import GatewayDenial, gateway_denial
+from cowork.handlers.turn_errors import WORKSPACE_READ_ONLY_USER_MESSAGE, GatewayDenial, gateway_denial
 from cowork.schemas.mindshub_usage import PLAN_TIERS, is_one_of
 from cowork.services.connectors.egress import (
     EgressHostNotPublic,
@@ -1800,7 +1800,7 @@ _ZDR_RESTRICTED = "zdr_restricted"
 
 # MindsHub's deny detail for a key whose owner may only view the key's workspace.
 WORKSPACE_READ_ONLY_DETAIL = "workspace_read_only"
-_WORKSPACE_READ_ONLY_FALLBACK = "This key's workspace is view-only for you"
+_WORKSPACE_READ_ONLY_FALLBACK = WORKSPACE_READ_ONLY_USER_MESSAGE
 
 
 def _deny_detail(resp: httpx.Response) -> Optional[str]:

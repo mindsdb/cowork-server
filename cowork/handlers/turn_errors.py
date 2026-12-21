@@ -372,8 +372,9 @@ ZDR_RESTRICTED_USER_MESSAGE = (
 # `workspace_read_only`). Sent under GENERIC_TURN_ERROR_CODE with this copy: the renderer has
 # no card for it, and its generic card shows the message.
 WORKSPACE_READ_ONLY_USER_MESSAGE = (
-    "You can only view the MindsHub workspace this key belongs to, so it can't run models. "
-    "Ask a workspace Admin for access, or switch to another workspace."
+    "You can no longer use the MindsHub workspace this key belongs to "
+    "(your access there is view-only or was removed), so it can't run models. "
+    "Ask a workspace Admin for access, or use a key from another workspace."
 )
 
 # Every code that means "the turn died on the MODEL, and picking another one is

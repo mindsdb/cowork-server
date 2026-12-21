@@ -3762,7 +3762,7 @@ def test_gateway_error_attribution_uses_the_launch_origin_when_settings_are_unav
 
 
 def test_a_hosted_view_only_refusal_shows_its_copy():
-    copy = "You can only view the MindsHub workspace this key belongs to, so it can't run models."
+    copy = "You can no longer use the MindsHub workspace this key belongs to, so it can't run models."
     code, message = te.remote_turn_error(f"WorkspaceReadOnlyError: {copy}")
     assert code == te.GENERIC_TURN_ERROR_CODE
     assert message == copy
