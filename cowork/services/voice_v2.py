@@ -501,6 +501,8 @@ _TYPE_STOP = re.compile(
 _PRESS_ENTER = re.compile(r"(?i)\b(?:and|then) (?:then )?(?:press|hit) (?:enter|return)\W*$")
 _QUOTED = re.compile(r"[\"“”‘’]([^\"“”‘’]{1,200})[\"“”‘’]|(?<![\w'])'([^']{1,200})'(?![\w'])")
 _TOKEN = re.compile(r"\b(?=[\w@.+-]*[\d@])[\w@.+-]{3,}\b")
+#: Words dictated to type, as said ("type git status"), not "fill in the form" or "add a meeting".
+_DICTATES = re.compile(r"(?i)^(?:(?:please|now|and|then|just|ok|okay|can you|could you) )*(?:type|enter|say) (?!(?:in|into) )")
 _PLACE_FIRST = re.compile(r"(?i)^(?:in|on) (?:the )?[\w.]+(?: app)?,? (?=(?:please |now |just )?(?:type|write|put|enter)\b)")
 _INTO = re.compile(r"(?i)\b(?:in|into|on|for) (?:the|my|this) ")
 
@@ -3382,6 +3384,13 @@ def compose_place(given: dict) -> list[Action] | None:
     return None
 
 
+def _typeable(given: dict) -> bool:
+    """Whether typed text has somewhere to land: a text field or body, the focus, or a terminal's prompt."""
+    stage = given.get("stage") or {}
+    return bool((given.get("attention") or {}).get("focused")) or _is_terminal(str(stage.get("app") or "")) or any(
+        _role(e) in BODY_ROLES | TEXT_ROLES for e in stage.get("elements") or [])
+
+
 def _is_terminal(app: str) -> bool:
     """A terminal app (voice_apps' terminal purpose), whose prompt takes typed text with no field to set."""
     return app.casefold() in {a.casefold() for a in voice_apps.PURPOSES["terminal"]}
@@ -3406,16 +3415,20 @@ async def _recover_step(access: tool_router.Access, goal: str, given: dict, box:
     if strategy is not None:
         shown = _strategy_turn(goal, given, box, strategy)
     # Words the person dictated: typed as said (no LLM), offered as one more named input.
+    # The written text is offered only where it can go (a field, a body, a terminal's prompt, the focus): elsewhere the
+    # step is the one that opens the place (Reply, New Note), not a type with nowhere to land.
+    composing = task is not None and _typeable(given)
     # Only for words led by "type/write/put" (a rename's or a setting's value isn't typed on this path: offering type
     # on every goal with a span drew the step away from the press it needed, on the regression rows).
-    dictated = "" if task is not None or composes(goal) or not _typed_rest(_clean(goal)) else next(iter(text_spans(goal)), "")
+    dictated = "" if task is not None or composes(goal) or not _DICTATES.match(_PLACE_FIRST.sub("", _clean(goal), count=1)) \
+        else next(iter(text_spans(goal)), "")
     try:
         if shown is not None:
             result, relevant = await ask_v1_step_with(goal, given, shown.text(), target=access.target, model=access.model,
-                                                      timeout=timeout, composing=task is not None, dictated=dictated)
+                                                      timeout=timeout, composing=composing, dictated=dictated)
         else:
             result = await ask_v1_step(goal, given, target=access.target, model=access.model, timeout=timeout,
-                                       composing=task is not None, dictated=dictated)
+                                       composing=composing, dictated=dictated)
     except tool_router.ToolSchemaError as exc:
         # A state the step can't take, even bounded: handed over, never a server error.
         logger.warning("voice v2: the step state couldn't be asked: %s", str(exc)[:200], extra={"event": "voice_v2_bad_state"})
@@ -3423,7 +3436,7 @@ async def _recover_step(access: tool_router.Access, goal: str, given: dict, box:
         out.error = f"bad_state: {exc}"[:200]
     out.p, out.error = result.p, out.error or result.error
     if not result.tool_calls and result.chosen == voice_tools.TYPE and (result.p or 0) >= COMPOSE_PLACE_P \
-            and (result.arguments or {}).get("input") in ((COMPOSED_INPUT,) if task is not None else ()) + \
+            and (result.arguments or {}).get("input") in ((COMPOSED_INPUT,) if composing else ()) + \
             ((DICTATED_INPUT,) if dictated else ()):
         # Placing the person's written text types it and submits nothing: taken at a lower bar than a step.
         result.tool_calls = [{"function": {"name": voice_tools.TYPE, "arguments": json.dumps(result.arguments)}}]

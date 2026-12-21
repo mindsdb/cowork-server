@@ -1373,3 +1373,23 @@ def test_a_password_value_never_goes_to_the_compose_model():
     text = voice_v2._screen_text(_stage("Safari", [{"n": 1, "role": "secure text field", "label": "Password", "value": "hunter2"},
                                                    {"n": 2, "role": "textfield", "label": "Note", "value": "hi"}]))
     assert "hunter2" not in text and "hi" in text
+
+
+async def test_with_nowhere_to_type_the_composed_text_isnt_offered(monkeypatch, picks, composer):
+    """"reply to this saying thanks" on a message with only buttons: the step opens the reply (Reply), so the
+    written text isn't offered yet (it drew the step away from Reply on the regression rows)."""
+    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
+    picks.tool = "none"
+    g = _stage("Mail", [{"n": 1, "role": "button", "label": "Reply"}, {"n": 2, "role": "button", "label": "Archive"}])
+    await voice_v2.plan(ACCESS, "reply to this saying thanks, got it", g, bearer="b")
+    typed = [t for t in picks.seen[0]["tools"] if t["function"]["name"] == voice_tools.TYPE]
+    assert not typed or voice_v2.COMPOSED_INPUT not in json.dumps(typed)
+
+
+@pytest.mark.parametrize("say", ["fill in the signup form with my details", "add a dentist appointment tomorrow",
+                                 "put the file in the trash", "write an email to Dana"])
+async def test_only_words_to_type_are_dictation(monkeypatch, picks, say):
+    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
+    picks.tool = "none"
+    await voice_v2.plan(ACCESS, say, _stage("Safari", [{"n": 1, "role": "textfield", "label": "Name"}]))
+    assert voice_v2.DICTATED_INPUT not in json.dumps(picks.seen[0]["tools"])
