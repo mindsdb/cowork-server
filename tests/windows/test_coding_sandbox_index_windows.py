@@ -151,6 +151,14 @@ def test_a_hook_may_stash_but_not_move_a_branch(manager: WorkspaceManager) -> No
     # sandbox cannot grant that file before it exists, so the refs folder is
     # writable while the branches already in it stay read-only.
     repo = repository(manager.root.parent / "stash")
+    git(repo, "branch", "protected")
+    git(repo, "commit", "--allow-empty", "-m", "second")
+
+    def revision(ref: str) -> str:
+        return subprocess.check_output(["git", "rev-parse", ref], cwd=repo, text=True).strip()
+
+    original = revision("refs/heads/protected")
+    assert original != revision("HEAD")
     hook = repo / ".git" / "hooks" / "pre-commit"
     hook.write_text(
         "#!/bin/sh\n"
@@ -158,7 +166,7 @@ def test_a_hook_may_stash_but_not_move_a_branch(manager: WorkspaceManager) -> No
         "backup=$(git stash create) && [ -n \"$backup\" ] || exit 1\n"
         "git stash store --quiet --message 'lint-staged automatic backup' \"$backup\" || exit 1\n"
         "git stash drop --quiet || exit 1\n"
-        "git update-ref refs/heads/main HEAD~0 2>/dev/null\n"
+        "git update-ref refs/heads/protected HEAD 2>/dev/null\n"
         "git update-ref refs/heads/moved HEAD 2>/dev/null\n"
         "exit 0\n",
         encoding="utf-8",
@@ -172,5 +180,6 @@ def test_a_hook_may_stash_but_not_move_a_branch(manager: WorkspaceManager) -> No
         return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout
 
     assert output("log", "-1", "--format=%s") == "Change\n"
+    assert revision("refs/heads/protected") == original
     assert not (repo / ".git" / "refs" / "heads" / "moved").exists()
     assert output("status", "--porcelain") == ""
