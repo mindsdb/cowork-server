@@ -5,6 +5,7 @@ from __future__ import annotations
 import heapq
 import os
 import stat
+from collections import Counter
 from pathlib import Path
 
 from cowork.coding.contracts import CodingEvent, EventType
@@ -50,7 +51,10 @@ def _additions(root: Path, name: str) -> int:
 
 def new_files_event(baselines: dict[Path, set[str] | None], turn_id: str) -> CodingEvent | None:
     files = []
-    for root, before in baselines.items():
+    # The baseline retains the ordered workspace list for this turn, even
+    # when a scan fails. Index zero owns the engine's relative Git diff.
+    labels = Counter(root.name for root in baselines)
+    for index, (root, before) in enumerate(baselines.items()):
         if before is None:
             continue
         after = untracked(root)
@@ -59,9 +63,12 @@ def new_files_event(baselines: dict[Path, set[str] | None], turn_id: str) -> Cod
         # Bound sorting and temporary storage even for generated trees.
         created = (name for name in after if name not in before)
         for name in heapq.nsmallest(_MAX_FILES - len(files), created):
-            # In multi-repo tasks the same relative path can occur twice.
-            path = name if len(baselines) == 1 else f"{root.name}/{name}"
-            files.append({"path": path, "additions": _additions(root, name)})
+            item: dict[str, str | int] = {"path": name, "additions": _additions(root, name)}
+            if len(baselines) > 1:
+                label = root.name if labels[root.name] == 1 else f"{root.name} ({index + 1})"
+                # Keep path readable for older clients. Never publish absolute roots.
+                item.update(path=f"{label}/{name}", workspace_index=index, relative_path=name)
+            files.append(item)
         if len(files) >= _MAX_FILES:
             break
     if not files:

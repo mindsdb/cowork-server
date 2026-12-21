@@ -79,3 +79,26 @@ def test_path_only_scan_avoids_filter_probe_and_bounds_new_paths(tmp_path: Path)
         result = new_files_event(before, "turn")
     assert result is not None
     assert [row["path"] for row in result.data["untracked_files"]] == [f"file-{i:03}" for i in range(100)]
+
+
+def test_same_named_repositories_keep_separate_turn_file_identities(tmp_path: Path) -> None:
+    roots = []
+    for parent in ("left", "right"):
+        folder = tmp_path / parent
+        folder.mkdir()
+        roots.append(repository(folder))
+    before = {root: untracked(root) for root in roots}
+    for index, root in enumerate(roots):
+        (root / "notes.txt").write_text("line\n" * (index + 1))
+    event = new_files_event(before, "turn")
+    assert event is not None
+    files = event.data["untracked_files"]
+    assert [item["path"] for item in files] == ["repo (1)/notes.txt", "repo (2)/notes.txt"]
+    assert [item["workspace_index"] for item in files] == [0, 1]
+    assert [item["relative_path"] for item in files] == ["notes.txt", "notes.txt"]
+    assert [item["additions"] for item in files] == [1, 2]
+    assert str(tmp_path) not in event.model_dump_json()
+    # A missing baseline must not renumber the remaining workspace as primary.
+    later = new_files_event({roots[0]: None, roots[1]: set()}, "later")
+    assert later is not None
+    assert later.data["untracked_files"] == files[1:]
