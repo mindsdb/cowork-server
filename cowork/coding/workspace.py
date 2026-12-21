@@ -175,14 +175,30 @@ def _shared_scratch(parent: Path) -> Iterator[Path]:
     """A scratch folder that keeps its parent's access.
 
     A sandboxed Git read runs under another Windows account, which cannot
-    open a ``tempfile`` folder.
+    open a ``tempfile`` folder. Give such a read an index or object store
+    from here, never from ``tempfile``.
     """
+    parent.mkdir(parents=True, exist_ok=True)
     scratch = parent / f"tmp-{uuid.uuid4().hex}"
     scratch.mkdir()
     try:
         yield scratch
     finally:
-        shutil.rmtree(scratch)
+        _remove_scratch(scratch)
+
+
+def _remove_scratch(path: Path) -> None:
+    def retry_writable(function, failed: str, _exc: BaseException) -> None:
+        # Git marks object files read-only, and Windows refuses to delete them.
+        os.chmod(failed, stat.S_IWRITE)
+        function(failed)
+
+    try:
+        shutil.rmtree(path, onexc=retry_writable)
+    except OSError:
+        # A leftover folder costs disk space only; it must not fail the Git
+        # operation that used it.
+        logger.warning("Could not remove Git scratch folder %s", path, exc_info=True)
 
 
 def _truncate_at_file_boundary(patch: Path, limit: int) -> int:
@@ -479,6 +495,7 @@ class WorkspaceManager:
         self.worktrees_root = root / "workspaces"
         self.legacy_worktrees_root = root / "worktrees"
         self.snapshots_root = root / "snapshots"
+        self.scratch_root = root / "scratch"
         self.git = git or GitRunner()
         if getattr(self.git, "sandbox_home", None) is None:
             self.git.sandbox_home = root / "check-sandbox"
@@ -585,8 +602,8 @@ class WorkspaceManager:
         # write-tree may update the index cache. Take one coherent snapshot and
         # only give Git the copy, leaving the user's staging area byte-identical.
         index = root / self.git.run(root, "rev-parse", "--git-path", "index").stdout.strip()
-        with tempfile.TemporaryDirectory(prefix="cowork-staged-") as temporary:
-            snapshot = Path(temporary) / "index"
+        with _shared_scratch(self.scratch_root) as temporary:
+            snapshot = temporary / "index"
             try:
                 shutil.copyfile(index, snapshot)
             except FileNotFoundError:

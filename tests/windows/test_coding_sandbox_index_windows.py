@@ -1,0 +1,96 @@
+"""Sandboxed Git reads that use a private index, through the real Windows sandbox.
+
+A configured filter sends ``git diff`` into the sandbox, which runs under
+another Windows account. Git for Windows configures ``filter.lfs`` itself, so
+this is the usual case on a customer's computer.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import uuid
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from cowork.coding.workspace import WorkspaceManager
+
+pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows sandbox accounts and access lists")
+
+
+def git(cwd: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
+
+
+def repository(path: Path, *, commit: bool = True) -> Path:
+    path.mkdir(parents=True)
+    git(path, "init", "-q")
+    git(path, "config", "user.email", "cowork@example.invalid")
+    git(path, "config", "user.name", "Cowork Test")
+    git(path, "config", "maintenance.auto", "false")
+    (path / "README.md").write_text("base\n", encoding="utf-8")
+    git(path, "add", ".")
+    if commit:
+        git(path, "commit", "-q", "-m", "base")
+    return path
+
+
+@pytest.fixture
+def manager(monkeypatch: pytest.MonkeyPatch) -> Iterator[WorkspaceManager]:
+    # A filter no file uses: Git never runs it, but its presence sends reads
+    # into the sandbox whatever the machine's own Git configuration holds.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "filter.cowork-test.clean")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "cat")
+    # Under the user profile like the app's home, not under pytest's temp
+    # folder, so the folders inherit the access they have in production.
+    root = Path.home() / f".cowork-sandbox-index-{uuid.uuid4().hex[:8]}"
+    root.mkdir()
+    manager = WorkspaceManager(root / "coding")
+    probe = repository(root / "probe")
+    assert manager.git._filter_settings(probe)[1], "the reads would not run in the sandbox"
+    yield manager
+
+    def retry_writable(function, failed: str, _exc: BaseException) -> None:
+        os.chmod(failed, stat.S_IWRITE)
+        function(failed)
+
+    shutil.rmtree(root, onexc=retry_writable)
+
+
+def test_apply_locally_reads_the_handoff_index_in_the_sandbox(manager: WorkspaceManager) -> None:
+    repo = repository(manager.root.parent / "apply")
+    prepared = manager.prepare("apply", str(repo))
+    (prepared.workspace_path / "README.md").write_text("from task\n", encoding="utf-8")
+    (prepared.workspace_path / "added.txt").write_text("new\n", encoding="utf-8")
+
+    manager.apply_to_source("apply", str(repo), str(prepared.workspace_path), prepared.base_revision)
+
+    assert (repo / "README.md").read_text(encoding="utf-8") == "from task\n"
+    assert (repo / "added.txt").read_text(encoding="utf-8") == "new\n"
+
+
+def test_local_changes_are_read_through_a_private_index_and_object_store(manager: WorkspaceManager) -> None:
+    repo = repository(manager.root.parent / "local-changes")
+    (repo / "README.md").write_text("local edit\n", encoding="utf-8")
+    (repo / "untracked.txt").write_text("local\n", encoding="utf-8")
+
+    prepared = manager.prepare("local-changes", str(repo), include_local_changes=True)
+
+    assert (prepared.workspace_path / "README.md").read_text(encoding="utf-8") == "local edit\n"
+    assert (prepared.workspace_path / "untracked.txt").read_text(encoding="utf-8") == "local\n"
+    # The private object store held read-only Git objects; it is gone.
+    assert list(manager.scratch_root.iterdir()) == []
+
+
+def test_a_repository_without_commits_starts_from_its_staged_files(manager: WorkspaceManager) -> None:
+    repo = repository(manager.root.parent / "no-commits", commit=False)
+
+    prepared = manager.prepare("no-commits", str(repo))
+
+    assert (prepared.workspace_path / "README.md").read_text(encoding="utf-8") == "base\n"
