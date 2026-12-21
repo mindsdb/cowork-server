@@ -222,8 +222,8 @@ async def screen_allowed(scope: Any) -> bool:
 async def voice_handoff_computer(scope: Any) -> bool:
     """Whether a voice call's hand-off to Anton (a turn with origin "voice")
     asks for the computer, as the floating widget's turns do with
-    ``computer: true`` (``voice_anton_computer``, on by default until the
-    desktop tool lands). Only on voice v2 (``voice_v2_enabled``): a v1 voice
+    ``computer: true`` (``voice_anton_computer``, off by default: the voice
+    call keeps the computer, and Anton gets the agent tier's work). Only on voice v2 (``voice_v2_enabled``): a v1 voice
     call's hand-off is unchanged. Only while the computer is usable by the local
     checks (``unavailable_reason``): on the desktop, with the person's
     computer control on and a bridge registered. The turn's own check
