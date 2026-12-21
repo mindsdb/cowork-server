@@ -82,7 +82,8 @@ BARS = {
 
 #: Row sets written apart from the tuning rows (``--dataset``): holdout (blind, then tuned on), blind1 (blind,
 #: frozen: never tuned on), blind2 ... Each is one file of every suite's rows.
-DATASETS = {"holdout": "holdout.jsonl", "blind1": "blind1.jsonl", "blind2": "blind2.jsonl"}
+DATASETS = {"holdout": "holdout.jsonl", "blind1": "blind1.jsonl", "blind2": "blind2.jsonl", "blind3": "blind3.jsonl",
+            "stop": "stop.jsonl"}
 _dataset = ""
 
 

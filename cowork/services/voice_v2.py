@@ -102,6 +102,8 @@ def _act(kind: str, target: dict | None = None, **args: Any) -> Action:
 
 
 GENERIC_CANNOT = "That isn't something I can do here."
+#: The decisions model's questions that say only that it found no one step.
+GENERIC_ASKS = ("What should I do?", "Which one do you mean?", "Which one?")
 
 
 def ask(question: str) -> Action:
@@ -116,7 +118,25 @@ def cannot(reason: str) -> Action:
 
 def _norm(text: str) -> str:
     text = unicodedata.normalize("NFKC", text or "").casefold()
-    return re.sub(r"[^\w\s']", " ", text).strip()
+    return " ".join(re.sub(r"[^\w\s']", " ", text).split())
+
+
+def _clean(text: str) -> str:
+    """The words as said, one space between them, no end punctuation: what
+    the span and value patterns read (single spaces keep them linear)."""
+    return " ".join((text or "")[:MAX_SAY].split()).rstrip(".!?")
+
+
+#: Spoken requests are short; anything longer is cut before a pattern reads it.
+MAX_SAY = 400
+
+
+def _after_to(rest: str) -> tuple[str, str]:
+    """ "the region to Asia Pacific" -> ("the region", "Asia Pacific"): split at the first " to "."""
+    if rest.startswith("to "):
+        return "", rest[3:].strip()
+    head, sep, tail = rest.partition(" to ")
+    return (head.strip(), tail.strip()) if sep else ("", "")
 
 
 NUMBERS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "first": 1, "second": 2, "third": 3,
@@ -213,7 +233,7 @@ def grammar(say: str, given: dict) -> Action | None:
 _NAV = re.compile(r"^(?:(?:please|now|ok|okay|can you|could you|never ?mind|actually|no|nope|wait|sorry) +)*(?:open|switch(?: back)? to|go(?: back)? to|back to|bring up|"
                   r"bring back|bring|pull up|flip(?: back)? to|jump(?: back)? to|head(?: back)? to|show(?: me)?|focus(?: on)?|"
                   r"take me(?: back)? to|get me(?: back)? to|return to)\b\s*(?:the |my )?(.+?)"
-                  r"(?: back up| back| up| again| window| app| page| for me| please)*$")
+                  r"(?: back| up| again| window| app| page| for me| please)*$")
 #: Words a person says for what a window title says.
 TITLE_WORDS = {"email": "mail", "emails": "mail", "inbox": "mail", "mailbox": "mail", "signup": "sign up",
                "sign-up": "sign up", "registration": "sign up"}
@@ -292,11 +312,13 @@ def named(say: str, given: dict) -> Action | None:
             if re.search(r"\b(open|switch|go|show)\b", words):
                 return _act("tab.switch", title=pointer["label"])
     # "change my display name to Sam": that field set to those words, as said.
-    if (cm := re.match(r"^(?:please )?(?:change|set|make|update|rename) (?:my |the )?(.+?) to (.+)$", say.strip().rstrip("."), re.I)):
-        label = _norm(cm.group(1))
+    lead = re.match(r"(?i)^(?:please )?(?:change|set|make|update|rename) (?:my |the )?", _clean(say))
+    named_to = _after_to(_clean(say)[lead.end():]) if lead else ("", "")
+    if named_to[0] and named_to[1]:
+        label = _norm(named_to[0])
         fields = [e for e in _elements(given, TEXT_ROLES) if e.get("enabled") is not False
                   and (label in _norm(e.get("label", "")) or _norm(e.get("label", "")) in label)]
-        value = re.split(r"(?i),? (?:and|then) ", cm.group(2))[0].strip()
+        value = re.split(r"(?i),? (?:and|then) ", named_to[1])[0].strip()
         if len(fields) == 1 and value:
             return _act("element.set", _target(given, fields[0]), text=value)
     # "the desktop with Slack": the desktop that app's window is on.
@@ -437,12 +459,47 @@ def named_element(say: str, given: dict) -> Action | None:
 
 # ── words the person wants typed: always theirs, never made up ──────────
 
-_TYPE_LEAD = re.compile(r"^(?:(?:please|now|and|then|just|ok|okay|can you|could you) )*(?:type|write|put|enter|fill in|add|insert|say)\s+(.+)$", re.I)
-_TYPE_END = re.compile(r"\s+(?:in|into|inside|on|for|as)\s+(?:the|my|this|that|a)\b.*$|,?\s+(?:and|then)\s+(?:then\s+)?(?:press|hit)\s+\w+$", re.I)
-_PRESS_ENTER = re.compile(r"(?i)\b(?:and|then)\s+(?:then\s+)?(?:press|hit)\s+(?:enter|return)\W*$")
+_TYPE_LEAD = re.compile(r"^(?:(?:please|now|and|then|just|ok|okay|can you|could you) )*(?:type|write|put|enter|fill in|add|insert|say) ", re.I)
+_TYPE_STOP = re.compile(r"(?i) (?:in|into|inside|on|for|as) (?:the|my|this|that|a)\b|,? (?:and|then) (?:then )?(?:press|hit) \w+$")
+_PRESS_ENTER = re.compile(r"(?i)\b(?:and|then) (?:then )?(?:press|hit) (?:enter|return)\W*$")
 _QUOTED = re.compile(r"[\"“”]([^\"“”]{1,200})[\"“”]")
 _TOKEN = re.compile(r"\b(?=[\w@.+-]*[\d@])[\w@.+-]{3,}\b")
-_INTO_FIELD = re.compile(r"(?i)\b(?:in|into|on|for)\s+(?:the|my|this)\s+([\w ]{2,30}?)(?:\s+(?:field|box|input))?(?:,?\s+(?:and|then)\b.*)?$")
+_INTO = re.compile(r"(?i)\b(?:in|into|on|for) (?:the|my|this) ")
+
+
+def _typed_rest(text: str) -> str:
+    """What follows "type/write/put…", or "" when the words don't start so."""
+    m = _TYPE_LEAD.match(text)
+    return text[m.end():].strip().strip("\"“”") if m else ""
+
+
+def _up_to_place(rest: str) -> str:
+    """ "Dana Whitfield in the name field" -> "Dana Whitfield" ("and press enter" off too)."""
+    m = _TYPE_STOP.search(rest)
+    return rest[:m.start()].strip() if m else rest.strip()
+
+
+def _field_named(text: str) -> str:
+    """The field the words end on: "... in the name field (and press enter)" -> "name"."""
+    places = list(_INTO.finditer(text))
+    if not places:
+        return ""
+    words = re.split(r"(?i),? (?:and|then)\b", text[places[-1].end():], maxsplit=1)[0].split()
+    if words and words[-1].lower() in ("field", "box", "input"):
+        words = words[:-1]
+    return " ".join(words) if 0 < len(words) <= 4 else ""
+
+
+def _value_for(text: str) -> str:
+    """ "and Lighthouse for the company" -> "Lighthouse": a value before "for the <field>"."""
+    words = text.split()
+    while words and words[0].lower() in ("and", "now", "then"):
+        words = words[1:]
+    body = " ".join(words)
+    cut = max(body.lower().rfind(" for the "), body.lower().rfind(" for my "))
+    if cut <= 0 or len(body[cut:].split()) > 5:
+        return ""
+    return body[:cut].strip()
 MAX_SPANS = 6
 #: "the email", "my company", "it": a value or thing the words point at, not words to type.
 _REFERENCE = re.compile(r"(?i)^(?:(?:the|my|your|his|her|their|our|this|that|its?)(?: \w+){0,2}(?: one)?|it|that|this|them)$")
@@ -453,16 +510,15 @@ def text_spans(say: str) -> list[str]:
     said: a quoted phrase, what follows "type/write/put" up to "in the …" or
     "and press …", the new value in "change X to Y", "Y for the company",
     a token with digits or an @. The model picks one; none is invented."""
-    text = (say or "").strip().rstrip(".!?")
+    text = _clean(say)
     spans: list[str] = [q.strip() for q in _QUOTED.findall(text)]
-    if (m := _TYPE_LEAD.match(text)):
-        rest = m.group(1).strip().strip("\"“”")
-        spans.append(_TYPE_END.sub("", rest).strip())
+    if (rest := _typed_rest(text)):
+        spans.append(_up_to_place(rest))
         spans.append(rest)
-    if (m := re.match(r"(?i)^(?:please )?(?:change|set|make|update|rename) (?:it |this |that |(?:my |the )?[\w ]+? )?to (.+)$", text)):
-        spans.append(m.group(1).strip())
-    if not _TYPE_LEAD.match(text) and (m := re.match(r"(?i)^(?:(?:and|now|then) )*(.+?) (?:for|in|into) (?:the|my) [\w ]+?(?: field| box)?$", text)):
-        spans.append(m.group(1).strip())
+    if (lead := re.match(r"(?i)^(?:please )?(?:change|set|make|update|rename) ", text)) and (value := _after_to(text[lead.end():])[1]):
+        spans.append(value)
+    if not _TYPE_LEAD.match(text) and (value := _value_for(text)):
+        spans.append(value)
     spans += _TOKEN.findall(text)
     out: list[str] = []
     for span in spans:
@@ -475,15 +531,15 @@ def text_spans(say: str) -> list[str]:
 def typed_text(say: str, given: dict) -> list[Action] | None:
     """"Type Dana Whitfield in the name field": the one field the words name
     and the words before it, as said; "and press enter" after."""
-    text = (say or "").strip().rstrip(".!?")
-    m = _TYPE_LEAD.match(text)
-    into = _INTO_FIELD.search(text)
-    if not m or not into:
+    text = _clean(say)
+    field_words = _field_named(text)
+    if not field_words:
         return None
-    span = _TYPE_END.sub("", m.group(1).strip()).strip(" ,\"“”")
+    rest = _typed_rest(text)
+    span = (_up_to_place(rest) if rest else _value_for(text)).strip(" ,\"“”")
     if _REFERENCE.match(span):
         return None
-    name = _norm(into.group(1))
+    name = _norm(field_words)
     fields = [e for e in _elements(given, TEXT_ROLES) if e.get("enabled") is not False
               and (set(name.split()) & set(_norm(e.get("label", "")).split()) - {"the", "my"})]
     if not span or len(fields) != 1 or any(i.replace("_", " ") == _norm(span) or f"my {i}" == _norm(span)
@@ -509,9 +565,13 @@ def chained(say: str, given: dict) -> list[Action] | None:
         where = m.group(1).removesuffix(" field").removesuffix(" box").strip()
         fields = [e for e in _elements(given, TEXT_ROLES) if e.get("enabled") is not False
                   and where in _norm(e.get("label", ""))]
-        apps = [a for a in _app_named(where, list(given.get("apps") or [])) if a != (given.get("stage") or {}).get("app")]
+        apps = _app_named(where, list(given.get("apps") or []))  # app.front is a no-op when it's in front already
         first = (_act("element.focus", _target(given, fields[0])) if len(fields) == 1
                  else _act("app.front", name=apps[0]) if len(apps) == 1 else None)
+        if first is None and re.search(r"\b(field|box)$", m.group(1)):
+            # The field is in another window (the form): bring that window; the paste waits for its fields.
+            w = _form_window(given)
+            return [_act("window.focus", {"window_id": w["id"]})] if w else None
         if first is None:
             return None
         out = [first, _act("clip.paste")]
@@ -709,14 +769,24 @@ def _target(given: dict, e: dict) -> dict:
     return {"element_id": e["n"], "table_id": (given.get("stage") or {}).get("table_id", "")}
 
 
-_OPTION = re.compile(r"\b(?:choose|select|pick|(?:set|change|switch) (?:it |this |that |(?:the |my )?[\w ]{1,30}? )?to|make (?:it|this|that)(?: one)?)\s+(.+?)(?:\s+(?:for|in|as|from|on|and)\b.*)?$", re.I)
+_OPTION_VERB = re.compile(r"(?i)\b(?:(choose|select|pick)|(set|change|switch)|make (?:it|this|that)(?: one)?) ")
+_OPTION_END = re.compile(r"(?i) (?:for|in|as|from|on|and)\b")
 _MENU_ITEM = re.compile(r"^(?:click |choose |run |do )?(.+?) (?:from|in) the (\w+) menu$", re.I)
 
 
 def option_from(say: str) -> str:
     """The option a request names: "choose Canada for the country" -> Canada."""
-    m = _OPTION.search((say or "").strip().rstrip("."))
-    return m.group(1).strip() if m else ""
+    text = _clean(say)
+    m = _OPTION_VERB.search(text)
+    if not m:
+        return ""
+    rest = text[m.end():]
+    if m.group(2):  # "set the country to Canada": what follows " to "
+        head, rest = _after_to(rest)
+        if len(head.split()) > 5:
+            return ""
+    end = _OPTION_END.search(rest)
+    return (rest[:end.start()] if end else rest).strip()
 
 
 def menu_item_from(say: str) -> str:
@@ -911,42 +981,138 @@ async def resolve(access: tool_router.Access, say: str, given: dict, *, timeout:
 
 # ── routing a partial transcript ─────────────────────────────────────────
 
-#: "Stop" in the nine languages the app speaks, and its common forms.
-STOP_TOKENS = frozenset({
-    "stop", "stopp", "halt", "wait", "cancel", "enough", "para", "pare", "pará", "parar", "detente", "alto", "arrête",
-    "arrete", "stoppe", "fermati", "ferma", "basta", "止めて", "やめて", "ストップ", "止まって", "멈춰", "그만", "정지",
-    "停下", "停止", "停", "别动", "hold_on", "chega", "aufhören", "aufhoeren", "hör_auf", "そこまで", "그만해",
-    "别做了", "等等", "arrêtez", "fermo", "stopp", "abbrechen",
+#: "Stop" in the nine languages the app speaks: words that mean it wherever they stand in a short clause.
+STOP_STRONG = frozenset({
+    "stop", "stopp", "stoppe", "stopping", "cancel", "abort", "detente", "detén", "deténgase", "arrête", "arrete", "arrêtez",
+    "arrêtes", "fermati", "fermatevi", "fermo", "basta", "aufhören", "aufhoeren", "hör_auf", "hoer_auf", "abbrechen", "parar",
+    "止めて", "やめて", "ストップ", "止まって", "やめろ", "멈춰", "그만", "그만해", "정지", "멈춰요", "그만하세요",
+    "停下", "停止", "别动", "别做了", "别弄了", "停下来", "no_sigas", "nicht_weitermachen", "não_continue", "nao_continue",
+    "non_continuare", "don't_continue", "dont_continue", "cut_it_out", "knock_it_off",
 })
-#: Words said around a stop that don't change it: "no no no, stop", "basta, ya".
-STOP_FILLERS = frozenset({"no", "nope", "hey", "ok", "okay", "please", "ya", "now", "just", "oh", "já", "jetzt", "bitte", "ora",
-                          "maintenant", "s'il", "plait", "whoa", "woah", "wo", "nein", "non", "não", "nao", "いや", "아니"})
+#: Words that mean stop only alone (with fillers): "para" is also "for", "wait" also "wait for the page".
+STOP_WEAK = frozenset({
+    "para", "pare", "pará", "alto", "halt", "wait", "enough", "ferma", "chega", "hold_on", "attends", "attendez", "aspetta",
+    "espera", "espere", "pera", "warte", "moment", "停", "等等", "等一下", "待って", "잠깐", "잠깐만", "そこまで", "never_mind",
+})
+STOP_TOKENS = STOP_STRONG | STOP_WEAK
+#: "Wait" words: a stop alone, but "wait, the other one" is a correction (amend), not a stop.
+STOP_WAIT = frozenset({"wait", "hold_on", "attends", "attendez", "aspetta", "espera", "espere", "pera", "warte", "moment",
+                       "等等", "等一下", "待って", "잠깐", "잠깐만", "never_mind"})
+#: Words said around a stop that don't change it: "no no stop it right there", "para ya", "ok stop".
+STOP_FILLERS = frozenset({
+    "no", "nope", "hey", "ok", "okay", "please", "now", "just", "oh", "whoa", "woah", "wo", "ugh", "hmm", "um", "uh", "eh",
+    "it", "that", "this", "right", "there", "already", "everything", "all", "a", "second", "sec", "minute", "sorry", "wow",
+    "ya", "ahí", "aí", "eso", "oye", "ey", "ei", "pode", "por", "favor", "já", "agora", "isso", "euh", "s'il", "te", "plaît",
+    "plait", "toi", "tout", "de", "suite", "jetzt", "bitte", "mal", "nein", "damit", "sofort", "ora", "subito", "dai",
+    "un", "momento", "instant", "einen", "non", "nao", "não", "ne", "pas",
+})
+#: Words before a stop word that negate it or make it a thing: "don't stop", "non stop", "the bus stop".
+_STOP_NOT_BEFORE = frozenset({"don't", "dont", "not", "never", "non", "nicht", "kein", "the", "a", "an", "bus", "to", "my",
+                              "de", "la", "el", "le", "der", "die", "das", "il", "no_more"})
+#: Words after a stop word that make it something else: "stop the music", "stop after the second one".
+_STOP_NOT_AFTER = frozenset({"the", "a", "an", "my", "your", "his", "her", "their", "after", "when", "once", "before", "at",
+                             "if", "until", "for", "to", "on", "in", "shop", "watch", "sign", "times", "light", "button",
+                             "playing", "recording", "sharing", "que", "pas", "nicht"})
+#: Spanish and Portuguese "no"/"não" right before these is "don't stop".
+_ES_PT_NEG = frozenset({"no", "não", "nao"})
+_ES_PT_STOPS = frozenset({"para", "pare", "pará", "parar", "pares"})
+_STOP_PHRASES = [(re.compile(p), t) for p, t in (
+    (r"\bhold on\b", "hold_on"), (r"\bh(?:ö|oe)r auf\b", "hör_auf"), (r"\bno sigas\b", "no_sigas"),
+    (r"\bnicht weitermachen\b", "nicht_weitermachen"), (r"\bn(?:ã|a)o continue\b", "não_continue"),
+    (r"\bnon continuare\b", "non_continuare"), (r"\bdon'?t continue\b", "don't_continue"), (r"\bcut it out\b", "cut_it_out"),
+    (r"\bknock it off\b", "knock_it_off"), (r"\bno more\b", "no_more"), (r"\bnever ?mind\b", "never_mind"),
+)]
+#: CJK words around a stop that don't change it: "ちょっと止め", "快停", "停吧".
+_CJK_AROUND = ("ちょっと", "あっ", "あ", "快", "请", "你", "先", "マジ", "了", "吧", "啊", "よ", "ね", "下")
+STOP_CLAUSE_MAX = 6
+STOP_UTTERANCE_MAX = 16
+
+
+def _wide(word: str) -> bool:
+    return bool(word) and ord(word[0]) > 0x2E80
+
+
+def _cjk_core(word: str) -> str:
+    """A CJK chunk without the words said around a stop."""
+    changed = True
+    while changed and word:
+        changed = False
+        for w in _CJK_AROUND:
+            if word.startswith(w) and len(word) > len(w):
+                word, changed = word[len(w):], True
+            elif word.endswith(w) and len(word) > len(w) and w in ("了", "吧", "啊", "よ", "ね"):
+                word, changed = word[:-len(w)], True
+    return word
 
 
 def _cut_stop(word: str) -> bool:
-    """A stop word cut off mid-word: "sto", "pa", "hö", "止" (two letters, one CJK character)."""
-    if not word or len(word) < (1 if not word.isascii() and not word[0].isalpha() or ord(word[0]) > 0x2E80 else 2):
+    """A stop word cut off mid-word: "sto", "arrê", "hör au", "止め", "그" (two letters; one CJK or Hangul)."""
+    word = _cjk_core(word) if _wide(word) else word
+    if not word or len(word) < (1 if _wide(word) else 2):
         return False
-    return any(t.replace("_", " ").startswith(word) and t != word for t in STOP_TOKENS)
+    return any(t.replace("_", " ").startswith(word) and t.replace("_", " ") != word for t in STOP_TOKENS)
+
+
+def _stop_clause(words: list[str], strict: bool) -> bool:
+    """Whether one clause says stop: a strong stop word not negated, not a thing, not followed by an object,
+    in a short clause; a weak one only with nothing but fillers and stop words around it."""
+    words = [_cjk_core(w) if _wide(w) else w for w in words]
+    hits = [i for i, w in enumerate(words) if w in STOP_TOKENS]
+    if not hits or len(words) > STOP_CLAUSE_MAX:
+        return False
+    plain = all(w in STOP_TOKENS or w in STOP_FILLERS for w in words)
+    for i in hits:
+        w = words[i]
+        before = words[i - 1] if i else ""
+        after = words[i + 1] if i + 1 < len(words) else ""
+        if before in _STOP_NOT_BEFORE or (i > 1 and words[i - 2] in ("don't", "dont", "non", "never")):
+            continue
+        if before in _ES_PT_NEG and w in _ES_PT_STOPS:
+            continue
+        if "nicht" in words or ("pas" in words[i + 1:] and "ne" in words[:i]):
+            continue
+        if after in _STOP_NOT_AFTER:
+            continue
+        if (w in STOP_WEAK or strict) and not plain:
+            continue
+        return True
+    return False
 
 
 def is_stop(text: str) -> bool:
-    """Whether the words so far are only "stop" (any of the nine languages,
-    repeated); the last word may still be cut off ("stop sto")."""
-    text = unicodedata.normalize("NFKC", text or "").casefold()
-    text = re.sub(r"\bhold on\b", "hold_on", re.sub(r"\bh(?:ö|oe)r auf\b", "hör_auf", text))
-    words = [w for w in re.split(r"[\s,.!?¡¿、。！？]+", text) if w]
-    if not words:
+    """Whether the words so far tell the assistant to stop now, in any of the
+    nine languages: a stop word in a short clause ("ok stop, that's wrong",
+    "para, para ya, no sigas", "停，停，不对"), never negated ("don't stop",
+    "no pares", "non stop") or a thing ("bus stop", "stop the music"); the
+    last word may be cut off ("hör au", "ちょっと止め", "whoa whoa no, st")."""
+    text = unicodedata.normalize("NFKC", text or "")[:MAX_SAY].casefold().replace("-", " ")
+    for pattern, token in _STOP_PHRASES:
+        text = pattern.sub(token, text)
+    question = "?" in text
+    clauses = [c.split() for c in re.split(r"[,.;:!?¡¿、。，！？；…]+", text)]
+    clauses = [c for c in clauses if c]
+    if not clauses or sum(len(c) for c in clauses) > STOP_UTTERANCE_MAX:
         return False
-    if not any(w in STOP_TOKENS for w in words) and not (len(words) > 1 and _cut_stop(words[-1])):
+    for n, clause in enumerate(clauses):
+        if not _stop_clause(clause, strict=question):
+            continue
+        said = {w for w in clause if w in STOP_TOKENS}
+        rest = [w for c in clauses[n + 1:] for w in c]
+        if rest and rest[0] in ("then", "and", "after", "afterwards", "next", "luego", "después", "depois", "puis", "ensuite",
+                                "dann", "danach", "poi", "そして", "然后", "그리고"):
+            return False  # "stop. then open Slack": a new plan, not a halt (amend)
+        if said <= STOP_WAIT and any(w not in STOP_FILLERS and w not in STOP_TOKENS and not _cut_stop(w) for w in rest):
+            continue  # "no wait, the other account": a correction
+        return True
+    # The last word cut off: after a stop said before it, or after words of alarm only ("nein, nein, hör au").
+    *head, last = clauses
+    tail = " ".join(last[-2:]) if len(last) >= 2 and _cut_stop(" ".join(last[-2:])) else last[-1]
+    if not _cut_stop(tail):
         return False
-    fillers = sum(w in STOP_FILLERS for w in words)
-    words = [w for w in words if w not in STOP_FILLERS] or words
-    *head, last = words
-    if not all(w in STOP_TOKENS for w in head):
-        return False
-    # "whoa whoa no, st": two words of alarm before the cut-off stop count like a stop said before it.
-    return last in STOP_TOKENS or (_cut_stop(last) and (bool(head) or fillers >= 2))
+    before = [w for c in head for w in c] + last[: len(last) - len(tail.split())]
+    if not before and _wide(tail) and _cjk_core(tail) != tail:
+        return True  # "ちょっと止め": the word of alarm is inside the chunk
+    return bool(before) and all(w in STOP_FILLERS or w in STOP_TOKENS for w in before)
 
 
 ROUTES = {
@@ -976,13 +1142,15 @@ def route_rule(partial: str, task: dict | None) -> str:
     op = lead_op(partial)
     if task and (op in ("append", "replace", "interrupt") or CLEAR.search(words)):
         return "amend"
-    if re.match(r"^(?:now |and )?(?:copy|grab|get|take) .+ from (?:the |my )?\w+", words):
+    if re.match(r"^(?:now |and |then )?(?:(?:copy|grab|get|take|put|type|fill in) )?.+ from (?:the |my )?\w+", words):
         return "goal"  # "copy the work email from the terminal": find it there, then copy
 
     if op == "none" and (task or (partial or "").strip().endswith("?")):
         return "question"
     if _GOAL_VERBS.match(words) and re.search(r"\b(and|then)\b", words):
         return "goal"
+    if re.match(r"^(?:and |now |then )?[\w@.' -]{1,40} for (?:the|my) \w+(?: field| box)?$", words):
+        return "command"  # "and Lighthouse for the company": a value into a field
     if _COMMAND_LEAD.match(words) and not re.search(r"\b(and|then|after)\b", re.sub(r"^(?:and|now) ", "", words)):
         return "command"
     return ""
@@ -1585,10 +1753,16 @@ _PHONE = re.compile(r"^\+?[\d ()-]{7,}$")
 
 def said_values(goal: str) -> list[str]:
     """The values a fill goal says outright: "... with Ana Vexler, ana@example.com"."""
-    m = re.search(r"\b(?:with|using)\s+(.+?)(?:,? and (?:then )?(?:submit|send).*)?$", goal.strip().rstrip("."), re.I)
-    if not m or re.match(r"(?i)(?:my|the|your) ", m.group(1)):
+    text = _clean(goal)
+    m = re.search(r"(?i)\b(?:with|using) ", text)
+    if not m:
         return []
-    return [v.strip() for v in re.split(r",\s*|\s+and\s+", m.group(1)) if v.strip()]
+    rest = text[m.end():]
+    if (end := re.search(r"(?i),? and (?:then )?(?:submit|send)\b", rest)):
+        rest = rest[:end.start()]
+    if not rest or re.match(r"(?i)(?:my|the|your) ", rest):
+        return []
+    return [v.strip() for v in re.split(r", ?| and ", rest) if v.strip()]
 
 
 def value_fills(values: list[str], given: dict) -> list[Action]:
@@ -1671,7 +1845,7 @@ async def repeat_with_reasoner(bearer: str, goal: str, given: dict, *, model: st
     events = demonstration_steps(given)
     shown = " ".join(str(e.get("text") or "") + " " + str((e.get("element") or {}).get("label") or "") + " " +
                      str(e.get("value") or e.get("option") or "") for e in events)
-    lines = [element_line(e) for e in _elements(given)]
+    lines = [f"e{e['n']}: {element_line(e)}" for e in _elements(given)]
     body = {"model": out.model, "messages": [
         {"role": "system", "content": REPEAT_PROMPT},
         {"role": "user", "content": json.dumps({
@@ -1688,8 +1862,7 @@ async def repeat_with_reasoner(bearer: str, goal: str, given: dict, *, model: st
         steps = []
     actions: list[Action] = []
     for step in steps[:MAX_PLAN * 4]:
-        ref = str(step.get("element") or "").strip().lower()
-        e = _element(given, ref if ref.startswith("e") else f"e{ref}")
+        e = _step_element(given, str(step.get("element") or "").strip())
         kind = step.get("kind")
         if e is None or kind not in _REPEAT_KINDS:
             continue
@@ -1703,6 +1876,147 @@ async def repeat_with_reasoner(bearer: str, goal: str, given: dict, *, model: st
             actions.append(_act(kind, _target(given, e)))
     out.ms = int((time.monotonic() - started) * 1000)
     out.actions = actions
+    return out
+
+
+PLAN_PROMPT = (
+    "A person asked a computer assistant, by voice, to do something on their computer. From the request and the "
+    "state (the front window's controls by e-number, the other windows by w-number, the running apps, the menus), "
+    "list the next actions in order, only as far as the state lets you see (stop after an action that will change "
+    "the screen, such as bringing another app or window to the front, or opening a menu). Use only listed controls, "
+    "windows, apps and menus; text to type only as the person said it. If a detail only the person knows is "
+    "missing, answer with ask and the question. Answer with the plan tool."
+)
+_PLAN_KINDS = ("element.press", "element.set", "element.select", "element.toggle", "element.focus", "element.clear",
+               "read.element", "read.window", "window.focus", "app.front", "app.open", "menu.click", "menu.open",
+               "tab.new", "tab.switch", "key.type", "key.press", "key.shortcut", "clip.copy", "clip.paste", "ask")
+_PLAN_TOOL = {"type": "function", "function": {
+    "name": "plan", "description": "The next actions, in order.",
+    "parameters": {"type": "object", "properties": {"actions": {"type": "array", "items": {"type": "object", "properties": {
+        "kind": {"type": "string", "enum": list(_PLAN_KINDS)},
+        "element": {"type": "string", "description": "A control, e.g. e3."},
+        "window": {"type": "string", "description": "window.focus: a window, e.g. w12."},
+        "app": {"type": "string", "description": "app.front / app.open: the app."},
+        "path": {"type": "array", "items": {"type": "string"}, "description": "menu.click: the menu then the item."},
+        "menu": {"type": "string", "description": "menu.open: the menu."},
+        "text": {"type": "string", "description": "element.set / key.type: the text, as the person said it."},
+        "option": {"type": "string", "description": "element.select: the option."},
+        "combo": {"type": "string", "description": "key.press: e.g. return."},
+        "name": {"type": "string", "description": "key.shortcut: e.g. find, address_bar, select_all, save."},
+        "question": {"type": "string", "description": "ask: the question."},
+    }, "required": ["kind"]}}}, "required": ["actions"]},
+}}
+
+
+def _step_element(given: dict, ref: str) -> dict | None:
+    """A control the reasoner named: "e3", "3", or its line ("row 'Mara' in Direct messages") when one label fits."""
+    if (m := re.match(r"(?i)^e?(\d+)\b", ref)):
+        return _element(given, f"e{m.group(1)}")
+    quoted = re.findall(r"'([^']+)'", ref) or [ref]
+    hits = [e for e in _elements(given) if _norm(e.get("label", "")) == _norm(quoted[0])]
+    return hits[0] if len(hits) == 1 else None
+
+
+def _planned_steps(steps: list[dict], given: dict, said: str) -> list[Action]:
+    """The reasoner's steps, each checked against the state: a listed control,
+    window, app or menu; text only as the person said it; an ask kept as the
+    question. A step that fails a check ends the plan there."""
+    stage = given.get("stage") or {}
+    apps = set(given.get("apps") or []) | set(given.get("installed") or COMMON_APPS)
+    menus = {e.get("label") for e in _elements(given, MENU_ROLES)}
+    out: list[Action] = []
+    for step in steps[:MAX_PLAN]:
+        kind = step.get("kind")
+        ref = str(step.get("element") or "").strip()
+        e = _step_element(given, ref) if ref else None
+        text = str(step.get("text") or "")
+        if kind == "ask":
+            out.append(ask(str(step.get("question") or "What should I do?")[:200]))
+            break
+        if kind in ("element.set", "key.type") and (not text or text.casefold() not in said.casefold()):
+            break
+        if kind.startswith("element.") or kind == "read.element":
+            if e is None:
+                break
+            args = ({"text": text} if kind == "element.set" else {"option": str(step.get("option") or "")} if kind == "element.select"
+                    else {"on": str(e.get("value") or "off").lower() not in ("on", "1", "true", "checked")} if kind == "element.toggle"
+                    else {})
+            if kind == "element.select" and not args["option"]:
+                break
+            out.append(_act(kind, _target(given, e), **args))
+        elif kind == "window.focus":
+            wref = str(step.get("window") or "").lstrip("w")
+            w = next((x for x in given.get("windows") or [] if str(x.get("id")) == wref), None)
+            if w is None:
+                break
+            out.append(_act("window.restore" if w.get("minimized") else "window.focus", {"window_id": w["id"]}))
+        elif kind in ("app.front", "app.open"):
+            if step.get("app") not in apps:
+                break
+            out.append(guard(_act(kind, name=step["app"]), said, given))
+        elif kind == "menu.click":
+            path = [str(x) for x in step.get("path") or []]
+            if len(path) < 2 or path[0] not in menus:
+                break
+            out.append(_act(kind, path=path))
+        elif kind == "menu.open":
+            if step.get("menu") not in menus:
+                break
+            out.append(_act(kind, name=step["menu"]))
+        elif kind == "tab.switch":
+            tab = next((t for t in stage.get("tabs") or [] if t["title"] == step.get("text") or str(t["index"]) == ref), None)
+            if tab is None:
+                break
+            out.append(_act(kind, title=tab["title"]))
+        elif kind == "key.type":
+            out.append(_act(kind, text=text))
+        elif kind == "key.press":
+            out.append(_act(kind, combo=str(step.get("combo") or "return")))
+        elif kind == "key.shortcut":
+            out.append(_act(kind, name=str(step.get("name") or "")))
+        elif kind in ("tab.new", "read.window", "clip.copy", "clip.paste"):
+            out.append(_act(kind))
+        else:
+            break
+    return out
+
+
+async def plan_with_reasoner(bearer: str, goal: str, given: dict, *, model: str = "") -> Decision:
+    """A goal with no known shape, on the person's operator model: the rare
+    path, as the design has it (the decisions model picks among choices; it
+    can't lay out a flow it has no shape for)."""
+    from cowork.services import voice_operator
+
+    started = time.monotonic()
+    out = Decision(by="reasoner", model=model or get_app_settings().voice_operator_model)
+    if not bearer:
+        out.error = "no_credential"
+        return out
+    stage = given.get("stage") or {}
+    state = {
+        "request": voice_operator._as_data(goal),
+        "front window": voice_operator._as_data(f"{stage.get('app', '')} – {stage.get('window', '')}"),
+        "controls": [voice_operator._as_data(f"e{e['n']}: {element_line(e)}") for e in _elements(given)][:MAX_ELEMENTS],
+        "tabs": [voice_operator._as_data(t["title"]) for t in stage.get("tabs") or []],
+        "other windows": [voice_operator._as_data(f"w{w['id']}: {window_line(w)}") for w in _other_windows(given)],
+        "running apps": list(given.get("apps") or []),
+        "connectors": list(given.get("connectors") or []),
+    }
+    if (att := state_for(goal, given).get("what \"this\", \"here\", \"that one\" mean")):
+        state["what this / here mean"] = att
+    body = {"model": out.model, "messages": [
+        {"role": "system", "content": PLAN_PROMPT},
+        {"role": "user", "content": json.dumps(state, ensure_ascii=False)},
+    ], "tools": [_PLAN_TOOL], "tool_choice": {"type": "function", "function": {"name": "plan"}}}
+    try:
+        message = await asyncio.wait_for(voice_operator._ask(bearer, body), REPEAT_TIMEOUT_S)
+        [call] = message.get("tool_calls") or [None]
+        steps = json.loads(call["function"]["arguments"] or "{}").get("actions") or []
+    except Exception as exc:
+        out.error = type(exc).__name__
+        steps = []
+    out.actions = _planned_steps([s for s in steps if isinstance(s, dict)], given, goal)
+    out.ms = int((time.monotonic() - started) * 1000)
     return out
 
 
@@ -1737,7 +2051,8 @@ async def plan(access: tool_router.Access, goal: str, given: dict, *, timeout: f
         return rule([first])
     if _ASK_FIRST.search(words):
         return rule([ask(f"Do you want me to {goal.strip().rstrip('.')}? It can't be undone.")])
-    if re.search(r"\bsend\b.*\bmessage\b", words) and not _SAY_TEXT.search(words):
+    if re.search(r"\bsend\b.*\bmessage\b", words) and not _SAY_TEXT.search(words) \
+            and not re.search(r"\b(saying|that says|to say|telling|with the text)\b|:", words):
         box = [e for e in _elements(given, TEXT_ROLES) if not e.get("value")]
         if box:
             return rule([ask("What should the message say?")])
@@ -1865,6 +2180,13 @@ async def plan(access: tool_router.Access, goal: str, given: dict, *, timeout: f
                 and len(parts) > 1 and d is not resolved[0]:
             break
     actions = [a for d in resolved for a in d.actions]
+    vague = not actions or (actions[0]["kind"] in ("ask", "cannot") and (actions[0]["args"].get("question") in GENERIC_ASKS
+                                                                         or actions[0]["args"].get("reason") == GENERIC_CANNOT))
+    if vague and bearer and any(d.by == "model" for d in resolved):
+        # The decisions model found no one step for it: the goal needs a flow it has no shape for.
+        reasoned = await plan_with_reasoner(bearer, goal, given)
+        if reasoned.actions:
+            return _planned(reasoned.actions, reasoned, started)
     if actions and actions[0]["kind"] == "element.press" and given.get("inputs"):
         pressed = _element(given, f"e{(actions[0].get('target') or {}).get('element_id')}")
         # Only when the goal didn't name the button itself ("log me in", not "submit the form").

@@ -438,3 +438,53 @@ def test_the_clients_demonstration_array_and_a_skipped_fill_count():
     assert voice_v2.repeat_demonstration("do the rest", given) == [
         {"kind": "element.toggle", "target": {"element_id": 2, "table_id": "t"}, "args": {"on": True}}]
     assert "skipped" in voice_v2.DONE_STATUSES
+
+
+def test_follow_ups_to_a_field_fill_and_a_paste_into_another_window():
+    term = {"stage": {"app": "Terminal", "window": "zsh", "table_id": "t", "elements": [{"n": 1, "role": "textarea", "label": "shell"}]},
+            "windows": [{"id": 5, "app": "Google Chrome", "title": "Contact form", "desktop": 1}], "apps": ["Terminal", "Google Chrome"]}
+    assert voice_v2.chained("now paste it into the email field", term) == [{"kind": "window.focus", "target": {"window_id": 5}}]
+    assert voice_v2.chained("paste it in the terminal", term) == [{"kind": "app.front", "args": {"name": "Terminal"}}, {"kind": "clip.paste"}]
+    assert voice_v2.route_rule("And Lighthouse for the company.", None) == "command"
+    assert voice_v2.route_rule("Now the work email from the terminal.", None) == "goal"
+    assert voice_v2.typed_text("And Lighthouse for the company.", FORM)[0]["args"] == {"text": "Lighthouse"}
+    assert voice_v2.typed_text("And my email for the company.", FORM) is None
+
+
+@pytest.mark.parametrize("words,stop", [
+    ("ok stop, that's wrong", True), ("no no stop it right there", True), ("para, para ya, no sigas", True),
+    ("halt, halt, nicht weitermachen", True), ("停，停，不对", True), ("ちょっと止め", True), ("잠깐만, 그만해, 그", True),
+    ("wait", True), ("hold on", True),
+    ("don't stop", False), ("non-stop flights to Lisbon", False), ("no pares", False), ("nicht aufhören", False),
+    ("non fermarti", False), ("止まらないで", False), ("search for bus stop times", False), ("stop the music", False),
+    ("actually stop after the second one", False), ("no wait, the other account", False), ("wait for the page to load", False),
+    ("顺便打开附近停车场的地图", False), ("busca vuelos para Lisboa", False),
+])
+def test_stop_anywhere_in_a_short_clause_never_negated(words, stop):
+    assert voice_v2.is_stop(words) is stop
+
+
+def test_every_stop_row_is_a_stop_and_no_other_row_is():
+    rows = [r for name in ("stop.jsonl", "conversation.jsonl", "holdout.jsonl", "blind1.jsonl", "blind2.jsonl")
+            for r in _rows(name) if r["suite"] == "C" and r["level"] == 2]
+    wrong = [r["id"] for r in rows if voice_v2.is_stop(r["say"]) != (r["expect"]["route"] == "stop")]
+    assert wrong == []
+
+
+async def test_a_goal_with_no_shape_goes_to_the_reasoner_and_each_step_is_checked(picks, monkeypatch):
+    from cowork.services import voice_operator
+
+    picks.tool, picks.args = "cannot", {}
+
+    async def ask(bearer, body):
+        assert body["tool_choice"]["function"]["name"] == "plan"
+        steps = [{"kind": "element.set", "element": "e2", "text": "ana@example.com"},
+                 {"kind": "element.set", "element": "e1", "text": "made up"}, {"kind": "element.press", "element": "e6"}]
+        return {"tool_calls": [{"function": {"name": "plan", "arguments": json.dumps({"actions": steps})}}]}
+
+    monkeypatch.setattr(voice_operator, "_ask", ask)
+    done = await voice_v2.plan(ACCESS, "sign me up as ana@example.com somehow", FORM, bearer="t")
+    assert done.by == "reasoner"
+    assert done.actions == [{"kind": "element.set", "target": {"element_id": 2, "table_id": "t-form"}, "args": {"text": "ana@example.com"},
+                             "id": "a1", "lane": "fg", "source": "planner"}]
+    assert (await voice_v2.plan(ACCESS, "sign me up somehow", FORM)).by != "reasoner"  # no credential: no reasoner

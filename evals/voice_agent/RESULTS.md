@@ -1098,6 +1098,45 @@ What blind-2 says:
   - naming the app that's already in front gives app.front, not a model guess.
   The tuning and holdout R, P and C2 rows are still 100% on d1.3.
 
+### Stop, P2 and the planning model (after blind-2)
+
+**Stop is now a general rule, and checked against a separate stop set.**
+- `stop.jsonl` has 42 rows written by a separate agent: 24 stops across all nine languages and 18 traps. It is frozen at sha256 `51031fcf382757fa1f86e4ae46592136e9161849e5770bffd4695af3917ca366`. Run it with `--dataset stop`.
+- **What counts as a stop:**
+  - A stop word in any short clause.
+  - Weak words (para, halt, wait, enough, 停…) only when their clause has nothing but stop words and fillers.
+  - A "wait" followed by more words is a correction ("no wait, the other account"), not a stop.
+  - A stop followed by "then…" is a new plan ("Stop. Then open Slack").
+- **What never counts:** negation and content guards cover "don't stop", "non-stop", "no pares", "nicht aufhören", "non fermarti", "止まらないで", "bus stop", "stop the music", "stop after the second one" and "停车场".
+- **A word cut off mid-way counts, in any language:** "hör au", "arrê", "ちょっと止め", "그만해, 그", "whoa whoa no, st".
+
+| set | stops caught, before → after | false stops, before → after |
+|---|---|---|
+| stop.jsonl (42) | 3/24 → **24/24** | 0/18 → 0/18 |
+| all C2 rows: tuning, holdout, blind-1, blind-2, stop set | → **44/44** | → **0/73** |
+
+- **blind-2's three stop rows are no longer blind.** They were in its failure list before the rule was written. The stop set and blind-3 are the independent checks.
+- **The client's own match comes first.** In cowork's computerTasks.js, a stop on the partial transcript kills every lane within a tick and holds the line for 5 s; the server's route can't undo it. The server rule agrees with the client's own stop and not-stop lists.
+
+**P2: goals with no known shape go to the planning model.**
+- **The cause.** The choice-only decisions model can't lay out a flow it has no shape for. It answered "none", and v2 turned that into a question.
+- **The fix.** When the decisions model returns "none" or a generic question on a goal, `plan_with_reasoner` asks the person's operator model for the next steps (one forced tool call, 20 s cap). Every step is checked: a listed control, window, app or menu, and text only as the person said it. A step that fails a check ends the plan.
+- **The misfiring rule, narrowed.** "Send … a message saying X" no longer asks what the message should say.
+- **A bug in the first reasoner version, fixed.** Controls were sent without their e-numbers, so the model named them by line and the checks dropped those steps. The same bug was in T4's reasoner.
+
+blind-1's P2, P5 and T4, on the same code (seen before, so these are not a held-out number). Accuracy, then the share of rows the planning model took and its latency:
+
+| level | Jev | d1.3 | planning model share, Jev / d1.3 | its p50 / p95 |
+|---|---|---|---|---|
+| P2 | 73.3% (v1 66.7%) | 73.3% (v1 66.7%) | 4/15 (27%) / 6/15 (40%) | 3.0 / 3.1 s Jev; 2.0 / 2.9 s d1.3 |
+| P5 | 60.0% | 53.3% | 2/15 / 4/15 | 2.7 s; 2.1 / 3.3 s |
+| T4 | 80.0% | 80.0% | 9/15 / 9/15 | 2.6 / **14.9 s** Jev; 3.2 / **7.2 s** d1.3 |
+
+Said plainly:
+- **On d1.3 the planning model takes 40% of P2 goals.** That is above the ~30% the design expects of the rare path.
+- **T4's p95 is 7–15 s**, well over the 2–4 s rare-path budget. Its p50 is within budget.
+- Blind-3 decides whether this ships.
+
 ### Chat levels, operator model (mindshub_air)
 
 | level | bar | v1 | v2 |
