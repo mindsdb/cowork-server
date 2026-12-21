@@ -21,10 +21,9 @@ def test_the_base_turns_the_websocket_on_and_renders_the_switch():
     assert env["COWORK_WS_ENABLED"] == "{{ $.Values.websocketEnabled }}"
 
 
-def test_prod_keeps_it_off_until_staging_proves_it():
-    assert _deployment("values-prod.yaml")["websocketEnabled"] == "false"
-    for name in ("values-dev.yaml", "values-staging.yaml"):
-        assert "websocketEnabled" not in _deployment(name)
+def test_no_environment_overrides_the_websocket_switch():
+    for name in ("values-dev.yaml", "values-staging.yaml", "values-prod.yaml"):
+        assert "websocketEnabled" not in _deployment(name), name
 
 
 def test_the_websocket_ingress_reaches_the_socket_path_only():
