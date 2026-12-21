@@ -12,7 +12,7 @@ import pytest
 
 from cowork.handlers import jev_route
 from cowork.server import create_app
-from cowork.services import tool_router, voice_v2
+from cowork.services import tool_router, voice_tools, voice_v2
 
 V2 = Path(__file__).parent.parent / "evals" / "voice_agent" / "datasets" / "v2"
 SCHEMA = json.loads((V2 / "action_catalog.schema.json").read_text())
@@ -142,12 +142,37 @@ async def test_two_misses_in_a_row_escalate(no_model):
     assert done.first["kind"] == "escalate" and done.as_response()["escalate"]
 
 
-async def test_a_cookie_banner_is_refused_first_and_a_menu_in_the_way_dismissed(no_model):
+async def test_a_dialog_on_screen_comes_first_on_every_path(picks):
     case = _case("planner.jsonl", "p5_cookie")
-    first = (await voice_v2.plan(ACCESS, case["say"], case["given"])).first
-    assert first["kind"] == "element.press" and first["target"]["element_id"] == 3  # Reject all
-    case = _case("planner.jsonl", "p5_menu_open_blocks")
-    assert (await voice_v2.plan(ACCESS, case["say"], case["given"])).first["kind"] == "menu.dismiss"
+    picks.tool, picks.args = "click", {"target": "c3"}  # v1's step picks Reject all, inside the banner
+    done = await voice_v2.plan(ACCESS, case["say"], case["given"])
+    assert done.first["kind"] == "element.press" and done.first["target"]["element_id"] == 3
+    assert picks.seen[-1]["purpose"] == voice_tools.VOICE_STEP  # a turn with a dialog up asks v1's step
+    picks.args = {"target": "c4"}  # the Pro plan link behind the banner: never pressed while it's up
+    assert (await voice_v2.plan(ACCESS, case["say"], case["given"])).first["kind"] == "ask"
+    picks.tool = ""  # no answer: escalate, as v1's consult does
+    assert (await voice_v2.plan(ACCESS, case["say"], case["given"])).first["kind"] == "escalate"
+
+
+async def test_the_last_failed_action_is_never_repeated(picks, monkeypatch):
+    from cowork.services import voice_operator
+
+    picks.tool, picks.args = "click", {"target": "c6"}
+    failed = {**FORM, "attempts": [{"action": {"kind": "element.press", "target": {"element_id": 6, "table_id": "t-form"}},
+                                    "status": "done", "changed": "nothing"}]}
+    assert (await voice_v2.plan(ACCESS, "press submit", failed)).first["kind"] == "escalate"
+    stale = {**FORM, "attempts": [{**failed["attempts"][0], "status": "failed", "error": "stale_table", "changed": None}]}
+    assert (await voice_v2.plan(ACCESS, "press submit", stale)).first["target"]["element_id"] == 6  # the retry on the fresh table
+
+    async def ask(bearer, body):
+        tried = json.loads(body["messages"][1]["content"])["already tried (don't repeat what failed or changed nothing)"]
+        assert "changed nothing" in tried[0]
+        steps = [{"kind": "element.set", "element": "e2", "text": "ana@example.com"}]
+        return {"tool_calls": [{"function": {"name": "plan", "arguments": json.dumps({"actions": steps})}}]}
+
+    monkeypatch.setattr(voice_operator, "_ask", ask)
+    done = await voice_v2.plan(ACCESS, "press submit as ana@example.com", failed, bearer="t")
+    assert done.by == "reasoner" and done.first["kind"] == "element.set"
 
 
 async def test_a_form_fills_from_named_inputs_then_submits_in_order(no_model):
@@ -488,3 +513,8 @@ async def test_a_goal_with_no_shape_goes_to_the_reasoner_and_each_step_is_checke
     assert done.actions == [{"kind": "element.set", "target": {"element_id": 2, "table_id": "t-form"}, "args": {"text": "ana@example.com"},
                              "id": "a1", "lane": "fg", "source": "planner"}]
     assert (await voice_v2.plan(ACCESS, "sign me up somehow", FORM)).by != "reasoner"  # no credential: no reasoner
+
+
+def test_a_short_chain_routes_as_a_command_without_the_model():
+    assert voice_v2.route_rule("Paste it and press enter.", None) == "command"
+    assert voice_v2.route_rule("Select all and copy it.", None) == "command"

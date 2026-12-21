@@ -1098,6 +1098,58 @@ What blind-2 says:
   - naming the app that's already in front gives app.front, not a model guess.
   The tuning and holdout R, P and C2 rows are still 100% on d1.3.
 
+### blind-3 (`--dataset blind3`, 90 rows, frozen): the headline after the stop and P2 work
+
+How it was made, and what it ran on:
+- A third agent wrote these rows, given only the ticket and the catalog: P2 25, C2 20 (10 of them stops, across all nine languages), R2 15, R3 15, P5 15.
+- **Frozen.** sha256 `e28d8a46aa60493f0ec6526306a5c99cb35029b7f392fafff04ad8287f5a6ae7`.
+- Run once on commit 81bf54e10, v2 first and then v1. Not tuned on.
+- **P5's first pass crashed on both systems.** Ten rows give `not_again` as a list, and the harness expected a single action. The harness now accepts both, and P5 was rerun once on v1 and v2. No other change was made.
+
+| level (n) | v1 Jev | v1 d1.3 | v2 Jev | v2 d1.3 | v2: rules / decisions model / planning model, rows and accuracy (Jev) |
+|---|---|---|---|---|---|
+| R2 (15) | 66.7% | 66.7% | **86.7%** | **86.7%** | 9 rules at 78%, 6 model at 100% |
+| R3 (15) | 6.7% | 13.3% | **86.7%** | **86.7%** | 11 rules at 91%, 4 model at 75% |
+| P2 (25) | 56.0% | 60.0% | **64.0%** | **68.0%** | 3 rules at 67%, 7 model at 29%, 15 planning model at 80% |
+| P5 (15) | 60.0% | 53.3% | **40.0%** | **46.7%** | 6 rules at 17%, 5 model at 60%, 4 planning model at 50% |
+| C2 (20) | 90.0% (stop 100%) | 90.0% (stop 100%) | **100%** (stop 100%) | **100%** (stop 100%) | 16 rules at 100%, 4 model at 100% |
+
+The planning model on P2:
+- **Jev:** 15/25 goals (60%), p50 2.3 s, p95 4.2 s.
+- **d1.3:** 8/25 goals (32%), p50 1.7 s, p95 2.3 s.
+
+Said plainly:
+- **Stop and routing are fixed on unseen rows.** C2 is 100% with stops 100%, above v1's 90%.
+- **R2 and R3 are well ahead of v1.**
+- **P2 is now ahead of v1**, but on Jev only because the planning model takes 60% of goals. That is double the ~30% the rare path should take, and its p95 (4.2 s) is just over the 2–4 s budget. On d1.3 the share (32%) and latency (p95 2.3 s) are within bounds. The cause is that the decisions model answers "none" on most new flows.
+- **P5 is worse than v1 on both models. It can't ship like this.** The P5 rules were right on only 1 of the 6 rows they answered. They fail in two general ways:
+  - **They repeat the action that just failed or changed nothing** (a click marked `not_again`).
+  - **They don't recognize a dialog that has appeared** when its labels are new ("don't keep the changes", "save it" on quit, a call or permission prompt). So they act behind the dialog instead of on it.
+  What was done about it is in the blind-4 section below. Blind-3 was not run again.
+
+### blind-4 (`--dataset blind4`, 50 rows, frozen): recovery and known flows, after blind-3
+
+How it was made, and what it ran on:
+- A fourth agent wrote these rows, given only the ticket and the catalog: P5 30 (dialogs, failures, changed-nothing, two misses, ask-only) and P2 20.
+- **Frozen.** sha256 `c5403f65afa6be48ec4eac0a3ccf8d279ce1cdb5230b3a34c48ab3fbc2459ef1`.
+- The code it first ran on:
+  - the P5 recovery rules were removed;
+  - two hard constraints apply on every path: a dialog on screen comes first (its controls, or ask), and the last attempt that failed or changed nothing is never repeated (the planning model, told what was tried, or escalate);
+  - Jev's step question for a goal with no known shape is now asked as choices: the next step's kind, then its target.
+- **v1's first pass errored on 8 rows,** because the v1 adapter expected an `index` on each tab. After a harness-only fix, v1 was rerun. Verdicts on the rows that hadn't errored are identical between the two runs.
+
+| level (n) | v1 Jev | v1 d1.3 | v2 first pass, Jev | v2 first pass, d1.3 | v2 with v1's recovery, Jev | v2 with v1's recovery, d1.3 |
+|---|---|---|---|---|---|---|
+| P2 (20) | 55.0% | 65.0% | **65.0%** | **75.0%** | **60.0%** | **75.0%** |
+| P5 (30) | 73.3% | 80.0% | 36.7% | 53.3% | **76.7%** | **80.0%** |
+
+Said plainly:
+- **v2's own recovery lost to v1 on P5,** even with the constraints and with the decisions model and planning model choosing. So, as decided before the run, v2 now hands recovery turns to v1's step question. A recovery turn is one where the last attempt failed or changed nothing, or a dialog is on screen. The two constraints still apply to v1's answer. The step adapter moved from this eval into `voice_v2` (`v1_step_state`, `v1_action`, `ask_v1_step`), and the eval now calls it there.
+- **The "with v1's recovery" columns are a second pass on blind-4.** They were run to confirm that the fallback holds, not to tune: no rule, prompt or threshold was changed after seeing the rows. On that pass, P5 is at or above v1 on both models.
+- **Jev's planning-model share on P2 is 3/20 (15%) on both passes,** with p50 3.2–3.4 s and p95 3.9–5.1 s. That is down from 60% on blind-3, and below the ~40% line. Those few calls are still over the 2–4 s budget at p95. d1.3 made no planning-model calls on blind-4 P2.
+- **P5 on the tuning rows** (seen before, so not a headline): with v1's recovery, 62.5% (Jev) and 68.8% (d1.3), against v1's own 50% and 50%. Before blind-4, while the old recovery rules were in place, it was 100%. Those rules scored 17% on blind-3.
+- **Known cost of the never-repeat constraint:** a timed-out action is not retried once; it goes to the planning model or escalates. A stale table is still retried on the fresh table.
+
 ### Stop, P2 and the planning model (after blind-2)
 
 **Stop is now a general rule, and checked against a separate stop set.**

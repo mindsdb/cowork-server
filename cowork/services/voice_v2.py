@@ -1149,6 +1149,8 @@ def route_rule(partial: str, task: dict | None) -> str:
         return "question"
     if _GOAL_VERBS.match(words) and re.search(r"\b(and|then)\b", words):
         return "goal"
+    if chained(partial, {}) is not None:
+        return "command"  # "paste it and press enter": a short chain of fixed steps
     if re.match(r"^(?:and |now |then )?[\w@.' -]{1,40} for (?:the|my) \w+(?: field| box)?$", words):
         return "command"  # "and Lighthouse for the company": a value into a field
     if _COMMAND_LEAD.match(words) and not re.search(r"\b(and|then|after)\b", re.sub(r"^(?:and|now) ", "", words)):
@@ -1699,54 +1701,6 @@ def _loop(attempts: list[dict]) -> bool:
     return missed and a.get("action") == b.get("action")
 
 
-_CONSENT_NO = re.compile(r"^(?:reject|decline|deny|refuse)(?: all)?$|necessary|essential|^no thanks$")
-_CONSENT_YES = re.compile(r"^(?:accept|allow|agree|ok|got it)(?: all| cookies)?$")
-_DISCARD = re.compile(r"\b(don t save|dont save|discard|delete|don t keep|throw away|lose)\b")
-_KEEP_WORDS = re.compile(r"\b(don t keep|discard|throw (?:it )?away|without saving|don t save|lose the changes)\b")
-
-
-def _blocker(given: dict, goal: str) -> Action | None:
-    """A dialog in the way answers first: a consent banner is refused (its
-    necessary-only choice); a sheet that could lose work does what the goal
-    says ("don't keep the changes": Don't Save; "save it": Save), or asks."""
-    words = _norm(goal)
-    for d in _elements(given, {"dialog", "sheet", "alert"}):
-        buttons = [e for e in _elements(given) if str(e.get("role")).lower() == "button"
-                   and e.get("path") in (d.get("label"), d.get("role"), "sheet", "dialog", "alert")]
-        labels = {_norm(e.get("label", "")).replace("'", " "): e for e in buttons}
-        no = [e for lab, e in labels.items() if _CONSENT_NO.search(lab)]
-        yes = [e for lab, e in labels.items() if _CONSENT_YES.search(lab)]
-        if no and yes or "cookie" in _norm(d.get("label", "")):
-            pick = (no or yes or [None])[0]
-            if pick:
-                return _act("element.press", _target(given, pick))
-        discard = [e for lab, e in labels.items() if _DISCARD.search(lab)]
-        if discard:
-            if _KEEP_WORDS.search(words.replace("'", " ")):
-                return _act("element.press", _target(given, discard[0]))
-            save = [e for lab, e in labels.items() if re.match(r"^save", lab)]
-            if save and re.search(r"\b(save|keep)\b", words) and not _KEEP_WORDS.search(words.replace("'", " ")):
-                return _act("element.press", _target(given, save[0]))
-            return ask(f"{d.get('label')} Should I save it, or not?")
-    return None
-
-
-def _after_failure(attempts: list[dict], given: dict) -> Action | None:
-    """What the last failure says to do: a menu in the way is dismissed; an
-    app that doesn't exist asks; a stale table or a timeout retries."""
-    if not attempts or attempts[-1].get("status") != "failed":
-        return None
-    error = str(attempts[-1].get("error") or "")
-    if error == "menu_open":
-        return _act("menu.dismiss")
-    if error == "app_not_found":
-        name = (attempts[-1]["action"].get("args") or {}).get("name", "that app")
-        return ask(f"I can't find {name}. What is it called?")
-    if error in ("not_found", "no_such_window"):
-        return ask("I can't find that. Where is it?")
-    return None
-
-
 _EMAIL = re.compile(r"^[\w.+-]+@[\w-]+(?:\.[\w-]+)+$")
 _PHONE = re.compile(r"^\+?[\d ()-]{7,}$")
 
@@ -1889,7 +1843,8 @@ PLAN_PROMPT = (
 )
 _PLAN_KINDS = ("element.press", "element.set", "element.select", "element.toggle", "element.focus", "element.clear",
                "read.element", "read.window", "window.focus", "app.front", "app.open", "menu.click", "menu.open",
-               "tab.new", "tab.switch", "key.type", "key.press", "key.shortcut", "clip.copy", "clip.paste", "ask")
+               "tab.new", "tab.switch", "key.type", "key.press", "key.shortcut", "clip.copy", "clip.paste", "menu.dismiss",
+               "pointer.click", "window.close", "ask")
 _PLAN_TOOL = {"type": "function", "function": {
     "name": "plan", "description": "The next actions, in order.",
     "parameters": {"type": "object", "properties": {"actions": {"type": "array", "items": {"type": "object", "properties": {
@@ -1935,7 +1890,10 @@ def _planned_steps(steps: list[dict], given: dict, said: str) -> list[Action]:
             break
         if kind in ("element.set", "key.type") and (not text or text.casefold() not in said.casefold()):
             break
-        if kind.startswith("element.") or kind == "read.element":
+        if kind == "menu.dismiss":
+            out.append(_act(kind))
+            continue
+        if kind.startswith("element.") or kind in ("read.element", "pointer.click"):
             if e is None:
                 break
             args = ({"text": text} if kind == "element.set" else {"option": str(step.get("option") or "")} if kind == "element.select"
@@ -1944,12 +1902,12 @@ def _planned_steps(steps: list[dict], given: dict, said: str) -> list[Action]:
             if kind == "element.select" and not args["option"]:
                 break
             out.append(_act(kind, _target(given, e), **args))
-        elif kind == "window.focus":
+        elif kind in ("window.focus", "window.close"):
             wref = str(step.get("window") or "").lstrip("w")
             w = next((x for x in given.get("windows") or [] if str(x.get("id")) == wref), None)
             if w is None:
                 break
-            out.append(_act("window.restore" if w.get("minimized") else "window.focus", {"window_id": w["id"]}))
+            out.append(_act(kind if kind == "window.close" or not w.get("minimized") else "window.restore", {"window_id": w["id"]}))
         elif kind in ("app.front", "app.open"):
             if step.get("app") not in apps:
                 break
@@ -1981,6 +1939,53 @@ def _planned_steps(steps: list[dict], given: dict, said: str) -> list[Action]:
     return out
 
 
+#: The kinds of a next step, and the resolver tools that do each.
+STEP_KINDS = {
+    "press": ("Press or click a control in this window (a button, link, row, tab).", ("press", "click_special")),
+    "type": ("Type into a field (words the person said, or one of their saved values).", ("type_text", "fill", "focus_field")),
+    "choose": ("Pick an option in a pop-up, or tick a box.", ("choose_option", "toggle")),
+    "go": ("Go to another app, window, tab or desktop first.", ("front_app", "focus_window", "open_app", "switch_tab",
+                                                                 "switch_desktop")),
+    "menu": ("Use a menu in the menu bar.", ("menu_item", "open_menu")),
+    "read": ("Read what's on screen first.", ("read",)),
+    "ask": ("Ask the person: a detail only they know is missing.", ()),
+}
+
+
+async def step_by_kind(access: tool_router.Access, goal: str, given: dict, *, timeout: float = TIMEOUT_S) -> Decision:
+    """A goal's first step as two choices for the decisions model: which kind
+    of step (STEP_KINDS), then which target among that kind's tools. A
+    choice-only model can answer this where "which one action" gets "none"."""
+    started = time.monotonic()
+    out = Decision(by="model", model=access.model)
+    tools = build_tools(given, say=goal)
+    have = {t["function"]["name"] for t in tools}
+    kinds = [(k, about) for k, (about, names) in STEP_KINDS.items() if k == "ask" or have & set(names)]
+    words = {"instructions": "A person asked, by voice, for a task on their computer. What kind of step comes first, "
+                             "on the state given?", "none": "None of these."}
+    state = state_for(goal, given)
+    try:
+        first = await _route(access, [_tool(k, about) for k, about in kinds], state, words, timeout=timeout)
+        kind, _ = _call(first)
+        if kind not in STEP_KINDS or kind == "ask":
+            out.actions = [ask("What should I do first?")] if kind == "ask" else []
+            out.p, out.error = first.p, first.error
+            return out
+        names = set(STEP_KINDS[kind][1])
+        second = await _route(access, [t for t in tools if t["function"]["name"] in names], state,
+                              {**RESOLVE_WORDS, "instructions": "The first step of this task, of the kind chosen: which one?"},
+                              timeout=timeout)
+    except tool_router.ToolSchemaError as exc:
+        out.error = f"bad_state: {exc}"
+        return out
+    name, args = _call(second)
+    out.p, out.error = second.p, second.error
+    if name and (second.p is None or second.p >= ACT_P):
+        out.actions = [guard(to_action(name, args, given, goal), goal, given)]
+    out.ms = int((time.monotonic() - started) * 1000)
+    return out
+
+
 async def plan_with_reasoner(bearer: str, goal: str, given: dict, *, model: str = "") -> Decision:
     """A goal with no known shape, on the person's operator model: the rare
     path, as the design has it (the decisions model picks among choices; it
@@ -2001,6 +2006,11 @@ async def plan_with_reasoner(bearer: str, goal: str, given: dict, *, model: str 
         "other windows": [voice_operator._as_data(f"w{w['id']}: {window_line(w)}") for w in _other_windows(given)],
         "running apps": list(given.get("apps") or []),
         "connectors": list(given.get("connectors") or []),
+        "already tried (don't repeat what failed or changed nothing)": [
+            voice_operator._as_data(f"{json.dumps(a.get('action'), ensure_ascii=False)}: {a.get('status')}"
+                                    f"{' (' + str(a.get('error')) + ')' if a.get('error') else ''}"
+                                    f"{', changed nothing' if a.get('changed') == 'nothing' else ''}")
+            for a in (given.get("attempts") or [])[-4:]],
     }
     if (att := state_for(goal, given).get("what \"this\", \"here\", \"that one\" mean")):
         state["what this / here mean"] = att
@@ -2020,14 +2030,221 @@ async def plan_with_reasoner(bearer: str, goal: str, given: dict, *, model: str 
     return out
 
 
+# ── v1's step, for a turn that recovers ───────────────────────────────────
+# A failed or no-change attempt, or a dialog on screen: v2's own recovery
+# scored below v1's on unseen rows (blind-4), so these turns use v1's step
+# question, still inside the two constraints in plan().
+
+V1_VERBS = {"element.press": "click", "pointer.click": "click", "element.set": "type", "pointer.scroll": "scroll",
+            "app.front": "switch_app", "app.open": "open", "tab.switch": "switch_tab", "read.window": "read"}
+
+
+def _attempt_line(n: int, attempt: dict, stage: dict) -> str:
+    action = attempt["action"]
+    label = ""
+    if (eid := (action.get("target") or {}).get("element_id")) is not None:
+        label = next((e["label"] for e in stage["elements"] if e["n"] == eid), "")
+    label = label or (action.get("args") or {}).get("name") or (action.get("args") or {}).get("title") or ""
+    result = attempt.get("error") or ("ok, nothing changed" if attempt.get("changed") == "nothing" else
+                                      "ok" if attempt.get("status") == "done" else attempt.get("status", "ok"))
+    return voice_tools.step_line({"n": n, "action": V1_VERBS.get(action["kind"], action["kind"]), "target_label": label,
+                                  "result": result})
+
+
+def _demo_line(event: dict) -> str:
+    """A demonstration event as a step line: what the person showed."""
+    if event["kind"] == "say":
+        return f"The person said, showing it: \"{event['text']}\""
+    element = event.get("element") or {}
+    where = f" in {element['path']}" if element.get("path") else ""
+    return f"The person showed it: {event['kind']} {element.get('role', '')} '{element.get('label', '')}'{where}".replace("  ", " ")
+
+
+def _attention_line(attention: dict) -> str | None:
+    parts = []
+    if (p := attention.get("pointer")):
+        parts.append(f"the pointer is on {p.get('role') or 'control'} '{p.get('label', '')}'".replace("control '", "'"))
+    if (s := attention.get("selection")):
+        parts.append(f"selected text: \"{s.get('text', '')}\"")
+    if (f := attention.get("focused")):
+        parts.append(f"the focused field is '{f.get('label', '')}'")
+    return voice_tools.ATTENTION_LEAD + "; ".join(parts) if parts else None
+
+
+def v1_step_state(goal: str, given: dict) -> dict:
+    """The state as v1's step reads it (``voice_tools.step_state``): the stage's
+    elements as ``c<n>`` controls, the inputs, the attempts as step lines (the
+    attention first, as the client leads with it), the tabs, the running apps
+    and the front app's other windows."""
+    g = given
+    stage = g["stage"]
+    candidates = [{"id": f"c{e['n']}", "role": e["role"], "label": e["label"], "value": e.get("value"),
+                   "path": e.get("path", ""), "enabled": e.get("enabled", True),
+                   "focused": e["n"] == ((g.get("attention") or {}).get("focused") or {}).get("element_id")}
+                  for e in stage["elements"]]
+    steps = []
+    if g.get("attention") and (line := _attention_line(g["attention"])):
+        steps.append(line)
+    steps += [_attempt_line(i + 1, a, stage) for i, a in enumerate(g.get("attempts") or [])]
+    steps += [_demo_line(e) for e in (g.get("demonstration") or {}).get("events") or []]
+    tabs = [{"window": 1, "tab": t.get("index", i + 1), "title": t["title"], **({"active": True} if t.get("active") else {})}
+            for i, t in enumerate(stage.get("tabs") or [])]
+    windows = [w["title"] for w in g.get("windows", []) if w["app"] == stage["app"] and w["id"] != stage["window_id"]]
+    return voice_tools.step_state(
+        objective=goal, app=stage["app"], window=stage["window"], candidates=candidates,
+        inputs=list(g.get("inputs") or []), steps=steps, tabs=tabs or None, apps=list(g.get("apps") or []),
+        windows=windows or None, can=frozenset({"keyboard", "clipboard"}),
+    )
+
+
+def v1_action(result: tool_router.RouterResult, given: dict) -> dict:
+    """v1's step answer in the catalog."""
+    stage = given["stage"]
+    if not result.tool_calls:
+        return {"kind": "none"}
+    call = result.tool_calls[0]["function"]
+    name = result.chosen or call["name"]
+    try:
+        args = json.loads(call.get("arguments") or "{}")
+    except ValueError:
+        args = {}
+
+    def element(cid: Any) -> dict:
+        n = int(str(cid).lstrip("c")) if str(cid).lstrip("c").isdigit() else 0
+        return {"element_id": n, "table_id": stage["table_id"]}
+
+    if name == voice_tools.CLICK:
+        return {"kind": "element.press", "target": element(args.get("target"))}
+    if name == voice_tools.TYPE:
+        if args.get("target"):
+            return {"kind": "element.set", "target": element(args["target"]), "args": {"input": args.get("input")}}
+        return {"kind": "key.type", "args": {"input": args.get("input")}}
+    if name == voice_tools.PRESS_KEY:
+        return {"kind": "key.press", "args": {"combo": args.get("key")}}
+    if name == voice_tools.SCROLL:
+        return {"kind": "pointer.scroll", "args": {"direction": args.get("direction")}}
+    if name == voice_tools.SWITCH_APP:
+        return {"kind": "app.front", "args": {"name": args.get("name") or args.get("app")}}
+    if name == voice_tools.SWITCH_TAB:
+        return {"kind": "tab.switch", "args": {"title": args.get("title") or args.get("tab")}}
+    simple = {voice_tools.LIST_TABS: "tab.list", voice_tools.READ: "read.window", voice_tools.COPY: "clip.copy",
+              voice_tools.PASTE: "clip.paste", voice_tools.CLIPBOARD_TEXT: "clip.read", voice_tools.ASK_PERSON: "ask",
+              voice_tools.DONE: "none"}
+    return {"kind": simple.get(name, f"v1.{name}")}
+
+
+async def ask_v1_step(goal: str, given: dict, *, target, model: str, timeout: float) -> tool_router.RouterResult:
+    """v1's step question (voice_step), as the client asks it, for a v2 state."""
+    state = v1_step_state(goal, given)
+    tools = voice_tools.tools_for(voice_tools.VOICE_STEP, state)
+    return await tool_router.route(
+        target=target, model=model, tools=tools, state=voice_tools.model_state(voice_tools.VOICE_STEP, state),
+        timeout_seconds=timeout, purpose=voice_tools.VOICE_STEP,
+        **voice_tools.router_options(voice_tools.VOICE_STEP, model, tools),
+    )
+
+
+DIALOG_ROLES = {"dialog", "sheet", "alert"}
+
+
+def dialog_on_screen(given: dict) -> tuple[dict, list[dict]] | None:
+    """The dialog, sheet or alert in front, and its controls (those whose path is its title)."""
+    for d in _elements(given, DIALOG_ROLES):
+        inside = [e for e in _elements(given) if e is not d and e.get("path") in (d.get("label"), d.get("role"), *DIALOG_ROLES)]
+        if inside:
+            return d, inside
+    return None
+
+
+def _same_action(a: Action | None, b: dict | None) -> bool:
+    """The same kind on the same thing: element (any table), window, app, menu path, or none."""
+    if not a or not b or a.get("kind") != b.get("kind"):
+        return False
+    ta, tb = a.get("target") or {}, b.get("target") or {}
+    if ta.get("element_id") != tb.get("element_id") or ta.get("window_id") != tb.get("window_id"):
+        return False
+    return {k: v for k, v in (a.get("args") or {}).items()} == {k: v for k, v in (b.get("args") or {}).items()}
+
+
+def repeats_failure(action: Action | None, attempts: list[dict]) -> bool:
+    """Whether *action* is the last attempt again, when that failed or changed nothing
+    (a stale table is not a repeat: the same control on the fresh table is the retry)."""
+    if not attempts or not action:
+        return False
+    last = attempts[-1]
+    missed = last.get("status") == "failed" or last.get("changed") == "nothing"
+    stale = "stale" in str(last.get("error") or "")
+    return missed and not stale and _same_action(action, last.get("action"))
+
+
 async def plan(access: tool_router.Access, goal: str, given: dict, *, timeout: float = TIMEOUT_S,
                bearer: str = "") -> Decision:
-    """The next actions for *goal*, each after the one before, on the fg
-    lane. Rules first: two misses in a row escalate (consult); a dialog in
-    the way and a failure that says what to do come before the goal; then
-    the goal's parts ("X and then Y") are resolved, the known shapes
-    expanded (a form from named inputs, read then fill, copy then paste,
-    a channel through the quick switcher, a URL in a new tab)."""
+    """The next actions for *goal*, under two constraints that hold on every
+    path (rules, decisions model, planning model): a dialog on screen comes
+    first (one of its buttons, or ask), and the last attempt that failed or
+    changed nothing is never repeated (the planning model gets the goal
+    with what was tried; else escalate)."""
+    started = time.monotonic()
+    attempts = list(given.get("attempts") or [])
+    if _loop(attempts):
+        return _planned([_act("escalate")], Decision(by="rule", p=1.0), started)
+    last = attempts[-1] if attempts else {}
+    box = dialog_on_screen(given)
+    if (box or last.get("status") == "failed" or last.get("changed") == "nothing") and (given.get("stage") or {}).get("elements"):
+        return await _recover(access, goal, given, box, timeout=timeout, bearer=bearer, started=started)
+    d = await _plan(access, goal, given, timeout=timeout, bearer=bearer)
+    if repeats_failure(d.first, attempts):
+        tried = await plan_with_reasoner(bearer, goal, given) if bearer else Decision()
+        if tried.actions and not repeats_failure(tried.first, attempts):
+            return _planned(tried.actions, tried, started)
+        return _planned([_act("escalate")], Decision(by=d.by, model=d.model, p=d.p, error=d.error), started)
+    return d
+
+
+async def _recover(access: tool_router.Access, goal: str, given: dict, box: tuple[dict, list[dict]] | None, *,
+                   timeout: float, bearer: str, started: float) -> Decision:
+    """A turn after a miss, or with a dialog up: v1's step answers, inside the
+    constraints. A control behind the dialog asks instead; the miss again goes
+    to the planning model (told what was tried), else escalates; no answer
+    escalates, as v1's consult does."""
+    attempts = list(given.get("attempts") or [])
+    out = Decision(by="model", model=access.model)
+    try:
+        result = await ask_v1_step(goal, given, target=access.target, model=access.model, timeout=timeout)
+    except tool_router.ToolSchemaError as exc:
+        result, out.error = tool_router.RouterResult(), f"bad_state: {exc}"
+    out.p, out.error = result.p, out.error or result.error
+    action = v1_action(result, given) if result.tool_calls else {"kind": "none"}
+    kind = action["kind"]
+    if kind == "ask":
+        action = ask("What should I do?")
+    else:
+        args = {k: v for k, v in (action.get("args") or {}).items() if v not in (None, "")}
+        target = action.get("target")
+        known = {e.get("n") for e in _elements(given)}
+        if kind == "none" or kind.startswith("v1.") or (target and target.get("element_id") not in known) \
+                or (not target and not args and kind not in ("read.window", "clip.copy", "clip.paste", "tab.list")):
+            action = _act("escalate")
+        else:
+            action = _act(kind, target, **args)
+    if box is not None and (eid := (action.get("target") or {}).get("element_id")) is not None \
+            and eid not in {e["n"] for e in box[1]} | {box[0]["n"]}:
+        action = ask(f"{box[0].get('label') or 'A dialog'} is open. What should I do with it?")
+    if repeats_failure(action, attempts):
+        tried = await plan_with_reasoner(bearer, goal, given) if bearer else Decision()
+        if tried.actions and not repeats_failure(tried.first, attempts):
+            return _planned(tried.actions, tried, started)
+        action = _act("escalate")
+    return _planned([action], out, started)
+
+
+async def _plan(access: tool_router.Access, goal: str, given: dict, *, timeout: float = TIMEOUT_S,
+                bearer: str = "") -> Decision:
+    """The plan inside the constraints: the goal's parts ("X and then Y")
+    resolved, the known shapes expanded (a form from named inputs, read then
+    fill, copy then paste, a channel through the quick switcher, a URL in a
+    new tab); a goal with no shape asks the decisions model for its next
+    step's kind and target, then the planning model."""
     started = time.monotonic()
     attempts = list(given.get("attempts") or [])
     stage = given.get("stage") or {}
@@ -2036,8 +2253,6 @@ async def plan(access: tool_router.Access, goal: str, given: dict, *, timeout: f
     def rule(actions: list[Action]) -> Decision:
         return _planned(actions, Decision(by="rule", p=1.0), started)
 
-    if _loop(attempts):
-        return rule([_act("escalate")])  # the one non-catalog kind: as_response says it as "escalate"
     if demonstration_steps(given) and (rest := repeat_demonstration(goal, given)):
         return rule(rest)
     if demonstration_steps(given) and bearer:
@@ -2047,8 +2262,6 @@ async def plan(access: tool_router.Access, goal: str, given: dict, *, timeout: f
             reasoned.actions = [{**a, "id": f"a{i + 1}", "lane": "fg", "source": "planner", **({"after": [f"a{i}"]} if i else {})}
                                 for i, a in enumerate(reasoned.actions)]
             return reasoned
-    if (first := _blocker(given, goal) or _after_failure(attempts, given)) is not None:
-        return rule([first])
     if _ASK_FIRST.search(words):
         return rule([ask(f"Do you want me to {goal.strip().rstrip('.')}? It can't be undone.")])
     if re.search(r"\bsend\b.*\bmessage\b", words) and not _SAY_TEXT.search(words) \
@@ -2057,13 +2270,6 @@ async def plan(access: tool_router.Access, goal: str, given: dict, *, timeout: f
         if box:
             return rule([ask("What should the message say?")])
 
-    # A disabled button the goal names: fill what its section is missing, or ask.
-    for e in _elements(given):
-        label = _norm(e.get("label", ""))
-        if e.get("enabled") is False and label and re.search(rf"\b{re.escape(label)}\b", words):
-            empty = [f for f in _elements(given, TEXT_ROLES) if f.get("path") == e.get("path") and not f.get("value")]
-            fills = [a for a in fill_actions(given) if (a["target"] or {}).get("element_id") in {f["n"] for f in empty}]
-            return rule(fills or [ask(f"{e.get('label')} is disabled. What should I fill in first?")])
     front_app = stage.get("app", "")
     source = _source_app(goal, given)
     fields_here = [e for e in _elements(given, TEXT_ROLES) if e.get("enabled") is not False]
@@ -2182,6 +2388,11 @@ async def plan(access: tool_router.Access, goal: str, given: dict, *, timeout: f
     actions = [a for d in resolved for a in d.actions]
     vague = not actions or (actions[0]["kind"] in ("ask", "cannot") and (actions[0]["args"].get("question") in GENERIC_ASKS
                                                                          or actions[0]["args"].get("reason") == GENERIC_CANNOT))
+    if vague and any(d.by == "model" for d in resolved):
+        # The plan's shape as choices: the next step's kind, then its target (two small decisions calls).
+        stepped = await step_by_kind(access, goal, given, timeout=timeout)
+        if stepped.actions and stepped.first["kind"] not in NOT_ACTIONS:
+            return _planned(stepped.actions, stepped, started)
     if vague and bearer and any(d.by == "model" for d in resolved):
         # The decisions model found no one step for it: the goal needs a flow it has no shape for.
         reasoned = await plan_with_reasoner(bearer, goal, given)

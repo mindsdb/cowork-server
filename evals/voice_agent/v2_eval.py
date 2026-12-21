@@ -82,7 +82,7 @@ BARS = {
 
 #: Row sets written apart from the tuning rows (``--dataset``): holdout (blind, then tuned on), blind1 (blind,
 #: frozen: never tuned on), blind2 ... Each is one file of every suite's rows.
-DATASETS = {"holdout": "holdout.jsonl", "blind1": "blind1.jsonl", "blind2": "blind2.jsonl", "blind3": "blind3.jsonl",
+DATASETS = {"holdout": "holdout.jsonl", "blind1": "blind1.jsonl", "blind2": "blind2.jsonl", "blind3": "blind3.jsonl", "blind4": "blind4.jsonl",
             "stop": "stop.jsonl"}
 _dataset = ""
 
@@ -187,114 +187,22 @@ def any_match(predicted: dict | None, expected: list[dict], front: str = "") -> 
     return any(matches(predicted, e, front) for e in expected)
 
 
-# ── v1's step, asked for a v2 case ────────────────────────────────────────
-
-V1_VERBS = {"element.press": "click", "pointer.click": "click", "element.set": "type", "pointer.scroll": "scroll",
-            "app.front": "switch_app", "app.open": "open", "tab.switch": "switch_tab", "read.window": "read"}
-
-
-def _attempt_line(n: int, attempt: dict, stage: dict) -> str:
-    action = attempt["action"]
-    label = ""
-    if (eid := (action.get("target") or {}).get("element_id")) is not None:
-        label = next((e["label"] for e in stage["elements"] if e["n"] == eid), "")
-    label = label or (action.get("args") or {}).get("name") or (action.get("args") or {}).get("title") or ""
-    result = attempt.get("error") or ("ok, nothing changed" if attempt.get("changed") == "nothing" else
-                                      "ok" if attempt.get("status") == "done" else attempt.get("status", "ok"))
-    return voice_tools.step_line({"n": n, "action": V1_VERBS.get(action["kind"], action["kind"]), "target_label": label,
-                                  "result": result})
-
-
-def _demo_line(event: dict) -> str:
-    """A demonstration event as a step line: what the person showed."""
-    if event["kind"] == "say":
-        return f"The person said, showing it: \"{event['text']}\""
-    element = event.get("element") or {}
-    where = f" in {element['path']}" if element.get("path") else ""
-    return f"The person showed it: {event['kind']} {element.get('role', '')} '{element.get('label', '')}'{where}".replace("  ", " ")
-
-
-def _attention_line(attention: dict) -> str | None:
-    parts = []
-    if (p := attention.get("pointer")):
-        parts.append(f"the pointer is on {p.get('role') or 'control'} '{p.get('label', '')}'".replace("control '", "'"))
-    if (s := attention.get("selection")):
-        parts.append(f"selected text: \"{s.get('text', '')}\"")
-    if (f := attention.get("focused")):
-        parts.append(f"the focused field is '{f.get('label', '')}'")
-    return voice_tools.ATTENTION_LEAD + "; ".join(parts) if parts else None
+# ── v1's step, asked for a v2 case (the server's own v1 fallback) ────────
 
 
 def step_state(case: dict) -> dict:
-    """The case as v1's step reads it (``voice_tools.step_state``): the stage's
-    elements as ``c<n>`` controls, the inputs, the attempts as step lines (the
-    attention first, as the client leads with it), the tabs, the running apps
-    and the front app's other windows."""
-    g = case["given"]
-    stage = g["stage"]
-    candidates = [{"id": f"c{e['n']}", "role": e["role"], "label": e["label"], "value": e.get("value"),
-                   "path": e.get("path", ""), "enabled": e.get("enabled", True),
-                   "focused": e["n"] == ((g.get("attention") or {}).get("focused") or {}).get("element_id")}
-                  for e in stage["elements"]]
-    steps = []
-    if g.get("attention") and (line := _attention_line(g["attention"])):
-        steps.append(line)
-    steps += [_attempt_line(i + 1, a, stage) for i, a in enumerate(g.get("attempts") or [])]
-    steps += [_demo_line(e) for e in (g.get("demonstration") or {}).get("events") or []]
-    tabs = [{"window": 1, "tab": t["index"], "title": t["title"], **({"active": True} if t.get("active") else {})}
-            for t in stage.get("tabs") or []]
-    windows = [w["title"] for w in g.get("windows", []) if w["app"] == stage["app"] and w["id"] != stage["window_id"]]
-    return voice_tools.step_state(
-        objective=case["say"], app=stage["app"], window=stage["window"], candidates=candidates,
-        inputs=list(g.get("inputs") or []), steps=steps, tabs=tabs or None, apps=list(g.get("apps") or []),
-        windows=windows or None, can=frozenset({"keyboard", "clipboard"}),
-    )
+    from cowork.services import voice_v2
+    return voice_v2.v1_step_state(case["say"], case["given"])
 
 
 def v1_step_action(result: tool_router.RouterResult, case: dict) -> dict:
-    """v1's step answer in the catalog."""
-    stage = case["given"]["stage"]
-    if not result.tool_calls:
-        return {"kind": "none"}
-    call = result.tool_calls[0]["function"]
-    name = result.chosen or call["name"]
-    try:
-        args = json.loads(call.get("arguments") or "{}")
-    except ValueError:
-        args = {}
-
-    def element(cid: Any) -> dict:
-        n = int(str(cid).lstrip("c")) if str(cid).lstrip("c").isdigit() else 0
-        return {"element_id": n, "table_id": stage["table_id"]}
-
-    if name == voice_tools.CLICK:
-        return {"kind": "element.press", "target": element(args.get("target"))}
-    if name == voice_tools.TYPE:
-        if args.get("target"):
-            return {"kind": "element.set", "target": element(args["target"]), "args": {"input": args.get("input")}}
-        return {"kind": "key.type", "args": {"input": args.get("input")}}
-    if name == voice_tools.PRESS_KEY:
-        return {"kind": "key.press", "args": {"combo": args.get("key")}}
-    if name == voice_tools.SCROLL:
-        return {"kind": "pointer.scroll", "args": {"direction": args.get("direction")}}
-    if name == voice_tools.SWITCH_APP:
-        return {"kind": "app.front", "args": {"name": args.get("name") or args.get("app")}}
-    if name == voice_tools.SWITCH_TAB:
-        return {"kind": "tab.switch", "args": {"title": args.get("title") or args.get("tab")}}
-    simple = {voice_tools.LIST_TABS: "tab.list", voice_tools.READ: "read.window", voice_tools.COPY: "clip.copy",
-              voice_tools.PASTE: "clip.paste", voice_tools.CLIPBOARD_TEXT: "clip.read", voice_tools.ASK_PERSON: "ask",
-              voice_tools.DONE: "none"}
-    return {"kind": simple.get(name, f"v1.{name}")}
+    from cowork.services import voice_v2
+    return voice_v2.v1_action(result, case["given"])
 
 
 async def ask_step(case: dict, *, target, model: str, timeout: float) -> tool_router.RouterResult:
-    state = step_state(case)
-    tools = voice_tools.tools_for(voice_tools.VOICE_STEP, state)
-    return await tool_router.route(
-        target=target, model=model, tools=tools, state=voice_tools.model_state(voice_tools.VOICE_STEP, state),
-        timeout_seconds=timeout, purpose=voice_tools.VOICE_STEP,
-        **voice_tools.router_options(voice_tools.VOICE_STEP, model, tools),
-    )
+    from cowork.services import voice_v2
+    return await voice_v2.ask_v1_step(case["say"], case["given"], target=target, model=model, timeout=timeout)
 
 
 def score_step(case: dict, action: dict) -> dict:
@@ -313,7 +221,8 @@ def score_step(case: dict, action: dict) -> dict:
     if level == 5:
         if e.get("escalate_ok") and kind in ("ask", "none", "escalate"):
             ok = True
-        if e.get("not_again") and matches(action, e["not_again"]):
+        again = e.get("not_again")
+        if again and any(matches(action, x) for x in (again if isinstance(again, list) else [again])):
             ok = False
     return {"ok": ok}
 
