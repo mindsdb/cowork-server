@@ -28,7 +28,7 @@ from cowork.coding.contracts import (
     WorkspaceKind,
     WorkspaceReasonCode,
 )
-from cowork.coding.git_transport import ALLOWED_GIT_PROTOCOLS
+from cowork.coding.git_transport import ALLOWED_GIT_PROTOCOLS, split_git_command
 from cowork.coding.local_copy import LocalCopyError, LocalCopyManager, force_remove
 from cowork.coding.pending_removals import PendingRemovals
 from cowork.coding.processes import terminate_descendants
@@ -194,13 +194,32 @@ def _platform_config_args() -> tuple[str, ...]:
 
 
 # Commands that never read working-tree content, so no filter can run
-# through them and they skip the extra filter lookup.
+# through them and they skip the extra filter lookup. A command line with
+# only options, such as ``git --version``, runs none either.
 _NO_FILTER_COMMANDS = {
     "config", "rev-parse", "var", "init", "symbolic-ref", "check-ref-format", "update-ref", "for-each-ref",
     "show-ref", "merge-base", "rev-list", "branch", "remote", "ls-remote", "fetch", "write-tree", "commit-tree",
-    "stripspace", "check-attr", "pack-objects", "unpack-objects", "--version",
+    "stripspace", "check-attr", "pack-objects", "unpack-objects",
 }
+# Subcommands that read no working-tree content either, though their command
+# can: ``worktree add`` checks files out through smudge filters.
+_NO_FILTER_SUBCOMMANDS = {("worktree", "list")}
+# Options before Git's command that point it at another folder or repository
+# than the working directory, whose filters and submodules ``GitRunner.run``
+# checks.
+_ELSEWHERE_OPTIONS = ("-C", "--git-dir", "--work-tree")
 _FILTER_KEY = re.compile(r"^filter\..+\.(clean|smudge|process)$")
+
+
+def _own_config_sets_a_filter(options: tuple[str, ...], environment: dict[str, str] | None) -> bool:
+    """Whether a run sets a filter driver in its own config, which its filter-settings read leaves out: a ``-c`` or
+    ``--config-env`` option before Git's command, or Git's config variables in the caller's ``environment``."""
+    settings = [value for name, value in zip(options, options[1:]) if name in {"-c", "--config-env"}]
+    settings += [option.partition("=")[2] for option in options if option.startswith("--config-env=")]
+    environment = environment or {}
+    settings += [value for name, value in environment.items() if name.startswith("GIT_CONFIG_KEY_")]
+    settings += re.findall(r"'([^']*)'", environment.get("GIT_CONFIG_PARAMETERS", ""))
+    return any(_FILTER_KEY.match(setting.partition("=")[0].lower()) for setting in settings)
 
 
 def names_task_file(command: str, root: Path) -> bool:
@@ -228,7 +247,7 @@ def names_task_file(command: str, root: Path) -> bool:
     return False
 
 
-def _host_safety_args(args: tuple[str, ...]) -> tuple[str, ...]:
+def _host_safety_args(command: tuple[str, ...]) -> tuple[str, ...]:
     """Keep Git from running repository hooks in the server's process.
 
     A hook path can point into the task's own files (husky keeps hooks in
@@ -237,7 +256,7 @@ def _host_safety_args(args: tuple[str, ...]) -> tuple[str, ...]:
     supports itself, inside the task's sandbox. Only hook discovery sees
     the repository's real hook path.
     """
-    if args[:2] == ("rev-parse", "--git-path"):
+    if command[:2] == ("rev-parse", "--git-path"):
         return ()
     # An fsmonitor setting names a program, which may live in the checkout.
     return ("-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false")
@@ -433,21 +452,36 @@ class GitRunner:
         if _org_mode():
             raise WorkspaceError("Local coding workspaces are not available on this deployment")
         working_directory = self._working_directory(cwd)
+        # The checks below go by Git's command, which options such as
+        # ``--no-replace-objects`` and ``-c <name>=<value>`` may precede.
+        line = split_git_command(args)
+        if line.command[:1] in {("status",), ("diff",)} and any(
+            option.startswith(_ELSEWHERE_OPTIONS) for option in line.options
+        ):
+            # The sandbox and its grants are set up for the working directory's
+            # filters, submodules and repository, and a relative --output names a
+            # file there, so a status or diff runs only in its own folder.
+            raise WorkspaceError("Git status and diff run in the folder they are given, not behind -C, --git-dir or --work-tree")
         try:
             child_environment = self._child_environment(environment=environment, unset=unset)
             # Git's own reads for this run see the repository and settings it will.
             reads = GitReadOptions(environment=_without_command_config(environment), unset=unset, timeout=timeout)
             drivers, active_filters = (), False
-            if args and args[0] not in _NO_FILTER_COMMANDS:
+            if (
+                line.command
+                and line.command[0] not in _NO_FILTER_COMMANDS
+                and line.command[:2] not in _NO_FILTER_SUBCOMMANDS
+            ):
                 drivers, active_filters = self._filter_settings(working_directory, reads)
-            sandboxed_read = args[:1] in {("status",), ("diff",)} and bool(
-                drivers or active_filters or (working_directory / ".gitmodules").exists()
+            sandboxed_read = line.command[:1] in {("status",), ("diff",)} and bool(
+                drivers or active_filters or _own_config_sets_a_filter(line.options, environment)
+                or (working_directory / ".gitmodules").exists()
             )
             if sandboxed_read:
                 # A read keeps the repository's filters, so a required one
                 # still converts content. It runs them inside the sandbox.
                 drivers = ()
-            argv = [_git_executable(), *_platform_config_args(), *_host_safety_args(args), *drivers, *args]
+            argv = [_git_executable(), *_platform_config_args(), *_host_safety_args(line.command), *drivers, *args]
             with ExitStack() as resources:
                 output = subprocess.PIPE
                 if sandboxed_read:
@@ -455,12 +489,15 @@ class GitRunner:
                     # task operation, Git reads get no writes or network.
                     from cowork.coding import check_sandbox
 
+                    launcher_temp: Path | None = None
                     if sys.platform == "win32" and self.sandbox_home is not None:
                         # The offline account setup marker belongs to CODEX_HOME.
                         # Reuse it across reads to avoid repeating elevated setup.
                         home = self.sandbox_home
                     else:
-                        home = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="cowork-git-read-")))
+                        scratch = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="cowork-git-read-")))
+                        home, launcher_temp = scratch / "home", scratch / "tmp"
+                        launcher_temp.mkdir()
                     policy = check_sandbox.CheckPolicy.for_task(PermissionMode.read_only, False, sandbox_home=home)
                     child_environment = check_sandbox.check_environment(os.environ)
                     # Snapshot diffs use an isolated index and object store.
@@ -473,14 +510,21 @@ class GitRunner:
                     for name in unset:
                         child_environment.pop(name, None)
                     child_environment = check_sandbox.sandbox_environment(child_environment, policy)
+                    if launcher_temp is not None:
+                        # On Linux, Codex makes helper links in CODEX_HOME, and
+                        # refuses with a warning on stderr when CODEX_HOME sits
+                        # under its temp folder. A caller such as a close reads
+                        # any stderr as Git's, so the launcher's temp folder sits
+                        # beside the home rather than above it.
+                        child_environment["TMPDIR"] = str(launcher_temp)
                     # Stream snapshot patches to the caller's output file. Git
                     # and its filters need no write access to the recovery folder.
                     # Options end at the first ``--`` or ``--end-of-options``;
                     # after it, ``--output=…`` is a revision or a path.
-                    ends = [index for index, arg in enumerate(args) if arg in {"--", "--end-of-options"}]
-                    options = args[:ends[0]] if ends else args
+                    ends = [index for index, arg in enumerate(line.command) if arg in {"--", "--end-of-options"}]
+                    options = line.command[:ends[0]] if ends else line.command
                     for option in options:
-                        if args[0] == "diff" and option.startswith("--output="):
+                        if line.command[0] == "diff" and option.startswith("--output="):
                             patch_path = working_directory / option.removeprefix("--output=")
                             output = resources.enter_context(patch_path.open("wb"))
                             argv.remove(option)

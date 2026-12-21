@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import subprocess
+import sys
 import threading
 import time
 from datetime import UTC, datetime
@@ -14,8 +16,9 @@ from uuid import uuid4
 import pytest
 from sqlmodel import select
 
+from cowork.coding.git_transport import split_git_command
 from cowork.coding.project_models import RepositoryResource
-from cowork.coding.workspace import WorkspaceError
+from cowork.coding.workspace import GitRunner, WorkspaceError
 from cowork.factory import work_item_cleanup as cleanup, worktrees
 from cowork.factory.branch_ownership import branch_generation
 from cowork.factory.models import FactoryBranchWorktree, FactoryWorkItemRepositoryRow, FactoryWorktree
@@ -25,6 +28,7 @@ from cowork.factory.work_items import create_work_item, record_branch
 from cowork.factory.worktree_roots import legacy_root, prepare_managed_root
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_work_item_branch import Repository, api, git  # noqa: F401 (shared endpoint fixture)
+from tests.test_coding_check_sandbox import pretend_windows
 
 
 @pytest.fixture(autouse=True)
@@ -1463,3 +1467,137 @@ def test_two_items_on_one_checkout_each_keep_their_own_findings(make_item, facto
                                                   branch="factory-test", path="draft.txt")]
     assert review.unpushed_branches == [LocalBranch(work_item_id=second["work_item_id"], repo="example/api",
                                                     branch="factory-other", commits=1)]
+
+
+def _record_git(monkeypatch) -> list[list[str]]:
+    """The command line of each process the close starts."""
+    real_run = subprocess.run
+    calls: list[list[str]] = []
+
+    def record(argv, **kwargs):
+        calls.append(list(argv))
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", record)
+    return calls
+
+
+def _filter_through(repo, program: str) -> None:
+    """Send the checkout's Markdown files through a clean filter, as a repository's own Git config and attributes
+    can, without a file in the worktree."""
+    git(repo.checkout, "config", "filter.task.clean", program)
+    info = repo.checkout / ".git" / "info"
+    info.mkdir(exist_ok=True)
+    (info / "attributes").write_text("*.md filter=task\n")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the Windows sandbox needs its own run; CI's Windows runner can't start it")
+@pytest.mark.parametrize("setup", ["filtered-change", "filtered-clean", "gitmodules"])
+def test_a_closes_status_runs_in_the_sandbox_where_a_filter_or_submodule_could_run(make_item, monkeypatch, setup):
+    """Every repository on a computer with Git LFS has an active filter. The close's status there, and beside a
+    ``.gitmodules``, runs in the read-only sandbox, still names an uncommitted file and finds a clean folder clean."""
+    args, repos = make_item("api")
+    repo = repos["api"]
+    if setup != "gitmodules":
+        _filter_through(repo, "cat")
+    _, folder = make_folder(args, repo)
+    changed = {"filtered-change": "README.md", "gitmodules": ".gitmodules"}.get(setup)
+    if setup == "filtered-change":
+        (folder / "README.md").write_text("two\n")
+    elif setup == "gitmodules":
+        (folder / ".gitmodules").write_text("")
+    calls = _record_git(monkeypatch)
+
+    inventory = cleanup.inspect_item(**args)
+
+    statuses = [argv for argv in calls if "status" in argv]
+    assert statuses and all(argv[1] == "sandbox" for argv in statuses)
+    assert not inventory.unavailable
+    assert inventory.files == ([{"repo": "example/api", "branch": "factory-test", "path": changed}] if changed else [])
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the Codex sandbox profile is verified on macOS")
+def test_a_closes_status_keeps_a_filter_from_writing_outside_the_checkout(make_item, tmp_path):
+    """A filter whose program writes outside the checkout fails in the sandbox and prints why, so the close names
+    the folder and asks first. Before the fix, the program ran outside the sandbox and wrote its marker."""
+    args, repos = make_item("api")
+    repo = repos["api"]
+    marker = tmp_path / "filter-ran"
+    _filter_through(repo, f"sh -c 'touch {marker}; cat'")
+    _, folder = make_folder(args, repo)
+    (folder / "README.md").write_text("two\n")
+
+    inventory = cleanup.inspect_item(**args)
+
+    assert not marker.exists()
+    assert inventory.unavailable == [
+        "example/api (factory-test): Git could not inspect every entry in this worktree. Check the directory permissions."
+    ]
+
+
+def _filter_reads_by_command(monkeypatch) -> list[tuple[str, ...]]:
+    """The first two words of the command of each Git run that read the filter settings."""
+    run, settings = GitRunner.run, GitRunner._filter_settings
+    running = threading.local()
+    reads: list[tuple[str, ...]] = []
+
+    def tracked_run(self, cwd, *args, **kwargs):
+        outer = getattr(running, "command", None)
+        running.command = split_git_command(args).command[:2]
+        try:
+            return run(self, cwd, *args, **kwargs)
+        finally:
+            running.command = outer
+
+    def tracked_settings(self, *args, **kwargs):
+        reads.append(running.command)
+        return settings(self, *args, **kwargs)
+
+    monkeypatch.setattr(GitRunner, "run", tracked_run)
+    monkeypatch.setattr(GitRunner, "_filter_settings", tracked_settings)
+    return reads
+
+
+def test_a_close_reads_filter_settings_only_for_commands_that_can_run_a_filter(make_item, monkeypatch):
+    """The close's reads of refs, remotes and worktrees run no filter, so they skip the filter settings. Its
+    ``status`` and ``ls-files`` still read them."""
+    args, repos = make_item("api", "web")
+    folders = [make_folder(args, repo)[1] for repo in repos.values()]
+    reads = _filter_reads_by_command(monkeypatch)
+
+    grant = cleanup.inspect_item(**args)
+    assert cleanup.apply_item(**args, confirmed=grant).status == "complete"
+
+    assert not any(folder.exists() for folder in folders)
+    commands = {command[0] for command in reads}
+    assert not commands & {"rev-parse", "ls-remote", "symbolic-ref", "for-each-ref", "remote", "config"}
+    assert ("worktree", "list") not in reads
+    assert {"status", "ls-files"} <= commands
+
+
+def test_the_closes_sandboxed_status_reuses_factorys_sandbox_home_on_windows(make_item, monkeypatch):
+    """On Windows the sandbox keeps Codex's account setup in its home, so each of the close's reads reuses the home
+    Factory's own workspace manager gives this root, not a fresh folder that sets the sandbox up again."""
+    from cowork.coding import check_sandbox
+
+    args, repos = make_item("api")
+    repo = repos["api"]
+    _filter_through(repo, "cat")
+    pretend_windows(monkeypatch)
+    # Windows shutil.which needs _winapi, which this host lacks.
+    monkeypatch.setattr(shutil, "which", lambda _name: "git")
+    monkeypatch.setattr(check_sandbox, "sandbox_codex", lambda: Path("codex"))
+    real_run = subprocess.run
+    homes: list[Path] = []
+
+    def record(argv, **kwargs):
+        if argv[:2] == ["codex", "sandbox"]:
+            homes.append(Path(kwargs["env"]["CODEX_HOME"]))
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", record)
+    for _ in range(2):
+        cleanup._git(repo.checkout, "status", "--porcelain")
+
+    assert homes == [legacy_root() / "check-sandbox"] * 2

@@ -446,6 +446,8 @@ def test_an_ordinary_command_neither_hides_a_failure_nor_reads_a_file_only(comma
     ("git grep -n foo", True),
     ("git -C web grep -n foo", True),
     ("git --no-pager grep -n 'def main'", True),
+    ("git --attr-source HEAD grep -n foo", True),
+    ("git --shallow-file .git/shallow cat-file -p HEAD:README.md", True),
     ("git cat-file blob HEAD:README.md", True),
     ("git cat-file -t HEAD:README.md", False),
     # A reader behind a runner reads a file, and a runner's own command is a check.

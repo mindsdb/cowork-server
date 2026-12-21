@@ -179,7 +179,12 @@ def _digest(*parts: object) -> str:
 def _git(cwd: Path, *args: str, allowed: tuple[int, ...] = (0,), input_text: str = "", timeout: int = GIT_TIMEOUT_SECONDS):
     # GitRunner fixes the process boundary and permitted transports. Status must examine the
     # files in this checkout, even when the developer started Cowork inside another repository.
-    result = GitRunner().run(
+    runner = GitRunner()
+    # A sandboxed status on Windows keeps Codex's account setup in the sandbox's home. Every
+    # close reuses one home, the one Factory's WorkspaceManager gives the legacy root
+    # (worktrees._manager), so each read doesn't set the sandbox up again.
+    runner.sandbox_home = legacy_root() / "check-sandbox"
+    result = runner.run(
         cwd, "--no-replace-objects", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
         "-c", f"core.hooksPath={os.devnull}", *args, input_text=input_text, check=False,
         environment={"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"},
