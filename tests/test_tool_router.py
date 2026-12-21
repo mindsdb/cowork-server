@@ -4,8 +4,10 @@ tool calls, behind POST /api/v1/decide; and the voice call's step tools and
 operate_computer on top of it."""
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
+from unittest import mock
 import logging
 
 import httpx
@@ -311,6 +313,127 @@ async def test_free_text_goes_to_the_filler_forced_to_that_tool(jev):
     assert result.filled_by_llm
 
 
+async def test_the_filler_gives_only_the_missing_required_arguments(jev):
+    """ENG-5770: the fill reads others' text on screen, so it can't set an
+    optional argument or anything the decisions model answered."""
+    jev.tool = "note"
+
+    async def fill(tool, state):
+        return {"text": "Buy milk", "app": "Terminal", "undeclared": "x"}
+
+    tools = [_fn("note", "", {"text": {"type": "string"}, "app": {"type": "string"}}, ["text"])]
+    result = await _route(tools, fill=fill)
+    assert json.loads(result.tool_calls[0]["function"]["arguments"]) == {"text": "Buy milk"}
+
+
+async def test_an_early_fill_runs_beside_the_decision_and_is_dropped_for_another_pick(jev):
+    """ENG-5822: operate_computer's inputs always come from the fill, so it
+    starts with the decisions call instead of after it; picked, it is
+    awaited, not asked again; another pick cancels it."""
+    tools = [_fn("note", "", {"text": {"type": "string"}}, ["text"]), _fn("other")]
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def fill(tool, state):
+        calls.append(tool["function"]["name"])
+        started.set()
+        await release.wait()
+        return {"text": "Buy milk"}
+
+    real = jev_route.forward_decision
+
+    async def decision(*args, **kwargs):
+        # The fill is already under way when the decisions call goes out.
+        await asyncio.wait_for(started.wait(), 1)
+        release.set()
+        return await real(*args, **kwargs)
+
+    forward = mock.patch.object(jev_route, "forward_decision", decision)
+    jev.tool = "note"
+    with forward:
+        result = await _route(tools, fill=fill, fill_early="note")
+    assert calls == ["note"] and result.filled_by_llm
+    assert json.loads(result.tool_calls[0]["function"]["arguments"]) == {"text": "Buy milk"}
+
+    # Another pick: the early fill is cancelled, never used.
+    started.clear()
+    release.clear()
+    calls.clear()
+    jev.tool = "other"
+    cancelled = asyncio.Event()
+
+    async def slow_fill(tool, state):
+        calls.append(tool["function"]["name"])
+        started.set()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    with forward:
+        result = await _route(tools, fill=slow_fill, fill_early="note")
+    assert [c["function"]["name"] for c in result.tool_calls] == ["other"] and not result.filled_by_llm
+    await asyncio.wait_for(cancelled.wait(), 1)
+
+    # Named but asked by questions (no fill needed), or not offered: no early fill.
+    calls.clear()
+    jev.tool = "other"
+    await _route(tools, fill=fill, fill_early="other")
+    await _route(tools, fill=fill, fill_early="missing")
+    assert calls == []
+
+
+READ_FIRST_TOOL = _fn("act", "", {
+    "goal": {"type": "string"},
+    "read_first": {"type": "object", "description": "The app to read first, when named.", "properties": {
+        "app": {"type": "string", "description": "Which app."}, "what": {"type": "string", "description": "What."},
+    }},
+}, ["goal"])
+
+
+def test_an_optional_object_of_strings_is_asked_whether_it_is_given():
+    """ENG-5822: the decisions model says whether read_first is given; its
+    fields are text questions where the model reads text, else the fill's."""
+    jev = tool_router.compile_tools([READ_FIRST_TOOL], model="jev-test")
+    assert jev.questions["act__read_first"]["type"] == "noul"
+    assert "act__read_first__app" not in jev.questions
+    liquid = tool_router.compile_tools([READ_FIRST_TOOL], model="d1.3")
+    assert liquid.questions["act__read_first__app"]["type"] == "text"
+    assert liquid.questions["act__read_first__what"]["type"] == "text"
+
+
+async def test_a_given_object_is_filled_and_an_absent_one_is_not_asked_for(jev):
+    jev.tool = "act"
+    asked = []
+
+    async def fill(tool, state):
+        asked.append(tool["function"]["name"])
+        return {"goal": "fill the form", "read_first": {"app": "Terminal", "what": "the name and email"}}
+
+    jev.answers = {"act__read_first": {"type": "noul", "noul": 0.95}}
+    result = await _route([READ_FIRST_TOOL], fill=fill)
+    assert json.loads(result.tool_calls[0]["function"]["arguments"]) == {
+        "goal": "fill the form", "read_first": {"app": "Terminal", "what": "the name and email"},
+    }
+    # Not given: the fill's read_first (an optional argument) is never taken.
+    jev.answers = {"act__read_first": {"type": "noul", "noul": 0.05}}
+    result = await _route([READ_FIRST_TOOL], fill=fill)
+    assert json.loads(result.tool_calls[0]["function"]["arguments"]) == {"goal": "fill the form"}
+
+
+async def test_a_given_object_the_fill_cant_complete_makes_no_call(jev):
+    jev.tool = "act"
+
+    async def fill(tool, state):
+        return {"goal": "fill the form", "read_first": {"app": "Terminal"}}
+
+    jev.answers = {"act__read_first": {"type": "noul", "noul": 0.95}}
+    result = await _route([READ_FIRST_TOOL], fill=fill)
+    assert result.tool_calls == []
+
+
 async def test_without_a_filler_free_text_makes_no_call(jev):
     jev.tool = "note"
     result = await _route([_fn("note", "", {"text": {"type": "string"}}, ["text"])])
@@ -404,6 +527,35 @@ def test_the_intent_tools_are_the_architectures():
     ]
 
 
+def test_switch_to_is_offered_only_to_a_client_that_lists_its_apps():
+    """ENG-5822: "switch to Slack", "go back to what I had before"; a client that predates it never gets it."""
+    with_apps = voice_tools.tools_for("voice_intent", {**INTENT_STATE, "apps": ["Google Chrome", "Slack"]})
+    assert [t["function"]["name"] for t in with_apps] == [
+        "answer_question", "append_to_objective", "update_objective", "new_objective", "stop_task", "switch_to",
+        "confirm", "end_call",
+    ]
+    [switch] = [t for t in with_apps if t["function"]["name"] == "switch_to"]
+    assert switch["function"]["parameters"]["required"] == ["back"]
+    # A client that predates it gets today's choices word for word.
+    assert voice_tools.tools_for("voice_intent", INTENT_STATE) == [
+        t for t in voice_tools.INTENT_TOOLS if t["function"]["name"] != "switch_to"
+    ]
+    [stop] = [t for t in with_apps if t["function"]["name"] == "stop_task"]
+    assert stop["function"]["description"].endswith("and asks for nothing else.")
+    with pytest.raises(voice_tools.ToolSchemaError):
+        voice_tools.tools_for("voice_intent", {**INTENT_STATE, "apps": "Slack"})
+
+
+async def test_decide_answers_switch_to_with_the_app_and_whether_it_is_back(jev):
+    jev.tool, jev.p = "switch_to", 0.95
+    jev.answers = {"switch_to__back": {"type": "noul", "noul": 0.97}}
+    state = {**voice_tools.intent_state(utterance="go back to what I had before", recent=[], task=None,
+                                        apps=["Google Chrome", "Slack"])}
+    body = (await _decide({"purpose": "voice_intent", "state": state})).json()
+    [call] = body["tool_calls"]
+    assert call["function"]["name"] == "switch_to" and json.loads(call["function"]["arguments"]) == {"back": True}
+
+
 @pytest.mark.parametrize(("purpose", "state"), [
     ("voice_step", "a string"),
     ("voice_step", {"controls": []}),
@@ -412,9 +564,8 @@ def test_the_intent_tools_are_the_architectures():
     ("voice_step", {"objective": "o", "controls": ["c1: a", "c1: b"]}),
     ("voice_step", {"objective": "o", "controls": [f"c{i}: b" for i in range(26)]}),
     ("voice_step", {"objective": "o", "controls": ["c1: " + "x" * 1001]}),
-    ("voice_step", {"objective": "o", "inputs": ["a b"]}),
-    ("voice_step", {"objective": "o", "inputs": ["a", "a"]}),
-    ("voice_step", {"objective": "o", "inputs": [f"i{i}" for i in range(9)]}),
+    ("voice_step", {"objective": "o", "inputs": "a"}),
+    ("voice_step", {"objective": "o", "inputs": [1]}),
     ("voice_step", {"objective": "o", "last_steps": ["s"] * 10}),
     ("voice_intent", {"utterance": ""}),
     ("voice_intent", {"utterance": "hi", "task": {"not": "text"}}),
@@ -423,6 +574,17 @@ def test_the_intent_tools_are_the_architectures():
 def test_a_state_that_isnt_its_purposes_shape_is_refused(purpose, state):
     with pytest.raises(tool_router.ToolSchemaError):
         voice_tools.tools_for(purpose, state)
+
+
+def test_a_bad_input_name_is_left_out_never_the_whole_step(caplog):
+    """A name with a space or a dot, twice, or past MAX_INPUTS: that input is left out and logged."""
+    sent = ["terminal session", "log.file", "contact", "contact", "x" * 41, *[f"i{i}" for i in range(9)]]
+    assert voice_tools.step_inputs(sent) == ["contact", *[f"i{i}" for i in range(7)]]
+    assert "voice_step_bad_inputs" in [getattr(r, "event", "") for r in caplog.records]
+    tools = voice_tools.tools_for("voice_step", _step_state(inputs=["terminal session", "contact"]))
+    assert tools == voice_tools.step_tools(CONTROLS, ["contact"])
+    shown = voice_tools.model_state("voice_step", _step_state(inputs=["log.file"]))
+    assert shown["text the app can type, by name (the text itself is never shown)"] == []
 
 
 # ── POST /api/v1/decide ──────────────────────────────────────────────────
@@ -674,8 +836,12 @@ async def test_a_client_naming_operate_computer_doesnt_get_it(inference, monkeyp
 def test_the_operate_computer_tool():
     [tool] = [t["function"] for t in operator.DESKTOP_TOOLS if t["function"]["name"] == "operate_computer"]
     params = tool["parameters"]
-    assert params["required"] == ["goal"]
-    assert set(params["properties"]) == {"goal", "app", "inputs"}
+    # inputs is required (ENG-5770): a name to go to is typed from it.
+    assert params["required"] == ["goal", "inputs"]
+    # read_first (ENG-5822): the app to read before acting, optional.
+    assert set(params["properties"]) == {"goal", "app", "inputs", "read_first"}
+    assert set(params["properties"]["read_first"]["properties"]) == {"app", "what"}
+    assert '{"channel": "Daily Stats"}' in tool["description"]
 
 
 # ── the caller's configured decisions model drives every decision (ENG-5770) ──
@@ -1069,9 +1235,92 @@ async def test_a_tab_that_isnt_listed_is_no_call(jev, monkeypatch):
     assert body["tool_calls"] == [] and body["act"] is None
 
 
+# ── switch_app: a task that moves between apps (ENG-5822) ────────────────
+
+APPS = ["Google Chrome", "Terminal", "Slack", "Notes", "Contacts", "Finder", "Microsoft Edge"]
+
+
+@pytest.mark.parametrize(("objective", "front", "offered"), [
+    ("Open the Terminal app.", "Google Chrome", ["Terminal"]),
+    ("Read the name and email in the terminal, then fill the form in Chrome", "Google Chrome", ["Terminal"]),
+    ("Fill the form in my browser with the details from the terminal", "Terminal", ["Google Chrome", "Microsoft Edge"]),
+    # Nothing points at another app: no switch_app at all.
+    ("Start a Zoom call with Alejandro", "zoom.us", []),
+    # The app it names is the one in front.
+    ("Open the Terminal app.", "Terminal", []),
+])
+def test_switch_app_offers_the_apps_the_objective_points_at_but_never_the_one_in_front(objective, front, offered):
+    assert voice_tools.switch_targets(objective, front, APPS) == offered
+    tools = voice_tools.tools_for("voice_step", _step_state(objective=objective, app=front, apps=APPS))
+    switch = [t for t in tools if t["function"]["name"] == "switch_app"]
+    if offered:
+        assert [c["const"] for c in switch[0]["function"]["parameters"]["properties"]["app"]["oneOf"]] == offered
+        assert "use when the objective needs an app other than the one in front" in switch[0]["function"]["description"]
+    else:
+        assert switch == []
+
+
+def test_switch_app_matches_a_pcs_apps_as_open_app_does():
+    pc = ["Microsoft Edge", "Windows Terminal", "File Explorer", "Notepad"]
+    assert voice_tools.switch_targets("Open my terminal on my computer", "Microsoft Edge", pc) == ["Windows Terminal"]
+    assert voice_tools.switch_targets("go back to my browser", "Windows Terminal", pc) == ["Microsoft Edge"]
+
+
+def test_a_step_with_no_apps_listed_offers_no_switch_and_a_bad_list_is_refused():
+    names = [t["function"]["name"] for t in voice_tools.tools_for("voice_step", _step_state(objective="Open the Terminal app."))]
+    assert "switch_app" not in names
+    with pytest.raises(voice_tools.ToolSchemaError):
+        voice_tools.tools_for("voice_step", _step_state(apps="Terminal"))
+
+
+async def test_the_decisions_model_picks_the_app_to_switch_to_and_nothing_is_acted(jev):
+    jev.tool = "switch_app"
+    jev.answers = {"switch_app__app": {"type": "choice", "choice": "Google Chrome", "probabilities": {"Google Chrome": 0.9}}}
+    observe = _observe()
+    observe["elements"]["app"] = "Terminal"
+    body = (await _decide({"purpose": "voice_step", "state": {
+        "observe": observe, "objective": "Fill the form in my browser with the details from the terminal",
+        "inputs": [], "last_steps": ['1. read "Terminal": found name, email'], "apps": APPS,
+    }})).json()
+    [call] = body["tool_calls"]
+    assert call["function"]["name"] == "switch_app"
+    assert json.loads(call["function"]["arguments"]) == {"app": "Google Chrome"}
+    assert body["act"] is None
+    # Asked as switch_tab's tab is: one choice among the listed apps.
+    asked = jev.seen[0]["questions"]["switch_app__app"]
+    assert asked["type"] == "choice" and set(asked["criteria"]) == {"Google Chrome", "Microsoft Edge"}
+    assert "A task may move between apps" in json.dumps(jev.seen[0])
+
+
+async def test_one_app_to_switch_to_is_taken_without_a_question(jev):
+    jev.tool = "switch_app"
+    observe = _observe()
+    observe["elements"]["app"] = "Google Chrome"
+    body = (await _decide({"purpose": "voice_step", "state": {
+        "observe": observe, "objective": "Open the Terminal app.", "inputs": [], "last_steps": [], "apps": APPS,
+    }})).json()
+    [call] = body["tool_calls"]
+    assert json.loads(call["function"]["arguments"]) == {"app": "Terminal"}
+    assert "switch_app__app" not in jev.seen[0]["questions"]
+
+
+def test_the_step_wording_says_a_task_may_move_between_apps_only_when_it_can():
+    before = (
+        "You operate an app on a person's computer, one step at a time, through its accessibility controls. "
+        "Which one of these is the single next step toward the objective, given the steps so far and the "
+        "controls on screen now?"
+    )
+    plain = voice_tools.tools_for("voice_step", _step_state())
+    assert voice_tools.router_options("voice_step", "d1.3", plain)["instructions"] == before
+    moving = voice_tools.tools_for("voice_step", _step_state(objective="Open the Terminal app.", app="Google Chrome", apps=APPS))
+    said = voice_tools.router_options("voice_step", "d1.3", moving)["instructions"]
+    assert said.startswith(before + " ") and '"the terminal", "my browser"' in said and "switches to it first" in said
+
+
 @pytest.mark.parametrize(("key", "keys"), [
     ("cmd+1", ["cmd", "1"]), ("cmd+9", ["cmd", "9"]), ("cmd+opt+left", ["cmd", "alt", "left"]),
     ("cmd+opt+right", ["cmd", "alt", "right"]), ("cmd+l", ["cmd", "l"]), ("cmd+f", ["cmd", "f"]),
+    ("cmd+k", ["cmd", "k"]), ("cmd+p", ["cmd", "p"]),
     ("pagedown", ["pagedown"]), ("pageup", ["pageup"]), ("space", ["space"]),
 ])
 def test_the_new_keys_press_as_the_helper_takes_them(key, keys):
@@ -1080,7 +1329,7 @@ def test_the_new_keys_press_as_the_helper_takes_them(key, keys):
     assert act["commands"] == [{"op": "press", "keys": keys}]
 
 
-@pytest.mark.parametrize("key", ["cmd+q", "cmd+w", "delete", "cmd+backspace", "cmd+shift+q"])
+@pytest.mark.parametrize("key", ["cmd+q", "cmd+w", "delete", "cmd+backspace", "cmd+shift+q", "cmd+e"])
 def test_any_other_key_is_refused(key):
     assert key not in voice_tools.KEYS
     with pytest.raises(ValueError):
@@ -1177,3 +1426,87 @@ def test_switch_tab_takes_an_id_or_a_window_and_tab(arguments, finished):
 def test_any_other_switch_tab_is_refused(arguments):
     with pytest.raises(ValueError):
         voice_tools.finish_call("switch_tab", arguments)
+
+
+def test_press_key_points_a_go_to_at_the_apps_quick_switcher():
+    """ENG-5770: Slack's sidebar rows ignore an accessibility press; its quick
+    switcher (cmd+k) is the reliable way to a channel, VS Code's is cmd+p."""
+    [press] = [t["function"] for t in voice_tools.step_tools(CONTROLS, ["channel"]) if t["function"]["name"] == "press_key"]
+    assert {"cmd+k", "cmd+p"} <= set(press["parameters"]["properties"]["key"]["enum"])
+    assert "cmd+e" not in press["parameters"]["properties"]["key"]["enum"]
+    assert "use the app's quick switcher rather than a sidebar: cmd+k in Slack or Discord, cmd+p in VS Code" in press["description"]
+
+
+# ── typing at a terminal's prompt, the clipboard, a browser's keys (cowork #2086) ──
+
+_OBSERVE = {
+    "frame": {"seq": 4},
+    "elements": {"table_id": "t4", "app": "Terminal", "items": [
+        {"n": 1, "role": "terminal", "name": "Terminal output", "enabled": True, "x": 10, "y": 10},
+        {"n": 2, "role": "textfield", "name": "Email", "enabled": True, "x": 20, "y": 20},
+    ]},
+}
+
+
+def _names(tools: list[dict]) -> list[str]:
+    return [t["function"]["name"] for t in tools]
+
+
+def test_a_client_that_cant_says_nothing_new_and_one_that_can_gets_keyboard_and_clipboard():
+    before = voice_tools.step_tools([("c1", "terminal")], ["command"])
+    assert voice_tools.COPY not in _names(before)
+    assert next(t for t in before if t["function"]["name"] == "type")["function"]["parameters"]["required"] == ["target", "input"]
+    can = voice_tools.step_can(["keyboard", "clipboard", "fly"])
+    assert can == {"keyboard", "clipboard"}
+    tools = voice_tools.step_tools([("c1", "terminal")], ["command"], can=can)
+    assert {"copy", "paste", "clipboard_text"} <= set(_names(tools))
+    typing = next(t for t in tools if t["function"]["name"] == "type")["function"]
+    assert typing["parameters"]["required"] == ["input"] and "leave out target" in typing["description"]
+    # With no controls at all, typing where the keyboard is still offered.
+    assert "type" in _names(voice_tools.step_tools([], ["command"], can=frozenset({"keyboard"})))
+    assert voice_tools.step_can("keyboard") == frozenset()
+
+
+def test_type_with_no_target_is_keystrokes_where_the_keyboard_is():
+    act = voice_tools.act_request("type", {"input": "command"}, observe=_OBSERVE)
+    assert act == {"frame_seq": 4, "table_id": "t4", "commands": [{"op": "type", "input": "command"}]}
+    act = voice_tools.act_request("type", {"target": "c1", "input": "command"}, observe=_OBSERVE, input_text={"command": "ls"})
+    assert act["commands"] == [{"op": "el_type", "n": 1, "text": "ls"}]
+    for name in ("copy", "paste", "clipboard_text"):
+        assert voice_tools.act_request(name, {}, observe=_OBSERVE) is None
+
+
+def test_the_browser_keys_only_in_a_browser():
+    def keys(tools: list[dict]) -> list[str]:
+        return next(t for t in tools if t["function"]["name"] == "press_key")["function"]["parameters"]["properties"]["key"]["enum"]
+    assert "cmd+w" not in keys(voice_tools.step_tools([("c1", "x")], []))
+    browser = keys(voice_tools.step_tools([("c1", "x")], [], browser=True))
+    assert {"cmd+t", "cmd+w", "cmd+[", "cmd+]"} <= set(browser)
+    assert {"ctrl+t", "ctrl+w", "alt+left"} <= set(keys(voice_tools.step_tools([("c1", "x")], [], browser=True, platform="win32")))
+    in_chrome = {**_OBSERVE, "elements": {**_OBSERVE["elements"], "app": "Google Chrome"}}
+    act = voice_tools.act_request("press_key", {"key": "cmd+["}, observe=in_chrome)
+    assert act["commands"] == [{"op": "press", "keys": ["cmd", "["]}]
+    assert voice_tools.act_request("press_key", {"key": "cmd+w"}, observe=in_chrome)["commands"] == [{"op": "press", "keys": ["cmd", "w"]}]
+    # Outside a browser cmd+w would close a window: refused.
+    with pytest.raises(ValueError):
+        voice_tools.act_request("press_key", {"key": "cmd+w"}, observe=_OBSERVE)
+
+
+def test_the_step_state_carries_can_from_the_client():
+    built, _ = voice_tools.observe_step_state({"observe": _OBSERVE, "objective": "type ls", "inputs": ["command"], "can": ["clipboard"]})
+    assert built["can"] == ["clipboard"]
+    assert "copy" in _names(voice_tools.tools_for(voice_tools.VOICE_STEP, built))
+    built, _ = voice_tools.observe_step_state({"observe": _OBSERVE, "objective": "type ls", "inputs": ["command"]})
+    assert "can" not in built
+
+
+def test_the_step_model_reads_where_the_person_was_looking_apart_from_the_steps():
+    state = {
+        "objective": "type Lighthouse here", "app": "Google Chrome", "controls": [], "inputs": ["text"],
+        "last_steps": ['Attention: While saying it the person was looking at Google Chrome, the pointer over the textfield "Company".', '1. click "Name": ok'],
+    }
+    seen = voice_tools.model_state(voice_tools.VOICE_STEP, state)
+    looking = next(v for k, v in seen.items() if k.startswith("where the person was looking"))
+    assert looking.startswith("While saying it the person was looking at Google Chrome")
+    assert seen["steps so far, oldest first"] == ['1. click "Name": ok']
+    assert not any(k.startswith("where the person") for k in voice_tools.model_state(voice_tools.VOICE_STEP, {**state, "last_steps": []}))

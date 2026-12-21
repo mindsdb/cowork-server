@@ -48,7 +48,9 @@ def is_correct(
     also_right: tuple[dict, ...] = (),
 ) -> bool:
     """Right when the pick is acceptable and, for the expected tool, each
-    graded argument (a choice or a yes/no; free text isn't graded) matches;
+    graded argument (a choice or a yes/no; free text isn't graded) matches,
+    an object expected as null isn't given and one expected as a dict is,
+    with the fields the model answered matching;
     or when it is exactly one of *also_right*'s calls (``{name,
     arguments}``: the same tool and every one of its arguments)."""
     pick = chosen or "none"
@@ -60,8 +62,19 @@ def is_correct(
     if pick != expect_tool:
         return True
     for name, want in expect_args.items():
-        if isinstance(want, (bool, int)) or (isinstance(want, str) and name != "text"):
-            if arguments.get(name) != want:
+        got = arguments.get(name)
+        if want is None:
+            # Must not be given (an optional object such as read_first).
+            if got is not None:
+                return False
+        elif isinstance(want, dict):
+            # Given, with each field the model answered matching (case aside).
+            if not isinstance(got, dict):
+                return False
+            if any(k in got and str(got[k]).lower() != str(v).lower() for k, v in want.items()):
+                return False
+        elif isinstance(want, (bool, int)) or (isinstance(want, str) and name != "text"):
+            if got != want:
                 return False
     return True
 

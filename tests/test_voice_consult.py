@@ -110,6 +110,9 @@ async def test_a_plan_with_a_checked_next_step(llm):
     got = answered.json()
     assert got["plan"] == ["Open Sound", "Tick Mute"]
     assert got["next"] == {"name": "click", "arguments": {"target": "c2"}}
+    # Its act, as /decide gives a decided step's: the client runs it the same way.
+    assert got["act"] == {"frame_seq": OBSERVE["frame"]["seq"], "table_id": OBSERVE["elements"]["table_id"],
+                          "commands": [{"op": "el_press", "n": 2}]}
     assert got["confident"] is True and got["where"] == "The Sound row is on the left."
     assert got["id"].startswith("consult_")
     [(role, asked)] = llm.llm.seen
@@ -137,7 +140,8 @@ async def test_help_sends_the_screenshot_to_the_agent_model(llm):
     llm.llm = FakeLLM(content='{"plan": ["Click Mute"], "confident": false, "where": "A dialog covers the window."}')
     got = (await _consult(_body("help", images=[PNG, "https://example.com/x.png"]))).json()
 
-    assert got == {"id": got["id"], "plan": ["Click Mute"], "next": None, "confident": False, "where": "A dialog covers the window."}
+    assert got == {"id": got["id"], "plan": ["Click Mute"], "next": None, "act": None, "confident": False,
+                   "where": "A dialog covers the window."}
     [(role, asked)] = llm.llm.seen
     assert role == "plan"
     [_text, image] = asked["messages"][0]["content"]
@@ -154,6 +158,7 @@ async def test_plan_mode_never_sends_images(llm):
 
 async def test_a_slow_or_failing_model_is_not_confident(llm, monkeypatch):
     monkeypatch.setattr(voice_consult, "TIMEOUT_S", 0.05)
+    monkeypatch.setattr(voice_consult, "HELP_TIMEOUT_S", 0.05)
     llm.llm = FakeLLM(content='{"plan": ["x"], "confident": true}', delay=1)
     slow = (await _consult(_body())).json()
     assert slow["confident"] is False and slow["plan"] == [] and slow["next"] is None
@@ -247,3 +252,41 @@ async def test_consult_reads_nothing_without_computer_control(llm, computer_on):
     refused = await _consult(_body("help", images=[PNG]))
     assert refused.status_code == 403 and refused.json()["detail"]["code"] == "computer_unavailable"
     assert llm.llm.seen == []
+
+
+async def test_a_stuck_help_takes_three_pictures_and_says_why(llm):
+    """ENG-5822: the client's reason and context lines go in as data; up to
+    three pictures, the window now first; help waits HELP_TIMEOUT_S."""
+    llm.llm = FakeLLM(content='{"plan": ["Tick Mute"], "confident": true}', calls=[_call("click", target="c2")])
+    stuck = "no confident step 3 times\nbefore: Chrome > Signup form\n\nrunning: Terminal, Slack"
+    got = (await _consult(_body("help", images=[PNG, PNG, PNG], stuck=stuck))).json()
+    assert got["next"] == {"name": "click", "arguments": {"target": "c2"}} and got["act"]["commands"][0]["op"] == "el_press"
+    [(role, asked)] = llm.llm.seen
+    text, *images = asked["messages"][0]["content"]
+    assert role == "plan" and len(images) == 3 and "screenshots of the window (the first is now)" in asked["system"]
+    assert ("Why the steps are stuck, and what else the app knows:\n- no confident step 3 times\n"
+            "- before: Chrome > Signup form\n- running: Terminal, Slack") in text["text"]
+    assert "typing it there is the next step: not done" in asked["system"]
+    assert voice_consult.HELP_TIMEOUT_S > voice_consult.TIMEOUT_S
+    assert (await _consult(_body("help", images=[PNG] * 4))).status_code == 422
+    assert (await _consult(_body("help", stuck="x" * 2001))).status_code == 422
+
+
+
+async def test_a_bare_tool_call_is_confident_and_empty_fields_are_listed(llm):
+    """A model that answers with only the call is sure of it; the prompt
+    names the empty text fields a named input could fill."""
+    llm.llm = FakeLLM(content="", calls=[_call("click", target="c2")])
+    got = (await _consult(_body("help", inputs=["query"]))).json()
+    assert got["confident"] is True and got["next"] == {"name": "click", "arguments": {"target": "c2"}}
+    [(_role, asked)] = llm.llm.seen
+    empty = voice_consult.empty_fields(OBSERVE)
+    text = asked["messages"][0]["content"][0]["text"]
+    assert (f"Empty text fields: {', '.join(empty)}" in text) if empty else ("Empty text fields" not in text)
+    assert voice_consult.empty_fields({"elements": {"items": [
+        {"n": 1, "role": "textfield", "name": "Full name", "value": ""},
+        {"n": 2, "role": "textfield", "name": "Email", "value": "x@example.com"},
+        {"n": 3, "role": "textfield", "name": "Off", "value": "", "enabled": False},
+        {"n": 4, "role": "securetextfield", "name": "Password", "value": ""},
+        {"n": 5, "role": "button", "name": "Go"},
+    ]}}) == ["c1 'Full name'"]

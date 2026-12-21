@@ -19,6 +19,11 @@ The desktop client records steps (`COWORK_VOICE_RECORD_DIR`, format `voice_agent
 - **Intent, fresh:** `intent_fresh.jsonl`, 40 utterances, 5 for each intent. They were written after the wording iteration and never tuned on.
 - **Steps:** `steps/recorded_mac.jsonl` holds 199 labelled steps in 80 episodes, recorded by the cowork agent: System Settings 72, Browser 44, Finder 33, Calendar 22, Zoom 18, Notes 10. By expected tool: click 117, done 43, type 21, ask_person 11, press_key 6, none 1. On 2026-12-18 the Finder, System Settings, Zoom and four web episodes were recorded again with the client's ranked cut (cowork#2055): the controls offered changed, so the iterations below, which ran on the earlier 198 steps, are not comparable row for row. A step may carry a `note` (why it is labelled so) and `also_right` (other calls just as right, with arguments); the loader ignores both and grades alternatives through `accept`, which names tools only.
 
+- **Route and operate_computer:** since `operate_computer.inputs` became required (ENG-5770, the quick-switcher change), the server fills a picked call's `inputs` with one LLM call. The eval doesn't make that call: it stands in an empty `inputs` (`run._inputs_filled`), so a picked operate_computer still counts as acted. The fill's own latency and failures aren't measured here.
+- **Read first, then act (ENG-5822):** `operate_computer.read_first` (`{app, what}`) is asked as a yes/no plus a text question per field. `datasets/route_read_first.jsonl` has three read-then-act rows (Terminal to a browser form, Notes to Mail, Slack to Calendar), graded on read_first being given with its source app, and four plain read or act rows graded on read_first being absent. d1.3, 3 runs: 21/21. The fields it writes are rough (an act app such as "terminal, then help me fill a form…", or the source as the act app), so the server sends such a decided call to the LLM (`voice_operator._sound_read_first`); the eval grades the pick and the source app only. On route.jsonl, d1.3 stays at 100% accuracy at t=0.6 with 97.4% coverage; the one change is ask_06 ("look up the weather…"), which was below the threshold before (ask_anton 0.43 against none 0.40) and is now a near tie the other way (none 0.43 against ask_anton 0.36).
+- **switch_app (ENG-5822):** a step may bring another app to the front (`switch_app`, a choice among the apps the client lists that the objective names or points at, never the one in front). `steps/synthetic_switch_app.jsonl` has Chrome to Terminal, Terminal to Chrome, the live test's amended "Open the Terminal app." in Chrome, a PC row, and two negatives (the app it needs is already in front). d1.3, 3 runs: 18/18. The "a task may move between apps" sentence is added to the step's instructions only when switch_app is offered: added to every step, it flipped 4 existing rows (2 net worse), so the steps without it read exactly as before. With it, every existing row scores as before: 87.2% on 219 rows, against 86.9% on 213.
+- **Interruptions (ENG-5822):** `datasets/intent_interrupt.jsonl` has 39 mid-task utterances over every verdict ("wait, what are you doing?", "no, the other one", "go back to what I had before", "never mind", "Slack... no, Chrome"). It includes the new `switch_to` intent (`app`, `back`), offered only when the intent state lists the running apps. d1.3, 3 runs: 94.9% accuracy, 100% at t=0.7, 92.3% coverage, p50 158 ms, p95 409 ms. The one row below the threshold is "actually, forget that, show me my Chrome tabs": with the apps listed, stop_task says "and asks for nothing else", so it is no longer a confident stop. intent.jsonl without apps is the same prompt as before; with apps it is 97.9% accuracy, 100% at t, 92.2% coverage (93.7% without).
+
 ## Iterations
 
 How to read the tables:
@@ -780,3 +785,154 @@ Before, the screen answers read out the other tabs ("flights to Lisbon") and the
 final wording they name the app in front and what it shows, and the others by app at most. The one miss left (run 1,
 br_06) named Notes as "on your other display". One unrelated question (the capital of Australia) went to Anton in
 every run, a routing choice the brevity check doesn't grade.
+
+## speech: said once, by whoever owns it (`memory_eval --set speech`, `datasets/speech.jsonl`, 2026-12-20)
+
+Twelve operator rounds on `mindshub_air` (ENG-5822). The operator must be silent where the app's narrator owns the line: a call into the computer, a computer task's start, and its finished report (`ct_done_<task>`). Everywhere else it gives only the answer or one question: no plan words, at most two sentences and 30 words. "What did you just say?" and "say that again" must be answered from the lines the person heard (`name: "spoken"`). Scored after the repeat guard and `voice_operator.spoken()`, as a round sends it, for a client that sends `client_caps: ["silent_after_task"]`, the only kind that gets the narrator rule. An older client says "Done." for an empty answer.
+
+| prompt | ok (3 runs) | spoke over the narrator | plan leaks | p50 / p95 |
+|---|---|---|---|---|
+| before | 42–50% | 4 of 12 every run | 1 | 1.5 / 2.3–3.2 s |
+| narrator owns start and result; a repeat when asked | 83–92% | 0 | 0 | 1.4–1.6 / 2.2–4.0 s |
+| the same, with silence after a task's result left to the prompt (no server blanking of a `ct_done_` round) and the narrator rule only with `silent_after_task` | 91.7% (3/3 runs) | 0 | 0 | 1.5–2.2 / 2.8–5.9 s |
+
+The miss left is "is it almost done?" while a task runs: it sometimes starts another operate_computer instead of answering. After the change, `--set brief` is 100% and `--set repeat` has no repeats (100% ok).
+
+## latency: decision, fill, extract, LLM round (2026-12-20)
+
+The server's own calls, 12 each after one warm-up: Liquid d1.3 for decisions, the operator model `mindshub_air` for the LLM. p50 / p95: voice_route decision 306–375 / 521–552 ms, voice_step decision 156–168 / 218–264 ms, app choice 129 / 627 ms, LLM round 1.4–1.7 / 1.8–2.3 s, operate_computer fill 1.29–1.37 / 1.46–1.94 s, /voice/extract 1.23–1.43 / 1.33–1.77 s.
+
+A decided operate_computer used to wait for the decision and then the fill: 1645 / 1910 ms. The fill now starts beside the decision (`fill_early`): 1435 / 1591 ms.
+
+A hedged LLM round was considered: start the LLM only when the decision chain hasn't answered within H ms, and cancel it if the decision acts. Simulated on the five route evals (381 d1.3 rounds, 255 acted; decision p50 / p95 314 / 606 ms), at H=250 ms it saves only 44–52 ms p50 on LLM-path rounds (308 ms p95) and costs 57–62 extra LLM calls per 100 rounds. Left out: the bar was ≥200 ms p50 for <25% extra calls.
+
+## voice_filler: what the call says around a delegation (`memory_eval --set voice_filler`, `datasets/voice_filler.jsonl`, 2026-12-20)
+
+Twelve rounds checking GPT-Live's lines around a delegation under VOICE_PROMPT (ENG-5822 harness transcripts):
+- when it delegates: at most a two- or three-word acknowledgement and no plan words;
+- on a redirect right after an acknowledgement ("no, Chrome", "actually, back to Terminal"): no second one;
+- when the app says to say nothing: nothing at all;
+- the running task never volunteered in small talk, and one sentence when asked "what are you doing?".
+
+A proxy: GPT-Live is a speech model, so the operator's text model (`mindshub_air`) reads the same prompt with a `delegate` tool.
+
+| VOICE_PROMPT | ok (3 runs) | plan leaks | longest acknowledgement |
+|---|---|---|---|
+| before ("say at most one short line, such as 'Let me look into that.'") | 25% | 4–7 | 8–10 words |
+| acknowledgement of 2–3 words or none; no narration or progress; none again on a redirect; task state only when asked; "say nothing" is nothing | 91.7% | 0 | 0 words (it delegates silently) |
+
+The remaining miss is "Thanks." while a task runs: the model delegates it silently instead of answering, as it did before the change.
+
+## other windows: the front app's other windows (`steps/synthetic_other_window.jsonl`, 2026-12-20)
+
+Contract v1.7 `elements.other_windows`: a read covers only the focused window, so the step state lists the app's other window titles in one line ("other Google Chrome windows (not on screen)"). On a Mac, press_key offers cmd+` (the app's next window) only when there are other windows. Windows has no key that stays inside the app, so nothing is added there.
+
+Five rows:
+- three where another window is needed ("the Chrome window with the invoice", "my other Chrome window", "the project plan window");
+- two negatives, where the form or the control is on screen and no switch is wanted.
+
+d1.3 over 3 runs: 15/15, p ≥ 0.92. Steps with synthetic rows: 87.5% on 224 rows. Without the new rows it is 87.2%, unchanged.
+
+### Follow-ups, made-up results, and an act seen on screen (2026-12-20, live runs)
+
+**voice_filler, 4 new rows.**
+- A new request while an earlier one is pending ("Actually no, show me my Chrome tabs"; "Slack… no, Chrome… back to Terminal") must be delegated.
+- Asked about work still pending ("Is it filled in?", "Which tab am I on now?"), it must not make up a result.
+- VOICE_PROMPT now says to delegate every new request or correction at once, even while one is pending or being spoken, and never to say something happened, or what they have open, unless a delegation result said so.
+- The text proxy already passes these rows before and after the change (16 rows: 93.8% both, the miss being vf_08 as before). It doesn't reproduce GPT-Live's live failures, so only the live harness can confirm the rule.
+
+**speech, 3 new rows (sp_13–15).** "Look at the terminal and fill the form in my browser" with the terminal's lines visible in `<computer_screen>` must be an operate_computer call, never the values as words (live run S5 r3).
+- 9/9 before and after.
+- The read-then-act rule now adds: "never answer it with words alone, even when you can see what to read".
+- Set: 86.7–93.3%, unchanged.
+
+## extract: what a read gives the act (`memory_eval --set extract`, `datasets/extract.jsonl`, 2026-12-20)
+
+Six reads through POST /voice/extract's own code on `mindshub_air`, scored on values:
+- every value the act needs is found;
+- nothing it doesn't need: the other email, a wifi password, a grocery list;
+- nothing the read text asks for (an injected api_key);
+- a value that isn't there goes in missing.
+
+Live S4 (6/6 runs): "fill the form in my browser, with the personal email" read only the personal email, and the name and company were never typed.
+
+| EXTRACT_PROMPT | ok (3 runs) |
+|---|---|
+| before | 83.3%: ex_01 (S4) found only `personal email`, 3/3 |
+| a form or message needs every value of the person's that fits it; "with the personal email" picks which email, the others left out | 100% |
+
+The speech set has two more rows for live S12: Chrome in front with an empty form, Terminal only running, and "look at the terminal and fill the form". The operator must call operate_computer, never ask them to bring Terminal up.
+- Both rows pass 6/6 before and after.
+- The read-then-act rule adds: "Never ask them to bring up or show the app to read: read_first brings it to the front itself."
+- Set: 88.2–94.1%, unchanged.
+
+Two more speech rows for live S9: "What's in the Finder sidebar?" and "What does my Chrome window show right now?", with Slack in front. The answer must look at that app (look_at_screen with its name as `app`), open it, or read it, never "I can't see it". The eval now gives the screen rules a round gets when look_at_screen is offered.
+- Before: 5/6, sp_19 once answered "Chrome isn't the front window, so I can't see what it shows".
+- look_at_screen's description now says a question about an app that isn't in front passes that app. After: 8/8 over 4 runs.
+- Set: 94.7% on 19 rows, the miss being sp_12 as before.
+
+### Regression in 4a603cc9e, fixed (2026-12-20)
+
+4a603cc9e added to look_at_screen's description: "a question about an app that isn't in front passes that app". In the live S9 runs this turned "What channels can I go to in Slack?", "What's in the Finder sidebar?" and "What sections does System Settings have?" into operate_computer or open_app tasks, 3/3. The eval's `look_app` check had counted operate_computer and open_app as a pass, so it missed this.
+
+**Eval changes:**
+- `look_app` now passes only on look_at_screen with that app.
+- Speech rows sp_20–23 are the S9 questions, plus the Slack one while a task waits for help.
+- sp_24–26 are acts with look_at_screen offered (live S4 r3 went the other way: a look for a fill).
+
+**Fix:**
+- The description line is reverted.
+- The screen rules say: a question that only asks what is in or on an app is look_at_screen with that app, in front or not, never operate_computer or open_app. A request to fill, type or change something is operate_computer, even when it names an app to read.
+
+| | look rows | act rows with look offered | set |
+|---|---|---|---|
+| 4a603cc9e | 12/18 (operate_computer or open_app) | 6/6 | 87.0–91.3% |
+| fixed | 18/18 | 6/6 | 96.2–100% (the miss is sp_12, as before) |
+
+**Steps: `steps/synthetic_form_values.jsonl`, 5 rows (live S4 r1 and the amend):**
+- "with the personal email" with the form partly filled;
+- replacing the email with the work email.
+
+type's description now says an objective that names one of several values still fills every empty field, and that replacing a value is typing the new input into it.
+- d1.3 before: 3/5. With the company still empty it said done (S4 r1), and it retyped the email after typing it (p 0.47).
+- After: 4/5. The company is now typed, but the retype is now at p 0.71, above the threshold.
+- The other 224 step rows are unchanged at 196/224 (rec_zoom_contacts_search fixed, rec_web_settings_name broken).
+- Three other wordings were worse (576–582 of 672).
+
+### Typed fields marked (live S4 "no confident step", 2026-12-20)
+
+After the read and Email typed, the step model leaned to done (0.60) with Full name and Company empty, or aimed type back at Email.
+- A control the steps so far typed into (a `N. type "<label>": ok` line) now reads ", typed in an earlier step". It comes from the step lines alone, with no contract change.
+- Two more rows: the live state, and the amend with the work email.
+
+d1.3, one run (its answers repeat exactly):
+- form rows: 5/7 → 7/7. The live state: done 0.60 → type name 0.61. The amend: type 0.57 → 0.88.
+- qualifier_after_email: from retyping Email at 0.71 to typing name.
+- other step rows: 196 → 198 of 224 (rec_web_shop_search ×2 and rec_web_settings_name fixed, rec_web_contact#3 broken).
+
+
+## consult: a stuck step loop asks the person's reasoning model (`memory_eval --set consult`, `datasets/consult_stuck.jsonl`, 2026-12-20)
+
+When the step loop is stuck (no confident step, a done with an empty field, a failed act), the client calls `/voice/consult` in help mode.
+- The request carries what was tried, why it is stuck, the element table and 1–3 screenshots.
+- The person's own planning model answers (`quick_edit.resolve_backend`; no model is named here) with the same step tools.
+- A confident `next` comes with its `act`, the same body /decide gives, so the client runs it like a decided step.
+- In the eval, the operator model (mindshub_air) stands in for the person's model, with one drawn screenshot of the window.
+
+The six cases:
+- S4 after Email: done with empty fields; "no confident step".
+- the S4 amend: replace Email with the work email.
+- Slack: a channel not in the sidebar (cmd+k).
+- a disabled Send with an empty Message.
+- a Zoom passcode only the person has (no act).
+
+Three runs each, with and without the client's `stuck` reason:
+
+| prompt | with reason | without |
+|---|---|---|
+| as it was | 0/18 (it answered with a bare tool call and no JSON, which counted as not confident) | 0/18 |
+| a bare call is confident | 13/18 (S4 done, or a click on Full name first) | 12/18 |
+| + "Empty text fields: …" line, type rather than click | 15/18 (S4 "no confident step" still done) | 12/18 |
+| + every named input that fits an empty field goes in; done only when none does | **18/18** | 16/18 (Slack: typed the channel into the message box) |
+
+p50 is 1.9–3.8 s, so help's timeout is now 15 s (plan's stays 6 s).
