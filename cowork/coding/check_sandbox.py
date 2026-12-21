@@ -414,18 +414,13 @@ def _mirror_git_settings(environment: Mapping[str, str], mirror: Path) -> Path |
             continue
         # Git silently skips a missing include. Relocating the config changes
         # where relative paths resolve, including conditional includes.
-        if name == "config" and b"include" in content.lower():
-            keys = subprocess.run(
-                ["git", "config", "--file", "-", "--no-includes", "--null", "--name-only", "--list"],
-                input=content, capture_output=True, check=False,
+        if name == "config" and re.search(
+            rb"^(?:\xef\xbb\xbf)?[ \t]*\[[ \t]*include(?:if)?(?=[\s.\]])", content, re.IGNORECASE | re.MULTILINE,
+        ):
+            raise WorkspaceError(
+                f"Cannot safely copy {source / name} for sandboxed Git. "
+                "Check the file and move included settings into it before trying again."
             )
-            if keys.returncode or any(
-                key.lower().startswith((b"include.", b"includeif.")) for key in keys.stdout.split(b"\0")
-            ):
-                raise WorkspaceError(
-                    f"Cannot safely copy {source / name} for sandboxed Git. "
-                    "Check the file and move included settings into it before trying again."
-                )
         target.mkdir(parents=True, exist_ok=True)
         # Steps run concurrently, so each copy replaces the file in one move.
         staged = target / f".{name}.{os.getpid()}.{threading.get_ident()}"

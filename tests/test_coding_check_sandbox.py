@@ -382,7 +382,7 @@ def test_windows_sandboxed_git_reads_a_copy_of_the_global_git_settings(
     assert not (mirror / "git" / "ignore").exists()
 
 
-@pytest.mark.parametrize("section", ["include", 'includeIf "gitdir:*/repo/"'])
+@pytest.mark.parametrize("section", ["include", "INCLUDE", 'includeIf "gitdir:*/repo/"', "includeIf.gitdir:repo"])
 def test_mirroring_git_settings_refuses_to_lose_included_rules(tmp_path: Path, section: str) -> None:
     from cowork.coding import check_sandbox
 
@@ -393,6 +393,23 @@ def test_mirroring_git_settings_refuses_to_lose_included_rules(tmp_path: Path, s
 
     with pytest.raises(WorkspaceError, match="move included settings"):
         check_sandbox._mirror_git_settings({"XDG_CONFIG_HOME": str(tmp_path)}, tmp_path / "mirror")
+
+
+def test_mirroring_git_settings_distinguishes_comments_and_bom(tmp_path: Path) -> None:
+    from cowork.coding import check_sandbox
+
+    source = tmp_path / "git"
+    source.mkdir()
+    config = source / "config"
+    mirror = tmp_path / "mirror"
+    environment = {"XDG_CONFIG_HOME": str(tmp_path)}
+    config.write_bytes(b"# [include]\n[core]\n excludesFile = includes.txt\n")
+    assert check_sandbox._mirror_git_settings(environment, mirror) == mirror
+    assert (mirror / "git/config").read_bytes() == config.read_bytes()
+
+    config.write_bytes(b"\xef\xbb\xbf  [INCLUDE]\r\n path = prefs.inc\r\n")
+    with pytest.raises(WorkspaceError, match="move included settings"):
+        check_sandbox._mirror_git_settings(environment, mirror)
 
 
 def test_a_sandboxed_commit_stops_when_git_could_not_read_its_settings(
