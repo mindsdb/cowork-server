@@ -554,8 +554,11 @@ async def voice_v2_decide(
         given, _dropped = voice_v2.clean_given(body.given)
         try:
             done = await voice_v2.think(body.say, voice_v2.without_window_buttons(given), bearer=mindshub_credential(request))
-        except Exception as exc:  # noqa: BLE001 -- never a 500: the client says it couldn't
-            done = _v2_failed(job, exc)
+        except Exception as exc:  # noqa: BLE001 -- never a 500: the client says it couldn't; the detail stays in the log
+            logger.warning("voice v2 think failed: %s", type(exc).__name__, exc_info=True,
+                           extra={"event": "voice_v2_failed", "job": job, "error_type": type(exc).__name__})
+            done = voice_v2.Decision(by="fallback", error="server_error",
+                                     actions=[{"kind": "escalate", "args": {"reason": "server_error"}}])
         if not done.said:  # the answer is written in the call's language already; a reason is the server's line
             done = await voice_v2.localize(done, body.given, mindshub_credential(request))
     elif job == "answer":

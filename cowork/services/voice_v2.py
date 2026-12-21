@@ -4048,6 +4048,16 @@ _YES = re.compile(r"(?i)^(?:yes|yeah|yep|yup|sure|right|correct|exactly|that's i
 _NO = re.compile(r"(?i)^(?:no|nope|nah|the other one|the second one?|second)\b")
 
 
+def _without_place_word(name: str) -> str:
+    """ "the `x` channel" -> "x": a leading "the" and a trailing channel/chat/dm off, by words (no pattern)."""
+    words = name.split()
+    if words and words[0].casefold() == "the":
+        words = words[1:]
+    if words and words[-1].casefold() in ("channel", "chat", "dm"):
+        words = words[:-1]
+    return " ".join(words).strip(" `'\"“”‘’")
+
+
 def confirmed_answer(given: dict) -> str:
     """The help answer with what it confirms filled in: "yes" to "Do you mean A or B?" is A, "the second" is B,
     "yes, A" is A; otherwise the answer as said."""
@@ -4058,7 +4068,7 @@ def confirmed_answer(given: dict) -> str:
     if (at := question.casefold().rfind("mean ")) >= 0:
         tail = question[at + 5:].rstrip(" ?.")
         asked = [x.strip(" `'\"“”‘’") for x in tail.split(" or ")]
-        asked = [re.sub(r"(?i)^the |\s+(?:channel|chat|dm)$", "", x).strip(" `'\"“”") for x in asked if x]
+        asked = [_without_place_word(x) for x in asked if x]
     rest = _YES.sub("", answer, count=1) if _YES.match(answer) else None
     if rest is not None:
         return rest.strip(" ,.") or (asked[0] if asked else answer)
@@ -4235,13 +4245,13 @@ async def think(say: str, given: dict, *, bearer: str) -> Decision:
             return _planned([_act("read.window")], Decision(by="rule", p=1.0), started)
         return _planned([_escalate("I couldn't read the screen", goal_target(say, given) or "it")],
                         Decision(by="rule", p=1.0, error="nothing_read" if bearer else "no_credential"), started)
-    judged, ms, error = await judge_pages(bearer, say, texts, images, language=language_of(given),
-                                          where=str((given.get("stage") or {}).get("window") or ""))
-    if judged is None:
+    judged, ms, _error = await judge_pages(bearer, say, texts, images, language=language_of(given),
+                                           where=str((given.get("stage") or {}).get("window") or ""))
+    if judged is None:  # the cause is in judge_pages' log line; the reply carries a code only
         return _planned([_escalate("I couldn't answer that from the screen", goal_target(say, given) or "it")],
-                        Decision(by="model", error=error or "judge_failed"), started)
+                        Decision(by="model", error="judge_failed"), started)
     out = Decision(by="model", model=get_app_settings().voice_operator_model, p=1.0, composed_ms=ms,
-                   said=judged["answer"], error=error)
+                   said=judged["answer"])
     out.ms = int((time.monotonic() - started) * 1000)
     return out
 

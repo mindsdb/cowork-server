@@ -1522,6 +1522,10 @@ def test_transcript_cleanup_is_linear_on_long_input(text):
     voice_v2.goal_target(text)
     voice_v2._spoken(text)
     voice_v2._spoken_place(text)
+    voice_v2.confirmed_answer({"help": {"question": "Do you mean " + text + " channel?", "answer": "yes " + text}})
+    voice_v2.place_name(text)
+    voice_v2.tier_rule(text, {}, "goal")
+    voice_v2.chat_place(text, {"stage": {"app": "Slack"}})
     assert time.perf_counter() - started < 0.05
 
 
