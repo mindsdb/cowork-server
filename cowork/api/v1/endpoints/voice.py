@@ -594,6 +594,31 @@ async def _v2_answer(job: str, access: tool_router.Access, body: VoiceV2Request,
     return await voice_v2.bg_method(access, body.say, body.given)
 
 
+class VoiceAntonEpoch(BaseModel):
+    """The voice call's word to Anton's desktop tool (ENG-5836): the epoch it
+    is in now, and whether the person said stop (every Anton request, or one
+    group's: ``anton:<conversation id>``)."""
+
+    epoch: int | None = Field(default=None, ge=0)
+    stop: bool = False
+    group_id: str | None = Field(default=None, max_length=200)
+
+
+@router.post("/anton/epoch", dependencies=[Depends(require(AuthenticatedInOrgMode))])
+async def voice_anton_epoch(body: VoiceAntonEpoch, scope: TenantScope = Depends(get_tenant_scope)) -> dict:
+    """A voice stop or a new epoch reaches Anton's pending desktop requests
+    (``voice_desktop.stop``): each matching do, tell or show answers
+    ``stopped`` at once, and the bridge is told to drop them. No read before
+    it, so it answers in milliseconds: ``{ok, epoch, cancelled, ms}``. 404
+    with ``voice_anton_desktop_tool`` off or off the desktop."""
+    from cowork.services import computer, voice_desktop
+
+    if not voice_desktop.enabled() or not computer.on_desktop():
+        raise HTTPException(status_code=404, detail="Not Found")
+    done = voice_desktop.stop(voice_desktop.owner_of(scope), epoch=body.epoch, stop_all=body.stop, group=body.group_id)
+    return {"ok": True, **done}
+
+
 class VoiceConsultOutcome(BaseModel):
     """The client's word that a consult's fix worked, or didn't."""
 
