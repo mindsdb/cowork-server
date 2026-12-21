@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import pytest
+from starlette.websockets import WebSocketDisconnect
+
 from cowork.principal import Principal
 from cowork.realtime.connection import Connection
 from cowork.realtime.hub import ConnectionHub
@@ -88,3 +91,38 @@ async def test_closing_a_vanished_peer_does_not_raise():
     hub.register(gone, limit=5)
     await hub.close_all(code=1012, reason="server_restart")
     assert gone.close_code == 1012
+
+
+@pytest.mark.parametrize(
+    "error",
+    [WebSocketDisconnect(code=1006), RuntimeError("closed")],
+    ids=["disconnect", "runtime_error"],
+)
+async def test_connection_close_swallows_a_dead_peer(error):
+    class Dead(FakeSocket):
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            raise error
+
+    connection = Connection(websocket=Dead(), principal=None, origin="", opened_at=0.0, lease_expires_at=1.0)
+    await connection.close(1012, "server_restart")
+    assert connection.close_code == 1012
+
+
+async def test_connection_close_does_not_swallow_other_errors():
+    class Broken(FakeSocket):
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            raise ValueError("boom")
+
+    connection = Connection(websocket=Broken(), principal=None, origin="", opened_at=0.0, lease_expires_at=1.0)
+    with pytest.raises(ValueError):
+        await connection.close(1012)
+
+
+def test_unregister_twice_is_safe():
+    hub = ConnectionHub()
+    connection = _connection()
+    hub.register(connection, limit=5)
+    hub.unregister(connection)
+    hub.unregister(connection)
+    assert hub.connections_of("u-1") == []
+    assert len(hub) == 0
