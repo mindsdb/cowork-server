@@ -1,10 +1,12 @@
+import stat
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from cowork.coding.contracts import EventType
 from cowork.coding.engines.codex import CodexEngineSession
-from cowork.coding.engines.turn_files import new_files_event, untracked
+from cowork.coding.engines.turn_files import _additions, new_files_event, untracked
+from cowork.coding.workspace import GitRunner
 from tests.support.coding.service_fakes import repository
 
 
@@ -34,13 +36,46 @@ def test_new_untracked_file_is_reported_once_before_completion(tmp_path: Path) -
     assert session._file_baselines == {}
 
 
-def test_new_files_do_not_follow_links_or_count_binary_content(tmp_path: Path) -> None:
+def test_binary_and_text_counts_do_not_require_link_privileges(tmp_path: Path) -> None:
     repo = repository(tmp_path)
     before = {repo: untracked(repo)}
     (repo / "binary.bin").write_bytes(b"\x00abc")
-    (repo / "link").symlink_to("README.md")
+    (repo / "text.txt").write_bytes(b"one\ntwo\n")
     result = new_files_event(before, "turn")
     assert result is not None
     assert result.data["untracked_files"] == [
-        {"path": "binary.bin", "additions": 0}, {"path": "link", "additions": 0},
+        {"path": "binary.bin", "additions": 0}, {"path": "text.txt", "additions": 2},
     ]
+
+
+def test_new_file_does_not_follow_links(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    before = {repo: untracked(repo)}
+    try:
+        (repo / "link").symlink_to("README.md")
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        # Standard Windows users may lack link creation rights. Exercise the
+        # same no-open decision without asking for elevation or Developer Mode.
+        with (
+            patch.object(Path, "lstat", return_value=SimpleNamespace(st_mode=stat.S_IFLNK)),
+            patch("cowork.coding.engines.turn_files.open_fd") as opened,
+        ):
+            assert _additions(repo, "link") == 0
+            opened.assert_not_called()
+        return
+    result = new_files_event(before, "turn")
+    assert result is not None
+    assert result.data["untracked_files"] == [{"path": "link", "additions": 0}]
+
+
+def test_path_only_scan_avoids_filter_probe_and_bounds_new_paths(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    with patch.object(GitRunner, "_filter_settings", side_effect=AssertionError("extra filter lookup")):
+        before = {repo: untracked(repo)}
+        for index in range(105):
+            (repo / f"file-{index:03}").touch()
+        result = new_files_event(before, "turn")
+    assert result is not None
+    assert [row["path"] for row in result.data["untracked_files"]] == [f"file-{i:03}" for i in range(100)]

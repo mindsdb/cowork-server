@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import heapq
 import os
 import stat
 from pathlib import Path
 
 from cowork.coding.contracts import CodingEvent, EventType
-from cowork.coding.workspace import GitRunner, WorkspaceError
+from cowork.coding.workspace import UNTRACKED_PATHS, GitRunner, WorkspaceError
 from cowork.common.paths import O_NOFOLLOW, open_fd
 
 _MAX_FILES = 100
@@ -20,7 +21,7 @@ def untracked(root: Path) -> set[str] | None:
         return None
     try:
         result = GitRunner().run(
-            root, "ls-files", "--others", "--exclude-standard", "-z", timeout=3, check=False,
+            root, *UNTRACKED_PATHS, timeout=3, check=False,
         )
         if result.returncode == 0:
             return set(filter(None, result.stdout.split("\0")))
@@ -55,12 +56,12 @@ def new_files_event(baselines: dict[Path, set[str] | None], turn_id: str) -> Cod
         after = untracked(root)
         if not after:
             continue
-        for name in sorted(after - before):
+        # Bound sorting and temporary storage even for generated trees.
+        created = (name for name in after if name not in before)
+        for name in heapq.nsmallest(_MAX_FILES - len(files), created):
             # In multi-repo tasks the same relative path can occur twice.
             path = name if len(baselines) == 1 else f"{root.name}/{name}"
             files.append({"path": path, "additions": _additions(root, name)})
-            if len(files) >= _MAX_FILES:
-                break
         if len(files) >= _MAX_FILES:
             break
     if not files:

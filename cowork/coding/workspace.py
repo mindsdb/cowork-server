@@ -198,6 +198,8 @@ _NO_FILTER_COMMANDS = {
     "show-ref", "merge-base", "rev-list", "branch", "remote", "ls-remote", "write-tree", "commit-tree",
     "stripspace", "check-attr", "pack-objects", "unpack-objects", "--version",
 }
+# This exact listing reads names only. Other ls-files modes can inspect content.
+UNTRACKED_PATHS = ("ls-files", "--others", "--exclude-standard", "-z")
 _FILTER_KEY = re.compile(r"^filter\..+\.(clean|smudge|process)$")
 
 
@@ -360,7 +362,7 @@ class GitRunner:
             # such as ``ext`` at the execution boundary.
             child_environment["GIT_ALLOW_PROTOCOL"] = ALLOWED_GIT_PROTOCOLS
             drivers, active_filters = (), False
-            if args and args[0] not in _NO_FILTER_COMMANDS:
+            if args and args[0] not in _NO_FILTER_COMMANDS and args != UNTRACKED_PATHS:
                 drivers, active_filters = self._filter_settings(working_directory)
             sandboxed_read = args[:1] in {("status",), ("diff",)} and bool(
                 drivers or active_filters or (working_directory / ".gitmodules").exists()
