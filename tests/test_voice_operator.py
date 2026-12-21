@@ -840,7 +840,8 @@ async def test_on_jev_free_text_is_filled_by_one_llm_call_forced_to_the_tool(inf
     answered = await _ask("Find churn")
 
     [asked] = decisions_model.seen
-    assert set(asked["questions"]) == {"__tool"}
+    # ask_anton's separate (a yes/no) is asked in the same decisions call; the request text is the fill's.
+    assert set(asked["questions"]) == {"__tool", "ask_anton__separate"}
     [fill] = inference.seen
     assert json.loads(fill.content)["tool_choice"] == {"type": "function", "function": {"name": "ask_anton"}}
     assert answered.headers["X-Operator-Route"] == "decision"
