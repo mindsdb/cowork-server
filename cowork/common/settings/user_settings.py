@@ -892,6 +892,34 @@ class UserSettings(Settings):
         title="Show The Browser Only When Needed",
         description="Show the agent's browser only when it needs the person.",
     )
+    # Talk to your Mac or PC (ENG-5748, ENG-5822). Untagged like browser_enabled: whether the
+    # agent may drive this computer is the person's own choice. Off by default; once
+    # on, it only does something on the desktop, for a turn the floating widget
+    # sends with `computer: true`, while the app's computer bridge is
+    # registered (PUT /runtime-credential/computer; cowork.services.computer).
+    computer_control_enabled: bool = Field(
+        default=False,
+        title="Computer Control Enabled",
+        description="Let the agent see and control this computer from the floating voice widget (beta).",
+    )
+    # Which risky clicks the app's guard asks about, once, at the click (pill
+    # or voice), while computer control runs. The person's own, like
+    # computer_control_enabled; the server never asks itself.
+    computer_ask_before_delete: bool = Field(
+        default=True,
+        title="Ask Before Deleting",
+        description="Computer control asks before deleting anything.",
+    )
+    computer_ask_before_buy: bool = Field(
+        default=False,
+        title="Ask Before Buying",
+        description="Computer control asks before buying or paying for anything.",
+    )
+    computer_ask_before_send: bool = Field(
+        default=False,
+        title="Ask Before Sending",
+        description="Computer control asks before sending a message or email.",
+    )
     # `hub_workspace_id`, not `workspace_id`: in this repo `workspace` already
     # means a filesystem location (the per-conversation private directory, the
     # project tree, the paths on AntonSettings), and that meaning is load-bearing
@@ -1290,6 +1318,20 @@ class UserSettings(Settings):
         ),
     )
 
+    # The decisions models' availability map (`kind: "decision"` rows: Jev, d1),
+    # apart from the chat and image maps: the chosen `decision_model` is checked
+    # against it (``jev_route.decision_model_for``). Org-wide like them.
+    minds_decision_model_enabled: Annotated[str, ORG, PINNED] = Field(
+        default="{}",
+        title="MindsHub Decision Model Availability",
+        description=(
+            "JSON-encoded map of MindsHub decisions model id → enabled flag, cached "
+            "from /v1/models whenever recommended-models fetches it live. Lets the "
+            "chosen decision model fall back to the default when MindsHub no longer "
+            "lists it, without a network call in the turn path."
+        ),
+    )
+
     # Memoized parse of `minds_model_enabled` (see `_minds_enabled_map`). Not a
     # settings field — never validated or serialized.
     _enabled_map_cache: dict[str, bool] | None = PrivateAttr(default=None)
@@ -1359,6 +1401,15 @@ class UserSettings(Settings):
         if self._image_enabled_map_cache is None:
             self._image_enabled_map_cache = self._parse_enabled_map(self.minds_image_model_enabled)
         return self._image_enabled_map_cache
+
+    def _minds_decision_enabled_map(self) -> dict[str, bool]:
+        """The decisions models MindsHub last listed: id → enabled, or {} when
+        none was stored (a gateway that never listed one, or no listing yet)."""
+        try:
+            parsed = json.loads(self.minds_decision_model_enabled or "{}")
+        except (TypeError, ValueError):
+            return {}
+        return {str(k): v is True for k, v in parsed.items()} if isinstance(parsed, dict) else {}
 
     def _parse_enabled_map(self, stored: str) -> dict[str, bool]:
         """A stored availability map, with this member's restricted ids as ``False``."""

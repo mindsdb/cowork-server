@@ -803,9 +803,9 @@ def _decisions_proxy_block(user_settings: UserSettings) -> dict:
     if decisions_model(user_settings) != "own" or not own_model_reaches_browser():
         return {}
     from anton.core.browser.config import DecisionsProxy
-    from cowork.common.settings.app_settings import TurnQueueSettings
+    from cowork.handlers.jev_route import decision_model_for
 
-    model = (getattr(user_settings, "decision_model", "") or "").strip() or TurnQueueSettings().jev_route_model
+    model = decision_model_for(user_settings)
     return {"decisions_proxy": DecisionsProxy(url=proxy_url(), model=model)}
 
 

@@ -681,8 +681,15 @@ def _conversation_for_harness(session: ScopedSession, *, conversation_id: UUID) 
     return conversation
 
 
+def _origin_kw(origin: str | None) -> dict[str, str]:
+    """``save_user_message``'s ``origin`` keyword, only when the message has
+    one: a typed message saves as it always did."""
+    return {"origin": origin} if origin else {}
+
+
 def _start_turn(
     session: ScopedSession, *, lifecycle: TurnLifecycle, conversation_id: UUID, content, sent_at: datetime,
+    origin: str | None = None,
 ) -> _StartedTurn | None:
     """A streamed turn's first unit: load the conversation, then save the
     question as pending (ENG-1231), so a refresh mid-turn shows it while
@@ -694,7 +701,7 @@ def _start_turn(
     if lifecycle.question_id is not None:
         return _StartedTurn(conversation=conversation, question_id=lifecycle.question_id)
     question = ConversationService(session).save_user_message(
-        conversation_id, content, created_at=sent_at, pending=True,
+        conversation_id, content, created_at=sent_at, pending=True, **_origin_kw(origin),
     )
     lifecycle.question_id = question.id
     return _StartedTurn(conversation=conversation, question_id=question.id)
@@ -873,6 +880,7 @@ def _with_moved_paths(events: Sequence[dict], moved: dict[str, str]) -> list[dic
 
 def _save_remote_question(
     session: ScopedSession, *, lifecycle: TurnLifecycle, conversation_id: UUID, content,
+    origin: str | None = None,
 ) -> UUID | None:
     """A remote turn's first write: the question, saved as pending
     so a refresh mid-turn shows it while replayed history
@@ -887,7 +895,7 @@ def _save_remote_question(
     if lifecycle.question_id is not None:
         return lifecycle.question_id
     try:
-        saved = ConversationService(session).save_user_message(conversation_id, content, pending=True)
+        saved = ConversationService(session).save_user_message(conversation_id, content, pending=True, **_origin_kw(origin))
     except IntegrityError as exc:
         if not refused_by_foreign_key(exc):
             raise
@@ -1031,6 +1039,8 @@ class ResponsesHandler:
     interactive: bool = True
     # Same reason: no language line unless a request named one.
     ui_locale: str | None = None
+    # Same reason: a typed message unless the request said otherwise.
+    origin: str | None = None
     schedule_id: str | None = None
     schedule_timezone: str | None = None
 
@@ -1066,6 +1076,9 @@ class ResponsesHandler:
         # direct context responses must never build the Anton harness.
         self.harness_name: str | None = None
         self.harness = None
+        # Where the request's message came from when not typed ("voice"),
+        # saved on its user message (ResponsesRequest.origin). Set by handle().
+        self.origin = None
         self.last_conversation_id: str | None = None
         self.last_run_handle: RunHandle | None = None
         # Whether a person is watching this turn and can answer ask_user cards.
@@ -1132,6 +1145,16 @@ class ResponsesHandler:
             # Server-derived, so it wins over a client key, like the build stamp.
             trace_metadata["ui_locale"] = self.ui_locale
         original_content = self._extract_original_content(request)
+        self.origin = request.origin
+        # A voice call's hand-off to Anton asks for the computer as the
+        # floating widget's turns do (voice_anton_computer), only while the
+        # person's computer control is on and usable; every check below then
+        # treats it as a `computer: true` turn.
+        if request.origin == "voice" and not request.computer:
+            from cowork.services.computer import voice_handoff_computer
+
+            if await voice_handoff_computer(self.scope):
+                request = request.model_copy(update={"computer": True})
         disabled = (
             [dc.model_dump() for dc in request.disabled_connections]
             if request.disabled_connections else None
@@ -1211,11 +1234,17 @@ class ResponsesHandler:
         # two empty tiers in its scratch folder and no background passes.
         # A task with its browser switched off gets a copy with it off, so the
         # turn neither offers anton the browser nor scopes the router for it.
+        # A turn that didn't ask for the computer gets a copy with it off.
         off: dict = {}
         if request.memory == "off":
             off["memory_enabled"] = False
         if request.browser == "off":
             off["browser_enabled"] = False
+        # The computer is the other way round: only a turn that asks for it
+        # (`computer: true`, the floating widget's) may get it, so every other
+        # turn runs with the switch off.
+        if not request.computer and getattr(start.settings, "computer_control_enabled", False):
+            off["computer_control_enabled"] = False
         turn_settings = start.settings.model_copy(update=off) if off else start.settings
         # Read once, here, and threaded through: a direct call to the
         # remote producer (tests included) has no ambient settings to read.
@@ -1240,6 +1269,7 @@ class ResponsesHandler:
                     first_take=first_take,
                     has_doc=_turn_needs_doc_agent(request, remote_docs=remote_docs),
                     doc_open=_turn_has_doc(request, remote_docs=remote_docs),
+                    is_computer=request.computer,
                 )
                 self.turn_zdr = await self._zdr_state_quietly(turn_llm)
             except BaseException:
@@ -1625,6 +1655,7 @@ class ResponsesHandler:
             is_comparison_side=comparison_pin is not None,
             is_pinned_schedule=self.schedule_id is not None and request.model is not None,
             has_doc=_turn_needs_doc_agent(request, remote_docs=remote_docs),
+            is_computer=request.computer,
         ) is None
         attached_files = False
         project_path = None
@@ -1785,6 +1816,7 @@ class ResponsesHandler:
         first_take: bool = False,
         has_doc: bool = False,
         doc_open: bool = False,
+        is_computer: bool = False,
     ) -> tuple[RouteDecision, dict | None]:
         """Run Cowork's narrow pre-Anton gate with only safe text context.
 
@@ -1814,6 +1846,7 @@ class ResponsesHandler:
             is_comparison_side=is_comparison_side,
             is_pinned_schedule=is_pinned_schedule,
             has_doc=has_doc,
+            is_computer=is_computer,
         )
         if reason:
             return RouteDecision(route=DELEGATED_AGENTIC, reason=reason), None
@@ -2117,7 +2150,7 @@ class ResponsesHandler:
             return "off"
         if mode == "own":
             target = jev_route.own_decision_target(settings)
-            model = settings.decision_model or queue_settings.jev_route_model
+            model = jev_route.decision_model_for(settings, queue_settings)
         else:
             block = _gate_block(turn_llm)
             if block.get("base_url") and block.get("api_key"):
@@ -2128,7 +2161,8 @@ class ResponsesHandler:
                 if not key:
                     return None
                 target = jev_route.JevTarget.mindshub(minds_chat_base_url(settings.minds_url), key)
-            model = queue_settings.jev_route_model
+            # The decisions model chosen in Settings, while MindsHub lists it; else Jev.
+            model = jev_route.decision_model_for(settings, queue_settings)
 
         async def ask(messages: list[dict]) -> jev_route.JevRoute:
             return await jev_route.decide(
@@ -2291,7 +2325,7 @@ class ResponsesHandler:
 
             def save_turn(session: ScopedSession) -> UUID:
                 service = ConversationService(session)
-                user_message = service.save_user_message(conversation_id, original_content)
+                user_message = service.save_user_message(conversation_id, original_content, **_origin_kw(self.origin))
                 assistant_message = service.save_assistant_turn(
                     conversation_id, text, events, harness=DIRECT_HARNESS,
                 )
@@ -2410,7 +2444,7 @@ class ResponsesHandler:
                 # cut.
                 return None
             service = ConversationService(session)
-            user_message = service.save_user_message(conv_id, original_content)
+            user_message = service.save_user_message(conv_id, original_content, **_origin_kw(self.origin))
             assistant_message = service.save_assistant_turn(
                 conv_id, route.text, events, harness=DIRECT_HARNESS,
             )
@@ -2585,7 +2619,7 @@ class ResponsesHandler:
                 started = await run_db(
                     partial(
                         _start_turn, lifecycle=lifecycle, conversation_id=conv_id,
-                        content=original_content, sent_at=datetime.now(timezone.utc),
+                        content=original_content, sent_at=datetime.now(timezone.utc), origin=self.origin,
                     ),
                     scope=scope,
                 )
@@ -3797,6 +3831,7 @@ class ResponsesHandler:
                     partial(
                         _save_remote_question,
                         lifecycle=lifecycle, conversation_id=conv_id, content=original_content,
+                        origin=self.origin,
                     ),
                     scope=scope,
                 )
@@ -4580,7 +4615,7 @@ class ResponsesHandler:
                 started = await run_db(
                     partial(
                         _start_turn, lifecycle=lifecycle, conversation_id=conv_id,
-                        content=original_content, sent_at=sent_at,
+                        content=original_content, sent_at=sent_at, origin=self.origin,
                     ),
                     scope=scope,
                 )
@@ -5110,7 +5145,7 @@ class ResponsesHandler:
         def save_turn(session: ScopedSession) -> UUID:
             service = ConversationService(session)
             user_message = service.save_user_message(
-                conversation_id, original_content, created_at=sent_at,
+                conversation_id, original_content, created_at=sent_at, **_origin_kw(self.origin),
             )
             assistant_message = service.save_assistant_turn(
                 conversation_id, assistant_text, collected_events,

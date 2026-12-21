@@ -207,15 +207,15 @@ def test_each_person_gets_their_own_private_general(db):
 
     assert mine.id != theirs.id
     assert mine.name.startswith(OWN_GENERAL_PREFIX) and theirs.name.startswith(OWN_GENERAL_PREFIX)
-    assert mine.display_name == theirs.display_name == "General"
+    assert mine.display_name == theirs.display_name == "My workspace"
     assert alice.ensure_default_for_caller().id == mine.id  # idempotent
     assert alice.default_project_id() == mine.id
     assert mine.name not in _names(bob)
     assert Path(mine.path).is_dir()
-    # Neither is renamed nor deleted.
-    with pytest.raises(ValueError, match="General"):
-        alice.update_project(mine.id, name="renamed")
-    with pytest.raises(ValueError, match="General"):
+    # Renamed by its label alone (ENG-5823); never deleted.
+    renamed = alice.update_project(mine.id, name="Scratch")
+    assert renamed.display_name == "Scratch" and renamed.name == mine.name and renamed.path == mine.path
+    with pytest.raises(ValueError, match="built-in"):
         alice.delete_project(mine.id)
 
 
@@ -240,7 +240,133 @@ def test_the_orgs_general_stays_shared_with_everyone(db):
         assert GENERAL_PROJECT in _names(svc)
         audience = project_access.project_audience(svc.session, org_general)
         assert audience.org_allowed and audience.owner_user_id is None
-    assert _svc(db, ALICE).is_immutable_default(org_general)
+    with pytest.raises(ValueError, match="General"):
+        _svc(db, None).update_project(org_general.id, name="renamed")
+    with pytest.raises(ValueError, match="General"):
+        _svc(db, None).delete_project(org_general.id)
+
+
+def _default_access(engine, user: str) -> list[ProjectAccess]:
+    with Session(engine) as raw:
+        return raw.exec(
+            select(ProjectAccess).where(ProjectAccess.owner_user_id == user, ProjectAccess.is_default.is_(True))
+        ).all()
+
+
+def test_a_person_picks_a_private_default_and_new_work_lands_there(db):
+    """ENG-5823: a task, a conversation or a schedule started with no
+    project goes to the person's current default, never the org's General,
+    and the built-in project stays findable apart from it."""
+    from cowork.services.conversations import ConversationService
+    from cowork.services.schedules import ScheduleService
+
+    alice = _svc(db, ALICE)
+    builtin = alice.ensure_default_for_caller()
+    research = alice.create_project("research")
+
+    assert _svc(db, ALICE).set_default_project(research.id).id == research.id
+    alice = _svc(db, ALICE)
+    assert alice.default_project_id() == research.id
+    assert alice.builtin_personal_or_none().id == builtin.id
+    assert [row.project_id for row in _default_access(db, ALICE)] == [research.id]
+    # Asking again changes nothing, and nobody else's default moves.
+    assert _svc(db, ALICE).set_default_project(research.id).id == research.id
+    assert _svc(db, BOB).default_project_id() not in {research.id, builtin.id}
+
+    session = ScopedSession(Session(db), _scope(ALICE))
+    task = ConversationService(session).create_conversation(topic="voice: what's on today")
+    assert task.project_id == research.id
+    schedule = ScheduleService(session).create_schedule(
+        title="t", prompt="p", cadence="daily", next_run_at=datetime.now(timezone.utc), model="m",
+    )
+    assert schedule.project_id == research.id
+    # A listing's ensure_own_default leaves a picked default alone.
+    assert _svc(db, ALICE).ensure_own_default(make_dir=False).id == research.id
+
+
+def test_general_names_the_builtin_project_and_no_project_names_the_default(db):
+    """ENG-5823: a reference to `general` keeps its target, the person's
+    built-in "My workspace", whichever default they picked; only work naming
+    no project goes to the picked default."""
+    from cowork.services.conversations import ConversationService
+
+    builtin = _svc(db, ALICE).ensure_default_for_caller()
+    research = _svc(db, ALICE).create_project("Research")
+    _svc(db, ALICE).set_default_project(research.id)
+
+    alice = _svc(db, ALICE)
+    assert alice.get_or_provision_by_name(GENERAL_PROJECT).id == builtin.id
+    session = ScopedSession(Session(db), _scope(ALICE))
+    conversations = ConversationService(session)
+    named = conversations.create_conversation(topic="named", project_id=conversations.project_by_name("general").id)
+    assert named.project_id == builtin.id
+    assert conversations.create_conversation(topic="unnamed").project_id == research.id
+    # Someone with no built-in project yet gets one by that name.
+    assert _svc(db, BOB).get_or_provision_by_name(GENERAL_PROJECT).name.startswith(OWN_GENERAL_PREFIX)
+
+
+def test_a_racing_default_pick_reads_the_winner_instead_of_failing(db, monkeypatch):
+    """Two PUTs of one person's default at once: the one that loses on the
+    unique index rolls back and answers with the default that won."""
+    winner = _svc(db, ALICE).create_project("winner")
+    loser = _svc(db, ALICE).create_project("loser")
+    _svc(db, ALICE).set_default_project(winner.id)
+
+    def lost(*args, **kwargs):
+        raise sa.exc.IntegrityError("INSERT", {}, Exception("uq_project_access_default_per_owner"))
+
+    monkeypatch.setattr(project_access, "stage_default", lost)
+    assert _svc(db, ALICE).set_default_project(loser.id).id == winner.id
+    assert [row.project_id for row in _default_access(db, ALICE)] == [winner.id]
+
+
+def test_a_default_is_the_owners_private_project_only(db):
+    from cowork.services.project_access import DefaultProjectRefused
+
+    org_general = _svc(db, None).ensure_general_for_scope()
+    shared = _svc(db, ALICE).create_project("shared")
+    _share(db, shared, users=[BOB])
+    for user, project_id, status in (
+        (ALICE, org_general.id, 400),
+        (BOB, shared.id, 403),
+        (ALICE, shared.id, 409),
+    ):
+        with pytest.raises(DefaultProjectRefused) as refused:
+            _svc(db, user).set_default_project(project_id)
+        assert refused.value.status_code == status
+    # A project the caller can't see is not found.
+    hidden = _svc(db, ALICE).create_project("hidden")
+    with pytest.raises(ProjectNotFoundError):
+        _svc(db, BOB).set_default_project(hidden.id)
+
+
+def test_the_default_is_never_shared_and_its_delete_falls_back_to_the_builtin(db):
+    from cowork.services.project_access import DefaultProjectRefused
+
+    builtin = _svc(db, ALICE).ensure_default_for_caller()
+    notes = _svc(db, ALICE).create_project("notes")
+    _svc(db, ALICE).set_default_project(notes.id)
+    with pytest.raises(DefaultProjectRefused) as refused:
+        _share(db, notes, org=True)
+    assert refused.value.status_code == 409
+    _share(db, notes)  # keeping it private is fine
+
+    assert _svc(db, ALICE).delete_project(notes.id)
+    assert [row.project_id for row in _default_access(db, ALICE)] == [builtin.id]
+    assert _svc(db, ALICE).default_project_id() == builtin.id
+
+
+def test_a_lost_default_is_given_back_to_the_builtin_project(db):
+    """With no default row left (the default's row went with it some other
+    way), the next request makes the built-in project the default again."""
+    builtin = _svc(db, ALICE).ensure_default_for_caller()
+    with Session(db) as raw:
+        for row in raw.exec(select(ProjectAccess).where(ProjectAccess.owner_user_id == ALICE)).all():
+            row.is_default = False
+            raw.add(row)
+        raw.commit()
+    assert _svc(db, ALICE).default_project_id() == builtin.id
+    assert [row.project_id for row in _default_access(db, ALICE)] == [builtin.id]
 
 
 def test_display_names_may_repeat_across_owners(db):
@@ -738,10 +864,20 @@ def test_the_listing_carries_access_display_label_and_the_own_general(client, or
     assert mine["display_label"] == "Plans"
     assert mine["is_default"] is False
     assert mine["capabilities"]["canShare"] is True
+    assert mine["is_personal"] is False
+    assert mine["capabilities"]["canSetDefault"] is True
     own = [p for p in listed.values() if p["is_default"]]
-    assert len(own) == 1 and own[0]["display_label"] == "General"
+    assert len(own) == 1 and own[0]["display_label"] == "My workspace"
+    assert own[0]["is_personal"] is True
     assert own[0]["capabilities"]["canShare"] is False
     assert own[0]["capabilities"]["canDelete"] is False
+    assert own[0]["capabilities"]["canRename"] is True
+    assert own[0]["capabilities"]["canSetDefault"] is True
+    org_general_id = str(_org_general(org).id)
+    org_general = next(p for p in _listed(client, org, ALICE) if p["id"] == org_general_id)
+    assert org_general["is_default"] is False and org_general["is_personal"] is False
+    assert org_general["capabilities"]["canRename"] is False
+    assert org_general["capabilities"]["canSetDefault"] is False
     # With nothing selected, the person's own General is their active project.
     assert own[0]["is_active"] is True
     assert created["access"]["mode"] == "private"
@@ -891,6 +1027,92 @@ def test_the_generals_sharing_cannot_change(client, org, monkeypatch):
     assert res.status_code == 403, res.text
 
 
+def test_a_person_sets_their_default_project(client, org, monkeypatch):
+    """ENG-5823: PUT .../default makes a private project the caller's
+    default; the old one stops being it in the same save."""
+    mindshub_sharing_answers(monkeypatch, permissions=("artifacts.share_org",))
+    builtin = next(p for p in _listed(client, org, ALICE) if p["is_personal"])
+    pid = _create(client, org, ALICE, "Research")["id"]
+
+    res = client.put(f"/api/v1/projects/{pid}/default", headers=_h(org, ALICE))
+    assert res.status_code == 200, res.text
+    assert res.json()["id"] == pid and res.json()["is_default"] is True and res.json()["is_personal"] is False
+    listed = {p["id"]: p for p in _listed(client, org, ALICE)}
+    assert [p for p, body in listed.items() if body["is_default"]] == [pid]
+    assert listed[builtin["id"]]["is_personal"] is True and listed[builtin["id"]]["is_default"] is False
+    # The default can't be shared, so its Share is off.
+    assert listed[pid]["capabilities"]["canShare"] is False
+    # A task started with no project lands in it.
+    task = client.post("/api/v1/conversations/", json={"topic": "voice task"}, headers=_h(org, ALICE))
+    assert task.status_code == 201, task.text
+    assert task.json()["projectId"] == pid
+
+    # Sharing it is refused; keeping it private is not.
+    shared = client.put(f"/api/v1/projects/{pid}/sharing", json={"org_allowed": True}, headers=_h(org, ALICE))
+    assert shared.status_code == 409, shared.text
+    assert "default" in shared.json()["detail"]
+    kept = client.put(f"/api/v1/projects/{pid}/sharing", json={"org_allowed": False}, headers=_h(org, ALICE))
+    assert kept.status_code == 200, kept.text
+
+    # Deleting it gives the default back to the built-in project.
+    gone = client.delete(f"/api/v1/projects/{pid}", headers=_h(org, ALICE))
+    assert gone.status_code in (200, 204), gone.text
+    assert [p["id"] for p in _listed(client, org, ALICE) if p["is_default"]] == [builtin["id"]]
+
+
+def test_a_default_project_is_refused_unless_it_is_ones_own_and_private(client, org):
+    res = client.put(f"/api/v1/projects/{_org_general(org).id}/default", headers=_h(org, ALICE))
+    assert res.status_code == 400, res.text
+
+    pid = _create(client, org, ALICE)["id"]
+    _share_row(org, pid, ALICE, users=[BOB])
+    res = client.put(f"/api/v1/projects/{pid}/default", headers=_h(org, BOB))
+    assert res.status_code == 403, res.text
+    res = client.put(f"/api/v1/projects/{pid}/default", headers=_h(org, ALICE))
+    assert res.status_code == 409, res.text
+    assert "only you can see" in res.json()["detail"]
+    hidden = _create(client, org, ALICE)["id"]
+    res = client.put(f"/api/v1/projects/{hidden}/default", headers=_h(org, BOB))
+    assert res.status_code == 404, res.text
+
+
+def test_the_builtin_project_is_renamed_and_the_orgs_general_is_not(client, org):
+    builtin = next(p for p in _listed(client, org, ALICE) if p["is_personal"])
+    res = client.patch(f"/api/v1/projects/{builtin['id']}", json={"name": "Scratchpad"}, headers=_h(org, ALICE))
+    assert res.status_code == 200, res.text
+    assert res.json()["display_label"] == "Scratchpad"
+    # Its slug and folder stay.
+    assert res.json()["name"] == builtin["name"] and res.json()["path"] == builtin["path"]
+    listed = {p["id"]: p for p in _listed(client, org, ALICE)}
+    assert listed[builtin["id"]]["display_label"] == "Scratchpad" and listed[builtin["id"]]["is_personal"] is True
+    # Never deleted.
+    res = client.delete(f"/api/v1/projects/{builtin['id']}", headers=_h(org, ALICE))
+    assert res.status_code == 403, res.text
+
+    general = _org_general(org)
+    res = client.patch(f"/api/v1/projects/{general.id}", json={"name": "Everyone"}, headers=_h(org, ALICE, admin=True))
+    assert res.status_code == 403, res.text
+
+
+def test_the_builtin_project_is_never_renamed_to_general_or_its_slug(client, org):
+    """ENG-5823: "General" names the team's project, and the slug is an id,
+    so renaming the built-in project to either is refused, not ignored. An
+    echo of its current label is still no rename, and so is a selection
+    (isActive) that echoes either (test_selecting_ones_general_...)."""
+    builtin = next(p for p in _listed(client, org, ALICE) if p["is_personal"])
+    path = f"/api/v1/projects/{builtin['id']}"
+    for name in ("General", "general"):
+        res = client.patch(path, json={"name": name}, headers=_h(org, ALICE))
+        assert res.status_code == 409, (name, res.text)
+        assert res.json()["detail"] == "General is your team's project name. Pick another name."
+    res = client.patch(path, json={"name": builtin["name"]}, headers=_h(org, ALICE))
+    assert res.status_code == 409, res.text
+    assert res.json()["detail"] == "That name is reserved. Pick another name."
+    echo = client.patch(path, json={"name": builtin["display_label"]}, headers=_h(org, ALICE))
+    assert echo.status_code == 200, echo.text
+    assert echo.json()["display_label"] == builtin["display_label"]
+
+
 def test_the_owner_dismisses_the_migrations_notice(client, org):
     pid = _create(client, org, ALICE)["id"]
     _share_row(org, pid, ALICE, everyone=True, notice=True)
@@ -916,7 +1138,8 @@ def test_selecting_a_project_changes_only_ones_own_selection(client, org):
 
 def test_selecting_ones_general_echoing_its_name_is_not_a_rename(client, org):
     own = next(p for p in _listed(client, org, ALICE) if p["is_default"])
-    for name in ("general", "General", own["name"]):
+    # Its label, or (clients from before ENG-5823) `general` or its slug.
+    for name in (own["display_label"], own["display_label"].upper(), "general", "General", own["name"]):
         res = client.patch(f"/api/v1/projects/{own['id']}", json={"name": name, "isActive": True}, headers=_h(org, ALICE))
         assert res.status_code == 200, res.text
         assert res.json()["name"] == own["name"]

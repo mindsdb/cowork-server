@@ -721,15 +721,20 @@ class ScheduleRunService:
         commit: bool = True,
         unavailable_model: str | None = None,
         teams_delivery: str | None = None,
+        datasource_grants: list[dict] | None = None,
     ) -> ScheduleRun | None:
         """Record how a run still `running` ended (settle_run); None once it
         has finished or been reaped. ``teams_delivery`` records that its result
         is owed to Teams, in the same write, so a restart right after can't
-        lose it."""
+        lose it. ``datasource_grants``, when the run's turn learned what it
+        may use, is recorded with the connections it lost (``lost_datasources``)."""
         run = self.lock_running_run(run_id)
         if run is None:
             return None
         settle_run(run, outcome, error=error, release_slot=release_slot, unavailable_model=unavailable_model)
+        if datasource_grants is not None:
+            run.datasource_grants = datasource_grants
+            run.datasource_lost = self.lost_datasources(run, datasource_grants)
         if teams_delivery is not None:
             run.teams_delivery = teams_delivery
         if conversation_id is not None:
@@ -748,9 +753,51 @@ class ScheduleRunService:
             return self.finish_run(
                 run_id, error=error, release_slot=release_slot, outcome=outcome,
                 unavailable_model=unavailable_model, teams_delivery=teams_delivery,
+                datasource_grants=datasource_grants,
             )
         self.session.refresh(run)
         return run
+
+    def lost_datasources(self, run: ScheduleRun, granted: list[dict]) -> list[dict]:
+        """The connections the schedule's last run with a known set had, that
+        ``granted`` no longer holds and the task does not exclude, as
+        ``{id, name}`` with the latest name known. Compared by id, so a rename
+        is never reported as a loss. A run that never learned what it may use
+        is skipped. An exclusion matches an id with its connector type, and a
+        name only the person's own connection of that type. Unlike the
+        producer, which sees the listing, an id exclusion whose connection was
+        deleted does not fall back to its name here."""
+        previous = self.session.exec(
+            self.session.select(ScheduleRun)
+            .where(
+                ScheduleRun.schedule_id == run.schedule_id,
+                ScheduleRun.id != run.id,
+                ScheduleRun.datasource_grants.is_not(None),  # type: ignore[union-attr]
+            )
+            .order_by(ScheduleRun.started_at.desc())  # type: ignore[attr-defined]
+            .limit(1)
+        ).first()
+        if previous is None:
+            return []
+        schedule = self.session.get(Schedule, run.schedule_id)
+        excluded = (schedule.disabled_connections if schedule is not None else None) or []
+        excluded_ids = {
+            (entry.get("engine"), entry.get("datasource_id")) for entry in excluded
+            if isinstance(entry, dict) and entry.get("datasource_id")
+        }
+        excluded_names = {
+            (entry.get("engine"), entry.get("name")) for entry in excluded
+            if isinstance(entry, dict) and not entry.get("datasource_id") and entry.get("shared") is not True
+        }
+        kept = {entry.get("id") for entry in granted if isinstance(entry, dict)}
+        return [
+            {"id": entry.get("id"), "name": entry.get("name")}
+            for entry in previous.datasource_grants or []
+            if isinstance(entry, dict)
+            and entry.get("id") not in kept
+            and (entry.get("connector_id"), entry.get("id")) not in excluded_ids
+            and (entry.get("shared") is True or (entry.get("connector_id"), entry.get("name")) not in excluded_names)
+        ]
 
     def reap_orphaned_runs(
         self,

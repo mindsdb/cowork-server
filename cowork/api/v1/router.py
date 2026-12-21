@@ -20,7 +20,9 @@ from cowork.api.v1.endpoints import (
     channels,
     comments,
     comparisons,
+    decide,
     coding,
+    computer,
     coding_personal_skills,
     coding_runtime,
     conversations,
@@ -88,6 +90,8 @@ api_router = APIRouter(prefix="/api/v1", dependencies=[Depends(bind_project_view
 api_router.include_router(health.router, prefix="/health", tags=["health"])
 api_router.include_router(browse.router, prefix="/browse", tags=["browser"])
 api_router.include_router(voice.router, prefix="/voice", tags=["voice"])
+api_router.include_router(decide.router, prefix="/decide", tags=["voice"])
+api_router.include_router(computer.router, prefix="/computer", tags=["computer"])
 api_router.include_router(
     capabilities.router, prefix="/capabilities", tags=["capabilities"]
 )

@@ -1901,3 +1901,63 @@ def test_share_roles_backfill_what_each_could_do_before_and_go_on_downgrade(tmp_
         assert not {"org_role", "team_roles", "user_roles"} & {c["name"] for c in inspect(engine).get_columns(table)}
     with engine.connect() as connection:
         assert connection.execute(text("SELECT count(*) FROM skill_access")).scalar_one() == 2
+
+
+def test_builtin_projects_are_relabelled_my_workspace_and_back_on_downgrade(tmp_path, monkeypatch):
+    """ENG-5823 (e5823c4d9a1f): each person's built-in project (slug
+    ``_general-<id>``) reads as "My workspace" when it read "General", the
+    earlier "Personal", or had no label. One its person renamed keeps its
+    name, the slug never changes, and the org's General is left alone. The
+    downgrade gives "General" back."""
+    monkeypatch.setenv("COWORK_PROJECTS_DIR", str(tmp_path / "projects"))
+    get_app_settings.cache_clear()
+
+    db_path = tmp_path / "my-workspace.db"
+    uri = _sqlite_uri(db_path)
+    engine = create_engine(uri)
+    run_schema_migrations(engine, uri)
+    _downgrade_to(engine, uri, "a1c9e5766b24")
+
+    rows = {
+        "_general-aaa": None,
+        "_general-bbb": "General",
+        "_general-ccc": "Personal",
+        "_general-ddd": "Scratch",
+        "general": "General",
+        "xgeneral-eee": "General",
+    }
+    with engine.begin() as connection:
+        for index, (name, label) in enumerate(rows.items()):
+            connection.execute(
+                text(
+                    "INSERT INTO projects (id, name, display_name, path, is_active, org_id)"
+                    " VALUES (:id, :name, :label, '', 0, :org)"
+                ),
+                {"id": uuid.UUID(int=100 + index).hex, "name": name, "label": label, "org": _ORG},
+            )
+
+    def labels() -> dict:
+        with engine.connect() as connection:
+            return dict(
+                connection.execute(text("SELECT name, display_name FROM projects WHERE org_id = :org"), {"org": _ORG}).all()
+            )
+
+    _upgrade_to(engine, uri, "head")
+    assert labels() == {
+        "_general-aaa": "My workspace",
+        "_general-bbb": "My workspace",
+        "_general-ccc": "My workspace",
+        "_general-ddd": "Scratch",
+        "general": "General",
+        "xgeneral-eee": "General",
+    }
+
+    _downgrade_to(engine, uri, "a1c9e5766b24")
+    assert labels() == {
+        "_general-aaa": "General",
+        "_general-bbb": "General",
+        "_general-ccc": "General",
+        "_general-ddd": "Scratch",
+        "general": "General",
+        "xgeneral-eee": "General",
+    }

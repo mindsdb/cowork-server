@@ -8,11 +8,14 @@ Only selected platform settings and explicit project variables are inherited.
 
 from __future__ import annotations
 
+import logging
 import os
+import re
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -20,6 +23,8 @@ from urllib.parse import urlsplit
 from cowork.coding.contracts import PermissionMode
 from cowork.coding.engines.codex_config import toml_string
 from cowork.coding.workspace import WorkspaceError, _org_mode
+
+logger = logging.getLogger(__name__)
 
 # A new server variable stays private unless it is deliberately listed here.
 # These names cover process launch, paths, locale and Git author identity on
@@ -203,12 +208,94 @@ class GitDirectories:
         return [path for path in (self.common / "refs", self.common / "logs" / "refs") if path.is_dir()]
 
 
+def is_runner_directory_error(result: subprocess.CompletedProcess[str]) -> bool:
+    # Codex reports startup failures via stderr and exit 1. Git can also exit
+    # 1, so require the Windows launch API and ERROR_DIRECTORY on the same line.
+    return (
+        result.returncode == 1
+        and not result.stdout
+        and re.search(r"\bCreateProcessWithLogonW\b[^\d\r\n]*\b267\b", result.stderr or "") is not None
+    )
+
+
+_grant_check_warned = False
+
+
+def _grant_unknown(reason: object) -> None:
+    # Without the check the retry never runs, so a failing lookup must not be silent.
+    global _grant_check_warned
+    if not _grant_check_warned:
+        _grant_check_warned = True
+        logger.warning("Cannot check the Windows sandbox folder grant; Git reads will not retry: %s", reason)
+    return None
+
+
+def _has_sandbox_read_grant(cwd: Path) -> bool | None:
+    """Look for the read/execute grant added by Codex's background setup helper."""
+    try:
+        import ntsecuritycon
+        import win32security
+    except ImportError as exc:
+        return _grant_unknown(exc)
+    try:
+        group, _, _ = win32security.LookupAccountName(None, "CodexSandboxUsers")
+        descriptor = win32security.GetFileSecurity(str(cwd), win32security.DACL_SECURITY_INFORMATION)
+        acl = descriptor.GetSecurityDescriptorDacl()
+        if acl is None:
+            return _grant_unknown("the folder has no access list")
+        required = ntsecuritycon.FILE_GENERIC_READ | ntsecuritycon.FILE_GENERIC_EXECUTE
+        for index in range(acl.GetAceCount()):
+            ace = acl.GetAce(index)
+            kind, flags = ace[0]
+            if kind != win32security.ACCESS_ALLOWED_ACE_TYPE or flags & win32security.INHERIT_ONLY_ACE:
+                continue
+            if ace[2] == group and ace[1] & required == required:
+                return True
+        return False
+    except win32security.error as exc:
+        # First setup can create the local group during the initial launch.
+        if exc.winerror == 1332:  # ERROR_NONE_MAPPED
+            return False
+        return _grant_unknown(exc)
+    except OSError as exc:
+        return _grant_unknown(exc)
+
+
+def run_windows_read(
+    cwd: Path, timeout: float, run: Callable[[float], subprocess.CompletedProcess[str]],
+) -> subprocess.CompletedProcess[str]:
+    """Retry a failed Windows runner launch once the sandbox group has its grant."""
+    deadline = time.monotonic() + timeout
+    # The grant may land between the failed launch and our first poll.
+    before = _has_sandbox_read_grant(cwd)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired("git", timeout)
+    result = run(remaining)
+    if before is not False or not is_runner_directory_error(result):
+        return result
+
+    # Codex 0.147.0 grants read access in the background. The runner still
+    # checks effective access, including any restrictions on the account.
+    wait_until = min(deadline, time.monotonic() + 30)
+    while time.monotonic() < wait_until:
+        granted = _has_sandbox_read_grant(cwd)
+        if granted is None:
+            break
+        if granted:
+            remaining = deadline - time.monotonic()
+            return run(remaining) if remaining > 0 else result
+        time.sleep(max(0, min(0.2, wait_until - time.monotonic())))
+    return result
+
+
 def sandbox_codex() -> Path:
     try:
         from codex_cli_bin import bundled_codex_path
-    except ImportError as exc:
+
+        return Path(bundled_codex_path())
+    except (ImportError, FileNotFoundError) as exc:
         raise WorkspaceError("The sandbox for project checks is not available on this computer") from exc
-    return Path(bundled_codex_path())
 
 
 def sandboxed_argv(
