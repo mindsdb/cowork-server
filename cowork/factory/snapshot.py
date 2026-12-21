@@ -41,7 +41,7 @@ from cowork.factory.ask_records import (
     NOT_IN_INBOX, AutoAnswer, Handoff, OpenAsk, Proposal, WorkItemChange, proposal_of, terminal_reason,
 )
 from cowork.factory.change_decisions import current_work_items, undo_available
-from cowork.factory.contract import FIRST_AGENTS, EngineWithdrawal
+from cowork.factory.contract import FIRST_AGENTS, AnswerHistoryWithdrawal
 from cowork.factory.coordinator_lifecycle import reviewing_replacement
 from cowork.factory.coordinator_suggestions import window_suggestions
 from cowork.factory.library_contracts import ANALYSIS_KINDS
@@ -211,9 +211,8 @@ def _recent_restarted_asks(*, session: Session, owner: str | None) -> list[OpenA
 
 #: The states of a closed ask, which the answer history lists.
 _CLOSED_STATES = get_args(TerminalState)
-#: The withdrawal reasons a card names (``OpenAsk.withdrawal_reason``). A withdrawal for another reason, such as
-#: a revised report's, carries none.
-_CARD_WITHDRAWALS = frozenset(get_args(EngineWithdrawal))
+#: History names these reasons. A question removed from a revised finding carries only its withdrawn state.
+_HISTORY_WITHDRAWALS = frozenset(get_args(AnswerHistoryWithdrawal))
 
 
 def read_answer_history(*, db_uri: str, owner_user_id: str | None, query: AnswerHistoryQuery) -> AnswerHistory:
@@ -263,7 +262,7 @@ def read_answer_history(*, db_uri: str, owner_user_id: str | None, query: Answer
     asks = [
         _closed_ask(
             row=row, name=name, model=AnsweredAsk, closed_at=row.closed_at,
-            withdrawal_reason=why if why in _CARD_WITHDRAWALS else None,
+            withdrawal_reason=why if why in _HISTORY_WITHDRAWALS else None,
             page_title=titles.get(row.page_id) if row.page_id is not None else None,
         )
         for row, name, why in rows
