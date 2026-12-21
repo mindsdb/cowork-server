@@ -867,7 +867,8 @@ def test_windows_filtered_git_reads_reuse_the_cowork_sandbox_home(tmp_path: Path
     assert manager.check_policy("project", PermissionMode.workspace, False).sandbox_home == home
 
 
-def test_checks_outside_windows_keep_their_own_codex_home(tmp_path: Path) -> None:
+def test_checks_outside_windows_keep_their_own_codex_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
     manager = WorkspaceManager(tmp_path / "coding")
 
     assert manager.check_policy("project", PermissionMode.workspace, False).sandbox_home == manager.root / "check-sandbox"
