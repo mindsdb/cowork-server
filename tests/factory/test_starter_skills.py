@@ -42,7 +42,7 @@ SKILL_STEP_IDS = {("find-and-fix", "Fix plan"): "plan_fix"}
 COORDINATOR_TOOLS = {
     "library_read", "library_write", "session_list", "work_item_list", "work_item_get", "session_propose",
     "mail_read", "mail_send", "resume_card_write", "session_get", "mail_who", "mail_reply", "mail_done", "ask_user",
-    "github_pr_status", "linear_issue_get", "work_item_propose",
+    "github_pr_status", "linear_issue_get", "work_item_propose", "work_item_suggest", "work_item_create",
 }
 #: The agent skills that run a repository's checks and read its facts first, the Review skills that read them only
 #: after their provisional findings, and the agent skills that run no checks.

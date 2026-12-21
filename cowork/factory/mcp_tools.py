@@ -99,17 +99,21 @@ from cowork.factory.shared_context_reads import (
     session_findings, shared_page_marker,
 )
 from cowork.factory.source_text import strip_hidden_characters
-from cowork.factory.start_box import AgentProposal, ProposalRefused, propose_agent
+from cowork.factory.start_box import (
+    AgentProposal, CoordinatorWorkItemRefused, ProposalRefused, add_coordinator_work_item, propose_agent, source_link,
+)
 from cowork.factory.tray import (
     TRAY_ASCII_TOKENS_PER_CHAR, TRAY_READ_CURSOR_MAX_CHARS, TRAY_READ_PART_TOKENS, estimated_tokens, read_send_notes,
     send_key,
 )
 from cowork.factory.tray_message import tray_text
 from cowork.factory.work_item_contracts import (
-    SUGGESTION_REASON_MAX_CHARS, Depth, RepositoriesFrom, WorkItem, WorkItemState, WorkItemSummary, WorkKind,
+    ORIGIN_URL_MAX_CHARS, SUGGESTION_REASON_MAX_CHARS, TODO_TEXT_MAX_CHARS, Depth, RepositoriesFrom, SourceLink, TodoTitle,
+    WorkItem, WorkItemState, WorkItemSummary, WorkKind, short_work_item_id,
 )
 from cowork.factory.work_item_repositories import (
     WorkItemProjectNotFound,
+    WorkItemRepositoryError,
     has_remote_identity,
     local_project_in_transaction,
     read_repository_names,
@@ -416,6 +420,46 @@ class RepositoryAddResult(ToolResult):
     path: str
     #: The branch the folder is on, or the branch or base branch it is detached at.
     ref: str
+
+
+class WorkItemCreateInput(ToolInput):
+    # A work item's title also names its note page, so it takes a to-do's title rules.
+    title: TodoTitle = Field(description="The work item's title: one line, as the user would write it.")
+    description: str = Field(min_length=1, max_length=TODO_TEXT_MAX_CHARS, description=(
+        "The work item's description in Markdown: what the user asked for, in their words, and what you know about it."
+    ))
+    source_url: str | None = Field(default=None, min_length=1, max_length=ORIGIN_URL_MAX_CHARS, description=(
+        "Optional: an https link to the Linear issue, or the GitHub issue or pull request, the work item is about."
+        " It becomes the work item's source. Put any other link in the description."
+    ))
+
+    @field_validator("description")
+    @classmethod
+    def _readable_description(cls, value: str) -> str:
+        if not value.strip() or "\x00" in value:
+            raise ValueError("The description is blank or holds a NUL character")
+        return value
+
+    @field_validator("source_url")
+    @classmethod
+    def _ticket_link(cls, value: str | None) -> str | None:
+        if value is not None and source_link(url=value) is None:
+            raise ValueError(
+                "source_url takes an https link to a Linear issue or a GitHub issue or pull request."
+                " Put any other link in the description, or leave source_url out."
+            )
+        return value
+
+    def source(self) -> SourceLink | None:
+        return source_link(url=self.source_url) if self.source_url is not None else None
+
+
+class WorkItemCreateResult(ToolResult):
+    #: The new work item's ID.
+    work_item_id: str
+    #: Its short ID, the first 8 characters of the ID, which people read.
+    short_id: str
+    item_type: Literal["work_item"] = "work_item"
 
 
 class GitHubItemInput(ToolInput):
@@ -943,6 +987,24 @@ def _work_item_suggest(caller: Caller, args: WorkItemSuggestInput) -> WorkItemSu
     except WorkItemSuggestRefused as refusal:
         raise ToolRefusal(str(refusal)) from None
     return WorkItemSuggestResult()
+
+
+def _work_item_create(caller: Caller, args: WorkItemCreateInput) -> WorkItemCreateResult:
+    scope = caller.scope
+    try:
+        created = add_coordinator_work_item(
+            db_uri=scope.db_uri, owner=scope.user_id, project_id=scope.project_id, session_id=caller.session_id,
+            title=args.title, description=args.description, source=args.source(),
+        )
+    except CoordinatorWorkItemRefused as refusal:
+        raise ToolRefusal(str(refusal)) from None
+    except WorkItemProjectNotFound:
+        raise ToolRefusal("project_not_found") from None
+    except WorkItemRepositoryError as error:
+        # The Project's repositories, not the call, keep a work item from starting there, as the window's Start
+        # answers 422 for them.
+        raise ToolRefusal(f"repository_unavailable: {error}") from None
+    return WorkItemCreateResult(work_item_id=created.id, short_id=short_work_item_id(work_item_id=created.id))
 
 
 def _library_read(caller: Caller, args: LibraryReadInput) -> dict:
@@ -1491,6 +1553,26 @@ WORK_ITEM_SUGGEST = Tool(
     explains_invalid_arguments=True,
 )
 
+WORK_ITEM_CREATE = Tool(
+    name="work_item_create",
+    description=(
+        "Add a work item to the Inbox of the project you coordinate, when the user asks you for new work, such as"
+        " \"make a work item for the flaky export test\". An ask for a to-do, a task or a follow-up is an ask for new"
+        " work too: add it as a work item. The user's ask is the go. When you find new work yourself, at a hand-off, in"
+        " an agent's message or in the Log, ask the user with ask_user whether to add it, never only in your reply, and"
+        " call this only after the user says yes. The work item is a Draft with the project's repositories and no kind of work,"
+        " marked as added by you, and its Plan card waits in Needs you for the user's Start: adding it starts no"
+        " agent. After it's added, store your suggestion for it with work_item_suggest, which fills in the card's"
+        " picks and can pick its repositories. Returns its work_item_id and short_id."
+        f" {_DESCRIPTION_GUIDANCE}"
+    ),
+    input_model=WorkItemCreateInput,
+    allowed_agents=frozenset({"coordinator"}),
+    annotations={"destructiveHint": False, "openWorldHint": False},
+    handler=_work_item_create,
+    explains_invalid_arguments=True,
+)
+
 
 TRAY_READ = Tool(
     name="tray_read",
@@ -1789,7 +1871,8 @@ TOOLS = {
     tool.name: tool
     for tool in (
         SESSION_GET, SESSION_LIST, WORK_ITEM_GET, WORK_ITEM_LIST, SESSION_PROPOSE, WORK_ITEM_PROPOSE, STEP_DONE,
-        LIBRARY_READ, PROJECT_CONTEXT, SESSION_FINDINGS, LIBRARY_WRITE, RESUME_CARD_WRITE, WORK_ITEM_NOTE_APPEND, WORK_ITEM_SUGGEST, TRAY_READ,
+        LIBRARY_READ, PROJECT_CONTEXT, SESSION_FINDINGS, LIBRARY_WRITE, RESUME_CARD_WRITE, WORK_ITEM_NOTE_APPEND, WORK_ITEM_SUGGEST, WORK_ITEM_CREATE,
+        TRAY_READ,
         MEMORY_PROPOSE, MEMORY_READ,
         *CONNECTOR_READS, SESSION_CLOSE, *MAIL_TOOLS, ASK_USER, PR_CREATE_DRAFT, *LINEAR_WRITES, ESTIMATE_SET,
         REPOSITORY_ADD,

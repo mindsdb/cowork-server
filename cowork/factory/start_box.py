@@ -61,8 +61,9 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.pr_fix_start import PrFixRefused, PrFixTarget, check_own_pr
 from cowork.factory.project_modes import remember_mode
 from cowork.factory.schemas import FactoryStartedRows
+from cowork.factory.session_launches import active_agent_launch_in_transaction
 from cowork.factory.work_item_contracts import (
-    CLOSED_WORK_ITEM_STATES, FLOW_AGENT_LABELS, PR_FIX, FlowAgent, RepositorySelection, SourceLink, WorkItem,
+    CLOSED_WORK_ITEM_STATES, FLOW_AGENT_LABELS, PR_FIX, FlowAgent, Origin, RepositorySelection, SourceLink, WorkItem,
     WorkItemCreate, WorkItemMode, WorkItemPatch, WorkKind,
 )
 from cowork.factory.work_item_repositories import check_coordinator_repositories
@@ -337,7 +338,9 @@ _GITHUB_ITEM = re.compile(r"/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)/(issues|pull)/([1
 _PR_TABS = frozenset({"files", "commits", "checks", "changes"})
 
 
-def _source(*, url: str) -> SourceLink | None:
+def source_link(*, url: str) -> SourceLink | None:
+    """The source an https link to a Linear issue, or to a GitHub issue or pull request, names; None for any other
+    link. The Start box reads each link of its text with it, and so does the coordinator's ``work_item_create``."""
     try:
         parsed = urlsplit(url)
         port = parsed.port
@@ -397,7 +400,7 @@ def _draft(*, text: str, kind: WorkKind | None, pr: PrFixTarget | None = None) -
         only_link = False
         for match in _URL.finditer(line):
             url = match[0].rstrip(".,;:!?)]}")
-            source = _source(url=url)
+            source = source_link(url=url)
             if source is not None:
                 sources.setdefault((source.provider, source.ref.casefold()), source)
                 only_link = line.strip() in (url, f"<{url}>")
@@ -707,6 +710,59 @@ def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) ->
     assert item.notes_page_id is not None
     publish_pending_page(db_uri=db_uri, page_id=item.notes_page_id)
     return FactoryStartReceipt(id=item.id, proposal_ask_id=ask_id, last_seq=last_seq)
+
+
+class CoordinatorWorkItemRefused(Exception):
+    """``wrong_agent``: the caller isn't the project's current coordinator, so ``add_coordinator_work_item`` adds
+    nothing."""
+
+
+def add_coordinator_work_item(
+    *, db_uri: str, owner: str, project_id: str, session_id: str, title: str, description: str,
+    source: SourceLink | None,
+) -> WorkItem:
+    """Add the work item the person asked the coordinator ``session_id`` for, as a Start the coordinator prepares
+    makes one (``start_work_item`` with ``coordinator_prepares``): a Draft in ``project_id`` with the project's
+    repositories, the mode a new work item starts in, no kind of work, ``description`` as its note and ``source`` as
+    its one source, and Plan's card open with no go, on the picks a Start box opens on for no kind. The user's Start
+    on the card starts Plan, so no agent starts here. Its origin names the coordinator's session and marks it
+    ``added_by="coordinator"``, which the window shows on the work item's rows and page.
+
+    Raises ``CoordinatorWorkItemRefused`` for a session that isn't the project's current coordinator, the session of
+    its newest open coordinator launch, as ``work_item_suggest`` refuses one
+    (``coordinator_suggestions.store_suggestion``). The write reads the current coordinator, so the work item is
+    added beside the fact it checked. Also raises ``WorkItemProjectNotFound`` and ``WorkItemRepositoryError``, with
+    nothing written."""
+    request_id = uuid4()
+    ask_id = f"start-{uuid5(NAMESPACE_URL, f'cowork:factory:{owner}:{request_id}')}"
+    with write_transaction(db_uri=db_uri) as session:
+        current = active_agent_launch_in_transaction(
+            session=session, user_id=owner, project_id=project_id, flow_agent="coordinator",
+        )
+        if current is None or current.session_id != session_id:
+            # A coordinator that a replacement took over from keeps running until it ends, and adds nothing.
+            raise CoordinatorWorkItemRefused("wrong_agent")
+        mode = starting_mode(session=session, owner=owner, project_id=project_id, work_kind=None)
+        item = create_work_item_in_transaction(
+            session=session, owner_user_id=owner, project_id=project_id,
+            item=WorkItemCreate(title=title, text=description, sources=[source] if source is not None else []),
+            require_checkout=True, mode=mode, origin=Origin(session_id=session_id, added_by="coordinator"),
+        )
+        opening = resolve_start_prefill(session=session, owner=owner, project_id=project_id, work_kind=None, mode=mode)
+        # The request a window's Start box sends for the same work, so Plan's card is the card that Start opens.
+        request = FactoryStartRequest(
+            request_id=request_id, project_id=UUID(project_id), text=description, work_kind=None,
+            pick=displayed_pick(opening.prefill.model_dump()), memory_level=None, opening=opening,
+            coordinator_prepares=True,
+        )
+        _open_start(
+            session=session, item=item, ask_id=ask_id, request=request,
+            digest=hashlib.sha256(request.model_dump_json().encode()).hexdigest(),
+        )
+    notifier_for(db_uri=db_uri).publish()
+    assert item.notes_page_id is not None
+    publish_pending_page(db_uri=db_uri, page_id=item.notes_page_id)
+    return item
 
 
 def answer_first_proposal(

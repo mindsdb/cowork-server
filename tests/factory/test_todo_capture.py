@@ -96,6 +96,8 @@ def test_a_capture_with_neither_note_nor_quote_starts_its_note_with_the_title(wo
         f"Fix the flaky login test\n\n[First title](library:{item.notes_page_id})")
     session = _capture(client, item.project_id, note="From an agent", origin={"session_id": "s-1"})
     assert (session["origin"]["session_id"], _note(factory_home.db_uri, session)) == ("s-1", "From an agent")
+    # A capture's origin carries no added_by: only a work item the coordinator added holds one.
+    assert "added_by" not in session["origin"]
     web = _capture(client, item.project_id, quote="a line", origin={"url": "https://example.test/a"})
     assert web["origin"]["url"] == "https://example.test/a"
     assert _note(factory_home.db_uri, web) == f"{SOURCE_TEXT_LABEL}\n\n> a line"
@@ -182,6 +184,8 @@ def test_capture_without_the_proof_writes_nothing(work_item_api, factory_home):
     {"origin": {"page_id": "PAGE", "column": 1}},
     {"origin": {}}, {"origin": {"line": None}},
     {"origin": {"session_id": "s" * (ORIGIN_ID_MAX_CHARS + 1)}},
+    # Only the coordinator's work_item_create marks a to-do as the coordinator's; the window's capture can't.
+    {"origin": {"session_id": "s-1", "added_by": "coordinator"}},
     {"origin": {"page_id": "p" * (ORIGIN_ID_MAX_CHARS + 1)}},
     {"origin": {"url": "https://example.test/" + "a" * (ORIGIN_URL_MAX_CHARS - 20)}},
     {"origin": {"url": "https://user:secret@example.test/a"}},
