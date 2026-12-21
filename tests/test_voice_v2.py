@@ -518,3 +518,54 @@ async def test_a_goal_with_no_shape_goes_to_the_reasoner_and_each_step_is_checke
 def test_a_short_chain_routes_as_a_command_without_the_model():
     assert voice_v2.route_rule("Paste it and press enter.", None) == "command"
     assert voice_v2.route_rule("Select all and copy it.", None) == "command"
+
+
+# The client's X2 / X4 lines (tests/voice-computer/datasets in cowork), each said with the route model timing out.
+X_LINES = [
+    "Open a new tab.", "Close this tab.", "Go back.", "Go to my browser.", "Now my terminal.", "Back to the browser.",
+    "And the terminal again.", "Copy the work email from the terminal.", "Now paste it into the email field.",
+    "Copy this page's address.", "Paste it in the terminal.", "Type Dana Whitfield in the name field.",
+    "Now the work email from the terminal.", "And Lighthouse for the company.", "Go to TextEdit and type fixture search.",
+    "Select all and copy it.", "New tab.", "Paste it and press enter.", "Go to desktop 2.", "Bring up the terminal.",
+    "Type ls and press enter.", "Back to where I was.", "Type Lighthouse in the company field.", "Scroll down.",
+    "Check the newsletter box.", "Scroll back up.", "Fill the form from the terminal.", "Stop.",
+    "Type the whole attendee list into TextEdit.", "Fill the name, the email and the company from the terminal.",
+    "Never mind the rest.", "And then go to my browser.", "Fill the form from the terminal with the personal email.",
+    "No, put the work email instead.", "Actually, go to the terminal first.", "What's on my other desktop?",
+    "Never mind, go to my browser.",
+]
+X_GIVEN = {**FORM, "windows": [{"id": 301, "app": "Google Chrome", "title": "Contact form", "desktop": 1},
+                               {"id": 302, "app": "Terminal", "title": "zsh", "desktop": 1},
+                               {"id": 303, "app": "TextEdit", "title": "Untitled", "desktop": 1},
+                               {"id": 304, "app": "Slack", "title": "general", "desktop": 2}],
+           "apps": ["Google Chrome", "Terminal", "TextEdit", "Slack"], "current_desktop": 1}
+
+
+@pytest.fixture
+def times_out(monkeypatch):
+    async def route(**kwargs):
+        return tool_router.RouterResult(tool_calls=[], model="jev-latest", ms=6000, fast_path=True, error="timeout")
+
+    monkeypatch.setattr(tool_router, "route", route)
+
+
+@pytest.mark.parametrize("say", X_LINES)
+async def test_a_route_timeout_never_loses_a_command(times_out, say):
+    for task in (None, {"objective": "Fill the form from the terminal.", "status": "running"}):
+        routed = await voice_v2.route(ACCESS, say, task=task)
+        assert routed.route not in ("small_talk", ""), (say, task)
+    if routed.route == "stop" or say.endswith("?"):
+        return
+    alone = (await voice_v2.route(ACCESS, say)).route
+    if alone == "command":
+        first = (await voice_v2.resolve(ACCESS, say, X_GIVEN)).first
+        assert first and first["kind"] not in ("ask", "cannot"), (say, first)
+
+
+def test_after_a_timeout_never_mind_clears_then_commands_and_chat_stays_chat():
+    task = {"objective": "Fill the form from the terminal.", "status": "running"}
+    assert voice_v2.route_fallback("Never mind, go to my browser.", None) == "command"
+    assert voice_v2.route_fallback("Never mind, go to my browser.", task) == "amend"
+    assert voice_v2.route_fallback("Could you fill the form for me", None) == "goal"
+    assert voice_v2.route_fallback("Thanks so much", None) == "small_talk"
+    assert voice_v2.route_fallback("Where did the file go", None) == "question"

@@ -152,7 +152,7 @@ GRAMMAR: list[tuple[str, Any]] = [
     (r"hide (?:the |my )?([\w ]+?)(?: app)?", lambda m, g: _hide_named(m.group(1), g)),
     (rf"(?:maximi[sz]e|zoom){_THIS}|make{_THIS} (?:bigger|big)", lambda m, g: _act("window.maximize")),
     (rf"(?:full ?screen|go full ?screen|make{_THIS} full ?screen)", lambda m, g: _act("window.fullscreen")),
-    (r"scroll (up|down|left|right)(?: a bit| more| some)?(?: here)?", lambda m, g: _act("pointer.scroll", direction=m.group(1))),
+    (r"scroll (?:back )?(up|down|left|right)(?: a bit| more| some)?(?: here)?", lambda m, g: _act("pointer.scroll", direction=m.group(1))),
     (r"page (up|down)", lambda m, g: _act("pointer.scroll", direction=m.group(1))),
     (r"(?:open |make )?(?:a |another )?(?:new|fresh|blank|empty) tab", lambda m, g: _act("tab.new")),
     (r"close (?:this |the )?tab", lambda m, g: _act("tab.close")),
@@ -348,7 +348,8 @@ def named(say: str, given: dict) -> Action | None:
         if len(tabs) == 1:
             return _act("tab.switch", title=tabs[0]["title"])
     m = _NAV.match(words)
-    what = m.group(1) if m else (words[4:] if re.match(r"^(?:the|my) \w+ (?:where|we|i)\b", words) else "")
+    bare = re.match(r"^(?:now |and |then )?(?:my|the) (\w+(?: \w+)?)(?: again| too| now)?$", words)  # "now my terminal"
+    what = m.group(1) if m else (words[4:] if re.match(r"^(?:the|my) \w+ (?:where|we|i)\b", words) else bare.group(1) if bare else "")
     if not what or _UI_NOUNS.search(what):
         return None
     windows = _window_named(what, given)
@@ -534,6 +535,13 @@ def typed_text(say: str, given: dict) -> list[Action] | None:
     text = _clean(say)
     field_words = _field_named(text)
     if not field_words:
+        # "type ls and press enter": a few words at the cursor, as said, with no place named,
+        # when the cursor can only be in one place (a focused field, or the one text area).
+        span = _up_to_place(_typed_rest(text)).strip(" ,\"“”")
+        one_place = (given.get("attention") or {}).get("focused") or len(_elements(given, TEXT_ROLES)) == 1
+        if span and one_place and len(span.split()) <= 4 and not _REFERENCE.match(span) \
+                and not re.search(r"\b(?:in|into|to|for|on|message|email|reply|note)\b", _norm(span)):
+            return [_act("key.type", text=span)] + ([_act("key.press", combo="return")] if _PRESS_ENTER.search(say) else [])
         return None
     rest = _typed_rest(text)
     span = (_up_to_place(rest) if rest else _value_for(text)).strip(" ,\"“”")
@@ -1176,9 +1184,44 @@ async def route(access: tool_router.Access, partial: str, *, task: dict | None =
         "none": "Can't tell yet.",
     }, timeout=timeout)
     name, _ = _call(result)
-    out.route, out.p, out.error = name or "small_talk", result.p, result.error
+    out.route, out.p, out.error = name, result.p, result.error
+    if not name and result.error:
+        # No answer in the route budget (a timeout, an error): never lose a command.
+        out.route, out.by = route_fallback(partial, task), "fallback"
+    out.route = out.route or "small_talk"
     out.ms = int((time.monotonic() - started) * 1000)
     return out
+
+
+_CORRECTION_LEAD = re.compile(r"^(?:(?:never ?mind|actually|no|nope|wait|sorry|ok|okay|oh|um|uh|hmm|please)\b[ ,.!-]*)+")
+_SMALL_TALK = re.compile(r"^(?:thanks?|thank you|cheers|great|cool|nice|perfect|awesome|ok(?:ay)?|got it|sure|yes|yeah|yep|"
+                         r"hi|hello|hey|good (?:morning|afternoon|evening|night)|bye|goodbye|see you|lol|haha|wow)"
+                         r"(?: (?:so much|a lot|very much|you|there|thanks|again))*$")
+
+
+def route_fallback(partial: str, task: dict | None) -> str:
+    """The route when the route model gave none in time: the rules on the
+    words after a correction lead ("never mind, go to my browser": the clear,
+    then the command; with a task running that is an amendment); a question
+    stays a question; plain chat is small talk; anything else is a task, as
+    v1 took every request."""
+    words = _norm(partial)
+    if CLEAR.search(words):
+        return "amend"
+    rest = _CORRECTION_LEAD.sub("", words).strip()
+    if not rest:
+        return "small_talk"
+    corrected = rest != words
+    if task and corrected:
+        return "amend"
+    if (fixed := route_rule(rest, None)) or (_NAV.match(rest) and len(rest.split()) <= 8 and not re.search(r"\b(and|then)\b", rest)
+                                            and (fixed := "command")):
+        return "amend" if task and fixed in ("command", "goal") and lead_op(partial) in ("append", "replace", "interrupt") else fixed
+    if _SMALL_TALK.match(rest):
+        return "small_talk"
+    if (partial or "").strip().endswith("?") or re.match(r"^(?:what|where|when|who|why|how|which)\b", rest):
+        return "question"
+    return "goal"
 
 
 # ── the queue op for an amendment ────────────────────────────────────────

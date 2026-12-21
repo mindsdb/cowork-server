@@ -1150,6 +1150,24 @@ Said plainly:
 - **P5 on the tuning rows** (seen before, so not a headline): with v1's recovery, 62.5% (Jev) and 68.8% (d1.3), against v1's own 50% and 50%. Before blind-4, while the old recovery rules were in place, it was 100%. Those rules scored 17% on blind-3.
 - **Known cost of the never-repeat constraint:** a timed-out action is not retried once; it goes to the planning model or escalates. A stale table is still retried on the fresh table.
 
+### A route timeout never loses a command
+
+The route model timed out on two X2/X4 lines in two client recordings. Each time the line was taken as small talk and dropped. Now, when the route model gives no answer in its budget (a timeout or an error), `route_fallback` decides:
+- **"Never mind the rest"** is a clear (amend).
+- **Otherwise, a leading correction is stripped** (never mind, actually, no, wait), and the rules route the rest:
+  - "never mind, go to my browser" is a command;
+  - the same words with a task running are an amendment.
+- **A question stays a question.**
+- **Plain chat** (thanks, hi) is small talk.
+- **Anything else is a task,** as v1 took every request.
+
+`test_a_route_timeout_never_loses_a_command` sends each X2/X4 line with the model always timing out, with and without a task running. None is dropped, and every command line still resolves to an action.
+
+Three general rules close the gaps that test found:
+- "now my terminal" and "and the terminal again" name an app;
+- "scroll back up" scrolls;
+- "type ls and press enter" types at the cursor when it can only be in one place.
+
 ### Stop, P2 and the planning model (after blind-2)
 
 **Stop is now a general rule, and checked against a separate stop set.**
