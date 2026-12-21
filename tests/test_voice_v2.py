@@ -1289,9 +1289,9 @@ MAIL = [{"n": 1, "role": "text field", "label": "To", "value": "dana@example.com
     # (2) no text area: the one composer field, not the search
     (_stage("Messages", [{"n": 1, "role": "search field", "label": "Search"}, {"n": 2, "role": "textfield", "label": "iMessage"}]),
      [("element.set", 2)]),
-    # (3) a note app whose open note has text: a fresh note first, by its button; TextEdit with none: cmd+N
+    # (3) a note app whose open note has text, or TextEdit with none: a fresh one first (cmd+N, not a toolbar guess)
     (_stage("Notes", [{"n": 1, "role": "button", "label": "New Note"}, {**NOTES_BODY, "value": "Shopping list"}]),
-     [("element.press", 1)]),
+     [("key.press", None)]),
     (_stage("TextEdit", [{"n": 1, "role": "button", "label": "Open"}]), [("key.press", None)]),
 ])
 def test_composed_text_has_one_place_to_go(given, want):
@@ -1320,3 +1320,20 @@ async def test_a_draft_in_a_chat_is_placed_by_the_rule_and_never_sent(monkeypatc
     d = await voice_v2.plan(ACCESS, "write a message to the team saying the build is green and send it", g, bearer="b")
     assert [(a["kind"], a.get("args")) for a in d.actions] == [("element.set", {"text": composer.text})]
     assert d.by == "rule" and d.composed_ms >= 0
+
+
+@pytest.mark.parametrize(("say", "app", "want"), [
+    ("create a note", "Notes", {"kind": "key.press", "args": {"combo": "cmd+n"}}),
+    ("make a new document", "TextEdit", {"kind": "key.press", "args": {"combo": "cmd+n"}}),
+    ("new note", "Notes", {"kind": "key.press", "args": {"combo": "cmd+n"}}),
+    ("create a note", "Safari", None),  # not a note app: the model decides
+])
+def test_a_new_note_is_the_apps_shortcut_not_a_toolbar_guess(say, app, want):
+    """The cowork smoke row S7: a new note in Notes is File > New Note or cmd+N."""
+    assert voice_v2.grammar(say, _stage(app, [{"n": 1, "role": "button", "label": "Share"}])) == want
+
+
+async def test_a_new_note_on_the_v1_plan_path_is_its_shortcut(monkeypatch, picks):
+    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
+    d = await voice_v2.plan(ACCESS, "please create a new note", _stage("Notes", [{"n": 1, "role": "button", "label": "Share"}]))
+    assert [(a["kind"], a["args"]) for a in d.actions] == [("key.press", {"combo": "cmd+n"})] and not picks.seen

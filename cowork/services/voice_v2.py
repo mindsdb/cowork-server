@@ -170,6 +170,9 @@ _TAIL = r"(?: please| now| for me| thanks| thank you)*"
 _THIS = r"(?: (?:this|it|that|the|my) ?(?:current |front |active |open )?(?:window|app|one|page)?)?"
 
 #: Fixed phrases: (pattern, builder). Matched on the whole normalized utterance.
+#: "create a note", "new document": a fresh one in the front note or document app.
+_NEW_DOCUMENT = r"(?:create|make|start|open|add) (?:a |another )?(?:new )?(?:note|document|doc)(?: in \w+)?|new (?:note|document)"
+
 GRAMMAR: list[tuple[str, Any]] = [
     (rf"minimi[sz]e{_THIS}", lambda m, g: _act("window.minimize")),
     (r"(?:minimi[sz]e|get rid of) (?:the |my )?([\w ]+?)(?: window)?", lambda m, g: _minimize_named(m.group(1), g)),
@@ -206,6 +209,8 @@ GRAMMAR: list[tuple[str, Any]] = [
      lambda m, g: _act("window.tile", side=m.group(1) or m.group(2))),
     (rf"hide{_THIS}", lambda m, g: _act("app.hide", name=(g.get("stage") or {}).get("app", ""))),
     (r"move (?:this|the|my) window to (?:desktop|space) (\w+)", lambda m, g: _move_to_desktop(m.group(1))),
+    # "create a note" in a note or document app: a fresh one, by its shortcut (File > New), never a toolbar guess.
+    (_NEW_DOCUMENT, lambda m, g: _act("key.press", combo="cmd+n") if _is_document_app((g.get("stage") or {}).get("app", "")) else None),
     (r"(?:go |take me )?back to where i was|(?:go to the )?previous desktop|back to the (?:last|other) desktop",
      lambda m, g: _act("desktop.back")),
 ]
@@ -3281,6 +3286,9 @@ async def _plan_turn(access: tool_router.Access, goal: str, given: dict, *, time
     if last.get("status") in DONE_STATUSES and last.get("changed") != "nothing" and not dialog_on_screen(given) \
             and (late := _adopt_late(given)) is not None:
         return _planned(late.actions, late, started)  # the replan that ran past its budget, still valid
+    if plan_path() in ("v1", "v1+strategy") and not attempts and not dialog_on_screen(given) \
+            and re.match(rf"^{_POLITE}(?:{_NEW_DOCUMENT}){_TAIL}$", _norm(goal)) and (new := grammar(goal, given)) is not None:
+        return _planned([new], Decision(by="grammar", p=1.0), started)  # the cowork smoke row S7
     if plan_path() in ("v1", "v1+strategy") and last.get("status") != "replan":
         # v1's step decision answers plan turns (blind-5: v2's planner below v1 on P2), still inside the two
         # constraints: a dialog first, never the failed or no-change step again. A replan stays v2's revision.
@@ -3326,7 +3334,10 @@ _NOT_BODY = re.compile(r"(?i)\b(?:search|find|filter|to|cc|bcc|subject|address|u
                        r"username|e-?mail address)\b")
 #: Apps whose writing starts from a fresh note or document (File > New / cmd+N) when none is open.
 DOCUMENT_APPS = frozenset(voice_apps.PURPOSES["note"]) | frozenset(voice_apps.PURPOSES["document"])
-_NEW_LABEL = re.compile(r"(?i)^new(?: (?:note|document|page|file))?$")
+
+
+def _is_document_app(app: str) -> bool:
+    return app.casefold() in {a.casefold() for a in DOCUMENT_APPS}
 
 
 def _role(e: dict) -> str:
@@ -3337,7 +3348,7 @@ def compose_place(given: dict) -> list[Action] | None:
     """Where composed text goes, with no model, while none of it has been typed yet: (1) the focused typeable
     element, at the cursor; else (2) the one body (a text area) or, with none, the one composer field (a text field
     that isn't a search, address or subject) when it is empty; else (3) in a note or document app with no empty
-    body, a fresh one first (its New button, else cmd+N). None when several places fit or none does: the decision
+    body, a fresh one first (cmd+N, File > New). None when several places fit or none does: the decision
     picks. Never presses send: the caller adds return only where the person said to send at a terminal."""
     if any(a.get("status") in DONE_STATUSES and "text" in ((a.get("action") or {}).get("args") or {})
            for a in given.get("attempts") or []):
@@ -3352,12 +3363,11 @@ def compose_place(given: dict) -> list[Action] | None:
     if not bodies:
         bodies = [e for e in usable if _role(e) == "textfield" and not _NOT_BODY.search(e.get("label") or "")]
     empty = [e for e in bodies if not str(e.get("value") or "").strip()]
-    is_document = str(stage.get("app") or "").casefold() in {a.casefold() for a in DOCUMENT_APPS}
+    is_document = _is_document_app(str(stage.get("app") or ""))
     if len(bodies) == 1 and empty:
         return [_act("element.set", _target(given, empty[0]), input=COMPOSED_INPUT)]
     if is_document and not empty and len(bodies) <= 1:
-        new = [e for e in usable if _role(e) == "button" and _NEW_LABEL.match(str(e.get("label") or "").strip())]
-        return [_act("element.press", _target(given, new[0])) if len(new) == 1 else _act("key.press", combo="cmd+n")]
+        return [_act("key.press", combo="cmd+n")]
     return None
 
 
