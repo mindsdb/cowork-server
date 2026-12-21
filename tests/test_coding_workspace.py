@@ -270,6 +270,22 @@ def test_failed_snapshot_leaves_no_partial_patch_behind(tmp_path: Path) -> None:
     assert list((tmp_path / "coding" / "snapshots" / "session-snapshot-failure").iterdir()) == []
 
 
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs a folder its owner cannot change")
+def test_failed_scratch_cleanup_keeps_the_modes_it_found(tmp_path: Path) -> None:
+    locked = tmp_path / "scratch" / "locked"
+    locked.mkdir(parents=True)
+    kept = locked / "object"
+    kept.write_text("data", encoding="utf-8")
+    kept.chmod(0o444)
+    locked.chmod(0o500)
+    try:
+        workspace_module._remove_scratch(tmp_path / "scratch")
+
+        assert stat.S_IMODE(kept.stat().st_mode) == 0o644
+    finally:
+        locked.chmod(0o700)
+
+
 def test_apply_preflights_and_saves_recovery_patch(tmp_path: Path) -> None:
     repo = repository(tmp_path)
     manager = WorkspaceManager(tmp_path / "coding")
