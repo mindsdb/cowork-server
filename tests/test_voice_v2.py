@@ -56,7 +56,18 @@ def picks(monkeypatch):
         calls = [{"function": {"name": state.tool, "arguments": json.dumps(state.args)}}] if state.tool else []
         return tool_router.RouterResult(tool_calls=calls, model="jev-latest", ms=5, fast_path=False, p=state.p, p_tool=state.p)
 
+    async def route_many(*, asks, state, questions=None, **kwargs):
+        """Each choice answered as route() is: the pick where it's offered, none elsewhere."""
+        out = {}
+        for name, asked in asks.items():
+            offered = {t["function"]["name"] for t in asked.tools}
+            out[name] = await route(tools=asked.tools, state=state) if picks.tool in offered else \
+                tool_router.RouterResult(tool_calls=[], model="jev-latest", ms=5, fast_path=True)
+        return out, {}
+
+    picks = state
     monkeypatch.setattr(tool_router, "route", route)
+    monkeypatch.setattr(tool_router, "route_many", route_many)
     return state
 
 
@@ -856,3 +867,118 @@ async def test_a_window_id_the_server_cant_read_is_not_a_crash(picks):
     picks.tool, picks.args = "focus_window", {"window": "ww72"}
     odd = {**FORM, "windows": [{"id": "w72", "app": "Docs", "title": "Plan", "desktop": 1}]}
     assert (await voice_v2.resolve(ACCESS, "switch to the plan window", odd)).first["kind"] == "window.focus"
+
+
+# ── one turn, one decisions call ─────────────────────────────────────────
+
+@pytest.fixture
+def jev(monkeypatch):
+    """The decisions service: answers each question by name from ``jev.answers`` (else its first choice), and
+    records each call's question names."""
+    state = SimpleNamespace(answers={}, calls=[])
+
+    async def forward(target, payload, *, timeout_seconds):
+        state.calls.append(sorted(payload["questions"]))
+        got = {}
+        for q, body in payload["questions"].items():
+            if q in state.answers:
+                got[q] = state.answers[q]
+            elif body["type"] == "choice":
+                got[q] = {"type": "choice", "choice": "none" if "none" in body["criteria"] else next(iter(body["criteria"])),
+                          "probabilities": {"none": 0.9}}
+            elif body["type"] == "noul":
+                got[q] = {"type": "noul", "noul": 0.9}
+        return {"answers": got, "model": "jev-latest"}
+
+    monkeypatch.setattr(jev_route, "forward_decision", forward)
+    return state
+
+
+def _choice(value: str, p: float = 0.95) -> dict:
+    return {"type": "choice", "choice": value, "probabilities": {value: p}}
+
+
+async def test_a_fixed_phrase_is_a_turn_with_no_call(jev):
+    d = await voice_v2.decide_turn(ACCESS, "minimize this", FORM)
+    assert d.route == "command" and d.actions[0]["kind"] == "window.minimize" and jev.calls == [] and d.calls == 0
+    assert d.as_response()["slow"] is False
+
+
+async def test_route_and_the_single_action_are_one_call(jev):
+    jev.answers = {"intent____tool": _choice("command"), "action____tool": _choice("press"),
+                   "action__press__target": _choice("e6")}
+    d = await voice_v2.decide_turn(ACCESS, "I'm done, send it off", FORM)
+    assert len(jev.calls) == 1 and d.calls == 1
+    assert {q.split("__")[0] for q in jev.calls[0]} == {"intent", "action", "one_step"}
+    assert d.route == "command" and d.actions[0]["kind"] == "element.press" and d.actions[0]["target"]["element_id"] == 6
+
+
+async def test_a_question_ignores_the_action_and_starts_no_group(jev):
+    jev.answers = {"intent____tool": _choice("question"), "action____tool": _choice("press"),
+                   "action__press__target": _choice("e6"), "group____tool": _choice("separate")}
+    d = await voice_v2.decide_turn(ACCESS, "does this need my passport number", FORM, groups=GROUPS)
+    assert len(jev.calls) == 1 and d.route == "question" and not d.actions and not d.group
+
+
+async def test_a_new_request_in_a_group_turn_and_its_heads_up(jev):
+    jev.answers = {"intent____tool": _choice("goal"), "group____tool": _choice("separate"),
+                   "one_step": {"type": "noul", "noul": 0.1}}
+    d = await voice_v2.decide_turn(ACCESS, "find me a flight to Lisbon on the twelfth", FORM, groups=GROUPS)
+    assert len(jev.calls) == 1 and d.route == "goal" and d.group["decision"] == "independent"
+    assert d.slow is True and d.expected_ms == voice_v2.EXPECTED_MS["reasoner"]
+
+
+async def test_a_turn_with_no_answer_in_time_still_never_loses_the_command(monkeypatch):
+    async def down(target, payload, *, timeout_seconds):
+        raise jev_route.DecisionFailed("timeout")
+
+    monkeypatch.setattr(jev_route, "forward_decision", down)
+    d = await voice_v2.decide_turn(ACCESS, "go to my browser", FORM, groups=GROUPS)
+    assert d.route in ("command", "amend", "goal") and d.group
+
+
+async def test_the_plans_kind_and_target_are_one_call(jev):
+    jev.answers = {"kind____tool": _choice("press"), "target_press____tool": _choice("press"),
+                   "target_press__press__target": _choice("e6")}
+    d = await voice_v2.step_by_kind(ACCESS, "submit the signup", FORM)
+    assert len(jev.calls) == 1 and d.calls == 1 and d.actions[0]["target"]["element_id"] == 6
+
+
+async def test_a_plan_that_consults_is_slow(no_model):
+    looped = {**FORM, "attempts": [{"action": {"kind": "element.press", "target": {"element_id": 6, "table_id": "t-form"}},
+                                    "status": "failed"}] * 2}
+    d = await voice_v2.plan(ACCESS, "press submit", looped)
+    assert d.first["kind"] == "escalate" and d.slow is True and d.as_response()["expected_ms"] > 0
+
+
+async def test_the_turn_job_with_no_decisions_model(route_env):
+    got = (await _post("turn", {"say": "minimize this", "given": FORM})).json()
+    assert got["route"] == "command" and got["actions"][0]["kind"] == "window.minimize" and got["slow"] is False
+    got = (await _post("turn", {"say": "book a table for friday", "groups": GROUPS})).json()
+    assert got["group"] == {"decision": "independent"} and "expected_ms" in got
+
+
+TURN_FIXTURES = Path(__file__).resolve().parents[1] / "evals/voice_agent/datasets/v2/fixtures/turn_replies.json"
+
+
+async def test_turn_and_plan_replies_match_the_shared_fixtures_byte_for_byte(monkeypatch):
+    """The client tests against the same file: each reply, recomputed from its request and decisions answers (ms 0),
+    gives the file back byte for byte, and fits the catalog's turn_reply / plan_reply."""
+    cases = json.loads(TURN_FIXTURES.read_text())
+    for case in cases:
+        async def forward(target, payload, *, timeout_seconds, case=case):
+            return {"model": "jev-latest", "answers": {
+                q: (case.get("decisions") or {}).get(q) or (
+                    {"type": "noul", "noul": 0.9} if body["type"] == "noul" else
+                    _choice("none" if "none" in body["criteria"] else next(iter(body["criteria"]))))
+                for q, body in payload["questions"].items()}}
+
+        monkeypatch.setattr(jev_route, "forward_decision", forward)
+        req = case["request"]
+        d = await (voice_v2.decide_turn(ACCESS, req["say"], req["given"], groups=req.get("groups")) if case["job"] == "turn"
+                   else voice_v2.plan(ACCESS, req["say"], req["given"]))
+        d.ms = 0
+        case["reply"] = d.as_response()
+        reply_def = "turn_reply" if case["job"] == "turn" else "plan_reply"
+        assert jsonschema.Draft202012Validator({**SCHEMA, "$ref": f"#/$defs/{reply_def}"}).is_valid(case["reply"]), case["name"]
+    assert json.dumps(cases, indent=1, ensure_ascii=False) + "\n" == TURN_FIXTURES.read_text()

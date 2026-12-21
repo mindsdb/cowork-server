@@ -559,3 +559,80 @@ async def route(
         },
     )
     return result
+
+
+@dataclass(frozen=True)
+class Ask:
+    """One choice among *tools* inside a request that asks several (route_many)."""
+
+    tools: list[dict]
+    instructions: str = TOOL_INSTRUCTIONS
+    none: str = NONE_DESCRIPTION
+    threshold: float = DEFAULT_THRESHOLD
+
+
+async def route_many(
+    *,
+    target: jev_route.JevTarget,
+    model: str,
+    asks: dict[str, Ask],
+    state: Any,
+    questions: dict[str, dict] | None = None,
+    timeout_seconds: float = DEFAULT_TIMEOUT_S,
+    purpose: str = "",
+) -> tuple[dict[str, RouterResult], dict]:
+    """Several of route()'s choices, and plain *questions* (``noul``, ``text``...),
+    in ONE decisions call over one *state*: each ask is compiled as route()
+    compiles it (at most MAX_TOOLS tools each) and its questions are sent under
+    ``<ask>__`` names, so a request asks more than MAX_TOOLS tools in all
+    without any one choice growing past it. Returns each ask's result (no
+    fill: an unanswered required argument is no call) and the raw answers to
+    *questions*. Raises ToolSchemaError on more than MAX_QUESTIONS questions in
+    all, or tools it can't ask about; the model's failures come back as each
+    result's ``error``."""
+    compiled = {name: compile_tools(ask.tools, model=model, instructions=ask.instructions, none=ask.none)
+                for name, ask in asks.items()}
+    sent = {f"{name}__{q}": body for name, c in compiled.items() for q, body in c.questions.items()}
+    sent.update(questions or {})
+    if len(sent) > MAX_QUESTIONS:
+        raise ToolSchemaError(f"at most {MAX_QUESTIONS} questions in all")
+    started = time.monotonic()
+    results = {name: RouterResult(tool_calls=[], model=model, ms=0, fast_path=True) for name in asks}
+    raw: dict = {}
+    try:
+        body = await jev_route.forward_decision(target, {"model": model, "state": state, "questions": sent},
+                                                timeout_seconds=timeout_seconds)
+        answers = body["answers"]
+        raw = {q: answers.get(q) for q in questions or {}}
+        for name, c in compiled.items():
+            result = results[name]
+            result.model = str(body.get("model") or model)
+            prefix = f"{name}__"
+            try:
+                decoded = decode(c, {q[len(prefix):]: a for q, a in answers.items() if q.startswith(prefix)})
+            except Exception:
+                result.error = "malformed_response"
+                continue
+            result.chosen, result.p, result.p_tool = decoded.tool, decoded.sure, decoded.p
+            result.arguments = dict(decoded.arguments)
+            if decoded.tool is not None and decoded.sure >= asks[name].threshold \
+                    and not _missing(c.tools[decoded.tool], decoded.arguments):
+                result.tool_calls = [_call(decoded.tool, dict(decoded.arguments), decoded.sure)]
+                result.fast_path = False
+        usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+        next(iter(results.values()), RouterResult([], model, 0, True)).usage = usage
+    except jev_route.DecisionFailed as failed:
+        for result in results.values():
+            result.error = failed.error
+    except Exception:
+        for result in results.values():
+            result.error = "malformed_response"
+    ms = int((time.monotonic() - started) * 1000)
+    for result in results.values():
+        result.ms = ms
+    logger.info(
+        "tool router: %d asks in one call, %d ms", len(asks), ms,
+        extra={"event": "tool_router_many", "purpose": purpose, "asks": {n: r.chosen for n, r in results.items()},
+               "questions": len(sent), "ms": ms, "model": model},
+    )
+    return results, raw

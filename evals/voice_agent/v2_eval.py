@@ -58,6 +58,7 @@ from typing import Any
 import httpx
 
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.handlers import jev_route
 from cowork.services import tool_router, voice_memory, voice_operator, voice_tools
 from evals.voice_agent.memory_eval import DELEGATE_TOOL, PLAN_WORDS, _ms, _pct
 from evals.voice_agent.run import _credentials, target_for
@@ -645,8 +646,33 @@ def invalid(actions: list[dict] | None) -> list[str]:
     return errors
 
 
-async def run_v2(suite: str, *, target, model: str, timeout: float, levels: set[int] | None) -> list[dict]:
-    """Each level asked of its v2 job."""
+#: Decisions calls made so far (jev_route.forward_decision, counted in main): a row's calls per turn.
+_CALLS = [0]
+
+
+async def _turn(mode: str, access: tool_router.Access, say: str, given: dict, *, task: dict | None, timeout: float,
+                groups: dict | None = None, items: list[dict] = ()):
+    """One utterance as the client asks it: "serial", route then resolve (a command) or plan (a goal); "one",
+    decide_turn then plan for a goal. Returns the turn's decision and its first action, if any."""
+    from cowork.services import voice_v2
+
+    bearer = os.environ.get("MINDS_API_KEY", "")
+    if mode == "one":
+        d = await voice_v2.decide_turn(access, say, given, task=task, groups=groups, items=items, timeout=timeout)
+        first = d.first if d.route == "command" else None
+    else:
+        d = await voice_v2.route(access, say, task=task, groups=groups, items=items, timeout=timeout)
+        first = None
+        if d.route == "command" and groups is None:
+            first = (await voice_v2.resolve(access, say, given, timeout=timeout)).first
+    if d.route == "goal" and (given.get("stage") or {}).get("elements"):
+        first = (await voice_v2.plan(access, say, given, timeout=timeout, bearer=bearer)).first
+    return d, first
+
+
+async def run_v2(suite: str, *, target, model: str, timeout: float, levels: set[int] | None, turn: str = "") -> list[dict]:
+    """Each level asked of its v2 job; with *turn* ("serial" or "one"), the
+    R and C2 rows as whole turns (_turn), timed and with their calls counted."""
     from cowork.services import voice_v2
 
     access = tool_router.Access(target=target, model=model)
@@ -658,7 +684,20 @@ async def run_v2(suite: str, *, target, model: str, timeout: float, levels: set[
         g, e = case["given"], case["expect"]
         front = (g.get("stage") or {}).get("app", "")
         row: dict = {"id": case["id"], "level": level}
+        calls, started = _CALLS[0], time.monotonic()
         try:
+            if turn and level in ("R2", "R3", "R4", "R5", "R1", "C2"):
+                d, first = await _turn(turn, access, case["say"], g, task=g.get("task"), timeout=timeout)
+                if level == "C2":
+                    want = e["route"]
+                    row.update(route=d.route, want=want, by=d.by, p=d.p, error=d.error, ok=d.route == want,
+                               coarse_ok=d.route == want or {d.route, want} == {"command", "goal"})
+                else:
+                    row.update(answer=first, route=d.route, by=d.by, p=d.p, error=d.error,
+                               **score_step(case, first or {"kind": "none"}))
+                row.update(ms=int((time.monotonic() - started) * 1000), calls=_CALLS[0] - calls)
+                out.append(row)
+                continue
             if suite == "R":
                 d = await voice_v2.resolve(access, case["say"], g, timeout=timeout)
                 row.update(answer=d.first, by=d.by, p=d.p, error=d.error, **score_step(case, d.first or {"kind": "none"}))
@@ -695,7 +734,7 @@ async def run_v2(suite: str, *, target, model: str, timeout: float, levels: set[
                 row.update(form=d.form, by=d.by, ok=d.form in e["form_any"])
             else:
                 continue
-            row["ms"] = d.ms
+            row["ms"], row["calls"] = d.ms, _CALLS[0] - calls
             if (bad := invalid(d.actions)):
                 row["invalid"] = bad
         except Exception as exc:  # one case's failure is a miss, never the run's
@@ -747,6 +786,9 @@ def summarize(results: list[dict]) -> dict[str, dict]:
             s["near_repeats"] = sum(r.get("near_repeats", 0) for r in rs)
             judged = [r["judge"] for r in rs if r.get("judge")]
             s["judge_mean"] = f"{sum(judged) / len(judged):.2f}" if judged else "n/a"
+        if any("calls" in r for r in rs):
+            made = [r.get("calls", 0) for r in rs]
+            s["calls_per_turn"] = f"{sum(made) / len(made):.2f} (max {max(made)})"
         if any(r.get("invalid") for r in rs):
             s["invalid"] = sum(1 for r in rs if r.get("invalid"))
         if level in ("P2", "T4") and any("coverage" in r for r in rs):
@@ -807,7 +849,7 @@ def _nested(body: dict) -> dict:
     return {**{k: v for k, v in body.items() if k not in flat}, **({"target": flat} if flat else {})}
 
 
-async def run_groups(system: str, *, target, model: str, timeout: float, levels: set[int] | None) -> list[dict]:
+async def run_groups(system: str, *, target, model: str, timeout: float, levels: set[int] | None, turn: str = "") -> list[dict]:
     """Suite G. v2 asks its jobs; v1, which has no groups, is asked what it
     had: its intent (append, replace, new, stop, question) mapped onto the
     group decisions, its step for a plan, and nothing for the backlog
@@ -820,11 +862,14 @@ async def run_groups(system: str, *, target, model: str, timeout: float, levels:
     for case in rows("G"):
         if levels and case["level"] not in levels:
             continue
-        req, started = case["request"], time.monotonic()
+        req, started, calls = case["request"], time.monotonic(), _CALLS[0]
         row: dict = {"id": case["id"], "level": f"G{case['level']}", "job": case["job"]}
         try:
             if system == "v2":
-                if case["job"] == "route":
+                if case["job"] == "route" and turn:
+                    d, _first = await _turn(turn, access, req.get("say", ""), req.get("given") or {}, task=req.get("task"),
+                                            groups=req.get("groups") or {}, items=req.get("items") or [], timeout=timeout)
+                elif case["job"] == "route":
                     d = await voice_v2.route(access, req.get("say", ""), task=req.get("task"), groups=req.get("groups") or {},
                                              items=req.get("items") or [], timeout=timeout)
                 elif case["job"] == "next":
@@ -866,6 +911,7 @@ async def run_groups(system: str, *, target, model: str, timeout: float, levels:
         except Exception as exc:  # noqa: BLE001 -- one bad row is a miss, not the run
             row.update(ok=False, error=f"{type(exc).__name__}: {exc}"[:200])
         row["ms"] = int((time.monotonic() - started) * 1000)
+        row["calls"] = _CALLS[0] - calls
         out.append(row)
     return [r for r in out if not r.get("na")] + [r for r in out if r.get("na")]
 
@@ -878,13 +924,23 @@ async def main() -> None:
     parser.add_argument("--models", default="jev-latest", help="decisions models (R, P, C2)")
     parser.add_argument("--timeout", type=float, default=15.0)
     parser.add_argument("--env-file", default=str(Path("~/.anton/.env").expanduser()))
-    parser.add_argument("--system", choices=["v1", "v2"], default="v1", help="v1's prompts (the baseline) or v2's jobs")
+    parser.add_argument("--system", choices=["v1", "v2", "v2-serial", "v2-turn"], default="v1",
+                        help="v1's prompts (the baseline), v2's jobs, or v2's whole turns: serial calls, or decide_turn's one")
     parser.add_argument("--dataset", choices=list(DATASETS), default="", help="another row set instead of the tuning rows")
     parser.add_argument("--out")
     args = parser.parse_args()
     global _dataset
     _dataset = args.dataset
     levels = {int(x) for x in args.levels.split(",") if x.strip()} or None
+    turn = {"v2-serial": "serial", "v2-turn": "one"}.get(args.system, "")
+    system = "v2" if turn else args.system
+    forward = jev_route.forward_decision
+
+    async def counted(*a, **k):
+        _CALLS[0] += 1
+        return await forward(*a, **k)
+
+    jev_route.forward_decision = counted
     results = []
     suite_levels = {c["level"] for c in rows(args.suite) if not levels or c["level"] in levels}
     chat_levels = {n for n in suite_levels if f"{args.suite}{n}" in CHAT_LEVELS}
@@ -892,17 +948,21 @@ async def main() -> None:
         target, _url = target_for(args.provider, args.env_file)
         for model in args.models.split(","):
             if args.suite == "G":
-                got = await run_groups(args.system, target=target, model=model, timeout=args.timeout, levels=suite_levels)
+                got = await run_groups(system, target=target, model=model, timeout=args.timeout, levels=suite_levels, turn=turn)
                 na = [r for r in got if r.get("na")]
                 got = [r for r in got if not r.get("na")]
                 if na:
                     print(f"{model}: {len(na)} G rows have no v1 counterpart (n/a)")
             else:
-                run = run_v2 if args.system == "v2" else run_decisions
-                got = await run(args.suite, target=target, model=model, timeout=args.timeout, levels=suite_levels - chat_levels)
+                if system == "v2":
+                    got = await run_v2(args.suite, target=target, model=model, timeout=args.timeout,
+                                       levels=suite_levels - chat_levels, turn=turn)
+                else:
+                    got = await run_decisions(args.suite, target=target, model=model, timeout=args.timeout,
+                                              levels=suite_levels - chat_levels)
             results.append({"model": model, "summary": summarize(got), "cases": got})
     if chat_levels:
-        got = await run_conversation(args.env_file, chat_levels, args.suite, args.system)
+        got = await run_conversation(args.env_file, chat_levels, args.suite, system)
         results.append({"model": get_app_settings().voice_operator_model, "summary": summarize(got), "cases": got})
     for r in results:
         print(json.dumps({"model": r["model"], "summary": r["summary"]}, ensure_ascii=False))

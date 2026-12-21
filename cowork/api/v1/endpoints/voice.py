@@ -450,13 +450,15 @@ MAX_V2_STATE_CHARS = 64_000
 
 @router.post("/v2/{job}", dependencies=[Depends(require(AuthenticatedInOrgMode))])
 async def voice_v2_decide(
-    job: Literal["resolve", "plan", "queue", "route", "recall", "anchor", "form", "method", "answer", "next"],
+    job: Literal["resolve", "plan", "queue", "route", "recall", "anchor", "form", "method", "answer", "next", "turn"],
     body: VoiceV2Request, request: Request, response: Response, scope: TenantScope = Depends(get_tenant_scope),
 ) -> dict:
     """v2's decision for *job* (``cowork.services.voice_v2``): ``{by, ms,
     actions? | ask? | cannot? | escalate? | replan?, op?, route?, group?, picked?,
     form?, method?, said?, p?, error?}``; ``group`` (route with ``groups``) is
-    which request group the words join, ``next`` the backlog question. 404 with
+    which request group the words join, ``next`` the backlog question; ``turn``
+    is one utterance's route, group and single action in one decisions call,
+    and turn and plan answers carry ``slow`` and ``expected_ms``. 404 with
     ``voice_v2_enabled`` off; 403 under ZDR or with computer control off, as
     /consult; 400 on a state the tools can't be built from. With no
     decisions model, the jobs that need one answer ``error: no_model`` (the
@@ -493,8 +495,12 @@ async def _v2_job(job: str, access: tool_router.Access, body: VoiceV2Request, be
             decided = voice_v2.group_rule(body.say, body.groups, body.items)
             return voice_v2.Decision(by="grammar" if decided else "fallback", p=1.0 if decided else None, group=decided or {
                 "decision": "independent" if body.groups.get("active") else "new"})
+        if job == "turn":
+            return voice_v2.offline_turn(body.say, body.given, task=body.task, groups=body.groups, items=body.items)
         offline = voice_v2.offline(job, body.say, body.given, task=body.task, queue=body.queue, anchors=body.items)
         return offline or voice_v2.Decision(by="none", error=access.error or "no_model")
+    if job == "turn":
+        return await voice_v2.decide_turn(access, body.say, body.given, task=body.task, groups=body.groups, items=body.items)
     if job == "resolve":
         return await voice_v2.resolve(access, body.say, body.given)
     if job == "plan":

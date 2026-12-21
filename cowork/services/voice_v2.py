@@ -65,6 +65,12 @@ class Decision:
     said: str = ""
     group: dict = field(default_factory=dict)
     replan: dict = field(default_factory=dict)
+    #: Turn and plan answers: whether what follows takes long (the planning model, a replan, consult, the bg lane, an
+    #: Anton task) and its expected time, from measured p50s per path (EXPECTED_MS); None elsewhere.
+    slow: bool | None = None
+    expected_ms: int = 0
+    #: Decisions calls this answer took (the eval's calls per turn).
+    calls: int = 0
     p: float | None = None
     by: str = ""
     model: str = ""
@@ -90,6 +96,8 @@ class Decision:
         if self.replan:
             out.pop("actions", None)
             out["replan"] = self.replan
+        if self.slow is not None:
+            out["slow"], out["expected_ms"] = self.slow, self.expected_ms
         for key in ("op", "route", "picked", "form", "method", "said", "group", "p", "error"):
             value = getattr(self, key)
             if value not in ("", None, [], {}):
@@ -543,9 +551,9 @@ def typed_text(say: str, given: dict) -> list[Action] | None:
     and the words before it, as said; "and press enter" after."""
     text = _clean(say)
     # "clear that field and type Lighthouse": the field set to the words (setting replaces what's there).
-    if (cm := re.match(r"(?i)^(?:please )?(?:clear|empty|erase) (?:out )?(?:that|this|the) ?([\w ]*?) ?(?:field|box)(?:,? and| then|,)+ "
-                       r"(?:type|write|put|enter) (.+?)$", text)):
-        named = [e for e in _elements(given, TEXT_ROLES) if cm.group(1) and _norm(cm.group(1)) in _norm(e.get("label", ""))]
+    if (cm := re.match(r"(?i)^(?:please )?(?:clear|empty|erase) (?:out )?(?:that|this|the)((?: \w+){0,4}?) (?:field|box)"
+                       r",?(?: and)?(?: then)?,? (?:type|write|put|enter) (.+)$", text)):
+        named = [e for e in _elements(given, TEXT_ROLES) if cm.group(1).strip() and _norm(cm.group(1)) in _norm(e.get("label", ""))]
         focused = (given.get("attention") or {}).get("focused") or {}
         field_e = named[0] if len(named) == 1 else _element(given, f"e{focused['element_id']}") if focused.get("element_id") else None
         value = re.sub(r"(?i),? and (?:press|hit) (?:enter|return)$", "", cm.group(2)).strip(" .\"“”")
@@ -991,6 +999,25 @@ async def _route(access: tool_router.Access, tools: list[dict], state: dict, wor
     )
 
 
+async def _route_many(access: tool_router.Access, asks: dict[str, tool_router.Ask], state: dict,
+                      questions: dict[str, dict] | None = None, timeout: float = TIMEOUT_S
+                      ) -> tuple[dict[str, tool_router.RouterResult], dict, int]:
+    """Several choices in one decisions call (Jev's questions); with more questions than one request takes, the
+    same choices as separate calls side by side. Returns the results, the raw answers to *questions*, and the
+    number of calls made."""
+    try:
+        results, raw = await tool_router.route_many(target=access.target, model=access.model, asks=asks, state=state,
+                                                    questions=questions, timeout_seconds=timeout, purpose="voice_v2")
+        return results, raw, 1
+    except tool_router.ToolSchemaError:
+        pass
+    names = list(asks)
+    got = await asyncio.gather(*(tool_router.route(
+        target=access.target, model=access.model, tools=asks[n].tools, state=state, threshold=asks[n].threshold,
+        timeout_seconds=timeout, purpose="voice_v2", instructions=asks[n].instructions, none=asks[n].none) for n in names))
+    return dict(zip(names, got)), {}, len(names)
+
+
 def _call(result: tool_router.RouterResult) -> tuple[str, dict]:
     if not result.tool_calls:
         return "", {}
@@ -1005,12 +1032,9 @@ async def resolve(access: tool_router.Access, say: str, given: dict, *, timeout:
     """Words -> one action: the grammar first, then one decisions call."""
     started = time.monotonic()
     given = without_window_buttons(given)
-    if (fixed := grammar(say, given)) is not None:
-        return Decision(actions=[fixed], by="grammar", ms=int((time.monotonic() - started) * 1000), p=1.0)
-    if (steps := chained(say, given) or typed_text(say, given)) is not None:
-        return Decision(actions=steps, by="grammar", ms=int((time.monotonic() - started) * 1000), p=1.0)
-    if (fixed := named(say, given) or named_setting(say, given) or named_element(say, given)) is not None:
-        return Decision(actions=[guard(fixed, say, given)], by="names", ms=int((time.monotonic() - started) * 1000), p=1.0)
+    if (fixed := resolve_rules(say, given)) is not None:
+        fixed.ms = int((time.monotonic() - started) * 1000)
+        return fixed
     out = Decision(by="model", model=access.model)
     try:
         result = await _route(access, build_tools(given, say=say), state_for(say, given), RESOLVE_WORDS, timeout=timeout)
@@ -1019,6 +1043,23 @@ async def resolve(access: tool_router.Access, say: str, given: dict, *, timeout:
         out.actions = [ask("Which one do you mean?")]
         out.ms = int((time.monotonic() - started) * 1000)
         return out
+    _resolve_read(result, say, given, out)
+    out.ms = int((time.monotonic() - started) * 1000)
+    return out
+
+
+def resolve_rules(say: str, given: dict) -> Decision | None:
+    """The one action the grammar or the names give, with no model; else None."""
+    if (fixed := grammar(say, given)) is not None:
+        return Decision(actions=[fixed], by="grammar", p=1.0)
+    if (steps := chained(say, given) or typed_text(say, given)) is not None:
+        return Decision(actions=steps, by="grammar", p=1.0)
+    if (fixed := named(say, given) or named_setting(say, given) or named_element(say, given)) is not None:
+        return Decision(actions=[guard(fixed, say, given)], by="names", p=1.0)
+    return None
+
+
+def _resolve_read(result: tool_router.RouterResult, say: str, given: dict, out: Decision) -> None:
     name, args = _call(result)
     out.p, out.error = result.p, result.error
     if not name or (result.p is not None and result.p < ACT_P):
@@ -1027,8 +1068,6 @@ async def resolve(access: tool_router.Access, say: str, given: dict, *, timeout:
         out.actions = [guard(to_action(name, args, given, say), say, given)]
         if name == "type_text" and _PRESS_ENTER.search(say) and out.actions[0]["kind"] in ("key.type", "element.set"):
             out.actions.append(_act("key.press", combo="return"))
-    out.ms = int((time.monotonic() - started) * 1000)
-    return out
 
 
 # ── routing a partial transcript ─────────────────────────────────────────
@@ -1225,24 +1264,31 @@ async def route(access: tool_router.Access, partial: str, *, task: dict | None =
         return Decision(route="stop", by="grammar", p=1.0, ms=int((time.monotonic() - started) * 1000))
     if (fixed := route_rule(partial, task)):
         return Decision(route=fixed, by="grammar", p=1.0, ms=int((time.monotonic() - started) * 1000))
-    tools = [_tool(name, about) for name, about in ROUTES.items()
-             if name != "amend" or task]
+    asked, state = _intent_ask(partial, task)
+    out = Decision(by="model", model=access.model)
+    result = await _route(access, asked.tools, state, {"instructions": asked.instructions, "none": asked.none},
+                          threshold=asked.threshold, timeout=timeout)
+    _intent_read(result, partial, task, out)
+    out.ms = int((time.monotonic() - started) * 1000)
+    return out
+
+
+def _intent_ask(partial: str, task: dict | None) -> tuple[tool_router.Ask, dict]:
+    tools = [_tool(name, about) for name, about in ROUTES.items() if name != "amend" or task]
     state = {"words so far (still being said)": partial,
              "task running now": (task or {}).get("objective") if task else "none"}
-    out = Decision(by="model", model=access.model)
-    result = await _route(access, tools, state, {
-        "instructions": "A person is talking to the voice assistant that controls their computer; their words are cut "
-                        "off mid-sentence. What kind of request is it?",
-        "none": "Can't tell yet.",
-    }, timeout=timeout)
+    return tool_router.Ask(tools, instructions="A person is talking to the voice assistant that controls their computer; "
+                                               "their words are cut off mid-sentence. What kind of request is it?",
+                           none="Can't tell yet.", threshold=0.0), state
+
+
+def _intent_read(result: tool_router.RouterResult, partial: str, task: dict | None, out: Decision) -> None:
     name, _ = _call(result)
     out.route, out.p, out.error = name, result.p, result.error
     if not name and result.error:
         # No answer in the route budget (a timeout, an error): never lose a command.
         out.route, out.by = route_fallback(partial, task), "fallback"
     out.route = out.route or "small_talk"
-    out.ms = int((time.monotonic() - started) * 1000)
-    return out
 
 
 _CORRECTION_LEAD = re.compile(r"^(?:(?:never ?mind|actually|no|nope|wait|sorry|ok|okay|oh|um|uh|hmm|please)\b[ ,.!-]*)+")
@@ -1466,8 +1512,7 @@ async def route_group(access: tool_router.Access, say: str, groups: dict, *, ite
     if fixed is None:
         fixed, out = await _group_choice(access, say, groups, timeout=timeout)
     out.group = fixed
-    out.route = {"stop": "stop", "status": "question", "amend": "amend", "related": "amend", "drop": "amend",
-                 "reorder": "amend"}.get(fixed["decision"], "goal")
+    out.route = _GROUP_ROUTE.get(fixed["decision"], "goal")
     out.ms = int((time.monotonic() - started) * 1000)
     return out
 
@@ -1477,6 +1522,13 @@ async def _group_choice(access: tool_router.Access, say: str, groups: dict, *, t
     part of one, change the active one, drop one, do one first or last, a
     status question, stop everything, start the prompted one, or a separate
     request. No answer in time: a separate request (never lost)."""
+    asked, picks, state = _group_ask(say, groups)
+    result = await _route(access, asked.tools, state, {"instructions": asked.instructions, "none": asked.none},
+                          threshold=asked.threshold, timeout=timeout)
+    return _group_read(result, picks, say, groups, access)
+
+
+def _group_ask(say: str, groups: dict) -> tuple[tool_router.Ask, dict, dict]:
     active, prompted = groups.get("active"), groups.get("prompted")
     backlog = list(groups.get("backlog") or [])
     listed = ([dict(active, where="active")] if active else []) + [dict(g, where="backlog") for g in backlog]
@@ -1509,10 +1561,14 @@ async def _group_choice(access: tool_router.Access, say: str, groups: dict, *, t
         tools.remove(drop)
     state = {"words": say, "running now": (active or {}).get("goal", "nothing"),
              "waiting": [g.get("goal", "") for g in backlog], **({"just asked": "Start the next one?"} if prompted else {})}
-    result = await _route(access, tools, state, {
-        "instructions": "A person gives voice requests to an assistant that works on their computer; one request may be "
-                        "running and others waiting. What does this utterance do?",
-        "none": "Can't tell."}, timeout=timeout)
+    return tool_router.Ask(tools, instructions="A person gives voice requests to an assistant that works on their computer; "
+                                               "one request may be running and others waiting. What does this utterance do?",
+                           none="Can't tell.", threshold=0.0), picks, state
+
+
+def _group_read(result: tool_router.RouterResult, picks: dict, say: str, groups: dict,
+                access: tool_router.Access) -> tuple[dict, Decision]:
+    active = groups.get("active")
     name, _ = _call(result)
     out = Decision(by="model", model=access.model, p=result.p, error=result.error)
     if name not in picks and not name and result.error:
@@ -1521,6 +1577,106 @@ async def _group_choice(access: tool_router.Access, say: str, groups: dict, *, t
     if fixed["decision"] in ("independent", "new") and not fixed.get("target") and len(parts := split_request(say)) > 1:
         fixed["split"] = parts
     return fixed, out
+
+
+# ── one turn, one decisions call ─────────────────────────────────────────
+# route, the group op and the single action were three serial calls (four
+# or five with the plan's kind and target). A final utterance is now one:
+# the rules first, then whatever they left as questions of ONE request
+# (each choice at most MAX_TOOLS tools); answers that don't apply are
+# ignored (the target of a question, the group op of small talk).
+
+ONE_STEP_QUESTION = {"type": "noul", "instructions": "Can the request be done with one action on the screen as it is now, "
+                                                       "with no plan of several steps?"}
+#: Measured p50s per path, ms (Jev, the tuning and blind runs: rules 0, one decisions call 884, the planning model
+#: 2656). A replan is capped by its budget; consult asks the same reasoning model as the planner. The bg lane and an
+#: Anton task have no measured p50 here: the value is a floor, long enough to always earn the heads-up.
+EXPECTED_MS = {"rule": 0, "model": 884, "reasoner": 2656, "replan": 4000, "consult": 2656, "bg": 10_000, "anton": 10_000}
+SLOW_PATHS = frozenset({"reasoner", "replan", "consult", "bg", "anton"})
+
+
+def expect(d: Decision, path: str) -> Decision:
+    """*d* marked with what follows it: slow (and its expected ms) on the slow paths."""
+    d.slow, d.expected_ms = path in SLOW_PATHS, EXPECTED_MS.get(path, EXPECTED_MS["model"])
+    return d
+
+
+async def decide_turn(access: tool_router.Access, say: str, given: dict, *, task: dict | None = None,
+                      groups: dict | None = None, items: list[dict] = (), timeout: float = TIMEOUT_S) -> Decision:
+    """One utterance's whole decision: ``route`` (command / goal / amend /
+    question / teach / small_talk / stop), ``group`` (with *groups*), and for
+    a command its one action (``actions``, with the text span to type among
+    the action's choices). Rules first with no call; the rest in one
+    decisions call. A goal is then planned (/plan); ``slow`` says whether the
+    plan likely needs the planning model."""
+    started = time.monotonic()
+    given = without_window_buttons(given)
+    out = Decision(by="grammar", p=1.0)
+    if is_stop(say):
+        out.route, out.group = "stop", ({"decision": "stop"} if groups is not None else {})
+        out.ms = int((time.monotonic() - started) * 1000)
+        return expect(out, "rule")
+    fixed_group = group_rule(say, groups, items) if groups is not None else None
+    route_now = _GROUP_ROUTE.get((fixed_group or {}).get("decision")) or route_rule(say, task) or None
+    acted = resolve_rules(say, given) if route_now in (None, "command") else None
+    if acted is not None and route_now is None and (groups is None or not groups.get("active")):
+        route_now = "command"  # a fixed phrase or a named control: the one action, as route_rule takes grammar
+    asks: dict[str, tool_router.Ask] = {}
+    state: dict = {}
+    picks: dict = {}
+    if route_now is None:
+        asks["intent"], intent_state = _intent_ask(say, task)
+        state.update(intent_state)
+    if groups is not None and fixed_group is None:
+        asks["group"], picks, group_state = _group_ask(say, groups)
+        state.update(group_state)
+    if route_now in (None, "command") and acted is None and (given.get("stage") or {}).get("elements"):
+        try:
+            tools = build_tools(given, say=say)
+        except tool_router.ToolSchemaError:
+            tools = []
+        if tools:
+            asks["action"] = tool_router.Ask(tools, RESOLVE_WORDS["instructions"], RESOLVE_WORDS["none"], 0.0)
+            state.update(state_for(say, given))
+    got, raw = {}, {}
+    if asks:
+        got, raw, out.calls = await _route_many(access, asks, state, {"one_step": ONE_STEP_QUESTION}
+                                                if route_now in (None, "goal") else None, timeout=timeout)
+        out.by, out.model = "model", access.model
+    if "intent" in got:
+        _intent_read(got["intent"], say, task, out)
+        out.by = out.by if out.by == "fallback" else "model"
+    else:
+        out.route = route_now or "goal"
+    if groups is not None:
+        if fixed_group is None:
+            fixed_group, g = _group_read(got["group"], picks, say, groups, access)
+            out.by = "fallback" if g.by == "fallback" and out.by != "model" else out.by
+        joined = _GROUP_ROUTE.get(fixed_group["decision"])
+        if joined:
+            out.route = joined
+        elif out.route in ("question", "small_talk", "teach"):
+            fixed_group = {}  # chat or a question starts no request group
+        elif out.route == "amend":
+            out.route = "goal"  # no running group to amend: a request of its own
+        out.group = fixed_group
+    if out.route == "command":
+        if acted is not None:
+            out.actions, out.p = acted.actions, out.p if "intent" in got else 1.0
+            out.by = acted.by if not asks else out.by
+        elif "action" in got:
+            sure = out.p
+            _resolve_read(got["action"], say, given, out)
+            out.p = min(x for x in (sure, out.p) if x is not None) if sure is not None or out.p is not None else None
+    one_step = (raw.get("one_step") or {}).get("noul")
+    several = isinstance(one_step, (int, float)) and not isinstance(one_step, bool) and one_step < 0.5
+    out.ms = int((time.monotonic() - started) * 1000)
+    # What follows the turn: a goal's plan (the planning model when it needs several steps), else nothing.
+    return expect(out, ("reasoner" if several else "model") if out.route == "goal" else "rule")
+
+
+#: The route a group op means: a status is a question; joining, changing, dropping or reordering one is an amend.
+_GROUP_ROUTE = {"stop": "stop", "status": "question", "amend": "amend", "related": "amend", "drop": "amend", "reorder": "amend"}
 
 
 def next_line(groups: dict, finished: str = "", recent: list[dict] = ()) -> Decision:
@@ -1932,6 +2088,23 @@ def offline(job: str, say: str, given: dict, *, task: dict | None = None, queue:
     return out
 
 
+def offline_turn(say: str, given: dict, *, task: dict | None = None, groups: dict | None = None,
+                 items: list[dict] = ()) -> Decision:
+    """decide_turn with no decisions model: the rules, and route's fallback (never a lost command)."""
+    started = time.monotonic()
+    given = without_window_buttons(given)
+    stop = is_stop(say)
+    out = Decision(route="stop" if stop else route_rule(say, task) or route_fallback(say, task),
+                   by="grammar" if stop or route_rule(say, task) else "fallback")
+    if groups is not None:
+        out.group = {"decision": "stop"} if stop else group_rule(say, groups, items) or {
+            "decision": "independent" if groups.get("active") else "new"}
+    if out.route == "command" and (acted := resolve_rules(say, given)) is not None:
+        out.actions = acted.actions
+    out.ms = int((time.monotonic() - started) * 1000)
+    return expect(out, "rule")
+
+
 # ── output form ──────────────────────────────────────────────────────────
 
 SPOKEN_MAX_WORDS = 30
@@ -2336,20 +2509,26 @@ async def step_by_kind(access: tool_router.Access, goal: str, given: dict, *, ti
     words = {"instructions": "A person asked, by voice, for a task on their computer. What kind of step comes first, "
                              "on the state given?", "none": "None of these."}
     state = state_for(goal, given)
+    # The kind and, for each kind, its target: one call (each kind's targets a choice of its own, so the target
+    # is still picked among that kind's tools only).
+    asks = {"kind": tool_router.Ask([_tool(k, about) for k, about in kinds], words["instructions"], words["none"], 0.0)}
+    for k, _about in kinds:
+        if k != "ask" and (mine := [t for t in tools if t["function"]["name"] in STEP_KINDS[k][1]]):
+            asks[f"target_{k}"] = tool_router.Ask(mine, f"If the first step of this task is to {k}: which one?",
+                                                  RESOLVE_WORDS["none"], 0.0)
     try:
-        first = await _route(access, [_tool(k, about) for k, about in kinds], state, words, timeout=timeout)
-        kind, _ = _call(first)
-        if kind not in STEP_KINDS or kind == "ask":
-            out.actions = [ask("What should I do first?")] if kind == "ask" else []
-            out.p, out.error = first.p, first.error
-            return out
-        names = set(STEP_KINDS[kind][1])
-        second = await _route(access, [t for t in tools if t["function"]["name"] in names], state,
-                              {**RESOLVE_WORDS, "instructions": "The first step of this task, of the kind chosen: which one?"},
-                              timeout=timeout)
+        got, _, out.calls = await _route_many(access, asks, state, timeout=timeout)
     except tool_router.ToolSchemaError as exc:
         out.error = f"bad_state: {exc}"
         return out
+    first = got["kind"]
+    kind, _ = _call(first)
+    if kind not in STEP_KINDS or kind == "ask" or f"target_{kind}" not in got:
+        out.actions = [ask("What should I do first?")] if kind == "ask" else []
+        out.p, out.error = first.p, first.error
+        out.ms = int((time.monotonic() - started) * 1000)
+        return out
+    second = got[f"target_{kind}"]
     name, args = _call(second)
     out.p, out.error = second.p, second.error
     if name and (second.p is None or second.p >= ACT_P):
@@ -2618,6 +2797,17 @@ def repeats_failure(action: Action | None, attempts: list[dict]) -> bool:
 
 async def plan(access: tool_router.Access, goal: str, given: dict, *, timeout: float = TIMEOUT_S,
                bearer: str = "") -> Decision:
+    """_plan_turn's answer, marked slow when what follows takes long."""
+    d = await _plan_turn(access, goal, given, timeout=timeout, bearer=bearer)
+    kinds = {a.get("kind") for a in d.actions}
+    path = ("replan" if d.replan or d.error == "replan_over_budget" else "consult" if "escalate" in kinds
+            else "bg" if any(a.get("lane") == "bg" for a in d.actions) else "reasoner" if d.by == "reasoner"
+            else "model" if d.by == "model" else "rule")
+    return expect(d, path)
+
+
+async def _plan_turn(access: tool_router.Access, goal: str, given: dict, *, timeout: float = TIMEOUT_S,
+                     bearer: str = "") -> Decision:
     """The next actions for *goal*, under two constraints that hold on every
     path (rules, decisions model, planning model): a dialog on screen comes
     first (one of its buttons, or ask), and the last attempt that failed or

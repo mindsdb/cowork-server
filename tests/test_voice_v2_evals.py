@@ -28,7 +28,10 @@ def test_the_catalog_is_a_valid_schema_with_kinds_for_every_area():
     # Desktops are a Mac's, except the ones Cowork makes and removes for a request group (Mac and PC).
     assert all(schema["x-kinds"][k].get("platform") == ("mac+win" if k in ("desktop.create", "desktop.remove") else "mac")
                for k in schema["x-kinds"] if k.startswith("desktop."))
-    assert _validator("plan_reply").is_valid({"replan": {"reason": "a dialog appeared"}})
+    assert _validator("plan_reply").is_valid({"replan": {"reason": "a dialog appeared"}, "slow": True, "expected_ms": 4000})
+    assert not _validator("plan_reply").is_valid({"replan": {"reason": "a dialog appeared"}})  # the heads-up fields are required
+    assert _validator("turn_reply").is_valid({"route": "goal", "group": {"decision": "new", "split": [
+        {"goal": "open the report"}, {"goal": "send it to Bo", "after": 0}]}, "slow": True, "expected_ms": 2656})
     assert _validator("attempt").is_valid({"action": {"kind": "tab.new"}, "status": "replan", "reason": "page reloaded"})
     body = _validator("action_body")
     assert body.is_valid({"kind": "pointer.click", "target": {"element_id": 3, "table_id": "t1"}, "args": {"count": 2}})
