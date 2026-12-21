@@ -27,7 +27,7 @@ import time
 import json
 import logging
 from functools import partial
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field, field_validator
@@ -436,8 +436,45 @@ class VoiceV2Request(BaseModel):
     single: bool = False
     answer: dict = Field(default_factory=dict)
     groups: dict | None = None
+    # Plan on the v1+strategy path, when the steps are stuck: up to three pictures of the window (now first) for the
+    # unlock strategy's help consult, as /consult takes them.
+    images: list[str] = Field(default_factory=list, max_length=voice_consult.MAX_IMAGES)
 
-    @field_validator("given", "queue", "answer", "task", "groups", mode="after")
+    @field_validator("images")
+    @classmethod
+    def _images_within_bounds(cls, value: list[str]) -> list[str]:
+        if sum(len(i) for i in value) > 4_000_000:
+            raise ValueError("images must be at most 4000000 characters in all")
+        return value
+
+    @field_validator("items", mode="before")
+    @classmethod
+    def _latest_items(cls, value: Any) -> Any:
+        # The store's latest 64 events: a longer list is cut, never refused.
+        if isinstance(value, list) and len(value) > 64:
+            logger.info("voice v2: kept the latest 64 of %d items", len(value), extra={"event": "voice_v2_state_cleaned"})
+            return [v for v in value if isinstance(v, dict)][-64:]
+        return value
+
+    @field_validator("given", mode="after")
+    @classmethod
+    def _small_given(cls, value: dict) -> dict:
+        # A big window (a long terminal or note, hundreds of controls): its values go, then its later controls,
+        # until the state fits; the job still runs.
+        if len(json.dumps(value, default=str)) <= MAX_V2_STATE_CHARS:
+            return value
+        stage = value.get("stage") if isinstance(value.get("stage"), dict) else {}
+        elements = [e for e in stage.get("elements") or [] if isinstance(e, dict)]
+        trimmed = {**value, "stage": {**stage, "elements": [{k: v for k, v in e.items() if k != "value"} for e in elements]}}
+        while len(json.dumps(trimmed, default=str)) > MAX_V2_STATE_CHARS and trimmed["stage"]["elements"]:
+            trimmed["stage"]["elements"] = trimmed["stage"]["elements"][: len(trimmed["stage"]["elements"]) // 2]
+        if len(json.dumps(trimmed, default=str)) > MAX_V2_STATE_CHARS:
+            raise ValueError("state too large")
+        logger.info("voice v2: a large state trimmed to %d controls without values", len(trimmed["stage"]["elements"]),
+                    extra={"event": "voice_v2_state_cleaned"})
+        return trimmed
+
+    @field_validator("queue", "answer", "task", "groups", mode="after")
     @classmethod
     def _small(cls, value: dict | None) -> dict | None:
         if value is not None and len(json.dumps(value, default=str)) > MAX_V2_STATE_CHARS:
@@ -460,7 +497,7 @@ async def voice_v2_decide(
     is one utterance's route, group and single action in one decisions call,
     and turn and plan answers carry ``slow`` and ``expected_ms``. 404 with
     ``voice_v2_enabled`` off; 403 under ZDR or with computer control off, as
-    /consult; 400 on a state the tools can't be built from. With no
+    /consult. Any job's failure is a 200 with a fallback (an escalate where actions go). With no
     decisions model, the jobs that need one answer ``error: no_model`` (the
     rules still answer what they can)."""
     if not get_app_settings().voice_v2_enabled:
@@ -480,15 +517,30 @@ async def voice_v2_decide(
     else:
         access = await tool_router.access_for(scope, bearer=mindshub_credential(request), org_bearer=caller_bearer(request))
         try:
-            done = await _v2_job(job, access, body, mindshub_credential(request))
-        except tool_router.ToolSchemaError as exc:
-            raise HTTPException(status_code=400, detail={"code": "bad_state", "message": str(exc)}) from exc
+            done = await _v2_job(job, access, body, mindshub_credential(request), scope=scope)
+        except Exception as exc:  # noqa: BLE001 -- a v2 job never fails the call: the client falls back (escalate)
+            done = _v2_failed(job, exc)
     response.headers["X-Voice-V2-Ms"] = str(done.ms)
     return done.as_response()
 
 
-async def _v2_job(job: str, access: tool_router.Access, body: VoiceV2Request, bearer: str = "") -> voice_v2.Decision:
-    d = await _v2_answer(job, access, body, bearer)
+def _v2_failed(job: str, exc: Exception) -> voice_v2.Decision:
+    """A v2 job that failed on a state it couldn't read, or any other error: logged (the job and what failed, never
+    the state), and answered in the job's own shape so the client goes on its fallback: an action job hands over
+    (escalate, as v1's consult takes it), a route says nothing it doesn't know."""
+    bad = isinstance(exc, tool_router.ToolSchemaError)
+    logger.warning("voice v2 %s failed: %s", job, f"{exc}"[:200] if bad else type(exc).__name__,
+                   exc_info=not bad, extra={"event": "voice_v2_failed", "job": job, "error_type": type(exc).__name__})
+    error = f"bad_state: {exc}"[:200] if bad else "server_error"
+    out = voice_v2.Decision(by="fallback", error=error)
+    if job in ("plan", "resolve", "turn"):
+        out.actions = [{"kind": "escalate", "args": {"reason": error}}]
+    return out
+
+
+async def _v2_job(job: str, access: tool_router.Access, body: VoiceV2Request, bearer: str = "",
+                  scope: TenantScope | None = None) -> voice_v2.Decision:
+    d = await _v2_answer(job, access, body, bearer, scope)
     if job in ("route", "method") and d.slow is None:
         # What follows a route or a method: a background-lane or Anton method is slow; a route alone doesn't know
         # whether its goal needs the planning model (turn's one-step answer does), so it isn't marked slow.
@@ -497,8 +549,22 @@ async def _v2_job(job: str, access: tool_router.Access, body: VoiceV2Request, be
     return d
 
 
-async def _v2_answer(job: str, access: tool_router.Access, body: VoiceV2Request, bearer: str = "") -> voice_v2.Decision:
-    body.given = voice_v2.without_window_buttons(body.given)  # title-bar buttons are never a target, on any path
+def _strategy_context(scope: TenantScope | None, body: VoiceV2Request) -> voice_v2.StrategyContext | None:
+    """The v1+strategy path's context: the person's reasoning model opened as /consult opens it, per call."""
+    if scope is None or getattr(get_app_settings(), "voice_v2_plan_path", "v1") != "v1+strategy":
+        return None
+    from cowork.services import quick_edit
+
+    return voice_v2.StrategyContext(scope=scope, opener=lambda: quick_edit.resolve_backend(scope), images=body.images)
+
+
+async def _v2_answer(job: str, access: tool_router.Access, body: VoiceV2Request, bearer: str = "",
+                     scope: TenantScope | None = None) -> voice_v2.Decision:
+    given, dropped = voice_v2.clean_given(body.given)
+    if dropped:  # one bad field never refuses the job: it's left out, and said so here
+        logger.info("voice v2 %s: left out of the state: %s", job, ", ".join(dropped)[:300],
+                    extra={"event": "voice_v2_state_cleaned", "job": job, "dropped": dropped[:20]})
+    body.given = voice_v2.without_window_buttons(given)  # title-bar buttons are never a target, on any path
     if access.target is None:
         # No decisions model: the rules' answers only.
         if job == "route" and body.groups is not None:
@@ -510,11 +576,13 @@ async def _v2_answer(job: str, access: tool_router.Access, body: VoiceV2Request,
         offline = voice_v2.offline(job, body.say, body.given, task=body.task, queue=body.queue, anchors=body.items)
         return offline or voice_v2.Decision(by="none", error=access.error or "no_model")
     if job == "turn":
-        return await voice_v2.decide_turn(access, body.say, body.given, task=body.task, groups=body.groups, items=body.items)
+        return await voice_v2.decide_turn(access, body.say, body.given, task=body.task, groups=body.groups, items=body.items,
+                                          bearer=bearer)
     if job == "resolve":
-        return await voice_v2.resolve(access, body.say, body.given)
+        return await voice_v2.resolve(access, body.say, body.given, bearer=bearer, items=body.items)
     if job == "plan":
-        return await voice_v2.plan(access, body.say, body.given, bearer=bearer)
+        return await voice_v2.plan(access, body.say, body.given, bearer=bearer, items=body.items,
+                                   strategy=_strategy_context(scope, body))
     if job == "queue":
         return await voice_v2.queue_op(access, body.say, body.queue)
     if job == "route":
@@ -524,6 +592,31 @@ async def _v2_answer(job: str, access: tool_router.Access, body: VoiceV2Request,
     if job == "anchor":
         return await voice_v2.resolve_anchor(access, body.say, body.items)
     return await voice_v2.bg_method(access, body.say, body.given)
+
+
+class VoiceAntonEpoch(BaseModel):
+    """The voice call's word to Anton's desktop tool (ENG-5836): the epoch it
+    is in now, and whether the person said stop (every Anton request, or one
+    group's: ``anton:<conversation id>``)."""
+
+    epoch: int | None = Field(default=None, ge=0)
+    stop: bool = False
+    group_id: str | None = Field(default=None, max_length=200)
+
+
+@router.post("/anton/epoch", dependencies=[Depends(require(AuthenticatedInOrgMode))])
+async def voice_anton_epoch(body: VoiceAntonEpoch, scope: TenantScope = Depends(get_tenant_scope)) -> dict:
+    """A voice stop or a new epoch reaches Anton's pending desktop requests
+    (``voice_desktop.stop``): each matching do, tell or show answers
+    ``stopped`` at once, and the bridge is told to drop them. No read before
+    it, so it answers in milliseconds: ``{ok, epoch, cancelled, ms}``. 404
+    with ``voice_anton_desktop_tool`` off or off the desktop."""
+    from cowork.services import computer, voice_desktop
+
+    if not voice_desktop.enabled() or not computer.on_desktop():
+        raise HTTPException(status_code=404, detail="Not Found")
+    done = voice_desktop.stop(voice_desktop.owner_of(scope), epoch=body.epoch, stop_all=body.stop, group=body.group_id)
+    return {"ok": True, **done}
 
 
 class VoiceConsultOutcome(BaseModel):

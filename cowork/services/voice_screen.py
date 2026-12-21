@@ -5,7 +5,7 @@ reads it, cheaply and with no picture (``ScreenContext``: the app, the
 window's title, the focused control, up to MAX_SUMMARY labels, the page's
 address), and what Anton is doing (``work``). The server reads the work
 itself where it can (``work_now``: the person's tasks with a turn running,
-else their latest, and its last words), and takes the client's word only
+with its latest progress event, else their latest, and its last words), and takes the client's word only
 when it can't. Both go in the operator's prompt as a short "Right now" block.
 
 For a question about the screen, the decisions model says whether the
@@ -507,12 +507,58 @@ async def _work_now(scope: Any, running_turns: RunningTurns | None) -> WorkConte
             .order_by(*_MESSAGE_ORDER_NEWEST_FIRST).limit(1)
         ).first()
         said = _line(_text_of(last.content), MAX_WORK_CHARS) if last is not None else ""
+        # A running task's step is its turn's latest progress event, what
+        # the chat shows it doing now; its last saved words only without one.
+        step = (latest_progress(str(conv.id)) or said) if busy else ""
         return WorkContext(
             task=conv.topic or "", status="running" if busy else "idle",
-            step=said if busy and said else None, result=said if not busy and said else None,
+            step=step or None, result=said if not busy and said else None,
         )
 
     return await run_db(read, scope=scope)
+
+
+#: How much of a running turn's record latest_progress reads, from its end.
+PROGRESS_TAIL_BYTES = 256 * 1024
+#: The progress events that say what Anton is doing: a step's announcement
+#: (tool_progress) and a tool's message to the person.
+_PROGRESS_ROLES = frozenset({"thought.tool_call.progress", "thought.tool_call.message"})
+
+
+def latest_progress(conversation_id: str) -> str:
+    """The running turn's latest progress line in *conversation_id* (the
+    stream's ``response.in_progress`` events the chat shows as steps), from
+    the end of this process's record of it; "" without one, or for a turn
+    another replica runs. Blocking file read: call it off the loop."""
+    import json
+
+    from cowork.streaming import registry
+
+    handle = registry.get(conversation_id)
+    path = getattr(getattr(handle, "buffer", None), "path", None)
+    if path is None:
+        return ""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - PROGRESS_TAIL_BYTES))
+            lines = f.read().split(b"\n")
+    except OSError:
+        return ""
+    if size > PROGRESS_TAIL_BYTES:
+        lines = lines[1:]  # the first is cut
+    for raw in reversed(lines):
+        if b"response.in_progress" not in raw:
+            continue
+        try:
+            sse = str((json.loads(raw).get("data") or {}).get("sse") or "")
+            data = json.loads(next(line[6:] for line in sse.splitlines() if line.startswith("data: ")))
+        except (ValueError, StopIteration, AttributeError):
+            continue
+        if isinstance(data, dict) and data.get("thought_role") in _PROGRESS_ROLES and str(data.get("content") or "").strip():
+            return _line(data["content"], MAX_WORK_CHARS)
+    return ""
 
 
 @dataclass

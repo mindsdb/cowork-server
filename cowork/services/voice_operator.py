@@ -85,7 +85,8 @@ OPERATOR_PROMPT = (
     "- Projects hold tasks. A task is a conversation with Anton.\n"
     "- Work (data, files, research, writing, connected apps, websites) goes to Anton with ask_anton, in the "
     "task on screen when it is about that task's work, and in a new task (task_id 'new') when they ask for a new "
-    "task or it is separate work, such as something unrelated while the task on screen is running. To see or act "
+    "task or it is separate work, such as something unrelated while the task on screen is running (then also "
+    "separate: true). To see or act "
     "on the browser, ask Anton in the task that uses it, and call show_browser so they can watch.\n"
     "- Before starting a new task, know what it is for. When they ask for a new task without saying what it "
     "should do (\"start a new task\", \"open a task for me\"), don't call ask_anton: ask in one short question "
@@ -173,6 +174,11 @@ TOOLS: list[dict[str, Any]] = [
         {
             "request": {"type": "string", "description": "The request, in the person's words, complete."},
             "task_id": {"type": "string", "description": "A task id from the snapshot, or 'new'."},
+            "separate": {
+                "type": "boolean",
+                "description": "With task_id 'new': true only when the person clearly means separate work (\"in a new "
+                "task\", or something unrelated to the call's task).",
+            },
             "project": {
                 "type": "string",
                 "description": "For a new task: the project to start it in, by the name the person sees. Leave "
