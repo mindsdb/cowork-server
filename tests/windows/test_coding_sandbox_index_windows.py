@@ -12,13 +12,14 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
-from cowork.coding.workspace import WorkspaceManager
+from cowork.coding.workspace import WorkspaceManager, _shared_scratch
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows sandbox accounts and access lists")
 
@@ -95,3 +96,31 @@ def test_a_repository_without_commits_starts_from_its_staged_files(manager: Work
     prepared = manager.prepare("no-commits", str(repo))
 
     assert (prepared.workspace_path / "README.md").read_text(encoding="utf-8") == "base\n"
+
+
+def staged_diff(manager: WorkspaceManager, repo: Path, folder: Path) -> subprocess.CompletedProcess[str]:
+    index = folder / "index"
+    shutil.copyfile(repo / ".git" / "index", index)
+    return manager.git.run(repo, "diff", "--cached", "--quiet", environment={"GIT_INDEX_FILE": str(index)}, check=False)
+
+
+def test_only_a_sandboxed_read_needs_its_index_outside_tempfile(
+    manager: WorkspaceManager, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The control for this file: without the first failure, the reads above
+    # did not run under the sandbox account and prove nothing.
+    repo = repository(manager.root.parent / "control")
+    with tempfile.TemporaryDirectory() as private:
+        refused = staged_diff(manager, repo, Path(private))
+        assert refused.returncode not in (0, 1), refused.stderr
+        with _shared_scratch(manager.scratch_root) as shared:
+            assert staged_diff(manager, repo, shared).returncode == 0
+
+        # With no filter configured, Git reads as the server's own account.
+        empty = manager.root.parent / "gitconfig"
+        empty.write_text("", encoding="utf-8")
+        monkeypatch.delenv("GIT_CONFIG_COUNT")
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty))
+        assert not manager.git._filter_settings(repo)[1]
+        assert staged_diff(manager, repo, Path(private)).returncode == 0
