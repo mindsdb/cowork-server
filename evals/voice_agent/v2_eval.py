@@ -668,7 +668,7 @@ async def _turn(mode: str, access: tool_router.Access, say: str, given: dict, *,
         if d.route == "command" and groups is None:
             first = (await voice_v2.resolve(access, say, given, timeout=timeout, bearer=bearer)).first
     planned = None
-    if d.route == "goal" and (given.get("stage") or {}).get("app"):
+    if d.route == "goal" and (given.get("stage") or {}).get("elements"):
         planned = await voice_v2.plan(access, say, given, timeout=timeout, bearer=bearer)
         first = planned.first
     return d, first, planned
