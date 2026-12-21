@@ -214,6 +214,17 @@ def forget_org_zdr_answers():
 
 
 @pytest.fixture(autouse=True)
+def forget_push_tasks():
+    """A push a test spawned is a task on that test's event loop. Left pending when the loop closes, it stays in the
+    dispatch set, and the next lifespan's shutdown drain would gather it on another loop and fail."""
+    from cowork.services.push import dispatch
+
+    dispatch._background_tasks.clear()
+    yield
+    dispatch._background_tasks.clear()
+
+
+@pytest.fixture(autouse=True)
 def close_coding_services():
     yield
     from tests.support.coding.service_fakes import close_services
