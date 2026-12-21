@@ -16,7 +16,7 @@ from cowork.preview_policy import connect_hosts, preview_policy, preview_policy_
 from tests.test_turn_brand import _producer_params
 
 # anton's own host check (anton.core.artifacts.preview_policy._HOST).
-_HOST = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+")
+_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]")
 _WIDER = {
     "version": 1,
     "static": {"script_hosts": ["cdn.jsdelivr.net"], "connect_hosts": ["cdn.jsdelivr.net", "tiles.example.test"]},
@@ -30,6 +30,7 @@ def test_the_policy_is_one_anton_accepts():
     for page in ("static", "live_app"):
         lists = policy[page]
         assert lists["script_hosts"], page
+        # anton fetches data files such as the world atlas from the first script host.
         assert lists["script_hosts"][0] in lists["connect_hosts"], page
         assert all(_HOST.fullmatch(host) for hosts in lists.values() for host in hosts), page
 

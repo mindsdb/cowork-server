@@ -11,8 +11,8 @@ logger = logging.getLogger(__name__)
 
 JSDELIVR = "cdn.jsdelivr.net"
 
-# anton's wire shape (anton.core.artifacts.preview_policy). A page kind's first
-# script host must also be a connect host: anton fetches data files from it.
+# anton's wire shape (anton.core.artifacts.preview_policy). Widening it also needs the
+# Cloudflare worker's CONNECT_SRC changed in the same release: on the web its CSP replaces ours.
 _PREVIEW_POLICY = {
     "version": 1,
     "static": {"script_hosts": [JSDELIVR], "connect_hosts": [JSDELIVR]},
