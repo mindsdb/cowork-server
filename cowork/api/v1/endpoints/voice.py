@@ -129,6 +129,9 @@ class VoiceOperateRequest(BaseModel):
     # sends ["open_app", "call_contact"]. Unknown names are ignored; none
     # (older clients, the web) means none.
     capabilities: list[str] = Field(default_factory=list, max_length=16)
+    # The turn's tier from /voice/v2/turn (ENG-5836, draft.12): act or think takes Anton's tools away for this round.
+    # Honored only on the desktop with voice v2 on (voice_tier); none (the web, older clients) changes nothing.
+    tier: Literal["act", "think", "agent"] | None = None
     # The running computer task, the client's compact TaskState (ENG-5770):
     # context for the operator's model. None when no task runs.
     task_state: dict | None = None
@@ -305,6 +308,7 @@ async def voice_operate(
             screen=_screen_round(scope, body),
             installed_apps=voice_apps.clean_installed(body.installed_apps),
             client_caps=body.client_caps,
+            **({"tier": tier} if (tier := voice_tier(body.tier)) else {}),
         )
     except voice_operator.OperatorError as exc:
         raise HTTPException(
@@ -314,6 +318,13 @@ async def voice_operate(
     response.headers.update(_round_headers(done.model, done.ms, done.route))
     return done.answer
 
+
+
+def voice_tier(tier: str | None) -> str | None:
+    """The operate round's tier: the client's, only on the desktop with voice v2 on; else None (web voice unchanged)."""
+    from cowork.services import computer
+
+    return tier if tier and get_app_settings().voice_v2_enabled and computer.on_desktop() else None
 
 
 class VoiceConsultRequest(BaseModel):
@@ -514,7 +525,7 @@ def _gathered_within_bounds(given: dict) -> dict:
 
 @router.post("/v2/{job}", dependencies=[Depends(require(AuthenticatedInOrgMode))])
 async def voice_v2_decide(
-    job: Literal["resolve", "plan", "queue", "route", "recall", "anchor", "form", "method", "answer", "next", "turn"],
+    job: Literal["resolve", "plan", "queue", "route", "recall", "anchor", "form", "method", "answer", "next", "turn", "think"],
     body: VoiceV2Request, request: Request, response: Response, scope: TenantScope = Depends(get_tenant_scope),
 ) -> dict:
     """v2's decision for *job* (``cowork.services.voice_v2``): ``{by, ms,
@@ -538,6 +549,15 @@ async def voice_v2_decide(
     elif job == "next":
         # The one "Next: X, or something else?" when a group finishes with a backlog waiting: no model.
         done = voice_v2.next_line(body.groups or {}, str(body.answer.get("finished") or ""), body.items)
+    elif job == "think":
+        # The think tier (draft.12): the person's LLM answers from the screen; one read first when nothing was read.
+        given, _dropped = voice_v2.clean_given(body.given)
+        try:
+            done = await voice_v2.think(body.say, voice_v2.without_window_buttons(given), bearer=mindshub_credential(request))
+        except Exception as exc:  # noqa: BLE001 -- never a 500: the client says it couldn't
+            done = _v2_failed(job, exc)
+        if not done.said:  # the answer is written in the call's language already; a reason is the server's line
+            done = await voice_v2.localize(done, body.given, mindshub_credential(request))
     elif job == "answer":
         # The question from the session's store events (items), on the operator's model.
         done = await voice_v2.answer_from_store(mindshub_credential(request), body.say, body.items)

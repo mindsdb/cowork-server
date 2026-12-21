@@ -916,8 +916,10 @@ async def test_route_and_the_single_action_are_one_call(jev):
                    "action__press__target": _choice("e6")}
     d = await voice_v2.decide_turn(ACCESS, "I'm done, send it off", FORM)
     assert len(jev.calls) == 1 and d.calls == 1
-    assert {q.split("__")[0] for q in jev.calls[0]} == {"intent", "action", "one_step"}
+    # The tier rides in the same call (draft.12) when the words don't settle it; a command acts.
+    assert {q.split("__")[0] for q in jev.calls[0]} == {"intent", "action", "one_step", "tier"}
     assert d.route == "command" and d.actions[0]["kind"] == "element.press" and d.actions[0]["target"]["element_id"] == 6
+    assert d.tier == "act"
 
 
 async def test_a_question_ignores_the_action_and_with_groups_the_group_op_decides(jev):
@@ -1808,3 +1810,113 @@ def test_internal_reasons_are_plain_sentences():
     assert voice_v2.plain_reason("no step fits") == "I couldn't find a way to do that here"
     assert voice_v2.plain_reason("") == "I couldn't find a way to do that here"
     assert voice_v2.plain_reason("server_error") == "server_error"  # a code the client words itself
+
+
+# ── tiers (draft.12): Jev decides, the person's LLM thinks and writes, Anton is the full agent ──
+
+TIER_ROWS = [json.loads(line) for line in (V2 / "tier_routing.jsonl").read_text().splitlines() if line.strip()]
+
+
+def test_the_tier_rows_cover_the_owners_cases():
+    wants = [r["want"] for r in TIER_ROWS]
+    assert len(TIER_ROWS) >= 20 and {"act", "think", "agent"} <= set(wants)
+    says = " | ".join(r["say"].lower() for r in TIER_ROWS)
+    assert "inbox" in says and "widget" in says and "plot it" in says and "hubspot" in says
+
+
+@pytest.mark.parametrize("row", TIER_ROWS, ids=lambda r: r["id"])
+def test_the_rules_settle_each_tier_row(row):
+    assert voice_v2.tier_rule(row["say"], row["given"], row["route"]) == row["want"]
+    assert voice_v2.tier_of(row["say"], row["given"], row["route"], picked="agent" if row["want"] == "think" else "") == row["want"]
+
+
+async def test_the_tier_rides_in_the_turns_one_call_and_a_screen_question_is_never_the_agents(jev):
+    jev.answers = {"intent____tool": _choice("question"), "tier____tool": _choice("agent")}
+    d = await voice_v2.decide_turn(ACCESS, "how much is the total", FORM)
+    assert len(jev.calls) == 1 and "tier" in {q.split("__")[0] for q in jev.calls[0]}
+    assert d.tier == "agent" and d.as_response()["tier"] == "agent"  # nothing on screen named: the model's pick
+    d = await voice_v2.decide_turn(ACCESS, "what does this page say", FORM)
+    assert d.tier == "think"  # the rules: a question about the screen thinks, whatever the model says
+    jev.answers = {"intent____tool": _choice("small_talk")}
+    d = await voice_v2.decide_turn(ACCESS, "thanks a lot", FORM)
+    assert not d.tier and "tier" not in d.as_response()
+
+
+def test_offline_turns_carry_the_tier_too():
+    assert voice_v2.offline_turn("make a widget of these numbers", FORM).tier == "agent"
+    assert voice_v2.offline_turn("scroll down", FORM).tier == "act"
+
+
+async def test_think_reads_once_then_answers_from_the_screen(monkeypatch):
+    seen = {}
+
+    async def judge(bearer, question, texts, images, **k):
+        seen.update(question=question, texts=texts, images=images, language=k.get("language"))
+        return {"answers": True, "answer": "The total is 40 dollars.", "next": "none"}, 900, ""
+
+    monkeypatch.setattr(voice_v2, "judge_pages", judge)
+    g = {"stage": {"app": "Preview", "window": "invoice.pdf", "elements": []}, "language": "en-US"}
+    d = await voice_v2.think("what is the total on this invoice", g, bearer="b")
+    assert [a["kind"] for a in d.actions] == ["read.window"] and not d.said
+    g["attempts"] = [{"action": {"kind": "read.window"}, "status": "done", "text": "Invoice 12  Total $40"}]
+    d = await voice_v2.think("what is the total on this invoice", g, bearer="b")
+    assert d.said == "The total is 40 dollars." and not d.actions and seen["texts"] == ["Invoice 12  Total $40"]
+    assert d.as_response()["said"] == d.said
+
+
+async def test_think_never_reads_twice_and_a_failure_escalates_plainly(monkeypatch):
+    g = {"stage": {"app": "Preview", "window": "invoice.pdf", "elements": []},
+         "attempts": [{"action": {"kind": "read.window"}, "status": "done", "text": ""}]}
+    d = await voice_v2.think("what is the total on this invoice", g, bearer="b")
+    assert d.first["kind"] == "escalate" and d.first["args"]["reason"] == "I couldn't read the screen"
+
+    async def fails(*a, **k):
+        return None, 0, "TimeoutError"
+
+    monkeypatch.setattr(voice_v2, "judge_pages", fails)
+    g["attempts"][0]["text"] = "Invoice 12  Total $40"
+    d = await voice_v2.think("what is the total on this invoice", g, bearer="b")
+    assert d.first["kind"] == "escalate" and " " in d.first["args"]["reason"]
+
+
+async def test_the_think_job_answers_on_the_endpoint(route_env, monkeypatch):
+    async def judge(*a, **k):
+        return {"answers": True, "answer": "It says the build passed.", "next": "none"}, 700, ""
+
+    monkeypatch.setattr(voice_v2, "judge_pages", judge)
+    given = {"stage": {"app": "Terminal", "window": "zsh", "elements": []},
+             "attempts": [{"action": {"kind": "read.window"}, "status": "done", "text": "Build passed"}]}
+    got = await _post("think", {"say": "what does this say", "given": given})
+    assert got.status_code == 200 and got.json()["said"] == "It says the build passed."
+
+
+def test_act_and_think_take_antons_tools_away_and_the_web_is_unchanged():
+    from cowork.services import voice_operator as vo
+
+    caps = ["open_app", "call_contact", "look_at_screen", "operate_computer"]
+    names = lambda tools: [t["function"]["name"] for t in tools]  # noqa: E731
+    for tier in ("act", "think"):
+        assert not set(names(vo.offered_tools(caps, vo.hidden_for(tier)))) & vo.ANTON_TOOLS
+    for tier in (None, "", "agent"):
+        assert vo.hidden_for(tier) == frozenset()
+        assert vo.offered_tools(None, vo.hidden_for(tier)) == vo.offered_tools(None)
+    # The web's tools, as staging offers them (checked byte for byte against staging's request body).
+    assert names(vo.offered_tools(None)) == [
+        "ask_anton", "queue_for_anton", "create_project", "move_task", "open_task", "search_tasks", "open_project",
+        "task_steps", "stop_task", "show_browser", "browser_done", "cancel_step", "answer_question", "change_artifact",
+        "set_widget_state", "submit_widget", "hang_up"]
+    msgs = [vo.OperatorMessage(role="user", content="what's new in my inbox")]
+    assert vo.request_body(msgs, "", "UTC", None) == vo.request_body(msgs, "", "UTC", None, hidden=vo.hidden_for("agent"))
+
+
+def test_the_operate_tier_counts_only_on_the_desktop_with_v2_on(monkeypatch):
+    from cowork.api.v1.endpoints import voice as voice_ep
+    from cowork.services import computer
+
+    monkeypatch.setattr(computer, "on_desktop", lambda: False)
+    assert voice_ep.voice_tier("think") is None  # web voice: unchanged
+    monkeypatch.setattr(computer, "on_desktop", lambda: True)
+    monkeypatch.setattr(voice_ep, "get_app_settings", lambda: SimpleNamespace(voice_v2_enabled=False))
+    assert voice_ep.voice_tier("think") is None
+    monkeypatch.setattr(voice_ep, "get_app_settings", lambda: SimpleNamespace(voice_v2_enabled=True))
+    assert voice_ep.voice_tier("think") == "think" and voice_ep.voice_tier(None) is None

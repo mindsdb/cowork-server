@@ -67,6 +67,9 @@ class Decision:
     form: str = ""
     method: str = ""
     said: str = ""
+    #: Turn answers (draft.12): who handles the request: act (the computer), think (the person's LLM on the screen),
+    #: agent (Anton). Set for a command, goal or question only.
+    tier: str = ""
     group: dict = field(default_factory=dict)
     replan: dict = field(default_factory=dict)
     #: Turn and plan answers: whether what follows takes long (the planning model, a replan, consult, the bg lane, an
@@ -112,7 +115,7 @@ class Decision:
             out["slow"], out["expected_ms"] = self.slow, self.expected_ms
             if self.slow_kind:
                 out["slow_kind"] = self.slow_kind
-        for key in ("op", "route", "picked", "form", "method", "said", "group", "p", "error"):
+        for key in ("op", "route", "tier", "picked", "form", "method", "said", "group", "p", "error"):
             value = getattr(self, key)
             if value not in ("", None, [], {}):
                 out[key] = value
@@ -2061,6 +2064,11 @@ async def decide_turn(access: tool_router.Access, say: str, given: dict, *, task
             state.update(intent_state)
         elif "group" not in asks:
             state.update(_group_ask(say, groups)[2])
+    if route_now != "command" and not tier_rule(say, given, route_now or "goal") and route_now not in (
+            "stop", "small_talk", "amend", "teach"):
+        # Who handles it, in the same decisions call (draft.12), when the words don't settle it.
+        asks["tier"], tier_state = _tier_ask(say, given)
+        state.update({k: v for k, v in tier_state.items() if k not in state})
     if route_now in (None, "command") and acted is None and (given.get("stage") or {}).get("elements"):
         try:
             tools = build_tools(given, say=say)
@@ -2106,6 +2114,7 @@ async def decide_turn(access: tool_router.Access, say: str, given: dict, *, task
             writing = None
     if writing is not None:
         writing.cancel()
+    out.tier = tier_of(say, given, out.route, _call(got["tier"])[0] if "tier" in got else "")
     one_step = (raw.get("one_step") or {}).get("noul")
     several = isinstance(one_step, (int, float)) and not isinstance(one_step, bool) and one_step < 0.5
     out.ms = int((time.monotonic() - started) * 1000)
@@ -2114,6 +2123,90 @@ async def decide_turn(access: tool_router.Access, say: str, given: dict, *, task
     if out.route == "goal":
         return expect(out, "reasoner" if several else "compose" if composes(say) else "model")
     return expect(out, "rule")
+
+
+# ── tier: who handles a request (Jev decides; the person's LLM thinks and writes; Anton is the full agent) ──
+
+TIERS = {
+    "act": "Do something on the computer's screen now: go to a place, open, click, type, scroll, switch apps; or go "
+           "somewhere first and then read it.",
+    "think": "Answer from what is on the screen now: a question about it, a summary, an explanation, what it says or "
+             "means, what to look at. Nothing to build, no other source.",
+    "agent": "Work for the full agent: the person's connected apps and accounts (email inbox, calendar, CRM, drive, "
+             "tickets), the web, files on disk, code, data analysis, making a widget, chart, plot, dashboard, document "
+             "or artifact, or long or background work.",
+}
+#: Making something to look at or keep: always the agent (a widget, a chart, "plot it").
+_BUILDS = re.compile(r"(?i)\b(?:make|create|build|generate|draw|design|put together|set up|turn (?:this|it|that) into)\b"
+                     r"[\w ,'-]{0,40}?\b(?:widgets?|charts?|graphs?|plots?|dashboards?|artifacts?|apps?|spreadsheets?|"
+                     r"documents?|docs?|reports?|slides?|decks?|tables?|visuali[sz]ations?|diagrams?)\b"
+                     r"|\b(?:plot|chart|graph|visuali[sz]e|tabulate)\b (?:it|this|that|them|these|those|the\b)"
+                     r"|\b(?:widget|dashboard|artifact)\b")
+#: The person's accounts, the web, files, code, or work that runs on: the agent.
+_AGENT_SOURCES = re.compile(r"(?i)\b(?:my (?:inbox|email|emails|mail|calendar|meetings|drive|files|documents|tickets|"
+                            r"deals|leads|contacts|repos?|notion|jira|linear|hubspot|salesforce|github|gmail|outlook)|"
+                            r"inbox|unread emails?|search (?:the )?(?:web|internet|online)|look (?:it )?up online|google it|"
+                            r"on the web|research|browse|download|write (?:a |some )?(?:code|script|function)|run (?:a |the )?"
+                            r"(?:script|code|query|analysis)|analy[sz]e (?:the |this |my )?data|in the background|"
+                            r"every (?:day|morning|week|hour)|remind me|later today|tomorrow|when i'?m (?:done|back)|"
+                            r"send (?:an? )?(?:email|invite)|schedule (?:a )?(?:meeting|call)|"
+                            r"(?:in|from) (?:my )?(?:hubspot|salesforce|jira|linear|notion|github|gmail|google drive|"
+                            r"outlook|zendesk|intercom|stripe|asana|monday))\b")
+#: About what's in front of the person: "this", "here", "on (my) screen", "this page/email/chart".
+_ON_SCREEN = re.compile(r"(?i)\b(?:this|these|here|on (?:my |the )?screen|in front of me|on this page|in this window|"
+                        r"what i'?m (?:looking at|seeing)|the (?:page|window|screen) )\b")
+#: Asking for an answer, a summary or an explanation (not a step).
+_ASKS_ANSWER = re.compile(r"(?i)^(?:(?:hey|ok|okay|so|and|can you|could you|please|now)[ ,]+)*(?:what|which|who|why|how|"
+                          r"when|where|is|are|does|do|did|should|summari[sz]e|explain|tell me|read (?:me|it|this)|"
+                          r"give me (?:a |the )?(?:summary|gist|tl;?dr)|translate|describe|any|anything)\b")
+#: A step on the screen.
+_ACTS = re.compile(r"(?i)^(?:(?:hey|ok|okay|so|and|can you|could you|please|now|then)[ ,]+)*(?:go to|go back|open|close|click|"
+                   r"press|tap|select|choose|pick|type|scroll|switch|jump|navigate|take me|bring up|show me|minimi[sz]e|"
+                   r"maximi[sz]e|move|drag|fill|copy|paste|save|find|search (?:for|slack|in)|zoom|play|pause|mute|"
+                   r"focus|check)\b")
+
+
+def tier_rule(say: str, given: dict, route: str) -> str:
+    """The tier the words settle, or "": a command acts; making something (a widget, a chart, "plot it") is the
+    agent's; a question about the screen is thought (never the agent's); the person's accounts, the web, files, code
+    or background work are the agent's; a step on the screen acts."""
+    words = _clean(_CORRECTION_LEAD.sub("", _norm(say)))[:MAX_SAY]
+    if route == "command":
+        return "act"
+    if _BUILDS.search(words):
+        return "agent"
+    screen = bool(_ON_SCREEN.search(words))
+    if screen and _ASKS_ANSWER.match(words) and not _ACTS.match(words):
+        return "think"
+    if _AGENT_SOURCES.search(words):
+        return "agent"
+    if _ACTS.match(words):
+        return "act"
+    if screen and route == "question":
+        return "think"
+    return ""
+
+
+def _tier_ask(say: str, given: dict) -> tuple[tool_router.Ask, dict]:
+    stage = given.get("stage") or {}
+    tools = [_tool(name, about) for name, about in TIERS.items()]
+    state = {"words": say, "app in front": str(stage.get("app") or ""), "window": str(stage.get("window") or "")[:120]}
+    return tool_router.Ask(tools, instructions="A person is talking to the voice assistant on their computer. Who should "
+                                               "handle this request?", none="Can't tell.", threshold=0.0), state
+
+
+def tier_of(say: str, given: dict, route: str, picked: str = "") -> str:
+    """The turn's tier: the rules', else the decisions model's pick, else by route (a goal acts, a question thinks).
+    A question about the screen is never the agent's."""
+    if route not in ("command", "goal", "question"):
+        return ""
+    fixed = tier_rule(say, given, route)
+    if fixed:
+        return fixed
+    tier = picked if picked in TIERS else ("think" if route == "question" else "act")
+    if tier == "agent" and _ON_SCREEN.search(_norm(say)) and route == "question":
+        return "think"
+    return tier
 
 
 #: The route a group op means: a status is a question; joining, changing, dropping or reordering one is an amend.
@@ -2542,6 +2635,7 @@ def offline_turn(say: str, given: dict, *, task: dict | None = None, groups: dic
             "decision": "independent" if groups.get("active") else "new"}
     if out.route == "command" and (acted := resolve_rules(say, given)) is not None:
         out.actions = acted.actions
+    out.tier = tier_of(say, given, out.route)
     out.ms = int((time.monotonic() - started) * 1000)
     return expect(out, "rule")
 
@@ -4127,6 +4221,29 @@ async def judge_pages(bearer: str, question: str, texts: list[str], images: list
     logger.info("voice v2: judged %d pages and %d images in %d ms", len(texts), len(images), ms,
                 extra={"event": "voice_v2_gather", "ms": ms, "pages": len(texts), "images": len(images), "error": error})
     return (got if got and got["answer"] else None), ms, error
+
+
+async def think(say: str, given: dict, *, bearer: str) -> Decision:
+    """The think tier (draft.12): the person's LLM answers *say* from the screen in one call. Nothing read yet: one
+    read.window first; read once and the answer comes from it (and any screenshot sent), never a second read. A
+    failure is one escalate naming what was asked."""
+    started = time.monotonic()
+    texts, images, _cut = _pages(given)
+    reads = [a for a in given.get("attempts") or [] if (a.get("action") or {}).get("kind") in TEXT_READS]
+    if not texts and not images:
+        if not reads and bearer:
+            return _planned([_act("read.window")], Decision(by="rule", p=1.0), started)
+        return _planned([_escalate("I couldn't read the screen", goal_target(say, given) or "it")],
+                        Decision(by="rule", p=1.0, error="nothing_read" if bearer else "no_credential"), started)
+    judged, ms, error = await judge_pages(bearer, say, texts, images, language=language_of(given),
+                                          where=str((given.get("stage") or {}).get("window") or ""))
+    if judged is None:
+        return _planned([_escalate("I couldn't answer that from the screen", goal_target(say, given) or "it")],
+                        Decision(by="model", error=error or "judge_failed"), started)
+    out = Decision(by="model", model=get_app_settings().voice_operator_model, p=1.0, composed_ms=ms,
+                   said=judged["answer"], error=error)
+    out.ms = int((time.monotonic() - started) * 1000)
+    return out
 
 
 def _since_last_read(given: dict) -> list[dict]:
