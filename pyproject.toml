@@ -199,6 +199,8 @@ dependencies = [
     "sqlmodel>=0.0.38",
     "tzlocal>=5.0",
     "uvicorn>=0.47.0",
+    # uvicorn's WebSocket implementation; without it an upgrade is answered as plain HTTP.
+    "websockets>=15.0",
     # Document libraries, for export and for agent code cells. Pins are exact
     # so that a new upstream release can't change what export or an agent
     # cell does without review. They match the reviewed runtime export,

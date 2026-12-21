@@ -28,6 +28,7 @@ from cowork.common.settings.app_settings import (
     get_export_pdf_settings,
 )
 from cowork.dev_setup import run_dev_setup
+from cowork.realtime.limits import uvicorn_ws_options
 
 # Long enough for in-flight requests to finish, short enough that a supervisor
 # never has to escalate to SIGKILL.
@@ -163,6 +164,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         workers=1,
         log_config=str(Path(__file__).with_name("logging.json")),
         timeout_graceful_shutdown=SHUTDOWN_GRACE_SECONDS,
+        **uvicorn_ws_options(),
     )
     server = uvicorn.Server(config)
     stdin_closed = threading.Event()
