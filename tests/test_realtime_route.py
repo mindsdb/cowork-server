@@ -1,7 +1,11 @@
 """The realtime WebSocket through create_app(), as a tab uses it."""
 from __future__ import annotations
 
+import asyncio
 import logging
+import threading
+import time
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -11,6 +15,8 @@ from cowork import app_secret
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.realtime import hub as hub_mod
 from cowork.realtime import tickets
+from cowork.realtime.session import serve_connection
+from cowork.realtime.tickets import TicketClaims
 from cowork.server import create_app
 
 ORIGIN = {"origin": "http://testserver"}
@@ -223,3 +229,133 @@ def test_the_realtime_log_fields_survive_the_formatter():
     from cowork.common.structured_logging import EVENT_FIELDS
 
     assert {"event", "reason", "connection_id", "close_code", "ticket_digest", "duration_ms", "count", "origin", "host"} <= EVENT_FIELDS
+
+
+def _closed_records(caplog) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if getattr(r, "event", None) == "ws_closed"]
+
+
+def _failed_records(caplog) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if getattr(r, "event", None) == "ws_handler_failed"]
+
+
+def test_a_ping_then_a_close_ends_normally(client, caplog):
+    caplog.set_level(logging.INFO)
+    with client.websocket_connect(f"/api/v1/ws?ticket={_ticket(client)}", headers=ORIGIN) as ws:
+        ws.receive_json()
+        ws.send_text('{"type": "ping"}')
+    assert [(r.levelno, r.close_code) for r in _closed_records(caplog)] == [(logging.INFO, 1000)]
+
+
+def test_a_close_before_reading_hello_ends_normally(client, caplog):
+    caplog.set_level(logging.INFO)
+    with client.websocket_connect(f"/api/v1/ws?ticket={_ticket(client)}", headers=ORIGIN):
+        pass
+    assert [(r.levelno, r.close_code) for r in _closed_records(caplog)] == [(logging.INFO, 1000)]
+    assert len(hub_mod.get_connection_hub()) == 0
+
+
+def test_a_handler_error_closes_with_1011(client, caplog):
+    async def handler(connection, frame):
+        raise ValueError("boom")
+
+    hub_mod.get_connection_hub().set_message_handler(handler)
+    with client.websocket_connect(f"/api/v1/ws?ticket={_ticket(client)}", headers=ORIGIN) as ws:
+        ws.receive_json()
+        ws.send_text("x")
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_json()
+    assert closed.value.code == 1011
+    assert [r.levelno for r in _failed_records(caplog)] == [logging.ERROR]
+    assert [(r.levelno, r.close_code) for r in _closed_records(caplog)] == [(logging.WARNING, 1011)]
+
+
+def test_a_handler_send_after_the_lease_is_not_a_handler_error(client, caplog, monkeypatch):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr("cowork.realtime.session._lease_seconds", lambda settings: 0.05)
+    sent_late = threading.Event()
+
+    async def handler(connection, frame):
+        await asyncio.sleep(0.3)
+        try:
+            await connection.send_text("late")
+        finally:
+            sent_late.set()
+
+    hub_mod.get_connection_hub().set_message_handler(handler)
+    with client.websocket_connect(f"/api/v1/ws?ticket={_ticket(client)}", headers=ORIGIN) as ws:
+        ws.receive_json()
+        ws.send_text("x")
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_json()
+        assert closed.value.code == 4401
+        assert sent_late.wait(5)
+    assert _failed_records(caplog) == []
+    assert [(r.levelno, r.close_code) for r in _closed_records(caplog)] == [(logging.INFO, 4401)]
+
+
+class _ClosingPeerSocket:
+    """Starlette's WebSocket under uvicorn once the peer's Close has arrived:
+    the disconnect with the peer's code is queued, and every send from
+    ``fail_from`` on raises WebSocketDisconnect(1006). TestClient never fails
+    a send, so these cases need this stand-in."""
+
+    def __init__(self, *incoming: dict, fail_from: int) -> None:
+        self.headers = {"origin": "http://testserver"}
+        self.state = SimpleNamespace()
+        self.sent: list[str | bytes] = []
+        self._incoming = list(incoming)
+        self._fail_from = fail_from
+
+    async def receive(self) -> dict:
+        return self._incoming.pop(0)
+
+    async def send_text(self, data: str) -> None:
+        if len(self.sent) >= self._fail_from:
+            raise WebSocketDisconnect(1006)
+        self.sent.append(data)
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        raise RuntimeError('Cannot call "send" once a close message has been sent.')
+
+
+def _claims() -> TicketClaims:
+    return TicketClaims(principal=None, issued_at=time.time())
+
+
+async def test_a_pong_to_a_closed_peer_ends_with_the_peer_code(caplog):
+    caplog.set_level(logging.INFO)
+    socket = _ClosingPeerSocket(
+        {"type": "websocket.receive", "text": '{"type": "ping"}'},
+        {"type": "websocket.receive", "text": '{"type": "ping"}'},
+        {"type": "websocket.disconnect", "code": 1000},
+        fail_from=1,
+    )
+    await serve_connection(socket, _claims())
+    assert [(r.levelno, r.close_code, r.count) for r in _closed_records(caplog)] == [(logging.INFO, 1000, 1)]
+    assert len(hub_mod.get_connection_hub()) == 0
+
+
+async def test_a_hello_to_a_closed_peer_ends_with_the_peer_code(caplog):
+    caplog.set_level(logging.INFO)
+    socket = _ClosingPeerSocket({"type": "websocket.disconnect", "code": 1001}, fail_from=0)
+    await serve_connection(socket, _claims())
+    assert [(r.levelno, r.close_code) for r in _closed_records(caplog)] == [(logging.INFO, 1001)]
+    assert not [r for r in caplog.records if getattr(r, "event", None) == "ws_opened"]
+
+
+async def test_a_handler_send_to_a_closed_peer_is_not_a_handler_error(caplog):
+    caplog.set_level(logging.INFO)
+
+    async def handler(connection, frame):
+        await connection.send_text("reply")
+
+    hub_mod.get_connection_hub().set_message_handler(handler)
+    socket = _ClosingPeerSocket(
+        {"type": "websocket.receive", "text": "x"},
+        {"type": "websocket.disconnect", "code": 1000},
+        fail_from=1,
+    )
+    await serve_connection(socket, _claims())
+    assert _failed_records(caplog) == []
+    assert [(r.levelno, r.close_code) for r in _closed_records(caplog)] == [(logging.INFO, 1000)]
