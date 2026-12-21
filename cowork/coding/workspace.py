@@ -812,11 +812,12 @@ class WorkspaceManager:
         statuses: dict[str, str] = {}
         if base:
             raw = self.git.run(
-                root, "status", "--porcelain=v2", "--branch", "--no-ahead-behind",
+                root, "status", "--porcelain=v2", "--find-renames", "--branch", "--no-ahead-behind",
                 "-z", "--untracked-files=all", environment={"GIT_OPTIONAL_LOCKS": "0"},
             ).stdout
             digest.update(base.encode())
             digest.update(raw.encode())
+            rename_sources: list[str] = []
             records = iter(raw.split("\0"))
             for record in records:
                 if not record or record.startswith("# "):
@@ -831,12 +832,15 @@ class WorkspaceManager:
                     status, name = parts[1].replace(".", " "), parts[-1]
                     if record[0] == "2":
                         source = self._validated_git_path(next(records, ""))
-                        if "R" in status and renames is not None:
-                            renames[self._validated_git_path(name)] = source
+                        if "R" in status:
+                            # Git omits an ignored replacement at the old path.
+                            rename_sources.append(source)
+                            if renames is not None:
+                                renames[self._validated_git_path(name)] = source
                 path = self._validated_git_path(name)
                 # A staged deletion and an untracked replacement have separate records.
                 statuses[path] = "D?" if status == "??" and statuses.get(path) == "D " else status
-            paths = list(statuses)
+            paths = [*statuses, *rename_sources]
         else:
             paths = sorted(self.local_copies._manifest(root))
         for path in paths:
@@ -978,10 +982,25 @@ class WorkspaceManager:
             else:
                 self.check_review(root, base_revision, expected_version)
                 statuses = self._review_statuses(root, renames)
+            # A literal Git pathspec still selects an entire directory. This
+            # also covers a former directory replaced by a single working file.
+            target = root / path
+            if (target.is_dir() and not target.is_symlink()) or any(p.startswith(path + "/") for p in statuses):
+                raise WorkspaceError("Review files individually when a directory replaces a file or vice versa")
             paths = [pathspec]
             if path in renames:
                 original = renames[path]
-                if original in statuses:
+                # Check even on a freshly opened review or an unversioned
+                # request. lstat also sees dangling links and fails closed.
+                try:
+                    (root / original).lstat()
+                except FileNotFoundError:
+                    occupied = False
+                except OSError as exc:
+                    raise WorkspaceError("Cannot verify the original rename path") from exc
+                else:
+                    occupied = True
+                if occupied or original in statuses:
                     raise WorkspaceError("The original rename path has new changes. Review both paths in Git.")
                 paths.append(f":(literal){original}")
             if action == "stage":
@@ -995,14 +1014,11 @@ class WorkspaceManager:
             if action == "discard":
                 status = statuses.get(path)
                 if status == "??":
-                    target = root / Path(*PurePosixPath(path).parts)
                     parent = target.parent.resolve()
                     try:
                         parent.relative_to(root.resolve())
                     except ValueError as exc:
                         raise WorkspaceError("The selected file is outside this task workspace") from exc
-                    if target.is_dir() and not target.is_symlink():
-                        raise WorkspaceError("Discard files individually")
                     target.unlink(missing_ok=True)
                     return
                 self.git.run(root, "restore", "--source=HEAD", "--staged", "--worktree", "--", *paths)
@@ -1964,7 +1980,11 @@ class WorkspaceManager:
         return [path for _, path in self._status_entries(root)]
 
     def _status_entries(self, root: Path, renames: dict[str, str] | None = None) -> list[tuple[str, str]]:
-        raw = self.git.run(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", environment={"GIT_OPTIONAL_LOCKS": "0"}).stdout
+        flags = ("--find-renames",) if renames is not None else ()
+        raw = self.git.run(
+            root, "status", "--porcelain=v1", *flags, "-z", "--untracked-files=all",
+            environment={"GIT_OPTIONAL_LOCKS": "0"},
+        ).stdout
         parts = raw.split("\0")
         entries: list[tuple[str, str]] = []
         index = 0

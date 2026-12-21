@@ -69,3 +69,65 @@ def test_review_detects_an_edit_beyond_the_preview(tmp_path: Path, monkeypatch: 
     (repo / "z.txt").write_text("new content")
     with pytest.raises(WorkspaceError, match="changed since review"):
         manager.check_review(repo, base, row.review_version)
+
+
+@pytest.mark.parametrize("versioned", [True, False])
+def test_review_protects_ignored_replacement_at_rename_source(tmp_path: Path, versioned: bool) -> None:
+    repo = repository(tmp_path)
+    manager = WorkspaceManager(tmp_path / "coding")
+    base = manager.git.run(repo, "rev-parse", "HEAD").stdout.strip()
+    (repo / ".git" / "info" / "exclude").write_text("README.md\n")
+    git(repo, "mv", "README.md", "notes.md")
+    row, = manager.diff(str(repo), base)
+    source = repo / "README.md"
+    source.write_text("external edit\n")
+    index = manager.git.run(repo, "write-tree").stdout
+    with pytest.raises(WorkspaceError, match="changed since review|original rename path"):
+        manager.review_file_action(
+            str(repo), row.path, "discard", base_revision=base,
+            expected_version=row.review_version if versioned else None,
+        )
+    latest, = manager.diff(str(repo), base)
+    assert latest.review_version != row.review_version
+    with pytest.raises(WorkspaceError, match="original rename path"):
+        manager.review_file_action(str(repo), row.path, "discard", base_revision=base, expected_version=latest.review_version)
+    assert source.read_text() == "external edit\n"
+    assert (repo / "notes.md").read_text() == "base\n"
+    assert manager.git.run(repo, "write-tree").stdout == index
+
+
+@pytest.mark.parametrize("action", ["stage", "unstage", "discard"])
+def test_review_refuses_recursive_directory_actions(tmp_path: Path, action: str) -> None:
+    repo = repository(tmp_path)
+    manager = WorkspaceManager(tmp_path / "coding")
+    base = manager.git.run(repo, "rev-parse", "HEAD").stdout.strip()
+    folder = repo / "README.md"
+    folder.unlink()
+    folder.mkdir()
+    for child in ("a", "b"):
+        (folder / child).write_text(child)
+    if action == "unstage":
+        git(repo, "add", ".")
+    row = next(item for item in manager.diff(str(repo), base) if item.path == folder.name)
+    index = manager.git.run(repo, "write-tree").stdout
+    with pytest.raises(WorkspaceError, match="directory"):
+        manager.review_file_action(str(repo), row.path, action, base_revision=base, expected_version=row.review_version)
+    assert manager.git.run(repo, "write-tree").stdout == index
+    assert [(folder / child).read_text() for child in ("a", "b")] == ["a", "b"]
+
+
+@pytest.mark.parametrize("versioned", [True, False])
+def test_review_rename_ignores_disabled_status_renames(tmp_path: Path, versioned: bool) -> None:
+    repo = repository(tmp_path)
+    manager = WorkspaceManager(tmp_path / "coding")
+    base = manager.git.run(repo, "rev-parse", "HEAD").stdout.strip()
+    git(repo, "config", "status.renames", "false")
+    git(repo, "mv", "README.md", "notes.md")
+    row, = manager.diff(str(repo), base)
+    assert row.path == "notes.md" and row.staged
+    manager.review_file_action(
+        str(repo), row.path, "unstage", base_revision=base,
+        expected_version=row.review_version if versioned else None,
+    )
+    assert not manager.git.run(repo, "diff", "--cached", "--name-only").stdout
+    assert (repo / "notes.md").read_text() == "base\n"
