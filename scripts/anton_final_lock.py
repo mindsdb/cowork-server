@@ -1,17 +1,18 @@
-"""Name the final anton-agent staging should lock, and check the release PR locks it.
+"""Name the anton-agent staging should lock, and check the release PR locks anton's final.
 
-Staging may lock an anton release candidate to test new agent code. A
-production release may not: desktop installs exactly the anton the lock names.
+Staging runs anton's newest release candidate to test the agent code that
+ships next. A production release may not: desktop installs exactly the anton
+the lock names.
 
-With no argument this prints the final `.github/workflows/anton-final-lock.yml`
-relocks staging to, or nothing. Outside the release freeze that is the newest
-final that sorts above a locked candidate. While staging is frozen it is PyPI's
+With no argument this prints the version `.github/workflows/anton-final-lock.yml`
+relocks staging to, or nothing. Outside the release freeze that is PyPI's
+newest candidate when it sorts above the lock; never a final, so a mid-week
+anton hotfix final doesn't move staging. While staging is frozen it is PyPI's
 newest final whenever the locked version was uploaded before it, so an older
 final, or a candidate that sorts above the final but came before it, is
 replaced too. A candidate cut after the final stays: it ships only under an
-allowance. A newer final does
-not prove it carries the candidate's code; the relock PR's CI is that check,
-and a person merges it.
+allowance. A newer final does not prove it carries the candidate's code; the
+relock PR's CI is that check, and a person merges it.
 
 With `--check-release` it fails unless the lock names PyPI's newest final. A
 candidate that `[tool.cowork.release.allow-prerelease]` names passes only while
@@ -20,6 +21,7 @@ on the staging -> main release PR.
 """
 
 from datetime import datetime
+import http.client
 import json
 import os
 from pathlib import Path
@@ -72,19 +74,29 @@ def locked_version(export: str) -> str:
     raise ValueError(f"{PACKAGE} is not pinned in {CONTRACT.name}")
 
 
-def replacement(locked: str, releases: dict[str, list[dict]]) -> str | None:
-    """The newest installable final newer than `locked`, if `locked` is a candidate."""
+def is_candidate(version: str) -> bool:
+    """A release candidate (or alpha, beta), not a dev build."""
+    try:
+        parsed = Version(version)
+    except InvalidVersion:
+        return False
+    return parsed.is_prerelease and not parsed.is_devrelease
+
+
+def final_replacement(locked: str, releases: dict[str, list[dict]]) -> str | None:
+    """Before this workflow passed the freeze: the newest final above a locked candidate."""
     if is_final(locked):
         return None
-    floor = sort_key(locked)
-    finals = [
-        version
-        for version, files in releases.items()
-        if is_final(version)
-        and installable(files)
-        and sort_key(version) > floor
-    ]
+    finals = [version for version, files in releases.items()
+              if is_final(version) and installable(files) and sort_key(version) > sort_key(locked)]
     return max(finals, key=sort_key, default=None)
+
+
+def candidate_replacement(locked: str, releases: dict[str, list[dict]]) -> str | None:
+    """Outside the freeze: PyPI's newest installable candidate, if it sorts above `locked`."""
+    candidates = [version for version, files in releases.items() if is_candidate(version) and installable(files)]
+    newest = max(candidates, key=sort_key, default=None)
+    return newest if newest is not None and sort_key(newest) > sort_key(locked) else None
 
 
 def uploaded(files: list[dict]) -> datetime | None:
@@ -119,12 +131,15 @@ def frozen_replacement(locked: str, releases: dict[str, list[dict]]) -> str | No
     return newest
 
 
-def choose(locked: str, releases: dict[str, list[dict]], *, frozen: bool) -> str | None:
-    return frozen_replacement(locked, releases) if frozen else replacement(locked, releases)
+def choose(locked: str, releases: dict[str, list[dict]], *, frozen: bool | None) -> str | None:
+    """`frozen` is None when an older copy of the workflow doesn't say: keep to finals then."""
+    if frozen is None:
+        return final_replacement(locked, releases)
+    return frozen_replacement(locked, releases) if frozen else candidate_replacement(locked, releases)
 
 
 def raise_floor(pyproject: str, final: str) -> str:
-    """Set a release-candidate anton-agent floor to `final`.
+    """Set a release-candidate anton-agent floor to `final`. A candidate relock leaves the floor alone.
 
     A final floor stays: it names the oldest anton the server starts with. A
     candidate floor lets pip and uv pick newer candidates, and
@@ -143,7 +158,7 @@ def raise_floor(pyproject: str, final: str) -> str:
 
 
 def drop_allowance(pyproject: str) -> str:
-    """Remove anton-agent's production pre-release allowance, since the lock names a final.
+    """Remove anton-agent's production pre-release allowance, which no longer names the lock.
 
     The table and its other entries stay. An entry this can't remove, such as a
     quoted key, is refused rather than left to wave a later candidate through.
@@ -178,10 +193,18 @@ def releases_from_index(index: dict) -> dict[str, list[dict]]:
     return releases
 
 
-def fetch_releases() -> dict[str, list[dict]]:
+def fetch_releases(*, sleep=time.sleep, attempts: int = 3) -> dict[str, list[dict]]:
+    """PyPI's listing, retried, since every hourly run now reads it."""
     request = urllib.request.Request(INDEX, headers={"Accept": "application/vnd.pypi.simple.v1+json"})
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return releases_from_index(json.load(response))
+    for attempt in range(attempts):
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return releases_from_index(json.load(response))
+        except (OSError, http.client.HTTPException):  # URLError, timeouts and dropped connections
+            if attempt + 1 == attempts:
+                raise
+            sleep(10)
+    raise AssertionError("unreachable")
 
 
 def announced_final(value: str) -> str | None:
@@ -216,17 +239,20 @@ def releases_listing(announced: str | None, *, fetch=fetch_releases, sleep=time.
     return releases
 
 
-def select(locked: str, *, frozen: bool, listing=None) -> str | None:
-    """The final to relock `locked` to, read from PyPI only when one could apply."""
-    if is_final(locked) and not frozen:
-        return None
-    announced = announced_final(os.environ.get("ANNOUNCED_VERSION", ""))
+def select(locked: str, *, frozen: bool | None, listing=None) -> str | None:
+    """The version to relock `locked` to. Only a run that may lock a final waits for its announcement."""
+    announced = announced_final(os.environ.get("ANNOUNCED_VERSION", "")) if frozen is not False else None
     return choose(locked, (listing or releases_listing)(announced), frozen=frozen)
 
 
 def is_frozen() -> bool:
     """The workflow's reading of the `staging_frozen` repository property."""
     return os.environ.get("FROZEN", "").strip().lower() == "true"
+
+
+def freeze_state() -> bool | None:
+    """The freeze, or None when the workflow passes none (main's copy before it read the freeze)."""
+    return is_frozen() if "FROZEN" in os.environ else None
 
 
 def _when(files: list[dict]) -> str:
@@ -277,13 +303,13 @@ def check_release() -> int:
 
 def main() -> int:
     locked = locked_version(CONTRACT.read_text())
-    frozen = is_frozen()
+    frozen = freeze_state()
     version = select(locked, frozen=frozen)
     print(f"locked {PACKAGE}=={locked}; frozen: {frozen}; replacement: {version or 'none'}", file=sys.stderr)
     output = os.environ.get("GITHUB_OUTPUT")
     if output:
         with open(output, "a") as handle:
-            handle.write(f"locked={locked}\nversion={version or ''}\nfinal={str(is_final(locked)).lower()}\n")
+            handle.write(f"locked={locked}\nversion={version or ''}\n")
     elif version:
         print(version)
     return 0

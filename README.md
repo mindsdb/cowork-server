@@ -1545,8 +1545,8 @@ Production accepts only final dependency versions. `scripts/release_contract.py
 `pyproject.toml` before tagging, publishing, or building the production image.
 A pre-release in a bound such as `anton-agent>=2.0rc1` lets pip and uv install
 newer pre-releases from PyPI, so it is refused like a pre-release pin. Staging
-may still lock and require release candidates, and the anton relock raises a
-candidate floor to the final it locks.
+may still lock and require release candidates, and the anton relock to a final
+raises a candidate floor to that final.
 
 `[tool.cowork.release.allow-prerelease]` in `pyproject.toml` lets a production
 release name one exact pre-release of a project, as `anton-agent =
@@ -1564,15 +1564,39 @@ allowance applied. PRs into `main` from any other branch, such as hotfixes, keep
 the pre-release rule only.
 
 `.github/workflows/anton-final-lock.yml` relocks staging when anton publishes a
-final, and on a six-hour schedule. Outside the freeze it replaces a locked candidate
-with a final that sorts above it. While staging is frozen (the `staging_frozen`
-repository property), it relocks to PyPI's newest final whenever the locked
-version was uploaded before it, which covers an older final. A candidate anton
-cut after its final stays, and ships only under an allowance. Each run then
-reruns `final-release-lock` on the open release PR when its result is out of
-date, so the check goes red within minutes of anton's notice of a newer final,
-or at the next six-hourly run. `release-lock-ready.yml` reruns it when the
-release PR is marked ready for review.
+final, and hourly. It keeps one bot PR into staging, which a newer version
+updates.
+
+- Outside the freeze, it locks PyPI's newest anton release candidate when that
+  sorts above staging's lock, so staging tests the agent code that ships next.
+  It never moves staging to a final, such as a mid-week anton hotfix, or below
+  the lock. It leaves the `anton-agent` floor alone (uv locks a candidate under
+  a final floor) and removes an anton-agent allowance that no longer names the
+  lock. Once every check passes, the release-train App merges the PR, waiting
+  up to 30 minutes for the checks. The App bypasses staging's rulesets, so the
+  bot first checks that staging isn't frozen; that the PR is the one commit it
+  built or confirmed this run, on lock files staging still has; that it changes
+  only `uv.lock` and `cowork/release-requirements.txt`, and no production pin
+  besides anton-agent's; and that every check passed, with the ruleset's
+  required ones and `PR tests` from their own app. A PR that also removes a
+  person's allowance from `pyproject.toml`, moves another production pin, or
+  fails a check is left to a person: the description names other pin changes,
+  and the run's log names a failing check. To stop a merge, mark the PR a draft
+  or request changes, even while its checks run; to take it over, push to it,
+  and the bot leaves it alone outside the freeze. Closing the PR skips that
+  candidate, and once the bot has merged a candidate it doesn't propose it
+  again after a revert.
+- While staging is frozen (the `staging_frozen` repository property), it
+  proposes no candidate and closes an open candidate PR, even one a person
+  pushed to, whose commits stay on it. It relocks to PyPI's
+  newest final whenever the locked version was uploaded before it, which
+  covers an older final. A candidate anton cut after its final stays, and ships
+  only under an allowance. A person merges this PR.
+
+Each run then reruns `final-release-lock` on the open release PR when its
+result is out of date, so the check goes red within minutes of anton's notice
+of a newer final, or at the next hourly run. `release-lock-ready.yml` reruns it
+when the release PR is marked ready for review.
 
 A repository administrator must also require the `final-release-lock` GitHub
 Actions status check on `main`. This is a branch-rule setting, not something
