@@ -804,27 +804,54 @@ class WorkspaceManager:
                 warning=None,
             )
 
-    def _review_version(self, root: Path, base: str | None) -> str:
-        """Include index state and paths beyond the inline patch and binary limits."""
+    def _review_snapshot(
+        self, root: Path, base: str | None, renames: dict[str, str] | None = None,
+    ) -> tuple[str, dict[str, str]]:
+        """Read HEAD, staged object IDs and worktree status together, including omitted rows."""
         digest = hashlib.sha256()
+        statuses: dict[str, str] = {}
         if base:
+            raw = self.git.run(
+                root, "status", "--porcelain=v2", "--branch", "--no-ahead-behind",
+                "-z", "--untracked-files=all", environment={"GIT_OPTIONAL_LOCKS": "0"},
+            ).stdout
             digest.update(base.encode())
-            digest.update(self.git.run(root, "rev-parse", "HEAD").stdout.encode())
-            digest.update(self.git.run(root, "diff", "--cached", "--raw", "--no-abbrev", "-z", "HEAD").stdout.encode())
-            entries = self._status_entries(root)
+            digest.update(raw.encode())
+            records = iter(raw.split("\0"))
+            for record in records:
+                if not record or record.startswith("# "):
+                    continue
+                if record.startswith("? "):
+                    status, name = "??", record[2:]
+                else:
+                    # Ordinary, rename/copy and unmerged records have different fixed prefixes.
+                    fields = {"1": 8, "2": 9, "u": 10}.get(record[0])
+                    if fields is None or len(parts := record.split(" ", fields)) != fields + 1:
+                        raise WorkspaceError("Could not read Git review status")
+                    status, name = parts[1].replace(".", " "), parts[-1]
+                    if record[0] == "2":
+                        source = self._validated_git_path(next(records, ""))
+                        if "R" in status and renames is not None:
+                            renames[self._validated_git_path(name)] = source
+                path = self._validated_git_path(name)
+                # A staged deletion and an untracked replacement have separate records.
+                statuses[path] = "D?" if status == "??" and statuses.get(path) == "D " else status
+            paths = list(statuses)
         else:
-            entries = [("", path) for path in sorted(self.local_copies._manifest(root))]
-        for status, path in entries:
+            paths = sorted(self.local_copies._manifest(root))
+        for path in paths:
+            if not base:
+                digest.update(path.encode() + b"\0")
             try:
-                info = (root / path).lstat()
+                info = os.lstat(os.path.join(root, path))
                 stamp = (info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
             except (FileNotFoundError, NotADirectoryError):
                 stamp = None
-            digest.update(json.dumps((status, path, stamp)).encode())
-        return digest.hexdigest()
+            digest.update(repr(stamp).encode())
+        return digest.hexdigest(), statuses
 
     def check_review(self, root: Path, base: str | None, expected: str | None) -> None:
-        if expected is not None and self._review_version(root, base) != expected:
+        if expected is not None and self._review_snapshot(root, base)[0] != expected:
             raise WorkspaceError("Files changed since review. Review the updated changes and try again.")
 
     def diff(self, workspace_path: str, base_revision: str | None) -> list[DiffFile]:
@@ -837,20 +864,19 @@ class WorkspaceManager:
                 self.local_copies._baseline_for(root)
             except LocalCopyError:
                 return []
-        version = self._review_version(root, base_revision)
-        files = self._diff_files(root, base_revision)
+        version, statuses = self._review_snapshot(root, base_revision)
+        files = self._diff_files(root, base_revision, statuses)
         if files:
             self.check_review(root, base_revision, version)
         return [file.model_copy(update={"review_version": version}) for file in files]
 
-    def _diff_files(self, root: Path, base_revision: str | None) -> list[DiffFile]:
+    def _diff_files(self, root: Path, base_revision: str | None, working_status: dict[str, str]) -> list[DiffFile]:
         if not base_revision:
             try:
                 return self.local_copies.diff(root)
             except LocalCopyError:
                 return []
         renames: dict[str, str] = {}
-        working_status = self._review_statuses(root)
         changes = self._changes_since(root, base_revision, working_status, renames)
         files: list[DiffFile] = []
         remaining_bytes = MAX_TOTAL_DIFF_BYTES
@@ -945,14 +971,19 @@ class WorkspaceManager:
             raise WorkspaceError("Review actions require a Git task workspace")
         with self._mutation_lock:
             renames: dict[str, str] = {}
-            statuses = self._review_statuses(root, renames)
+            if expected_version is not None and base_revision:
+                version, statuses = self._review_snapshot(root, base_revision, renames)
+                if version != expected_version:
+                    raise WorkspaceError("Files changed since review. Review the updated changes and try again.")
+            else:
+                self.check_review(root, base_revision, expected_version)
+                statuses = self._review_statuses(root, renames)
             paths = [pathspec]
             if path in renames:
                 original = renames[path]
                 if original in statuses:
                     raise WorkspaceError("The original rename path has new changes. Review both paths in Git.")
                 paths.append(f":(literal){original}")
-            self.check_review(root, base_revision, expected_version)
             if action == "stage":
                 self._add(root, "--", pathspec)
                 return

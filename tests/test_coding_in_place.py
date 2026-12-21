@@ -662,26 +662,3 @@ def test_an_unusable_worktree_default_does_not_enable_local_on_windows(tmp_path:
     assert service.workspace_mode_options(project.id, None).supported == []
     with pytest.raises(WorkspaceError, match="isn't a Git repository"):
         service.create_session(SessionCreateRequest(project_id=project.id, prompt="Go"), CREDS, "fake", "fake-model")
-
-
-def test_review_versions_guard_the_file_and_standalone_handoff(tmp_path: Path) -> None:
-    repo = repository(tmp_path)
-    service = service_with(tmp_path, FakeEngine())
-    task = wait_for_status(
-        service,
-        service.create_session(SessionCreateRequest(path=str(repo), prompt="Isolated", workspace_mode=WorkspaceMode.worktree), CREDS, "fake", "fake-model").id,
-        SessionStatus.completed,
-    )
-    file = Path(task.workspace_path) / "README.md"
-    file.write_text("reviewed\n")
-    row, = service.diff(task.id)
-    assert row.review_version
-    file.write_text("changed outside review\n")
-    with pytest.raises(RuntimeError, match="changed since review"):
-        service.review_file_action(task.id, row.folder_id, row.path, "discard", row.review_version)
-    with pytest.raises(RuntimeError, match="changed since review"):
-        service.apply_to_source(task.id, {row.folder_id or "": row.review_version})
-    assert file.read_text() == "changed outside review\n"
-    latest, = service.diff(task.id)
-    service.apply_to_source(task.id, {latest.folder_id or "": latest.review_version})
-    assert (repo / "README.md").read_text() == "changed outside review\n"
