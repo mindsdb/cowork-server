@@ -2226,7 +2226,7 @@ _TOLD_PLACE = re.compile(r"(?i)\b(?:the|that|this|same) (?:same )?(?:channel|cha
                          r"|\bthe same (?:channel|chat|dm|conversation|room)\b|\bthat (?:channel|chat|dm|conversation)\b")
 #: A build part after the computer part: "…, and build me a widget …", "… then plot it".
 _THEN_BUILD = re.compile(r"(?i)(?:,? and then|,? and|,? then|,? also|,? plus|[.,;]) (?:(?:please|can you|could you|also|then|"
-                         r"just|so|now) )*(?=(?:build|make|create|generate|give me|draw|design|put together|plot|chart|"
+                         r"just|so|now) ){0,4}(?=(?:build|make|create|generate|give me|draw|design|put together|plot|chart|"
                          r"graph|visuali[sz]e|turn (?:it|this|that) into)\b)")
 #: Words that put a request on this computer: a place in an app, a window, the screen.
 _LOCAL_PLACE = re.compile(r"(?i)\b(?:channel|dm|direct message|window|tab|folder|desktop|sidebar|on (?:my |the )?screen|"
