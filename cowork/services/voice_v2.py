@@ -1351,29 +1351,61 @@ def _named_group(words: str, groups: list[dict]) -> dict | None:
     return None
 
 
+#: "X and Y" in the nine languages: connectors that only join, and those that also order (the later part waits).
+_JOIN_WORDS = ["and also", "and", "also", "plus", "y también", "y", "e também", "e", "und auch", "und", "et aussi", "et",
+               "e anche"]
+_THEN_WORDS = ["and then", "and after that", "then", "after that", "y luego", "y después", "luego", "después", "e depois",
+               "e então", "depois", "então", "und dann", "und danach", "dann", "danach", "et puis", "et ensuite", "puis",
+               "ensuite", "e poi", "e quindi", "poi", "quindi"]
+_CJK_JOIN = ["そして", "それと", "그리고", "并且", "和", "还有"]
+_CJK_THEN = ["それから", "その後", "그 다음에", "그다음에", "다음에", "然后", "之后", "再"]
+_SPLIT = re.compile(r"(?i),? (" + "|".join(sorted(map(re.escape, _JOIN_WORDS + _THEN_WORDS), key=len, reverse=True)) +
+                    r") (?=\w)|[、，,]?\s*(" + "|".join(sorted(map(re.escape, _CJK_JOIN + _CJK_THEN), key=len, reverse=True)) +
+                    r")[、，,]?\s*")
+
+
 def split_request(say: str) -> list[dict]:
-    """ "Reply to Ana and archive the newsletter": the separate asks in order;
-    a later part that refers back ("…and send it to Bo", "then…") waits on
-    the one before (``after``). One item when it doesn't split."""
-    text = _clean(say).rstrip(".!")
-    parts = [p.strip(" ,") for p in re.split(r"(?i),? (?:and then|and also|and after that|then|and|also|plus|y luego|y|und dann|und|"
-                                             r"et puis|et|e depois|e) (?=[a-zà-ÿ])", text) if p.strip(" ,")]
-    verbs = [bool(re.match(r"(?i)^(?:please )?[a-zà-ÿ]+\b", p)) and len(p.split()) >= 2 for p in parts]
-    if len(parts) < 2 or len(parts) > 4 or not all(verbs) or not all(_GOAL_VERBS.match(_norm(p)) or _COMMANDISH.match(_norm(p))
-                                                                     for p in parts):
+    """ "Reply to Ana and archive the newsletter" (or "y", "und", "et", "e",
+    "そして", "그리고", "然后"...): the separate asks in order; a part joined
+    by "then" (luego, dann, puis, depois, poi, それから, 그 다음에, 然后) or
+    that refers back ("…and send it to Bo") waits on the one before
+    (``after``). One item when it doesn't split: every part must read as
+    its own request (a verb first in English; two words or more, or a few
+    characters in Japanese, Korean or Chinese, elsewhere)."""
+    text = _clean(say).rstrip(".!。！")
+    pieces = _SPLIT.split(text)
+    parts, joins = [pieces[0].strip(" ,、，")], []
+    for k in range(1, len(pieces), 3):
+        join = (pieces[k] or pieces[k + 1] or "").casefold()
+        part = (pieces[k + 2] if k + 2 < len(pieces) else "").strip(" ,、，")
+        if part:
+            joins.append(join)
+            parts.append(part)
+    if len(parts) < 2 or len(parts) > 4:
         return [{"goal": text}]
-    joins = re.findall(r"(?i),? (and then|and also|and after that|then|and|also|plus|y luego|y|und dann|und|et puis|et|e depois|e) "
-                       r"(?=[a-zà-ÿ])", text)
+    english = all(j in _JOIN_WORDS[:4] + _THEN_WORDS[:4] for j in joins)
+    cjk = bool(re.search(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]", text))
+
+    def own_request(part: str) -> bool:
+        if english:
+            return len(part.split()) >= 2 and bool(_GOAL_VERBS.match(_norm(part)) or _COMMANDISH.match(_norm(part)))
+        return len(part.replace(" ", "")) >= 3 if cjk else len(part.split()) >= 2
+
+    if not all(own_request(p) for p in parts):
+        return [{"goal": text}]
     out = [{"goal": parts[0]}]
     for i, part in enumerate(parts[1:], start=1):
-        join = joins[i - 1].lower() if i - 1 < len(joins) else "and"
-        waits = "then" in join or "after" in join or "luego" in join or "dann" in join or "puis" in join or "depois" in join \
-            or bool(_REFERS.search(_norm(part)))
+        waits = joins[i - 1] in _THEN_WORDS or joins[i - 1] in _CJK_THEN or bool(_REFERS.search(_norm(part))) \
+            or (not english and bool(_REFERS_BACK.search(part)))
         out.append({"goal": part, **({"after": i - 1} if waits else {})})
     return out
 
 
-_COMMANDISH = re.compile(r"^(?:please )?(?:reply|answer|write|email|message|text|call|book|schedule|add|create|make|archive|delete|"
+#: A later part that refers back to the first, outside English: "exportiere sie", "envoie-le", "envíalo", "mandalo", "envie-o".
+_REFERS_BACK = re.compile(r"(?i)^\w+ (?:sie|ihn|es|das|dort)\b|^\w+-(?:le|la|les|lui|y|o|a|os|as|lo|los|las)\b|"
+                          r"^\w{3,}(?:lo|la|los|las|le|les|melo|selo|glielo)\b")
+_COMMANDISH = re.compile(r"^(?:please )?(?:mute|unmute|pause|resume|join|leave|pin|star|flag|mark|snooze|download|install|"
+                         r"reply|answer|write|email|message|text|call|book|schedule|add|create|make|archive|delete|"
                          r"rename|save|share|print|order|buy|pay|summari[sz]e|translate|draft|forward|invite|set|turn|play|"
                          r"close|minimi[sz]e|search|look|show|remind|upload|export|start|cancel|update|clean|sort|review|"
                          r"responde|escribe|envía|abre|busca|schreib|öffne|such|antworte|écris|ouvre|envoie|cherche|"
@@ -2326,7 +2358,7 @@ async def step_by_kind(access: tool_router.Access, goal: str, given: dict, *, ti
     return out
 
 
-async def plan_with_reasoner(bearer: str, goal: str, given: dict, *, model: str = "") -> Decision:
+async def plan_with_reasoner(bearer: str, goal: str, given: dict, *, model: str = "", compact: bool = False) -> Decision:
     """A goal with no known shape, on the person's operator model: the rare
     path, as the design has it (the decisions model picks among choices; it
     can't lay out a flow it has no shape for)."""
@@ -2356,8 +2388,10 @@ async def plan_with_reasoner(bearer: str, goal: str, given: dict, *, model: str 
     }
     if (att := state_for(goal, given).get("what \"this\", \"here\", \"that one\" mean")):
         state["what this / here mean"] = att
+    if compact:
+        state = _replan_state(goal, given, state)
     body = {"model": out.model, "messages": [
-        {"role": "system", "content": PLAN_PROMPT},
+        {"role": "system", "content": REPLAN_PROMPT if compact else PLAN_PROMPT},
         {"role": "user", "content": json.dumps(state, ensure_ascii=False)},
     ], "tools": [_PLAN_TOOL], "tool_choice": {"type": "function", "function": {"name": "plan"}}}
     try:
@@ -2370,6 +2404,69 @@ async def plan_with_reasoner(bearer: str, goal: str, given: dict, *, model: str 
     out.actions = _planned_steps([s for s in steps if isinstance(s, dict)], given, goal)
     out.ms = int((time.monotonic() - started) * 1000)
     return out
+
+
+REPLAN_PROMPT = (
+    "A computer assistant was carrying out a person's request when the screen changed under its plan. From the "
+    "request, what is already done, what went wrong, and the screen now (the front window's controls by e-number, "
+    "the other windows by w-number), list only the remaining actions, in order, as far as the screen lets you see. "
+    "Never redo what is done. Use only listed controls and windows; text only as the person said it. If a detail only "
+    "the person knows is missing, answer with ask. Answer with the plan tool."
+)
+#: The planning model's budget for a replan; past it the next single step is v1's, and a late plan may still be adopted.
+REPLAN_BUDGET_S = 4.0
+#: Replans still running past their budget, by (group id, epoch): (task, started). Adopted on the group's next plan
+#: if done by then and the epoch is unchanged; dropped after LATE_TTL_S. Per process: another replica just doesn't adopt.
+_LATE: dict[tuple[str, int], tuple[asyncio.Task, float]] = {}
+LATE_TTL_S = 60.0
+
+
+def _replan_state(goal: str, given: dict, full: dict) -> dict:
+    """The replan's small prompt: the request, what's done (kinds only), what went wrong (the replan attempt
+    with its reason and what changed), and the screen now. No tabs, connectors or longer history."""
+    from cowork.services import voice_operator
+
+    attempts = list(given.get("attempts") or [])
+    done = [a for a in attempts if a.get("status") in DONE_STATUSES]
+    wrong = next((a for a in reversed(attempts) if a.get("status") in ("replan", "failed")), {})
+    return {
+        "request": full["request"],
+        "done": [voice_operator._as_data(_say_action(a.get("action"))) for a in done][-6:],
+        "what went wrong": voice_operator._as_data(
+            f"{_say_action(wrong.get('action'))}: {wrong.get('status', '')}"
+            f"{' (' + str(wrong.get('reason') or wrong.get('error')) + ')' if wrong.get('reason') or wrong.get('error') else ''}"
+            f"{', changed nothing' if wrong.get('changed') == 'nothing' else ''}") if wrong else "",
+        "front window": full["front window"],
+        "controls": full["controls"][:40],
+        "other windows": full["other windows"],
+        **({"group desktop": full["group desktop"]} if "group desktop" in full else {}),
+    }
+
+
+def _late_key(given: dict) -> tuple[str, int] | None:
+    group = given.get("group") or {}
+    return (str(group["id"]), int(group.get("epoch") or 0)) if group.get("id") else None
+
+
+def _adopt_late(given: dict) -> Decision | None:
+    """A replan that finished after its budget, for this group at this epoch: its steps not yet done."""
+    now, key = time.monotonic(), _late_key(given)
+    for k, (task, at) in list(_LATE.items()):  # stale, or the group moved on to another epoch
+        if now - at > LATE_TTL_S or (key and k[0] == key[0] and k != key):
+            _LATE.pop(k, None)
+            task.cancel()
+    if key is None or key not in _LATE or not _LATE[key][0].done():
+        return None
+    task, _ = _LATE.pop(key)
+    if task.cancelled() or task.exception() is not None:
+        return None
+    late: Decision = task.result()
+    done = [a.get("action") for a in given.get("attempts") or [] if a.get("status") in DONE_STATUSES]
+    left = [a for a in late.actions if not any(_same_action(a, x) for x in done)]
+    if not left or repeats_failure(left[0], list(given.get("attempts") or [])):
+        return None
+    late.actions = left
+    return late
 
 
 # ── v1's step, for a turn that recovers ───────────────────────────────────
@@ -2534,6 +2631,9 @@ async def plan(access: tool_router.Access, goal: str, given: dict, *, timeout: f
             return _replan("two misses in a row", Decision(by="rule", p=1.0), started)
         return _planned([_act("escalate")], Decision(by="rule", p=1.0), started)
     last = attempts[-1] if attempts else {}
+    if last.get("status") in DONE_STATUSES and last.get("changed") != "nothing" and not dialog_on_screen(given) \
+            and (late := _adopt_late(given)) is not None:
+        return _planned(late.actions, late, started)  # the replan that ran past its budget, still valid
     if last.get("status") == "replan":
         return await _revise(access, goal, given, timeout=timeout, bearer=bearer, started=started)
     box = dialog_on_screen(given)
@@ -2609,7 +2709,20 @@ async def _revise(access: tool_router.Access, goal: str, given: dict, *, timeout
     if left and left[0]["kind"] not in NOT_ACTIONS:
         return _planned([{k: v for k, v in a.items() if k in ("kind", "target", "args")} for a in left], d, started)
     if bearer:
-        tried = await plan_with_reasoner(bearer, goal, given)
+        task = asyncio.ensure_future(plan_with_reasoner(bearer, goal, given, compact=True))
+        try:
+            tried = await asyncio.wait_for(asyncio.shield(task), REPLAN_BUDGET_S)
+        except asyncio.TimeoutError:
+            # Over budget: v1's next single step under the two guards; the replan keeps running for the next plan.
+            if (key := _late_key(given)) is not None:
+                _LATE[key] = (task, time.monotonic())
+            else:
+                task.cancel()
+            step = await _recover(access, goal, fresh, dialog_on_screen(fresh), timeout=timeout, bearer="", started=started)
+            if step.replan or not step.actions:
+                step.replan, step.actions = {}, [_act("escalate")]
+            step.actions, step.error = step.actions[:1], "replan_over_budget"
+            return step
         left = [a for a in tried.actions if not any(_same_action(a, x) for x in done)]
         if left:
             return _planned(left, tried, started)

@@ -2,6 +2,7 @@
 and their route, /api/v1/voice/v2/{job}, behind ``voice_v2_enabled``."""
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -666,6 +667,102 @@ async def test_a_replan_revises_only_whats_left(no_model):
     done = await voice_v2.plan(ACCESS, "fill in the form with my details and submit it", given)
     targets = [a["target"]["element_id"] for a in done.actions]
     assert 1 not in targets and targets[0] == 2 and done.actions[0]["id"] == "a1"
+
+
+@pytest.fixture
+def slow_replan(monkeypatch):
+    """A replan where nothing left is planned by the rules, the planning model answers after ``gate`` is set,
+    and v1's step clicks e6."""
+    state = SimpleNamespace(gate=asyncio.Event(), compact=[])
+
+    async def nothing(*args, **kwargs):
+        return voice_v2.Decision(by="rule", actions=[voice_v2._act("escalate")])
+
+    async def reasoner(bearer, goal, given, **kwargs):
+        state.compact.append(kwargs.get("compact"))
+        await state.gate.wait()
+        return voice_v2.Decision(by="reasoner", actions=[
+            voice_v2._act("element.press", {"element_id": 7, "table_id": "t-form"})])
+
+    async def v1_step(access, goal, given, box, **kwargs):
+        return voice_v2._planned([voice_v2._act("element.press", {"element_id": 6, "table_id": "t-form"})],
+                                 voice_v2.Decision(by="v1"), kwargs["started"])
+
+    monkeypatch.setattr(voice_v2, "_plan", nothing)
+    monkeypatch.setattr(voice_v2, "plan_with_reasoner", reasoner)
+    monkeypatch.setattr(voice_v2, "_recover", v1_step)
+    monkeypatch.setattr(voice_v2, "REPLAN_BUDGET_S", 0.05)
+    monkeypatch.setattr(voice_v2, "_LATE", {})
+    return state
+
+
+def _replanning(epoch: int) -> dict:
+    return {**FORM, "group": {"id": "q3", "goal": "g", "epoch": epoch},
+            "attempts": [{"action": {"kind": "element.press", "target": {"element_id": 2, "table_id": "t-form"}},
+                          "status": "replan", "reason": "the page reloaded"}]}
+
+
+def _stepped(given: dict, epoch: int, **extra) -> dict:
+    step = {"action": {"kind": "element.press", "target": {"element_id": 6, "table_id": "t-form"}}, "status": "done", **extra}
+    return {**given, "group": {**given["group"], "epoch": epoch}, "attempts": [*given["attempts"], step]}
+
+
+async def test_a_replan_over_its_budget_takes_v1s_single_step_and_adopts_the_late_plan(slow_replan):
+    given = _replanning(3)
+    d = await voice_v2.plan(ACCESS, "finish the signup", given, bearer="k")
+    assert [a["target"]["element_id"] for a in d.actions] == [6] and d.error == "replan_over_budget"
+    assert slow_replan.compact == [True]  # the small replan prompt
+    slow_replan.gate.set()
+    await asyncio.sleep(0)
+    late = await voice_v2.plan(ACCESS, "finish the signup", _stepped(given, 3), bearer="k")
+    assert late.by == "reasoner" and late.actions[0]["target"]["element_id"] == 7
+
+
+async def test_a_late_replan_is_dropped_when_the_epoch_moved_or_the_step_changed_nothing(slow_replan):
+    given = _replanning(3)
+    await voice_v2.plan(ACCESS, "finish the signup", given, bearer="k")
+    slow_replan.gate.set()
+    await asyncio.sleep(0)
+    moved = await voice_v2.plan(ACCESS, "finish the signup", _stepped(given, 4), bearer="k")
+    assert moved.by != "reasoner" and not voice_v2._LATE
+    await voice_v2.plan(ACCESS, "finish the signup", _replanning(5), bearer="k")
+    await asyncio.sleep(0)
+    missed = await voice_v2.plan(ACCESS, "finish the signup", _stepped(_replanning(5), 5, changed="nothing"), bearer="k")
+    assert missed.by != "reasoner"
+
+
+def test_the_replan_prompt_is_small():
+    given = {**_replanning(1), "attempts": [
+        *[{"action": {"kind": "element.press", "target": {"element_id": n, "table_id": "t-form"}}, "status": "done"}
+          for n in range(10)], *_replanning(1)["attempts"]]}
+    full = {"request": "x", "front window": "w", "controls": ["e1"] * 80, "other windows": [], "tabs": ["t"] * 9,
+            "connectors": ["c"]}
+    small = voice_v2._replan_state("x", given, full)
+    assert set(small) == {"request", "done", "what went wrong", "front window", "controls", "other windows"}
+    assert len(small["done"]) == 6 and len(small["controls"]) == 40 and "page reloaded" in small["what went wrong"]
+
+
+@pytest.mark.parametrize("say,goals,after", [
+    ("Reply to Ana and archive the newsletter", ["Reply to Ana", "archive the newsletter"], [None]),
+    ("Download the invoice and then email it to Bo", ["Download the invoice", "email it to Bo"], [0]),
+    ("Abre el correo y luego responde a Marta", ["Abre el correo", "responde a Marta"], [0]),
+    ("Abre el informe y envíalo a Paula", ["Abre el informe", "envíalo a Paula"], [0]),
+    ("Liga o modo não perturbe e abre o Spotify", ["Liga o modo não perturbe", "abre o Spotify"], [None]),
+    ("Öffne die Präsentation und exportiere sie als PDF", ["Öffne die Präsentation", "exportiere sie als PDF"], [0]),
+    ("Ouvre le rapport et envoie-le à Paul", ["Ouvre le rapport", "envoie-le à Paul"], [0]),
+    ("Apri il file e poi mandalo a Gio", ["Apri il file", "mandalo a Gio"], [0]),
+    ("資料を開いて、それからメールを送って", ["資料を開いて", "メールを送って"], [0]),
+    ("메일을 열고 그리고 답장을 보내", ["메일을 열고", "답장을 보내"], [None]),
+    ("打开文件然后发给小王", ["打开文件", "发给小王"], [0]),
+])
+def test_requests_split_on_connectors_in_nine_languages(say, goals, after):
+    parts = voice_v2.split_request(say)
+    assert [p["goal"] for p in parts] == goals and [p.get("after") for p in parts[1:]] == after
+
+
+@pytest.mark.parametrize("say", ["Buy salt and pepper", "Fill in the form for Ana and Bo", "Busca vuelos y hoteles"])
+def test_a_list_inside_one_request_doesnt_split(say):
+    assert len(voice_v2.split_request(say)) == 1
 
 
 async def test_in_a_group_the_step_decider_replans_where_it_would_escalate(picks):
