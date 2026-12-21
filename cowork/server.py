@@ -31,6 +31,7 @@ from starlette.datastructures import MutableHeaders
 from cowork.api.body_limits import BodyLimitMiddleware
 from cowork.api.v1.route_walker import contradictory_routes, route_key, undeclared_routes
 from cowork.api.v1.router import api_router as v1_router
+from cowork.realtime.router import ws_router as realtime_ws_router
 from starlette.responses import JSONResponse
 
 from cowork import app_secret
@@ -1506,6 +1507,8 @@ def create_app() -> FastAPI:
 
     # Include v1 API routes
     app.include_router(v1_router)
+    # Beside api_router: its bind_project_viewer takes a Request, which a WebSocket route cannot give.
+    app.include_router(realtime_ws_router)
 
     _install_channels(app, channel_webhook_paths)
 

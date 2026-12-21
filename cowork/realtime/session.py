@@ -1,0 +1,111 @@
+"""One accepted realtime connection, from hello to close."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import random
+import time
+from importlib.metadata import PackageNotFoundError, version
+
+from cowork.common.settings.app_settings import AppSettings, get_app_settings
+from cowork.realtime.connection import Connection
+from cowork.realtime.hub import get_connection_hub
+from cowork.realtime.limits import CLIENT_HEARTBEAT_S, WS_MAX_MESSAGE_BYTES
+from cowork.realtime.tickets import TicketClaims
+
+logger = logging.getLogger(__name__)
+
+PONG = json.dumps({"type": "pong"})
+_PING_MAX_CHARS = 64
+# Client close, page gone, lease end, server restart.
+_NORMAL_CLOSE_CODES = frozenset({1000, 1001, 4401, 1012})
+
+
+def _server_version() -> str | None:
+    try:
+        return version("cowork-server")
+    except PackageNotFoundError:
+        return None
+
+
+def _lease_seconds(settings: AppSettings) -> float:
+    # Jitter, so connections opened together do not all come back together.
+    return settings.ws_max_lifetime_s * random.uniform(0.9, 1.1)
+
+
+def _is_ping(text: str) -> bool:
+    if len(text) > _PING_MAX_CHARS:
+        return False
+    try:
+        message = json.loads(text)
+    except ValueError:
+        return False
+    return isinstance(message, dict) and message.get("type") == "ping"
+
+
+async def _end_lease(connection: Connection, seconds: float) -> None:
+    await asyncio.sleep(seconds)
+    await connection.close(4401, "lease_expired")
+
+
+async def serve_connection(websocket, claims: TicketClaims) -> None:
+    settings = get_app_settings()
+    hub = get_connection_hub()
+    lease = _lease_seconds(settings)
+    opened_at = time.time()
+    connection = Connection(
+        websocket=websocket,
+        principal=claims.principal,
+        origin=websocket.headers.get("origin", ""),
+        opened_at=opened_at,
+        lease_expires_at=opened_at + lease,
+    )
+    if not hub.register(connection, limit=settings.ws_max_connections_per_user):
+        logger.warning("realtime connection refused", extra={"event": "ws_refused", "reason": "too_many_connections"})
+        await connection.close(4429, "too_many_connections")
+        return
+    websocket.state.principal = claims.principal
+    lease_task = asyncio.create_task(_end_lease(connection, lease))
+    received = 0
+    peer_code: int | None = None
+    try:
+        await connection.send_text(json.dumps({
+            "type": "hello",
+            "connection_id": connection.connection_id,
+            "server_version": _server_version(),
+            "lease_expires_at": connection.lease_expires_at,
+            "heartbeat_s": CLIENT_HEARTBEAT_S,
+            "max_message_bytes": WS_MAX_MESSAGE_BYTES,
+        }))
+        logger.info("realtime connection opened", extra={"event": "ws_opened", "connection_id": connection.connection_id})
+        while True:
+            message = await websocket.receive()
+            if message["type"] == "websocket.disconnect":
+                peer_code = message.get("code")
+                break
+            received += 1
+            text = message.get("text")
+            if text is not None and _is_ping(text):
+                await connection.send_text(PONG)
+                continue
+            frame = text if text is not None else message.get("bytes", b"")
+            try:
+                await hub.dispatch(connection, frame)
+            except Exception:
+                logger.exception("realtime handler failed", extra={"event": "ws_handler_failed"})
+                await connection.close(1011, "handler_failed")
+                break
+    finally:
+        lease_task.cancel()
+        hub.unregister(connection)
+        code = connection.close_code if connection.close_code is not None else peer_code
+        # Normal ends are INFO (debugging only: deployments log WARNING and up).
+        level = logging.INFO if code in _NORMAL_CLOSE_CODES else logging.WARNING
+        logger.log(level, "realtime connection closed", extra={
+            "event": "ws_closed",
+            "connection_id": connection.connection_id,
+            "close_code": code,
+            "duration_ms": int((time.time() - opened_at) * 1000),
+            "count": received,
+        })
