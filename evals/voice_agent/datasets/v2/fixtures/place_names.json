@@ -1,0 +1,148 @@
+{
+ "about": "The place resolver's shared fixtures (draft.11): spoken words, the labels seen (sidebar and switcher rows), and the label it resolves to (want), the two it asks between (ask: the best share first, then the fewest other words, then the first seen), or none. Thresholds: voice_v2.PLACE_MIN_SCORE 0.5, PLACE_MARGIN 0.25, PLACE_FUZZY 0.8, PLACE_MIN_TOKEN 4.",
+ "cases": [
+  {
+   "spoken": "daily dot",
+   "labels": [
+    "general",
+    "random",
+    "acme_daily_stats",
+    "acme_weekly",
+    "design",
+    "Dana Example"
+   ],
+   "want": "acme_daily_stats"
+  },
+  {
+   "spoken": "daily stats",
+   "labels": [
+    "general",
+    "random",
+    "acme_daily_stats",
+    "acme_weekly",
+    "design",
+    "Dana Example"
+   ],
+   "want": "acme_daily_stats"
+  },
+  {
+   "spoken": "underscore daily underscore stats",
+   "labels": [
+    "general",
+    "random",
+    "acme_daily_stats",
+    "acme_weekly",
+    "design",
+    "Dana Example"
+   ],
+   "want": "acme_daily_stats"
+  },
+  {
+   "spoken": "acme daily stats",
+   "labels": [
+    "general",
+    "random",
+    "acme_daily_stats",
+    "acme_weekly",
+    "design",
+    "Dana Example"
+   ],
+   "want": "acme_daily_stats"
+  },
+  {
+   "spoken": "It's on the left side, daily stats",
+   "labels": [
+    "general",
+    "random",
+    "acme_daily_stats",
+    "acme_weekly",
+    "design",
+    "Dana Example"
+   ],
+   "want": "acme_daily_stats"
+  },
+  {
+   "spoken": "the Slack channel",
+   "labels": [
+    "general",
+    "random",
+    "acme_daily_stats",
+    "acme_weekly",
+    "design",
+    "Dana Example"
+   ],
+   "none": true
+  },
+  {
+   "spoken": "design",
+   "labels": [
+    "general",
+    "random",
+    "acme_daily_stats",
+    "acme_weekly",
+    "design",
+    "Dana Example"
+   ],
+   "want": "design"
+  },
+  {
+   "spoken": "desing",
+   "labels": [
+    "general",
+    "random",
+    "acme_daily_stats",
+    "acme_weekly",
+    "design",
+    "Dana Example"
+   ],
+   "want": "design"
+  },
+  {
+   "spoken": "stats",
+   "labels": [
+    "acme_daily_stats",
+    "sales_stats",
+    "general"
+   ],
+   "ask": [
+    "sales_stats",
+    "acme_daily_stats"
+   ]
+  },
+  {
+   "spoken": "daily",
+   "labels": [
+    "acme_daily_stats",
+    "daily_standup"
+   ],
+   "ask": [
+    "daily_standup",
+    "acme_daily_stats"
+   ]
+  },
+  {
+   "spoken": "marketing",
+   "labels": [
+    "general",
+    "random",
+    "acme_daily_stats",
+    "acme_weekly",
+    "design",
+    "Dana Example"
+   ],
+   "none": true
+  },
+  {
+   "spoken": "weekly",
+   "labels": [
+    "general",
+    "random",
+    "acme_daily_stats",
+    "acme_weekly",
+    "design",
+    "Dana Example"
+   ],
+   "want": "acme_weekly"
+  }
+ ]
+}

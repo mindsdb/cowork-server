@@ -459,16 +459,17 @@ class VoiceV2Request(BaseModel):
     @field_validator("given", mode="after")
     @classmethod
     def _small_given(cls, value: dict) -> dict:
-        # A big window (a long terminal or note, hundreds of controls): its values go, then its later controls,
-        # until the state fits; the job still runs.
-        if len(json.dumps(value, default=str)) <= MAX_V2_STATE_CHARS:
+        # What reads gathered (attempt.text, attempt.image; draft.10) has its own caps in voice_v2.clean_given, and at
+        # most the newest few screenshots: it isn't counted against the state's size.
+        value = _gathered_within_bounds(value)
+        if len(json.dumps(_without_gathered(value), default=str)) <= MAX_V2_STATE_CHARS:
             return value
         stage = value.get("stage") if isinstance(value.get("stage"), dict) else {}
         elements = [e for e in stage.get("elements") or [] if isinstance(e, dict)]
         trimmed = {**value, "stage": {**stage, "elements": [{k: v for k, v in e.items() if k != "value"} for e in elements]}}
-        while len(json.dumps(trimmed, default=str)) > MAX_V2_STATE_CHARS and trimmed["stage"]["elements"]:
+        while len(json.dumps(_without_gathered(trimmed), default=str)) > MAX_V2_STATE_CHARS and trimmed["stage"]["elements"]:
             trimmed["stage"]["elements"] = trimmed["stage"]["elements"][: len(trimmed["stage"]["elements"]) // 2]
-        if len(json.dumps(trimmed, default=str)) > MAX_V2_STATE_CHARS:
+        if len(json.dumps(_without_gathered(trimmed), default=str)) > MAX_V2_STATE_CHARS:
             raise ValueError("state too large")
         logger.info("voice v2: a large state trimmed to %d controls without values", len(trimmed["stage"]["elements"]),
                     extra={"event": "voice_v2_state_cleaned"})
@@ -483,6 +484,32 @@ class VoiceV2Request(BaseModel):
 
 
 MAX_V2_STATE_CHARS = 64_000
+
+
+def _without_gathered(given: dict) -> dict:
+    """*given* without what reads gathered (attempt text and images), for its size."""
+    attempts = given.get("attempts")
+    if not isinstance(attempts, list):
+        return given
+    return {**given, "attempts": [{k: v for k, v in a.items() if k not in ("text", "image")} if isinstance(a, dict) else a
+                                  for a in attempts]}
+
+
+def _gathered_within_bounds(given: dict) -> dict:
+    """At most the newest GATHER_IMAGES screenshots keep their image, each within MAX_IMAGE_B64; texts are capped later."""
+    attempts = given.get("attempts")
+    if not isinstance(attempts, list):
+        return given
+    keep, out = voice_v2.GATHER_IMAGES, []
+    for a in reversed(attempts):
+        if isinstance(a, dict) and "image" in a:
+            ok = keep > 0 and isinstance(a["image"], str) and len(a["image"]) <= voice_v2.MAX_IMAGE_B64
+            keep -= ok
+            a = a if ok else {k: v for k, v in a.items() if k != "image"}
+        if isinstance(a, dict) and isinstance(a.get("text"), str) and len(a["text"]) > voice_v2.MAX_ATTEMPT_TEXT:
+            a = {**a, "text": a["text"][: voice_v2.MAX_ATTEMPT_TEXT]}
+        out.append(a)
+    return {**given, "attempts": out[::-1]}
 
 
 @router.post("/v2/{job}", dependencies=[Depends(require(AuthenticatedInOrgMode))])
@@ -541,6 +568,8 @@ def _v2_failed(job: str, exc: Exception) -> voice_v2.Decision:
 async def _v2_job(job: str, access: tool_router.Access, body: VoiceV2Request, bearer: str = "",
                   scope: TenantScope | None = None) -> voice_v2.Decision:
     d = await _v2_answer(job, access, body, bearer, scope)
+    if job in ("turn", "resolve", "plan"):
+        d = await voice_v2.localize(d, body.given, bearer)  # the call's language (given.language, draft.11)
     if job in ("route", "method") and d.slow is None:
         # What follows a route or a method: a background-lane or Anton method is slow; a route alone doesn't know
         # whether its goal needs the planning model (turn's one-step answer does), so it isn't marked slow.
