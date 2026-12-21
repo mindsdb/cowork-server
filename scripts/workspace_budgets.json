@@ -1,0 +1,5 @@
+{
+  "darwin": {"max_peak_bytes": 67108864, "max_residual_bytes": 67108864, "max_operation_ms": 2000},
+  "linux": {"max_peak_bytes": 335544320, "max_residual_bytes": 335544320, "max_operation_ms": 3000},
+  "win32": {"max_peak_bytes": 268435456, "max_residual_bytes": 268435456, "max_operation_ms": 15000}
+}

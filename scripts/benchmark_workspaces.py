@@ -20,6 +20,7 @@ SHAPES = ("git", "folder_of_repos", "non_git", "legacy")
 BLOCK_SIZE = 8 * 1024 * 1024
 FILES = 3072
 CLEANUP_TIMEOUT = 60
+PREPARATION_TIMEOUT = 120
 
 
 def filesystem(path: Path) -> str:
@@ -115,7 +116,7 @@ def run_cycle(service, folder, report, cycle):
     from cowork.coding.contracts import SessionCreateRequest, SessionStatus, WorkspaceKind, WorkspaceMode
     from cowork.coding.control_errors import StateConflict
     from cowork.coding.workspace import WorkspaceError
-    from tests.support.coding.service_fakes import CREDS, wait_for_status, wait_for_turn_thread
+    from tests.support.coding.service_fakes import CREDS, wait_for_turn_thread
 
     shape = report["shape"]
     mode = WorkspaceMode.worktree if shape in ("git", "legacy") else None
@@ -133,7 +134,18 @@ def run_cycle(service, folder, report, cycle):
                 raise
             row.update(outcome="refused", reason=str(exc))
             return
-        parent = wait_for_status(service, task.id, SessionStatus.completed)
+        # A full legacy seed can exceed the unit fixture's ten-second wait.
+        # Include the wait in the timed operation and enforce its budget.
+        deadline = time.monotonic() + PREPARATION_TIMEOUT
+        while True:
+            parent = service.get_session(task.id)
+            if parent.status == SessionStatus.completed:
+                break
+            if parent.status not in (SessionStatus.ready, SessionStatus.running):
+                raise RuntimeError(f"fixture turn ended with {parent.status.value}")
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"fixture turn still {parent.status.value} after {PREPARATION_TIMEOUT}s")
+            time.sleep(0.01)
         wait_for_turn_thread(parent.id)
         row["kind"] = parent.workspace_kind.value
         if shape == "git" and parent.workspace_kind != WorkspaceKind.git_worktree:

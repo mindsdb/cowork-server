@@ -47,7 +47,7 @@ jobs:
         run: |
           git rev-parse HEAD > revision.txt
           budgets=scripts/workspace_budgets.json
-          if [[ "$CALIBRATE" == true || ( "$GITHUB_EVENT_NAME" == pull_request && ! -f "$budgets" ) ]]; then
+          if [[ "$CALIBRATE" == true ]]; then
             for trial in 1 2 3; do
               uv run --locked python -m scripts.benchmark_workspaces --output "measurements-$trial.json"
             done

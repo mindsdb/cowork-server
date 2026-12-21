@@ -25,8 +25,16 @@ Each scenario runs three cycles. Creation includes preparation and a fake turn. 
 
 ## Calibration
 
-Run the **Workspace benchmarks** workflow manually with `calibrate=true` for three trials. Pull requests that change the benchmark also collect three trials while the budgets file is absent. Keep the revision and measurements from repeated passing runs for each runner OS. Investigate structural failures before setting limits. In particular, a legacy fork that creates a second copy and baseline is a regression even on APFS.
+The initial budgets use [three passing trials on each hosted image](https://github.com/mindsdb/cowork-server/actions/runs/50882002894) at merge revision `f27ad98c5c86317f1e5dd613265b62b642fc8cd9`. Each range covers the largest value across the four scenarios in each trial. Disk figures use MiB. The disk limit applies independently to peak and cumulative residual.
 
-Create `scripts/workspace_budgets.json` with top-level keys `darwin`, `linux` and `win32`. Each object requires numeric `max_peak_bytes`, `max_residual_bytes` and `max_operation_ms`. Use observed maxima across all scenarios on that platform, allowing for retained task history and measured runner variability. Document the passing revisions, runner images, measured spread and chosen allowances alongside the limits. Verify each platform by adding `--budgets scripts/workspace_budgets.json` to the CLI invocation. Any scenario exceeding a limit fails.
+| Runner | Peak | Residual | Longest operation (ms) | Disk limit | Time limit (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| macos-latest | 5.04–7.88 | 5.04–7.77 | 324–494 | 64 | 2,000 |
+| ubuntu-latest | 220.20 | 220.20 | 699–702 | 320 | 3,000 |
+| windows-latest | 146.61–170.19 | 146.61–170.19 | 4,610–4,861 | 256 | 15,000 |
 
-No numeric budgets have been calibrated yet. The scheduled workflow fails closed while budgets are missing. GitHub runs scheduled workflows from the default branch, so ensure the workflow is present there before relying on nightly coverage.
+The legacy scenario intentionally keeps three seeds with their baselines and histories. The limits allow 56–100 MiB above observed maxima for unrelated writes and runner variation, including the 24 MiB spread on Windows. The timing limits allow roughly three to four times the observed maximum for cold starts. Preparation has a separate 120-second safety timeout. Time spent preparing still counts against the operation limit. A duplicate workspace and baseline always fails even if it fits inside those allowances.
+
+Run `uv run --locked python -m scripts.benchmark_workspaces --budgets scripts/workspace_budgets.json --output measurements.json` to enforce limits. The nightly job checks staging. The workflow must be on the default branch for schedules to start.
+
+For recalibration, run **Workspace benchmarks** manually with `calibrate=true`. It collects three trials per runner with structural checks active. Investigate any regressions before updating the limits and record the revision, runner images and spread here.
