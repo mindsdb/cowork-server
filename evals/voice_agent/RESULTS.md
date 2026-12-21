@@ -950,7 +950,7 @@ Models:
 - The chat levels run on the operator model (mindshub_air). It stands in for the person's own model; v2 names no model.
 
 How to run (from cowork-server/):
-- Command: `uv run python -m evals.voice_agent.v2_eval --suite R|P|C|T|B|V [--levels 1,2] [--system v1|v2] [--holdout] [--provider liquid --models d1.3]`.
+- Command: `uv run python -m evals.voice_agent.v2_eval --suite R|P|C|T|B|V [--levels 1,2] [--system v1|v2] [--dataset holdout|blind1|blind2] [--provider liquid --models d1.3]`.
 - Every v2 answer is checked against the catalog schema. There were no invalid answers on any run.
 
 ### Decision levels, tuning rows: accuracy (latency p50/p95 ms)
@@ -978,7 +978,7 @@ How v2 answers:
 - The rows that reach the model take p50 840 / p95 1460 ms on Jev and 164 / 543 ms on d1.3.
 - R2's "p50 < 400 ms" holds on Jev only because the rules answer most rows. The decisions call itself is about 0.85 s on Jev. d1.3 meets it on its own.
 
-### Held-out rows (`--holdout`, 97 rows written blind)
+### Held-out rows (`--dataset holdout`, 97 rows written blind)
 
 Read this before trusting the table above:
 - **v2's rules were tuned on the tuning rows.** The first held-out pass is the honest generalization number.
@@ -1003,6 +1003,56 @@ Read this before trusting the table above:
 What the held-out set showed:
 - On first pass, v2 was worse than v1 on P5 (dialogs and failures it had no rule for). The rules fail closed: they hand off to the model, or ask.
 - A world the rules don't know still depends on the model. A larger blind set, and the live harness, are the real check.
+
+### blind-1 (`--dataset blind1`, 150 rows, frozen): the headline
+
+How it was made:
+- A separate agent wrote these rows. It saw only the ticket and the catalog schema: not v2's code, its rules, or any other row. It invented its own worlds.
+- There are 15 rows each for R2, R3, R4, P2, P3, P5, C2, T4, B2 and V1.
+- **Frozen.** `blind1.jsonl`, sha256 `b32ebaac93df13772774bf04f11fc44aed43be3eca8425db6b1b42a0139fd50a`. The first pass below is v1 and v2 run once, before anyone looked at the rows.
+- One harness fix came before v1's numbers: v1's adapter crashed on rows with no stage (P3, B2), so it was fixed and v1 was rerun on P and B. v2 was not touched.
+
+First pass, accuracy:
+
+| level | v1 Jev | v1 d1.3 | v2 Jev | v2 d1.3 | v2 rules: rows answered, right | v2 model rows right, Jev / d1.3 |
+|---|---|---|---|---|---|---|
+| R2 | 66.7% | 66.7% | 33.3% | 46.7% | 4/15, 75% | 18% / 36% |
+| R3 | 6.7% | 6.7% | 40.0% | 60.0% | 5/15, 80% | 20% / 50% |
+| R4 | 60.0% | 46.7% | 73.3% | 73.3% | 7/15, 100% | 50% / 50% |
+| P2 | 66.7% | 66.7% | 33.3% | 26.7% | 4/15, 25% | 36% / 27% |
+| P3 | 66.7% | 53.3% | 80.0% | 80.0% | 7/15, 100% | 62.5% / 62.5% |
+| P5 | 53.3% | 66.7% | 46.7% | 60.0% | 6/15, 83% | 22% / 44% |
+| C2 | 66.7% (stop 75%) | 73.3% (stop 100%) | 73.3% (stop 0%) | 73.3% (stop 0%) | 5/15, 100% | 60% / 60% |
+| T4 | 0% | 0% | 33.3% | 33.3% | 6/15, 83% | 0% / 0% |
+| B2 | 6.7% | 33.3% | 80.0% | 86.7% | 1/15, 100% | 79% / 86% |
+| V1 | 33.3% (always spoken) | – | 100% | – | 15/15, 100% | – |
+
+What the first pass says:
+- **The rules weren't the overfit part.** On blind rows they answer about a third of the rows, and they are right 75–100% of the time. The exception is P2: the planner's flow rules (copy-then-paste, save-as, fill-then-submit) fired on goals they didn't fit, and were right 25% of the time.
+- **The decisions-model path is where v2 lost.** Model rows were right 18–50% of the time on R and P. The causes were tools v2 didn't offer, not a weak model:
+  - no typed text (Jev answers choice questions only);
+  - window actions only on the front window;
+  - no clear-field;
+  - a tab named without the word "tab";
+  - a popup set with "change X to Y".
+- **Stop with a cut-off last word in another language** ("para, para, pa", "Stopp, hör auf, hö", "止めて、止", "whoa whoa no, st") failed 4/4. The cut-off rule only knew English stems.
+- **T4 got 0% on the model path.** Generalizing a demonstration is a reasoning job, and the design routes it to the person's own model (below).
+
+What changed after the first pass (general shapes, not row fixes):
+- **Typed text as a choice.** `text_spans` offers the pieces of the words that could be the text: a quoted phrase, what follows type/write/put up to "in the …" or "and press …", the Y in "change X to Y", a token with digits or an @. The decisions model picks the field (or "where the cursor is") and the piece. Nothing is invented. "Type X in the name field" is a rule when exactly one field fits. A reference ("the email", "my company") is never typed: it stays a named input.
+- **Short chains of fixed steps need no model.** Examples: "select all and copy it", "paste it and press enter", "paste it into the email field", "paste it in the terminal", "copy this page's address".
+- **Window actions on any listed window**, including moving one to another desktop. Clear a field. Delete the selection.
+- **"follow this", "go here":** any verb on the pointed control, except a verb that does something else to it (close, delete, copy…).
+- **A tab named without "tab".** **A popup with "change/set/switch the X to Y".** **A bare label alone** ("share").
+- **The planner's flow rules narrowed:**
+  - copy-then-paste copies the control the words name, and selects all only for "everything";
+  - save-as doesn't fire when a format (PDF…) is named;
+  - pressing a submit-like button the goal didn't name ("log me in") fills that section's empty fields first.
+- **Stop:** a cut-off form of any stop word in any language, and two alarm words before it ("whoa whoa no, st").
+- **Routing:** short app references ("now my terminal", "and the terminal again", "back to where I was") are commands.
+- **T4 on the reasoner.** When the demonstration rule can't map the rest, `repeat_with_reasoner` asks the person's operator model (one forced tool call, 20 s cap). Each step is checked: a listed control, a catalog kind, and only text the person said or showed.
+
+The second pass on blind-1 has been tuned on, so it doesn't count as a held-out result. Blind-2 is the check.
 
 ### Chat levels, operator model (mindshub_air)
 

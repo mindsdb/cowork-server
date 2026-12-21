@@ -49,6 +49,7 @@ import argparse
 import asyncio
 import functools
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -79,15 +80,16 @@ BARS = {
 }
 
 
-#: Rows written apart from the tuning rows, by someone who hadn't seen v2's code: the check that v2's rules generalize.
-HOLDOUT = HERE / "holdout.jsonl"
-_held_out = False
+#: Row sets written apart from the tuning rows (``--dataset``): holdout (blind, then tuned on), blind1 (blind,
+#: frozen: never tuned on), blind2 ... Each is one file of every suite's rows.
+DATASETS = {"holdout": "holdout.jsonl", "blind1": "blind1.jsonl", "blind2": "blind2.jsonl"}
+_dataset = ""
 
 
 def rows(suite: str) -> list[dict]:
-    """*suite*'s rows: the tuning set, or with ``--holdout`` the held-out rows of that suite."""
-    if _held_out:
-        lines = HOLDOUT.read_text().splitlines()
+    """*suite*'s rows: the tuning set, or with ``--dataset`` that set's rows of the suite."""
+    if _dataset:
+        lines = (HERE / DATASETS[_dataset]).read_text().splitlines()
         return [r for r in (json.loads(line) for line in lines if line.strip()) if r["suite"] == suite]
     return [json.loads(line) for line in (HERE / SUITES[suite]).read_text().splitlines() if line.strip()]
 
@@ -331,7 +333,7 @@ INTENT_ROUTE = {
 
 def _action_words(action: dict, stage: dict) -> str:
     target = action.get("target") or {}
-    label = next((e["label"] for e in stage["elements"] if e["n"] == target.get("element_id")), "")
+    label = next((e["label"] for e in stage.get("elements") or [] if e["n"] == target.get("element_id")), "")
     args = ", ".join(f"{k}={v}" for k, v in (action.get("args") or {}).items())
     return " ".join(x for x in (action["kind"], f"'{label}'" if label else "", args) if x)
 
@@ -340,8 +342,8 @@ def task_state(case: dict) -> dict | None:
     """The running task as v1's client sends it (TaskState, compact)."""
     g = case["given"]
     if (q := g.get("queue")):
-        stage = g["stage"]
-        return {"objective": q["goal"], "status": "running", "app": stage["app"],
+        stage = g.get("stage") or {"app": "", "elements": []}
+        return {"objective": q["goal"], "status": "running", "app": stage.get("app", ""),
                 "steps": [f"1. {_action_words(q['current'], stage)}: running"],
                 "next": [_action_words(a, stage) for a in q["pending"]]}
     return g.get("task")
@@ -435,7 +437,8 @@ async def run_decisions(suite: str, *, target, model: str, timeout: float, level
                 result = await voice_operator.decide(
                     tool_router.Access(target=target, model=model),
                     [voice_operator.OperatorMessage(role="user", content=case["say"])],
-                    f"On screen: {g['stage']['app']} – {g['stage']['window']} (the person is typing in it).",
+                    f"On screen: {(g.get('stage') or {}).get('app') or next(iter(g.get('apps') or []), '')} – "
+                    f"{(g.get('stage') or {}).get('window', '')} (the person is typing in it).",
                     capabilities=["open_app", "call_contact", "show_cowork", "operate_computer"], fill=_inputs_filled,
                     open_apps=list(g.get("apps") or []),
                 )
@@ -450,7 +453,7 @@ async def run_decisions(suite: str, *, target, model: str, timeout: float, level
                 result = await ask_intent(case, target=target, model=model, timeout=timeout)
                 route = INTENT_ROUTE.get(result.chosen or "", "small_talk")
                 want = case["expect"]["route"]
-                row.update(asked="voice_intent", answer=result.chosen, route=route, p=result.p, error=result.error,
+                row.update(asked="voice_intent", answer=result.chosen, route=route, want=want, p=result.p, error=result.error,
                            ok=route == want, coarse_ok=route == want or {route, want} == {"command", "goal"})
             else:
                 continue
@@ -745,7 +748,7 @@ async def run_v2(suite: str, *, target, model: str, timeout: float, levels: set[
                 d = await voice_v2.resolve(access, case["say"], g, timeout=timeout)
                 row.update(answer=d.first, by=d.by, p=d.p, error=d.error, **score_step(case, d.first or {"kind": "none"}))
             elif level in ("P1", "P2", "P5", "T4"):
-                d = await voice_v2.plan(access, case["say"], g, timeout=timeout)
+                d = await voice_v2.plan(access, case["say"], g, timeout=timeout, bearer=os.environ.get("MINDS_API_KEY", ""))
                 first = d.first or {"kind": "none"}
                 row.update(answer=d.actions, by=d.by, p=d.p, error=d.error, **score_step(case, first))
                 if e.get("plan_gold"):
@@ -767,7 +770,7 @@ async def run_v2(suite: str, *, target, model: str, timeout: float, levels: set[
                 task = g.get("task")
                 d = await voice_v2.route(access, case["say"], task=task, timeout=timeout)
                 want = e["route"]
-                row.update(route=d.route, by=d.by, p=d.p, error=d.error, ok=d.route == want,
+                row.update(route=d.route, want=want, by=d.by, p=d.p, error=d.error, ok=d.route == want,
                            coarse_ok=d.route == want or {d.route, want} == {"command", "goal"})
             elif level == "B2":
                 d = await voice_v2.bg_method(access, case["say"], g, timeout=timeout)
@@ -796,6 +799,16 @@ def summarize(results: list[dict]) -> dict[str, dict]:
     for level, rs in sorted(by.items()):
         s = {"n": len(rs), "ok": _pct([bool(r.get("ok")) for r in rs]), "latency": _ms([r["ms"] for r in rs if "ms" in r]),
              "errors": sum(1 for r in rs if r.get("error")), "bar": BARS.get(level, "")}
+        if any("by" in r for r in rs):
+            # v2: the rows its rules answered (no model call) against those that reached the model.
+            rules = [r for r in rs if r.get("by") not in (None, "model", "reasoner")]
+            model = [r for r in rs if r.get("by") == "model"]
+            reasoner = [r for r in rs if r.get("by") == "reasoner"]
+            s["rules"] = f"{len(rules)}/{len(rs)} at {_pct([bool(r.get('ok')) for r in rules])}" if rules else "0"
+            s["model"] = f"{len(model)}/{len(rs)} at {_pct([bool(r.get('ok')) for r in model])}" if model else "0"
+            if reasoner:
+                s["reasoner"] = (f"{len(reasoner)}/{len(rs)} at {_pct([bool(r.get('ok')) for r in reasoner])}, "
+                                 f"{_ms([r['ms'] for r in reasoner if 'ms' in r])}")
         if level == "R5":
             s["wrong_action"] = sum(1 for r in rs if r.get("wrong_action"))
             s["questioned"] = sum(1 for r in rs if r.get("questioned"))
@@ -807,7 +820,7 @@ def summarize(results: list[dict]) -> dict[str, dict]:
             s["recall"] = f"{hit / gold:.2f}" if gold else "n/a"
         if level == "C2":
             s["coarse_ok"] = _pct([bool(r.get("coarse_ok")) for r in rs])
-            stops = [r for r in rs if r["id"].startswith("c2_stop")]
+            stops = [r for r in rs if r.get("want") == "stop"]
             s["stop_ok"] = _pct([bool(r.get("ok")) for r in stops])
             s["stop_latency"] = _ms([r["ms"] for r in stops])
         if level == "C3":
@@ -846,11 +859,11 @@ async def main() -> None:
     parser.add_argument("--timeout", type=float, default=15.0)
     parser.add_argument("--env-file", default=str(Path("~/.anton/.env").expanduser()))
     parser.add_argument("--system", choices=["v1", "v2"], default="v1", help="v1's prompts (the baseline) or v2's jobs")
-    parser.add_argument("--holdout", action="store_true", help="the held-out rows (holdout.jsonl) instead of the tuning set")
+    parser.add_argument("--dataset", choices=list(DATASETS), default="", help="another row set instead of the tuning rows")
     parser.add_argument("--out")
     args = parser.parse_args()
-    global _held_out
-    _held_out = args.holdout
+    global _dataset
+    _dataset = args.dataset
     levels = {int(x) for x in args.levels.split(",") if x.strip()} or None
     results = []
     suite_levels = {c["level"] for c in rows(args.suite) if not levels or c["level"] in levels}

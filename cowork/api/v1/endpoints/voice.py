@@ -473,14 +473,14 @@ async def voice_v2_decide(
     else:
         access = await tool_router.access_for(scope, bearer=mindshub_credential(request), org_bearer=caller_bearer(request))
         try:
-            done = await _v2_job(job, access, body)
+            done = await _v2_job(job, access, body, mindshub_credential(request))
         except tool_router.ToolSchemaError as exc:
             raise HTTPException(status_code=400, detail={"code": "bad_state", "message": str(exc)}) from exc
     response.headers["X-Voice-V2-Ms"] = str(done.ms)
     return done.as_response()
 
 
-async def _v2_job(job: str, access: tool_router.Access, body: VoiceV2Request) -> voice_v2.Decision:
+async def _v2_job(job: str, access: tool_router.Access, body: VoiceV2Request, bearer: str = "") -> voice_v2.Decision:
     if access.target is None:
         # No decisions model: the rules' answers only.
         offline = voice_v2.offline(job, body.say, body.given, task=body.task, queue=body.queue, anchors=body.items)
@@ -488,7 +488,7 @@ async def _v2_job(job: str, access: tool_router.Access, body: VoiceV2Request) ->
     if job == "resolve":
         return await voice_v2.resolve(access, body.say, body.given)
     if job == "plan":
-        return await voice_v2.plan(access, body.say, body.given)
+        return await voice_v2.plan(access, body.say, body.given, bearer=bearer)
     if job == "queue":
         return await voice_v2.queue_op(access, body.say, body.queue)
     if job == "route":

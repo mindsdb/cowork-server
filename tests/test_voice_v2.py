@@ -347,3 +347,94 @@ async def test_a_citation_is_never_said(monkeypatch):
     monkeypatch.setattr(voice_operator, "_ask", ask)
     store = _case("conversation.jsonl", "c3_when")["given"]["store"]
     assert (await voice_v2.answer_from_store("t", "why not the company?", store, model="m")).said == "The company field was disabled."
+
+
+# ── typed words, short chains, cut-off stops, the repeat on the reasoner ─
+
+@pytest.mark.parametrize("say,span", [
+    ("put SPRING10 in the coupon box", "SPRING10"), ("write running late, start without me", "running late, start without me"),
+    ("Type ls and press enter.", "ls"), ('type "hello there" in the search', "hello there"),
+])
+def test_the_text_to_type_is_a_piece_of_the_words(say, span):
+    spans = voice_v2.text_spans(say)
+    assert span in spans and all(s.casefold() in say.casefold() for s in spans)
+
+
+async def test_typed_words_go_to_the_field_the_words_name_or_the_model_picks_a_span(no_model, monkeypatch):
+    done = await voice_v2.resolve(ACCESS, "Type Dana Whitfield in the name field and press enter", FORM)
+    assert done.actions == [{"kind": "element.set", "target": {"element_id": 1, "table_id": "t-form"}, "args": {"text": "Dana Whitfield"}},
+                            {"kind": "key.press", "args": {"combo": "return"}}]
+    seen = SimpleNamespace(tools=[])
+
+    async def route(**kwargs):
+        seen.tools = [t["function"]["name"] for t in kwargs["tools"]]
+        args = {"target": "cursor", "text": "s1"}
+        return tool_router.RouterResult(tool_calls=[{"function": {"name": "type_text", "arguments": json.dumps(args)}}],
+                                        model="jev-latest", ms=5, fast_path=False, p=0.9, p_tool=0.9)
+
+    monkeypatch.setattr(tool_router, "route", route)
+    done = await voice_v2.resolve(ACCESS, "Type ls and press enter", FORM)
+    assert "type_text" in seen.tools
+    assert done.actions == [{"kind": "key.type", "args": {"text": "ls"}}, {"kind": "key.press", "args": {"combo": "return"}}]
+
+
+async def test_a_short_chain_of_fixed_steps_needs_no_model(no_model):
+    assert [a["kind"] for a in (await voice_v2.resolve(ACCESS, "select all and copy it", FORM)).actions] == ["key.shortcut", "clip.copy"]
+    assert [a["kind"] for a in (await voice_v2.resolve(ACCESS, "paste it and press enter", FORM)).actions] == ["clip.paste", "key.press"]
+    done = await voice_v2.resolve(ACCESS, "now paste it into the email field", FORM)
+    assert done.actions[0] == {"kind": "element.focus", "target": {"element_id": 2, "table_id": "t-form"}}
+    assert [a["kind"] for a in (await voice_v2.resolve(ACCESS, "copy this page's address", FORM)).actions] == ["key.shortcut", "clip.copy"]
+
+
+@pytest.mark.parametrize("words,stop", [
+    ("para, para, pa", True), ("Stopp, hör auf, hö", True), ("止めて、止", True), ("whoa whoa no, st", True),
+    ("start", False), ("no, start over", False), ("pa", False), ("stop the music in the kitchen", False),
+])
+def test_a_stop_cut_off_mid_word_in_any_language(words, stop):
+    assert voice_v2.is_stop(words) is stop
+
+
+async def test_the_rest_after_a_demonstration_the_rule_cant_map_goes_to_the_reasoner(no_model, monkeypatch):
+    from cowork.services import voice_operator
+
+    given = {"stage": {"app": "Sheets", "window": "Rota", "table_id": "t", "elements": [
+        {"n": 1, "role": "button", "label": "Assign", "path": "Mon"}, {"n": 2, "role": "button", "label": "Assign", "path": "Tue"},
+        {"n": 3, "role": "button", "label": "Assign", "path": "Wed"}]},
+        "demonstration": {"events": [{"kind": "say", "text": "like this"}, {"kind": "key", "combo": "cmd+k"}]}}
+
+    async def ask(bearer, body):
+        assert body["tool_choice"]["function"]["name"] == "plan"
+        steps = [{"kind": "element.press", "element": "e2"}, {"kind": "element.press", "element": "e9"},
+                 {"kind": "element.set", "element": "e3", "text": "made up"}, {"kind": "element.press", "element": "e3"}]
+        return {"tool_calls": [{"function": {"name": "plan", "arguments": json.dumps({"actions": steps})}}]}
+
+    monkeypatch.setattr(voice_operator, "_ask", ask)
+    done = await voice_v2.plan(ACCESS, "now do the rest", given, bearer="t")
+    assert done.by == "reasoner"
+    assert [(a["kind"], a["target"]["element_id"]) for a in done.actions] == [("element.press", 2), ("element.press", 3)]
+    assert done.actions[1]["after"] == ["a1"] and all(_valid(a) for a in done.actions)
+
+
+async def test_a_window_op_can_name_another_window_and_a_pointed_control_takes_any_verb(no_model):
+    given = {"stage": {"app": "Notes", "window": "Ideas", "window_id": 1, "table_id": "t",
+                       "elements": [{"n": 1, "role": "link", "label": "Release notes"}]},
+             "windows": [{"id": 1, "app": "Notes", "title": "Ideas", "desktop": 1},
+                         {"id": 7, "app": "Calls", "title": "Weekly sync", "desktop": 1}], "apps": ["Notes", "Calls"],
+             "attention": {"pointer": {"element_id": 1, "role": "link", "label": "Release notes"}}}
+    assert voice_v2.named("follow this", given) == {"kind": "element.press", "target": {"element_id": 1, "table_id": "t"}}
+    assert voice_v2.named("close this", given) is None
+    assert voice_v2.to_action("window", {"which": "w7", "op": "minimize"}, given) == {"kind": "window.minimize", "target": {"window_id": 7}}
+    assert voice_v2.to_action("window", {"which": "front", "op": "desktop_2"}, given) == \
+        {"kind": "desktop.move_window", "target": {"window_id": 1}, "args": {"n": 2}}
+
+
+def test_the_clients_demonstration_array_and_a_skipped_fill_count():
+    given = {"stage": {"app": "Mail", "window": "Inbox", "table_id": "t", "elements": [
+        {"n": 1, "role": "checkbox", "label": "Done", "path": "Ana", "value": "on"},
+        {"n": 2, "role": "checkbox", "label": "Done", "path": "Bo", "value": "off"}]},
+        "demonstration": [{"t": 0, "kind": "click", "element": {"role": "checkbox", "label": "Done", "path": "Ana"}}]}
+    assert voice_v2.demonstration_steps(given) == given["demonstration"]
+    assert voice_v2.demonstration_steps({"demonstration": None}) == []
+    assert voice_v2.repeat_demonstration("do the rest", given) == [
+        {"kind": "element.toggle", "target": {"element_id": 2, "table_id": "t"}, "args": {"on": True}}]
+    assert "skipped" in voice_v2.DONE_STATUSES
