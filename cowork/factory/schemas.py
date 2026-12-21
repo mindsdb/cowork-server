@@ -197,7 +197,21 @@ class SnapshotSessionRow(SessionRow):
     #: leaves it Failed; in both the group is ``stopped``, and the relaunch
     #: accepts intent ``start_again`` on ``launch_seq``. End agent leaves the
     #: flag as it was and moves the row to Done (group ``ended``), and the
-    #: relaunch then refuses Start again. False on every other row.
+    #: relaunch then refuses Start again.
+    #:
+    #: A Claude Code launch owes it while no process since the go's first
+    #: launch or the newest Start again reached Claude Code, through the
+    #: restores and Resumes that brought such a process back, and no
+    #: ``session.ended`` follows it, as when desktop main stopped one at its
+    #: folder-trust prompt. Such a row reads a start state, as
+    #: ``waiting_on_trust``, and the snapshot reads a Claude Code row's
+    #: launch only in a start state or Stopped. The
+    #: relaunch accepts intent ``start_again`` on ``launch_seq`` while no live
+    #: process may still reach Claude Code: none registered, the process left
+    #: its exit receipt, or the row reads ``waiting_on_trust``. A
+    #: process that exited at the prompt on its own leaves the row Failed and
+    #: owes none, and End agent leaves it Done; the Failed row's Resume sends
+    #: the go's line instead. False on every other row.
     #:
     #: A trust step desktop main opened in place of a restore's, Resume's or
     #: Reopen's ``codex resume`` owes none, though ``trust_step`` is true on its

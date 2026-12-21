@@ -363,10 +363,10 @@ def _add_signed_draft(*, session: Session, row: AskRow, item: WorkItem) -> str:
 
 
 def _starts_again(*, session: Session, launch: FactoryEventRow) -> bool:
-    """Whether no agent ran in ``launch``, a Codex tab's, so the user's Start again or Resume of the tab still starts
+    """Whether no agent ran in ``launch``, a hosted agent's, so the user's Start again or Resume of the tab still starts
     its agent. A run again would start a second agent beside it, as ``handoffs.agent_ended`` says. End agent rules
     Start again out."""
-    return (started_no_agent(launch=launch, tab=session.get(FactoryHostedTab, launch.session_id))
+    return (started_no_agent(session=session, launch=launch, tab=session.get(FactoryHostedTab, launch.session_id))
             and not ended_by_user_in_transaction(session=session, launch=launch))
 
 

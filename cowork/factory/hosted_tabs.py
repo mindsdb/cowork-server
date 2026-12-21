@@ -1,15 +1,20 @@
 """Persist the lifecycle of the desktop process separately from its terminal's visibility."""
 
+import logging
 import re
+from collections.abc import Sequence
 from datetime import UTC, datetime
 
-from sqlmodel import Session, col, or_, select
+from sqlmodel import Session, col, select
 
 from cowork.coding.skill_runtime import remove_skill_snapshot
 from cowork.common.paths import desktop_coding_root
 from cowork.factory import branch_worktrees
 from cowork.factory.ask_broker import AGENT_INTERRUPTED, get_ask_broker, withdraw_for_session_event
-from cowork.factory.contract import HOSTED_HARNESSES, SESSION_ID_PATTERN, HostedTabExit, HostedTabSpawned, session_key
+from cowork.factory.contract import (
+    HOSTED_HARNESSES, SESSION_ID_PATTERN, ClaudeTrustTargetKind, ClaudeTrustWaitFolder, HostedTabExit, HostedTabSpawned,
+    session_key,
+)
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.kept_asks import keep_quit_closes_in_transaction, keep_withdrawn_in_transaction
 from cowork.factory.events import (
@@ -22,8 +27,8 @@ from cowork.factory.models import (
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import (
-    after_launch, ended_by_user_in_transaction, launch_for_sequence, runs_the_trust_step, session_boundary,
-    trust_step_in_place,
+    after_launch, ended_by_user_in_transaction, launch_for_sequence, reached_harness, runs_the_trust_step,
+    session_boundary, stored_projection, trust_step_in_place,
 )
 from cowork.factory.session_rows import finish_managed_hook_gap
 from cowork.factory.session_state import SessionProjection
@@ -31,6 +36,8 @@ from cowork.factory.start_box import notify_proposer_in_transaction
 from cowork.factory.tray_joins import return_sends_at_quit, return_unwritten_sends_at_quit
 from cowork.factory.write_path import write_transaction
 from cowork.factory.work_items import get_work_item_in_transaction, launch_work_item_in_transaction
+
+logger = logging.getLogger(__name__)
 
 
 class HostedTabNotFound(LookupError):
@@ -61,6 +68,22 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
     if (key := session_key(replaced)) is not None:
         remove_skill_snapshot(coding_root=desktop_coding_root(), session_id=key)
     return replaced
+
+
+def _launch_folder(*, folder: ClaudeTrustWaitFolder, spawned: HostedTabSpawned) -> bool:
+    """Whether ``folder``, one the spawn receipt says Claude Code asks to trust, is one of the spawn's own: only the
+    working folder ``cwd`` may be ``working``, and a repository's folder is ``cwd`` or one of ``extra_dirs``. A
+    Project's extra folder follows those on the ``--add-dir`` line and is in neither (``HostedTabSpawned.extra_dirs``),
+    so only its ``working`` is checked."""
+    if folder.working and folder.folder != spawned.cwd:
+        return False
+    return folder.kind != ClaudeTrustTargetKind.repository or folder.folder in (spawned.cwd, *spawned.extra_dirs)
+
+
+def _kept_in_order(*, kept: Sequence[str], leased: Sequence[str]) -> bool:
+    """Whether ``kept`` is ``leased`` with some folders left out: each one once, in the leased order."""
+    rest = iter(leased)
+    return all(path in rest for path in kept)
 
 
 def _record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, expected_seq: int | None,
@@ -109,6 +132,19 @@ def _record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, 
             raise SessionIdMissing(session_id)
         if launch.harness != "claude_code":
             tab_fields["claude_config_dir"] = None
+            tab_fields["trust_folders"] = []
+        else:
+            # The row and the trust question read these folders, so the row keeps only the spawn's own. A folder
+            # that isn't is logged and left out, and the spawn still registers.
+            kept = [_launch_folder(folder=folder, spawned=spawned) for folder in spawned.trust_folders]
+            tab_fields["trust_folders"] = [dumped for dumped, keep in zip(tab_fields["trust_folders"], kept) if keep]
+            if not all(kept):
+                logger.warning(
+                    "A Claude Code spawn named folders to trust that it doesn't start in, so its row leaves them out",
+                    extra={"event": "factory_spawn_trust_folders_dropped", "session_id": session_id,
+                           "launch_seq": launch.seq,
+                           "folders": [folder.name for folder, keep in zip(spawned.trust_folders, kept) if not keep]},
+                )
         if ended_by_user_in_transaction(session=db, launch=launch):
             raise LaunchEnded(session_id)
         receipt = db.get(FactoryHostedExit, session_id)
@@ -166,7 +202,16 @@ def _record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, 
             try:
                 folders = branch_worktrees.session_folders(session=db, session_id=session_id, owner=launch.user_id)
                 paths = [entry.folder.path for entry in folders]
-                if not paths or [spawned.cwd, *spawned.extra_dirs] != paths or spawned.worktree != folders[0].folder.public_id:
+                if launch.harness == "claude_code":
+                    # Claude Code goes without each worktree whose repository the Project declined, by the answers
+                    # desktop main read for this launch, and a decline or a trust saved since can differ from them.
+                    # So its spawn may leave out any leased worktree but the working one, and names no other folder.
+                    fits = bool(paths) and spawned.cwd == paths[0] and _kept_in_order(
+                        kept=spawned.extra_dirs, leased=paths[1:],
+                    )
+                else:
+                    fits = bool(paths) and [spawned.cwd, *spawned.extra_dirs] == paths
+                if not fits or spawned.worktree != folders[0].folder.public_id:
                     raise LaunchEnded(session_id)
                 branch_worktrees.confirm(session=db, session_id=session_id, owner=launch.user_id,
                                          project_id=launch.project_id, work_item_id=launch.work_item_id)
@@ -262,37 +307,6 @@ def _record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, 
     return replaced
 
 
-def _reached_harness(*, db: Session, launch: FactoryEventRow) -> bool:
-    """Whether this launch's process reached its harness, so that its exit code alone says whether it failed.
-
-    A start or turn event after the launch shows it did, and so does any
-    event a hook stored, since only the harness runs hooks, and a records
-    delete that removed them and seeded the session's record. A Codex tab
-    whose own ``[otel]`` table keeps Cowork's telemetry out
-    (``user_exporter``) may run with no hook and no telemetry, so its exit
-    code decides. Any other process that ends before its first event, as at
-    a declined trust prompt, failed to start even when its CLI returned 0.
-    ``_project_exit`` and ``_releases`` both read it, so a row that reads
-    Done gives up its folders and one that reads Failed keeps them.
-    """
-    stored = db.get(FactorySessionRow, launch.session_id)
-    row = SessionProjection.model_validate(stored.projection) if stored is not None else None
-    # A row still in a start state never reached the harness, so the delete removed no start there, and neither
-    # did a Stopped row that its resume keeps Stopped until the new process's first start
-    # (``awaiting_relaunch_start``).
-    reseeded = row is not None and row.reseeded_launch_seq == launch.seq and not row.starting and not (
-        row.state == "stopped" and row.awaiting_relaunch_start
-    )
-    if reseeded:
-        return True
-    if launch.harness == "codex_tab" and SessionLaunchingData.model_validate(launch.data).telemetry == "user_exporter":
-        return True
-    return db.exec(after_launch(launch=launch).where(or_(
-        col(FactoryEventRow.kind).in_(("session.started", "conversation.started", "turn.started", "turn.ended")),
-        FactoryEventRow.source == "hook",
-    )).limit(1)).first() is not None
-
-
 def _release_after_exit(*, db: Session, launch: FactoryEventRow, receipt: FactoryHostedExit) -> None:
     if _releases(db=db, launch=launch, receipt=receipt):
         if launch.harness == "codex_tab":
@@ -309,7 +323,7 @@ def _releases(*, db: Session, launch: FactoryEventRow, receipt: FactoryHostedExi
     Claude Code's or Codex's, that ends alone with a code other than 0, or
     with none, keeps them for Resume, as the desktop's page offers it, and
     so does one that exits 0 before it reached its harness, which reads
-    Failed (``_reached_harness``). Any other exit 0 is the agent's end,
+    Failed (``session_launches.reached_harness``). Any other exit 0 is the agent's end,
     except a Codex trust step's (``session_launches.runs_the_trust_step``).
     """
     if ended_by_user_in_transaction(session=db, launch=launch):
@@ -321,7 +335,9 @@ def _releases(*, db: Session, launch: FactoryEventRow, receipt: FactoryHostedExi
     if runs_the_trust_step(launch=launch, tab=db.get(FactoryHostedTab, launch.session_id)):
         # The user's Start again after Codex's trust step runs the agent on them.
         return False
-    return receipt.exit_code == 0 and _reached_harness(db=db, launch=launch)
+    return receipt.exit_code == 0 and reached_harness(
+        session=db, launch=launch, projection=stored_projection(session=db, session_id=launch.session_id),
+    )
 
 
 def _apply_exit(row: FactoryHostedTab, receipt: FactoryHostedExit) -> None:
@@ -401,7 +417,7 @@ def _project_exit(*, db: Session, launch: FactoryEventRow, receipt: FactoryHoste
     else:
         # The trust step's exit, whatever its code, leaves the agent Stopped for Start again.
         failed = receipt.exit_code != 0 or (
-            last_end is None and hook_end is None and not _reached_harness(db=db, launch=launch)
+            last_end is None and hook_end is None and not reached_harness(session=db, launch=launch, projection=row)
         )
         if failed and not runs_the_trust_step(launch=launch, tab=tab):
             append_in_transaction(session=db, event=Failed(**scope, data=FailedData(

@@ -24,7 +24,7 @@ from cowork.factory import events as ev
 from cowork.factory import inbox_new, inbox_watch
 from cowork.factory.ask_broker import record_opening_in_transaction
 from cowork.factory.ask_records import Ask, AskQuestion, DraftPr, Grant, Handoff, Proposal
-from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER
+from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER, ClaudeTrustTargetKind, ClaudeTrustWaitFolder
 from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL, ask_summary
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event, stream_position
@@ -258,6 +258,17 @@ def test_the_start_boxs_own_proposal_marks_nothing(store):
     assert store.changed_seq() == before
 
 
+_WAIT_FOLDER = ClaudeTrustWaitFolder(
+    kind=ClaudeTrustTargetKind.repository, target="parser", name="parser", folder="/work/parser", working=True,
+    answerable=True,
+)
+#: An extra folder inside a repository's checkout, which only the agent's terminal answers, as the row shows it.
+_INSIDE_FOLDER = ClaudeTrustWaitFolder(
+    kind=ClaudeTrustTargetKind.extra_folder, target="/code/sync-app/docs", name="docs", folder="/code/sync-app/docs",
+    working=False, answerable=False, inside="/code/sync-app", inside_name="Sync app",
+)
+
+
 @pytest.mark.parametrize(("event", "line"), [
     (lambda s: ev.SessionTrustPending(**s.scope(), source="sidecar"), ("trust_pending", {"agent": "build"})),
     (lambda s: ev.SessionTrustPending(**s.scope(), source="agent_view",
@@ -266,6 +277,22 @@ def test_the_start_boxs_own_proposal_marks_nothing(store):
     (lambda s: ev.SessionTrustPending(**s.scope(), source="agent_view",
                                       data=ev.SessionTrustPendingData(prompt="first_run_setup")),
      ("setup_pending", {"agent": "build"})),
+    # A Claude Code agent's line names the folder it waits to trust, and how many more it asks about.
+    (lambda s: ev.SessionTrustPending(**s.scope(), source="agent_view", data=ev.SessionTrustPendingData(
+        trust_folder=_WAIT_FOLDER, more_folders=0,
+    )), ("trust_pending", {"agent": "build", "target": "parser"})),
+    (lambda s: ev.SessionTrustPending(**s.scope(), source="agent_view", data=ev.SessionTrustPendingData(
+        trust_folder=_WAIT_FOLDER, more_folders=3,
+    )), ("trust_pending", {"agent": "build", "target": "parser", "count": 3})),
+    # A folder the Project's trust question doesn't answer goes by its path, as on the agent's row, and one inside a
+    # checkout names the repository it sits in.
+    (lambda s: ev.SessionTrustPending(**s.scope(), source="agent_view", data=ev.SessionTrustPendingData(
+        trust_folder=_INSIDE_FOLDER, more_folders=1,
+    )), ("trust_pending", {"agent": "build", "target": "docs", "count": 1, "folder": "/code/sync-app/docs",
+                           "inside": "Sync app"})),
+    (lambda s: ev.SessionTrustPending(**s.scope(), source="agent_view", data=ev.SessionTrustPendingData(
+        trust_folder=_WAIT_FOLDER.model_copy(update={"answerable": False}),
+    )), ("trust_pending", {"agent": "build", "target": "parser", "folder": "/work/parser"})),
     (lambda s: ev.WaitingUser(**s.scope(), source="hook", data=ev.WaitingUserData(marked_new=True)),
      ("waiting", {"agent": "build"})),
     (lambda s: ev.LimitResumeNeeded(**s.scope(), source="hook",

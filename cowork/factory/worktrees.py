@@ -275,17 +275,23 @@ class _ProjectFolders(NamedTuple):
 
         The Project's own folder first, then the listed folders. A folder
         another one already names, once links resolve, is kept once, since Code
-        refuses two workspaces in one folder. A folder inside Cowork's private
-        storage, such as a default Project's own folder, is left out: no engine
-        may work there, so a work item with no folder left gets a private
-        folder instead. Preparing a run logs each folder it leaves out; a read
-        that only names the folder passes ``log=False``.
+        refuses two workspaces in one folder. The Project's own folder that is
+        also a listed folder keeps that folder's resource id, so the folder's
+        answers, such as its Claude Code trust, reach the agent that works in
+        it. A folder inside Cowork's private storage, such as a default
+        Project's own folder, is left out: no engine may work there, so a work
+        item with no folder left gets a private folder instead. Preparing a run
+        logs each folder it leaves out; a read that only names the folder
+        passes ``log=False``.
         """
         kept: list[PlainFolder] = []
-        seen: set[str] = set()
+        seen: dict[str, int] = {}
         for folder in (PlainFolder(None, self.folder), *self.listed_folders()):
             real = os.path.realpath(os.path.expanduser(folder.path))
             if real in seen:
+                first = kept[seen[real]]
+                if first.resource_id is None and folder.resource_id is not None:
+                    kept[seen[real]] = first._replace(resource_id=folder.resource_id)
                 continue
             if inside_private_storage(path=folder.path):
                 if log:
@@ -294,7 +300,7 @@ class _ProjectFolders(NamedTuple):
                         extra={"project_id": self.code.id, "resource_id": folder.resource_id},
                     )
                 continue
-            seen.add(real)
+            seen[real] = len(kept)
             kept.append(folder)
         return kept
 
@@ -903,14 +909,19 @@ def reader_left_revision(*, session: Session, owner: str, session_id: str) -> bo
     return False
 
 
-def checkout_gone(*, session: Session, owner: str, session_id: str) -> bool:
-    """Whether a folder Cowork made for the session's agent is no longer a folder on disk, as when the person deleted
-    it: a branch folder the agent leases, or else one of its own folders, the ones ``engine_workspaces`` hands its
-    turn. The Project's own folders are the person's, and the turn's own check reads them."""
+def session_folder_rows(*, session: Session, owner: str, session_id: str) -> list[FactoryWorktree]:
+    """The folders the session's agent got, in their order: the branch folders it leases, or else its own folders,
+    the ones ``engine_workspaces`` hands its turn. Each names its repository in ``resource_id``."""
     from cowork.factory.branch_worktrees import branch_leases
 
-    rows = ([entry.folder for entry in branch_leases(session=session, session_id=session_id)]
+    return ([entry.folder for entry in branch_leases(session=session, session_id=session_id)]
             or _session_rows(session, owner_user_id=owner, session_id=session_id))
+
+
+def checkout_gone(*, session: Session, owner: str, session_id: str) -> bool:
+    """Whether a folder Cowork made for the session's agent is no longer a folder on disk, as when the person deleted
+    it (``session_folder_rows``). The Project's own folders are the person's, and the turn's own check reads them."""
+    rows = session_folder_rows(session=session, owner=owner, session_id=session_id)
     return any(row.kind != "project_folder" and row.removed_at is None and not Path(row.path).is_dir() for row in rows)
 
 

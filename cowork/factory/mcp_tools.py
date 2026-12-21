@@ -1720,6 +1720,8 @@ REPOSITORY_ADD = Tool(
         f" {_REPOSITORY_ADD_WAIT_MINUTES:g} minutes. Returns already_added when the work item has the repository,"
         " with your folder there when you have one, invalid_argument with the project's repository names when the"
         " name matches none, and folder_failed when the repository joined the work item but your folder failed."
+        " Returns claude_trust_declined to a Claude Code agent when the person declined that repository for the"
+        " project's Claude Code agents: ask the person to trust it on the Repositories card, then call again."
     ),
     input_model=RepositoryAddInput, allowed_agents=_EVERY_AGENT - {"coordinator"},
     annotations={"destructiveHint": False, "openWorldHint": False}, handler=_repository_add,

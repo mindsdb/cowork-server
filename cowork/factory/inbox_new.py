@@ -18,6 +18,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlmodel import Session, col, select
 
 from cowork.factory.ask_records import AskKind
+from cowork.factory.contract import CLAUDE_TRUST_WAIT_FOLDER_MAX_CHARS
+from cowork.factory.events import SessionTrustPendingData
 from cowork.factory.models import (
     AskRow,
     FactoryEventRow,
@@ -68,7 +70,8 @@ class NewLineParams(BaseModel):
     #: The agent a Next agent ask starts, or the other agent of a cut message chain.
     other_agent: FlowAgent | None = None
     #: A permission's command, path, host or tool, a Reaches other people ask's action, the branch a draft PR ask
-    #: pushes, or the Linear issue that a Linear ask changes or adds sub-issues to.
+    #: pushes, the Linear issue that a Linear ask changes or adds sub-issues to, or the name of the folder a Claude
+    #: Code agent waits to trust (``trust_pending``).
     target: str | None = None
     #: The repository, as ``owner/name``, that a draft PR ask opens its PR on.
     repo: str | None = None
@@ -80,8 +83,22 @@ class NewLineParams(BaseModel):
     checks: list[str] = Field(default_factory=list)
     #: A part's label.
     part: str | None = None
-    #: Held messages, or the passes a cut chain made.
+    #: Held messages, the passes a cut chain made, or how many more folders a Claude Code agent waits to trust after
+    #: ``target`` (``trust_pending``; None when none).
     count: int | None = None
+    #: With ``trust_pending``: the path of the folder the agent waits to trust (``ClaudeTrustWaitFolder.folder``), for a
+    #: folder the Project's trust question doesn't answer, which the window names by its path as the agent's row does.
+    #: Left out when None.
+    folder: str | None = Field(
+        default=None, min_length=1, max_length=CLAUDE_TRUST_WAIT_FOLDER_MAX_CHARS,
+        exclude_if=lambda value: value is None,
+    )
+    #: With ``trust_pending``, for a folder inside a repository's checkout: the name the window shows for that
+    #: checkout (``ClaudeTrustWaitFolder.inside_name``). Left out when None.
+    inside: str | None = Field(
+        default=None, min_length=1, max_length=CLAUDE_TRUST_WAIT_FOLDER_MAX_CHARS,
+        exclude_if=lambda value: value is None,
+    )
 
 
 class NewLine(BaseModel):
@@ -249,7 +266,17 @@ def new_line(*, session: Session, row: FactoryEventRow, work_item_id: str) -> Ne
         case "session.trust_pending" if data.get("prompt") == "first_run_setup":
             return NewLine(code="setup_pending", params=NewLineParams(agent=agent))
         case "session.trust_pending":
-            return NewLine(code="trust_pending", params=NewLineParams(agent=agent))
+            waiting = SessionTrustPendingData.model_validate(data)
+            folder = waiting.trust_folder
+            if folder is None:
+                return NewLine(code="trust_pending", params=NewLineParams(agent=agent))
+            # As on the agent's row, a folder the Project's trust question doesn't answer goes by its path, which is how
+            # Claude Code's prompt in the agent's terminal names it, and a folder inside a checkout names the
+            # repository it sits in.
+            return NewLine(code="trust_pending", params=NewLineParams(
+                agent=agent, target=folder.name, count=waiting.more_folders or None,
+                folder=None if folder.answerable else folder.folder, inside=folder.inside_name,
+            ))
         case "waiting.user" if data.get("marked_new") is True:
             # A hand-off often leaves its agent waiting, and the hand-off's line keeps the next step's name. An agent
             # whose step another launch now runs waits on nothing the person has to do.

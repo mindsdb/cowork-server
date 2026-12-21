@@ -18,7 +18,9 @@ from pydantic import (
 )
 
 from cowork.factory.ask_records import opened_ahead
-from cowork.factory.contract import HOSTED_HARNESSES, LaunchFailedReason, SessionState, StopHow, WrapUpCause
+from cowork.factory.contract import (
+    HOSTED_HARNESSES, ClaudeTrustWaitFolder, LaunchFailedReason, SessionState, StopHow, WrapUpCause,
+)
 from cowork.factory.events import (
     CHAT_DELETED_REASON,
     ENGINE_INTERRUPTION_REASONS,
@@ -29,6 +31,7 @@ from cowork.factory.events import (
     HarnessPick,
     MailWakeReason,
     SessionLaunchingData,
+    SessionTrustPendingData,
     ToolUsedData,
     ran_late,
 )
@@ -76,7 +79,7 @@ _GROUPS: dict[SessionState, StateGroup] = {
     "idle": "idle", "waiting_outside": "idle",
     "stopped": "stopped", "failed": "stopped", "interrupted": "stopped", "done": "ended",
 }
-_STARTING = {"starting", "waiting_on_trust", "waiting_on_approval", "waiting_on_setup"}
+STARTING_SESSION_STATES = frozenset({"starting", "waiting_on_trust", "waiting_on_approval", "waiting_on_setup"})
 INACTIVE_SESSION_STATES = frozenset({"stopped", "failed", "interrupted", "done"})
 #: The states in which the agent is inside a turn: running it, stopping it, or
 #: waiting mid-turn on an ask or a usage limit.
@@ -114,6 +117,14 @@ class LineArguments(BaseModel):
     until: AwareDatetime | None = None
     #: Only with ``stop_wrap_up_unfinished``.
     cause: WrapUpCause | None = None
+    #: Only with a Claude Code row's ``waiting_on_trust``: the first folder its process asks to trust
+    #: (``events.SessionTrustPendingData.trust_folder``). Left out when the spawn named none.
+    trust_folder: ClaudeTrustWaitFolder | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: With ``trust_folder``: how many more folders the process asks to trust after it. Left out when none.
+    more_folders: NonNegativeInt = Field(default=0, exclude_if=lambda value: value == 0)
+    #: With ``trust_folder``: whether the Project's trust question can answer any folder the process asks to trust
+    #: (``events.SessionTrustPendingData.answerable_any``), so the window offers Answer. Left out when false.
+    answerable_any: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 WakeSenderFallback = Literal["agent", "claude_session"]
@@ -356,7 +367,7 @@ class SessionProjection(SessionRow):
     def starting(self) -> bool:
         """The row is in a start state: its launch starting, or Claude Code on its trust or approval prompt.
         Its launch hasn't reached the harness yet, since the first sign that it did moves the row on."""
-        return self.state in _STARTING
+        return self.state in STARTING_SESSION_STATES
 
     @property
     def engine_thread_deleted(self) -> bool:
@@ -613,7 +624,7 @@ def _degraded(row: SessionProjection, event: FactoryEventRow) -> SessionProjecti
     row = row.model_copy(update={"watch_level": level, "watch_cause": cause, "seen_hook": False,
                                  "managed_hook_gap_since": gap_since,
                                  "watch_checked_at": event.at if event.source == "agent_view" else row.watch_checked_at})
-    if event.source == "agent_view" and row.state in _STARTING:
+    if event.source == "agent_view" and row.state in STARTING_SESSION_STATES:
         # Claude Code's agent list shows a process only once it is past its
         # start prompts. Its busy or waiting row follows as its own event.
         return _transition(row, "idle", "idle", event.at)
@@ -631,8 +642,8 @@ def _failed(row: SessionProjection, event: FactoryEventRow, *, in_hook: bool | N
         line = "managed_settings_rejected"
     action: ActionCode | None = None
     if row.harness == "claude_code":
-        action = "open_terminal" if row.state in _STARTING else "resume"
-    elif row.harness == "codex_tab" and row.state in _STARTING:
+        action = "open_terminal" if row.state in STARTING_SESSION_STATES else "resume"
+    elif row.harness == "codex_tab" and row.state in STARTING_SESSION_STATES:
         action = "open_terminal"
     args = LineArguments(exit_code=exit_code if type(exit_code) is int else None)
     in_hook = event.source == "hook" if in_hook is None else in_hook
@@ -698,7 +709,7 @@ def _session_started(row: SessionProjection, event: FactoryEventRow) -> SessionP
             # step until the user's next turn, and nothing starts a turn there before it (``awaits_continue``).
             return _transition(row, "idle", "interrupted_step", event.at, action="resume")
         return _transition(row, "idle", "idle", event.at)
-    if row.state in _STARTING:
+    if row.state in STARTING_SESSION_STATES:
         return _transition(row, "working", "working", event.at)
     return row
 
@@ -729,7 +740,7 @@ def _codex_model_request(row: SessionProjection, event: FactoryEventRow) -> Sess
     sampling = data.get("kind") == "sampling"
     if row.state == "limit_reached":
         return _limit_resumed(row, event) if sampling and data.get("phase") == "completed" else row
-    if sampling and (row.state in _STARTING or row.state == "idle"):
+    if sampling and (row.state in STARTING_SESSION_STATES or row.state == "idle"):
         row = _transition(row, "working", "working", event.at)
     if row.state != "working":
         return row
@@ -954,12 +965,12 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
         if kind == "model_request.observed":
             return _codex_model_request(row, event)
         if kind == "tool.requested":
-            if row.state in _STARTING or row.state == "idle":
+            if row.state in STARTING_SESSION_STATES or row.state == "idle":
                 return _transition(row, "working", "working", event.at)
             return row
     if kind == "adapter.degraded" and claude and source in {"agent_view", "sidecar", "launcher", "otel"}:
         return _degraded(row, event)
-    if kind == "session.trust_pending" and fallback and row.state in _STARTING and not row.seen_hook:
+    if kind == "session.trust_pending" and fallback and row.state in STARTING_SESSION_STATES and not row.seen_hook:
         # The observer emits this signal after seeing the process with no hook
         # for the trust timeout. Startup silence by itself proves no wait.
         prompt = data.get("prompt")
@@ -971,7 +982,11 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
         else:
             state = "waiting_on_trust"
         row = row.model_copy(update={"watch_level": "agent_list"})
-        return _transition(row, state, state, event.at, action="open_terminal")
+        # The folder a folder-trust prompt asks about, so the row can offer the Project's trust question for it.
+        waiting = SessionTrustPendingData.model_validate(data)
+        args = LineArguments(trust_folder=waiting.trust_folder, more_folders=waiting.more_folders,
+                             answerable_any=waiting.answerable_any)
+        return _transition(row, state, state, event.at, action="open_terminal", args=args)
     if kind.startswith("ask.") and source in {harness_source, "agent_view", "window", "mcp", "sidecar"}:
         changed = _ask(row, event)
         if claude and source == "hook" and row.state not in INACTIVE_SESSION_STATES:
@@ -980,7 +995,7 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
             settlement = kind in {"ask.answered", "ask.withdrawn"} and bool(data.get("ask_id"))
             if changed is not row or (settlement and not row.seen_hook):
                 changed = changed.model_copy(update={"watch_level": "full", "watch_cause": None, "seen_hook": True})
-                if changed.state in _STARTING:
+                if changed.state in STARTING_SESSION_STATES:
                     return _transition(changed, "working", "working", event.at)
                 return _activity(changed, event)
         if codex_tab and source == "hook" and kind == "ask.opened" and changed is not row:
@@ -1009,7 +1024,7 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
             return row
         if row.trust_step and source == "launcher" and reason == "process_exit":
             return _transition(row.model_copy(update={"blocking_asks": {}}), "stopped", "stopped", event.at, action="resume")
-        if row.state in _STARTING and source == "launcher" and reason in _LAUNCH_FAILURE_REASONS:
+        if row.state in STARTING_SESSION_STATES and source == "launcher" and reason in _LAUNCH_FAILURE_REASONS:
             return _failed(row, event)
         # A nonzero process exit first writes a launcher failure, clearing failed_in_hook.
         clean_exit_after_turn_failure = row.state == "failed" and row.failed_in_hook and (
@@ -1094,16 +1109,16 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
         if codex_tab and row.state == "limit_reached" and row.line_args.until is None and data.get("resets_at"):
             return row.model_copy(update={"line_args": LineArguments(until=data["resets_at"])})
         # A Stop's wrap-up keeps its row Stopping while a turn runs, and a limit pauses that turn too.
-        can_wait = row.state in {"working", "stopping"} or (codex_tab and (row.state == "idle" or row.state in _STARTING))
+        can_wait = row.state in {"working", "stopping"} or (codex_tab and (row.state == "idle" or row.state in STARTING_SESSION_STATES))
         if own_sign_in and can_wait and not row.blocking_asks:
             args = LineArguments(until=data.get("resets_at"))
             return _transition(row, "limit_reached", "limit_reached", event.at, args=args)
     if kind == "limit.resumed" and source == "hook" and row.state == "limit_reached":
         return _limit_resumed(row, event)
     if (kind == "tool.used" and source == harness_source
-            and (row.state == "idle" or row.state in _STARTING or row.line_code == "model_request_failed")):
+            and (row.state == "idle" or row.state in STARTING_SESSION_STATES or row.line_code == "model_request_failed")):
         return _transition(row, "working", "working", event.at)
     # A Codex compaction opens no work: a /compact typed in a restored tab before any prompt sends no Stop after it.
-    if row.state in _STARTING and source == "hook" and kind in _HOOK_ACTIVITY and not (codex_tab and kind == "compacted"):
+    if row.state in STARTING_SESSION_STATES and source == "hook" and kind in _HOOK_ACTIVITY and not (codex_tab and kind == "compacted"):
         return _transition(row, "working", "working", event.at)
     return row

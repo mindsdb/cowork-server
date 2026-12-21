@@ -70,12 +70,25 @@ LIBRARY_FOLDER_ROLLBACK_HEADS = ("33340991466e",)
 #: the work item repository picks' ``5761a1c0e7d2`` and the Library page text's ``9423255bc7fe``, which their own join
 #: ``d4b45f5b380d`` closes.
 PROJECT_MODES_REVISION = "7d3d4991bc6c"
-#: FACTORY.md's rollback of the kept Mode picks alone: the branch that holds ``7d3d4991bc6c``, the join
-#: ``0cf4dd3ce92c`` above it included, down to its parent ``2692017a9f83``. A plain downgrade to ``2692017a9f83``
+#: FACTORY.md's rollback of the kept Mode picks alone: the branch that holds ``7d3d4991bc6c``, the joins
+#: ``e6a6db0fb956`` and ``0cf4dd3ce92c`` above it included, down to its parent ``2692017a9f83``. A plain downgrade to ``2692017a9f83``
 #: would drop the siblings too, and ``7d3d4991bc6c@-1`` is an ambiguous walk, since the join has two parents.
 PROJECT_MODES_ROLLBACK = f"{PROJECT_MODES_REVISION}@2692017a9f83"
-#: The heads that rollback leaves: the siblings' join, which the sidecar before the kept picks starts on.
-PROJECT_MODES_ROLLBACK_HEADS = ("d4b45f5b380d",)
+#: The heads that rollback leaves, sorted: the siblings' join, which the sidecar before the kept picks starts on, and
+#: Claude Code folder trust's head ``1904052ee95b``, a branch of its own that the rollback keeps.
+PROJECT_MODES_ROLLBACK_HEADS = ("1904052ee95b", "d4b45f5b380d")
+#: Claude Code folder trust's head: the go's start line without Cowork's skills, ``1904052ee95b``, on the hosted tabs'
+#: trust folders ``f9385735928f``, on the Project's answers ``c41d7e2a9b6f``, a branch of its own on the Library page
+#: text index's ``2692017a9f83`` beside factory-m0's revisions on that parent, which the join ``e6a6db0fb956`` closes
+#: with factory-m0's join ``0cf4dd3ce92c``.
+CLAUDE_TRUST_REVISION = "1904052ee95b"
+#: FACTORY.md's rollback of Claude Code folder trust alone: the branch that holds ``1904052ee95b``, the join
+#: ``e6a6db0fb956`` above it included, down to its root's parent ``2692017a9f83``. A plain downgrade to ``2692017a9f83`` would drop factory-m0's revisions on that parent
+#: too, the kept Mode picks and the work item repository picks among them.
+CLAUDE_TRUST_ROLLBACK = f"{CLAUDE_TRUST_REVISION}@2692017a9f83"
+#: The heads that rollback leaves: factory-m0's, the kept Mode picks' join ``0cf4dd3ce92c``, which the sidecar before
+#: Claude Code folder trust starts on.
+CLAUDE_TRUST_ROLLBACK_HEADS = ("0cf4dd3ce92c",)
 THREAD_TABLES = {"library_threads", "library_thread_replies"}
 #: The word index's tables, which its revision makes: the companion table, and the FTS5 table with the shadow
 #: tables a contentless index keeps.
@@ -1261,7 +1274,8 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
                                "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
                                "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings",
                                "factory_coordinator_suggestions", "factory_linear_writes",
-                               "factory_project_shared_contexts", "factory_project_modes"} | {"factory_work_item_counters"})
+                               "factory_project_shared_contexts", "factory_project_modes",
+                               "factory_project_claude_trust"} | {"factory_work_item_counters"})
             assert send_columns(connection) == head_send_columns - {
                 "release_attempt_id", "check_due_at", "recipient_kind", "recipient_reason", "intent", "summary",
                 "writer_context", "engine_instruction_id", "transfer_attempt_id", "reopen_ask_id",
@@ -1595,6 +1609,111 @@ def test_hook_state_upgrade_attributes_only_unambiguous_legacy_process_rows(fact
         engine.dispose()
 
 
+def test_the_trust_folders_revision_gives_each_hosted_tab_an_empty_list_and_each_rollback_drops_its_column_alone(
+    factory_home,
+):
+    """A tab registered before the revision names no folder its Claude Code process asks to trust. Rolling back the
+    revision above it drops the go's start line without Cowork's skills, ``asks.go_start_line_without_plugin``, and
+    nothing else, and rolling back the revision itself then drops ``factory_hosted_tabs.trust_folders`` and nothing
+    else."""
+    from sqlalchemy import inspect
+
+    def all_columns(connection) -> set[tuple[str, str]]:
+        schema = inspect(connection)
+        return {(table, column["name"]) for table in schema.get_table_names() for column in schema.get_columns(table)}
+
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    try:
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            command.upgrade(config, "c41d7e2a9b6f")
+            connection.exec_driver_sql(
+                """INSERT INTO factory_hosted_tabs
+                   (tab_id, user_id, project_id, harness, name, flow_agent, cwd, extra_dirs, launch_mode,
+                    ultracode, state, opened_at, tab_open)
+                   VALUES ('waiting', 'user', 'project', 'claude_code', 'tab', 'start_work', '/repo', '[]',
+                           'own_login', 0, 'starting', CURRENT_TIMESTAMP, 1)""",
+            )
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        assert factory_home.rows(sql="SELECT tab_id, trust_folders FROM factory_hosted_tabs") == [("waiting", "[]")]
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            before = all_columns(connection)
+            command.downgrade(config, f"{CLAUDE_TRUST_REVISION}@f9385735928f")
+            assert all_columns(connection) == before - {("asks", "go_start_line_without_plugin")}
+            command.downgrade(config, "f9385735928f@-1")
+            assert all_columns(connection) == before - {
+                ("asks", "go_start_line_without_plugin"), ("factory_hosted_tabs", "trust_folders"),
+            }
+    finally:
+        engine.dispose()
+
+
+def test_the_claude_trust_rollback_drops_its_branch_alone_and_leaves_factory_m0s_head(
+    factory_home, factory_work_item_project,
+):
+    """FACTORY.md's rollback of Claude Code folder trust (``CLAUDE_TRUST_ROLLBACK``) steps down the branch that holds
+    ``1904052ee95b`` to ``2692017a9f83``: the join ``e6a6db0fb956``, then ``1904052ee95b`` with
+    ``asks.go_start_line_without_plugin``,
+    ``f9385735928f`` with ``factory_hosted_tabs.trust_folders``, and ``c41d7e2a9b6f`` with
+    ``factory_project_claude_trust`` and every answer. It leaves factory-m0's join ``0cf4dd3ce92c`` as the only head
+    (``CLAUDE_TRUST_ROLLBACK_HEADS``), with every other table, column and row, so the sidecar before folder trust
+    starts on it. The next start brings the branch back with no answer."""
+    from uuid import UUID
+
+    from sqlalchemy import inspect
+
+    def all_columns(connection) -> set[tuple[str, str]]:
+        schema = inspect(connection)
+        return {(table, column["name"]) for table in schema.get_table_names() for column in schema.get_columns(table)}
+
+    lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "INSERT INTO factory_project_claude_trust (project_id, target_kind, target, trusted, answered_at)"
+                " VALUES (?, 'repository', 'app', 1, CURRENT_TIMESTAMP)",
+                (UUID(factory_work_item_project).hex,),
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO factory_project_modes (project_id, mode) VALUES (?, 'auto')",
+                (UUID(factory_work_item_project).hex,),
+            )
+            connection.exec_driver_sql(_rule_card(ask_id="repository-card", scopes=["project"]))
+            connection.exec_driver_sql(
+                "UPDATE asks SET repository_add = '{\"name\": \"svc\"}', go_start_line_without_plugin = 'Start'"
+                " WHERE ask_id = 'repository-card'",
+            )
+
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            head_columns = all_columns(connection)
+
+            command.downgrade(config, CLAUDE_TRUST_ROLLBACK)
+
+            assert lineage.factory_heads(connection=connection) == CLAUDE_TRUST_ROLLBACK_HEADS
+            assert "factory_project_claude_trust" not in inspect(connection).get_table_names()
+            assert all_columns(connection) == {
+                (table, column) for table, column in head_columns if table != "factory_project_claude_trust"
+            } - {("factory_hosted_tabs", "trust_folders"), ("asks", "go_start_line_without_plugin")}
+            assert connection.exec_driver_sql("SELECT mode FROM factory_project_modes").fetchall() == [("auto",)]
+            assert connection.exec_driver_sql(
+                "SELECT ask_id, repository_add FROM asks",
+            ).fetchall() == [("repository-card", '{"name": "svc"}')]
+
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        with engine.connect() as connection:
+            assert lineage.factory_heads(connection=connection) == _factory_heads()
+            assert all_columns(connection) == head_columns
+            assert connection.exec_driver_sql("SELECT COUNT(*) FROM factory_project_claude_trust").scalar() == 0
+    finally:
+        engine.dispose()
+
+
 def test_legacy_restore_migration_preserves_existing_hook_and_exit_receipts(factory_home):
     from alembic import command
     from cowork.factory.connection_rules import migration_engine
@@ -1641,7 +1760,8 @@ def test_factory_tables_stay_out_of_the_apps_metadata():
         "factory_coordinator_suggestions", "factory_pull_requests", "asks",
         "factory_project_linear_teams", "factory_linear_writes",
         "factory_project_worktree_folders", "factory_project_extra_folders", "factory_project_shared_contexts",
-        "factory_project_modes", "factory_session_records", "factory_conversation_records", "factory_intervention_records",
+        "factory_project_modes", "factory_project_claude_trust",
+        "factory_session_records", "factory_conversation_records", "factory_intervention_records",
         "library_pages", "page_versions", "page_blobs", "library_page_texts", "library_source_requests", "library_action_receipts", "library_action_keys", "factory_worktrees",
         *THREAD_TABLES,
         "library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_send_records",
@@ -2146,7 +2266,7 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
     later_tables = {
         "library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_project_extra_folders",
         "factory_send_records", "factory_project_library_folders", "library_unlisted_files",
-        "factory_project_shared_contexts", "factory_project_modes",
+        "factory_project_shared_contexts", "factory_project_modes", "factory_project_claude_trust",
     }
     engine = migration_engine(db_uri=factory_home.db_uri)
     try:
@@ -2199,7 +2319,7 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
     tray_tables = {
         "library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_project_extra_folders",
         "factory_send_records", "factory_project_library_folders", "library_unlisted_files",
-        "factory_project_shared_contexts", "factory_project_modes",
+        "factory_project_shared_contexts", "factory_project_modes", "factory_project_claude_trust",
     }
     engine = migration_engine(db_uri=factory_home.db_uri)
 
@@ -2306,6 +2426,7 @@ def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(facto
             # but the UUID revision and brings back the work item counters.
             assert set(inspect(connection).get_table_names()) == tables - HARNESS_MEASUREMENT_TABLES - {
                 "factory_project_worktree_folders", "factory_project_extra_folders", "factory_send_records",
+                "factory_project_claude_trust",
                 "factory_memory_folders", "factory_lifecycle_operations", "factory_memory_sources", "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
                 "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings", "factory_coordinator_suggestions",
             } | {"factory_work_item_counters"}
@@ -2435,7 +2556,8 @@ def test_the_project_modes_rollback_drops_only_the_kept_picks_and_leaves_the_sib
     factory_home, factory_work_item_project,
 ):
     """FACTORY.md's rollback of the Start box's kept Mode picks (``PROJECT_MODES_ROLLBACK``) steps down the branch
-    that holds ``7d3d4991bc6c``: the join ``0cf4dd3ce92c``, then ``7d3d4991bc6c`` with ``factory_project_modes`` and
+    that holds ``7d3d4991bc6c``: the joins ``e6a6db0fb956`` and ``0cf4dd3ce92c``, then ``7d3d4991bc6c`` with
+    ``factory_project_modes`` and
     every project's pick. It leaves the siblings' join ``d4b45f5b380d`` as the head (``PROJECT_MODES_ROLLBACK_HEADS``)
     with every other table, column and row: the work item repository picks' ``asks.repository_add`` and the
     coordinator suggestions' ``repositories`` and ``repositories_from``, and the Library page text index. A plain

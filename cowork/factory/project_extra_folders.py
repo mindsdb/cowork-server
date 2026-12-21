@@ -50,6 +50,7 @@ from cowork.coding.engines.codex_config import (
 )
 from cowork.coding.project_models import LocalFolderResource
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
+from cowork.factory.claude_trust import declined_folders, forget_folders
 from cowork.factory.contract import (
     ERROR_CODE_HEADER,
     ERROR_FOLDER_HEADER,
@@ -60,6 +61,7 @@ from cowork.factory.contract import (
     ExtraFolders,
     ExtraFoldersWrite,
 )
+from cowork.factory.go_records import GoPick
 from cowork.factory.library import _library_directory
 from cowork.factory.models import AskRow, FactoryProjectExtraFolders, FactoryProjectLibraryFolder, FactoryWorktree
 from cowork.factory.other_stores import ProjectFolder, other_stores_library_folders
@@ -160,23 +162,27 @@ def _project_folders(*, session: Session) -> list[str]:
     return folders
 
 
-def _reads(*, session: Session, project_id: str) -> _Reads:
+def _reads(*, session: Session, project_id: str, claude_code: bool) -> _Reads:
     """The Project's stored list and, when it lists any folder, every Project's folders. An ID that names no
-    Project has no list."""
+    Project has no list. For a Claude Code launch (``claude_code``), the list and the Library folder leave out each
+    folder the Project declined for Claude Code (``claude_trust.declined_folders``), matched by the path the Project
+    stored, before the launch resolves it again."""
     try:
         key = UUID(project_id)
     except ValueError:
         return _Reads(stored=[], overlaps=[], library_folders=[])
+    declined = declined_folders(session=session, project_id=key) if claude_code else frozenset()
     own = session.get(FactoryProjectLibraryFolder, key)
     # With Shared context off, the Project's agents don't read each other's pages through Cowork's tools, so they
     # don't get the folder that holds those pages either (``shared_context``).
     shared = own is not None and shared_context_is_on(session=session, project_id=project_id)
-    library_folder = own.folder if shared else None
+    library_folder = own.folder if shared and own.folder not in declined else None
     row = session.get(FactoryProjectExtraFolders, key)
-    if row is None or not row.folders:
+    stored = [folder for folder in row.folders if folder not in declined] if row is not None else []
+    if not stored:
         return _Reads(stored=[], overlaps=[], library_folders=[], library_folder=library_folder)
     return _Reads(
-        stored=list(row.folders), overlaps=overlap_roots(session=session),
+        stored=stored, overlaps=overlap_roots(session=session),
         library_folders=_other_library_folders(session=session, project_id=key), library_folder=library_folder,
     )
 
@@ -342,7 +348,9 @@ def get_extra_folders(*, db_uri: str, project_id: UUID) -> ExtraFolders:
 def save_extra_folders(*, db_uri: str, project_id: UUID, write: ExtraFoldersWrite) -> ExtraFolders:
     """Replace the Project's whole list with ``write.folders``, each resolved, in the user's order, and with no
     two naming the same folder. Raises ``ExtraFolderRefused`` for the first folder that fails a check, and
-    ``ProjectNotFoundError`` for an unknown Project, having stored nothing."""
+    ``ProjectNotFoundError`` for an unknown Project, having stored nothing. A folder that leaves the list loses its
+    Claude Code trust answer (``claude_trust.forget_folders``), unless it is the Project's own Library folder, which
+    keeps its answer as that folder."""
     with read_transaction(db_uri=db_uri) as session:
         ProjectService(ScopedSession(session, LOCAL_SCOPE)).get_project(project_id)
         overlap_paths = set(overlap_folders(session=session)) if write.folders else set()
@@ -376,6 +384,9 @@ def save_extra_folders(*, db_uri: str, project_id: UUID, write: ExtraFoldersWrit
         row = session.get(FactoryProjectExtraFolders, project_id) or FactoryProjectExtraFolders(
             project_id=project_id, folders=[], updated_at=datetime.now(UTC),
         )
+        own = session.get(FactoryProjectLibraryFolder, project_id)
+        removed = set(row.folders).difference(folders, [own.folder] if own is not None else [])
+        forget_folders(session=session, project_id=project_id, folders=removed)
         row.folders = folders
         row.updated_at = datetime.now(UTC)
         session.add(row)
@@ -430,25 +441,32 @@ def _launch_folders(
 
 def launch_extra_folders(
     *, db_uri: str, project_id: str, besides: Iterable[str] = (), others: Sequence[ProjectFolder] | None = None,
-    codex: bool = False,
+    codex: bool = False, claude_code: bool = False,
 ) -> list[str]:
     """The Project's extra folders for a launch: each checked again as Save checks it and resolved again, minus
     any that is one of ``besides`` (the agent's own folders). Raises ``ExtraFolderUnavailable`` naming the first
     stored folder that fails. The Project's own Library folder comes last, unless the list or ``besides`` already
     names that same folder or the Project's Shared context is off: a Project's agents read and write its Library
     folder's files as they do an extra folder's (``_granted_library_folder``, which ``codex`` asks for a Codex ·
-    MindsHub engine). Empty for a Project with neither. ``others`` are the other stores' Library folders
+    MindsHub engine). A Claude Code launch (``claude_code``) gets none the Project declined for Claude Code
+    (``_reads``). Empty for a Project with neither. ``others`` are the other stores' Library folders
     (``other_stores.other_stores_library_folders``) when the caller has read them already, as the relaunch does for
     its answer; None reads them here, while the Project lists a folder."""
     with read_transaction(db_uri=db_uri) as session:
-        reads = _reads(session=session, project_id=project_id)
+        reads = _reads(session=session, project_id=project_id, claude_code=claude_code)
     return _launch_folders(db_uri=db_uri, reads=reads, besides=besides, others=others, codex=codex)
 
 
 def go_extra_folders(*, db_uri: str, ask_id: str, others: Sequence[ProjectFolder] | None = None) -> list[str]:
     """``launch_extra_folders`` for a go on ``ask_id``'s Project, with ``others`` as there. Empty for an unknown ask,
-    whose go the go check refuses."""
+    whose go the go check refuses. A go whose pick is Claude Code gets no folder the Project declined for Claude
+    Code: the go check refuses a request whose harness isn't its pick's."""
     with read_transaction(db_uri=db_uri) as session:
         row = session.get(AskRow, ask_id)
-        reads = _reads(session=session, project_id=row.project_id) if row is not None else _Reads([], [], [])
+        claude_code = row is not None and row.go_pick is not None and (
+            GoPick.model_validate(row.go_pick).harness == "claude_code"
+        )
+        reads = _reads(
+            session=session, project_id=row.project_id, claude_code=claude_code,
+        ) if row is not None else _Reads([], [], [])
     return _launch_folders(db_uri=db_uri, reads=reads, besides=(), others=others, codex=False)

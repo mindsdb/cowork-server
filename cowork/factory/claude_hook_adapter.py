@@ -484,16 +484,16 @@ def _store_in_transaction(
         opened_by = "user"
         if isinstance(payload, hook_inputs.UserPromptSubmit):
             # The session's first prompt of the writer's hooks may be the go's
-            # start line. The agent list's turns, which may come first, hold
-            # no prompt.
+            # start line, or its line without Cowork's skills. The agent list's
+            # turns, which may come first, hold no prompt.
             prior_turn = select(FactoryEventRow.seq).where(
                 FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "turn.started",
                 FactoryEventRow.source == "hook",
             ).exists()
-            start = db.exec(select(AskRow.go_start_line).where(
+            start = db.exec(select(AskRow.go_start_line, AskRow.go_start_line_without_plugin).where(
                 AskRow.launch_session_id == session_id, ~prior_turn,
             )).first()
-            if start is not None and start == payload.prompt:
+            if start is not None and payload.prompt in {line for line in start if line is not None}:
                 opened_by = "start_line"
             elif payload.prompt == WRAP_UP_TEXT and text_typed(db=db, session_id=session_id):
                 opened_by = "wrap_up"

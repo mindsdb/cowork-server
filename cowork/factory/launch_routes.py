@@ -446,8 +446,10 @@ def list_restorable_tabs(db_uri: RegistrationStore, include_stopped: bool = Fals
 })
 def relaunch_hosted_tab(session_id: SessionIdText, body: RelaunchRequest, request: Request, db_uri: RegistrationStore,
                         background: BackgroundTasks, launch_seq: LaunchSequence = None) -> RelaunchAnswer:
-    """Record a new launch of the agent on its recorded conversation, or with its go's start line after a Codex
-    tab's trust step, and answer how to start its process."""
+    """Record a new launch of the agent on its recorded conversation, or with its go's start line when no process
+    ran it: a Start again after a Codex tab's trust step or a Claude Code process stopped at its folder-trust
+    prompt, and a Claude Code restore or Resume of such a launch on an empty conversation. Answer how to start its
+    process."""
     body = body.model_copy(update={"skill_paging": body.skill_paging or request.headers.get(SKILL_PAGING_HEADER) == "1"})
     if body.launch_mode is not None and not app_secret.window_proof_matches(given=request.headers.get(app_secret.WINDOW_PROOF_HEADER)):
         raise WindowProof.refusal(request=request)

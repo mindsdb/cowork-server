@@ -977,6 +977,19 @@ def test_the_extra_folders_values():
     # An answer from a sidecar that sends no list reads as none.
     assert contract.GoCheckAnswer.model_validate(_go_answer()).extra_folders == []
     assert contract.GoCheckAnswer.model_validate(_go_answer(extra_folders=["/shared"])).extra_folders == ["/shared"]
+    # A launch gets every saved folder and the Project's own Library folder, one more than a Save keeps.
+    assert contract.LAUNCH_EXTRA_FOLDERS_MAX == contract.EXTRA_FOLDERS_MAX + 1 == 17
+    full = [f"/f{index}" for index in range(contract.LAUNCH_EXTRA_FOLDERS_MAX)]
+    assert contract.GoCheckAnswer.model_validate(_go_answer(extra_folders=full)).extra_folders == full
+    assert RELAUNCH_ANSWER.validate_python({**CLAUDE_ANSWER, "extra_folders": full}).extra_folders == full
+    assert RELAUNCH_ANSWER.validate_python({**CODEX_ANSWER, "extra_folders": full}).extra_folders == full
+    with pytest.raises(ValidationError):
+        contract.GoCheckAnswer.model_validate(_go_answer(extra_folders=[*full, "/over"]))
+    for answer in (CLAUDE_ANSWER, CODEX_ANSWER):
+        with pytest.raises(ValidationError):
+            RELAUNCH_ANSWER.validate_python({**answer, "extra_folders": [*full, "/over"]})
+    with pytest.raises(ValidationError):
+        contract.ExtraFoldersWrite.model_validate({"folders": full})
 
 
 def test_the_launch_answers_carry_every_library_folder_on_this_desktop():
@@ -1110,7 +1123,7 @@ def test_the_launch_bodies():
     assert list(contract.GoCheckAnswer.model_fields) == [
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "launch_mode", "project_id", "model",
         "effort", "ultracode", "mode", "permission_mode", "ask_first", "plan_approved", "start_line", "memory_md",
-        "auto_memory_directory", "extra_folders", "library_folders", "read_folders", "plugin_skills",
+        "auto_memory_directory", "extra_folders", "claude_trust", "library_folders", "read_folders", "plugin_skills",
         "plugin_skills_next", "sideload_locked", "start_line_without_plugin", "memory_without_plugin",
         "factory_plugin_enabled",
     ]
@@ -1124,7 +1137,7 @@ def test_the_launch_bodies():
     assert list(contract.LaunchFailedRequest.model_fields) == ["reason", "ask_id", "expected_opened_seq"]
     assert list(contract.HostedTabSpawned.model_fields) == [
         "harness_session_id", "pid", "cwd", "worktree", "extra_dirs", "resume_effort", "permission_pick",
-        "bypass_available", "claude_config_dir", "cowork_tools", "codex_home", "trust_step",
+        "bypass_available", "claude_config_dir", "cowork_tools", "codex_home", "trust_step", "trust_folders",
     ]
     # A Codex tab names the Codex home its process runs with; a Claude Code tab names none.
     assert contract.CODEX_HOME_MAX_CHARS == 4096
@@ -1258,14 +1271,18 @@ def test_the_relaunch_bodies():
     fields = sorted([
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "harness_session_id", "cwd",
         "worktree", "extra_dirs", "model", "effort", "ultracode", "resume_effort", "resume_model", "permission_pick",
-        "permission_mode", "conversation_empty", "memory_md", "auto_memory_directory", "extra_folders",
+        "permission_mode", "conversation_empty", "memory_md", "auto_memory_directory", "extra_folders", "claude_trust",
         "library_folders", "read_folders", "plugin_skills", "plugin_skills_next", "tab_open", "ports",
         "sideload_locked", "memory_without_plugin", "factory_plugin_enabled", "start_line",
         "trust_step", "ask_first", "plan_approved", "pick_hint",
     ])
     # Only Claude Code has a plan mode a held approval leaves, so only its answer carries the held go. Auto
-    # approves a plan as shown and holds no agent, so no answer carries a go Auto left untyped.
-    claude_only = ["launch_mode", "project_id", "claude_config_dir", "held_plan_go"]
+    # approves a plan as shown and holds no agent, so no answer carries a go Auto left untyped. Only Claude Code
+    # records lasting folder trust by repository, and only its start line has a without-plugin form.
+    claude_only = [
+        "launch_mode", "project_id", "claude_config_dir", "held_plan_go", "start_line_without_plugin",
+        "worktree_resources",
+    ]
     for model in (contract.ClaudeRelaunchAnswer, contract.CodexRelaunchAnswer):
         extra = claude_only if model is contract.ClaudeRelaunchAnswer else []
         assert sorted(model.model_fields) == sorted(fields + extra)
@@ -1280,6 +1297,7 @@ def test_the_relaunch_bodies():
     assert RELAUNCH_ANSWER.dump_python(claude, mode="json") == {
         **CLAUDE_ANSWER, "launch_mode": "own_login", "ports": {}, "extra_folders": [], "start_line": None, "trust_step": False, "ask_first": False,
         "plan_approved": False, "pick_hint": None,
+        "claude_trust": {"trusted_resources": [], "declined_resources": [], "trusted_folders": [], "declined_folders": []},
     }
     codex = RELAUNCH_ANSWER.validate_python(CODEX_ANSWER)
     assert (type(codex), codex.harness_session_id, codex.effort) == (
@@ -1331,6 +1349,9 @@ def test_a_claude_code_relaunch_answer_carries_ask_first_and_a_writers_approved_
     {"pick_hint": "Build wi_1"},
     {"harness_session_id": None, "pick_hint": "Build wi_1", "start_line": "Build wi_1"},
     {"harness_session_id": None, "pick_hint": "Build wi_1", "trust_step": True},
+    # Only Claude Code's answer names a worktree's repository for its trust, or a start line without the plugin.
+    {"worktree_resources": [{"path": "/work", "resource_id": "res_1"}]},
+    {"harness_session_id": None, "start_line": "Build wi_1", "start_line_without_plugin": "Build wi_1."},
 ])
 def test_a_codex_relaunch_answer_takes_only_what_codex_resumes(change):
     with pytest.raises(ValidationError):
@@ -1793,3 +1814,176 @@ def test_the_wrap_up_causes_and_receipt_reasons_the_desktop_mirrors():
     assert LineArguments.model_fields["cause"].annotation == contract.WrapUpCause | None
     assert StopAttempt.model_fields["overdue"].annotation == contract.WrapUpCause | None
     assert get_args(StopReceiptReason) == ("draft",)
+
+
+def test_the_claude_trust_wait_fields_the_desktop_mirrors():
+    """cowork's src/shared/factory-contract.ts mirrors these names, bounds and defaults: desktop main sends
+    ``trust_folders`` on the spawn receipt to a sidecar that serves ``claude-trust-wait``, and the window reads the
+    waiting folder from the row's ``line_args`` and the Inbox's ``trust_pending`` line, and sends Start again for a
+    Claude Code row that owes its start line."""
+    from cowork.factory.schemas import FACTORY_API_MARKERS_DIR, factory_api_markers
+    from cowork.factory.session_state import LineArguments
+
+    assert contract.CLAUDE_TRUST_WAIT_FOLDERS_MAX == contract.CLAUDE_TRUST_ANSWERS_MAX == 64 + 16 + 1
+    assert contract.CLAUDE_TRUST_WAIT_FOLDER_MAX_CHARS == 32_768
+    assert list(contract.ClaudeTrustWaitFolder.model_fields) == [
+        "kind", "target", "name", "folder", "library", "working", "answerable", "inside", "inside_name",
+    ]
+    folder = {"kind": "repository", "target": "app", "name": "app", "folder": "/work/wt", "working": True,
+              "answerable": True}
+    assert contract.ClaudeTrustWaitFolder.model_validate(folder).library is False
+    # ``inside`` and ``inside_name`` are left out until a folder sits inside a checkout.
+    assert contract.ClaudeTrustWaitFolder.model_validate(folder).model_dump(mode="json").keys().isdisjoint(
+        {"inside", "inside_name"},
+    )
+    inside = {**folder, "kind": "extra_folder", "answerable": False, "inside": "/work"}
+    assert contract.ClaudeTrustWaitFolder.model_validate(inside).model_dump(mode="json")["inside"] == "/work"
+    # The row's and the event's copy keep ``inside`` a path and carry the checkout's name beside it.
+    named = contract.ClaudeTrustWaitFolder.model_validate({**inside, "inside_name": "app"}).model_dump(mode="json")
+    assert (named["inside"], named["inside_name"]) == ("/work", "app")
+    assert contract.CLAUDE_TRUST_SESSION_UNKNOWN == "claude_trust_session_unknown"
+    for refused in (
+        {**folder, "target": ""}, {**folder, "target": "t" * (contract.CLAUDE_TRUST_TARGET_MAX_CHARS + 1)},
+        {**folder, "name": ""}, {**folder, "name": "n" * (contract.CLAUDE_TRUST_TARGET_MAX_CHARS + 1)},
+        {**folder, "folder": ""}, {**folder, "folder": "/" + "f" * contract.CLAUDE_TRUST_WAIT_FOLDER_MAX_CHARS},
+        {key: value for key, value in folder.items() if key != "working"},
+        {key: value for key, value in folder.items() if key != "answerable"},
+        {**folder, "kind": "folder"}, {**folder, "extra": True},
+        {**folder, "inside": ""}, {**folder, "inside": "/" + "f" * contract.CLAUDE_TRUST_WAIT_FOLDER_MAX_CHARS},
+        {**inside, "inside_name": ""}, {**inside, "inside_name": "n" * (contract.CLAUDE_TRUST_WAIT_FOLDER_MAX_CHARS + 1)},
+    ):
+        with pytest.raises(ValidationError):
+            contract.ClaudeTrustWaitFolder.model_validate(refused)
+    field = contract.HostedTabSpawned.model_fields["trust_folders"]
+    assert (field.annotation, field.default_factory()) == (list[contract.ClaudeTrustWaitFolder], [])
+    spawn = {"harness_session_id": None, "pid": 1, "cwd": "/w", "worktree": None, "extra_dirs": [],
+             "resume_effort": None, "permission_pick": None, "cowork_tools": "flags"}
+    with pytest.raises(ValidationError):
+        contract.HostedTabSpawned.model_validate(
+            {**spawn, "trust_folders": [folder] * (contract.CLAUDE_TRUST_WAIT_FOLDERS_MAX + 1)},
+        )
+    assert SessionTrustPendingData.model_fields["trust_folder"].annotation == contract.ClaudeTrustWaitFolder | None
+    # The row's line and the event omit both fields while no folder is named, so every other line keeps its shape.
+    assert LineArguments().model_dump(mode="json") == {
+        "exit_code": None, "background_tasks": 0, "recurring_crons": 0, "reason": None, "until": None, "cause": None,
+    }
+    waiting = LineArguments(trust_folder=contract.ClaudeTrustWaitFolder.model_validate(folder), more_folders=2)
+    assert waiting.model_dump(mode="json") == {
+        **LineArguments().model_dump(mode="json"), "trust_folder": {**folder, "library": False}, "more_folders": 2,
+    }
+    assert SessionTrustPendingData().model_dump(mode="json") == {"prompt": "workspace_trust"}
+    with pytest.raises(ValidationError):
+        LineArguments(more_folders=-1)
+    # Answer shows when any waiting folder is answerable, not only the first; both copies leave the flag out when
+    # none is, so a wait from an older sidecar reads as none.
+    for model in (LineArguments, SessionTrustPendingData):
+        field = model.model_fields["answerable_any"]
+        assert (field.annotation, field.default) == (bool, False), model.__name__
+        assert model().answerable_any is False
+        assert "answerable_any" not in model().model_dump(mode="json")
+        assert model(answerable_any=True).model_dump(mode="json")["answerable_any"] is True
+        with pytest.raises(ValidationError):
+            model.model_validate({"answerable_any": "maybe"})
+    assert contract.ClaudeRelaunchAnswer.model_fields["start_line"].annotation == str | None
+    # Start again's start line goes only with a fresh session, and never with a held plan's go.
+    fresh = {**CLAUDE_ANSWER, "conversation_empty": True, "start_line": "Start work"}
+    assert RELAUNCH_ANSWER.validate_python(fresh).start_line == "Start work"
+    for refused in (
+        {**fresh, "conversation_empty": False},
+        {**fresh, "held_plan_go": {"permission_mode": "default", "line": contract.PLAN_GO_LINE}},
+    ):
+        with pytest.raises(ValidationError):
+            RELAUNCH_ANSWER.validate_python(refused)
+    # The go's without-plugin line rides only with the start line it replaces, and is left out when the go had none.
+    field = contract.ClaudeRelaunchAnswer.model_fields["start_line_without_plugin"]
+    assert (field.annotation, field.default) == (str | None, None)
+    assert "start_line_without_plugin" not in RELAUNCH_ANSWER.dump_python(
+        RELAUNCH_ANSWER.validate_python(fresh), mode="json",
+    )
+    without_plugin = RELAUNCH_ANSWER.validate_python({**fresh, "start_line_without_plugin": "Start work."})
+    assert RELAUNCH_ANSWER.dump_python(without_plugin, mode="json")["start_line_without_plugin"] == "Start work."
+    with pytest.raises(ValidationError, match="start line without the plugin"):
+        RELAUNCH_ANSWER.validate_python({**CLAUDE_ANSWER, "start_line_without_plugin": "Start work."})
+    assert "claude-trust-wait" in factory_api_markers()
+    assert (FACTORY_API_MARKERS_DIR / "claude-trust-wait.md").read_text(encoding="utf-8") == (
+        "The hosted tab's spawn receipt takes `trust_folders`, the folders a Claude Code process will ask to trust, in "
+        "Claude Code's order. While a Claude Code agent waits on its folder-trust prompt, its row's `line_args` and its "
+        "Inbox entry's `trust_pending` New line name the first of them, and `answerable_any` says whether the project's "
+        "trust question answers any of them. Start again (`start_again`) relaunches a Claude Code agent whose process "
+        "never reached Claude Code with its go's start line, or `start_line_without_plugin` when Cowork's skills are off, "
+        "on a fresh conversation. A Claude Code relaunch's `worktree_resources` names the repository of each of its "
+        "worktrees. A folder inside a repository's checkout carries `inside`, and `inside_name` on the row, and the trust "
+        "read takes `session_id` to list only the folders that agent waits on, marking the working folder with "
+        "`working`.\n"
+    )
+
+
+def test_the_claude_trust_targets_the_desktop_mirrors():
+    """A trust target is bounded at the Project's own Library folder's path, whose Save takes 4096 characters, and
+    only the session read marks the target that is the agent's working folder."""
+    from cowork.factory.library_folder import ProjectLibraryFolderSave
+
+    assert contract.CLAUDE_TRUST_TARGET_MAX_CHARS == 4096
+    (library_bound,) = ProjectLibraryFolderSave.model_fields["folder"].metadata
+    assert library_bound.max_length == contract.CLAUDE_TRUST_TARGET_MAX_CHARS
+    library = "/" + "l" * (contract.CLAUDE_TRUST_TARGET_MAX_CHARS - 1)
+    answer = {"kind": "extra_folder", "target": library, "trusted": True}
+    assert contract.ClaudeTrustAnswer.model_validate(answer).target == library
+    with pytest.raises(ValidationError):
+        contract.ClaudeTrustAnswer.model_validate({**answer, "target": library + "l"})
+    assert list(contract.ClaudeTrustTarget.model_fields) == ["kind", "target", "name", "folder", "library", "working"]
+    target = {"kind": "repository", "target": "res_1", "name": "app", "folder": "/work/app"}
+    assert contract.ClaudeTrustTarget.model_validate(target).working is False
+    assert contract.ClaudeTrustTarget.model_validate(target).model_dump(mode="json") == {**target, "library": False}
+    working = contract.ClaudeTrustTarget.model_validate({**target, "working": True})
+    assert working.model_dump(mode="json") == {**target, "library": False, "working": True}
+
+
+def test_a_claude_code_relaunch_names_each_worktrees_repository():
+    """Desktop main matches each worktree of a relaunch with the Project's trust answers by its resource id, so a
+    restore with no tab of the agent still records the trusted repositories."""
+    assert list(contract.WorktreeResource.model_fields) == ["path", "resource_id"]
+    entry = {"path": "/worktrees/app", "resource_id": "res_1"}
+    assert contract.WorktreeResource.model_validate(entry).model_dump(mode="json") == entry
+    field = contract.ClaudeRelaunchAnswer.model_fields["worktree_resources"]
+    assert (field.annotation, field.default_factory()) == (list[contract.WorktreeResource], [])
+    # Left out when empty, so a relaunch with no repository worktree keeps its shape.
+    assert "worktree_resources" not in RELAUNCH_ANSWER.dump_python(
+        RELAUNCH_ANSWER.validate_python(CLAUDE_ANSWER), mode="json",
+    )
+    named = RELAUNCH_ANSWER.validate_python({**CLAUDE_ANSWER, "worktree_resources": [entry]})
+    assert RELAUNCH_ANSWER.dump_python(named, mode="json")["worktree_resources"] == [entry]
+    full = [
+        {"path": f"/worktrees/{index}", "resource_id": f"res_{index}"} for index in range(contract.MAX_PROJECT_RESOURCES)
+    ]
+    answer = RELAUNCH_ANSWER.validate_python({**CLAUDE_ANSWER, "worktree_resources": full})
+    assert len(answer.worktree_resources) == contract.MAX_PROJECT_RESOURCES
+    for refused in (
+        {**entry, "path": ""}, {**entry, "path": "/" + "p" * contract.CLAUDE_TRUST_WAIT_FOLDER_MAX_CHARS},
+        {**entry, "resource_id": ""}, {**entry, "resource_id": "r" * (contract.CLAUDE_TRUST_TARGET_MAX_CHARS + 1)},
+        {"path": "/worktrees/app"}, {**entry, "kind": "worktree"},
+    ):
+        with pytest.raises(ValidationError):
+            contract.WorktreeResource.model_validate(refused)
+    with pytest.raises(ValidationError):
+        RELAUNCH_ANSWER.validate_python({**CLAUDE_ANSWER, "worktree_resources": [*full, entry]})
+    with pytest.raises(ValidationError):
+        contract.WorktreeResource.model_validate(entry).path = "/other"  # type: ignore[misc]
+
+
+def test_the_inbox_trust_line_names_the_waiting_folder_and_its_checkout():
+    """The Inbox's ``trust_pending`` line carries the waiting folder's path and, for a folder inside a checkout, the
+    checkout's name, which the window formats as the row does. Every other line leaves both out."""
+    from cowork.factory.inbox_new import NewLineParams
+
+    assert NewLineParams().model_dump(mode="json").keys().isdisjoint({"folder", "inside"})
+    line = NewLineParams(agent="build", target="docs", folder="/work/app/docs", inside="app")
+    assert line.model_dump(mode="json", exclude_defaults=True) == {
+        "agent": "build", "target": "docs", "folder": "/work/app/docs", "inside": "app",
+    }
+    for refused in (
+        {"folder": ""}, {"folder": "/" + "f" * contract.CLAUDE_TRUST_WAIT_FOLDER_MAX_CHARS},
+        {"inside": ""}, {"inside": "n" * (contract.CLAUDE_TRUST_WAIT_FOLDER_MAX_CHARS + 1)},
+    ):
+        with pytest.raises(ValidationError):
+            NewLineParams.model_validate(refused)

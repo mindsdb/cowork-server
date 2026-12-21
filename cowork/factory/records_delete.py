@@ -313,9 +313,10 @@ LAUNCH_TABLES: Mapping[str, LaunchTable] = MappingProxyType({
 #: with why. The agent's start line, its first prompt, stays as the work
 #: item's record: in ``factory_work_item_prompts``, in the ``work_item.changed``
 #: events that carry the work item's prompts and no session id, and in its
-#: go's ask (``go_start_line``, and the proposal's ``start_line`` with its
-#: ``ask.opened`` events). A delete never removes a secret typed into a start
-#: line, so such a secret is rotated instead.
+#: go's ask (``go_start_line`` and ``go_start_line_without_plugin``, and the
+#: proposal's ``start_line`` with its ``ask.opened`` events). A delete never
+#: removes a secret typed into a start line, so such a secret is rotated
+#: instead.
 KEPT_TABLES: Mapping[str, str] = MappingProxyType({
     "factory_session_rows": (
         "the agent's row in Agents, which shows that its records were deleted and keeps the branch facts its "

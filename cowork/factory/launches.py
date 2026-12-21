@@ -67,6 +67,7 @@ from cowork.factory.auto_mode import (
 )
 from cowork.factory.contract import (
     COORDINATOR_RUNNING,
+    ClaudeTrust,
     ERROR_SKILL_CHAIN_HEADER,
     ERROR_SKILL_HEADER,
     ERROR_SKILL_LAYER_HEADER,
@@ -113,6 +114,7 @@ from cowork.factory.repository_memory import work_item_repository_tiers
 from cowork.factory.notifier import notifier_for
 from cowork.factory.other_stores import other_stores_library_folders
 from cowork.factory.otlp_store import skill_switches
+from cowork.factory.claude_trust import launch_claude_trust
 from cowork.factory.project_extra_folders import go_extra_folders
 from cowork.factory.records import launch_pick
 from cowork.factory.session_launches import (
@@ -1111,6 +1113,7 @@ def go_write_in_transaction(
             flow_agent=pick.flow_agent, role=role, names=names, locked=locked,
         )
     row.go_start_line = start_line
+    row.go_start_line_without_plugin = start_line_without_plugin
 
     # The PTY still needs setup and a process. Reserve this exact click first,
     # leaving the predecessor in charge until the desktop confirms the spawn.
@@ -1184,6 +1187,8 @@ def go_write_in_transaction(
         extra_folders=extra_folders, library_folders=library_folders, read_folders=list(read_folders),
         plugin_skills=plugin_skills, plugin_skills_next=next_offset, sideload_locked=locked,
         factory_plugin_enabled=plugin_enabled if pick.harness == "claude_code" else None,
+        claude_trust=launch_claude_trust(session=session, project_id=row.project_id)
+        if request.harness == "claude_code" else ClaudeTrust(),
     ), created_page_ids=created_page_ids)
 
 

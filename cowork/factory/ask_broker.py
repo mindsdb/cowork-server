@@ -645,7 +645,7 @@ def reopen_launch_ask(
         row.proposal = safe.proposal.model_dump(mode="json") if safe.proposal else None
     close_port_previews(session=session, ask_id=row.ask_id, opened_seq=row.opened_seq)
     row.go_recorded_at = row.go_used_at = row.go_by = row.go_start_line = row.go_pick = row.launch_session_id = None
-    row.go_proposal_ask_id = None
+    row.go_start_line_without_plugin = row.go_proposal_ask_id = None
     row.memory_level = None
     row.launch_failure_reason = reason
     if row.handoff is not None and row.handoff.get("sent_back") == "starts":
