@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 _PLATFORM_ENVIRONMENT = {
     "PATH", "PATHEXT", "HOME", "USER", "LOGNAME", "USERNAME", "SHELL", "TMP", "TEMP", "TMPDIR",
     "SYSTEMROOT", "WINDIR", "COMSPEC", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
-    "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+    "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
     "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "LC_TIME", "TZ",
     "EMAIL", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
     # Toolchain homes that test runners resolve from the environment.
@@ -412,6 +412,20 @@ def _mirror_git_settings(environment: Mapping[str, str], mirror: Path) -> Path |
         except FileNotFoundError:
             (target / name).unlink(missing_ok=True)
             continue
+        # Git silently skips a missing include. Relocating the config changes
+        # where relative paths resolve, including conditional includes.
+        if name == "config" and b"include" in content.lower():
+            keys = subprocess.run(
+                ["git", "config", "--file", "-", "--no-includes", "--null", "--name-only", "--list"],
+                input=content, capture_output=True, check=False,
+            )
+            if keys.returncode or any(
+                key.lower().startswith((b"include.", b"includeif.")) for key in keys.stdout.split(b"\0")
+            ):
+                raise WorkspaceError(
+                    f"Cannot safely copy {source / name} for sandboxed Git. "
+                    "Check the file and move included settings into it before trying again."
+                )
         target.mkdir(parents=True, exist_ok=True)
         # Steps run concurrently, so each copy replaces the file in one move.
         staged = target / f".{name}.{os.getpid()}.{threading.get_ident()}"
