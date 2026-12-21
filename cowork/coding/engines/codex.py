@@ -28,7 +28,7 @@ from cowork.coding.contracts import (
     TerminalShellPreference,
 )
 from cowork.coding.control_errors import ModelDiscoveryAuthenticationError, ModelDiscoveryUnavailableError
-from cowork.coding.engines import codex_config, codex_events
+from cowork.coding.engines import codex_config, codex_events, turn_files
 from cowork.coding.engines.base import (
     ApprovalHandler,
     EngineCredentials,
@@ -235,6 +235,8 @@ class CodexEngineSession:
         )
         self._client = PatchFilesCodexClient(config=client_config, approval_handler=approval_handler)
         self._workspace = workspace
+        self._turn_roots = tuple(dict.fromkeys([workspace, *map(Path, config.additional_dirs)]))
+        self._file_baselines: dict[str, dict[Path, set[str] | None]] = {}
         self._terminal_workspace = codex_config.terminal_workspace(
             cowork_root,
             config.session_id,
@@ -316,6 +318,7 @@ class CodexEngineSession:
         prompt: str,
         attachments: tuple[EngineInputReference, ...] = (),
     ) -> str:
+        before = {root: turn_files.untracked(root) for root in self._turn_roots}
         response = self._client.turn_start(
             self._session_id,
             codex_config.turn_input(prompt, attachments),
@@ -339,6 +342,7 @@ class CodexEngineSession:
                 },
             },
         )
+        self._file_baselines[response.turn.id] = before
         return response.turn.id
 
     def start_goal(self, objective: str) -> str:
@@ -417,9 +421,14 @@ class CodexEngineSession:
                 self._finish_cancel_watchdog(turn_id)
                 self._reap_turn_commands()
             return
+        before = self._file_baselines.pop(turn_id, {})
         try:
             while True:
                 notification = self._client.next_turn_notification(turn_id)
+                if notification.method == "turn/completed" and before:
+                    extra = turn_files.new_files_event(before, turn_id)
+                    if extra is not None:
+                        yield codex_events.redact_event(extra, self._secrets)
                 event = codex_events.map_codex_notification(notification.method, notification.payload)
                 if event is not None:
                     event = codex_events.redact_event(event, self._secrets)

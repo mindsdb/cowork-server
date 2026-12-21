@@ -811,6 +811,7 @@ def _cancellable_session(client) -> codex_module.CodexEngineSession:
     engine_session._cancel_watchdogs = {}
     engine_session._cancel_lock = codex_module.threading.Lock()
     engine_session._goal_states = {}
+    engine_session._file_baselines = {}
     engine_session._closed = codex_module.threading.Event()
     engine_session._secrets = ()
     engine_session._terminal_handlers = {"terminal-1": lambda *_args: None}
@@ -1200,6 +1201,7 @@ def test_a_finished_turn_reaps_its_command_trees_but_keeps_codex_helpers(monkeyp
     session._cancel_watchdogs = {}
     session._cancel_lock = threading.Lock()
     session._goal_states = {}
+    session._file_baselines = {}
     session._mcp_servers = (("node", ("mcp.js",)),)
     session._terminal_commands = {("/bin/bash", "--login")}
 
