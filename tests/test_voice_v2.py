@@ -1258,3 +1258,12 @@ async def test_dictated_words_are_typed_as_said_on_the_v1_step_path(monkeypatch,
                                                                ("key.press", {"combo": "return"})]
     assert voice_v2.text_spans("In Terminal type make test and press enter")[0] == "make test"
     assert voice_v2.text_spans("type hello world in TextEdit")[0] == "hello world"
+
+
+def test_clean_given_keeps_named_inputs_in_the_shape_sent():
+    """The client sends its named inputs as name -> placeholder: they stay (a regression dropped them to [])."""
+    g, dropped = voice_v2.clean_given({"stage": {"app": "Safari", "elements": []},
+                                       "inputs": {"work_password": "(held by client)", "bad name": "x"}})
+    assert g["inputs"] == {"work_password": "(held by client)"} and dropped == ["inputs"]
+    assert voice_v2.clean_given({"inputs": ["a_b"]})[0]["inputs"] == ["a_b"]
+    assert voice_v2.v1_step_state("log me in", g)["inputs"] == ["work_password"]

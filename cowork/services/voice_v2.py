@@ -880,8 +880,16 @@ def clean_given(given: Any) -> tuple[dict, list[str]]:
             dropped.append("apps")
         out["apps"] = apps[:MAX_GIVEN_APPS]
     if "inputs" in given:
-        out["inputs"] = voice_tools.step_inputs([i for i in given["inputs"] if isinstance(i, str)]
-                                                if isinstance(given["inputs"], list) else [])
+        # The named inputs the client holds: a map of name -> placeholder (the text never comes here), or a list of
+        # names. Valid names kept in the shape sent.
+        raw = given["inputs"]
+        names = voice_tools.step_inputs([i for i in (raw if isinstance(raw, (list, dict)) else []) if isinstance(i, str)])
+        if isinstance(raw, dict):
+            out["inputs"] = {n: raw[n] for n in names}
+        else:
+            out["inputs"] = names
+        if len(names) != len(raw if isinstance(raw, (list, dict)) else [None]):
+            dropped.append("inputs")
     demo = given.get("demonstration")
     if demo is not None and not (isinstance(demo, dict) and isinstance(demo.get("events", []), list)):
         # The client's store keeps a demonstration as its steps (a list): read as no demonstration here.
