@@ -1,7 +1,7 @@
 """Which installed app a voice request is for (ENG-5748).
 
 "Set an alarm at 7am" names a purpose, not an app. The desktop app sends the
-names of the apps installed on the Mac (``installed_apps``) and opens any of
+names of the apps installed on the computer (``installed_apps``) and opens any of
 them, running or not. The server picks the app, in this order:
 
 1. Memory: an earlier action or a lesson about this purpose that names an
@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from cowork.handlers import jev_route
-from cowork.services import tool_router, voice_tools
+from cowork.services import computer_platform, tool_router, voice_tools
 
 logger = logging.getLogger(__name__)
 
@@ -41,12 +41,16 @@ NO_APP = "no_app_needed"
 NONE_FITS = "none_fits"
 
 #: Purposes that name no app, stemmed (``voice_tools.stem``), and the apps
-#: that serve them, likeliest first. Only names on this Mac are offered.
+#: that serve them, likeliest first. Only names installed on the person's
+#: computer are offered, so one table serves a Mac and a PC (ENG-5822):
+#: Windows' own apps (File Explorer, Settings, Notepad) are never on a Mac,
+#: and come after the Mac's, so a Mac's picks stay as they were.
 PURPOSES: dict[str, tuple[str, ...]] = {
     "alarm": ("Clock", "Alarms"), "timer": ("Clock",), "stopwatch": ("Clock",), "wak": ("Clock",),
-    "note": ("Notes", "Notion", "Obsidian", "Bear", "Evernote"), "notes": ("Notes", "Notion", "Obsidian"),
+    "note": ("Notes", "Notion", "Obsidian", "Bear", "Evernote", "Sticky Notes", "Notepad"),
+    "notes": ("Notes", "Notion", "Obsidian", "Sticky Notes"),
     "remind": ("Reminders", "Things 3", "Todoist", "OmniFocus"), "reminder": ("Reminders", "Things 3", "Todoist"),
-    "todo": ("Reminders", "Things 3", "Todoist"), "jot": ("Notes",), "write": ("Notes", "TextEdit"), "task": ("Reminders", "Things 3", "Todoist"),
+    "todo": ("Reminders", "Things 3", "Todoist"), "jot": ("Notes", "Sticky Notes"), "write": ("Notes", "TextEdit", "Notepad"), "task": ("Reminders", "Things 3", "Todoist"),
     "meet": ("Calendar", "Zoom", "Microsoft Teams", "Google Meet", "FaceTime"),
     "meeting": ("Calendar", "Zoom", "Microsoft Teams", "FaceTime"),
     "event": ("Calendar", "Fantastical"), "calendar": ("Calendar", "Fantastical"), "schedul": ("Calendar", "Fantastical"),
@@ -54,18 +58,22 @@ PURPOSES: dict[str, tuple[str, ...]] = {
     "call": ("FaceTime", "Zoom", "Phone", "WhatsApp", "Skype"), "video": ("FaceTime", "Zoom"),
     "messag": ("Messages", "WhatsApp", "Slack", "Signal", "Telegram"), "text": ("Messages", "WhatsApp"),
     "email": ("Mail", "Outlook", "Microsoft Outlook", "Spark", "Gmail"), "mail": ("Mail", "Outlook", "Microsoft Outlook"),
-    "music": ("Music", "Spotify"), "song": ("Music", "Spotify"), "play": ("Music", "Spotify", "Podcasts"),
+    "music": ("Music", "Spotify", "Media Player"), "song": ("Music", "Spotify", "Media Player"), "play": ("Music", "Spotify", "Podcasts"),
     "podcast": ("Podcasts", "Spotify"), "photo": ("Photos",), "pictur": ("Photos", "Preview"),
     "map": ("Maps", "Google Maps"), "direction": ("Maps",), "weather": ("Weather",),
     "calculat": ("Calculator",), "math": ("Calculator",), "contact": ("Contacts",),
-    "brows": ("Safari", "Google Chrome", "Firefox", "Arc"), "web": ("Safari", "Google Chrome", "Firefox", "Arc"),
-    "search": ("Safari", "Google Chrome"), "file": ("Finder",), "folder": ("Finder",),
+    "brows": ("Safari", "Google Chrome", "Firefox", "Arc", "Microsoft Edge"),
+    "browser": ("Safari", "Google Chrome", "Firefox", "Arc", "Microsoft Edge"),
+    "web": ("Safari", "Google Chrome", "Firefox", "Arc", "Microsoft Edge"),
+    "search": ("Safari", "Google Chrome", "Microsoft Edge"), "file": ("Finder", "File Explorer"),
+    "folder": ("Finder", "File Explorer"),
     "document": ("Pages", "Microsoft Word", "TextEdit"), "spreadsheet": ("Numbers", "Microsoft Excel"),
     "slid": ("Keynote", "Microsoft PowerPoint"), "present": ("Keynote", "Microsoft PowerPoint"),
-    "screenshot": ("Screenshot",), "record": ("Voice Memos", "QuickTime Player"), "memo": ("Voice Memos", "Notes"),
-    "setting": ("System Settings",), "wifi": ("System Settings",), "bluetooth": ("System Settings",),
+    "screenshot": ("Screenshot", "Snipping Tool"), "record": ("Voice Memos", "QuickTime Player", "Sound Recorder"), "memo": ("Voice Memos", "Notes"),
+    "setting": ("System Settings", "Settings"), "wifi": ("System Settings", "Settings"),
+    "bluetooth": ("System Settings", "Settings"),
     "translat": ("Translate",), "book": ("Books",), "news": ("News",), "stock": ("Stocks",),
-    "terminal": ("Terminal", "iTerm"), "cod": ("Visual Studio Code", "Xcode", "Cursor"),
+    "terminal": ("Terminal", "iTerm", "Windows Terminal", "Command Prompt", "Windows PowerShell"), "cod": ("Visual Studio Code", "Xcode", "Cursor"),
 }
 
 
@@ -144,7 +152,7 @@ def candidates(request: str, installed: list[str], most: int = MAX_CANDIDATES) -
     )
     out.extend(name for score, name in scored if score > 0)
     if out:
-        # Then the well-known apps on this Mac, so a purpose word the table
+        # Then the well-known apps on this computer, so a purpose word the table
         # lacks ("jot this down") still has its app among the choices.
         known = {app.lower() for apps in PURPOSES.values() for app in apps}
         out.extend(name for name in installed if name.lower() in known and name not in out)
@@ -229,14 +237,17 @@ def installed_block(installed: list[str]) -> str:
     return f"<installed_apps>\n{names}{more}\n</installed_apps>"
 
 
-def hint(choice: AppChoice | None) -> str:
-    """The one line the LLM gets about the round's app."""
+def hint(choice: AppChoice | None, platform: str = computer_platform.DARWIN) -> str:
+    """The one line the LLM gets about the round's app, on *platform*'s computer."""
     if choice is None:
         return ""
     if choice.app and choice.source != "named":
         return f"This request is for the installed app {choice.app}: use it in open_app or operate_computer."
     if choice.none_fits:
-        return "No installed app on this Mac fits this request: say so plainly, naming what it was for."
+        return (
+            f"No installed app on this {computer_platform.words(platform).computer} fits this request: say so "
+            "plainly, naming what it was for."
+        )
     return ""
 
 
@@ -263,6 +274,7 @@ def opening_line(calls: list[dict[str, Any]], choice: AppChoice | None) -> str:
     """"Let me open Clock." for a decided call into an app the person didn't name."""
     if choice is None or not choice.app or choice.source == "named":
         return ""
-    if any(c.get("name") in ("open_app", "operate_computer") for c in calls):
+    # Not for operate_computer: the app's narrator says a computer task's start line (ENG-5822).
+    if any(c.get("name") == "open_app" for c in calls):
         return f"Let me open {choice.app}."
     return ""

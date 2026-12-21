@@ -895,15 +895,15 @@ class UserSettings(Settings):
         title="Show The Browser Only When Needed",
         description="Show the agent's browser only when it needs the person.",
     )
-    # Talk to your Mac (ENG-5748). Untagged like browser_enabled: whether the
-    # agent may drive this Mac is the person's own choice. Off by default; once
+    # Talk to your Mac or PC (ENG-5748, ENG-5822). Untagged like browser_enabled: whether the
+    # agent may drive this computer is the person's own choice. Off by default; once
     # on, it only does something on the desktop, for a turn the floating widget
     # sends with `computer: true`, while the app's computer bridge is
     # registered (PUT /runtime-credential/computer; cowork.services.computer).
     computer_control_enabled: bool = Field(
         default=False,
         title="Computer Control Enabled",
-        description="Let the agent see and control this Mac from the floating voice widget (beta).",
+        description="Let the agent see and control this computer from the floating voice widget (beta).",
     )
     # Which risky clicks the app's guard asks about, once, at the click (pill
     # or voice), while computer control runs. The person's own, like

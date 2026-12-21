@@ -2931,7 +2931,7 @@ class AntonHarness:
                         # The user's standards for a Factory agent's role (AntonTurnWorkspace.standards).
                         + (f"\n\n{factory_workspace.standards}" if factory_workspace and factory_workspace.standards
                            else "")
-                        + (_COMPUTER_WIDGET_CONTEXT if computer_kwargs else "")
+                        + (computer_widget_context() if computer_kwargs else "")
                     ),
                 ),
                 workspace=workspace,
@@ -3081,10 +3081,18 @@ class AntonHarness:
 
 #: What a turn with the `computer` tool hears about where it is (ENG-5748):
 #: the person spoke from the floating widget, and its answer card is small.
-_COMPUTER_WIDGET_CONTEXT = (
-    "\n\nThe user is talking to you from the floating voice widget on their Mac. Act on the Mac with the "
-    "`computer` tool. Keep every reply to one or two short sentences: it shows in a small answer card."
+#: ``{computer}`` is the registered helper's computer, "Mac" or "PC" (ENG-5822).
+_COMPUTER_WIDGET_CONTEXT_TEMPLATE = (
+    "\n\nThe user is talking to you from the floating voice widget on their {computer}. Act on the {computer} "
+    "with the `computer` tool. Keep every reply to one or two short sentences: it shows in a small answer card."
 )
+
+
+def computer_widget_context(platform: str | None = None) -> str:
+    """``_COMPUTER_WIDGET_CONTEXT_TEMPLATE`` for *platform*, the registered helper's when None."""
+    from cowork.services import computer_platform
+
+    return _COMPUTER_WIDGET_CONTEXT_TEMPLATE.format(computer=computer_platform.words(platform).computer)
 
 
 async def _computer_config(

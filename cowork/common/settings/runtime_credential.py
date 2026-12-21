@@ -224,8 +224,9 @@ def get_browser_host() -> LocalBrowserHost | None:
 
 class LocalComputerBridge(BaseModel):
     """The desktop app's computer bridge for this launch (ENG-5748): where it
-    listens, the bearer key that opens it, its protocol version, and what macOS
-    last said about its permissions. Built only from the checked hand-over body
+    listens, the bearer key that opens it, its protocol version, its platform
+    (``darwin`` or ``win32``) and what the OS last said about its
+    permissions. Built only from the checked hand-over body
     (cowork.api.v1.endpoints.runtime_credential.ComputerBridgeBody). Held like
     the browser: in memory, refused where more than one person may share this
     process, and the key never leaves as anything but a SecretStr."""
