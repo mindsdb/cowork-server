@@ -2015,3 +2015,20 @@ def test_the_new_parsers_are_linear():
         voice_v2.needs_text(text)
         voice_v2.told_place([{"kind": "utterance", "text": text}], {})
     assert time.perf_counter() - started < 0.2
+
+
+async def test_the_widget_rule_is_in_desktop_v2_rounds_only(monkeypatch):
+    from cowork.services import voice_operator as vo
+
+    seen = []
+
+    async def ask(bearer, body):
+        seen.append(json.dumps(body))
+        return {"content": "ok", "tool_calls": []}
+
+    monkeypatch.setattr(vo, "_ask", ask)
+    msgs = _op_messages("hi there")
+    caps = ["open_app", "look_at_screen", "operate_computer"]
+    await vo.run_round("b", msgs, "", capabilities=caps)
+    await vo.run_round("b", msgs, "", capabilities=caps, tiers=True)
+    assert "The widget's back on screen." not in seen[0] and "The widget's back on screen." in seen[1]
