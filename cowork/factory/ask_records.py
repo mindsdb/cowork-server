@@ -293,6 +293,51 @@ class SuggestedPicks(BaseModel):
 #: What a Send back's next-agent ask does with the person's go (``Handoff.sent_back``).
 SentBack = Literal["starts", "waits"]
 
+#: The agent's own work that a Sign off leads to when it opens no next agent (``SignOffThen.goes_on``): its draft PR
+#: requests, Plan's Linear ticket, or the agent's own next step, such as Review's Ask for reviews. Mirrored in
+#: cowork's ``src/renderer/cowork/factory/asks/types.ts``.
+SignOffGoesOn = Literal["draft_pr", "linear_ticket", "own_work"]
+
+
+class NextStagePick(BaseModel):
+    """The picks the ask a Sign off opens would propose for the next agent, as the sign-off opened: the kind's
+    opening with the signed-off agent's suggestion laid over it (``handoffs._suggestion``). The window's picks pill
+    opens on them, and its one-click Start sends the pick the pill shows. Mode stays the work item's. Mirrored in
+    cowork's ``src/renderer/cowork/factory/asks/types.ts``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    harness: Harness
+    launch_mode: Literal["own_login", "mindshub"] | None = None
+    model: ModelId | None = None
+    effort: ReasoningEffort | None = None
+    ultracode: bool = False
+
+
+class SignOffThen(BaseModel):
+    """What a sign-off's two answers lead to, as the sign-off opened (``handoffs.sign_off_then``), so the window names
+    its buttons for them: Sign off opens ``next_agent``'s ask, or the agent's own work goes on (``goes_on``), and Send
+    back runs ``send_back_to`` again, or is not offered when that is None. Sign off and Stop here compute it again from
+    the work item as it stands, and a change opens the sign-off again with the new one and refuses the click
+    (``handoff_answers``), so a click does what the button it lands on named. Mirrored in cowork's
+    ``src/renderer/cowork/factory/asks/types.ts``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    next_agent: FlowAgent | None = None
+    goes_on: SignOffGoesOn | None = None
+    send_back_to: FlowAgent | None = None
+    #: Set with ``next_agent``, and only with it (``handoffs.sign_off_then``).
+    next_pick: NextStagePick | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def _one_way_on(self) -> Self:
+        if (self.next_agent is None) == (self.goes_on is None):
+            raise ValueError("a Sign off opens a next agent or lets the agent's own work go on: exactly one of the two")
+        if self.next_pick is not None and self.next_agent is None:
+            raise ValueError("only a Sign off that opens a next agent has picks for it")
+        return self
+
 
 class Handoff(BaseModel):
     kind: Literal["next", "sign_off", "ended", "final", "plan"]
@@ -320,6 +365,10 @@ class Handoff(BaseModel):
     #: ``HandoffStart.by_send_back``. ``waits`` when the ask waits on the person's Start: the attempt's picks can't
     #: start again, or the ask opened again after its go (``ask_broker.reopen_launch_ask``).
     sent_back: SentBack | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Set on a sign-off ask when it opens, and again when the agent's report fills one the window opened or its answer
+    #: finds it changed: what its Sign off and its Send back lead to (``SignOffThen``). None while the work item has no
+    #: kind, and where the agent's own work would go on with no line from Cowork (``handoffs.sign_off_then``).
+    then: SignOffThen | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class RuleItem(BaseModel):

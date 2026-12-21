@@ -15,7 +15,7 @@ from cowork.factory.auto_mode import (
 )
 from cowork.factory.ask_broker import settle_in_transaction, withdraw_in_transaction
 from cowork.factory.ask_records import CODEX_HARNESSES, Ask, AutoAnswer, Handoff, Proposal, ask_from_row, proposal_of
-from cowork.factory.contract import ASK_ID_MAX_CHARS, LINEAR_CREATE_TOOL, AskNoteText, NextAgentRefusalCode
+from cowork.factory.contract import ASK_ID_MAX_CHARS, AskNoteText, NextAgentRefusalCode
 from cowork.factory.events import MemoryLevel
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.go_records import (
@@ -35,13 +35,15 @@ from cowork.factory.sign_off_line import LINE_HARNESSES
 from cowork.factory.start_box import (
     FactoryProposalAnswer, FactoryProposalNotNow, FactoryProposalStart, answer_first_proposal,
 )
-from cowork.factory.work_item_contracts import WRITERS, FlowAgent, WorkItem, makes_branch
+from cowork.factory.work_item_contracts import FlowAgent, WorkItem, makes_branch
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, proposal_matches_checkouts, report_agent_step
 from cowork.factory.work_item_lock import work_item_lock
 from cowork.factory.write_path import read_transaction, write_transaction
 
 
-HandoffDecision = Literal["start", "not_now", "sign_off", "send_back", "rerun"]
+#: ``stop_here`` answers a sign-off of an agent in ``handoffs.STOP_HERE_AGENTS``: it signs the agent off, opens no next
+#: agent, and leaves the work item's close offered at once (``handoffs.close_after_sign_off``).
+HandoffDecision = Literal["start", "not_now", "sign_off", "send_back", "rerun", "stop_here"]
 
 
 class FactoryPlanAnswer(BaseModel):
@@ -332,6 +334,9 @@ class _Decided(NamedTuple):
     opened: Ask | None
     #: The description's page, which the caller publishes once its write commits.
     note_page_id: str | None = None
+    #: True when the decision settled nothing and opened the sign-off again instead, with what its answers lead to
+    #: now (``handoffs.reopen_sign_off``). The caller refuses the click once that write commits.
+    reopened: bool = False
 
 
 def _add_signed_draft(*, session: Session, row: AskRow, item: WorkItem) -> str:
@@ -355,17 +360,6 @@ def _add_signed_draft(*, session: Session, row: AskRow, item: WorkItem) -> str:
         ).page_id
     except LibraryError as error:
         raise AskError(status_code=409, body={"reason": error.code}) from None
-
-
-def _offers_ticket(*, session: Session, item: WorkItem, row: AskRow) -> bool:
-    """Whether the draft's Sign off leaves a Linear ticket due: the Plan behind ``row`` has the tool that creates it,
-    and the work item can take the ticket now (``handoffs.takes_linear_ticket``)."""
-    from cowork.factory.mcp_tools import TOOLS
-
-    tool = TOOLS.get(LINEAR_CREATE_TOOL)
-    return (tool is not None
-            and tool.offered_to(flow_agent="start_work", harness=row.harness, work_item_id=item.id)
-            and handoffs.takes_linear_ticket(session=session, item=item))
 
 
 def _starts_again(*, session: Session, launch: FactoryEventRow) -> bool:
@@ -408,7 +402,24 @@ def after_linear_ticket_created(*, session: Session, item: WorkItem, session_id:
     )
 
 
+def _repeats_stop_here(*, row: AskRow, body: object) -> bool:
+    """Whether ``body`` is the Stop here that already settled the sign-off ``row``, sent again with the same
+    ``opened_seq``, as a Retry after a lost response sends it."""
+    if row.state != "answered" or row.decision != "stop_here":
+        return False
+    try:
+        repeat = HandoffAnswer.model_validate(body)
+    except ValidationError:
+        return False
+    return (repeat.decision == "stop_here" and repeat.opened_seq == row.opened_seq and repeat.note is None
+            and repeat.memory_level is None and not repeat.by_auto)
+
+
 def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, body: object) -> _Decided:
+    if _repeats_stop_here(row=row, body=body):
+        # The answer is on record, so the repeat changes nothing and answers as the first did, and the window goes on
+        # to the close. Any other answer to the settled sign-off is refused below as ``ask_closed``.
+        return _Decided(settled=ask_from_row(row=row), opened=None)
     _check_subject(session=session, row=row, handoff=handoff, item=item)
 
     if handoff.kind == "plan":
@@ -470,6 +481,9 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
         if choice.decision != "sign_off":
             raise AskError(status_code=409, body={"reason": AUTO_DECLINED})
         auto = AutoAnswer(decision="sign_off")
+        # Before the sign-off's ``then`` is read again, so an answer Auto doesn't give writes nothing, not even the
+        # sign-off's reopen. ``_settle`` reads it again in the same write.
+        require_auto_answer(session=session, row=row, answer=auto)
     next_agent: FlowAgent | None = None
     redo_of = None
     update_page_id = None
@@ -478,24 +492,46 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
     match handoff.kind, choice.decision:
         case "next", "not_now":
             pass
-        case "sign_off", "sign_off":
+        case "sign_off", ("sign_off" | "stop_here"):
+            if choice.decision == "stop_here" and (
+                handoff.flow_agent not in handoffs.STOP_HERE_AGENTS or item.work_kind is None
+                or handoffs.following_agent(work_kind=item.work_kind, flow_agent=handoff.flow_agent) is None
+            ):
+                raise _invalid_answer()
             if handoff.flow_agent == "start_work" and not row.summary:
                 raise AskError(status_code=409, body={"reason": "draft_required"})
-            next_agent = handoffs.sign_off_successor(item=item, flow_agent=handoff.flow_agent, harness=row.harness)
-            if handoff.flow_agent == "start_work" and _offers_ticket(session=session, item=item, row=row):
-                next_agent = None
-                handoff = handoff.model_copy(update={"linear_ticket_due": True})
-                row.handoff = handoff.model_dump(mode="json")
-                item = report_agent_step(session=session, item=item, agent_step="create_ticket")
+            if item.work_kind is None:
+                # No agent follows Plan until its kind arrives (``handoffs.following_agent``).
+                raise _invalid_answer()
+            assert row.session_id is not None
+            subject = last_launch_state_in_transaction(session=session, session_id=row.session_id)
+            if subject is None:
+                # A records delete removed the agent's launch, which ``handoffs._open`` refuses as well.
+                raise AskError(status_code=409, body={"reason": "wrong_agent"})
+            then = handoffs.sign_off_then(session=session, item=item, flow_agent=handoff.flow_agent,
+                                          launch=subject[0], suggested=handoff.suggested)
+            if handoff.then is not None and handoffs.sign_off_buttons(then) != handoffs.sign_off_buttons(handoff.then):
+                # The work item changed after the buttons were named, as by a change of its kind or of its Project's
+                # Linear team, so the click would do what no button said. The sign-off opens again with the new
+                # ``then``, and the click is refused once that write commits. A changed pick alone names no other
+                # button, so the click goes on (``sign_off_buttons``).
+                handoffs.reopen_sign_off(session=session, row=row, then=then)
+                return _Decided(settled=ask_from_row(row=row), opened=None, reopened=True)
+            if choice.decision == "sign_off" and then is not None:
+                next_agent = then.next_agent
+                if then.goes_on == "linear_ticket":
+                    handoff = handoff.model_copy(update={"linear_ticket_due": True})
+                    row.handoff = handoff.model_dump(mode="json")
+                    item = report_agent_step(session=session, item=item, agent_step="create_ticket")
             # The picks the agent suggested with this sign-off are for the agent after it, never for a run again.
             suggested = handoff.suggested
-        case "sign_off", "send_back" if handoff.flow_agent == "start_work":
-            next_agent = "start_work"
-            redo_of = row.session_id
-            sent_back = True
-        case "sign_off", "send_back" if handoff.flow_agent in WRITERS:
-            next_agent = handoffs.first_writer(item.work_kind)
-            redo_of = _redo_predecessor(session=session, item=item, role=next_agent)
+        case "sign_off", "send_back":
+            next_agent = handoffs.send_back_target(item=item, flow_agent=handoff.flow_agent)
+            if next_agent is None:
+                raise _invalid_answer()
+            # Plan's Send back runs its own draft again, and a writer's the newest attempt of the kind's first writer.
+            redo_of = (row.session_id if handoff.flow_agent == "start_work"
+                       else _redo_predecessor(session=session, item=item, role=next_agent))
             sent_back = True
         case "ended", "rerun":
             next_agent = handoff.flow_agent
@@ -527,8 +563,9 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
         row.memory_level = choice.memory_level
     _settle(session=session, row=row, decision=choice.decision, auto=auto)
     note_page_id = None
-    if (handoff.kind, choice.decision, handoff.flow_agent) == ("sign_off", "sign_off", "start_work"):
-        # A sign-off takes one answer, so a draft enters the description once. A Send back adds nothing.
+    if handoff.kind == "sign_off" and handoff.flow_agent == "start_work" and choice.decision in ("sign_off", "stop_here"):
+        # A sign-off takes one answer, so a draft enters the description once. Stop here adds it as Sign off does, so
+        # the closed work item's page keeps Plan's plan. A Send back adds nothing.
         note_page_id = _add_signed_draft(session=session, row=row, item=item)
     opened = None
     if handoff.linear_ticket_due and _ended_before_sign_off(session=session, session_id=row.session_id):
@@ -564,6 +601,7 @@ def answer_gate(*, db_uri: str, owner: str, ask_id: str, body: object) -> Ask:
         subject = reader.get(AskRow, ask_id)
         work_item_id = subject.work_item_id if subject and subject.user_id == owner and subject.handoff else None
     note_page_id = None
+    reopened = False
     try:
         with (work_item_lock(work_item_id) if work_item_id else nullcontext()), write_transaction(db_uri=db_uri) as session:
             row = session.get(AskRow, ask_id)
@@ -581,7 +619,7 @@ def answer_gate(*, db_uri: str, owner: str, ask_id: str, body: object) -> Ask:
                 if row.project_id != item.project_id:
                     raise WorkItemNotFound(item.id)
                 decided = _decide(session=session, row=row, handoff=handoff, item=item, body=body)
-                ask, note_page_id = decided.settled, decided.note_page_id
+                ask, note_page_id, reopened = decided.settled, decided.note_page_id, decided.reopened
     except CodexStartLineShell:
         raise _codex_start_line_shell() from None
     except ValidationError as error:
@@ -599,6 +637,10 @@ def answer_gate(*, db_uri: str, owner: str, ask_id: str, body: object) -> Ask:
     if ask.answered_in == "auto" and ask.work_item_id is not None:
         publish_auto_log(db_uri=db_uri, owner_user_id=owner, work_item_id=ask.work_item_id)
     notifier_for(db_uri=db_uri).publish()
+    if reopened:
+        # The sign-off opened again with what its answers lead to now, in the write that just committed, so the
+        # window draws its new buttons and the person clicks again.
+        raise AskError(status_code=409, body={"reason": "ask_reopened"})
     if note_page_id is not None:
         publish_pending_page(db_uri=db_uri, page_id=note_page_id)
     return ask

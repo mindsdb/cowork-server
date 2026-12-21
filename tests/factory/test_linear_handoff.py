@@ -215,9 +215,15 @@ async def test_a_sign_off_with_unreadable_project_connections_offers_build_and_o
     _, scope, _, token, client = running(caller, factory_work_item_project)
     await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=DRAFT)
     draft, = asks(scope)
+    assert draft.handoff["then"]["goes_on"] == "linear_ticket"
     monkeypatch.setattr(handoffs, "connector_read_scope_in_session", unreadable)
     async with api as web:
-        signed = await answer(web, draft, "sign_off")
+        # The sign-off named the ticket, which the work item can't take now, so the click opens it again on Build.
+        refused = await answer(web, draft, "sign_off")
+        assert (refused.status_code, refused.json()) == (409, {"reason": "ask_reopened"})
+        reopened, = asks(scope)
+        assert reopened.handoff["then"]["next_agent"] == "build" and offered(scope) == []
+        signed = await answer(web, reopened, "sign_off")
         assert signed.status_code == 200, signed.text
     assert "linear_ticket_due" not in asks(scope)[0].handoff
     assert offered(scope) == ["build"]
