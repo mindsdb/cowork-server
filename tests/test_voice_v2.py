@@ -1073,3 +1073,177 @@ async def test_by_default_a_plan_turn_takes_v1s_step_under_the_two_guards(monkey
                             "status": "replan", "reason": "the page reloaded"}]}
     await voice_v2.plan(ACCESS, "sign me up with my details", replan)
     assert len(seen) == 1  # a replan is still v2's revision of what's left
+
+
+# ── the owner's smoke test (staging, plan path v1): no 500, no refused state, composed text, reads ──
+
+TERMINAL = {"stage": {"app": "Terminal", "window": "zsh", "window_id": 7, "table_id": "t-term",
+                      "elements": [{"n": 1, "role": "text area", "label": "shell", "value": "ready\n" * 900}]},
+            "windows": [{"id": 7, "app": "Terminal", "title": "zsh"}], "apps": ["Terminal", "Notes"]}
+
+
+@pytest.fixture
+def composer(monkeypatch):
+    """The person's operator model as the compose call asks it: writes ``composer.text`` (None fails)."""
+    from cowork.services import voice_operator
+
+    state = SimpleNamespace(text="Have you started the post-merge work yet?", seen=[])
+
+    async def ask(bearer, body):
+        state.seen.append(body)
+        if state.text is None:
+            raise RuntimeError("down")
+        return {"tool_calls": [{"function": {"name": "write_text", "arguments": json.dumps({"text": state.text})}}]}
+
+    monkeypatch.setattr(voice_operator, "_ask", ask)
+    return state
+
+
+def test_a_state_the_client_sent_wrong_is_cleaned_never_refused():
+    raw = {**TERMINAL, "stage": {**TERMINAL["stage"], "elements": [
+        {"n": 1, "role": "text area", "label": None, "value": 12}, {"n": "2", "role": "button", "label": "x"},
+        *({"n": i, "role": "button", "label": f"B{i}", "path": "p" * 900} for i in range(3, 500))]},
+        "attempts": [{"action": {"kind": "read.window"}, "status": "done"}] * 20 + ["junk"],
+        "demonstration": [{"kind": "click"}], "apps": ["Terminal", 5, "x" * 500]}
+    given, dropped = voice_v2.clean_given(raw)
+    els = given["stage"]["elements"]
+    assert els[0] == {"n": 1, "role": "text area", "label": "", "value": "12"} and len(els) == voice_v2.MAX_STAGE_ELEMENTS
+    assert all(len(e["path"]) <= voice_tools.MAX_CANDIDATE_FIELD_CHARS for e in els if "path" in e)
+    assert len(given["attempts"]) == voice_v2.MAX_GIVEN_ATTEMPTS and given["demonstration"] is None
+    assert given["apps"] == ["Terminal"] and {"attempts", "apps", "demonstration", "stage.elements[].n"} <= set(dropped)
+
+
+def test_the_v1_step_state_stays_within_the_steps_bounds():
+    given = voice_v2.clean_given({**TERMINAL, "stage": {**TERMINAL["stage"], "elements": [
+        {"n": i, "role": "button", "label": "Archive" if i == 77 else f"Button {i}"} for i in range(1, 120)]},
+        "attempts": [{"action": {"kind": "read.window"}, "status": "done"}] * 12})[0]
+    state = voice_v2.v1_step_state("archive this note", given)
+    voice_tools.tools_for(voice_tools.VOICE_STEP, state)  # raises on a state past the bounds
+    assert len(state["controls"]) == voice_tools.MAX_CONTROLS and any(c.startswith("c77:") for c in state["controls"])
+    assert len(state["last_steps"]) == voice_tools.MAX_STEP_LINES and state["last_steps"][-1].startswith("12.")
+
+
+async def test_a_step_state_the_step_cant_take_hands_over_never_a_500(monkeypatch):
+    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
+
+    async def broken(*a, **k):
+        raise tool_router.ToolSchemaError("state.controls is a list of at most 25 strings")
+
+    monkeypatch.setattr(voice_v2, "ask_v1_step", broken)
+    d = await voice_v2.plan(ACCESS, "type hello in terminal", TERMINAL)
+    assert d.as_response()["escalate"]["reason"].startswith("bad_state") or d.first["kind"] == "escalate"
+    assert d.error.startswith("bad_state")
+
+
+async def test_any_v2_job_failure_is_a_well_formed_fallback_not_a_500_or_400(route_env, monkeypatch):
+    route_env.access = ACCESS
+
+    async def boom(*a, **k):
+        raise TypeError("unexpected")
+
+    async def bad(*a, **k):
+        raise tool_router.ToolSchemaError("at most 24 tools")
+
+    monkeypatch.setattr(voice_v2, "plan", boom)
+    got = await _post("plan", {"say": "type hello", "given": TERMINAL})
+    assert got.status_code == 200 and got.json()["escalate"]["reason"] == "server_error" and got.json()["by"] == "fallback"
+    monkeypatch.setattr(voice_v2, "decide_turn", bad)
+    got = await _post("turn", {"say": "type hello", "given": TERMINAL})
+    assert got.status_code == 200 and got.json()["error"].startswith("bad_state") and "escalate" in got.json()
+
+
+async def test_a_big_window_is_trimmed_to_fit_not_refused(route_env):
+    big = {**TERMINAL, "stage": {**TERMINAL["stage"], "elements": [
+        {"n": i, "role": "row", "label": f"Note {i} " + "x" * 190, "value": "v" * 200} for i in range(1, 401)]}}
+    got = await _post("resolve", {"say": "minimize this", "given": big, "items": [{"kind": "said"}] * 90})
+    assert got.status_code == 200 and got.json()["actions"] == [{"kind": "window.minimize"}]
+
+
+@pytest.mark.parametrize("say", [
+    "In Terminal, type a message to Claude asking whether it started the post-merge work and send it",
+    "Can you just type in there and ask Claude: are you starting the work after merging to staging",
+    "type in there and ask Quad. A-Are you starting with the work that we have post merging to stage",
+    "open Notes and write a note about this incident that I can copy",
+    "write an incident note in Notes I can copy",
+    "reply to this email saying I'll be late",
+])
+def test_text_written_for_the_person_is_composed_never_cut_from_their_words(say):
+    assert voice_v2.composes(say) and voice_v2.text_spans(say) == []
+
+
+@pytest.mark.parametrize("say", ["type hello world", 'type "make test" in the terminal', "type Dana Whitfield in the name field",
+                                 "search for flights to Lisbon", "press enter"])
+def test_dictated_words_stay_spans(say):
+    assert not voice_v2.composes(say)
+
+
+async def test_typing_a_composed_message_at_a_terminal_prompt_types_it_and_sends_it(monkeypatch, picks, composer):
+    """09:48:45 and 09:49:22: a Terminal with no field to set planned to 0 actions. v1's step places the text (the
+    keyboard, no target); the person's LLM writes it, started beside the decision."""
+    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
+    picks.tool, picks.args = voice_tools.TYPE, {"input": voice_v2.COMPOSED_INPUT}
+    say = "In Terminal, type a message to Claude asking whether it started the post-merge work and send it"
+    d = await voice_v2.plan(ACCESS, say, {**TERMINAL, "stage": {**TERMINAL["stage"], "elements": []}}, bearer="b")
+    assert [a["kind"] for a in d.actions] == ["key.type", "key.press"]
+    assert d.actions[0]["args"] == {"text": composer.text} and d.actions[1]["args"] == {"combo": "return"}
+    offered = next(t for t in picks.seen[0]["tools"] if t["function"]["name"] == voice_tools.TYPE)
+    assert offered["function"]["parameters"]["properties"]["input"]["enum"] == [voice_v2.COMPOSED_INPUT]
+    sent = json.loads(composer.seen[0]["messages"][1]["content"])
+    assert sent["request"] == say and "Terminal" in sent["screen"]
+
+
+async def test_composed_text_that_couldnt_be_written_is_asked_for_never_made_up(monkeypatch, picks, composer):
+    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
+    picks.tool, picks.args, composer.text = voice_tools.TYPE, {"input": voice_v2.COMPOSED_INPUT}, None
+    d = await voice_v2.plan(ACCESS, "write an incident note in Notes I can copy", TERMINAL, bearer="b")
+    assert d.first == {**d.first, "kind": "ask"} and d.error.startswith("compose")
+
+
+async def test_a_reply_saying_something_is_composed_and_placed_in_the_field(picks, composer):
+    given = {"stage": {"app": "Mail", "window": "Re: Friday", "window_id": 3, "table_id": "t-mail", "elements": [
+        {"n": 1, "role": "button", "label": "Send"}, {"n": 2, "role": "text area", "label": "Message body"}]}}
+    picks.tool, picks.args, composer.text = "type_text", {"target": "e2", "text": voice_v2.COMPOSED_CHOICE}, "I'll be late."
+    d = await voice_v2.resolve(ACCESS, "reply to this email saying I'll be late", given, bearer="b")
+    assert d.actions == [{"kind": "element.set", "target": {"element_id": 2, "table_id": "t-mail"},
+                          "args": {"text": "I'll be late."}}]
+
+
+async def test_a_composed_text_nobody_types_is_cancelled(picks, composer):
+    given = {"stage": {"app": "Mail", "window": "w", "window_id": 3, "table_id": "t", "elements": [
+        {"n": 1, "role": "button", "label": "Send"}, {"n": 2, "role": "text area", "label": "Body"}]}}
+    picks.tool, picks.args = "press", {"target": "e1"}
+    d = await voice_v2.resolve(ACCESS, "reply to this email saying I'll be late", given, bearer="b")
+    assert d.first["kind"] == "element.press" and "text" not in d.first.get("args", {})
+
+
+async def test_a_goal_never_gets_zero_actions_with_nothing_else(monkeypatch, picks):
+    """09:47:36: a round answered with no actions, no ask, no escalate; the client took it as done."""
+    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
+    picks.tool = ""
+    d = await voice_v2.plan(ACCESS, "type hello in terminal", TERMINAL)
+    assert d.as_response()["escalate"]["reason"] == "no step fits"
+    grouped = await voice_v2.plan(ACCESS, "type hello in terminal", {**TERMINAL, "group": {"id": "g1", "epoch": 1}})
+    wire = grouped.as_response()
+    assert "escalate" in wire and wire["replan"]["reason"] and "actions" not in wire
+
+
+async def test_done_after_steps_that_worked_is_done(monkeypatch, picks):
+    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
+    picks.tool, picks.args = voice_tools.DONE, {}
+    ran = {**TERMINAL, "attempts": [{"action": {"kind": "key.type", "args": {"text": "hi"}}, "status": "done"}]}
+    assert (await voice_v2.plan(ACCESS, "type hi in terminal", ran)).as_response().get("actions") is None
+    assert "escalate" in (await voice_v2.plan(ACCESS, "type hi in terminal", TERMINAL)).as_response()
+
+
+async def test_the_same_read_again_counts_as_no_change_and_isnt_repeated(monkeypatch, picks):
+    """09:49:35-39: the same read ten rounds running."""
+    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
+    picks.tool, picks.args = voice_tools.READ, {}
+    read = {"action": {"kind": "read.window"}, "status": "done"}
+    assert voice_v2.reads_as_no_change({"attempts": [read, read]})["attempts"][1]["changed"] == "nothing"
+    d = await voice_v2.plan(ACCESS, "check the terminal", {**TERMINAL, "attempts": [read, read]})
+    assert d.first["kind"] != "read.window"
+
+
+def test_a_slow_compose_says_so_in_the_heads_up():
+    assert voice_v2.SLOW_KINDS["compose"] == "compose" and voice_v2.EXPECTED_MS["compose"] > voice_v2.EXPECTED_MS["model"]

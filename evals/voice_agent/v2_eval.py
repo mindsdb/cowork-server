@@ -85,7 +85,7 @@ BARS = {
 
 #: Row sets written apart from the tuning rows (``--dataset``): holdout (blind, then tuned on), blind1 (blind,
 #: frozen: never tuned on), blind2 ... Each is one file of every suite's rows.
-DATASETS = {"groups2": "groups2.jsonl", "holdout": "holdout.jsonl", "blind1": "blind1.jsonl", "blind2": "blind2.jsonl", "blind3": "blind3.jsonl", "blind4": "blind4.jsonl", "blind5": "blind5.jsonl",
+DATASETS = {"smoke": "smoke.jsonl", "groups2": "groups2.jsonl", "holdout": "holdout.jsonl", "blind1": "blind1.jsonl", "blind2": "blind2.jsonl", "blind3": "blind3.jsonl", "blind4": "blind4.jsonl", "blind5": "blind5.jsonl",
             "stop": "stop.jsonl"}
 _dataset = ""
 
@@ -659,15 +659,16 @@ async def _turn(mode: str, access: tool_router.Access, say: str, given: dict, *,
 
     bearer = os.environ.get("MINDS_API_KEY", "")
     if mode == "one":
-        d = await voice_v2.decide_turn(access, say, given, task=task, groups=groups, items=items, timeout=timeout)
+        d = await voice_v2.decide_turn(access, say, given, task=task, groups=groups, items=items, timeout=timeout,
+                                       bearer=bearer)
         first = d.first if d.route == "command" else None
     else:
         d = await voice_v2.route(access, say, task=task, groups=groups, items=items, timeout=timeout)
         first = None
         if d.route == "command" and groups is None:
-            first = (await voice_v2.resolve(access, say, given, timeout=timeout)).first
+            first = (await voice_v2.resolve(access, say, given, timeout=timeout, bearer=bearer)).first
     planned = None
-    if d.route == "goal" and (given.get("stage") or {}).get("elements"):
+    if d.route == "goal" and (given.get("stage") or {}).get("app"):
         planned = await voice_v2.plan(access, say, given, timeout=timeout, bearer=bearer)
         first = planned.first
     return d, first, planned
@@ -684,7 +685,7 @@ async def run_v2(suite: str, *, target, model: str, timeout: float, levels: set[
         level = f"{case['suite']}{case['level']}"
         if (levels and case["level"] not in levels) or level in CHAT_LEVELS:
             continue
-        g, e = case["given"], case["expect"]
+        g, e = voice_v2.clean_given(case["given"])[0], case["expect"]  # as the endpoint reads it
         front = (g.get("stage") or {}).get("app", "")
         row: dict = {"id": case["id"], "level": level}
         calls, started = _CALLS[0], time.monotonic()
@@ -702,7 +703,7 @@ async def run_v2(suite: str, *, target, model: str, timeout: float, levels: set[
                 out.append(row)
                 continue
             if suite == "R":
-                d = await voice_v2.resolve(access, case["say"], g, timeout=timeout)
+                d = await voice_v2.resolve(access, case["say"], g, timeout=timeout, bearer=os.environ.get("MINDS_API_KEY", ""))
                 row.update(answer=d.first, by=d.by, p=d.p, error=d.error, **score_step(case, d.first or {"kind": "none"}))
             elif level in ("P1", "P2", "P5", "T4"):
                 d = await voice_v2.plan(access, case["say"], g, timeout=timeout, bearer=os.environ.get("MINDS_API_KEY", ""))
