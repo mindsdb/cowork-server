@@ -143,6 +143,30 @@
     "Dana Example"
    ],
    "want": "acme_weekly"
+  },
+  {
+   "spoken": "Acme Hub Daily Stats",
+   "labels": [
+    "general",
+    "random",
+    "acme_daily_stats",
+    "acme_weekly",
+    "design",
+    "Dana Example"
+   ],
+   "want": "acme_daily_stats"
+  },
+  {
+   "spoken": "go to the channel that says daily stats",
+   "labels": [
+    "general",
+    "random",
+    "acme_daily_stats",
+    "acme_weekly",
+    "design",
+    "Dana Example"
+   ],
+   "want": "acme_daily_stats"
   }
  ]
 }

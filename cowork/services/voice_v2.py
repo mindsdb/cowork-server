@@ -3404,6 +3404,61 @@ def reads_as_no_change(given: dict) -> dict:
     return {**given, "attempts": marked} if marked != attempts else given
 
 
+#: Internal escalate reasons as sentences the client may say aloud ("no step fits" must never be spoken).
+_PLAIN_REASONS = {"no step fits": "I couldn't find a way to do that here",
+                  "no step for this goal": "I couldn't find a way to do that here",
+                  "the last step changed nothing, and it came up again": "that step didn't change anything",
+                  "replan_over_budget": "rethinking it took too long", "": "I couldn't find a way to do that here"}
+
+
+def plain_reason(reason: str) -> str:
+    """An escalate's reason as one plain sentence for the person."""
+    reason = reason.strip()
+    if reason in _PLAIN_REASONS:
+        return _PLAIN_REASONS[reason]
+    # A code ("server_error", "replan_over_budget" above) stays a code: the client says its own sentence for it.
+    return reason[:200]
+
+
+_NAVIGATES = re.compile(r"(?i)^(?:(?:please|can you|could you|now|ok|okay)[ ,]+)*(?:go to|open|switch to|jump to|take me to|"
+                        r"navigate to|show me|bring up|get to)\b")
+
+
+_INSTRUCTION = re.compile(r"(?i)^(?:(?:please|can you|could you|now|ok|okay|no|just)[ ,]+)*(?:go to|open|switch to|jump to|"
+                          r"take me to|navigate to|show me|bring up|get to|click|press|tap|select|choose|pick|type|"
+                          r"scroll|read|find|search for|close|use)\b")
+
+
+def help_instruction(given: dict) -> str:
+    """The person's help answer when it is a new instruction (it starts with what to do), else ""."""
+    helped = given.get("help") if isinstance(given.get("help"), dict) else {}
+    answer = " ".join(str(helped.get("answer") or "").split()).strip(" ,.")[:MAX_HELP_ANSWER]
+    return answer if _INSTRUCTION.match(answer) else ""
+
+
+async def _until_verified(goal: str, given: dict, bearer: str, started: float) -> Decision | None:
+    """When a plan would end with nothing to do: an information goal gathers (read, judge, answer); a navigation goal
+    ends only when its target is in the window title or a heading, else a read to check, then one escalate naming
+    it. None: the end stands."""
+    attempts = list(given.get("attempts") or [])
+    if (question := information_goal(goal, given)) and bearer:
+        got = await gather(question, goal, given, bearer=bearer, started=started, arrived=True)
+        if got is not None:
+            return got
+        return _planned([_escalate("I couldn't find the answer on screen", goal_target(goal, given) or "it")],
+                        Decision(by="rule", p=1.0), started)
+    target = goal_target(goal, given)
+    if not _NAVIGATES.match(_clean(goal)) or not target:
+        return None
+    if arrived_at(given, "", target):
+        return None
+    if not any((a.get("action") or {}).get("kind") in TEXT_READS for a in _since_last_read(given) + attempts[-1:]) \
+            and not any((a.get("action") or {}).get("kind") == "read.window" and a.get("status") in DONE_STATUSES
+                        for a in attempts[-1:]):
+        return _planned([_act("read.window")], Decision(by="rule", p=1.0), started)
+    return _planned([_escalate(f"I couldn't confirm I got to {target}", target)], Decision(by="rule", p=1.0), started)
+
+
 def _within_capabilities(actions: list[Action], given: dict, goal: str) -> list[Action]:
     """The plan cut before the first action the client can't run (given.capabilities) or that already failed, couldn't
     run or changed nothing for this goal; when that's the first, an escalate naming it (one stuck signal, one consult).
@@ -3488,8 +3543,13 @@ async def plan(access: tool_router.Access, goal: str, given: dict, *, timeout: f
                          strategy=strategy if plan_path() == "v1+strategy" else None)
     started_any = any(a.get("status") in DONE_STATUSES and a.get("changed") != "nothing" for a in given.get("attempts") or [])
     if not d.actions and not d.said and (d.replan or not started_any):
-        d.actions = [_act("escalate", reason=str((d.replan or {}).get("reason") or d.error or "no step for this goal")[:200])]
+        d.actions = [_act("escalate", reason=plain_reason(str((d.replan or {}).get("reason") or d.error or "")))]
+    if not d.actions and not d.said and started_any and (verify := await _until_verified(goal, given, bearer, time.monotonic())):
+        d = verify  # never "done" without arriving (a navigation goal) or an answer (an information goal)
     d.actions = _within_capabilities(d.actions, given, goal)
+    if d.actions and d.actions[0]["kind"] == "escalate":
+        args = d.actions[0].setdefault("args", {})
+        args["reason"] = plain_reason(str(args.get("reason") or ""))
     if d.actions and d.actions[0]["kind"] in NOT_ACTIONS and (target := goal_target(goal, given)):
         # The help question names what the goal is after, never the last step's key.
         d.actions[0] = {**d.actions[0], "args": {**(d.actions[0].get("args") or {}), "target": target}}
@@ -3522,7 +3582,7 @@ async def _plan_turn(access: tool_router.Access, goal: str, given: dict, *, time
                 return _planned([rescued], out, started)
         if given.get("group"):  # in a request group the planner revises what's left first
             return _replan("two misses in a row", Decision(by="rule", p=1.0), started)
-        return _planned([_act("escalate")], Decision(by="rule", p=1.0), started)
+        return _planned([_act("escalate", reason="two misses in a row")], Decision(by="rule", p=1.0), started)
     last = attempts[-1] if attempts else {}
     if last.get("status") in DONE_STATUSES and last.get("changed") != "nothing" and not dialog_on_screen(given) \
             and (late := _adopt_late(given)) is not None:
@@ -3532,6 +3592,9 @@ async def _plan_turn(access: tool_router.Access, goal: str, given: dict, *, time
         return _planned([new], Decision(by="grammar", p=1.0), started)  # the cowork smoke row S7
     if last.get("status") != "replan" and (ruled := await _first_rules(goal, given, bearer=bearer, started=started)) is not None:
         return ruled  # both plan paths: the rules, the chat place and gather own the goal before any model step
+    if (instruction := help_instruction(given)):
+        # The person's answer is a new instruction ("go to the channel that says daily stats"): the steps follow it.
+        goal = instruction
     if plan_path() in ("v1", "v1+strategy") and last.get("status") != "replan":
         # v1's step decision answers plan turns (blind-5: v2's planner below v1 on P2), still inside the two
         # constraints: a dialog first, never the failed or no-change step again. A replan stays v2's revision.
@@ -3547,7 +3610,8 @@ async def _plan_turn(access: tool_router.Access, goal: str, given: dict, *, time
         tried = await plan_with_reasoner(bearer, goal, given) if bearer else Decision()
         if tried.actions and not repeats_failure(tried.first, attempts):
             return _planned(tried.actions, tried, started)
-        return _planned([_act("escalate")], Decision(by=d.by, model=d.model, p=d.p, error=d.error), started)
+        return _planned([_act("escalate", reason="the last step changed nothing, and it came up again")],
+                        Decision(by=d.by, model=d.model, p=d.p, error=d.error), started)
     return d
 
 
@@ -3623,17 +3687,20 @@ def _typeable(given: dict) -> bool:
 
 #: "open the daily stats channel in Slack", "the “daily stats” channel", "go to #design in Slack": a chat channel the
 #: words name, after the/my/# or in quotes, in at most three words.
-_CHANNEL = re.compile(r"(?i)(?:\b(?:the|my)\s+|#)[\"“]?((?:[a-z0-9][\w.-]*)(?:[ -][a-z0-9][\w.-]*){0,2}?)[\"”]?\s+channel\b"
+_CHANNEL = re.compile(r"(?i)(?:\b(?:the|my)\s+|#)[\"“]?((?:[a-z0-9][\w.-]*)(?:[ -][a-z0-9][\w.-]*){0,4}?)[\"”]?\s+channel\b"
                       r"|[\"“]([a-z0-9][\w .-]{0,40}?)[\"”]\s+channel\b"
                       r"|\bgo to #([a-z0-9][\w-]{0,40}) in (?:slack|teams|discord)\b")
 #: "go to the daily stats in Slack", "go to Slack, go to the daily stats, and …": a place in a chat app named after a
 #: way of going there, without the word channel. Separators are single spaces (the words are collapsed first).
 _CHAT_PLACE = re.compile(r"(?i)\b(?:go to|open|jump to|jump into|switch to|head to|head over to|hop over to|take me to|"
-                         r"navigate to) (?:the |my |#)?([a-z0-9][\w.-]*(?: [a-z0-9][\w.-]*){0,2}?)(?: channel| dm| chat)?"
-                         r"(?= (?:in|on) (?:slack|teams|discord)\b|,| and | then |\.|$)")
+                         r"navigate to) (?:the |my |#)?([a-z0-9][\w.-]*(?: [a-z0-9][\w.-]*){0,4}?)(?: channel| dm| chat)?"
+                         r"(?= (?:in|on) (?:slack|teams|discord)\b|,| and | then |[.?!]|$)")
 #: "the Slack channel named daily dot", "the channel daily stats": the name after the word channel.
-_AFTER_CHANNEL = re.compile(r"(?i)\b(?:channel|chat|dm)(?: named| called)? #?([a-z0-9][\w.-]*(?: [a-z0-9][\w.-]*){0,2}?)"
-                            r"(?= and | then | to | in |,|\.|$)")
+_AFTER_CHANNEL = re.compile(r"(?i)\b(?:channel|chat|dm)(?: named| called| that says| which says| that's called| that is called| that reads)?"
+                            r" #?([a-z0-9][\w.-]*(?: [a-z0-9][\w.-]*){0,4}?)(?= and | then | to | in |,|[.?!]|$)")
+#: "Daily stats. Acme Daily Stats. Go to that channel": the name said before, then "that channel".
+_THAT_PLACE = re.compile(r"(?i)^(?:(?:please|now|ok|okay) )?(?:go to|open|switch to|jump to|take me to) (?:that|this|the same) "
+                         r"(?:channel|one|chat|room)$")
 #: Words that name a chat app's own views or the app, not a place in it.
 _NOT_A_PLACE = frozenset({"slack", "teams", "microsoft teams", "discord", "messages", "it", "there", "that", "this", "home",
                           "activity", "threads", "dms", "later", "search", "settings", "preferences", "the app", "app",
@@ -3711,6 +3778,27 @@ def resolve_place(spoken: str, labels: list[str]) -> tuple[str, list[str]]:
     return "", [scored[0][1], scored[1][1]]
 
 
+def chat_app(goal: str, given: dict) -> str:
+    """The chat app a goal is in: one it names, else the front app when it's a chat app; "" otherwise."""
+    words = " ".join(_clean(goal[:MAX_GOAL_CHARS]).split()).casefold()
+    named = [a for a in CHAT_APPS if re.search(rf"\b{re.escape(a.casefold())}\b", words)]
+    front = str((given.get("stage") or {}).get("app") or "")
+    return named[0] if named else (front if front in CHAT_APPS else "")
+
+
+def closest_places(spoken: str, labels: list[str], most: int = 2) -> list[str]:
+    """The labels nearest *spoken* below the resolver's bar (any shared word of 4+ letters, or a close spelling), best
+    first: the real names a question offers when nothing resolves."""
+    words = [w for w in place_tokens(spoken) if len(w) >= PLACE_MIN_TOKEN]
+    scored = []
+    for i, label in enumerate(dict.fromkeys(labels)):
+        toks = place_tokens(label)
+        hits = sum(any(_token_match(w, t) or difflib.SequenceMatcher(None, w, t).ratio() >= 0.7 for t in toks) for w in words)
+        if hits:
+            scored.append((-hits, len(toks), i, label))
+    return [lab for *_rest, lab in sorted(scored)[:most]]
+
+
 def chat_place(goal: str, given: dict) -> tuple[str, str]:
     """The chat app and the place in it the goal names, as spoken ("the daily stats channel", "go to the daily
     stats in Slack"): ``(app, spoken)``, or ``("", "")`` when the words name none, or only the app ("the Slack
@@ -3723,6 +3811,11 @@ def chat_place(goal: str, given: dict) -> tuple[str, str]:
     if not app:
         return "", ""
     found = [_channel_words(next((g for g in m.groups() if g), "")) for m in _CHANNEL.finditer(words)]
+    sentences = [x.strip(" ,") for x in re.split(r"[.?!]", " ".join(str(goal or "")[:MAX_GOAL_CHARS].split())) if x.strip(" ,")]
+    for i, sentence in enumerate(sentences):
+        if _THAT_PLACE.match(sentence) and i:
+            # The sentences before "go to that channel" name it, the last (the fullest) first.
+            found += sorted((_channel_words(x) for x in sentences[:i]), key=lambda n: -len(n.split()))
     # A place by "go to …" is in the chat app only when the app comes first ("go to Slack, go to the daily stats") or
     # it's "… in Slack"; "open my downloads folder and then jump to Slack" names no place in it.
     app_at = words.casefold().find(app.casefold())
@@ -3740,9 +3833,15 @@ def chat_place(goal: str, given: dict) -> tuple[str, str]:
 _NOT_A_NAME_START = frozenset({"and", "then", "to", "in", "on", "so", "for", "about", "summarize", "tell", "read", "what"})
 
 
+_NOT_PLACE_ROLES = frozenset({"textfield", "textarea", "searchfield", "securetextfield", "menubar", "menubaritem",
+                              "window_button", "scrollbar", "slider", "image", "valueindicator"})
+
+
 def _place_labels(given: dict) -> list[dict]:
+    """The controls a place may be (sidebar rows, links, buttons, cells, text, tree items, radio buttons): any labeled
+    one that isn't a field, the menu bar or a window button."""
     return [e for e in (given.get("stage") or {}).get("elements") or []
-            if _role(e) in _PLACE_ROLES and e.get("label") and e.get("enabled") is not False]
+            if _role(e) not in _NOT_PLACE_ROLES and e.get("label") and e.get("enabled") is not False]
 
 
 def arrived_at(given: dict, label: str, spoken: str) -> bool:
@@ -3813,6 +3912,11 @@ def channel_flow(goal: str, given: dict) -> Action | list[Action] | str | None:
     words = _clean(goal)
     app, spoken = chat_place(goal, given)
     helped = str(((given.get("help") or {}) if isinstance(given.get("help"), dict) else {}).get("answer") or "")
+    if helped:
+        # The person's answer names the place (or is the place): it comes first ("go to the channel that says daily
+        # stats", "Daily stats. Acme Daily Stats. Go to that channel").
+        app = app or chat_app(helped, given) or chat_app(goal, given)
+        helped = chat_place(helped, given)[1] or helped
     if not spoken and not (helped and app):
         return None
     if spoken and _WRITES_TO.search(words):
@@ -3832,7 +3936,10 @@ def channel_flow(goal: str, given: dict) -> Action | list[Action] | str | None:
     if label:
         row = next(e for e in rows if str(e["label"]) == label)
         press = _act("element.press", _target(given, row))
-        if not tried_and_missed(press, given):
+        # A press that ran and didn't arrive isn't pressed again: the switcher, else a question.
+        done_before = any((a.get("action") or {}).get("kind") == "element.press" and a.get("status") in DONE_STATUSES
+                          and _same_action(press, a.get("action")) for a in given.get("attempts") or [])
+        if not tried_and_missed(press, given) and not done_before:
             return [press]
     if tied:
         return [ask(f"Do you mean {_spoken(tied[0])} or {_spoken(tied[1])}?")]
@@ -3843,6 +3950,9 @@ def channel_flow(goal: str, given: dict) -> Action | list[Action] | str | None:
                           for a in given.get("attempts") or [])
     if supports(given, "key.shortcut", "quick_switcher") and not switched_before and not tried_and_missed(switch[0], given):
         return switch
+    if not label and (near := closest_places(spoken or helped, labels)):
+        # Not found, but something like it is there: ask about the real names, never a guess.
+        return [ask(f"I don't see {_spoken(spoken or helped)}. Do you mean " + " or ".join(_spoken(n) for n in near) + "?")]
     # The target is the place alone: the client's question adds the app ("I can't get to <place> in <app>").
     return [_escalate(f"I can't find {where}", label or spoken or helped)]
 
@@ -4126,7 +4236,7 @@ async def _recover_step(access: tool_router.Access, goal: str, given: dict, box:
         known = {e.get("n") for e in (given.get("stage") or {}).get("elements") or []}
         if kind == "none" or kind.startswith("v1.") or (target and target.get("element_id") not in known) \
                 or (not target and not args and kind not in ("read.window", "clip.copy", "clip.paste", "tab.list")):
-            action = _act("escalate", reason="no step fits" if kind == "none" else "I can't do that step here")
+            action = _act("escalate", reason="I couldn't find a way to do that here" if kind == "none" else "I can't do that step here")
         else:
             action = _act(kind, target, **args)
     if box is not None and (eid := (action.get("target") or {}).get("element_id")) is not None \
@@ -4136,7 +4246,7 @@ async def _recover_step(access: tool_router.Access, goal: str, given: dict, box:
         tried = await plan_with_reasoner(bearer, goal, given) if bearer else Decision()
         if tried.actions and not repeats_failure(tried.first, attempts):
             return _planned(tried.actions, tried, started)
-        action = _act("escalate", reason="the last step changed nothing, and it came up again")
+        action = _act("escalate", reason="that step didn't change anything")
     if strategy is not None:
         action = await _strategy_answer(goal, given, strategy, shown, relevant, action, out)
     if action["kind"] == "escalate" and given.get("group"):

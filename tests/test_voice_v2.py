@@ -1222,7 +1222,7 @@ async def test_a_goal_never_gets_zero_actions_with_nothing_else(monkeypatch, pic
     monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
     picks.tool = ""
     d = await voice_v2.plan(ACCESS, "type hello in terminal", TERMINAL)
-    assert d.as_response()["escalate"]["reason"] == "no step fits"
+    assert d.as_response()["escalate"]["reason"] == "I couldn't find a way to do that here"  # never "no step fits"
     grouped = await voice_v2.plan(ACCESS, "type hello in terminal", {**TERMINAL, "group": {"id": "g1", "epoch": 1}})
     wire = grouped.as_response()
     assert "escalate" in wire and wire["replan"]["reason"] and "actions" not in wire
@@ -1741,3 +1741,65 @@ async def test_a_place_not_found_escalates_naming_the_place_alone(monkeypatch, n
     case = _case("smoke.jsonl", "sm1833_no_switcher_no_row_escalates")
     reply = (await voice_v2.plan(ACCESS, case["say"], voice_v2.clean_given(case["given"])[0])).as_response()
     assert reply["escalate"]["target"] == "daily stats" and "Slack" in reply["escalate"]["reason"]
+
+
+# ── the owner's 19:42 call: every chat-app goal or answer naming a place takes the flow; nothing ends unverified ──
+
+ROWS_1942 = [r["id"] for r in _rows("smoke.jsonl") if "1942" in r.get("tags", [])]
+
+
+@pytest.mark.parametrize("row", ROWS_1942)
+@pytest.mark.parametrize("path", ["v1", "v2"])
+async def test_1942_rows_by_rule_on_both_plan_paths(monkeypatch, no_model, row, path):
+    monkeypatch.setattr(voice_v2, "plan_path", lambda: path)
+    case = _case("smoke.jsonl", row)
+    d = await voice_v2.plan(ACCESS, case["say"], voice_v2.clean_given(case["given"])[0], bearer="b")
+    from evals.voice_agent.v2_eval import any_match
+    assert any_match(d.first, case["expect"]["first_any"], "Slack"), d.actions
+    assert d.actions and not (d.first["kind"] == "escalate" and "no step" in d.first["args"].get("reason", ""))
+
+
+@pytest.mark.parametrize(("goal", "name"), [
+    ("go to the channel that says daily stats", "daily stats"),
+    ("Open the Slack channel named Acme Hub Daily Stats. Acme Hub Daily Stats", "acme hub daily stats"),
+    ("Daily stats. Acme Hub Daily Stats. Go to that channel", "acme hub daily stats"),
+    ("open the channel which says release notes", "release notes"),
+])
+def test_place_names_up_to_five_words_and_back_references(goal, name):
+    assert voice_v2.chat_place(goal, _stage("Slack", []))[1] == name
+
+
+async def test_a_navigation_goal_never_ends_unverified(monkeypatch, picks):
+    """Round 1 with nothing to do after a press: read to check, then one escalate naming the place, never "Done"."""
+    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
+
+    async def says_done(*a, **k):  # Jev's "done" after the press, as at 19:43:59
+        return tool_router.RouterResult(tool_calls=[{"function": {"name": voice_tools.DONE, "arguments": "{}"}}],
+                                        model="jev-latest", ms=5, fast_path=False, p=0.9, chosen=voice_tools.DONE)
+
+    monkeypatch.setattr(voice_v2, "ask_v1_step", says_done)
+    pressed = {"action": {"kind": "element.press", "target": {"element_id": 1, "table_id": "t"}}, "status": "done"}
+    g = {**_stage("Finder", [{"n": 1, "role": "row", "label": "Reports"}]), "attempts": [pressed]}
+    d = await voice_v2.plan(ACCESS, "open the quarterly folder", g)
+    assert [a["kind"] for a in d.actions] == ["read.window"]
+    g["attempts"].append({"action": {"kind": "read.window"}, "status": "done", "text": "Reports"})
+    d = await voice_v2.plan(ACCESS, "open the quarterly folder", g)
+    assert d.first["kind"] == "escalate" and d.first["args"]["target"] == "the quarterly folder"
+    g["stage"]["window"] = "quarterly folder"
+    d = await voice_v2.plan(ACCESS, "open the quarterly folder", g)
+    assert not d.actions  # arrived: done
+
+
+async def test_a_help_answer_that_is_an_instruction_replans_with_it(monkeypatch, picks):
+    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
+    picks.tool, picks.args = voice_tools.CLICK, {"target": "c2"}
+    g = {**_stage("Finder", [{"n": 1, "role": "row", "label": "Desktop"}, {"n": 2, "role": "row", "label": "Invoices"}]),
+         "help": {"question": "Where should I go?", "answer": "open the invoices folder"}}
+    await voice_v2.plan(ACCESS, "find last month's invoice", g)
+    assert "open the invoices folder" in json.dumps(picks.seen[0]["state"])
+
+
+def test_internal_reasons_are_plain_sentences():
+    assert voice_v2.plain_reason("no step fits") == "I couldn't find a way to do that here"
+    assert voice_v2.plain_reason("") == "I couldn't find a way to do that here"
+    assert voice_v2.plain_reason("server_error") == "server_error"  # a code the client words itself
