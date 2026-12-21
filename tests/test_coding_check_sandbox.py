@@ -13,6 +13,7 @@ from cowork.coding.check_sandbox import (
     CheckPolicy, GitDirectories, check_environment, filter_storage, sandbox_environment, sandboxed_argv,
 )
 from cowork.coding.contracts import PermissionMode, TaskWorkspace, WorkspaceKind
+from cowork.coding.engines.codex_config import persistent_home
 from cowork.coding.project_models import CodeProject, ProjectCommand, ProjectEnvironment, ProjectFolder
 from cowork.coding.project_workspaces import ProjectCommandRunner, ProjectWorkspaceManager
 from cowork.coding.workspace import WorkspaceError, WorkspaceManager
@@ -841,8 +842,8 @@ def test_windows_filtered_git_reads_reuse_the_cowork_sandbox_home(tmp_path: Path
 
     repo = repository(tmp_path / "repo")
     git(repo, "config", "filter.normalize.clean", "cat")
-    manager = WorkspaceManager(tmp_path / "coding")
     monkeypatch.setattr(sys, "platform", "win32")
+    manager = WorkspaceManager(tmp_path / "coding")
     # Windows shutil.which needs _winapi, which this host lacks.
     monkeypatch.setattr(shutil, "which", lambda _name: "git")
     monkeypatch.setattr(check_sandbox, "sandbox_codex", lambda: Path("codex"))
@@ -858,9 +859,19 @@ def test_windows_filtered_git_reads_reuse_the_cowork_sandbox_home(tmp_path: Path
     monkeypatch.setattr(subprocess, "run", record)
     for operation in ("status", "diff"):
         manager.git.run(repo, operation)
-    home = manager.root / "check-sandbox"
+    # The agent's home: a second one would reset the sandbox accounts'
+    # passwords the agent's home recorded, and each would ask for elevation.
+    home = persistent_home(manager.root)
     assert homes == [home, home]
     assert home.is_dir()
+    assert manager.check_policy("project", PermissionMode.workspace, False).sandbox_home == home
+
+
+def test_checks_outside_windows_keep_their_own_codex_home(tmp_path: Path) -> None:
+    manager = WorkspaceManager(tmp_path / "coding")
+
+    assert manager.check_policy("project", PermissionMode.workspace, False).sandbox_home == manager.root / "check-sandbox"
+    assert manager.git.sandbox_home == manager.root / "check-sandbox"
 
 
 def test_windows_filtered_git_reads_name_the_account_to_the_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

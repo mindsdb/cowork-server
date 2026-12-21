@@ -277,6 +277,22 @@ def _host_safety_args(args: tuple[str, ...]) -> tuple[str, ...]:
     return ("-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false")
 
 
+def _sandbox_home(root: Path) -> Path:
+    """The Codex home that keeps sandbox state for Git steps and checks.
+
+    On Windows that state holds the sandbox accounts' passwords. Each
+    elevated setup resets them and records the new ones in its own home
+    only, so a second home and the agent's would keep invalidating each
+    other, and each would ask for administrator approval again. Windows
+    therefore shares the agent's home.
+    """
+    if sys.platform == "win32":
+        from cowork.coding.engines.codex_config import persistent_home
+
+        return persistent_home(root)
+    return root / "check-sandbox"
+
+
 def _git_executable() -> str:
     if sys.platform != "win32" or shutil.which("git"):
         return "git"
@@ -497,8 +513,9 @@ class WorkspaceManager:
         self.snapshots_root = root / "snapshots"
         self.scratch_root = root / "scratch"
         self.git = git or GitRunner()
+        self.sandbox_home = _sandbox_home(root)
         if getattr(self.git, "sandbox_home", None) is None:
-            self.git.sandbox_home = root / "check-sandbox"
+            self.git.sandbox_home = self.sandbox_home
         self.local_copies = LocalCopyManager(root, self.worktrees_root)
         # Under the coding root so moving a task folder here is a same-disk rename.
         self.pending_removals = PendingRemovals(root / "pending-removal")
@@ -1419,7 +1436,7 @@ class WorkspaceManager:
         from cowork.coding.check_sandbox import CheckPolicy
 
         # No task is at hand here, so this is the narrowest policy that can stage.
-        policy = CheckPolicy.for_task(PermissionMode.workspace, False, sandbox_home=self.root / "check-sandbox")
+        policy = CheckPolicy.for_task(PermissionMode.workspace, False, sandbox_home=self.sandbox_home)
         # A caller's private index is written by the staging step too.
         writable = [root]
         if environment and "GIT_INDEX_FILE" in environment:
@@ -1463,7 +1480,7 @@ class WorkspaceManager:
             permission_mode,
             network_access,
             cache_root=self.root / "check-caches" / managed_key(owner_id),
-            sandbox_home=self.root / "check-sandbox",
+            sandbox_home=self.sandbox_home,
         )
 
     def check_git_identity(self, workspace_path: str) -> None:
