@@ -435,8 +435,9 @@ class VoiceV2Request(BaseModel):
     items: list[dict] = Field(default_factory=list, max_length=64)
     single: bool = False
     answer: dict = Field(default_factory=dict)
+    groups: dict | None = None
 
-    @field_validator("given", "queue", "answer", "task", mode="after")
+    @field_validator("given", "queue", "answer", "task", "groups", mode="after")
     @classmethod
     def _small(cls, value: dict | None) -> dict | None:
         if value is not None and len(json.dumps(value, default=str)) > MAX_V2_STATE_CHARS:
@@ -449,12 +450,13 @@ MAX_V2_STATE_CHARS = 64_000
 
 @router.post("/v2/{job}", dependencies=[Depends(require(AuthenticatedInOrgMode))])
 async def voice_v2_decide(
-    job: Literal["resolve", "plan", "queue", "route", "recall", "anchor", "form", "method", "answer"],
+    job: Literal["resolve", "plan", "queue", "route", "recall", "anchor", "form", "method", "answer", "next"],
     body: VoiceV2Request, request: Request, response: Response, scope: TenantScope = Depends(get_tenant_scope),
 ) -> dict:
     """v2's decision for *job* (``cowork.services.voice_v2``): ``{by, ms,
-    actions? | ask? | cannot? | escalate?, op?, route?, picked?, form?, method?,
-    said?, p?, error?}``. 404 with
+    actions? | ask? | cannot? | escalate? | replan?, op?, route?, group?, picked?,
+    form?, method?, said?, p?, error?}``; ``group`` (route with ``groups``) is
+    which request group the words join, ``next`` the backlog question. 404 with
     ``voice_v2_enabled`` off; 403 under ZDR or with computer control off, as
     /consult; 400 on a state the tools can't be built from. With no
     decisions model, the jobs that need one answer ``error: no_model`` (the
@@ -467,6 +469,9 @@ async def voice_v2_decide(
         raise HTTPException(status_code=403, detail={"code": "computer_unavailable", "message": "Computer control is off."})
     if job == "form":
         done = voice_v2.output_form(body.answer)
+    elif job == "next":
+        # The one "Next: X, or something else?" when a group finishes with a backlog waiting: no model.
+        done = voice_v2.next_line(body.groups or {}, str(body.answer.get("finished") or ""), body.items)
     elif job == "answer":
         # The question from the session's store events (items), on the operator's model.
         done = await voice_v2.answer_from_store(mindshub_credential(request), body.say, body.items)
@@ -483,6 +488,10 @@ async def voice_v2_decide(
 async def _v2_job(job: str, access: tool_router.Access, body: VoiceV2Request, bearer: str = "") -> voice_v2.Decision:
     if access.target is None:
         # No decisions model: the rules' answers only.
+        if job == "route" and body.groups is not None:
+            decided = voice_v2.group_rule(body.say, body.groups, body.items)
+            return voice_v2.Decision(by="grammar" if decided else "fallback", p=1.0 if decided else None, group=decided or {
+                "decision": "independent" if body.groups.get("active") else "new"})
         offline = voice_v2.offline(job, body.say, body.given, task=body.task, queue=body.queue, anchors=body.items)
         return offline or voice_v2.Decision(by="none", error=access.error or "no_model")
     if job == "resolve":
@@ -492,7 +501,7 @@ async def _v2_job(job: str, access: tool_router.Access, body: VoiceV2Request, be
     if job == "queue":
         return await voice_v2.queue_op(access, body.say, body.queue)
     if job == "route":
-        return await voice_v2.route(access, body.say, task=body.task)
+        return await voice_v2.route(access, body.say, task=body.task, groups=body.groups, items=body.items)
     if job == "recall":
         return await voice_v2.retrieve(access, body.say, body.items, single=body.single)
     if job == "anchor":

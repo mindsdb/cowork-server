@@ -569,3 +569,99 @@ def test_after_a_timeout_never_mind_clears_then_commands_and_chat_stays_chat():
     assert voice_v2.route_fallback("Could you fill the form for me", None) == "goal"
     assert voice_v2.route_fallback("Thanks so much", None) == "small_talk"
     assert voice_v2.route_fallback("Where did the file go", None) == "question"
+
+
+# ── request groups ───────────────────────────────────────────────────────
+
+GROUPS = {"active": {"id": "q3", "goal": "fill the contact form", "status": "running", "done": 2, "left": 1, "last": "element.set"},
+          "backlog": [{"id": "q4", "goal": "summarize the quarterly report", "bg": True, "age_s": 40},
+                      {"id": "q5", "goal": "reply to the dentist email", "bg": False, "age_s": 20}],
+          "overflow": 2, "epoch": 7}
+IDLE = {**GROUPS, "active": None}
+
+
+@pytest.mark.parametrize("say,want", [
+    ("stop", {"decision": "stop"}),
+    ("forget the report", {"decision": "drop", "target": "q4"}),
+    ("drop the second one", {"decision": "drop", "target": "q5"}),
+    ("do the dentist email first", {"decision": "reorder", "target": "q5", "order": ["q5", "q4"]}),
+    ("what else did I ask?", {"decision": "status", "what": "overflow"}),
+    ("how's it going?", {"decision": "status", "what": "progress"}),
+    ("actually use my work email", {"decision": "amend", "target": "q3"}),
+    ("and then submit it", {"decision": "related", "target": "q3"}),
+])
+def test_group_ops_the_words_decide(say, want):
+    assert voice_v2.group_rule(say, GROUPS) == want
+
+
+def test_with_nothing_running_a_request_starts_and_a_prompted_yes_starts_that_group():
+    assert voice_v2.group_rule("open the budget sheet", IDLE) == {"decision": "new"}
+    assert voice_v2.group_rule("yes, go ahead", {**IDLE, "prompted": "q4"}) == {"decision": "new", "target": "q4"}
+    assert voice_v2.group_rule("not now", {**IDLE, "prompted": "q4"}) == {"decision": "status", "what": "list"}
+    assert voice_v2.group_rule("yes", IDLE) != {"decision": "new", "target": "q4"}  # no prompt open: not a confirmation
+
+
+def test_do_x_and_y_splits_independent_parts_apart_and_related_ones_in_order():
+    assert voice_v2.split_request("Reply to Ana and archive the newsletter") == [
+        {"goal": "Reply to Ana"}, {"goal": "archive the newsletter"}]
+    assert voice_v2.split_request("Download the invoice and then email it to Bo") == [
+        {"goal": "Download the invoice"}, {"goal": "email it to Bo", "after": 0}]
+    assert voice_v2.split_request("Fill in the form for Ana") == [{"goal": "Fill in the form for Ana"}]
+    assert voice_v2.group_rule("Reply to Ana and archive the newsletter", IDLE)["split"][1] == {"goal": "archive the newsletter"}
+
+
+async def test_the_model_chooses_among_the_listed_groups_and_a_timeout_backlogs(picks, times_out):
+    d = await voice_v2.route(ACCESS, "book a table for friday", groups=GROUPS)
+    assert d.group == {"decision": "independent"} and d.by == "fallback"  # never lost: a separate request
+
+
+async def test_the_model_picks_the_group_a_request_continues(picks):
+    picks.tool, picks.args = "part_of_1", {}
+    d = await voice_v2.route(ACCESS, "make the summary short", groups=GROUPS)
+    assert d.group == {"decision": "related", "target": "q4"} and d.as_response()["group"]["target"] == "q4"
+    assert {t["function"]["name"] for t in picks.seen[-1]["tools"]} == {"part_of_0", "part_of_1", "part_of_2", "separate",
+                                                                         "change_active"}
+
+
+async def test_without_groups_route_is_as_before(times_out):
+    d = await voice_v2.route(ACCESS, "Go to my browser.")
+    assert d.route == "command" and not d.group
+
+
+def test_the_backlog_question_is_said_once_and_never_starts_anything():
+    d = voice_v2.next_line(IDLE, "fill the contact form")
+    assert d.said == "Next: summarize the quarterly report, or something else?" and not d.actions
+    assert voice_v2.next_line(IDLE, "x", [{"id": "s1", "text": d.said, "ago_s": 5}]).said == ""  # said 5 s ago
+    assert voice_v2.next_line({**IDLE, "backlog": []}, "x").said == ""
+    assert voice_v2.next_line(GROUPS, "x").said == ""  # something still running
+
+
+async def test_a_replan_revises_only_whats_left(no_model):
+    given = {**FORM, "inputs": ["name", "email", "company"], "group": {"id": "q3", "goal": "g", "epoch": 7},
+             "attempts": [{"action": {"kind": "element.set", "target": {"element_id": 1, "table_id": "t-form"}, "args": {"input": "name"}},
+                           "status": "done"},
+                          {"action": {"kind": "element.set", "target": {"element_id": 2, "table_id": "t-form"}, "args": {"input": "email"}},
+                           "status": "replan", "reason": "the page reloaded"}]}
+    done = await voice_v2.plan(ACCESS, "fill in the form with my details and submit it", given)
+    targets = [a["target"]["element_id"] for a in done.actions]
+    assert 1 not in targets and targets[0] == 2 and done.actions[0]["id"] == "a1"
+
+
+async def test_in_a_group_the_step_decider_replans_where_it_would_escalate(picks):
+    picks.tool, picks.args = "click", {"target": "c6"}
+    failed = {**FORM, "group": {"id": "q3", "goal": "g", "epoch": 1},
+              "attempts": [{"action": {"kind": "element.press", "target": {"element_id": 6, "table_id": "t-form"}},
+                            "status": "done", "changed": "nothing"}]}
+    d = await voice_v2.plan(ACCESS, "press submit", failed)
+    assert d.replan == {"reason": "the last step changed nothing"} and "actions" not in d.as_response()
+    assert d.as_response()["replan"]["reason"]
+
+
+async def test_the_route_job_takes_groups_and_next_needs_no_model(route_env):
+    got = (await _post("route", {"say": "forget the report", "groups": GROUPS})).json()
+    assert got["group"] == {"decision": "drop", "target": "q4"}
+    got = (await _post("route", {"say": "book a table for friday", "groups": GROUPS})).json()
+    assert got["group"] == {"decision": "independent"} and got["by"] == "fallback"  # no decisions model: backlogged, not lost
+    got = (await _post("next", {"groups": IDLE, "answer": {"finished": "fill the contact form"}})).json()
+    assert got["said"] == "Next: summarize the quarterly report, or something else?"
+    assert "group" not in (await _post("route", {"say": "minimize this"})).json()  # an older client: as before

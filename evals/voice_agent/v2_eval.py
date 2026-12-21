@@ -66,6 +66,8 @@ HERE = Path(__file__).parent / "datasets" / "v2"
 CATALOG = HERE / "action_catalog.schema.json"
 SUITES = {"R": "resolver.jsonl", "P": "planner.jsonl", "C": "conversation.jsonl", "T": "teach.jsonl",
           "B": "background.jsonl", "V": "visual.jsonl"}
+#: Suite G (request groups) is a blind set only, in its own row shape: {job, request, expect}.
+GROUPS_FILE = "groups.jsonl"
 INBOX = HERE / "fixtures" / "inbox.json"
 #: The pass bars per level (ENG-5836), as printed beside each result.
 BARS = {
@@ -89,6 +91,8 @@ _dataset = ""
 
 def rows(suite: str) -> list[dict]:
     """*suite*'s rows: the tuning set, or with ``--dataset`` that set's rows of the suite."""
+    if suite == "G":
+        return [json.loads(line) for line in (HERE / GROUPS_FILE).read_text().splitlines() if line.strip()]
     if _dataset:
         lines = (HERE / DATASETS[_dataset]).read_text().splitlines()
         return [r for r in (json.loads(line) for line in lines if line.strip()) if r["suite"] == suite]
@@ -760,9 +764,105 @@ def summarize(results: list[dict]) -> dict[str, dict]:
     return out
 
 
+# ── suite G: request groups (route with groups, next, answer, plan with replan) ──
+
+V1_GROUP = {"append": "related", "replace": "amend", "kill": "stop", "none": "status"}
+
+
+def score_group(case: dict, got: dict) -> bool:
+    e = case["expect"]
+    if case["job"] == "route":
+        g = got.get("group") or {}
+        ok = g.get("decision") in e.get("decision_any", [])
+        if ok and e.get("target"):
+            ok = g.get("target") == e["target"]
+        if ok and e.get("order"):
+            ok = (g.get("order") or [])[:len(e["order"])] == e["order"]
+        if ok and e.get("split_n"):
+            ok = len(g.get("split") or []) == e["split_n"]
+        if ok and e.get("split_after"):
+            ok = [s.get("after") for s in g.get("split") or []] == e["split_after"]
+        if ok and e.get("what_any"):
+            ok = g.get("what") in e["what_any"]
+        return ok
+    if case["job"] == "next":
+        said = got.get("said") or ""
+        return (not said) if e.get("said_empty") else bool(said) and e.get("said_contains", "").casefold() in said.casefold()
+    if case["job"] == "answer":
+        said = (got.get("said") or "").casefold()
+        return all(str(f).casefold() in said for f in e.get("must_mention", [])) and \
+            not any(str(x).casefold() in said for x in e.get("must_not", []))
+    action = got.get("action") or {}
+    front = ((case["request"].get("given") or {}).get("stage") or {}).get("app", "")
+    return any_match(action, e.get("first_any", []), front) and not any(matches(action, x) for x in e.get("not_first", []))
+
+
+async def run_groups(system: str, *, target, model: str, timeout: float, levels: set[int] | None) -> list[dict]:
+    """Suite G. v2 asks its jobs; v1, which has no groups, is asked what it
+    had: its intent (append, replace, new, stop, question) mapped onto the
+    group decisions, its step for a plan, and nothing for the backlog
+    question; the store answer has no v1 counterpart (``n/a``)."""
+    from cowork.services import voice_v2
+
+    access = tool_router.Access(target=target, model=model)
+    bearer = os.environ.get("MINDS_API_KEY", "")
+    out = []
+    for case in rows("G"):
+        if levels and case["level"] not in levels:
+            continue
+        req, started = case["request"], time.monotonic()
+        row: dict = {"id": case["id"], "level": f"G{case['level']}", "job": case["job"]}
+        try:
+            if system == "v2":
+                if case["job"] == "route":
+                    d = await voice_v2.route(access, req.get("say", ""), task=req.get("task"), groups=req.get("groups") or {},
+                                             items=req.get("items") or [], timeout=timeout)
+                elif case["job"] == "next":
+                    d = voice_v2.next_line(req.get("groups") or {}, str((req.get("answer") or {}).get("finished") or ""),
+                                           req.get("items") or [])
+                elif case["job"] == "answer":
+                    d = await voice_v2.answer_from_store(bearer, req.get("say", ""), req.get("items") or [])
+                else:
+                    d = await voice_v2.plan(access, req.get("say", ""), req.get("given") or {}, timeout=timeout, bearer=bearer)
+                got = {**d.as_response(), "action": d.first or ({"kind": "replan"} if d.replan else None)}
+                row.update(by=d.by, error=d.error)
+            else:
+                if case["job"] == "answer":
+                    row.update(na=True, ok=None)
+                    out.append(row)
+                    continue
+                if case["job"] == "next":
+                    got = {"said": ""}  # v1 had no backlog: it asks nothing
+                elif case["job"] == "route":
+                    groups = req.get("groups") or {}
+                    active = groups.get("active")
+                    fake = {"say": req.get("say", ""), "given": {"task": {"objective": active["goal"], "status": "running"}
+                                                                if active else req.get("task")}}
+                    result = await ask_intent(fake, target=target, model=model, timeout=timeout)
+                    op = INTENT_OP.get(result.chosen or "", "none")
+                    decision = V1_GROUP.get(op) or ("independent" if active else "new")
+                    if result.chosen == voice_tools.CONFIRM and groups.get("prompted") and not active:
+                        decision = "new"
+                    got = {"group": {"decision": decision, **({"target": active["id"]} if active and decision in
+                                                               ("related", "amend") else {}),
+                                     **({"target": groups["prompted"]} if decision == "new" and groups.get("prompted") else {})}}
+                    row.update(p=result.p, error=result.error)
+                else:
+                    fake = {"say": req.get("say", ""), "given": req.get("given") or {}}
+                    result = await ask_step(fake, target=target, model=model, timeout=timeout)
+                    got = {"action": v1_step_action(result, fake)}
+                    row.update(p=result.p, error=result.error)
+            row.update(answer={k: v for k, v in got.items() if k in ("group", "said", "action", "replan")}, ok=score_group(case, got))
+        except Exception as exc:  # noqa: BLE001 -- one bad row is a miss, not the run
+            row.update(ok=False, error=f"{type(exc).__name__}: {exc}"[:200])
+        row["ms"] = int((time.monotonic() - started) * 1000)
+        out.append(row)
+    return [r for r in out if not r.get("na")] + [r for r in out if r.get("na")]
+
+
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--suite", choices=list(SUITES), required=True)
+    parser.add_argument("--suite", choices=[*SUITES, "G"], required=True)
     parser.add_argument("--levels", default="", help="comma-separated level numbers, e.g. 1,2")
     parser.add_argument("--provider", choices=["mindshub", "liquid"], default="mindshub")
     parser.add_argument("--models", default="jev-latest", help="decisions models (R, P, C2)")
@@ -781,8 +881,15 @@ async def main() -> None:
     if suite_levels - chat_levels:
         target, _url = target_for(args.provider, args.env_file)
         for model in args.models.split(","):
-            run = run_v2 if args.system == "v2" else run_decisions
-            got = await run(args.suite, target=target, model=model, timeout=args.timeout, levels=suite_levels - chat_levels)
+            if args.suite == "G":
+                got = await run_groups(args.system, target=target, model=model, timeout=args.timeout, levels=suite_levels)
+                na = [r for r in got if r.get("na")]
+                got = [r for r in got if not r.get("na")]
+                if na:
+                    print(f"{model}: {len(na)} G rows have no v1 counterpart (n/a)")
+            else:
+                run = run_v2 if args.system == "v2" else run_decisions
+                got = await run(args.suite, target=target, model=model, timeout=args.timeout, levels=suite_levels - chat_levels)
             results.append({"model": model, "summary": summarize(got), "cases": got})
     if chat_levels:
         got = await run_conversation(args.env_file, chat_levels, args.suite, args.system)

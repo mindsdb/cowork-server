@@ -160,3 +160,12 @@ def test_the_inbox_fixture_names_only_its_people():
     got = v2_eval.score_names(case, said, ["Ana Vexler", "Ben", "Cara", "Dev", "Alex"], inbox["people"])
     assert got["ok"] and got["made_up_names"] == []
     assert v2_eval.score_names(case, said + " Zoe Quint approved it.", ["Ana Vexler", "Zoe Quint"], inbox["people"])["made_up_names"] == ["Zoe Quint"]
+
+
+def test_suite_g_rows_name_only_their_groups_and_example_domains():
+    rows = v2_eval.rows("G")
+    assert rows and {r["job"] for r in rows} <= {"route", "next", "answer", "plan"}
+    for r in rows:
+        assert len((r["request"].get("groups") or {}).get("backlog") or []) <= 5, r["id"]
+        for email in re.findall(r"[\w.+-]+@([\w.-]+)", json.dumps(r)):
+            assert email.endswith(".example"), r["id"]
