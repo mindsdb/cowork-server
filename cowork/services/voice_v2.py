@@ -489,15 +489,21 @@ def named_element(say: str, given: dict) -> Action | None:
 # ── words the person wants typed: always theirs, never made up ──────────
 
 _TYPE_LEAD = re.compile(r"^(?:(?:please|now|and|then|just|ok|okay|can you|could you) )*(?:type|write|put|enter|fill in|add|insert|say) ", re.I)
-_TYPE_STOP = re.compile(r"(?i) (?:in|into|inside|on|for|as) (?:the|my|this|that|a)\b|,? (?:and|then) (?:then )?(?:press|hit) \w+$")
+_TYPE_STOP = re.compile(
+    r"(?i) (?:in|into|inside|on|for|as) (?:the|my|this|that|a)\b|,? (?:and|then) (?:then )?(?:press|hit) \w+$"
+    r"|,? (?:and|then) (?:then )?(?:run|send|submit|enter) (?:it|that|this)\W*$"
+    r"| (?:in|into|inside|on) (?:terminal|iterm|textedit|notes|slack|mail|messages|chrome|safari|pages|word)\b")
 _PRESS_ENTER = re.compile(r"(?i)\b(?:and|then) (?:then )?(?:press|hit) (?:enter|return)\W*$")
 _QUOTED = re.compile(r"[\"“”]([^\"“”]{1,200})[\"“”]")
 _TOKEN = re.compile(r"\b(?=[\w@.+-]*[\d@])[\w@.+-]{3,}\b")
+_PLACE_FIRST = re.compile(r"(?i)^(?:in|on) (?:the )?[\w.]+(?: app)?,? (?=(?:please |now |just )?(?:type|write|put|enter)\b)")
 _INTO = re.compile(r"(?i)\b(?:in|into|on|for) (?:the|my|this) ")
 
 
 def _typed_rest(text: str) -> str:
     """What follows "type/write/put…", or "" when the words don't start so."""
+    # "In Terminal, type make test": the place first, then the words.
+    text = _PLACE_FIRST.sub("", text, count=1)
     m = _TYPE_LEAD.match(text)
     return text[m.end():].strip().strip("\"“”") if m else ""
 
@@ -552,6 +558,8 @@ _COMPOSES = re.compile(
 #: and the resolver's text choice for it.
 COMPOSED_INPUT = "text_to_write"
 COMPOSED_CHOICE = "w1"
+#: The named input a v1 step types for words the person dictated (text_spans' first: their words, as said).
+DICTATED_INPUT = "words_they_said"
 #: The decisions model's least sureness to place composed text with v1's type (typing submits nothing; a step's bar is
 #: the model's voice_step threshold).
 COMPOSE_PLACE_P = 0.5
@@ -2957,7 +2965,7 @@ def _attention_line(attention: dict) -> str | None:
     return voice_tools.ATTENTION_LEAD + "; ".join(parts) if parts else None
 
 
-def v1_step_state(goal: str, given: dict, *, composing: bool = False) -> dict:
+def v1_step_state(goal: str, given: dict, *, composing: bool = False, dictated: str = "") -> dict:
     """The state as v1's step reads it (``voice_tools.step_state``): the stage's
     elements as ``c<n>`` controls, the inputs, the attempts as step lines (the
     attention first, as the client leads with it), the tabs, the running apps
@@ -2970,7 +2978,7 @@ def v1_step_state(goal: str, given: dict, *, composing: bool = False) -> dict:
     g = given
     stage = g["stage"]
     focused = ((g.get("attention") or {}).get("focused") or {}).get("element_id")
-    inputs = list(g.get("inputs") or []) + ([COMPOSED_INPUT] if composing else [])
+    inputs = list(g.get("inputs") or []) + ([COMPOSED_INPUT] if composing else []) + ([DICTATED_INPUT] if dictated else [])
     if len(stage["elements"]) > voice_tools.MAX_CONTROLS:
         items = [{"n": e["n"], "role": e.get("role"), "name": e.get("label"), "value": e.get("value"), "path": e.get("path"),
                   "enabled": e.get("enabled", True), "focused": e["n"] == focused} for e in stage["elements"]]
@@ -2986,6 +2994,9 @@ def v1_step_state(goal: str, given: dict, *, composing: bool = False) -> dict:
     if composing:
         lead.append(f"Ready to type: the text the person asked for is written, as the input {COMPOSED_INPUT}: type it "
                     "where it goes (the field it belongs in, or a terminal's prompt).")
+    if dictated:
+        lead.append(f"Ready to type: the words the person said to type, as the input {DICTATED_INPUT}: "
+                    f"\"{voice_tools._field(dictated, 120)}\".")
     steps = [_attempt_line(i + 1, a, stage) for i, a in enumerate(g.get("attempts") or [])]
     demo = g.get("demonstration") if isinstance(g.get("demonstration"), dict) else {}
     steps += [_demo_line(e) for e in demo.get("events") or [] if isinstance(e, dict)]
@@ -3039,12 +3050,13 @@ def v1_action(result: tool_router.RouterResult, given: dict) -> dict:
 
 
 async def ask_v1_step_with(goal: str, given: dict, strategy: str, *, target, model: str,
-                           timeout: float, composing: bool = False) -> tuple[tool_router.RouterResult, str]:
+                           timeout: float, composing: bool = False,
+                           dictated: str = "") -> tuple[tool_router.RouterResult, str]:
     """v1's step question with a strategy beside it, as an optional opinion, and in the same decisions call whether
     that strategy is still relevant: the step's answer, and "yes", "partly", "no" or ""."""
     from cowork.services import voice_strategy
 
-    state = v1_step_state(goal, given, composing=composing)
+    state = v1_step_state(goal, given, composing=composing, dictated=dictated)
     tools = voice_tools.tools_for(voice_tools.VOICE_STEP, state)
     options = voice_tools.router_options(voice_tools.VOICE_STEP, model, tools)
     seen = {**voice_tools.model_state(voice_tools.VOICE_STEP, state),
@@ -3059,9 +3071,9 @@ async def ask_v1_step_with(goal: str, given: dict, strategy: str, *, target, mod
 
 
 async def ask_v1_step(goal: str, given: dict, *, target, model: str, timeout: float,
-                      composing: bool = False) -> tool_router.RouterResult:
+                      composing: bool = False, dictated: str = "") -> tool_router.RouterResult:
     """v1's step question (voice_step), as the client asks it, for a v2 state."""
-    state = v1_step_state(goal, given, composing=composing)
+    state = v1_step_state(goal, given, composing=composing, dictated=dictated)
     tools = voice_tools.tools_for(voice_tools.VOICE_STEP, state)
     return await tool_router.route(
         target=target, model=model, tools=tools, state=voice_tools.model_state(voice_tools.VOICE_STEP, state),
@@ -3315,21 +3327,24 @@ async def _recover_step(access: tool_router.Access, goal: str, given: dict, box:
     shown, relevant = None, ""
     if strategy is not None:
         shown = _strategy_turn(goal, given, box, strategy)
+    # Words the person dictated: typed as said (no LLM), offered as one more named input.
+    dictated = "" if task is not None or composes(goal) else next(iter(text_spans(goal)), "")
     try:
         if shown is not None:
             result, relevant = await ask_v1_step_with(goal, given, shown.text(), target=access.target, model=access.model,
-                                                      timeout=timeout, composing=task is not None)
+                                                      timeout=timeout, composing=task is not None, dictated=dictated)
         else:
             result = await ask_v1_step(goal, given, target=access.target, model=access.model, timeout=timeout,
-                                       composing=task is not None)
+                                       composing=task is not None, dictated=dictated)
     except tool_router.ToolSchemaError as exc:
         # A state the step can't take, even bounded: handed over, never a server error.
         logger.warning("voice v2: the step state couldn't be asked: %s", exc, extra={"event": "voice_v2_bad_state"})
         result = tool_router.RouterResult(tool_calls=[], model=access.model, ms=0, fast_path=True)
         out.error = f"bad_state: {exc}"[:200]
     out.p, out.error = result.p, out.error or result.error
-    if not result.tool_calls and task is not None and result.chosen == voice_tools.TYPE \
-            and (result.p or 0) >= COMPOSE_PLACE_P and (result.arguments or {}).get("input") == COMPOSED_INPUT:
+    if not result.tool_calls and result.chosen == voice_tools.TYPE and (result.p or 0) >= COMPOSE_PLACE_P \
+            and (result.arguments or {}).get("input") in ((COMPOSED_INPUT,) if task is not None else ()) + \
+            ((DICTATED_INPUT,) if dictated else ()):
         # Placing the person's written text types it and submits nothing: taken at a lower bar than a step.
         result.tool_calls = [{"function": {"name": voice_tools.TYPE, "arguments": json.dumps(result.arguments)}}]
     action = v1_action(result, given) if result.tool_calls else {"kind": "none"}
@@ -3362,8 +3377,10 @@ async def _recover_step(access: tool_router.Access, goal: str, given: dict, box:
         why = (f"{box[0].get('label') or 'a dialog'} appeared" if box else
                str(attempts[-1].get("error") or "the last step changed nothing") if attempts else "no step fits")
         return _replan(why, out, started)
+    if dictated and (action.get("args") or {}).get("input") == DICTATED_INPUT:
+        action["args"] = {k: v for k, v in action["args"].items() if k != "input"} | {"text": dictated}
     actions = await _composed(task, [action], out)
-    if actions[0]["kind"] == "key.type" and "text" in (actions[0].get("args") or {}) and task is not None \
+    if actions[0]["kind"] == "key.type" and "text" in (actions[0].get("args") or {}) and (task is not None or dictated) \
             and _SENDS.search(goal) and _is_terminal(given["stage"].get("app", "")):
         actions.append(_act("key.press", combo="return"))  # a terminal's prompt takes it on return
     return _planned(actions, out, started)

@@ -1247,3 +1247,14 @@ async def test_the_same_read_again_counts_as_no_change_and_isnt_repeated(monkeyp
 
 def test_a_slow_compose_says_so_in_the_heads_up():
     assert voice_v2.SLOW_KINDS["compose"] == "compose" and voice_v2.EXPECTED_MS["compose"] > voice_v2.EXPECTED_MS["model"]
+
+
+async def test_dictated_words_are_typed_as_said_on_the_v1_step_path(monkeypatch, picks):
+    """v1's type takes only named inputs: the words the person dictated are one, typed as said (no LLM)."""
+    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
+    picks.tool, picks.args = voice_tools.TYPE, {"input": voice_v2.DICTATED_INPUT}
+    d = await voice_v2.plan(ACCESS, "type git status and run it", {**TERMINAL, "stage": {**TERMINAL["stage"], "elements": []}})
+    assert [(a["kind"], a.get("args")) for a in d.actions] == [("key.type", {"text": "git status"}),
+                                                               ("key.press", {"combo": "return"})]
+    assert voice_v2.text_spans("In Terminal type make test and press enter")[0] == "make test"
+    assert voice_v2.text_spans("type hello world in TextEdit")[0] == "hello world"
