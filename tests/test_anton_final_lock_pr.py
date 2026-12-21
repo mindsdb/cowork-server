@@ -15,6 +15,13 @@ pr = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(pr)
 TITLE = "fix(deps): lock anton-agent's final 1.0 instead of 1.0rc1 (ENG-4355)"
 FLOOR = '[project]\ndependencies = ["anton-agent>={},<3"]\n'
+REAL_LOCK = pr.lock
+
+
+@pytest.fixture(autouse=True)
+def lock_through_run(monkeypatch):
+    # Send the lock through pr.run, which most tests replace; the lock's own tests use REAL_LOCK.
+    monkeypatch.setattr(pr, "lock", lambda version: pr.run("uv", "lock", "--upgrade-package", f"anton-agent=={version}"))
 
 
 @pytest.fixture
@@ -921,3 +928,51 @@ def test_an_unchanged_proposal_keeps_its_allowance_note(repo, tmp_path, monkeypa
     pr.main()
     last = [c for c in calls if "--body-file" in c][-1]
     assert "removes anton-agent's pre-release allowance" in Path(last[last.index("--body-file") + 1]).read_text()
+
+
+UNSEEN = """  x No solution found when resolving dependencies:
+  `-> Because there is no version of anton-agent==1.1 and your
+      project depends on anton-agent==1.1, we can conclude that your
+      project's requirements are unsatisfiable.
+"""
+
+
+def lock_with(monkeypatch, answers):
+    calls, waits = [], []
+    def fake_run(args, **kwargs):
+        calls.append(tuple(args))
+        code, stderr = answers.pop(0)
+        return subprocess.CompletedProcess(args, code, "", stderr)
+    monkeypatch.setattr(pr.subprocess, "run", fake_run)
+    return calls, waits
+
+
+def test_a_version_uv_cant_see_yet_is_retried_with_a_fresh_index(monkeypatch, capsys):
+    calls, waits = lock_with(monkeypatch, [(1, UNSEEN), (1, UNSEEN), (0, "")])
+    REAL_LOCK("1.1", sleep=waits.append)
+    first = ("uv", "lock", "--upgrade-package", "anton-agent==1.1")
+    retry = ("uv", "lock", "--refresh-package", "anton-agent", "--upgrade-package", "anton-agent==1.1")
+    assert calls == [first, retry, retry]
+    assert waits == [pr.LOCK_WAIT_SECONDS] * 2
+    assert "can't see anton-agent==1.1 yet" in capsys.readouterr().err
+
+
+def test_a_version_uv_never_sees_fails_after_the_last_attempt(monkeypatch):
+    calls, waits = lock_with(monkeypatch, [(1, UNSEEN)] * 3)
+    with pytest.raises(subprocess.CalledProcessError):
+        REAL_LOCK("1.1", sleep=waits.append, attempts=3)
+    assert len(calls) == 3 and len(waits) == 2
+
+
+@pytest.mark.parametrize("stderr", [
+    "error: Failed to parse `pyproject.toml`",
+    # Another version's absence isn't the lag this waits out.
+    UNSEEN.replace("anton-agent==1.1", "other==2"),
+    UNSEEN.replace("anton-agent==1.1", "anton-agent==1.10"),
+])
+def test_any_other_lock_failure_fails_at_once(monkeypatch, capsys, stderr):
+    calls, waits = lock_with(monkeypatch, [(1, stderr)])
+    with pytest.raises(subprocess.CalledProcessError):
+        REAL_LOCK("1.1", sleep=waits.append)
+    assert len(calls) == 1 and waits == []
+    assert stderr in capsys.readouterr().err

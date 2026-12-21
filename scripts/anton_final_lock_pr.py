@@ -30,6 +30,9 @@ PASSED = {"success", "skipped", "neutral"}
 # How long the merge waits for the candidate PR's checks, which take about ten minutes.
 MERGE_WAIT_ATTEMPTS = 30
 MERGE_WAIT_SECONDS = 60.0
+# uv's index can lag PyPI's JSON by a few minutes after an upload, so the lock waits up to five.
+LOCK_ATTEMPTS = 6
+LOCK_WAIT_SECONDS = 60.0
 
 
 class StagingMoved(RuntimeError):
@@ -76,9 +79,28 @@ def relock(version: str) -> None:
     if selection.allowed_prereleases(text).get(selection.PACKAGE) != version:
         text = selection.drop_allowance(text)
     pyproject.write_text(text)
-    run("uv", "lock", "--upgrade-package", f"anton-agent=={version}")
+    lock(version)
     run(sys.executable, "scripts/release_contract.py")
     run(sys.executable, "scripts/release_contract.py", "--check")
+
+
+def lock(version: str, *, sleep=time.sleep, attempts: int = LOCK_ATTEMPTS) -> None:
+    """Lock `version`, retrying with a fresh index while uv can't see it yet."""
+    pin = f"anton-agent=={version}"
+    args = ["uv", "lock", "--upgrade-package", pin]
+    for attempt in range(attempts):
+        result = subprocess.run(args, text=True, capture_output=True)
+        if result.returncode == 0:
+            return
+        # uv wraps its message, so compare with whitespace collapsed.
+        unseen = f"no version of {pin} " in " ".join(result.stderr.split()) + " "
+        if not unseen or attempt + 1 == attempts:
+            sys.stderr.write(result.stderr)
+            raise subprocess.CalledProcessError(result.returncode, args, result.stdout, result.stderr)
+        print(f"uv can't see {pin} yet; retrying in {LOCK_WAIT_SECONDS:.0f}s ({attempt + 2}/{attempts})",
+              file=sys.stderr)
+        sleep(LOCK_WAIT_SECONDS)
+        args = ["uv", "lock", "--refresh-package", "anton-agent", "--upgrade-package", pin]
 
 
 def remote_head(branch: str) -> str:
