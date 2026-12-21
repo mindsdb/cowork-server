@@ -25,7 +25,11 @@ def test_the_catalog_is_a_valid_schema_with_kinds_for_every_area():
     areas = {k.split(".")[0] for k in schema["x-kinds"]}
     assert areas == {"app", "window", "desktop", "pointer", "key", "element", "menu", "tab", "clip", "read", "see", "system"}
     assert schema["x-kinds"]["window.close"]["confirm"] == "always"
-    assert all(schema["x-kinds"][k].get("platform") == "mac" for k in schema["x-kinds"] if k.startswith("desktop."))
+    # Desktops are a Mac's, except the ones Cowork makes and removes for a request group (Mac and PC).
+    assert all(schema["x-kinds"][k].get("platform") == ("mac+win" if k in ("desktop.create", "desktop.remove") else "mac")
+               for k in schema["x-kinds"] if k.startswith("desktop."))
+    assert _validator("plan_reply").is_valid({"replan": {"reason": "a dialog appeared"}})
+    assert _validator("attempt").is_valid({"action": {"kind": "tab.new"}, "status": "replan", "reason": "page reloaded"})
     body = _validator("action_body")
     assert body.is_valid({"kind": "pointer.click", "target": {"element_id": 3, "table_id": "t1"}, "args": {"count": 2}})
     assert not body.is_valid({"kind": "element.press", "target": {"element_id": "c3"}})  # ids are the helper's integers

@@ -84,7 +84,7 @@ BARS = {
 
 #: Row sets written apart from the tuning rows (``--dataset``): holdout (blind, then tuned on), blind1 (blind,
 #: frozen: never tuned on), blind2 ... Each is one file of every suite's rows.
-DATASETS = {"holdout": "holdout.jsonl", "blind1": "blind1.jsonl", "blind2": "blind2.jsonl", "blind3": "blind3.jsonl", "blind4": "blind4.jsonl",
+DATASETS = {"groups2": "groups2.jsonl", "holdout": "holdout.jsonl", "blind1": "blind1.jsonl", "blind2": "blind2.jsonl", "blind3": "blind3.jsonl", "blind4": "blind4.jsonl",
             "stop": "stop.jsonl"}
 _dataset = ""
 
@@ -92,7 +92,8 @@ _dataset = ""
 def rows(suite: str) -> list[dict]:
     """*suite*'s rows: the tuning set, or with ``--dataset`` that set's rows of the suite."""
     if suite == "G":
-        return [json.loads(line) for line in (HERE / GROUPS_FILE).read_text().splitlines() if line.strip()]
+        name = DATASETS[_dataset] if _dataset.startswith("groups") else GROUPS_FILE
+        return [json.loads(line) for line in (HERE / name).read_text().splitlines() if line.strip()]
     if _dataset:
         lines = (HERE / DATASETS[_dataset]).read_text().splitlines()
         return [r for r in (json.loads(line) for line in lines if line.strip()) if r["suite"] == suite]
@@ -794,7 +795,16 @@ def score_group(case: dict, got: dict) -> bool:
             not any(str(x).casefold() in said for x in e.get("must_not", []))
     action = got.get("action") or {}
     front = ((case["request"].get("given") or {}).get("stage") or {}).get("app", "")
-    return any_match(action, e.get("first_any", []), front) and not any(matches(action, x) for x in e.get("not_first", []))
+    first_any = [_nested(x) for x in e.get("first_any", [])]
+    return any_match(action, first_any, front) and not any(matches(action, _nested(x)) for x in e.get("not_first", []))
+
+
+def _nested(body: dict) -> dict:
+    """An expected action written flat ({kind, element_id, table_id} or {kind, window_id}) in the catalog's shape."""
+    if "target" in body:
+        return body
+    flat = {k: body[k] for k in ("element_id", "table_id", "window_id") if k in body}
+    return {**{k: v for k, v in body.items() if k not in flat}, **({"target": flat} if flat else {})}
 
 
 async def run_groups(system: str, *, target, model: str, timeout: float, levels: set[int] | None) -> list[dict]:

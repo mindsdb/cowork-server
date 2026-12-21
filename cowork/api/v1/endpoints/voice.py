@@ -486,6 +486,7 @@ async def voice_v2_decide(
 
 
 async def _v2_job(job: str, access: tool_router.Access, body: VoiceV2Request, bearer: str = "") -> voice_v2.Decision:
+    body.given = voice_v2.without_window_buttons(body.given)  # title-bar buttons are never a target, on any path
     if access.target is None:
         # No decisions model: the rules' answers only.
         if job == "route" and body.groups is not None:

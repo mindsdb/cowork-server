@@ -595,7 +595,8 @@ def test_group_ops_the_words_decide(say, want):
 
 
 def test_with_nothing_running_a_request_starts_and_a_prompted_yes_starts_that_group():
-    assert voice_v2.group_rule("open the budget sheet", IDLE) == {"decision": "new"}
+    assert voice_v2.group_rule("open the budget sheet", {**IDLE, "backlog": []}) == {"decision": "new"}
+    assert voice_v2.group_rule("open the budget sheet", IDLE) is None  # a backlog is waiting: the model decides
     assert voice_v2.group_rule("yes, go ahead", {**IDLE, "prompted": "q4"}) == {"decision": "new", "target": "q4"}
     assert voice_v2.group_rule("not now", {**IDLE, "prompted": "q4"}) == {"decision": "status", "what": "list"}
     assert voice_v2.group_rule("yes", IDLE) != {"decision": "new", "target": "q4"}  # no prompt open: not a confirmation
@@ -607,7 +608,8 @@ def test_do_x_and_y_splits_independent_parts_apart_and_related_ones_in_order():
     assert voice_v2.split_request("Download the invoice and then email it to Bo") == [
         {"goal": "Download the invoice"}, {"goal": "email it to Bo", "after": 0}]
     assert voice_v2.split_request("Fill in the form for Ana") == [{"goal": "Fill in the form for Ana"}]
-    assert voice_v2.group_rule("Reply to Ana and archive the newsletter", IDLE)["split"][1] == {"goal": "archive the newsletter"}
+    assert voice_v2.group_rule("Reply to Ana and archive the newsletter", {**IDLE, "backlog": []})["split"][1] == {
+        "goal": "archive the newsletter"}
 
 
 async def test_the_model_chooses_among_the_listed_groups_and_a_timeout_backlogs(picks, times_out):
@@ -619,8 +621,27 @@ async def test_the_model_picks_the_group_a_request_continues(picks):
     picks.tool, picks.args = "part_of_1", {}
     d = await voice_v2.route(ACCESS, "make the summary short", groups=GROUPS)
     assert d.group == {"decision": "related", "target": "q4"} and d.as_response()["group"]["target"] == "q4"
-    assert {t["function"]["name"] for t in picks.seen[-1]["tools"]} == {"part_of_0", "part_of_1", "part_of_2", "separate",
-                                                                         "change_active"}
+    names = {t["function"]["name"] for t in picks.seen[-1]["tools"]}
+    assert {"part_of_0", "part_of_1", "part_of_2", "drop_1", "first_0", "last_1", "status", "stop_all", "separate",
+            "change_active"} <= names
+
+
+@pytest.mark.parametrize("say,reply", [("Sí, dale.", "yes"), ("Ja, mach das.", "yes"), ("はい、お願いします。", "yes"),
+                                       ("Non, rien pour l'instant.", "no"), ("Não, outra coisa.", "no"), ("yes, go ahead", "yes"),
+                                       ("Yes, and also book the room", "")])
+def test_a_short_yes_or_no_in_any_language(say, reply):
+    assert voice_v2._short_reply(voice_v2._norm(say)) == reply
+
+
+async def test_drop_and_reorder_are_choices_for_the_model(picks):
+    picks.tool, picks.args = "drop_1", {}
+    assert (await voice_v2.route(ACCESS, "Olvida lo del informe.", groups=GROUPS)).group == {"decision": "drop", "target": "q4"}
+    picks.tool = "last_0"
+    assert (await voice_v2.route(ACCESS, "Le rapport en dernier.", groups=GROUPS)).group == {
+        "decision": "reorder", "target": "q4", "order": ["q5", "q4"]}
+    picks.tool = "yes_start"
+    assert (await voice_v2.route(ACCESS, "Vale, venga.", groups={**IDLE, "prompted": "q4"})).group == {
+        "decision": "new", "target": "q4"}
 
 
 async def test_without_groups_route_is_as_before(times_out):
@@ -665,3 +686,63 @@ async def test_the_route_job_takes_groups_and_next_needs_no_model(route_env):
     got = (await _post("next", {"groups": IDLE, "answer": {"finished": "fill the contact form"}})).json()
     assert got["said"] == "Next: summarize the quarterly report, or something else?"
     assert "group" not in (await _post("route", {"say": "minimize this"})).json()  # an older client: as before
+
+
+@pytest.mark.parametrize("say,kind", [
+    ("Desktop 2.", "desktop.switch"), ("Switch to the next window.", "window.cycle"), ("Open the Format menu.", "menu.open"),
+    ("Scroll to the bottom of the page.", "pointer.scroll"), ("Next desktop.", "desktop.switch"),
+])
+def test_fixed_phrases_route_as_commands_with_no_model(say, kind):
+    two = {**FORM, "windows": [{"id": 1, "app": "Google Chrome", "title": "a", "desktop": 1},
+                               {"id": 2, "app": "Terminal", "title": "b", "desktop": 2}], "current_desktop": 1}
+    assert voice_v2.route_rule(say, None) == "command"
+    action = voice_v2.grammar(say, two)
+    assert action["kind"] == kind and _valid(action)
+    if say == "Next desktop.":
+        assert action["args"] == {"n": 2}
+
+
+def test_clear_a_field_and_type_sets_it():
+    focused = {**FORM, "attention": {"focused": {"element_id": 3, "label": "Company"}}}
+    assert voice_v2.route_rule("Clear that field and type Lighthouse.", None) == "command"
+    assert voice_v2.typed_text("Clear that field and type Lighthouse.", focused) == [
+        {"kind": "element.set", "target": {"element_id": 3, "table_id": "t-form"}, "args": {"text": "Lighthouse"}}]
+
+
+def test_typing_into_a_named_field_is_a_command_and_this_menu_is_not_a_name():
+    assert voice_v2.route_rule("Type Lighthouse in the company field.", None) == "command"
+    assert voice_v2.route_rule("Type the report and send it to Bo", None) != "command"
+    assert voice_v2.grammar("open this menu", FORM) is None
+
+
+TEXTEDIT_BUTTONS = {**FORM, "stage": {"app": "TextEdit", "window": "notes.txt", "window_id": 303, "table_id": "t-te", "elements": [
+    {"n": 1, "role": "AXButton", "subrole": "AXCloseButton", "label": "close button"},
+    {"n": 2, "role": "AXButton", "subrole": "AXMinimizeButton", "label": "minimize button"},
+    {"n": 3, "role": "AXButton", "subrole": "AXFullScreenButton", "label": "full screen button"},
+    {"n": 4, "role": "AXZoomButton", "label": "zoom"},
+    {"n": 5, "role": "textarea", "label": "Document"}]}}
+
+
+@pytest.mark.parametrize("say,kind", [("maximize the current window", "window.maximize"), ("Minimize this window.", "window.minimize"),
+                                      ("make it full screen", "window.fullscreen"), ("maximize the front window", "window.maximize")])
+async def test_window_intents_are_window_actions_never_its_title_bar_buttons(picks, say, kind):
+    assert voice_v2.route_rule(say, None) == "command"
+    assert (await voice_v2.resolve(ACCESS, say, TEXTEDIT_BUTTONS)).first["kind"] == kind
+    assert (await voice_v2.plan(ACCESS, say, TEXTEDIT_BUTTONS)).first["kind"] == kind  # routed to plan anyway
+
+
+def test_title_bar_buttons_never_reach_a_candidate_list():
+    kept = voice_v2.without_window_buttons(TEXTEDIT_BUTTONS)["stage"]["elements"]
+    assert [e["n"] for e in kept] == [5]
+    assert all(t["function"]["name"] for t in voice_v2.build_tools(voice_v2.without_window_buttons(TEXTEDIT_BUTTONS), say="x"))
+    dialog = {**FORM, "stage": {**FORM["stage"], "elements": [{"n": 1, "role": "button", "label": "Close"}]}}
+    assert voice_v2.without_window_buttons(dialog) is dialog  # a dialog's own Close button stays
+
+
+async def test_the_planner_model_never_sees_or_picks_a_title_bar_button(picks):
+    picks.tool, picks.args = "click", {"target": "c3"}
+    stuck = {**TEXTEDIT_BUTTONS, "attempts": [{"action": {"kind": "key.type", "args": {"text": "x"}}, "status": "failed"}]}
+    d = await voice_v2.plan(ACCESS, "make the document bigger", stuck)
+    assert not any((a.get("target") or {}).get("element_id") in (1, 2, 3, 4) for a in d.actions)
+    seen = json.dumps([{k: v for k, v in kw.items() if k in ("tools", "state")} for kw in picks.seen], default=str)
+    assert "zoom" not in seen and "full screen button" not in seen and "AXCloseButton" not in seen

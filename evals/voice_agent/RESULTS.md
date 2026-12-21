@@ -941,7 +941,7 @@ p50 is 1.9–3.8 s, so help's timeout is now 15 s (plan's stays 6 s).
 ## v2: voice computer control, Phase 0 (`v2_eval`, `datasets/v2/`, ENG-5836, 2026-12-20)
 
 What this covers:
-- **Datasets.** Each use case's level has 15–40 rows, simple to hard, with no personal data. The rows are in the shared harness format and every expected action is in the shared action catalog (`datasets/v2/action_catalog.schema.json`, draft.5; cowork keeps a byte-identical copy). `holdout.jsonl` has 97 more rows, written blind by someone who hadn't seen v2's code.
+- **Datasets.** Each use case's level has 15–40 rows, simple to hard, with no personal data. The rows are in the shared harness format and every expected action is in the shared action catalog (`datasets/v2/action_catalog.schema.json`, draft.6; cowork keeps a byte-identical copy). `holdout.jsonl` has 97 more rows, written blind by someone who hadn't seen v2's code.
 - **v1 baseline.** v1's closest prompts asked each level: voice_step for R/P1/P2/P5/T4, voice_intent for P3/C2, voice_memory.select for P4/T2, voice_operator.decide for B2. V1 is always spoken in v1.
 - **v2.** `cowork/services/voice_v2.py` behind `voice_v2_enabled` (default off). v2 runs rules first: fixed phrases, names in the words, the planner's known shapes, failure and dialog handling, and stop in nine languages. Only then does it make one decisions call over small tools built from the state, and it guards the pick after.
 
@@ -1149,6 +1149,36 @@ Said plainly:
 - **Jev's planning-model share on P2 is 3/20 (15%) on both passes,** with p50 3.2–3.4 s and p95 3.9–5.1 s. That is down from 60% on blind-3, and below the ~40% line. Those few calls are still over the 2–4 s budget at p95. d1.3 made no planning-model calls on blind-4 P2.
 - **P5 on the tuning rows** (seen before, so not a headline): with v1's recovery, 62.5% (Jev) and 68.8% (d1.3), against v1's own 50% and 50%. Before blind-4, while the old recovery rules were in place, it was 100%. Those rules scored 17% on blind-3.
 - **Known cost of the never-repeat constraint:** a timed-out action is not retried once; it goes to the planning model or escalates. A stale table is still retried on the fresh table.
+
+### Suite G (request groups): first pass, frozen
+
+`--suite G` reads `datasets/v2/groups.jsonl`: 120 rows, sha256 `cca512ef1681f000ee278547bdb26b74f5836fc9f68a2ad5050808b9081cd6bd`. A separate agent wrote them blind from the owner's design and the agreed contract. They ran once, on c7189d1a8.
+
+v1 has no groups, so it was asked what it had:
+- route rows: its intent (append, replace, new, stop, question), mapped onto the group decisions;
+- plan rows: its step;
+- next rows: nothing, since v1 never asks;
+- G4: no v1 counterpart (n/a).
+
+| level (n) | v1 Jev | v1 d1.3 | v2 Jev | v2 d1.3 |
+|---|---|---|---|---|
+| G1 related vs independent (30) | 60.0% | 63.3% | **73.3%** | **80.0%** |
+| G2 reorder / drop (20) | 0% | 0% | 15.0% | 15.0% |
+| G3 cap, overflow, next (15) | 33.3% | 33.3% | **80.0%** | **80.0%** |
+| G4 status from the store (15) | n/a | n/a | 86.7% | 73.3% |
+| G5 replan mid-group (20) | 35.0% | 60.0% | 50.0% | 65.0% |
+| G6 interruptions with a backlog (20) | 35.0% | 45.0% | 45.0% | 45.0% |
+
+Said plainly:
+- **v2 is ahead of v1 wherever both ran,** but G2 and G6 are poor. The misses have three causes:
+  - the decisions model was offered only "part of group N", "separate" and "change the active one", with no drop, reorder, status or stop choice (G2: model 0%);
+  - the drop, reorder and status rules and the prompted yes/no were English only;
+  - with a prompt open and nothing running, a line that wasn't yes or no fell through to "new".
+- **G5:** the planning model takes 25–50% of replan rows, with p95 3.7–5.2 s.
+- **Fixed after this pass, and judged on Suite G-2 (100 new blind rows), not on these:**
+  - every group op is now a choice for the model;
+  - with a backlog or prompt waiting, the model decides;
+  - yes/no is read by its first word, in any language.
 
 ### A route timeout never loses a command
 
