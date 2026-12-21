@@ -6,13 +6,11 @@ are also the only refusals that let an agent push for itself, and only where eac
 user first (``ASKS_BEFORE_PUSH`` and ``ask_rules_dropped``).
 """
 
-import json
 import re
 import shlex
 from dataclasses import dataclass
 from typing import Literal, NamedTuple
 
-import httpx
 from sqlmodel import Session
 
 from cowork.coding.integrations import DeveloperAccessRefused, DeveloperConnectionUnusable
@@ -138,7 +136,7 @@ def pr_missing(*, error: WorkspaceError) -> Lack | None:
         return None
     if error.response.status_code == 401:
         return Lack(missing="sign_in")
-    reason = github_message(response=error.response)
+    reason = error.github_message
     if _ANY_CONNECTION.search(reason):
         return None
     if _ORGANIZATION.search(reason):
@@ -146,16 +144,6 @@ def pr_missing(*, error: WorkspaceError) -> Lack | None:
     if _PULL_REQUESTS.search(reason):
         return Lack(missing="pull_requests")
     return Lack(missing="pull_requests", said=_bounded(reason) if reason else None)
-
-
-def github_message(*, response: httpx.Response) -> str:
-    """GitHub's own ``message`` in a refusal's body, or "" when the body holds none."""
-    try:
-        body = json.loads(response.content)
-    except ValueError:
-        return ""
-    message = body.get("message") if isinstance(body, dict) else None
-    return message if isinstance(message, str) else ""
 
 
 def missing_reason(*, missing: DraftPrMissing, repo: str, pushed: bool = False, said: str | None = None) -> str:

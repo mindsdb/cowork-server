@@ -5,15 +5,20 @@ asks before each command."""
 import asyncio
 import json
 import logging
+from functools import partial
 
 import httpx
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from sqlmodel import select
 
+from cowork.api.v1.endpoints.connectors import connections as connection_routes
 from cowork.coding.integrations import DeveloperAccessRefused, DeveloperConnectionUnusable
 from cowork.coding.project_models import RepositoryResource
 from cowork.coding.work_discovery import DeveloperItemNotFound
 from cowork.coding.workspace import WorkspaceError
+from cowork.db import session as db_session
 from cowork.factory import draft_prs
 from cowork.factory.ask_answers import ReachesPeopleAnswer
 from cowork.factory.ask_records import DraftPrFailure
@@ -27,6 +32,9 @@ from cowork.factory.models import FactoryWorkItemRepositoryRow
 from cowork.factory.schemas import AnswerHistoryQuery
 from cowork.factory.snapshot import read_answer_history
 from cowork.factory.write_path import write_transaction
+from cowork.models.custom_connector import CustomConnector
+from cowork.services.connectors.connections import ConnectionsService
+from cowork.services.connectors.developer_validation import validate_developer_connection
 from cowork.services.connectors.sealed_vault import SealedRecordError
 from tests.factory import draft_pr_world
 from tests.factory.draft_pr_world import (
@@ -493,6 +501,137 @@ async def test_a_connection_that_cant_open_or_read_a_pr_is_named_after_the_push_
     assert refused == Refused(f"no_write_access: {NO_PULL_REQUESTS} {pushed_line}")
     assert world.github.tip("alpha") is not None
     assert failure(world) == DraftPrFailure(missing="pull_requests", reason=NO_PULL_REQUESTS)
+
+
+@pytest.mark.parametrize("step", ["open", "read"])
+@pytest.mark.parametrize(("metadata", "token_field"), [
+    ({"_method": "fine-grained-pat"}, "access_token"), ({}, "personal_access_token"),
+], ids=["fine-grained-pat", "legacy"])
+async def test_a_fine_grained_pr_refusal_marks_the_credential_used_for_that_request(
+    world, monkeypatch, step, metadata, token_field,
+):
+    set_connections(world, "personal", "work", alpha="work")
+    world.github.api_token = "github_pat_work_fixture"
+    world.github.stored["work"] = {**metadata, token_field: world.github.api_token}
+    (world.github.denied if step == "open" else world.github.denied_reads)["alpha"] = (
+        403, "Resource not accessible by personal access token",
+    )
+    respond = world.github.respond
+
+    def rotate_during_request(request):
+        response = respond(request)
+        if response.status_code == 403:
+            world.github.stored["work"] = {"_method": "fine-grained-pat", "access_token": "github_pat_replacement_fixture"}
+        return response
+
+    marked = []
+
+    def mark(self, name, *, token):
+        marked.append((name, token))
+
+    monkeypatch.setattr(world.github, "respond", rotate_during_request)
+    monkeypatch.setattr(ConnectionsService, "mark_github_pr_permission_refusal", mark)
+    await allowed_call(world, launch(world, "build-1"))
+    assert marked == [("work", world.github.api_token)]
+    assert failure(world) == DraftPrFailure(missing="pull_requests", reason=NO_PULL_REQUESTS)
+
+
+async def test_draft_pr_refusal_survives_reopening_the_vault_and_clears_on_token_replacement(
+    world, monkeypatch, tmp_path,
+):
+    monkeypatch.setenv("COWORK_VAULT_DIR", str(tmp_path / "connections"))
+    monkeypatch.setattr(db_session.settings.database, "uri", world.db_uri)
+    CustomConnector.__table__.create(db_session.get_engine(world.db_uri), checkfirst=True)
+    set_connections(world, "personal", "work", alpha="work")
+    world.github.api_token = "github_pat_work_fixture"
+
+    def integrations(scope):
+        service = world.github.integrations(scope)
+        # Keep the fixture's GitHub transport and local push remote, but load credentials from disk.
+        service.connections = ConnectionsService(scope)
+        return service
+
+    monkeypatch.setattr(draft_prs, "DeveloperIntegrationService", integrations)
+
+    def identity(request):
+        assert request.url == "https://api.github.com/user"
+        return httpx.Response(200, json={"login": "octocat"})
+
+    monkeypatch.setattr(connection_routes, "validate_developer_connection", partial(
+        validate_developer_connection, transport=httpx.MockTransport(identity),
+    ))
+    base = "/api/v1/connectors/connections"
+
+    def client():
+        app = FastAPI()
+        app.include_router(connection_routes.router, prefix=base)
+        return TestClient(app, base_url="http://127.0.0.1:26866", client=("127.0.0.1", 54321))
+
+    def save(api, name, value, *, replace=False):
+        response = api.post(f"{base}/validate-and-save", json={
+            "connector_id": "github", "method": "fine-grained-pat", "name": name, "replace_existing": replace,
+            "values": {"access_token": value},
+        })
+        assert response.status_code == 200 and response.json()["name"] == name
+
+    def warnings(api):
+        response = api.get(f"{base}/")
+        assert response.status_code == 200
+        return {row["name"]: row.get("github_pr_permission_refused") is True for row in response.json()}
+
+    with client() as initial:
+        save(initial, "personal", "github_pat_personal_fixture")
+        save(initial, "work", world.github.api_token)
+        assert warnings(initial) == {"personal": False, "work": False}
+        world.github.denied["alpha"] = (403, "Resource not accessible by personal access token")
+        await allowed_call(world, launch(world, "build-1"))
+        assert failure(world) == DraftPrFailure(missing="pull_requests", reason=NO_PULL_REQUESTS)
+
+    with client() as reopened:
+        assert warnings(reopened) == {"personal": False, "work": True}
+        save(reopened, "work", "github_pat_replacement_fixture", replace=True)
+        assert warnings(reopened) == {"personal": False, "work": False}
+
+
+@pytest.mark.parametrize(("method", "credential", "denied"), [
+    ("fine-grained-pat", "github_pat_work_fixture", (403, "This organization has banned tokens without an expiry.")),
+    ("fine-grained-pat", "github_pat_work_fixture", (404, "Not Found")),
+    ("fine-grained-pat", "github_pat_work_fixture", (401, "Resource not accessible by personal access token")),
+    ("fine-grained-pat", "github_pat_work_fixture", (403, "Resource not accessible by integration")),
+    ("classic-pat", "ghp_work_fixture", (403, "Resource not accessible by personal access token")),
+    ("browser_oauth_builtin", "gho_work_fixture", (403, "Resource not accessible by personal access token")),
+    ("fine-grained-pat", "ghp_work_fixture", (403, "Resource not accessible by personal access token")),
+    ("fine-grained-pat", "github_pat_work_fixture", None),
+])
+async def test_other_pr_outcomes_leave_the_connection_unmarked(world, monkeypatch, method, credential, denied):
+    world.github.api_token = credential
+    world.github.stored["work"] = {"_method": method, "access_token": credential}
+    if denied:
+        world.github.denied["alpha"] = denied
+    marked = []
+    monkeypatch.setattr(ConnectionsService, "mark_github_pr_permission_refusal",
+                        lambda self, name, *, token: marked.append(name))
+    result = await allowed_call(world, launch(world, "build-1"))
+    assert isinstance(result, Refused) == (denied is not None)
+    assert marked == []
+
+
+async def test_a_warning_write_that_fails_preserves_the_refusal_without_logging_credentials(world, monkeypatch, caplog):
+    world.github.api_token = "github_pat_work_fixture"
+    world.github.stored["work"] = {"_method": "fine-grained-pat", "access_token": world.github.api_token}
+    world.github.denied["alpha"] = (403, "Resource not accessible by personal access token")
+
+    def failed_write(self, name, *, token):
+        raise OSError(token)
+
+    monkeypatch.setattr(ConnectionsService, "mark_github_pr_permission_refusal", failed_write)
+    refused = await allowed_call(world, launch(world, "build-1"))
+    assert refused == Refused(f"no_write_access: {NO_PULL_REQUESTS} {own_git('codex_engine', pushed=True)}")
+    assert failure(world) == DraftPrFailure(missing="pull_requests", reason=NO_PULL_REQUESTS)
+    logged = [record for record in caplog.records if record.name == "cowork.coding.integrations"]
+    assert [(record.getMessage(), record.exc_info) for record in logged] == [
+        ("Couldn't save the GitHub connection's draft PR warning", None),
+    ]
 
 
 async def test_a_403_in_words_cowork_doesnt_know_keeps_the_guess_and_quotes_github(world):
