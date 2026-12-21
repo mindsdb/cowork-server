@@ -210,7 +210,7 @@ def grammar(say: str, given: dict) -> Action | None:
 
 # ── names in the words: apps, windows, inputs, what they point at ───────
 
-_NAV = re.compile(r"^(?:please |now |ok |okay |can you |could you )*(?:open|switch(?: back)? to|go(?: back)? to|back to|bring up|"
+_NAV = re.compile(r"^(?:(?:please|now|ok|okay|can you|could you|never ?mind|actually|no|nope|wait|sorry) +)*(?:open|switch(?: back)? to|go(?: back)? to|back to|bring up|"
                   r"bring back|bring|pull up|flip(?: back)? to|jump(?: back)? to|head(?: back)? to|show(?: me)?|focus(?: on)?|"
                   r"take me(?: back)? to|get me(?: back)? to|return to)\b\s*(?:the |my )?(.+?)"
                   r"(?: back up| back| up| again| window| app| page| for me| please)*$")
@@ -340,8 +340,8 @@ def named(say: str, given: dict) -> Action | None:
         recent = [w for f in given.get("focus_history") or [] for w in mine if w["title"] in f]
         if recent and re.search(r"\b(where|we were|last|before|earlier)\b", words):
             return _act("window.focus", {"window_id": recent[0]["id"]})
-        if app == stage.get("app"):
-            return None
+        if app == stage.get("app") and len(mine) > 1 and not re.search(r"\b(browser|app)\b", what):
+            return None  # one of its other windows: the model picks which
         return _act("app.front", name=app)
     tabs = [t for t in stage.get("tabs") or [] if not t.get("active")
             and set(w for w in _norm(what).split() if len(w) >= 3 and w not in _GENERIC) & set(_norm(t["title"]).split())]
@@ -974,8 +974,11 @@ def route_rule(partial: str, task: dict | None) -> str:
     if _TEACH.search(words):
         return "teach"
     op = lead_op(partial)
-    if task and op in ("append", "replace", "interrupt"):
+    if task and (op in ("append", "replace", "interrupt") or CLEAR.search(words)):
         return "amend"
+    if re.match(r"^(?:now |and )?(?:copy|grab|get|take) .+ from (?:the |my )?\w+", words):
+        return "goal"  # "copy the work email from the terminal": find it there, then copy
+
     if op == "none" and (task or (partial or "").strip().endswith("?")):
         return "question"
     if _GOAL_VERBS.match(words) and re.search(r"\b(and|then)\b", words):
@@ -1756,6 +1759,9 @@ async def plan(access: tool_router.Access, goal: str, given: dict, *, timeout: f
         if not form_here:
             actions.append(_act("app.front", name=_browser(given)))
         return rule(actions)
+    # "copy the work email from the terminal" with another app in front: bring the source, read it.
+    if source and source != front_app and _COPY.search(words) and not _FORM_WORDS.search(words):
+        return rule([_act("app.front", name=source), _act("read.window")])
     # Copy here, paste there.
     actions = []
     if (_COPY_ALL.search(words) or _COPY.search(words) and _PASTE.search(words)) and not (source and source != front_app):

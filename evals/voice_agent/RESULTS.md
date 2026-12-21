@@ -1054,6 +1054,50 @@ What changed after the first pass (general shapes, not row fixes):
 
 The second pass on blind-1 has been tuned on, so it doesn't count as a held-out result. Blind-2 is the check.
 
+### blind-2 (`--dataset blind2`, 150 rows, frozen): the morning headline
+
+How it was made, and what it ran on:
+- A second agent wrote these rows the same way: only the ticket and the catalog, its own worlds, 15 rows per level.
+- **Frozen.** `blind2.jsonl`, sha256 `1e54a74778422c7ef003362f0cbddb38b9aff5b46fc899e57d89ab503e64805d`.
+- Run once on commit 0a259b794, after every blind-1 fix and before anyone looked at its rows. Not tuned on. No row errored, and no rate limits were hit.
+
+| level | v1 Jev | v1 d1.3 | v2 Jev | v2 d1.3 | v2 rules: rows answered, right | v2 model rows right, Jev / d1.3 |
+|---|---|---|---|---|---|---|
+| R2 | 53.3% | 60.0% | 73.3% | 66.7% | 7/15, 100% | 50% / 37.5% |
+| R3 | 6.7% | 13.3% | 66.7% | 80.0% | 7/15, 86% | 50% / 75% |
+| R4 | 40.0% | 46.7% | 73.3% | 73.3% | 8/15, 100% | 43% / 43% |
+| P2 | 53.3% | 53.3% | 33.3% | 26.7% | 1/15, 0% | 36% / 29% |
+| P3 | 60.0% | 60.0% | 80.0% | 80.0% | 9/15, 100% | 50% / 50% |
+| P5 | 33.3% | 53.3% | 66.7% | 66.7% | 9/15, 78% | 50% / 50% |
+| C2 | 73.3% (stop 100%) | 66.7% (stop 100%) | 73.3% (stop 0/3) | 80.0% (stop 0/3) | 7/15, 100% | 50% / 62.5% |
+| T4 | 0% | 0% | 40.0% | 46.7% | 12/15, 50% | 0% / 0%; reasoner 1/1 (3.6 s) |
+| B2 | 6.7% | 20.0% | 86.7% | 73.3% | 3/15, 67% | 92% / 75% |
+| V1 | 33.3% | – | 93.3% | – | 15/15, 93% | – |
+
+blind-1's second pass, on the same code (tuned on, so not a held-out number). Jev / d1.3:
+- R2 80 / 87%, R3 53 / 87%, R4 87 / 87%
+- P2 47 / 47%, P3 80 / 80%, P5 53 / 47%
+- C2 100 / 100% (stop 100%)
+- T4 53 / 53% (the reasoner went 3/3 at p50 3.1 s on Jev and 4.8 s on d1.3)
+- B2 87 / 87%, V1 100%
+
+On the tuning and holdout rows, the same code still scores 100% on every decision level on d1.3. On Jev, every miss in the last tuning P run was a rate-limit error (http_429).
+
+What blind-2 says:
+- **v2 beats v1 on 8 of 10 levels on both models.** Most of the gain is on R3 (+60 points), B2 (+67–80), T4 (+40), P5, R4 and V1.
+- **The rules hold up on unseen rows.** They answer about half the rows and are right 78–100% of the time. The exceptions:
+  - **T4's demonstration rule (50%).** It is confidently wrong when the chosen option or the typed text comes in a later step: it outputs a select with the popup's label as the option, or a focus instead of a set. It should hand off to the reasoner when its plan is missing an argument, rather than answering.
+  - **P2: 1 row answered, wrong.**
+- **P2 (new multi-step goals in other apps) is v2's weak level, and below v1.** The choice-only decisions model can't plan a flow it has no shape for: it answers "none", and that becomes a question. Per the design, these belong on the planning model (the same reasoner path T4 uses), not on Jev.
+- **Stop still misses natural speech** ("para, para ya, no sig", "ちょっと止め", "halt, hör auf damit, das ist fal"). The rule wants every word before the cut-off to be a stop word, and real speech adds words. Next: a stop word up front in a short utterance is a stop, whatever follows.
+- **Not fixed on blind-2.** It stays frozen as the morning number. The fixes above wait for a blind-3.
+- **Changed after blind-2 (all from the cowork client's X2/X4 replay, not from blind-2 rows):**
+  - with a task running, "never mind the rest" is an amend (clear);
+  - "copy X from the terminal" is a goal, and it brings the source app up and reads it first;
+  - "never mind, go to my browser" strips the lead-in;
+  - naming the app that's already in front gives app.front, not a model guess.
+  The tuning and holdout R, P and C2 rows are still 100% on d1.3.
+
 ### Chat levels, operator model (mindshub_air)
 
 | level | bar | v1 | v2 |
