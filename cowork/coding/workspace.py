@@ -190,7 +190,7 @@ def _shared_scratch(parent: Path) -> Iterator[Path]:
 def _remove_scratch(path: Path) -> None:
     def retry_writable(function, failed: str, _exc: BaseException) -> None:
         # Git marks object files read-only, and Windows refuses to delete them.
-        os.chmod(failed, stat.S_IWRITE)
+        os.chmod(failed, stat.S_IMODE(os.lstat(failed).st_mode) | stat.S_IWUSR)
         function(failed)
 
     try:

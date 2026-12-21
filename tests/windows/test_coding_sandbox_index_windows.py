@@ -47,20 +47,21 @@ def manager(monkeypatch: pytest.MonkeyPatch) -> Iterator[WorkspaceManager]:
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "filter.cowork-test.clean")
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", "cat")
-    # Under the user profile like the app's home, not under pytest's temp
-    # folder, so the folders inherit the access they have in production.
-    root = Path.home() / f".cowork-sandbox-index-{uuid.uuid4().hex[:8]}"
-    root.mkdir()
-    manager = WorkspaceManager(root / "coding")
-    probe = repository(root / "probe")
-    assert manager.git._filter_settings(probe)[1], "the reads would not run in the sandbox"
-    yield manager
-
     def retry_writable(function, failed: str, _exc: BaseException) -> None:
         os.chmod(failed, stat.S_IWRITE)
         function(failed)
 
-    shutil.rmtree(root, onexc=retry_writable)
+    # Under the user profile like the app's home, not under pytest's temp
+    # folder, so the folders inherit the access they have in production.
+    root = Path.home() / f".cowork-sandbox-index-{uuid.uuid4().hex[:8]}"
+    root.mkdir()
+    try:
+        manager = WorkspaceManager(root / "coding")
+        probe = repository(root / "probe")
+        assert manager.git._filter_settings(probe)[1], "the reads would not run in the sandbox"
+        yield manager
+    finally:
+        shutil.rmtree(root, onexc=retry_writable)
 
 
 def test_apply_locally_reads_the_handoff_index_in_the_sandbox(manager: WorkspaceManager) -> None:
