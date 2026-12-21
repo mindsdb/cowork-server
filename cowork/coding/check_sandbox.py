@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -384,7 +385,60 @@ def sandbox_environment(environment: Mapping[str, str], policy: CheckPolicy) -> 
     if policy.sandboxed and policy.sandbox_home is not None:
         policy.sandbox_home.mkdir(parents=True, exist_ok=True)
         result["CODEX_HOME"] = str(policy.sandbox_home)
+        if sys.platform == "win32":
+            mirror = _mirror_git_settings(environment, policy.sandbox_home.parent / "sandbox-git-config")
+            if mirror is not None:
+                result["XDG_CONFIG_HOME"] = str(mirror)
     return result
+
+
+# Git's settings under the XDG folder: config, the global ignore rules and the
+# global attributes.
+_XDG_GIT_FILES = ("config", "ignore", "attributes")
+
+
+def _mirror_git_settings(environment: Mapping[str, str], mirror: Path) -> Path | None:
+    """Copy Git's XDG settings to where the Windows sandbox can read them.
+
+    Codex's Windows sandbox never grants its accounts ``~/.config``. Git there
+    would skip the global ignore rules and commit files the person ignores.
+    """
+    source = Path(environment.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "git"
+    target = mirror / "git"
+    present = False
+    for name in _XDG_GIT_FILES:
+        try:
+            content = (source / name).read_bytes()
+        except FileNotFoundError:
+            (target / name).unlink(missing_ok=True)
+            continue
+        target.mkdir(parents=True, exist_ok=True)
+        # Steps run concurrently, so each copy replaces the file in one move.
+        staged = target / f".{name}.{os.getpid()}.{threading.get_ident()}"
+        staged.write_bytes(content)
+        os.replace(staged, target / name)
+        present = True
+    return mirror if present else None
+
+
+_UNREAD_SETTINGS = re.compile(r"^warning: unable to access '([^']+)': Permission denied", re.MULTILINE)
+
+
+def unread_git_settings(stderr: str | None) -> WorkspaceError | None:
+    """Git in the sandbox could not read a settings, ignore or attributes file.
+
+    Git only warns and carries on without it, so a commit would include files
+    the person ignores. Cowork stops instead.
+    """
+    if not stderr:
+        return None
+    match = _UNREAD_SETTINGS.search(stderr)
+    if match is None:
+        return None
+    return WorkspaceError(
+        f"Git in the sandbox could not read {match.group(1)}, so Cowork stopped rather than "
+        "ignore those settings. Move the file out of that folder, such as into your user folder, and try again."
+    )
 
 
 def git_metadata(root: Path) -> list[Path]:

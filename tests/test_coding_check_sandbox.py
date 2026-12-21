@@ -354,6 +354,59 @@ def test_sandboxed_staging_writes_under_the_coding_root(
     assert list(manager.scratch_root.iterdir()) == []
 
 
+def test_windows_sandboxed_git_reads_a_copy_of_the_global_git_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The Windows sandbox is never granted ~/.config, where Git keeps its
+    # global ignore rules, so it gets a copy it can read.
+    from cowork.coding import check_sandbox
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    xdg = tmp_path / "config"
+    (xdg / "git").mkdir(parents=True)
+    (xdg / "git" / "ignore").write_text("*.log\n", encoding="utf-8")
+    home = tmp_path / "coding" / "codex-home"
+    policy = CheckPolicy.for_task(PermissionMode.workspace, True, sandbox_home=home)
+
+    environment = check_sandbox.sandbox_environment({"XDG_CONFIG_HOME": str(xdg)}, policy)
+
+    mirror = Path(environment["XDG_CONFIG_HOME"])
+    assert mirror == tmp_path / "coding" / "sandbox-git-config"
+    assert (mirror / "git" / "ignore").read_text(encoding="utf-8") == "*.log\n"
+    assert sorted(path.name for path in (mirror / "git").iterdir()) == ["ignore"]
+
+    (xdg / "git" / "ignore").unlink()
+    environment = check_sandbox.sandbox_environment({"XDG_CONFIG_HOME": str(xdg)}, policy)
+
+    assert environment["XDG_CONFIG_HOME"] == str(xdg)
+    assert not (mirror / "git" / "ignore").exists()
+
+
+def test_a_sandboxed_commit_stops_when_git_could_not_read_its_settings(
+    tmp_path: Path, checks: CheckPolicy, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Git only warns about a settings file it cannot read, then ignores it.
+    # A commit made that way could include files the person ignores.
+    from cowork.coding import check_sandbox
+
+    repo = repository(tmp_path / "repo")
+    (repo / "README.md").write_text("changed\n", encoding="utf-8")
+    manager = WorkspaceManager(tmp_path / "root")
+    unreadable = "C:\\Users\\me\\.aws\\gitignore"
+
+    def run(argv, *, cwd, environment, **_kwargs):
+        result = subprocess.run(argv, cwd=cwd, env=environment, capture_output=True, text=True, check=False)
+        warning = f"warning: unable to access '{unreadable}': Permission denied\n"
+        return subprocess.CompletedProcess(argv, result.returncode, result.stdout, warning + result.stderr)
+
+    monkeypatch.setattr(check_sandbox, "run_sandboxed", run)
+
+    with pytest.raises(WorkspaceError, match=r"could not read .*gitignore, so Cowork stopped"):
+        manager.commit(str(repo), "Change", checks)
+
+    assert git(repo, "log", "-1", "--format=%s") == "base"
+
+
 def test_a_sandboxed_command_names_git_by_its_full_path_on_windows(
     tmp_path: Path, checks: CheckPolicy, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

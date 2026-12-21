@@ -470,6 +470,8 @@ class GitRunner:
             raise GitUnavailableError("Git is not installed or is not available on PATH") from exc
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise WorkspaceError(f"Git could not run: {exc}") from exc
+        if sandboxed_read and (unread := check_sandbox.unread_git_settings(result.stderr)) is not None:
+            raise unread
         if check and result.returncode != 0:
             detail = (result.stderr or result.stdout or "Git command failed").strip()
             if (
@@ -1401,6 +1403,8 @@ class WorkspaceManager:
             raise WorkspaceError(f"{label} tried to change Git's configuration, so nothing was committed") from failure
         if failure is not None:
             raise failure
+        if (unread := check_sandbox.unread_git_settings(result.stderr)) is not None:
+            raise unread
         if result.returncode != 0:
             output = "\n".join(part.strip() for part in (result.stdout, result.stderr) if part.strip())
             raise WorkspaceError((f"{label} failed" + (f":\n{output}" if output else ""))[:4_000])
@@ -2060,6 +2064,8 @@ class WorkspaceManager:
                 )
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise WorkspaceError(f"Could not check Git status: {exc}") from exc
+            if (unread := check_sandbox.unread_git_settings(result.stderr)) is not None:
+                raise unread
             if result.returncode:
                 raise WorkspaceError((result.stderr or "Could not check Git status").strip()[:4_000])
         return result.stdout.splitlines()
