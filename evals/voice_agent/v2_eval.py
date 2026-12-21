@@ -702,6 +702,10 @@ def _strategy_context(row_id: str, given: dict):
                                     images=[_shot(voice_v2.observe_from(given))])
 
 
+#: Seconds _plan_row spent on the strategy's untimed head start, for callers that time the wall clock.
+_UNTIMED = [0.0]
+
+
 async def _settle(ctx, goal: str, given: dict, within: float) -> None:
     """The background strategy given *within* seconds to land (the acting time between steps; not timed)."""
     from cowork.services import voice_strategy
@@ -717,10 +721,12 @@ async def _plan_row(row_id: str, access: tool_router.Access, say: str, given: di
     head start: started at the goal's first step and an act's time per step since (not timed)."""
     from cowork.services import voice_strategy, voice_v2
 
+    head_start = time.monotonic()
     ctx = _strategy_context(row_id, given)
     if ctx is not None and given.get("attempts"):
         voice_strategy.kick_off(ctx.scope, say, given, ctx.opener)
         await _settle(ctx, say, given, ACT_S * len(given["attempts"]) + 1.0)
+    _UNTIMED[0] += time.monotonic() - head_start  # the head start isn't the plan's time (callers timing the wall)
     return await voice_v2.plan(access, say, given, timeout=timeout, bearer=bearer, strategy=ctx)
 
 
@@ -1005,6 +1011,7 @@ async def run_groups(system: str, *, target, model: str, timeout: float, levels:
         if levels and case["level"] not in levels:
             continue
         req, started, calls = case["request"], time.monotonic(), _CALLS[0]
+        _UNTIMED[0] = 0.0
         row: dict = {"id": case["id"], "level": f"G{case['level']}", "job": case["job"]}
         try:
             if system == "v2":
@@ -1053,7 +1060,7 @@ async def run_groups(system: str, *, target, model: str, timeout: float, levels:
             row.update(answer={k: v for k, v in got.items() if k in ("group", "said", "action", "replan")}, ok=score_group(case, got))
         except Exception as exc:  # noqa: BLE001 -- one bad row is a miss, not the run
             row.update(ok=False, error=f"{type(exc).__name__}: {exc}"[:200])
-        row["ms"] = int((time.monotonic() - started) * 1000)
+        row["ms"] = int((time.monotonic() - started - _UNTIMED[0]) * 1000)
         row["calls"] = _CALLS[0] - calls
         out.append(row)
     return [r for r in out if not r.get("na")] + [r for r in out if r.get("na")]
