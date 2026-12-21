@@ -214,9 +214,21 @@ def test_mode_turn_validates_the_target_mode_before_changing_state(tmp_path):
 
 def test_question_after_turn_ends_does_not_strand_a_reader(tmp_path):
     service, _, created = task(tmp_path)
-    with pytest.raises(RuntimeError, match='no longer accepting'):
-        service._engine_request(created.id, 'item/tool/requestUserInput', PARAMS)
+    # A raise here would end the engine client's only reader, so the
+    # question goes unanswered instead.
+    assert service._engine_request(created.id, 'item/tool/requestUserInput', PARAMS) == {'answers': {}}
     assert service.get_session(created.id).pending_question is None
+
+
+def test_an_approval_that_cannot_be_shown_is_declined_not_raised(tmp_path, monkeypatch):
+    service, _, created = task(tmp_path)
+
+    def broken(*_args):
+        raise RuntimeError('store unavailable')
+
+    monkeypatch.setattr(service.approvals, 'request', broken)
+
+    assert service._engine_request(created.id, 'item/commandExecution/requestApproval', {'command': 'pwd'}) == {'decision': 'decline'}
 
 
 def test_private_answers_never_enter_history(tmp_path):

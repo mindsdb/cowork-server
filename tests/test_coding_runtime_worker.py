@@ -37,6 +37,7 @@ from cowork.coding.runtime_protocol import (
 )
 from cowork.coding import runtime_worker
 from cowork.coding.runtime_worker import (
+    CLOUD_QUESTION_ANSWER,
     CodeOnlyRuntime,
     RemoteRuntimeClient,
     RuntimeIdentity,
@@ -1286,6 +1287,15 @@ def test_worker_returns_the_engine_decision_for_a_remote_approval(tmp_path: Path
     client.event = answer_card
     assert runtime._approval(lease, "command", {"command": "pwd"}) == {"decision": expected}
     assert client.acknowledged == ["reply"]
+
+
+def test_a_cloud_task_tells_the_agent_nobody_can_answer_its_question(tmp_path: Path) -> None:
+    lease, start = _lease_only("question")
+    runtime = CodeOnlyRuntime(tmp_path, FakeRuntimeClient(lease, start))
+
+    reply = runtime._approval(lease, "item/tool/requestUserInput", {"questions": [{"id": "layout", "question": "Which?"}]})
+
+    assert reply == {"answers": {"layout": {"answers": [CLOUD_QUESTION_ANSWER]}}}
 
 
 TOOL_ASK = {"message": "Run issue_create?", "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_title": "Create issue"}}
