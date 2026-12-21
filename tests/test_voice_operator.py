@@ -2057,12 +2057,24 @@ async def test_every_desktop_and_its_windows_are_in_the_screen(inference, mac, n
     await _ask("Where is my terminal?", screen={**SCREEN, "desktops": [*DESKTOPS, "bad", {"desktop": ""}]})
     [line] = [x for x in _computer_screen(_system(inference.seen[-1])) if x.startswith("Desktops")]
     assert line == (
-        "Desktops (operate_computer switches to one, reads a window on one, or checks them all): "
+        "Desktops (operate_computer switches to one, reads a window on one, or checks them all; "
+        "\"Minimized\" lists minimized windows, on no desktop): "
         "Desktop 1 (they are on it): Safari — \"Docs\"; Desktop 2: Terminal — \"build — zsh\", Slack; "
         "Terminal, full screen: nothing open"
     )
     await _ask("Where is my terminal?", screen={**SCREEN, "desktops": DESKTOPS[:1]})
     assert not [x for x in _computer_screen(_system(inference.seen[-1])) if x.startswith("Desktops")]
+
+
+async def test_ten_windows_a_desktop_and_the_minimized_ones_are_in_the_screen(inference, mac, no_server_work):
+    """ENG-5836: the client names up to 10 windows a desktop and adds one "Minimized" entry."""
+    many = [{"app": "Terminal", "title": f"harness-{i}"} for i in range(12)]
+    desktops = [{"desktop": "Desktop 1", "current": True, "windows": many},
+                {"desktop": "Minimized", "current": False, "windows": [{"app": "Finder", "title": "Downloads"}]}]
+    await _ask("Where is my downloads window?", screen={**SCREEN, "desktops": desktops})
+    [line] = [x for x in _computer_screen(_system(inference.seen[-1])) if x.startswith("Desktops")]
+    assert '"harness-9"' in line and '"harness-10"' not in line
+    assert line.endswith('Minimized: Finder — "Downloads"')
 
 
 async def test_running_is_clipped_and_a_bad_entry_dropped(inference, mac, no_server_work):

@@ -50,8 +50,9 @@ MAX_TAB_CHARS = 80
 MAX_RUNNING = 25
 MAX_RUNNING_CHARS = 60
 #: The desktops (macOS Spaces) the block names, and the windows it names on each (ENG-5822).
-MAX_DESKTOPS = 10
-MAX_DESKTOP_WINDOWS = 6
+#: The client adds one "Minimized" entry (the windows on no desktop) after them (ENG-5836).
+MAX_DESKTOPS = 11
+MAX_DESKTOP_WINDOWS = 10
 #: The most of a window title the block keeps.
 MAX_TITLE_CHARS = 120
 MAX_LABEL_CHARS = 120
@@ -424,7 +425,8 @@ def computer_screen_block(screen: ScreenContext | None) -> str:
             label = _line(d.desktop, 80) + (" (they are on it)" if d.current else "")
             shown = ", ".join(_window(w.app, w.title) for w in d.windows if _line(w.app))
             parts.append(f"{label}: {shown}" if shown else f"{label}: nothing open")
-        lines.append("Desktops (operate_computer switches to one, reads a window on one, or checks them all): " + "; ".join(parts))
+        lines.append("Desktops (operate_computer switches to one, reads a window on one, or checks them all; "
+                     "\"Minimized\" lists minimized windows, on no desktop): " + "; ".join(parts))
     tabs = [t for t in screen.tabs if _line(t.title)][:MAX_TABS]
     if tabs:
         browsers = ", ".join(dict.fromkeys(_name(t.app) for t in tabs if _line(t.app)))

@@ -254,11 +254,23 @@ Where the person's attention is while they speak, for the voice call (never over
 → {"id": 7, "method": "attention", "params": {}}
 ← see attention.json
 ```
-- `front`: the frontmost app (`own` for Cowork's). `window`: its focused window's `title` and `id` (the window number, as `everywhere` has it).
+- `front`: the frontmost app (`own` for Cowork's). `window`: its focused window's `title` and `id` (the window number, as `everywhere` has it), and since ENG-5836 its `url` (AXDocument: the page or file it shows) where the app says.
 - `focused`: the focused element's table `role` and `name`. A secure field gets `secure: true` and nothing else. For any other field, `selection` (its selected text, at most 500 characters) and `range` ([location, length]) when something is selected.
-- `under_pointer`: the element under the pointer (AXUIElementCopyElementAtPosition): `role`, `name`, `app`, `pid`, `window_id`. Absent over Cowork's own windows.
+- `under_pointer`: the element under the pointer (AXUIElementCopyElementAtPosition): `role`, `name`, `app`, `pid`, `window_id`, and since ENG-5836 `bounds` {x, y, width, height} (for a teach anchor's crop). Absent over Cowork's own windows. Both additions are optional: main reads an older helper's answer as before.
 - `pointer`, `space` (CGSGetActiveSpace's id), `clipboard_count` (NSPasteboard's change count: never the contents), `ms`.
 - A PC's helper answers `bad_command`, and main uses `windows` instead (front app, pointer).
+
+### Helper requests `window` and `menu` (contract v1.10; ENG-5836)
+A window's own steps and a menu item, for the voice call (never over HTTP). A Mac takes `id` from `everywhere`; a PC (no desktops) lists each window's handle as `id` in `windows` and takes that: SetWindowPos inside the monitor's work area, WindowPattern (else ShowWindow) to minimise, maximise and restore, WindowPattern's Close (else WM_CLOSE), and UI Automation's MenuBar → MenuItem by path. A helper before v1.10 answers `bad_command`, and main says it can't do that yet. On the act queue: never in the middle of an act. Cowork's own windows are refused (`own_window`): the desktop moves its widget windows itself.
+```
+→ {"id": 8, "method": "window", "params": {"op": "tile", "id": 102, "title": "build — zsh", "side": "left"}}
+← {"id": 8, "ok": true, "result": {"ok": true, "op": "tile", "frame": {"x": 0, "y": 25, "width": 756, "height": 920}}}
+→ {"id": 9, "method": "menu", "params": {"path": ["Format", "Font", "Bold"]}}
+← {"id": 9, "ok": true, "result": {"ok": true, "path": ["Format", "Font", "Bold"]}}
+```
+- `window` `op`: `move` (`x`, `y`), `resize` (`width`, `height`), `frame` (all four), `tile` (`side`: `left`, `right`, `top`, `bottom`, `top_left`, `top_right`, `bottom_left`, `bottom_right`), `maximize` (the display's usable area), `minimize`, `restore` (unminimized, raised, its app activated), `close` (the window's close button: an app with unsaved work asks), `raise`. `id` is the window number (`everywhere`'s); `title` is the fallback. Global Quartz points. A size is kept between 120 points and the display's usable area.
+- `menu` `path`: up to 6 titles, matched without case or a trailing ellipsis, in the front app's menu bar; the last one is pressed.
+- Errors (`ok: false`): `bad_command`, `no_such_window`, `own_window`, `not_settable`, `no_menu`, `element_missing`, `element_disabled`. A PC's helper answers `bad_command` (unknown method) for both, and main says it can't do that yet.
 
 ### Stop and pause, detected by the helper
 
