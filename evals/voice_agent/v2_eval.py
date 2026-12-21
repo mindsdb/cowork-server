@@ -674,6 +674,128 @@ async def _turn(mode: str, access: tool_router.Access, say: str, given: dict, *,
     return d, first, planned
 
 
+# ── the v1+strategy plan path (voice_strategy): its context, and goals replayed against their gold plan ──
+
+#: What an act takes on the client (the helper's act and settle) between two steps: the time a background strategy has
+#: to land before the next step decision, which never waits for it.
+ACT_S = 1.5
+_STRATEGY: dict[str, Any] = {"llm": None}
+
+
+def _strategy_context(row_id: str, given: dict):
+    """The eval's StrategyContext on the v1+strategy path (the operator's chat model as the person's reasoning
+    model, the stage drawn as the unlock's picture), one person per row; None on another path."""
+    from types import SimpleNamespace
+
+    from cowork.services import voice_v2
+    from evals.voice_agent.memory_eval import _shot
+
+    if voice_v2.plan_path() != "v1+strategy" or _STRATEGY["llm"] is None:
+        return None
+
+    async def opener():
+        async def close():
+            return None
+        return SimpleNamespace(llm=_STRATEGY["llm"], close=close)
+
+    return voice_v2.StrategyContext(scope=SimpleNamespace(org_id="eval", user_id=row_id), opener=opener,
+                                    images=[_shot(voice_v2.observe_from(given))])
+
+
+async def _settle(ctx, goal: str, given: dict, within: float) -> None:
+    """The background strategy given *within* seconds to land (the acting time between steps; not timed)."""
+    from cowork.services import voice_strategy
+
+    try:
+        await asyncio.wait_for(asyncio.shield(voice_strategy.landed(ctx.scope, goal, given)), within)
+    except TimeoutError:
+        pass
+
+
+async def _plan_row(row_id: str, access: tool_router.Access, say: str, given: dict, *, timeout: float, bearer: str):
+    """One plan job, as v2_eval asks it; on v1+strategy, a row mid-goal (with attempts) first gives the strategy its
+    head start: started at the goal's first step and an act's time per step since (not timed)."""
+    from cowork.services import voice_strategy, voice_v2
+
+    ctx = _strategy_context(row_id, given)
+    if ctx is not None and given.get("attempts"):
+        voice_strategy.kick_off(ctx.scope, say, given, ctx.opener)
+        await _settle(ctx, say, given, ACT_S * len(given["attempts"]) + 1.0)
+    return await voice_v2.plan(access, say, given, timeout=timeout, bearer=bearer, strategy=ctx)
+
+
+def _note(d) -> dict:
+    return {"strategy": d.strategy_note} if getattr(d, "strategy_note", None) else {}
+
+
+async def run_episodes(suite: str, *, target, model: str, timeout: float, levels: set[int] | None) -> list[dict]:
+    """The rows with a gold plan, as goals: plan's next step is asked, a step that matches the gold plan's next is
+    done, any other ran and changed nothing, until the gold plan is done, plan stops (none, ask, cannot, escalate,
+    replan) or len(gold)+3 steps. The screen stays the row's unless the row has ``screens`` (table id -> stage) and
+    the gold step done names the one it leads to (``then``); a row whose gold plan acts on a table it can't show is
+    left out. The same replay for every plan path; on v1+strategy an act's time (ACT_S) passes between steps for the
+    background strategy, not timed."""
+    access = tool_router.Access(target=target, model=model)
+    bearer = os.environ.get("MINDS_API_KEY", "")
+    out = []
+    for case in rows(suite):
+        gold = (case.get("expect") or {}).get("plan_gold")
+        if not gold or (levels and case["level"] not in levels):
+            continue
+        given, say = case["given"], case["say"]
+        screens = {**(given.get("screens") or {}), given["stage"]["table_id"]: given["stage"]}
+        shown, reachable = given["stage"]["table_id"], True
+        for step in gold:
+            reachable = reachable and ((step.get("target") or {}).get("table_id") in (None, shown))
+            shown = step.get("then") or shown
+        if not reachable:
+            continue
+        given = {k: v for k, v in given.items() if k != "screens"}
+        ctx = _strategy_context(case["id"], given)
+        attempts: list[dict] = []
+        done = 0
+        steps: list[dict] = []
+        end = "cap"
+        try:
+            for _ in range(len(gold) + 3):
+                g = {**given, "attempts": attempts[-12:]}
+                front = g["stage"].get("app", "")
+                calls = _CALLS[0]
+                d = await voice_v2_plan(access, say, g, timeout=timeout, bearer=bearer, strategy=ctx)
+                first = d.first
+                step = {"ms": d.ms, "by": d.by, "calls": _CALLS[0] - calls, "kind": (first or {}).get("kind"), **_note(d)}
+                steps.append(step)
+                if d.replan or not first or first.get("kind") in ("none", "escalate", "ask", "cannot"):
+                    end = "replan" if d.replan else (first or {}).get("kind") or "none"
+                    break
+                ran = {"action": {k: first[k] for k in ("kind", "target", "args") if k in first}, "status": "done"}
+                if matches({k: v for k, v in first.items() if k != "then"}, {k: v for k, v in gold[done].items() if k != "then"}, front):
+                    if gold[done].get("then"):
+                        given = {**given, "stage": screens[gold[done]["then"]]}
+                    done += 1
+                    step["gold"] = True
+                    attempts.append(ran)
+                    if done == len(gold):
+                        end = "done"
+                        break
+                else:
+                    attempts.append({**ran, "changed": "nothing"})
+                if ctx is not None:
+                    await _settle(ctx, say, g, ACT_S)
+        except Exception as exc:  # noqa: BLE001 -- one goal's failure is a miss, never the run's
+            end = f"{type(exc).__name__}: {exc}"[:200]
+        out.append({"id": case["id"], "level": f"{case['suite']}{case['level']}E", "ok": end == "done", "end": end,
+                    "steps": len(steps), "gold_n": len(gold), "covered": done, "step_ms": [s["ms"] for s in steps],
+                    "ms": max([s["ms"] for s in steps] or [0]), "calls": sum(s["calls"] for s in steps), "trace": steps})
+    return out
+
+
+async def voice_v2_plan(*a, **k):
+    from cowork.services import voice_v2
+
+    return await voice_v2.plan(*a, **k)
+
+
 async def run_v2(suite: str, *, target, model: str, timeout: float, levels: set[int] | None, turn: str = "") -> list[dict]:
     """Each level asked of its v2 job; with *turn* ("serial" or "one"), the
     R and C2 rows as whole turns (_turn), timed and with their calls counted."""
@@ -706,9 +828,9 @@ async def run_v2(suite: str, *, target, model: str, timeout: float, levels: set[
                 d = await voice_v2.resolve(access, case["say"], g, timeout=timeout, bearer=os.environ.get("MINDS_API_KEY", ""))
                 row.update(answer=d.first, by=d.by, p=d.p, error=d.error, **score_step(case, d.first or {"kind": "none"}))
             elif level in ("P1", "P2", "P5", "T4"):
-                d = await voice_v2.plan(access, case["say"], g, timeout=timeout, bearer=os.environ.get("MINDS_API_KEY", ""))
+                d = await _plan_row(case["id"], access, case["say"], g, timeout=timeout, bearer=os.environ.get("MINDS_API_KEY", ""))
                 first = d.first or {"kind": "none"}
-                row.update(answer=d.actions, by=d.by, p=d.p, error=d.error, **score_step(case, first))
+                row.update(answer=d.actions, by=d.by, p=d.p, error=d.error, **score_step(case, first), **_note(d))
                 if e.get("plan_gold"):
                     row["coverage"] = plan_coverage(d.actions, e["plan_gold"], front)
                     if level == "T4":
@@ -795,6 +917,22 @@ def summarize(results: list[dict]) -> dict[str, dict]:
             s["calls_per_turn"] = f"{sum(made) / len(made):.2f} (max {max(made)})"
         if any(r.get("invalid") for r in rs):
             s["invalid"] = sum(1 for r in rs if r.get("invalid"))
+        notes = [r["strategy"] for r in rs if r.get("strategy")] + [t["strategy"] for r in rs for t in r.get("trace", [])
+                                                                     if t.get("strategy")]
+        if notes:
+            # v1+strategy: the steps that saw a strategy, their relevance answers, the unlocks, and rescued hand-overs.
+            words = [n.get("relevant") or "-" for n in notes if n.get("shown")]
+            s["strategy"] = {"shown": f"{len(words)}/{len(notes)}", "relevant": {w: words.count(w) for w in sorted(set(words))},
+                             "unlocks": sum("unlock" in n.get("started", []) for n in notes),
+                             "rescued": sum(bool(n.get("rescued")) for n in notes)}
+        if any("trace" in r for r in rs):
+            per = [m for r in rs for m in r.get("step_ms", [])]
+            s["steps_per_goal"] = f"{sum(r['steps'] for r in rs) / len(rs):.2f}"
+            s["steps_per_done_goal"] = (f"{sum(r['steps'] for r in rs if r['ok']) / sum(r['ok'] for r in rs):.2f}"
+                                        if any(r["ok"] for r in rs) else "n/a")
+            s["coverage"] = f"{sum(r['covered'] / r['gold_n'] for r in rs) / len(rs):.2f}"
+            s["per_step"] = _ms(per)
+            s["ends"] = {e: sum(r["end"] == e for r in rs) for e in sorted({r["end"] for r in rs})}
         if level in ("P2", "T4") and any("coverage" in r for r in rs):
             s["coverage"] = f"{sum(r.get('coverage', 0) for r in rs) / len(rs):.2f}"
         if level == "B4":
@@ -882,9 +1020,10 @@ async def run_groups(system: str, *, target, model: str, timeout: float, levels:
                 elif case["job"] == "answer":
                     d = await voice_v2.answer_from_store(bearer, req.get("say", ""), req.get("items") or [])
                 else:
-                    d = await voice_v2.plan(access, req.get("say", ""), req.get("given") or {}, timeout=timeout, bearer=bearer)
+                    d = await _plan_row(case["id"], access, req.get("say", ""), req.get("given") or {}, timeout=timeout,
+                                        bearer=bearer)
                 got = {**d.as_response(), "action": d.first or ({"kind": "replan"} if d.replan else None)}
-                row.update(by=d.by, error=d.error)
+                row.update(by=d.by, error=d.error, **_note(d))
             else:
                 if case["job"] == "answer":
                     row.update(na=True, ok=None)
@@ -931,8 +1070,20 @@ async def main() -> None:
     parser.add_argument("--system", choices=["v1", "v2", "v2-serial", "v2-turn"], default="v1",
                         help="v1's prompts (the baseline), v2's jobs, or v2's whole turns: serial calls, or decide_turn's one")
     parser.add_argument("--dataset", choices=list(DATASETS), default="", help="another row set instead of the tuning rows")
+    parser.add_argument("--plan-path", choices=["v1", "v1+strategy", "v2"], default="",
+                        help="the plan path for v2's plan job (voice_v2_plan_path); unset keeps the setting")
+    parser.add_argument("--episodes", action="store_true",
+                        help="the rows with a gold plan replayed as goals (steps per goal), instead of one step each")
     parser.add_argument("--out")
     args = parser.parse_args()
+    if args.plan_path:
+        from cowork.services import voice_v2
+
+        voice_v2.plan_path = lambda: args.plan_path
+        if args.plan_path == "v1+strategy":
+            from evals.voice_agent.memory_eval import _ChatLLM
+
+            _STRATEGY["llm"] = _ChatLLM(*_credentials(args.env_file))
     global _dataset
     _dataset = args.dataset
     levels = {int(x) for x in args.levels.split(",") if x.strip()} or None
@@ -957,6 +1108,8 @@ async def main() -> None:
                 got = [r for r in got if not r.get("na")]
                 if na:
                     print(f"{model}: {len(na)} G rows have no v1 counterpart (n/a)")
+            elif args.episodes:
+                got = await run_episodes(args.suite, target=target, model=model, timeout=args.timeout, levels=suite_levels)
             else:
                 if system == "v2":
                     got = await run_v2(args.suite, target=target, model=model, timeout=args.timeout,

@@ -436,6 +436,16 @@ class VoiceV2Request(BaseModel):
     single: bool = False
     answer: dict = Field(default_factory=dict)
     groups: dict | None = None
+    # Plan on the v1+strategy path, when the steps are stuck: up to three pictures of the window (now first) for the
+    # unlock strategy's help consult, as /consult takes them.
+    images: list[str] = Field(default_factory=list, max_length=voice_consult.MAX_IMAGES)
+
+    @field_validator("images")
+    @classmethod
+    def _images_within_bounds(cls, value: list[str]) -> list[str]:
+        if sum(len(i) for i in value) > 4_000_000:
+            raise ValueError("images must be at most 4000000 characters in all")
+        return value
 
     @field_validator("items", mode="before")
     @classmethod
@@ -507,7 +517,7 @@ async def voice_v2_decide(
     else:
         access = await tool_router.access_for(scope, bearer=mindshub_credential(request), org_bearer=caller_bearer(request))
         try:
-            done = await _v2_job(job, access, body, mindshub_credential(request))
+            done = await _v2_job(job, access, body, mindshub_credential(request), scope=scope)
         except Exception as exc:  # noqa: BLE001 -- a v2 job never fails the call: the client falls back (escalate)
             done = _v2_failed(job, exc)
     response.headers["X-Voice-V2-Ms"] = str(done.ms)
@@ -528,8 +538,9 @@ def _v2_failed(job: str, exc: Exception) -> voice_v2.Decision:
     return out
 
 
-async def _v2_job(job: str, access: tool_router.Access, body: VoiceV2Request, bearer: str = "") -> voice_v2.Decision:
-    d = await _v2_answer(job, access, body, bearer)
+async def _v2_job(job: str, access: tool_router.Access, body: VoiceV2Request, bearer: str = "",
+                  scope: TenantScope | None = None) -> voice_v2.Decision:
+    d = await _v2_answer(job, access, body, bearer, scope)
     if job in ("route", "method") and d.slow is None:
         # What follows a route or a method: a background-lane or Anton method is slow; a route alone doesn't know
         # whether its goal needs the planning model (turn's one-step answer does), so it isn't marked slow.
@@ -538,7 +549,17 @@ async def _v2_job(job: str, access: tool_router.Access, body: VoiceV2Request, be
     return d
 
 
-async def _v2_answer(job: str, access: tool_router.Access, body: VoiceV2Request, bearer: str = "") -> voice_v2.Decision:
+def _strategy_context(scope: TenantScope | None, body: VoiceV2Request) -> voice_v2.StrategyContext | None:
+    """The v1+strategy path's context: the person's reasoning model opened as /consult opens it, per call."""
+    if scope is None or getattr(get_app_settings(), "voice_v2_plan_path", "v1") != "v1+strategy":
+        return None
+    from cowork.services import quick_edit
+
+    return voice_v2.StrategyContext(scope=scope, opener=lambda: quick_edit.resolve_backend(scope), images=body.images)
+
+
+async def _v2_answer(job: str, access: tool_router.Access, body: VoiceV2Request, bearer: str = "",
+                     scope: TenantScope | None = None) -> voice_v2.Decision:
     given, dropped = voice_v2.clean_given(body.given)
     if dropped:  # one bad field never refuses the job: it's left out, and said so here
         logger.info("voice v2 %s: left out of the state: %s", job, ", ".join(dropped)[:300],
@@ -560,7 +581,8 @@ async def _v2_answer(job: str, access: tool_router.Access, body: VoiceV2Request,
     if job == "resolve":
         return await voice_v2.resolve(access, body.say, body.given, bearer=bearer, items=body.items)
     if job == "plan":
-        return await voice_v2.plan(access, body.say, body.given, bearer=bearer, items=body.items)
+        return await voice_v2.plan(access, body.say, body.given, bearer=bearer, items=body.items,
+                                   strategy=_strategy_context(scope, body))
     if job == "queue":
         return await voice_v2.queue_op(access, body.say, body.queue)
     if job == "route":

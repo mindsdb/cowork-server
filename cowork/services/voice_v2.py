@@ -77,6 +77,9 @@ class Decision:
     calls: int = 0
     #: The compose call's time, when this answer's text was written by the person's LLM (not on the wire).
     composed_ms: int = 0
+    #: The v1+strategy path's note for the eval (not on the wire): the strategy shown, its kind, the step's
+    #: relevance answer, and what was started in the background.
+    strategy_note: dict = field(default_factory=dict)
     p: float | None = None
     by: str = ""
     model: str = ""
@@ -3035,6 +3038,26 @@ def v1_action(result: tool_router.RouterResult, given: dict) -> dict:
     return {"kind": simple.get(name, f"v1.{name}")}
 
 
+async def ask_v1_step_with(goal: str, given: dict, strategy: str, *, target, model: str,
+                           timeout: float, composing: bool = False) -> tuple[tool_router.RouterResult, str]:
+    """v1's step question with a strategy beside it, as an optional opinion, and in the same decisions call whether
+    that strategy is still relevant: the step's answer, and "yes", "partly", "no" or ""."""
+    from cowork.services import voice_strategy
+
+    state = v1_step_state(goal, given, composing=composing)
+    tools = voice_tools.tools_for(voice_tools.VOICE_STEP, state)
+    options = voice_tools.router_options(voice_tools.VOICE_STEP, model, tools)
+    seen = {**voice_tools.model_state(voice_tools.VOICE_STEP, state),
+            "a suggested approach (from the person's reasoning model; may be out of date, the screen comes first)": strategy}
+    got, raw = await tool_router.route_many(
+        target=target, model=model, asks={"step": tool_router.Ask(tools, options["instructions"], options["none"],
+                                                                   options["threshold"])},
+        state=seen, questions={"strategy_relevant": voice_strategy.RELEVANCE_QUESTION}, timeout_seconds=timeout,
+        purpose=voice_tools.VOICE_STEP)
+    relevant = (raw.get("strategy_relevant") or {}).get("choice")
+    return got["step"], relevant if relevant in voice_strategy.RELEVANCE else ""
+
+
 async def ask_v1_step(goal: str, given: dict, *, target, model: str, timeout: float,
                       composing: bool = False) -> tool_router.RouterResult:
     """v1's step question (voice_step), as the client asks it, for a v2 state."""
@@ -3080,6 +3103,106 @@ def repeats_failure(action: Action | None, attempts: list[dict]) -> bool:
     return missed and not stale and _same_action(action, last.get("action"))
 
 
+@dataclass
+class StrategyContext:
+    """What the v1+strategy path needs beside the step: whose strategy (the scope), how to open the person's
+    reasoning model, and the screenshots an unlock may read."""
+
+    scope: Any
+    opener: Any
+    images: list[str] = field(default_factory=list)
+    #: What this turn started in the background ("strategy", "unlock").
+    started: list[str] = field(default_factory=list)
+
+
+def observe_from(given: dict) -> dict:
+    """The stage as the helper's elements-only ``/observe`` answer, as the stuck loop's consult reads it."""
+    stage = given.get("stage") or {}
+    items = [{"n": e["n"], "role": e.get("role", ""), "name": e.get("label", ""), "value": e.get("value"),
+              "path": e.get("path", ""), "enabled": e.get("enabled", True)} for e in stage.get("elements") or []]
+    return {"elements": {"app": stage.get("app", ""), "items": items}}
+
+
+def _stuck_reason(given: dict, box: tuple[dict, list[dict]] | None) -> str:
+    """Why the steps are stuck, in the consult's words, or "" when they aren't."""
+    attempts = list(given.get("attempts") or [])
+    last = attempts[-1] if attempts else {}
+    if _loop(attempts):
+        return "Two misses in a row."
+    if box is not None:
+        return f"{box[0].get('label') or 'A dialog'} is open in front of the window."
+    if last.get("status") == "failed":
+        return f"The last step failed: {last.get('error') or 'no reason given'}."
+    if last.get("changed") == "nothing":
+        return "The last step ran but changed nothing."
+    return ""
+
+
+def _strategy_turn(goal: str, given: dict, box: tuple[dict, list[dict]] | None, ctx: StrategyContext):
+    """The strategy this step sees (the latest landed, else None), starting what's missing in the background: the
+    first strategy, and on a stuck turn an unlock from the help consult."""
+    from cowork.services import voice_strategy
+
+    shown = voice_strategy.current(ctx.scope, goal, given)
+    started = []
+    if (stuck := _stuck_reason(given, box)):
+        if voice_strategy.unlock(ctx.scope, goal, given, ctx.opener, stuck=stuck, observe=observe_from(given),
+                                 last_steps=[_attempt_line(i + 1, a, given["stage"]) for i, a in enumerate(given.get("attempts") or [])],
+                                 images=ctx.images):
+            started.append("unlock")
+    elif shown is None and voice_strategy.kick_off(ctx.scope, goal, given, ctx.opener):
+        started.append("strategy")
+    ctx.started = started
+    return shown
+
+
+#: The rescue's budget when the steps would hand over: the replan's (the client hears it's slow, kind consult).
+RESCUE_BUDGET_S = REPLAN_BUDGET_S
+
+
+async def _strategy_answer(goal: str, given: dict, ctx: StrategyContext, shown, relevant: str, action: dict,
+                           out: Decision) -> dict:
+    """The step's relevance answer applied (a no drops the strategy and starts a fresh one while the goal goes on).
+    Where the steps would hand over (two misses, a dialog they can't handle, the decider's none), the help consult's
+    unlock is awaited first, as the client's stuck ladder awaits it, and its confident next step runs instead of the
+    hand-over; its plan becomes the strategy the steps after see. The action to answer with."""
+    from cowork.services import voice_strategy
+
+    goes_on = action["kind"] not in ("escalate", "none")
+    if shown is not None:
+        voice_strategy.answered(ctx.scope, goal, given, relevant, ctx.opener, goes_on=goes_on)
+    note = {"shown": shown.kind if shown else "", "relevant": relevant, "started": list(ctx.started)}
+    out.strategy_note = note
+    if action["kind"] != "escalate":
+        return action
+    stuck = _stuck_reason(given, dialog_on_screen(given)) or "The step decider found no step for the request on this screen."
+    return await _rescue(goal, given, ctx, stuck, out) or action
+
+
+async def _rescue(goal: str, given: dict, ctx: StrategyContext, stuck: str, out: Decision) -> dict | None:
+    """The help consult's unlock, awaited within RESCUE_BUDGET_S where the steps would hand over: its confident next
+    step (never a repeat of the miss), or None to hand over as before. Its plan lands as the strategy either way."""
+    from cowork.services import voice_strategy
+
+    note = out.strategy_note or {"shown": "", "relevant": "", "started": list(ctx.started)}
+    out.strategy_note = note
+    started, landed = await voice_strategy.rescue(
+        ctx.scope, goal, given, ctx.opener, stuck=stuck, observe=observe_from(given), images=ctx.images,
+        last_steps=[_attempt_line(i + 1, a, given["stage"]) for i, a in enumerate(given.get("attempts") or [])],
+        within=RESCUE_BUDGET_S)
+    if started and "unlock" not in note["started"]:
+        note["started"].append("unlock")
+    if landed is None or not landed.next:
+        return None
+    call = {"function": {"name": landed.next["name"], "arguments": json.dumps(landed.next.get("arguments") or {})}}
+    rescued = v1_action(tool_router.RouterResult(tool_calls=[call], model=landed.model, ms=landed.ms, fast_path=False), given)
+    if rescued["kind"] in ("none", "escalate", "ask") or repeats_failure(rescued, list(given.get("attempts") or [])):
+        return None
+    note["rescued"] = rescued["kind"]
+    out.by, out.model = "reasoner", landed.model  # the person's reasoning model chose it (plan marks it as such)
+    return rescued
+
+
 #: Steps that only read: the same read again, right after it ran, changes nothing (the owner's smoke test: one read
 #: ten rounds running).
 READ_KINDS = frozenset({"read.window", "read.element", "tab.list", "clip.read"})
@@ -3096,12 +3219,13 @@ def reads_as_no_change(given: dict) -> dict:
 
 
 async def plan(access: tool_router.Access, goal: str, given: dict, *, timeout: float = TIMEOUT_S,
-               bearer: str = "", items: list[dict] | None = None) -> Decision:
+               bearer: str = "", items: list[dict] | None = None, strategy: StrategyContext | None = None) -> Decision:
     """_plan_turn's answer, marked slow when what follows takes long. Never zero actions with nothing else for a goal
     that hasn't started (the client reads none as done): that, and a replan the client may not follow, is an escalate
     with its reason (the replan stays beside it)."""
     given = reads_as_no_change(given)
-    d = await _plan_turn(access, goal, given, timeout=timeout, bearer=bearer, items=items)
+    d = await _plan_turn(access, goal, given, timeout=timeout, bearer=bearer, items=items,
+                         strategy=strategy if plan_path() == "v1+strategy" else None)
     started_any = any(a.get("status") in DONE_STATUSES and a.get("changed") != "nothing" for a in given.get("attempts") or [])
     if not d.actions and (d.replan or not started_any):
         d.actions = [_act("escalate", reason=str((d.replan or {}).get("reason") or d.error or "no step for this goal")[:200])]
@@ -3115,7 +3239,8 @@ async def plan(access: tool_router.Access, goal: str, given: dict, *, timeout: f
 
 
 async def _plan_turn(access: tool_router.Access, goal: str, given: dict, *, timeout: float = TIMEOUT_S,
-                     bearer: str = "", items: list[dict] | None = None) -> Decision:
+                     bearer: str = "", items: list[dict] | None = None,
+                     strategy: StrategyContext | None = None) -> Decision:
     """The next actions for *goal*, under two constraints that hold on every
     path (rules, decisions model, planning model): a dialog on screen comes
     first (one of its buttons, or ask), and the last attempt that failed or
@@ -3125,6 +3250,10 @@ async def _plan_turn(access: tool_router.Access, goal: str, given: dict, *, time
     given = without_window_buttons(given)
     attempts = list(given.get("attempts") or [])
     if _loop(attempts):
+        if strategy is not None:  # v1+strategy: the help consult's unlock before handing over
+            out = Decision(by="rule", p=1.0)
+            if (rescued := await _rescue(goal, given, strategy, "Two misses in a row on the same step.", out)) is not None:
+                return _planned([rescued], out, started)
         if given.get("group"):  # in a request group the planner revises what's left first
             return _replan("two misses in a row", Decision(by="rule", p=1.0), started)
         return _planned([_act("escalate")], Decision(by="rule", p=1.0), started)
@@ -3132,11 +3261,11 @@ async def _plan_turn(access: tool_router.Access, goal: str, given: dict, *, time
     if last.get("status") in DONE_STATUSES and last.get("changed") != "nothing" and not dialog_on_screen(given) \
             and (late := _adopt_late(given)) is not None:
         return _planned(late.actions, late, started)  # the replan that ran past its budget, still valid
-    if plan_path() == "v1" and last.get("status") != "replan":
+    if plan_path() in ("v1", "v1+strategy") and last.get("status") != "replan":
         # v1's step decision answers plan turns (blind-5: v2's planner below v1 on P2), still inside the two
         # constraints: a dialog first, never the failed or no-change step again. A replan stays v2's revision.
         return await _recover(access, goal, given, dialog_on_screen(given), timeout=timeout, bearer=bearer, started=started,
-                              items=items)
+                              items=items, strategy=strategy)
     if last.get("status") == "replan":
         return await _revise(access, goal, given, timeout=timeout, bearer=bearer, started=started)
     box = dialog_on_screen(given)
@@ -3152,7 +3281,8 @@ async def _plan_turn(access: tool_router.Access, goal: str, given: dict, *, time
 
 
 async def _recover(access: tool_router.Access, goal: str, given: dict, box: tuple[dict, list[dict]] | None, *,
-                   timeout: float, bearer: str, started: float, items: list[dict] | None = None) -> Decision:
+                   timeout: float, bearer: str, started: float, items: list[dict] | None = None,
+                   strategy: StrategyContext | None = None) -> Decision:
     """A turn after a miss, or with a dialog up: v1's step answers, inside the
     constraints. A control behind the dialog asks instead; the miss again goes
     to the planning model (told what was tried), else escalates; no answer
@@ -3164,7 +3294,7 @@ async def _recover(access: tool_router.Access, goal: str, given: dict, box: tupl
     task = _composing(bearer, goal, given, items)
     try:
         return await _recover_step(access, goal, given, box, attempts, out, task, timeout=timeout, bearer=bearer,
-                                   started=started)
+                                   started=started, strategy=strategy)
     finally:
         if task is not None:
             task.cancel()
@@ -3181,10 +3311,17 @@ _SENDS = re.compile(r"(?i)\b(?:send|submit|enter|run|ask|post|reply)\b")
 
 async def _recover_step(access: tool_router.Access, goal: str, given: dict, box: tuple[dict, list[dict]] | None,
                         attempts: list[dict], out: Decision, task: asyncio.Task | None, *, timeout: float, bearer: str,
-                        started: float) -> Decision:
+                        started: float, strategy: StrategyContext | None = None) -> Decision:
+    shown, relevant = None, ""
+    if strategy is not None:
+        shown = _strategy_turn(goal, given, box, strategy)
     try:
-        result = await ask_v1_step(goal, given, target=access.target, model=access.model, timeout=timeout,
-                                   composing=task is not None)
+        if shown is not None:
+            result, relevant = await ask_v1_step_with(goal, given, shown.text(), target=access.target, model=access.model,
+                                                      timeout=timeout, composing=task is not None)
+        else:
+            result = await ask_v1_step(goal, given, target=access.target, model=access.model, timeout=timeout,
+                                       composing=task is not None)
     except tool_router.ToolSchemaError as exc:
         # A state the step can't take, even bounded: handed over, never a server error.
         logger.warning("voice v2: the step state couldn't be asked: %s", exc, extra={"event": "voice_v2_bad_state"})
@@ -3219,6 +3356,8 @@ async def _recover_step(access: tool_router.Access, goal: str, given: dict, box:
         if tried.actions and not repeats_failure(tried.first, attempts):
             return _planned(tried.actions, tried, started)
         action = _act("escalate", reason="the last step changed nothing, and it came up again")
+    if strategy is not None:
+        action = await _strategy_answer(goal, given, strategy, shown, relevant, action, out)
     if action["kind"] == "escalate" and given.get("group"):
         why = (f"{box[0].get('label') or 'a dialog'} appeared" if box else
                str(attempts[-1].get("error") or "the last step changed nothing") if attempts else "no step fits")

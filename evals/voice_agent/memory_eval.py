@@ -389,7 +389,7 @@ class _ChatLLM:
         self.chat = url.rstrip("/") + "/chat/completions"
         self.key = key
 
-    async def plan(self, *, system: str, messages: list[dict], tools: list[dict], max_tokens: int):
+    async def plan(self, *, system: str, messages: list[dict], tools: list[dict] = (), max_tokens: int):
         from types import SimpleNamespace
 
         parts = []
@@ -402,9 +402,10 @@ class _ChatLLM:
         body = {
             "model": get_app_settings().voice_operator_model, "max_tokens": max_tokens,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": parts}],
-            "tools": [{"type": "function", "function": {"name": t["name"], "description": t["description"],
-                                                        "parameters": t["input_schema"]}} for t in tools],
         }
+        if tools:  # a plain answer (the strategy, the screen description) sends none
+            body["tools"] = [{"type": "function", "function": {"name": t["name"], "description": t["description"],
+                                                               "parameters": t["input_schema"]}} for t in tools]
         async with httpx.AsyncClient(timeout=30) as client:
             response = await client.post(self.chat, json=body, headers={"Authorization": f"Bearer {self.key}"})
         response.raise_for_status()
