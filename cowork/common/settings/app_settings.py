@@ -1363,6 +1363,34 @@ class AppSettings(Settings):
             "the agent to call doc tools its pod does not have."
         ),
     )
+    ws_enabled: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("COWORK_WS_ENABLED"),
+        description="Serve the realtime WebSocket: POST /api/v1/ws/tickets, /api/v1/ws and the "
+        "'websocket' health capability. Off is the rollback switch.",
+    )  # COWORK_WS_ENABLED
+    ws_max_lifetime_s: int = Field(
+        default=3600,
+        ge=60,
+        le=86400,
+        validation_alias=AliasChoices("COWORK_WS_MAX_LIFETIME_S"),
+        description="Lease of one realtime connection. The server closes it with 4401 and the client "
+        "mints a new ticket, which passes the HTTP auth again.",
+    )  # COWORK_WS_MAX_LIFETIME_S
+    ws_max_connections_per_user: int = Field(
+        default=16,
+        ge=1,
+        le=256,
+        validation_alias=AliasChoices("COWORK_WS_MAX_CONNECTIONS_PER_USER"),
+        description="Realtime connections one user may hold on this process; one more closes with 4429.",
+    )  # COWORK_WS_MAX_CONNECTIONS_PER_USER
+    ws_ticket_ttl_s: int = Field(
+        default=60,
+        ge=5,
+        le=300,
+        validation_alias=AliasChoices("COWORK_WS_TICKET_TTL_S"),
+        description="How long a realtime ticket can open a connection.",
+    )  # COWORK_WS_TICKET_TTL_S
     multi_file_artifacts: bool = Field(
         default=False,
         validation_alias=AliasChoices("COWORK_MULTI_FILE_ARTIFACTS"),

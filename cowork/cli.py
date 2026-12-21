@@ -72,6 +72,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     # Taken from the spawn environment only, before the .env file below joins
     # it: that file is writable by agent code.
     stdin_protocol = os.environ.get(app_secret.STDIN_FLAG)
+    app_secret.record_launch_protocol(stdin_protocol)
     # The launch hand-off comes first, before anything else could read stdin,
     # and whatever the settings say about tenancy: the .env file could
     # otherwise name org tenancy to skip it. A hand-off that is missing, late
