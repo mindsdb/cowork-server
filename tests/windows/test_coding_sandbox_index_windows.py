@@ -144,3 +144,33 @@ def test_a_sandboxed_commit_records_what_the_sandbox_staged(manager: WorkspaceMa
     assert output("status", "--porcelain") == ""
     output("fsck", "--no-dangling")
     assert list(manager.scratch_root.iterdir()) == []
+
+
+def test_a_hook_may_stash_but_not_move_a_branch(manager: WorkspaceManager) -> None:
+    # Stash-backed formatters such as lint-staged create refs/stash. The
+    # sandbox cannot grant that file before it exists, so the refs folder is
+    # writable while the branches already in it stay read-only.
+    repo = repository(manager.root.parent / "stash")
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    hook.write_text(
+        "#!/bin/sh\n"
+        # lint-staged's backup: create a stash, store it, drop it at the end.
+        "backup=$(git stash create) && [ -n \"$backup\" ] || exit 1\n"
+        "git stash store --quiet --message 'lint-staged automatic backup' \"$backup\" || exit 1\n"
+        "git stash drop --quiet || exit 1\n"
+        "git update-ref refs/heads/main HEAD~0 2>/dev/null\n"
+        "git update-ref refs/heads/moved HEAD 2>/dev/null\n"
+        "exit 0\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (repo / "README.md").write_text("changed\n", encoding="utf-8")
+
+    manager.commit(str(repo), "Change", manager.check_policy("commit", PermissionMode.workspace, False))
+
+    def output(*args: str) -> str:
+        return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout
+
+    assert output("log", "-1", "--format=%s") == "Change\n"
+    assert not (repo / ".git" / "refs" / "heads" / "moved").exists()
+    assert output("status", "--porcelain") == ""
