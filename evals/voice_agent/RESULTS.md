@@ -1285,6 +1285,52 @@ Said plainly:
   - The planning model's share there fell from 15/25 to 1/25 rows, so goals it used to plan now get the decisions model's kind-then-target step (e54e3a3de).
   - blind-3 is frozen, so this is flagged, not tuned. A fresh blind set should check it.
 
+### blind-5 (`--suite P --dataset blind5`, 40 rows, frozen): the headline for P (2026-12-21)
+
+How it was made and run:
+- A fresh agent wrote it from the ticket and the catalog only, without v2's code or the other rows: 25 P2 multi-step goals (6 with a known flow's shape) and 15 P5 recoveries. sha256 `0681e49563f003e9d3410690b4dc4dba4af0367eacc73ee7c01a2a833c19f501`.
+- It ran once per system, on a24d8fcd1. In that commit, a multi-step goal goes to the planning model (4 s budget, v1's step past it) unless the decisions model's kind and target are both at least 0.9 sure and the goal has a known flow's shape.
+- **0.9 was picked on tuning rows only, and changes nothing there.**
+  - No tuning P row reaches this branch; the rules answer them.
+  - Of the Suite G tuning plan rows, 2 (Jev) and 3 (d1.3) do, with the decisions model 0.44–0.76 sure.
+  - Every threshold above 0.76 scores the same; below 0.45, d1.3 loses g089.
+- serial is route then plan; single call is `/turn` then plan.
+- P5 rows are recovery turns that call plan directly, so serial and single call are the same path there.
+
+| level (n) | v1 Jev | v1 d1.3 | serial Jev | serial d1.3 | single call Jev | single call d1.3 |
+|---|---|---|---|---|---|---|
+| P2 multi-step goals (25) | **76.0%** | **76.0%** | 48.0% | 56.0% | 44.0% | 64.0% |
+| P2 planning-model share | — | — | 3/25 | 3/25 | 5/25 | 8/25 |
+| P2 p95 per turn | 1.1 s | 0.5 s | 6.4 s | 5.2 s | 6.5 s | 3.7 s |
+| P2 decisions calls per turn | — | — | 1.88 | 2.04 | 1.44 | 1.60 |
+| P5 recovery (15) | 46.7% | 60.0% | 46.7% | 60.0% | 46.7% | 60.0% |
+
+What the planning model did on P2:
+- It answered 3–8 of 25 rows, right on 67–80% of them.
+- 1–5 rows per run went past its 4 s budget and took v1's step (`plan_over_budget`).
+- Most rows never reached it. On those, v2's resolve-per-part answered a single step with confidence, and that step was often wrong.
+
+**P2 is below v1 on both models, so plan turns now use v1's path** (`voice_v2_plan_path`, default `"v1"`).
+- v1's step decision answers a plan turn, inside v2's two guards: a dialog first, never the failed or no-change step again.
+- A replan inside a group is still v2's revision of what's left (the G5 numbers above).
+- `"v2"` keeps v2's planner for the evals.
+
+On rows v2 was developed against, the v1 path gives back v1's numbers (it reproduces them exactly):
+
+| set | v2 planner, Jev / d1.3 | v1 path, Jev / d1.3 |
+|---|---|---|
+| tuning P1 | 100 / 100 | 37.5 / 25 |
+| tuning P2 | 100 / 100 | 31.2 / 37.5 |
+| holdout P2 | 100 / 100 | 25 / 62.5 |
+
+The fresh rows say v2's planner doesn't generalize past its rules, so its tuning numbers overstate it. Across the four blind sets on P2:
+- blind-3, at its first run (81bf54e10, before the e54e3a3de change), favoured v2;
+- blind-4 favoured v2;
+- the serial path at 11bedc401, run against blind-3 as a second pass, scored below v1;
+- blind-5 scored v1 above v2 by 12–32 points.
+
+A hybrid (v2's deterministic flows first, then v1's step) would need a fresh blind set to judge. It was not tuned on blind-5.
+
 ### A route timeout never loses a command
 
 The route model timed out on two X2/X4 lines in two client recordings. Each time the line was taken as small talk and dropped. Now, when the route model gives no answer in its budget (a timeout or an error), `route_fallback` decides:

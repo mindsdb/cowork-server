@@ -36,6 +36,12 @@ def _valid(action: dict) -> bool:
 FORM = _case("resolver.jsonl", "r2_submit")["given"]
 
 
+@pytest.fixture(autouse=True)
+def v2_planner(monkeypatch):
+    """These tests check v2's planner; the default plan path (v1's step) has its own test."""
+    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v2")
+
+
 @pytest.fixture
 def no_model(monkeypatch):
     """Any decisions call fails the test: the rules answer alone."""
@@ -1048,3 +1054,22 @@ async def test_a_plan_past_its_budget_takes_v1s_single_step(multi_step, monkeypa
     multi_step.wait = 1.0
     d = await voice_v2.plan(ACCESS, "sort out the quarterly vendor renewals", FORM, bearer="k")
     assert [a["target"]["element_id"] for a in d.actions] == [3] and d.error == "plan_over_budget"
+
+
+async def test_by_default_a_plan_turn_takes_v1s_step_under_the_two_guards(monkeypatch):
+    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
+    seen = []
+
+    async def v1_step(access, goal, given, box, **kwargs):
+        seen.append(box)
+        return voice_v2._planned([voice_v2._act("element.press", {"element_id": 6, "table_id": "t-form"})],
+                                 voice_v2.Decision(by="model"), kwargs["started"])
+
+    monkeypatch.setattr(voice_v2, "_recover", v1_step)
+    d = await voice_v2.plan(ACCESS, "sign me up with my details", FORM)
+    assert d.first["target"]["element_id"] == 6 and seen == [None]
+    replan = {**FORM, "group": {"id": "q3", "goal": "g", "epoch": 1},
+              "attempts": [{"action": {"kind": "element.press", "target": {"element_id": 2, "table_id": "t-form"}},
+                            "status": "replan", "reason": "the page reloaded"}]}
+    await voice_v2.plan(ACCESS, "sign me up with my details", replan)
+    assert len(seen) == 1  # a replan is still v2's revision of what's left

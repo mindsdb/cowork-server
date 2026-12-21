@@ -2830,6 +2830,10 @@ async def _plan_turn(access: tool_router.Access, goal: str, given: dict, *, time
     if last.get("status") in DONE_STATUSES and last.get("changed") != "nothing" and not dialog_on_screen(given) \
             and (late := _adopt_late(given)) is not None:
         return _planned(late.actions, late, started)  # the replan that ran past its budget, still valid
+    if plan_path() == "v1" and last.get("status") != "replan":
+        # v1's step decision answers plan turns (blind-5: v2's planner below v1 on P2), still inside the two
+        # constraints: a dialog first, never the failed or no-change step again. A replan stays v2's revision.
+        return await _recover(access, goal, given, dialog_on_screen(given), timeout=timeout, bearer=bearer, started=started)
     if last.get("status") == "replan":
         return await _revise(access, goal, given, timeout=timeout, bearer=bearer, started=started)
     box = dialog_on_screen(given)
@@ -3109,6 +3113,11 @@ async def _plan(access: tool_router.Access, goal: str, given: dict, *, timeout: 
 
 
 NOT_ACTIONS = ("ask", "cannot", "escalate")
+
+
+def plan_path() -> str:
+    """voice_v2_plan_path: "v1" (v1's step decision answers plan turns) or "v2" (v2's planner)."""
+    return getattr(get_app_settings(), "voice_v2_plan_path", "v1")
 #: The decisions model's kind and target both at least this sure (the lower of the two) to plan a multi-step goal
 #: without the planning model; picked on the tuning rows (RESULTS.md).
 STEP_SURE = 0.9

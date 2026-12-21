@@ -1656,6 +1656,14 @@ class AppSettings(Settings):
             "form, method). Off (default): those routes are 404 and v1 runs as before."
         ),
     )
+    voice_v2_plan_path: Literal["v1", "v2"] = Field(
+        default="v1",
+        validation_alias=AliasChoices("COWORK_VOICE_V2_PLAN_PATH"),
+        description=(
+            "Which path answers v2's plan for a new goal: v1's step decision, under v2's two guards (default; "
+            "v2's planner scored below v1 on the blind P2 rows, ENG-5836 RESULTS.md blind-5), or v2's planner."
+        ),
+    )
 
     browser_scope_key_file: str = Field(
         default="",
