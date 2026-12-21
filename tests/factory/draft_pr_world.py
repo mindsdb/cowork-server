@@ -156,6 +156,7 @@ class GitHub:
 
     def __init__(self, root: Path) -> None:
         self.private = {name: False for name in REPOS}
+        self.api_token = "work-fixture"
         self.unreadable: set[str] = set()
         #: GitHub's reason for refusing a new PR, by repository.
         self.refused: dict[str, str] = {}
@@ -214,7 +215,7 @@ class GitHub:
 
     def respond(self, request: httpx.Request) -> httpx.Response:
         assert request.url.host == "api.github.com"
-        assert request.headers["Authorization"] == "Bearer work-fixture"
+        assert request.headers["Authorization"] == f"Bearer {self.api_token}"
         prefix, owner, repo, *path = request.url.path.strip("/").split("/")
         assert (prefix, owner) == ("repos", "acme")
         self.requests.append(GitHubRequest(method=request.method, repo=repo, path=tuple(path)))

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import logging
 import re
 import socket
 from collections.abc import Mapping
@@ -44,25 +45,17 @@ from cowork.services.connectors.developer_validation import (
     PinnedHostTransport,
     require_public_host,
 )
+from cowork.services.connectors.identity import (
+    CREDENTIAL_FIELDS,
+    credential_field as credential_field,
+    fine_grained_github_token,
+)
+
+logger = logging.getLogger(__name__)
 
 
 def code_provider_mcp_url(provider: str) -> str | None:
     return mcp_server_url(provider) if provider in {"github", "linear"} else None
-
-
-#: Where a GitHub or Linear connection keeps its credential, in the order the
-#: provider tools read them. The first one set is the bearer the provider's
-#: API and its hosted MCP server take.
-CREDENTIAL_FIELDS: dict[str, tuple[str, ...]] = {
-    "github": ("access_token", "personal_access_token", "token", "api_key"),
-    "linear": ("access_token", "api_key", "token"),
-}
-
-
-def credential_field(*, provider: str, fields: Mapping[str, Any]) -> str | None:
-    """The name of the field that holds a GitHub or Linear connection's
-    credential (CREDENTIAL_FIELDS), or None when the connection holds none."""
-    return next((name for name in CREDENTIAL_FIELDS[provider] if isinstance(fields.get(name), str) and fields[name]), None)
 
 
 def github_base_url(*, fields: Mapping[str, Any]) -> str:
@@ -100,6 +93,16 @@ class DeveloperAccessRefused(WorkspaceError):
     def __init__(self, message: str, *, response: httpx.Response) -> None:
         super().__init__(message)
         self.response = response
+
+    @property
+    def github_message(self) -> str:
+        """GitHub's own refusal message, or an empty string for any other response shape."""
+        try:
+            body = self.response.json()
+        except ValueError:
+            return ""
+        message = body.get("message") if isinstance(body, dict) else None
+        return message if isinstance(message, str) else ""
 
 
 class DeveloperRequestRefused(WorkspaceError):
@@ -151,6 +154,7 @@ class DeveloperIntegrationService:
         resolver: Callable[..., list[tuple]] = socket.getaddrinfo,
     ) -> None:
         self.connections = ConnectionsService(scope)
+        self.record_draft_pr_refusals = False
         self._egress = PinnedHostTransport(transport or httpx.HTTPTransport(), resolver)
         # As with httpx itself, a caller-supplied transport owns routing and bypasses environment proxies.
         self.client = self._egress.client(timeout=20.0, follow_redirects=True, trust_env=transport is None)
@@ -446,10 +450,25 @@ class DeveloperIntegrationService:
         if not all(re.fullmatch(r"[A-Za-z0-9_-]+", part) for part in path):
             raise WorkspaceError("Invalid GitHub resource path")
         url = "/".join((f"{api}/repos/{owner}/{repository}", *path))
-        return self._request(
-            method, url, headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
-            allow_redirects=False, **kwargs,
-        )
+        try:
+            return self._request(
+                method, url, headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+                allow_redirects=False, **kwargs,
+            )
+        except DeveloperAccessRefused as error:
+            if (
+                self.record_draft_pr_refusals
+                and path == ("pulls",)
+                and error.response.status_code == 403
+                and error.github_message.casefold() == "resource not accessible by personal access token"
+                and fine_grained_github_token(fields) == token
+            ):
+                # The name may now refer to a replacement. Compare the token this request used under the vault lock.
+                try:
+                    self.connections.mark_github_pr_permission_refusal(connection_name, token=token)
+                except Exception:
+                    logger.warning("Couldn't save the GitHub connection's draft PR warning")
+            raise
 
     def pull_request_status(
         self,

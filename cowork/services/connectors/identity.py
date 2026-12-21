@@ -19,6 +19,8 @@ here so both probe save-paths agree:
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
+from typing import Any
 
 from anton.core.datasources.data_vault import is_secret_key
 
@@ -31,6 +33,42 @@ from cowork.services.connectors.specs._registry import registry
 # value — distinct from anton's ANTON_VAULT_KEEP ("__anton_vault_keep__"), which
 # is why anton's resolve_modify_merge never matched cowork's masked secrets.
 VAULT_KEEP_SENTINEL = "ANTON_VAULT_KEEP"
+
+
+#: Where a GitHub or Linear connection keeps its credential, in the order the
+#: provider tools read them. The first one set is the bearer the provider's
+#: API and its hosted MCP server take.
+CREDENTIAL_FIELDS: dict[str, tuple[str, ...]] = {
+    "github": ("access_token", "personal_access_token", "token", "api_key"),
+    "linear": ("access_token", "api_key", "token"),
+}
+
+
+def credential_field(*, provider: str, fields: Mapping[str, Any]) -> str | None:
+    """The name of the field that holds a GitHub or Linear connection's
+    credential (CREDENTIAL_FIELDS), or None when the connection holds none."""
+    return next((name for name in CREDENTIAL_FIELDS[provider] if isinstance(fields.get(name), str) and fields[name]), None)
+
+
+GITHUB_PR_REFUSAL_FIELD = "_github_pr_permission_refused"
+
+
+def fine_grained_github_token(fields: Mapping[str, Any]) -> str | None:
+    """The fine-grained PAT this record uses for requests, including older records without a method."""
+    if fields.get("_method") not in (None, "fine-grained-pat"):
+        return None
+    name = credential_field(provider="github", fields=fields)
+    token = fields[name] if name is not None else None
+    return token if token and token.startswith("github_pat_") else None
+
+
+def preserve_github_pr_refusal(stored: dict, updated: dict) -> None:
+    """Carry the server's observation through a save only while the observed credential remains current."""
+    updated.pop(GITHUB_PR_REFUSAL_FIELD, None)
+    if stored.get(GITHUB_PR_REFUSAL_FIELD) == "true":
+        token = fine_grained_github_token(stored)
+        if token is not None and token == fine_grained_github_token(updated):
+            updated[GITHUB_PR_REFUSAL_FIELD] = "true"
 
 
 def _spec_name_from(connector_id: str, method: str | None):

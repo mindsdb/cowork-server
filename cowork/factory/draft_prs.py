@@ -51,7 +51,7 @@ from cowork.factory.connector_reads import (
 from cowork.factory.contract import COWORK_MCP_SERVER, DRAFT_PR_TOOL, EngineWithdrawal
 from cowork.factory.draft_pr_access import (
     Lack, OwnGit, ask_rules_dropped, connection_gone_reason, connection_host_reason, connection_twice_reason,
-    git_summary, github_message, missing_reason, not_github_reason, own_git_line, pr_missing, push_missing,
+    git_summary, missing_reason, not_github_reason, own_git_line, pr_missing, push_missing,
     reconnect_reason,
 )
 from cowork.factory.launch_frame import builds_a_part
@@ -1050,6 +1050,8 @@ def _push_and_open(*, session_id: str, scope: SessionScope, target: _Target) -> 
                 f"The push of {draft.head} to {draft.repo} failed, so no PR opened."
                 f' Git said: "{git_summary(text=detail)}"'
             )) from None
+        # Only the branch's PR list and create calls after this successful push can establish the settings warning.
+        integrations.record_draft_pr_refusals = True
         provider = FactoryPRProvider(project=project, integrations=integrations)
         # Whether GitHub was opening the PR when it failed, as opposed to listing the branch's PRs.
         opening = False
@@ -1191,7 +1193,7 @@ def _link(
 
 def _githubs_words(error: WorkspaceError) -> WorkspaceError:
     """GitHub's own reason when a refusal's body holds one, such as a rate limit or an archived repository."""
-    if isinstance(error, DeveloperAccessRefused) and (message := github_message(response=error.response)):
+    if isinstance(error, DeveloperAccessRefused) and (message := error.github_message):
         return WorkspaceError(message)
     return error
 
