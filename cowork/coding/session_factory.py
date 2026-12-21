@@ -9,11 +9,13 @@ from pathlib import Path
 
 from cowork.common.settings import runtime_credential
 from cowork.coding.context import message_attachments, validate_directories
+from cowork.coding.check_sandbox import refuse_excluded_folder
 from cowork.coding.contracts import (
     CodingEvent,
     CodingSession,
     EventType,
     PermissionMode,
+    effective_permission_mode,
     SessionCreateRequest,
     SessionStatus,
     SourceContext,
@@ -282,6 +284,9 @@ class CodingSessionFactory:
             raise RuntimeError(capabilities.reason or f"{capabilities.label} is unavailable")
         if not credentials.minds_api_key:
             raise RuntimeError(runtime_credential.missing_minds_key_message())
+
+        if request.computer_id in {None, self.control.local_computer.id}:
+            self._refuse_sandbox_excluded_folders(project, request)
 
         session_id = str(uuid.uuid4())
         if request.task_mode == "plan" and request.computer_id not in {None, self.control.local_computer.id}:
@@ -688,6 +693,21 @@ class CodingSessionFactory:
         except WorkspaceError as exc:
             return exc
         return None
+
+    def _refuse_sandbox_excluded_folders(self, project: CodeProject | None, request: SessionCreateRequest) -> None:
+        """Refuse a sandboxed task in a folder the Windows sandbox may never read.
+
+        Full access runs the agent outside the sandbox, so it is left to try:
+        without a Git filter it can work there.
+        """
+        mode = request.permission_mode if "permission_mode" in request.model_fields_set or project is None else project.permission_mode
+        if effective_permission_mode(mode, request.task_mode, True) == PermissionMode.full_access:
+            return
+        if project is None:
+            refuse_excluded_folder(request.path)
+            return
+        selected = self._selected_project(project, request.resource_ids)
+        refuse_excluded_folder(*(getattr(resource, "local_path", None) for resource in selected.resources))
 
     @staticmethod
     def _selected_project(project: CodeProject, resource_ids: list[str] | None) -> CodeProject:

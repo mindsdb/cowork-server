@@ -15,6 +15,7 @@ from cowork.coding.check_sandbox import (
     CheckPolicy,
     check_environment,
     git_metadata,
+    refuse_excluded_folder,
     sandbox_environment,
     sandboxed_argv,
 )
@@ -177,6 +178,8 @@ class ProjectCommandRunner:
     ) -> CommandResult:
         argv = list(command.argv)
         if policy is not None:
+            if policy.sandboxed:
+                refuse_excluded_folder(workspace.workspace_path)
             roots = writable or [Path(workspace.workspace_path)]
             protected = [path for root in roots for path in git_metadata(root)]
             argv = sandboxed_argv(argv, policy, roots, read_only=protected)
