@@ -1337,3 +1337,13 @@ async def test_a_new_note_on_the_v1_plan_path_is_its_shortcut(monkeypatch, picks
     monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
     d = await voice_v2.plan(ACCESS, "please create a new note", _stage("Notes", [{"n": 1, "role": "button", "label": "Share"}]))
     assert [(a["kind"], a["args"]) for a in d.actions] == [("key.press", {"combo": "cmd+n"})] and not picks.seen
+
+
+@pytest.mark.parametrize(("say", "first"), [
+    ("type 'see you at 5'", "see you at 5"),
+    ("type ‘on my way’ in the chat", "on my way"),
+    ('type "Thanks, received."', "Thanks, received."),
+    ("type I'll be there", "I'll be there"),
+])
+def test_quoted_dictation_is_typed_without_its_quotes(say, first):
+    assert voice_v2.text_spans(say)[0] == first

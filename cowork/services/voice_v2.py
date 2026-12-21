@@ -499,7 +499,7 @@ _TYPE_STOP = re.compile(
     r"|,? (?:and|then) (?:then )?(?:run|send|submit|enter) (?:it|that|this)\W*$"
     r"| (?:in|into|inside|on) (?:terminal|iterm|textedit|notes|slack|mail|messages|chrome|safari|pages|word)\b")
 _PRESS_ENTER = re.compile(r"(?i)\b(?:and|then) (?:then )?(?:press|hit) (?:enter|return)\W*$")
-_QUOTED = re.compile(r"[\"“”]([^\"“”]{1,200})[\"“”]")
+_QUOTED = re.compile(r"[\"“”‘’]([^\"“”‘’]{1,200})[\"“”‘’]|(?<![\w'])'([^']{1,200})'(?![\w'])")
 _TOKEN = re.compile(r"\b(?=[\w@.+-]*[\d@])[\w@.+-]{3,}\b")
 _PLACE_FIRST = re.compile(r"(?i)^(?:in|on) (?:the )?[\w.]+(?: app)?,? (?=(?:please |now |just )?(?:type|write|put|enter)\b)")
 _INTO = re.compile(r"(?i)\b(?:in|into|on|for) (?:the|my|this) ")
@@ -687,7 +687,7 @@ def text_spans(say: str) -> list[str]:
     text = _clean(say)
     if composes(text):
         return []  # written for them (compose_text), never their words cut into pieces
-    spans: list[str] = [q.strip() for q in _QUOTED.findall(text)]
+    spans: list[str] = [(m.group(1) or m.group(2)).strip() for m in _QUOTED.finditer(text)]
     if (rest := _typed_rest(text)):
         spans.append(_up_to_place(rest))
         spans.append(rest)
@@ -699,6 +699,8 @@ def text_spans(say: str) -> list[str]:
     out: list[str] = []
     for span in spans:
         span = span.strip(" ,;:")
+        if len(span) > 2 and span[0] in "'‘" and span[-1] in "'’":
+            span = span[1:-1].strip()  # 'see you at 5': the words, not their quotes
         if span and span not in out and len(span) <= 200 and not _REFERENCE.match(span):
             out.append(span)
     return out[:MAX_SPANS]
