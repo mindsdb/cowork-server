@@ -152,6 +152,9 @@ class CodingService(
                 self.store.load_session(session_id).permission_mode == PermissionMode.read_only
             ),
             on_refuse=lambda session_id, pending: self._emit(session_id, read_only_refusal(pending)),
+            # Read without the service lock: the broker calls this under its
+            # own lock, and Stop takes the two in the other order.
+            is_stopping=self._stop_requested,
         )
         self.questions = QuestionBroker(self._question_opened, self._question_closed)
         self.runtimes = RuntimeManager(root, self.registry, self._engine_request)
@@ -834,6 +837,10 @@ class CodingService(
         self.prepare_shutdown()
         self.runtimes.close_all()
         self._expiry_thread.join(timeout=1)
+
+    def _stop_requested(self, session_id: str) -> bool:
+        running = self._running.get(session_id)
+        return running is not None and running.cancel_requested
 
     def prepare_shutdown(self) -> int:
         """Checkpoint active turns before the desktop terminates the sidecar tree."""
