@@ -1267,3 +1267,56 @@ def test_clean_given_keeps_named_inputs_in_the_shape_sent():
     assert g["inputs"] == {"work_password": "(held by client)"} and dropped == ["inputs"]
     assert voice_v2.clean_given({"inputs": ["a_b"]})[0]["inputs"] == ["a_b"]
     assert voice_v2.v1_step_state("log me in", g)["inputs"] == ["work_password"]
+
+
+def _stage(app: str, elements: list[dict], **extra) -> dict:
+    return {"stage": {"app": app, "window": app, "window_id": 3, "table_id": "t", "elements": elements}, **extra}
+
+
+NOTES_BODY = {"n": 30, "role": "text area", "label": "Note Body Text View", "value": ""}
+MAIL = [{"n": 1, "role": "text field", "label": "To", "value": "dana@example.com"},
+        {"n": 2, "role": "text field", "label": "Subject", "value": "Re: plans"},
+        {"n": 3, "role": "text area", "label": "Message body", "value": ""}]
+
+
+@pytest.mark.parametrize(("given", "want"), [
+    # (1) the focused typeable element: typed at the cursor
+    (_stage("Slack", [{"n": 4, "role": "textfield", "label": "Message #general"}], attention={"focused": {"element_id": 4}}),
+     [("key.type", None)]),
+    # (2) the one empty body; a mail's To and Subject aren't bodies
+    (_stage("Notes", [{"n": 1, "role": "button", "label": "New Note"}, NOTES_BODY]), [("element.set", 30)]),
+    (_stage("Mail", MAIL), [("element.set", 3)]),
+    # (2) no text area: the one composer field, not the search
+    (_stage("Messages", [{"n": 1, "role": "search field", "label": "Search"}, {"n": 2, "role": "textfield", "label": "iMessage"}]),
+     [("element.set", 2)]),
+    # (3) a note app whose open note has text: a fresh note first, by its button; TextEdit with none: cmd+N
+    (_stage("Notes", [{"n": 1, "role": "button", "label": "New Note"}, {**NOTES_BODY, "value": "Shopping list"}]),
+     [("element.press", 1)]),
+    (_stage("TextEdit", [{"n": 1, "role": "button", "label": "Open"}]), [("key.press", None)]),
+])
+def test_composed_text_has_one_place_to_go(given, want):
+    got = voice_v2.compose_place(given)
+    assert [(a["kind"], (a.get("target") or {}).get("element_id")) for a in got] == want
+    assert all(a["args"].get("input") == voice_v2.COMPOSED_INPUT for a in got if a["kind"] in ("key.type", "element.set"))
+
+
+@pytest.mark.parametrize("given", [
+    # several bodies: the decision picks
+    _stage("Pages", [{"n": 1, "role": "text area", "label": "Body", "value": ""}, {"n": 2, "role": "text area", "label": "Notes"}]),
+    # a non-document app whose one body has text (a reply with the quote): the decision picks
+    _stage("Mail", [{**MAIL[2], "value": "> on Monday you wrote"}]),
+    # the text was already typed
+    {**_stage("Notes", [NOTES_BODY]), "attempts": [{"action": {"kind": "element.set", "args": {"text": "x"}}, "status": "done"}]},
+])
+def test_composed_text_with_no_single_place_is_left_to_the_decision(given):
+    assert voice_v2.compose_place(given) is None
+
+
+async def test_a_draft_in_a_chat_is_placed_by_the_rule_and_never_sent(monkeypatch, picks, composer):
+    """Placement needs no decision; typing a draft never presses send outside a terminal, even when told to send."""
+    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
+    picks.tool = "none"  # the decision isn't asked
+    g = _stage("Slack", [{"n": 4, "role": "textfield", "label": "Message #general", "value": ""}])
+    d = await voice_v2.plan(ACCESS, "write a message to the team saying the build is green and send it", g, bearer="b")
+    assert [(a["kind"], a.get("args")) for a in d.actions] == [("element.set", {"text": composer.text})]
+    assert d.by == "rule" and d.composed_ms >= 0

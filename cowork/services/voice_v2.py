@@ -3320,6 +3320,47 @@ async def _recover(access: tool_router.Access, goal: str, given: dict, box: tupl
             task.cancel()
 
 
+#: Where composed text goes, before any decision (the coordinator's placement rule): the body or composer.
+BODY_ROLES = {"textarea", "textview"}
+_NOT_BODY = re.compile(r"(?i)\b(?:search|find|filter|to|cc|bcc|subject|address|url|title|name|tags?|password|"
+                       r"username|e-?mail address)\b")
+#: Apps whose writing starts from a fresh note or document (File > New / cmd+N) when none is open.
+DOCUMENT_APPS = frozenset(voice_apps.PURPOSES["note"]) | frozenset(voice_apps.PURPOSES["document"])
+_NEW_LABEL = re.compile(r"(?i)^new(?: (?:note|document|page|file))?$")
+
+
+def _role(e: dict) -> str:
+    return str(e.get("role") or "").lower().replace(" ", "")
+
+
+def compose_place(given: dict) -> list[Action] | None:
+    """Where composed text goes, with no model, while none of it has been typed yet: (1) the focused typeable
+    element, at the cursor; else (2) the one body (a text area) or, with none, the one composer field (a text field
+    that isn't a search, address or subject) when it is empty; else (3) in a note or document app with no empty
+    body, a fresh one first (its New button, else cmd+N). None when several places fit or none does: the decision
+    picks. Never presses send: the caller adds return only where the person said to send at a terminal."""
+    if any(a.get("status") in DONE_STATUSES and "text" in ((a.get("action") or {}).get("args") or {})
+           for a in given.get("attempts") or []):
+        return None
+    stage = given.get("stage") or {}
+    usable = [e for e in stage.get("elements") or [] if e.get("enabled") is not False]
+    focused = (given.get("attention") or {}).get("focused") or {}
+    if (fe := _element(given, f"e{focused.get('element_id')}")) is not None and \
+            _role(fe) in BODY_ROLES | TEXT_ROLES - {"searchfield", "securetextfield"} and not _NOT_BODY.search(fe.get("label") or ""):
+        return [_act("key.type", input=COMPOSED_INPUT)]
+    bodies = [e for e in usable if _role(e) in BODY_ROLES]
+    if not bodies:
+        bodies = [e for e in usable if _role(e) == "textfield" and not _NOT_BODY.search(e.get("label") or "")]
+    empty = [e for e in bodies if not str(e.get("value") or "").strip()]
+    is_document = str(stage.get("app") or "").casefold() in {a.casefold() for a in DOCUMENT_APPS}
+    if len(bodies) == 1 and empty:
+        return [_act("element.set", _target(given, empty[0]), input=COMPOSED_INPUT)]
+    if is_document and not empty and len(bodies) <= 1:
+        new = [e for e in usable if _role(e) == "button" and _NEW_LABEL.match(str(e.get("label") or "").strip())]
+        return [_act("element.press", _target(given, new[0])) if len(new) == 1 else _act("key.press", combo="cmd+n")]
+    return None
+
+
 def _is_terminal(app: str) -> bool:
     """A terminal app (voice_apps' terminal purpose), whose prompt takes typed text with no field to set."""
     return app.casefold() in {a.casefold() for a in voice_apps.PURPOSES["terminal"]}
@@ -3332,6 +3373,14 @@ _SENDS = re.compile(r"(?i)\b(?:send|submit|enter|run|ask|post|reply)\b")
 async def _recover_step(access: tool_router.Access, goal: str, given: dict, box: tuple[dict, list[dict]] | None,
                         attempts: list[dict], out: Decision, task: asyncio.Task | None, *, timeout: float, bearer: str,
                         started: float, strategy: StrategyContext | None = None) -> Decision:
+    if task is not None and box is None and (placed := compose_place(given)) is not None:
+        # Composed text has one place to go (or a fresh note first): no decision needed.
+        out.by, out.p = "rule", 1.0
+        actions = await _composed(task, placed, out)
+        if actions[-1]["kind"] == "key.type" and "text" in (actions[-1].get("args") or {}) and _SENDS.search(goal) \
+                and _is_terminal(given["stage"].get("app", "")):
+            actions.append(_act("key.press", combo="return"))  # a terminal's prompt takes it on return
+        return _planned(actions, out, started)
     shown, relevant = None, ""
     if strategy is not None:
         shown = _strategy_turn(goal, given, box, strategy)
