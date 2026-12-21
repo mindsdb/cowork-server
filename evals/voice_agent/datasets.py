@@ -34,7 +34,9 @@ Only labelled steps (``expected`` set by a person) are cases. The state is
 rebuilt with ``voice_tools.step_state`` (``history`` as ``last_steps``) and
 the tools by the server, ``voice_tools.tools_for("voice_step", state)``, as
 ``POST /decide`` builds them. ``"synthetic": true`` lines are hand-written,
-left out of reported numbers.
+left out of reported numbers. ``"platform": "win32"`` (ENG-5822) is a step on
+a PC: its tools offer the PC's keys (``voice_tools.keys_for``); a row
+without it is a Mac's.
 """
 from __future__ import annotations
 
@@ -43,7 +45,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from cowork.services import voice_tools
+from cowork.services import computer_platform, voice_tools
 
 HERE = Path(__file__).parent / "datasets"
 INTENT_CHOICES = voice_tools.INTENT_NAMES | {voice_tools.NONE}
@@ -64,10 +66,12 @@ class IntentCase:
     args: dict[str, Any]
     accept: frozenset[str]
     ambiguous: bool
+    #: The apps running, front first (ENG-5822): a client that lists them is offered switch_to.
+    apps: tuple[str, ...] = ()
     purpose = voice_tools.VOICE_INTENT
 
     def state(self) -> dict:
-        return voice_tools.intent_state(utterance=self.utterance, recent=self.recent, task=self.task)
+        return voice_tools.intent_state(utterance=self.utterance, recent=self.recent, task=self.task, apps=list(self.apps))
 
 
 @dataclass(frozen=True)
@@ -91,16 +95,23 @@ class StepCase:
     #: built from it with the server's own ranking and cut, as POST /decide
     #: builds it (``step_state_from_observe``).
     observe: dict | None = None
+    #: The computer the step ran on (ENG-5822): its press_key keys.
+    platform: str = computer_platform.DARWIN
+    #: The apps the client listed (ENG-5822): what switch_app may bring to the front.
+    apps: tuple[str, ...] = ()
+    #: The front app's other window titles (contract v1.7 ``other_windows``).
+    windows: tuple[str, ...] = ()
     purpose = voice_tools.VOICE_STEP
 
     def state(self) -> dict:
         if self.observe is not None:
             return voice_tools.step_state_from_observe(
                 objective=self.objective, observe=self.observe, inputs=self.inputs, steps=self.history,
+                apps=list(self.apps),
             )
         return voice_tools.step_state(
             objective=self.objective, app=self.app, window=self.window, candidates=self.candidates,
-            inputs=self.inputs, steps=self.history,
+            inputs=self.inputs, steps=self.history, apps=list(self.apps), windows=list(self.windows),
         )
 
     @property
@@ -132,6 +143,8 @@ class RouteCase:
     accept: frozenset[str]
     ambiguous: bool
     task: dict | None = None
+    #: The apps running on the computer, front first (the screen's ``running``, ENG-5822).
+    open_apps: tuple[str, ...] = ()
     purpose = voice_tools.VOICE_ROUTE
 
     @property
@@ -172,7 +185,7 @@ def load_routes(path: Path | None = None) -> list[RouteCase]:
         cases.append(RouteCase(
             id=row["id"], capabilities=row["capabilities"], screen=row["screen_text"], recent=list(row.get("recent") or ()),
             utterance=row["utterance"], tool=row["tool"], args=row.get("args") or {}, accept=accept,
-            ambiguous=bool(row.get("ambiguous")), task=row.get("task"),
+            ambiguous=bool(row.get("ambiguous")), task=row.get("task"), open_apps=tuple(row.get("open_apps") or ()),
         ))
     return cases
 
@@ -198,7 +211,7 @@ def load_intents(path: Path | None = None, tasks_path: Path | None = None) -> li
         cases.append(IntentCase(
             id=row["id"], utterance=row["utterance"], recent=list(row.get("recent") or ()),
             task=tasks[row["task"]] if row.get("task") else None, tool=tool, args=row["expect"].get("args") or {},
-            accept=accept, ambiguous=bool(row.get("ambiguous")),
+            accept=accept, ambiguous=bool(row.get("ambiguous")), apps=tuple(row.get("apps") or ()),
         ))
     return cases
 
@@ -247,10 +260,13 @@ def load_steps(directory: Path | None = None, *, include_synthetic: bool = False
                 also_right=tuple(
                     {"name": c["name"], "arguments": dict(c.get("arguments") or {})} for c in row.get("also_right") or ()
                 ),
-                observe=observe,
+                observe=observe, platform=row.get("platform") or computer_platform.DARWIN,
+                apps=tuple(row.get("apps") or ()), windows=tuple(row.get("other_windows") or ()),
             )
+            if case.platform not in computer_platform.PLATFORMS:
+                raise DatasetError(f"{where}: platform isn't one of {sorted(computer_platform.PLATFORMS)}")
             try:
-                tools = {t["function"]["name"] for t in voice_tools.tools_for(case.purpose, case.state())}
+                tools = {t["function"]["name"] for t in voice_tools.tools_for(case.purpose, case.state(), platform=case.platform)}
             except ValueError as exc:
                 raise DatasetError(f"{where}: {exc}") from None
             if not case.accept <= tools | {voice_tools.NONE}:
@@ -258,6 +274,16 @@ def load_steps(directory: Path | None = None, *, include_synthetic: bool = False
             for call in ({"name": case.tool, "arguments": case.args}, *case.also_right):
                 if call["name"] not in tools | {voice_tools.NONE}:
                     raise DatasetError(f"{where}: {call['name']!r} isn't one of this step's tools {sorted(tools)}")
+                key = call["arguments"].get("key")
+                if call["name"] == voice_tools.PRESS_KEY and key not in voice_tools.keys_for(
+                    case.platform, windows=bool(case.windows),
+                ):
+                    raise DatasetError(f"{where}: key {key!r} isn't one of a {case.platform} step's keys")
+                app = call["arguments"].get("app")
+                if call["name"] == voice_tools.SWITCH_APP and app not in voice_tools.switch_targets(
+                    case.objective, case.state()["app"], list(case.apps),
+                ):
+                    raise DatasetError(f"{where}: switch_app's app {app!r} isn't one it offers")
                 target = call["arguments"].get("target")
                 if target is not None and target not in ids:
                     raise DatasetError(f"{where}: target {target!r} isn't a candidate")

@@ -95,5 +95,20 @@
     "steps": [
       "6. scroll \"Results\": no change"
     ]
+  },
+  "form_running": {
+    "objective": "Fill the contact form in Google Chrome with the name, email and company from Terminal",
+    "objective_version": 1,
+    "inputs": [
+      "name",
+      "email",
+      "company"
+    ],
+    "status": "running",
+    "where": "Google Chrome - Acme Support: Contact us",
+    "steps": [
+      "1. read \"Terminal\": found name, email, company",
+      "2. switch_app \"Google Chrome\": ok"
+    ]
   }
 }
