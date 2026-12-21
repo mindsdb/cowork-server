@@ -44,7 +44,8 @@ def _clean(monkeypatch):
     runtime_credential.clear_computer_bridge()
 
 
-def _flags(monkeypatch, *, computer_on: bool | None = None, desktop_tool: bool | None = None) -> None:
+def _flags(monkeypatch, *, computer_on: bool | None = None, desktop_tool: bool | None = None, v2: bool = True) -> None:
+    monkeypatch.setenv("COWORK_VOICE_V2_ENABLED", "true" if v2 else "false")
     if computer_on is not None:
         monkeypatch.setenv("COWORK_VOICE_ANTON_COMPUTER", "true" if computer_on else "false")
     if desktop_tool is not None:
@@ -88,6 +89,17 @@ async def test_a_voice_hand_off_asks_for_the_computer_only_when_on_and_usable(mo
     if registered:
         runtime_credential.set_computer_bridge(BRIDGE)
     assert await computer.voice_handoff_computer(SimpleNamespace(org_id=None, user_id=None)) is gets
+
+
+async def test_on_voice_v1_a_voice_hand_off_is_unchanged(monkeypatch):
+    """voice_v2_enabled off (v1 voice calls): no computer for the hand-off, whatever else holds."""
+    monkeypatch.setattr("cowork.common.settings.user_settings.get_user_settings",
+                        lambda scope=None: _user(computer_control_enabled=True))
+    runtime_credential.set_computer_bridge(BRIDGE)
+    _flags(monkeypatch, computer_on=True, v2=False)
+    assert await computer.voice_handoff_computer(SimpleNamespace(org_id=None, user_id=None)) is False
+    _flags(monkeypatch, computer_on=True, v2=True)
+    assert await computer.voice_handoff_computer(SimpleNamespace(org_id=None, user_id=None)) is True
 
 
 async def test_with_the_desktop_tool_a_voice_hand_off_needs_no_anton_computer_tool(monkeypatch):

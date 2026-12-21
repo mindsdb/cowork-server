@@ -223,7 +223,8 @@ async def voice_handoff_computer(scope: Any) -> bool:
     """Whether a voice call's hand-off to Anton (a turn with origin "voice")
     asks for the computer, as the floating widget's turns do with
     ``computer: true`` (``voice_anton_computer``, on by default until the
-    desktop tool lands). Only while the computer is usable by the local
+    desktop tool lands). Only on voice v2 (``voice_v2_enabled``): a v1 voice
+    call's hand-off is unchanged. Only while the computer is usable by the local
     checks (``unavailable_reason``): on the desktop, with the person's
     computer control on and a bridge registered. The turn's own check
     (harness._computer_config) still adds the organization's switch and ZDR.
@@ -233,7 +234,8 @@ async def voice_handoff_computer(scope: Any) -> bool:
     from cowork.db.units import run_on_unit_threads
 
     settings = get_app_settings()
-    if not settings.voice_anton_computer or not on_desktop() or get_computer_bridge() is None:
+    if not settings.voice_anton_computer or not settings.voice_v2_enabled or not on_desktop() \
+            or get_computer_bridge() is None:
         return False
     try:
         user = await run_on_unit_threads(partial(get_user_settings, scope))
