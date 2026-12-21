@@ -840,7 +840,8 @@ async def test_on_jev_free_text_is_filled_by_one_llm_call_forced_to_the_tool(inf
     answered = await _ask("Find churn")
 
     [asked] = decisions_model.seen
-    assert set(asked["questions"]) == {"__tool"}
+    # ask_anton's separate (a yes/no) is asked in the same decisions call; the request text is the fill's.
+    assert set(asked["questions"]) == {"__tool", "ask_anton__separate"}
     [fill] = inference.seen
     assert json.loads(fill.content)["tool_choice"] == {"type": "function", "function": {"name": "ask_anton"}}
     assert answered.headers["X-Operator-Route"] == "decision"
@@ -2177,3 +2178,13 @@ def test_the_call_acknowledges_in_a_word_or_two_once_and_never_narrates():
     ):
         assert rule in prompt
     assert "Let me look into that." not in prompt
+
+
+def test_ask_anton_marks_separate_work_without_changing_new():
+    """One task per call (cowork #2104): 'new' alone goes to the call's task in new desktops; separate work also
+    says separate: true, which older desktops ignore (they open a new task on 'new' as before)."""
+    tools = {t["function"]["name"]: t["function"] for t in operator.TOOLS}
+    params = tools["ask_anton"]["parameters"]
+    assert params["properties"]["separate"]["type"] == "boolean" and "separate" not in params["required"]
+    assert params["properties"]["task_id"]["description"] == "A task id from the snapshot, or 'new'."
+    assert "separate: true" in operator.OPERATOR_PROMPT and "task_id 'new'" in operator.OPERATOR_PROMPT

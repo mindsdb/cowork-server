@@ -1665,12 +1665,35 @@ class AppSettings(Settings):
             "form, method). Off (default): those routes are 404 and v1 runs as before."
         ),
     )
-    voice_v2_plan_path: Literal["v1", "v2"] = Field(
+    voice_v2_plan_path: Literal["v1", "v1+strategy", "v2"] = Field(
         default="v1",
         validation_alias=AliasChoices("COWORK_VOICE_V2_PLAN_PATH"),
         description=(
             "Which path answers v2's plan for a new goal: v1's step decision, under v2's two guards (default; "
-            "v2's planner scored below v1 on the blind P2 rows, ENG-5836 RESULTS.md blind-5), or v2's planner."
+            "v2's planner scored below v1 on the blind P2 rows, ENG-5836 RESULTS.md blind-5); v1+strategy, the same "
+            "steps with the person's reasoning model's background strategy as an optional opinion "
+            "(cowork.services.voice_strategy); or v2's planner."
+        ),
+    )
+    voice_anton_computer: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("COWORK_VOICE_ANTON_COMPUTER"),
+        description=(
+            "A voice call's hand-off to Anton (a turn sent with origin \"voice\") asks for the computer as the "
+            "floating widget's turns do (computer: true), so Anton gets the computer while the person's computer "
+            "control is on and usable (cowork.services.computer.voice_handoff_computer). A stopgap while the "
+            "desktop tool (voice_anton_desktop_tool) is off by default. Off: a voice hand-off runs as any typed turn "
+            "does."
+        ),
+    )
+    voice_anton_desktop_tool: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("COWORK_VOICE_ANTON_DESKTOP_TOOL"),
+        description=(
+            "Give a turn that asked for the computer Anton's `desktop` tool instead of anton's own `computer` "
+            "tool (one driver): look, do, tell, show and history, answered by the voice call on the desktop "
+            "app over its computer bridge (cowork.services.voice_desktop). Off (default): turns get the "
+            "`computer` tool as before and /api/v1/voice/anton/epoch is 404."
         ),
     )
 
