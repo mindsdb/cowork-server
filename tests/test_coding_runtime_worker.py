@@ -1576,3 +1576,23 @@ def test_runtime_commands_parse_across_worker_and_control_plane_versions() -> No
     base = {"id": "command-start", "run_id": "run", "epoch": 1, "kind": "start"}
     assert RuntimeCommand.model_validate(base).drop_web_search is False
     assert RuntimeCommand.model_validate({**base, "a_later_field": True}).id == "command-start"
+
+
+def test_failed_codex_turn_preserves_reason_from_terminal_event_alone(tmp_path: Path, monkeypatch) -> None:
+    from cowork.coding.engines.codex_events import map_codex_notification
+
+    def fail(self, turn_id):
+        yield map_codex_notification("turn/completed", {
+            "turn": {"id": turn_id, "status": "failed", "error": {"message": "Quota depleted"}},
+        })
+
+    monkeypatch.setattr(FakeSession, "events", fail)
+    lease, start = _remote_lease(tmp_path, "failed-terminal")
+    client = FakeRuntimeClient(lease, start)
+    registry = CodingEngineRegistry()
+    registry.register(FakeEngine())
+
+    assert CodeOnlyRuntime(tmp_path / "runtime", client, registry).run_once()
+    assert ("turn_completed", {
+        "status": "completed", "outcome": "failed", "error": "Quota depleted",
+    }) in client.events

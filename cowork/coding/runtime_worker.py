@@ -399,12 +399,14 @@ class CodeOnlyRuntime:
         command_thread.start()
         reported = "completed"
         error_text = ""
+        terminal_text = ""
         try:
             for event in session.events(turn_id):
                 # The engine ends a turn with a session event naming its status,
                 # as a local task reads it.
                 if event.type == EventType.session and event.data.get("status"):
                     reported = str(event.data["status"])
+                    terminal_text = event.text
                 elif event.type == EventType.error and event.text:
                     error_text = event.text
                 self.client.event(lease, "event", {"event": event.model_dump(mode="json")})
@@ -419,7 +421,7 @@ class CodeOnlyRuntime:
             "outcome": outcome.value,
         }
         if outcome == SessionStatus.failed:
-            completion["error"] = error_text[:4_000]
+            completion["error"] = (error_text or terminal_text)[:4_000]
         self.client.event(lease, "turn_completed", completion)
 
     def _start_turn(
