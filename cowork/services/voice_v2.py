@@ -70,6 +70,9 @@ class Decision:
     #: Turn answers (draft.12): who handles the request: act (the computer), think (the person's LLM on the screen),
     #: agent (Anton). Set for a command, goal or question only.
     tier: str = ""
+    #: Turn answers (draft.13): a compound request's parts, the computer part first, then the agent part that takes
+    #: its result ({say, tier, after?, input?}); empty otherwise.
+    parts: list[dict] = field(default_factory=list)
     group: dict = field(default_factory=dict)
     replan: dict = field(default_factory=dict)
     #: Turn and plan answers: whether what follows takes long (the planning model, a replan, consult, the bg lane, an
@@ -115,7 +118,7 @@ class Decision:
             out["slow"], out["expected_ms"] = self.slow, self.expected_ms
             if self.slow_kind:
                 out["slow_kind"] = self.slow_kind
-        for key in ("op", "route", "tier", "picked", "form", "method", "said", "group", "p", "error"):
+        for key in ("op", "route", "tier", "parts", "picked", "form", "method", "said", "group", "p", "error"):
             value = getattr(self, key)
             if value not in ("", None, [], {}):
                 out[key] = value
@@ -2115,6 +2118,11 @@ async def decide_turn(access: tool_router.Access, say: str, given: dict, *, task
     if writing is not None:
         writing.cancel()
     out.tier = tier_of(say, given, out.route, _call(got["tier"])[0] if "tier" in got else "")
+    if out.route in ("goal", "question", "command") and (parts := tier_parts(say, given)):
+        # The computer part first, then Anton's on its result: one request group with a dependency.
+        out.parts, out.tier, out.route = parts, parts[0]["tier"], "goal"
+        if out.group.get("decision") in ("new", "independent"):
+            out.group = {**out.group, "split": parts}
     one_step = (raw.get("one_step") or {}).get("noul")
     several = isinstance(one_step, (int, float)) and not isinstance(one_step, bool) and one_step < 0.5
     out.ms = int((time.monotonic() - started) * 1000)
@@ -2158,6 +2166,7 @@ _ON_SCREEN = re.compile(r"(?i)\b(?:this|these|here|on (?:my |the )?screen|in fro
 #: Asking for an answer, a summary or an explanation (not a step).
 _ASKS_ANSWER = re.compile(r"(?i)^(?:(?:hey|ok|okay|so|and|can you|could you|please|now)[ ,]+)*(?:what|which|who|why|how|"
                           r"when|where|is|are|does|do|did|should|summari[sz]e|explain|tell me|read (?:me|it|this)|"
+                          r"look (?:at|over|through)|go over|review|"
                           r"give me (?:a |the )?(?:summary|gist|tl;?dr)|translate|describe|any|anything)\b")
 #: A step on the screen.
 _ACTS = re.compile(r"(?i)^(?:(?:hey|ok|okay|so|and|can you|could you|please|now|then)[ ,]+)*(?:go to|go back|open|close|click|"
@@ -2207,6 +2216,76 @@ def tier_of(say: str, given: dict, route: str, picked: str = "") -> str:
     if tier == "agent" and _ON_SCREEN.search(_norm(say)) and route == "question":
         return "think"
     return tier
+
+
+# ── compound requests, place memory, what's on this computer ──
+
+#: "the channel I told you (about)", "that channel I mentioned", "the same channel": a place named earlier.
+_TOLD_PLACE = re.compile(r"(?i)\b(?:the|that|this|same) (?:same )?(?:channel|chat|dm|conversation|room|place|one)"
+                         r"(?: that)? (?:i|we) (?:told you|mentioned|said|named|talked about|asked about|gave you)\b"
+                         r"|\bthe same (?:channel|chat|dm|conversation|room)\b|\bthat (?:channel|chat|dm|conversation)\b")
+#: A build part after the computer part: "…, and build me a widget …", "… then plot it".
+_THEN_BUILD = re.compile(r"(?i)(?:,? and then|,? and|,? then|,? also|,? plus|[.,;]) (?:(?:please|can you|could you|also|then|"
+                         r"just|so|now) )*(?=(?:build|make|create|generate|give me|draw|design|put together|plot|chart|"
+                         r"graph|visuali[sz]e|turn (?:it|this|that) into)\b)")
+#: Words that put a request on this computer: a place in an app, a window, the screen.
+_LOCAL_PLACE = re.compile(r"(?i)\b(?:channel|dm|direct message|window|tab|folder|desktop|sidebar|on (?:my |the )?screen|"
+                          r"in front of me|this computer|my computer)\b")
+
+
+#: Wants the screen's text: what it says, the messages, a summary, the information.
+_NEEDS_TEXT = re.compile(r"(?i)\b(?:read|says?|said|messages?|summar(?:y|ize|ise)|information|info|updates?|details|"
+                         r"what(?:'s| is| was) (?:new|in|on|there)|tell me (?:what|everything|about)|text|numbers|stats|"
+                         r"report|latest|unread|thread|conversation|email|article|page)\b")
+
+
+def needs_text(text: str) -> bool:
+    """Whether a screen question wants text read (think with a read), not only a look at the picture."""
+    return bool(_NEEDS_TEXT.search(" ".join(str(text or "")[:MAX_SAY * 2].split())))
+
+
+def told_place(items: list[dict] | None, given: dict) -> str:
+    """The last place named in the call (its store events, newest first: utterances and goals): "" when none."""
+    for it in reversed(list(items or [])[-64:]):
+        if not isinstance(it, dict) or it.get("kind") not in ("utterance", "goal"):
+            continue
+        text = " ".join(str(it.get("text") or "").split())[:MAX_GOAL_CHARS]
+        if not text:
+            continue
+        name = chat_place(text, {**given, "stage": {**(given.get("stage") or {}), "app": "Slack"}})[1] \
+            if not chat_app(text, given) else chat_place(text, given)[1]
+        if name:
+            return name
+    return ""
+
+
+def names_local(text: str, given: dict, apps: list[str] | None = None) -> bool:
+    """Whether *text* is about something on this computer: a chat app or another app it has (*apps*: installed or
+    running), a place in one (a channel, a window), the screen, or a place named earlier ("the channel I told you")."""
+    words = " ".join(str(text or "")[:MAX_SAY * 2].split()).casefold()
+    if not words:
+        return False
+    if _LOCAL_PLACE.search(words) or _TOLD_PLACE.search(words) or _ON_SCREEN.search(words):
+        return True
+    names = [*CHAT_APPS, *(apps or [])]
+    return any(n and len(n) >= 3 and re.search(rf"\b{re.escape(n.casefold())}\b", words) for n in names[:400])
+
+
+def tier_parts(say: str, given: dict, apps: list[str] | None = None) -> list[dict]:
+    """A compound request as a request group's parts (split_request's shape, draft.13): the computer part first (act
+    or think: go there, read, summarize), then the agent part (a widget, a chart) that waits on it and takes its
+    result as input. [] when it isn't one."""
+    words = " ".join(str(say or "")[:MAX_SAY * 2].split())
+    for m in _THEN_BUILD.finditer(words):
+        first, rest = words[:m.start()].strip(" ,.;"), words[m.end():].strip(" ,.;")
+        if not first or not rest or not _BUILDS.search(rest) or _BUILDS.search(first):
+            continue
+        if not names_local(first, given, apps):
+            continue
+        tier = tier_rule(first, given, "goal")
+        return [{"goal": first, "tier": tier if tier in ("act", "think") else "act"},
+                {"goal": rest, "tier": "agent", "after": 0, "input": "result"}]
+    return []
 
 
 #: The route a group op means: a status is a question; joining, changing, dropping or reordering one is an amend.
@@ -2636,6 +2715,10 @@ def offline_turn(say: str, given: dict, *, task: dict | None = None, groups: dic
     if out.route == "command" and (acted := resolve_rules(say, given)) is not None:
         out.actions = acted.actions
     out.tier = tier_of(say, given, out.route)
+    if out.route in ("goal", "question", "command") and (parts := tier_parts(say, given)):
+        out.parts, out.tier, out.route = parts, parts[0]["tier"], "goal"
+        if out.group.get("decision") in ("new", "independent"):
+            out.group = {**out.group, "split": parts}
     out.ms = int((time.monotonic() - started) * 1000)
     return expect(out, "rule")
 
@@ -3633,6 +3716,8 @@ async def plan(access: tool_router.Access, goal: str, given: dict, *, timeout: f
     that hasn't started (the client reads none as done): that, and a replan the client may not follow, is an escalate
     with its reason (the replan stays beside it)."""
     given = reads_as_no_change(given)
+    if _TOLD_PLACE.search(_clean(goal)) and (name := told_place(items, given)):
+        given = {**given, "told_place": name}
     d = await _plan_turn(access, goal, given, timeout=timeout, bearer=bearer, items=items,
                          strategy=strategy if plan_path() == "v1+strategy" else None)
     started_any = any(a.get("status") in DONE_STATUSES and a.get("changed") != "nothing" for a in given.get("attempts") or [])
@@ -3790,7 +3875,8 @@ _CHAT_PLACE = re.compile(r"(?i)\b(?:go to|open|jump to|jump into|switch to|head 
                          r"navigate to) (?:the |my |#)?([a-z0-9][\w.-]*(?: [a-z0-9][\w.-]*){0,4}?)(?: channel| dm| chat)?"
                          r"(?= (?:in|on) (?:slack|teams|discord)\b|,| and | then |[.?!]|$)")
 #: "the Slack channel named daily dot", "the channel daily stats": the name after the word channel.
-_AFTER_CHANNEL = re.compile(r"(?i)\b(?:channel|chat|dm)(?: named| called| that says| which says| that's called| that is called| that reads)?"
+_AFTER_CHANNEL = re.compile(r"(?i)\b(?:channel|chat|dm)(?: named| called| that says| which says| that's called| that is called| that reads|"
+                            r" about| for)?"
                             r" #?([a-z0-9][\w.-]*(?: [a-z0-9][\w.-]*){0,4}?)(?= and | then | to | in |,|[.?!]|$)")
 #: "Daily stats. Acme Daily Stats. Go to that channel": the name said before, then "that channel".
 _THAT_PLACE = re.compile(r"(?i)^(?:(?:please|now|ok|okay) )?(?:go to|open|switch to|jump to|take me to) (?:that|this|the same) "
@@ -3926,6 +4012,9 @@ def chat_place(goal: str, given: dict) -> tuple[str, str]:
     if not app:
         return "", ""
     found = [_channel_words(next((g for g in m.groups() if g), "")) for m in _CHANNEL.finditer(words)]
+    if _TOLD_PLACE.search(words) and given.get("told_place"):
+        # "the channel I told you about": the last place named in this call (plan sets told_place from items).
+        found.append(_channel_words(str(given["told_place"])))
     sentences = [x.strip(" ,") for x in re.split(r"[.?!]", " ".join(str(goal or "")[:MAX_GOAL_CHARS].split())) if x.strip(" ,")]
     for i, sentence in enumerate(sentences):
         if _THAT_PLACE.match(sentence) and i:
@@ -3945,7 +4034,9 @@ def chat_place(goal: str, given: dict) -> tuple[str, str]:
 
 
 #: A place's name never starts with these (what follows "channel" in "the channel and summarize …").
-_NOT_A_NAME_START = frozenset({"and", "then", "to", "in", "on", "so", "for", "about", "summarize", "tell", "read", "what"})
+_NOT_A_NAME_START = frozenset({"and", "then", "to", "in", "on", "so", "for", "about", "summarize", "tell", "read", "what",
+                               "that", "this", "i", "we", "you", "same", "which", "again", "now", "please", "back", "here",
+                               "there"})
 
 
 _NOT_PLACE_ROLES = frozenset({"textfield", "textarea", "searchfield", "securetextfield", "menubar", "menubaritem",

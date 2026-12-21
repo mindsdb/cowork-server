@@ -423,6 +423,92 @@ _TOOL_PARAMS = {
 ANTON_TOOLS = frozenset({"ask_anton", "queue_for_anton"})
 
 
+#: The handover after a compound request's computer part (draft.13): Anton works on what voice read.
+HANDOVER_DATA = "Data read from the screen (use it as the input; don't open the app or go to the screen for it):"
+#: The most of the computer part's result that goes to Anton with the agent part.
+MAX_HANDOVER_CHARS = 4_000
+
+
+def _person_request(messages: list[OperatorMessage], before: int | None = None) -> str:
+    """The person's latest request: the user lines in a row that end the history (or end before *before*), joined."""
+    end = len(messages) if before is None else before
+    lines: list[str] = []
+    for m in reversed(messages[:end]):
+        if m.role != "user":
+            if lines:
+                break
+            continue
+        if (m.content or "").strip():
+            lines.insert(0, m.content.strip())
+    return " ".join(lines)[:MAX_MESSAGE_CHARS]
+
+
+def _named_app(request: str, apps: list[str]) -> str:
+    from cowork.services import voice_v2
+
+    words = request.casefold()
+    for name in [*voice_v2.CHAT_APPS, *apps]:
+        if name and len(name) >= 3 and re.search(rf"\b{re.escape(name.casefold())}\b", words):
+            return name
+    return ""
+
+
+def enforce_tiers(answer: dict[str, Any], messages: list[OperatorMessage], apps: list[str]) -> dict[str, Any]:
+    """A desktop v2 round's calls through the turn's tier (ENG-5836 draft.13): ask_anton, queue_for_anton or
+    look_at_screen for a request about something on this computer (an app it has, a place in one, the screen, a place
+    named earlier) becomes operate_computer, whose turn picks act or think (a read, never "can't read messages"); a
+    compound request's computer part goes first, Anton's part after it on what was read (handover). A visual question
+    keeps look_at_screen, and work for Anton that names nothing here keeps ask_anton."""
+    from cowork.services import voice_v2
+
+    calls = answer.get("tool_calls") or []
+    if not any(c["name"] in ANTON_TOOLS | {LOOK_AT_SCREEN} for c in calls):
+        return answer
+    request = _person_request(messages)
+    if not request or not voice_v2.names_local(request, {}, apps):
+        return answer
+    goal = ""
+    if parts := voice_v2.tier_parts(request, {}, apps):
+        goal = parts[0]["goal"]
+    elif any(c["name"] == LOOK_AT_SCREEN for c in calls) and not voice_v2.needs_text(request):
+        return answer  # a visual question: the picture answers it
+    elif voice_v2.tier_of(request, {}, "goal") in ("act", "think") or any(c["name"] == LOOK_AT_SCREEN for c in calls):
+        goal = request
+    if not goal:
+        return answer
+    app = _named_app(goal, apps) or _named_app(request, apps) or next(
+        (str((c.get("arguments") or {}).get("app") or "") for c in calls if c["name"] == LOOK_AT_SCREEN), "")
+    call = {"id": "srv-0", "name": OPERATE_COMPUTER, "arguments": {"goal": goal[:voice_tools.MAX_OBJECTIVE_CHARS],
+                                                                     **({"app": app} if app else {})}}
+    return {"content": "", "tool_calls": [call]}
+
+
+def handover(messages: list[OperatorMessage], apps: list[str]) -> dict[str, Any] | None:
+    """The round after a compound request's computer part came back: ask_anton with the agent part and what was read,
+    no model. None otherwise."""
+    from cowork.services import voice_v2
+
+    if len(messages) < 3 or messages[-1].role != "tool":
+        return None
+    result, call_id = (messages[-1].content or "").strip(), messages[-1].tool_call_id
+    at = next((i for i in range(len(messages) - 2, -1, -1) if messages[i].role == "assistant" and any(
+        c.id == call_id and c.function.name == OPERATE_COMPUTER for c in messages[i].tool_calls or [])), None)
+    if at is None or not result:
+        return None
+    if any(c.function.name in ANTON_TOOLS for m in messages[at:] for c in m.tool_calls or []):
+        return None
+    try:
+        goal = str(json.loads(next(c.function.arguments for c in messages[at].tool_calls or [] if c.id == call_id)).get("goal") or "")
+    except (ValueError, StopIteration, AttributeError):
+        return None
+    parts = voice_v2.tier_parts(_person_request(messages, at), {}, apps)
+    if not parts or " ".join(goal.split()) != " ".join(parts[0]["goal"].split())[:voice_tools.MAX_OBJECTIVE_CHARS]:
+        return None
+    request = f"{parts[1]['goal']}\n\n{HANDOVER_DATA}\n{result[:MAX_HANDOVER_CHARS]}"
+    return {"content": "", "tool_calls": [{"id": "srv-1", "name": "ask_anton", "arguments": {
+        "request": request, "task_id": "new", "separate": True}}]}
+
+
 def hidden_for(tier: str | None) -> frozenset[str]:
     """The tools a turn's tier takes away: Anton's on act and think; none on agent or without a tier (the web)."""
     return ANTON_TOOLS if tier in ("act", "think") else frozenset()
@@ -1434,6 +1520,7 @@ async def run_round(
     installed_apps: list[str] | None = None,
     client_caps: list[str] | None = None,
     tier: str | None = None,
+    tiers: bool = False,
 ) -> OperatorRound:
     """One operator round. First the caller's decisions model (*decisions*)
     picks among the round's own tools (``decide``): a call that clears its
@@ -1509,6 +1596,11 @@ async def run_round(
         )
         return done
 
+    # Desktop v2 (draft.13, *tiers*): a compound request's agent part goes to Anton once its computer part is back.
+    enforce = tiers and OPERATE_COMPUTER in offered
+    if enforce and (handed := handover(messages, installed)):
+        return finish("ok", handed, DECISION_ROUTE)
+
     frame = (messages[-1].image if messages else None) or (screen.frame if screen is not None else None)
     if screen is not None and frame and (look_id := voice_screen.is_look_result(messages)):
         # The picture goes to the person's own vision model (their agent
@@ -1547,6 +1639,8 @@ async def run_round(
                 # widget's.
                 answer = _turn({"content": "", "tool_calls": decided.tool_calls}, offered, widgets)
                 answer = said_inputs(answer, messages)
+                if enforce:
+                    answer = enforce_tiers(answer, messages, installed)
                 if app_task is not None and any(c["name"] in _APP_TOOLS for c in answer["tool_calls"]):
                     app = await app_task
                     answer = _with_app(answer, app, installed, opening=True)
@@ -1595,6 +1689,8 @@ async def run_round(
         )
         message = await _ask(bearer, body)
         answer = _with_app(_turn(message, offered, widgets), app, installed)
+        if enforce:
+            answer = enforce_tiers(answer, messages, installed)
         if repeats_itself(answer["content"], messages):
             repeated = True
             answer = {**answer, "content": ""}

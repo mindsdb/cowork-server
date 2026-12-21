@@ -309,6 +309,8 @@ async def voice_operate(
             installed_apps=voice_apps.clean_installed(body.installed_apps),
             client_caps=body.client_caps,
             **({"tier": tier} if (tier := voice_tier(body.tier)) else {}),
+            # Desktop v2 (draft.13): Anton and look calls for things on this computer go through the tiers first.
+            **({"tiers": True} if voice_tier("act") else {}),
         )
     except voice_operator.OperatorError as exc:
         raise HTTPException(

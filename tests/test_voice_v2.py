@@ -1924,3 +1924,94 @@ def test_the_operate_tier_counts_only_on_the_desktop_with_v2_on(monkeypatch):
     assert voice_ep.voice_tier("think") is None
     monkeypatch.setattr(voice_ep, "get_app_settings", lambda: SimpleNamespace(voice_v2_enabled=True))
     assert voice_ep.voice_tier("think") == "think" and voice_ep.voice_tier(None) is None
+
+
+# ── the owner's 22:01 calls (draft.13): compound requests, tiers enforced in operate, place memory ──
+
+FOLLOWUP_ROWS = [json.loads(line) for line in (V2 / "tier_followups.jsonl").read_text().splitlines() if line.strip()]
+
+
+def _op_messages(say: str):
+    from cowork.services import voice_operator as vo
+
+    return [vo.OperatorMessage(role="user", content=say)]
+
+
+@pytest.mark.parametrize("row", FOLLOWUP_ROWS, ids=lambda r: r["id"])
+def test_the_22_01_followup_rows(row):
+    from cowork.services import voice_operator as vo
+
+    if row["kind"] == "split":
+        assert [p["tier"] for p in voice_v2.tier_parts(row["say"], {})] == row["want"]
+    elif row["kind"] == "operate":
+        answer = {"content": "", "tool_calls": [{"id": "c1", "name": row["calls"], "arguments": {}}]}
+        [call] = vo.enforce_tiers(answer, _op_messages(row["say"]), row["apps"])["tool_calls"]
+        assert call["name"] == row["want"]
+        if row["want"] == "operate_computer":
+            assert call["id"].startswith("srv-") and row.get("goal_has", "") in call["arguments"]["goal"]
+    elif row["kind"] == "handover":
+        messages = _op_messages(row["say"])
+        [call] = vo.enforce_tiers({"content": "", "tool_calls": [{"id": "c1", "name": "ask_anton", "arguments": {}}]},
+                                  messages, row["apps"])["tool_calls"]
+        messages += [vo.OperatorMessage(role="assistant", tool_calls=[{"id": call["id"], "function": {
+                         "name": call["name"], "arguments": json.dumps(call["arguments"])}}]),
+                     vo.OperatorMessage(role="tool", tool_call_id=call["id"], content=row["result"])]
+        [handed] = vo.handover(messages, row["apps"])["tool_calls"]
+        assert handed["name"] == row["want"] and row["result"] in handed["arguments"]["request"]
+        assert vo.HANDOVER_DATA in handed["arguments"]["request"] and "widget" in handed["arguments"]["request"]
+        assert vo.handover(messages + [vo.OperatorMessage(role="assistant", tool_calls=[{"id": "srv-1", "function": {
+            "name": "ask_anton", "arguments": "{}"}}])], row["apps"]) is None  # once
+    else:
+        items = [{"kind": "utterance", "text": t} for t in row["items"]] + [{"kind": "utterance", "text": row["say"]}]
+        assert voice_v2.told_place(items, {}) == row["want"]
+
+
+async def test_a_told_place_is_pressed_by_rule(monkeypatch, no_model):
+    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
+    rows = [{"n": 1, "role": "row", "label": "general"}, {"n": 3, "role": "row", "label": "acme_stats"}]
+    given = {"stage": {"app": "Slack", "window": "general - Acme - Slack", "table_id": "t", "elements": rows}}
+    items = [{"kind": "utterance", "text": "go to Slack, there is a channel about acme stats, and tell me what's new"},
+             {"kind": "goal", "text": "Go to the channel that I told you about"}]
+    d = await voice_v2.plan(ACCESS, "Go to the channel that I told you about", given, bearer="b", items=items)
+    assert d.first["kind"] == "element.press" and d.first["target"]["element_id"] == 3
+
+
+async def test_a_compound_turn_is_a_group_computer_part_first(jev):
+    jev.answers = {"intent____tool": _choice("goal")}
+    say = FOLLOWUP_ROWS[0]["say"]
+    d = await voice_v2.decide_turn(ACCESS, say, FORM)
+    assert [p["tier"] for p in d.parts] == ["act", "agent"] and d.tier == "act" and d.route == "goal"
+    assert d.parts[1]["after"] == 0 and d.parts[1]["input"] == "result" and d.as_response()["parts"] == d.parts
+    d = await voice_v2.decide_turn(ACCESS, say, FORM, groups={"active": None, "backlog": []})
+    assert d.group.get("split") == d.parts
+    assert voice_v2.offline_turn(say, FORM).parts == d.parts
+
+
+async def test_operate_enforces_tiers_only_on_the_desktop_with_v2_on(monkeypatch):
+    from cowork.services import voice_operator as vo
+
+    answer = {"content": "", "tool_calls": [{"id": "c1", "name": "ask_anton", "arguments": {"request": "x", "task_id": "new"}}]}
+    seen = {}
+
+    async def ask(bearer, body):
+        seen["body"] = body
+        return {"content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {
+            "name": "ask_anton", "arguments": json.dumps(answer["tool_calls"][0]["arguments"])}}]}
+
+    monkeypatch.setattr(vo, "_ask", ask)
+    msgs = _op_messages("summarize the thread on my screen")
+    caps = ["open_app", "look_at_screen", "operate_computer"]
+    web = await vo.run_round("b", msgs, "", capabilities=caps)
+    assert [c["name"] for c in web.answer["tool_calls"]] == ["ask_anton"]  # no tiers: as before
+    desk = await vo.run_round("b", msgs, "", capabilities=caps, tiers=True)
+    assert [c["name"] for c in desk.answer["tool_calls"]] == ["operate_computer"]
+
+
+def test_the_new_parsers_are_linear():
+    started = time.perf_counter()
+    for text in ["and " * 2000, "channel " * 2000, ", and make" * 500, "that channel I told you " * 300, " " * 10_000]:
+        voice_v2.tier_parts(text, {})
+        voice_v2.names_local(text, {}, ["Slack"])
+        voice_v2.needs_text(text)
+        voice_v2.told_place([{"kind": "utterance", "text": text}], {})
+    assert time.perf_counter() - started < 0.2
