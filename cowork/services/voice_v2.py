@@ -1,0 +1,1683 @@
+"""Voice computer control v2, the server's decisions (ENG-5836), behind
+``voice_v2_enabled``: v1 stays the default.
+
+Each job answers in the shared action catalog
+(``evals/voice_agent/datasets/v2/action_catalog.schema.json``) over the
+compact state the client sends: the front window's elements (``stage``),
+the windows on every desktop, the running apps, the attention snapshot,
+anchors and the named inputs. Fixed phrases never reach a model (``grammar``);
+everything else is one decisions call through the tool router
+(``tool_router.route``, the person's decisions model), with small tools built
+from the state, and deterministic guards after it:
+
+- ``resolve``: words -> one action, or ask / cannot.
+- ``plan``: a goal -> the next 1-5 actions with their lane and ``after``,
+  expanding the known flows (a form from named inputs, read then fill, a
+  channel through the quick switcher, a tab then read, copy then paste);
+  two misses in a row escalate to the person's reasoning model (consult).
+- ``queue_op``: an amendment mid-plan -> append / replace / interrupt /
+  clear / kill, or none (a question).
+- ``route``: a partial transcript -> command / goal / amend / question /
+  teach / small_talk / stop. Stop in nine languages is a word match.
+- ``retrieve``: history events or anchors ranked for a request: a lexical
+  filter, then one decisions call that rates each candidate.
+- ``output_form``: spoken / feed_card / widget, from the answer's shape.
+- ``bg_method``: how background work runs: connector / own_window /
+  ax_background / ask / foreground.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import time
+import unicodedata
+from dataclasses import dataclass, field
+from typing import Any
+
+from cowork.common.settings.app_settings import get_app_settings
+from cowork.handlers import jev_route
+from cowork.services import tool_router, voice_tools
+
+TIMEOUT_S = 6.0
+MAX_ELEMENTS = 40
+MAX_PLAN = 12
+#: Below this p the resolver asks instead of acting.
+ACT_P = 0.25
+#: Two candidates this close are the same pick: ask which.
+TIE = 0.12
+
+Action = dict[str, Any]
+
+
+@dataclass
+class Decision:
+    """A job's answer: catalog actions (or ask / cannot / escalate), its p,
+    how it was decided (grammar, model, rule) and the time."""
+
+    actions: list[Action] = field(default_factory=list)
+    op: str = ""
+    route: str = ""
+    picked: list[str] = field(default_factory=list)
+    form: str = ""
+    method: str = ""
+    said: str = ""
+    p: float | None = None
+    by: str = ""
+    model: str = ""
+    ms: int = 0
+    error: str = ""
+
+    @property
+    def first(self) -> Action | None:
+        return self.actions[0] if self.actions else None
+
+    def as_response(self) -> dict:
+        """The wire shape: ``actions`` (catalog actions), or instead one of
+        ``ask`` / ``cannot`` (the catalog's resolution shapes) or
+        ``escalate`` (consult the person's reasoning model)."""
+        out: dict[str, Any] = {"by": self.by, "ms": self.ms}
+        first = self.first
+        if first is not None and first["kind"] in ("ask", "cannot"):
+            out[first["kind"]] = first
+        elif first is not None and first["kind"] == "escalate":
+            out["escalate"] = {"reason": "two misses in a row"}
+        elif self.actions:
+            out["actions"] = self.actions
+        for key in ("op", "route", "picked", "form", "method", "said", "p", "error"):
+            value = getattr(self, key)
+            if value not in ("", None, []):
+                out[key] = value
+        return out
+
+
+def _act(kind: str, target: dict | None = None, **args: Any) -> Action:
+    out: Action = {"kind": kind}
+    if args:
+        out["args"] = args
+    if target:
+        out["target"] = target
+    return out
+
+
+GENERIC_CANNOT = "That isn't something I can do here."
+
+
+def ask(question: str) -> Action:
+    return _act("ask", question=question[:200])
+
+
+def cannot(reason: str) -> Action:
+    return _act("cannot", reason=reason[:200])
+
+
+# ── words ────────────────────────────────────────────────────────────────
+
+def _norm(text: str) -> str:
+    text = unicodedata.normalize("NFKC", text or "").casefold()
+    return re.sub(r"[^\w\s']", " ", text).strip()
+
+
+NUMBERS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "first": 1, "second": 2, "third": 3,
+           "fourth": 4, "1st": 1, "2nd": 2, "3rd": 3}
+_POLITE = r"(?:please |could you |can you |hey |ok |okay |now |just )*"
+_TAIL = r"(?: please| now| for me| thanks| thank you)*"
+_THIS = r"(?: (?:this|it|that|the) ?(?:window|app|one|page)?)?"
+
+#: Fixed phrases: (pattern, builder). Matched on the whole normalized utterance.
+GRAMMAR: list[tuple[str, Any]] = [
+    (rf"minimi[sz]e{_THIS}", lambda m, g: _act("window.minimize")),
+    (r"(?:minimi[sz]e|get rid of) (?:the |my )?([\w ]+?)(?: window)?", lambda m, g: _minimize_named(m.group(1), g)),
+    (r"hide (?:the |my )?([\w ]+?)(?: app)?", lambda m, g: _hide_named(m.group(1), g)),
+    (rf"(?:maximi[sz]e|zoom){_THIS}|make{_THIS} (?:bigger|big)", lambda m, g: _act("window.maximize")),
+    (rf"(?:full ?screen|go full ?screen|make{_THIS} full ?screen)", lambda m, g: _act("window.fullscreen")),
+    (r"scroll (up|down|left|right)(?: a bit| more| some)?(?: here)?", lambda m, g: _act("pointer.scroll", direction=m.group(1))),
+    (r"page (up|down)", lambda m, g: _act("pointer.scroll", direction=m.group(1))),
+    (r"(?:open |make )?(?:a |another )?(?:new|fresh|blank|empty) tab", lambda m, g: _act("tab.new")),
+    (r"close (?:this |the )?tab", lambda m, g: _act("tab.close")),
+    (r"reopen (?:the )?(?:last )?(?:closed )?tab(?: i closed)?|reopen the tab i closed", lambda m, g: _act("tab.reopen")),
+    (r"next tab", lambda m, g: _act("key.shortcut", name="next_tab")),
+    (r"previous tab|last tab", lambda m, g: _act("key.shortcut", name="previous_tab")),
+    (r"go back(?: a page| one page| to the last page)?|back a page", lambda m, g: _act("tab.back")),
+    (r"go forward", lambda m, g: _act("tab.forward")),
+    (r"(?:reload|refresh)(?: (?:the|this) page)?", lambda m, g: _act("key.shortcut", name="reload")),
+    (r"undo(?: that)?", lambda m, g: _act("key.shortcut", name="undo")),
+    (r"redo(?: that)?", lambda m, g: _act("key.shortcut", name="redo")),
+    (r"select all", lambda m, g: _act("key.shortcut", name="select_all")),
+    (r"copy(?: (?:this|that|it))?", lambda m, g: _act("clip.copy")),
+    (r"cut(?: (?:this|that|it))?", lambda m, g: _act("key.shortcut", name="cut")),
+    (r"paste(?: (?:this|that|it))?(?: here)?", lambda m, g: _act("clip.paste")),
+    (r"find(?: on (?:the |this )?page)?", lambda m, g: _act("key.shortcut", name="find")),
+    (r"(?:press )?(?:enter|return)", lambda m, g: _act("key.press", combo="return")),
+    (r"(?:press )?escape|esc", lambda m, g: _act("key.press", combo="escape")),
+    (r"(?:go to |switch to |show me )?(?:my )?desktop (\w+)|(?:go to |switch to |show me )?(?:my )?(\w+) desktop",
+     lambda m, g: _desktop(m.group(1) or m.group(2), g)),
+    (r"(?:next|other) window|cycle windows", lambda m, g: _act("window.cycle")),
+    (r"tile{_THIS} (left|right)|snap{_THIS} (left|right)".replace("{_THIS}", _THIS),
+     lambda m, g: _act("window.tile", side=m.group(1) or m.group(2))),
+    (rf"hide{_THIS}", lambda m, g: _act("app.hide", name=(g.get("stage") or {}).get("app", ""))),
+    (r"move (?:this|the|my) window to (?:desktop|space) (\w+)", lambda m, g: _move_to_desktop(m.group(1))),
+]
+
+
+def _minimize_named(name: str, given: dict) -> Action | None:
+    """"minimize Chrome": the front window when it is that app's; another
+    app's one window by its id; None otherwise (the model reads it)."""
+    stage = given.get("stage") or {}
+    if name in ("this", "it", "that", "window", "this window"):
+        return _act("window.minimize")
+    apps = _app_named(name, list(given.get("apps") or []))
+    if len(apps) != 1:
+        return None
+    if apps[0] == stage.get("app"):
+        return _act("window.minimize")
+    mine = [w for w in given.get("windows") or [] if w["app"] == apps[0] and not w.get("minimized")]
+    return _act("window.minimize", {"window_id": mine[0]["id"]}) if len(mine) == 1 else None
+
+
+def _hide_named(name: str, given: dict) -> Action | None:
+    apps = _app_named(name, list(given.get("apps") or []))
+    return _act("app.hide", name=apps[0]) if len(apps) == 1 else None
+
+
+def _move_to_desktop(word: str) -> Action | None:
+    n = NUMBERS.get(word) or (int(word) if word.isdigit() else None)
+    return _act("desktop.move_window", n=n) if n else None
+_COMPILED = [(re.compile(rf"^{_POLITE}(?:{p}){_TAIL}$"), b) for p, b in GRAMMAR]
+
+
+def _desktop(word: str | None, given: dict) -> Action | None:
+    n = NUMBERS.get(word or "") or (int(word) if (word or "").isdigit() else None)
+    if not n:
+        return None
+    spaces = {w.get("desktop") for w in given.get("windows") or [] if w.get("desktop")}
+    if spaces and n > max(spaces):
+        return cannot(f"There is no desktop {n}.")
+    return _act("desktop.switch", n=n)
+
+
+def grammar(say: str, given: dict) -> Action | None:
+    """The fixed phrase's action, or None: no model, microseconds."""
+    words = _norm(say)
+    for pattern, build in _COMPILED:
+        if (m := pattern.match(words)):
+            return build(m, given)
+    return None
+
+
+# ── names in the words: apps, windows, inputs, what they point at ───────
+
+_NAV = re.compile(r"^(?:please |now |ok |okay |can you |could you )*(?:open|switch(?: back)? to|go(?: back)? to|back to|bring up|"
+                  r"bring back|bring|pull up|flip(?: back)? to|jump(?: back)? to|head(?: back)? to|show(?: me)?|focus(?: on)?|"
+                  r"take me(?: back)? to|get me(?: back)? to|return to)\b\s*(?:the |my )?(.+?)"
+                  r"(?: back up| back| up| again| window| app| page| for me| please)*$")
+#: Words a person says for what a window title says.
+TITLE_WORDS = {"email": "mail", "emails": "mail", "inbox": "mail", "mailbox": "mail", "signup": "sign up",
+               "sign-up": "sign up", "registration": "sign up"}
+_UI_NOUNS = re.compile(r"\b(tab|channel|link|button|field|menu|box|checkbox|row|dm|message|page|desktop)\b")
+BROWSERS = ("Google Chrome", "Safari", "Firefox", "Arc", "Microsoft Edge")
+_GENERIC = {"example", "labs", "team", "the", "window", "app", "zsh", "txt"}
+_DEICTIC = re.compile(r"^(?:(?:click|press|open|tap|pick|choose|select) )?(?:on )?(?:this|that|this one|that one|it|here)$")
+VALUE_WORDS = {"name", "email", "phone", "address", "company", "number", "password", "city", "zip"}
+
+
+def _app_named(words: str, apps: list[str]) -> list[str]:
+    out = []
+    for a in apps:
+        names = {a.casefold(), a.casefold().replace("google ", "")}
+        if a in BROWSERS:
+            names |= {"browser", "my browser", "the browser"}
+        if any(re.search(rf"\b{re.escape(n)}\b", words) for n in names):
+            out.append(a)
+    return out
+
+
+def _window_named(words: str, given: dict) -> list[dict]:
+    out = []
+    for w in _other_windows(given):
+        title = re.findall(r"[a-z][a-z0-9]*", w["title"].casefold())
+        tokens = {t for t in title if len(t) >= 4 and t not in _GENERIC}
+        tokens |= {t.split("-")[0] for t in tokens if "-" in t}
+        tokens |= {a + b for a, b in zip(title, title[1:])}  # "sign up" is "signup"
+        said = set(re.findall(r"[a-z0-9]+", words))
+        said |= {TITLE_WORDS[x] for x in said if x in TITLE_WORDS and " " not in TITLE_WORDS[x]}
+        said |= {TITLE_WORDS[x].replace(" ", "") for x in said if x in TITLE_WORDS}
+        if tokens & said:
+            out.append(w)
+    return out
+
+
+def named(say: str, given: dict) -> Action | None:
+    """What the words name outright, with no model: a window by its title,
+    an app by its name ("my browser" is the browser; "the terminal where
+    we were working" the most recent one), a pointed-at control for "this",
+    one named input into the one field it fits; or a question when an input
+    is ambiguous. None when the words need the model."""
+    words = _norm(say)
+    stage = given.get("stage") or {}
+    att = given.get("attention") or {}
+    inputs = list(given.get("inputs") or [])
+    # An input the words name that several inputs share ("my email" with a personal and a work one).
+    for v in VALUE_WORDS & set(words.split()):
+        matching = [i for i in inputs if v in i.split("_")]
+        qualifier = any(q in words for i in matching for q in i.split("_") if q != v)
+        if len(matching) > 1 and not qualifier:
+            return ask(f"Which {v}: " + " or ".join(i.replace("_", " ") for i in matching) + "?")
+        if not matching and re.search(rf"\b(?:my|the) {v}\b", words) and inputs:
+            return cannot(f"I don't have your {v}.")
+    # "this" / "that one" with the pointer on a control.
+    pointer = att.get("pointer") or {}
+    if _DEICTIC.match(words):
+        if pointer.get("element_id"):
+            return _act("element.press", {"element_id": pointer["element_id"], "table_id": stage.get("table_id", "")})
+        if not pointer and not att.get("selection"):
+            return ask("What should I click? Point at it, or say its name.")
+    # "this" on a popup with an option ("make this one Mexico"), or on a tab ("shut that tab").
+    if pointer and re.search(r"\b(this|that|it)\b", words):
+        pe = _element(given, f"e{pointer['element_id']}") if pointer.get("element_id") else None
+        if pe is not None and str(pe.get("role", "")).lower() in SELECT_ROLES and (option := option_from(say)):
+            return _act("element.select", _target(given, pe), option=option)
+        if str(pointer.get("role", "")).lower() == "tab" and pointer.get("label"):
+            if re.search(r"\b(close|shut|kill|get rid of)\b", words):
+                return _act("tab.close", title=pointer["label"])
+            if re.search(r"\b(open|switch|go|show)\b", words):
+                return _act("tab.switch", title=pointer["label"])
+    # "change my display name to Sam": that field set to those words, as said.
+    if (cm := re.match(r"^(?:please )?(?:change|set|make|update|rename) (?:my |the )?(.+?) to (.+)$", say.strip().rstrip("."), re.I)):
+        label = _norm(cm.group(1))
+        fields = [e for e in _elements(given, TEXT_ROLES) if e.get("enabled") is not False
+                  and (label in _norm(e.get("label", "")) or _norm(e.get("label", "")) in label)]
+        value = re.split(r"(?i),? (?:and|then) ", cm.group(2))[0].strip()
+        if len(fields) == 1 and value:
+            return _act("element.set", _target(given, fields[0]), text=value)
+    # "the desktop with Slack": the desktop that app's window is on.
+    if (dm := re.search(r"\bdesktop (?:with|where) (?:the |my )?(.+)$", words)):
+        hits = [w for w in given.get("windows") or [] if _app_named(dm.group(1), [w["app"]]) or _window_named(dm.group(1), {"windows": [w]})]
+        desks = {w.get("desktop") for w in hits if w.get("desktop")}
+        if len(desks) == 1:
+            return _act("desktop.switch", n=desks.pop())
+    # A named input "here" / "this one": the pointed-at or focused field.
+    here = att.get("focused") or (pointer if pointer.get("role") in (None, *TEXT_ROLES) else None)
+    if here and here.get("element_id") and re.search(r"\b(here|this one|this field|in this)\b", words):
+        said = [i for i in inputs if any(part in words.split() for part in i.split("_"))]
+        if len(said) == 1:
+            return _act("element.set", {"element_id": here["element_id"], "table_id": stage.get("table_id", "")}, input=said[0])
+    # One named input into the one field it fits ("fill in the email", "type my company in Company").
+    if re.search(r"\b(fill|type|put|enter|write)\b", words):
+        said = [i for i in inputs if any(part in words.split() for part in i.split("_"))]
+        if len(said) == 1:
+            fields = [e for e in _elements(given, TEXT_ROLES) if e.get("enabled") is not False
+                      and _match_field(e.get("label", ""), said)]
+            if len(fields) == 1:
+                return _act("element.set", _target(given, fields[0]), input=said[0])
+    # "the Pricing tab": the tab whose title has that word.
+    if (tm := re.search(r"\b(?:the |my )?([\w' ]{2,40}?) tab\b", words)) and stage.get("tabs"):
+        want = tm.group(1).split()[-1]
+        tabs = [t for t in stage["tabs"] if re.search(rf"\b{re.escape(want)}\b", t["title"].casefold())]
+        if len(tabs) == 1:
+            return _act("tab.switch", title=tabs[0]["title"])
+    m = _NAV.match(words)
+    what = m.group(1) if m else (words[4:] if re.match(r"^(?:the|my) \w+ (?:where|we|i)\b", words) else "")
+    if not what or _UI_NOUNS.search(what):
+        return None
+    windows = _window_named(what, given)
+    apps = _app_named(what, list(given.get("apps") or []))
+    if len(windows) == 1 and (not apps or windows[0]["app"] in apps):
+        w = windows[0]
+        return _act("window.restore" if w.get("minimized") else "window.focus", {"window_id": w["id"]})
+    if len(apps) == 1:
+        app = apps[0]
+        mine = [w for w in given.get("windows") or [] if w["app"] == app]
+        recent = [w for f in given.get("focus_history") or [] for w in mine if w["title"] in f]
+        if recent and re.search(r"\b(where|we were|last|before|earlier)\b", words):
+            return _act("window.focus", {"window_id": recent[0]["id"]})
+        if app == stage.get("app"):
+            return None
+        return _act("app.front", name=app)
+    known = [a for a in (given.get("installed") or COMMON_APPS) if re.search(rf"\b{re.escape(a.casefold())}\b", what)]
+    if len(known) == 1 and known[0] not in (given.get("apps") or []):
+        return _act("app.open", name=known[0])
+    if words.endswith(" app") and not known:
+        return cannot(f"I can't find an app called {what.removesuffix(' app').strip().title()}.")
+    return None
+
+
+def named_setting(say: str, given: dict) -> Action | None:
+    """A popup or checkbox the words name: "set the country to Canada",
+    "subscribe me", "untick subscribe"."""
+    words = _norm(say)
+    said = set(words.split())
+    for e in _elements(given, SELECT_ROLES):
+        label = _norm(e.get("label", ""))
+        if label and re.search(rf"\b{re.escape(label)}\b", words) and (option := option_from(say)):
+            return _act("element.select", _target(given, e), option=option)
+    for e in _elements(given, TOGGLE_ROLES):
+        stems = {w[:6] for w in _norm(e.get("label", "")).split() if len(w) >= 5}
+        if stems and any(w[:6] in stems for w in said if len(w) >= 5):
+            off = bool(re.search(r"\b(untick|uncheck|unsubscribe|turn off|don't|do not)\b", words))
+            on = str(e.get("value") or "off").lower() in ("on", "1", "true", "checked")
+            if off != (not on):
+                return _act("element.toggle", _target(given, e), on=not off)
+    return None
+
+
+_PRESS_VERBS = re.compile(r"^(?:please |go ahead and |can you |just )?(?:click|press|tap|hit|push|open|go to|select|choose|check|tick|"
+                          r"untick|uncheck|show|save|submit|send)\b")
+
+
+def named_element(say: str, given: dict) -> Action | None:
+    """A control the words name by its label, when exactly one has it:
+    "open the design channel", "click Submit", "check subscribe to updates"."""
+    words = _norm(say)
+    said_words = set(words.split())
+    whole = [e for e in _elements(given, exclude=MENU_ROLES | TEXT_ROLES)
+             if len(ws := _norm(e.get("label", "")).split()) >= 2 and set(ws) <= said_words]
+    if not _PRESS_VERBS.match(words):
+        # "sign me out": every word of one control's label, any order.
+        if len(whole) == 1 and str(whole[0].get("role", "")).lower() not in TOGGLE_ROLES | SELECT_ROLES:
+            return _act("element.press", _target(given, whole[0]))
+        return None
+    pointer = (given.get("attention") or {}).get("pointer") or {}
+    if re.search(r"\b(this|that|here)\b", words):
+        # "open this channel": what they point at, not a label with "channel" in it.
+        if pointer.get("element_id"):
+            return _act("element.press", {"element_id": pointer["element_id"],
+                                          "table_id": (given.get("stage") or {}).get("table_id", "")})
+        return None
+    hits = []
+    for e in _elements(given, exclude=MENU_ROLES | TEXT_ROLES):
+        label = _norm(str(e.get("label") or ""))
+        if len(label) >= 3 and re.search(rf"\b{re.escape(label)}\b", words):
+            hits.append(e)
+    if not hits:
+        # One control whose label has a distinctive word the request says ("my DM with Jordan").
+        said = set(words.split())
+        hits = [e for e in _elements(given, exclude=MENU_ROLES | TEXT_ROLES)
+                if {w for w in _norm(str(e.get("label") or "")).split() if len(w) >= 4} & said]
+    longest = max((len(_norm(e.get("label", ""))) for e in hits), default=0)
+    hits = [e for e in hits if len(_norm(e.get("label", ""))) == longest]
+    if len(hits) > 1 and len({_norm(e.get("label", "")) for e in hits}) == 1:
+        # One label in several sections: the section the words name, else ask which.
+        placed = [e for e in hits if e.get("path") and _stems(str(e["path"])) & _stems(say)]
+        if len(placed) == 1:
+            hits = placed
+        else:
+            return ask(f"Which {hits[0].get('label')}: " + " or ".join(str(e.get("path") or "?") for e in hits) + "?")
+    if len(hits) != 1:
+        return None
+    e = hits[0]
+    role = str(e.get("role") or "").lower()
+    if role in TOGGLE_ROLES:
+        return _act("element.toggle", _target(given, e), on=not re.search(r"\b(untick|uncheck)\b", words))
+    if role in SELECT_ROLES:
+        option = option_from(say)
+        return _act("element.select", _target(given, e), option=option) if option else None
+    return _act("element.press", _target(given, e))
+
+
+# ── the state as small tools ─────────────────────────────────────────────
+
+#: Apps most computers have, for open_app when the client lists no installed apps.
+COMMON_APPS = ["Calendar", "Mail", "Notes", "Safari", "Music", "Messages", "Maps", "Photos", "Preview", "System Settings",
+               "TextEdit", "Terminal", "Finder", "Google Chrome", "Slack", "Zoom"]
+TEXT_ROLES = {"textfield", "textarea", "searchfield", "combobox", "securetextfield"}
+TOGGLE_ROLES = {"checkbox", "switch", "radio"}
+SELECT_ROLES = {"popup", "popupbutton", "menubutton", "combobox"}
+MENU_ROLES = {"menubaritem"}
+DESTRUCTIVE = re.compile(r"\b(delete|remove|erase|destroy|close account|deactivate)\b", re.I)
+
+
+def element_line(e: dict) -> str:
+    line = f"{e.get('role', 'control')} '{e.get('label', '')}'"
+    if e.get("value"):
+        line += f" ({str(e['value'])[:60]})"
+    if e.get("path"):
+        line += f" in {e['path']}"
+    if e.get("enabled") is False:
+        line += ", disabled"
+    return line
+
+
+def _elements(given: dict, roles: set[str] | None = None, *, exclude: set[str] | None = None) -> list[dict]:
+    out = []
+    for e in (given.get("stage") or {}).get("elements") or []:
+        role = str(e.get("role") or "").lower()
+        if roles is not None and role not in roles:
+            continue
+        if exclude and role in exclude:
+            continue
+        out.append(e)
+    return out[:MAX_ELEMENTS]
+
+
+def _enum(options: list[tuple[str, str]], about: str) -> dict:
+    return {"type": "string", "description": about, "oneOf": [{"const": k, "description": v} for k, v in options]}
+
+
+def _tool(name: str, about: str, props: dict | None = None, required: list[str] | None = None) -> dict:
+    return {"type": "function", "function": {"name": name, "description": about, "parameters": {
+        "type": "object", "properties": props or {}, "required": required or list((props or {}).keys())}}}
+
+
+def _other_windows(given: dict) -> list[dict]:
+    front = (given.get("stage") or {}).get("window_id")
+    return [w for w in given.get("windows") or [] if w.get("id") != front]
+
+
+def window_line(w: dict) -> str:
+    extra = ", minimized" if w.get("minimized") else ""
+    return f"{w['app']} window '{w['title']}' on desktop {w.get('desktop', '?')}{extra}"
+
+
+def build_tools(given: dict, *, goal: bool = False) -> list[dict]:
+    """The resolver's tools over the state: only what the state offers."""
+    stage = given.get("stage") or {}
+    tools: list[dict] = []
+    pressable = _elements(given, exclude=TEXT_ROLES | MENU_ROLES)
+    if pressable:
+        tools.append(_tool("press", "Press a button, link, row, channel or other control in the front window.",
+                           {"target": _enum([(f"e{e['n']}", element_line(e)) for e in pressable], "The control.")}))
+    every = _elements(given, exclude=MENU_ROLES)
+    if every:
+        tools.append(_tool("click_special", "Right-click or double-click a control.",
+                           {"target": _enum([(f"e{e['n']}", element_line(e)) for e in every], "The control."),
+                            "how": _enum([("right", "right-click"), ("double", "double-click")], "Which click.")}))
+    selects = _elements(given, SELECT_ROLES)
+    if selects:
+        tools.append(_tool("choose_option", "Choose an option in a popup or list (the option is in the words).",
+                           {"target": _enum([(f"e{e['n']}", element_line(e)) for e in selects], "The popup.")}))
+    fields = _elements(given, TEXT_ROLES)
+    inputs = list(given.get("inputs") or [])
+    if fields and inputs:
+        tools.append(_tool("fill", "Type one of the person's named values into a text field (the app holds the text).",
+                           {"target": _enum([(f"e{e['n']}", element_line(e)) for e in fields], "The field."),
+                            "input": _enum([(i, f"their {i.replace('_', ' ')}") for i in inputs], "Which value.")}))
+    if fields:
+        tools.append(_tool("focus_field", "Click into a text field.",
+                           {"target": _enum([(f"e{e['n']}", element_line(e)) for e in fields], "The field.")}))
+    toggles = _elements(given, TOGGLE_ROLES)
+    if toggles:
+        tools.append(_tool("toggle", "Tick or untick a checkbox or switch.",
+                           {"target": _enum([(f"e{e['n']}", element_line(e)) for e in toggles], "The checkbox.")}))
+    menus = _elements(given, MENU_ROLES)
+    if menus:
+        tools.append(_tool("open_menu", "Open a menu in the menu bar, to look at it.",
+                           {"name": _enum([(e["label"], f"the {e['label']} menu") for e in menus], "The menu.")}))
+        tools.append(_tool("menu_item", "Run a named item from a menu (\"Save As from the File menu\").",
+                           {"name": _enum([(e["label"], f"the {e['label']} menu") for e in menus], "The menu.")}))
+    tabs = stage.get("tabs") or []
+    if len(tabs) > 1:
+        tools.append(_tool("switch_tab", "Switch to another tab of this browser.",
+                           {"tab": _enum([(str(t["index"]), f"tab '{t['title']}'") for t in tabs if not t.get("active")],
+                                         "The tab.")}))
+    others = _other_windows(given)
+    if others:
+        tools.append(_tool("focus_window", "Bring one of the other windows to the front or show it (any app, any desktop, "
+                                           "also a minimized one).",
+                           {"window": _enum([(f"w{w['id']}", window_line(w)) for w in others], "The window.")}))
+    running = list(given.get("apps") or [])
+    apps = [a for a in running if a != stage.get("app")]
+    if apps:
+        tools.append(_tool("front_app", "Bring a running app to the front: \"my browser\" is the browser, \"the terminal\" "
+                                        "Terminal.", {"name": _enum([(a, a) for a in apps], "The app.")}))
+    if running:
+        tools.append(_tool("hide_app", "Hide an app.", {"name": _enum([(a, a) for a in running], "The app.")}))
+    installed = [a for a in (given.get("installed") or COMMON_APPS) if a not in running]
+    if installed:
+        tools.append(_tool("open_app", "Open an app that isn't running.", {"name": _enum([(a, a) for a in installed], "The app.")}))
+    desktops = sorted({w.get("desktop") for w in given.get("windows") or [] if w.get("desktop")})
+    if len(desktops) > 1:
+        tools.append(_tool("switch_desktop", "Switch to another desktop.",
+                           {"n": _enum([(str(d), f"desktop {d}") for d in desktops], "Which desktop.")}))
+    tools.append(_tool("window", "Do something to the front window.",
+                       {"op": _enum([("minimize", "minimize"), ("maximize", "maximize / make bigger"), ("fullscreen", "full screen"),
+                                     ("close", "close"), ("tile_left", "tile left"), ("tile_right", "tile right")], "What.")}))
+    tools.append(_tool("scroll", "Scroll the front window.",
+                       {"direction": _enum([(d, d) for d in ("down", "up", "left", "right")], "Which way.")}))
+    tools.append(_tool("clipboard", "Copy the selection, or paste.",
+                       {"op": _enum([("copy", "copy the selection"), ("paste", "paste")], "Copy or paste.")}))
+    tools.append(_tool("read", "Read the front window's text (or the pointed-at element) to answer or to use it."))
+    tools.append(_tool("shortcut", "Press a named shortcut.",
+                       {"name": _enum([(n, n.replace("_", " ")) for n in ("quick_switcher", "find", "address_bar", "select_all",
+                                                                          "undo", "save", "reload", "next_tab", "previous_tab",
+                                                                          "back", "forward", "new_tab")], "Which.")}))
+    tools.append(_tool("ask_which", "Only when two or more listed things fit equally and neither the words nor what "
+                                    "they point at says which, or a detail only the person knows is missing."))
+    tools.append(_tool("cannot", "What they ask for isn't on screen or anywhere listed, is disabled, or can't be done."))
+    return tools
+
+
+def state_for(say: str, given: dict, *, history: list[str] | None = None) -> dict:
+    """What the decisions model reads, compact."""
+    stage = given.get("stage") or {}
+    state: dict[str, Any] = {
+        "request": say,
+        "front window": f"{stage.get('app', '')} – {stage.get('window', '')}",
+    }
+    if (att := given.get("attention")):
+        parts = []
+        if (p := att.get("pointer")):
+            ref = f" (e{p['element_id']})" if p.get("element_id") else ""
+            parts.append(f"the pointer is on {p.get('role', '')} '{p.get('label', '')}'{ref}")
+        if (s := att.get("selection")):
+            parts.append("text is selected" + (f" in e{s['element_id']}" if s.get("element_id") else ""))
+        if (f := att.get("focused")):
+            parts.append(f"the focused field is '{f.get('label', '')}' (e{f.get('element_id')})")
+        state["what \"this\", \"here\", \"that one\" mean"] = "; ".join(parts)
+    if given.get("focus_history"):
+        state["recently used, newest first"] = list(given["focus_history"])[:5]
+    if given.get("anchors"):
+        state["things the person showed before"] = [
+            f"{a.get('name') or 'unnamed'}: {(a.get('element') or {}).get('role', '')} "
+            f"'{(a.get('element') or {}).get('label', '')}' in {a.get('app')} – {a.get('window_title')}"
+            for a in given["anchors"]][:8]
+    if history:
+        state["done so far"] = history[-6:]
+    return state
+
+
+def _element(given: dict, key: str) -> dict | None:
+    n = int(key[1:]) if key[1:].isdigit() else -1
+    return next((e for e in (given.get("stage") or {}).get("elements") or [] if e.get("n") == n), None)
+
+
+def _target(given: dict, e: dict) -> dict:
+    return {"element_id": e["n"], "table_id": (given.get("stage") or {}).get("table_id", "")}
+
+
+_OPTION = re.compile(r"\b(?:choose|select|pick|set (?:it |this |that |the \w+ )?to|make (?:it|this|that)(?: one)?|change (?:it|this|that) to)\s+(.+?)(?:\s+(?:for|in|as|from|on|and)\b.*)?$", re.I)
+_MENU_ITEM = re.compile(r"^(?:click |choose |run |do )?(.+?) (?:from|in) the (\w+) menu$", re.I)
+
+
+def option_from(say: str) -> str:
+    """The option a request names: "choose Canada for the country" -> Canada."""
+    m = _OPTION.search((say or "").strip().rstrip("."))
+    return m.group(1).strip() if m else ""
+
+
+def menu_item_from(say: str) -> str:
+    """The menu item a request names: "Save As from the File menu" -> Save As…."""
+    m = _MENU_ITEM.match((say or "").strip().rstrip("."))
+    if not m:
+        return ""
+    item = m.group(1).strip()
+    return item if item.endswith(("…", "...")) or len(item.split()) < 2 else item + "…"
+
+
+def to_action(name: str, args: dict, given: dict, say: str = "") -> Action:
+    """A tool call as the catalog action."""
+    stage = given.get("stage") or {}
+    if name in ("press", "fill", "focus_field", "toggle"):
+        e = _element(given, str(args.get("target", "")))
+        if e is None:
+            return ask("Which one?")
+        target = _target(given, e)
+        if name == "press":
+            return _act("element.press", target)
+        if name == "fill":
+            return _act("element.set", target, input=args.get("input"))
+        if name == "focus_field":
+            return _act("element.focus", target)
+        return _act("element.toggle", target, on=str(e.get("value") or "off").lower() not in ("on", "1", "true", "checked"))
+    if name == "click_special":
+        e = _element(given, str(args.get("target", "")))
+        if e is None:
+            return ask("Which one?")
+        return _act("pointer.click", _target(given, e), **({"count": 2} if args.get("how") == "double" else {"button": "right"}))
+    if name == "choose_option":
+        e = _element(given, str(args.get("target", "")))
+        option = option_from(say)
+        if e is None or not option:
+            return ask("Which option?")
+        return _act("element.select", _target(given, e), option=option)
+    if name == "menu_item":
+        item = menu_item_from(say)
+        return _act("menu.click", path=[args.get("name"), item]) if item else _act("menu.open", name=args.get("name"))
+    if name == "hide_app":
+        return _act("app.hide", name=args.get("name"))
+    if name == "open_menu":
+        return _act("menu.open", name=args.get("name"))
+    if name == "switch_tab":
+        tab = next((t for t in stage.get("tabs") or [] if str(t["index"]) == str(args.get("tab"))), None)
+        return _act("tab.switch", title=tab["title"]) if tab else ask("Which tab?")
+    if name == "focus_window":
+        wid = int(str(args.get("window", "w0"))[1:] or 0)
+        w = next((x for x in given.get("windows") or [] if x.get("id") == wid), None)
+        if w and w.get("minimized"):
+            return _act("window.restore", {"window_id": wid})
+        return _act("window.focus", {"window_id": wid})
+    if name == "front_app":
+        return _act("app.front", name=args.get("name"))
+    if name == "open_app":
+        return _act("app.open", name=str(args.get("name") or "").strip())
+    if name == "switch_desktop":
+        return _act("desktop.switch", n=int(args.get("n") or 1))
+    if name == "window":
+        op = args.get("op")
+        front = {"window_id": stage["window_id"]} if stage.get("window_id") else None
+        if op in ("tile_left", "tile_right"):
+            return _act("window.tile", front, side=op.split("_")[1])
+        return _act(f"window.{op}", front)
+    if name == "scroll":
+        return _act("pointer.scroll", direction=args.get("direction") or "down")
+    if name == "clipboard":
+        return _act("clip.paste" if args.get("op") == "paste" else "clip.copy")
+    if name == "read":
+        return _act("read.window")
+    if name == "shortcut":
+        kinds = {"back": "tab.back", "forward": "tab.forward", "new_tab": "tab.new"}
+        n = args.get("name")
+        return _act(kinds[n]) if n in kinds else _act("key.shortcut", name=n)
+    if name == "cannot":
+        return cannot(GENERIC_CANNOT)
+    return ask("Which one do you mean?")
+
+
+def guard(action: Action, say: str, given: dict) -> Action:
+    """The rules after the pick: a disabled control can't be pressed; a
+    label several controls share asks which, unless the words name its
+    place; a destructive press asks first; an app not running opens."""
+    target = action.get("target") or {}
+    if "element_id" in target:
+        e = _element(given, f"e{target['element_id']}")
+        if e is not None:
+            if e.get("enabled") is False:
+                return cannot(f"{e.get('label')} is disabled.")
+            same = [x for x in _elements(given) if x.get("label", "").casefold() == e.get("label", "").casefold()]
+            if len(same) > 1 and not any(_stems(str(x.get("path") or "")) & _stems(say) for x in same if x.get("path")):
+                if not (given.get("attention") or {}).get("pointer"):
+                    return ask(f"Which {e.get('label')}: " + " or ".join(str(x.get("path") or "?") for x in same) + "?")
+            if action["kind"] == "element.press" and DESTRUCTIVE.search(e.get("label", "")):
+                return ask(f"Do you want me to press {e.get('label')}?")
+    named_ui = re.search(r"\b(?:the |a |my )?([a-z][\w ]{1,30}?) (tab|button|link|field|menu|channel)\b", _norm(say))
+    if named_ui and action["kind"] in ("element.press", "tab.switch", "element.set", "menu.open"):
+        name = named_ui.group(1).split()[-1]
+        label = str((action.get("args") or {}).get("title") or (action.get("args") or {}).get("name") or "")
+        if "element_id" in target and (e := _element(given, f"e{target['element_id']}")) is not None:
+            label = f"{e.get('label', '')} {e.get('path', '')}"
+        if name not in ("the", "this", "that", "my") and name not in _norm(label):
+            return cannot(f"I don't see the {name.title()} {named_ui.group(2)} here.")
+    if action["kind"] == "app.front":
+        name = (action.get("args") or {}).get("name", "")
+        if name and name not in (given.get("apps") or []):
+            return _act("app.open", name=name)
+    return action
+
+
+# ── the decisions call ───────────────────────────────────────────────────
+
+RESOLVE_WORDS = {
+    "instructions": (
+        "A person controls their computer by voice. Which one of these does their request do now, on the state "
+        "given? \"this\", \"here\" and \"that one\" mean what the state says they point at."
+    ),
+    "none": "None of these: the request needs something not listed.",
+}
+
+
+async def _route(access: tool_router.Access, tools: list[dict], state: dict, words: dict, threshold: float = 0.0,
+                 timeout: float = TIMEOUT_S) -> tool_router.RouterResult:
+    return await tool_router.route(
+        target=access.target, model=access.model, tools=tools, state=state, threshold=threshold,
+        timeout_seconds=timeout, purpose="voice_v2", instructions=words["instructions"], none=words["none"],
+    )
+
+
+def _call(result: tool_router.RouterResult) -> tuple[str, dict]:
+    if not result.tool_calls:
+        return "", {}
+    fn = result.tool_calls[0]["function"]
+    try:
+        return fn["name"], json.loads(fn.get("arguments") or "{}")
+    except ValueError:
+        return fn["name"], {}
+
+
+async def resolve(access: tool_router.Access, say: str, given: dict, *, timeout: float = TIMEOUT_S) -> Decision:
+    """Words -> one action: the grammar first, then one decisions call."""
+    started = time.monotonic()
+    if (fixed := grammar(say, given)) is not None:
+        return Decision(actions=[fixed], by="grammar", ms=int((time.monotonic() - started) * 1000), p=1.0)
+    if (fixed := named(say, given) or named_setting(say, given) or named_element(say, given)) is not None:
+        return Decision(actions=[guard(fixed, say, given)], by="names", ms=int((time.monotonic() - started) * 1000), p=1.0)
+    out = Decision(by="model", model=access.model)
+    try:
+        result = await _route(access, build_tools(given), state_for(say, given), RESOLVE_WORDS, timeout=timeout)
+    except tool_router.ToolSchemaError as exc:
+        out.error = f"bad_state: {exc}"
+        out.actions = [ask("Which one do you mean?")]
+        out.ms = int((time.monotonic() - started) * 1000)
+        return out
+    name, args = _call(result)
+    out.p, out.error = result.p, result.error
+    if not name or (result.p is not None and result.p < ACT_P):
+        out.actions = [ask("What should I do?") if not name else ask("Which one do you mean?")]
+    else:
+        out.actions = [guard(to_action(name, args, given, say), say, given)]
+    out.ms = int((time.monotonic() - started) * 1000)
+    return out
+
+
+# ── routing a partial transcript ─────────────────────────────────────────
+
+#: "Stop" in the nine languages the app speaks, and its common forms.
+STOP_TOKENS = frozenset({
+    "stop", "stopp", "halt", "wait", "cancel", "enough", "para", "pare", "pará", "parar", "detente", "alto", "arrête",
+    "arrete", "stoppe", "fermati", "ferma", "basta", "止めて", "やめて", "ストップ", "止まって", "멈춰", "그만", "정지",
+    "停下", "停止", "停", "别动", "hold_on", "chega", "aufhören", "aufhoeren", "hör_auf", "そこまで", "그만해",
+    "别做了", "等等", "arrêtez", "fermo", "stopp", "abbrechen",
+})
+#: Words said around a stop that don't change it: "no no no, stop", "basta, ya".
+STOP_FILLERS = frozenset({"no", "nope", "hey", "ok", "okay", "please", "ya", "now", "just", "oh", "já", "jetzt", "bitte", "ora",
+                          "maintenant", "s'il", "plait"})
+
+
+def is_stop(text: str) -> bool:
+    """Whether the words so far are only "stop" (any of the nine languages,
+    repeated); the last word may still be cut off ("stop sto")."""
+    text = unicodedata.normalize("NFKC", text or "").casefold()
+    text = re.sub(r"\bhold on\b", "hold_on", re.sub(r"\bh(?:ö|oe)r auf\b", "hör_auf", text))
+    words = [w for w in re.split(r"[\s,.!?¡¿、。！？]+", text) if w]
+    if not words:
+        return False
+    if not any(w in STOP_TOKENS for w in words) and not (
+            len(words) > 1 and any(t.startswith(words[-1]) for t in ("stop", "wait", "halt", "cancel", "enough"))):
+        return False
+    words = [w for w in words if w not in STOP_FILLERS] or words
+    *head, last = words
+    if not all(w in STOP_TOKENS for w in head):
+        return False
+    return last in STOP_TOKENS or (len(last) >= 2 and bool(head) and any(t.startswith(last) for t in ("stop", "wait", "halt", "cancel", "enough")))
+
+
+ROUTES = {
+    "command": "One quick action on the screen now: minimize, scroll, switch to an app or tab, click a named thing.",
+    "goal": "A task with several steps or a result to reach: fill a form, go somewhere and do something, find and read.",
+    "amend": "Changes or adds to the task running now: actually..., instead..., and then..., also..., don't...",
+    "question": "A question to answer: about the task, what's on screen, what happened, or anything else.",
+    "teach": "Showing the app something on screen to name or remember it, before an instruction: see this, look at this, "
+             "watch what I do, this is the revenue chart, remember this window.",
+    "small_talk": "Thanks, greetings, acknowledgements and chat that asks for nothing.",
+}
+
+
+_TEACH = re.compile(r"^(?:see|look at|watch|remember|check out|notice) (?:this|that|what i do|how i)\b|^this (?:one )?is (?:the|our|my)\b")
+_GOAL_VERBS = re.compile(r"^(?:go to|open|copy|grab|fill|find|send|check|take|read|put|post|tell|move|download|get|look up)\b")
+_COMMAND_LEAD = re.compile(r"^(?:please |now )?(?:pull up|switch to|flip to|minimi[sz]e|maximi[sz]e|close|scroll|get rid of|"
+                           r"hide|zoom|go back|reload|refresh|new tab|next tab|full ?screen|undo|copy|paste|cut|select all)\b")
+
+
+def route_rule(partial: str, task: dict | None) -> str:
+    """The route the first words decide: showing something is teach; with a
+    task running, "actually..." / "and then..." amend it and a question
+    asks; two steps joined by "and" are a goal."""
+    words = _norm(partial)
+    if _TEACH.search(words):
+        return "teach"
+    op = lead_op(partial)
+    if task and op in ("append", "replace", "interrupt"):
+        return "amend"
+    if op == "none" and (task or (partial or "").strip().endswith("?")):
+        return "question"
+    if _GOAL_VERBS.match(words) and re.search(r"\b(and|then)\b", words):
+        return "goal"
+    if _COMMAND_LEAD.match(words) and not re.search(r"\b(and|then|after)\b", words):
+        return "command"
+    return ""
+
+
+async def route(access: tool_router.Access, partial: str, *, task: dict | None = None,
+                timeout: float = TIMEOUT_S) -> Decision:
+    started = time.monotonic()
+    if is_stop(partial):
+        return Decision(route="stop", by="grammar", p=1.0, ms=int((time.monotonic() - started) * 1000))
+    if (fixed := route_rule(partial, task)):
+        return Decision(route=fixed, by="grammar", p=1.0, ms=int((time.monotonic() - started) * 1000))
+    tools = [_tool(name, about) for name, about in ROUTES.items()
+             if name != "amend" or task]
+    state = {"words so far (still being said)": partial,
+             "task running now": (task or {}).get("objective") if task else "none"}
+    out = Decision(by="model", model=access.model)
+    result = await _route(access, tools, state, {
+        "instructions": "A person is talking to the voice assistant that controls their computer; their words are cut "
+                        "off mid-sentence. What kind of request is it?",
+        "none": "Can't tell yet.",
+    }, timeout=timeout)
+    name, _ = _call(result)
+    out.route, out.p, out.error = name or "small_talk", result.p, result.error
+    out.ms = int((time.monotonic() - started) * 1000)
+    return out
+
+
+# ── the queue op for an amendment ────────────────────────────────────────
+
+CLEAR = re.compile(r"\b(never ?mind the rest|skip the rest|forget the rest|that's enough|leave the rest|don't do the rest)\b")
+KILL = re.compile(r"^\W*(stop\W*)+$|^\W*(cancel( that| it)?|forget (it|that|about it)|abort)\W*$")
+_APPEND_LEAD = re.compile(r"^(?:and then|then|after that|afterwards|also|and|plus|next)\b")
+_INTERRUPT = re.compile(r"\b(?:first|right now|before that|before you do that)$")
+_REPLACE_LEAD = re.compile(r"^(?:actually|instead|no|nope|rather|wait no|don't|do not|just|make it|use)\b|\binstead$|\bno need to\b")
+_QUESTION_LEAD = re.compile(r"^(?:what|why|how|where|when|who|which|are you|is it|did you|have you|can you tell)\b")
+
+
+def lead_op(say: str) -> str:
+    """The queue op a mid-plan utterance's lead words say, or "": "then X"
+    appends, "X first" interrupts, "actually X" / "X instead" / "don't X"
+    replace, a question changes nothing."""
+    words = _norm(say)
+    if (say or "").strip().endswith("?") or _QUESTION_LEAD.match(words):
+        return "none"
+    if _INTERRUPT.search(words):
+        return "interrupt"
+    if _APPEND_LEAD.match(words):
+        return "append"
+    if _REPLACE_LEAD.search(words):
+        return "replace"
+    return ""
+
+
+OPS = {
+    "append": "Adds a step after the current plan: and then..., also..., after that...",
+    "replace": "Changes what is still to do, or how: actually..., instead..., no, use..., don't... yet, just...",
+    "interrupt": "Something must happen now, before what's running: first..., a new unrelated request.",
+    "clear": "Keep the current step, drop the rest: never mind the rest.",
+    "kill": "Stop everything now: stop, cancel, wait, hold on.",
+    "nothing": "A question about the task: it changes nothing.",
+}
+
+
+async def queue_op(access: tool_router.Access, say: str, queue: dict, *, timeout: float = TIMEOUT_S) -> Decision:
+    started = time.monotonic()
+    words = _norm(say)
+    fixed = "kill" if (is_stop(say) or KILL.search(words)) else "clear" if CLEAR.search(words) else lead_op(say)
+    if fixed:
+        return Decision(op=fixed, by="grammar", p=1.0, ms=int((time.monotonic() - started) * 1000))
+    tools = [_tool(name, about) for name, about in OPS.items()]
+    state = {"words": say, "goal": queue.get("goal", ""),
+             "running now": voice_tools.step_line({"n": 1, "action": _say_action(queue.get("current")), "result": "running"}),
+             "still to do": [_say_action(a) for a in queue.get("pending") or []]}
+    result = await _route(access, tools, state, {
+        "instructions": "A plan is running on the person's computer and they just said this. What does it do to the plan?",
+        "none": "None of these.",
+    }, timeout=timeout)
+    name, _ = _call(result)
+    out = Decision(op="none" if name in ("", "nothing") else name, by="model", model=access.model, p=result.p, error=result.error)
+    out.ms = int((time.monotonic() - started) * 1000)
+    return out
+
+
+def _say_action(action: Action | None) -> str:
+    if not action:
+        return "nothing"
+    args = ", ".join(f"{k} {v}" for k, v in (action.get("args") or {}).items())
+    target = action.get("target") or {}
+    return " ".join(x for x in (action["kind"], f"element {target['element_id']}" if "element_id" in target else "", args) if x)
+
+
+# ── retrieval: history and anchors ───────────────────────────────────────
+
+MAX_RECALL = 16
+#: Kept with the top pick: the others within this share of its p (P4: "what did I copy earlier?" has two).
+RECALL_SHARE = 0.4
+RECALL_MAX = 3
+
+
+def _ago(seconds: int | None) -> str:
+    if seconds is None:
+        return ""
+    if seconds < 3600:
+        return f"{max(1, seconds // 60)} min ago"
+    if seconds < 20 * 3600:
+        return f"{seconds // 3600} h ago"
+    return f"{seconds // 86400 or 1} day ago" if seconds < 2 * 86400 else f"{seconds // 86400} days ago"
+
+
+_WHEN = re.compile(r"\b(just|yesterday|this morning|last time|ago|today|first|last)\b")
+_STOP = {"what", "did", "the", "that", "this", "again", "thing", "with", "from", "where", "which", "when", "have", "were",
+         "you", "earlier", "before", "please", "open", "take", "back", "many", "times"}
+
+
+def _stem(word: str) -> str:
+    word = re.sub(r"ied$", "y", word)
+    return re.sub(r"(?:ing|ed|es|s|e)$", "", word)[:5]
+
+
+def _stems(text: str) -> set[str]:
+    return {_stem(w) for w in re.findall(r"[a-z]+", text.casefold()) if len(w) >= 4 and w not in _STOP}
+
+
+def _alike(say: str, ordered: list[dict], ids: list[str]) -> list[str]:
+    """With no time in the words ("what did I copy?", "the Slack thing"),
+    every event that matches the words just as the top pick does; with a
+    time ("yesterday", "two tasks ago"), the one event it names."""
+    if not ids or _WHEN.search(_norm(say)):
+        return ids[:1]
+    asked = _stems(say)
+    top = next(it for it in ordered if it["id"] == ids[0])
+    shared = asked & _stems(top["text"])
+    if not shared:
+        return ids
+    more = [it["id"] for it in ordered if it["id"] not in ids and shared <= _stems(it["text"])]
+    return (ids + more)[:RECALL_MAX]
+
+
+async def retrieve(access: tool_router.Access, say: str, items: list[dict], *, single: bool = False,
+                   timeout: float = TIMEOUT_S) -> Decision:
+    """The *items* ({id, text, ago_s?, call?}: history events or anchors) the
+    request refers to or needs, in one decisions call: a choice over them,
+    newest first, plus "none"; the top pick and the others close to it
+    (*single*: one pick, and two close picks ask which)."""
+    started = time.monotonic()
+    out = Decision(by="model", model=access.model)
+    ordered = sorted(items, key=lambda it: it.get("ago_s", 0))
+    if len(ordered) > MAX_RECALL:
+        words = voice_tools.hint_words(say)
+        keep = sorted(ordered, key=lambda it: voice_tools.relevance(it["text"], words), reverse=True)[:MAX_RECALL]
+        ordered = [it for it in ordered if it in keep]
+    if not ordered:
+        return out
+    criteria = {}
+    for n, it in enumerate(ordered, 1):
+        when = ", ".join(x for x in (_ago(it.get("ago_s")), "this call" if it.get("call") == "now" else
+                                      "an earlier call" if it.get("call") else "") if x)
+        criteria[f"m{n}"] = f"#{n}{' (newest)' if n == 1 else ''}: {it['text']}" + (f" [{when}]" if when else "")
+    criteria["none"] = "None of these: the request is about something new."
+    question = {"type": "choice", "criteria": criteria, "instructions": (
+        "The person said this to the assistant that controls their computer. Which one of the things done before "
+        "(newest first) does it refer to, ask about, or want done again?")}
+    payload = {"model": access.model, "state": {"request": say}, "questions": {"pick": question}}
+    try:
+        body = await jev_route.forward_decision(access.target, payload, timeout_seconds=timeout)
+        answer = body["answers"]["pick"]
+        scores = sorted(((jev_route._probability(answer, k), k) for k in criteria), reverse=True)
+        top_p, top = scores[0]
+        out.p = top_p
+        if top != "none":
+            kept = [(p, k) for p, k in scores if k != "none" and p >= RECALL_SHARE * top_p][:RECALL_MAX]
+            ids = [ordered[int(k[1:]) - 1]["id"] for _, k in kept]
+            if single:
+                if len(kept) > 1 and kept[0][0] - kept[1][0] < TIE:
+                    out.actions = [ask("Which one do you mean?")]
+                else:
+                    out.picked = ids[:1]
+            else:
+                out.picked = _alike(say, ordered, ids)
+    except jev_route.DecisionFailed as failed:
+        out.error = failed.error
+    except (KeyError, TypeError, ValueError, IndexError):
+        out.error = "malformed_response"
+    out.ms = int((time.monotonic() - started) * 1000)
+    return out
+
+
+# ── named anchors: "the revenue chart", "that table", "the first chart" ──
+
+#: The kinds of thing a person shows, and the words for each.
+ANCHOR_KINDS = {
+    "chart": ("chart", "graph", "plot"), "table": ("table", "sheet", "grid"), "email": ("email", "mail", "message"),
+    "error": ("error", "exception", "failure"), "paragraph": ("paragraph", "text", "passage"),
+}
+#: Two anchors shown this close together were one showing: "that chart" can't tell them apart.
+SAME_SHOWING_S = 120
+_ORDINALS = {"first": 0, "second": 1, "third": 2, "last": -1}
+
+
+def _anchor_kind(anchor: dict) -> str:
+    text = _norm(f"{anchor.get('name') or ''} {anchor.get('words') or ''}")
+    return next((k for k, ws in ANCHOR_KINDS.items() if any(re.search(rf"\b{w}\b", text) for w in ws)), "")
+
+
+def pick_anchor(say: str, anchors: list[dict]) -> str | None:
+    """The anchor the words name, "ask", or None (the words need the model):
+    a name ("the revenue chart"), the app it was in ("the thing in the
+    terminal"), an ordinal over the latest showing ("the first chart"), or
+    "that <kind>": the newest of that kind, unless two were shown together."""
+    words = _norm(say)
+    said = set(words.split())
+    said |= {w[:-1] for w in said if w.endswith("s") and len(w) > 4}  # "the two charts"
+    kind = next((k for k, ws in ANCHOR_KINDS.items() if said & set(ws)), "")
+    pool = sorted(anchors, key=lambda a: a.get("ago_s", 0))  # newest first
+    if "yesterday" in said:
+        pool = [a for a in pool if a.get("ago_s", 0) >= 20 * 3600] or pool
+    elif kind and not any(w in said for w in ("before", "earlier")):
+        recent = [a for a in pool if a.get("ago_s", 0) < 20 * 3600]
+        pool = recent if any(_anchor_kind(a) == kind for a in recent) else pool
+    of_kind = [a for a in pool if _anchor_kind(a) == kind] if kind else pool
+    # A name: its distinctive words, beyond the kind.
+    kind_words = set(ANCHOR_KINDS.get(kind, ())) | {"the", "this", "that", "my", "our"}
+    named = [a for a in anchors if (n := set(_norm(a.get("name") or "").split()) - kind_words)
+             and n & said and (not kind or _anchor_kind(a) == kind)]
+    if len(named) == 1:
+        return named[0]["id"]
+    if kind and not of_kind:
+        return "ask"
+    if kind and not named:
+        others = said - kind_words - {"use", "open", "show", "copy", "put", "take", "me", "it", "in", "of", "from", "again"}
+        known = {w for a in anchors for w in _norm(f"{a.get('name') or ''} {a.get('app') or ''} {a.get('window_title') or ''}").split()}
+        if others & known == set() and \
+                re.search(rf"\bthe (\w+) (?:{'|'.join(ANCHOR_KINDS[kind])})\b", words) and \
+                not re.search(r"\b(first|second|third|last|two|both)\b", words):
+            return "ask"
+    # The app it was in.
+    in_app = [a for a in pool if re.search(rf"\b{re.escape(_norm(a.get('app', '')).split()[-1])}\b", words)] if pool else []
+    if len(in_app) == 1 and not kind:
+        return in_app[0]["id"]
+    if not of_kind:
+        return None
+    oldest_first = sorted(of_kind, key=lambda a: -a.get("ago_s", 0))
+    for word, n in _ORDINALS.items():
+        if word in said and -len(oldest_first) <= n < len(oldest_first):
+            return oldest_first[n]["id"]
+    if said & {"two", "both"}:
+        return sorted(of_kind[:2], key=lambda a: -a.get("ago_s", 0))[0]["id"]
+    if said & {"that", "this", "the"} and kind:
+        if len(of_kind) > 1 and abs(of_kind[1].get("ago_s", 0) - of_kind[0].get("ago_s", 0)) < SAME_SHOWING_S:
+            return "ask"
+        return of_kind[0]["id"]
+    return None
+
+
+async def resolve_anchor(access: tool_router.Access, say: str, anchors: list[dict], *,
+                         timeout: float = TIMEOUT_S) -> Decision:
+    """The anchor *say* refers to: by its words when they name it, else one
+    decisions call over the anchors (two close picks ask)."""
+    started = time.monotonic()
+    if (fixed := pick_anchor(say, anchors)) is not None:
+        out = Decision(by="names", p=1.0, picked=[] if fixed == "ask" else [fixed])
+        if fixed == "ask":
+            out.actions = [ask("Which one do you mean?")]
+        out.ms = int((time.monotonic() - started) * 1000)
+        return out
+    items = [{"id": a["id"], "ago_s": a.get("ago_s"),
+              "text": f"showed {a.get('name') or 'this'} (\"{a.get('words', '')}\"): {(a.get('element') or {}).get('role', '')} "
+                      f"'{(a.get('element') or {}).get('label', '')}' in {a.get('app')} – {a.get('window_title')}"}
+             for a in anchors]
+    return await retrieve(access, say, items, single=True, timeout=timeout)
+
+
+# ── answers from the store, and what is said ─────────────────────────────
+
+STORE_TIMEOUT_S = 6.0
+MAX_STORE_EVENTS = 60
+STORE_PROMPT = (
+    "You answer a person's spoken question about their computer session, from the session's record only. "
+    "The record is numbered events (what they said, the goals, each action's result, progress, what was on "
+    "screen, the clock). Rules: say only what an event states; cite every event you use by its number; if the "
+    "record doesn't say, say you don't know that (never guess: an action not in the record didn't happen as far "
+    "as you know, a result not recorded is unknown, a stacking order or a reason not recorded is unknown). "
+    "Counts and times are the record's own. One or two short spoken sentences, no lists or markdown, and never "
+    "an event number in the answer itself (they go in events). "
+    "Answer with the answer tool."
+)
+_STORE_TOOL = {"type": "function", "function": {
+    "name": "answer", "description": "The spoken answer and the events it rests on.",
+    "parameters": {"type": "object", "properties": {
+        "answer": {"type": "string", "description": "One or two short sentences."},
+        "events": {"type": "array", "items": {"type": "integer"}, "description": "The numbers of the events the answer states."},
+    }, "required": ["answer", "events"]},
+}}
+DONT_KNOW = "That's not in what I've recorded."
+
+
+def store_lines(store: list[dict]) -> list[str]:
+    """The store's events as numbered lines, as STORE_PROMPT reads them."""
+    out = []
+    for n, e in enumerate(store[-MAX_STORE_EVENTS:], 1):
+        parts = [str(e.get(k)) for k in ("at", "kind", "goal", "id", "lane", "action", "status", "error", "text")
+                 if e.get(k) not in (None, "")]
+        out.append(f"{n}. " + " | ".join(parts))
+    return out
+
+
+async def answer_from_store(bearer: str, question: str, store: list[dict], *, model: str = "") -> Decision:
+    """A spoken answer to *question* from *store* (catalog ``store_event``s)
+    on the person's operator model, every claim tied to an event; an answer
+    that cites none says it doesn't know. ``said`` and the cited events in
+    ``picked``."""
+    from cowork.services import voice_operator
+
+    started = time.monotonic()
+    out = Decision(by="model", model=model or get_app_settings().voice_operator_model)
+    if not bearer:
+        out.error = "no_credential"
+        return out
+    lines = store_lines(store)
+    body = {"model": out.model, "messages": [
+        {"role": "system", "content": STORE_PROMPT},
+        {"role": "user", "content": json.dumps({"record": [voice_operator._as_data(x) for x in lines],
+                                                "question": voice_operator._as_data(question)}, ensure_ascii=False)},
+    ], "tools": [_STORE_TOOL], "tool_choice": {"type": "function", "function": {"name": "answer"}}}
+    try:
+        message = await asyncio.wait_for(voice_operator._ask(bearer, body), STORE_TIMEOUT_S)
+        [call] = message.get("tool_calls") or [None]
+        args = json.loads(call["function"]["arguments"] or "{}")
+        said = _CITATION.sub("", " ".join(str(args.get("answer") or "").split())).strip()[:400]
+        cited = [n for n in args.get("events") or [] if isinstance(n, int) and 1 <= n <= len(lines)]
+        out.said = said if (cited or _KNOWS_NOT.search(said)) else DONT_KNOW
+        out.picked = [str(n) for n in cited]
+    except Exception as exc:
+        out.error = type(exc).__name__
+    out.ms = int((time.monotonic() - started) * 1000)
+    return out
+
+
+#: A citation said aloud: "(Event 6)", "[events 2, 3]".
+_CITATION = re.compile(r"\s*[(\[](?:see )?events? [\d, and]+[)\]]", re.I)
+_KNOWS_NOT = re.compile(r"(?i)\b(don't know|do not know|not sure|can't tell|doesn't say|no record|haven't recorded)\b")
+_FAREWELL = re.compile(r"(?i)^(?:ok(?:ay)?,? )?(?:bye|goodbye|good bye|see you|talk (?:to you )?later|have a good)\b")
+_PERSON_DONE = re.compile(r"(?i)\b(bye|goodbye|that's all|hang up|end the call|we're done)\b")
+_ACK = re.compile(r"(?i)^(?:ok(?:ay)?|cool|great|nice|thanks|thank you|thx|got it|perfect|good|alright|yeah|yep|mm+|sure)\b[\w ,.!']{0,20}$")
+_FAILED = re.compile(r"(?i)\b(fail|failed|couldn't|could not|can't|cannot|not found|no match|disabled|error|denied|stuck|blocked|"
+                     r"needs? (?:a |your )?(?:login|password|confirmation)|didn't)\b")
+SPEAK_WINDOW_MS = 20_000
+SPEAK_JACCARD = 0.6
+
+
+def _jaccard(a: str, b: str) -> float:
+    wa, wb = set(re.findall(r"[a-z0-9']+", a.lower())), set(re.findall(r"[a-z0-9']+", b.lower()))
+    return len(wa & wb) / len(wa | wb) if wa | wb else 0.0
+
+
+def speak(line: str, *, person: str, result: str = "", recent: list[tuple[int, str]] = (), at_ms: int = 0) -> str:
+    """What of *line* (the voice model's words after the person said
+    *person* and the app answered *result*) is said aloud; "" is an earcon.
+    A command that worked is heard, not said; a failure, a question's answer
+    or something the person must decide is said. Never a line like one said
+    in the last 20 s, never a goodbye the person didn't start, nothing back
+    to "ok" or "thanks"."""
+    line = " ".join((line or "").split())
+    if not line:
+        return ""
+    if _FAREWELL.search(line):
+        return line if _PERSON_DONE.search(person or "") else ""
+    if _ACK.match((person or "").strip()):
+        return ""
+    if any(at_ms - t <= SPEAK_WINDOW_MS and _jaccard(line, said) >= SPEAK_JACCARD for t, said in recent):
+        return ""
+    asked = (person or "").strip().endswith("?") or bool(_QUESTION_LEAD.match(_norm(person or "")))
+    if asked or _FAILED.search(result or "") or _FAILED.search(line) or line.endswith("?"):
+        return line
+    return ""
+
+
+# ── with no decisions model ──────────────────────────────────────────────
+
+def offline(job: str, say: str, given: dict, *, task: dict | None = None, queue: dict | None = None,
+            anchors: list[dict] | None = None) -> Decision | None:
+    """What the rules alone answer, for a caller with no decisions model;
+    None when the job needs the model."""
+    started = time.monotonic()
+    out: Decision | None = None
+    if job == "resolve":
+        if (a := grammar(say, given) or named(say, given) or named_setting(say, given) or named_element(say, given)):
+            out = Decision(actions=[guard(a, say, given)], by="rules", p=1.0)
+    elif job == "route":
+        if is_stop(say):
+            out = Decision(route="stop", by="grammar", p=1.0)
+        elif (r := route_rule(say, task)):
+            out = Decision(route=r, by="grammar", p=1.0)
+    elif job == "queue":
+        words = _norm(say)
+        op = "kill" if (is_stop(say) or KILL.search(words)) else "clear" if CLEAR.search(words) else lead_op(say)
+        out = Decision(op=op, by="grammar", p=1.0) if op else None
+    elif job == "anchor":
+        if (picked := pick_anchor(say, anchors or [])) is not None:
+            out = Decision(by="names", p=1.0, picked=[] if picked == "ask" else [picked],
+                           actions=[ask("Which one do you mean?")] if picked == "ask" else [])
+    elif job == "method":
+        if (m := method_rule(say, given)):
+            out = Decision(method=m, by="rule", p=1.0)
+    if out is not None:
+        out.ms = int((time.monotonic() - started) * 1000)
+    return out
+
+
+# ── output form ──────────────────────────────────────────────────────────
+
+SPOKEN_MAX_WORDS = 30
+
+
+def output_form(answer: dict) -> Decision:
+    """How a result shows: an interactive or visual answer is a widget; a
+    long or structured one a feed card; a short line is spoken."""
+    kind = str(answer.get("kind") or "text")
+    if answer.get("interactive") or kind in ("chart", "calendar"):
+        form = "widget"
+    elif "diagram" in kind:
+        form = "feed_card" if "text" in kind else "widget"
+    elif kind in ("table", "list") or int(answer.get("words") or 0) > SPOKEN_MAX_WORDS:
+        form = "feed_card"
+    else:
+        form = "spoken"
+    return Decision(form=form, by="rule")
+
+
+# ── background method ────────────────────────────────────────────────────
+
+METHODS = {
+    "connector": "Anton does it through a connector or API it has (mail, calendar, chat, code, web search): no screen.",
+    "own_window": "A website with no connector: Anton uses its own browser window on its own desktop.",
+    "ax_background": "A control in one of the person's open windows that isn't in front (press, read): done without "
+                     "taking focus.",
+    "ask": "It needs the person's screen, pointer or keyboard (drawing, an app with no connector), or a purchase: ask first.",
+}
+
+
+_PURCHASE = re.compile(r"\b(buy|order|purchase|pay|checkout|check out|subscribe to)\b")
+_IN_APP = re.compile(r"\bin (?:the )?([\w -]+?) app\b")
+#: Desktop apps with no connector: work in them needs the person's screen.
+DESKTOP_APPS = ("Figma", "Sketch", "Photoshop", "Illustrator", "Keynote", "Pages", "Numbers", "Excel", "Word", "PowerPoint",
+                "Final Cut", "Logic", "Xcode", "Blender", "Canva", "Preview", "TextEdit", "Notes")
+
+
+def method_rule(say: str, given: dict) -> str:
+    """The method the words decide alone: a purchase asks first; work in an
+    app with no connector needs the person's screen, so it asks."""
+    words = _norm(say)
+    if _PURCHASE.search(words):
+        return "ask"
+    connectors = " ".join(given.get("connectors") or []).replace("_", " ")
+    if (m := _IN_APP.search(words)) and not any(w in connectors for w in m.group(1).split()):
+        return "ask"
+    apps = {a.casefold() for a in (given.get("apps") or [])} | {a.casefold() for a in DESKTOP_APPS}
+    named_app = re.search(r"\b(?:in|on|with) ([A-Z][\w]+)\b", say or "")
+    if named_app and named_app.group(1).casefold() in apps and named_app.group(1).casefold() not in connectors \
+            and not re.search(r"\b(window|behind|in the back|background)\b", words):
+        return "ask"
+    return ""
+
+
+async def bg_method(access: tool_router.Access, say: str, given: dict, *, timeout: float = TIMEOUT_S) -> Decision:
+    started = time.monotonic()
+    if (fixed := method_rule(say, given)):
+        return Decision(method=fixed, by="rule", p=1.0, ms=int((time.monotonic() - started) * 1000))
+    tools = [_tool(name, about) for name, about in METHODS.items()]
+    state = {"request": say, "connectors": list(given.get("connectors") or []),
+             "open windows": [window_line(w) for w in given.get("windows") or []][:12],
+             "the person": "typing in " + ((given.get("person") or {}).get("front_app") or "the front app")}
+    result = await _route(access, tools, state, {
+        "instructions": "The person keeps working while the assistant does this in the background. How should it run?",
+        "none": "None of these.",
+    }, timeout=timeout)
+    name, _ = _call(result)
+    out = Decision(method=name or "ask", by="model", model=access.model, p=result.p, error=result.error)
+    out.ms = int((time.monotonic() - started) * 1000)
+    return out
+
+
+# ── planner ──────────────────────────────────────────────────────────────
+
+_SUBMIT = re.compile(r"\b(submit|send it|and send|sign me up)\b")
+_FORM_WORDS = re.compile(r"\b(form|signup|sign up|registration|checkout|application)\b")
+_SKIP = re.compile(r"\b(?:leave|skip|without|except|but not|don t fill)(?: out| in)? (?:the |my )?(\w+)")
+#: Where a goal's parts split: "X and then Y", "X, then Y", "X and Y".
+_PARTS = re.compile(r",? (?:and then|then|after that|and)\b,? ", re.I)
+_SOURCE = re.compile(r"\bfrom (?:the |my )?([\w ]+?)(?: window| app)?(?:,| and\b| into\b| in\b| to\b|$)")
+_SAY_TEXT = re.compile(r"^(?:say|type|write|tell (?:them|him|her)|tell \w+)(?: that)?\s+(.+)$")
+_URL = re.compile(r"\b(?:go to |open |visit )?((?:[\w-]+\.)+(?:com|org|net|io|dev|example)(?:/\S*)?)\b")
+_COPY_ALL = re.compile(r"\b(?:copy|grab|take) (?:everything|all|the whole|the entire)\b|\b(?:copy|grab|take) (?:the |my )?(?:meeting )?notes\b")
+_COPY = re.compile(r"\b(copy|grab)\b")
+_PASTE = re.compile(r"\b(paste|drop|put|post|stick)\b")
+CHAT_APPS = ("Slack", "Microsoft Teams", "Discord", "Messages")
+_ASK_FIRST = re.compile(r"\b(delete|remove|erase|destroy|deactivate|cancel (?:my|the) (?:account|subscription))\b")
+
+
+def _match_field(field_label: str, inputs: list[str]) -> str | None:
+    label = _norm(field_label)
+    for i in inputs:
+        words = _norm(i.replace("_", " ")).split()
+        if any(w in label for w in words if w not in ("personal", "work")):
+            if "work" in i and "work" not in _norm(field_label) and any("work" not in x for x in inputs if x != i):
+                continue
+            return i
+    return None
+
+
+def fill_actions(given: dict, *, typed: set[int] = frozenset()) -> list[Action]:
+    """Every empty, enabled text field a named input fits, in screen order."""
+    inputs = list(given.get("inputs") or [])
+    out = []
+    for e in _elements(given, TEXT_ROLES):
+        if e.get("value") or e.get("enabled") is False or e["n"] in typed:
+            continue
+        if (i := _match_field(e.get("label", ""), inputs)):
+            out.append(_act("element.set", _target(given, e), input=i))
+    return out
+
+
+def _loop(attempts: list[dict]) -> bool:
+    """Two misses in a row on the same action: the planner's escalation rule."""
+    if len(attempts) < 2:
+        return False
+    a, b = attempts[-2], attempts[-1]
+    missed = all(x.get("status") == "failed" or x.get("changed") == "nothing" for x in (a, b))
+    return missed and a.get("action") == b.get("action")
+
+
+_CONSENT_NO = re.compile(r"^(?:reject|decline|deny|refuse)(?: all)?$|necessary|essential|^no thanks$")
+_CONSENT_YES = re.compile(r"^(?:accept|allow|agree|ok|got it)(?: all| cookies)?$")
+_DISCARD = re.compile(r"\b(don t save|dont save|discard|delete|don t keep|throw away|lose)\b")
+_KEEP_WORDS = re.compile(r"\b(don t keep|discard|throw (?:it )?away|without saving|don t save|lose the changes)\b")
+
+
+def _blocker(given: dict, goal: str) -> Action | None:
+    """A dialog in the way answers first: a consent banner is refused (its
+    necessary-only choice); a sheet that could lose work does what the goal
+    says ("don't keep the changes": Don't Save; "save it": Save), or asks."""
+    words = _norm(goal)
+    for d in _elements(given, {"dialog", "sheet", "alert"}):
+        buttons = [e for e in _elements(given) if str(e.get("role")).lower() == "button"
+                   and e.get("path") in (d.get("label"), d.get("role"), "sheet", "dialog", "alert")]
+        labels = {_norm(e.get("label", "")).replace("'", " "): e for e in buttons}
+        no = [e for lab, e in labels.items() if _CONSENT_NO.search(lab)]
+        yes = [e for lab, e in labels.items() if _CONSENT_YES.search(lab)]
+        if no and yes or "cookie" in _norm(d.get("label", "")):
+            pick = (no or yes or [None])[0]
+            if pick:
+                return _act("element.press", _target(given, pick))
+        discard = [e for lab, e in labels.items() if _DISCARD.search(lab)]
+        if discard:
+            if _KEEP_WORDS.search(words.replace("'", " ")):
+                return _act("element.press", _target(given, discard[0]))
+            save = [e for lab, e in labels.items() if re.match(r"^save", lab)]
+            if save and re.search(r"\b(save|keep)\b", words) and not _KEEP_WORDS.search(words.replace("'", " ")):
+                return _act("element.press", _target(given, save[0]))
+            return ask(f"{d.get('label')} Should I save it, or not?")
+    return None
+
+
+def _after_failure(attempts: list[dict], given: dict) -> Action | None:
+    """What the last failure says to do: a menu in the way is dismissed; an
+    app that doesn't exist asks; a stale table or a timeout retries."""
+    if not attempts or attempts[-1].get("status") != "failed":
+        return None
+    error = str(attempts[-1].get("error") or "")
+    if error == "menu_open":
+        return _act("menu.dismiss")
+    if error == "app_not_found":
+        name = (attempts[-1]["action"].get("args") or {}).get("name", "that app")
+        return ask(f"I can't find {name}. What is it called?")
+    if error in ("not_found", "no_such_window"):
+        return ask("I can't find that. Where is it?")
+    return None
+
+
+_EMAIL = re.compile(r"^[\w.+-]+@[\w-]+(?:\.[\w-]+)+$")
+_PHONE = re.compile(r"^\+?[\d ()-]{7,}$")
+
+
+def said_values(goal: str) -> list[str]:
+    """The values a fill goal says outright: "... with Ana Vexler, ana@example.com"."""
+    m = re.search(r"\b(?:with|using)\s+(.+?)(?:,? and (?:then )?(?:submit|send).*)?$", goal.strip().rstrip("."), re.I)
+    if not m or re.match(r"(?i)(?:my|the|your) ", m.group(1)):
+        return []
+    return [v.strip() for v in re.split(r",\s*|\s+and\s+", m.group(1)) if v.strip()]
+
+
+def value_fills(values: list[str], given: dict) -> list[Action]:
+    """Each said value into the empty field its shape fits: an email into an
+    email field, a phone number into a phone field, a name into a name field,
+    anything else into the next empty field in screen order."""
+    fields = [e for e in _elements(given, TEXT_ROLES) if e.get("enabled") is not False and not e.get("value")]
+    out, used = [], set()
+
+    def take(pred) -> dict | None:
+        e = next((f for f in fields if f["n"] not in used and pred(_norm(f.get("label", "")))), None)
+        if e is not None:
+            used.add(e["n"])
+        return e
+
+    for v in values:
+        if _EMAIL.match(v):
+            e = take(lambda lab: "mail" in lab)
+        elif _PHONE.match(v):
+            e = take(lambda lab: "phone" in lab or "mobile" in lab)
+        elif re.match(r"^[A-Z][\w'.-]+(?: [A-Z][\w'.-]+)+$", v):
+            e = take(lambda lab: "name" in lab and "user" not in lab) or take(lambda lab: "company" in lab)
+        else:
+            e = take(lambda lab: "mail" not in lab and "name" not in lab)
+        if e is not None:
+            out.append(_act("element.set", _target(given, e), text=v))
+    return out
+
+
+def _source_app(goal: str, given: dict) -> str:
+    m = _SOURCE.search(_norm(goal))
+    if not m:
+        return ""
+    apps = _app_named(m.group(1), list(given.get("apps") or []))
+    return apps[0] if len(apps) == 1 else ""
+
+
+def _form_window(given: dict) -> dict | None:
+    forms = [w for w in given.get("windows") or [] if re.search(r"(?i)sign ?up|register|form|checkout", w["title"])]
+    return forms[0] if len(forms) == 1 else None
+
+
+def _browser(given: dict) -> str:
+    return next((a for a in given.get("apps") or [] if a in BROWSERS), "Google Chrome")
+
+
+async def plan(access: tool_router.Access, goal: str, given: dict, *, timeout: float = TIMEOUT_S) -> Decision:
+    """The next actions for *goal*, each after the one before, on the fg
+    lane. Rules first: two misses in a row escalate (consult); a dialog in
+    the way and a failure that says what to do come before the goal; then
+    the goal's parts ("X and then Y") are resolved, the known shapes
+    expanded (a form from named inputs, read then fill, copy then paste,
+    a channel through the quick switcher, a URL in a new tab)."""
+    started = time.monotonic()
+    attempts = list(given.get("attempts") or [])
+    stage = given.get("stage") or {}
+    words = _norm(goal)
+
+    def rule(actions: list[Action]) -> Decision:
+        return _planned(actions, Decision(by="rule", p=1.0), started)
+
+    if _loop(attempts):
+        return rule([_act("escalate")])  # the one non-catalog kind: as_response says it as "escalate"
+    if given.get("demonstration") and (rest := repeat_demonstration(goal, given)):
+        return rule(rest)
+    if (first := _blocker(given, goal) or _after_failure(attempts, given)) is not None:
+        return rule([first])
+    if _ASK_FIRST.search(words):
+        return rule([ask(f"Do you want me to {goal.strip().rstrip('.')}? It can't be undone.")])
+    if re.search(r"\bsend\b.*\bmessage\b", words) and not _SAY_TEXT.search(words):
+        box = [e for e in _elements(given, TEXT_ROLES) if not e.get("value")]
+        if box:
+            return rule([ask("What should the message say?")])
+
+    # A disabled button the goal names: fill what its section is missing, or ask.
+    for e in _elements(given):
+        label = _norm(e.get("label", ""))
+        if e.get("enabled") is False and label and re.search(rf"\b{re.escape(label)}\b", words):
+            empty = [f for f in _elements(given, TEXT_ROLES) if f.get("path") == e.get("path") and not f.get("value")]
+            fills = [a for a in fill_actions(given) if (a["target"] or {}).get("element_id") in {f["n"] for f in empty}]
+            return rule(fills or [ask(f"{e.get('label')} is disabled. What should I fill in first?")])
+    front_app = stage.get("app", "")
+    source = _source_app(goal, given)
+    fields_here = [e for e in _elements(given, TEXT_ROLES) if e.get("enabled") is not False]
+    form_here = len(fields_here) >= 2 or bool(re.search(r"(?i)sign ?up|form", stage.get("window", "")))
+    # Read here first, then the form (or the place it goes).
+    if source and source == front_app and re.search(r"\b(fill|copy|paste|put|into|form|field)\b", words):
+        actions = [_act("read.window")]
+        if not form_here:
+            actions.append(_act("app.front", name=_browser(given)))
+        return rule(actions)
+    # Copy here, paste there.
+    if (_COPY_ALL.search(words) or _COPY.search(words) and _PASTE.search(words)) and not (source and source != front_app):
+        actions = [_act("key.shortcut", name="select_all"), _act("clip.copy")]
+        target = [a for a in _app_named(words, list(given.get("apps") or [])) if a != front_app]
+        if not target and re.search(r"\b(channel|dm|chat)\b", words):
+            target = [a for a in given.get("apps") or [] if a in CHAT_APPS and a != front_app][:1]
+        if target:
+            actions += [_act("app.front", name=target[0]), _act("clip.paste")]
+        return rule(actions)
+    # Fill a form with values said in the goal ("... with Ana Vexler, ana@example.com").
+    if re.search(r"\b(fill|type|put|enter)\b", words) and _FORM_WORDS.search(words) and (said := said_values(goal)) and form_here:
+        fills = value_fills(said, given)
+        if fills:
+            if _SUBMIT.search(words):
+                submit = next((e for e in _elements(given) if _norm(e.get("label", "")) in ("submit", "send", "sign up")), None)
+                if submit:
+                    fills.append(_act("element.press", _target(given, submit)))
+            return rule(fills)
+    # Fill a form: here, or bring the form's window first.
+    if re.search(r"\b(fill|type|put|enter)\b", words) and _FORM_WORDS.search(words) and given.get("inputs"):
+        if not form_here or front_app not in BROWSERS and not fields_here:
+            w = _form_window(given)
+            first = _act("window.focus", {"window_id": w["id"]}) if w else _act("app.front", name=_browser(given))
+            return rule([first])
+        typed = {int((a["action"].get("target") or {}).get("element_id", 0)) for a in attempts if a.get("status") == "done"}
+        fills = fill_actions(given, typed=typed)
+        if (skip := _SKIP.search(words)):
+            fills = [f for f in fills if (f.get("args") or {}).get("input") not in skip.group(1).split()]
+        if not fills:
+            locked = [e for e in _elements(given, TEXT_ROLES) if e.get("enabled") is False and not e.get("value")
+                      and _match_field(e.get("label", ""), list(given.get("inputs") or []))]
+            if locked:
+                return rule([ask(f"{locked[0].get('label')} is locked, so I can't fill it. Should I leave it?")])
+        if re.search(r"\bmy (name|email|company|phone|address)\b", words) and "details" not in words:
+            fills = [f for f in fills if (f.get("args") or {}).get("input") in words.split()] or fills
+        if fills:
+            if _SUBMIT.search(words):
+                submit = next((e for e in _elements(given) if _norm(e.get("label", "")) in ("submit", "send", "sign up")), None)
+                if submit:
+                    fills.append(_act("element.press", _target(given, submit)))
+            return rule(fills)
+    if re.search(r"\bsave\b.*\bas\b", words) and _elements(given, MENU_ROLES):
+        return rule([_act("menu.click", path=["File", "Save As…"])])
+
+    # The goal's parts, each resolved; later parts on another app are planned up to there.
+    parts = [p for p in _PARTS.split(goal.strip()) if p.strip()] or [goal]
+    if len(parts) > 1 and re.search(r"\b(form|details)\b", words):
+        parts = [goal]
+    resolved: list[Decision] = []
+    for part in parts[:MAX_PLAN]:
+        text = _SAY_TEXT.match(_norm(part).replace("i m ", "i'm "))
+        if text and resolved:
+            said = re.split(r"(?i)\b(?:say|type|write|tell \w+)(?: that)?\s+", part, maxsplit=1)[-1].strip()
+            resolved.append(Decision(actions=[_act("key.type", text=said)], by="rule"))
+            continue
+        if (url := _URL.search(part)) and resolved and resolved[-1].first and resolved[-1].first["kind"] == "tab.new":
+            resolved.append(Decision(actions=[_act("key.type", text=url.group(1)), _act("key.press", combo="return")], by="rule"))
+            continue
+        d = await resolve(access, part, given, timeout=timeout)
+        ch = re.search(r"\b(?:the |my )?([\w-]+) channel\b", _norm(part))
+        row = [e for e in _elements(given) if ch and _norm(e.get("label", "")) == ch.group(1)] if ch else []
+        if ch and len(row) == 1 and (not d.first or d.first.get("target", {}).get("element_id") != row[0]["n"]):
+            d = Decision(actions=[_act("element.press", _target(given, row[0]))], by="rule")
+            if (msg := re.search(r"^(?:tell|let) (?:the )?[\w-]+ channel(?: know)?(?: that)? (.+)$", part.strip(), re.I)):
+                d.actions.append(_act("key.type", text=msg.group(1)))
+        elif d.first and d.first["kind"] in ("ask", "cannot") and ch:
+            app = [a for a in _app_named(_norm(part), list(given.get("apps") or [])) if a != front_app]
+            if app:
+                d = Decision(actions=[_act("app.front", name=app[0])], by="rule")
+            else:
+                d = Decision(actions=[_act("key.shortcut", name="quick_switcher"), _act("key.type", text=ch.group(1)),
+                                      _act("key.press", combo="return")], by="rule")
+        elif d.first and d.first["kind"] in ("element.press", "ask", "cannot") and not resolved:
+            # A part about another app ("... in Slack") starts by bringing it.
+            app = [a for a in _app_named(_norm(part), list(given.get("apps") or [])) if a != front_app]
+            if app and not _window_named(_norm(part), given):
+                d = Decision(actions=[_act("app.front", name=app[0])], by="rule")
+        resolved.append(d)
+        if d.first and d.first["kind"] in ("ask", "cannot", "app.front", "window.focus", "window.restore", "app.open") \
+                and len(parts) > 1 and d is not resolved[0]:
+            break
+    actions = [a for d in resolved for a in d.actions]
+    if not actions:
+        actions = [ask("What should I do?")]
+    if actions[0]["kind"] == "cannot" and actions[0]["args"]["reason"] == GENERIC_CANNOT:
+        # The model's "none of these": a question, not a verdict.
+        actions = [ask("I can't do that here. What should I do instead?")]
+    if re.search(r"\b(read|tell me|what it says)\b", words) and actions[-1]["kind"] in ("tab.switch", "window.focus", "app.front"):
+        actions.append(_act("read.window"))
+    model_d = next((d for d in resolved if d.by == "model"), None)
+    out = Decision(by="model" if model_d else "rule", model=access.model if model_d else "",
+                   p=model_d.p if model_d else 1.0, error=next((d.error for d in resolved if d.error), ""))
+    return _planned(actions, out, started)
+
+
+NOT_ACTIONS = ("ask", "cannot", "escalate")
+
+
+def _planned(actions: list[Action], out: Decision, started: float) -> Decision:
+    """*actions* as the plan: ids, the fg lane, each after the one before,
+    up to the first that isn't an action (a question asked after them is
+    asked when they're done: the next plan). A plan that starts with ask,
+    cannot or escalate is that alone."""
+    if actions and actions[0]["kind"] in NOT_ACTIONS:
+        out.actions = [actions[0]]
+    else:
+        kept = []
+        for a in actions[:MAX_PLAN]:
+            if a["kind"] in NOT_ACTIONS:
+                break
+            kept.append(a)
+        out.actions = [{**a, "id": f"a{i + 1}", "lane": "fg", "source": "planner", **({"after": [f"a{i}"]} if i else {})}
+                       for i, a in enumerate(kept)]
+    out.ms = int((time.monotonic() - started) * 1000)
+    return out
+
+
+_TYPED_WORD = re.compile(r"\b(?:write|type|put|enter)\s+['\"]?([\w-]+)")
+
+
+def repeat_demonstration(goal: str, given: dict) -> list[Action]:
+    """"Now do the rest": the demonstrated actions on the first item,
+    repeated on every other item of the list that isn't done yet, in order.
+    An item is the ``path`` its controls share; one done already (its
+    control disabled or already on) is skipped."""
+    events = (given.get("demonstration") or {}).get("events") or []
+    said = " ".join(e.get("text", "") for e in events if e["kind"] == "say")
+    shown = [e for e in events if e["kind"] in ("click", "select", "focus")]
+    steps: list[tuple[str, str, Any]] = []  # (kind, control label, arg)
+    first_item = ""
+    for e in shown:
+        el = e.get("element") or {}
+        role = str(el.get("role") or "")
+        if e["kind"] == "select":
+            if steps and steps[-1][0] == "element.select":
+                steps[-1] = ("element.select", steps[-1][1], el.get("label"))
+            continue
+        if e["kind"] == "focus":
+            continue
+        first_item = first_item or str(el.get("path") or "")
+        if role in TOGGLE_ROLES:
+            steps.append(("element.toggle", el.get("label"), True))
+        elif role in SELECT_ROLES:
+            steps.append(("element.select", el.get("label"), None))
+        elif role in TEXT_ROLES:
+            typed = _TYPED_WORD.search(said)
+            steps.append(("element.set", el.get("label"), typed.group(1) if typed else None))
+        elif role == "disclosure":
+            steps.append(("element.expand", el.get("label"), None))
+        else:
+            steps.append(("element.press", el.get("label"), None))
+    if not steps or not first_item:
+        return []
+    items: list[str] = []
+    for e in _elements(given):
+        path = str(e.get("path") or "")
+        if path and path != first_item and path not in items and any(e.get("label") == s[1] for s in steps):
+            items.append(path)
+    out: list[Action] = []
+    for item in items:
+        controls = {e.get("label"): e for e in _elements(given) if e.get("path") == item}
+        first_control = controls.get(steps[0][1])
+        if first_control is None or first_control.get("enabled") is False or (
+                steps[0][0] == "element.toggle" and str(first_control.get("value")).lower() in ("on", "1", "true")):
+            continue
+        for kind, label, arg in steps:
+            e = controls.get(label)
+            if e is None:
+                continue
+            if kind == "element.toggle":
+                out.append(_act(kind, _target(given, e), on=True))
+            elif kind == "element.select":
+                out.append(_act(kind, _target(given, e), option=arg) if arg else _act("element.press", _target(given, e)))
+            elif kind == "element.set":
+                out.append(_act(kind, _target(given, e), text=arg) if arg else _act("element.focus", _target(given, e)))
+            else:
+                out.append(_act(kind, _target(given, e)))
+    return out

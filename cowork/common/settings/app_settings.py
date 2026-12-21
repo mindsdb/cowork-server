@@ -1647,6 +1647,15 @@ class AppSettings(Settings):
         validation_alias=AliasChoices("COWORK_VOICE_OPERATOR_MODEL"),
         description="The MindsHub model that turns a voice call's requests into app actions (cowork.services.voice_operator).",
     )
+    voice_v2_enabled: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("COWORK_VOICE_V2_ENABLED"),
+        description=(
+            "Serve voice computer control v2's decisions at /api/v1/voice/v2/{job} "
+            "(cowork.services.voice_v2: resolve, plan, queue, route, recall, anchor, "
+            "form, method). Off (default): those routes are 404 and v1 runs as before."
+        ),
+    )
 
     browser_scope_key_file: str = Field(
         default="",

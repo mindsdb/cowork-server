@@ -1,0 +1,349 @@
+"""Voice computer control v2's decisions (ENG-5836, cowork.services.voice_v2)
+and their route, /api/v1/voice/v2/{job}, behind ``voice_v2_enabled``."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import jsonschema
+import pytest
+
+from cowork.handlers import jev_route
+from cowork.server import create_app
+from cowork.services import tool_router, voice_v2
+
+V2 = Path(__file__).parent.parent / "evals" / "voice_agent" / "datasets" / "v2"
+SCHEMA = json.loads((V2 / "action_catalog.schema.json").read_text())
+ACCESS = tool_router.Access(target=jev_route.JevTarget(url="https://decisions.example", api_key="k"), model="jev-latest")
+
+
+def _rows(name: str) -> list[dict]:
+    return [json.loads(line) for line in (V2 / name).read_text().splitlines() if line.strip()]
+
+
+def _case(name: str, case_id: str) -> dict:
+    return next(r for r in _rows(name) if r["id"] == case_id)
+
+
+def _valid(action: dict) -> bool:
+    ref = "action" if "id" in action else "resolution"
+    return jsonschema.Draft202012Validator({**SCHEMA, "$ref": f"#/$defs/{ref}"}).is_valid(action)
+
+
+FORM = _case("resolver.jsonl", "r2_submit")["given"]
+
+
+@pytest.fixture
+def no_model(monkeypatch):
+    """Any decisions call fails the test: the rules answer alone."""
+
+    async def route(**kwargs):
+        raise AssertionError("asked the decisions model")
+
+    monkeypatch.setattr(tool_router, "route", route)
+
+
+@pytest.fixture
+def picks(monkeypatch):
+    """The decisions model picks ``picks.tool`` with ``picks.args`` at ``picks.p``."""
+    state = SimpleNamespace(tool="press", args={"target": "e6"}, p=0.9, seen=[])
+
+    async def route(**kwargs):
+        state.seen.append(kwargs)
+        calls = [{"function": {"name": state.tool, "arguments": json.dumps(state.args)}}] if state.tool else []
+        return tool_router.RouterResult(tool_calls=calls, model="jev-latest", ms=5, fast_path=False, p=state.p, p_tool=state.p)
+
+    monkeypatch.setattr(tool_router, "route", route)
+    return state
+
+
+# ── words the rules take with no model ───────────────────────────────────
+
+@pytest.mark.parametrize("say,kind", [
+    ("minimize this", "window.minimize"), ("please scroll down a bit", "pointer.scroll"), ("new tab", "tab.new"),
+    ("go to desktop one", "desktop.switch"), ("reload the page", "key.shortcut"), ("press enter", "key.press"),
+    ("move this window to desktop 2", "desktop.move_window"),
+])
+def test_fixed_phrases_are_the_grammars(say, kind):
+    action = voice_v2.grammar(say, FORM)
+    assert action["kind"] == kind and _valid(action)
+
+
+def test_a_desktop_that_isnt_there_cant_be_switched_to():
+    assert voice_v2.grammar("desktop 5", FORM)["kind"] == "cannot"
+
+
+@pytest.mark.parametrize("words", ["stop", "para", "pare", "arrête", "stopp, halt", "fermati", "止めて", "멈춰", "停下",
+                                   "stop sto", "wait wait st", "hold on"])
+def test_stop_in_nine_languages_and_cut_off(words):
+    assert voice_v2.is_stop(words)
+
+
+@pytest.mark.parametrize("words", ["para que sirve esto", "parachute", "stop the music in", "on", "wait for the build"])
+def test_a_sentence_that_starts_like_stop_isnt_one(words):
+    assert not voice_v2.is_stop(words)
+
+
+async def test_a_window_named_by_its_title_and_a_minimized_one_restored(no_model):
+    given = _case("resolver.jsonl", "r3_downloads_min")["given"]
+    done = await voice_v2.resolve(ACCESS, "show my downloads", given)
+    assert done.by == "names" and done.first == {"kind": "window.restore", "target": {"window_id": 105}}
+
+
+async def test_an_input_two_values_fit_asks_which(no_model):
+    given = {**FORM, "inputs": ["personal_email", "work_email"]}
+    done = await voice_v2.resolve(ACCESS, "put my email in", given)
+    assert done.first["kind"] == "ask" and "personal email or work email" in done.first["args"]["question"]
+
+
+async def test_this_with_nothing_pointed_at_asks(no_model):
+    done = await voice_v2.resolve(ACCESS, "click this", {**FORM, "attention": {}})
+    assert done.first["kind"] == "ask"
+
+
+# ── the decisions call and the rules after it ────────────────────────────
+
+async def test_the_model_picks_over_the_states_own_controls(picks):
+    done = await voice_v2.resolve(ACCESS, "hit the blue thing at the bottom", FORM)
+    assert done.by == "model" and done.first == {"kind": "element.press", "target": {"element_id": 6, "table_id": "t-form"}}
+    [asked] = picks.seen
+    press = next(t for t in asked["tools"] if t["function"]["name"] == "press")
+    options = [o["const"] for o in press["function"]["parameters"]["properties"]["target"]["oneOf"]]
+    assert "e6" in options and "e1" not in options  # text fields are filled, not pressed
+
+
+async def test_an_unsure_pick_asks(picks):
+    picks.p = 0.1
+    assert (await voice_v2.resolve(ACCESS, "do the thing", FORM)).first["kind"] == "ask"
+
+
+async def test_a_disabled_control_cant_be_pressed_and_a_destructive_one_asks(picks):
+    given = _case("planner.jsonl", "p5_disabled_save")["given"]
+    picks.args = {"target": "e6"}
+    assert (await voice_v2.resolve(ACCESS, "hit it", given)).first["kind"] == "cannot"
+    picks.args = {"target": "e5"}
+    assert (await voice_v2.resolve(ACCESS, "hit it", given)).first["kind"] == "ask"
+
+
+async def test_a_label_two_sections_share_asks_which(picks):
+    given = _case("planner.jsonl", "p5_disabled_save")["given"]
+    picks.args = {"target": "e2"}
+    done = await voice_v2.resolve(ACCESS, "hit it", {**given, "attention": {}})
+    assert done.first["kind"] == "ask" and "Newsletter or Profile" in done.first["args"]["question"]
+
+
+# ── the planner ──────────────────────────────────────────────────────────
+
+async def test_two_misses_in_a_row_escalate(no_model):
+    case = _case("planner.jsonl", "p5_loop_submit")
+    done = await voice_v2.plan(ACCESS, case["say"], case["given"])
+    assert done.first["kind"] == "escalate" and done.as_response()["escalate"]
+
+
+async def test_a_cookie_banner_is_refused_first_and_a_menu_in_the_way_dismissed(no_model):
+    case = _case("planner.jsonl", "p5_cookie")
+    first = (await voice_v2.plan(ACCESS, case["say"], case["given"])).first
+    assert first["kind"] == "element.press" and first["target"]["element_id"] == 3  # Reject all
+    case = _case("planner.jsonl", "p5_menu_open_blocks")
+    assert (await voice_v2.plan(ACCESS, case["say"], case["given"])).first["kind"] == "menu.dismiss"
+
+
+async def test_a_form_fills_from_named_inputs_then_submits_in_order(no_model):
+    done = await voice_v2.plan(ACCESS, "fill in the form with my details and submit it", {**FORM, "inputs": ["name", "email", "company"]})
+    kinds = [(a["kind"], (a.get("args") or {}).get("input"), a["target"]["element_id"]) for a in done.actions]
+    assert kinds == [("element.set", "name", 1), ("element.set", "email", 2), ("element.set", "company", 3), ("element.press", None, 6)]
+    assert [a.get("after") for a in done.actions] == [None, ["a1"], ["a2"], ["a3"]]
+    assert all(_valid(a) and a["lane"] == "fg" for a in done.actions)
+
+
+async def test_read_here_then_go_to_the_form(no_model):
+    case = _case("planner.jsonl", "p2_terminal_to_form")
+    done = await voice_v2.plan(ACCESS, case["say"], case["given"])
+    assert [a["kind"] for a in done.actions] == ["read.window", "app.front"]
+
+
+async def test_a_demonstration_repeats_on_the_rest_skipping_the_done(no_model):
+    case = _case("teach.jsonl", "t4_note")
+    done = await voice_v2.plan(ACCESS, case["say"], case["given"])
+    assert [(a["kind"], a["args"]["text"], a["target"]["element_id"]) for a in done.actions] == [
+        ("element.set", "reviewed", 4), ("element.set", "reviewed", 6), ("element.set", "reviewed", 8)]
+
+
+async def test_a_question_after_actions_waits_for_the_next_plan(no_model):
+    out = voice_v2._planned([voice_v2._act("tab.new"), voice_v2.ask("Where to?")], voice_v2.Decision(), 0.0)
+    assert [a["kind"] for a in out.actions] == ["tab.new"]
+    alone = voice_v2._planned([voice_v2.ask("Where to?")], voice_v2.Decision(), 0.0)
+    assert alone.as_response()["ask"]["args"]["question"] == "Where to?" and "actions" not in alone.as_response()
+
+
+# ── queue, route, recall, anchors, form, method ──────────────────────────
+
+@pytest.mark.parametrize("say,op", [
+    ("stop stop stop", "kill"), ("never mind the rest", "clear"), ("and then submit it", "append"),
+    ("actually use my work email", "replace"), ("go to the terminal first", "interrupt"), ("what are you doing?", "none"),
+])
+async def test_the_queue_op_from_lead_words(no_model, say, op):
+    assert (await voice_v2.queue_op(ACCESS, say, {"goal": "fill the form"})).op == op
+
+
+@pytest.mark.parametrize("words,task,route", [
+    ("see this chart", None, "teach"), ("this one is the revenue char", None, "teach"),
+    ("actually use my work em", {"objective": "fill"}, "amend"), ("how far along are", {"objective": "fill"}, "question"),
+    ("go to slack and tell jordan I'm", None, "goal"), ("停下", {"objective": "fill"}, "stop"),
+])
+async def test_routing_from_first_words(no_model, words, task, route):
+    assert (await voice_v2.route(ACCESS, words, task=task)).route == route
+
+
+async def test_recall_keeps_the_top_and_those_close_and_none_is_nothing(monkeypatch):
+    answers = {}
+
+    async def forward(target, payload, *, timeout_seconds):
+        assert set(payload["questions"]["pick"]["criteria"]) == {"m1", "m2", "m3", "none"}
+        return {"answers": {"pick": {"choice": max(answers, key=answers.get), "probabilities": answers}}}
+
+    monkeypatch.setattr(jev_route, "forward_decision", forward)
+    items = [{"id": "h1", "text": "Typed the email", "ago_s": 60}, {"id": "h2", "text": "Opened Slack", "ago_s": 600},
+             {"id": "h3", "text": "Opened the docs tab", "ago_s": 6000}]
+    answers.update(m1=0.05, m2=0.6, m3=0.3, none=0.05)
+    assert (await voice_v2.retrieve(ACCESS, "what did you open?", items)).picked == ["h2", "h3"]
+    answers.update(m1=0.02, m2=0.03, m3=0.05, none=0.9)
+    assert (await voice_v2.retrieve(ACCESS, "open the weather app", items)).picked == []
+
+
+@pytest.mark.parametrize("case_id", ["t2_revenue", "t2_that_table", "t2_first_chart", "t2_that_chart_recent", "t2_unknown",
+                                     "t2_signups_yesterday", "t2_terminal_thing"])
+def test_anchors_by_name_kind_order_and_place(case_id):
+    case = _case("teach.jsonl", case_id)
+    assert voice_v2.pick_anchor(case["say"], case["given"]["anchors"]) == case["expect"]["anchor"]
+
+
+@pytest.mark.parametrize("answer,form", [
+    ({"kind": "text", "words": 12}, "spoken"), ({"kind": "table"}, "feed_card"), ({"kind": "text", "words": 90}, "feed_card"),
+    ({"kind": "chart"}, "widget"), ({"kind": "text", "interactive": True}, "widget"),
+])
+def test_output_form(answer, form):
+    assert voice_v2.output_form(answer).form == form
+
+
+def test_a_purchase_or_an_app_with_no_connector_asks_before_background_work():
+    connectors = {"connectors": ["gmail", "slack"]}
+    assert voice_v2.method_rule("order the cheapest cable", connectors) == "ask"
+    assert voice_v2.method_rule("book a room in the Example Rooms app", connectors) == "ask"
+    assert voice_v2.method_rule("post in the slack app", connectors) == ""
+
+
+# ── every rule answer fits the shared catalog ────────────────────────────
+
+def test_every_rule_answer_on_the_datasets_is_a_catalog_action():
+    for row in _rows("resolver.jsonl") + _rows("planner.jsonl"):
+        if "say" not in row:
+            continue
+        done = voice_v2.offline("resolve", row["say"], row["given"])
+        for action in done.actions if done else []:
+            assert _valid(action), (row["id"], action)
+
+
+# ── the route ────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def route_env(monkeypatch):
+    from cowork.api.v1.endpoints import voice as voice_ep
+    from cowork.services.mindshub_zdr import ZdrState
+
+    state = SimpleNamespace(enabled=True, usable=True, access=tool_router.Access(error="no_model"))
+
+    async def zdr(request, scope):
+        return ZdrState.OFF
+
+    async def usable(scope, z):
+        return state.usable
+
+    async def access_for(scope, **kwargs):
+        return state.access
+
+    monkeypatch.setattr(voice_ep, "_zdr_state", zdr)
+    monkeypatch.setattr(voice_ep, "_computer_usable", usable)
+    monkeypatch.setattr(voice_ep, "get_app_settings", lambda: SimpleNamespace(voice_v2_enabled=state.enabled))
+    monkeypatch.setattr(tool_router, "access_for", access_for)
+    return state
+
+
+async def _post(job: str, body: dict) -> httpx.Response:
+    transport = httpx.ASGITransport(app=create_app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        return await client.post(f"/api/v1/voice/v2/{job}", headers={"X-MindsHub-Authorization": "Bearer t"}, json=body)
+
+
+async def test_the_route_is_404_with_the_flag_off(route_env):
+    route_env.enabled = False
+    assert (await _post("resolve", {"say": "minimize this", "given": FORM})).status_code == 404
+
+
+async def test_the_route_answers_from_the_rules_with_no_decisions_model(route_env):
+    got = await _post("resolve", {"say": "minimize this", "given": FORM})
+    assert got.status_code == 200 and got.json()["actions"] == [{"kind": "window.minimize"}]
+    got = await _post("resolve", {"say": "do the thing with the stuff", "given": FORM})
+    assert got.status_code == 200 and got.json()["error"] == "no_model"
+    assert (await _post("form", {"answer": {"kind": "table"}})).json()["form"] == "feed_card"
+
+
+async def test_the_route_reads_nothing_without_computer_control(route_env):
+    route_env.usable = False
+    got = await _post("resolve", {"say": "minimize this", "given": FORM})
+    assert got.status_code == 403 and got.json()["detail"]["code"] == "computer_unavailable"
+
+
+async def test_the_route_refuses_an_unknown_job_and_an_oversized_state(route_env):
+    assert (await _post("teleport", {"say": "x"})).status_code == 422
+    assert (await _post("resolve", {"say": "x", "given": {"blob": "x" * 70_000}})).status_code == 422
+
+
+# ── what is said, and answers from the store ─────────────────────────────
+
+def test_a_command_that_worked_is_heard_not_said():
+    assert voice_v2.speak("Slack is open.", person="open Slack", result="Slack is in front") == ""
+    assert voice_v2.speak("Goodbye.", person="thanks", result="") == ""
+    assert voice_v2.speak("Okay.", person="ok cool", result="") == ""
+
+
+def test_a_failure_or_an_answer_is_said_once():
+    line = "I couldn't find an app named Frobnicator."
+    assert voice_v2.speak(line, person="open Frobnicator", result="app_not_found: Frobnicator") == line
+    assert voice_v2.speak(line, person="open Frobnicator", result="app_not_found", recent=[(0, line)], at_ms=5_000) == ""
+    assert voice_v2.speak("It shows two plans.", person="what does the page say?", result="") == "It shows two plans."
+    assert voice_v2.speak("Bye!", person="that's all, bye", result="") == "Bye!"
+
+
+async def test_a_store_answer_that_cites_nothing_says_it_doesnt_know(monkeypatch):
+    from cowork.services import voice_operator
+
+    answers = []
+
+    async def ask(bearer, body):
+        assert body["tool_choice"]["function"]["name"] == "answer"
+        record = json.loads(body["messages"][1]["content"])["record"]
+        assert record[0].startswith("1. 10:02:11 | utterance")
+        return {"tool_calls": [{"function": {"name": "answer", "arguments": json.dumps(answers.pop(0))}}]}
+
+    monkeypatch.setattr(voice_operator, "_ask", ask)
+    store = _case("conversation.jsonl", "c3_when")["given"]["store"]
+    answers.append({"answer": "You started it at 10:02.", "events": [1, 2]})
+    done = await voice_v2.answer_from_store("t", "when did you start the form?", store, model="m")
+    assert done.said == "You started it at 10:02." and done.picked == ["1", "2"]
+    answers.append({"answer": "Yes, Jordan got the message.", "events": [99]})
+    assert (await voice_v2.answer_from_store("t", "did you message Jordan?", store, model="m")).said == voice_v2.DONT_KNOW
+
+
+async def test_a_citation_is_never_said(monkeypatch):
+    from cowork.services import voice_operator
+
+    async def ask(bearer, body):
+        args = {"answer": "The company field was disabled. (Event 6)", "events": [6]}
+        return {"tool_calls": [{"function": {"name": "answer", "arguments": json.dumps(args)}}]}
+
+    monkeypatch.setattr(voice_operator, "_ask", ask)
+    store = _case("conversation.jsonl", "c3_when")["given"]["store"]
+    assert (await voice_v2.answer_from_store("t", "why not the company?", store, model="m")).said == "The company field was disabled."
