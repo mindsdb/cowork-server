@@ -135,3 +135,13 @@ def test_unanswerable_questions_get_a_note_for_each():
         "answers": {"a": {"answers": ["Nobody is here"]}, "b": {"answers": ["Nobody is here"]}},
     }
     assert unavailable_answers(None, "x") == {"answers": {}}
+
+
+def test_full_length_option_labels_are_returned_unchanged():
+    labels = ["x" * 511 + suffix for suffix in ("A", "B")]
+    pending = pending_from_engine({"questions": [{
+        "id": "layout", "question": "Which?", "isOther": False, "options": [{"label": label} for label in labels],
+    }]})
+    response = QuestionResponse(answers={"layout": [labels[1]]})
+    response.validate_for(pending)
+    assert response.engine_payload() == {"answers": {"layout": {"answers": [labels[1]]}}}

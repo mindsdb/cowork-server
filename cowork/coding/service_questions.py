@@ -20,8 +20,9 @@ class CodingQuestionOperations:
         # cannot be shown is refused instead.
         try:
             return self._route_engine_request(session_id, method, params)
-        except Exception:
-            logger.warning("Coding task %s could not handle the engine's %s request", session_id, method, exc_info=True)
+        except Exception as exc:
+            # Validation exceptions may contain the agent's original input.
+            logger.warning("Coding task %s could not handle the engine's %s request (%s)", session_id, method, type(exc).__name__)
             if method == USER_INPUT_METHOD:
                 return {"answers": {}}
             return engine_reply(method, "decline", params)

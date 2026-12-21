@@ -46,7 +46,7 @@ def pending_from_engine(params: dict) -> PendingQuestion:
     """Show what fits of an agent's question rather than refusing all of it.
 
     Extra questions and options are left out and long text is shortened. An
-    identifier is never changed, because the agent matches answers to it.
+    identifier or option label is never changed. Both are answer keys.
     """
     raw = params.get("questions")
     if not isinstance(raw, list):
@@ -61,14 +61,21 @@ def pending_from_engine(params: dict) -> PendingQuestion:
             "header": _fit(item.get("header") or "Question", 256),
             "question": _fit(item.get("question"), 8_000),
             "options": [
-                {"label": _fit(option.get("label"), 512), "description": _fit(option.get("description"), 4_000)}
+                {"label": option.get("label"), "description": _fit(option.get("description"), 4_000)}
                 for option in options[:12]
                 if isinstance(option, dict)
             ] if isinstance(options, list) else None,
             "isOther": item.get("isOther", True),
             "isSecret": item.get("isSecret", False),
         })
-    return PendingQuestion.model_validate({"questions": questions})
+    pending = PendingQuestion.model_validate({"questions": questions})
+    for question in pending.questions:
+        labels = [option.label for option in question.options or []]
+        # Answers strip outer whitespace. Refuse choices that would change
+        # on the way back to the engine or share the same radio value.
+        if len(set(labels)) != len(labels) or any(label != label.strip() for label in labels):
+            raise ValueError("The agent's answer choices cannot be represented uniquely")
+    return pending
 
 
 def unavailable_answers(params: dict | None, message: str) -> dict:

@@ -249,3 +249,28 @@ def test_private_answers_never_enter_history(tmp_path):
     assert result == [{'answers': {'layout': {'answers': ['private-value-123']}}}]
     assert 'private-value-123' not in service.events(created.id).model_dump_json()
     assert '[private answer]' in service.events(created.id).model_dump_json()
+
+
+@pytest.mark.parametrize("field", ["long_labels", "duplicate_labels", "padded_label", "invalid_id"])
+def test_unrepresentable_question_is_declined_without_logging_input_or_ending_turn(tmp_path, monkeypatch, caplog, field):
+    marker = "private-marker"
+    question = {"id": "layout", "question": "Choose a layout"}
+    if field == "invalid_id":
+        question["id"] = marker + "x" * 129
+    else:
+        prefix = marker + "x" * 512
+        labels = {
+            "long_labels": [prefix + "A", prefix + "B"],
+            "duplicate_labels": [marker, marker],
+            "padded_label": [marker + " ", "Other"],
+        }
+        question["options"] = [{"label": label} for label in labels[field]]
+    monkeypatch.setitem(PARAMS, "questions", [question])
+    service, engine, created = task(tmp_path)
+    engine.next_question = True
+    service.submit_turn(created.id, "Ask", CREDS)
+
+    wait_for_status(service, created.id, SessionStatus.completed)
+    assert engine.answers == [{"answers": {}}]
+    assert service.get_session(created.id).pending_question is None
+    assert marker not in caplog.text
