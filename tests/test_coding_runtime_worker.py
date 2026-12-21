@@ -937,7 +937,7 @@ def test_code_only_runtime_routes_steering_and_cancellation_without_losing_claim
         kind == "event" and (payload.get("event") or {}).get("title") == "Task status"
         for kind, payload in client.events
     )
-    assert ("turn_completed", {"status": "cancelled"}) in client.events
+    assert ("turn_completed", {"status": "cancelled", "outcome": "cancelled"}) in client.events
     status_payload = next(payload for kind, payload in client.events if kind == "event" and (payload.get("event") or {}).get("title") == "Task status")
     assert status_payload["event"]["data"]["command"] == "status"
 
@@ -1001,7 +1001,7 @@ def test_command_router_reports_a_failing_handler_and_still_acts_on_cancel(tmp_p
     assert engine.cancels == ["turn-1"]
     assert client.results[steer.id] == (None, "adapter rejected steer")
     assert client.results[cancel.id] == (None, None)
-    assert ("turn_completed", {"status": "cancelled"}) in client.events
+    assert ("turn_completed", {"status": "cancelled", "outcome": "cancelled"}) in client.events
 
 
 def test_release_claimed_during_a_turn_is_acknowledged_after_the_turn(tmp_path: Path) -> None:
@@ -1048,7 +1048,24 @@ def test_stale_turn_commands_between_turns_are_rejected_not_applied_to_the_next_
     assert client.calls.index(f"ack:{stale_cancel.id}") < client.calls.index("event:status:running")
     assert engine.cancels == []
     assert engine.steers == []
-    assert ("turn_completed", {"status": "completed"}) in client.events
+    assert ("turn_completed", {"status": "completed", "outcome": "completed"}) in client.events
+
+
+def test_a_failed_turn_reports_its_outcome_beside_the_status_older_servers_read(tmp_path: Path) -> None:
+    lease, start = _remote_lease(tmp_path, "failed-turn")
+    client = FakeRuntimeClient(lease, start)
+    engine = FakeEngine()
+    engine.turn_failure_message = "Model refused the request"
+    registry = CodingEngineRegistry()
+    registry.register(engine)
+
+    assert CodeOnlyRuntime(tmp_path / "runtime", client, registry).run_once()
+
+    assert ("turn_completed", {
+        "status": "completed",
+        "outcome": "failed",
+        "error": "Model refused the request",
+    }) in client.events
 
 
 def test_unknown_and_orphaned_commands_are_acknowledged_with_an_error(tmp_path: Path) -> None:
@@ -1190,9 +1207,9 @@ def test_turn_completes_even_when_a_command_handler_hangs(tmp_path: Path, monkey
     engine.release_events.set()
 
     deadline = time.monotonic() + 5
-    while time.monotonic() < deadline and ("turn_completed", {"status": "completed"}) not in client.events:
+    while time.monotonic() < deadline and ("turn_completed", {"status": "completed", "outcome": "completed"}) not in client.events:
         time.sleep(0.01)
-    assert ("turn_completed", {"status": "completed"}) in client.events
+    assert ("turn_completed", {"status": "completed", "outcome": "completed"}) in client.events
     assert steer.id not in client.acknowledged
 
     release_steer.set()
@@ -1237,7 +1254,7 @@ def test_router_emits_no_turn_checkpoint_after_the_turn_completed(tmp_path: Path
     engine.release_events.set()
 
     deadline = time.monotonic() + 5
-    while time.monotonic() < deadline and ("turn_completed", {"status": "completed"}) not in client.events:
+    while time.monotonic() < deadline and ("turn_completed", {"status": "completed", "outcome": "completed"}) not in client.events:
         time.sleep(0.01)
     release_steer.set()
     worker.join(timeout=5)
@@ -1247,7 +1264,7 @@ def test_router_emits_no_turn_checkpoint_after_the_turn_completed(tmp_path: Path
         time.sleep(0.01)
     assert steer.id in client.acknowledged
 
-    completed_at = client.events.index(("turn_completed", {"status": "completed"}))
+    completed_at = client.events.index(("turn_completed", {"status": "completed", "outcome": "completed"}))
     assert ("checkpoint", {"activeTurn": "turn-1"}) not in client.events[completed_at:]
 
 

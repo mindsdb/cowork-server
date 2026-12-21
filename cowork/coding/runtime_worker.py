@@ -18,7 +18,15 @@ from cowork.coding.context import classify_engine_failure, goal_status_text
 from cowork.coding.approvals import (
     MCP_ELICITATION_METHOD, ApprovalBroker, engine_reply, is_mcp_tool_approval, read_only_refusal,
 )
-from cowork.coding.contracts import PERMISSION_LABELS, ApprovalDecision, CodingEvent, EventType, PermissionMode
+from cowork.coding.turns import terminal_status
+from cowork.coding.contracts import (
+    PERMISSION_LABELS,
+    ApprovalDecision,
+    CodingEvent,
+    EventType,
+    PermissionMode,
+    SessionStatus,
+)
 from cowork.coding.control_models import RuntimeCommand
 from cowork.coding.engines.base import (
     EngineCredentials,
@@ -389,15 +397,30 @@ class CodeOnlyRuntime:
             daemon=True,
         )
         command_thread.start()
+        reported = "completed"
+        error_text = ""
         try:
             for event in session.events(turn_id):
+                # The engine ends a turn with a session event naming its status,
+                # as a local task reads it.
+                if event.type == EventType.session and event.data.get("status"):
+                    reported = str(event.data["status"])
+                elif event.type == EventType.error and event.text:
+                    error_text = event.text
                 self.client.event(lease, "event", {"event": event.model_dump(mode="json")})
         finally:
             stop.set()
             command_thread.join(timeout=_COMMAND_ROUTER_JOIN_SECONDS)
-        self.client.event(lease, "turn_completed", {
+        outcome = terminal_status(reported, cancelled.is_set())
+        completion: dict[str, str] = {
+            # A server older than this worker reads only status and accepts
+            # no value but these two, so the real outcome travels beside it.
             "status": "cancelled" if cancelled.is_set() else "completed",
-        })
+            "outcome": outcome.value,
+        }
+        if outcome == SessionStatus.failed:
+            completion["error"] = error_text[:4_000]
+        self.client.event(lease, "turn_completed", completion)
 
     def _start_turn(
         self,
