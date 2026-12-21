@@ -1180,6 +1180,32 @@ Said plainly:
   - with a backlog or prompt waiting, the model decides;
   - yes/no is read by its first word, in any language.
 
+### Suite G-2 (`--suite G --dataset groups2`, 100 rows, frozen): the check on the group fixes
+
+How it was made, and what it ran on:
+- A fresh agent wrote it blind from the same design and contract. sha256 `687620e07d51f64094f959d9f5c7632f1400a830f79d878223f30b711a117368`.
+- It ran once, on 1b65e8775.
+- **Five v2 rows crashed on both models,** from two server bugs, both now fixed:
+  - with an active group and a full backlog, the group choice offered 26 tools against the router's limit of 24;
+  - a window id the server couldn't parse (row h072 uses string ids, which the contract doesn't allow) crashed the parse.
+
+  Only those five rows were rerun. Every other row keeps its first-pass verdict.
+- The harness also accepts expected actions written with flat targets.
+
+| level (n) | v1 Jev | v1 d1.3 | v2 Jev | v2 d1.3 |
+|---|---|---|---|---|
+| G1 related vs independent (25) | 64.0% | 68.0% | **72.0%** | **72.0%** |
+| G2 reorder / drop (20) | 0% | 0% | **80.0%** | **75.0%** |
+| G3 cap, overflow, next (10) | 40.0% | 40.0% | **70.0%** | **70.0%** |
+| G4 status from the store (10) | n/a | n/a | 90.0% | 100% |
+| G5 replan mid-group (15) | 46.7% | 33.3% | **53.3%** | **46.7%** |
+| G6 interruptions with a backlog (20) | 45.0% | 45.0% | **90.0%** | **90.0%** |
+
+Said plainly:
+- **The group ops work on unseen rows.** G2 went from 15% (Suite G) to 75–80%, and G6 from 45% to 90%. v2 is at or above v1 on every level on both models.
+- **G5 (replan) is the weak level, at 47–53%.** The decisions model was right on a third of the replan rows it answered. The planning model took 1/15 rows on Jev and 4/15 on d1.3, with p95 11–12 s, far over budget.
+- **G1** is held back by "do X and Y" splits in languages the split rule doesn't read.
+
 ### A route timeout never loses a command
 
 The route model timed out on two X2/X4 lines in two client recordings. Each time the line was taken as small talk and dropped. Now, when the route model gives no answer in its budget (a timeout or an error), `route_fallback` decides:

@@ -895,8 +895,9 @@ def to_action(name: str, args: dict, given: dict, say: str = "") -> Action:
         tab = next((t for t in stage.get("tabs") or [] if str(t["index"]) == str(args.get("tab"))), None)
         return _act("tab.switch", title=tab["title"]) if tab else ask("Which tab?")
     if name == "focus_window":
-        wid = int(str(args.get("window", "w0"))[1:] or 0)
-        w = next((x for x in given.get("windows") or [] if x.get("id") == wid), None)
+        ref = str(args.get("window", "w0"))[1:]
+        w = next((x for x in given.get("windows") or [] if str(x.get("id")) == ref), None)
+        wid = w["id"] if w else 0
         if w and w.get("minimized"):
             return _act("window.restore", {"window_id": wid})
         return _act("window.focus", {"window_id": wid})
@@ -1471,6 +1472,9 @@ async def _group_choice(access: tool_router.Access, say: str, groups: dict, *, t
         {"decision": "status", "what": "progress" if active else "list"})
     add("stop_all", "Stop everything right now.", {"decision": "stop"})
     add("separate", "A new request, not part of any of these.", {"decision": "independent" if active else "new"})
+    while len(tools) > tool_router.MAX_TOOLS:  # a full backlog: "do it last" goes first, then the rest of the tail
+        drop = next((t for t in reversed(tools) if t["function"]["name"].startswith("last_")), None) or tools[-5]
+        tools.remove(drop)
     state = {"words": say, "running now": (active or {}).get("goal", "nothing"),
              "waiting": [g.get("goal", "") for g in backlog], **({"just asked": "Start the next one?"} if prompted else {})}
     result = await _route(access, tools, state, {

@@ -746,3 +746,16 @@ async def test_the_planner_model_never_sees_or_picks_a_title_bar_button(picks):
     assert not any((a.get("target") or {}).get("element_id") in (1, 2, 3, 4) for a in d.actions)
     seen = json.dumps([{k: v for k, v in kw.items() if k in ("tools", "state")} for kw in picks.seen], default=str)
     assert "zoom" not in seen and "full screen button" not in seen and "AXCloseButton" not in seen
+
+
+async def test_a_full_backlog_stays_within_the_routers_tool_limit(picks):
+    full = {**GROUPS, "backlog": [{"id": f"q{i}", "goal": f"task number {i}", "bg": False, "age_s": 10 * i} for i in range(5)]}
+    picks.tool = "drop_3"
+    d = await voice_v2.route(ACCESS, "lass das sein", groups=full)
+    assert len(picks.seen[-1]["tools"]) <= tool_router.MAX_TOOLS and d.group == {"decision": "drop", "target": "q2"}
+
+
+async def test_a_window_id_the_server_cant_read_is_not_a_crash(picks):
+    picks.tool, picks.args = "focus_window", {"window": "ww72"}
+    odd = {**FORM, "windows": [{"id": "w72", "app": "Docs", "title": "Plan", "desktop": 1}]}
+    assert (await voice_v2.resolve(ACCESS, "switch to the plan window", odd)).first["kind"] == "window.focus"
