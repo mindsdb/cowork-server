@@ -46,6 +46,17 @@ def test_the_websocket_ingress_reaches_the_socket_path_only():
     assert "{{- if and (eq (toString $d.websocketEnabled) \"true\")" in text
 
 
+def test_the_websocket_ingress_fails_on_an_empty_host_and_follows_the_class_rule():
+    text = TEMPLATE.read_text()
+    # An empty host would render a catch-all rule.
+    assert 'required "deployment.ingress.hosts[].host must be set for the WebSocket Ingress" .host' in text
+    # Same class rule as the /api Ingress: the annotation only without ingressClassName.
+    assert "{{- if not $d.ingress.ingressClassName }}" in text
+    assert "kubernetes.io/ingress.class:" in text
+    assert "{{- with $d.ingress.ingressClassName }}" in text
+    assert "ingressClassName: {{ . }}" in text
+
+
 def test_the_anchored_path_keeps_the_ticket_route_behind_auth():
     """ingress-nginx renders a use-regex path as a case-insensitive "^<path>" location.
     Without the "$", /api/v1/ws/tickets would skip auth-url, and cowork-server would

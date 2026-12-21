@@ -25,16 +25,21 @@ metadata:
   labels:
     app: {{ $d.name }}
   annotations:
+    {{- if not $d.ingress.ingressClassName }}
     kubernetes.io/ingress.class: {{ $d.ingress.nginx_class | default "infrastructure" | quote }}
+    {{- end }}
     nginx.ingress.kubernetes.io/use-regex: "true"
     nginx.ingress.kubernetes.io/rewrite-target: /api/v1/ws
     nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
     nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
     nginx.ingress.kubernetes.io/enable-access-log: "false"
 spec:
+  {{- with $d.ingress.ingressClassName }}
+  ingressClassName: {{ . }}
+  {{- end }}
   rules:
   {{- range $d.ingress.hosts }}
-    - host: {{ tpl .host $ | quote }}
+    - host: {{ tpl (required "deployment.ingress.hosts[].host must be set for the WebSocket Ingress" .host) $ | quote }}
       http:
         paths:
           - path: /api/v1/ws$
