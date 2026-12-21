@@ -3194,16 +3194,18 @@ def _strategy_turn(goal: str, given: dict, box: tuple[dict, list[dict]] | None, 
     return shown
 
 
-#: The rescue's budget when the steps would hand over: the replan's (the client hears it's slow, kind consult).
-RESCUE_BUDGET_S = REPLAN_BUDGET_S
+#: How long a hand-over waits for the unlock: not at all. A step never waits on the strategy (the design); the unlock
+#: started beside this step (or an earlier one) is adopted only when it has already landed. Awaiting it within the
+#: replan's budget put up to 4 s on the steps that hand over (tuning: per-step p50 3-10x) for 0 rescues.
+RESCUE_BUDGET_S = 0.0
 
 
 async def _strategy_answer(goal: str, given: dict, ctx: StrategyContext, shown, relevant: str, action: dict,
                            out: Decision) -> dict:
     """The step's relevance answer applied (a no drops the strategy and starts a fresh one while the goal goes on).
     Where the steps would hand over (two misses, a dialog they can't handle, the decider's none), the help consult's
-    unlock is awaited first, as the client's stuck ladder awaits it, and its confident next step runs instead of the
-    hand-over; its plan becomes the strategy the steps after see. The action to answer with."""
+    unlock, when it has already landed, has its confident next step run instead of the hand-over; its plan becomes the
+    strategy the steps after see. Never waited for. The action to answer with."""
     from cowork.services import voice_strategy
 
     goes_on = action["kind"] not in ("escalate", "none")
@@ -3218,8 +3220,9 @@ async def _strategy_answer(goal: str, given: dict, ctx: StrategyContext, shown, 
 
 
 async def _rescue(goal: str, given: dict, ctx: StrategyContext, stuck: str, out: Decision) -> dict | None:
-    """The help consult's unlock, awaited within RESCUE_BUDGET_S where the steps would hand over: its confident next
-    step (never a repeat of the miss), or None to hand over as before. Its plan lands as the strategy either way."""
+    """The help consult's unlock where the steps would hand over, if it has already landed (RESCUE_BUDGET_S: never
+    waited for): its confident next step (never a repeat of the miss), or None to hand over as before. A later one
+    still lands as the strategy for the steps after."""
     from cowork.services import voice_strategy
 
     note = out.strategy_note or {"shown": "", "relevant": "", "started": list(ctx.started)}

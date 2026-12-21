@@ -170,3 +170,27 @@ async def test_another_requests_cancel_of_the_groups_task_never_kills_this_reque
     asyncio.get_running_loop().call_later(0.01, entry.task.cancel)
     assert await voice_strategy.rescue(scope, "the goal", given, None, stuck="x", observe={}, last_steps=[],
                                        within=1.0) == (False, None)
+
+
+async def test_a_hand_over_never_waits_for_a_slow_unlock_and_the_next_one_adopts_it(model, monkeypatch):
+    """Steps never wait on the strategy: a slow unlock lets this step hand over at once; once it lands, the next
+    stuck step runs its next step."""
+    gate = asyncio.Event()
+
+    async def consult(scope, **kwargs):
+        model.consults.append(kwargs)
+        await gate.wait()
+        return voice_consult.Consulted(plan=["Use the other Submit"], next={"name": "click", "arguments": {"target": "c5"}},
+                                       confident=True)
+
+    monkeypatch.setattr(voice_consult, "consult", consult)
+    missed = {"action": {"kind": "element.press", "target": {"element_id": 6, "table_id": FORM["stage"]["table_id"]}},
+              "status": "failed", "error": "nothing happened"}
+    ctx = model.ctx()
+    started = asyncio.get_running_loop().time()
+    d = await voice_v2.plan(ACCESS, "sign me up", _given(attempts=[missed, missed]), strategy=ctx)
+    assert asyncio.get_running_loop().time() - started < 0.5 and d.replan and "rescued" not in d.strategy_note
+    gate.set()
+    await voice_strategy.landed(SCOPE, "sign me up", _given(attempts=[missed, missed]))
+    d = await voice_v2.plan(ACCESS, "sign me up", _given(attempts=[missed, missed]), strategy=model.ctx())
+    assert d.strategy_note.get("rescued") == "element.press"
