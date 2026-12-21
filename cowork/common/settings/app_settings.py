@@ -1666,6 +1666,27 @@ class AppSettings(Settings):
             "(cowork.services.voice_strategy); or v2's planner."
         ),
     )
+    voice_anton_computer: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("COWORK_VOICE_ANTON_COMPUTER"),
+        description=(
+            "A voice call's hand-off to Anton (a turn sent with origin \"voice\") asks for the computer as the "
+            "floating widget's turns do (computer: true), so Anton gets the computer while the person's computer "
+            "control is on and usable (cowork.services.computer.voice_handoff_computer). Until the desktop tool "
+            "lands; then it defaults off for voice tasks (voice_anton_desktop_tool). Off: a voice hand-off runs "
+            "as any typed turn does."
+        ),
+    )
+    voice_anton_desktop_tool: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("COWORK_VOICE_ANTON_DESKTOP_TOOL"),
+        description=(
+            "Give a turn that asked for the computer Anton's `desktop` tool instead of anton's own `computer` "
+            "tool (one driver): look, do, tell, show and history, answered by the voice call on the desktop "
+            "app over its computer bridge (cowork.services.voice_desktop). Off (default): turns get the "
+            "`computer` tool as before and /api/v1/voice/anton/epoch is 404."
+        ),
+    )
 
     browser_scope_key_file: str = Field(
         default="",
