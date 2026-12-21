@@ -1650,6 +1650,11 @@ PLACE_FIXTURES = Path(__file__).resolve().parents[1] / "evals/voice_agent/datase
 ROWS_1833 = [r["id"] for r in _rows("smoke.jsonl") if "1833" in r.get("tags", [])]
 
 
+@pytest.mark.parametrize("case", json.loads(PLACE_FIXTURES.read_text())["place_name"], ids=lambda c: c["label"][:30])
+def test_place_names_match_the_shared_fixtures(case):
+    assert voice_v2.place_name(case["label"]) == case["name"]
+
+
 @pytest.mark.parametrize("case", json.loads(PLACE_FIXTURES.read_text())["cases"], ids=lambda c: c["spoken"])
 def test_the_place_resolver_matches_the_shared_fixtures(case):
     assert voice_v2.resolve_place(case["spoken"], case["labels"]) == (case.get("want", ""), case.get("ask", []))
@@ -1745,7 +1750,7 @@ async def test_a_place_not_found_escalates_naming_the_place_alone(monkeypatch, n
 
 # ── the owner's 19:42 call: every chat-app goal or answer naming a place takes the flow; nothing ends unverified ──
 
-ROWS_1942 = [r["id"] for r in _rows("smoke.jsonl") if "1942" in r.get("tags", [])]
+ROWS_1942 = [r["id"] for r in _rows("smoke.jsonl") if {"1942", "2048"} & set(r.get("tags", []))]
 
 
 @pytest.mark.parametrize("row", ROWS_1942)

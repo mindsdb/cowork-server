@@ -3709,7 +3709,9 @@ _NOT_A_PLACE = frozenset({"slack", "teams", "microsoft teams", "discord", "messa
 _NOT_A_PLACE_WORDS = frozenset({"messages", "message", "unread", "unreads", "mentions", "notifications", "latest", "new",
                                 "recent", "inbox"})
 #: A goal that writes to the channel (its own flow: open, then the message), not one that opens or reads it.
-_WRITES_TO = re.compile(r"(?i)\b(?:post|send|message|write|type|reply|tell (?!me\b)|let (?!me\b)|ask (?!me\b))")
+_WRITES_TO = re.compile(r"(?i)\b(?:send|write|tell (?!me\b)|let (?!me\b)|ask (?!me\b))"
+                        # A noun as often as a verb ("today's message", "the latest post"): a verb only as a step.
+                        r"|(?:^|, |\band |\bthen |\bplease |\bto |\bcan you |\bcould you )(?:post|message|type|reply|dm)\b")
 #: Words that want what was read told back: a summary, what happened, how it went.
 _TELL_ME = re.compile(r"(?i)\b(?:summar(?:y|ize|ise)|tell me|what(?:'s| has| is)? (?:happened|new|going on)|catch me up|"
                       r"how (?:did )?(?:it|things|they) (?:go|went)|how it went|what (?:it|they) says?|"
@@ -3765,17 +3767,36 @@ def resolve_place(spoken: str, labels: list[str]) -> tuple[str, list[str]]:
         return exact[0], []
     scored = []
     for i, (label, toks) in enumerate(seen.items()):
-        hits = [w for w in words if any(_token_match(w, t) for t in toks)]
-        score = len(hits) / len(words)
-        if score >= PLACE_MIN_SCORE and any(len(w) >= PLACE_MIN_TOKEN for w in hits):
-            scored.append((score, -len(toks), -i, label))
-    scored.sort(reverse=True)  # the best share, then the fewest other words, then the first seen
-    scored = [(sc, lab) for sc, _n, _i, lab in scored]
+        hit, used = _place_hits(words, toks)
+        score = sum(hit) / len(words)
+        if score >= PLACE_MIN_SCORE and any(h and len(w) >= PLACE_MIN_TOKEN for w, h in zip(words, hit)):
+            scored.append((score, len(used) / len(toks), -len(toks), -i, label))
+    scored.sort(reverse=True)  # the best share, then the most of the label said, the fewest words, the first seen
     if not scored:
         return "", []
-    if len(scored) == 1 or scored[0][0] - scored[1][0] >= PLACE_MARGIN:
-        return scored[0][1], []
-    return "", [scored[0][1], scored[1][1]]
+    # One clearly best goes: by the share of the spoken words, else by how much of the label they cover. Only two
+    # close on both ask.
+    if len(scored) == 1 or scored[0][0] - scored[1][0] >= PLACE_MARGIN or scored[0][1] - scored[1][1] >= PLACE_MARGIN:
+        return scored[0][-1], []
+    return "", [scored[0][-1], scored[1][-1]]
+
+
+def _place_hits(words: list[str], toks: list[str]) -> tuple[list[bool], set[int]]:
+    """Which spoken words a label has, and which of its words were said. Two spoken words run together count as one
+    of the label's ("minds hub" is "mindshub")."""
+    hit = [False] * len(words)
+    used: set[int] = set()
+    for i, w in enumerate(words):
+        for j, t in enumerate(toks):
+            if _token_match(w, t):
+                hit[i] = True
+                used.add(j)
+        if i + 1 < len(words) and (pair := w + words[i + 1]) and len(pair) >= PLACE_MIN_TOKEN:
+            for j, t in enumerate(toks):
+                if pair == t or (len(t) >= PLACE_MIN_TOKEN and difflib.SequenceMatcher(None, pair, t).ratio() >= PLACE_FUZZY):
+                    hit[i] = hit[i + 1] = True
+                    used.add(j)
+    return hit, used
 
 
 def chat_app(goal: str, given: dict) -> str:
@@ -3837,11 +3858,35 @@ _NOT_PLACE_ROLES = frozenset({"textfield", "textarea", "searchfield", "securetex
                               "window_button", "scrollbar", "slider", "image", "valueindicator"})
 
 
+#: A control whose label starts so does something to a place ("Channel details for #x", "Mute x"): not the place.
+_PLACE_ACTION_START = re.compile(r"(?i)^(?:channel details|details|conversation details|open|close|mute|unmute|add|"
+                                 r"remove|leave|join|invite|edit|more|show|hide|view|search|start|new|jump|star|"
+                                 r"copy|share|call|huddle|notifications?|settings|members?|pin|unpin)\b")
+
+
+def place_name(label: str) -> str:
+    """The place a sidebar or switcher row names, or "" when the label isn't one: message text (a sentence, quotes, a
+    cut "…"), a button that acts on a place ("Channel details for #x"), anything over six words. "x, 3 unread" is x."""
+    text = " ".join(str(label or "").split())
+    if not text or "…" in text or text.endswith("...") or re.search(r"[\"“”?!]", text) or _PLACE_ACTION_START.match(text):
+        return ""
+    name = text.split(", ", 1)[0]
+    return name if 0 < len(place_tokens(name)) <= 6 and len(name) <= 80 else ""
+
+
 def _place_labels(given: dict) -> list[dict]:
-    """The controls a place may be (sidebar rows, links, buttons, cells, text, tree items, radio buttons): any labeled
-    one that isn't a field, the menu bar or a window button."""
-    return [e for e in (given.get("stage") or {}).get("elements") or []
-            if _role(e) not in _NOT_PLACE_ROLES and e.get("label") and e.get("enabled") is not False]
+    """The rows a place may be (sidebar and switcher rows, links, cells, tree items, text): a labeled control that
+    isn't a field, the menu bar or a window button, whose label names a place (place_name), one per place."""
+    out, names = [], set()
+    for e in (given.get("stage") or {}).get("elements") or []:
+        if _role(e) in _NOT_PLACE_ROLES or not e.get("label") or e.get("enabled") is False:
+            continue
+        name = place_name(str(e["label"]))
+        key = " ".join(place_tokens(name))
+        if name and key not in names:
+            names.add(key)
+            out.append({**e, "label": name})
+    return out
 
 
 def arrived_at(given: dict, label: str, spoken: str) -> bool:
@@ -3904,6 +3949,30 @@ def _switcher(app: str, text: str) -> list[Action]:
             _act("key.press", combo="return")]
 
 
+_YES = re.compile(r"(?i)^(?:yes|yeah|yep|yup|sure|right|correct|exactly|that's it|that's right|that one|the first one?|"
+                  r"first|uh huh|ok|okay|please|si|sí|ja|oui|sim)\b[ ,.!]*")
+_NO = re.compile(r"(?i)^(?:no|nope|nah|the other one|the second one?|second)\b")
+
+
+def confirmed_answer(given: dict) -> str:
+    """The help answer with what it confirms filled in: "yes" to "Do you mean A or B?" is A, "the second" is B,
+    "yes, A" is A; otherwise the answer as said."""
+    helped = given.get("help") if isinstance(given.get("help"), dict) else {}
+    answer = " ".join(str(helped.get("answer") or "").split())[:MAX_HELP_ANSWER]
+    question = " ".join(str(helped.get("question") or "").split())[:MAX_HELP_ANSWER]
+    asked = []
+    if (at := question.casefold().rfind("mean ")) >= 0:
+        tail = question[at + 5:].rstrip(" ?.")
+        asked = [x.strip(" `'\"“”‘’") for x in tail.split(" or ")]
+        asked = [re.sub(r"(?i)^the |\s+(?:channel|chat|dm)$", "", x).strip(" `'\"“”") for x in asked if x]
+    rest = _YES.sub("", answer, count=1) if _YES.match(answer) else None
+    if rest is not None:
+        return rest.strip(" ,.") or (asked[0] if asked else answer)
+    if _NO.match(answer) and len(asked) == 2 and re.match(r"(?i)^(?:the other|the second|second)", answer):
+        return asked[1]
+    return answer
+
+
 def channel_flow(goal: str, given: dict) -> Action | list[Action] | str | None:
     """A place in a chat app (a channel, a DM) reached as rules (no model): the app first, then the place's row the
     resolver finds (fuzzy, by words), else the quick switcher when the client has it, else escalate; ``"arrived"``
@@ -3911,7 +3980,7 @@ def channel_flow(goal: str, given: dict) -> Action | list[Action] | str | None:
     words name no place in a chat app."""
     words = _clean(goal)
     app, spoken = chat_place(goal, given)
-    helped = str(((given.get("help") or {}) if isinstance(given.get("help"), dict) else {}).get("answer") or "")
+    helped = confirmed_answer(given)
     if helped:
         # The person's answer names the place (or is the place): it comes first ("go to the channel that says daily
         # stats", "Daily stats. Acme Daily Stats. Go to that channel").
