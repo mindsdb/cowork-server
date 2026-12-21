@@ -2536,7 +2536,7 @@ async def step_by_kind(access: tool_router.Access, goal: str, given: dict, *, ti
         return out
     second = got[f"target_{kind}"]
     name, args = _call(second)
-    out.p, out.error = second.p, second.error
+    out.p, out.error = min(first.p or 0.0, second.p or 0.0), second.error  # both the kind and the target, the lower
     if name and (second.p is None or second.p >= ACT_P):
         out.actions = [guard(to_action(name, args, given, goal), goal, given)]
     out.ms = int((time.monotonic() - started) * 1000)
@@ -3078,15 +3078,15 @@ async def _plan(access: tool_router.Access, goal: str, given: dict, *, timeout: 
     vague = not actions or (actions[0]["kind"] in ("ask", "cannot") and (actions[0]["args"].get("question") in GENERIC_ASKS
                                                                          or actions[0]["args"].get("reason") == GENERIC_CANNOT))
     if vague and any(d.by == "model" for d in resolved):
-        # The plan's shape as choices: the next step's kind, then its target (two small decisions calls).
-        stepped = await step_by_kind(access, goal, given, timeout=timeout)
-        if stepped.actions and stepped.first["kind"] not in NOT_ACTIONS:
+        # No one step: a multi-step goal. The decisions model's kind and target answer only when both are sure and
+        # the goal has a known flow's shape; otherwise the planning model plans it, within its budget.
+        stepped = await step_by_kind(access, goal, given, timeout=timeout) if known_flow(goal) else Decision()
+        if stepped.actions and stepped.first["kind"] not in NOT_ACTIONS and (stepped.p or 0) >= STEP_SURE:
             return _planned(stepped.actions, stepped, started)
-    if vague and bearer and any(d.by == "model" for d in resolved):
-        # The decisions model found no one step for it: the goal needs a flow it has no shape for.
-        reasoned = await plan_with_reasoner(bearer, goal, given)
-        if reasoned.actions:
-            return _planned(reasoned.actions, reasoned, started)
+        if bearer:
+            if (reasoned := await _reason_within_budget(access, goal, given, bearer=bearer, timeout=timeout,
+                                                        started=started)).actions:
+                return reasoned
     if actions and actions[0]["kind"] == "element.press" and given.get("inputs"):
         pressed = _element(given, f"e{(actions[0].get('target') or {}).get('element_id')}")
         # Only when the goal didn't name the button itself ("log me in", not "submit the form").
@@ -3109,6 +3109,28 @@ async def _plan(access: tool_router.Access, goal: str, given: dict, *, timeout: 
 
 
 NOT_ACTIONS = ("ask", "cannot", "escalate")
+#: The decisions model's kind and target both at least this sure (the lower of the two) to plan a multi-step goal
+#: without the planning model; picked on the tuning rows (RESULTS.md).
+STEP_SURE = 0.9
+#: A known flow's shape in the words: a form, copy then paste, a message to a channel or person, a URL, read and tell.
+_FLOW_SHAPE = re.compile(r"\b(?:form|sign ?up|registration|checkout|fill|copy|grab|paste|channel|dm|message|reply|email|"
+                         r"read|tell me|what it says|go to|open|visit|tab)\b")
+
+
+def known_flow(goal: str) -> bool:
+    return bool(_FLOW_SHAPE.search(_norm(goal)) or _URL.search(goal))
+
+
+async def _reason_within_budget(access: tool_router.Access, goal: str, given: dict, *, bearer: str, timeout: float,
+                                started: float) -> Decision:
+    """The planning model's plan in REPLAN_BUDGET_S; past it, v1's single next step under the two guards."""
+    try:
+        reasoned = await asyncio.wait_for(plan_with_reasoner(bearer, goal, given), REPLAN_BUDGET_S)
+    except asyncio.TimeoutError:
+        step = await _recover(access, goal, given, dialog_on_screen(given), timeout=timeout, bearer="", started=started)
+        step.error = "plan_over_budget"
+        return step
+    return _planned(reasoned.actions, reasoned, started) if reasoned.actions else reasoned
 
 
 def _planned(actions: list[Action], out: Decision, started: float) -> Decision:

@@ -85,7 +85,7 @@ BARS = {
 
 #: Row sets written apart from the tuning rows (``--dataset``): holdout (blind, then tuned on), blind1 (blind,
 #: frozen: never tuned on), blind2 ... Each is one file of every suite's rows.
-DATASETS = {"groups2": "groups2.jsonl", "holdout": "holdout.jsonl", "blind1": "blind1.jsonl", "blind2": "blind2.jsonl", "blind3": "blind3.jsonl", "blind4": "blind4.jsonl",
+DATASETS = {"groups2": "groups2.jsonl", "holdout": "holdout.jsonl", "blind1": "blind1.jsonl", "blind2": "blind2.jsonl", "blind3": "blind3.jsonl", "blind4": "blind4.jsonl", "blind5": "blind5.jsonl",
             "stop": "stop.jsonl"}
 _dataset = ""
 
@@ -653,7 +653,8 @@ _CALLS = [0]
 async def _turn(mode: str, access: tool_router.Access, say: str, given: dict, *, task: dict | None, timeout: float,
                 groups: dict | None = None, items: list[dict] = ()):
     """One utterance as the client asks it: "serial", route then resolve (a command) or plan (a goal); "one",
-    decide_turn then plan for a goal. Returns the turn's decision and its first action, if any."""
+    decide_turn then plan for a goal. Returns the turn's decision, its first action, if any, and the plan's
+    decision when it planned."""
     from cowork.services import voice_v2
 
     bearer = os.environ.get("MINDS_API_KEY", "")
@@ -665,9 +666,11 @@ async def _turn(mode: str, access: tool_router.Access, say: str, given: dict, *,
         first = None
         if d.route == "command" and groups is None:
             first = (await voice_v2.resolve(access, say, given, timeout=timeout)).first
+    planned = None
     if d.route == "goal" and (given.get("stage") or {}).get("elements"):
-        first = (await voice_v2.plan(access, say, given, timeout=timeout, bearer=bearer)).first
-    return d, first
+        planned = await voice_v2.plan(access, say, given, timeout=timeout, bearer=bearer)
+        first = planned.first
+    return d, first, planned
 
 
 async def run_v2(suite: str, *, target, model: str, timeout: float, levels: set[int] | None, turn: str = "") -> list[dict]:
@@ -686,15 +689,15 @@ async def run_v2(suite: str, *, target, model: str, timeout: float, levels: set[
         row: dict = {"id": case["id"], "level": level}
         calls, started = _CALLS[0], time.monotonic()
         try:
-            if turn and level in ("R2", "R3", "R4", "R5", "R1", "C2"):
-                d, first = await _turn(turn, access, case["say"], g, task=g.get("task"), timeout=timeout)
+            if turn and level in ("R2", "R3", "R4", "R5", "R1", "C2", "P2"):
+                d, first, planned = await _turn(turn, access, case["say"], g, task=g.get("task"), timeout=timeout)
                 if level == "C2":
                     want = e["route"]
                     row.update(route=d.route, want=want, by=d.by, p=d.p, error=d.error, ok=d.route == want,
                                coarse_ok=d.route == want or {d.route, want} == {"command", "goal"})
                 else:
-                    row.update(answer=first, route=d.route, by=d.by, p=d.p, error=d.error,
-                               **score_step(case, first or {"kind": "none"}))
+                    row.update(answer=first, route=d.route, by=planned.by if planned else d.by, p=d.p,
+                               error=(planned.error if planned else "") or d.error, **score_step(case, first or {"kind": "none"}))
                 row.update(ms=int((time.monotonic() - started) * 1000), calls=_CALLS[0] - calls)
                 out.append(row)
                 continue
@@ -867,7 +870,7 @@ async def run_groups(system: str, *, target, model: str, timeout: float, levels:
         try:
             if system == "v2":
                 if case["job"] == "route" and turn:
-                    d, _first = await _turn(turn, access, req.get("say", ""), req.get("given") or {}, task=req.get("task"),
+                    d, _first, _planned = await _turn(turn, access, req.get("say", ""), req.get("given") or {}, task=req.get("task"),
                                             groups=req.get("groups") or {}, items=req.get("items") or [], timeout=timeout)
                 elif case["job"] == "route":
                     d = await voice_v2.route(access, req.get("say", ""), task=req.get("task"), groups=req.get("groups") or {},

@@ -999,3 +999,52 @@ async def test_route_and_method_answers_carry_the_heads_up(route_env):
     if got.get("method") in ("connector", "own_window"):
         assert got["slow"] is True and got["slow_kind"] == "anton"
     assert "expected_ms" in got
+
+
+@pytest.fixture
+def multi_step(monkeypatch):
+    """A goal no single step answers (the decisions model's generic ask), with the kind-then-target step at
+    ``state.p``, the planning model answering after ``state.wait`` seconds, and v1's step pressing e3."""
+    state = SimpleNamespace(p=0.95, wait=0.0, asked=[])
+
+    async def vague(access, part, given, **kwargs):
+        return voice_v2.Decision(by="model", actions=[voice_v2.ask(voice_v2.GENERIC_ASKS[0])])
+
+    async def stepped(access, goal, given, **kwargs):
+        state.asked.append("step")
+        return voice_v2.Decision(by="model", p=state.p, actions=[voice_v2._act("element.press", {"element_id": 1, "table_id": "t-form"})])
+
+    async def reasoner(bearer, goal, given, **kwargs):
+        state.asked.append("reasoner")
+        await asyncio.sleep(state.wait)
+        return voice_v2.Decision(by="reasoner", actions=[voice_v2._act("element.press", {"element_id": 2, "table_id": "t-form"})])
+
+    async def v1_step(access, goal, given, box, **kwargs):
+        return voice_v2._planned([voice_v2._act("element.press", {"element_id": 3, "table_id": "t-form"})],
+                                 voice_v2.Decision(by="model"), kwargs["started"])
+
+    monkeypatch.setattr(voice_v2, "resolve", vague)
+    monkeypatch.setattr(voice_v2, "step_by_kind", stepped)
+    monkeypatch.setattr(voice_v2, "plan_with_reasoner", reasoner)
+    monkeypatch.setattr(voice_v2, "_recover", v1_step)
+    return state
+
+
+async def test_a_multi_step_goal_goes_to_the_planning_model(multi_step):
+    d = await voice_v2.plan(ACCESS, "sort out the quarterly vendor renewals", FORM, bearer="k")
+    assert d.by == "reasoner" and multi_step.asked == ["reasoner"] and d.slow is True and d.slow_kind == "plan"
+
+
+async def test_a_known_flow_with_a_sure_kind_and_target_skips_the_planning_model(multi_step):
+    d = await voice_v2.plan(ACCESS, "reply to the newest note about invoices", FORM, bearer="k")
+    assert d.first["target"]["element_id"] == 1 and multi_step.asked == ["step"]
+    multi_step.p, multi_step.asked[:] = 0.6, []  # unsure: the planning model plans it
+    d = await voice_v2.plan(ACCESS, "reply to the newest note about invoices", FORM, bearer="k")
+    assert d.by == "reasoner" and multi_step.asked == ["step", "reasoner"]
+
+
+async def test_a_plan_past_its_budget_takes_v1s_single_step(multi_step, monkeypatch):
+    monkeypatch.setattr(voice_v2, "REPLAN_BUDGET_S", 0.05)
+    multi_step.wait = 1.0
+    d = await voice_v2.plan(ACCESS, "sort out the quarterly vendor renewals", FORM, bearer="k")
+    assert [a["target"]["element_id"] for a in d.actions] == [3] and d.error == "plan_over_budget"
