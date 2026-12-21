@@ -210,6 +210,7 @@
    "ms": 0,
    "slow": true,
    "expected_ms": 2656,
+   "slow_kind": "plan",
    "route": "goal",
    "group": {
     "decision": "independent"
@@ -420,6 +421,7 @@
    },
    "slow": true,
    "expected_ms": 2656,
+   "slow_kind": "consult",
    "p": 1.0
   }
  }

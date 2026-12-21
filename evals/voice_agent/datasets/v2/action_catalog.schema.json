@@ -2896,7 +2896,7 @@
   },
   "heads_up": {
    "type": "object",
-   "description": "On every turn and plan reply: slow is true when what follows takes long (the planning model, a replan, consult, the bg lane, an Anton task); expected_ms is that path's measured p50. The client says one short heads-up line per request when slow.",
+   "description": "On every turn and plan reply: slow is true when what follows takes long (the planning model, a replan, consult, the bg lane, an Anton task), with slow_kind naming it; expected_ms is that path's measured p50. The client says one short heads-up line per request when slow.",
    "properties": {
     "slow": {
      "type": "boolean"
@@ -2904,6 +2904,17 @@
     "expected_ms": {
      "type": "integer",
      "minimum": 0
+    },
+    "slow_kind": {
+     "type": "string",
+     "enum": [
+      "plan",
+      "replan",
+      "consult",
+      "background",
+      "anton"
+     ],
+     "description": "Which slow path, present when slow is true."
     }
    },
    "required": [

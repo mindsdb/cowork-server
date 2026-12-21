@@ -68,6 +68,7 @@ class Decision:
     #: Turn and plan answers: whether what follows takes long (the planning model, a replan, consult, the bg lane, an
     #: Anton task) and its expected time, from measured p50s per path (EXPECTED_MS); None elsewhere.
     slow: bool | None = None
+    slow_kind: str = ""
     expected_ms: int = 0
     #: Decisions calls this answer took (the eval's calls per turn).
     calls: int = 0
@@ -98,6 +99,8 @@ class Decision:
             out["replan"] = self.replan
         if self.slow is not None:
             out["slow"], out["expected_ms"] = self.slow, self.expected_ms
+            if self.slow_kind:
+                out["slow_kind"] = self.slow_kind
         for key in ("op", "route", "picked", "form", "method", "said", "group", "p", "error"):
             value = getattr(self, key)
             if value not in ("", None, [], {}):
@@ -1592,12 +1595,14 @@ ONE_STEP_QUESTION = {"type": "noul", "instructions": "Can the request be done wi
 #: 2656). A replan is capped by its budget; consult asks the same reasoning model as the planner. The bg lane and an
 #: Anton task have no measured p50 here: the value is a floor, long enough to always earn the heads-up.
 EXPECTED_MS = {"rule": 0, "model": 884, "reasoner": 2656, "replan": 4000, "consult": 2656, "bg": 10_000, "anton": 10_000}
-SLOW_PATHS = frozenset({"reasoner", "replan", "consult", "bg", "anton"})
+#: The slow paths, as the client's heads-up names them (slow_kind).
+SLOW_KINDS = {"reasoner": "plan", "replan": "replan", "consult": "consult", "bg": "background", "anton": "anton"}
 
 
 def expect(d: Decision, path: str) -> Decision:
-    """*d* marked with what follows it: slow (and its expected ms) on the slow paths."""
-    d.slow, d.expected_ms = path in SLOW_PATHS, EXPECTED_MS.get(path, EXPECTED_MS["model"])
+    """*d* marked with what follows it: slow, slow_kind and its expected ms on the slow paths."""
+    d.slow, d.slow_kind = path in SLOW_KINDS, SLOW_KINDS.get(path, "")
+    d.expected_ms = EXPECTED_MS.get(path, EXPECTED_MS["model"])
     return d
 
 

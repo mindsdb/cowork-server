@@ -982,3 +982,12 @@ async def test_turn_and_plan_replies_match_the_shared_fixtures_byte_for_byte(mon
         reply_def = "turn_reply" if case["job"] == "turn" else "plan_reply"
         assert jsonschema.Draft202012Validator({**SCHEMA, "$ref": f"#/$defs/{reply_def}"}).is_valid(case["reply"]), case["name"]
     assert json.dumps(cases, indent=1, ensure_ascii=False) + "\n" == TURN_FIXTURES.read_text()
+
+
+async def test_route_and_method_answers_carry_the_heads_up(route_env):
+    got = (await _post("route", {"say": "minimize this"})).json()
+    assert got["slow"] is False and got["expected_ms"] == 0 and "slow_kind" not in got
+    got = (await _post("method", {"say": "email Bo the agenda", "given": {"connectors": ["gmail"]}})).json()
+    if got.get("method") in ("connector", "own_window"):
+        assert got["slow"] is True and got["slow_kind"] == "anton"
+    assert "expected_ms" in got

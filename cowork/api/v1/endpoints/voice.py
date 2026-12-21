@@ -488,6 +488,16 @@ async def voice_v2_decide(
 
 
 async def _v2_job(job: str, access: tool_router.Access, body: VoiceV2Request, bearer: str = "") -> voice_v2.Decision:
+    d = await _v2_answer(job, access, body, bearer)
+    if job in ("route", "method") and d.slow is None:
+        # What follows a route or a method: a background-lane or Anton method is slow; a route alone doesn't know
+        # whether its goal needs the planning model (turn's one-step answer does), so it isn't marked slow.
+        voice_v2.expect(d, {"connector": "anton", "own_window": "anton", "ax_background": "bg"}.get(d.method, "")
+                        or ("model" if d.route == "goal" else "rule"))
+    return d
+
+
+async def _v2_answer(job: str, access: tool_router.Access, body: VoiceV2Request, bearer: str = "") -> voice_v2.Decision:
     body.given = voice_v2.without_window_buttons(body.given)  # title-bar buttons are never a target, on any path
     if access.target is None:
         # No decisions model: the rules' answers only.
