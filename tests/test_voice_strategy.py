@@ -158,3 +158,15 @@ async def test_off_the_strategy_path_two_misses_hand_over_as_today(model, monkey
     d = await voice_v2.plan(ACCESS, "sign me up", _given(attempts=[missed, missed]), strategy=model.ctx())
     # In a group the hand-over is a replan, sent with an escalate the client follows.
     assert not model.consults and d.replan and [a["kind"] for a in d.actions] == ["escalate"]
+
+
+async def test_another_requests_cancel_of_the_groups_task_never_kills_this_request(monkeypatch):
+    """The independent review: a fresh strategy (a "no", a new epoch) cancels the group's task while another request
+    waits on it in a rescue; that request hands over as before, never raises."""
+    scope, given = SCOPE, _given()
+    entry = voice_strategy._entry(scope, "the goal", given)
+    entry.task = asyncio.ensure_future(asyncio.sleep(10))
+    monkeypatch.setattr(voice_strategy, "unlock", lambda *a, **k: False)
+    asyncio.get_running_loop().call_later(0.01, entry.task.cancel)
+    assert await voice_strategy.rescue(scope, "the goal", given, None, stuck="x", observe={}, last_steps=[],
+                                       within=1.0) == (False, None)

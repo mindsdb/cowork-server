@@ -1355,3 +1355,21 @@ async def test_words_only_typed_when_the_goal_says_type(monkeypatch, picks):
     picks.tool = "none"
     await voice_v2.plan(ACCESS, "rename draft-v2.txt to final.txt", _stage("Finder", [{"n": 1, "role": "row", "label": "draft-v2.txt"}]))
     assert voice_tools.TYPE not in {t["function"]["name"] for t in picks.seen[0]["tools"]}
+
+
+@pytest.mark.parametrize("say", ["open the summary tab", "send the report", "tell me what time it is",
+                                 "let me know when it's done", "ask anton to check the build",
+                                 "press send then tell me if it worked", "type the message see you at 5"])
+def test_commands_and_questions_are_not_composing(say):
+    """The independent review: each of these started a paid compose call and hid the words to type."""
+    assert not voice_v2.composes(say)
+
+
+def test_a_terminal_command_stops_before_and_run_it_even_with_a_place_after():
+    assert voice_v2.text_spans("type ls -la and run it in terminal")[0] == "ls -la"
+
+
+def test_a_password_value_never_goes_to_the_compose_model():
+    text = voice_v2._screen_text(_stage("Safari", [{"n": 1, "role": "secure text field", "label": "Password", "value": "hunter2"},
+                                                   {"n": 2, "role": "textfield", "label": "Note", "value": "hi"}]))
+    assert "hunter2" not in text and "hi" in text

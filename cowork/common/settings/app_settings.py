@@ -1672,9 +1672,9 @@ class AppSettings(Settings):
         description=(
             "A voice call's hand-off to Anton (a turn sent with origin \"voice\") asks for the computer as the "
             "floating widget's turns do (computer: true), so Anton gets the computer while the person's computer "
-            "control is on and usable (cowork.services.computer.voice_handoff_computer). Until the desktop tool "
-            "lands; then it defaults off for voice tasks (voice_anton_desktop_tool). Off: a voice hand-off runs "
-            "as any typed turn does."
+            "control is on and usable (cowork.services.computer.voice_handoff_computer). A stopgap while the "
+            "desktop tool (voice_anton_desktop_tool) is off by default. Off: a voice hand-off runs as any typed turn "
+            "does."
         ),
     )
     voice_anton_desktop_tool: bool = Field(

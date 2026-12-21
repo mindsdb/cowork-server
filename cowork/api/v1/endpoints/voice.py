@@ -497,7 +497,7 @@ async def voice_v2_decide(
     is one utterance's route, group and single action in one decisions call,
     and turn and plan answers carry ``slow`` and ``expected_ms``. 404 with
     ``voice_v2_enabled`` off; 403 under ZDR or with computer control off, as
-    /consult; 400 on a state the tools can't be built from. With no
+    /consult. Any job's failure is a 200 with a fallback (an escalate where actions go). With no
     decisions model, the jobs that need one answer ``error: no_model`` (the
     rules still answer what they can)."""
     if not get_app_settings().voice_v2_enabled:

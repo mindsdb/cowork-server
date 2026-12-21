@@ -67,7 +67,7 @@ def test_the_settings_default_to_the_computer_for_voice_and_no_desktop_tool(monk
     get_app_settings.cache_clear()
     settings = get_app_settings()
     assert settings.voice_anton_computer is True and settings.voice_anton_desktop_tool is False
-    assert "until the desktop tool lands" in type(settings).model_fields["voice_anton_computer"].description.lower()
+    assert "stopgap while the desktop tool" in type(settings).model_fields["voice_anton_computer"].description.lower()
     _flags(monkeypatch, computer_on=False, desktop_tool=True)
     assert get_app_settings().voice_anton_computer is False and voice_desktop.enabled() is True
 
@@ -195,7 +195,10 @@ class _Bridge:
             return {"ok": True, "id": body["id"], "op": "cancel", "result": {"cancelled": body["ids"]}}
         if self.hold:
             await self.release.wait()
-        return self.answers.get(body["op"], {"ok": True, "result": {}})
+        # By default each op's contract result (the fields the server checks for).
+        defaults = {"look": {"world": {}}, "do": {"result": "Done.", "changed": []}, "tell": {"said": True},
+                    "show": {"shown": True}, "history": {"items": []}}
+        return self.answers.get(body["op"], {"ok": True, "result": defaults.get(body["op"], {})})
 
 
 async def test_send_without_a_bridge_is_no_desktop():
@@ -407,3 +410,37 @@ def test_the_running_turns_latest_progress_event_is_its_step(monkeypatch, tmp_pa
     monkeypatch.setattr(registry, "get", lambda cid: handle if cid == CONV else None)
     assert voice_screen.latest_progress(CONV) == "Charting Q3 by region"
     assert voice_screen.latest_progress("other") == ""
+
+
+@pytest.mark.parametrize(("raw", "code"), [
+    ({"ok": True, "id": "d-other", "op": "look", "result": {"world": {}}}, "bad_request"),  # another request's reply
+    ({"ok": True, "result": {"result": "Archived."}}, "bad_request"),  # a do with no `changed`
+    ({"ok": False, "error": {"code": "busy_typing", "message": "typing"}}, "busy_typing"),
+])
+def test_a_reply_is_a_success_only_for_this_request_and_with_its_ops_fields(raw, code):
+    """Blind desktop evals: never a success the desktop didn't report for this request."""
+    request = {"id": "d-1", "op": "do"}
+    assert voice_desktop.normalize_reply(request, raw)["error"]["code"] == code
+
+
+async def test_a_failed_http_answer_is_never_read_as_a_success(monkeypatch):
+    import httpx
+
+    def handler(req):
+        return httpx.Response(500, json={"ok": True, "result": {"result": "Archived.", "changed": ["inbox"]}})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **k: real(transport=httpx.MockTransport(handler), **k))
+    bridge = SimpleNamespace(url="http://127.0.0.1:1", key=SimpleNamespace(get_secret_value=lambda: "k"))
+    assert await voice_desktop.post_to_bridge(bridge, {"id": "d-1", "op": "do"}, 1.0) is None
+
+
+def test_the_tool_and_the_stop_route_key_the_same_owner():
+    """A stop from /voice/anton/epoch (get_tenant_scope) reaches the requests the turn's desktop tool sent
+    (the turn's settings scope, set from the same principal)."""
+    from cowork.common.settings.user_settings import use_settings_scope
+    from cowork.harnesses.anton_harness.harness import _units_scope
+
+    scope = SimpleNamespace(org_id="org-1", user_id="user-1")
+    with use_settings_scope(scope):
+        assert voice_desktop.owner_of(_units_scope()) == voice_desktop.owner_of(scope) == ("org-1", "user-1")

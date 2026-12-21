@@ -496,7 +496,7 @@ def named_element(say: str, given: dict) -> Action | None:
 _TYPE_LEAD = re.compile(r"^(?:(?:please|now|and|then|just|ok|okay|can you|could you) )*(?:type|write|put|enter|fill in|add|insert|say) ", re.I)
 _TYPE_STOP = re.compile(
     r"(?i) (?:in|into|inside|on|for|as) (?:the|my|this|that|a)\b|,? (?:and|then) (?:then )?(?:press|hit) \w+$"
-    r"|,? (?:and|then) (?:then )?(?:run|send|submit|enter) (?:it|that|this)\W*$"
+    r"|,? (?:and|then) (?:then )?(?:run|send|submit|enter) (?:it|that|this)\b"
     r"| (?:in|into|inside|on) (?:terminal|iterm|textedit|notes|slack|mail|messages|chrome|safari|pages|word)\b")
 _PRESS_ENTER = re.compile(r"(?i)\b(?:and|then) (?:then )?(?:press|hit) (?:enter|return)\W*$")
 _QUOTED = re.compile(r"[\"“”‘’]([^\"“”‘’]{1,200})[\"“”‘’]|(?<![\w'])'([^']{1,200})'(?![\w'])")
@@ -550,14 +550,21 @@ _REFERENCE = re.compile(r"(?i)^(?:(?:the|my|your|his|her|their|our|this|that|its
 #: Text the person asked to be written for them rather than dictated: a note, a message, a reply saying something,
 #: asking someone something. It always comes from the person's LLM (compose_text), never from their words as spans.
 _COMPOSES = re.compile(
-    r"(?i)\b(?:write|draft|compose|jot down|put together|type|send|leave)\b(?: (?:me|up|out|in|them|him|her))?"
+    # a writing verb with a written thing as its object ("write an incident note", "draft a reply")
+    r"(?i)\b(?:write|draft|compose|jot down|put together|leave)\b(?: (?:me|up|out|in|them|him|her))?"
     r"(?: (?:a|an|the|some|my|this|that|short|quick|brief|little|small|polite|new))*"
     r" (?:note|message|email|e-mail|reply|response|answer|summary|paragraph|comment|description|post|letter|update"
     r"|report|text|line|question|incident)s?\b"
+    # type / send only a new one ("type a message", "send a quick note"): "send the report" is a file, "type the
+    # message see you at 5" their words
+    r"|\b(?:type|send)\b(?: (?:me|them|him|her))? (?:a|an|some)(?: (?:short|quick|brief|little|small|polite|new))*"
+    r" (?:note|message|email|e-mail|reply|response|answer|comment|post|letter|update|text|line|question)s?\b"
     r"|\brepl(?:y|ies)\b.{0,60}?\b(?:saying|that|to say|telling|letting)\b"
-    r"|\b(?:ask|tell|let)\b(?: [\w'-]+[.:,]?){1,3}? (?:\w-)?(?:whether|if|to|about|that|what|when|why|how|are|is|do|does|did|can|could"
+    # asking or telling someone through what is typed ("type in there and ask Quad: are you ..."), never "tell me"
+    r"|\b(?:type|write|message|text|send|reply)\b.{0,80}?\b(?:ask|tell|let)\b(?! (?:me|us)\b)"
+    r"(?: [\w'-]+[.:,]?){1,3}? (?:\w-)?(?:whether|if|to|about|that|what|when|why|how|are|is|do|does|did|can|could"
     r"|will|would|know)\b"
-    r"|\bmessage (?:to|asking|saying|telling)\b|\bsummar(?:y|ize|ise)\b|\bsaying (?:that )?(?:i|we|you|it)\b"
+    r"|\bmessage (?:to|asking|saying|telling)\b|\bsaying (?:that )?(?:i|we|you|it)\b"
 )
 #: The named input a v1 step types for composed text (an input the client doesn't hold: the server fills its text),
 #: and the resolver's text choice for it.
@@ -594,7 +601,9 @@ def _screen_text(given: dict, most: int = 4_000) -> str:
     stage = given.get("stage") or {}
     lines = [f"{stage.get('app', '')} - {stage.get('window', '')}"]
     for e in stage.get("elements") or []:
-        line = f"{e.get('role') or 'control'} '{e.get('label') or ''}'" + (f": {e['value']}" if e.get("value") else "")
+        secret = "secure" in str(e.get("role") or "").lower() or "password" in str(e.get("label") or "").lower()
+        value = f": {e['value']}" if e.get("value") and not secret else ""  # a password's value never goes to the model
+        line = f"{e.get('role') or 'control'} '{e.get('label') or ''}'" + value
         lines.append(line)
         if sum(len(x) for x in lines) > most:
             break
@@ -3409,7 +3418,7 @@ async def _recover_step(access: tool_router.Access, goal: str, given: dict, box:
                                        composing=task is not None, dictated=dictated)
     except tool_router.ToolSchemaError as exc:
         # A state the step can't take, even bounded: handed over, never a server error.
-        logger.warning("voice v2: the step state couldn't be asked: %s", exc, extra={"event": "voice_v2_bad_state"})
+        logger.warning("voice v2: the step state couldn't be asked: %s", str(exc)[:200], extra={"event": "voice_v2_bad_state"})
         result = tool_router.RouterResult(tool_calls=[], model=access.model, ms=0, fast_path=True)
         out.error = f"bad_state: {exc}"[:200]
     out.p, out.error = result.p, out.error or result.error

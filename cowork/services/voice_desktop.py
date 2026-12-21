@@ -117,7 +117,7 @@ def unavailable(user_settings: Any) -> tuple[str, str] | None:
 
 
 def group_id(conversation_id: str) -> str:
-    """The voice group an Anton task's do requests belong to."""
+    """The voice group an Anton task's acting requests (do, tell, show) belong to."""
     return f"anton:{conversation_id}"
 
 
@@ -180,7 +180,8 @@ def build_request(
             "ask_before_screen": True, "wait_while_typing": True,
         })
     elif op == "tell":
-        out.update({"text": _text(args, "text", MAX_TEXT, required=True), "ttl_s": _ttl(args, "tell"), "epoch": epoch})
+        out.update({"text": _text(args, "text", MAX_TEXT, required=True), "ttl_s": _ttl(args, "tell"),
+                    "group_id": group_id(conversation_id), "epoch": epoch})
     elif op == "show":
         widget = args.get("widget")
         if not isinstance(widget, dict):
@@ -191,7 +192,7 @@ def build_request(
         shown: dict[str, Any] = {"form": form, "title": _text(widget, "title", 200, required=True)}
         if (body := _text(widget, "body", MAX_TEXT)) is not None:
             shown["body"] = body
-        out.update({"widget": shown, "ttl_s": _ttl(args, "show"), "epoch": epoch})
+        out.update({"widget": shown, "ttl_s": _ttl(args, "show"), "group_id": group_id(conversation_id), "epoch": epoch})
     else:  # history
         out["query"] = _text(args, "query", MAX_QUERY, required=True)
         limit = args.get("limit", 8)
@@ -201,13 +202,21 @@ def build_request(
     return out
 
 
+#: The fields each op's result must carry (desktop_bridge.schema.json's *_result).
+RESULT_FIELDS = {"look": ("world",), "do": ("result", "changed"), "tell": ("said",), "show": ("shown",),
+                 "history": ("items",)}
+
+
 def normalize_reply(request: dict, raw: Any) -> dict:
     """The desktop's answer in the reply shape, or ``bad_request`` for one
-    that isn't: its id and op are the request's whatever it said, an error
-    code it doesn't know reads ``bad_request``."""
+    that isn't: a reply naming another request's id or op, a result without
+    the fields its op returns, an error code it doesn't know. Never a
+    success the desktop didn't report for this request."""
     rid, op = request["id"], request["op"]
     if not isinstance(raw, dict) or not isinstance(raw.get("ok"), bool):
         return error(rid, op, "bad_request", "The desktop's answer wasn't a reply.")
+    if raw.get("id", rid) != rid or raw.get("op", op) != op:
+        return error(rid, op, "bad_request", "The desktop answered another request.")
     if raw["ok"] is False:
         err = raw.get("error") if isinstance(raw.get("error"), dict) else {}
         code = err.get("code") if err.get("code") in ERROR_CODES else "bad_request"
@@ -215,6 +224,8 @@ def normalize_reply(request: dict, raw: Any) -> dict:
     result = raw.get("result")
     if not isinstance(result, dict):
         return error(rid, op, "bad_request", "The desktop's answer had no result.")
+    if (missing := [k for k in RESULT_FIELDS.get(op, ()) if k not in result]):
+        return error(rid, op, "bad_request", f"The desktop's answer had no {', '.join(missing)}.")
     if len(json.dumps(result, default=str)) > MAX_REPLY_CHARS * (40 if op == "look" else 1):
         return error(rid, op, "bad_request", "The desktop's answer was too large.")
     return {"ok": True, "id": rid, "op": op, "result": result}
@@ -288,6 +299,8 @@ async def post_to_bridge(bridge: LocalComputerBridge, body: dict, timeout: float
         )
     if answer.status_code == 404:
         raise _NoRoute()
+    if not 200 <= answer.status_code < 300 and not (answer.status_code < 500 and _is_error_reply(answer)):
+        return None  # a failed answer is never read as a success, whatever its body says
     try:
         return answer.json()
     except ValueError:
@@ -296,6 +309,18 @@ async def post_to_bridge(bridge: LocalComputerBridge, body: dict, timeout: float
 
 class _NoRoute(Exception):
     pass
+
+
+def _is_error_reply(answer: httpx.Response) -> bool:
+    """A 4xx whose body is the contract's error reply (``ok: false``): read as that error."""
+    try:
+        body = answer.json()
+    except ValueError:
+        return False
+    return isinstance(body, dict) and body.get("ok") is False
+
+
+_background: set[asyncio.Task] = set()
 
 
 def _cancel_on_bridge(owner: Owner, ids: list[str], reason: str, post: Post) -> None:
@@ -312,9 +337,11 @@ def _cancel_on_bridge(owner: Owner, ids: list[str], reason: str, post: Post) -> 
             logger.info("desktop tool: the bridge didn't take a cancel (%s)", type(exc).__name__)
 
     try:
-        asyncio.get_running_loop().create_task(send())
+        task = asyncio.get_running_loop().create_task(send())
     except RuntimeError:
-        pass
+        return
+    _background.add(task)  # held until done: an unreferenced task can be collected before it runs
+    task.add_done_callback(_background.discard)
 
 
 async def send(owner: Owner, request: dict, *, post: Post | None = None, timeout: float | None = None) -> dict:

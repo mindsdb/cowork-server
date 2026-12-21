@@ -188,9 +188,10 @@ async def rescue(scope: Any, goal: str, given: dict, opener: Opener, *, stuck: s
     started = unlock(scope, goal, given, opener, stuck=stuck, observe=observe, last_steps=last_steps, images=images)
     entry = _entry(scope, goal, given)
     if entry.task is not None:
-        try:
-            await asyncio.wait_for(asyncio.shield(entry.task), within)
-        except Exception:  # noqa: BLE001 -- over budget or failed: the steps hand over as before
+        # asyncio.wait never raises: another request cancelling or replacing this group's task (a "no", a new epoch)
+        # is over budget here, never this request's cancellation.
+        done, _ = await asyncio.wait({entry.task}, timeout=within)
+        if not done or entry.task.cancelled() or entry.task.exception() is not None:
             return started, None
     landed = current(scope, goal, given)
     return started, landed if landed is not None and landed.kind == "unlock" else None
@@ -299,8 +300,5 @@ async def landed(scope: Any, goal: str, given: dict) -> Strategy | None:
     """The background strategy awaited (for the eval and tests: a step never awaits it)."""
     entry = _entry(scope, goal, given)
     if entry.task is not None:
-        try:
-            await entry.task
-        except BaseException:  # noqa: BLE001 -- a failed or cancelled strategy is no strategy
-            pass
+        await asyncio.wait({entry.task})  # a failed or cancelled strategy is no strategy; never raises here
     return current(scope, goal, given)

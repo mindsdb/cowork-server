@@ -700,6 +700,10 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/voice/consult", ("POST",)): ASKS_A_MODEL,
     ("/api/v1/voice/extract", ("POST",)): ASKS_A_MODEL,
     ("/api/v1/voice/v2/{job}", ("POST",)): ASKS_A_MODEL,
+    ("/api/v1/voice/anton/epoch", ("POST",)): (
+        "only stops: answers Anton's pending desktop requests 'stopped' and moves the epoch forward; it can't "
+        "start an action, read anything or write data, and it must answer a voice stop in milliseconds"
+    ),
     ("/api/v1/decide", ("POST",)): ASKS_A_MODEL,
 }
 
