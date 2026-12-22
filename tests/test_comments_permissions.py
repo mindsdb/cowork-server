@@ -90,3 +90,37 @@ def test_rest_is_unchanged_in_local_mode_with_no_principal():
     resp = _client(principal=None).get(REST_PATH)
     assert resp.status_code == 200
     assert resp.json() == {"ok": "rest"}
+
+
+def test_reading_comments_needs_no_window_proof(handoff_held):
+    from tests._launch_handoff import TOKEN
+
+    resp = _client(principal=None).get(REST_PATH, headers={"Authorization": f"Bearer {TOKEN}"})
+    assert resp.status_code == 200
+    assert resp.json() == {"ok": "rest"}
+
+
+@pytest.mark.parametrize("method", ["POST", "PATCH", "DELETE"])
+def test_writing_comments_needs_the_window_proof(handoff_held, method):
+    from tests._launch_handoff import TOKEN
+
+    resp = _client(principal=None).request(method, REST_PATH, headers={"Authorization": f"Bearer {TOKEN}"})
+    assert resp.status_code == 403
+    assert resp.json()["detail"] == "window_proof_required"
+
+
+@pytest.mark.parametrize("method", ["POST", "PATCH", "DELETE"])
+def test_writing_comments_with_the_window_proof_reaches_the_route(handoff_held, method):
+    from cowork import app_secret
+    from tests._launch_handoff import PROOF, TOKEN
+
+    resp = _client(principal=None).request(
+        method, REST_PATH, headers={"Authorization": f"Bearer {TOKEN}", app_secret.WINDOW_PROOF_HEADER: PROOF}
+    )
+    assert resp.status_code == 200
+    assert resp.json() == {"ok": "rest"}
+
+
+def test_the_comments_route_takes_no_options():
+    resp = _client(principal=None).options(REST_PATH)
+    assert resp.status_code == 405

@@ -526,6 +526,10 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/connectors/connections/{engine}/{name}/picked-files/{file_id}", ("DELETE",)): (
         STOP_THE_PERSONS_WORK
     ),
+    ("/api/v1/artifact-comments/{user_dir}/{report_id}/{subpath:path}", ("DELETE", "PATCH", "POST")): (
+        "write, edit or delete comments in the person's name, on a published artifact through the cloud "
+        "comments service with the person's MindsHub credential"
+    ),
 }
 
 #: (path, methods) -> the caller of a Code mode write route that doesn't ask
@@ -571,15 +575,6 @@ CODE_MODE_WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
 # holds for both callers that hold the bearer token alone: agent code on this
 # computer and a page in a desktop preview frame.
 
-CHANGES_THE_PERSONS_OWN_WORK = (
-    "creates, edits, organizes or deletes the person's own chats, tasks, projects, files, artifacts, "
-    "comments, pins, comparisons or analytics; it approves no agent action, reveals or writes no "
-    "credential, and widens no gate on what the agent may do"
-)
-STOPS_OR_NARROWS = (
-    "only stops, pauses, withdraws or narrows something (a turn, an added message, a scheduled task, a "
-    "publication, an attached folder, a channel binding, a picked file), so it can't make the agent do more"
-)
 CHANGES_NOTHING = (
     "reads, checks, tests, searches, shows or reloads what is already there, or gives a fixed answer; "
     "it stores and approves nothing, and a stored key goes only to the address saved with it. Like a "
@@ -625,10 +620,6 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/artifacts/live-app-share", ("POST",)): SIGNED_IN_ONLY,
     ("/api/v1/artifacts/live-app-share/{share_id}", ("DELETE",)): SIGNED_IN_ONLY,
     ("/api/v1/artifacts/live-app-duplicate", ("POST",)): SIGNED_IN_ONLY,
-    (
-        "/api/v1/artifact-comments/{user_dir}/{report_id}/{subpath:path}",
-        ("DELETE", "GET", "OPTIONS", "PATCH", "POST"),
-    ): CHANGES_THE_PERSONS_OWN_WORK,
     ("/api/v1/publish/stats/tracking", ("PUT",)): CHANGES_A_PREFERENCE,
     ("/api/v1/content-reports/", ("POST",)): ORG_TENANCY_ONLY,
     ("/api/v1/content-reports/artifact", ("POST",)): ORG_TENANCY_ONLY,
@@ -698,7 +689,10 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/skills/{skill_id}/sharing", ("PUT",)): SIGNED_IN_ONLY,
     # The person's account and devices.
     ("/api/v1/hub/deletion-request/", ("POST",)): ORG_TENANCY_ONLY,
-    ("/api/v1/hub/workspaces/active", ("PUT",)): CHANGES_A_PREFERENCE,
+    ("/api/v1/hub/workspaces/active", ("PUT",)): (
+        "switches the active MindsHub workspace, which also takes the person's MindsHub credential "
+        "(X-MindsHub-Authorization); with the bearer token alone the route answers 503 or 403"
+    ),
     ("/api/v1/org-branding/appearance", ("PUT",)): CHANGES_A_PREFERENCE,
     ("/api/v1/push/devices", ("POST",)): ORG_TENANCY_ONLY,
     ("/api/v1/push/devices", ("DELETE",)): ORG_TENANCY_ONLY,
@@ -717,6 +711,7 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/voice/anton/epoch", ("POST",)): (
         "only stops: answers Anton's pending desktop requests 'stopped' and moves the epoch forward; it can't "
         "start an action, read anything or write data, and it must answer a voice stop in milliseconds"
+        "; it answers 404 unless COWORK_VOICE_ANTON_DESKTOP_TOOL is on"
     ),
     ("/api/v1/decide", ("POST",)): ASKS_A_MODEL,
 }
@@ -832,9 +827,9 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     publishing) and the other writes the criterion covers are the rest. Both
     walkers put each new write route in it unless the route says why not.
     161: voice's consult outcome, which writes a lesson into memory (ENG-5748).
-    212: the person's own work and stopping it, now that a page in a desktop
-    preview frame may hold the bearer token."""
-    assert len(proof_routes) <= 212, (
+    213: the person's own work, comment writes and stopping work, now that a
+    page in a desktop preview frame may hold the bearer token."""
+    assert len(proof_routes) <= 213, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )
