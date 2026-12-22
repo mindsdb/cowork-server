@@ -23,7 +23,6 @@ REF_FIELDS: dict[str, tuple[str, ...]] = {
     "asset": ("token", "file", "page"),
     "project_asset": ("token", "file", "page"),
 }
-SOURCES = frozenset(REF_FIELDS)
 
 _VERSION = "v1"
 _MAX_TOKEN_LENGTH = 4096

@@ -185,6 +185,34 @@ async def test_no_folder_listing_without_a_listener(monkeypatch, tmp_path):
     assert "fileOnly" not in result and "previewUrl" not in result
 
 
+async def test_no_link_when_the_listener_appears_after_the_unit(monkeypatch, tmp_path):
+    monkeypatch.setattr(L, "_current", None)
+    base = tmp_path.resolve() / "project"
+    base.mkdir()
+    (base / "index.html").write_text("<p>x</p>", encoding="utf-8")
+    name = f"preview-{uuid4().hex[:8]}"
+    with unit_session(scope=LOCAL_SCOPE) as session:
+        session.add(Project(name=name, path=str(base)))
+    real_unit = project_files_ep._preview_mount_file
+
+    def unit_then_listener(*args, **kwargs):
+        result = real_unit(*args, **kwargs)
+        monkeypatch.setattr(
+            L, "_current", SimpleNamespace(port=41000, keys=KEYS, task=SimpleNamespace(done=lambda: False))
+        )
+        return result
+
+    monkeypatch.setattr(project_files_ep, "_preview_mount_file", unit_then_listener)
+    try:
+        result = await project_files_ep.preview_mount_file(
+            project_files_ep._PreviewMountRequest(name=name, path="index.html"), LOCAL_SCOPE
+        )
+    finally:
+        with unit_session(scope=LOCAL_SCOPE) as session:
+            session.delete(session.exec(session.select(Project).where(Project.name == name)).one())
+    assert "previewUrl" not in result and "fileOnly" not in result
+
+
 def test_an_unreadable_folder_counts_as_one_file(monkeypatch, tmp_path):
     base = tmp_path.resolve()
     (base / "reports").mkdir()

@@ -40,12 +40,31 @@ async def test_serves_and_stamps_headers(monkeypatch):
     assert "set-cookie" not in r.headers and "service-worker-allowed" not in r.headers
 
 
-@pytest.mark.parametrize("media", ["text/html; charset=utf-8", "application/pdf"])
-async def test_pages_and_pdfs_get_the_script_sandbox(monkeypatch, media):
-    serving(monkeypatch, Response(b"x", media_type=media))
+async def test_pages_get_the_script_sandbox(monkeypatch):
+    serving(monkeypatch, Response(b"x", media_type="text/html; charset=utf-8"))
     async with client() as c:
         r = await c.get(f"/_t/{TOKEN}/index.html", headers=FETCH)
     assert r.headers["content-security-policy"] == HTML_SANDBOX_CSP
+
+
+async def test_pdfs_get_no_csp_but_the_other_headers(monkeypatch):
+    serving(monkeypatch, Response(b"x", media_type="application/pdf"))
+    async with client() as c:
+        r = await c.get(f"/_t/{TOKEN}/a.pdf", headers=FETCH)
+    assert "content-security-policy" not in r.headers
+    assert r.headers["x-content-type-options"] == "nosniff"
+    assert r.headers["cache-control"] == "private, no-store"
+
+
+async def test_revision_files_get_the_strict_sandbox(monkeypatch):
+    rev_label, rev_token = KEYS.issue("revision", {"proj": "local", "art": "a" * 32, "rev": "r1"})
+    serving(monkeypatch, Response(b"x", media_type="text/html"))
+    async with client() as c:
+        r = await c.get(
+            f"/_t/{rev_token}/index.html", headers={**FETCH, "Host": f"{rev_label}.localhost:{PORT}"}
+        )
+    assert r.status_code == 200
+    assert r.headers["content-security-policy"] == "sandbox"
 
 
 async def test_head_gets_the_headers_too(monkeypatch):

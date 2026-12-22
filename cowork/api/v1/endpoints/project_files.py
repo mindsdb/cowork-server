@@ -2815,14 +2815,17 @@ async def preview_mount_file(
 ):
     listening = current_preview_listener() is not None
     result = await run_efs_unit(partial(_preview_mount_file, req=req, need_file_only=listening), scope=scope)
-    file_only = result.pop("fileOnly", False)
-    url = preview_url(
-        "project_asset",
-        {"token": result["token"], "file": result["entry"] if file_only else "", "page": result["entry"]},
-        (result["entry"],),
-    )
-    if url:
-        result["previewUrl"] = url
+    file_only = result.pop("fileOnly", None)
+    # Without a computed fileOnly (the listener appeared after the unit ran) no
+    # link is issued, so a folder listing is never granted by default.
+    if file_only is not None:
+        url = preview_url(
+            "project_asset",
+            {"token": result["token"], "file": result["entry"] if file_only else "", "page": result["entry"]},
+            (result["entry"],),
+        )
+        if url:
+            result["previewUrl"] = url
     return result
 
 

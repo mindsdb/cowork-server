@@ -4,7 +4,8 @@ No bearer layer, CORS or identity headers: the capability in the path is the
 only pass, and it names one source. Each source has a host of its own,
 ``<label>.localhost``, so two artifacts' previews never share an origin or a
 renderer process. The boot-time route walker does not see this app;
-tests/test_preview_host_app.py pins its surface.
+tests/test_preview_host_listener.py::test_only_the_preview_route_is_served
+pins its surface.
 """
 
 from __future__ import annotations
@@ -39,19 +40,24 @@ _FIXED_HEADERS = {
     "Origin-Agent-Cluster": "?1",
     "Access-Control-Allow-Origin": "*",
 }
-# Pages run as the preview; a PDF in a sandboxed document could not use the
-# browser's own viewer. Every other file is data and never runs script.
-_SCRIPT_SANDBOX_TYPES = ("text/html", pdf_viewer.PDF_TYPE)
+# Pages run as the preview. A PDF gets no CSP, as on the API's draft route: a
+# sandboxed document could not use the browser's own viewer. Every other file
+# is data and never runs script.
+_STRICT_CSP = "sandbox"
 
 
-def _csp_for(content_type: str) -> str:
+def _csp_for(content_type: str, strict: bool) -> str | None:
+    if strict:
+        return _STRICT_CSP
     media = content_type.split(";", 1)[0].strip().lower()
-    return HTML_SANDBOX_CSP if media in _SCRIPT_SANDBOX_TYPES else "sandbox"
+    if media == pdf_viewer.PDF_TYPE:
+        return None
+    return HTML_SANDBOX_CSP if media == "text/html" else _STRICT_CSP
 
 
 class _PreviewHeadersMiddleware:
     """Pure ASGI, so a streamed file is not buffered. A CSP goes on every
-    response: ``*.localhost`` is a secure context, and an SVG opened as a
+    response but a PDF: ``*.localhost`` is a secure context, and an SVG opened as a
     document without one could register a service worker."""
 
     def __init__(self, app) -> None:
@@ -69,7 +75,9 @@ class _PreviewHeadersMiddleware:
                     del headers[name]
                 for name, value in _FIXED_HEADERS.items():
                     headers[name] = value
-                headers["Content-Security-Policy"] = _csp_for(headers.get("content-type", ""))
+                csp = _csp_for(headers.get("content-type", ""), bool(scope.get("preview_strict_csp")))
+                if csp is not None:
+                    headers["Content-Security-Policy"] = csp
                 message = {**message, "headers": headers.raw}
             await send(message)
 
@@ -105,6 +113,9 @@ def create_preview_app(keys: CapabilityKeys, port: Callable[[], int]) -> Starlet
         if request.headers.get("host", "").strip().lower() != f"{cap.label}.localhost:{port()}":
             _refuse(request, "preview_host_mismatch")
             return PlainTextResponse("Not Found", status_code=404)
+        if cap.source == "revision":
+            # Revision files keep the API port's strict sandbox, nested pages included.
+            request.scope["preview_strict_csp"] = True
         try:
             return await read_source(cap, token, request.path_params["rel_path"], request)
         except HTTPException as exc:
