@@ -115,7 +115,7 @@ class RuntimeManager:
 
         self._check_local(session)
         if session.windows_local_identity:
-            with access(Path(session.workspace_path)):
+            with access(Path(session.workspace_path), session.windows_local_identity):
                 yield
         else:
             yield
