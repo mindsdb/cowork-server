@@ -162,7 +162,7 @@ def test_plan_mode_stays_read_only_without_approvals_when_writes_are_held() -> N
 @pytest.mark.parametrize("permission_mode", list(PermissionMode))
 def test_commands_the_engine_runs_get_a_blank_inference_key(permission_mode: PermissionMode) -> None:
     """The app-server reads its inference credential from its own environment
-    and every command it starts inherits that environment. Codex 0.147 drops
+    and every command it starts inherits that environment. Codex drops
     no *KEY* variable by default, so the launch blanks this one for commands:
     its shell_environment_policy `set` runs after inheritance and excludes.
     Checked against the bundled app-server: with this override a command/exec

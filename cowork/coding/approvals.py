@@ -32,6 +32,7 @@ MCP_ELICITATION_METHOD = "mcpServer/elicitation/request"
 #: How Codex asks to widen its sandbox. Its reply grants a permission profile, not a decision.
 PERMISSIONS_METHOD = "item/permissions/requestApproval"
 FILE_CHANGE_METHOD = "item/fileChange/requestApproval"
+COMMAND_METHOD = "item/commandExecution/requestApproval"
 #: Cowork's own key on a file change's request: the files of the patch it asks to apply. Codex's request names no
 #: files, so the client adds them from the model's ``apply_patch`` call (``codex_client.PatchFilesCodexClient``).
 PATCH_FILES = "coworkPatchFiles"
@@ -295,7 +296,7 @@ def is_mcp_tool_approval(params: dict | None) -> bool:
 def approval_grant(method: str, params: dict) -> ApprovalGrant | None:
     """What a click on the card grants beyond the request's own command, from the request's structured fields: the
     files a file change writes and the folder it asks to write under, and the paths and network an access request
-    asks for. Accepting an access request grants its whole ``permissions`` (``engine_reply``), so a field the card
+    asks for, or a command asks to run with. Accepting either grants all of it (``engine_reply``), so a field the card
     can't name shows under ``other`` as Codex sent it."""
     if "fileChange" in method:
         root = params.get("grantRoot")
@@ -313,8 +314,8 @@ def approval_grant(method: str, params: dict) -> ApprovalGrant | None:
             files=files[:GRANT_PATHS], write_root=write_root,
             other=ApprovalBroker._fit(json.dumps(more, ensure_ascii=False)) if more else None,
         )
-    permissions = params.get("permissions")
-    if method != PERMISSIONS_METHOD or not isinstance(permissions, dict):
+    permissions = params.get({PERMISSIONS_METHOD: "permissions", COMMAND_METHOD: "additionalPermissions"}.get(method, ""))
+    if not isinstance(permissions, dict):
         return None
     paths: list[GrantedPath] = []
     network = False
@@ -324,7 +325,8 @@ def approval_grant(method: str, params: dict) -> ApprovalGrant | None:
             network = value.get("enabled") is True
         elif key == "fileSystem" and isinstance(value, dict):
             named, rest = _file_system_paths(value, cwd=params.get("cwd"))
-            paths += named
+            # Codex can send one path both as a list item and as an entry.
+            paths += {(path.path, path.access): path for path in named}.values()
             if rest:
                 unnamed[key] = rest
         elif value is not None:
