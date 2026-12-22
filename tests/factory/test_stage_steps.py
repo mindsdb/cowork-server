@@ -46,6 +46,16 @@ def test_invalid_editor_submissions_name_the_declaration_field(text):
     assert caught.value.errors()[0]["loc"][0] in {"factory_steps", "factorySteps"}
 
 
+@pytest.mark.parametrize("marker", ["(stop)", "(work)"])
+def test_a_kind_marker_requires_a_display_label(marker):
+    declaration = f"design: {marker}"
+    with pytest.raises(ValueError, match="single-line label"):
+        resolve_steps(declaration=declaration, flow_agent="build", work_kind="feature")
+    with pytest.raises(ValidationError) as caught:
+        FactorySkillFields(factorySteps=declaration)
+    assert caught.value.errors()[0]["loc"] == ("factorySteps",)
+
+
 def test_a_declaration_cannot_reorder_ordinary_defaults():
     with pytest.raises(ValueError, match="existing order"):
         resolve_steps(declaration="ticket_draft, design: Design, draft", flow_agent="start_work", work_kind=None)

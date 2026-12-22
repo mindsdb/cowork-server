@@ -70,7 +70,7 @@ def parse_declaration(value: str) -> list[_Declaration]:
         text = text.strip()
         stop = text.endswith(" (stop)")
         label = text.removesuffix(" (stop)").rstrip() if stop else text.removesuffix(" (work)").rstrip()
-        if separator and (not label or len(label) > 80 or not label.isprintable()):
+        if separator and (text in {"(stop)", "(work)"} or not label or len(label) > 80 or not label.isprintable()):
             raise ValueError(f"Use a single-line label of 1 to 80 characters for {step_id}.")
         if not separator and step_id not in _RESERVED:
             raise ValueError(f"Give {step_id} a label after its id and a colon.")
