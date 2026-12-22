@@ -92,13 +92,13 @@ async def test_native_factory_first_request_uses_the_approved_effort(
             launch = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt=receipt, session_id=session_id))
             assert launch.status_code == 200, launch.text
         task = await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed, timeout=90)
-        # Codex records the selected turn effort, but sends Max to the provider for both Max and Ultra.
+        # Codex records the selected turn effort, and sends Max to the provider for Max and xhigh for Ultra.
         history = codex_config.persistent_home(tmp_path / "coding") / "sessions"
         [rollout] = history.rglob(f"rollout-*-{task.engine_session_id}.jsonl")
         with rollout.open(encoding="utf-8") as stream:
             turn = next(record["payload"] for record in map(json.loads, stream) if record["type"] == "turn_context")
         assert (turn["model"], turn["effort"]) == (model_id, effort)
-        assert (requests[0]["model"], requests[0]["reasoning"]["effort"]) == (model_id, "max")
+        assert (requests[0]["model"], requests[0]["reasoning"]["effort"]) == (model_id, {"max": "max", "ultra": "xhigh"}[effort])
 
 
 async def test_native_factory_build_command_sees_the_branch_and_ports_shown_before_start(
