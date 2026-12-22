@@ -4,6 +4,7 @@ whatever the accepted agent still does."""
 
 import pytest
 
+from cowork.coding.project_models import RepositoryResource
 from cowork.factory.ask_broker import settle_in_transaction
 from cowork.factory.contract import SESSION_END_PATH
 from cowork.factory.models import AskRow
@@ -12,11 +13,13 @@ from tests.factory import test_factory_mcp as mcp
 from tests.factory import test_linear_handoff, test_start_box
 from tests.factory.test_close_handoff import finish, reference, snapshot
 from tests.factory.test_final_handoff import FINDINGS, sign_off
-from tests.factory.test_handoff_answers import _answer, _next_gates, _only_card, _set_state, _start_item, _submit_draft
+from tests.factory.test_handoff_answers import (
+    _answer, _branch_start, _launch_writer, _only_card, _set_state, _start_item, _submit_draft,
+)
 from tests.factory.test_handoffs import asks, running
 from tests.factory.test_launch_go import DESKTOP
-from tests.factory.test_next_agent_http import _row
 from tests.factory.test_start_draft_sign_off import start_from
+from tests.factory.test_worktrees import make_repository
 
 api = test_start_box.api
 body = test_start_box.body
@@ -74,17 +77,23 @@ async def test_a_closing_note_after_a_sign_off_keeps_the_stage_done(caller, fact
     assert _done(scope.db_uri, item.id) == review
 
 
-async def test_the_next_stage_starts_undone(api, body, factory_home):
+async def test_the_next_stage_starts_undone(api, body, factory_home, tmp_path, add_work_item_project_resources):
     uri = factory_home.db_uri
+    add_work_item_project_resources(RepositoryResource(
+        id="parser", name="parser", source_url="https://github.com/example/parser",
+        local_path=str(make_repository(tmp_path, "parser")), default_branch="staging",
+    ))
     async with api as web:
         item_id, plan = await _start_item(web, body, "feature")
         signed = _submit_draft(db_uri=uri, item=snapshot(uri, item_id), sid=plan, draft=DRAFT)
         assert (await _answer(web, signed, "sign_off")).status_code == 200
-        build, = _next_gates(uri, item_id)
         assert _done(uri, item_id) == plan
-        started = await start_from(web, _row(uri, build.ask_id))
+        _set_state(factory_home, plan, "idle")
+        card = _only_card(factory_home)
+        assert (await _branch_start(web, card, pick=test_start_box.PICK)).status_code == 200
+        build = await _launch_writer(web, card)
     item = snapshot(uri, item_id)
-    assert (item.flow_step, started in item.session_ids, item.done_stage_session) == ("build", True, None)
+    assert (item.flow_step, build in item.session_ids, item.done_stage_session) == ("build", True, None)
 
 
 async def test_a_plan_that_runs_again_on_its_signed_draft_stays_done(
