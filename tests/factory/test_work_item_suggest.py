@@ -115,7 +115,7 @@ async def test_the_coordinator_suggests_for_a_todo_and_a_work_item_and_a_newer_s
 async def test_storing_a_suggestion_opens_no_ask_marks_nothing_new_starts_nothing_and_changes_no_pick(coordinator):
     scope, token, client = coordinator
     todo = _todo(scope)
-    # A work item whose Plan card waits while the coordinator prepares it.
+    # A work item whose Plan card waits for the user's Start.
     receipt = start_work_item(db_uri=scope.db_uri, owner=scope.user_id, request=FactoryStartRequest(
         request_id=uuid4(), project_id=scope.project_id, text="Fix the flaky login test", work_kind="small_fix",
         pick={"model": SONNET, "effort": "medium", "ultracode": False}, memory_level=None, coordinator_prepares=True,

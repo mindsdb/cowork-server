@@ -3,18 +3,23 @@ become the work item's own while the person hasn't changed its list, and Plan's 
 names. Each agent then gets folders only there."""
 
 from dataclasses import replace
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
 from sqlmodel import select
 
 from cowork.coding.project_models import RepositoryResource
+from cowork.factory.launches import fail_launch
 from cowork.factory.models import AskRow, FactoryCoordinatorSuggestionRow
 from cowork.factory.snapshot import read_factory_state
-from cowork.factory.start_box import FactoryStartRequest, start_work_item
-from cowork.factory.work_item_contracts import RepositorySelection, WorkItemCreate, WorkItemPatch
+from cowork.factory.start_box import (
+    FactoryProposalStart, FactoryStartRequest, answer_first_proposal, start_work_item,
+)
+from cowork.factory.todos import capture_todo
+from cowork.factory.work_item_contracts import RepositorySelection, TodoCapture, WorkItemCreate, WorkItemPatch
 from cowork.factory.work_items import create_work_item, get_work_item, patch_work_item
-from cowork.factory.write_path import read_transaction
+from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory import test_factory_mcp as mcp
 from tests.factory.test_factory_mcp import agent_token, call, caller  # noqa: F401 - caller is a fixture
 from tests.factory.test_coordinator import api  # noqa: F401 - a fixture
@@ -53,6 +58,15 @@ def _work_item(scope):
         db_uri=scope.db_uri, owner_user_id=scope.user_id, project_id=scope.project_id,
         item=WorkItemCreate(title="Fix the flaky login test"),
     )
+
+
+def _create(scope, **fields):
+    """A Create, whose first agent's card waits for the user's Start."""
+    return start_work_item(db_uri=scope.db_uri, owner=scope.user_id, request=FactoryStartRequest(**{
+        "request_id": uuid4(), "project_id": scope.project_id, "text": "Fix the flaky login test",
+        "work_kind": "small_fix", "pick": {"model": SONNET, "effort": "medium", "ultracode": False},
+        "memory_level": None, "coordinator_prepares": True, **fields,
+    }))
 
 
 def _ids(scope, item_id: str) -> list[str]:
@@ -122,26 +136,94 @@ async def test_a_bad_pick_is_refused_whole(coordinator, repositories):
     assert _ids(scope, item.id) == list(repositories.values())
 
 
-async def test_a_pick_for_a_todo_is_kept_but_leaves_its_repositories(coordinator, repositories):
-    from cowork.factory.todos import capture_todo
-    from cowork.factory.work_item_contracts import TodoCapture
-
-    scope, token, client = coordinator
-    todo = capture_todo(db_uri=scope.db_uri, owner=scope.user_id,
+def _captured(scope):
+    return capture_todo(db_uri=scope.db_uri, owner=scope.user_id,
                         capture=TodoCapture(title="Bump the lint config", project_id=scope.project_id))
-    before = _ids(scope, todo.id)
-    await call(client, token, "work_item_suggest", work_item_id=todo.id, reason=REASON, work_kind="small_fix",
-               repositories=["cowork"], repositories_from="start_text")
-    assert _ids(scope, todo.id) == before
-    assert _stored_pick(scope, todo.id) == ([repositories["cowork"]], "start_text")
+
+
+async def test_a_pick_for_a_todo_becomes_its_repositories_while_the_person_has_not_changed_them(
+    coordinator, repositories,
+):
+    scope, token, client = coordinator
+    untouched, picked = _captured(scope), _captured(scope)
+    patch_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=picked.id, patch=WorkItemPatch(
+        repositories=[RepositorySelection(resource_id=repositories["anton"])],
+    ))
+    for todo in (untouched, picked):
+        await call(client, token, "work_item_suggest", work_item_id=todo.id, reason=REASON, work_kind="small_fix",
+                   repositories=["cowork"], repositories_from="start_text")
+        assert _stored_pick(scope, todo.id) == ([repositories["cowork"]], "start_text")
+    assert _ids(scope, untouched.id) == [repositories["cowork"]]
+    assert _ids(scope, picked.id) == [repositories["anton"]]
+    # The to-do stays a to-do with no kind and no card.
+    item = get_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=untouched.id)
+    assert (item.item_type, item.work_kind) == ("todo", None)
+    with read_transaction(db_uri=scope.db_uri) as session:
+        assert session.exec(select(AskRow)).all() == []
+
+
+def _click_start(scope, ask_id: str) -> None:
+    with write_transaction(db_uri=scope.db_uri) as session:
+        row = session.get(AskRow, ask_id)
+        answer_first_proposal(session=session, db_uri=scope.db_uri, row=row, answer=FactoryProposalStart(
+            decision="start", opened_seq=row.opened_seq, memory_level=None,
+            pick={"model": SONNET, "effort": "medium", "ultracode": False},
+        ))
+
+
+@pytest.mark.parametrize("launched", [False, True], ids=["go-not-used", "go-used"])
+async def test_a_pick_between_the_users_start_and_its_launch_is_not_applied(coordinator, repositories, launched):
+    """The agent starts on the repositories its card showed. Once its launch used the go, a pick applies as it does
+    to any work item whose folders aren't made yet."""
+    scope, token, client = coordinator
+    receipt = _create(scope)
+    _click_start(scope, receipt.proposal_ask_id)
+    if launched:
+        with write_transaction(db_uri=scope.db_uri) as session:
+            session.get(AskRow, receipt.proposal_ask_id).go_used_at = datetime.now(UTC)
+    stored = await call(client, token, "work_item_suggest", work_item_id=receipt.id, reason=REASON,
+                        repositories=["cowork-server"], repositories_from="ticket")
+    assert stored == {"stored": True}
+    # The suggestion names only a pick its card can show, so the window never reads one the agent didn't start on.
+    assert _stored_pick(scope, receipt.id) == (([repositories["cowork-server"]], "ticket") if launched else (None, None))
+    assert _ids(scope, receipt.id) == ([repositories["cowork-server"]] if launched else list(repositories.values()))
+    with read_transaction(db_uri=scope.db_uri) as session:
+        row = session.get(AskRow, receipt.proposal_ask_id)
+        assert (row.state, row.go_recorded_at is not None) == ("answered", True)
+
+
+@pytest.mark.parametrize("person_changed", [False, True], ids=["coordinators-list", "persons-list"])
+async def test_a_pick_applies_again_once_a_failed_launch_reopened_the_card(coordinator, repositories, person_changed):
+    """A pick sent while the Start waited leaves the applied pick on record, so the list still reads as the
+    coordinator's. The person's own list stays theirs."""
+    scope, token, client = coordinator
+    receipt = _create(scope)
+
+    async def pick(name: str) -> None:
+        stored = await call(client, token, "work_item_suggest", work_item_id=receipt.id, reason=REASON,
+                            repositories=[name], repositories_from="ticket")
+        assert stored == {"stored": True}
+
+    await pick("cowork-server")
+    _click_start(scope, receipt.proposal_ask_id)
+    await pick("cowork")
+    assert _ids(scope, receipt.id) == [repositories["cowork-server"]]
+    assert _stored_pick(scope, receipt.id) == ([repositories["cowork-server"]], "ticket")
+    fail_launch(db_uri=scope.db_uri, session_id=str(uuid4()), reason="go_check_unanswered",
+                ask_id=receipt.proposal_ask_id)
+    with read_transaction(db_uri=scope.db_uri) as session:
+        assert session.get(AskRow, receipt.proposal_ask_id).state == "open"
+    if person_changed:
+        patch_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=receipt.id, patch=WorkItemPatch(
+            repositories=[RepositorySelection(resource_id=repositories["anton"])],
+        ))
+    await pick("cowork")
+    assert _ids(scope, receipt.id) == [repositories["anton" if person_changed else "cowork"]]
 
 
 async def test_a_pick_reopens_the_waiting_start_card_on_the_picked_repositories(coordinator, repositories):
     scope, token, client = coordinator
-    receipt = start_work_item(db_uri=scope.db_uri, owner=scope.user_id, request=FactoryStartRequest(
-        request_id=uuid4(), project_id=scope.project_id, text="Fix the flaky login test", work_kind="small_fix",
-        pick={"model": SONNET, "effort": "medium", "ultracode": False}, memory_level=None, coordinator_prepares=True,
-    ))
+    receipt = _create(scope)
 
     def card() -> AskRow:
         with read_transaction(db_uri=scope.db_uri) as session:
@@ -186,10 +268,7 @@ async def test_plans_sign_off_adds_the_repositories_its_plan_names(caller, facto
 
 def _branch_made(scope, item_id: str) -> None:
     """Mark the work item's branch made in its first repository, as Build's first start does."""
-    from datetime import UTC, datetime
-
     from cowork.factory.models import FactoryWorkItemRepositoryRow
-    from cowork.factory.write_path import write_transaction
 
     with write_transaction(db_uri=scope.db_uri) as session:
         row = session.exec(select(FactoryWorkItemRepositoryRow).where(

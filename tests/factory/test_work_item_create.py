@@ -64,7 +64,7 @@ async def test_adding_a_work_item_opens_plans_card_with_no_go_and_starts_no_agen
     answer = await call(client, token, "work_item_create", title="Rotate the deploy key", description="Asked today.")
     with read_transaction(db_uri=scope.db_uri) as session:
         (row,) = session.exec(select(AskRow)).all()
-    # The card a Start the coordinator prepares opens: Plan's, proposed by no session, waiting in the Inbox.
+    # The card the window's Create opens: Plan's, proposed by no session, waiting in the Inbox.
     assert (row.kind, row.state, row.work_item_id, row.session_id) == (
         "next_agent", "open", answer["work_item_id"], None)
     assert row.proposal is not None

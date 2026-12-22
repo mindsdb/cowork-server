@@ -331,7 +331,7 @@ def _proposal(*, factory_home, project_id: str, flow_agent: str = "start_work") 
         db_uri=factory_home.db_uri, owner=OWNER, project_id=project_id, proposed_by_session_id="coord",
         proposed_by_name="coord-alpha",
         proposal=AgentProposal(flow_agent=flow_agent, work_item_id=item.id, start_line="Work on the login test."),
-    )
+    ).ask_id
     return item.id, ask_id
 
 
@@ -785,7 +785,7 @@ async def test_a_coordinators_proposal_opens_on_claude_codes_defaults_and_its_la
             proposed_by_session_id="coord", proposed_by_name="coord-name",
             proposal=AgentProposal(flow_agent="start_work", work_item_id=item.id, start_line="Work on it.",
                                    recommended_model="claude-haiku-5-5", recommended_effort="max"),
-        )
+        ).ask_id
         (card,) = read_factory_state(db_uri=factory_home.db_uri).open_asks
         source, model, effort = opened_on
         assert (card.proposal.harness, card.proposal.launch_mode, card.proposal.model, card.proposal.effort) == (
@@ -852,7 +852,7 @@ def _propose(
         db_uri=factory_home.db_uri, owner=OWNER, project_id=project_id, proposed_by_session_id=by,
         proposed_by_name=f"{by}-name",
         proposal=AgentProposal(flow_agent=flow_agent, work_item_id=work_item_id, start_line="Work on it."),
-    )
+    ).ask_id
 
 
 async def test_a_failed_launch_leaves_no_started_notice(api, factory_home, factory_work_item_project):
@@ -983,6 +983,11 @@ async def test_a_go_on_an_item_closed_since_its_start_closes_its_ask(
     )
 
 
+def _set_ask_state(home, ask_id: str, state: str) -> None:
+    with write_transaction(db_uri=home.db_uri) as session:
+        session.get(AskRow, ask_id).state = state
+
+
 async def test_a_held_start_box_go_cant_join_a_second_first_agent(api, factory_home, factory_work_item_project):
     """Desktop main holds the Start box's launch on a launch warning, so its go waits unused while the item is a
     Draft. Meanwhile the user starts the same Draft from a coordinator's proposal. The held go's check then closes
@@ -991,7 +996,11 @@ async def test_a_held_start_box_go_cant_join_a_second_first_agent(api, factory_h
     async with api as client:
         boxed = (await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=_box(factory_work_item_project))).json()
         box_ask = boxed["proposal_ask_id"]
+        # A held go opens no proposal beside it now. A store an earlier build wrote can hold both.
+        assert _propose(factory_home, project_id=factory_work_item_project, work_item_id=boxed["id"]) == box_ask
+        _set_ask_state(factory_home, box_ask, "withdrawn")
         ask_id = _propose(factory_home, project_id=factory_work_item_project, work_item_id=boxed["id"])
+        _set_ask_state(factory_home, box_ask, "answered")
         assert (await _start_card(client, ask_id=ask_id)).status_code == 200
         session_id = str(uuid4())
         assert (await check(client, session_id=session_id, ask_id=ask_id)).status_code == 200
