@@ -25,7 +25,9 @@ from cowork.factory.work_item_lifecycle import _pending
 from cowork.factory.work_items import get_work_item
 from tests.factory import test_engine_launch, test_start_box
 from tests.factory.test_ask_broker import Hold
-from tests.factory.test_handoff_answers import _branch_start, _gate, _launch_writer, _only_card, _release, _start_item
+from tests.factory.test_handoff_answers import (
+    _branch_start, _gate, _launch_writer, _only_card, _release, _set_state, _start_item,
+)
 from tests.factory.test_handoff_engine_roles import ENGINE, _go
 from tests.factory.test_launch_go import DESKTOP, OWNER
 from tests.factory.test_start_box import START
@@ -383,6 +385,8 @@ async def test_closed_engine_writer_uses_its_runtime_admission_guard(
         await asyncio.to_thread(service.engine_events.drain, session_id=sid)
         folder = Path(folders["worktrees"][0]["path"])
         url = f"/api/v1/factory/work-items/{item_id}/done"
+        # A task it left running keeps the Idle writer listed, so the close can ask it to stop.
+        _set_state(factory_home, sid, "idle", background_tasks=1)
         preview = (await client.post(url, headers=START, json={})).json()
         seq = next(a["launch_seq"] for a in preview["running_agents"] if a["session_id"] == sid)
         assert (await client.post(url, headers=START, json={

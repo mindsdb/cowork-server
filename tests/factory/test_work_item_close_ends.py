@@ -21,7 +21,7 @@ from cowork.factory.snapshot import read_factory_state
 from cowork.factory.work_item_close_ends import CLOSE_NOTE_WAIT, CLOSE_UNDO_GRACE
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory import test_start_box
-from tests.factory.test_handoff_answers import _start_item
+from tests.factory.test_handoff_answers import _answer, _next_gates, _start_item, _submit_draft
 from tests.factory.test_launch_go import DESKTOP, OWNER
 from tests.factory.test_start_box import START
 from tests.factory.test_wrap_up import _end, _turn
@@ -88,12 +88,13 @@ async def _close_end(client, session_id: str, item_id: str, launch_seq: int):
     })
 
 
-async def _idle_agent(client, uri, body, project_id) -> tuple[str, str, dict]:
+async def _idle_agent(client, uri, body, project_id, *, background: int = 0) -> tuple[str, str, dict]:
+    """An agent whose turn ended. With ``background`` tasks it still has work, so a close lists it."""
     item_id, session_id = await _start_item(client, body, "feature")
     scope = _scope(project_id, item_id, session_id)
     _turn(uri, scope, 1)
-    _end(uri, scope, 1)
-    assert _row(uri, session_id)["state"] == "idle"
+    _end(uri, scope, 1, background=background)
+    assert _row(uri, session_id)["state"] == ("waiting_outside" if background else "idle")
     return item_id, session_id, scope
 
 
@@ -150,6 +151,53 @@ async def test_close_ends_an_agent_stopped_before_it_once_the_toast_is_gone(
     assert [entry.kind for entry in read_interventions(db_uri=uri, session_id=sid) if entry.kind == "end"] == []
 
 
+@pytest.mark.parametrize("action", ["done", "drop"])
+async def test_a_signed_off_agent_at_rest_is_not_listed_and_ends_once_the_toast_is_gone(
+    api, body, factory_home, factory_work_item_project, action,
+):
+    """The person signs Plan off and chooses Not now for Build. Plan sits Idle with nothing left to do, so the close
+    asks nothing about it and ends it."""
+    uri = factory_home.db_uri
+    async with api as client:
+        item_id, sid = await _start_item(client, body, "feature")
+        scope = _scope(factory_work_item_project, item_id, sid)
+        _turn(uri, scope, 1)
+        item = next(item for item in read_factory_state(db_uri=uri, owner_user_id=OWNER).work_items if item.id == item_id)
+        signed = _submit_draft(db_uri=uri, item=item, sid=sid, draft="Fix the login condition.")
+        waiting = (await client.post(f"{_root(item_id)}/{action}", headers=START, json={})).json()
+        assert [(agent["session_id"], agent["doing"]) for agent in waiting["running_agents"]] == [(sid, "needs_you")]
+        assert [ask["session_id"] for ask in waiting["open_asks"]] == ([sid] if action == "done" else [])
+        assert (await _answer(client, signed, "sign_off")).status_code == 200
+        build, = _next_gates(uri, item_id)
+        assert (await _answer(client, build, "not_now")).status_code == 200
+        _end(uri, scope, 1)
+        assert _row(uri, sid)["state"] == "idle"
+        seq = _row(uri, sid)["launch_seq"]
+
+        closed = (await client.post(f"{_root(item_id)}/{action}", headers=START, json={})).json()
+        assert not closed["needs_confirm"] and closed["running_agents"] == [] and closed["undo_token"]
+        waits = await _ready(client)
+        assert "ending_agents" not in waits and waits["pending"]
+        _closed_ago(uri, item_id, CLOSE_UNDO_GRACE)
+        due = await _ready(client)
+        assert due["ending_agents"] == [{"session_id": sid, "work_item_id": item_id, "launch_seq": seq}]
+        assert (await _close_end(client, sid, item_id, seq)).status_code == 204
+    assert _row(uri, sid)["state"] == "done"
+
+
+async def test_undo_inside_the_toast_leaves_an_agent_at_rest_open(api, body, factory_home, factory_work_item_project):
+    uri = factory_home.db_uri
+    async with api as client:
+        item_id, sid, _ = await _idle_agent(client, uri, body, factory_work_item_project)
+        closed = await _close(client, item_id)
+        assert _receipt(uri, item_id).finished == {sid: _row(uri, sid)["launch_seq"]}
+        undone = await client.post("/api/v1/factory/work-items/bulk/undo", headers=START, json={"undo_token": closed["undo_token"]})
+        assert undone.status_code == 200, undone.text
+        quiet = await _ready(client)
+    assert "ending_agents" not in quiet and not quiet["pending"]
+    assert _row(uri, sid)["state"] == "idle"
+
+
 async def test_close_waits_for_the_note_of_an_agent_it_stops_then_ends_it_without_one(
     api, body, factory_home, factory_work_item_project,
 ):
@@ -178,6 +226,10 @@ async def test_close_ends_an_agent_it_stops_once_its_note_is_in(api, body, facto
     uri = factory_home.db_uri
     async with api as client:
         item_id, sid, scope = await _idle_agent(client, uri, body, factory_work_item_project)
+        # A wakeup it set keeps the Idle agent listed, so the close can ask it to stop.
+        with write_transaction(db_uri=uri) as db:
+            row = db.get(FactorySessionRow, sid)
+            row.projection = {**row.projection, "pending_wakeups": 1}
         seq = _row(uri, sid)["launch_seq"]
         await _close(client, item_id, stop=[sid])
         # An idle agent stops at once and keeps the note it wrote last.
@@ -192,7 +244,7 @@ async def test_agent_kept_running_ends_only_once_the_user_stops_it_and_comes_bac
 ):
     uri = factory_home.db_uri
     async with api as client:
-        item_id, sid, scope = await _idle_agent(client, uri, body, factory_work_item_project)
+        item_id, sid, scope = await _idle_agent(client, uri, body, factory_work_item_project, background=1)
         seq = _row(uri, sid)["launch_seq"]
         await _close(client, item_id)
         _closed_ago(uri, item_id, CLOSE_NOTE_WAIT * 10)
@@ -273,7 +325,7 @@ async def test_kept_agent_that_a_restart_interrupts_keeps_running(
     """Only the user's Stop ends an agent the user kept running: an interrupted or failed turn doesn't."""
     uri = factory_home.db_uri
     async with api as client:
-        item_id, sid, scope = await _idle_agent(client, uri, body, factory_work_item_project)
+        item_id, sid, scope = await _idle_agent(client, uri, body, factory_work_item_project, background=1)
         await _close(client, item_id)
         _turn(uri, scope, 2)
         if state == "interrupted":

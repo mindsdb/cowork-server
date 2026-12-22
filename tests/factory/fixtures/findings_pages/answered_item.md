@@ -17,7 +17,7 @@ Keep both parts, and run the login test 50 times before review.
   **Answer (user):** Yes, wait for it.
 - [q2] Is 100 runs on CI too slow for every PR?
 
-Each of these waits on you in the Inbox, and your answer is written back here.
+Each of these needs you in the Inbox, and your answer is written back here.
 
 ## Replies to your notes
 

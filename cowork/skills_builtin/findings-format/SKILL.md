@@ -47,7 +47,7 @@ Write it like this:
 - [q1] Should part a wait for the session store fix?
 - [q2] Is 100 runs on CI too slow for every PR?
 
-Each of these waits on you in the Inbox, and your answer is written back here.
+Each of these needs you in the Inbox, and your answer is written back here.
 ```
 
 Cowork reads the section by this rule:
@@ -67,7 +67,7 @@ After the user answers `[q1]`:
   **Answer (user):** Yes, wait for it.
 - [q2] Is 100 runs on CI too slow for every PR?
 
-Each of these waits on you in the Inbox, and your answer is written back here.
+Each of these needs you in the Inbox, and your answer is written back here.
 ```
 
 When a notice from Cowork names your page and a key, the user has answered that item: read the page and act on the answer.

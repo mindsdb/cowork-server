@@ -173,6 +173,10 @@ class SnapshotWorkItem(WorkItem):
     #: (``sign_off_line.lines_on_their_way``). The Inbox keeps such an item In progress through the hand-off, when no
     #: agent of it runs and no ask of it is open. cowork mirrors it as ``InboxWorkItem.handoff_under_way``.
     handoff_under_way: bool = False
+    #: The agent whose stage, the one the item is at, the person has accepted (``handoffs.done_stage_session``), so
+    #: the window reads that stage Done before the next one starts; None while it isn't done, and on a closed item.
+    #: cowork mirrors it as ``InboxWorkItem.done_stage_session``.
+    done_stage_session: str | None = None
     #: The hand-off the person can close instead of starting its successor, echoed to the Done route.
     close_handoff: CloseHandoff | None = None
 

@@ -68,12 +68,11 @@ async def test_plan_can_close_a_small_fix_before_build(api, body, factory_home, 
             assert (await close(web, item_id, shown))["kind"] == "stale"
             shown = reference(plan, signed.opened_seq, "build", None)
             assert snapshot(uri, item_id).close_handoff.model_dump() == shown
-            check = await close(web, item_id, shown)
-            assert [agent["session_id"] for agent in check["running_agents"]] == [plan]
             _set_state(factory_home, plan, "working")
             assert snapshot(uri, item_id).close_handoff is None
-            stale = await close(web, item_id, shown, confirm=True, confirmation_token=check["confirmation_token"])
+            stale = await close(web, item_id, shown)
             assert stale["kind"] == "stale" and not stale["closed"]
+            # Plan signed off and sits Idle, so Close has nothing to list and asks nothing.
             _set_state(factory_home, plan, "idle")
         op = str(uuid4())
         result = await finish(web, item_id, shown, operation_id=op)
@@ -104,6 +103,10 @@ async def test_build_keeps_its_draft_pr_on_close_and_never_starts_review(caller,
         assert snapshot(scope.db_uri, item.id).close_handoff is None
         too_early = reference(build, signed.opened_seq, "review", None)
         assert (await close(web, item.id, too_early))["kind"] == "stale"
+
+        # Its line to go on is on its way, so Close lists Build although it sits Idle.
+        check = await web.post(f"{FACTORY_WORK_ITEMS_PATH}/{item.id}/done", headers=START, json={})
+        assert [(agent["session_id"], agent["doing"]) for agent in check.json()["running_agents"]] == [(build, "working")]
 
         linked, = apply_pr_observations(db_uri=scope.db_uri, owner_user_id=scope.user_id, project_id=item.project_id,
                                         work_item_id=item.id, observations=[_pr(number=27)], complete=False,

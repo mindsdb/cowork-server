@@ -215,10 +215,12 @@ def test_the_close_check_names_a_draft_pr_asks_push_and_pr_for_the_window_to_wor
     check = client.post(f"{ROOT}/{item.id}/done", headers=PROVED).json()
     assert check["needs_confirm"]
     named = {ask["ask_id"]: ask for ask in check["open_asks"]}
-    assert named[draft_pr] == {"work_item_id": item.id, "ask_id": draft_pr, "summary": "The reaches_people ask",
+    assert named[draft_pr] == {"work_item_id": item.id, "ask_id": draft_pr, "session_id": agent_id,
+                               "summary": "The reaches_people ask",
                                "draft_pr": DRAFT_PR.model_dump(mode="json")}
     # Every other ask leaves the field off.
-    assert named[permission] == {"work_item_id": item.id, "ask_id": permission, "summary": "The permission ask"}
+    assert named[permission] == {"work_item_id": item.id, "ask_id": permission, "session_id": agent_id,
+                                 "summary": "The permission ask"}
 
 
 def test_the_close_check_names_what_a_linear_ask_writes_for_the_window_to_word(work_item_api, factory_home):
@@ -231,7 +233,8 @@ def test_the_close_check_names_what_a_linear_ask_writes_for_the_window_to_word(w
         team="ENG", priority=2, title="Retry the sync job", description="Retries it."))
     check = client.post(f"{ROOT}/{item.id}/done", headers=PROVED).json()
     assert check["needs_confirm"]
-    assert check["open_asks"] == [{"work_item_id": item.id, "ask_id": ticket, "summary": "The reaches_people ask",
+    assert check["open_asks"] == [{"work_item_id": item.id, "ask_id": ticket, "session_id": agent_id,
+                                   "summary": "The reaches_people ask",
                                    "linear_kind": "ticket"}]
 
 
@@ -249,16 +252,19 @@ def test_the_close_check_names_a_claude_code_question_by_its_texts_as_its_card_d
     assert check["needs_confirm"]
     named = {ask["ask_id"]: ask for ask in check["open_asks"]}
     assert named == {
-        opened["draft_pr"]: {"work_item_id": item.id, "ask_id": opened["draft_pr"], "summary": "The reaches_people ask",
+        opened["draft_pr"]: {"work_item_id": item.id, "ask_id": opened["draft_pr"], "session_id": agent_id,
+                             "summary": "The reaches_people ask",
                              "draft_pr": DRAFT_PR.model_dump(mode="json")},
-        opened["checks"]: {"work_item_id": item.id, "ask_id": opened["checks"], "summary": "AskUserQuestion",
-                           "question_texts": ["Which checks run?"]},
-        opened["two"]: {"work_item_id": item.id, "ask_id": opened["two"], "summary": "AskUserQuestion",
+        opened["checks"]: {"work_item_id": item.id, "ask_id": opened["checks"], "session_id": agent_id,
+                           "summary": "AskUserQuestion", "question_texts": ["Which checks run?"]},
+        opened["two"]: {"work_item_id": item.id, "ask_id": opened["two"], "session_id": agent_id, "summary": "AskUserQuestion",
                         "question_texts": ["Which parser?", "Which checks run first?"]},
         # Every other question leaves the field off and keeps its summary.
-        opened["form"]: {"work_item_id": item.id, "ask_id": opened["form"], "summary": "calendar"},
-        opened["ask_user"]: {"work_item_id": item.id, "ask_id": opened["ask_user"], "summary": "The question ask"},
-        codex_question: {"work_item_id": item.id, "ask_id": codex_question, "summary": "request_user_input"},
+        opened["form"]: {"work_item_id": item.id, "ask_id": opened["form"], "session_id": agent_id, "summary": "calendar"},
+        opened["ask_user"]: {"work_item_id": item.id, "ask_id": opened["ask_user"], "session_id": agent_id,
+                             "summary": "The question ask"},
+        codex_question: {"work_item_id": item.id, "ask_id": codex_question, "session_id": codex_tab,
+                         "summary": "request_user_input"},
     }
 
 
