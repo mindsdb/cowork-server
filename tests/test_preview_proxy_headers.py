@@ -93,13 +93,17 @@ DROPPED = {
 }
 
 
+#: A login that sets two cookies at once, as Django's does.
+COOKIES = ["csrftoken=a; Path=/", "sessionid=b; Path=/; HttpOnly"]
+
+
 @pytest.fixture
 def answering_with_dropped_headers(monkeypatch, backend):
     """The stub backend answers HTML at the root and JSON elsewhere, each
-    with the headers the proxy drops and one it keeps."""
+    with the headers the proxy drops and the ones it keeps."""
 
     def answer(request: httpx.Request) -> httpx.Response:
-        headers = {**DROPPED, "Set-Cookie": "session=1; HttpOnly; Path=/", "X-Backend-Header": "kept"}
+        headers = [*DROPPED.items(), *(("Set-Cookie", cookie) for cookie in COOKIES), ("X-Backend-Header", "kept")]
         if request.url.path == "/":
             return httpx.Response(200, html="<html><head></head><body>app</body></html>", headers=headers)
         return httpx.Response(200, json={"ok": True}, headers=headers)
@@ -120,5 +124,5 @@ async def test_the_frame_gets_none_of_the_backends_origin_wide_headers(answering
     for name in DROPPED:
         assert name.lower() not in response.headers
     assert response.headers["x-backend-header"] == "kept"
-    # Cookie sessions of a fullstack app keep working.
-    assert response.headers["set-cookie"] == "session=1; HttpOnly; Path=/"
+    # Cookie sessions of a fullstack app keep working, each cookie in its own header.
+    assert response.headers.getlist("set-cookie") == COOKIES

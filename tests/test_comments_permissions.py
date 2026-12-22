@@ -124,3 +124,18 @@ def test_writing_comments_with_the_window_proof_reaches_the_route(handoff_held, 
 def test_the_comments_route_takes_no_options():
     resp = _client(principal=None).options(REST_PATH)
     assert resp.status_code == 405
+
+
+@pytest.mark.parametrize("method", ["GET", "PATCH"])
+def test_a_browser_preflight_to_the_comments_route_is_answered_by_cors(handoff_held, method):
+    """The comments route takes no OPTIONS; CORSMiddleware answers a real
+    preflight before routing, so a cross-origin write still reaches the proof."""
+    from cowork.common.settings.app_settings import get_app_settings
+    from cowork.server import create_app
+
+    origin = get_app_settings().allowed_origins[0]
+    resp = TestClient(create_app(), client=("127.0.0.1", 50000)).options(
+        REST_PATH, headers={"Origin": origin, "Access-Control-Request-Method": method}
+    )
+    assert resp.status_code == 200
+    assert resp.headers["access-control-allow-origin"] == origin

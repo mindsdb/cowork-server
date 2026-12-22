@@ -481,6 +481,10 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
         "open the operating system's file manager at a path in the person's projects, over the app"
     ),
     ("/api/v1/publish/", ("DELETE",)): STOP_THE_PERSONS_WORK,
+    ("/api/v1/voice/anton/epoch", ("POST",)): (
+        "answer every pending desktop action of the person's voice call 'stopped', so actions the person "
+        "asked for by voice never run"
+    ),
     ("/api/v1/publish/stats", ("DELETE",)): CHANGE_THE_PERSONS_WORK,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/stats/tracking", ("PUT",)): PUBLISH_IN_THE_PERSONS_NAME,
     ("/api/v1/publish/stats/tracking", ("PUT",)): PUBLISH_IN_THE_PERSONS_NAME,
@@ -590,10 +594,6 @@ ASKS_A_MODEL = (
     "the app actions a voice request maps to), with no agent turn; the app takes any action through its "
     "own routes"
 )
-CHANGES_A_PREFERENCE = (
-    "changes a preference of the person or their organization (the app's look) that approves nothing, "
-    "holds no credential, widens no gate and removes nothing"
-)
 RECORDS_A_PROVIDER_GRANT = (
     "records the files the person picked in a provider's own picker; the provider's grant, not this "
     "record, decides what the connection reaches"
@@ -616,7 +616,10 @@ CALLER_WITHOUT_THE_PROOF = (
 #: it, or is open by design (tests/test_open_by_design_pin.py).
 WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     # Artifacts.
-    ("/api/v1/artifacts/checks/{check_id}", ("POST",)): CHANGES_NOTHING,
+    ("/api/v1/artifacts/checks/{check_id}", ("POST",)): (
+        "hands a waiting turn the verdict of its preview check; the check id appears only in that turn's "
+        "stream, which a caller holding the bearer token alone can't read from a preview frame"
+    ),
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/comments-access", ("POST",)): ORG_TENANCY_ONLY,
     ("/api/v1/artifacts/shared-preview", ("POST",)): ORG_TENANCY_ONLY,
     ("/api/v1/artifacts/drafts/{project_ref}/{artifact_id}/link", ("POST",)): SIGNED_IN_ONLY,
@@ -695,7 +698,10 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
         "switches the active MindsHub workspace, which also takes the person's MindsHub credential "
         "(X-MindsHub-Authorization); with the bearer token alone the route answers 503 or 403"
     ),
-    ("/api/v1/org-branding/appearance", ("PUT",)): CHANGES_A_PREFERENCE,
+    ("/api/v1/org-branding/appearance", ("PUT",)): (
+        "changes the organization's look, which also takes the person's MindsHub sign-in "
+        "(X-MindsHub-Authorization); with the bearer token alone the route answers 403"
+    ),
     ("/api/v1/push/devices", ("POST",)): ORG_TENANCY_ONLY,
     ("/api/v1/push/devices", ("DELETE",)): ORG_TENANCY_ONLY,
     # Live apps: each needs a signed-in person with an email.
@@ -710,11 +716,6 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/voice/consult", ("POST",)): ASKS_A_MODEL,
     ("/api/v1/voice/extract", ("POST",)): ASKS_A_MODEL,
     ("/api/v1/voice/v2/{job}", ("POST",)): ASKS_A_MODEL,
-    ("/api/v1/voice/anton/epoch", ("POST",)): (
-        "only stops: answers Anton's pending desktop requests 'stopped' and moves the epoch forward; it can't "
-        "start an action, read anything or write data, and it must answer a voice stop in milliseconds"
-        "; it answers 404 unless COWORK_VOICE_ANTON_DESKTOP_TOOL is on"
-    ),
     ("/api/v1/decide", ("POST",)): ASKS_A_MODEL,
 }
 
@@ -829,9 +830,10 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     publishing) and the other writes the criterion covers are the rest. Both
     walkers put each new write route in it unless the route says why not.
     161: voice's consult outcome, which writes a lesson into memory (ENG-5748).
-    215: the person's own work, comment writes, stopping work and a published page's tracking and email
-    gate, now that a page in a desktop preview frame may hold the bearer token."""
-    assert len(proof_routes) <= 215, (
+    216: the person's own work, comment writes, stopping work (voice's pending desktop actions included)
+    and a published page's tracking and email gate, now that a page in a desktop preview frame may hold
+    the bearer token."""
+    assert len(proof_routes) <= 216, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )
