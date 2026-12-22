@@ -504,7 +504,13 @@ def prepare_launch(
         config.network_access,
     )
     profile: list[str] = []
-    if uses_permissions_profile(permission, platform):
+    if config.windows_local:
+        from cowork.coding.windows_local import check_controls, profile as windows_profile
+        check_controls(config.permission_mode, config.network_access, (*config.additional_dirs, *config.extra_folders))
+        profile = list(windows_profile(permission != PermissionMode.read_only, workspace))
+        profile.append('windows.sandbox="elevated"')
+        resolved_policy = None
+    elif uses_permissions_profile(permission, platform):
         private_rules, managed_writes = task_private_rules(config, workspace, platform=platform)
         profile = permissions_profile(
             permission, config.additional_dirs, config.network_access, private_rules, managed_writes,
