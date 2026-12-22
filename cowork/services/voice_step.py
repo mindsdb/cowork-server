@@ -2487,13 +2487,36 @@ def model_gate(say: str, ruled: Pick | None, context: dict) -> str:
 
 
 def _on_screen_names(out: Pick, context: dict) -> None:
-    """A name the model gave takes the screen's spelling when it matches a name shown or confirmed."""
+    """A name the model gave takes the screen's spelling when it is that name up to case or spelling (never a longer
+    name that only contains it)."""
+    pool = [n for n in [*_name_pool(context), *(context.get("apps") or [])] if isinstance(n, str)]
     for k in _NAME_PARAMS:
         v = out.params.get(k)
         if isinstance(v, str) and v.strip():
-            name, _ = resolve_name(v, context)
-            if name and name != v and not _off_screen(name, context):
-                out.params[k] = name
+            same = next((n for n in pool if _compact(n) == _compact(v)), "")
+            if same:
+                out.params[k] = same
+
+
+def _filled(macro: str, ruled: dict, args: dict, context: dict) -> dict:
+    """The rules' params, with the model's for what the step needs and the rules left out: a name, or a param the
+    contract requires. An empty value fills nothing, and an optional flag the rules didn't set stays unset. A name
+    the rules heard that isn't on the screen takes the model's when that is a name shown, spelled nearly the same."""
+    spec = (contract()["macros"].get(macro) or contract().get("meta", {}).get(macro) or {}).get("params") or {}
+    out = dict(ruled)
+    for k, v in args.items():
+        if v in (None, "", [], {}) or (isinstance(v, str) and not v.strip()):
+            continue
+        if k in out and out[k] not in (None, "", [], {}):
+            had = out[k]
+            if (k in _NAME_PARAMS and isinstance(had, str) and isinstance(v, str) and _off_screen(had, context)
+                    and not _off_screen(v, context) and _likeness(had, v) >= 0.74 and _compact(had) not in _compact(v)):
+                out[k] = v  # a respelling of what was heard, as the screen shows it
+            continue
+        required = k in spec and not str(spec[k]).split(" (")[0].strip().endswith("?")
+        if k in _NAME_PARAMS or required:
+            out[k] = v
+    return out
 
 
 INSTRUCTIONS = (
@@ -2538,11 +2561,12 @@ async def pick(say: str, context: dict | None = None, *, access: tool_router.Acc
         return out
     name, args = voice_v2._call(result)
     args = args if isinstance(args, dict) else {}
-    if not name or (why == "name" and ruled is not None and name != ruled.macro):
-        # No better step, or only a name was in doubt: the rules' step stands (with the model's params on the same step).
+    if not name or (why in ("name", "spelled", "unseen") and ruled is not None and name != ruled.macro):
+        # No better step, or the rules' step was sure and only its params in doubt: the rules' step stands.
         out = ruled or Pick("ask", {"question": "What should I do, step by step?"}, confidence=GUESS, by="model")
     elif ruled is not None and name == ruled.macro:
-        out = Pick(name, {**ruled.params, **args}, place=dict(ruled.place), confidence=max(ruled.confidence, float(result.p or 0)),
+        out = Pick(name, _filled(name, ruled.params, args, context), place=dict(ruled.place),
+                   confidence=max(ruled.confidence, float(result.p or 0)),
                    by="model", spelled=ruled.spelled or spelled_word(say), rerun=ruled.rerun,
                    alternatives=ruled.alternatives)
     else:

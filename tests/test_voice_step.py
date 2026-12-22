@@ -191,6 +191,39 @@ async def test_the_models_params_fill_the_rules_step_and_names_take_the_screens_
     assert (kept.macro, kept.by, kept.model) == (ruled.macro, "rule", "the-persons-model")
 
 
+def test_a_model_name_takes_the_screens_spelling_only_when_it_is_that_name():
+    screen = {"screen_names": ["Quarterly Report – draft", "Notes"], "apps": ["Finder"]}
+    longer = voice_step.Pick("click", {"label": "report"})
+    voice_step._on_screen_names(longer, screen)
+    assert longer.params["label"] == "report"  # never a longer name that only contains it
+    same = voice_step.Pick("click", {"label": "NOTES"})
+    voice_step._on_screen_names(same, screen)
+    assert same.params["label"] == "Notes"
+
+
+def test_the_model_fills_only_what_the_rules_left_out():
+    screen = {"screen_names": ["Projects", "Archive"]}
+    got = voice_step._filled("click", {"label": "Archive"}, {"label": "", "there": True, "button": "left"}, screen)
+    assert got == {"label": "Archive"}  # an empty value and optional flags the rules didn't set change nothing
+    assert voice_step._filled("search", {}, {"text": "lamps"}, screen) == {"text": "lamps"}  # a required param
+    assert voice_step._filled("type_text", {"text": "hi", "field": "Subject"}, {"text": "hi", "field": None}, screen) == {
+        "text": "hi", "field": "Subject"}
+    assert voice_step._filled("click", {"label": "Projetcs"}, {"label": "Projects"}, screen) == {"label": "Projects"}
+    assert voice_step._filled("click", {"label": "arch"}, {"label": "Archive"}, screen) == {"label": "arch"}
+
+
+async def test_the_rules_step_stands_when_the_gate_doubted_only_its_params(monkeypatch):
+    async def route(**kwargs):
+        return tool_router.RouterResult(tool_calls=[{"id": "r", "type": "function", "function": {
+            "name": "correct", "arguments": json.dumps({"wrong_target": False})}}], model="m", ms=1, fast_path=False,
+            chosen="correct", p=0.9)
+
+    monkeypatch.setattr(tool_router, "route", route)
+    access = tool_router.Access(target=object(), model="the-persons-model")
+    got = await voice_step.pick("search for Q U I L T", {"front_app": "Finder"}, access=access)
+    assert (got.macro, got.params, got.asked, got.by) == ("search", {"text": "QUILT"}, "spelled", "rule")
+
+
 def test_the_batch_cli_reads_requests_and_writes_replies(monkeypatch, capsys):
     lines = [{"id": "c1", "say": "open Slack", "context": {"front_app": "Finder"}},
              {"id": "c2", "say": "no, M I N U R A", "context": {"memory": {"last_macro": {"macro": "search", "params": {
