@@ -1,6 +1,8 @@
-"""Cowork's chat list and search keep Factory conversations on their own Agents rows."""
+"""Cowork's chat list and search keep Factory conversations on their own Agents rows, and an agent's chat names its
+start line."""
 
-from uuid import UUID
+from datetime import UTC, datetime
+from uuid import UUID, uuid4
 
 import pytest
 from sqlmodel import SQLModel
@@ -9,7 +11,7 @@ from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.db.units import unit_session
 from cowork.factory import anton_events
-from cowork.factory.models import FactorySessionRecordRow
+from cowork.factory.models import AskRow, FactorySessionRecordRow
 from cowork.factory.records_delete import delete_session_records
 from cowork.factory.session_end import end_session
 from cowork.factory.write_path import write_transaction
@@ -100,3 +102,76 @@ def test_launcher_event_without_a_session_record_keeps_the_ordinary_chat(
         chat = service.create_conversation(topic="Ordinary", project_id=UUID(factory_work_item_project),
                                            conversation_id=UUID(agent), harness="anton")
         assert [row.id for row in service.list_conversations(all_projects=True)] == [chat.id]
+
+
+HEAD = "Plan on work item 3f9a1c2e (feature). Read it with work_item_get for 3f9a1c2e-7b4d-4c1a-9e2f-5a6b7c8d9e0f."
+FRAME = "You are Plan.\n\nNever print a secret."
+
+
+@pytest.fixture
+def anton_chat(factory_home, factory_work_item_project, monkeypatch):
+    """Opens an Anton agent's empty chat, whose go approved the start line it is called with."""
+    monkeypatch.setattr(db_session.settings.database, "uri", factory_home.db_uri)
+    monkeypatch.setattr(anton_events, "registered_anton_store", lambda: factory_home.db_uri)
+    SQLModel.metadata.create_all(db_session.get_engine(factory_home.db_uri))
+
+    def open_chat(start_line: str) -> UUID:
+        agent = launch_anton(store=factory_home, project=factory_work_item_project)
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            db.add(AskRow(
+                ask_id=str(uuid4()), user_id="owner", project_id=factory_work_item_project, source="cowork",
+                kind="next_agent", summary="Start Plan", questions=[], parts=[], secret=False, rules=[],
+                messages_unchecked=False, changes=[], files=[], answerable_in=["inbox"], state="answered",
+                opened_at=datetime.now(UTC), launch_session_id=agent, go_start_line=start_line,
+            ))
+        with unit_session(scope=LOCAL_SCOPE) as db:
+            ConversationService(db).create_conversation(topic="Plan", project_id=UUID(factory_work_item_project),
+                                                       conversation_id=UUID(agent), harness="anton")
+        return UUID(agent)
+
+    return open_chat
+
+
+def _start_lines(items: list[dict]) -> list[str | None]:
+    return [item.get("start_line") for item in items]
+
+
+@pytest.mark.parametrize("line", [HEAD, HEAD + "\nKeep the old API.\n\nAnd its tests."], ids=["no-note", "note"])
+def test_an_agents_first_question_names_its_start_line_and_no_later_message_does(anton_chat, line):
+    chat = anton_chat(line)
+    question = f"{FRAME}\n\n{line}\n\nAdditional repository worktrees:\n/work/api"
+    with unit_session(scope=LOCAL_SCOPE) as db:
+        service = ConversationService(db)
+        service.save_user_message(chat, question)
+        service.save_user_message(chat, "Which file holds the test?")
+        # The person's own message stays theirs, even one that quotes the line.
+        service.save_user_message(chat, line)
+        items = service.get_messages(chat)
+        assert _start_lines(items) == [line, None, None]
+        assert items[0]["content"] == question
+        # Only the page that holds the first question names the line, never the first message of a later page.
+        newest = service.get_messages_page(chat, limit=2)
+        assert _start_lines(newest.items) == [None, None]
+        assert _start_lines(service.get_messages_page(chat, limit=2, before=newest.next_before).items) == [line]
+
+
+def test_a_first_question_without_the_line_names_none(anton_chat):
+    """As when the opening turn was deleted, so the person's message comes first."""
+    chat = anton_chat(HEAD)
+    with unit_session(scope=LOCAL_SCOPE) as db:
+        service = ConversationService(db)
+        service.save_user_message(chat, "Which file holds the test?")
+        assert _start_lines(service.get_messages(chat)) == [None]
+
+
+def test_an_ordinary_chat_and_another_store_name_no_start_line(anton_chat, factory_work_item_project, monkeypatch):
+    chat = anton_chat(HEAD)
+    with unit_session(scope=LOCAL_SCOPE) as db:
+        service = ConversationService(db)
+        ordinary = service.create_conversation(topic="Ordinary", project_id=UUID(factory_work_item_project)).id
+        for conversation in (chat, ordinary):
+            service.save_user_message(conversation, HEAD)
+        assert _start_lines(service.get_messages(ordinary)) == [None]
+        for registered in (None, "sqlite:///another-factory.db"):
+            monkeypatch.setattr(anton_events, "registered_anton_store", lambda: registered)
+            assert _start_lines(service.get_messages(chat)) == [None]
