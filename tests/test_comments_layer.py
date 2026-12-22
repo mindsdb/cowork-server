@@ -321,6 +321,19 @@ def test_v2_layer_reports_picks_and_pin_clicks_instead_of_writing():
     assert "__LAYER_VERSION__" not in LAYER_JS_V1
 
 
+def test_v2_draft_pin_moves_and_hides_with_the_other_pins():
+    # Inside the pins' container it hides with them, and the page observer
+    # skips the style writes that move it; in the body they would loop.
+    for token in (
+        "mk.appendChild(draftGhost);",
+        "draftTarget.isConnected ? draftTarget.getBoundingClientRect() : null",
+        "draftGhost.style.display = shown ? '' : 'none';",
+        "if (t === mk || (t.closest && t.closest('#act-mk,",
+    ):
+        assert token in LAYER_JS_V2, token
+    assert "document.body.appendChild(draftGhost)" not in LAYER_JS_V2
+
+
 def test_inject_layer_picks_the_version():
     html = "<html><body><p>x</p></body></html>"
     assert "var V2 = 1 === 2;" in inject_layer(html)

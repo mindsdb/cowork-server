@@ -227,7 +227,7 @@ _LAYER_CSS = (
     "@keyframes act-rot{to{transform:rotate(360deg)}}"
     # While a thread is open, its pin stays vivid (and a touch larger); every
     # other pin greys out so the active conversation is unmistakable.
-    "#act-mk.act-focus .act-marker:not(.act-active) .act-pin{background:#B4B4B6;"
+    "#act-mk.act-focus .act-marker:not(.act-active):not(.act-draft) .act-pin{background:#B4B4B6;"
     "color:rgba(255,255,255,0.75);"
     "box-shadow:inset 0 0 0 1px rgba(0,0,0,0.12),0 1px 4px rgba(0,0,0,0.1);}"
     "#act-mk.act-focus .act-marker.act-active .act-pin{transform:scale(1.07);}"
@@ -374,7 +374,7 @@ _LAYER_TEMPLATE = r"""
   // Version 2 reports picks and pin clicks to the app, which writes from its
   // own panel; version 1 keeps the in-page popover for older apps.
   var V2 = __LAYER_VERSION__ === 2;
-  var draftGhost = null;
+  var draftGhost = null, draftTarget = null;
   var ICONS = __ICONS__;
   var mode = false, comments = [], hoverEl = null, pop = null, menu = null;
   var meViewer = null;  // parent-echoed {user_id,email}; gates edit/delete UI
@@ -663,6 +663,10 @@ _LAYER_TEMPLATE = r"""
     positionMarkers();
     reportAnchors();
   }
+  // A pin's tail (bottom-left corner) sits at the element's top-right corner.
+  function pinPoint(r){
+    return {x: r.right + window.scrollX, y: Math.max(0, r.top + window.scrollY - 28)};
+  }
   // Measure phase then write phase — avoids interleaved layout thrash.
   function positionMarkers(){
     var ids = Object.keys(markerEls);
@@ -670,6 +674,7 @@ _LAYER_TEMPLATE = r"""
       var t = markerEls[id].target;
       return t && t.isConnected ? t.getBoundingClientRect() : null;
     });
+    var draftRect = draftGhost && draftTarget.isConnected ? draftTarget.getBoundingClientRect() : null;
     // Clamp into the document box so pins never widen/lengthen the page
     // (a pin past the content edge would otherwise create scrollbars).
     var docW = document.documentElement.scrollWidth;
@@ -682,9 +687,7 @@ _LAYER_TEMPLATE = r"""
       // anchor becomes visible again.
       if (!r || (!r.width && !r.height)) { m.el.style.display = 'none'; return; }
       m.el.style.display = '';
-      // Tail (bottom-left corner) sits at the element's top-right corner.
-      var x = r.right + window.scrollX;
-      var y = Math.max(0, r.top + window.scrollY - 28);
+      var at = pinPoint(r), x = at.x, y = at.y;
       var key = Math.round(x) + '_' + Math.round(y);
       var n = stacked[key] || 0;
       stacked[key] = n + 1;
@@ -693,6 +696,14 @@ _LAYER_TEMPLATE = r"""
       x = Math.min(x + n * 5, docW - 32);
       m.el.style.transform = 'translate(' + x + 'px,' + (y + n * 5) + 'px)';
     });
+    if (draftGhost) {
+      var shown = !!draftRect && (draftRect.width > 0 || draftRect.height > 0);
+      draftGhost.style.display = shown ? '' : 'none';
+      if (shown) {
+        var dp = pinPoint(draftRect);
+        draftGhost.style.transform = 'translate(' + Math.min(dp.x, docW - 32) + 'px,' + dp.y + 'px)';
+      }
+    }
     if (!mk.classList.contains('act-ready')) {
       requestAnimationFrame(function(){ mk.classList.add('act-ready'); });
     }
@@ -1187,24 +1198,22 @@ _LAYER_TEMPLATE = r"""
     return text ? tag + ' "' + text + '"' : tag;
   }
   // Drawn only when the app accepted the pick, so the ghost and the panel's
-  // anchor never disagree.
+  // anchor never disagree. It lives with the pins, so it moves and hides with
+  // them, and the page observer ignores its style writes.
   function setDraft(selector){
-    if (draftGhost) { draftGhost.remove(); draftGhost = null; }
+    if (draftGhost) { draftGhost.remove(); draftGhost = draftTarget = null; }
     if (!selector) return;
     var el = null;
     try { el = document.querySelector(selector); } catch (e) {}
-    if (!el || !isShown(el)) return;
-    var r = rectOf(el);
-    var docW = document.documentElement.scrollWidth;
+    if (!el) return;
+    draftTarget = el;
     draftGhost = document.createElement('div');
-    draftGhost.className = 'act-marker act-new';
+    draftGhost.className = 'act-marker act-new act-draft';
     draftGhost.style.pointerEvents = 'none';
-    draftGhost.style.zIndex = '2147483641';
+    draftGhost.style.zIndex = '3';
     draftGhost.innerHTML = '<div class="act-pin"></div>';
-    draftGhost.style.transform = 'translate('
-      + Math.min(r.right + window.scrollX, docW - 32) + 'px,'
-      + Math.max(0, r.top + window.scrollY - 28) + 'px)';
-    document.body.appendChild(draftGhost);
+    mk.appendChild(draftGhost);
+    positionMarkers();
   }
 
   // ── Comment mode (hover highlight + place) ───────────────────────────────
