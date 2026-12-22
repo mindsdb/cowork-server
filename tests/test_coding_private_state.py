@@ -151,6 +151,9 @@ def test_codex_refuses_private_reads_and_keeps_the_workspace_working(
     sibling.mkdir(parents=True)
     other_repo = repo.with_name("other-repository")
     other_repo.mkdir()
+    # A cache differing only at the final digit must not expose Git metadata.
+    similar_repo = repo.with_name(repo.name[:-1] + "5")
+    (similar_repo / ".git").mkdir(parents=True)
     (relocated / "vault").mkdir(parents=True)
     run_secrets.mkdir(parents=True)
     denied = [
@@ -158,7 +161,7 @@ def test_codex_refuses_private_reads_and_keeps_the_workspace_working(
         run_secrets / "current.json", run_secrets / "another-run.json",
         home / ".master_key", home / "cowork.db", home / "coding/codex-home/config.toml",
         relocated / "key", relocated / "database-wal", relocated / "vault/secret", relocated / "pending",
-        sibling / "a.txt", other_repo / "data", repo / "checkout-data", home / "oauth_state.json", home / "new-state",
+        similar_repo / ".git/config", sibling / "a.txt", other_repo / "data", repo / "checkout-data", home / "oauth_state.json", home / "new-state",
     ]
     for path in denied:
         path.write_text("private")
