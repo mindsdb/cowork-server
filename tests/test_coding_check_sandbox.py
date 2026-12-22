@@ -1025,6 +1025,28 @@ def test_a_recorded_commit_is_reported_even_when_status_cannot_be_read(
     assert git(repo, "log", "-1", "--format=%s") == "Change"
 
 
+@pytest.mark.parametrize(("platform", "folder_writable"), [("darwin", False), ("win32", True), ("linux", True)])
+def test_the_stash_is_granted_through_its_folder_where_missing_files_cannot_be_granted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, folder_writable: bool,
+) -> None:
+    from cowork.coding import check_sandbox
+
+    repo = repository(tmp_path / "repo")
+    common = (repo / ".git").resolve()
+    monkeypatch.setattr(check_sandbox, "_GRANTS_MISSING_FILES", platform == "darwin")
+    monkeypatch.setattr(check_sandbox, "_GRANTS_FOLDERS_FOR_NEW_FILES", platform == "linux")
+
+    grants = check_sandbox.GitDirectories(common=common, private=common).grants()
+
+    if folder_writable:
+        assert grants[common / "refs"] == "write"
+        assert grants[common / "refs" / "heads"] == "read"
+        assert common / "refs" / "stash.lock" not in grants
+    else:
+        assert grants[common / "refs"] == "read"
+        assert grants[common / "refs" / "stash.lock"] == "write"
+
+
 def test_redirected_filter_storage_is_never_granted(tmp_path: Path) -> None:
     repo = repository(tmp_path / "repo")
     outside = tmp_path / "outside"

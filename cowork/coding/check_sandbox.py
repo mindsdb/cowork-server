@@ -126,6 +126,9 @@ def check_environment(
 _GIT_CONTROL_FILES = ("config", "config.worktree", "commondir", "gitdir", "hooks", "modules")
 _STASH_ENTRIES = ("stash", "stash.lock")
 _GRANTS_FOLDERS_FOR_NEW_FILES = sys.platform.startswith("linux")
+# Windows sets access on paths that exist, so a grant on a missing file
+# does nothing there either.
+_GRANTS_MISSING_FILES = sys.platform == "darwin"
 
 
 def _has_credentials(url: str) -> bool:
@@ -177,12 +180,12 @@ class GitDirectories:
         })
         # Stash-backed formatters such as lint-staged keep their backup in
         # refs/stash. Git writes a ref by renaming a lock file into place.
-        # macOS and Windows can grant exactly those files. The Linux sandbox
-        # cannot grant a file that does not exist yet, so there the refs
-        # folder itself is writable while everything already in it, such as
-        # branches, tags and notes, stays read-only.
+        # macOS can grant exactly those files. Linux and Windows cannot grant
+        # a file that does not exist yet, so there the refs folder itself is
+        # writable while everything already in it, such as branches, tags and
+        # notes, stays read-only.
         for refs in self._ref_folders():
-            if _GRANTS_FOLDERS_FOR_NEW_FILES:
+            if not _GRANTS_MISSING_FILES:
                 grants[refs] = "write"
                 grants.update({entry: "read" for entry in refs.iterdir() if entry.name not in _STASH_ENTRIES})
             else:
