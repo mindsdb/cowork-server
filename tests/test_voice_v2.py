@@ -2032,3 +2032,79 @@ async def test_the_widget_rule_is_in_desktop_v2_rounds_only(monkeypatch):
     await vo.run_round("b", msgs, "", capabilities=caps)
     await vo.run_round("b", msgs, "", capabilities=caps, tiers=True)
     assert "The widget's back on screen." not in seen[0] and "The widget's back on screen." in seen[1]
+
+
+# ── the owner's 03:33 call (made-up names): the arrival target, joined words, a multi-step goal never a command ──
+
+B3_SAY = ("Also while you work on this, can you go to Slack? And there's a channel there call daily stats or something "
+          "like that. And there is a message, the last message there, is about the performance that we had over the "
+          "last week. Can you tell me the highlights")
+OWN_FRONT = {"stage": {"app": "Cowork", "window": "Cowork", "table_id": "t1", "elements": [
+    {"n": 29, "role": "checkbox", "label": "Auto approve"}]}, "windows": [{"id": 2, "app": "Slack", "title": "Acme - Slack"}]}
+
+
+@pytest.mark.parametrize("case", json.loads(PLACE_FIXTURES.read_text())["arrived"], ids=lambda c: c["window"][:20] + c["spoken"])
+def test_arrival_matches_the_shared_fixtures(case):
+    assert voice_v2.arrived_at({"stage": {"window": case["window"], "elements": []}}, case["label"], case["spoken"]) is case["want"]
+
+
+def test_the_arrival_target_is_the_channel_never_the_app():
+    goal = "Open the Slack channel called Acme Hub daily stats. Acme Hub daily stats"
+    assert voice_v2.goal_target(goal) == "the acme hub daily stats channel"
+    assert voice_v2.place_named("Open the Slack channel called Acme Hub daily stats") == "acme hub daily stats"
+    assert voice_v2.place_named("open the Slack channel") == ""
+
+
+async def test_the_owners_0334_channel_counts_as_arrived(monkeypatch, no_model):
+    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
+    goal = "Open the Slack channel called Acme Hub daily stats. Acme Hub daily stats"
+    rows = [{"n": 3, "role": "row", "label": "acmehub_daily_stats"}, {"n": 4, "role": "row", "label": "acmehub_payments"}]
+    given = {"stage": {"app": "Slack", "window": "acmehub_daily_stats (Channel) - Acme - Slack", "table_id": "t", "elements": rows},
+             "attempts": [{"action": {"kind": "key.shortcut", "args": {"name": "quick_switcher"}}, "status": "done"},
+                          {"action": {"kind": "read.window"}, "status": "done", "text": "acmehub_daily_stats"}]}
+    d = await voice_v2.plan(ACCESS, goal, given, bearer="b")
+    assert not (d.first and d.first["kind"] == "escalate"), d.actions
+
+
+async def test_a_multi_step_information_goal_is_never_a_command(jev):
+    jev.answers = {"intent____tool": _choice("command"), "action____tool": _choice("toggle"),
+                   "action__toggle__target": _choice("e29")}
+    d = await voice_v2.decide_turn(ACCESS, B3_SAY, OWN_FRONT)
+    assert d.route == "goal" and not d.actions and d.tier == "act"
+    assert voice_v2.not_one_step(B3_SAY, OWN_FRONT) == "information"
+    assert voice_v2.without_lead_filler(B3_SAY).startswith("can you go to Slack")
+    assert voice_v2.offline_turn(B3_SAY, OWN_FRONT).route != "command"
+    assert voice_v2.chat_place(B3_SAY, OWN_FRONT) == ("Slack", "daily stats")
+
+
+async def test_a_command_never_targets_coworks_own_window_for_another_app(jev):
+    jev.answers = {"intent____tool": _choice("command"), "action____tool": _choice("toggle"),
+                   "action__toggle__target": _choice("e29")}
+    d = await voice_v2.decide_turn(ACCESS, "turn on the huddle in Slack", OWN_FRONT)
+    assert d.route == "goal" and not d.actions
+    assert voice_v2.own_window_for_another_app("turn on the huddle in Slack", OWN_FRONT)
+    assert not voice_v2.own_window_for_another_app("turn on auto approve", OWN_FRONT)
+    # A fixed phrase stays one step.
+    assert voice_v2.offline_turn("scroll down", FORM).route == "command"
+
+
+async def test_the_split_question_rides_in_the_turns_one_call_when_the_rules_are_unsure(jev):
+    say = "go to the acme weekly channel in Slack and the totals there would make a nice chart for me"
+    assert voice_v2.tier_parts(say, {}) == [] and voice_v2.unsure_split(say, {})
+    jev.answers = {"intent____tool": _choice("goal"), "split____tool": _choice("screen_then_build")}
+    d = await voice_v2.decide_turn(ACCESS, say, FORM)
+    assert len(jev.calls) == 1 and "split" in {q.split("__")[0] for q in jev.calls[0]}
+    assert [p["tier"] for p in d.parts] == ["act", "agent"]
+    jev.answers = {"intent____tool": _choice("goal"), "split____tool": _choice("one_request")}
+    assert not (await voice_v2.decide_turn(ACCESS, say, FORM)).parts
+
+
+def test_the_0333_parsers_are_linear():
+    started = time.perf_counter()
+    for text in ["also " * 2000, "go to " * 1000 + "tell me", "channel there call " * 500, "with a chart of " * 500]:
+        voice_v2.without_lead_filler(text)
+        voice_v2.not_one_step(text, {"stage": {"app": "Cowork"}})
+        voice_v2.unsure_split(text, {})
+        voice_v2.place_named(text)
+        voice_v2.needs_text(text)
+    assert time.perf_counter() - started < 0.2

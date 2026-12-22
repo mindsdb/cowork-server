@@ -2067,6 +2067,13 @@ async def decide_turn(access: tool_router.Access, say: str, given: dict, *, task
             state.update(intent_state)
         elif "group" not in asks:
             state.update(_group_ask(say, groups)[2])
+    unsure = unsure_split(say, given) if route_now not in ("stop", "small_talk", "amend", "teach") else None
+    if unsure:
+        # The rules aren't sure it's two parts: the same decisions call says (no extra call).
+        asks["split"] = tool_router.Ask([_tool(n, a) for n, a in SPLITS.items()],
+                                        instructions="Is this one request, or a part on the screen and then something "
+                                                     "to build from it?", none="Can't tell.", threshold=0.0)
+        state.setdefault("words", say)
     if route_now != "command" and not tier_rule(say, given, route_now or "goal") and route_now not in (
             "stop", "small_talk", "amend", "teach"):
         # Who handles it, in the same decisions call (draft.12), when the words don't settle it.
@@ -2095,6 +2102,9 @@ async def decide_turn(access: tool_router.Access, say: str, given: dict, *, task
     if "intent" in got:
         _intent_read(got["intent"], say, task, out)
         out.by = out.by if out.by == "fallback" else "model"
+        if out.route == "command" and acted is None and (why := not_one_step(say, given)):
+            # One quick step can't do it: a goal (the plan reads, goes there, answers), never one control's press.
+            out.route, out.error = "goal", out.error or f"not_one_step:{why}"
     else:
         out.route = route_now or "goal"
     if groups is not None:
@@ -2105,6 +2115,9 @@ async def decide_turn(access: tool_router.Access, say: str, given: dict, *, task
         # says whether it's one command or a goal.
         out.route = _GROUP_ROUTE.get(fixed_group["decision"]) or ("command" if out.route == "command" else "goal")
         out.group = fixed_group
+    if out.route == "command" and own_window_for_another_app(say, given):
+        # The front window is Cowork's own and the words name another app: no control here is the request's.
+        out.route = "goal"
     if out.route == "command":
         if acted is not None:
             out.actions, out.p = acted.actions, out.p if "intent" in got else 1.0
@@ -2118,11 +2131,16 @@ async def decide_turn(access: tool_router.Access, say: str, given: dict, *, task
     if writing is not None:
         writing.cancel()
     out.tier = tier_of(say, given, out.route, _call(got["tier"])[0] if "tier" in got else "")
-    if out.route in ("goal", "question", "command") and (parts := tier_parts(say, given)):
+    if unsure and "split" in got and _call(got["split"])[0] == "screen_then_build" and out.route in ("goal", "question", "command"):
+        first, rest = unsure
+        parts = [{"goal": first, "tier": first_part_tier(first, given)},
+                 {"goal": rest, "tier": "agent", "after": 0, "input": "result"}]
+        out.parts, out.tier, out.route = parts, parts[0]["tier"], "goal"
+    elif out.route in ("goal", "question", "command") and (parts := tier_parts(say, given)):
         # The computer part first, then Anton's on its result: one request group with a dependency.
         out.parts, out.tier, out.route = parts, parts[0]["tier"], "goal"
-        if out.group.get("decision") in ("new", "independent"):
-            out.group = {**out.group, "split": parts}
+    if out.parts and out.group.get("decision") in ("new", "independent"):
+        out.group = {**out.group, "split": out.parts}
     one_step = (raw.get("one_step") or {}).get("noul")
     several = isinstance(one_step, (int, float)) and not isinstance(one_step, bool) and one_step < 0.5
     out.ms = int((time.monotonic() - started) * 1000)
@@ -2145,7 +2163,9 @@ TIERS = {
              "or artifact, or long or background work.",
 }
 #: Making something to look at or keep: always the agent (a widget, a chart, "plot it").
-_BUILDS = re.compile(r"(?i)\b(?:make|create|build|generate|draw|design|put together|set up|turn (?:this|it|that) into)\b"
+_BUILDS = re.compile(r"(?i)\b(?:give me|i want|i need|i'd like|i would like) (?:a |an |some |the )?(?:nice |simple |quick )?"
+                     r"(?:widgets?|charts?|graphs?|plots?|dashboards?|infographics?|visuali[sz]ations?|diagrams?)\b"
+                     r"|\b(?:make|create|build|generate|draw|design|put together|set up|turn (?:this|it|that) into)\b"
                      r"[\w ,'-]{0,40}?\b(?:widgets?|charts?|graphs?|plots?|dashboards?|artifacts?|apps?|spreadsheets?|"
                      r"documents?|docs?|reports?|slides?|decks?|tables?|visuali[sz]ations?|diagrams?)\b"
                      r"|\b(?:plot|chart|graph|visuali[sz]e|tabulate)\b (?:it|this|that|them|these|those|the\b)"
@@ -2225,9 +2245,13 @@ _TOLD_PLACE = re.compile(r"(?i)\b(?:the|that|this|same) (?:same )?(?:channel|cha
                          r"(?: that)? (?:i|we) (?:told you|mentioned|said|named|talked about|asked about|gave you)\b"
                          r"|\bthe same (?:channel|chat|dm|conversation|room)\b|\bthat (?:channel|chat|dm|conversation)\b")
 #: A build part after the computer part: "…, and build me a widget …", "… then plot it".
-_THEN_BUILD = re.compile(r"(?i)(?:,? and then|,? and|,? then|,? also|,? plus|[.,;]) (?:(?:please|can you|could you|also|then|"
-                         r"just|so|now) ){0,4}(?=(?:build|make|create|generate|give me|draw|design|put together|plot|chart|"
-                         r"graph|visuali[sz]e|turn (?:it|this|that) into)\b)")
+_THEN_BUILD = re.compile(r"(?i)(?:,? and then|,? and|,? then|,? also|,? plus|,? after that|[.,;!?]) (?:(?:please|can you|could you|"
+                         r"also|then|just|so|now|i want you to|i'd like you to|i need you to) ){0,4}"
+                         r"(?=(?:build|make|create|generate|give me|draw|design|put together|plot|chart|graph|visuali[sz]e|"
+                         r"turn (?:it|this|that) into|i want|i'd like|i need|i would like)\b)"
+                         # "… and summarize it with a chart of the totals": the build part starts at "a chart".
+                         r"|,? (?:with|as|into) (?=(?:a|an|some) (?:chart|graph|plot|widget|dashboard|infographic|table|"
+                         r"spreadsheet|visuali[sz]ation)s?\b)")
 #: Words that put a request on this computer: a place in an app, a window, the screen.
 _LOCAL_PLACE = re.compile(r"(?i)\b(?:channel|dm|direct message|window|tab|folder|desktop|sidebar|on (?:my |the )?screen|"
                           r"in front of me|this computer|my computer)\b")
@@ -2235,13 +2259,20 @@ _LOCAL_PLACE = re.compile(r"(?i)\b(?:channel|dm|direct message|window|tab|folder
 
 #: Wants the screen's text: what it says, the messages, a summary, the information.
 _NEEDS_TEXT = re.compile(r"(?i)\b(?:read|says?|said|messages?|summar(?:y|ize|ise)|information|info|updates?|details|"
-                         r"what(?:'s| is| was) (?:new|in|on|there)|tell me (?:what|everything|about)|text|numbers|stats|"
-                         r"report|latest|unread|thread|conversation|email|article|page)\b")
+                         r"what(?:'s| is| was) new|tell me (?:what|everything|about)|text|numbers|stats|figures|"
+                         r"report|latest|unread|thread|conversation|highlights|wording|written)\b")
+#: A glance at the picture: colours, images, what's showing, where something is.
+_GLANCE = re.compile(r"(?i)\b(?:colou?rs?|images?|pictures?|photos?|icons?|logos?|look(?:s)? like|shape|layout|"
+                     r"is there an?|are there any|where(?:'s| is)|what(?:'s| is) (?:on|showing on) (?:my |the )?screen|"
+                     r"what do you see|can you see|visible|showing)\b")
 
 
 def needs_text(text: str) -> bool:
-    """Whether a screen question wants text read (think with a read), not only a look at the picture."""
-    return bool(_NEEDS_TEXT.search(" ".join(str(text or "")[:MAX_SAY * 2].split())))
+    """Whether a screen question wants text read (think with a read), not only a glance at the picture (a colour, an
+    image, what's on the screen, where something is)."""
+    words = " ".join(str(text or "")[:MAX_SAY * 2].split())
+    return bool(_NEEDS_TEXT.search(words)) and not (_GLANCE.search(words) and not re.search(
+        r"(?i)\b(?:read|summar(?:y|ize|ise)|says?|messages?|highlights)\b", words))
 
 
 def told_place(items: list[dict] | None, given: dict) -> str:
@@ -2252,11 +2283,19 @@ def told_place(items: list[dict] | None, given: dict) -> str:
         text = " ".join(str(it.get("text") or "").split())[:MAX_GOAL_CHARS]
         if not text:
             continue
-        name = chat_place(text, {**given, "stage": {**(given.get("stage") or {}), "app": "Slack"}})[1] \
-            if not chat_app(text, given) else chat_place(text, given)[1]
-        if name:
+        # Only a place of that kind (a channel, a chat, a DM, "#x"), never an app's name heard in passing ("take notes",
+        # "check my mail"): a place named in the call outranks those.
+        name = place_named(text) or next((m.group(1).replace("-", " ").replace("_", " ")
+                                          for m in _HASH_PLACE.finditer(text)), "")
+        if not name and any(_THAT_PLACE.match(x.strip(" ,")) for x in re.split(r"[.?!]", text)):
+            # "Daily stats. Acme Daily Stats. Go to that channel": the sentences before name it.
+            name = chat_place(text, {"stage": {"app": "Slack"}})[1]
+        if name and not set(name.casefold().split()) & _APP_WORDS:
             return name
     return ""
+
+
+_HASH_PLACE = re.compile(r"#([a-z0-9][\w-]{0,40})", re.I)
 
 
 def names_local(text: str, given: dict, apps: list[str] | None = None) -> bool:
@@ -2278,14 +2317,111 @@ def tier_parts(say: str, given: dict, apps: list[str] | None = None) -> list[dic
     words = " ".join(str(say or "")[:MAX_SAY * 2].split())
     for m in _THEN_BUILD.finditer(words):
         first, rest = words[:m.start()].strip(" ,.;"), words[m.end():].strip(" ,.;")
+        if m.group(0).lstrip(", ").startswith(("with", "as", "into")):
+            rest = "make " + rest  # "with a chart of X": make a chart of X
         if not first or not rest or not _BUILDS.search(rest) or _BUILDS.search(first):
             continue
         if not names_local(first, given, apps):
             continue
-        tier = tier_rule(first, given, "goal")
-        return [{"goal": first, "tier": tier if tier in ("act", "think") else "act"},
+        return [{"goal": first, "tier": first_part_tier(first, given)},
                 {"goal": rest, "tier": "agent", "after": 0, "input": "result"}]
     return []
+
+
+#: The two answers to the split question (in the turn's one decisions call) when the rules aren't sure.
+SPLITS = {
+    "one_request": "One request: everything is done the same way (all on the screen, or all by the agent).",
+    "screen_then_build": "Two parts: first get or read something on this computer's screen, then build something from "
+                         "it (a widget, chart, plot, dashboard, table, document).",
+}
+
+
+def unsure_split(say: str, given: dict, apps: list[str] | None = None) -> tuple[str, str] | None:
+    """Where a compound might split when the joiners don't say (the build words' clause), or None: the words name
+    something on this computer before a build word, and tier_parts found no joiner."""
+    words = " ".join(str(say or "")[:MAX_SAY * 2].split())
+    m = _BUILDS.search(words)
+    if not m or m.start() < 8 or tier_parts(words, given, apps):
+        return None
+    head = words[:m.start()]
+    cut = max(head.rfind(", "), head.rfind(" and "), head.rfind(". "), head.rfind(" then "))
+    first, rest = (words[:cut], words[cut:]) if cut > 0 else (head, words[m.start():])
+    first, rest = first.strip(" ,.;"), re.sub(r"(?i)^[ ,.;]*(?:and|then|and then)?\s*", "", rest).strip(" ,.;")
+    if not first or not rest or not names_local(first, given, apps) or _BUILDS.search(first):
+        return None
+    return first, rest
+
+
+#: Going somewhere first: the computer acts before anything is read.
+_GOES = re.compile(r"(?i)\b(?:go to|go into|open|switch to|jump to|navigate to|head to|take me to|bring up|pull up|find|"
+                   r"search (?:for|in)|look (?:up|for))\b")
+#: Asking to be told what's there: a summary, what it says, the highlights.
+_TELL_PART = re.compile(r"(?i)\b(?:summar(?:y|ize|ise)|tell me|what(?:'s| does| did| is)\b.{0,40}\bsays?|what it says|"
+                        r"highlights|the gist|read (?:me|it|this|that|out)|explain|go over|look (?:at|over|through))\b")
+
+
+def first_part_tier(first: str, given: dict) -> str:
+    """A compound's computer part: think when it only asks to be told what's on screen (summarize, tell me, what does
+    it say), act when it goes somewhere first (the plan reads there)."""
+    words = without_lead_filler(first)
+    if _GOES.search(words):
+        return "act"
+    if _TELL_PART.search(words):
+        return "think"
+    tier = tier_rule(words, given, "goal")
+    return tier if tier in ("act", "think") else "act"
+
+
+#: "Also while you work on this, …", "by the way, …", "one more thing, …": a lead that names no step.
+_LEAD_FILLER = re.compile(r"(?i)^(?:(?:also|and|oh|ok|okay|so|hey|by the way|one more thing|another thing|meanwhile|"
+                          r"in the meantime|while (?:you(?:'re| are)? (?:work(?:ing)? on|doing|at) (?:this|that|it)|"
+                          r"you work on (?:this|that|it)|that runs|that's running))[ ,.;-]+){1,4}")
+#: Two asks in a row: "go to X … tell me Y", "open X and read Y", a question after a step in another sentence.
+_GO_THEN_ASK = re.compile(r"(?i)\b(?:go to|open|switch to|jump to|navigate to|head to|find)\b.{1,300}?"
+                          r"\b(?:tell me|read|summari[sz]e|what(?:'s| is| does| did)|give me|show me|highlights|catch me up)\b")
+
+
+def without_lead_filler(say: str) -> str:
+    """The words without a lead that names no step ("Also while you work on this, can you go to Slack" -> "can you go
+    to Slack")."""
+    words = " ".join(str(say or "")[:MAX_SAY * 2].split())
+    return _LEAD_FILLER.sub("", words, count=1) or words
+
+
+def _front_app(given: dict) -> str:
+    return str((given.get("stage") or {}).get("app") or "")
+
+
+def _is_own_app(app: str) -> bool:
+    name = app.casefold()
+    return "cowork" in name or name == "electron"
+
+
+def not_one_step(say: str, given: dict) -> str:
+    """Why the words can't be one quick step on the front window: "information" (they ask to be told something),
+    "elsewhere" (they name an app or a place other than the front app), "several" (go somewhere, then ask); "" when
+    they can."""
+    words = without_lead_filler(say)
+    if _TELL_ME.search(words) or information_goal(words[-MAX_GOAL_CHARS:], given):
+        return "information"
+    front = _front_app(given).casefold()
+    app = chat_app(words, {"stage": {}})
+    if (app and app.casefold() != front) or place_named(words) or _TOLD_PLACE.search(words):
+        return "elsewhere"
+    if _GO_THEN_ASK.search(words):
+        return "several"
+    return ""
+
+
+def own_window_for_another_app(say: str, given: dict) -> bool:
+    """Whether the front window is Cowork's own while the words name another app (never a control there)."""
+    front = _front_app(given)
+    if not _is_own_app(front):
+        return False
+    words = without_lead_filler(say).casefold()
+    named = [a for a in [*CHAT_APPS, *[str(w.get("app") or "") for w in (given.get("windows") or [])[:80]]]
+             if a and not _is_own_app(a) and len(a) >= 3 and re.search(rf"\b{re.escape(a.casefold())}\b", words)]
+    return bool(named)
 
 
 #: The route a group op means: a status is a question; joining, changing, dropping or reordering one is an amend.
@@ -2712,7 +2848,10 @@ def offline_turn(say: str, given: dict, *, task: dict | None = None, groups: dic
     if groups is not None:
         out.group = {"decision": "stop"} if stop else group_rule(say, groups, items) or {
             "decision": "independent" if groups.get("active") else "new"}
-    if out.route == "command" and (acted := resolve_rules(say, given)) is not None:
+    acted = resolve_rules(say, given) if out.route == "command" else None
+    if out.route == "command" and acted is None and (not_one_step(say, given) or own_window_for_another_app(say, given)):
+        out.route = "goal"  # a fixed phrase ("switch to Slack") stays one step; anything more is a goal
+    if out.route == "command" and acted is not None:
         out.actions = acted.actions
     out.tier = tier_of(say, given, out.route)
     if out.route in ("goal", "question", "command") and (parts := tier_parts(say, given)):
@@ -3627,7 +3766,10 @@ async def _until_verified(goal: str, given: dict, bearer: str, started: float) -
     target = goal_target(goal, given)
     if not _NAVIGATES.match(_clean(goal)) or not target:
         return None
-    if arrived_at(given, "", target):
+    # The place the resolver finds (sidebar and switcher rows) first, then the words: the app's name never counts.
+    _app, spoken = chat_place(goal, given)
+    label = resolve_place(spoken, [str(e["label"]) for e in _place_labels(given)])[0] if spoken else ""
+    if arrived_at(given, label, spoken or target) or (label and arrived_at(given, "", spoken)):
         return None
     if not any((a.get("action") or {}).get("kind") in TEXT_READS for a in _since_last_read(given) + attempts[-1:]) \
             and not any((a.get("action") or {}).get("kind") == "read.window" and a.get("status") in DONE_STATUSES
@@ -3875,9 +4017,9 @@ _CHAT_PLACE = re.compile(r"(?i)\b(?:go to|open|jump to|jump into|switch to|head 
                          r"navigate to) (?:the |my |#)?([a-z0-9][\w.-]*(?: [a-z0-9][\w.-]*){0,4}?)(?: channel| dm| chat)?"
                          r"(?= (?:in|on) (?:slack|teams|discord)\b|,| and | then |[.?!]|$)")
 #: "the Slack channel named daily dot", "the channel daily stats": the name after the word channel.
-_AFTER_CHANNEL = re.compile(r"(?i)\b(?:channel|chat|dm)(?: named| called| that says| which says| that's called| that is called| that reads|"
-                            r" about| for)?"
-                            r" #?([a-z0-9][\w.-]*(?: [a-z0-9][\w.-]*){0,4}?)(?= and | then | to | in |,|[.?!]|$)")
+_AFTER_CHANNEL = re.compile(r"(?i)\b(?:channel|chat|dm)(?: there)?(?: named| called| call| that says| which says| that's called|"
+                            r" that is called| that reads| about| for)?"
+                            r" #?([a-z0-9][\w.-]*(?: [a-z0-9][\w.-]*){0,4}?)(?= and | then | to | in | or |,|[.?!]|$)")
 #: "Daily stats. Acme Daily Stats. Go to that channel": the name said before, then "that channel".
 _THAT_PLACE = re.compile(r"(?i)^(?:(?:please|now|ok|okay) )?(?:go to|open|switch to|jump to|take me to) (?:that|this|the same) "
                          r"(?:channel|one|chat|room)$")
@@ -3961,9 +4103,14 @@ def resolve_place(spoken: str, labels: list[str]) -> tuple[str, list[str]]:
     return "", [scored[0][-1], scored[1][-1]]
 
 
+def _joined_match(pair: str, t: str) -> bool:
+    return len(pair) >= PLACE_MIN_TOKEN and (pair == t or (len(t) >= PLACE_MIN_TOKEN
+                                                           and difflib.SequenceMatcher(None, pair, t).ratio() >= PLACE_FUZZY))
+
+
 def _place_hits(words: list[str], toks: list[str]) -> tuple[list[bool], set[int]]:
-    """Which spoken words a label has, and which of its words were said. Two spoken words run together count as one
-    of the label's ("minds hub" is "mindshub")."""
+    """Which spoken words a label has, and which of its words were said. Words run together count either way: two
+    spoken words as one of the label's ("acme hub" is "acmehub"), and two of the label's as one spoken word."""
     hit = [False] * len(words)
     used: set[int] = set()
     for i, w in enumerate(words):
@@ -3971,12 +4118,30 @@ def _place_hits(words: list[str], toks: list[str]) -> tuple[list[bool], set[int]
             if _token_match(w, t):
                 hit[i] = True
                 used.add(j)
-        if i + 1 < len(words) and (pair := w + words[i + 1]) and len(pair) >= PLACE_MIN_TOKEN:
+        if i + 1 < len(words):
             for j, t in enumerate(toks):
-                if pair == t or (len(t) >= PLACE_MIN_TOKEN and difflib.SequenceMatcher(None, pair, t).ratio() >= PLACE_FUZZY):
+                if _joined_match(w + words[i + 1], t):
                     hit[i] = hit[i + 1] = True
                     used.add(j)
+        for j in range(len(toks) - 1):
+            if _joined_match(toks[j] + toks[j + 1], w):
+                hit[i] = True
+                used.update((j, j + 1))
     return hit, used
+
+
+def _is_place_name(n: str) -> bool:
+    return bool(n and place_tokens(n) and n not in _NOT_A_PLACE and n.split()[0] not in _NOT_A_NAME_START
+                and not set(n.split()) & _APP_WORDS and not set(n.split()) & _NOT_A_PLACE_WORDS)
+
+
+def place_named(words: str) -> str:
+    """The channel the words name ("the daily stats channel", "the Slack channel called daily stats"), never an app's
+    name: "" when none."""
+    words = " ".join(str(words or "")[:MAX_GOAL_CHARS].split())
+    found = [_channel_words(next((g for g in m.groups() if g), "")) for m in _CHANNEL.finditer(words)]
+    found += [_channel_words(m.group(1)) for m in _AFTER_CHANNEL.finditer(words)]
+    return next((n for n in found if _is_place_name(n)), "")
 
 
 def chat_app(goal: str, given: dict) -> str:
@@ -4027,9 +4192,7 @@ def chat_place(goal: str, given: dict) -> tuple[str, str]:
     found += [_channel_words(m.group(1)) for m in _CHAT_PLACE.finditer(words)
               if (0 <= app_at < m.start()) or not named_apps
               or words.casefold().startswith((f" in {app.casefold()}", f" on {app.casefold()}"), m.end())]
-    name = next((n for n in found if place_tokens(n) and n not in _NOT_A_PLACE and n.split()[0] not in _NOT_A_NAME_START
-                 and not set(n.split()) & _APP_WORDS
-                 and not set(n.split()) & _NOT_A_PLACE_WORDS), "")
+    name = next((n for n in found if _is_place_name(n)), "")
     return (app, name) if name else ("", "")
 
 
@@ -4084,7 +4247,7 @@ def arrived_at(given: dict, label: str, spoken: str) -> bool:
     shown = [stage.get("window")] + [e.get("label") for e in stage.get("elements") or [] if _role(e) in ("heading", "header")]
     for text in shown:
         toks = place_tokens(text)
-        if toks and all(any(_token_match(w, t) for t in toks) for w in want):
+        if toks and all(_place_hits(want, toks)[0]):  # the resolver's matching: "acme hub" is "acmehub", either way
             return True
     return False
 
@@ -4407,8 +4570,8 @@ def goal_target(goal: str, given: dict | None = None) -> str:
     """What the goal is after, in a few plain words, for the person's help question ("the daily stats channel",
     "Team in the Plan menu"): never a key name. "" when the words name nothing short enough to say."""
     words = " ".join(_clean(goal[:MAX_GOAL_CHARS]).split()).rstrip(".?!")
-    m = _CHANNEL.search(words)
-    if m and (name := _channel_words(next((g for g in m.groups() if g), ""))):
+    if (name := place_named(words)):
+        # "the Slack channel called X" is X: an app's name is never the place.
         return _spoken(f"the {name} channel", 60)
     if (option := option_from(goal)) and (menu := re.search(r"(?i)\b(?:in|from|on) the ([\w ]{1,25}?) (menu|list|popup|dropdown)\b", words)):
         return _spoken(f"{option} in the {menu.group(1)} {menu.group(2)}", 60)
@@ -4458,6 +4621,9 @@ async def _first_rules(goal: str, given: dict, *, bearer: str, started: float) -
                  and (a.get("action") or {}).get("kind") in TEXT_READS | {"see.screenshot"}]
         if flow == "arrived" or reads or (question != goal and attempts):
             return await gather(question, goal, given, bearer=bearer, started=started, arrived=flow == "arrived")
+    if flow == "arrived" and not question and attempts:
+        # A place to go to, and the window is that place: done, by rule (never a model step on a goal already met).
+        return _planned([], Decision(by="rule", p=1.0), started)
     return None
 
 
