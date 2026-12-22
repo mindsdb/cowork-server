@@ -2580,6 +2580,29 @@ def _r_apps(t, low, context, spelled):
             hit = next((n for n in _name_pool(context) if _compact(n) == _compact(x)), "")
             if hit:
                 return _p("click", label=hit)
+    if kind in ("docs", "slides"):
+        m = re.fullmatch(r"(?i)(?:make|turn|set) (?:that|this|it|the (?:line|title|paragraph))(?: into)? (?:a |an )?(?P<h>heading|title|subtitle|normal text)"
+                         r"(?: (?P<n>one|two|three|1|2|3))?|(?:hazlo|ponlo como) (?:un )?(?P<es>título|encabezado)(?: (?P<n2>uno|dos|tres|1|2|3))?", bare)
+        if m:
+            h = (m.group("h") or ("heading" if m.group("es") == "encabezado" else "title")).casefold()
+            n = _count_word(m.group("n") or m.group("n2") or "") if (m.group("n") or m.group("n2")) else 1
+            option = f"Heading {n}" if h == "heading" else h.title() if h != "normal text" else "Normal text"
+            return _p("pick_option", option=option, menu="styles")
+        m = re.fullmatch(r"(?i)(?:rename|retitle) (?:the |this )?(?:doc|document|file|presentation|deck|sheet|spreadsheet) (?:to|as) (?P<x>.+)", t)
+        if m:
+            return _p("replace_text", text=m.group("x").strip(), field="title")
+        m = re.fullmatch(r"(?i)insert (?:a |an )?(?P<x>table|image|picture|link|chart|drawing|comment|page break)|inserta (?:una? )?(?P<es>tabla|imagen)", bare)
+        if m:
+            x = m.group("x") or {"tabla": "table", "imagen": "image"}[m.group("es")]
+            return _p("menu", path=["Insert", {"picture": "Image"}.get(x, x.capitalize())])
+    if kind == "sheets":
+        m = re.fullmatch(r"(?i)sort (?:the )?(?P<c>[\w ]+?)(?: column)? (?:from )?(?P<o>high to low|low to high|descending|ascending|a to z|z to a|"
+                         r"largest first|smallest first|biggest first)", bare)
+        if m:
+            o = m.group("o").casefold()
+            order = "descending" if o in ("high to low", "descending", "z to a", "largest first", "biggest first") else "ascending"
+            col = next((n for n in _name_pool(context) if _compact(n) == _compact(m.group("c"))), m.group("c").strip().title())
+            return _p("list_rows", op="sort", column=col, order=order)
     if kind in ("docs", "slides") and re.fullmatch(r"(?i)(?:go to |start |add )?(?:a )?new (?:line|paragraph)|nueva línea|salto de línea", bare):
         return _p("edit_text", op="new_line")
     if kind in ("kayak", "booking", "opentable") and (day := _picker_day(low, context)):

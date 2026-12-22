@@ -565,3 +565,19 @@ def test_a_running_program_and_an_open_palette_take_the_words():
     assert voice_step.pick_rules("tell it to add a changelog", term).params == {"text": "add a changelog", "submit": True}
     got = voice_step.pick_rules("toggle minimap", {"front_app": "VS Code", "palette_open": True})
     assert (got.macro, got.params) == ("type_text", {"text": "Toggle Minimap", "submit": True})
+
+
+@pytest.mark.parametrize("say, macro, params", [
+    ("make this a heading two", "pick_option", {"option": "Heading 2", "menu": "styles"}),
+    ("rename the doc to roadmap draft", "replace_text", {"text": "roadmap draft", "field": "title"}),
+    ("insert an image", "menu", {"path": ["Insert", "Image"]}),
+])
+def test_the_document_steps(say, macro, params):
+    got = voice_step.pick_rules(say, {"front_app": "Chrome", "front_window": "Roadmap – Google Docs"})
+    assert (got.macro, {k: got.params.get(k) for k in params}) == (macro, params)
+
+
+def test_a_sheet_column_sorts_by_its_header():
+    ctx = {"front_app": "Chrome", "front_window": "Costs – Google Sheets", "screen_names": ["Region", "Spend"]}
+    got = voice_step.pick_rules("sort the spend column from high to low", ctx)
+    assert (got.macro, got.params) == ("list_rows", {"op": "sort", "column": "Spend", "order": "descending"})
