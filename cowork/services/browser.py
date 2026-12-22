@@ -672,12 +672,13 @@ async def desktop_organization_off() -> bool:
     before each turn and on each status read. A desktop with no MindsHub
     credential (the person's own model key) has no organization and asks
     nothing. ``not_permitted`` doesn't apply here: ``browser.use`` governs
-    the web only. When MindsHub can't answer, the last answer stands."""
+    the web only. When MindsHub can't answer, the last answer stands.
+    A self-hosted server never asks MindsHub."""
     global _desktop_organization_off
     from cowork.services.mindshub_teams import fetch_mindshub_permissions
 
     credential = get_minds_credential()
-    if not credential:
+    if not credential or get_app_settings().deployment_kind == "self-hosted":
         _desktop_organization_off = False
         return False
     try:
@@ -802,9 +803,9 @@ def _decisions_proxy_block(user_settings: UserSettings) -> dict:
     if decisions_model(user_settings) != "own" or not own_model_reaches_browser():
         return {}
     from anton.core.browser.config import DecisionsProxy
-    from cowork.common.settings.app_settings import TurnQueueSettings
+    from cowork.handlers.jev_route import decision_model_for
 
-    model = (getattr(user_settings, "decision_model", "") or "").strip() or TurnQueueSettings().jev_route_model
+    model = decision_model_for(user_settings)
     return {"decisions_proxy": DecisionsProxy(url=proxy_url(), model=model)}
 
 

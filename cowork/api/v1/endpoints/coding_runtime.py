@@ -11,7 +11,7 @@ from sqlmodel import Session
 from cowork.api.v1.endpoints.guards import refuse_code_mode_in_sandbox
 from cowork.api.v1.permissions import DesktopOnly, require
 from cowork.coding.connector_capabilities import ConnectorInvocationRequest
-from cowork.coding.control_models import RUNTIME_PROTOCOL_VERSION, RuntimeEvent
+from cowork.coding.control_models import RUNTIME_PROTOCOL_VERSION, RuntimeCommand, RuntimeEvent
 from cowork.coding.control_service import RuntimeAuthenticationError, StaleRuntimeEvent
 from cowork.coding.engines.base import EngineCredentials
 from cowork.coding.inference_proxy import proxy_inference
@@ -28,7 +28,7 @@ from cowork.coding.runtime_protocol import (
     RuntimeLeaseRequest,
 )
 from cowork.coding.service import get_coding_service
-from cowork.common.settings.user_settings import Provider, inference_api_key_str
+from cowork.common.settings.user_settings import Provider, inference_api_key_str, mindshub_url_configured
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.session import get_session as get_db_session
 from cowork.services.settings import SettingService
@@ -128,22 +128,52 @@ async def acquire_runtime_lease(
 
 async def _without_zdr_web_search(lease: RuntimeLease | None, scope: TenantScope) -> RuntimeLease | None:
     """Codex runs on MindsHub, which drops web search under ZDR: a run loses it when ZDR is known on."""
-    if lease is None or not lease.execution.web_search:
+    if lease is None or not lease.execution.web_search or not await _zdr_known_on(scope):
         return lease
+    return lease.model_copy(update={"execution": lease.execution.model_copy(update={"web_search": False})})
+
+
+async def _zdr_known_on(scope: TenantScope) -> bool:
+    """True only when MindsHub says ZDR is on for the task's owner; a failed read keeps web search."""
+    from dataclasses import replace
     from functools import partial
 
     from cowork.common.settings.user_settings import get_user_settings
     from cowork.db.units import run_on_unit_threads
-    from cowork.services.mindshub_zdr import ZdrState, zdr_state_for
+    from cowork.services.mindshub_zdr import ZdrState, zdr_org_id, zdr_state_for
 
     try:
         settings = await run_on_unit_threads(partial(get_user_settings, scope))
-        if await zdr_state_for(scope=scope, settings=settings) is not ZdrState.ON:
-            return lease
+        # Tasks carry no org; on the desktop it's the mounted one, which also enables the recent-answer fallback.
+        zdr_scope = replace(scope, org_id=zdr_org_id(scope))
+        return await zdr_state_for(scope=zdr_scope, settings=settings, runs_on_mindshub=True) is ZdrState.ON
     except Exception:
         logger.warning("Could not read ZDR for a remote coding run; keeping its web search", exc_info=True)
-        return lease
-    return lease.model_copy(update={"execution": lease.execution.model_copy(update={"web_search": False})})
+        return False
+
+
+def _run_wants_web_search(run_id: str) -> bool:
+    service = get_coding_service()
+    return service.store.load_session(service.control.store.get_run(run_id).task_id).web_search
+
+
+async def _starts_without_zdr_web_search(
+    run_id: str, commands: list[RuntimeCommand], scope: TenantScope,
+) -> list[RuntimeCommand]:
+    """Re-read ZDR for each turn of a run with web search, so a worker drops it once ZDR comes on."""
+    if not any(command.kind == "start" for command in commands):
+        return commands
+    try:
+        wants_web_search = await asyncio.to_thread(_run_wants_web_search, run_id)
+    except Exception:
+        logger.warning("Could not read a remote coding run's web search setting", exc_info=True)
+        return commands
+    if not wants_web_search or not await _zdr_known_on(scope):
+        return commands
+    return [
+        command.model_copy(update={"drop_web_search": True}) if command.kind == "start" else command
+        for command in commands
+    ]
 
 
 @router.post("/runs/{run_id}/events")
@@ -162,23 +192,23 @@ def accept_runtime_event(
 
 
 @router.post("/runs/{run_id}/commands/claim", response_model=RuntimeCommandPage)
-def claim_runtime_commands(
+async def claim_runtime_commands(
     run_id: str,
     body: RuntimeFenceRequest,
     computer_id: str,
     request: Request,
+    scope: TenantScope = Depends(get_tenant_scope),
 ):
-    _require_protocol(body.protocol_version)
-    _authenticate(request, computer_id)
-    try:
-        return RuntimeCommandPage(items=_control().claim_commands(
-            run_id,
-            computer_id,
-            body.lease_id,
-            body.epoch,
-        ))
-    except StaleRuntimeEvent as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    def authenticated_claim() -> list[RuntimeCommand]:
+        _require_protocol(body.protocol_version)
+        _authenticate(request, computer_id)
+        try:
+            return _control().claim_commands(run_id, computer_id, body.lease_id, body.epoch)
+        except StaleRuntimeEvent as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    commands = await asyncio.to_thread(authenticated_claim)
+    return RuntimeCommandPage(items=await _starts_without_zdr_web_search(run_id, commands, scope))
 
 
 @router.post("/runs/{run_id}/commands/ack")
@@ -293,8 +323,12 @@ async def runtime_inference_proxy(
     except RuntimeAuthenticationError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     settings = SettingService(session, scope).load()
-    credentials = EngineCredentials(
-        minds_url=settings.minds_url,
-        minds_api_key=inference_api_key_str(settings, Provider.MINDS_CLOUD),
-    )
+    if not mindshub_url_configured(settings):
+        # A self-hosted server without MINDS_URL: the proxy refuses rather than reach MindsHub.
+        credentials = EngineCredentials(minds_url="", minds_api_key="")
+    else:
+        credentials = EngineCredentials(
+            minds_url=settings.minds_url,
+            minds_api_key=inference_api_key_str(settings, Provider.MINDS_CLOUD),
+        )
     return await proxy_inference(request, path, credentials)

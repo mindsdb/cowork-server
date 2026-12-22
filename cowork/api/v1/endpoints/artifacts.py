@@ -27,6 +27,7 @@ from pydantic import BaseModel
 from sqlmodel import Session
 
 from cowork.services.product_permissions import require_product_permission
+from cowork.services.sharing_contract import ShareRole
 from cowork.db.scoped import (
     ScopedSession,
     ScopedSessionDep,
@@ -59,6 +60,7 @@ from cowork.schemas.live_apps import (
     LiveAppShareResponse,
     SharedLiveAppResponse,
 )
+from cowork.services.adopted_preview import AdoptedPreview, PreviewSnapshot
 from cowork.services.artifact_identity import canonical_artifact_id
 from cowork.services.artifact_metadata import is_widget
 from cowork.services.artifact_locations import Location, forget_location
@@ -894,11 +896,13 @@ def _shared_preview_card(found, *, artifact_id: str):
     if card is None or card.id != artifact_id or not card.draft_url:
         raise HTTPException(404, "Artifact not found")
     # The notification opens a read-only preview. Owner controls and sharing
-    # settings belong to the ordinary workspace, not this response.
+    # settings belong to the ordinary workspace, not this response. The
+    # recipient's role is MindsHub's rule's to say, which this read doesn't
+    # ask, so it reads as the least one.
     return {
         "id": card.id, "projectId": card.project_id, "path": card.path, "title": card.title,
         "ext": card.ext, "type": card.type, "draftUrl": card.draft_url, "mtime": card.mtime,
-        "capabilities": {"role": "reviewer", "canEdit": False},
+        "capabilities": {"role": ShareRole.VIEWER.value, "canEdit": False},
     }
 
 
@@ -1331,17 +1335,43 @@ async def preview_artifact(scope: ScopeDep, path: str = Query(...)):
         raise HTTPException(status_code=500, detail="Could not read artifact") from e
 
 
+def _adopted_preview_file(path: str, plan: RootsPlan) -> AdoptedPreview | None:
+    requested = Path(path)
+    if not requested.is_absolute() or ".." in requested.parts:
+        return None
+    for source in readable_sources(plan):
+        if source.external and requested.is_relative_to(source.base):
+            try:
+                return AdoptedPreview.find(source, requested)
+            except (OSError, ValueError, RuntimeError):
+                continue
+    return None
+
+
 @router.post("/preview-mount", dependencies=[Depends(require(DesktopOnly)), Depends(require(WindowProof))])
 async def preview_mount_endpoint(req: _PathBody, request: Request, scope: ScopeDep):
+    snapshot = None
     try:
         artifact = resolve_artifact_path(req.path, scope=scope)
     except FileNotFoundError as e:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+        plan = await run_db(plan_scope_roots, scope=scope)
+        match = await run_in_threadpool(_adopted_preview_file, req.path, plan) if plan.adopted else None
+        if match is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+        try:
+            snapshot = await run_in_threadpool(PreviewSnapshot.create, match)
+        except OSError as exc:
+            raise HTTPException(status_code=404, detail="Preview file changed or is unavailable") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        artifact = snapshot.root / match.entry
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     _refuse_a_second_name(artifact)
     try:
-        payload = await mount_preview(artifact, scope=scope)
+        payload = await mount_preview(artifact, scope=scope, snapshot=snapshot)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Preview directory changed") from exc
     except BackendPreviewRefused as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except ValueError as e:
@@ -1535,6 +1565,7 @@ async def proxy(token: str, rel_path: str, request: Request, scope: ScopeDep):
 def delete_artifact_endpoint(scope: ScopeDep, path: str = Query(...)):
     try:
         from cowork.services.publish import (
+            PublishUrlMissing,
             desktop_artifact_and_base,
             desktop_publish_credential,
         )
@@ -1543,7 +1574,11 @@ def delete_artifact_endpoint(scope: ScopeDep, path: str = Query(...)):
         # Credential resolved after the path so an unresolvable artifact still
         # reports 404 rather than "configure your API key". Only needed at all
         # because delete unpublishes first.
-        api_key, publish_url = desktop_publish_credential()
+        try:
+            api_key, publish_url = desktop_publish_credential()
+        except PublishUrlMissing:
+            # No publisher: a live page refuses at its take-down, anything else deletes.
+            api_key, publish_url = "", ""
         _delete_artifact(
             found.artifact, artifacts_base=found.artifacts_base,
             api_key=api_key, publish_url=publish_url, scope=scope,

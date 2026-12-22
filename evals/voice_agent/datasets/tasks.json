@@ -1,0 +1,114 @@
+{
+  "zoom_running": {
+    "objective": "Start a Zoom call with Alejandro",
+    "objective_version": 1,
+    "inputs": [
+      "contact"
+    ],
+    "status": "running",
+    "where": "zoom.us - Zoom Workplace",
+    "steps": [
+      "1. click \"Contacts\": ok",
+      "2. type \"Search\": ok"
+    ]
+  },
+  "zoom_confirm": {
+    "objective": "Start a Zoom call with Alejandro",
+    "objective_version": 1,
+    "inputs": [
+      "contact"
+    ],
+    "status": "waiting_confirm",
+    "note": "About to press Call for Alejandro Rivera; asked the person to confirm",
+    "where": "zoom.us - Zoom Workplace",
+    "steps": [
+      "3. click \"Alejandro Rivera\": ok"
+    ]
+  },
+  "notes_running": {
+    "objective": "Write a new note in Notes with the grocery list: milk, eggs, bread",
+    "objective_version": 1,
+    "inputs": [
+      "body"
+    ],
+    "status": "running",
+    "where": "Notes - Notes",
+    "steps": [
+      "1. click \"New Note\": ok"
+    ]
+  },
+  "calendar_running": {
+    "objective": "Create a calendar event tomorrow at 3 pm called Design review",
+    "objective_version": 1,
+    "inputs": [
+      "title"
+    ],
+    "status": "running",
+    "where": "Calendar - Calendar",
+    "steps": [
+      "1. press_key: ok"
+    ]
+  },
+  "settings_running": {
+    "objective": "Turn on Dark Mode in System Settings",
+    "objective_version": 1,
+    "inputs": [],
+    "status": "running",
+    "where": "System Settings - Appearance",
+    "steps": [
+      "1. click \"Appearance\": ok"
+    ]
+  },
+  "email_confirm": {
+    "objective": "Send Sara an email saying the report is ready",
+    "objective_version": 1,
+    "inputs": [
+      "to",
+      "body"
+    ],
+    "status": "waiting_confirm",
+    "note": "Draft to Sara ready; asked the person before pressing Send",
+    "where": "Mail - New Message",
+    "steps": [
+      "4. type \"Message body\": ok"
+    ]
+  },
+  "finder_running": {
+    "objective": "Open the Downloads folder in Finder",
+    "objective_version": 1,
+    "inputs": [],
+    "status": "running",
+    "where": "Finder - Downloads",
+    "steps": [
+      "2. click \"Downloads\": ok"
+    ]
+  },
+  "browser_running": {
+    "objective": "Find flights from Austin to Denver next Friday",
+    "objective_version": 2,
+    "inputs": [
+      "from",
+      "to"
+    ],
+    "status": "running",
+    "where": "Browser - Google Flights",
+    "steps": [
+      "6. scroll \"Results\": no change"
+    ]
+  },
+  "form_running": {
+    "objective": "Fill the contact form in Google Chrome with the name, email and company from Terminal",
+    "objective_version": 1,
+    "inputs": [
+      "name",
+      "email",
+      "company"
+    ],
+    "status": "running",
+    "where": "Google Chrome - Acme Support: Contact us",
+    "steps": [
+      "1. read \"Terminal\": found name, email, company",
+      "2. switch_app \"Google Chrome\": ok"
+    ]
+  }
+}

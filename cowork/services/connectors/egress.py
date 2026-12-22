@@ -15,6 +15,7 @@ import ipaddress
 import logging
 import socket
 import ssl
+import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -164,6 +165,9 @@ def connection_attempts(
 #: Resolution runs here, not in the default pool: a lookup that outlives its
 #: deadline keeps its thread until it ends, and this pool bounds how many do.
 _RESOLVER_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="egress-resolve")
+#: PublicAddressTransport resolves names a member types, in a pool of its own:
+#: a name whose lookup hangs then holds one of these threads, never a connector's.
+_PUBLIC_TRANSPORT_RESOLVER_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="public-transport-resolve")
 # Replaced in tests.
 _RESOLVER: Callable[..., list[tuple]] = socket.getaddrinfo
 #: A fake transport for tests; None builds a fresh real one for each send.
@@ -218,6 +222,9 @@ class PinnedResponse:
     reason_phrase: str
     body: bytes
     truncated: bool
+    #: A redirect's ``Location`` header as sent, "" otherwise. pinned_get never
+    #: follows one; a caller that may (the image proxy) vets the next hop itself.
+    location: str = ""
 
 
 def _with_params(path: str, params: Sequence[tuple[str, str]]) -> str:
@@ -247,7 +254,8 @@ async def _read_capped(response: httpx.Response, max_body_bytes: int) -> PinnedR
         if len(body) >= max_body_bytes:
             truncated = True
             break
-    return PinnedResponse(response.status_code, response.reason_phrase, bytes(body), truncated)
+    location = response.headers.get("location", "") if 300 <= response.status_code < 400 else ""
+    return PinnedResponse(response.status_code, response.reason_phrase, bytes(body), truncated, location)
 
 
 async def pinned_get(
@@ -299,7 +307,7 @@ async def _pinned_get(
     transport = _TRANSPORT or httpx.AsyncHTTPTransport(verify=_VERIFY, trust_env=False)
     try:
         async with asyncio.timeout(total_seconds):
-            addresses = await loop.run_in_executor(_RESOLVER_POOL, vetted_public_addresses, url.host + ".", _RESOLVER)
+            addresses = await loop.run_in_executor(_RESOLVER_POOL, vetted_public_addresses, ascii_host(url) + ".", _RESOLVER)
             attempts = connection_attempts(addresses, total_seconds=total_seconds, fallback_seconds=1.0)
             for index, (address, connect_seconds) in enumerate(attempts):
                 request = httpx.Request(
@@ -307,7 +315,7 @@ async def _pinned_get(
                     url.copy_with(host=str(address)),
                     headers=request_headers,
                     extensions={
-                        "sni_hostname": url.host,
+                        "sni_hostname": ascii_host(url),
                         "timeout": httpx.Timeout(total_seconds, connect=connect_seconds).as_dict(),
                     },
                 )
@@ -328,3 +336,118 @@ async def _pinned_get(
         if transport is not _TRANSPORT:
             await transport.aclose()
     raise EgressHostNotPublic(url.host)
+
+
+def ascii_host(url: httpx.URL) -> str:
+    """``url``'s host as DNS and TLS name it: an international name in its ``xn--`` form.
+
+    ``httpx.URL.host`` decodes such a name to Unicode, and Python's resolver
+    and TLS encode Unicode with IDNA 2003, which maps some names to another
+    domain (``straße.de`` to ``strasse.de``). httpx itself connects to this
+    form.
+    """
+    return url.raw_host.decode("ascii")
+
+
+def _name_to_resolve(host: str) -> str:
+    """``host`` as ``vetted_public_addresses`` should look it up.
+
+    A name gets a trailing dot, so the resolver never tries a search domain
+    (a pod's ``<namespace>.svc.cluster.local`` among them). An address literal
+    stays as it is, so it is read as itself rather than looked up.
+    """
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return host if host.endswith(".") else f"{host}."
+    return host
+
+
+async def _vetted_addresses(
+    host: str, timeout_seconds: float | None
+) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """``vetted_public_addresses`` for ``host``, off the event loop and within ``timeout_seconds``."""
+    loop = asyncio.get_running_loop()
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            return await loop.run_in_executor(
+                _PUBLIC_TRANSPORT_RESOLVER_POOL, vetted_public_addresses, _name_to_resolve(host), _RESOLVER
+            )
+    except TimeoutError as exc:
+        raise EgressTimeout("resolution outlasted the connect timeout") from exc
+
+
+class PublicAddressTransport(httpx.AsyncBaseTransport):
+    """An httpx transport that sends a request only to a public address over https.
+
+    For a client that sends to a URL its caller chose. The client hands every
+    request to its transport, each redirect hop included, so every hop is
+    vetted here before any connection opens: the URL must be https with a
+    host, and every address the host resolves to must be public
+    (``vetted_public_addresses``). The vetted address is then dialed as a
+    literal, with the hostname kept on SNI and ``Host``, so the certificate is
+    still checked against the hostname, and the client still puts its own
+    request, hostname and all, on the response. A client given a transport
+    reads no proxy from the environment, so the vetted address is the one
+    dialed.
+
+    Each hostname gets a connection pool of its own: a shared pool keys
+    connections by the dialed address, so two hostnames behind one address
+    would share a connection whose certificate was checked for only one.
+    Resolution spends from the request's connect timeout, and the connection
+    attempts share what it leaves.
+
+    Raises ``EgressRefused`` for a URL that is not https or has no host,
+    ``EgressHostUnresolved`` or ``EgressHostNotPublic`` from the vetting,
+    ``EgressTimeout`` when resolution outlasts the connect timeout, or the
+    last attempt's httpx connect error.
+    """
+
+    def __init__(self) -> None:
+        self._pools: dict[str, httpx.AsyncBaseTransport] = {}
+
+    def _pool_for(self, host: str) -> httpx.AsyncBaseTransport:
+        if host not in self._pools:
+            self._pools[host] = _TRANSPORT or httpx.AsyncHTTPTransport(verify=_VERIFY, trust_env=False)
+        return self._pools[host]
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        url = request.url
+        if url.scheme != "https" or not url.host:
+            raise EgressRefused("only an https URL with a host is sent")
+        host = ascii_host(url)
+        timeout = dict(request.extensions.get("timeout") or {})
+        connect_seconds = timeout.get("connect")
+        started = time.monotonic()
+        addresses = await _vetted_addresses(host, connect_seconds)
+        if connect_seconds is not None:
+            # What resolution left of the budget, never zero or less.
+            connect_seconds = max(connect_seconds - (time.monotonic() - started), 0.001)
+        pool = self._pool_for(host)
+        attempts = connection_attempts(addresses, total_seconds=connect_seconds, fallback_seconds=1.0)
+        for index, (address, attempt_seconds) in enumerate(attempts):
+            pinned = httpx.Request(
+                request.method,
+                url.copy_with(host=str(address)),
+                # The client's own headers, ``Host`` naming the hostname among them.
+                headers=request.headers,
+                stream=request.stream,
+                extensions={
+                    **request.extensions,
+                    "sni_hostname": host,
+                    "timeout": {**timeout, "connect": attempt_seconds},
+                },
+            )
+            try:
+                return await pool.handle_async_request(pinned)
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                # Only a failed connect moves on: the request is sent after it.
+                if index == len(attempts) - 1:
+                    raise
+        raise AssertionError("unreachable")  # vetted_public_addresses never returns []
+
+    async def aclose(self) -> None:
+        pools, self._pools = self._pools, {}
+        for pool in pools.values():
+            if pool is not _TRANSPORT:
+                await pool.aclose()

@@ -779,6 +779,26 @@ def _named_files(value: Any, *, depth: int = 0) -> list[tuple[str, ...]]:
     return found
 
 
+def _image_project_path(literal: str, files: AgentFiles) -> str | None:
+    """The project path the UI fetches an image by. An image a turn wrote
+    into the conversation's staging folder is named by its staged copy while
+    that exists, since the shared copy exists only once the turn end adopts
+    it; the saved event then names where the adoption moved it
+    (artifact_adopt.AdoptOutcome.moved_folders). Without the staged copy it
+    is named by its path in the project's artifacts folder."""
+    project_path = files.adopted_path(literal)
+    if project_path is None:
+        named = files.reported_file(literal)
+        if named is None or named.path is None or files.in_staging(named.path):
+            return None
+        return named.path
+    staged = files.named_file(literal)
+    if staged is not None and staged.path is not None:
+        return staged.path
+    shared = files.reported_file(project_path)
+    return project_path if shared is not None and shared.path is not None else None
+
+
 def generated_images(content: str, files: AgentFiles) -> list[dict[str, str]]:
     """The images a ``generate_image`` result names, as project files the UI
     can fetch (``GET /projects/{name}/files-raw/{path}``): ``[{"path": ...}]``.
@@ -801,11 +821,11 @@ def generated_images(content: str, files: AgentFiles) -> list[dict[str, str]]:
         for literal in names:
             if not literal.lower().endswith(_IMAGE_SUFFIXES):
                 continue
-            named = files.reported_file(literal)
-            if named is None or named.path is None:
+            path = _image_project_path(literal, files)
+            if path is None:
                 continue
-            if {"path": named.path} not in images:
-                images.append({"path": named.path})
+            if {"path": path} not in images:
+                images.append({"path": path})
             break
         if len(images) >= _MAX_IMAGES_PER_RESULT:
             break
@@ -818,6 +838,7 @@ async def format_responses_stream(
     event_sink: Optional[Callable[[str, dict], None]] = None,
     *,
     form_blocks: bool = False,
+    routers: frozenset[str] = frozenset(),
 ) -> AsyncIterator[str]:
     """Yield Responses-API SSE strings derived from ChatSession events.
 
@@ -832,6 +853,8 @@ async def format_responses_stream(
     left out is added to the end of the answer as one more text delta, so the
     side panel opens it and the saved answer keeps it. A channel or a
     non-streaming caller leaves it off: it has no side panel.
+
+    `routers` are the router ids (`auto`) whose replies get a served-model label.
     """
     from anton.core.llm.provider import (
         StreamAskUser,
@@ -864,10 +887,18 @@ async def format_responses_stream(
         class StreamReasoningDelta:  # type: ignore[no-redef]
             """Placeholder for pre-ENG-1109 anton; never instantiated."""
 
+    from cowork.harnesses.anton_harness.served_models import (
+        SERVED_MODEL_EVENTS,
+        served_models_event,
+        served_models_payload,
+    )
+
     resp_id = f"resp-{uuid.uuid4().hex[:12]}"
     msg_id = f"msg-{uuid.uuid4().hex[:12]}"
     seq = 0
     last_progress = 0.0
+    # Which model answered, for a router's reply label (ENG-5543).
+    served_models: dict | None = None
     collected_text: list[str] = []
     # Round-boundary paragraphing (ENG-887): armed when an LLM round
     # completes, consumed by the next text delta. `text_tail` keeps the
@@ -1473,6 +1504,9 @@ async def format_responses_stream(
         elif isinstance(event, StreamTurnEnded):
             ended_by = event.ended_by
 
+        elif isinstance(event, SERVED_MODEL_EVENTS):
+            served_models = served_models_payload(tuple(event.calls), routers)
+
     # Models that rank the system prompt's "summarize tool output" above the
     # tool's "paste this block" leave the form out of their answer.
     form = requested_form(tool_rows) if form_blocks and not failure_reply else None
@@ -1488,6 +1522,12 @@ async def format_responses_stream(
             "item_id": msg_id,
             "delta": added,
         })
+
+    if served_models is not None:
+        seq += 1
+        yield _event("response.served_models", served_models_event(
+            served_models, sequence_number=seq, item_id=msg_id,
+        ))
 
     full_text = "".join(collected_text)
     # A turn the user stops, or one that fails or stalls, never reaches this

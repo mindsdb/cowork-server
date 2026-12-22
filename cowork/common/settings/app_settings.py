@@ -23,8 +23,9 @@ from pydantic_settings import BaseSettings, EnvSettingsSource, NoDecode, Setting
 from pydantic_settings.sources.utils import parse_env_vars
 
 from cowork.common.launch_environment import captured_environment, launch_value
-from cowork.common.paths import cowork_home
+from cowork.common.paths import cowork_home, uses_default_production_home
 from cowork.common.settings.secret_files import SecretFileSettingsSource, require_process_secrets
+from cowork.db.data_store_refusal import UPGRADE_UNSTAMPED_STORE_ENV
 from cowork.db.personal_resources import ALL_PERSONAL_RESOURCES, PersonalResource
 from cowork.schemas.artifact_export import ExportPdfSettings
 
@@ -369,8 +370,8 @@ def _env_file_chain() -> list[str]:
 
     ``<COWORK_HOME>/.env`` is the current global config, with a local ``.env``
     highest for dev overrides. The legacy ``~/.anton/.env`` is a fallback for
-    un-migrated installs — but ONLY for the default (prod) home. An isolated
-    build (``COWORK_HOME`` set) must NOT inherit that prod-era file: a path var
+    un-migrated installs using the implicit production home. Explicit homes
+    and the source checkout's dev fallback must skip it because a path var
     living there (``DATABASE_URI``, ``MASTER_KEY_PATH``, ``COWORK_PROJECTS_DIR``,
     …) would resolve every build back onto the same DB/paths and defeat the
     isolation (the exact ENG-324 shared-DB failure this exists to prevent).
@@ -389,7 +390,7 @@ def _env_file_chain() -> list[str]:
     if launch_value("COWORK_TENANCY_MODE") == "org":
         return [".env"]
     files = [str(cowork_home() / ".env"), ".env"]
-    if not launch_value("COWORK_HOME"):
+    if uses_default_production_home():
         # Prod (default home) still consults the legacy file, ordered BEFORE
         # <COWORK_HOME>/.env so the migrated file wins (fresh over stale).
         files.insert(0, str(Path.home() / ".anton" / ".env"))
@@ -1264,6 +1265,16 @@ class AppSettings(Settings):
         description="Versioned datasource capability manifest as JSON; empty means nothing is enabled.",
     )
 
+    upgrade_unstamped_store: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(UPGRADE_UNSTAMPED_STORE_ENV),
+        description=(
+            "Update, in place, a database that has tables past the first schema and no "
+            "migration version, which the server otherwise refuses to start on. The "
+            "desktop app sets it for the one start a person asks for."
+        ),
+    )
+
     require_auth: bool = Field(
         default=False,
         validation_alias=AliasChoices("COWORK_REQUIRE_AUTH"),
@@ -1350,6 +1361,20 @@ class AppSettings(Settings):
             "default. Turn it on only once the anton image and scratchpad-controller "
             "that relay host tools are deployed: before that the turn's input tells "
             "the agent to call doc tools its pod does not have."
+        ),
+    )
+    multi_file_artifacts: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("COWORK_MULTI_FILE_ARTIFACTS"),
+        description=(
+            "Multi-file HTML artifacts (ENG-5509): copied onto anton's "
+            "`multi_file_artifacts` for every in-process turn and quick edit, so "
+            "the agent may build a page as a folder (assets/, data/, styles/ "
+            "files next to it) instead of one file. Off by default. What does "
+            "not depend on it: the bundle listing, zip download, versions of "
+            "the whole folder and the revision file route, which are inert for "
+            "single-file pages. Pod (remote) turns read ANTON_MULTI_FILE_ARTIFACTS "
+            "from the pod's own environment."
         ),
     )
     quick_edit_enabled: bool = Field(
@@ -1621,6 +1646,47 @@ class AppSettings(Settings):
         default=MINDS_FREE_MODEL,
         validation_alias=AliasChoices("COWORK_VOICE_OPERATOR_MODEL"),
         description="The MindsHub model that turns a voice call's requests into app actions (cowork.services.voice_operator).",
+    )
+    voice_v2_enabled: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("COWORK_VOICE_V2_ENABLED"),
+        description=(
+            "Serve voice computer control v2's decisions at /api/v1/voice/v2/{job} "
+            "(cowork.services.voice_v2: resolve, plan, queue, route, recall, anchor, "
+            "form, method). Off (default): those routes are 404 and v1 runs as before."
+        ),
+    )
+    voice_v2_plan_path: Literal["v1", "v1+strategy", "v2"] = Field(
+        default="v1",
+        validation_alias=AliasChoices("COWORK_VOICE_V2_PLAN_PATH"),
+        description=(
+            "Which path answers v2's plan for a new goal: v1's step decision, under v2's two guards (default; "
+            "v2's planner scored below v1 on the blind P2 rows, ENG-5836 RESULTS.md blind-5); v1+strategy, the same "
+            "steps with the person's reasoning model's background strategy as an optional opinion "
+            "(cowork.services.voice_strategy); or v2's planner."
+        ),
+    )
+    voice_anton_computer: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("COWORK_VOICE_ANTON_COMPUTER"),
+        description=(
+            "A voice call's hand-off to Anton (a turn sent with origin \"voice\") asks for the computer as the "
+            "floating widget's turns do (computer: true), so Anton gets the computer while the person's computer "
+            "control is on and usable (cowork.services.computer.voice_handoff_computer). A stopgap while the "
+            "desktop tool (voice_anton_desktop_tool) is off by default. Off (default, ENG-5836 tiers): a voice hand-off "
+            "runs as any typed turn does; the computer stays with the voice call (the act tier), and Anton gets the "
+            "agent tier's work (connectors, web, files, code, widgets)."
+        ),
+    )
+    voice_anton_desktop_tool: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("COWORK_VOICE_ANTON_DESKTOP_TOOL"),
+        description=(
+            "Give a turn that asked for the computer Anton's `desktop` tool instead of anton's own `computer` "
+            "tool (one driver): look, do, tell, show and history, answered by the voice call on the desktop "
+            "app over its computer bridge (cowork.services.voice_desktop). Off (default): turns get the "
+            "`computer` tool as before and /api/v1/voice/anton/epoch is 404."
+        ),
     )
 
     browser_scope_key_file: str = Field(

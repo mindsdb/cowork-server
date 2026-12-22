@@ -19,9 +19,10 @@ import anyio
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, StrictBool, model_validator
+from starlette.background import BackgroundTask
 from anton.core.artifacts.internal_files import NON_CONTENT_NAMES
 
 from cowork.api.v1.artifact_preview import wants_comment_layer, wants_download
@@ -50,28 +51,45 @@ from cowork.services.artifact_permissions import (
     with_display_limits,
     with_export_formats,
 )
+from cowork.services import artifact_bundle
 from cowork.services import artifact_files
 from cowork.services import pdf_viewer
-from cowork.services.artifact_autopublish import job_budget_for, lock_ttl_for
+from cowork.services.artifact_autopublish import (
+    LIVE_PUBLISH_LOCK_TTL_S,
+    LIVE_PUBLISH_TIMEOUT_S,
+    acquire_live_publish_lock,
+    job_budget_for,
+    org_publish_context,
+)
 from cowork.services.preview_html import prepare_preview_html
 from cowork.services.quick_edit import direct_edit_available, edits_in_place, quick_edit_available
 from cowork.services.artifact_identity import opened_artifact_folder
 from cowork.services.artifact_metadata import WIDGET_PUBLISH_REFUSAL, ArtifactMetadata, is_widget
 from cowork.schemas.artifact_export import ExportRequest, ExportResult
 from cowork.schemas.artifact_access import (
+    ROLES_FIELD,
     ArtifactAccessRequest,
     ArtifactAccessView,
     ArtifactSharedAudienceView,
     access_refusal,
 )
 from cowork.schemas.base import CamelResponse
-from cowork.services.sharing_contract import AudienceField
+from cowork.services.sharing_contract import (
+    ORG_PRINCIPAL,
+    AudienceField,
+    SharedKind,
+    audience_principals,
+    checked_roles,
+    team_principal,
+    user_principal,
+)
 from cowork.services.artifact_export import (
     ExportRefusal,
     ExportRefused,
     ExportSource,
     export_primary_file,
     export_slot,
+    metadata_is_deck,
     org_export_refused,
     primary_export_source,
 )
@@ -94,6 +112,7 @@ from cowork.services.artifact_revisions import (
     release_repairs_for_comment,
     restore_revision,
     revision_content,
+    revision_file,
     revision_with_content,
     save_source,
 )
@@ -151,8 +170,8 @@ def _pdf_viewer_page(rel_path: str, *, cors: bool) -> HTMLResponse:
     return HTMLResponse(page, headers={**_DRAFT_RESPONSE_HEADERS, **_pdf_headers(cors)})
 
 
-_LIVE_PUBLISH_TIMEOUT_S = 60.0
-_LIVE_PUBLISH_LOCK_TTL_S = lock_ttl_for(_LIVE_PUBLISH_TIMEOUT_S)
+_LIVE_PUBLISH_TIMEOUT_S = LIVE_PUBLISH_TIMEOUT_S
+_LIVE_PUBLISH_LOCK_TTL_S = LIVE_PUBLISH_LOCK_TTL_S
 # The stats tracking toggle waits only briefly for an in-flight publish:
 # the full publish wait would freeze the switch for a minute.
 _STATS_TRACKING_LOCK_TIMEOUT_S = 5.0
@@ -160,6 +179,11 @@ _STATS_TRACKING_LOCK_TIMEOUT_S = 5.0
 # walk refuses them there casefolded too, and the store-owned ones at any
 # depth (`artifact_files.refuse_housekeeping`).
 _PRIVATE_DRAFT_ENTRIES = NON_CONTENT_NAMES
+#: The draft responses that keep today's headers: pages, which run as the
+#: preview on the draft origin, and PDFs, which a sandboxed document could not
+#: show in the browser's own viewer. Every other file gets
+#: ``Content-Security-Policy: sandbox`` beside ``nosniff``.
+_DRAFT_DOCUMENT_TYPES = frozenset({"text/html", pdf_viewer.PDF_TYPE})
 
 
 def _artifact_folder_component(source, folder: Path) -> str:
@@ -426,7 +450,19 @@ def _draft_file_response(
     if name is not None:
         return _pdf_asset_response(name, cors=cors)
     parts = _draft_file_parts(rel_path, artifact.metadata)
-    media_type = mimetypes.guess_type(parts[-1])[0] or "application/octet-stream"
+    bundled = artifact_bundle.serves_as_bundle(artifact.metadata)
+    # The path exactly as the framework decoded it (once), before any split:
+    # a backslash, an empty or dot segment is refused here, not normalized.
+    # The page itself always loads; a dot-file, anton's own files and a
+    # secret-looking sibling never do; anything else off anton's rules only
+    # while COWORK_MULTI_FILE_ARTIFACTS is on (ENG-5509).
+    if bundled and artifact_bundle.draft_path_refused(artifact.metadata, rel_path):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact file not found")
+    media_type = (
+        artifact_bundle.media_type_for(parts[-1])
+        if bundled
+        else mimetypes.guess_type(parts[-1])[0] or "application/octet-stream"
+    )
     try:
         resources, fd, file_stat = artifact_files.open_pinned_draft_file(
             artifact.source, artifact.folder, parts
@@ -453,6 +489,10 @@ def _draft_file_response(
         )
         if viewer and media_type == pdf_viewer.PDF_TYPE:
             extra |= _pdf_headers(cors)
+        if media_type not in _DRAFT_DOCUMENT_TYPES:
+            # A file that isn't a page, opened on its own (an SVG, a script),
+            # runs nothing on this origin (ENG-5509).
+            extra["Content-Security-Policy"] = "sandbox"
         return _draft_stream(resources, fd, file_stat.st_size, media_type, scope=scope, extra_headers=extra)
     except BaseException:
         resources.close()
@@ -495,6 +535,11 @@ class _SourceUpdateBody(BaseModel):
     expectedRevisionId: str | None = Field(min_length=1, max_length=80)
     path: str | None = Field(default=None, max_length=1000)
     summary: str = Field(default="Edited artifact", max_length=240)
+
+
+class _RenameBody(BaseModel):
+    # Checked in the route so a refusal reads as one line, not a validation list.
+    name: str = Field(max_length=4000)
 
 
 class _RestoreBody(BaseModel):
@@ -576,6 +621,7 @@ async def _sync_live_artifact(
         PageNotPublishable,
         PublishOwnedByOtherUser,
         PublishTooLarge,
+        PublishUrlMissing,
         ShareOrgRequired,
         WebsiteRefused,
         desktop_publish_credential,
@@ -656,6 +702,10 @@ async def _sync_live_artifact(
         # Repeats on every save until the artifact shrinks, so no traceback.
         logger.warning("Could not synchronize live artifact %s: it is too large to publish", folder)
         return False
+    except PublishUrlMissing:
+        # A self-hosted server with no publisher: repeats on every save until one is set, so no traceback.
+        logger.warning("Could not synchronize live artifact %s: no publish URL is set", folder)
+        return False
     except PageNotPublishable:
         # Repeats on every save until the file changes, so no traceback.
         logger.warning(
@@ -695,24 +745,9 @@ async def _sync_live_artifact(
 async def _acquire_live_publish_lock(
     folder: Path, scope: TenantScope, *, timeout_s: float | None = None
 ) -> bool:
-    from cowork.services.artifact_locks import acquire
-
-    if timeout_s is None:
-        timeout_s = _LIVE_PUBLISH_TIMEOUT_S
-    loop = asyncio.get_running_loop()
-    lock_deadline = loop.time() + timeout_s
-    while True:
-        try:
-            if await run_efs(
-                partial(acquire, folder.parent, folder.name, ttl_s=_LIVE_PUBLISH_LOCK_TTL_S),
-                scope=scope,
-            ):
-                return True
-        except FilesystemBusy:
-            pass  # a busy file store is a busy lock: wait and try again
-        if loop.time() >= lock_deadline:
-            return False
-        await asyncio.sleep(0.1)
+    return await acquire_live_publish_lock(
+        folder, scope, timeout_s=_LIVE_PUBLISH_TIMEOUT_S if timeout_s is None else timeout_s
+    )
 
 
 async def _current_capabilities(
@@ -733,13 +768,14 @@ async def _current_capabilities(
     as a shortcut into the chat, so ``quickEditDirect`` is false for it.
     """
     if not capabilities["canEdit"]:
-        return {**capabilities, "canQuickEdit": False, "quickEditDirect": False}
+        return {**capabilities, "canQuickEdit": False, "quickEditDirect": False, "canRename": False}
     can_edit = await has_product_permission(scope, "artifact.manage")
     can_execute = await has_product_permission(scope, "product.execute")
     can_address = capabilities["canAddressWithAgent"] and can_edit and can_execute
     current = {
         **capabilities,
         "canEdit": can_edit,
+        "canRename": can_edit,
         "canAddressWithAgent": can_address,
         "canResolveComments": capabilities["canResolveComments"] and can_edit,
     }
@@ -753,6 +789,10 @@ async def _current_capabilities(
     # The export route needs `artifact.manage` too, so it offers nothing here.
     if not can_edit and "exportFormats" in capabilities:
         current["exportFormats"] = []
+    # A deck's PowerPoint and Google Slides run a turn in its task; printing
+    # to PDF needs nothing beyond the preview.
+    if not can_address and "deckExports" in capabilities:
+        current["deckExports"] = [f for f in capabilities["deckExports"] if f == "pdf"]
     return current
 
 
@@ -794,7 +834,7 @@ def _workspace_state(
     export_source = (
         primary_export_source(folder=folder, metadata=metadata)
         if with_export
-        else ExportSource(source_name="", is_backend=False)
+        else ExportSource(source_name="", is_backend=False, is_deck=metadata_is_deck(metadata))
     )
     return _WorkspaceState(result, repair, export_source)
 
@@ -931,6 +971,48 @@ async def update_artifact_source(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_not_found_detail(exc)) from exc
     except (RevisionValidationError, TimeoutError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.patch("/workspace/{project_ref}/{artifact_id}", dependencies=[Depends(require(WindowProof))])
+async def rename_artifact(
+    project_ref: str,
+    artifact_id: ArtifactIdDep,
+    body: _RenameBody,
+    scope: ScopeDep,
+):
+    """Rename the artifact: its name, never its slug, so its links keep working.
+
+    A published artifact's link takes the name as its title, also when the
+    name is unchanged: sending the same name again retries a link that
+    failed to update."""
+    from cowork.services import artifact_rename
+
+    await require_product_permission(scope, "artifact.manage")
+    try:
+        name = artifact_rename.normalize_artifact_name(body.name)
+    except artifact_rename.ArtifactNameError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    from cowork.docs.store import DocError
+
+    source, folder, _metadata, _capabilities = await _owner_workspace(scope, project_ref, artifact_id)
+    try:
+        await run_efs(partial(artifact_rename.write_artifact_name, source, folder, name), scope=scope)
+    except artifact_rename.DocRenameRefused as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="A doc is renamed from the doc itself.") from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_not_found_detail(exc)) from exc
+    except (OSError, ValueError, DocError) as exc:
+        # A link or a damaged file where metadata.json should be.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="The artifact's metadata can't be renamed safely."
+        ) from exc
+    try:
+        link = await artifact_rename.sync_link_title(scope, folder, project_id=source.project_id)
+    except Exception:
+        # The name is saved; only the link lags, and a retry catches it up.
+        logger.warning("Link title sync failed after a rename", exc_info=True)
+        link = "failed"
+    return {"name": name, "linkTitle": link}
 
 
 _EXPORT_REFUSAL_STATUS = {
@@ -1139,6 +1221,7 @@ class _AccessSaveRoute(APIRoute):
 
 
 OWN_EMAIL_REFUSAL = "Your own email address can't be added: you can always open your own artifact."
+ROLES_UNAVAILABLE_REFUSAL = "Roles are available in organizations only: share with people by email."
 
 
 class CheckedAccess(NamedTuple):
@@ -1199,10 +1282,21 @@ async def _checked_team_audience(
     ``principal`` is the route's get_principal dependency, so an override of
     it applies here too.
 
-    Outside MindsHub mode, and for a save that isn't restricted, ``access``
-    is returned as it is: there are no teams or org members there, and
-    artifact_audience.for_publisher keeps a rule that names them
-    restricted to its owner."""
+    - ``roles`` (each principal's role) is checked against the audience the
+      save leaves, the stored rule's for each field the save leaves out: a
+      key naming no principal of it, ``org`` without ``org_allowed``, or a
+      role an artifact doesn't give is a 400, and a principal it leaves out
+      gets ``commenter`` (sharing_contract.checked_roles). A role given to
+      the org's default team becomes the org's, as the team does; one given
+      to a person who has left the org is dropped with them.
+
+    Outside MindsHub mode roles are refused (400): people are named by
+    address only there. Otherwise, there and for a save that isn't
+    restricted, ``access`` is returned as it is: there are no teams or org
+    members there, and artifact_audience.for_publisher keeps a rule that
+    names them restricted to its owner."""
+    from anton.publish_access import normalize_emails
+
     from cowork.services.artifact_access import FOREIGN_TEAM_REFUSAL, NOT_A_MEMBER_REFUSAL
     from cowork.services.mindshub_client import (
         PERMISSIONS_UNREACHABLE,
@@ -1220,6 +1314,8 @@ async def _checked_team_audience(
         resolve_skill_viewer,
     )
 
+    if not scope.org_mode and access.roles is not None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=ROLES_UNAVAILABLE_REFUSAL)
     if not scope.org_mode or not access.restricted:
         return CheckedAccess(access)
     own_email = (principal.email if principal is not None else "").strip().lower()
@@ -1231,8 +1327,9 @@ async def _checked_team_audience(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     org_allowed = access.org_allowed
+    roles = dict(access.roles) if access.roles is not None else None
     rule: ArtifactRule | None = None
-    if team_ids or user_ids or org_allowed:
+    if team_ids or user_ids or org_allowed or roles is not None:
         rule = await stored_rule()
         if team_ids or (org_allowed and not rule.org_allowed):
             viewer = await resolve_skill_viewer(
@@ -1244,6 +1341,9 @@ async def _checked_team_audience(
             team_ids = list(teams.team_ids)
             if teams.named_default:
                 org_allowed = True
+                default_role = (roles or {}).pop(team_principal(viewer.default_team_id), None)
+                if roles is not None and default_role is not None:
+                    roles.setdefault(ORG_PRINCIPAL, default_role)
             added = [t for t in team_ids if t not in rule.allowed_team_ids]
             if added and not viewer.teams_known:
                 # Without the caller's teams the default team can't be told
@@ -1294,12 +1394,35 @@ async def _checked_team_audience(
                 kept=[u for u in asked if u in stored_people],
                 refusal=NOT_A_MEMBER_REFUSAL,
             )
+            departed = [u for u in user_ids if u != me and u not in members]
             user_ids = [u for u in user_ids if u == me or u in members]
+            for gone in departed:
+                (roles or {}).pop(user_principal(gone), None)
+    if roles is not None:
+        assert rule is not None
+        try:
+            roles = checked_roles(
+                SharedKind.ARTIFACT,
+                roles,
+                principals=audience_principals(
+                    org_allowed=rule.org_allowed if org_allowed is None else org_allowed,
+                    team_ids=rule.allowed_team_ids if access.allowed_team_ids is None else team_ids,
+                    user_ids=rule.allowed_user_ids if access.allowed_user_ids is None else user_ids,
+                    emails=(
+                        rule.allowed_emails
+                        if access.allowed_emails is None
+                        else normalize_emails([e for e in access.allowed_emails if e.strip()])
+                    ),
+                ),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     checked = access.model_copy(
         update={
             AudienceField.ORG_ALLOWED.value: org_allowed,
             AudienceField.ALLOWED_TEAM_IDS.value: team_ids if access.allowed_team_ids is not None else None,
             AudienceField.ALLOWED_USER_IDS.value: user_ids if access.allowed_user_ids is not None else None,
+            ROLES_FIELD: roles,
         }
     )
     return CheckedAccess(checked, rule)
@@ -1314,18 +1437,7 @@ def _owner_publish_context(scope: TenantScope, folder: Path):
     which exists on an org deployment — which is why the whole `/publish` router
     is local-only.
     """
-    from cowork.services.artifact_autopublish import _active_workspace_id, _publish_url
-    from cowork.services.artifact_publish_key import PublishKey
-
-    return (
-        folder.parent,
-        _publish_url(scope),
-        PublishKey(
-            str(scope.user_id), str(scope.org_id),
-            min_ttl_s=_LIVE_PUBLISH_LOCK_TTL_S + 60.0,
-            workspace_id=_active_workspace_id(scope),
-        ),
-    )
+    return (folder.parent, *org_publish_context(scope, lock_ttl_s=_LIVE_PUBLISH_LOCK_TTL_S))
 
 
 def _refuse_widget(metadata: ArtifactMetadata | None) -> None:
@@ -1654,11 +1766,41 @@ async def save_artifact_access(
         )
         return checked.access, checked.stored
 
-    return await _publish_live(
+    published = await _publish_live(
         scope, source, folder, artifact_id,
         plan=plan, notify=notify or None, owner_save=True, principal=principal,
         failure_log="Could not change access for artifact %s", bearer_token=bearer_token,
     )
+    if isinstance(published, dict):
+        await _audit_share(scope, principal, source=source, slug=folder.name)
+    return published
+
+
+async def _audit_share(scope: TenantScope, principal: Principal | None, *, source, slug: str) -> None:
+    """Record the save of an artifact's sharing as an audit event
+    (SharedResourceMutation, action ``share``), as a skill's sharing save
+    does, once the save is live. MindsHub mode only. The share already
+    stands, so a failed write is logged, never answered as a failed save."""
+    from cowork.services.artifact_ownership import artifact_resource_key
+    from cowork.services.shared_resources import ARTIFACT, SHARE_ACTION, SharedResourceAccess
+
+    if not scope.org_mode:
+        return
+
+    def record(unit) -> None:
+        SharedResourceAccess(unit, principal).stage_event(
+            ARTIFACT, artifact_resource_key(source.project_id, slug), action=SHARE_ACTION
+        )
+        unit.commit()
+
+    try:
+        await run_db(record, scope=scope)
+    except Exception:
+        logger.warning(
+            "Could not record an artifact share in the audit log",
+            exc_info=True,
+            extra={"event": "artifact_share_audit_failed"},
+        )
 
 
 async def _publish_live(
@@ -2156,6 +2298,133 @@ async def artifact_revision_content(
     return Response(content=found.data, media_type=found.content_type, headers=_DRAFT_RESPONSE_HEADERS)
 
 
+#: Every file the API origin serves out of a revision: no script in it runs
+#: with the API's origin, whatever its type, and the type is never guessed.
+_REVISION_FILE_HEADERS = {**_DRAFT_RESPONSE_HEADERS, "Content-Security-Policy": "sandbox"}
+
+
+@router.get("/workspace/{project_ref}/{artifact_id}/revisions/{revision_id}/files/{rel_path:path}")
+async def artifact_revision_file(
+    project_ref: str,
+    artifact_id: ArtifactIdDep,
+    revision_id: str,
+    rel_path: str,
+    scope: ScopeDep,
+):
+    """One file of a multi-file page as it was at a revision (ENG-5509): the
+    page itself or one of its images, styles, scripts or data files, so an
+    earlier version (a chat card, the comparison view, the history) shows with
+    the files it had, not today's.
+
+    Owner-authorized as the revision GET is. Only bundle paths are served
+    (anton's allowlist; no ``..``, dot or internal names); a revision recorded
+    before ENG-5509 serves today's file under the same rules. Every answer has
+    its real media type, ``nosniff``, ``Content-Security-Policy: sandbox`` and
+    no caching: these bytes come from the API's own origin, so they are only
+    ever data for the app (which inlines them into a sandboxed preview),
+    never a page that runs here.
+    """
+    source, folder, metadata, _capabilities = await _owner_workspace(
+        scope, project_ref, artifact_id
+    )
+    try:
+        found = await run_efs(
+            partial(
+                artifact_bundle.run_trusted, source, folder,
+                revision_file, folder, metadata, revision_id, rel_path,
+            ),
+            scope=scope,
+        )
+    except (FileNotFoundError, artifact_bundle.BundleUnavailable) as exc:
+        detail = _not_found_detail(exc) if isinstance(exc, FileNotFoundError) else "Revision file not found"
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail) from exc
+    except RevisionValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    headers = dict(_REVISION_FILE_HEADERS)
+    if found.current:
+        # A revision from before ENG-5509 recorded its page alone: this file
+        # is today's, which the app may label as such.
+        headers["X-Cowork-Revision-File"] = "current"
+    return Response(content=found.data, media_type=found.content_type, headers=headers)
+
+
+@router.get("/workspace/{project_ref}/{artifact_id}/files")
+async def artifact_bundle_files(
+    project_ref: str,
+    artifact_id: ArtifactIdDep,
+    scope: ScopeDep,
+):
+    """The files that make up the artifact (ENG-5509): for a page, its bundle
+    (the page first, then every file beside it that anton's rules allow: what
+    a download zips, a version keeps and a publish sends); for anything else,
+    its primary file alone.
+
+    ``{"multi_file": bool, "files": [{"path", "size", "sha256", "media_type"}],
+    "total_bytes": int}``. 413 when the folder is over a bundle cap (500
+    files, 15 MB per file, 50 MB in all), 404 when it has no file.
+    """
+    source, folder, metadata, _capabilities = await _owner_workspace(
+        scope, project_ref, artifact_id
+    )
+    try:
+        return await run_efs(
+            partial(artifact_bundle.run_trusted, source, folder, artifact_bundle.list_files, folder, metadata),
+            scope=scope,
+        )
+    except artifact_bundle.BundleTooLargeError as exc:
+        raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=str(exc)) from exc
+    except (artifact_bundle.BundleUnavailable, OSError) as exc:
+        # OSError: a link where the folder or a file should be (ELOOP), or
+        # one gone since the lookup.
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found") from exc
+
+
+@router.get("/workspace/{project_ref}/{artifact_id}/download")
+async def download_artifact(
+    project_ref: str,
+    artifact_id: ArtifactIdDep,
+    scope: ScopeDep,
+    download_format: Literal["auto", "zip", "page"] = Query(default="auto", alias="format"),
+):
+    """The artifact as a file to save (ENG-5509).
+
+    ``auto``: a ``<slug>.zip`` of the page's bundle when it has more than the
+    page, else the page alone (``<slug>.html``, or the primary's own suffix
+    for a document). ``zip`` always zips; ``page`` is the primary file alone.
+    The zip is anton's (sorted, fixed timestamps, names from the listing
+    only), built within the bundle caps and streamed. 413 over a cap.
+    """
+    source, folder, metadata, _capabilities = await _owner_workspace(
+        scope, project_ref, artifact_id
+    )
+    try:
+        download = await run_efs(
+            partial(
+                artifact_bundle.run_trusted, source, folder,
+                artifact_bundle.build_download, folder, metadata, download_format,
+            ),
+            scope=scope,
+        )
+    except artifact_bundle.BundleTooLargeError as exc:
+        raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=str(exc)) from exc
+    except (artifact_bundle.BundleUnavailable, OSError) as exc:
+        # OSError: a link where the folder or a file should be (ELOOP), or
+        # one gone since the lookup.
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found") from exc
+    return StreamingResponse(
+        artifact_bundle.iter_body(download.body),
+        media_type=download.media_type,
+        headers={
+            **_DRAFT_RESPONSE_HEADERS,
+            # An attachment, and never a page that runs on the API's origin.
+            "Content-Security-Policy": "sandbox",
+            "Content-Disposition": attachment_disposition(download.filename),
+            "Content-Length": str(download.size),
+        },
+        background=BackgroundTask(download.body.close),
+    )
+
+
 @router.post(
     "/workspace/{project_ref}/{artifact_id}/revisions/{revision_id}/restore",
     dependencies=[Depends(require(WindowProof))],
@@ -2175,6 +2444,9 @@ async def restore_artifact_revision(
         actor_id = str(scope.user_id) if scope and scope.user_id else None
         saved = await run_efs(
             partial(
+                artifact_bundle.run_trusted,
+                source,
+                folder,
                 restore_revision,
                 folder,
                 metadata,
@@ -2353,13 +2625,16 @@ async def decide_agent_repair(
     scope: ScopeDep,
 ):
     await require_product_permission(scope, "artifact.manage")
-    _source, folder, metadata, _capabilities = await _owner_workspace(
+    source, folder, metadata, _capabilities = await _owner_workspace(
         scope, project_ref, artifact_id
     )
     try:
         actor_id = str(scope.user_id) if scope and scope.user_id else None
         return await run_efs(
             partial(
+                artifact_bundle.run_trusted,
+                source,
+                folder,
                 finalize_agent_repair,
                 folder,
                 metadata,

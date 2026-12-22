@@ -243,7 +243,10 @@ def _open_recorded(
 ) -> _Opened:
     """The file store half of a lookup by its location row: one root, one
     folder, its metadata, then `read` when that folder answers the request.
-    Runs on a file store thread (run_efs)."""
+    A row that may answer and whose folder holds the id owns it, so a caller
+    without the owner's review grant on a co-member's folder gets a 404
+    rather than any other folder holding the id. Runs on a file store thread
+    (run_efs)."""
     from cowork.services.artifact_draft_review import draft_review_allows
 
     recorded = resolve_recorded_folder(lookup.source, lookup.row.location.slug, artifact_id)
@@ -254,9 +257,7 @@ def _open_recorded(
     elif draft_review_allows(recorded.folder, org_id):
         artifact = ResolvedArtifact(lookup.source, recorded.folder, recorded.metadata, False)
     else:
-        # No grant on a co-member's folder: the scan decides, as it did
-        # before rows existed, so a refusal reads as a missing artifact.
-        return _Opened(recorded.check)
+        raise _not_found()
     return _Opened(recorded.check, ReviewedRead(artifact, read(artifact)))
 
 
@@ -282,9 +283,10 @@ def _duplicated() -> HTTPException:
 def _one_of(held: list[HeldFolder], *, recorded: Location | None) -> HeldFolder:
     """The one folder of `held`, two or more holding the id, that answers: the
     one the id's location row names, or none, a 409."""
-    for item in held:
-        if recorded is not None and recorded_location(item.source, item.folder) == recorded:
-            return item
+    if recorded is not None:
+        for item in held:
+            if recorded_location(item.source, item.folder) == recorded:
+                return item
     raise _duplicated()
 
 
@@ -487,16 +489,15 @@ def _open_or_scan(
     thread (run_efs), so the lookup waits for a file store slot once.
 
     A scan run while a row that is not conflicted names a folder of the
-    request's project answers with that folder when it finds it among two or
-    more (_trusted_row): another folder holding the id is a duplicate, not a
-    conflict.
+    request's project, as after its open failed to read that folder, answers
+    with that folder when it finds it among two or more (_trusted_row):
+    another folder holding the id is a duplicate, not a conflict.
 
-    When the row's folder holds the id but does not answer, because the id
-    is conflicted, the row names another project, or the caller may not be
-    served that folder, the scan reads the caller's own roots first and
-    records nothing: no row moves while its folder holds the id, a duplicate
-    beside it changes nothing, and a co-member's legacy roots are neither
-    statted nor indexed on every lookup. One exception clears a conflicted mark: when that scan
+    When the row's folder holds the id but the row cannot answer, because
+    the id is conflicted or the row names another project, the scan reads
+    the caller's own roots first and records nothing: no row moves while its
+    folder holds the id, and a co-member's legacy roots are neither statted
+    nor indexed on every lookup. One exception clears a conflicted mark: when that scan
     found the row's folder alone and a strict count of every root of the
     project (_strictly_held) finds it alone too. That count reads each
     co-member's legacy roots as well, so it runs at most once per id every
@@ -631,7 +632,8 @@ async def review_artifact_for_request(
 
     In org tenancy the artifact's location row names its folder, and the
     lookup opens only that one: the caller's own, or a co-member's behind the
-    owner's review grant. Without a row that answers, or when its folder no
+    owner's review grant, and without that grant a 404, whatever other
+    folder holds the id. Without a row that answers, or when its folder no
     longer holds the artifact, the lookup lists the project's roots: the
     caller's own folder answers, else a co-member's behind the grant, and two
     folders in the roots that decide are a 409, unless a row that is not

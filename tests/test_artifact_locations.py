@@ -437,12 +437,12 @@ def test_a_checked_copy_of_a_recorded_id_keeps_the_row_and_is_logged(tmp_path, d
     assert duplicates() == [("brief", "brief-copy")]
 
 
-@pytest.mark.parametrize("row", ["none", "stale", "elsewhere", "conflicted"])
+@pytest.mark.parametrize("row", ["none", "stale", "conflicted"])
 def test_a_checked_copy_marks_the_id_conflicted_where_no_row_names_a_found_folder(tmp_path, duplicates, row):
     """Two folders found mark the id conflicted as before when no row can
     say which one keeps it: there is no row yet, the row's folder was just
-    found no longer holding the id (`replaces`), the row names a folder of
-    the project that was not found, or the id is conflicted already."""
+    found no longer holding the id (`replaces`), or the id is conflicted
+    already."""
     org_id = str(uuid4())
     project = make_project(tmp_path, org_id)
     artifact_id = uuid4().hex
@@ -450,9 +450,9 @@ def test_a_checked_copy_marks_the_id_conflicted_where_no_row_names_a_found_folde
     old = Location(project.id, None, "brief-old")
     replaces = None
     with scoped(org_id) as session:
-        if row in ("stale", "elsewhere"):
+        if row == "stale":
             record_checked_folders(session, artifact_id=artifact_id, folders=[old])
-            replaces = old if row == "stale" else None
+            replaces = old
         elif row == "conflicted":
             record_checked_folders(session, artifact_id=artifact_id, folders=[brief, old])
 
@@ -462,8 +462,51 @@ def test_a_checked_copy_marks_the_id_conflicted_where_no_row_names_a_found_folde
 
     assert outcome is artifact_locations.RecordOutcome.CONFLICTED
     assert _conflicted(org_id, artifact_id)
-    assert _row(org_id, artifact_id) == (old if row == "elsewhere" else brief)
+    assert _row(org_id, artifact_id) == brief
     assert duplicates() == []
+
+
+def test_a_count_that_misses_the_rows_folder_keeps_the_row_unmarked(tmp_path, duplicates):
+    """Two folders found, neither the row's: the row's folder may still hold
+    the id, as one the count could not read does, and no `replaces` says it
+    no longer does. The row stays unmarked, and both folders are logged."""
+    org_id = str(uuid4())
+    project = make_project(tmp_path, org_id)
+    artifact_id = uuid4().hex
+    brief, plant, other = (Location(project.id, None, slug) for slug in ("brief", "plant", "other"))
+    with scoped(org_id) as session:
+        record_checked_folders(session, artifact_id=artifact_id, folders=[brief])
+
+        outcome = record_checked_folders(session, artifact_id=artifact_id, folders=[plant, other])
+
+    assert outcome is artifact_locations.RecordOutcome.KEPT
+    assert _row(org_id, artifact_id) == brief
+    assert not _conflicted(org_id, artifact_id)
+    assert duplicates() == [("brief", "plant"), ("brief", "other")]
+
+
+@pytest.mark.parametrize("owners", ["same", "another", "stale_unknown"])
+def test_a_stale_row_moves_to_a_lone_folder_only_with_the_same_owner(tmp_path, owners):
+    """A lookup found the row's folder `brief` no longer holding the id and
+    one folder, `plant`, holding it. The row moves there only when `plant`
+    has the owner recorded for `brief`, or `brief` has none."""
+    org_id, owner, member = str(uuid4()), str(uuid4()), str(uuid4())
+    project = make_project(tmp_path, org_id)
+    artifact_id = uuid4().hex
+    brief, plant = Location(project.id, None, "brief"), Location(project.id, None, "plant")
+    with scoped(org_id) as session:
+        record_checked_folders(session, artifact_id=artifact_id, folders=[brief])
+        if owners != "stale_unknown":
+            artifact_ownership.record_artifact_owner(session, project.id, "brief", owner, action="create")
+        plants_owner = owner if owners == "same" else member
+        artifact_ownership.record_artifact_owner(session, project.id, "plant", plants_owner, action="create")
+
+        outcome = record_checked_folders(session, artifact_id=artifact_id, folders=[plant], replaces=brief)
+
+    moves = owners != "another"
+    assert outcome is (artifact_locations.RecordOutcome.RECORDED if moves else artifact_locations.RecordOutcome.KEPT)
+    assert _row(org_id, artifact_id) == (plant if moves else brief)
+    assert not _conflicted(org_id, artifact_id)
 
 
 def test_rows_are_per_organization(tmp_path):
@@ -715,17 +758,18 @@ async def test_a_folder_planted_after_the_owners_row_leaves_the_owner_their_fold
     tmp_path, org_deployment, entry_point,
 ):
     """A co-member's folder holding the id of the owner's recorded artifact
-    is a duplicate: the co-member's lookup serves them their own folder and
-    records nothing, since the row's folder still holds the id, and the
-    owner is still served theirs."""
+    is a duplicate. The row's folder holds the id, so it owns it: the
+    co-member, who has no review grant on it, gets a 404 rather than their
+    copy, the id is not marked, and the owner is still served their folder."""
     plant = _owners_artifact(tmp_path)
     first = await _review(plant.org_id, plant.owner, plant.project, plant.artifact_id, entry=entry_point)
     assert first.folder == plant.owners_folder and not _conflicted(plant.org_id, plant.artifact_id)
 
     _plant(plant)
-    seen = await _review(plant.org_id, plant.member, plant.project, plant.artifact_id, entry=entry_point)
+    third = str(uuid4())
 
-    assert seen.folder == plant.planted
+    for caller in (plant.member, third):
+        assert await _refused(plant.org_id, caller, plant.project, plant.artifact_id, entry=entry_point) == 404
     assert not _conflicted(plant.org_id, plant.artifact_id)
     owners = await _review(plant.org_id, plant.owner, plant.project, plant.artifact_id, entry=entry_point)
     assert (owners.folder, owners.is_own) == (plant.owners_folder, True)
@@ -766,6 +810,93 @@ async def test_a_scan_that_finds_the_rows_folder_and_a_copy_answers_with_the_row
     assert _row(org_id, artifact_id) == Location(project.id, None, "brief")
     assert not _conflicted(org_id, artifact_id)
     assert set(duplicates()) == {("brief", "brief-copy")}
+
+
+async def test_a_lookup_that_cannot_read_the_rows_folder_never_marks_the_id(
+    tmp_path, org_deployment, entry_point, duplicates,
+):
+    """A member writes the id of the owner's `brief` into two folders of
+    their own. The owner's lookup reads `brief` while its metadata is half
+    written, so the open and the scan both miss it and the scan finds only
+    the two copies. No `replaces` says `brief` no longer holds the id, so
+    the row stays unmarked, and once the write completes the owner is
+    served `brief` again."""
+    org_id, owner = str(uuid4()), str(uuid4())
+    project = make_project(tmp_path, org_id)
+    artifact_id, brief = _write(project_root(project), "brief")
+    assert (await _review(org_id, owner, project, artifact_id, entry=entry_point)).folder == brief
+    for slug in ("plant-1", "plant-2"):
+        _write(project_root(project), slug, artifact_id)
+    metadata = brief / "metadata.json"
+    whole = metadata.read_text()
+    metadata.write_text(whole[: len(whole) // 2])
+    artifact_identity._clear_identity_indexes()
+
+    assert await _refused(org_id, owner, project, artifact_id, entry=entry_point) == 409
+
+    metadata.write_text(whole)
+    artifact_identity._clear_identity_indexes()
+    assert not _conflicted(org_id, artifact_id)
+    assert sorted(duplicates()) == [("brief", "plant-1"), ("brief", "plant-2")]
+    assert (await _review(org_id, owner, project, artifact_id, entry=entry_point)).folder == brief
+
+
+async def test_a_gap_in_the_owners_folder_never_hands_its_id_to_another_members_copy(
+    tmp_path, org_deployment, entry_point,
+):
+    """The owner's agent recreates `brief`, so for one lookup it is gone and
+    a member's `plant` alone holds the id. `plant` has another recorded
+    owner, so the row keeps naming `brief`, and once `brief` is back every
+    lookup is served it."""
+    org_id, owner, member = str(uuid4()), str(uuid4()), str(uuid4())
+    project = make_project(tmp_path, org_id)
+    artifact_id, brief = _write(project_root(project), "brief")
+    _, plant = _write(project_root(project), "plant", artifact_id)
+    with scoped(org_id) as session:
+        artifact_ownership.record_artifact_owner(session, project.id, "brief", owner, action="create")
+        artifact_ownership.record_artifact_owner(session, project.id, "plant", member, action="create")
+        record_checked_folders(session, artifact_id=artifact_id, folders=[Location(project.id, None, "brief")])
+    away = tmp_path / "brief-being-rewritten"
+    brief.rename(away)
+    artifact_identity._clear_identity_indexes()
+
+    assert (await _review(org_id, owner, project, artifact_id, entry=entry_point)).folder == plant
+    assert _row(org_id, artifact_id) == Location(project.id, None, "brief")
+
+    away.rename(brief)
+    artifact_identity._clear_identity_indexes()
+    for caller in (owner, member):
+        assert (await _review(org_id, caller, project, artifact_id, entry=entry_point)).folder == brief
+    assert not _conflicted(org_id, artifact_id)
+
+
+@pytest.mark.parametrize("granted", [True, False], ids=["granted", "not_granted"])
+async def test_a_co_members_scan_answers_with_the_rows_folder_behind_the_grant(
+    tmp_path, org_deployment, monkeypatch, entry_point, duplicates, granted,
+):
+    """The row names the owner's legacy folder, and a member's legacy root
+    holds a copy. A third member's open of the row's folder fails, so the
+    lookup scans: neither folder is the caller's own, and the row's folder
+    answers behind the owner's review grant, or the lookup is a 404, never
+    a 409 and never the copy."""
+    plant = _owners_artifact(tmp_path)
+    await _review(plant.org_id, plant.owner, plant.project, plant.artifact_id, entry=entry_point)
+    members_root = legacy_root(plant.project, str(make_conversation(plant.project, plant.member)))
+    _, copy = _write(members_root, "copy", plant.artifact_id)
+    artifact_identity._clear_identity_indexes()
+    monkeypatch.setattr(
+        artifact_draft_review, "draft_review_allows", lambda path, _org: granted and Path(path) == plant.owners_folder,
+    )
+    _unopened(monkeypatch)
+    third = str(uuid4())
+
+    if granted:
+        seen = await _review(plant.org_id, third, plant.project, plant.artifact_id, entry=entry_point)
+        assert (seen.folder, seen.is_own) == (plant.owners_folder, False)
+    else:
+        assert await _refused(plant.org_id, third, plant.project, plant.artifact_id, entry=entry_point) == 404
+    assert not _conflicted(plant.org_id, plant.artifact_id)
+    assert duplicates() == [(plant.owners_folder.name, copy.name)]
 
 
 @pytest.mark.parametrize("row", ["conflicted", "stale"])
@@ -2422,37 +2553,6 @@ async def test_a_granted_copy_in_a_co_members_workspace_never_replaces_the_owner
     assert _conflicted(plant.org_id, plant.artifact_id)
 
 
-async def test_a_co_members_lookup_that_cannot_list_the_workspaces_leaves_the_row(
-    tmp_path, org_deployment, monkeypatch, entry_point,
-):
-    """The owner's row names their legacy folder, which the co-member opens
-    but may not be served. Listing the conversation workspaces fails during
-    the co-member's lookup, which serves them the plant in the shared root.
-    The row's folder still holds the id, so the row stays as it was, and the
-    owner is still served their folder."""
-    plant = _owners_artifact(tmp_path)
-    first = await _review(plant.org_id, plant.owner, plant.project, plant.artifact_id, entry=entry_point)
-    assert first.folder == plant.owners_folder
-    _plant(plant)
-    conversations = Path(plant.project.path) / "conversations"
-    real_iterdir = Path.iterdir
-
-    def iterdir(path):
-        if path == conversations:
-            raise OSError(errno.EIO, "Input/output error")
-        return real_iterdir(path)
-
-    with monkeypatch.context() as unlisted:
-        unlisted.setattr(Path, "iterdir", iterdir)
-        seen = await _review(plant.org_id, plant.member, plant.project, plant.artifact_id, entry=entry_point)
-
-    assert (seen.folder, seen.is_own) == (plant.planted, True)
-    assert not _conflicted(plant.org_id, plant.artifact_id)
-    assert _row(plant.org_id, plant.artifact_id).slug == plant.owners_folder.name
-    owners = await _review(plant.org_id, plant.owner, plant.project, plant.artifact_id, entry=entry_point)
-    assert (owners.folder, owners.is_own) == (plant.owners_folder, True)
-
-
 def _failing_reads(monkeypatch, *, folder_name: str) -> dict[str, bool]:
     """Make every read of `folder_name`'s identity raise EIO while the
     returned switch is on."""
@@ -2998,9 +3098,9 @@ async def test_an_owners_lookup_of_a_conflicted_id_reads_only_the_owners_roots(
     for conversation in members[1:]:
         _write(legacy_root(plant.project, str(conversation)), "other")
     artifact_identity._clear_identity_indexes()
+    _mark_conflicted(plant.org_id, plant.artifact_id)
     seen = await _review(plant.org_id, plant.member, plant.project, plant.artifact_id)
     assert (seen.folder.name, seen.is_own) == ("copy", True)
-    _mark_conflicted(plant.org_id, plant.artifact_id)
     # Warm the owner's cached indexes.
     assert (await _review(plant.org_id, plant.owner, plant.project, plant.artifact_id)).folder == plant.owners_folder
 

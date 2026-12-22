@@ -4,7 +4,7 @@ import dataclasses
 import logging
 import threading
 import uuid
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from pathlib import Path
 
 from cowork.coding.commands import CommandIntent
@@ -67,6 +67,7 @@ class CodingTurnOperations:
         default_model: str,
         code_skills: CodeSkillService | None = None,
         model_levels: ModelLevels | None = None,
+        routers: Collection[str] = (),
     ) -> CodingSession:
         """Record a task and return it; a local task prepares in the background."""
 
@@ -82,6 +83,7 @@ class CodingTurnOperations:
             code_skills,
             model_levels=model_levels,
             folder_busy=folder_busy,
+            routers=routers,
         )
         if isinstance(begun, CodingSession):
             intent = self._validated_command_intent(begun, request.prompt, request.attachments)
@@ -373,6 +375,9 @@ class CodingTurnOperations:
             busy = self._shared_folder_conflict(session_id, self._shared_roots(session))
             if busy:
                 raise RuntimeError(busy)
+            restart_runtime = session.next_permission_mode is not None
+            if restart_runtime and self.runtimes.terminal_is_running(session_id):
+                raise RuntimeError("Stop the task terminal to use the new permissions")
             engine_attachments = validate_references(session, attachments)
             # Mode changes must finish preflight before allocating a new run.
             if continue_completed:
@@ -405,6 +410,7 @@ class CodingTurnOperations:
                     intent.is_review,
                     intent.resumes_goal,
                 ),
+                kwargs={"restart_runtime": restart_runtime},
                 name=f"coding-turn-{session_id[:8]}",
                 daemon=True,
             )

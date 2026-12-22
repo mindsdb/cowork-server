@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from cowork.coding.approvals import MCP_ELICITATION_METHOD, engine_reply, is_mcp_tool_approval
 from cowork.coding.contracts import CodingEvent, CodingSession, EventType, SessionStatus
 from cowork.coding.questions import PendingQuestion, QuestionResponse
 
@@ -12,7 +13,11 @@ class CodingQuestionOperations:
     def _engine_request(self, session_id: str, method: str, params: dict | None) -> dict:
         if method == USER_INPUT_METHOD:
             return self.questions.request(session_id, params or {})
-        return self.approvals.request(session_id, method, params)
+        if method == MCP_ELICITATION_METHOD and not is_mcp_tool_approval(params):
+            # Cowork shows no form for an MCP server's own question.
+            return engine_reply(method, "decline")
+        reply = self.approvals.request(session_id, method, params)
+        return engine_reply(method, reply.get("decision", "decline"), params)
 
     def answer_question(self, session_id: str, question_id: str, response: QuestionResponse) -> CodingSession:
         session = self.get_session(session_id)
