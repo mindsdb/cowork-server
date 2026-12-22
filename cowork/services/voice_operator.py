@@ -2125,7 +2125,9 @@ def said_address_goals(answer: dict[str, Any], request: str) -> dict[str, Any]:
             found = list(voice_step._URL.finditer(t))
             if len(found) == 1:
                 address = voice_step.site_address(found[0].group(0).replace(" dot ", "."))
-                fixed = meant if meant and address in voice_step.said_addresses(request) else address
+                said = voice_step.said_addresses(request)
+                glued = any(address.endswith("." + a) for a in said)  # "a dot b c dot com" read as one host
+                fixed = meant if meant and (address in said or glued) else address
                 if fixed != found[0].group(0):
                     goal = t[:found[0].start()] + fixed + t[found[0].end():]
                     call = {**call, "arguments": {**args, "goal": goal[:voice_tools.MAX_OBJECTIVE_CHARS]}}

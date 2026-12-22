@@ -1,6 +1,6 @@
 """Step-by-step voice (ENG-5770): one spoken instruction -> exactly one named macro and its params.
 
-The contract is ``evals/voice_agent/datasets/v2/fixtures/step_macros.json`` (step-macros.8), shared with the desktop
+The contract is ``evals/voice_agent/datasets/v2/fixtures/step_macros.json`` (step-macros.9), shared with the desktop
 client, which runs the macro (bring the place up, act visibly, check, say what the check saw). The server only
 picks: the rules first (``pick_rules``), and one call to the person's decisions model when the rules are unsure
 (``pick``). Nothing here plans several steps: a request that is more than one step is ``anton``.
@@ -1355,6 +1355,25 @@ def meant_address(text: str) -> str:
     if len(found) >= 2 and not re.search(r"(?i)\b(?:and|then|after|also|y|luego)\b", t[found[-2].end():found[-1].start()]):
         return site_address(found[-1].group(1) or found[-1].group(2).replace(" dot ", "."))
     return site_address(found[0].group(1) or found[0].group(2).replace(" dot ", "."))
+
+
+_FORM_FIELD = re.compile(r"(?i)\b(?:field|box|form|message|reply|chat|email field|website field|url field)\b")
+
+
+def _r_web_address(t, low, context, spelled):
+    """A web address said in the browser is browse to it, whatever the verb ("go to", "type", "open a new tab and go
+    to"): never a tab named after it, and never typed into the page. An address in a form field, or an email
+    address, is typing."""
+    url = meant_address(t)
+    browser = _discussed_app(context).casefold() in _BROWSERS or re.search(r"(?i)\b(?:chrome|browser|safari|firefox)\b", low)
+    if not url or not browser or "@" in t or (_FORM_FIELD.search(low) and not re.search(r"(?i)address bar|url bar", low)):
+        return None
+    if not re.search(r"(?i)\b(?:go|open|visit|navigate|load|take me|browse|pull up|bring up|type|enter|put|write|ve|abre|"
+                     r"escribe)\b|^\S+$", low):
+        return None
+    new_tab = bool(re.search(r"(?i)\b(?:open|make|create|in|on)(?: up)? (?:a )?new tab\b|\bnueva pestaña\b", low)) and \
+        not re.search(r"(?i)\bin the new tab\b", low)
+    return _p("browse", op="url", url=url, **({"new_tab": True} if new_tab else {}))
 
 
 def _r_browse(t, low, context, spelled):
@@ -2877,7 +2896,7 @@ def _r_none(t, low, context, spelled):
 
 
 _RULES = [
-    _r_switcher, _r_google_site, _r_event, _r_apps, _r_none, _r_refuse, _r_destructive, _r_context_menu, _r_widget, _r_anton, _r_system, _r_messages, _r_window_desktop, _r_desktop, _r_window_state, _r_close, _r_tab,
+    _r_switcher, _r_web_address, _r_google_site, _r_event, _r_apps, _r_none, _r_refuse, _r_destructive, _r_context_menu, _r_widget, _r_anton, _r_system, _r_messages, _r_window_desktop, _r_desktop, _r_window_state, _r_close, _r_tab,
     _r_window_by_title, _r_browse, _r_files, _r_open_place, _r_menu, _r_open_app, _r_open_named, _r_window_pick, _r_window_place, _r_go_back, _r_scroll,
     _r_find_page, _r_clipboard, _r_edit, _r_dialog, _r_toggle, _r_set_value, _r_pick_option, _r_list_rows, _r_drag,
     _r_replace, _r_search, _r_type, _r_submit, _r_keys, _r_click, _r_look, _r_folder_bare, _r_bare_app,

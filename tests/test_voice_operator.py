@@ -2360,3 +2360,10 @@ def test_the_last_said_address_corrects_the_goal():
     two = "open example dot com and then acme dot org"
     first = {"content": "", "tool_calls": [{"name": "operate_computer", "arguments": {"goal": "Open example.com"}}]}
     assert operator.said_address_goals(first, two) == first
+
+
+def test_two_domains_said_one_after_the_other_are_never_glued_into_one_host():
+    answer = {"content": "", "tool_calls": [{"name": "operate_computer", "arguments": {
+        "goal": "Open a new tab and go to mail.calendar.mail.google.com", "app": "Google Chrome"}}]}
+    fixed = operator.said_address_goals(answer, "go to mail dot calendar mail dot google.com")
+    assert fixed["tool_calls"][0]["arguments"]["goal"] == "Open a new tab and go to mail.google.com"

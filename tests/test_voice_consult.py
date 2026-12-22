@@ -463,3 +463,18 @@ async def test_a_recovery_that_looks_for_something_on_screen_clicks_its_full_lab
     assert got["pick"]["macro"] == "click" and got["pick"]["params"] == {"label": chip, "of": "event"}
     said = json.loads(llm.llm.seen[0][1]["messages"][0]["content"][0]["text"])
     assert said["elements"][0] == {"role": "button", "label": chip}  # the whole label, its date kept
+
+
+async def test_a_navigation_recovery_is_browse_and_never_a_widget_step(step_mode, llm):
+    chrome = {"front_app": "Google Chrome", "front_window": "New Tab", "screen_names": ["Search Google or type a URL"]}
+    for wrong in (_call("widget_set", title="x", label="y", value="mail.google.com"),
+                  _call("replace_text", text="mail.google.com"), _call("tab", op="title", title="mail.google.com")):
+        llm.llm = FakeLLM(calls=[wrong])
+        got = (await _consult(_step_body(say="Go to mail.google.com in the new tab", context=chrome,
+                                         instruction=f"i-nav-{wrong.name}",
+                                         tried={"macro": "type_text", "params": {"text": "mail.google.com"}}))).json()
+        assert got["pick"]["macro"] == "browse" and got["pick"]["params"] == {"op": "url", "url": "mail.google.com"}, wrong.name
+    # A widget step with no widget on screen is never a recovery.
+    llm.llm = FakeLLM(calls=[_call("widget_set", title="x", label="y", value="3")])
+    got = (await _consult(_step_body(instruction="i-widget"))).json()
+    assert got["pick"] is None and got["reason"] == "outside_contract"

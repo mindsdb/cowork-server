@@ -15,7 +15,7 @@ import pytest
 from cowork.server import create_app
 from cowork.services import tool_router, voice_step
 
-CONTRACT_SHA = "46f91cb0fcedeb220a4a46785fa40912748ed380cc67c7f8b891224e74718ce0"
+CONTRACT_SHA = "b9393b5c9c30c59c68b00d9e0e58a1cece83dc3a2f90b0a6ef73fd206b7800c3"
 NAMES = ["Minura Example", "Dana Example", "acme-daily-stats", "general"]
 SLACK = {"front_app": "Slack", "screen_names": NAMES, "memory": {"last_place": {"app": "Slack"}}}
 
@@ -661,3 +661,24 @@ def test_a_corrected_address_is_the_last_one_said():
     assert (got.macro, got.params) == ("browse", {"op": "url", "url": "mail.google.com"})
     assert voice_step.meant_address("open gmail dot com") == "mail.google.com"
     assert voice_step.meant_address("open example dot com and then acme dot org") == "example.com"
+
+
+@pytest.mark.parametrize("say, url, new_tab", [
+    ("Open a new tab and go to mail.google.com", "mail.google.com", True),
+    ("open a new tab and go to example dot com", "example.com", True),
+    ("Go to mail.google.com in the new tab", "mail.google.com", False),
+    ("Type mail.google.com into the address bar", "mail.google.com", False),
+    ("Just type mail dot google dot com", "mail.google.com", False),
+    ("go to gmail dot com", "mail.google.com", False),
+    ("go to mail dot calendar mail dot google.com", "mail.google.com", False),
+])
+def test_a_web_address_in_the_browser_is_browse_never_a_tab_or_typing(say, url, new_tab):
+    got = voice_step.pick_rules(say, {"front_app": "Google Chrome", "front_window": "New Tab"})
+    assert got.macro == "browse" and got.params == {"op": "url", "url": url, **({"new_tab": True} if new_tab else {})}, say
+
+
+def test_an_email_or_a_form_field_address_is_still_typed():
+    chrome = {"front_app": "Google Chrome", "front_window": "Acme Signup"}
+    assert voice_step.pick_rules("type dana@example.com", chrome).macro == "type_text"
+    assert voice_step.pick_rules("type acme.com in the website field", chrome).macro == "type_text"
+    assert voice_step.pick_rules("open a new tab", chrome).params == {"op": "new"}
