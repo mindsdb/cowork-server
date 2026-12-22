@@ -330,6 +330,7 @@ def _store_event(
         received_at=received_at,
         at=event.at or received_at,
         data=preview.data,
+        turn_index=_turn_index(data=preview.data),
         partial_fields=preview.partial_fields,
         **event.model_dump(include=_ENVELOPE_COLUMNS),
     )
@@ -337,6 +338,15 @@ def _store_event(
     session.add(row)
     session.flush()
     return row
+
+
+def _turn_index(*, data: dict[str, Any]) -> int | None:
+    """The ``turn_index`` the event's data holds, for its own column; None when
+    the kind carries none."""
+    turn_index = data.get("turn_index")
+    if isinstance(turn_index, int) and not isinstance(turn_index, bool):
+        return turn_index
+    return None
 
 
 def _stored_duplicate(*, session: Session, event: FactoryEvent) -> FactoryEventRow | None:

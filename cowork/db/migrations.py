@@ -225,13 +225,13 @@ def _assert_db_not_ahead(config: Config, connection: sa.Connection) -> None:
     this is a no-op there and on any in-sync or behind database.
     """
     context = MigrationContext.configure(connection)
-    _refuse_unknown_heads(
+    refuse_unknown_heads(
         script=ScriptDirectory.from_config(config),
         current_heads=frozenset(context.get_current_heads()),
     )
 
 
-def _refuse_unknown_heads(*, script: ScriptDirectory, current_heads: frozenset[str]) -> None:
+def refuse_unknown_heads(*, script: ScriptDirectory, current_heads: frozenset[str]) -> None:
     """Raise DatabaseSchemaAheadError when *current_heads* names a revision
     *script* does not ship."""
     known_revisions = {script_rev.revision for script_rev in script.walk_revisions()}
@@ -464,7 +464,7 @@ def _migrate_sqlite_file(
     try:
         state = _read_sqlite_file_state(connection=connection)
         script = migration_script(config)
-        _refuse_unknown_heads(script=script, current_heads=state.heads)
+        refuse_unknown_heads(script=script, current_heads=state.heads)
         config.attributes[MODEL_BUILT_STORE_ATTRIBUTE] = _refuse_unstamped_store(
             tables=state.tables, upgrade_unstamped_store=upgrade_unstamped_store
         )

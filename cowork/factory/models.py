@@ -23,6 +23,7 @@ from sqlalchemy.orm import registry
 from sqlmodel import Field, SQLModel
 
 from cowork.factory.contract import LibraryFolderLimit
+from cowork.factory.dialect import JSON_DOCUMENT, NULLABLE_JSON_DOCUMENT, WIDE_INTEGER
 from cowork.factory.work_item_contracts import new_work_item_id
 
 FACTORY_REGISTRY = registry()
@@ -42,7 +43,7 @@ class KindOfWorkSeedRow(FactoryModel, table=True):
 
     owner_user_id: str = Field(primary_key=True)
     kinds: list[str] = Field(
-        default_factory=list, sa_column=sa.Column(sa.JSON, nullable=False, server_default=sa.text("'[]'")),
+        default_factory=list, sa_column=sa.Column(JSON_DOCUMENT, nullable=False, server_default=sa.text("'[]'")),
     )
 
 
@@ -52,7 +53,7 @@ class KindOfWorkRow(FactoryModel, table=True):
         sa.UniqueConstraint("owner_user_id", "project_id", "work_kind", name="uq_factory_kind_project"),
         # SQLite's unique constraint treats each NULL as distinct.
         sa.Index("ux_factory_kind_user", "owner_user_id", "work_kind", unique=True,
-                 sqlite_where=sa.text("project_id IS NULL")),
+                 sqlite_where=sa.text("project_id IS NULL"), postgresql_where=sa.text("project_id IS NULL")),
     )
 
     id: str = Field(primary_key=True)
@@ -118,7 +119,7 @@ class FactoryProjectExtraFolders(FactoryModel, table=True):
 
     project_id: UUID = Field(primary_key=True)
     #: The resolved paths, in the user's order, with no two naming the same folder.
-    folders: list[str] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
+    folders: list[str] = Field(sa_column=sa.Column(JSON_DOCUMENT, nullable=False))
     updated_at: datetime = Field(sa_type=sa.DateTime(timezone=True))  # type: ignore[call-overload]
 
 
@@ -210,7 +211,7 @@ class FactoryStreamState(FactoryModel, table=True):
 
     id: int = Field(primary_key=True)
     epoch: int = Field(sa_type=sa.BigInteger)  # type: ignore[call-overload]
-    last_seq: int
+    last_seq: int = Field(sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     epoch_set_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
 
 
@@ -222,7 +223,7 @@ class FactoryNotifierCursorRow(FactoryModel, table=True):
 
     id: int = Field(primary_key=True)
     epoch: int = Field(sa_type=sa.BigInteger)  # type: ignore[call-overload]
-    last_notified_seq: int
+    last_notified_seq: int = Field(sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
 
 
 class FactoryEventRow(FactoryModel, table=True):
@@ -237,22 +238,21 @@ class FactoryEventRow(FactoryModel, table=True):
         # so an event with no source_event_id, or no session, never collides.
         sa.Index("ux_factory_events_dedupe", "source", "session_id", "source_event_id", unique=True),
         sa.Index("ix_factory_events_measurement_time", "session_id", "at"),
-        sa.Index("ix_factory_event_turn_boundary", "session_id", "kind",
-                 sa.text("json_extract(data, '$.turn_index')"), "at", "seq"),
+        sa.Index("ix_factory_event_turn_boundary", "session_id", "kind", "turn_index", "at", "seq"),
         sa.Index("ix_factory_event_prompt_opener", "session_id", "prompt_id", "seq",
-                 sqlite_where=sa.text("kind = 'turn.started' AND source = 'hook' AND prompt_id IS NOT NULL")),
+                 sqlite_where=sa.text("kind = 'turn.started' AND source = 'hook' AND prompt_id IS NOT NULL"), postgresql_where=sa.text("kind = 'turn.started' AND source = 'hook' AND prompt_id IS NOT NULL")),
         sa.Index("ix_factory_events_session_seq", "session_id", "seq"),
         # A work item's history (``cowork.factory.work_item_events``).
         sa.Index("ix_factory_events_work_item_seq", "user_id", "work_item_id", "seq"),
         sa.Index(
             "ix_factory_events_recent_asks", "received_at", "session_id",
-            sqlite_where=sa.text("kind = 'ask.opened'"),
+            sqlite_where=sa.text("kind = 'ask.opened'"), postgresql_where=sa.text("kind = 'ask.opened'"),
         ),
     )
 
     #: SQLite's own 64-bit row id, so rows are kept in ``seq`` order. The
     #: writer gives every value; SQLite never picks one.
-    seq: int = Field(primary_key=True, sa_column_kwargs={"autoincrement": False})
+    seq: int = Field(primary_key=True, sa_column_kwargs={"autoincrement": False}, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     event_id: str = Field(max_length=36)
     schema_version: int
     kind: str = Field(max_length=64)
@@ -267,14 +267,17 @@ class FactoryEventRow(FactoryModel, table=True):
     source: str = Field(max_length=32)
     source_event_id: str | None = Field(default=None, max_length=512)
     prompt_id: str | None = Field(default=None, max_length=255)
-    data: dict[str, Any] = Field(sa_type=sa.JSON)  # type: ignore[call-overload]
+    data: dict[str, Any] = Field(sa_type=JSON_DOCUMENT)  # type: ignore[call-overload]
+    #: ``data``'s ``turn_index`` on the kinds that carry one, kept in a column so
+    #: the turn-boundary index and the turn queries read it on either database.
+    turn_index: int | None = None
     #: On hosted or Anton launcher events, the digest of bundle.json, or "" for an intentional launch without
     #: project skills. Earlier events carry no receipt. This stays out of the public event data.
     skill_bundle_digest: str | None = Field(default=None, max_length=64, exclude=True)
     #: Work item fields the stream could only preview, or the fields of a ``turn.started``, ``turn.ended`` or
     #: ``tool.used`` that a bound cut (``event_stream._CUT_FIELDS``). NULL predates the marker or belongs to
     #: another kind.
-    partial_fields: list[str] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    partial_fields: list[str] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
 
 
 class EngineAdapterWindow(FactoryModel, table=True):
@@ -282,10 +285,10 @@ class EngineAdapterWindow(FactoryModel, table=True):
 
     __tablename__ = "engine_adapter_windows"
 
-    launch_seq: int = Field(primary_key=True, sa_column_kwargs={"autoincrement": False})
+    launch_seq: int = Field(primary_key=True, sa_column_kwargs={"autoincrement": False}, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     session_id: str = Field(index=True)
-    after_seq: int
-    through_seq: int | None = None
+    after_seq: int = Field(sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    through_seq: int | None = Field(default=None, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
 
 
 class EngineAdapterCursor(FactoryModel, table=True):
@@ -294,7 +297,7 @@ class EngineAdapterCursor(FactoryModel, table=True):
     __tablename__ = "engine_adapter_cursor"
 
     session_id: str = Field(primary_key=True)
-    last_seq: int = 0
+    last_seq: int = Field(default=0, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     last_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
     turn_index: int = 0
     turn_open: bool = False
@@ -307,6 +310,9 @@ STOPPED_COORDINATOR = sa.text(
     "json_extract(projection, '$.flow_agent') = 'coordinator' AND "
     "json_extract(projection, '$.state') = 'stopped'"
 )
+STOPPED_COORDINATOR_POSTGRESQL = sa.text(
+    "projection ->> 'flow_agent' = 'coordinator' AND projection ->> 'state' = 'stopped'"
+)
 
 
 class FactorySessionRow(FactoryModel, table=True):
@@ -314,14 +320,17 @@ class FactorySessionRow(FactoryModel, table=True):
 
     __tablename__ = "factory_session_rows"
     __table_args__ = (
-        sa.Index("ix_factory_stopped_coordinators", "session_id", sqlite_where=STOPPED_COORDINATOR),
+        sa.Index(
+            "ix_factory_stopped_coordinators", "session_id",
+            sqlite_where=STOPPED_COORDINATOR, postgresql_where=STOPPED_COORDINATOR_POSTGRESQL,
+        ),
     )
 
     session_id: str = Field(primary_key=True, max_length=255)
     user_id: str = Field(max_length=255)
     project_id: str = Field(max_length=255)
     #: A SessionProjection, including the reducer's inputs for the next event.
-    projection: dict[str, Any] = Field(sa_type=sa.JSON)  # type: ignore[call-overload]
+    projection: dict[str, Any] = Field(sa_type=JSON_DOCUMENT)  # type: ignore[call-overload]
 
 
 class ClaudeHookReceipt(FactoryModel, table=True):
@@ -329,7 +338,7 @@ class ClaudeHookReceipt(FactoryModel, table=True):
 
     __tablename__ = "factory_claude_hook_receipts"
 
-    launch_seq: int = Field(primary_key=True, foreign_key="factory_events.seq", ondelete="CASCADE")
+    launch_seq: int = Field(primary_key=True, foreign_key="factory_events.seq", ondelete="CASCADE", sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     conversation: str = Field(primary_key=True, max_length=64)
     kind: str = Field(primary_key=True, max_length=16)
     source_id: str = Field(primary_key=True, max_length=64)
@@ -344,7 +353,7 @@ class LinearWriteReceipt(FactoryModel, table=True):
     target: str = Field(primary_key=True)
     ask_id: str
     provider_id: str
-    source: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    source: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
 
 
 class AskRow(FactoryModel, table=True):
@@ -358,16 +367,16 @@ class AskRow(FactoryModel, table=True):
     __tablename__ = "asks"
     __table_args__ = (
         sa.Index("ix_asks_queue", "state", "session_id", "opened_at", "opened_seq"),
-        sa.Index("ix_asks_opened_seq", "opened_seq", unique=True, sqlite_where=sa.text("opened_seq > 0")),
+        sa.Index("ix_asks_opened_seq", "opened_seq", unique=True, sqlite_where=sa.text("opened_seq > 0"), postgresql_where=sa.text("opened_seq > 0")),
         #: A work item's History (``cowork.factory.snapshot.read_answer_history``): its own asks, and its agents'
         #: asks that name no work item.
         sa.Index("ix_asks_work_item_history", "work_item_id", "session_id", "opened_seq"),
         sa.Index(
             "ux_asks_launch_session", "launch_session_id", unique=True,
-            sqlite_where=sa.text("launch_session_id IS NOT NULL"),
+            sqlite_where=sa.text("launch_session_id IS NOT NULL"), postgresql_where=sa.text("launch_session_id IS NOT NULL"),
         ),
         #: One kept card per original ask (``cowork.factory.kept_asks``).
-        sa.Index("ux_asks_kept_from", "kept_from", unique=True, sqlite_where=sa.text("kept_from IS NOT NULL")),
+        sa.Index("ux_asks_kept_from", "kept_from", unique=True, sqlite_where=sa.text("kept_from IS NOT NULL"), postgresql_where=sa.text("kept_from IS NOT NULL")),
         sa.CheckConstraint(
             "answer_text IS NULL OR (kind = 'question' AND page_id IS NOT NULL "
             "AND item_key IS NOT NULL AND NOT secret)", name="ck_asks_library_answer",
@@ -376,8 +385,8 @@ class AskRow(FactoryModel, table=True):
 
     ask_id: str = Field(primary_key=True)
     # Private hook correlation. The public Ask contains only the redacted grant.
-    hook_match: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
-    opened_seq: int = 0
+    hook_match: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
+    opened_seq: int = Field(default=0, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     user_id: str
     project_id: str
     source: str
@@ -386,32 +395,32 @@ class AskRow(FactoryModel, table=True):
     work_item_id: str | None = None
     harness: str | None = None
     summary: str
-    grant: dict[str, Any] | None = Field(default=None, sa_type=sa.JSON)
-    questions: list[dict[str, Any]] = Field(sa_type=sa.JSON)
+    grant: dict[str, Any] | None = Field(default=None, sa_type=JSON_DOCUMENT)
+    questions: list[dict[str, Any]] = Field(sa_type=JSON_DOCUMENT)
     plan: str | None = None
     estimate_text: str | None = None
-    parts: list[dict[str, Any]] = Field(sa_type=sa.JSON)
+    parts: list[dict[str, Any]] = Field(sa_type=JSON_DOCUMENT)
     draft_message: str | None = None
     secret: bool
-    rules: list[dict[str, Any]] = Field(sa_type=sa.JSON)
+    rules: list[dict[str, Any]] = Field(sa_type=JSON_DOCUMENT)
     messages_unchecked: bool
-    memory_change: dict[str, Any] | None = Field(default=None, sa_type=sa.JSON)
-    linear_write: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    memory_change: dict[str, Any] | None = Field(default=None, sa_type=JSON_DOCUMENT)
+    linear_write: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
     # Private binding and approved text; the event contains only the proposed public card.
-    linear_binding: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
-    draft_pr: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    linear_binding: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
+    draft_pr: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
     #: A running agent's ask to add one of the Project's repositories to its work item
     #: (``cowork.factory.repository_asks``), on an ask of kind ``repository_add``.
-    repository_add: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    repository_add: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
     #: A ``kept_ask`` card's ``ask_records.KeptAsk``; NULL on every other ask.
-    kept: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    kept: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
     #: The id of the ask a ``kept_ask`` card copies, the same value as ``kept["kept_from"]``; NULL on every other ask.
     kept_from: str | None = None
-    proposal: dict[str, Any] | None = Field(default=None, sa_type=sa.JSON)
-    handoff: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
-    changes: list[dict[str, Any]] = Field(sa_type=sa.JSON)
-    files: list[str] = Field(sa_type=sa.JSON)
-    answerable_in: list[str] = Field(sa_type=sa.JSON)
+    proposal: dict[str, Any] | None = Field(default=None, sa_type=JSON_DOCUMENT)
+    handoff: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
+    changes: list[dict[str, Any]] = Field(sa_type=JSON_DOCUMENT)
+    files: list[str] = Field(sa_type=JSON_DOCUMENT)
+    answerable_in: list[str] = Field(sa_type=JSON_DOCUMENT)
     state: str
     opened_at: datetime = Field(sa_type=UTCDateTime)
     expires_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
@@ -443,14 +452,14 @@ class AskRow(FactoryModel, table=True):
     #: Digest of the original Start box request. Its owner-scoped request UUID identifies this ask.
     start_request_digest: str | None = Field(default=None, max_length=64)
     #: The first agent's displayed prefill and source for this opening.
-    start_opening: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    start_opening: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
     #: The Library page this ask's agent may update: the Start box's first agent's, or
     #: a hand-off's run again of that agent (``cowork.factory.library_update``).
     update_page_id: str | None = None
     #: ``GoPick`` as JSON; NULL until a go is recorded.
-    go_pick: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    go_pick: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
     #: The prior session's launch whose reviewed resume note supplies this opening.
-    note_continuation: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    note_continuation: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
     go_start_line: str | None = Field(default=None, sa_type=sa.Text)
     #: The go check's start line for an agent that runs without Cowork's skills
     #: (``GoCheckAnswer.start_line_without_plugin``), which a Claude Code relaunch that sends ``go_start_line``
@@ -479,12 +488,12 @@ class FactoryRuleTurn(FactoryModel, table=True):
 
     __tablename__ = "factory_rule_turns"
 
-    turn_seq: int = Field(primary_key=True, foreign_key="factory_events.seq")
+    turn_seq: int = Field(primary_key=True, foreign_key="factory_events.seq", sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     ask_id: str = Field(unique=True)
     user_id: str
     session_id: str
-    launch_seq: int
-    items: list[dict[str, Any]] = Field(sa_type=sa.JSON)
+    launch_seq: int = Field(sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    items: list[dict[str, Any]] = Field(sa_type=JSON_DOCUMENT)
     undone_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
 
 
@@ -494,13 +503,13 @@ class FactoryChangeTurn(FactoryModel, table=True):
 
     __tablename__ = "factory_change_turns"
 
-    turn_seq: int = Field(primary_key=True, foreign_key="factory_events.seq")
+    turn_seq: int = Field(primary_key=True, foreign_key="factory_events.seq", sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     ask_id: str = Field(unique=True)
     user_id: str
     session_id: str
-    launch_seq: int
+    launch_seq: int = Field(sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     #: ``WorkItemChange`` rows as JSON.
-    changes: list[dict[str, Any]] = Field(sa_type=sa.JSON)
+    changes: list[dict[str, Any]] = Field(sa_type=JSON_DOCUMENT)
 
 
 class FactoryDroppedRule(FactoryModel, table=True):
@@ -523,11 +532,11 @@ class FactoryHostedExit(FactoryModel, table=True):
     __tablename__ = "factory_hosted_exits"
 
     session_id: str = Field(primary_key=True)
-    launch_seq: int | None = None
+    launch_seq: int | None = Field(default=None, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     #: A scoped receipt is final for that launch, even if an older spawn retry omits the header.
     sequence_supplied: bool = Field(default=False, sa_column_kwargs={"server_default": sa.false()})
     #: A first hook waiting for an older desktop to confirm a new PID after quit.
-    pending_restore_start: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    pending_restore_start: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
     pid: int | None = None
     quitting: bool
     exit_code: int | None = None
@@ -549,7 +558,7 @@ class FactoryHostedTab(FactoryModel, table=True):
     __tablename__ = "factory_hosted_tabs"
 
     tab_id: str = Field(primary_key=True)
-    launch_seq: int | None = None
+    launch_seq: int | None = Field(default=None, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     user_id: str
     project_id: str
     #: The newest conversation's harness id, which a restore resumes.
@@ -566,7 +575,7 @@ class FactoryHostedTab(FactoryModel, table=True):
     #: The sidecar's worktree id of ``cwd``; NULL for a Project's own folder.
     worktree: str | None = None
     #: The other repositories' worktree paths, passed again as ``--add-dir``.
-    extra_dirs: list[str] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
+    extra_dirs: list[str] = Field(sa_column=sa.Column(JSON_DOCUMENT, nullable=False))
     #: ``own_login`` or ``mindshub``.
     launch_mode: str
     ultracode: bool
@@ -587,7 +596,7 @@ class FactoryHostedTab(FactoryModel, table=True):
     #: Opening of the plan whose approval a relaunch keeps: a hosted Codex writer's plan approved in the Inbox, or a
     #: Claude Code plan whose approval by the user added the writer's worktree rules or sent an agent whose go picked
     #: auto mode on in another mode (``claude_permission_asks.PlanWait.records_plan_approval``).
-    approved_plan_seq: int | None = None
+    approved_plan_seq: int | None = Field(default=None, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     #: The Codex home the tab's process runs with, as desktop main resolved it
     #: from the tab's login shell; NULL for Claude Code. The rollout reader
     #: finds a usage limit's reset time under it.
@@ -613,7 +622,7 @@ class FactoryHostedTab(FactoryModel, table=True):
     #: ``contract.ClaudeTrustWaitFolder`` as its spawn record named it (``HostedTabSpawned.trust_folders``). The
     #: agent's row names the first while the agent waits on trust (``claude_agent_view``). Empty on Codex.
     trust_folders: list[dict[str, Any]] = Field(
-        default_factory=list, sa_column=sa.Column(sa.JSON, nullable=False, server_default=sa.text("'[]'")),
+        default_factory=list, sa_column=sa.Column(JSON_DOCUMENT, nullable=False, server_default=sa.text("'[]'")),
     )
     #: Whether an editor tab shows the agent; closing the tab changes nothing else.
     tab_open: bool
@@ -626,7 +635,7 @@ class FactoryClaudeHookState(FactoryModel, table=True):
     __tablename__ = "factory_claude_hook_state"
 
     session_id: str = Field(primary_key=True)
-    launch_seq: int
+    launch_seq: int = Field(sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     harness_session_id: str | None = None
     turn_index: int = 0
     pending_end_reason: str | None = None
@@ -649,7 +658,7 @@ class CodeProjectAlias(FactoryModel, table=True):
     # The factory revision installs the cross-lineage FK to the app's projects.id.
     project_id: UUID = Field(index=True)
     # The folder can have different resource IDs in two Code Projects that joined.
-    resource_ids: dict[str, str] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
+    resource_ids: dict[str, str] = Field(sa_column=sa.Column(JSON_DOCUMENT, nullable=False))
     preferred: bool = Field(description="This legacy project supplied the merged Code settings")
     collision: bool = Field(description="Its UUID already identified an unrelated Project")
     imported_at: datetime = Field(sa_type=sa.DateTime(timezone=True))
@@ -679,7 +688,7 @@ class FactoryPriceRow(FactoryModel, table=True):
     id: int | None = Field(default=None, primary_key=True)
     alias: str
     effective_from: datetime = Field(sa_type=UTCDateTime)
-    details: dict[str, Any] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
+    details: dict[str, Any] = Field(sa_column=sa.Column(JSON_DOCUMENT, nullable=False))
 
 
 class FactoryPriceCatalog(FactoryModel, table=True):
@@ -695,9 +704,9 @@ class FactoryPriceCatalog(FactoryModel, table=True):
     publication_time: int | None = Field(default=None, sa_type=sa.BigInteger)
     # Older parsers discarded image prices. Set once the same or a newer publication is read in full.
     image_rates_loaded: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
-    active_price_ids: list[int] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
+    active_price_ids: list[int] = Field(sa_column=sa.Column(JSON_DOCUMENT, nullable=False))
     accepted_aliases: dict[str, list[str]] = Field(
-        default_factory=dict, sa_column=sa.Column(sa.JSON, nullable=False, server_default=sa.text("'{}'")),
+        default_factory=dict, sa_column=sa.Column(JSON_DOCUMENT, nullable=False, server_default=sa.text("'{}'")),
     )
 
 
@@ -708,7 +717,7 @@ class FactoryWorkItemRow(FactoryModel, table=True):
     __tablename__ = "factory_work_items"
     __table_args__ = (sa.Index(
         "ix_factory_work_items_pending_lifecycle", "owner_user_id",
-        sqlite_where=sa.text("merge_check_due IS 1 OR (cleanup_consent IS NOT NULL AND pending_close IS NULL)"),
+        sqlite_where=sa.text("merge_check_due IS 1 OR (cleanup_consent IS NOT NULL AND pending_close IS NULL)"), postgresql_where=sa.text("merge_check_due IS TRUE OR (cleanup_consent IS NOT NULL AND pending_close IS NULL)"),
     ),)
 
     id: str = Field(default_factory=new_work_item_id, primary_key=True)
@@ -729,22 +738,22 @@ class FactoryWorkItemRow(FactoryModel, table=True):
     combined_into: str | None
     closed_reason: str | None
     pending_close: str | None = None
-    last_merge_prs: list[list[Any]] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    last_merge_prs: list[list[Any]] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
     merge_check_due: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
     # Local Git grants and the previous state of a grouped Drop survive a restart.
-    cleanup_consent: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    cleanup_consent: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
     # Identify the selection that last closed this row to resume an interrupted grouped commit.
-    lifecycle_receipt: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    lifecycle_receipt: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
     dropped_from: str | None = None
     undo_token: str | None = Field(default=None, index=True)
     snoozed_until: datetime | None = Field(sa_type=UTCDateTime)
     created_at: datetime = Field(sa_type=UTCDateTime)
     updated_at: datetime = Field(sa_type=UTCDateTime)
-    sources: list[dict[str, Any]] = Field(sa_type=sa.JSON)
-    origin: dict[str, Any] | None = Field(sa_type=sa.JSON)
-    parts: list[dict[str, Any]] = Field(sa_type=sa.JSON)
-    prs: list[dict[str, Any]] = Field(sa_type=sa.JSON)
-    combined_from: list[str] = Field(sa_type=sa.JSON)
+    sources: list[dict[str, Any]] = Field(sa_type=JSON_DOCUMENT)
+    origin: dict[str, Any] | None = Field(sa_type=JSON_DOCUMENT)
+    parts: list[dict[str, Any]] = Field(sa_type=JSON_DOCUMENT)
+    prs: list[dict[str, Any]] = Field(sa_type=JSON_DOCUMENT)
+    combined_from: list[str] = Field(sa_type=JSON_DOCUMENT)
     # The first start fixes only a user-picked kind. Start work picks an unpicked one with its sign-off, and that
     # pick stays open to the user's Change until the agent after Start work starts.
     work_kind_fixed: bool = False
@@ -811,7 +820,7 @@ class FactoryCoordinatorSuggestionRow(FactoryModel, table=True):
     depth: str | None = None
     reason: str
     #: The resource ids of the repositories the coordinator picked for the work item, in its order; None for no pick.
-    repositories: list[str] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    repositories: list[str] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
     #: What the pick came from (``RepositoriesFrom``); None with no pick.
     repositories_from: str | None = None
     #: The coordinator session that stored it.
@@ -825,7 +834,8 @@ class FactoryWorkItemRepositoryRow(FactoryModel, table=True):
     __tablename__ = "factory_work_item_repositories"
     __table_args__ = (
         sa.UniqueConstraint("work_item_id", "resource_id"),
-        sa.Index("ix_factory_work_item_repositories_repo", sa.column("repo").collate("NOCASE")),
+        sa.Index("ix_factory_work_item_repositories_repo", sa.column("repo").collate("NOCASE")).ddl_if(dialect="sqlite"),
+        sa.Index("ix_factory_work_item_repositories_repo", sa.func.lower(sa.column("repo"))).ddl_if(dialect="postgresql"),
     )
 
     work_item_id: str = Field(foreign_key="factory_work_items.id", ondelete="CASCADE", primary_key=True)
@@ -839,7 +849,7 @@ class FactoryWorkItemRepositoryRow(FactoryModel, table=True):
     retired_tip: str | None = None
     retired_remote_tip: str | None = None
     retired_remote: str | None = None
-    branch_ownership_intervals: dict[str, list[list[str | None]]] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    branch_ownership_intervals: dict[str, list[list[str | None]]] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
     branch_retired_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
     #: The facts tier the repository named when the work item selected it (``WorkItemRepository.tier_key``).
     tier_key: str | None = None
@@ -849,16 +859,23 @@ class FactoryPullRequestRow(FactoryModel, table=True):
     """One observed PR per store owner and GitHub identity, tied to its first link."""
 
     __tablename__ = "factory_pull_requests"
-    __table_args__ = (sa.Index("ix_factory_pull_requests_item", "work_item_id"),)
+    __table_args__ = (
+        sa.Index("ix_factory_pull_requests_item", "work_item_id"),
+        # PostgreSQL has no NOCASE: the key's case-insensitive uniqueness is this index there.
+        sa.Index(
+            "ux_factory_pull_requests_repo_folded", "owner_user_id", "origin", sa.func.lower(sa.column("repo")), "number",
+            unique=True,
+        ).ddl_if(dialect="postgresql"),
+    )
 
     owner_user_id: str = Field(primary_key=True)
     origin: str = Field(primary_key=True)
-    repo: str = Field(sa_column=sa.Column(sa.String(collation="NOCASE"), primary_key=True))
+    repo: str = Field(sa_column=sa.Column(sa.String().with_variant(sa.String(collation="NOCASE"), "sqlite"), primary_key=True))
     number: int = Field(primary_key=True)
     work_item_id: str = Field(foreign_key="factory_work_items.id", ondelete="CASCADE")
     session_id: str
     state: str
-    superseded_by: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    superseded_by: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
     opened_at: datetime = Field(sa_type=UTCDateTime)
     updated_at: datetime = Field(sa_type=UTCDateTime)
     merged_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
@@ -866,7 +883,7 @@ class FactoryPullRequestRow(FactoryModel, table=True):
     head_sha: str
     ci: str | None = None
     ci_updated_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
-    failing_checks: list[str] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
+    failing_checks: list[str] = Field(sa_column=sa.Column(JSON_DOCUMENT, nullable=False))
 
 
 #: What a session's working folder is: a linked worktree, the Project's own
@@ -881,9 +898,9 @@ class FactoryWorktreePorts(FactoryModel, table=True):
 
     key: str = Field(primary_key=True)
     ask_id: str | None = None
-    opened_seq: int | None = None
+    opened_seq: int | None = Field(default=None, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     session_id: str | None = Field(default=None, unique=True)
-    ports: dict[str, int] = Field(sa_type=sa.JSON)
+    ports: dict[str, int] = Field(sa_type=JSON_DOCUMENT)
 
 
 class FactoryWorktree(FactoryModel, table=True):
@@ -960,7 +977,7 @@ class FactoryBranchLease(FactoryModel, table=True):
     session_id: str = Field(primary_key=True)
     worktree_id: int = Field(primary_key=True, foreign_key="factory_branch_worktrees.worktree_id", ondelete="CASCADE")
     ask_id: str
-    opened_seq: int
+    opened_seq: int = Field(sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     position: int
     acquired_at: datetime = Field(sa_type=UTCDateTime)
     confirmed: bool = False
@@ -1034,29 +1051,29 @@ class FactorySessionRecordRow(FactoryModel, table=True):
     work_kind: str | None = None
     flow_step: str | None = None
     agent_step: str | None = None
-    source_ref: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    source_ref: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
     repo: str | None = None
     branch: str | None = None
     #: NULL predates confirmations. An empty list means no branch worktree was confirmed.
-    confirmed_worktrees: list[dict[str, Any]] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
-    prs: list[dict[str, Any]] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
+    confirmed_worktrees: list[dict[str, Any]] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
+    prs: list[dict[str, Any]] = Field(sa_column=sa.Column(JSON_DOCUMENT, nullable=False))
     attempt: int
     redo_of: str | None = None
     continues: str | None = None
-    launch: dict[str, Any] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
+    launch: dict[str, Any] = Field(sa_column=sa.Column(JSON_DOCUMENT, nullable=False))
     agent: str
     harness_version: str | None = None
-    models: list[dict[str, Any]] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
+    models: list[dict[str, Any]] = Field(sa_column=sa.Column(JSON_DOCUMENT, nullable=False))
     working_seconds: float
     elapsed_seconds: float
     #: Micro-USD.
     usd_list: int | None = Field(default=None, sa_type=sa.BigInteger)  # type: ignore[call-overload]
     usd_unpriced_requests: int
-    interventions: dict[str, int] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
+    interventions: dict[str, int] = Field(sa_column=sa.Column(JSON_DOCUMENT, nullable=False))
     outcome: str
     outcome_source: str
     finished_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
-    findings: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    findings: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
     started_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
     ended_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
     last_activity_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
@@ -1082,7 +1099,7 @@ class FactoryConversationRecordRow(FactoryModel, table=True):
     turns: int
     #: Micro-USD.
     usd_list: int | None = Field(default=None, sa_type=sa.BigInteger)  # type: ignore[call-overload]
-    input_tokens: int
+    input_tokens: int = Field(sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     usd_priced: int = Field(default=0, sa_type=sa.BigInteger, sa_column_kwargs={"server_default": "0"})
     unpriced_requests: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
     unattributed_requests: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
@@ -1120,8 +1137,8 @@ class MeasurementClock(FactoryModel, table=True):
     working: float = 0
     waiting: float = 0
     idle: float = 0
-    open_asks: list[str] = Field(default_factory=list, sa_type=sa.JSON)
-    compactions: dict[str, int] = Field(default_factory=dict, sa_type=sa.JSON)
+    open_asks: list[str] = Field(default_factory=list, sa_type=JSON_DOCUMENT)
+    compactions: dict[str, int] = Field(default_factory=dict, sa_type=JSON_DOCUMENT)
     background_after_end: bool = False
 
 
@@ -1132,16 +1149,16 @@ class PendingClaudeObservation(FactoryModel, table=True):
     __table_args__ = (
         sa.Index("ix_factory_claude_pending_prompt", "session_id", "prompt_id"),
         sa.Index("ix_factory_claude_pending_time", "session_id", "at"),
-        sa.Index("ix_factory_claude_pending_replay", "replay_at", sqlite_where=sa.text("replay_at IS NOT NULL")),
-        sa.Index("ix_factory_claude_pending_expiry", "expires_at", sqlite_where=sa.text("expires_at IS NOT NULL")),
+        sa.Index("ix_factory_claude_pending_replay", "replay_at", sqlite_where=sa.text("replay_at IS NOT NULL"), postgresql_where=sa.text("replay_at IS NOT NULL")),
+        sa.Index("ix_factory_claude_pending_expiry", "expires_at", sqlite_where=sa.text("expires_at IS NOT NULL"), postgresql_where=sa.text("expires_at IS NOT NULL")),
     )
 
     session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
-    launch_seq: int = Field(primary_key=True)
+    launch_seq: int = Field(primary_key=True, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     digest: str = Field(primary_key=True, max_length=64)
     prompt_id: str | None = None
     at: datetime = Field(sa_type=UTCDateTime)
-    observation: dict[str, Any] = Field(sa_type=sa.JSON)
+    observation: dict[str, Any] = Field(sa_type=JSON_DOCUMENT)
     replay_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
     expires_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
 
@@ -1153,9 +1170,9 @@ class ClaudeManagedSettings(FactoryModel, table=True):
     __table_args__ = (sa.Index("ix_factory_claude_settings_receipt_order", "receipt_order", unique=True),)
 
     session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
-    launch_seq: int = Field(primary_key=True)
+    launch_seq: int = Field(primary_key=True, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     at: datetime = Field(sa_type=UTCDateTime)
-    settings: dict[str, bool] = Field(sa_type=sa.JSON)
+    settings: dict[str, bool] = Field(sa_type=JSON_DOCUMENT)
     event_sequence: int | None = None
     settings_truncated: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
     # Older snapshots have a Claude timestamp but no record of their arrival order.
@@ -1168,7 +1185,7 @@ class ClaudeHookPolicy(FactoryModel, table=True):
     __tablename__ = "factory_claude_hook_policies"
 
     session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
-    launch_seq: int = Field(primary_key=True)
+    launch_seq: int = Field(primary_key=True, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     at: datetime = Field(primary_key=True, sa_type=UTCDateTime)
     event_sequence: int
     cause: str | None = None
@@ -1180,7 +1197,7 @@ class ClaudeHookWindow(FactoryModel, table=True):
     __tablename__ = "factory_claude_hook_windows"
 
     session_id: str = Field(primary_key=True, foreign_key="factory_session_rows.session_id", ondelete="CASCADE")
-    launch_seq: int = Field(primary_key=True)
+    launch_seq: int = Field(primary_key=True, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     began_at: datetime = Field(primary_key=True, sa_type=UTCDateTime)
     ended_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
 
@@ -1192,7 +1209,7 @@ class ClaudeToolReceipt(FactoryModel, table=True):
 
     session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
     receipt_key: str = Field(primary_key=True)
-    event_seq: int = Field(foreign_key="factory_events.seq", ondelete="CASCADE")
+    event_seq: int = Field(foreign_key="factory_events.seq", ondelete="CASCADE", sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
 
 
 class ClaudeUnkeyedToolCount(FactoryModel, table=True):
@@ -1215,11 +1232,11 @@ class FactoryCodexTelemetryGap(FactoryModel, table=True):
 
     __tablename__ = "factory_codex_telemetry_gaps"
     __table_args__ = (
-        sa.Index("ix_factory_codex_gap_due", "due_at", sqlite_where=sa.text("fired = 0")),
+        sa.Index("ix_factory_codex_gap_due", "due_at", sqlite_where=sa.text("fired = 0"), postgresql_where=sa.text("fired IS FALSE")),
     )
 
     session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
-    launch_seq: int
+    launch_seq: int = Field(sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     #: When the launch's first request with no telemetry runs out of time. It stays once the timer fires, as the
     #: moment the warning began, so a read at an earlier moment (``codex_health.gap_expired``) finds no warning.
     due_at: datetime = Field(sa_type=UTCDateTime)
@@ -1234,11 +1251,11 @@ class FactoryCodexObservation(FactoryModel, table=True):
     __table_args__ = (
         sa.Index("ix_factory_codex_pair", "session_id", "launch_seq", "thread_id", "counts_key",
                  "source", "matched", "at"),
-        sa.Index("ix_factory_codex_due", "due_at", sqlite_where=sa.text("due_at IS NOT NULL")),
+        sa.Index("ix_factory_codex_due", "due_at", sqlite_where=sa.text("due_at IS NOT NULL"), postgresql_where=sa.text("due_at IS NOT NULL")),
     )
 
     session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
-    launch_seq: int = Field(primary_key=True)
+    launch_seq: int = Field(primary_key=True, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     observation_id: str = Field(primary_key=True)
     source: str
     thread_id: str
@@ -1248,7 +1265,7 @@ class FactoryCodexObservation(FactoryModel, table=True):
     match_from: datetime | None = Field(default=None, sa_type=UTCDateTime)
     due_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
     matched: bool = False
-    payload: dict[str, Any] = Field(sa_type=sa.JSON)
+    payload: dict[str, Any] = Field(sa_type=JSON_DOCUMENT)
 
 
 class PendingMeasurement(FactoryModel, table=True):
@@ -1257,7 +1274,7 @@ class PendingMeasurement(FactoryModel, table=True):
     __tablename__ = "factory_pending_requests"
     __table_args__ = (
         sa.Index("ix_factory_pending_agent", "session_id", "agent_key", "priority", "began_at",
-                 sqlite_where=sa.text("claim_until IS NULL")),
+                 sqlite_where=sa.text("claim_until IS NULL"), postgresql_where=sa.text("claim_until IS NULL")),
         sa.Index("ix_factory_pending_turn", "session_id", "turn_index", "began_at"),
         sa.Index("ix_factory_pending_deadline", "due_at", "priority", "began_at"),
         sa.Index("ix_factory_pending_turn_priority", "session_id", "turn_index", "priority", "began_at"),
@@ -1277,7 +1294,7 @@ class PendingMeasurement(FactoryModel, table=True):
     retry_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
     claim_until: datetime | None = Field(default=None, sa_type=UTCDateTime)
     reserved_seconds: float | None = None
-    payload: dict[str, Any] = Field(sa_type=sa.JSON)
+    payload: dict[str, Any] = Field(sa_type=JSON_DOCUMENT)
 
 
 class FactoryInboxReadState(FactoryModel, table=True):
@@ -1295,13 +1312,13 @@ class FactoryInboxReadState(FactoryModel, table=True):
     #: The work item's ID; the coordinator's own cards keep no read state.
     entry_key: str = Field(primary_key=True, foreign_key="factory_work_items.id", ondelete="CASCADE")
     #: The stream seq through which the user last opened the entry.
-    last_read_seq: int = 0
+    last_read_seq: int = Field(default=0, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     #: The seq of the newest event that marked the entry New; it also orders In progress.
-    marked_seq: int = 0
+    marked_seq: int = Field(default=0, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     #: The New line's code, such as ``ask.permission.command``, which the window renders with its values.
     unread_reason: str | None = None
     #: The New line's values, such as the agent and the command (``inbox_new.NewLineParams``).
-    unread_params: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    unread_params: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
 
 
 class FactoryMindshubRead(FactoryModel, table=True):
@@ -1314,11 +1331,11 @@ class FactoryMindshubRead(FactoryModel, table=True):
     """
 
     __tablename__ = "factory_mindshub_reads"
-    __table_args__ = (sa.Index("ix_factory_mindshub_reads_due", "due_at", sqlite_where=sa.text("due_at IS NOT NULL")),)
+    __table_args__ = (sa.Index("ix_factory_mindshub_reads_due", "due_at", sqlite_where=sa.text("due_at IS NOT NULL"), postgresql_where=sa.text("due_at IS NOT NULL")),)
 
     session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
     #: The first authenticated Claude Messages request through the local proxy pins its billing identity.
-    claude_proxy_launch_seq: int | None = None
+    claude_proxy_launch_seq: int | None = Field(default=None, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     claude_proxy_account: str | None = None
     claude_proxy_org: str | None = None
     claude_proxy_origin: str | None = None
@@ -1332,7 +1349,7 @@ class FactoryMindshubRead(FactoryModel, table=True):
     #: and leaves the session due. A records delete that reseeds the session
     #: record numbers its new row past the deleted one, so no number repeats
     #: across it (``cowork.factory.mindshub_reads.number_past_deleted_mark``).
-    mark_seq: int = 0
+    mark_seq: int = Field(default=0, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     #: Tries since the last mark: failed reads, reads that left requests
     #: unpriced, and reads that kept a priced total.
     attempts: int = 0
@@ -1355,8 +1372,8 @@ class FactoryClaudeUsagePeriod(FactoryModel, table=True):
     #: Both flags false marks an unmeasurable pre-upgrade lifetime that crosses a records delete.
     needs_read: bool = True
     covered: bool = False
-    exhausted_seq: int | None = None
-    usd_micros: int | None = None
+    exhausted_seq: int | None = Field(default=None, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    usd_micros: int | None = Field(default=None, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     unpriced_requests: int | None = None
     truncated: bool | None = None
 
@@ -1367,7 +1384,7 @@ class UnclaimedWork(FactoryModel, table=True):
     __tablename__ = "factory_unclaimed_work"
     __table_args__ = (
         sa.Index("ix_factory_unclaimed_end", "session_id", "turn_index", "ended_at"),
-        sa.Index("ix_factory_unclaimed_idle_expiry", "idle_expires_at", sqlite_where=sa.text("idle_expires_at IS NOT NULL")),
+        sa.Index("ix_factory_unclaimed_idle_expiry", "idle_expires_at", sqlite_where=sa.text("idle_expires_at IS NOT NULL"), postgresql_where=sa.text("idle_expires_at IS NOT NULL")),
     )
 
     session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
@@ -1470,7 +1487,9 @@ class LibraryPageRow(FactoryModel, table=True):
         sa.Index("ix_library_work_item", "work_item_id"),
         sa.Index("ix_library_trashed", "trashed_at"),
         sa.Index("ix_library_reminder_due", sa.text("json_extract(remind_later, '$.until')"),
-                 sqlite_where=sa.text("remind_later IS NOT NULL AND trashed_at IS NULL")),
+                 sqlite_where=sa.text("remind_later IS NOT NULL AND trashed_at IS NULL")).ddl_if(dialect="sqlite"),
+        sa.Index("ix_library_reminder_due", sa.text("(remind_later ->> 'until')"),
+                 postgresql_where=sa.text("remind_later IS NOT NULL AND trashed_at IS NULL")).ddl_if(dialect="postgresql"),
         # Not partial: an archived page keeps its key, so the file it leaves behind never lists again.
         sa.Index("ux_library_pages_project_path_key", "project_id", "path_key", unique=True),
     )
@@ -1504,7 +1523,7 @@ class LibraryPageRow(FactoryModel, table=True):
     open_asks: int = 0
     asked: str | None = None
     read_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
-    remind_later: dict | None = Field(default=None, sa_type=sa.JSON(none_as_null=True))
+    remind_later: dict | None = Field(default=None, sa_type=NULLABLE_JSON_DOCUMENT)
     #: Identifies the last change even when two different actions chose the same time.
     reminder_action_id: str | None = None
     docs_artifact_id: str | None = None
@@ -1575,8 +1594,8 @@ class LibraryActionReceipt(FactoryModel, table=True):
     action: str
     fingerprint: str
     created_at: datetime = Field(sa_type=UTCDateTime)
-    changes: list[dict] = Field(sa_type=sa.JSON)
-    undone_page_ids: list[str] | None = Field(default=None, sa_type=sa.JSON(none_as_null=True))
+    changes: list[dict] = Field(sa_type=JSON_DOCUMENT)
+    undone_page_ids: list[str] | None = Field(default=None, sa_type=NULLABLE_JSON_DOCUMENT)
 
 
 class LibrarySourceRequestRow(FactoryModel, table=True):
@@ -1597,7 +1616,7 @@ class LibrarySourceRequestRow(FactoryModel, table=True):
     directory_path: str | None = None
     directory_device: str | None = None
     directory_inode: str | None = None
-    attachment: dict | None = Field(default=None, sa_type=sa.JSON(none_as_null=True))
+    attachment: dict | None = Field(default=None, sa_type=NULLABLE_JSON_DOCUMENT)
 
 
 class PageBlobRow(FactoryModel, table=True):
@@ -1613,7 +1632,7 @@ class PageVersionRow(FactoryModel, table=True):
     __table_args__ = (
         sa.CheckConstraint("version >= 1", name="ck_page_version_positive"),
         sa.Index(
-            "ux_page_versions_save_id", "page_id", "save_id", unique=True, sqlite_where=sa.text("save_id IS NOT NULL"),
+            "ux_page_versions_save_id", "page_id", "save_id", unique=True, sqlite_where=sa.text("save_id IS NOT NULL"), postgresql_where=sa.text("save_id IS NOT NULL"),
         ),
     )
 
@@ -1621,7 +1640,7 @@ class PageVersionRow(FactoryModel, table=True):
     version: int = Field(primary_key=True)
     sha256: str = Field(foreign_key="page_blobs.sha256")
     base_version: int | None
-    actor: dict = Field(sa_type=sa.JSON)
+    actor: dict = Field(sa_type=JSON_DOCUMENT)
     summary: str | None = None
     restored_from: int | None = None
     created_at: datetime = Field(sa_type=UTCDateTime)
@@ -1691,7 +1710,7 @@ class LibraryTrayNoteRow(FactoryModel, table=True):
     page_id: str = Field(foreign_key="library_pages.page_id", ondelete="CASCADE")
     request_id: str
     #: A ``library_contracts.Anchor``.
-    anchor: dict[str, Any] = Field(sa_type=sa.JSON)  # type: ignore[call-overload]
+    anchor: dict[str, Any] = Field(sa_type=JSON_DOCUMENT)  # type: ignore[call-overload]
     note: str | None = None
     created_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
 
@@ -1746,9 +1765,9 @@ class LibraryTraySendRow(FactoryModel, table=True):
     #: so this count, not those rows, says how many notes the send carried.
     note_count: int
     #: Each part of the typed message: its kind, its text and its code-point offset.
-    parts: list[dict[str, Any]] = Field(sa_type=sa.JSON)  # type: ignore[call-overload]
+    parts: list[dict[str, Any]] = Field(sa_type=JSON_DOCUMENT)  # type: ignore[call-overload]
     #: The message's span labels, in code points from the message's start.
-    spans: list[dict[str, Any]] = Field(sa_type=sa.JSON)  # type: ignore[call-overload]
+    spans: list[dict[str, Any]] = Field(sa_type=JSON_DOCUMENT)  # type: ignore[call-overload]
     delivery_result: str | None = None
     delivery_reason: str | None = None
     read_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
@@ -1832,7 +1851,7 @@ class LibraryThreadRow(FactoryModel, table=True):
     thread_id: str = Field(primary_key=True)
     page_id: str = Field(foreign_key="library_pages.page_id", ondelete="CASCADE")
     owner_user_id: str
-    anchor: dict[str, Any] = Field(sa_type=sa.JSON)  # type: ignore[call-overload]
+    anchor: dict[str, Any] = Field(sa_type=JSON_DOCUMENT)  # type: ignore[call-overload]
     state: str
     revision: int
     #: An explicit Reopen leaves old deliveries resolved. A later resolution in Sent may close the thread again.
@@ -1845,7 +1864,7 @@ class LibraryThreadRow(FactoryModel, table=True):
     #: Only standalone comments have these fields. Keep creation idempotent across a later re-anchor.
     comment: str | None = None
     request_id: str | None = None
-    original_anchor: dict[str, Any] | None = Field(default=None, sa_type=sa.JSON(none_as_null=True))
+    original_anchor: dict[str, Any] | None = Field(default=None, sa_type=NULLABLE_JSON_DOCUMENT)
 
 
 class LibraryThreadReplyRow(FactoryModel, table=True):
@@ -1888,7 +1907,7 @@ class FactorySendRecordRow(FactoryModel, table=True):
     #: follows; NULL on every other box.
     ask_id: str | None = None
     #: Rule-held messages this manual mail command claimed. NULL predates exact claims or belongs to another box.
-    mail_ids: list[str] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    mail_ids: list[str] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
     owner_user_id: str
     project_id: str
     session_id: str
@@ -1911,7 +1930,7 @@ class FactorySendRecordRow(FactoryModel, table=True):
     writer_state: str | None = None
     #: The seq of the session's launch the latest answer read, or that was
     #: newest when the record moved to ``written``.
-    launch_seq: int
+    launch_seq: int = Field(sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     #: When a turn's prompt took the text as typed; a record marks one turn at most.
     typed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
     #: When a box took back the words of a record that closed unsent, which
@@ -1949,7 +1968,7 @@ class MemorySlotVersion(FactoryModel, table=True):
     version: int = Field(primary_key=True)
     sha256: str = Field(foreign_key="page_blobs.sha256")
     base_version: int | None
-    actor: dict = Field(sa_type=sa.JSON)
+    actor: dict = Field(sa_type=JSON_DOCUMENT)
     created_at: datetime = Field(sa_type=UTCDateTime)
     restored_from: int | None = None
     ask_id: str | None = Field(default=None, index=True)
@@ -2008,7 +2027,7 @@ class MemorySource(FactoryModel, table=True):
     tool_use_id: str | None = None
     #: The evidence event's source: ``hook`` for Claude Code, ``engine`` for Codex.
     source: str | None = None
-    evidence: dict | None = Field(default=None, sa_type=sa.JSON)
+    evidence: dict | None = Field(default=None, sa_type=JSON_DOCUMENT)
 
 
 class FactoryRequestRecordRow(FactoryModel, table=True):
@@ -2019,7 +2038,7 @@ class FactoryRequestRecordRow(FactoryModel, table=True):
         sa.Index("ix_factory_request_session_time", "session_id", "began_at"),
         # Only a failover enters this index, so the snapshot's "served by" reads those rows alone.
         sa.Index("ix_factory_request_served_model", "session_id", "served_model", "began_at",
-                 sqlite_where=sa.text("served_model IS NOT NULL")),
+                 sqlite_where=sa.text("served_model IS NOT NULL"), postgresql_where=sa.text("served_model IS NOT NULL")),
     )
 
     session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
@@ -2051,7 +2070,7 @@ class FactoryRequestRecordRow(FactoryModel, table=True):
     status: str
     status_code: int | None = Field(default=None)
     attempt: int | None = Field(default=None)
-    tokens: dict[str, int] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
+    tokens: dict[str, int] = Field(sa_column=sa.Column(JSON_DOCUMENT, nullable=False))
     search_calls: int
     source: str
     working_seconds: float
@@ -2082,7 +2101,7 @@ class _TurnRecordFields(SQLModel):
     interrupted: bool
     source: str
     complete: bool
-    compactions: dict[str, int] = Field(sa_type=sa.JSON)
+    compactions: dict[str, int] = Field(sa_type=JSON_DOCUMENT)
 
 
 class FactoryTurnRecordDataRow(FactoryModel, _TurnRecordFields, table=True):
@@ -2135,11 +2154,11 @@ class MailMessage(FactoryModel, table=True):
         sa.Index("ix_factory_mail_sent", "from_session", "to_session", "created_at"),
         sa.Index("ix_factory_mail_chain", "chain_id", "to_session"),
         sa.Index("ix_factory_mail_history_incoming", "user_id", "project_id", "to_session", "created_at", "id",
-                 sqlite_where=sa.text(PEER_HISTORY_FILTER)),
+                 sqlite_where=sa.text(PEER_HISTORY_FILTER), postgresql_where=sa.text(PEER_HISTORY_FILTER)),
         sa.Index("ix_factory_mail_history_original", "user_id", "project_id", "original_to_session", "created_at", "id",
-                 sqlite_where=sa.text(PEER_HISTORY_FILTER + " AND original_to_session IS NOT NULL")),
+                 sqlite_where=sa.text(PEER_HISTORY_FILTER + " AND original_to_session IS NOT NULL"), postgresql_where=sa.text(PEER_HISTORY_FILTER + " AND original_to_session IS NOT NULL")),
         sa.Index("ix_factory_mail_history_outgoing", "user_id", "project_id", "from_session", "created_at", "id",
-                 sqlite_where=sa.text(PEER_HISTORY_FILTER)),
+                 sqlite_where=sa.text(PEER_HISTORY_FILTER), postgresql_where=sa.text(PEER_HISTORY_FILTER)),
     )
 
     id: str = Field(primary_key=True, max_length=64)
@@ -2179,13 +2198,13 @@ class FactoryPromptSubmission(FactoryModel, table=True):
     __tablename__ = "factory_prompt_submissions"
     __table_args__ = (sa.Index("ix_factory_prompt_native_turn", "launch_seq", "kind", "native_turn"),)
 
-    launch_seq: int = Field(primary_key=True, foreign_key="factory_events.seq", ondelete="CASCADE")
+    launch_seq: int = Field(primary_key=True, foreign_key="factory_events.seq", ondelete="CASCADE", sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
     id: str = Field(primary_key=True)
     kind: str
     native_turn: str
     at: datetime = Field(sa_type=UTCDateTime)
     prompt: str
-    spans: list[dict] = Field(sa_type=sa.JSON)
+    spans: list[dict] = Field(sa_type=JSON_DOCUMENT)
 
 
 class FactoryHookTimingRow(FactoryModel, table=True):
