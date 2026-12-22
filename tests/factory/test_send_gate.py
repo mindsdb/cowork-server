@@ -73,12 +73,15 @@ class Gate:
         })
         assert answer.status_code == 200, answer.text
 
-    async def spawns(self, name: str, *, conversation: str = CONVERSATION, call: str = "agent-1") -> None:
-        """The sender's Agent tool call that started the teammate ``name``, as Claude Code reports it."""
+    async def spawns(self, name: str, *, given: str | None = None, conversation: str = CONVERSATION,
+                     call: str = "agent-1", teammate: bool = True) -> None:
+        """The sender's Agent tool call that started the teammate or the subagent ``name``, as Claude Code reports it.
+        Claude Code names a teammate ``given`` when ``name`` is taken."""
         await self.hook(
             "PostToolUse", conversation=conversation, tool_name="Agent", tool_use_id=call,
             tool_input={"description": "Look", "prompt": "Look around.", "subagent_type": "Explore", "name": name},
-            tool_response={"status": "teammate_spawned", "name": name},
+            tool_response={"prompt": "Look around. " * 2_000, **(
+                {"status": "teammate_spawned", "name": given or name} if teammate else {"status": "async_launched"})},
         )
 
     def lists(self, *names: str, project_id: str | None = None) -> None:
@@ -241,6 +244,33 @@ async def test_a_teammate_with_a_listed_sessions_name_is_marked_so_its_message_s
     assert await gate.ask(to=f"uds:{SOCKET}", name="infra-lead") == ALLOW
     gate.lists()
     assert await gate.ask(to="Infra-Lead", name="infra-lead") == not_listed("infra-lead")
+
+
+async def test_a_teammate_claude_code_renamed_is_the_senders_by_the_name_it_got(gate):
+    await gate.hook("SessionStart", source="startup")
+    await gate.spawns("scout")
+    await gate.spawns("scout", given="scout-2", call="agent-2")
+    assert await gate.ask(to="scout-2") == ALLOW
+    assert await gate.ask(to="scout-3") == not_running("scout-3")
+    gate.lists("scout-2")
+    assert await gate.ask(to="scout-2", name="scout-2") == {**ALLOW, "own_agent": True}
+
+
+async def test_a_listed_session_with_an_earlier_subagents_name_stays_marked_after_a_relaunch(gate):
+    await gate.hook("SessionStart", source="startup")
+    await gate.spawns("digger", teammate=False)
+    await gate.spawns("scout", call="agent-2")
+    gate.lists("digger", "scout")
+    await gate.hook("SessionStart", source="clear", conversation="next-conversation")
+    # A teammate runs on after /clear.
+    assert await gate.ask(to="scout", name="scout") == {**ALLOW, "own_agent": True}
+    gate.scope = replace(gate.scope, launch_seq=launch(gate.scope, SENDER, SENDER).row.seq)
+    await gate.hook("SessionStart", source="resume")
+    assert await gate.ask(to="digger", name="digger") == {**ALLOW, "own_agent": True}
+    # A teammate ended with the process, so its name is only the session's now.
+    assert await gate.ask(to="scout", name="scout") == ALLOW
+    # With no session of the name, a name from before the relaunch isn't trusted.
+    assert await gate.ask(to="digger") == not_running("digger")
 
 
 @pytest.mark.parametrize("to", ["Scout", "scout ", "scou", "scout-2"])

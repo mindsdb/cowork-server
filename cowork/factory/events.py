@@ -417,6 +417,9 @@ class ToolUsedData(EventData):
     #: no error, as for test, [, grep, diff and git diff: it reports the call
     #: as a success whose response carries ``returnCodeInterpretation``.
     nonzero_exit: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: The name Claude Code gave the teammate a Claude Code Agent call started. It can differ from the name in
+    #: ``input``: a second ``helper`` becomes ``helper-2``.
+    agent_name: str | None = Field(default=None, exclude_if=lambda value: value is None)
     #: An Anton ``ask_user`` call the person answered by typing: the typed
     #: answer's length in characters. The answer's text is never stored.
     answer_chars: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)

@@ -13,8 +13,9 @@ import unicodedata
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, StringConstraints
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlmodel import Session, col, select
+from sqlmodel.sql.expression import SelectOfScalar
 
 from cowork.capability_tokens import SessionScope
 from cowork.factory.contract import MESSAGE_SESSION_NAME_MAX_CHARS
@@ -57,8 +58,8 @@ class SendGateAnswer(BaseModel):
     decision: Literal["allow", "deny"]
     #: What the agent reads on a deny; "" on an allow.
     reason: str = ""
-    #: The recipient is also a name the agent gave its own subagent, which gets the message, so the desktop leaves an
-    #: allowed recipient as the agent wrote it.
+    #: The recipient is also a name of the agent's own subagent or teammate, which may be the one it means, so the
+    #: desktop never turns an allowed recipient into the session's address.
     own_agent: bool = False
 
 
@@ -77,23 +78,42 @@ def _shown(name: str) -> str:
     return line[:MESSAGE_SESSION_NAME_MAX_CHARS - 1] + "…"
 
 
+def _own_agent_names(*, session_id: str, to: str) -> SelectOfScalar[int]:
+    """The successful Agent calls of this session that started a subagent or a teammate named exactly ``to``, by the
+    name the call asked for or the one Claude Code gave."""
+    data = col(FactoryEventRow.data)
+    return select(FactoryEventRow.seq).where(
+        FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "tool.used", FactoryEventRow.source == "hook",
+        data["tool_name"].as_string() == "Agent", data["success"].as_boolean().is_(True),
+        or_(data[("input", "name")].as_string() == to, data["agent_name"].as_string() == to),
+    ).limit(1)
+
+
+def _may_name_own_agent(*, session: Session, session_id: str, to: str) -> bool:
+    """Whether a message to ``to`` may be meant for a subagent or a teammate of this session. A teammate ends with the
+    session's process. A subagent, whose call has no ``agent_name``, can keep its name past a relaunch."""
+    launched = select(func.max(FactoryEventRow.seq)).where(
+        FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "session.launching",
+    ).scalar_subquery()
+    return session.exec(_own_agent_names(session_id=session_id, to=to).where(
+        or_(col(FactoryEventRow.data)["agent_name"].as_string().is_(None), FactoryEventRow.seq > launched),
+    )).first() is not None
+
+
 def _names_own_agent(*, session: Session, session_id: str, to: str) -> bool:
-    """Whether ``to`` is exactly the name this session gave a subagent or a teammate with the Agent tool since its
-    process or its conversation last started. Claude Code forgets the names at each of those starts, and the same name
-    can then reach a session on this computer."""
+    """Whether this session started a subagent or a teammate named ``to`` since its process or its conversation last
+    started. Claude Code can forget a name at each of those starts, and the name can then reach a session on this
+    computer."""
     started = select(func.max(FactoryEventRow.seq)).where(
         FactoryEventRow.session_id == session_id,
         col(FactoryEventRow.kind).in_(("session.launching", "session.started", "conversation.started")),
     ).scalar_subquery()
     data = col(FactoryEventRow.data)
-    return session.exec(select(FactoryEventRow.seq).where(
-        FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "tool.used", FactoryEventRow.source == "hook",
+    return session.exec(_own_agent_names(session_id=session_id, to=to).where(
         FactoryEventRow.seq > started,
-        data["tool_name"].as_string() == "Agent", data["success"].as_boolean().is_(True),
-        data[("input", "name")].as_string() == to,
         # A late hook of the process or conversation before that start is stored after it, with one of these marks.
         data["after_process_exit"].as_boolean().is_(None), data["after_conversation_end"].as_boolean().is_(None),
-    ).limit(1)).first() is not None
+    )).first() is not None
 
 
 def _decide(*, session: Session, scope: SessionScope, session_id: str, request: SendGateRequest) -> SendGateAnswer:
@@ -115,7 +135,7 @@ def _decide(*, session: Session, scope: SessionScope, session_id: str, request: 
     listed = project_message_sessions(session=session, project_id=scope.project_id)
     if names_a_listed_session(names=listed, name=target.name):
         return SendGateAnswer(
-            decision="allow", own_agent=_names_own_agent(session=session, session_id=session_id, to=request.to),
+            decision="allow", own_agent=_may_name_own_agent(session=session, session_id=session_id, to=request.to),
         )
     return _deny(
         f"{_shown(target.name)} isn't on this project's list of Claude Code sessions its agents can message. The user "
