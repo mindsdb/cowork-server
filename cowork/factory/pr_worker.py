@@ -15,11 +15,12 @@ from cowork.coding.project_models import CodeProject, RepositoryResource, reposi
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE, tenant_scope_required
 from cowork.factory.connector_reads import FactoryConnectorRefusal, ProjectRepository, project_github_repository
+from cowork.factory.dialect import json_array_length
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.models import FactoryPullRequestRow, FactoryWorkItemMember, FactoryWorkItemRow
 from cowork.factory.pr_attribution import BranchTarget, branch_targets
 from cowork.factory.pr_provider import FactoryPRProvider, PRSnapshot
-from cowork.factory.pr_records import apply_pr_observations, branch_owners
+from cowork.factory.pr_records import _pull_request_repo_is, apply_pr_observations, branch_owners
 from cowork.factory.project_connections import connector_read_scope_in_session
 from cowork.factory.work_item_contracts import WorkItem
 from cowork.factory.work_items import _read
@@ -52,7 +53,8 @@ def _claimed_elsewhere(
                 matches = session.exec(select(FactoryPullRequestRow.number).where(
                     FactoryPullRequestRow.owner_user_id == item.owner_user_id,
                     FactoryPullRequestRow.work_item_id != item.id,
-                    FactoryPullRequestRow.origin == repository.origin, FactoryPullRequestRow.repo == repository.repo,
+                    FactoryPullRequestRow.origin == repository.origin,
+                    _pull_request_repo_is(session=session, repo=repository.repo),
                     col(FactoryPullRequestRow.number).in_(batch),
                 ))
                 claimed.update((repository.repo.casefold(), number) for number in matches)
@@ -197,7 +199,7 @@ def poll_prs_once(*, db_uri: str, stop: threading.Event | None = None) -> None:
         ids = session.exec(select(FactoryWorkItemRow.id).where(
             FactoryWorkItemRow.owner_user_id == owner, FactoryWorkItemRow.item_type == "work_item",
             or_(col(FactoryWorkItemRow.id).in_(select(FactoryWorkItemMember.work_item_id)),
-                func.json_array_length(FactoryWorkItemRow.prs) > 0),
+                json_array_length(session, FactoryWorkItemRow.prs) > 0),
         ).order_by(col(FactoryWorkItemRow.created_at), col(FactoryWorkItemRow.id))).all()
     for work_item_id in ids:
         if stop.is_set():

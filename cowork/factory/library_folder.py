@@ -518,8 +518,10 @@ def _data_folders(*, db_uri: str) -> tuple[Path, ...]:
     so a folder there answers ``library_folder_data_folder``. Factory's
     worktrees have a refusal of their own (``_refuse_overlaps``)."""
     library = store_library_folder(db_uri=db_uri)
-    # ``store_library_folder`` raises for a store with no database file.
-    database = sqlite_database_file(db_uri=db_uri) or library
+    database = sqlite_database_file(db_uri=db_uri)
+    if database is None:
+        # A PostgreSQL store keeps its data on another machine: only its Library folder is here.
+        return (library, *app_data_roots())
     return (database.expanduser().absolute().parent, library, *app_data_roots())
 
 

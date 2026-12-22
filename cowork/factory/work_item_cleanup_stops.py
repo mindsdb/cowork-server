@@ -6,11 +6,13 @@ from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel
 from sqlalchemy import func
+from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
 
 from cowork.coding.control_errors import StateConflict
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import tenant_scope_required
+from cowork.factory.dialect import json_type_of
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.lifecycle_receipt import CleanupStop, RequestedStop, read_receipt, stored_receipt
 from cowork.factory.models import FactoryEventRow, FactorySessionRow, FactoryWorkItemRow
@@ -119,7 +121,7 @@ def _status(db: Session, item: FactoryWorkItemRow, sid: str) -> tuple[CleanupHol
 def stopped_holders(db: Session, owner: str) -> tuple[list[CleanupHolder], bool]:
     items = db.exec(select(FactoryWorkItemRow).where(
         FactoryWorkItemRow.owner_user_id == owner, col(FactoryWorkItemRow.cleanup_consent).is_not(None),
-        func.json_type(FactoryWorkItemRow.lifecycle_receipt, "$.cleanup_stops") == "object",
+        json_type_of(db, col(FactoryWorkItemRow.lifecycle_receipt), "cleanup_stops") == "object",
     ))
     holders = []
     pending = False

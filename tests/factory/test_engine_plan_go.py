@@ -1203,6 +1203,7 @@ async def test_a_move_to_build_on_a_go_no_send_claimed_waits_for_cowork_to_send_
     assert task_modes[build_line("build")] == "build"
 
 
+@pytest.mark.sqlite_only
 async def test_a_go_waits_for_the_desktops_key_and_its_push_sends_the_build_turn(
     api, body, local_engine_with_desktop_key, factory_home, tmp_path, add_work_item_project_resources, caplog,
 ):

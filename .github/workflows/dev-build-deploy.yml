@@ -146,6 +146,7 @@ jobs:
           python3 scripts/ci_pr_evidence.py
           --pr-workflow dev-build-deploy.yml --pr-group 'PR tests'
           --pr-fresh-group 'run-unit-tests / unit-tests' --pr-fresh-group 'run-service-tests / service-tests'
+          --pr-fresh-group 'run-service-tests / factory-postgres'
           --ordinary-wait-seconds 1200
 
   promotion-evidence:
@@ -197,6 +198,7 @@ jobs:
           --group 'unit-tests / export-tests-desktop (macos-latest)'
           --runner 'unit-tests / export-tests-desktop (macos-latest)=macos-latest'
           --group 'service-tests / service-tests'
+          --group 'service-tests / factory-postgres'
 
   run-unit-tests:
     needs: [ordinary-evidence, promotion-evidence]

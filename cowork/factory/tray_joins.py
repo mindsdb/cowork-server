@@ -824,7 +824,7 @@ def _reading_prompt(*, session: Session, send: LibraryTraySendRow) -> FactoryEve
         FactoryEventRow.session_id == send.session_id, FactoryEventRow.user_id == send.owner_user_id,
         FactoryEventRow.project_id == send.project_id, FactoryEventRow.kind == "turn.started",
         FactoryEventRow.source == "hook",
-        col(FactoryEventRow.data)["turn_index"].as_integer() == send.reading_turn_index,
+        col(FactoryEventRow.turn_index) == send.reading_turn_index,
     ).order_by(col(FactoryEventRow.seq))).all()
     named = (row for row in prompts if send.send_id in str(row.data.get("prompt") or ""))
     return next(named, prompts[0] if prompts else None)

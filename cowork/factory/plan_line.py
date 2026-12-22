@@ -60,7 +60,7 @@ def moved_on_since(*, db: Session, row: AskRow, seq: int) -> bool:
     unless a send of Cowork's that carries no answer typed its prompt, as the person's chat message or another agent's
     mail: the prompt's typed mark keeps that turn as the send's reading turn (``send_records.typed_record_labels``),
     one turn per send. A turn seen without its prompt keeps no mark, so it moves the agent on."""
-    started = db.exec(select(col(FactoryEventRow.data)["turn_index"].as_integer()).where(
+    started = db.exec(select(col(FactoryEventRow.turn_index)).where(
         FactoryEventRow.user_id == row.user_id, FactoryEventRow.session_id == row.session_id,
         FactoryEventRow.kind == "turn.started", FactoryEventRow.seq > seq,
     )).all()

@@ -19,6 +19,13 @@ pytestmark = pytest.mark.usefixtures(no_silence_checks.__name__)
 tab = telemetry_tab
 
 
+def _utc(value: datetime | str) -> datetime:
+    """A stored moment as an aware UTC datetime: SQLite keeps it as ISO text with no zone, which reads as UTC,
+    and PostgreSQL returns an aware datetime, which ``astimezone`` moves to UTC whatever the session's zone."""
+    moment = value if isinstance(value, datetime) else datetime.fromisoformat(value)
+    return moment.astimezone(UTC) if moment.tzinfo else moment.replace(tzinfo=UTC)
+
+
 @pytest.mark.parametrize("prompt_id", ["native-id-without-receipt", None])
 def test_mail_wake_requests_use_only_an_unambiguous_closed_interval(tab, prompt_id):
     store, cap = tab
@@ -77,7 +84,7 @@ def test_custom_group_survives_until_its_type_or_deadline(tab, identified):
     }) for index in (2, 4, 3)]
     otlp_store.ingest_logs(capability=cap, observations=[*reports, *reports])
     boundaries = store.rows(sql="SELECT request_id, claim_until FROM factory_pending_requests ORDER BY request_id")
-    assert [(key, datetime.fromisoformat(end).replace(tzinfo=UTC) if end else None) for key, end in boundaries] == [
+    assert [(key, _utc(end) if end else None) for key, end in boundaries] == [
         ("call-2", when(3)), ("call-3", when(4)), ("call-4", None),
     ]
     boundary(store, cap, 5, 1, open_turn=False, prompt="custom")
@@ -191,6 +198,7 @@ def test_worker_recovers_a_whole_export_if_its_handler_stops_after_staging(tab, 
     assert store.rows(sql="SELECT count(*) FROM factory_pending_claude_observations") == [(0,)]
 
 
+@pytest.mark.sqlite_only
 def test_upgrade_schedules_existing_unmatched_rows_and_expires_only_inactive_tabs(tab):
     store, active = tab
     stopped = launch(store, active.scope.project_id, session_id="stopped")

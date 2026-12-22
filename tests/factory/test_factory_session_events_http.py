@@ -285,6 +285,7 @@ async def test_outside_the_desktop_every_event_of_the_session_serves(events_serv
     assert _seqs_of(page) == seqs
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("owner", [OWNER, None], ids=["owner", "service"])
 async def test_the_read_seeks_the_session_seq_index_in_seq_order(events_server, factory_home, owner):
     session_id = await events_server.seed(events_server.agent)
@@ -337,9 +338,7 @@ async def test_each_item_is_the_body_the_streams_frame_carries_for_the_event(eve
             events_server.turn(session_id=session_id, prompt="stored before the cut marks"),
         )
         # A row the append stored before it kept cut marks holds NULL.
-        with closing(factory_home.connect()) as db:
-            db.execute("UPDATE factory_events SET partial_fields = NULL WHERE seq = ?", (seqs[-1],))
-            db.commit()
+        factory_home.execute(sql="UPDATE factory_events SET partial_fields = NULL WHERE seq = ?", parameters=(seqs[-1],))
         return session_id, seqs
 
     session_id, seqs = await events_server.seed(seed)

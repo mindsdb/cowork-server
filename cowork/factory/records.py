@@ -809,7 +809,7 @@ def _joins_started_turn(*, session: Session, row: FactoryEventRow) -> bool:
     return session.exec(select(FactoryEventRow.seq).where(
         FactoryEventRow.session_id == row.session_id, FactoryEventRow.kind == "turn.started",
         FactoryEventRow.prompt_id == row.prompt_id, FactoryEventRow.seq < row.seq,
-        col(FactoryEventRow.data)["turn_index"].as_integer() == row.data.get("turn_index"),
+        FactoryEventRow.turn_index == row.data.get("turn_index"),
     ).limit(1)).first() is not None
 
 
@@ -954,7 +954,7 @@ def _latest_open_turn(*, session: Session, session_id: str, through, order, engi
     if engine_turn_id is not None and opener.data.get("engine_turn_id") != engine_turn_id:
         return None
     turn_index = opener.data["turn_index"]
-    index = col(FactoryEventRow.data)["turn_index"].as_integer()
+    index = col(FactoryEventRow.turn_index)
     boundary = or_(
         col(FactoryEventRow.kind).in_(("turn.started", "interrupted", "failed", "session.ended", "session.launching")),
         (FactoryEventRow.kind == "turn.ended") & (index >= turn_index),
@@ -1016,7 +1016,7 @@ def _waits_on_an_ask(*, session: Session, session_id: str, at: datetime) -> bool
         return True
     return bool(ahead) and session.exec(select(FactoryEventRow.seq).where(
         FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "ask.returned", FactoryEventRow.at <= at,
-        func.json_extract(FactoryEventRow.data, "$.ask_id").in_(ahead),
+        col(FactoryEventRow.data)["ask_id"].as_string().in_(ahead),
     ).limit(1)).first() is not None
 
 

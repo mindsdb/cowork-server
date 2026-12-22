@@ -1000,6 +1000,7 @@ def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(facto
             # the upgrade and rollback with the rows that the published head could actually store.
             seed_columns = (("asks", "update_page_id", "VARCHAR"),
                             ("factory_events", "skill_bundle_digest", "VARCHAR(64)"),
+                            ("factory_events", "turn_index", "INTEGER"),
                             ("factory_mail", "manually_delivered_at", "DATETIME"),
                             ("factory_mail", "original_to_session", "VARCHAR"),
                             ("factory_mail", "prior_wake_session", "VARCHAR"),
@@ -1644,11 +1645,12 @@ def test_the_trust_folders_revision_gives_each_hosted_tab_an_empty_list_and_each
             command.downgrade(config, f"{CLAUDE_TRUST_REVISION}@f9385735928f")
             assert all_columns(connection) == before - {
                 ("asks", "go_start_line_without_plugin"), ("asks", "launch_failure_folder"),
+                ("factory_events", "turn_index"),
             }
             command.downgrade(config, "f9385735928f@-1")
             assert all_columns(connection) == before - {
                 ("asks", "go_start_line_without_plugin"), ("asks", "launch_failure_folder"),
-                ("factory_hosted_tabs", "trust_folders"),
+                ("factory_hosted_tabs", "trust_folders"), ("factory_events", "turn_index"),
             }
     finally:
         engine.dispose()
@@ -1704,7 +1706,8 @@ def test_the_claude_trust_rollback_drops_its_branch_alone_and_leaves_factory_m0s
             assert all_columns(connection) == {
                 (table, column) for table, column in head_columns if table != "factory_project_claude_trust"
             } - {("factory_hosted_tabs", "trust_folders"), ("asks", "go_start_line_without_plugin"),
-                 ("asks", "launch_failure_folder")} | {("factory_session_rows", "coordinator_first_started_at")}
+                 ("asks", "launch_failure_folder"), ("factory_events", "turn_index")} | {
+                ("factory_session_rows", "coordinator_first_started_at")}
             assert connection.exec_driver_sql("SELECT mode FROM factory_project_modes").fetchall() == [("auto",)]
             assert connection.exec_driver_sql(
                 "SELECT ask_id, repository_add FROM asks",

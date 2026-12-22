@@ -70,7 +70,7 @@ def may_run_at_its_own_level(*, db: Session, session_id: str, launch_seq: int, t
     the turn's Stop then reads it."""
     started = db.exec(select(FactoryEventRow).where(
         FactoryEventRow.session_id == session_id, FactoryEventRow.seq > launch_seq,
-        FactoryEventRow.kind == "turn.started", col(FactoryEventRow.data)["turn_index"].as_integer() == turn_index,
+        FactoryEventRow.kind == "turn.started", FactoryEventRow.turn_index == turn_index,
     ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
     if started is None:
         return _deleted_turn_at_own_level(db=db, session_id=session_id, launch_seq=launch_seq, turn_index=turn_index)
@@ -117,10 +117,10 @@ def _stop_levels(*, db: Session, session_id: str, launch_seq: int, after_seq: in
     newest or oldest first."""
     data = col(FactoryEventRow.data)
     order = col(FactoryEventRow.seq).desc() if newest_first else col(FactoryEventRow.seq)
-    stops = db.exec(select(data["effort"].as_string(), data["turn_index"].as_integer()).where(
+    stops = db.exec(select(data["effort"].as_string(), FactoryEventRow.turn_index).where(
         FactoryEventRow.session_id == session_id, FactoryEventRow.seq > max(launch_seq, after_seq),
         FactoryEventRow.kind == "turn.ended", FactoryEventRow.source == "hook",
-        data["effort"].as_string().is_not(None), data["turn_index"].as_integer().is_not(None),
+        data["effort"].as_string().is_not(None), col(FactoryEventRow.turn_index).is_not(None),
     ).order_by(order)).all()
     for level, turn_index in stops:
         if not may_run_at_its_own_level(db=db, session_id=session_id, launch_seq=launch_seq, turn_index=turn_index):

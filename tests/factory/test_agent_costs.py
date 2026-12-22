@@ -274,6 +274,7 @@ def test_served_by_never_names_a_model_on_the_users_own_claude_sign_in(store, pr
     ]
 
 
+@pytest.mark.sqlite_only
 def test_a_snapshot_reads_the_request_records_through_their_indexes(store, project):
     """Today's total searches each of the owner's agents' requests from local
     midnight on, "served by" reads only the index that failovers enter, and the

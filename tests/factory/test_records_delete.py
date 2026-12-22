@@ -19,7 +19,7 @@ from typing import NamedTuple
 import pytest
 from alembic import command
 from alembic.script import ScriptDirectory
-from sqlmodel import Session
+from sqlmodel import Session, select
 from sqlmodel import delete as sa_delete
 
 from cowork import app_secret, capability_tokens
@@ -212,6 +212,13 @@ def _event_kinds(*, store, session_id: str) -> list[str]:
     )]
 
 
+def _logs_deletions(store) -> bool:
+    """Whether the store keeps the deletions log. A SQLite store appends its lines to the file beside its database
+    in the delete's transaction. A PostgreSQL store has no database folder, so the ``factory_records_deleted``
+    WARNING line is its record of each delete."""
+    return store.database is not None
+
+
 def _deletions_log(*, store) -> list[dict]:
     path = store.database.with_name(DELETIONS_LOG)
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
@@ -220,6 +227,7 @@ def _deletions_log(*, store) -> list[dict]:
 # --- The schema walk ---------------------------------------------------------
 
 
+@pytest.mark.sqlite_only
 def test_every_table_with_a_session_id_is_deleted_or_kept_for_a_reason(factory_home, empty_factory_database):
     """A new table with a column that holds a session id, under any name in
     ``SESSION_COLUMNS``, or with a foreign key to a work item member's row,
@@ -295,9 +303,10 @@ def test_a_row_delete_removes_the_agents_records_and_keeps_what_belongs_to_other
     assert row.records_deleted is True and row.state == "done"
     # The other agent on the same item keeps every row.
     assert _session_rows(store=store, session_id="start") == planning_before
-    assert [(line["operation"], line["session_id"], line["work_item_id"], line["user_id"])
-            for line in _deletions_log(store=store)] == [("row", "build", item.id, OWNER)]
-    assert store.database.with_name(DELETIONS_LOG).stat().st_mode & 0o777 == 0o600
+    if _logs_deletions(store):
+        assert [(line["operation"], line["session_id"], line["work_item_id"], line["user_id"])
+                for line in _deletions_log(store=store)] == [("row", "build", item.id, OWNER)]
+        assert store.database.with_name(DELETIONS_LOG).stat().st_mode & 0o777 == 0o600
     [logged] = [record for record in caplog.records if getattr(record, "event", None) == "factory_records_deleted"]
     assert (logged.levelno, logged.operation, logged.session_id, logged.work_item_id, logged.user_id) == (
         logging.WARNING, "row", "build", item.id, OWNER,
@@ -332,6 +341,7 @@ class _ShortWrites:
         return os.write(descriptor, data[:self.limit]) if self.limit else 0
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("limit", [3, 0], ids=["a_few_bytes_a_write", "no_byte"])
 def test_the_deletions_log_gets_its_whole_line_or_the_delete_rolls_back(
     store, factory_work_item_project, monkeypatch, limit,
@@ -378,7 +388,8 @@ def test_the_row_delete_refuses_a_running_agent_and_deletes_nothing(store, facto
     assert _session_rows(store=store, session_id="build") == before
     assert _event_kinds(store=store, session_id="build") == events_before
     assert _row(store=store, session_id="build").records_deleted is False
-    assert _deletions_log(store=store) == []
+    if _logs_deletions(store):
+        assert _deletions_log(store=store) == []
 
 
 def test_the_rebuild_keeps_the_item_exact_to_the_micro_usd_and_leaves_prices_alone(store, factory_work_item_project):
@@ -457,8 +468,13 @@ def _hook_time(*, store, user_id: str, at: datetime) -> None:
                                          handling_ms=1.0))
 
 
-def _hook_times(*, store) -> list[tuple[str, str]]:
-    return store.rows(sql="SELECT user_id, received_at FROM factory_hook_timings ORDER BY id")
+def _hook_times(*, store) -> list[tuple[str, datetime]]:
+    """Each stored hook time's account and when it was received, read through the model, so the time arrives as an
+    aware UTC datetime on either database."""
+    with read_transaction(db_uri=store.db_uri) as session:
+        return [(user_id, received_at) for user_id, received_at in session.exec(
+            select(FactoryHookTimingRow.user_id, FactoryHookTimingRow.received_at).order_by(FactoryHookTimingRow.id),
+        )]
 
 
 def test_delete_all_removes_the_accounts_hook_times_and_a_row_delete_keeps_them(store, factory_work_item_project):
@@ -494,10 +510,10 @@ async def test_delete_all_drops_a_hook_time_the_writer_still_held_and_keeps_late
     writer.record(HookTiming(received_at=after, user_id=OWNER, harness="claude_code", kind="Stop", handling_ms=2.0))
     await writer.stop()
 
-    assert [(user_id, datetime.fromisoformat(received_at).replace(tzinfo=UTC))
-            for user_id, received_at in _hook_times(store=store)] == [("someone", before), (OWNER, after)]
+    assert _hook_times(store=store) == [("someone", before), (OWNER, after)]
 
 
+@pytest.mark.sqlite_only
 def test_a_marker_keeps_the_hook_times_the_sidecar_received_after_the_person_asked(store):
     now = datetime.now(UTC)
     _hook_time(store=store, user_id=OWNER, at=now - timedelta(minutes=1))
@@ -507,8 +523,7 @@ def test_a_marker_keeps_the_hook_times_the_sidecar_received_after_the_person_ask
     apply_pending_records_delete_at_start(db_uri=store.db_uri)
 
     assert not _marker(store).exists()
-    [(user_id, received_at)] = _hook_times(store=store)
-    assert (user_id, datetime.fromisoformat(received_at).replace(tzinfo=UTC)) == (OWNER, now + timedelta(minutes=1))
+    assert _hook_times(store=store) == [(OWNER, now + timedelta(minutes=1))]
 
 
 def test_an_item_with_no_run_left_keeps_its_row_with_zero_totals(store, factory_work_item_project):
@@ -560,8 +575,9 @@ def test_delete_all_gives_a_running_agent_a_fresh_record_and_its_next_turn_recor
     with read_transaction(db_uri=store.db_uri) as session:
         assert get_run_rollup(session=session, session_id="build").usd_priced == 0
         assert get_work_item_rollup(session=session, work_item_id=item.id).session_ids == ["build"]
-    assert sorted(line["session_id"] for line in _deletions_log(store=store)) == ["build", "review"]
-    assert {line["operation"] for line in _deletions_log(store=store)} == {"all"}
+    if _logs_deletions(store):
+        assert sorted(line["session_id"] for line in _deletions_log(store=store)) == ["build", "review"]
+        assert {line["operation"] for line in _deletions_log(store=store)} == {"all"}
 
     # Its next turn records again.
     append_event(db_uri=store.db_uri, event=ev.TurnStarted(
@@ -652,7 +668,8 @@ def test_delete_all_again_leaves_a_running_agents_seeded_record_until_it_records
 
     assert seeded == ["build"]
     assert _deleted_lines(caplog=caplog) == ["build"]
-    assert [line["session_id"] for line in _deletions_log(store=store)] == ["build"]
+    if _logs_deletions(store):
+        assert [line["session_id"] for line in _deletions_log(store=store)] == ["build"]
     assert read_session_record(db_uri=store.db_uri, session_id="build") is not None
 
     # A pull request poll links the agent's pull request on its record, as pr_records._project writes it.
@@ -665,9 +682,9 @@ def test_delete_all_again_leaves_a_running_agents_seeded_record_until_it_records
 
     assert seeded == ["build", "build"]
     assert _deleted_lines(caplog=caplog) == ["build", "build"]
-    assert store.rows(sql="SELECT record_version, prs FROM factory_session_records WHERE session_id = 'build'") == [
-        (1, "[]"),
-    ]
+    assert [(version, store.stored_json(prs)) for version, prs in store.rows(
+        sql="SELECT record_version, prs FROM factory_session_records WHERE session_id = 'build'",
+    )] == [(1, [])]
 
     launch_seq = store.rows(sql="SELECT seq FROM factory_events WHERE session_id = 'build' "
                                 "AND kind = 'session.launching'")[0][0]
@@ -1021,7 +1038,7 @@ def test_rule_turns_go_before_their_events_and_the_card_still_undoes(store, fact
     assert ("rule-1",) in store.rows(sql="SELECT ask_id FROM asks")
     with write_transaction(db_uri=store.db_uri) as session:
         finish_publication(session=session, row=session.get(AskRow, "rule-1"), restoring=True)
-    decisions = store.rows(sql="SELECT json_extract(data, '$.decision') FROM factory_events "
+    decisions = store.rows(sql="SELECT data ->> 'decision' FROM factory_events "
                                "WHERE kind = 'memory.decision' AND session_id = 'build'")
     assert decisions == [("undo",)]
 
@@ -1154,12 +1171,8 @@ async def test_a_rule_card_the_sidecar_did_not_open_is_still_refused(caller, ena
     with write_transaction(db_uri=scope.db_uri) as session:
         session.exec(sa_delete(FactoryRuleTurn))
         opening = session.get(AskRow, ask_id).opened_seq
-    connection = factory_home.connect()
-    try:
-        connection.execute("UPDATE factory_events SET source_event_id = 'another-card' WHERE seq = ?", (opening,))
-        connection.commit()
-    finally:
-        connection.close()
+    factory_home.execute(sql="UPDATE factory_events SET source_event_id = 'another-card' WHERE seq = ?",
+                         parameters=(opening,))
 
     refused = await signed_window.post(f"/api/v1/factory/asks/{ask_id}/answer", json=rule_cards._save_choices(1))
 
@@ -1364,6 +1377,7 @@ def test_delete_all_and_a_marker_clear_two_stores(store, factory_work_item_proje
     assert [line["operation"] for line in _deletions_log(store=other)] == ["marker"]
 
 
+@pytest.mark.sqlite_only
 def test_a_marker_that_fails_stays_and_the_start_goes_on(store, factory_work_item_project, monkeypatch, caplog):
     item = _item(store=store, project=factory_work_item_project)
     _end_agent(store=store, turn=_measured(store=store, item=item, session_id="build", first=True))
@@ -1388,6 +1402,7 @@ def test_a_marker_that_fails_stays_and_the_start_goes_on(store, factory_work_ite
     assert not _marker(store).exists()
 
 
+@pytest.mark.sqlite_only
 def test_a_marker_keeps_the_sessions_the_store_got_after_the_person_asked(store, factory_work_item_project):
     """A marker that failed at one start stays while the store serves, and the agents started
     after the person asked keep their records when a later start applies it."""
@@ -1406,6 +1421,7 @@ def test_a_marker_keeps_the_sessions_the_store_got_after_the_person_asked(store,
     assert [line["session_id"] for line in _deletions_log(store=store)] == ["before"]
 
 
+@pytest.mark.sqlite_only
 def test_the_served_marker_stays_when_the_scrub_after_its_delete_fails(
     store, factory_work_item_project, monkeypatch, caplog,
 ):
@@ -1436,6 +1452,7 @@ def test_the_served_marker_stays_when_the_scrub_after_its_delete_fails(
     assert [line["session_id"] for line in _deletions_log(store=store)] == ["build"]
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.skipif(os.name == "nt", reason="POSIX FIFOs")
 @pytest.mark.parametrize("where", ["served", "bucket"])
 def test_a_fifo_at_a_markers_name_fails_that_marker_without_holding_the_start(store, caplog, where):
@@ -1469,6 +1486,7 @@ def _ended(*, store, project: str, session_id: str, harness: str = "claude_code"
                                   "work_item_id": None, "harness": harness})
 
 
+@pytest.mark.sqlite_only
 def test_a_start_applies_a_quarantine_buckets_marker_on_the_buckets_own_store_and_code_root(
     store, factory_work_item_project, tmp_path, monkeypatch, codex,
 ):
@@ -1509,6 +1527,7 @@ def test_a_start_applies_a_quarantine_buckets_marker_on_the_buckets_own_store_an
     assert read_session_record(db_uri=linked.db_uri, session_id="build") is not None
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("harness", ["claude_code", "codex_tab", "anton"])
 def test_another_stores_marker_removes_its_agents_snapshots_from_its_own_code_root(
     store, factory_work_item_project, coding_root, harness,
@@ -1610,6 +1629,7 @@ def _copy_files(*, store: FactoryHome) -> list[str]:
                   if path.name.startswith(MIGRATED_COPY) or path.name.endswith(MIGRATED_COPY_SET_ASIDE_SUFFIX))
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("lineage", ["app", "factory"])
 def test_a_bucket_behind_this_builds_heads_has_its_marker_applied_on_a_migrated_copy(
     store, factory_work_item_project, caplog, codex, lineage,
@@ -1701,6 +1721,7 @@ def test_a_never_served_stores_copy_migrates_without_reading_the_served_stores_s
     assert factory_start.store_schema(database=copy, db_uri=db_uri) == "at_heads"
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("fails", ["migration", "rename"])
 def test_a_bucket_whose_migrated_copy_fails_keeps_its_database_and_its_marker(
     store, factory_work_item_project, monkeypatch, caplog, fails,
@@ -1747,6 +1768,7 @@ def test_a_bucket_whose_migrated_copy_fails_keeps_its_database_and_its_marker(
     assert [line["session_id"] for line in _deletions_log(store=bucket)] == ([] if fails == "migration" else ["build"])
 
 
+@pytest.mark.sqlite_only
 def test_a_buckets_migrated_copy_takes_no_app_backup_and_writes_no_refusal_line(
     store, factory_work_item_project, monkeypatch, capfd, caplog,
 ):
@@ -1778,6 +1800,7 @@ def test_a_buckets_migrated_copy_takes_no_app_backup_and_writes_no_refusal_line(
     assert _files_under(store=bucket, text=MARKED_PROMPT) == [] and _copy_files(store=bucket) == []
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("cut", ["before_the_swap", "during_the_swap", "after_the_rename"])
 def test_what_a_cut_off_copy_left_goes_at_the_next_start(store, factory_work_item_project, cut):
     """A start cut off while it applied a bucket's marker on a migrated copy leaves the copy, its own files and
@@ -1818,6 +1841,7 @@ def test_what_a_cut_off_copy_left_goes_at_the_next_start(store, factory_work_ite
     assert _marker(bucket).exists()
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("waits", [
     pytest.param("org_store_one_app_revision_behind", id="org_store_one_app_revision_behind"),
     pytest.param("org_store_one_factory_revision_behind", id="org_store_one_factory_revision_behind"),
@@ -1861,6 +1885,7 @@ def test_a_store_that_waits_for_its_own_start_keeps_its_marker_and_logs_the_defe
     assert app_secret.SERVER_REFUSAL_PREFIX not in capfd.readouterr().err
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("live", [True, False], ids=["named_by_the_process", "unset"])
 def test_the_bucket_the_spawning_process_can_serve_again_waits_behind_the_heads_as_an_org_store_does(
     store, factory_work_item_project, monkeypatch, capfd, caplog, live,
@@ -1912,6 +1937,7 @@ def _close_the_stores_connections(*, store: FactoryHome) -> None:
         engine.dispose()
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("entry", ["server", "dev_setup"])
 @pytest.mark.parametrize("cut", ["before_the_rename", "after_the_rename"])
 def test_a_served_store_settles_what_a_cut_off_copy_left_before_anything_opens_its_database(
@@ -1954,6 +1980,7 @@ def _restore_files(*, store: FactoryHome, names: tuple[str, ...]) -> None:
             path.write_bytes(b"copy")
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("files", [
     pytest.param((RESTORING_SUFFIX, BACKUP_SUFFIX), id="migration_intent_and_its_copy"),
     pytest.param((RESTORE_TEMP_SUFFIX, "-wal" + SET_ASIDE_SUFFIX), id="factory_swap_with_the_wal_aside"),
@@ -1984,6 +2011,7 @@ def test_a_bucket_that_desktop_main_still_owes_a_restore_keeps_its_marker_and_lo
             if getattr(record, "event", None) == "factory_records_marker_deferred"] == [logging.WARNING]
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("files", [
     pytest.param((RESTORE_MARKER_SUFFIX,), id="restore_marker_after_a_finished_swap"),
     pytest.param((RESTORE_MARKER_SUFFIX, RESTORE_TEMP_SUFFIX), id="factory_copy_whose_swap_never_began"),
@@ -2015,6 +2043,7 @@ def test_a_bucket_that_no_restore_can_bring_back_has_its_marker_applied(
             if getattr(record, "event", None) == "factory_records_marker_deferred"] == []
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("names", ["the_database", "another_file"])
 def test_a_migration_intent_with_no_copy_holds_the_marker_back_while_it_names_the_database(
     store, factory_work_item_project, caplog, names,
@@ -2069,6 +2098,7 @@ def _leave_a_hot_journal(*, store: FactoryHome) -> None:
     store.database.with_name("cowork.db-journal").write_bytes(journal)
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("journal", [False, True], ids=["no_journal", "hot_journal"])
 def test_a_bucket_the_factory_lineage_never_ran_on_has_its_copies_and_its_marker_removed(store, caplog, journal):
     """A store the factory lineage never ran on holds no factory table, so it holds no factory record: its marker
@@ -2100,6 +2130,7 @@ def test_a_bucket_the_factory_lineage_never_ran_on_has_its_copies_and_its_marker
     assert [record for record in caplog.records if record.levelno >= logging.ERROR] == []
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("folder", ["org-left", "_unresolved-live"])
 def test_a_store_whose_marker_says_no_process_serves_it_again_is_applied_on_a_migrated_copy(
     store, factory_work_item_project, monkeypatch, caplog, folder,
@@ -2145,6 +2176,7 @@ def _copy_beside(*, store: FactoryHome, name: str) -> None:
         connection.close()
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("leftover", [
     pytest.param("cowork.db" + FACTORY_BACKUP_SUFFIX, id="factory_backup"),
     pytest.param("cowork.db" + FACTORY_BACKUP_TEMP_SUFFIX, id="factory_backup_temp"),
@@ -2175,6 +2207,7 @@ def test_another_stores_copies_that_hold_the_deleted_text_go_with_its_marker(
     assert _files_holding(store=bucket, text=MARKED_PROMPT) == []
 
 
+@pytest.mark.sqlite_only
 def test_a_backup_copy_whose_removal_fails_leaves_the_other_copies_removed(store, factory_work_item_project):
     """Each of the served store's backup copies goes whatever another's removal does, and the delete then
     raises the committed delete's failure, so a retry tries the one that stayed."""
@@ -2193,6 +2226,7 @@ def test_a_backup_copy_whose_removal_fails_leaves_the_other_copies_removed(store
     assert read_session_record(db_uri=store.db_uri, session_id="build") is None
 
 
+@pytest.mark.sqlite_only
 def test_a_copy_whose_removal_fails_keeps_the_marker_for_the_next_start(
     store, factory_work_item_project, monkeypatch, caplog,
 ):
@@ -2223,6 +2257,7 @@ def test_a_copy_whose_removal_fails_keeps_the_marker_for_the_next_start(
     assert _files_holding(store=bucket, text=MARKED_PROMPT) == []
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("schema", ["at_heads", "behind"])
 def test_a_step_that_fails_after_another_stores_delete_leaves_no_copy_that_holds_the_text(
     store, factory_work_item_project, monkeypatch, caplog, schema,
@@ -2258,6 +2293,7 @@ def test_a_step_that_fails_after_another_stores_delete_leaves_no_copy_that_holds
             and getattr(record, "event", None) == "factory_records_marker_failed"] == ["PermissionError"]
 
 
+@pytest.mark.sqlite_only
 def test_a_copy_removal_that_fails_still_lets_the_other_copies_go(
     store, factory_work_item_project, monkeypatch, caplog,
 ):
@@ -2287,6 +2323,7 @@ def test_a_copy_removal_that_fails_still_lets_the_other_copies_go(
             and getattr(record, "event", None) == "factory_records_marker_failed"] == ["PermissionError"]
 
 
+@pytest.mark.sqlite_only
 def test_a_bucket_whose_marker_fails_keeps_it_and_the_start_goes_on(
     store, factory_work_item_project, monkeypatch, caplog,
 ):
@@ -2394,6 +2431,7 @@ def test_a_linked_account_root_has_its_marker_applied_at_an_organizations_start(
     assert _files_holding(store=root, text=MARKED_PROMPT) == []
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("unchecked", ["_unchecked-a", "_unchecked-z"])
 def test_an_entry_under_orgs_that_cannot_be_checked_skips_that_store_alone(
     store, factory_work_item_project, monkeypatch, caplog, unchecked,
@@ -2459,6 +2497,7 @@ def _store_with_an_open_engine_launch(*, home: Path) -> OpenEngineBucket:
     return OpenEngineBucket(store=bucket, rollouts=rollouts, control=control, turn=turn)
 
 
+@pytest.mark.sqlite_only
 def test_a_buckets_engine_agent_whose_launch_is_still_open_loses_its_code_task(
     store, tmp_path, monkeypatch, codex,
 ):
@@ -2485,6 +2524,7 @@ def test_a_buckets_engine_agent_whose_launch_is_still_open_loses_its_code_task(
     assert not _marker(bucket).exists()
 
 
+@pytest.mark.sqlite_only
 def test_a_later_start_that_serves_the_bucket_runs_and_end_agent_finds_nothing_left_to_remove(
     store, monkeypatch, codex,
 ):
@@ -2523,6 +2563,7 @@ def test_a_later_start_that_serves_the_bucket_runs_and_end_agent_finds_nothing_l
     assert codex.deleted == [("thread-1", ["engine-task"])] and codex.scrubbed == [bucket.home / "coding"]
 
 
+@pytest.mark.sqlite_only
 def test_a_kept_marker_applied_again_leaves_the_record_it_seeded_for_an_open_launch(
     store, factory_work_item_project, monkeypatch, caplog, codex,
 ):
@@ -2562,6 +2603,7 @@ def test_a_kept_marker_applied_again_leaves_the_record_it_seeded_for_an_open_lau
     assert _row(store=bucket, session_id="stuck").engine_files_pending is True
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("turn", ["running", "ended"])
 def test_stop_and_end_agent_keep_the_flag_of_a_buckets_engine_agent_whose_task_went(
     store, monkeypatch, codex, turn,
@@ -2588,6 +2630,7 @@ def test_stop_and_end_agent_keep_the_flag_of_a_buckets_engine_agent_whose_task_w
     assert (ended.state, ended.engine_files_pending, ended.records_deleted) == ("done", False, True)
 
 
+@pytest.mark.sqlite_only
 def test_another_stores_marker_stays_until_its_engine_sweep_leaves_no_marked_agent(
     store, factory_work_item_project, monkeypatch, caplog, codex,
 ):
@@ -2634,6 +2677,7 @@ def test_another_stores_marker_stays_until_its_engine_sweep_leaves_no_marked_age
     assert [line["operation"] for line in _deletions_log(store=bucket)] == ["all"]
 
 
+@pytest.mark.sqlite_only
 def test_a_served_delete_removes_the_backup_copies(store, factory_work_item_project):
     item = _item(store=store, project=factory_work_item_project)
     _end_agent(store=store, turn=_measured(store=store, item=item, session_id="build", first=True))
@@ -2857,6 +2901,7 @@ def test_a_start_removes_the_files_an_ended_engine_agent_still_waits_on(store, f
     assert _row(store=store, session_id="other-task").engine_files_pending is True
 
 
+@pytest.mark.sqlite_only
 def test_the_served_marker_goes_once_its_delete_commits_and_a_later_sweep_removes_the_engine_agents_files(
     store, factory_work_item_project, coding_root, monkeypatch, caplog, codex,
 ):
@@ -2931,7 +2976,9 @@ def test_one_agents_failed_removal_leaves_the_other_steps_running(store, factory
                        first=name == "engine-a")
         _end_agent(store=store, turn=turn)
         _engine_task(root=coding_root, session_id=name, thread_id=f"thread-{name}")
-    (store.home / "cowork.db.factory-backup").write_bytes(b"copy")
+    # A backup copy is a file beside a SQLite database, and a PostgreSQL store has none to remove.
+    if store.database is not None:
+        (store.home / "cowork.db.factory-backup").write_bytes(b"copy")
     remove = records_delete._remove_engine_files
 
     def fail_the_first(*, session_id, **kwargs):
@@ -2952,8 +2999,10 @@ def test_one_agents_failed_removal_leaves_the_other_steps_running(store, factory
     assert [_row(store=store, session_id=name).engine_files_pending for name in ("engine-a", "engine-b")] == [
         True, False,
     ]
-    assert not (store.home / "cowork.db.factory-backup").exists()
-    assert sorted(line["session_id"] for line in _deletions_log(store=store)) == ["engine-a", "engine-b"]
+    if store.database is not None:
+        assert not (store.home / "cowork.db.factory-backup").exists()
+    if _logs_deletions(store):
+        assert sorted(line["session_id"] for line in _deletions_log(store=store)) == ["engine-a", "engine-b"]
     # The engine agents share one step, which names the agent whose removal failed.
     assert [(record.session_id, record.error_class) for record in caplog.records
             if getattr(record, "event", None) == "factory_engine_files_removal_failed"] == [
@@ -3056,6 +3105,7 @@ def test_code_refuses_to_continue_an_engine_agent_whose_records_were_deleted(
     records_delete.refuse_deleted_engine_thread(db_uri=store.db_uri, session_id="plain-task")
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("served_again", [True, False], ids=["served_again", "never_served_again"])
 def test_an_organizations_running_engine_agent_keeps_its_code_task_until_it_stops(
     store, monkeypatch, codex, served_again,
@@ -3337,6 +3387,7 @@ def test_a_codex_home_that_is_a_link_gets_no_mark_and_codex_deletes_nothing_thro
     assert _row(store=store, session_id="engine-task").engine_files_pending is True
 
 
+@pytest.mark.sqlite_only
 def test_a_buckets_marker_stays_while_its_codex_stores_owe_a_scrub(store, codex):
     bucket = _bucket_with_an_open_engine_launch(store=store).store
     mark = persistent_home(bucket.home / "coding") / SCRUB_PENDING
@@ -3353,6 +3404,7 @@ def test_a_buckets_marker_stays_while_its_codex_stores_owe_a_scrub(store, codex)
     assert not _marker(bucket).exists() and not mark.exists()
 
 
+@pytest.mark.sqlite_only
 def test_a_start_reads_the_lineages_scripts_once_for_every_marked_store(
     store, factory_work_item_project, monkeypatch,
 ):
@@ -3376,6 +3428,7 @@ def test_a_start_reads_the_lineages_scripts_once_for_every_marked_store(
 # --- Failures after the commit ---------------------------------------------------
 
 
+@pytest.mark.sqlite_only
 def test_a_vacuum_that_fails_after_the_commit_still_runs_the_checkpoint_and_the_steps_after_it(
     store, factory_work_item_project, monkeypatch, caplog,
 ):
@@ -3442,6 +3495,7 @@ def test_a_start_whose_checkpoint_fails_logs_it_and_goes_on(store, factory_work_
     assert not (coding_root / "sessions" / "engine-task").exists()
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.skipif(os.name == "nt", reason="POSIX links and FIFOs")
 @pytest.mark.parametrize("planted", ["link", "fifo"])
 def test_a_deletions_log_that_cannot_take_its_line_rolls_the_delete_back(
@@ -3489,6 +3543,7 @@ def _marked_agent(*, store, project: str) -> None:
     _end_agent(store=store, turn=turn)
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("delete", ["row", "all"])
 def test_the_deleted_text_leaves_every_database_file(store, factory_work_item_project, delete, caplog):
     _marked_agent(store=store, project=factory_work_item_project)
@@ -3510,6 +3565,7 @@ def test_the_deleted_text_leaves_every_database_file(store, factory_work_item_pr
     assert caplog.records and not [record for record in caplog.records if MARKED_PROMPT in repr(vars(record))]
 
 
+@pytest.mark.sqlite_only
 def test_a_row_delete_drops_text_an_older_build_freed_with_secure_delete_off(store, factory_work_item_project):
     """An older build consumed a prompt the window submitted to the agent while ``secure_delete`` was off,
     so the prompt's text stayed in a free page of ``cowork.db``. The row's delete rebuilds the database."""
@@ -3541,6 +3597,7 @@ def test_a_row_delete_drops_text_an_older_build_freed_with_secure_delete_off(sto
     assert _files_holding(store=store, text=MARKED_PROMPT) == []
 
 
+@pytest.mark.sqlite_only
 def test_without_the_checkpoint_the_deleted_text_stays_in_the_wal(store, factory_work_item_project, monkeypatch):
     """The control: the same delete with the scrub's checkpoint patched out leaves the text behind."""
     _marked_agent(store=store, project=factory_work_item_project)

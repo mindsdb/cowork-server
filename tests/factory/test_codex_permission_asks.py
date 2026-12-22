@@ -152,7 +152,7 @@ def tab(tab_at) -> Tab:
 
 def session_row(home) -> dict:
     (stored,), = home.rows(sql="SELECT projection FROM factory_session_rows WHERE session_id=?", parameters=(SESSION,))
-    return json.loads(stored)
+    return home.stored_json(stored)
 
 
 def result(response: httpx.Response) -> dict:

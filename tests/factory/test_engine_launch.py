@@ -899,9 +899,8 @@ async def test_setup_failure_requires_start_anyway_and_checked_reservation(api, 
         other = await _start(client=client, body={**body, "request_id": str(uuid4())})
         go = _go(receipt=receipt, session_id=reserved_id)
         await _prepare(client=client, receipt=receipt, session_id=reserved_id)
-        with factory_home.connect() as db:
-            db.execute("UPDATE factory_worktrees SET setup=? WHERE session_id=?",
-                       ('{"ok":false,"output":"setup failed","timed_out":false}', reserved_id))
+        factory_home.execute(sql="UPDATE factory_worktrees SET setup=? WHERE session_id=?",
+                             parameters=('{"ok":false,"output":"setup failed","timed_out":false}', reserved_id))
         refused = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
         assert (refused.status_code, refused.json()["detail"]) == (409, "engine_worktree_not_ready")
         wrong_receipt = {**_go(receipt=other, session_id=reserved_id), "allow_failed_setup": True}

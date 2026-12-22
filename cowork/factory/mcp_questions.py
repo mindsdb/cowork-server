@@ -22,6 +22,7 @@ from cowork.factory.ask_answers import AskError, QuestionAnswer, WindowAnswer, p
 from cowork.factory.ask_broker import AGENT_DISCONNECTED, COWORK_RESTARTED, AskHold, HoldLost, get_ask_broker
 from cowork.factory.ask_records import Ask, AskOption, AskQuestion
 from cowork.factory.contract import ASK_USER_TIMEOUT_SECONDS
+from cowork.factory.dialect import json_seq
 from cowork.factory.kept_asks import kept_card_opened
 from cowork.factory.mcp_bridge import CONNECT_SECONDS, MAX_MESSAGE_BYTES
 from cowork.factory.models import AskRow, FactoryEventRow
@@ -279,7 +280,7 @@ class QuestionCalls:
                     restarted = db.exec(select(FactoryEventRow.seq).where(
                         FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "ask.withdrawn",
                         FactoryEventRow.source == "sidecar", FactoryEventRow.seq > original.opened_seq,
-                        col(FactoryEventRow.data)["opened_seq"].as_integer() == original.opened_seq,
+                        json_seq(col(FactoryEventRow.data)["opened_seq"]) == original.opened_seq,
                         col(FactoryEventRow.data)["reason"].as_string() == COWORK_RESTARTED,
                     ).limit(1)).first()
                     ask_id = retry_ask_id(call_id=call_id)

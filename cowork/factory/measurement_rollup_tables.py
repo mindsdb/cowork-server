@@ -2,7 +2,7 @@
 
 import sqlalchemy as sa
 
-from cowork.factory.dialect import JSON_DOCUMENT, NULLABLE_JSON_DOCUMENT
+from cowork.factory.dialect import JSON_DOCUMENT, NULLABLE_JSON_DOCUMENT, widen_for_postgresql
 from cowork.factory.models import FACTORY_METADATA, UTCDateTime
 
 
@@ -172,3 +172,8 @@ subagent_ids = sa.Table(
     _key("effort"),
     _key("agent_id"),
 )
+
+# models.py imports this module partway through its own tables, and this module
+# imports models.py, so whichever of the two finishes last widens what the other
+# left: both call it at their end, and it skips a column it widened before.
+widen_for_postgresql(FACTORY_METADATA)

@@ -34,6 +34,7 @@ from sqlmodel import Session, select
 
 from cowork.coding.inference_proxy import inference_url
 from cowork.factory import measurement_rollup_tables as tables
+from cowork.factory.dialect import on_postgresql
 from cowork.factory.measurement_contracts import RequestInput
 from cowork.factory.measurement_rollups import measurement_work_item_id
 from cowork.factory.models import FactoryRequestRecordRow, PendingMeasurement
@@ -101,14 +102,9 @@ class AntonUsageCounts:
         return self.input_tokens, self.output_tokens, self.cached_input_tokens, self.cache_write_tokens
 
 
-def anton_local_counts(*, session: Session, session_id: str) -> AntonUsageCounts:
-    """Count pending and settled observations in a single SQLite snapshot.
-
-    The worker and the request writer can wake on the same 30-second deadline.
-    An untagged background call, a key-paid call, and Jev each have a local
-    price but cannot contribute to the chat's gateway comparison.
-    """
-    calls = """
+#: The chat's gateway-comparable calls, settled and pending, and their four
+#: token lanes, as the aggregate below reads them on SQLite.
+_ANTON_CALLS = """
         WITH calls(tokens, known) AS (
             SELECT tokens, usage_known FROM factory_request_records
             WHERE session_id = :sid AND source = 'anton' AND payer = 'mindshub'
@@ -128,6 +124,38 @@ def anton_local_counts(*, session: Session, session_id: str) -> AntonUsageCounts
             FROM calls
         )
     """
+#: The same calls and lanes on PostgreSQL. ``usage_known`` is a boolean there,
+#: and each lane is ``numeric``, so the sums never overflow and stay exact.
+_ANTON_CALLS_POSTGRESQL = """
+        WITH calls(tokens, known) AS (
+            SELECT tokens, usage_known FROM factory_request_records
+            WHERE session_id = :sid AND source = 'anton' AND payer = 'mindshub'
+              AND gateway_session_id = :sid AND model != 'jev'
+            UNION ALL
+            SELECT payload -> 'tokens', coalesce((payload ->> 'usage_known')::boolean, true)
+            FROM factory_pending_requests
+            WHERE session_id = :sid AND source = 'anton_stream' AND payload ->> 'route' = 'mindshub'
+              AND payload ->> 'gateway_session_id' = :sid AND payload ->> 'model' != 'jev'
+        ), lanes AS (
+            SELECT known, coalesce((tokens ->> 'input_uncached')::numeric, 0) AS input_tokens,
+                   coalesce((tokens ->> 'output')::numeric, 0) AS output_tokens,
+                   coalesce((tokens ->> 'cache_read')::numeric, 0) AS cached_input_tokens,
+                   coalesce((tokens ->> 'cache_write_5m')::numeric, 0)
+                   + coalesce((tokens ->> 'cache_write_1h')::numeric, 0)
+                   + coalesce((tokens ->> 'cache_write_unsplit')::numeric, 0) AS cache_write_tokens
+            FROM calls
+        )
+    """
+
+
+def anton_local_counts(*, session: Session, session_id: str) -> AntonUsageCounts:
+    """Count pending and settled observations in a single snapshot.
+
+    The worker and the request writer can wake on the same 30-second deadline.
+    An untagged background call, a key-paid call, and Jev each have a local
+    price but cannot contribute to the chat's gateway comparison.
+    """
+    calls = _ANTON_CALLS_POSTGRESQL if on_postgresql(session) else _ANTON_CALLS
     aggregate = """
         SELECT count(*), coalesce(sum(input_tokens) FILTER (WHERE known), 0),
                coalesce(sum(output_tokens) FILTER (WHERE known), 0),
@@ -137,7 +165,8 @@ def anton_local_counts(*, session: Session, session_id: str) -> AntonUsageCounts
     """
     parameters = {"sid": session_id}
     try:
-        return AntonUsageCounts(*session.execute(sa.text(calls + aggregate), parameters).one())
+        # PostgreSQL sums ``numeric``, which its driver reads as Decimal.
+        return AntonUsageCounts(*(int(value) for value in session.execute(sa.text(calls + aggregate), parameters).one()))
     except sa.exc.OperationalError as error:
         if str(error.orig) != "integer overflow":
             raise

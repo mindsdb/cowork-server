@@ -511,6 +511,7 @@ def test_work_item_labels_require_a_canonical_id_in_the_same_account_and_project
     assert not _search(client=library_api, q=own.title)[0]["needs_you"]
 
 
+@pytest.mark.sqlite_only
 def test_search_looks_up_item_labels_by_primary_key_and_avoids_per_item_subqueries(factory_home, write_report):
     # Capture the real queries. A project-index lookup in the agent join scans every item
     # in that project for each agent. A correlated scan for running agents repeats per match.

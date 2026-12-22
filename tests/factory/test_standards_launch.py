@@ -296,6 +296,7 @@ def _library_folders_on_this_desktop(store: Store, other_store, tmp_path: Path) 
     return sorted([str(here), str(there)])
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("harness", ["claude_code", "codex_tab"])
 async def test_a_hosted_tabs_go_answers_every_library_folder_saved_on_this_desktop(store, other_store, tmp_path, harness):
     """A Library folder's Save refuses the agents' config folders as the sidecar's own environment names them, and a
@@ -311,6 +312,7 @@ async def test_a_hosted_tabs_go_answers_every_library_folder_saved_on_this_deskt
     assert sorted(response.json()["library_folders"]) == folders
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("harness", ["claude_code", "codex_tab"])
 async def test_a_relaunch_answers_every_library_folder_saved_on_this_desktop_when_it_writes(
     store, other_store, tmp_path, harness,
@@ -330,6 +332,7 @@ async def test_a_relaunch_answers_every_library_folder_saved_on_this_desktop_whe
     assert (response.json()["harness"], sorted(response.json()["library_folders"])) == (harness, folders)
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("harness", ["claude_code", "codex_tab"])
 async def test_a_go_answers_the_library_folders_it_could_read_when_another_store_cant_be_read(
     store, other_store, tmp_path, caplog, harness,
@@ -353,6 +356,7 @@ async def test_a_go_answers_the_library_folders_it_could_read_when_another_store
     assert unread == [("factory_other_store_unread", "orgs/broken")]
 
 
+@pytest.mark.sqlite_only
 async def test_a_go_and_a_relaunch_with_a_stored_memory_folder_read_the_library_folders_once_each(
     store, other_store, tmp_path, monkeypatch,
 ):

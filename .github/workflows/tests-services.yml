@@ -3,7 +3,7 @@ name: Service Tests
 # The tests that need a real Redis or PostgreSQL: two replicas reading one
 # Redis, the Redis clients through a failover, and the migration and
 # launch-lock contracts on PostgreSQL, which is what every hosted environment
-# runs. The unit job has neither, so these skip there; here they run, and a
+# runs. A second job runs a selection of the Factory's tests on PostgreSQL. The unit job has neither, so these skip there; here they run, and a
 # missing service fails the job instead of skipping (COWORK_REQUIRE_SERVICES,
 # tests/integration/prereq.py).
 #
@@ -95,6 +95,74 @@ jobs:
         uses: actions/upload-artifact@v7.0.2
         with:
           name: test-inventory-services-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.TEST_REPORT_DIR }}/inventory.json
+            ${{ env.TEST_REPORT_DIR }}/junit.xml
+          if-no-files-found: error
+          retention-days: 14
+
+  factory-postgres:
+    # The Factory's tests that tests/factory/postgres_selection.txt names, on
+    # PostgreSQL, as org mode keeps the Factory's records: each test's database
+    # is a copy of one cowork.db.hosted_migrate built (FACTORY.md, "The
+    # Factory's records on PostgreSQL"). The desktop's SQLite store keeps the
+    # whole Factory suite in the unit job.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16.13-alpine@sha256:4e6e670bb069649261c9c18031f0aded7bb249a5b6664ddec29c013a89310d50
+        # A throwaway server the job alone can reach, so it takes no password.
+        env:
+          POSTGRES_USER: cowork
+          POSTGRES_DB: cowork_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U cowork -d cowork_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      COWORK_TEST_POSTGRES_URI: postgresql://cowork@localhost:5432/cowork_test
+      COWORK_FACTORY_TEST_DATABASE: postgres
+      COWORK_REQUIRE_SERVICES: "true"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Choose test evidence directory
+        run: echo "TEST_REPORT_DIR=$RUNNER_TEMP/test-inventory/factory-postgres" >> "$GITHUB_ENV"
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.11.30"
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --locked --group dev
+
+      - name: Run the Factory's tests on PostgreSQL
+        run: >-
+          make test/factory-postgres MAKEOVERRIDES=
+          PYTEST="uv run --locked python -m pytest -p scripts.pytest_inventory
+          --test-cohort=factory-postgres --test-inventory='$TEST_REPORT_DIR/inventory.json'
+          --junitxml='$TEST_REPORT_DIR/junit.xml'"
+
+      - name: Check and summarize test evidence
+        if: always()
+        run: >-
+          uv run --locked python scripts/test_inventory.py check
+          "$TEST_REPORT_DIR/inventory.json" --junit "$TEST_REPORT_DIR/junit.xml"
+
+      - name: Upload test evidence
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: test-inventory-factory-postgres-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ env.TEST_REPORT_DIR }}/inventory.json
             ${{ env.TEST_REPORT_DIR }}/junit.xml

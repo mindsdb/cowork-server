@@ -55,7 +55,7 @@ def _ended_restored(*, db: Session, session_id: str, launch_seq: int, turn_index
         FactoryEventRow.session_id == session_id, FactoryEventRow.seq > launch_seq,
         FactoryEventRow.kind == "turn.ended", FactoryEventRow.source == "sidecar",
         data["restored"].as_boolean().is_(True), data["historical"].as_boolean().is_not(True),
-        data["turn_index"].as_integer() == turn_index,
+        col(FactoryEventRow.turn_index) == turn_index,
     ).limit(1)).first() is not None
 
 
@@ -171,7 +171,7 @@ def _own_turn(*, db: Session, state: FactoryClaudeHookState) -> int:
     The agent list's turns raise ``state.turn_index`` (``_receipt``), so a
     prompt takes the index after them, but they open no turn of the writer's
     hooks (``tray_turns``)."""
-    newest = db.exec(select(func.max(col(FactoryEventRow.data)["turn_index"].as_integer())).where(
+    newest = db.exec(select(func.max(col(FactoryEventRow.turn_index))).where(
         FactoryEventRow.session_id == state.session_id, FactoryEventRow.seq > state.launch_seq,
         FactoryEventRow.kind == "turn.started", _writer_opener(),
     )).one()
@@ -195,7 +195,7 @@ def _prompt_turn(*, db: Session, hook: ReceivedHook, state: FactoryClaudeHookSta
     turn's prompt ID, so the turns of the prompts queued under a turn share
     its ID. A tool step with that ID belongs to the newest of them, since it
     folds their prompts into the running turn."""
-    index = col(FactoryEventRow.data)["turn_index"].as_integer()
+    index = col(FactoryEventRow.turn_index)
     openers = select(index, func.max(FactoryEventRow.seq)).where(
         FactoryEventRow.session_id == state.session_id, FactoryEventRow.harness_session_id == hook.payload.session_id,
         FactoryEventRow.seq > state.launch_seq, col(FactoryEventRow.kind).in_(("turn.started", "mail.wake_observed")),
@@ -216,7 +216,7 @@ def _turn_end_recorded(*, db: Session, session_id: str, turn_index: int) -> bool
     """Whether the writer's own hooks or Cowork's Stop ended ``turn_index``.
     The agent list's ``turn.ended`` ends no turn of the writer's hooks (``tray_turns``)."""
     return db.exec(select(FactoryEventRow.seq).where(
-        FactoryEventRow.session_id == session_id, col(FactoryEventRow.data)["turn_index"].as_integer() == turn_index,
+        FactoryEventRow.session_id == session_id, col(FactoryEventRow.turn_index) == turn_index,
         or_(and_(FactoryEventRow.kind == "turn.ended", FactoryEventRow.source == "hook"), FactoryEventRow.kind == "stopped"),
     ).limit(1)).first() is not None
 
@@ -226,7 +226,7 @@ def _opener_seq(*, db: Session, state: FactoryClaudeHookState, turn_index: int) 
     return db.exec(select(func.max(FactoryEventRow.seq)).where(
         FactoryEventRow.session_id == state.session_id, FactoryEventRow.seq > state.launch_seq,
         FactoryEventRow.kind == "turn.started", _writer_opener(),
-        col(FactoryEventRow.data)["turn_index"].as_integer() == turn_index,
+        col(FactoryEventRow.turn_index) == turn_index,
     )).one() or state.launch_seq
 
 

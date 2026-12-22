@@ -17,6 +17,7 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import tenant_scope_required
 from cowork.factory import branch_worktrees, events
 from cowork.factory.ask_broker import AskHold, get_ask_broker, withdraw_for_session_event
+from cowork.factory.dialect import bound_db_uri
 from cowork.factory.engine_capture import EngineAskData, ask_data, is_ask_opening, is_confirmed_steer
 from cowork.factory.engine_event_map import ConfirmedSteer, project_engine_event
 from cowork.factory.event_stream import append_in_transaction
@@ -105,7 +106,7 @@ def _high_water(*, db: Session, session_id: str, adapter: "EngineEventAdapter | 
     # A close can precede the first Code request after a restart. Avoid starting
     # the CodingService (which itself needs the Factory writer) inside this transaction.
     settings = get_app_settings()
-    if str(db.get_bind().url) == settings.database.uri and not tenant_scope_required():
+    if bound_db_uri(db) == settings.database.uri and not tenant_scope_required():
         from cowork.common.paths import desktop_coding_root
 
         root = desktop_coding_root()
@@ -132,7 +133,7 @@ def record_engine_boundary(*, db: Session, row: FactoryEventRow) -> None:
         return
     windows = _windows(db=db, session_id=session_id)
     with _registry_lock:
-        adapter = _adapters.get(str(db.get_bind().url))
+        adapter = _adapters.get(bound_db_uri(db))
     previous = windows[-1] if windows else None
     if previous is None and row.harness == "codex_engine":
         # An open launch can predate the migration. A close or a replacement

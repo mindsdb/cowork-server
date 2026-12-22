@@ -22,6 +22,10 @@ pages of a project whose Library folder run goes (``cowork.factory.library_folde
 that run's stop kicks the pass that reads them, so the pass reads none of a Save's files before the Save's run stops.
 The worker remembers each unread page whose file a pass couldn't index, with the stamp the page kept, and its later
 passes leave the page until that stamp changes.
+
+PostgreSQL has no FTS5 table. There each page still gets its ``LibraryPageTextRow``, with no words, the pass reads
+no file, an ``optimize`` does nothing, and search reads the text of each page's head version
+(``page_text_matches``).
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ import re
 import threading
 import unicodedata
 from collections.abc import Sequence
+from itertools import groupby
 from typing import TYPE_CHECKING, NamedTuple
 
 import sqlalchemy as sa
@@ -39,6 +44,7 @@ from sqlalchemy import ColumnElement, and_, func, or_
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, col, delete, select
 
+from cowork.factory.dialect import contains_text, is_postgresql_uri, on_postgresql
 from cowork.factory.models import (
     LIBRARY_TEXT_INDEX_TABLE,
     LibraryPageRow,
@@ -81,18 +87,25 @@ def drop_page_text(*, session: Session, page_id: str) -> None:
 
 
 def replace_page_text(*, session: Session, page_id: str, text: str) -> None:
-    """Index ``text`` as the page's current text, in the caller's write, in place of the words it held."""
+    """Index ``text`` as the page's current text, in the caller's write, in place of the words it held. PostgreSQL
+    has no word index, so there the page gets its row and no words: its search reads the head version instead
+    (``page_text_matches``)."""
     drop_page_text(session=session, page_id=page_id)
     row = LibraryPageTextRow(page_id=page_id)
     session.add(row)
     session.flush()
+    if on_postgresql(session):
+        return
     session.execute(sa.insert(_index).values(rowid=row.id, body=_spaced(text=text)))
 
 
 def optimize_page_texts(*, db_uri: str) -> None:
     """Merge the word index into one segment, in a write of its own. With ``contentless_delete``, a deleted row's
     words stay in the index's pages until a merge rewrites them, and FTS5's ``optimize`` merges every segment, so
-    the words of each page deleted for good leave the index's pages."""
+    the words of each page deleted for good leave the index's pages. PostgreSQL has no word index, so nothing
+    happens there."""
+    if is_postgresql_uri(db_uri):
+        return
     with write_transaction(db_uri=db_uri) as session:
         session.execute(sa.insert(_index).values({LIBRARY_TEXT_INDEX_TABLE: "optimize"}))
 
@@ -175,14 +188,43 @@ def _match_expression(*, q: str) -> str:
     return " ".join(phrases)
 
 
-def contains(*, field: ColumnElement, needle: str) -> ColumnElement[bool]:
-    """Whether ``field``, in NFC and case folded by the readers' SQL function ``casefold``, holds ``needle``
-    anywhere; a NULL holds nothing. The caller folds ``needle`` the same way first
-    (``cowork.factory.write_path.casefold``). SQLite's ``instr`` reads LIKE's wildcard characters as text."""
-    return func.instr(func.casefold(func.coalesce(field, "")), needle) > 0
+def folded_needle(*, session: Session, text: str) -> str:
+    """``text`` folded as ``contains`` folds a column on the session's database: in NFC and case folded on SQLite
+    (``cowork.factory.write_path.casefold``), and in NFC and lowered on PostgreSQL, whose ``lower()`` folds the
+    column. ``casefold`` would turn ß into ss, which ``lower()`` leaves in the column, so a needle folded that way
+    would miss it."""
+    if on_postgresql(session):
+        return unicodedata.normalize("NFC", text).lower()
+    return casefold(text)
 
 
-def page_text_matches(*, q: str) -> ColumnElement[bool]:
+def contains(*, session: Session, field: ColumnElement, needle: str) -> ColumnElement[bool]:
+    """Whether ``field``, folded as the session's database folds a column (``dialect.folded``), holds ``needle``
+    anywhere; a NULL holds nothing. The caller folds ``needle`` the same way first (``folded_needle``). ``instr``
+    and ``strpos`` read LIKE's wildcard characters as text. PostgreSQL's text holds no NUL, so a needle that holds
+    one matches nothing there, and is never sent."""
+    if on_postgresql(session) and "\x00" in needle:
+        return sa.false()
+    return contains_text(session, field, needle)
+
+
+def _head_text_holds(*, session: Session, needles: Sequence[str]) -> ColumnElement[bool]:
+    """Whether the ``library_pages`` row's head version holds each of ``needles``, folded the same way, anywhere
+    (``contains``); a page with no version holds nothing. SQLite reads the stored bytes as text by a cast.
+    PostgreSQL decodes them from UTF-8, since its cast of a ``bytea`` gives the bytes in hex."""
+    page = LibraryPageRow.__table__.c
+    if on_postgresql(session):
+        body = func.convert_from(PageBlobRow.body, sa.literal_column("'UTF8'"), type_=sa.String)
+    else:
+        body = sa.cast(PageBlobRow.body, sa.String)
+    return sa.exists().where(
+        col(PageVersionRow.page_id) == page.page_id, col(PageVersionRow.version) == page.head_version,
+        col(PageBlobRow.sha256) == col(PageVersionRow.sha256),
+        *(contains(session=session, field=body, needle=needle) for needle in needles),
+    )
+
+
+def page_text_matches(*, session: Session, q: str) -> ColumnElement[bool]:
     """Whether a ``library_pages`` row matches the search ``q``, which holds a character other than white space:
     its title holds ``q``, in NFC and case folded, anywhere (``contains``), or its current text in the word index
     holds each of ``q``'s words, whole or as a word's start, and a Chinese, Japanese or Korean word anywhere
@@ -192,20 +234,26 @@ def page_text_matches(*, q: str) -> ColumnElement[bool]:
 
     A ``q`` with no token at all, such as ``->``, holds nothing the index keeps, so it matches the text of a
     page's head version, in NFC and case folded, anywhere instead; a page with no version then matches by its
-    title alone. The Library list's ``q`` and the search box's pages both match through here."""
+    title alone. The Library list's ``q`` and the search box's pages both match through here.
+
+    PostgreSQL has no word index. There a ``q`` with a token matches the text of a page's head version when it
+    holds each of ``q``'s runs of token characters, the words the index would keep, folded (``folded_needle``),
+    anywhere. It folds no diacritics and matches inside a word, as the index does not. A ``q`` with none
+    matches as on SQLite. A page with no version matches by its title alone, since PostgreSQL keeps no words of a
+    file."""
     page = LibraryPageRow.__table__.c
-    needle = casefold(q.strip())
-    if any(_is_token_character(character) for character in _query_text(q=q)):
+    needle = folded_needle(session=session, text=q.strip())
+    has_token = any(_is_token_character(character) for character in _query_text(q=q))
+    if has_token and on_postgresql(session):
+        words = ["".join(run) for is_token, run in groupby(_query_text(q=q), key=_is_token_character) if is_token]
+        text = _head_text_holds(session=session, needles=[folded_needle(session=session, text=word) for word in words])
+    elif has_token:
         text = page.page_id.in_(select(LibraryPageTextRow.page_id).where(col(LibraryPageTextRow.id).in_(
             select(_index.c.rowid).where(_index.c[LIBRARY_TEXT_INDEX_TABLE].match(_match_expression(q=q)))
         )))
     else:
-        text = sa.exists().where(
-            col(PageVersionRow.page_id) == page.page_id, col(PageVersionRow.version) == page.head_version,
-            col(PageBlobRow.sha256) == col(PageVersionRow.sha256),
-            contains(field=sa.cast(PageBlobRow.body, sa.String), needle=needle),
-        )
-    return or_(contains(field=page.title, needle=needle), text)
+        text = _head_text_holds(session=session, needles=[needle])
+    return or_(contains(session=session, field=page.title, needle=needle), text)
 
 
 # --- The pass ----------------------------------------------------------------
@@ -235,10 +283,13 @@ def index_page_texts(
     a version first, from its stored head, then each unread page from its file. ``stop`` ends the pass between
     two writes, or between two reads. ``failed`` holds, by page id, the stamp each unread page kept when an earlier
     pass couldn't index its file: the pass leaves such a page while it keeps that stamp, and adds each page it can't
-    index. Raises what a write raises, such as SQLite's busy error."""
+    index. Raises what a write raises, such as SQLite's busy error. On PostgreSQL the pass reads no file, since
+    PostgreSQL keeps no words of one (``page_text_matches``)."""
     stop = threading.Event() if stop is None else stop
     failed = {} if failed is None else failed
     indexed = _index_versioned_pages(db_uri=db_uri, stop=stop)
+    if is_postgresql_uri(db_uri):
+        return indexed
     return indexed + _index_unread_files(db_uri=db_uri, stop=stop, failed=failed)
 
 

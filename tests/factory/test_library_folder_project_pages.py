@@ -95,8 +95,9 @@ def _pages(*, db_uri: str, project_id: str, listed: bool | None) -> dict[str, st
 
 
 def _versions(factory_home, page_id: str) -> list[tuple]:
+    # The ->> operator reads one key of the actor as text on both SQLite and PostgreSQL.
     return factory_home.rows(
-        sql="SELECT version, json_extract(actor, '$.kind'), json_extract(actor, '$.id') FROM page_versions "
+        sql="SELECT version, actor ->> 'kind', actor ->> 'id' FROM page_versions "
             "WHERE page_id = ? ORDER BY version",
         parameters=(page_id,),
     )
@@ -415,6 +416,7 @@ def test_a_file_added_after_the_save_lists_as_a_source_beside_its_page_at_look_f
     assert template_file.read_bytes() == TEMPLATE["readme"][1].encode()
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("answer", ["keep", "hand over"])
 def test_the_library_folder_rollback_leaves_the_base_one_listed_page_of_each_kind_or_none_for_its_go_to_make(
     factory_home, factory_work_item_project, notes, answer,

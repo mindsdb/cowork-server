@@ -28,9 +28,11 @@ from typing import NamedTuple
 
 from pydantic import BaseModel
 from sqlalchemy import func
+from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
 
 from cowork.factory.contract import HOSTED_HARNESSES
+from cowork.factory.dialect import json_type_of
 from cowork.factory.lifecycle_receipt import LifecycleReceipt, read_receipt, stored_receipt
 from cowork.factory.models import FactoryHostedTab, FactorySessionRow, FactoryWorkItemRow
 from cowork.factory.session_state import SessionProjection
@@ -157,7 +159,7 @@ def ending_agents(*, session: Session, owner: str, at: datetime) -> tuple[list[C
     user, which keeps desktop main's ready poll going."""
     items = session.exec(select(FactoryWorkItemRow).where(
         FactoryWorkItemRow.owner_user_id == owner, col(FactoryWorkItemRow.state).in_(_CLOSED_STATES),
-        func.json_type(FactoryWorkItemRow.lifecycle_receipt, "$.ends") == "object",
+        json_type_of(session, col(FactoryWorkItemRow.lifecycle_receipt), "ends") == "object",
     ).order_by(col(FactoryWorkItemRow.id)))
     due: list[ClosingAgent] = []
     later = False

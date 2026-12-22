@@ -57,7 +57,7 @@ async def post(*, server, hook):
 
 
 def rows(*, home, session_id=SESSION):
-    return [(kind, conversation, json.loads(data)) for kind, conversation, data in home.rows(
+    return [(kind, conversation, home.stored_json(data)) for kind, conversation, data in home.rows(
         sql="SELECT kind, harness_session_id, data FROM factory_events WHERE session_id=? AND kind!='session.launching' ORDER BY seq",
         parameters=(session_id,),
     )]
@@ -70,13 +70,13 @@ def last_receipt(*, home, session_id=SESSION):
 
 def assert_recorded_reads(home, reads_per_turn):
     turn_counts = home.rows(sql="""
-        SELECT t.turn_index, json_extract(t.tool_calls, '$.Read'), t.tool_failures, r.complete
+        SELECT t.turn_index, CAST(t.tool_calls ->> 'Read' AS INTEGER), t.tool_failures, r.complete
         FROM factory_turn_rollups t JOIN factory_turn_records r USING (session_id, turn_index)
         WHERE t.session_id=? ORDER BY t.turn_index
     """, parameters=(SESSION,))
     assert turn_counts == [(index, count, 0, True) for index, count in enumerate(reads_per_turn, start=1)]
     run_counts = home.rows(sql="""
-        SELECT turns, json_extract(tool_calls, '$.Read'), tool_failures FROM factory_run_rollups WHERE session_id=?
+        SELECT turns, CAST(tool_calls ->> 'Read' AS INTEGER), tool_failures FROM factory_run_rollups WHERE session_id=?
     """, parameters=(SESSION,))
     assert run_counts == [(len(reads_per_turn), sum(reads_per_turn), 0)]
 
@@ -129,11 +129,11 @@ async def test_a_tool_output_the_mapping_cuts_is_marked_through_the_adapter(side
         await post(server=server, hook=payload("UserPromptSubmit", prompt="List the files"))
         await post(server=server, hook=tool(call="listed", name="Glob", result={"filenames": names}, pattern="*.txt"))
         await post(server=server, hook=tool(call="short", name="Glob", result={"filenames": names[:3]}, pattern="*.md"))
-    marks = factory_home.rows(sql="""
-        SELECT json_extract(data, '$.tool_use_id'), partial_fields FROM factory_events
+    marks = [(tool_use_id, factory_home.stored_json(fields)) for tool_use_id, fields in factory_home.rows(sql="""
+        SELECT data ->> 'tool_use_id', partial_fields FROM factory_events
         WHERE session_id=? AND kind='tool.used' ORDER BY seq
-    """, parameters=(SESSION,))
-    assert marks == [("listed", '["output"]'), ("short", "[]")]
+    """, parameters=(SESSION,))]
+    assert marks == [("listed", ["output"]), ("short", [])]
     listed = next(data for kind, _, data in rows(home=factory_home) if kind == "tool.used")
     assert json.loads(listed["output"]) == {"filenames": names[:100]}
 
@@ -286,7 +286,7 @@ async def test_hidden_tab_process_exit_and_app_quit_in_either_arrival_order(side
         assert last_receipt(home=factory_home, session_id=session_id) > receipt
         assert rows(home=factory_home, session_id=session_id)[-1][0] == "tool.used"
         assert factory_home.rows(
-            sql="SELECT json_extract(projection, '$.state') FROM factory_session_rows WHERE session_id=?",
+            sql="SELECT projection ->> 'state' FROM factory_session_rows WHERE session_id=?",
             parameters=(session_id,),
         ) == [("interrupted" if quitting else "done",)]
 
@@ -387,7 +387,7 @@ async def test_native_stop_holds_claude_stop_until_idle_and_distinguishes_quit_f
     assert factory_home.rows(sql="SELECT source FROM factory_events WHERE session_id=? AND kind='session.ended'",
                              parameters=(session_id,)) == ([] if quitting else [("launcher",)])
     state = "stopped" if quitting else "done"
-    assert factory_home.rows(sql="""SELECT json_extract(s.projection, '$.state'), t.state, t.closed_at IS NULL
+    assert factory_home.rows(sql="""SELECT s.projection ->> 'state', t.state, t.closed_at IS NULL
                                     FROM factory_session_rows s JOIN factory_hosted_tabs t ON t.tab_id=s.session_id
                                     WHERE s.session_id=?""", parameters=(session_id,)) == [(state, state, quitting)]
 
@@ -425,6 +425,7 @@ async def test_stale_hooks_and_exit_callbacks_cannot_end_the_relaunched_session(
         ]
 
 
+@pytest.mark.sqlite_only
 async def test_a_rejected_write_rolls_back_the_receipt_and_the_same_tool_id_can_retry(sidecar, factory_home):
     async with sidecar() as server:
         await register(server=server)
@@ -483,14 +484,15 @@ async def test_one_hundred_hooks_measure_missing_extra_and_storage_latency(sidec
     cases = list(replay_cases())
     async with sidecar() as server:
         await register(server=server)
-        with _frozen_heap(), closing(factory_home.connect()) as db:
-            last_seq, = db.execute("SELECT MAX(seq) FROM factory_events").fetchone()
+        with _frozen_heap():
+            (last_seq,), = factory_home.rows(sql="SELECT MAX(seq) FROM factory_events")
             for hook, expected in cases:
                 started = perf_counter()
                 await post(server=server, hook=hook)
-                new = db.execute(
-                    "SELECT seq, kind FROM factory_events WHERE session_id=? AND seq>? ORDER BY seq", (SESSION, last_seq),
-                ).fetchall()
+                new = factory_home.rows(
+                    sql="SELECT seq, kind FROM factory_events WHERE session_id=? AND seq>? ORDER BY seq",
+                    parameters=(SESSION, last_seq),
+                )
                 elapsed = perf_counter() - started
                 kinds = [kind for _, kind in new]
                 matches = sum(kind in kinds for kind in expected)

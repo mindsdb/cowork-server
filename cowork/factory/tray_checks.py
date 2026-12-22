@@ -66,8 +66,9 @@ def _settle(*, session: Session, now: datetime) -> int:
     """Move each due send to ``needs_attention`` at ``now``, with its change
     event, under the writer lock, which rechecks that the send still waits
     on the check; how many moved."""
+    # An earlier queued Anton send has no deadline, and SQLite sorts its NULL first.
     sends = session.exec(select(LibraryTraySendRow).where(*_due(now=now)).order_by(
-        col(LibraryTraySendRow.check_due_at), col(LibraryTraySendRow.send_id),
+        col(LibraryTraySendRow.check_due_at).nulls_first(), col(LibraryTraySendRow.send_id),
     )).all()
     for send in sends:
         waited = send.state == "queued" or (send.state == "next_step" and send.harness in STREAM_SOURCES)

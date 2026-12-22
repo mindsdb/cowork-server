@@ -248,6 +248,7 @@ def hosted_payer(priced_store, monkeypatch):
     return switch, reach
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("action", ["matching-proxy", "matching-worker", "renewed-proxy"])
 def test_upgraded_receipt_proves_the_old_key_or_reserves_a_new_gateway_id(
     priced_store, factory_work_item_project, mindshub, monkeypatch, action,
@@ -321,6 +322,7 @@ def test_upgraded_receipt_proves_the_old_key_or_reserves_a_new_gateway_id(
     assert reach() == usage_id
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("visited_after_delete", [False, True])
 def test_upgrade_preserves_a_preexisting_records_delete(
     priced_store, factory_work_item_project, mindshub, hosted_payer, visited_after_delete,
@@ -1342,6 +1344,7 @@ def test_anton_compares_chat_tagged_gateway_calls_on_a_complete_read(
         assert _mindshub_columns(store=store, session_id=sid)[0] == round(body["estimated_cost_usd"] * 1_000_000)
 
 
+@pytest.mark.sqlite_only
 def test_preexisting_anton_turns_have_partial_local_history_and_keep_the_lifetime_paid_total(
     priced_store, factory_work_item_project, mindshub, minds_key, caplog,
 ):
@@ -1378,10 +1381,17 @@ def test_comparison_preserves_integer_precision_above_the_sqlite_sum_limit(price
     # A settled and a pending receipt each have valid counts. Their sum exceeds a signed SQLite integer.
     from sqlalchemy import text
 
+    # SQLite's json_set and PostgreSQL's jsonb_set write the same count into the stored JSON.
+    if store.database is None:
+        settled = "jsonb_set(tokens, '{output}', to_jsonb(CAST(:n AS bigint)))"
+        pending = "jsonb_set(payload, '{tokens,output}', to_jsonb(CAST(:n AS bigint)))"
+    else:
+        settled = "json_set(tokens, '$.output', :n)"
+        pending = "json_set(payload, '$.tokens.output', :n)"
     with write_transaction(db_uri=store.db_uri) as session:
-        session.execute(text("UPDATE factory_request_records SET tokens = json_set(tokens, '$.output', :n) "
+        session.execute(text(f"UPDATE factory_request_records SET tokens = {settled} "
                              "WHERE session_id = :sid"), {"n": 2**63 - 1, "sid": sid})
-        session.execute(text("UPDATE factory_pending_requests SET payload = json_set(payload, '$.tokens.output', :n) "
+        session.execute(text(f"UPDATE factory_pending_requests SET payload = {pending} "
                              "WHERE session_id = :sid"), {"n": 2**63 - 1, "sid": sid})
     with read_transaction(db_uri=store.db_uri) as session:
         assert anton_local_counts(session=session, session_id=sid).output_tokens == 2 * (2**63 - 1)
@@ -2183,6 +2193,7 @@ async def test_without_a_key_the_worker_sleeps_and_reads_once_a_key_arrives(
             await worker
 
 
+@pytest.mark.sqlite_only
 async def test_the_lifespan_starts_the_worker_after_recovery_and_cancels_it_at_shutdown(
     boot, factory_home, factory_work_item_project, mindshub, monkeypatch,
 ):

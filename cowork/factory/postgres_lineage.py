@@ -51,7 +51,8 @@ from alembic.script import ScriptDirectory
 
 FACTORY_POSTGRES_SCRIPT_LOCATION = Path(__file__).resolve().parent / "alembic_pg"
 FACTORY_VERSION_TABLE = "alembic_version_factory"
-#: The PostgreSQL the baseline is compiled for: RDS in newdev and newprod.
+#: The PostgreSQL the baseline is compiled for: 16, which has no virtual generated
+#: columns, as CI's service job runs it (postgres:16.13).
 POSTGRESQL_VERSION = (16, 13)
 
 #: The Factory tables whose ``project_id`` the SQLite revisions key to
@@ -142,8 +143,8 @@ def metadata_statements() -> list[str]:
     engine = sa.create_mock_engine(
         "postgresql+psycopg2://", lambda ddl, *args, **kwargs: statements.append(str(ddl.compile(dialect=engine.dialect)).strip())
     )
-    # Compiled for the PostgreSQL hosted runs (16.13 on RDS), which has no
-    # virtual generated columns: SQLite's virtual ``Computed`` columns are STORED there.
+    # Compiled for PostgreSQL 16 (``POSTGRESQL_VERSION``), which has no virtual
+    # generated columns: SQLite's virtual ``Computed`` columns are STORED there.
     engine.dialect.server_version_info = POSTGRESQL_VERSION
     engine.dialect.supports_virtual_generated_columns = False
     with warnings.catch_warnings():

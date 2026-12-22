@@ -17,6 +17,7 @@ from cowork.factory import measurement_intervals as intervals
 from cowork.factory import measurement_queue as queue
 from cowork.factory import measurement_rollups as rollups
 from cowork.factory import measurement_timing as timing
+from cowork.factory.dialect import bound_db_uri
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import FactoryEvent, UsageRequest
 from cowork.factory.measurement_contracts import Effort, RequestInput, RequestSpeed, TurnRecord
@@ -114,7 +115,8 @@ def _check_silence_after(*, session: Session, turn: TurnRecord) -> None:
     are due, after the closing transaction commits."""
     from cowork.factory.coverage import NOTHING_ARRIVING_AFTER
 
-    db_uri = str(session.get_bind().engine.url)
+    # The password stays in, so on PostgreSQL the key names the store the worker reads, as on SQLite.
+    db_uri = bound_db_uri(session)
     check = _SilenceCheck(due=turn.ended_at + NOTHING_ARRIVING_AFTER, session_id=turn.session_id)
 
     def schedule(_: Session) -> None:

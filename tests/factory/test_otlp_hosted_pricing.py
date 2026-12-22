@@ -138,7 +138,7 @@ def test_recorded_hosted_error_reports_zero_without_catalog_or_reply(priced_stor
         SELECT status, model, requested_model, price_source, usd_list, unpriced_reason FROM factory_request_records
     """) == [("error", "unlisted", None, "mindshub_catalog", 0, None)]
     [(tokens,)] = store.rows(sql="SELECT tokens FROM factory_request_records")
-    assert set(json.loads(tokens).values()) == {0}
+    assert set(store.stored_json(tokens).values()) == {0}
     assert store.rows(sql="SELECT usd_list, unpriced_requests FROM factory_run_rollups") == [(0, 0)]
 
 

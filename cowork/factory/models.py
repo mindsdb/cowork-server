@@ -23,7 +23,7 @@ from sqlalchemy.orm import registry
 from sqlmodel import Field, SQLModel
 
 from cowork.factory.contract import LibraryFolderLimit
-from cowork.factory.dialect import JSON_DOCUMENT, NULLABLE_JSON_DOCUMENT, WIDE_INTEGER
+from cowork.factory.dialect import JSON_DOCUMENT, NULLABLE_JSON_DOCUMENT, widen_for_postgresql
 from cowork.factory.work_item_contracts import new_work_item_id
 
 FACTORY_REGISTRY = registry()
@@ -211,7 +211,7 @@ class FactoryStreamState(FactoryModel, table=True):
 
     id: int = Field(primary_key=True)
     epoch: int = Field(sa_type=sa.BigInteger)  # type: ignore[call-overload]
-    last_seq: int = Field(sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    last_seq: int
     epoch_set_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
 
 
@@ -223,7 +223,7 @@ class FactoryNotifierCursorRow(FactoryModel, table=True):
 
     id: int = Field(primary_key=True)
     epoch: int = Field(sa_type=sa.BigInteger)  # type: ignore[call-overload]
-    last_notified_seq: int = Field(sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    last_notified_seq: int
 
 
 class FactoryEventRow(FactoryModel, table=True):
@@ -252,7 +252,7 @@ class FactoryEventRow(FactoryModel, table=True):
 
     #: SQLite's own 64-bit row id, so rows are kept in ``seq`` order. The
     #: writer gives every value; SQLite never picks one.
-    seq: int = Field(primary_key=True, sa_column_kwargs={"autoincrement": False}, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    seq: int = Field(primary_key=True, sa_column_kwargs={"autoincrement": False})
     event_id: str = Field(max_length=36)
     schema_version: int
     kind: str = Field(max_length=64)
@@ -285,10 +285,10 @@ class EngineAdapterWindow(FactoryModel, table=True):
 
     __tablename__ = "engine_adapter_windows"
 
-    launch_seq: int = Field(primary_key=True, sa_column_kwargs={"autoincrement": False}, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    launch_seq: int = Field(primary_key=True, sa_column_kwargs={"autoincrement": False})
     session_id: str = Field(index=True)
-    after_seq: int = Field(sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
-    through_seq: int | None = Field(default=None, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    after_seq: int
+    through_seq: int | None = None
 
 
 class EngineAdapterCursor(FactoryModel, table=True):
@@ -297,7 +297,7 @@ class EngineAdapterCursor(FactoryModel, table=True):
     __tablename__ = "engine_adapter_cursor"
 
     session_id: str = Field(primary_key=True)
-    last_seq: int = Field(default=0, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    last_seq: int = 0
     last_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
     turn_index: int = 0
     turn_open: bool = False
@@ -338,7 +338,7 @@ class ClaudeHookReceipt(FactoryModel, table=True):
 
     __tablename__ = "factory_claude_hook_receipts"
 
-    launch_seq: int = Field(primary_key=True, foreign_key="factory_events.seq", ondelete="CASCADE", sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    launch_seq: int = Field(primary_key=True, foreign_key="factory_events.seq", ondelete="CASCADE")
     conversation: str = Field(primary_key=True, max_length=64)
     kind: str = Field(primary_key=True, max_length=16)
     source_id: str = Field(primary_key=True, max_length=64)
@@ -386,7 +386,7 @@ class AskRow(FactoryModel, table=True):
     ask_id: str = Field(primary_key=True)
     # Private hook correlation. The public Ask contains only the redacted grant.
     hook_match: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
-    opened_seq: int = Field(default=0, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    opened_seq: int = 0
     user_id: str
     project_id: str
     source: str
@@ -488,11 +488,11 @@ class FactoryRuleTurn(FactoryModel, table=True):
 
     __tablename__ = "factory_rule_turns"
 
-    turn_seq: int = Field(primary_key=True, foreign_key="factory_events.seq", sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    turn_seq: int = Field(primary_key=True, foreign_key="factory_events.seq")
     ask_id: str = Field(unique=True)
     user_id: str
     session_id: str
-    launch_seq: int = Field(sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    launch_seq: int
     items: list[dict[str, Any]] = Field(sa_type=JSON_DOCUMENT)
     undone_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
 
@@ -503,11 +503,11 @@ class FactoryChangeTurn(FactoryModel, table=True):
 
     __tablename__ = "factory_change_turns"
 
-    turn_seq: int = Field(primary_key=True, foreign_key="factory_events.seq", sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    turn_seq: int = Field(primary_key=True, foreign_key="factory_events.seq")
     ask_id: str = Field(unique=True)
     user_id: str
     session_id: str
-    launch_seq: int = Field(sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    launch_seq: int
     #: ``WorkItemChange`` rows as JSON.
     changes: list[dict[str, Any]] = Field(sa_type=JSON_DOCUMENT)
 
@@ -532,7 +532,7 @@ class FactoryHostedExit(FactoryModel, table=True):
     __tablename__ = "factory_hosted_exits"
 
     session_id: str = Field(primary_key=True)
-    launch_seq: int | None = Field(default=None, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    launch_seq: int | None = None
     #: A scoped receipt is final for that launch, even if an older spawn retry omits the header.
     sequence_supplied: bool = Field(default=False, sa_column_kwargs={"server_default": sa.false()})
     #: A first hook waiting for an older desktop to confirm a new PID after quit.
@@ -558,7 +558,7 @@ class FactoryHostedTab(FactoryModel, table=True):
     __tablename__ = "factory_hosted_tabs"
 
     tab_id: str = Field(primary_key=True)
-    launch_seq: int | None = Field(default=None, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    launch_seq: int | None = None
     user_id: str
     project_id: str
     #: The newest conversation's harness id, which a restore resumes.
@@ -596,7 +596,7 @@ class FactoryHostedTab(FactoryModel, table=True):
     #: Opening of the plan whose approval a relaunch keeps: a hosted Codex writer's plan approved in the Inbox, or a
     #: Claude Code plan whose approval by the user added the writer's worktree rules or sent an agent whose go picked
     #: auto mode on in another mode (``claude_permission_asks.PlanWait.records_plan_approval``).
-    approved_plan_seq: int | None = Field(default=None, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    approved_plan_seq: int | None = None
     #: The Codex home the tab's process runs with, as desktop main resolved it
     #: from the tab's login shell; NULL for Claude Code. The rollout reader
     #: finds a usage limit's reset time under it.
@@ -635,7 +635,7 @@ class FactoryClaudeHookState(FactoryModel, table=True):
     __tablename__ = "factory_claude_hook_state"
 
     session_id: str = Field(primary_key=True)
-    launch_seq: int = Field(sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    launch_seq: int
     harness_session_id: str | None = None
     turn_index: int = 0
     pending_end_reason: str | None = None
@@ -898,7 +898,7 @@ class FactoryWorktreePorts(FactoryModel, table=True):
 
     key: str = Field(primary_key=True)
     ask_id: str | None = None
-    opened_seq: int | None = Field(default=None, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    opened_seq: int | None = None
     session_id: str | None = Field(default=None, unique=True)
     ports: dict[str, int] = Field(sa_type=JSON_DOCUMENT)
 
@@ -977,7 +977,7 @@ class FactoryBranchLease(FactoryModel, table=True):
     session_id: str = Field(primary_key=True)
     worktree_id: int = Field(primary_key=True, foreign_key="factory_branch_worktrees.worktree_id", ondelete="CASCADE")
     ask_id: str
-    opened_seq: int = Field(sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    opened_seq: int
     position: int
     acquired_at: datetime = Field(sa_type=UTCDateTime)
     confirmed: bool = False
@@ -1099,7 +1099,7 @@ class FactoryConversationRecordRow(FactoryModel, table=True):
     turns: int
     #: Micro-USD.
     usd_list: int | None = Field(default=None, sa_type=sa.BigInteger)  # type: ignore[call-overload]
-    input_tokens: int = Field(sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    input_tokens: int
     usd_priced: int = Field(default=0, sa_type=sa.BigInteger, sa_column_kwargs={"server_default": "0"})
     unpriced_requests: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
     unattributed_requests: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
@@ -1154,7 +1154,7 @@ class PendingClaudeObservation(FactoryModel, table=True):
     )
 
     session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
-    launch_seq: int = Field(primary_key=True, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    launch_seq: int = Field(primary_key=True)
     digest: str = Field(primary_key=True, max_length=64)
     prompt_id: str | None = None
     at: datetime = Field(sa_type=UTCDateTime)
@@ -1170,7 +1170,7 @@ class ClaudeManagedSettings(FactoryModel, table=True):
     __table_args__ = (sa.Index("ix_factory_claude_settings_receipt_order", "receipt_order", unique=True),)
 
     session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
-    launch_seq: int = Field(primary_key=True, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    launch_seq: int = Field(primary_key=True)
     at: datetime = Field(sa_type=UTCDateTime)
     settings: dict[str, bool] = Field(sa_type=JSON_DOCUMENT)
     event_sequence: int | None = None
@@ -1185,7 +1185,7 @@ class ClaudeHookPolicy(FactoryModel, table=True):
     __tablename__ = "factory_claude_hook_policies"
 
     session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
-    launch_seq: int = Field(primary_key=True, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    launch_seq: int = Field(primary_key=True)
     at: datetime = Field(primary_key=True, sa_type=UTCDateTime)
     event_sequence: int
     cause: str | None = None
@@ -1197,7 +1197,7 @@ class ClaudeHookWindow(FactoryModel, table=True):
     __tablename__ = "factory_claude_hook_windows"
 
     session_id: str = Field(primary_key=True, foreign_key="factory_session_rows.session_id", ondelete="CASCADE")
-    launch_seq: int = Field(primary_key=True, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    launch_seq: int = Field(primary_key=True)
     began_at: datetime = Field(primary_key=True, sa_type=UTCDateTime)
     ended_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
 
@@ -1209,7 +1209,7 @@ class ClaudeToolReceipt(FactoryModel, table=True):
 
     session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
     receipt_key: str = Field(primary_key=True)
-    event_seq: int = Field(foreign_key="factory_events.seq", ondelete="CASCADE", sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    event_seq: int = Field(foreign_key="factory_events.seq", ondelete="CASCADE")
 
 
 class ClaudeUnkeyedToolCount(FactoryModel, table=True):
@@ -1236,7 +1236,7 @@ class FactoryCodexTelemetryGap(FactoryModel, table=True):
     )
 
     session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
-    launch_seq: int = Field(sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    launch_seq: int
     #: When the launch's first request with no telemetry runs out of time. It stays once the timer fires, as the
     #: moment the warning began, so a read at an earlier moment (``codex_health.gap_expired``) finds no warning.
     due_at: datetime = Field(sa_type=UTCDateTime)
@@ -1255,7 +1255,7 @@ class FactoryCodexObservation(FactoryModel, table=True):
     )
 
     session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
-    launch_seq: int = Field(primary_key=True, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    launch_seq: int = Field(primary_key=True)
     observation_id: str = Field(primary_key=True)
     source: str
     thread_id: str
@@ -1312,9 +1312,9 @@ class FactoryInboxReadState(FactoryModel, table=True):
     #: The work item's ID; the coordinator's own cards keep no read state.
     entry_key: str = Field(primary_key=True, foreign_key="factory_work_items.id", ondelete="CASCADE")
     #: The stream seq through which the user last opened the entry.
-    last_read_seq: int = Field(default=0, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    last_read_seq: int = 0
     #: The seq of the newest event that marked the entry New; it also orders In progress.
-    marked_seq: int = Field(default=0, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    marked_seq: int = 0
     #: The New line's code, such as ``ask.permission.command``, which the window renders with its values.
     unread_reason: str | None = None
     #: The New line's values, such as the agent and the command (``inbox_new.NewLineParams``).
@@ -1335,7 +1335,7 @@ class FactoryMindshubRead(FactoryModel, table=True):
 
     session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
     #: The first authenticated Claude Messages request through the local proxy pins its billing identity.
-    claude_proxy_launch_seq: int | None = Field(default=None, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    claude_proxy_launch_seq: int | None = None
     claude_proxy_account: str | None = None
     claude_proxy_org: str | None = None
     claude_proxy_origin: str | None = None
@@ -1349,7 +1349,7 @@ class FactoryMindshubRead(FactoryModel, table=True):
     #: and leaves the session due. A records delete that reseeds the session
     #: record numbers its new row past the deleted one, so no number repeats
     #: across it (``cowork.factory.mindshub_reads.number_past_deleted_mark``).
-    mark_seq: int = Field(default=0, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    mark_seq: int = 0
     #: Tries since the last mark: failed reads, reads that left requests
     #: unpriced, and reads that kept a priced total.
     attempts: int = 0
@@ -1372,8 +1372,8 @@ class FactoryClaudeUsagePeriod(FactoryModel, table=True):
     #: Both flags false marks an unmeasurable pre-upgrade lifetime that crosses a records delete.
     needs_read: bool = True
     covered: bool = False
-    exhausted_seq: int | None = Field(default=None, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
-    usd_micros: int | None = Field(default=None, sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    exhausted_seq: int | None = None
+    usd_micros: int | None = None
     unpriced_requests: int | None = None
     truncated: bool | None = None
 
@@ -1930,7 +1930,7 @@ class FactorySendRecordRow(FactoryModel, table=True):
     writer_state: str | None = None
     #: The seq of the session's launch the latest answer read, or that was
     #: newest when the record moved to ``written``.
-    launch_seq: int = Field(sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    launch_seq: int
     #: When a turn's prompt took the text as typed; a record marks one turn at most.
     typed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
     #: When a box took back the words of a record that closed unsent, which
@@ -2198,7 +2198,7 @@ class FactoryPromptSubmission(FactoryModel, table=True):
     __tablename__ = "factory_prompt_submissions"
     __table_args__ = (sa.Index("ix_factory_prompt_native_turn", "launch_seq", "kind", "native_turn"),)
 
-    launch_seq: int = Field(primary_key=True, foreign_key="factory_events.seq", ondelete="CASCADE", sa_type=WIDE_INTEGER)  # type: ignore[call-overload]
+    launch_seq: int = Field(primary_key=True, foreign_key="factory_events.seq", ondelete="CASCADE")
     id: str = Field(primary_key=True)
     kind: str
     native_turn: str
@@ -2235,3 +2235,8 @@ class FactoryHookTimingRow(FactoryModel, table=True):
     #: the session's earlier hooks and the store's lock, and before any wait for
     #: a person. A Codex SessionStart's time also holds the build of its memory.
     handling_ms: float
+
+
+# Give each integer and string column SQLite's range on PostgreSQL. The rollup
+# tables' module calls it too (cowork/factory/measurement_rollup_tables.py).
+widen_for_postgresql(FACTORY_METADATA)

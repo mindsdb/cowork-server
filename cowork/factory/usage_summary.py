@@ -13,7 +13,7 @@ model its Build or Debug agent launched on (the person's pick), ``harness
 default``, or the served model with the most spend or tokens, and its served
 and other models are the names the harness or the proxy reported.
 
-A day is the sidecar's local calendar day. Each read is set-based, never one
+A day is the sidecar's local calendar day, and on PostgreSQL the UTC day. Each read is set-based, never one
 per session or per day: SQL groups the records by session and local day, and
 one read of the telemetry states takes every day's agents at once, so a day's
 count of agents with telemetry off reads the same states Factory health shows.
@@ -27,6 +27,7 @@ import itertools
 import json
 import math
 import operator
+import os
 import re
 import statistics
 import zipfile
@@ -37,14 +38,18 @@ from datetime import date, datetime, timedelta
 from typing import Annotated, Any, Literal, get_args
 
 import sqlalchemy as sa
+import tzlocal
 from pydantic import AwareDatetime, BaseModel, ConfigDict, NonNegativeFloat, NonNegativeInt, StringConstraints
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import aliased
+from sqlalchemy.sql.functions import FunctionElement
 from sqlmodel import Session, col
 
 from cowork.factory.agent_costs import day_start, local_day
 from cowork.factory.ask_records import Harness
 from cowork.factory.contract import HostedHarness
 from cowork.factory.cost_line_contracts import CostLines
+from cowork.factory.dialect import json_array_elements, on_postgresql
 from cowork.factory.coverage import (
     ENGINEER_PATHS,
     TELEMETRY_OFF,
@@ -291,11 +296,38 @@ class UsageSummary(_Fields):
     cost_lines: CostLines
 
 
-def _local_date(column: Any) -> sa.ColumnElement[str]:
-    """``column``'s local date in SQL, as ``agent_costs.local_day`` reads it.
-    The store keeps naive UTC text (``models.UTCDateTime``), which SQLite's
+class _LocalDate(FunctionElement[str]):
+    """A timestamp column's day as ``YYYY-MM-DD`` text, which each dialect
+    compiles its own way, so a query that holds it needs no session."""
+
+    type = sa.String()
+    inherit_cache = True
+    #: The anonymous label's stem, ``date_1`` as SQLite's ``date()`` gave it.
+    name = "date"
+
+
+@compiles(_LocalDate)
+def _local_date_on_sqlite(element: _LocalDate, compiler: Any, **kw: Any) -> str:
+    """The store keeps naive UTC text (``models.UTCDateTime``), which SQLite's
     ``localtime`` turns into the sidecar's own zone."""
-    return sa.func.date(sa.func.substr(column, 1, 19), "localtime")
+    (column,) = element.clauses
+    return compiler.process(sa.func.date(sa.func.substr(column, 1, 19), "localtime"), **kw)
+
+
+@compiles(_LocalDate, "postgresql")
+def _local_date_on_postgresql(element: _LocalDate, compiler: Any, **kw: Any) -> str:
+    """PostgreSQL keeps a ``timestamptz``, which ``to_char`` reads in the
+    transaction's ``TimeZone``, and ``read_usage_summary`` sets that to the
+    sidecar's own zone. The constant is literal text, so a GROUP BY repeats the
+    select's expression exactly."""
+    (column,) = element.clauses
+    return f"to_char({compiler.process(column, **kw)}, 'YYYY-MM-DD')"
+
+
+def _local_date(column: Any) -> sa.ColumnElement[str]:
+    """``column``'s local date in SQL, as ``agent_costs.local_day`` reads it, in
+    ISO text on either database."""
+    return _LocalDate(column)
 
 
 @dataclass
@@ -440,8 +472,12 @@ def _rule_cards(*, session: Session, user_id: str) -> dict[date, RuleCardDay]:
         day = day if isinstance(day, date) else date.fromisoformat(day)
         return anton[day] if learned_by_anton else cards[day]
 
-    item = sa.func.json_each(col(ask.rules)).table_valued("value")
-    learned = sa.func.coalesce(sa.func.json_extract(item.c.value, "$.learned_by_anton"), 0) == 1
+    if on_postgresql(session):
+        item = json_array_elements(session, col(ask.rules))
+        learned = sa.func.coalesce(item.c.value["learned_by_anton"].as_boolean(), sa.false())
+    else:
+        item = json_array_elements(session, col(ask.rules))
+        learned = sa.func.coalesce(sa.func.json_extract(item.c.value, "$.learned_by_anton"), 0) == 1
     opened = _local_date(col(ask.opened_at))
     for day, harness, is_anton, items in session.execute(
         sa.select(opened, col(ask.harness), learned, sa.func.count())
@@ -670,6 +706,11 @@ def read_usage_summary(
 ) -> UsageSummary:
     """``user_id``'s summary of every local day from the first with a record
     through ``now``'s."""
+    if on_postgresql(session):
+        # The SQL's days are the sidecar's local days, as Python's are (``_local_date``).
+        # tzlocal reads TZ once per process, so a TZ set since then is read here first.
+        zone = os.environ.get("TZ", "").removeprefix(":") or tzlocal.get_localzone_name()
+        session.execute(sa.text("SELECT set_config('TimeZone', :zone, true)"), {"zone": zone})
     sessions = owned_sessions(session=session, user_id=user_id)
     paths = _path_counts(session=session, user_id=user_id, sessions=sessions)
     # One read takes every day's agents' states, each at its own day's end.

@@ -393,7 +393,7 @@ def _project_exit(*, db: Session, launch: FactoryEventRow, receipt: FactoryHoste
             FactoryEventRow.seq > opener.seq, col(FactoryEventRow.data)["historical"].as_boolean().is_not(True),
             col(FactoryEventRow.kind).in_(("failed", "interrupted"))
             | ((FactoryEventRow.kind == "turn.ended")
-               & (col(FactoryEventRow.data)["turn_index"].as_integer() >= opener.data["turn_index"])),
+               & (col(FactoryEventRow.turn_index) >= opener.data["turn_index"])),
         ).limit(1)).first() is None
         # The agent may still run a turn whose opener a records delete removed.
         open_turn = open_turn or (row is not None and row.in_a_deleted_turn(launch_seq=launch.seq))

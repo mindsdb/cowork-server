@@ -141,7 +141,7 @@ def test_replacing_only_an_accepted_spelling_changes_routing_and_preserves_price
 
     first = price(alias="first", rate="2").model_copy(update={"accepted_aliases": ("old-name",)})
     renamed = first.model_copy(update={"accepted_aliases": ("new-name",)})
-    history_sql = "SELECT id, alias, effective_from, CAST(details AS BLOB) FROM factory_price_entries ORDER BY id"
+    history_sql = "SELECT id, alias, effective_from, CAST(details AS TEXT) FROM factory_price_entries ORDER BY id"
     request = PricingRequest(
         route="mindshub", requested_model="old-name", model=first.model, tokens=Tokens(input_uncached=1),
     )

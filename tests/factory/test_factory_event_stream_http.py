@@ -17,7 +17,6 @@ import shutil
 import sqlite3
 import time
 from collections.abc import AsyncIterator, Callable
-from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID
@@ -339,9 +338,9 @@ async def test_frames_carry_a_chat_kinds_cut_marks_and_none_from_a_row_stored_be
         create_work_item(db_uri=stream_server.db_uri, owner_user_id="user-1", project_id=factory_work_item_project,
                          item=WorkItemCreate(title="Stored before the marks"))
         seqs.append(stream_position(db_uri=stream_server.db_uri).last_seq)
-        with closing(factory_home.connect()) as db:
-            db.execute("UPDATE factory_events SET partial_fields = NULL WHERE seq IN (?, ?)", (seqs[2], seqs[3]))
-            db.commit()
+        factory_home.execute(
+            sql="UPDATE factory_events SET partial_fields = NULL WHERE seq IN (?, ?)", parameters=(seqs[2], seqs[3]),
+        )
         return seqs
 
     seqs = await asyncio.to_thread(seed)
@@ -422,6 +421,7 @@ async def test_a_cursor_of_another_shape_gets_400(stream_server, request_args):
     assert response.json() == {"error": "cursor_invalid"}
 
 
+@pytest.mark.sqlite_only
 async def test_after_a_restore_an_old_cursor_gets_409_even_once_new_events_pass_it(stream_server, factory_home):
     """A fix that checks only for a ``seq`` above the newest serves this
     cursor once new events pass it, and silently skips every new event at or

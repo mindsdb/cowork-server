@@ -292,7 +292,7 @@ def read_engine_receipt(*, db: Session, launch: FactoryEventRow, raw: CodingEven
     _read(db=db, send=send, started=started, turn_id=turn_id, at=raw.timestamp)
     # Codex can confirm a Steer after its target turn has already ended.
     ended = db.exec(events.where(FactoryEventRow.kind == "turn.ended", FactoryEventRow.seq > started.seq,
-                                  col(FactoryEventRow.data)["turn_index"].as_integer() == send.reading_turn_index)
+                                  col(FactoryEventRow.turn_index) == send.reading_turn_index)
                     .limit(1)).first()
     if ended is not None:
         from cowork.factory.tray_joins import settle_native_send
