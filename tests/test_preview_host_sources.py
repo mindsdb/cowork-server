@@ -101,7 +101,7 @@ async def test_asset_unknown_mount_is_404(monkeypatch):
 
 
 async def test_asset_injects_the_comments_layer_into_its_page(monkeypatch, tmp_path):
-    from cowork.api.v1.artifact_preview import ACTIVATION_PARAM
+    from cowork.services.comments_layer import ACTIVATION_PARAM
 
     (tmp_path / "page.html").write_text("<html><body><p>x</p></body></html>", encoding="utf-8")
     response = await sources.read_source(
@@ -119,7 +119,9 @@ async def test_draft_passes_the_listener_options(monkeypatch):
 
     monkeypatch.setattr(sources, "review_artifact_and_read", fake_review)
     cap = Capability(label="l", source="draft", ref={"proj": "local", "art": "a" * 32})
-    assert await sources.read_source(cap, "TOK", "index.html", _request()) == "response"
+    request = _request(b"__antonComments=2")
+    assert await sources.read_source(cap, "TOK", "index.html", request) == "response"
+    assert seen["comment_layer"] == 2
     assert seen["pdf_assets"].startswith("/_t/TOK/")
     assert seen["cors"] is True
     assert seen["refuse_service_files"] is True
@@ -131,11 +133,11 @@ async def test_draft_of_a_mixed_artifact_refuses_service_files_only_when_asked(t
     artifact = ResolvedArtifact(source, folder, parsed, True)
     with pytest.raises(HTTPException) as caught:
         workspace_ep._draft_file_response(
-            artifact, ".env", scope=LOCAL_SCOPE, comments=False, refuse_service_files=True
+            artifact, ".env", scope=LOCAL_SCOPE, comment_layer=None, refuse_service_files=True
         )
     assert caught.value.status_code == 404
     response = workspace_ep._draft_file_response(
-        artifact, ".env", scope=LOCAL_SCOPE, comments=False, refuse_service_files=False
+        artifact, ".env", scope=LOCAL_SCOPE, comment_layer=None, refuse_service_files=False
     )
     assert await served_body(response) == b"S=1"
 
