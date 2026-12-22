@@ -1419,9 +1419,15 @@ def _r_open_named(t, low, context, spelled):
     titles = {str(w.get("title")) for w in (context.get("windows") or []) if isinstance(w, dict)}
     context = {**context, "screen_names": [n for n in (context.get("screen_names") or []) if n not in titles]}
     x = m.group("x").strip()
+    if re.fullmatch(r"(?i)(?:the )?(?:very )?(?:top|bottom|end|start|beginning|middle)(?: of (?:the |this )?(?:page|list|"
+                    r"document|doc|file|thread|chat|conversation|sheet))?|(?:arriba|abajo)(?: del todo)?|(?:el )?(?:principio|"
+                    r"final|inicio)", x):
+        return None  # a position on the page is a scroll, never a name
     if spelled:
         x = spelled
-    names = _name_pool(context)
+    # A person or channel name, never a line of page text ("Welcome to the Acme docs."): short, no sentence end.
+    names = [n for n in _name_pool(context) if len(n.split()) <= 4 and not re.search(r"[.!?:]$", n.strip())]
+    context = {**context, "screen_names": [n for n in context["screen_names"] if n in names]}
     if not names:
         return None
     name, cands = resolve_name(x, context, spelled)

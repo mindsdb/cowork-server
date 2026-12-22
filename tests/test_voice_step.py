@@ -431,3 +431,12 @@ def test_go_back_names_the_app_when_history_is_short_or_our_window_is_key():
     assert voice_step.pick_rules("go back", one).place == {"app": "Slack"}
     ours = {"front_app": "Cowork", "memory": {"app_history": ["Finder"]}}
     assert voice_step.pick_rules("switch back", ours).place == {"app": "Finder"}
+
+
+def test_a_page_position_is_a_scroll_never_a_name_from_page_text():
+    """Live: a real page's text rows are screen names; "go to the top" must not resolve to the topmost line."""
+    ctx = {"front_app": "Chrome", "front_window": "Acme Docs – Getting started",
+           "screen_names": ["Welcome to the Acme docs.", "Pricing", "Docs", "Contact", "Blog", "Careers"]}
+    got = voice_step.pick_rules("go to the top", ctx)
+    assert (got.macro, got.params) == ("scroll", {"dir": "up", "amount": "top", "area": "page"})
+    assert voice_step.pick_rules("go to the bottom of the page", ctx).params["amount"] == "bottom"
