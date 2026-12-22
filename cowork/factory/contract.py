@@ -2034,8 +2034,9 @@ class GoCheckAnswer(BaseModel):
     mode: WorkItemMode
     #: None keeps the user's own Claude Code setting: no flag. Always None on Codex.
     permission_mode: PermissionModeFlag | None
-    #: The user's "Ask in the Inbox for this agent". On a Codex tab, desktop
-    #: main then passes the agent's Codex recommendation flags.
+    #: Ask in the Inbox. A Claude Code go takes it from its work item's Mode,
+    #: and every Codex go sets it (``go_records.codex_asks_first``). On a Codex
+    #: tab, desktop main then passes the agent's Codex recommendation flags.
     ask_first: bool = False
     #: A Claude Code Build part's go under Ask in the Inbox or auto mode
     #: (``launches.part_takes_worktree_rules``), when the user approved the

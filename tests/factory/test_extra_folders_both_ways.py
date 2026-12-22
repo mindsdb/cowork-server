@@ -11,8 +11,8 @@ The fixture predates repository facts, so each base launch first gains their mem
 (``_with_repository_facts``), and each Review launch gains its provisional findings line and typed findings hand-off
 (``_with_review_findings``). The fixture also predates the task model header on the MindsHub provider, so each base
 launch's config gains it after the wire API (``_with_task_model_header``).
-A Project that lists no extra folders then launches every agent as the base did, and its
-configs name no extra folders. A
+A Project that lists no extra folders then launches every agent as the base did, an Approve for me or Full access
+Project's as the base's Ask for approval Project's (``_base``), and its configs name no extra folders. A
 Project that lists two adds only the folders: to each config's additional folders and extra folders, to its developer
 instructions as one paragraph before the memory proposal instruction, to the macOS profile as each folder's .claude
 and .git read-only entries, and, on a turn that writes, as a writable folder in the profile and on Linux.
@@ -128,8 +128,11 @@ def _with_task_model_header(launch: EngineLaunch) -> EngineLaunch:
 
 def _base(mode: PermissionMode) -> EngineLaunches:
     """The base launches with the note's append, repository facts, the draft PR hand-off, Review's findings
-    instructions and the task model header."""
-    run, = (run for run in BASE.runs if run.project_mode == mode)
+    instructions and the task model header. The base's writers ran in their Project's own mode, and the head's run in
+    Ask for approval on an Approve for me or Full access Project, so there they launch as the base's did on an Ask for
+    approval Project."""
+    launched_as = PermissionMode.read_only if mode == PermissionMode.read_only else PermissionMode.supervised
+    run, = (run for run in BASE.runs if run.project_mode == launched_as)
     return run.model_copy(update={"launches": [
         _with_task_model_header(
             _with_review_findings(_with_draft_pr_hand_off(_with_repository_facts(_with_head_note_append(launch)))),

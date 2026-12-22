@@ -7,13 +7,14 @@
   agent run on MindsHub too, so a suggestion never moves an Auto start onto other billing. Any Anton agent, a
   writer or not, starts only while Anton's write approval holds every write for the person
   (``AntonWriteApproval.holds_every_write``): every Anton agent can run a cell that writes. A Codex · MindsHub
-  writer likewise starts only while its writes ask. An ask opened again after a start that failed or that the
-  person ended waits. An ask the person's own change of the work item's repositories or kind of work opened
-  again is still Auto's;
+  writer starts whatever its Code Project's mode, since it builds in Ask for approval, or read only on a Read
+  only Project. An ask opened again after a start that failed or that the person ended waits. An ask the person's
+  own change of the work item's repositories or kind of work opened again is still Auto's;
 - Build's, Debug's and Review's own Claude Code plan (``plan_picks.plan_writer_launch``), a split Build plan and
-  a Codex · MindsHub writer's plan: the approval, as written, on the effort and Ultracode the agent runs at. Auto
-  never applies the plan's suggestion, so it never restarts an agent. While a click's approval holds the agent
-  for a start again that has not happened yet, a plan it opens waits on the user;
+  a Codex · MindsHub writer's plan, except on a Read only Project, where it can't build: the approval, as written,
+  on the effort and Ultracode the agent runs at. Auto never applies the plan's suggestion, so it never restarts an
+  agent. While a click's approval holds the agent for a start again that has not happened yet, a plan it opens
+  waits on the user;
 - Build's, Debug's and Review's Your sign-off: Sign off;
 - an ``ask_user`` question that names a suggested option: that option. An Anton agent asks with Anton's own
   ``ask_user`` instead, and only its chat's answer route answers that question or an Anton approval card
@@ -47,11 +48,11 @@ from cowork.factory.ask_records import AskQuestion, AutoAnswer, AutoStartHold, H
 from cowork.factory.contract import LaunchFailedReason, StartHarness
 from cowork.factory.events import Effort, SessionLaunchingData
 from cowork.factory.first_start import FactoryStartPick
-from cowork.factory.go_records import GoPick, engine_task_mode
+from cowork.factory.go_records import engine_build_mode
 from cowork.factory.library import LibraryError, append_auto_decision, auto_log_value
 from cowork.factory.mcp_questions import retried_ask_id
 from cowork.factory.models import AskRow, FactoryEventRow
-from cowork.factory.permission_contracts import AntonWriteApproval, engine_permission
+from cowork.factory.permission_contracts import AntonWriteApproval, engine_mode
 from cowork.factory.permission_setting import claude_mindshub_skips_asks, project_permission_mode
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.plan_picks import plan_go_held, plan_picks, plan_writer_launch
@@ -89,9 +90,9 @@ GO_WORK_ITEM_CLOSED: NotStartedReason = "go_work_item_closed"
 #: on the person's own sign-in or provider key, such as Anton after the person saved their own key
 #: (``launches.reopen_changed_permission``).
 GO_OWN_LOGIN_CHANGED: NotStartedReason = "own_login_changed"
-#: Why a next-agent ask opened again: a Claude Code go recorded a permission mode other than the one its work item's
-#: Mode gives at the go check, as after the person switched between Manual and Auto since the click
-#: (``launches._claude_mode_changed``). Auto leaves the ask to the user, as it does a go whose permission changed.
+#: Why a next-agent ask opened again: a Claude Code or Codex go no longer fits its work item's Mode at the go check,
+#: as after the person switched between Manual and Auto since the click (``launches._work_item_mode_changed``). Auto
+#: leaves the ask to the user, as it does a go whose permission changed.
 GO_WORK_ITEM_MODE_CHANGED: NotStartedReason = "work_item_mode_changed"
 
 #: The words the decision log gives each reason a start Auto recorded did not happen.
@@ -236,8 +237,8 @@ def _start_pick(
                                 anton_payer=anton_payer)
     ):
         return None
-    # The pick is the one the card's Start sends for the ask as it opened. Only a Codex engine pick names the
-    # permission mode its card showed. An Anton card shows none and sends none.
+    # The pick is the one the card's Start sends for the ask as it opened. Only a Codex engine pick names the Code
+    # Project's mode its card showed, whose go the Project must still hold. An Anton card shows none and sends none.
     shown_mode = None
     if proposal.harness == "claude_code":
         # A hosted Claude setting that skips asks, or one Cowork can't read, would leave Auto's agent unwatched.
@@ -257,10 +258,9 @@ def _start_pick(
             return None
         if project_mode is None:
             return None
-        permission = engine_permission(flow_agent=proposal.flow_agent, project_mode=project_mode)
-        if permission.skips_asks:
-            return None
-        shown_mode = permission.engine_mode
+        # A writer builds in Ask for approval on every Project but a Read only one (``engine_build_mode``), so no
+        # Project mode holds Auto's start.
+        shown_mode = engine_mode(flow_agent=proposal.flow_agent, project_mode=project_mode)
     try:
         return FactoryStartPick(
             harness=proposal.harness, launch_mode=proposal.launch_mode, model=proposal.model, effort=proposal.effort,
@@ -304,12 +304,13 @@ def _plan(*, session: Session, row: AskRow, handoff: Handoff | None) -> AutoAnsw
     if handoff is None or handoff.kind != "plan" or row.source != "sidecar":
         return None
     if row.harness == "codex_engine":
-        # The engine's task runs in the mode its go picked once the plan is approved, and only Ask for
-        # approval still sends each of its writes to the Inbox.
-        go = session.exec(select(AskRow).where(AskRow.launch_session_id == row.session_id)).first()
-        if go is None or go.go_pick is None:
+        # The plan's go sets the mode the engine's task builds in, and Auto approves only a plan that builds in Ask
+        # for approval. A writer on a Read only Project can't build, so its plan waits on the person.
+        try:
+            builds_in = engine_build_mode(session=session, project_id=row.project_id, flow_agent=handoff.flow_agent)
+        except (ValidationError, OSError):
             return None
-        if engine_task_mode(pick=GoPick.model_validate(go.go_pick)) != PermissionMode.supervised:
+        if builds_in != PermissionMode.supervised:
             return None
     return AutoAnswer(decision="approve_review_edits")
 

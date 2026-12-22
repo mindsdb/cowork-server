@@ -586,12 +586,14 @@ class TestTimeBudget:
     def test_a_slow_response_is_cut_off_at_the_budget(self, http, monkeypatch):
         monkeypatch.setattr(inference_key, "_MINT_BUDGET_S", 0.2)
         released = threading.Event()
-        http.post.side_effect = lambda *a, **k: released.wait(2) and MagicMock(is_success=False, is_server_error=False)
+        # A response far past both the budget and the limit, so a slow runner stays under the limit
+        # while a broken cut-off still fails it.
+        http.post.side_effect = lambda *a, **k: released.wait(10) and MagicMock(is_success=False, is_server_error=False)
 
         started = time.monotonic()
         inference_key.refresh_inference_key("jwt", ORG_A)
 
-        assert time.monotonic() - started < 1
+        assert time.monotonic() - started < 5
         assert runtime_credential.get_inference_key() is None
         http.schedule_retry.assert_called_once()
         released.set()

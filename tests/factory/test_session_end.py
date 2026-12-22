@@ -26,6 +26,7 @@ from cowork.factory.claude_permission_asks import ClaudePermissions
 from cowork.factory.contract import (
     SESSION_CLOSE_CHECK_PATH, SESSION_CLOSE_KEEP_PATH, SESSION_END_PATH, HostedTabExit, HostedTabSpawned,
 )
+from cowork.factory.coordinator_lifecycle import propose_replacement
 from cowork.factory.credentials import MCP_PATH, MCP_TOKEN_HEADER
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event, events_after
@@ -388,18 +389,15 @@ async def test_the_close_check_names_exactly_the_asks_end_withdraws(store, monke
 
 @pytest.mark.parametrize("kind", COORDINATOR_CARDS)
 async def test_ending_the_coordinator_retires_its_card_without_a_blocking_ask(coordinator_store, monkeypatch, kind):
-    from cowork.factory.coordinator_lifecycle import INTERVAL, check_thresholds
-
     monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, OWNER)
     store = coordinator_store
     async with _client() as client:
-        now = datetime.now(UTC)
-        agent = await coordinator(client, store, now - INTERVAL)
+        agent = await coordinator(client, store, datetime.now(UTC))
         if kind == "coordinator_restart":
             write_note(store=store, agent=agent, text="Resume here", coordinator=True)
             await stop_now(client=client, agent=agent)
         else:
-            check_thresholds(db_uri=store.db_uri, now=now)
+            propose_replacement(db_uri=store.db_uri, owner=OWNER, project_id=store.project_id, session_id=agent.session_id)
         opened = await card(client, store)
         assert opened["kind"] == kind
         check = await client.get(SESSION_CLOSE_CHECK_PATH.format(session_id=agent.session_id), headers=BEARER)

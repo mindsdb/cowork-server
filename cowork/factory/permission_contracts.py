@@ -1,12 +1,11 @@
 """The permission setting of the agent that a next-agent ask starts, as the ask shows it.
 
-A Codex · MindsHub agent that writes code runs in its Code Project's own
-permission mode once the user approves its plan, and an agent in
-``NO_CODE_AGENTS`` runs read only. Under Approve for me (``workspace``),
-Codex's reviewer agent answers each request to leave the sandbox, and Full
-access asks nothing, so the Inbox gets no permission asks from such an agent.
-``engine_mode`` is the one statement of that rule: the ask's line and the
-go's task both read it.
+A Codex · MindsHub agent that writes code runs in Ask for approval once its
+plan has the go, or read only on a Read only Project, and an agent in
+``NO_CODE_AGENTS`` runs read only. ``engine_mode`` is the one statement of that
+rule, which the go's task and its plan's go read. The ask carries the Code
+Project's own mode for a writer, which the window sends back and the go
+compares (``go_records.engine_go_holds``).
 
 A Claude Code agent takes its setting from the Claude settings files, some of
 them in the folder it works in, so the ask names that folder (``AgentFolder``)
@@ -26,7 +25,9 @@ from pydantic import BaseModel, ConfigDict, model_validator
 from cowork.coding.contracts import PermissionMode
 from cowork.factory.work_item_contracts import NO_CODE_AGENTS, FlowAgent
 
-#: The Code Project modes whose agent sends the Inbox no permission asks.
+#: The engine modes whose agent sends the Inbox no permission asks, as after the person picks one for it in Chat:
+#: under Approve for me (``workspace``), Codex's reviewer agent answers each request to leave the sandbox, and Full
+#: access asks nothing.
 SKIPS_ASKS_MODES: frozenset[PermissionMode] = frozenset({PermissionMode.workspace, PermissionMode.full_access})
 
 
@@ -36,11 +37,12 @@ class EnginePermission(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    #: The mode the agent runs in: for a writer, after its plan go, the Code Project's own; ``read_only`` from
-    #: its start for an agent that writes no code.
+    #: The Code Project's own mode for a writer, which the window sends back as the go's ``engine_permission_mode``;
+    #: ``read_only`` for an agent that writes no code. A writer builds in Ask for approval, or read only when this is
+    #: ``read_only`` (``go_records.engine_build_mode``).
     engine_mode: PermissionMode
-    #: Whether the Inbox would get no permission asks from the agent on the Codex engine. Auto must not start
-    #: such an agent by itself.
+    #: Whether the Inbox would get no permission asks from the agent. Always False, since a writer builds in Ask for
+    #: approval whatever its Project's mode. An older window warns on it, and refuses an ask without it.
     skips_asks: bool
 
 
@@ -123,15 +125,14 @@ class AgentFolder(BaseModel):
 
 def engine_mode(*, flow_agent: FlowAgent, project_mode: PermissionMode, ask_first: bool = False) -> PermissionMode:
     """The mode a Codex engine agent runs in: ``read_only`` for an agent that writes no code, which reads in
-    build mode from its start, and for a writer on a Read only Project. A writer runs in it after its plan go:
-    ``supervised`` when the user picked Ask in the Inbox; otherwise the Code
-    Project's own. So Ask in the Inbox never runs an agent looser than its Project."""
+    build mode from its start, and for a writer on a Read only Project. Any other writer runs ``supervised`` with
+    Ask in the Inbox, which every go sets (``go_records.codex_asks_first``), and without it reads as the Code
+    Project's own mode, as the ask shows it. So Ask in the Inbox never runs an agent looser than its Project."""
     if flow_agent in NO_CODE_AGENTS or project_mode == PermissionMode.read_only:
         return PermissionMode.read_only
     return PermissionMode.supervised if ask_first else project_mode
 
 
 def engine_permission(*, flow_agent: FlowAgent, project_mode: PermissionMode) -> EnginePermission:
-    """The setting a next-agent ask shows for ``flow_agent`` on the Codex engine, in the Code Project's own mode."""
-    mode = engine_mode(flow_agent=flow_agent, project_mode=project_mode)
-    return EnginePermission(engine_mode=mode, skips_asks=mode in SKIPS_ASKS_MODES)
+    """The setting a next-agent ask carries for ``flow_agent`` on the Codex engine, in the Code Project's own mode."""
+    return EnginePermission(engine_mode=engine_mode(flow_agent=flow_agent, project_mode=project_mode), skips_asks=False)

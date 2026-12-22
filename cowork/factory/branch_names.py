@@ -12,7 +12,7 @@ from cowork.coding.git_transport import is_valid_branch_name
 from cowork.factory.work_item_contracts import SourceLink, WorkItem, short_work_item_id
 
 #: The slug keeps at most this many characters, cut at a word boundary.
-SLUG_MAX_CHARS = 50
+SLUG_MAX_CHARS = 32
 #: The longest part of a branch name between two ``/``, in bytes. Git keeps
 #: each part as a file or folder name, adds ``.lock`` while it writes one, and
 #: file systems stop at 255 bytes.

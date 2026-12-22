@@ -14,7 +14,7 @@ from cowork.factory.contract import (
     ClaudeStartEffort, CodexEffort, FirstAgent, LaunchMode, ModelId, StartHarness, lacks_auto_mode, start_launch_mode,
     supports_launch_mode,
 )
-from cowork.factory.go_records import GoPick
+from cowork.factory.go_records import CODEX_HARNESSES, GoPick, codex_asks_first
 from cowork.factory.kind_of_work import resolve_start_prefill
 from cowork.factory.library import note_image_files
 from cowork.factory.kind_pick_contract import StartPrefill
@@ -41,8 +41,9 @@ class FactoryStartPick(BaseModel):
     launch_mode: LaunchMode | None = Field(default=None, exclude_if=lambda value: value != "mindshub")
     # Both permission fields are left out at their defaults, so a click from an
     # older window still hashes to its stored digest and reads back unchanged.
-    #: "Ask in the Inbox for this agent", which a Codex tab's and the Codex engine's cards offer. A Claude Code
-    #: agent's go ignores it and takes Ask in the Inbox from its work item's Mode (``claude_permission``).
+    #: "Ask in the Inbox for this agent", which an older window's Codex cards offer. No go of Claude Code or Codex
+    #: reads it: a Claude Code go takes Ask in the Inbox from its work item's Mode (``claude_permission``), and every
+    #: Codex go sets it (``go_records.codex_asks_first``).
     ask_first: StrictBool = Field(default=False, exclude_if=lambda value: not value)
     #: Codex engine only: the permission mode the next-agent ask showed for the agent (its ``permission``'s
     #: ``engine_mode``). None from a window that showed none.
@@ -72,18 +73,19 @@ class FactoryStartPick(BaseModel):
 
         A Claude Code agent takes its permission mode from its work item's mode, whatever the window sent as
         ``ask_first`` (``claude_permission``). The coordinator holds no work item and starts as Manual starts an
-        agent, with Ask in the Inbox. A Codex tab keeps the window's Ask in the Inbox, which starts it with its
-        Codex recommendation in desktop main; the go records the Codex engine's mode as the ask showed it."""
+        agent, with Ask in the Inbox. Every Codex agent starts with Ask in the Inbox in either mode, whatever the
+        window sent (``go_records.codex_asks_first``): desktop main starts a Codex tab with its Codex recommendation,
+        and the go records the Code Project's mode as the engine's ask showed it."""
         if self.harness == "claude_code":
             claude = claude_permission(mode=mode or "manual", model=self.model)
             permission_mode, ask_first = claude.permission_mode, claude.ask_first
         else:
             permission_mode, ask_first = None, self.ask_first
-        return GoPick(
+        return codex_asks_first(pick=GoPick(
             flow_agent=flow_agent, harness=self.harness, launch_mode=self.launch_mode, model=self.model,
             effort=self.effort, ultracode=self.ultracode, mode=mode or "manual",
             permission_mode=permission_mode, ask_first=ask_first, engine_permission_mode=self.engine_permission_mode,
-        )
+        ))
 
 
 class ClaudePermission(NamedTuple):
@@ -234,7 +236,13 @@ def first_proposal(
 
 
 def displayed_pick(fields: dict) -> FactoryStartPick:
-    return FactoryStartPick.model_validate({key: fields[key] for key in FactoryStartPick.model_fields if key in fields})
+    """The pick ``fields`` hold, as a window shows it. A Codex pick leaves out Ask in the Inbox, which every Codex go
+    sets: an older window compares it with the pick it clicked, which held none, and would refuse the start
+    (``samePick`` in cowork's src/renderer/cowork/factory/start/firstStart.ts)."""
+    hidden = {"ask_first"} if fields.get("harness") in CODEX_HARNESSES else set()
+    return FactoryStartPick.model_validate({
+        key: fields[key] for key in FactoryStartPick.model_fields if key in fields and key not in hidden
+    })
 
 
 def _proposal_on_row(
