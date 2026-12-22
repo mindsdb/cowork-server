@@ -35,23 +35,31 @@ def test_the_app_boots_with_every_route_declared():
 
 
 def test_direct_v1_routes_match_the_standalone_router():
-    from fastapi.routing import APIRoute, APIWebSocketRoute
-
+    """server.py mounts each V1_ROUTERS entry on the app itself; the standalone
+    api_router mounts the same list under one router. Both walks must find the
+    same routes, in order, with the same endpoint and the same guards, on the
+    locked FastAPI and on 0.137+, where included routers nest."""
     from cowork.api.v1.router import api_router
     from cowork.server import app
 
-    expected = api_router.routes
-    paths = {route.path for route in expected}
-    mounted = [
-        route for route in app.routes
-        if isinstance(route, (APIRoute, APIWebSocketRoute)) and route.path in paths
-    ]
+    standalone = FastAPI()
+    standalone.include_router(api_router)
+    expected = checked_routes(standalone)
+    keys = {route_key(route) for route in expected}
+    mounted = [route for route in checked_routes(app) if route_key(route) in keys]
     assert len(mounted) == len(expected)
-    for actual, standalone in zip(mounted, expected, strict=True):
-        assert route_key(actual) == route_key(standalone)
-        assert actual.endpoint is standalone.endpoint
-        assert actual.dependencies == standalone.dependencies
-        assert actual.dependency_overrides_provider is app
+    for actual, alone in zip(mounted, expected, strict=True):
+        assert route_key(actual) == route_key(alone)
+        assert _endpoint(actual) is _endpoint(alone)
+        assert _guards(actual) == _guards(alone)
+
+
+def _endpoint(route):
+    return getattr(route, "original_route", route).endpoint
+
+
+def _guards(route) -> list:
+    return [dependency.call for dependency in route.dependant.dependencies]
 
 
 def test_undeclared_routes_flags_a_route_with_no_permission():
