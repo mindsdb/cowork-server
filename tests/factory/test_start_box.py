@@ -471,12 +471,14 @@ LONG_PROMPT = (
 
 @pytest.mark.parametrize(("text", "title"), [
     (LONG_PROMPT, "Verify two independent behaviors of the disposable factory-sample"),
-    ("Why does the login test fail one run in ten? It started last week.", "Why does the login test fail one run in ten?"),
+    ("Why does the login test fail one run in ten? It started last week.",
+     "Why does the login test fail one run in ten?"),
     ("Fix the flaky login test", "Fix the flaky login test"),
     # A short sentence keeps its first line only.
     ("Fix the flaky login test\nIt fails one run in ten.", "Fix the flaky login test"),
     # A link line leaves first, then the rest is shortened.
-    (f"https://linear.app/acme/issue/ENG-45\n{LONG_PROMPT}", "Verify two independent behaviors of the disposable factory-sample"),
+    (f"https://linear.app/acme/issue/ENG-45\n{LONG_PROMPT}",
+     "Verify two independent behaviors of the disposable factory-sample"),
 ])
 def test_a_start_box_work_item_takes_a_short_title_and_keeps_the_whole_text(text, title):
     draft = start_box._draft(text=text, kind="feature")
