@@ -187,9 +187,9 @@ def tree(root: Path) -> dict[str, bytes | None]:
 
 
 def test_a_change_to_one_built_in_flags_only_the_versions_made_from_it(package, desktop, monkeypatch, tmp_path):
-    """Both ways: all 22 Factory names adapted in both forms, 44 cells, then the next
+    """Both ways: all 23 Factory names adapted in both forms, 46 cells, then the next
     release changes kickoff-ticket alone."""
-    assert len(FACTORY_SKILL_SLUGS) == 22 and "debug" in FACTORY_SKILL_SLUGS
+    assert len(FACTORY_SKILL_SLUGS) == 23 and "debug" in FACTORY_SKILL_SLUGS
     forms = {form: seeded(tmp_path / form.value / "skills", monkeypatch=monkeypatch) for form in AdaptedForm}
     for form, service in forms.items():
         for slug in sorted(FACTORY_SKILL_SLUGS):
@@ -205,15 +205,15 @@ def test_a_change_to_one_built_in_flags_only_the_versions_made_from_it(package, 
         for form, service in forms.items()
         for slug in FACTORY_SKILL_SLUGS
     }
-    assert len(states) == 44
+    assert len(states) == 46
     assert states[(AdaptedForm.COPY, SLUG)] == AdaptationState.UPDATE_AVAILABLE
     assert states[(AdaptedForm.THIN, SLUG)] == AdaptationState.SOURCE_CHANGED
     others = {cell: state for cell, state in states.items() if cell != (AdaptedForm.COPY, SLUG)}
-    assert len(others) == 43
+    assert len(others) == 45
     false_flags = [cell for cell, state in others.items() if state == AdaptationState.UPDATE_AVAILABLE]
     assert len(false_flags) == 0, false_flags
     up_to_date = [cell for cell, state in others.items() if state == AdaptationState.UP_TO_DATE]
-    assert len(up_to_date) == 42
+    assert len(up_to_date) == 44
     assert states[(AdaptedForm.COPY, "debug")] == states[(AdaptedForm.THIN, "debug")] == AdaptationState.UP_TO_DATE
 
 

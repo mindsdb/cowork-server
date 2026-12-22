@@ -19,7 +19,8 @@ AGENT_SKILLS: dict[FlowAgent, str] = {
     "coordinator": "coordinator",
 }
 KIND_SKILLS: dict[WorkKind, str] = {kind: kind.replace("_", "-") for kind in get_args(WorkKind)}
-FACTORY_SKILL_SLUGS = frozenset((*KIND_SKILLS.values(), *AGENT_SKILLS.values(), "cowork-review", "anton-git-pr", "findings-format"))
+FACTORY_SKILL_SLUGS = frozenset((*KIND_SKILLS.values(), *AGENT_SKILLS.values(), "cowork-review", "anton-git-pr", "findings-format",
+                                 "work-item-format"))
 # A personal copy records the packaged skill's identity in this flat metadata field.
 FACTORY_BUILTIN_ORIGIN = "cowork.builtin"
 #: The inline Claude Code plugin that carries these skills. Mirrors COWORK_PLUGIN_NAME in cowork's
@@ -39,6 +40,8 @@ def starter_skill_names(work_kind: WorkKind | None, flow_agent: FlowAgent) -> tu
     if flow_agent in ("build", "review"):
         names.append("cowork-review")
     names.append("findings-format")
+    if flow_agent in ("build", "review", "debug"):
+        names.append("work-item-format")
     return tuple(dict.fromkeys(names))
 
 

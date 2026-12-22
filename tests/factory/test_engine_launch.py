@@ -107,7 +107,7 @@ async def _start(*, client, body, effort="ultra", model="gpt"):
 @pytest.mark.parametrize(("agent", "own_skill"), [("build", "kickoff-ticket"), ("review", "review-own-pr")])
 def test_code_writing_agent_snapshot_pins_only_its_starter_bundle(agent, own_skill, tmp_path, monkeypatch):
     resolver = service_with(tmp_path, FakeEngine()).skill_runtime
-    expected = {"small-fix", own_skill, "cowork-review", "findings-format"}
+    expected = {"small-fix", own_skill, "cowork-review", "findings-format", "work-item-format"}
     packaged = tmp_path / "packaged"
     for name in expected:
         shutil.copytree(skill_runtime.BUILTIN_SKILLS_DIR / name, packaged / name)
