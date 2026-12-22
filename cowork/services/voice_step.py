@@ -2038,8 +2038,7 @@ def composition(say: str, context: dict | None = None) -> dict | None:
     name = " ".join(words[:2] if len(words) > 1 and words[1][:1].isupper() and not re.match(r"I\b|I'", words[1])
                     and not _PRONOUN_TO.match(words[0]) else words[:1])
     if not name or _PRONOUN_TO.match(name) or re.match(r"(?i)^(?:dile|pregúntale|recuérdale|avísale)$", t.split()[0]):
-        focused = re.match(r"(?i)^(?:message|reply to|mensaje a)\s+#?(?P<n>.+)$", str(context.get("focused") or "").strip())
-        name = _open_conversation(context) or (focused.group("n").strip() if focused else "")
+        name = _open_conversation(context) or _composer_to(context)
     if name and not re.match(r"(?i)^(?:know|me|us|que)$", name):
         out["to"] = name
     low = t.casefold()
@@ -3031,6 +3030,12 @@ def _r_suggestion(t, low, context, spelled):
     return _p("pick_option", option=shown[0], **({"menu": field} if field else {}))
 
 
+def _composer_to(context: dict) -> str:
+    """Who the focused composer writes to ("Message Dana Example" -> "Dana Example"), "" when it doesn't say."""
+    focused = re.match(r"(?i)(?:message|reply to|mensaje a) #?(?P<n>\S.*)", " ".join(str(context.get("focused") or "").split()))
+    return focused.group("n").strip() if focused else ""
+
+
 def _chat_app(context: dict) -> str:
     """The chat app the person is in, else the one on this computer ("" without one)."""
     if _discussed_app(context).casefold() in _CHAT:
@@ -3063,8 +3068,7 @@ def _r_chat_place(t, low, context, spelled):
             r"(?i)(?:it|that|this|the message|my message|the reply|lo|eso)(?: to .+)?|(?:a |the )?(?:message|dm|reply) to .+|to .+",
             m.group("x").strip()):
         # "send see you at three" in the open conversation: a send of the words, never typing "send".
-        focused = re.match(r"(?i)^(?:message|reply to|mensaje a)\s+#?(?P<n>.+)$", str(context.get("focused") or "").strip())
-        to = _open_conversation(context) or (focused.group("n").strip() if focused else None)
+        to = _open_conversation(context) or _composer_to(context) or None
         return Pick("confirm", {"action": "send", "text": _strip_quotes(m.group("x")), **({"to": to} if to else {})},
                     place={"app": _discussed_app(context)})
     m = re.fullmatch(rf"(?i)(?:post|send|say|write)\s+(?P<x>.+?)\s+(?:in|to|on|into)\s+{_CHANNEL_SAID}", t)
