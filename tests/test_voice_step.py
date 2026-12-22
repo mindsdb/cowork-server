@@ -15,7 +15,7 @@ import pytest
 from cowork.server import create_app
 from cowork.services import tool_router, voice_step
 
-CONTRACT_SHA = "3b7a7ce285eb8a76910a43b478d9a8e7231d55d2ddae7599f744aa9cdc306645"
+CONTRACT_SHA = "0dc873d84a20e382eb90780336b986adef332a246257f88d8d475bae6a414c47"
 NAMES = ["Minura Example", "Dana Example", "acme-daily-stats", "general"]
 SLACK = {"front_app": "Slack", "screen_names": NAMES, "memory": {"last_place": {"app": "Slack"}}}
 
@@ -521,3 +521,38 @@ def test_the_model_tools_fit_the_router(say):
     if guess is not None and guess.macro in voice_step.contract()["macros"] and guess.macro != tool_router.NO_TOOL:
         assert names[0] == guess.macro
     tool_router.compile_tools(tools, model="jev")
+
+
+def test_a_correction_mid_sentence_keeps_what_was_meant():
+    assert voice_step.self_corrected("type meet at noon, no wait, at one") == "type meet at one"
+    assert voice_step.self_corrected("put 300 in A2, no, 350") == "put 350 in A2"
+    assert voice_step.self_corrected("write the rollout is in may, sorry, june") == "write the rollout is in june"
+    assert voice_step.self_corrected("no, the other one") == "no, the other one"  # a correction at the start is the rules'
+
+
+@pytest.mark.parametrize("ctx, say, macro, params", [
+    ({"front_app": "Chrome", "front_window": "Costs – Google Sheets"}, "go to cell C9", "type_text",
+     {"text": "C9", "field": "Name box", "submit": True}),
+    ({"front_app": "Chrome", "front_window": "Costs – Google Sheets"}, "put 75 in e2", "type_text",
+     {"text": "75", "field": "cell E2", "submit": True}),
+    ({"front_app": "Chrome", "front_window": "Notes – Google Docs"}, "make it italic", "press_keys", {"combo": "cmd+i"}),
+    ({"front_app": "Chrome", "front_window": "Deck – Google Slides"}, "go to slide 2", "click", {"nth": 2, "of": "slide"}),
+    ({"front_app": "Terminal"}, "run make build", "type_text", {"text": "make build", "submit": True}),
+    ({"front_app": "Terminal"}, "run rm -rf build", "confirm", {"action": "run", "text": "rm -rf build"}),
+    ({"front_app": "Zoom"}, "mute me", "toggle", {"label": "microphone", "on": False}),
+    ({"front_app": "Zoom"}, "turn off my camera", "toggle", {"label": "video", "on": False}),
+    ({"front_app": "Zoom"}, "leave the meeting", "confirm", {"action": "leave"}),
+    ({"front_app": "VS Code"}, "open the command palette", "press_keys", {"combo": "cmd+shift+p"}),
+    ({"front_app": "Chrome", "front_window": "Inbox – Gmail"}, "send it", "confirm", {"action": "send"}),
+    ({"front_app": "Chrome", "front_window": "Inbox – Gmail"}, "subject quarterly numbers", "type_text",
+     {"text": "quarterly numbers", "field": "Subject"}),
+    ({"front_app": "Chrome", "front_window": "OpenTable – Reservations"}, "table for three", "pick_option",
+     {"option": "3 people", "menu": "party size"}),
+    ({"front_app": "Chrome", "front_window": "OpenTable – Reservations"}, "book it", "confirm", {"action": "reserve"}),
+    ({"front_app": "Chrome", "front_window": "Kayak – Flights"}, "from oslo", "type_text", {"text": "Oslo", "field": "From"}),
+    ({"front_app": "Chrome", "front_window": "Kayak – Flights"}, "december 29", "click", {"label": "December 29, 2026"}),
+])
+def test_the_first_apps_steps(ctx, say, macro, params):
+    got = voice_step.pick_rules(say, ctx)
+    assert got.macro == macro, (say, got)
+    assert {k: got.params.get(k) for k in params} == params, (say, got.params)

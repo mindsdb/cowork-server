@@ -1,6 +1,6 @@
 """Step-by-step voice (ENG-5770): one spoken instruction -> exactly one named macro and its params.
 
-The contract is ``evals/voice_agent/datasets/v2/fixtures/step_macros.json`` (step-macros.6), shared with the desktop
+The contract is ``evals/voice_agent/datasets/v2/fixtures/step_macros.json`` (step-macros.7), shared with the desktop
 client, which runs the macro (bring the place up, act visibly, check, say what the check saw). The server only
 picks: the rules first (``pick_rules``), and one call to the person's decisions model when the rules are unsure
 (``pick``). Nothing here plans several steps: a request that is more than one step is ``anton``.
@@ -489,6 +489,33 @@ def _not_one_step(t: str) -> bool:
     return False
 
 
+_MID_CORRECTION = re.compile(r"(?i),?\s+(?:no wait|no,? wait|wait,? no|sorry|i mean|i meant|no|no espera|perdón|perdon|digo|quiero decir)"
+                             r"[,.]\s+")
+
+
+def self_corrected(text: str) -> str:
+    """What the person meant when they corrected themselves mid-sentence: "see you at three, no wait, at four" -> "see
+    you at four"; "put 1500 in C6, no, 1250" -> "put 1250 in C6"; "subject budget review, no, budget recap" ->
+    "subject budget recap". A correction at the start ("no, the other one") is left to the rules."""
+    parts = _MID_CORRECTION.split(text, maxsplit=1)
+    if len(parts) != 2 or not parts[0].strip() or not parts[1].strip() or len(parts[0].split()) < 1:
+        return text
+    pre, post = parts[0].strip(), parts[1].strip().rstrip(".")
+    words, fix = pre.split(), post.split()
+    if len(fix) == 1 and re.fullmatch(r"\d[\d.,]*", fix[0]):
+        nums = [i for i, w in enumerate(words) if re.fullmatch(r"\d[\d.,]*", w)]
+        if nums:
+            words[nums[0]] = fix[0]  # the number said again
+            return " ".join(words)
+    head = fix[0].casefold()
+    at = max((i for i, w in enumerate(words) if w.casefold().strip(",") == head), default=-1)
+    if at >= 0:
+        return " ".join(words[:at] + fix)  # "at three, no, at four": from the repeated word on
+    if len(words) == 1 or len(fix) >= len(words):
+        return post  # the whole thing said again
+    return " ".join(words[:-len(fix)] + fix)  # the last words said again
+
+
 def pick_rules(say: str, context: dict | None = None) -> Pick | None:
     """The rules' pick for one instruction, or None when they don't know (``pick`` then asks the model)."""
     context = context if isinstance(context, dict) else {}
@@ -498,7 +525,7 @@ def pick_rules(say: str, context: dict | None = None) -> Pick | None:
         return None
     context = {**context, "_say": raw}
     spelled = spelled_word(raw)
-    t = _norm(raw)
+    t = self_corrected(_norm(raw))
     low = t.casefold()
     out = _meta(raw, t, low, spelled, context, mem)
     if out is None:
@@ -1446,6 +1473,8 @@ def _r_open_named(t, low, context, spelled):
     name, cands = resolve_name(x, context, spelled)
     if name not in names and name.lstrip("#") not in [n.lstrip("#") for n in names]:
         return None
+    if app_kind(context) and _discussed_app(context).casefold() not in _CHAT:
+        return _p("click", LIKELY, label=name)  # a row, tab or button of the app in front, never a chat
     kind = "channel" if name.startswith("#") or (" " not in name and "_" in name) else "dm"
     return Pick("open_place", {"name": name.lstrip("#") if kind == "channel" else name, "kind": kind},
                 place=_named_app_place(t, context), confidence=LIKELY)
@@ -1823,14 +1852,14 @@ def _r_type(t, low, context, spelled):
             value = spelled or _value_of(context)
             return Pick("type_text", {"text": value} if value else {}, confidence=SURE if value else LIKELY)
         return None
-    x = m.group("x").strip()
+    x = re.sub(r"(?i)^(?:(?:uh+|um+|er+|eh+|like|este|eh)[,.]?\s+)+", "", m.group("x").strip())
     if low.startswith("enter") and re.fullmatch(r"(?i)(?:key|the key)?", x):
         return None
     if re.fullmatch(r"(?i)(?:it|that|this|it in|that in|it there|it here|the name|the word|what i (?:said|spelled))(?: (?:in|there|here))?", x):
         return Pick("type_text", {"text": spelled or _value_of(context)} if (spelled or _value_of(context)) else {})
     field_ = None
     fm = re.match(r"(?P<v>.+?)\s+(?:in|into|in the|into the|on|as the)\s+(?:the\s+)?(?P<f>subject|title|name|email|to|search|"
-                  r"message|body|address|url|password|search box|search field|field|box|first name|last name|"
+                  r"message|body|address|url|password|search box|search field|field|box|first name|last name|chat|"
                   r"comment|description|notes?|phone|[\w ]{1,25}? (?:field|box)|it|there|here)(?: (?:line|field|box))?$", x, re.I)
     if fm:
         x, field_ = fm.group("v"), fm.group("f")
@@ -2345,6 +2374,327 @@ def _r_destructive(t, low, context, spelled):
     return None
 
 
+# ── the first apps (stepwise_apps/README.md): which app or page is in front, and its own steps ──
+
+_PAGE_KINDS = (("gmail", r"\bgmail\b|\binbox\b"), ("docs", r"google docs"), ("slides", r"google slides"),
+               ("sheets", r"google sheets"), ("calendar", r"\bcalendar\b"), ("kayak", r"\bkayak\b"),
+               ("booking", r"\bbooking\b"), ("opentable", r"\bopentable\b"), ("gsearch", r"^google$|google search"))
+
+
+def app_kind(context: dict) -> str:
+    """The first app the person is in (its page in Chrome, else the app), or ""."""
+    app = _discussed_app(context).casefold()
+    if app in ("terminal", "iterm", "iterm2", "warp"):
+        return "terminal"
+    if app == "zoom" or app.startswith("zoom "):
+        return "zoom"
+    if app in ("vs code", "visual studio code", "code", "cursor"):
+        return "vscode"
+    title = str(context.get("front_window") or "")
+    for kind, rx in _PAGE_KINDS:
+        if re.search(rx, title, re.I):
+            return kind
+    return ""
+
+
+_CELL = r"(?P<cell>[a-z]{1,2}\s?\d{1,4})"
+_KEYS_FORMAT = {"bold": "cmd+b", "negrita": "cmd+b", "italic": "cmd+i", "italicize": "cmd+i", "italics": "cmd+i",
+                "cursiva": "cmd+i", "underline": "cmd+u", "subrayado": "cmd+u", "subraya": "cmd+u"}
+_RISKY_COMMAND = re.compile(r"(?i)^(?:rm|mv|sudo|git push|git reset|npm install|pip install|brew install|chmod|chown|dd)\b")
+_TRAVEL_FIELD = {"from": "From", "de": "From", "desde": "From", "to": "To", "a": "To", "hacia": "To"}
+
+
+def _cell(word: str) -> str:
+    return re.sub(r"\s+", "", word).upper()
+
+
+_ORDWORD = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5, "last": -1, "primera": 1, "segunda": 2, "tercera": 3,
+            "última": -1, "ultima": -1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "uno": 1, "dos": 2,
+            "tres": 3, "cuatro": 4, "cinco": 5}
+_MONTHS = ("january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november",
+           "december")
+_DAYNUM = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5, "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9,
+           "tenth": 10, "twentieth": 20, "thirtieth": 30, "thirty-first": 31, "twenty-eighth": 28, "twenty-ninth": 29}
+#: Buttons the first apps show, by what people call them: (app kinds, words, the button's label).
+_APP_BUTTONS = (
+    (("gmail",), r"compose(?: a)?(?: new)?(?: (?:email|mail|message))?|(?:write|start) a new (?:email|mail)|redacta(?:r)?(?: un correo)?",
+     "Compose"),
+    (("gmail",), r"reply|responde|contesta", "Reply"), (("gmail",), r"reply all|responde a todos", "Reply all"),
+    (("gmail",), r"forward(?: it| this)?|reenv[ií]a(?:lo)?", "Forward"), (("gmail",), r"archive(?: it| this)?|archiva(?:lo)?", "Archive"),
+    (("calendar",), r"(?:create|add|new|make)(?: an?| a new)? (?:event|meeting)|crea(?:r)? (?:un )?evento|create", "Create"),
+    (("calendar",), r"(?:go to )?(?:the )?next week|(?:la )?semana (?:que viene|siguiente)", "Next week"),
+    (("calendar",), r"(?:go to )?(?:the )?(?:previous|last) week|(?:la )?semana (?:pasada|anterior)", "Previous week"),
+    (("calendar",), r"(?:go to )?today|hoy", "Today"),
+    (("slides",), r"(?:add |insert |make )?(?:a )?new slide|(?:añade|agrega) (?:una )?diapositiva(?: nueva)?", "New slide"),
+    (("slides",), r"(?:start|begin|play) (?:the )?(?:slideshow|presentation)|present(?: it)?|presenta", "Slideshow"),
+    (("docs",), r"(?:make (?:it |this |a )?)?(?:a )?bullet(?:ed)? list|(?:haz )?una lista con viñetas|viñetas", "Bulleted list"),
+    (("docs",), r"(?:make (?:it |this |a )?)?(?:a )?numbered list|(?:haz )?una lista numerada", "Numbered list"),
+    (("zoom",), r"share (?:my |the )?screen|comparte (?:mi |la )?pantalla", "Share Screen"),
+    (("zoom",), r"raise (?:my )?hand|levanta(?:r)? la mano", "Raise hand"),
+    (("kayak", "booking"), r"search(?: (?:flights|hotels|stays))?|busca(?:r)?(?: (?:vuelos|hoteles))?|find (?:flights|hotels)", "Search"),
+    (("opentable",), r"search|let'?s go|busca(?:r)?|find (?:a )?table", "Let's go"),
+    (("kayak", "booking", "opentable"), r"(?:go to )?(?:the )?next month|(?:el )?mes siguiente", "Next month"),
+    (("kayak",), r"open (?:the )?depart(?:ure)? date|(?:the )?depart(?:ure)? date", "Depart"),
+    (("kayak",), r"open (?:the )?return date|(?:the )?return date", "Return"),
+    (("booking",), r"open (?:the )?check[ -]?in(?: date)?", "Check-in"), (("booking",), r"open (?:the )?check[ -]?out(?: date)?", "Check-out"),
+    (("opentable",), r"open (?:the )?date(?: picker)?|(?:the )?date picker", "date"),
+)
+_HOLIDAYS = {"christmas eve": (12, 24), "christmas": (12, 25), "christmas day": (12, 25), "new year's eve": (12, 31),
+             "nochebuena": (12, 24), "navidad": (12, 25), "nochevieja": (12, 31)}
+
+
+def _picker_day(low: str, context: dict) -> str:
+    """The date-picker day said ("December 28", "the 30th", "January fifth", "christmas eve"), labeled as the picker labels
+    its days ("December 28, 2026"); "" when none is said. Days without a month are in the month shown (today's)."""
+    low = re.sub(r"(?i)^(?:uh+|um+|on|check(?:ing)? (?:in|out)(?: on)?|the|el|para el)\s+", "", low.strip())
+    low = re.sub(r"(?i)^(?:on|the)\s+", "", low)
+    for name, (mo, d) in _HOLIDAYS.items():
+        if low == name:
+            return f"{_MONTHS[mo - 1].title()} {d}, 2026"
+    m = re.fullmatch(r"(?i)(?P<mo>" + "|".join(_MONTHS) + r")\s+(?:the\s+)?(?P<d>\d{1,2})(?:st|nd|rd|th)?|(?P<mo2>" + "|".join(_MONTHS)
+                     + r")\s+(?:the\s+)?(?P<dw>[a-z-]+)|(?:the\s+)?(?P<d3>\d{1,2})(?:st|nd|rd|th)", low)
+    if not m:
+        return ""
+    month = (m.group("mo") or m.group("mo2") or "december").title()
+    day = int(m.group("d") or m.group("d3") or 0) or _DAYNUM.get((m.group("dw") or "").casefold()) or _N.get((m.group("dw") or "").casefold())
+    if not day or not 1 <= int(day) <= 31:
+        return ""
+    year = 2027 if month in ("January", "February", "March") else 2026
+    return f"{month} {int(day)}, {year}"
+
+
+_NUMWORD = {**{k: v for k, v in _N.items() if isinstance(v, int) and v > 0}, "eleven": 11, "twelve": 12, "siete": 7, "ocho": 8,
+            "nueve": 9, "diez": 10, "once": 11, "doce": 12}
+
+
+def _count_word(word: str) -> int | None:
+    w = word.casefold().strip()
+    return int(w) if w.isdigit() else _NUMWORD.get(w)
+
+
+def _clock(said: str, evening: bool = True) -> str:
+    """A time said ("seven pm", "7:30", "a las ocho y media") as a time popup labels it ("7:30 PM"); "" when none."""
+    m = re.fullmatch(r"(?i)(?:at |a las |make it |para las )?(?P<h>\d{1,2}|[a-z]+)(?::(?P<m>\d{2}))?(?P<half> (?:y media|thirty))?"
+                     r"(?: (?:o'?clock|en punto))?(?: ?(?P<ap>[ap]\.?m\.?|de la (?:noche|tarde|mañana)))?", said.strip())
+    if not m:
+        return ""
+    h = _count_word(m.group("h"))
+    if not h or h > 12:
+        return ""
+    minutes = m.group("m") or ("30" if m.group("half") else "00")
+    ap = (m.group("ap") or "").casefold()
+    pm = ap.startswith("p") or "tarde" in ap or "noche" in ap or (not ap and evening)
+    if not (m.group("ap") or m.group("m") or m.group("half") or said.strip().casefold().startswith(("at ", "a las", "para las"))):
+        return ""
+    return f"{h}:{minutes} {'PM' if pm else 'AM'}"
+
+
+def _r_apps(t, low, context, spelled):
+    """Steps of the first apps that read the same in each: cells, formatting keys, slides, terminal commands, meeting
+    controls, the editor's palette, travel and mail fields, and their confirms (sends, bookings, leaving)."""
+    kind = app_kind(context)
+    if not kind:
+        return None
+    said_yes = bool(_SAID_YES.search(str(context.get("_say") or low)))
+    for kinds, words, label in _APP_BUTTONS:
+        if kind in kinds and re.fullmatch(r"(?i)(?:(?:uh+|um+|okay|ok|now|and)[,]?\s+)*(?:(?:go )?back to )?(?:" + words + ")", low):
+            return _p("click", label=label)
+    bare = re.sub(r"(?i)^(?:(?:uh+|um+|okay|ok|now)[,]?\s+)+", "", low)
+    if kind == "opentable":
+        m = re.fullmatch(r"(?i)(?:a )?(?:party of|table for|mesa para|para) (?P<n>\w+)(?: people| personas)?|(?P<n2>\w+) (?:people|personas)",
+                         bare)
+        if m and (n := _count_word(m.group("n") or m.group("n2"))):
+            return _p("pick_option", option=f"{n} {'person' if n == 1 else 'people'}", menu="party size")
+        if (clock := _clock(bare)) and int(clock.split(":")[0]) in range(6, 11) and clock.endswith("PM"):
+            return _p("pick_option", option=clock, menu="time")
+    if kind == "calendar":
+        m = re.fullmatch(r"(?i)(?:make it |have it )?(?P<w>start|end|begin|finish)(?:s)? at (?P<c>.+)|(?:que )?(?P<es>empiece|termine) a las (?P<c2>.+)", bare)
+        if m and (clock := _clock("at " + (m.group("c") or m.group("c2")), evening=False)):
+            which = "end" if (m.group("w") or m.group("es") or "").casefold() in ("end", "finish", "termine") else "start"
+            if not re.search(r"(?i)\b[ap]\.?m\b", m.group("c") or "") and int(clock.split(":")[0]) < 8:
+                clock = clock.replace("AM", "PM")  # an afternoon hour said without am/pm
+            return _p("pick_option", option=clock, menu=which)
+        m = re.fullmatch(r"(?i)(?:switch to |go to |show (?:me )?(?:the )?)?(?P<v>day|week|month) view|vista (?:de )?(?P<es>día|semana|mes)", bare)
+        if m:
+            v = m.group("v") or {"día": "day", "semana": "week", "mes": "month"}[m.group("es")]
+            return _p("pick_option", option=v.title(), menu="Day/Week/Month")
+    if kind == "zoom":
+        m = re.fullmatch(r"(?i)(?:switch to |go to |change to )?(?P<v>gallery|speaker) view|vista de (?P<es>galería|orador)", bare)
+        if m:
+            return _p("pick_option", option="Gallery" if (m.group("v") or m.group("es")).startswith("gal") else "Speaker", menu="View")
+    if kind == "kayak":
+        m = re.fullmatch(r"(?i)(?:make it )?(?P<v>one[- ]way|round[- ]trip)(?: (?:flight|trip))?|(?:solo )?(?P<es>ida y vuelta|solo ida)", bare)
+        if m:
+            v = m.group("v") or ("round trip" if m.group("es") == "ida y vuelta" else "one way")
+            return _p("pick_option", option="One-way" if v.startswith("one") or v == "one way" else "Round-trip", menu="trip type")
+        m = re.fullmatch(r"(?i)sort (?:it |them |the results )?by (?:the )?(?P<v>cheapest|price|best|quickest|fastest|shortest)|"
+                         r"ordena por (?P<es>precio|más barato|mejor|más rápido)", bare)
+        if m:
+            v = (m.group("v") or m.group("es")).casefold()
+            option = "Cheapest" if v in ("cheapest", "price", "precio", "más barato") else "Quickest" if v in (
+                "quickest", "fastest", "shortest", "más rápido") else "Best"
+            return _p("pick_option", option=option, menu="sort")
+    if kind == "booking":
+        m = re.fullmatch(r"(?i)(?:add|one more|otro|añade|agrega) (?:an? |un |una )?(?P<w>adult|child|kid|room|adulto|niño|habitación)", bare)
+        if m:
+            label = {"adult": "Adults", "adulto": "Adults", "child": "Children", "kid": "Children", "niño": "Children"}.get(
+                m.group("w").casefold(), "Rooms")
+            return _p("set_value", label=label, step="up")
+        m = re.fullmatch(r"(?i)(?:make it |set it to |change it to )?(?P<n>\w+) (?P<w>adults|children|kids|rooms|adultos|niños|habitaciones)", bare)
+        if m and (n := _count_word(m.group("n"))) is not None:
+            w = m.group("w").casefold()
+            label = "Adults" if w.startswith("adult") else "Children" if w in ("children", "kids", "niños") else "Rooms"
+            return _p("set_value", label=label, value=n)
+    if kind == "gmail":
+        m = re.fullmatch(r"(?i)(?:open|read|show me|abre|lee) (?:the |el )?(?:e?mail|message|correo|mensaje) (?:from|de) (?P<x>.+)", bare)
+        if m:
+            name, _ = resolve_name(m.group("x"), context)
+            return _p("click", label=name)
+    if kind == "calendar":
+        m = re.fullmatch(r"(?i)(?:add|invite|añade|invita a) (?P<x>.+?)(?: as (?:a )?guests?| to the (?:event|meeting)| como invitad[oa])?", bare)
+        if m and not re.search(r"(?i)\b(?:event|evento|meeting)\b", m.group("x")):
+            return _p("type_text", text=m.group("x").strip(), field="guests")
+        m = re.fullmatch(r"(?i)(?:on |el |for )?(?P<d>monday|tuesday|wednesday|thursday|friday|saturday|sunday|lunes|martes|mi[eé]rcoles|"
+                         r"jueves|viernes|s[aá]bado|domingo)", bare)
+        if m:
+            order = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
+            es = {"domingo": 0, "lunes": 1, "martes": 2, "miercoles": 3, "miércoles": 3, "jueves": 4, "viernes": 5, "sabado": 6, "sábado": 6}
+            d = m.group("d").casefold()
+            idx = order.index(d) if d in order else es[d]
+            return _p("pick_option", option=f"December {20 + idx}, 2026", menu="date")  # the week shown (fixture today)
+    if kind == "gsearch":
+        m = re.fullmatch(r"(?i)(?:google|search (?:google )?for|look up|busca en google|googlea) (?P<x>.+)", bare)
+        if m:
+            return _p("search", text=m.group("x").strip())
+        m = re.fullmatch(r"(?i)(?:open|click|abre)(?: on)? (?:the )?(?P<o>first|second|third|fourth|fifth|last|primer|segundo|tercer)"
+                         r"(?:o)?(?: one| result| link| resultado)?", bare)
+        if m:
+            o = {"primer": "first", "segundo": "second", "tercer": "third"}.get(m.group("o").casefold(), m.group("o").casefold())
+            return _p("click", nth=_DAYNUM.get(o) or -1, of="result")
+    if kind == "sheets":
+        m = re.fullmatch(r"(?i)(?:switch to|go to|open) (?:the )?(?P<x>[\w ]+?) (?:tab|sheet)|ve a la hoja (?P<y>.+)", bare)
+        if m:
+            x = (m.group("x") or m.group("y")).strip()
+            hit = next((n for n in _name_pool(context) if _compact(n) == _compact(x)), "")
+            if hit:
+                return _p("click", label=hit)
+    if kind in ("docs", "slides") and re.fullmatch(r"(?i)(?:go to |start |add )?(?:a )?new (?:line|paragraph)|nueva línea|salto de línea", bare):
+        return _p("edit_text", op="new_line")
+    if kind in ("kayak", "booking", "opentable") and (day := _picker_day(low, context)):
+        return _p("click", label=day)
+    if kind == "slides":
+        m = re.fullmatch(r"(?i)(?:go (?:back )?to |ve a |show )?(?:the )?(?:slide (?P<n>\d+|[a-z]+)|(?P<o>first|last|second|third) slide|"
+                         r"(?:la )?diapositiva (?P<es>\d+|[a-zá]+)|(?:la )?(?P<eo>primera|última|ultima) diapositiva)", low)
+        if m:
+            w = (m.group("n") or m.group("o") or m.group("es") or m.group("eo")).casefold()
+            n = int(w) if w.isdigit() else _ORDWORD.get(w)
+            if n:
+                return _p("click", nth=n, of="slide")
+    if kind == "sheets":
+        m = re.fullmatch(r"(?i)(?:go to|jump to|select|ve a|ir a|vete a)(?: (?:the )?cell| la celda)? " + _CELL, low)
+        if m:
+            return _p("type_text", text=_cell(m.group("cell")), field="Name box", submit=True)
+        m = re.fullmatch(r"(?i)(?:put|type|write|enter|escribe|pon)\s+(?P<v>.+?)\s+(?:in|into|en)(?: (?:cell|la celda))?\s+" + _CELL, low)
+        if m:
+            return _p("type_text", text=m.group("v").strip(), field=f"cell {_cell(m.group('cell'))}", submit=True)
+        m = re.fullmatch(r"(?i)(?:move |go )?(?P<d>down|up|left|right)(?: one| a cell| one cell)?|(?:move|go) (?P<d2>down|up|left|right)", low)
+        if m:
+            return _p("press_keys", combo=m.group("d") or m.group("d2"))
+    if kind in ("docs", "slides", "sheets"):
+        m = re.search(r"(?i)\b(?:make|set|pon|ponlo|ponla|put)\b.*?\b(?:en )?(?P<f>bold|negrita|italics?|cursiva|underline[d]?|subrayado)\b"
+                      r"|^(?P<v>bold|italicize|underline|subraya)\b", low)
+        if m:
+            word = (m.group("f") or m.group("v")).casefold()
+            combo = _KEYS_FORMAT.get(word) or _KEYS_FORMAT.get(re.sub(r"d$", "", word))
+            if combo:
+                return _p("press_keys", combo=combo)
+    if kind == "slides":
+        if re.fullmatch(r"(?i)(?:go to the )?(?:next slide|siguiente diapositiva|next|siguiente)", low):
+            return _p("press_keys", combo="right")
+        if re.fullmatch(r"(?i)(?:go to the )?(?:previous slide|last slide|diapositiva anterior|back a slide)", low):
+            return _p("press_keys", combo="left")
+        if re.fullmatch(r"(?i)(?:stop|end|exit) (?:the )?(?:presenting|presentation|slideshow)|(?:para|termina) la presentación", low):
+            return _p("press_keys", combo="escape")
+        m = re.fullmatch(r"(?i)(?:in|on) the (?:speaker )?notes,? (?:write|type|put|add) (?P<x>.+)|(?:write|type|add) (?P<y>.+?) "
+                         r"(?:in|to) the (?:speaker )?notes", t)
+        if m:
+            return _p("type_text", text=(m.group("x") or m.group("y")).strip(), field="speaker notes")
+    if kind == "terminal" or (kind == "vscode" and re.search(r"(?i)\bterminal\b", str(context.get("focused") or ""))):
+        m = re.fullmatch(r"(?i)(?:run|execute|ejecuta|corre|lanza)\s+(?:the command\s+)?(?P<c>.+?)(?:,? yes,? i'?m sure|,? sí,? seguro)?", t)
+        if m:
+            cmd = _strip_quotes(m.group("c"))
+            if _RISKY_COMMAND.match(cmd) and not said_yes:
+                return _p("confirm", action="run", text=cmd)
+            return _p("type_text", text=cmd, submit=True, field="terminal" if kind == "vscode" else None)
+        if re.fullmatch(r"(?i)(?:start|open|launch|run) claude(?: code)?|abre claude(?: code)?", low):
+            return _p("type_text", text="claude", submit=True)
+        if re.fullmatch(r"(?i)clear(?: the)?(?: screen| terminal)?|limpia(?: la)?(?: pantalla| terminal)?", low):
+            return _p("press_keys", combo="cmd+k")
+    if kind == "vscode":
+        for rx, combo in ((r"(?:open |show )?(?:the )?command palette|abre la paleta de comandos", "cmd+shift+p"),
+                          (r"(?:open )?quick open|go to file", "cmd+p"),
+                          (r"(?:open |show |toggle )?(?:the )?terminal(?: panel)?|abre la terminal", "ctrl+`"),
+                          (r"(?:open )?go to line", "ctrl+g"), (r"save(?: it| this| the file)?|guarda(?:lo)?", "cmd+s")):
+            if re.fullmatch(r"(?i)" + rx, low):
+                return _p("press_keys", combo=combo)
+    if kind == "zoom":
+        m = re.fullmatch(r"(?i)(?P<off>mute|silence|silencia)(?: me| myself| my mic(?:rophone)?)?|silénciame|"
+                         r"(?P<on>unmute)(?: me| myself| my mic(?:rophone)?)?|activa (?:el )?micr[oó]fono", low)
+        if m:
+            return _p("toggle", label="microphone", on=not (m.group("off") or low.startswith("silénc")))
+        m = re.fullmatch(r"(?i)(?:turn|switch) (?P<a>on|off) (?:my |the )?(?:video|camera)|(?:turn|switch) (?:my |the )?(?:video|camera) "
+                         r"(?P<b>on|off)|(?P<start>start|stop) (?:my |the )?video|(?P<es>enciende|apaga|activa|desactiva) (?:el |la |mi )?"
+                         r"(?:video|cámara|camara)", low)
+        if m:
+            word = (m.group("a") or m.group("b") or m.group("start") or m.group("es")).casefold()
+            return _p("toggle", label="video", on=word in ("on", "start", "enciende", "activa"))
+        if re.fullmatch(r"(?i)end (?:the )?meeting for (?:everyone|all)|termina la reunión para todos", low):
+            return _p("confirm", action="end_meeting_for_all")
+        if re.fullmatch(r"(?i)(?:leave|exit|quit|hang up)(?: the)?(?: meeting| call)?|sal(?:ir)? de la reunión|cuelga", low):
+            return _p("confirm", action="leave", window=_front_title(context))
+    if kind in ("kayak", "booking", "opentable"):
+        if re.search(r"(?i)^(?:book|reserve|complete)\b|\breservation\b|^reserva", low):
+            return _p("confirm", action="reserve" if kind != "kayak" else "book")
+        m = re.fullmatch(r"(?i)(?:from|de|desde)\s+(?P<x>.+)", t) if kind == "kayak" else None
+        if m:
+            return _p("type_text", text=m.group("x").strip().title(), field="From")
+        m = re.fullmatch(r"(?i)(?:(?:flying|going|fly) )?(?:to|a|hacia)\s+(?P<x>.+)", t) if kind == "kayak" else None
+        if m:
+            return _p("type_text", text=m.group("x").strip().title(), field="To")
+        m = re.fullmatch(r"(?i)(?:destination|destino|going to|staying in|voy a)\s+(?P<x>.+)", t) if kind == "booking" else None
+        if m:
+            return _p("type_text", text=m.group("x").strip().title(), field="Destination")
+        m = re.fullmatch(r"(?i)(?:only|just|with|solo con|sólo con|con)\s+(?:a |an )?(?P<x>.+)", t)
+        if m:
+            label = next((n for n in _name_pool(context) if _compact(m.group("x")) in _compact(n) or _likeness(m.group("x"), n) >= 0.8), "")
+            if label:
+                return _p("toggle", label=label, on=True)
+    if kind == "gmail":
+        m = re.fullmatch(r"(?i)(?P<f>subject|asunto|to|para|cc)[:,]?\s+(?P<x>.+)", t)
+        if m:
+            f = {"asunto": "Subject", "para": "To"}.get(m.group("f").casefold(), m.group("f").title() if len(m.group("f")) > 2 else m.group("f").upper()
+                                                      if m.group("f").casefold() == "cc" else m.group("f").title())
+            return _p("type_text", text=m.group("x").strip(), field=f)
+        if re.fullmatch(r"(?i)(?:(?:ok(?:ay)?|yes|yeah|sí)[,.]?\s+)?(?:send(?: it| the (?:mail|email))?|envía(?:lo)?|mándalo)", low):
+            return _p("submit", confirmed=True) if said_yes and not low.startswith("send") else _p("confirm", action="send")
+        if re.fullmatch(r"(?i)(?:delete|trash|borra|elimina)(?: (?:this|it|the (?:mail|email|message)|este correo))?", low):
+            return _p("confirm", action="delete")
+    if kind == "calendar":
+        m = re.fullmatch(r"(?i)(?:title|call it|name it|título)[:,]?\s+(?P<x>.+)", t)
+        if m:
+            return _p("type_text", text=m.group("x").strip(), field="title")
+    if kind in ("docs", "slides", "sheets", "calendar"):
+        m = re.fullmatch(r"(?i)(?:delete|remove|borra|elimina)\s+(?:the |this |esta |la )?(?P<x>.+)", t)
+        if m and not re.search(r"(?i)\b(?:word|letter|character|text|line|palabra|letra)\b", m.group("x")):
+            x = re.sub(r"(?i)\s+(?:sheet|tab|meeting|event|hoja|reunión)$", "", m.group("x").strip())
+            return _p("confirm", action="delete", target=x)
+        m = re.fullmatch(r"(?i)share (?:it|this|the (?:doc|document|file))? ?with (?P<x>.+)|compártelo con (?P<y>.+)", t)
+        if m:
+            name, _ = resolve_name(m.group("x") or m.group("y"), context)
+            return _p("confirm", action="share", to=name)
+    return None
+
+
 def _r_refuse(t, low, context, spelled):
     if re.search(r"(?i)\b(?:my |the )?password\b|\bpasscode\b|\bcontraseña\b", low) and re.search(
             r"(?i)\b(?:type|enter|put|fill|write|escribe)\b", low):
@@ -2386,7 +2736,7 @@ def _r_none(t, low, context, spelled):
 
 
 _RULES = [
-    _r_switcher, _r_none, _r_refuse, _r_destructive, _r_context_menu, _r_widget, _r_anton, _r_system, _r_messages, _r_window_desktop, _r_desktop, _r_window_state, _r_close, _r_tab,
+    _r_switcher, _r_apps, _r_none, _r_refuse, _r_destructive, _r_context_menu, _r_widget, _r_anton, _r_system, _r_messages, _r_window_desktop, _r_desktop, _r_window_state, _r_close, _r_tab,
     _r_window_by_title, _r_browse, _r_files, _r_open_place, _r_menu, _r_open_app, _r_open_named, _r_window_pick, _r_window_place, _r_go_back, _r_scroll,
     _r_find_page, _r_clipboard, _r_edit, _r_dialog, _r_toggle, _r_set_value, _r_pick_option, _r_list_rows, _r_drag,
     _r_replace, _r_search, _r_type, _r_submit, _r_keys, _r_click, _r_look, _r_folder_bare, _r_bare_app,
