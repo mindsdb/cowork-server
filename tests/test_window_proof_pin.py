@@ -385,6 +385,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/agent-repairs/{repair_id}/decision", ("POST",)): (
         "accept or reject the agent's own repair of an artifact"
     ),
+    ("/api/v1/artifacts/checks/{check_id}", ("POST",)): (
+        "answer the preview check that decides whether the agent's edit is kept, so the previewed page passes itself"
+    ),
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/agent-repairs/release", ("POST",)): END_A_REPAIR_REVIEW,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/agent-repairs/{repair_id}/cancel", ("POST",)): (
         END_A_REPAIR_REVIEW
@@ -619,10 +622,6 @@ CALLER_WITHOUT_THE_PROOF = (
 #: it, or is open by design (tests/test_open_by_design_pin.py).
 WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     # Artifacts.
-    ("/api/v1/artifacts/checks/{check_id}", ("POST",)): (
-        "hands a waiting turn the verdict of its preview check; the check id appears only in that turn's "
-        "stream, which a caller holding the bearer token alone can't read from a preview frame"
-    ),
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/comments-access", ("POST",)): ORG_TENANCY_ONLY,
     ("/api/v1/artifacts/shared-preview", ("POST",)): ORG_TENANCY_ONLY,
     ("/api/v1/artifacts/drafts/{project_ref}/{artifact_id}/link", ("POST",)): SIGNED_IN_ONLY,
@@ -836,8 +835,9 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     216: the person's own work, comment writes, stopping work (voice's pending desktop actions included)
     and a published page's tracking and email gate, now that a page in a desktop preview frame may hold
     the bearer token.
-    217: the realtime WebSocket's ticket route."""
-    assert len(proof_routes) <= 217, (
+    217: the realtime WebSocket's ticket route.
+    218: the preview check answer, which a page in a preview frame could otherwise send to keep its own edit."""
+    assert len(proof_routes) <= 218, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )
