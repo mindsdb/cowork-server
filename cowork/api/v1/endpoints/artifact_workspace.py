@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field, StrictBool, model_validator
 from starlette.background import BackgroundTask
 from anton.core.artifacts.internal_files import NON_CONTENT_NAMES
 
-from cowork.api.v1.artifact_preview import wants_comment_layer, wants_download
+from cowork.api.v1.artifact_preview import comment_layer_version, wants_download
 from cowork.api.v1.content_disposition import attachment_disposition
 from cowork.api.v1.pinned_response import PinnedStreamingResponse
 from cowork.common.paths import (
@@ -167,7 +167,7 @@ def _pdf_asset_response(name: str, *, cors: bool) -> Response:
 
 
 def _pdf_viewer_page(rel_path: str, *, cors: bool) -> HTMLResponse:
-    page = prepare_preview_html(pdf_viewer.viewer_page(rel_path, draft=True), comments=False)
+    page = prepare_preview_html(pdf_viewer.viewer_page(rel_path, draft=True), comment_layer=None)
     return HTMLResponse(page, headers={**_DRAFT_RESPONSE_HEADERS, **_pdf_headers(cors)})
 
 
@@ -299,7 +299,7 @@ def _recorded_source_selector(source, folder: Path, metadata: ArtifactMetadata) 
         return None
 
 
-def _preview_html_from_fd(fd: int, *, comments: bool, pdf_assets: str | None = None) -> HTMLResponse | None:
+def _preview_html_from_fd(fd: int, *, comment_layer: int | None, pdf_assets: str | None = None) -> HTMLResponse | None:
     """Build the preview HTML from the already-authorized file descriptor."""
     payload = bytearray()
     try:
@@ -317,7 +317,7 @@ def _preview_html_from_fd(fd: int, *, comments: bool, pdf_assets: str | None = N
         except OSError:
             pass
     return HTMLResponse(
-        prepare_preview_html(html, comments=comments, pdf_assets=pdf_assets), headers=_DRAFT_RESPONSE_HEADERS
+        prepare_preview_html(html, comment_layer=comment_layer, pdf_assets=pdf_assets), headers=_DRAFT_RESPONSE_HEADERS
     )
 
 
@@ -422,7 +422,7 @@ def _draft_file_response(
     rel_path: str,
     *,
     scope: TenantScope,
-    comments: bool,
+    comment_layer: int | None,
     download: bool = False,
     pdf_assets: str | None = None,
     cors: bool = False,
@@ -487,7 +487,7 @@ def _draft_file_response(
             resources.close()
             return _pdf_viewer_page("/".join(parts), cors=cors)
         if not download and media_type == "text/html":
-            response = _preview_html_from_fd(fd, comments=comments, pdf_assets=pdf_assets)
+            response = _preview_html_from_fd(fd, comment_layer=comment_layer, pdf_assets=pdf_assets)
             if response is not None:
                 resources.close()
                 return response
@@ -2867,7 +2867,7 @@ async def serve_private_draft(
             _draft_file_response,
             rel_path=rel_path,
             scope=scope,
-            comments=wants_comment_layer(request),
+            comment_layer=comment_layer_version(request),
             download=download or wants_download(request),
             pdf_assets=pdf_assets,
             cors=desktop,
