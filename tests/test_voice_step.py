@@ -729,3 +729,12 @@ def test_an_unfinished_instruction_types_nothing_and_the_first_suggestion_is_pic
           "memory": {"last_macro": {"macro": "type_text", "params": {"text": "minura", "field": "To"}}}}
     got = voice_step.pick_rules("the first suggestion", to)
     assert (got.macro, got.params) == ("pick_option", {"option": "Minura Testperson", "menu": "To"})
+
+
+def test_the_words_after_an_unfinished_instruction_go_in_its_field():
+    gmail = {"front_app": "Google Chrome", "front_window": "Inbox - Gmail", "memory": {"pending_field": "body"}}
+    got = voice_step.pick_rules("see you friday at noon", gmail)
+    assert (got.macro, got.params) == ("type_text", {"text": "see you friday at noon", "field": "body"})
+    # A new instruction is read as one.
+    other = voice_step.pick_rules("open the drafts", gmail)
+    assert other is None or other.macro != "type_text"

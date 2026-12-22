@@ -2880,6 +2880,15 @@ def _r_refuse(t, low, context, spelled):
     return None
 
 
+def _r_pending_field(t, low, context, spelled):
+    """The words after an instruction that stopped before them ("in the body write", then "see you at noon"): typed in
+    that field (the client's memory.pending_field, on that one turn)."""
+    field = str(_memory(context).get("pending_field") or "").strip()
+    if not field or _verb_start(t) or _QUESTION.match(t) or _r_none(t, low, context, spelled):
+        return None
+    return _p("type_text", text=_strip_quotes(t), field=field)
+
+
 def _r_suggestion(t, low, context, spelled):
     """"The first suggestion" after typing in a field: the shown name that holds what was typed, picked in that field
     (its suggestions list); without one shown, the rules after this read it."""
@@ -2966,7 +2975,7 @@ def _r_none(t, low, context, spelled):
 
 
 _RULES = [
-    _r_switcher, _r_web_address, _r_google_site, _r_event, _r_apps, _r_suggestion, _r_none, _r_refuse, _r_chat_place, _r_destructive, _r_context_menu, _r_widget, _r_anton, _r_system, _r_messages, _r_window_desktop, _r_desktop, _r_window_state, _r_close, _r_tab,
+    _r_switcher, _r_pending_field, _r_web_address, _r_google_site, _r_event, _r_apps, _r_suggestion, _r_none, _r_refuse, _r_chat_place, _r_destructive, _r_context_menu, _r_widget, _r_anton, _r_system, _r_messages, _r_window_desktop, _r_desktop, _r_window_state, _r_close, _r_tab,
     _r_window_by_title, _r_browse, _r_files, _r_open_place, _r_menu, _r_open_app, _r_open_named, _r_window_pick, _r_window_place, _r_go_back, _r_scroll,
     _r_find_page, _r_clipboard, _r_edit, _r_dialog, _r_toggle, _r_set_value, _r_pick_option, _r_list_rows, _r_drag,
     _r_replace, _r_search, _r_type, _r_submit, _r_keys, _r_click, _r_look, _r_folder_bare, _r_bare_app,
