@@ -58,6 +58,7 @@ from cowork.db.units import (
 )
 from cowork.common.loop_watchdog import LoopWatchdog
 from cowork.draft_host.listener import start_draft_listener, stop_draft_listener
+from cowork.preview_host.listener import start_preview_listener, stop_preview_listener
 from cowork.handlers.turn_errors import SERVER_BUSY_CODE, server_busy_message
 from cowork.harnesses.anton_harness.settings import AntonHarnessSettings, check_write_approval_startup
 from cowork.harnesses.memory.policy import memory_start_warning
@@ -831,6 +832,7 @@ async def lifespan(app: FastAPI):
         # not delay readiness while the configured endpoint is unavailable.
         app.state.router_startup_probe = asyncio.create_task(run_router_startup_probe())
     draft_listener = None
+    preview_listener = None
     # Only where turns run remotely: desktop and in-process deployments keep
     # Uvicorn's own SIGTERM handling and end their turns in the teardown below.
     remote_turns = TurnQueueSettings().is_remote
@@ -843,6 +845,7 @@ async def lifespan(app: FastAPI):
         # Shared doc pages follow their edits; only on an org deployment with Redis.
         app.state.doc_publish_worker = start_doc_publish_worker()
         draft_listener = await start_draft_listener()
+        preview_listener = await start_preview_listener()
         clock.finished()
         # Last, once nothing left in startup blocks the loop on purpose.
         watchdog = LoopWatchdog(loop_limiters())
@@ -860,6 +863,7 @@ async def lifespan(app: FastAPI):
         # Early, so no draft request is still reading files or the database
         # while the steps below close them.
         await stop_draft_listener(draft_listener)
+        await stop_preview_listener(preview_listener)
         from cowork.channels.webhooks import drain_background_tasks
         from cowork.services.push.dispatch import drain_background_tasks as drain_push_notifications
         from cowork.common.chat_session import drain_scratchpad_closes

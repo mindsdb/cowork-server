@@ -16,7 +16,7 @@ from urllib.parse import quote
 from uuid import UUID
 
 import anyio
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field, StrictBool, model_validator
 from starlette.background import BackgroundTask
 from anton.core.artifacts.internal_files import NON_CONTENT_NAMES
 
-from cowork.api.v1.artifact_preview import wants_comment_layer, wants_download
+from cowork.api.v1.artifact_preview import comment_layer_version, wants_download
 from cowork.api.v1.content_disposition import attachment_disposition
 from cowork.api.v1.pinned_response import PinnedStreamingResponse
 from cowork.common.paths import (
@@ -42,6 +42,7 @@ from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, requi
 from cowork.common.settings.app_settings import default_draft_env_label, get_app_settings
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.units import FilesystemBusy, run_db, run_efs, run_on_unit_threads
+from cowork.preview_host.listener import current_preview_listener, preview_url
 from cowork.draft_host.token import DRAFT_TTL_SECONDS, issue_draft_token
 from cowork.principal import Principal, caller_bearer, get_principal
 from cowork.services.product_permissions import has_product_permission, require_product_permission
@@ -113,6 +114,7 @@ from cowork.services.artifact_revisions import (
     restore_revision,
     revision_content,
     revision_file,
+    revision_page_path,
     revision_with_content,
     save_source,
 )
@@ -166,7 +168,7 @@ def _pdf_asset_response(name: str, *, cors: bool) -> Response:
 
 
 def _pdf_viewer_page(rel_path: str, *, cors: bool) -> HTMLResponse:
-    page = prepare_preview_html(pdf_viewer.viewer_page(rel_path, draft=True), comments=False)
+    page = prepare_preview_html(pdf_viewer.viewer_page(rel_path, draft=True), comment_layer=None)
     return HTMLResponse(page, headers={**_DRAFT_RESPONSE_HEADERS, **_pdf_headers(cors)})
 
 
@@ -298,7 +300,7 @@ def _recorded_source_selector(source, folder: Path, metadata: ArtifactMetadata) 
         return None
 
 
-def _preview_html_from_fd(fd: int, *, comments: bool, pdf_assets: str | None = None) -> HTMLResponse | None:
+def _preview_html_from_fd(fd: int, *, comment_layer: int | None, pdf_assets: str | None = None) -> HTMLResponse | None:
     """Build the preview HTML from the already-authorized file descriptor."""
     payload = bytearray()
     try:
@@ -316,7 +318,7 @@ def _preview_html_from_fd(fd: int, *, comments: bool, pdf_assets: str | None = N
         except OSError:
             pass
     return HTMLResponse(
-        prepare_preview_html(html, comments=comments, pdf_assets=pdf_assets), headers=_DRAFT_RESPONSE_HEADERS
+        prepare_preview_html(html, comment_layer=comment_layer, pdf_assets=pdf_assets), headers=_DRAFT_RESPONSE_HEADERS
     )
 
 
@@ -421,11 +423,12 @@ def _draft_file_response(
     rel_path: str,
     *,
     scope: TenantScope,
-    comments: bool,
+    comment_layer: int | None,
     download: bool = False,
     pdf_assets: str | None = None,
     cors: bool = False,
     dest: str = "",
+    refuse_service_files: bool = False,
 ):
     """Check ``rel_path`` against the artifact the lookup found
     (``_draft_file_parts``), then open the draft file there and answer with it.
@@ -450,6 +453,12 @@ def _draft_file_response(
     if name is not None:
         return _pdf_asset_response(name, cors=cors)
     parts = _draft_file_parts(rel_path, artifact.metadata)
+    # The preview listener answers with ACAO *, so a page could read whatever
+    # this serves; artifacts not served as a bundle skip draft_path_refused below.
+    if refuse_service_files and artifact_bundle.served_path_refused(
+        rel_path, (artifact.metadata.primary or "index.html").strip().replace("\\", "/")
+    ):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact file not found")
     bundled = artifact_bundle.serves_as_bundle(artifact.metadata)
     # The path exactly as the framework decoded it (once), before any split:
     # a backslash, an empty or dot segment is refused here, not normalized.
@@ -479,7 +488,7 @@ def _draft_file_response(
             resources.close()
             return _pdf_viewer_page("/".join(parts), cors=cors)
         if not download and media_type == "text/html":
-            response = _preview_html_from_fd(fd, comments=comments, pdf_assets=pdf_assets)
+            response = _preview_html_from_fd(fd, comment_layer=comment_layer, pdf_assets=pdf_assets)
             if response is not None:
                 resources.close()
                 return response
@@ -2328,6 +2337,13 @@ async def artifact_revision_file(
     ever data for the app (which inlines them into a sandboxed preview),
     never a page that runs here.
     """
+    return await revision_file_response(scope, project_ref, artifact_id, revision_id, rel_path)
+
+
+async def revision_file_response(
+    scope: TenantScope, project_ref: str, artifact_id: str, revision_id: str, rel_path: str
+) -> Response:
+    """The body of ``artifact_revision_file``, shared with the preview listener."""
     source, folder, metadata, _capabilities = await _owner_workspace(
         scope, project_ref, artifact_id
     )
@@ -2693,15 +2709,25 @@ def _draft_link_file_parts(folder: Path, metadata: ArtifactMetadata) -> tuple[st
     return _draft_file_parts(_primary_rel_path(folder, primary), metadata)
 
 
-@router.post("/drafts/{project_ref}/{artifact_id}/link")
+class _DraftLinkBody(BaseModel):
+    revision: str | None = Field(default=None, min_length=1, max_length=80)
+
+
+@router.post("/drafts/{project_ref}/{artifact_id}/link", dependencies=[Depends(require(WindowProof))])
 async def create_draft_link(
     project_ref: str,
     artifact_id: ArtifactIdDep,
     # Spell out the dependency so SAST does not treat the server-derived
     # scope (and the artifact roots it discovers) as an HTTP parameter.
     scope: TenantScope = Depends(get_tenant_scope),
+    # Annotated, so a direct call (the tests') gets None, not a FieldInfo.
+    body: Annotated[_DraftLinkBody | None, Body()] = None,
 ):
     """A 30-minute signed link to this draft on the draft host.
+
+    On a desktop launch the link points at the preview listener instead
+    (cowork/preview_host): no expiry, and with ``revision`` at that
+    revision's files.
 
     The same access check as ``serve_private_draft``: the owner, or a same-org
     reviewer the owner granted. The link carries the caller's identity and
@@ -2709,6 +2735,8 @@ async def create_draft_link(
     app asks for a new link on every open, reload and "open in a browser tab",
     so nothing caches or reuses one.
     """
+    if current_preview_listener() is not None:
+        return await _desktop_draft_link(project_ref, artifact_id, scope, body.revision if body else None)
     settings = get_app_settings()
     if not settings.draft_links_enabled():
         raise HTTPException(
@@ -2745,6 +2773,36 @@ async def create_draft_link(
         {"url": url, "expiresAt": now + DRAFT_TTL_SECONDS},
         headers={"Cache-Control": "no-store"},
     )
+
+
+async def _desktop_draft_link(project_ref: str, artifact_id: str, scope: TenantScope, revision: str | None):
+    project_selector, artifact_selector = _draft_selectors(project_ref, artifact_id)
+    if revision:
+        # Owner only, as the revision routes are. The page path comes from the
+        # revision's manifest: today's primary may be gone or renamed.
+        source, folder, _metadata, _caps = await _owner_workspace(scope, project_ref, artifact_id)
+        try:
+            path = await run_efs(
+                partial(artifact_bundle.run_trusted, source, folder, revision_page_path, folder, revision),
+                scope=scope,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_not_found_detail(exc)) from exc
+        except RevisionValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        ref = {"proj": project_selector, "art": artifact_selector, "rev": revision}
+        url = preview_url("revision", ref, tuple(path.split("/")))
+    else:
+        _artifact, parts = await review_artifact_and_read(
+            scope,
+            project_selector,
+            artifact_selector,
+            read=lambda found: _draft_link_file_parts(found.folder, found.metadata),
+        )
+        url = preview_url("draft", {"proj": project_selector, "art": artifact_selector}, parts)
+    if url is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Draft links are not available")
+    return JSONResponse({"url": url}, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/drafts/{project_ref}/{artifact_id}/{rel_path:path}")
@@ -2810,7 +2868,7 @@ async def serve_private_draft(
             _draft_file_response,
             rel_path=rel_path,
             scope=scope,
-            comments=wants_comment_layer(request),
+            comment_layer=comment_layer_version(request),
             download=download or wants_download(request),
             pdf_assets=pdf_assets,
             cors=desktop,
