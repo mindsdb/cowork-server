@@ -5,6 +5,7 @@ from typing import get_args
 from anton.core.tools.skill_format import validate_name
 from pydantic import AliasChoices, BaseModel, Field, field_validator
 
+from cowork.factory.stage_steps import parse_declaration
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.schemas.base import CamelRequest, CamelResponse
 from cowork.schemas.shared_resources import ResourceAttribution, SkillCapabilities
@@ -45,7 +46,8 @@ class AdaptationState(StrEnum):
     SOURCE_CHANGED = "source_changed"
 
 
-FACTORY_METADATA_FIELDS = {"factory_agents": "cowork.agents", "factory_requires": "cowork.requires"}
+FACTORY_METADATA_FIELDS = {"factory_agents": "cowork.agents", "factory_requires": "cowork.requires",
+                           "factory_steps": "cowork.steps"}
 _FACTORY_ROLES = {role.replace("_", "-") for role in get_args(FlowAgent)}
 
 
@@ -54,11 +56,19 @@ class StoredFactorySkillFields(BaseModel):
 
     factory_agents: str | None = Field(default=None, exclude_if=lambda value: value is None)
     factory_requires: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    factory_steps: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class FactorySkillFields(StoredFactorySkillFields, CamelRequest):
     """An omitted field keeps the stored value, null restores inheritance, and an empty
     string clears the declaration. Validate edits, leaving earlier stored text readable."""
+
+    @field_validator("factory_steps")
+    @classmethod
+    def _stage_steps(cls, value: str | None) -> str | None:
+        if value is not None:
+            parse_declaration(value)
+        return value
 
     @field_validator("factory_agents")
     @classmethod

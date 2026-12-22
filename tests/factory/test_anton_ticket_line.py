@@ -103,6 +103,24 @@ async def test_sign_off_resumes_the_original_anton_plan_and_a_restart_recognizes
         assert len(sent) == 1
 
 
+async def test_skill_stop_continues_the_same_anton_chat_once(
+    api, app_store, body, starts, factory_home, session_id, sent,
+):
+    from cowork.factory.send_record_contracts import SKILL_STEP_LINE
+    from tests.factory.test_skill_stops import open_design
+
+    async with api as client:
+        start = await _opening(client, body, starts)
+        await _prepare(client=client, receipt=start, session_id=session_id)
+        launched = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(start, session_id))
+        assert launched.status_code == 200
+        card = open_design(factory_home.db_uri, session_id)
+        assert (await _answer(client, card, "continue_step")).status_code == 200
+        await send_anton_ticket_lines(db_uri=factory_home.db_uri, owner=OWNER)
+    assert [line.input for line in sent] == [f"{SKILL_STEP_LINE} (record {card.opened_seq})"]
+    assert sent[0].conversation == session_id
+
+
 async def test_the_ticket_turn_runs_on_the_plans_own_model_and_effort(
     api, app_store, body, starts, factory_home, session_id, sent,
 ):

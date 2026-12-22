@@ -267,6 +267,23 @@ def _go_used_at(*, db_uri: str, ask_id: str):
         return db.get(AskRow, ask_id).go_used_at
 
 
+async def test_skill_stop_starts_the_same_engine_review_once(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources,
+):
+    from cowork.factory.send_record_contracts import SKILL_STEP_LINE
+    from tests.factory.test_skill_stops import open_design
+
+    service, engine = local_engine
+    _parser_repository(tmp_path, add_work_item_project_resources)
+    async with api as client:
+        session_id = await _writer(client, factory_home, service, body, role="review")
+        card = open_design(factory_home.db_uri, session_id)
+        assert (await _answer(client, card, "continue_step")).status_code == 200
+        await asyncio.to_thread(_turns_with, service, engine, session_id, SKILL_STEP_LINE, 1)
+    await asyncio.to_thread(send_due_sign_off_lines, db_uri=factory_home.db_uri)
+    assert engine.prompts.count(SKILL_STEP_LINE) == 1
+
+
 async def test_a_codex_engine_reviews_sign_off_starts_its_next_turn_with_the_line(
     api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources,
 ):

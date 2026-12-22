@@ -158,6 +158,8 @@ def test_a_permission_ask_names_its_agent_and_command(store):
     ("question", {"questions": [AskQuestion(text="Which suite?")]}, ("ask.question", {"agent": "build"})),
     ("plan_review", {"plan": "Retry three times"}, ("ask.plan_review", {"agent": "build"})),
     ("sign_off", {}, ("ask.sign_off", {"agent": "build"})),
+    ("skill_stop", {"skill_step_id": "verify_design", "source": "sidecar", "answerable_in": ["inbox"]},
+     ("ask.skill_stop", {"agent": "build"})),
     ("reaches_people", {"summary": "request reviews from Sam Lee and Priya Shah"},
      ("ask.reaches_people", {"agent": "build", "target": "request reviews from Sam Lee and Priya Shah"})),
     ("reaches_people", {"summary": ask_summary(draft=DRAFT_PR), "grant": DRAFT_PR_GRANT, "draft_pr": DRAFT_PR},

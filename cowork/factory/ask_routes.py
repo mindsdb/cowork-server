@@ -29,7 +29,7 @@ from cowork.factory.engine_plan_go import reconcile_writer_now
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.handoff_answers import (
-    HANDOFF_DECISIONS, CoordinatorProposalLink, FactoryPlanAnswer, HandoffAnswer, HandoffStart, answer_gate,
+    HANDOFF_DECISIONS, CoordinatorProposalLink, FactoryPlanAnswer, HandoffAnswer, HandoffStart, SkillStopAnswer, answer_gate,
 )
 from cowork.factory.launch_routes import factory_route
 from cowork.factory.memory_change_asks import MemoryChangeAnswer, MemoryChangeDiff, read_diff
@@ -138,7 +138,7 @@ def _answer_schema() -> dict:
         PermissionAnswer.model_json_schema(), question, ReachesPeopleAnswer.model_json_schema(),
         LinearTicketAnswer.model_json_schema(),
         PlanAnswer.model_json_schema(), HandoffAnswer.model_json_schema(),
-        FactoryPlanAnswer.model_json_schema(), first, FactoryProposalNotNow.model_json_schema(), handoff_start,
+        FactoryPlanAnswer.model_json_schema(), SkillStopAnswer.model_json_schema(), first, FactoryProposalNotNow.model_json_schema(), handoff_start,
         rules, retry, MemoryChangeAnswer.model_json_schema(), changes, KeptDismiss.model_json_schema(),
     ]}
 
@@ -229,7 +229,7 @@ async def answer_ask(
             continue_line = await asyncio.to_thread(continues, db_uri=db_uri, ask_id=ask.ask_id)
             if continue_line and ask.harness == "codex_engine":
                 background.add_task(send_engine_sign_off_line_now, db_uri=db_uri, ask_id=ask.ask_id)
-            if ask.harness == "anton" and ask.handoff and ask.handoff.linear_ticket_due:
+            if ask.harness == "anton" and (ask.kind == "skill_stop" or ask.handoff and ask.handoff.linear_ticket_due):
                 background.add_task(send_anton_ticket_lines, db_uri=db_uri, owner=owner, ask_id=ask.ask_id,
                                     agent_warmup=request_agent_warmup(request=request))
         else:
