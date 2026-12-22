@@ -681,7 +681,7 @@ async def voice_step_pick(
         raise HTTPException(status_code=403, detail={"code": "computer_unavailable", "message": "Computer control is off."})
     ruled = voice_step.pick_rules(body.say, body.context)
     access = None
-    if ruled is None or ruled.confidence < voice_step.ASK_MODEL_BELOW:
+    if voice_step.model_gate(body.say, ruled, body.context):  # the same gate pick() applies
         access = await tool_router.access_for(scope, bearer=mindshub_credential(request), org_bearer=caller_bearer(request))
     done = await voice_step.pick(body.say, body.context, access=access)
     response.headers["X-Voice-Step-Ms"] = str(done.ms)

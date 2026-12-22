@@ -240,6 +240,8 @@ async def test_the_step_route_picks_one_macro_on_the_desktop_with_v2_on(step_env
     assert step_env.asked == 0  # a sure rule never resolves the model
     got = await _step({"say": "Menorah", "context": SLACK})
     assert got.json()["macro"] == "ask" and step_env.asked == 1
+    got = await _step({"say": "no, the other one", "context": {"front_app": "Finder"}})
+    assert got.json()["macro"] == "correct" and step_env.asked == 2  # a sure rule the gate doubts resolves it too
     step_env.enabled = False
     assert (await _step({"say": "open Slack"})).status_code == 404
     step_env.enabled, step_env.desktop = True, False
