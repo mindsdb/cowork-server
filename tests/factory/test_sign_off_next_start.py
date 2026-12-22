@@ -97,6 +97,44 @@ async def test_a_plan_sign_off_previews_builds_ports_and_builds_ask_takes_the_sa
     assert taken.json()["ports"] == ports
 
 
+async def test_an_open_sign_off_carries_the_setting_and_folder_of_the_agent_it_opens_and_an_answered_one_none(
+    api, body, factory_home, tmp_path, add_work_item_project_resources,
+):
+    """The picks menu reads the next agent's Claude settings in the folder that agent starts in, as the ask the
+    Sign off opens reads them."""
+    db_uri = factory_home.db_uri
+    repo = make_repository(tmp_path, "app")
+    add_work_item_project_resources(RepositoryResource(
+        id="app", name="app", local_path=str(repo), source_url="https://github.com/example/app", default_branch="staging",
+    ))
+    async with api as client:
+        item_id, plan = await _start_item(client, body, "feature")
+        sign_off = _plan_sign_off(db_uri, item_id, plan)
+        shown, = [ask for ask in read_factory_state(db_uri=db_uri).open_asks if ask.ask_id == sign_off.ask_id]
+        assert shown.agent_folder is not None and shown.permission is not None
+        signed = await _answer(client, sign_off, "sign_off")
+        assert signed.status_code == 200, signed.text
+    build, = _next_gates(db_uri, item_id)
+    cards = {ask.ask_id: ask for ask in read_factory_state(db_uri=db_uri).open_asks}
+    assert sign_off.ask_id not in cards
+    assert (cards[build.ask_id].agent_folder, cards[build.ask_id].permission) == (shown.agent_folder, shown.permission)
+
+
+async def test_a_sign_off_that_opens_no_next_agent_carries_no_setting_or_folder(api, body, factory_home):
+    db_uri = factory_home.db_uri
+    async with api as client:
+        item_id, plan = await _start_item(client, body, "feature")
+        sign_off = _plan_sign_off(db_uri, item_id, plan)
+    with write_transaction(db_uri=db_uri) as db:
+        row = db.get(AskRow, sign_off.ask_id)
+        handoff = Handoff.model_validate(row.handoff)
+        row.handoff = handoff.model_copy(update={"then": handoff.then.model_copy(update={
+            "next_agent": None, "next_pick": None, "next_start_line_heads": None, "goes_on": "draft_pr",
+        })}).model_dump(mode="json")
+    shown, = [ask for ask in read_factory_state(db_uri=db_uri).open_asks if ask.ask_id == sign_off.ask_id]
+    assert (shown.agent_folder, shown.permission) == (None, None)
+
+
 async def test_a_send_backs_new_attempt_keeps_the_time_of_the_send_back_through_a_reopen(api, body, factory_home):
     db_uri = factory_home.db_uri
     async with api as client:
