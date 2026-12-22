@@ -78,14 +78,14 @@ _LEAD = re.compile(
     r"oye|o sea|bueno|pues|a ver|vale|venga|mira|y)[,.]?\s+)*"
     r"(?:(?:can|could|would|will) you(?: please)?\s+|please\s+|i (?:want|need|'d like) you to\s+|let'?s\s+|"
     r"go ahead and\s+|just\s+|try to\s+|now\s+|(?:puedes|podrías|me puedes)\s+|por favor\s+)*")
-_TAIL = re.compile(r"(?i)[\s,]*(?:please|for me|now|thanks|thank you|right now|real quick)?[\s.!?]*$")
+_TAIL = re.compile(r"(?i),? (?:please|for me|now|thanks|thank you|right now|real quick)$")
 
 
 def _norm(say: str) -> str:
     s = " ".join(str(say or "")[:MAX_SAY].replace("\u2019", "'").split())
     s = _LEAD.sub("", s)
-    s = _TAIL.sub("", s)
-    return s.strip(" ,.;:")
+    s = _TAIL.sub("", s.rstrip(" .!?,"))  # the text is one-spaced: the patterns use single spaces
+    return s.strip(" ,.;:!?")
 
 
 # Letters said one by one: "M I N U R A", "M-I-N-U-R-A", "em eye en you ar ay".
@@ -110,13 +110,13 @@ def spelled_word(say: str) -> str | None:
     """Letters said one by one, joined (\"M I N U R A\" -> \"MINURA\"); None without a run of three or more.
     "underscore" and "dash" join as _ and -, and whole words between spelled runs stay ("a c m e h u b underscore
     daily underscore stats" -> "acmehub_daily_stats")."""
-    text = _AS_IN.sub(r"\1", str(say or "")[:MAX_SAY])
+    text = _AS_IN.sub(r"\1", " ".join(str(say or "")[:MAX_SAY].split()))
     if re.search(r"(?i)\b(?:underscore|dash|hyphen|guion|guión)\b", text):
-        m = re.search(r"(?i)((?:\b[a-z]\b[\s,]*){2,}[a-z]?)((?:\s*\b(?:underscore|dash|hyphen|guion|guión)\b\s*[a-z]+)+)", text)
+        m = re.search(r"(?i)\b((?:[a-z],? ){2,}[a-z]?)((?: ?\b(?:underscore|dash|hyphen|guion|guión) [a-z]+)+)", text)
         if m:
-            head = re.sub(r"[\s,]", "", m.group(1))
-            tail = re.sub(r"(?i)\s*\b(?:underscore)\b\s*", "_", m.group(2))
-            tail = re.sub(r"(?i)\s*\b(?:dash|hyphen|guion|guión)\b\s*", "-", tail)
+            head = re.sub(r"[ ,]", "", m.group(1))
+            tail = re.sub(r"(?i) ?\bunderscore ", "_", m.group(2))
+            tail = re.sub(r"(?i) ?\b(?:dash|hyphen|guion|guión) ", "-", tail)
             return (head + tail).replace(" ", "").lower()
     best = None
     for m in _SPELL_RUN.finditer(text):
@@ -192,8 +192,8 @@ def app_in(text: str, context: dict) -> str:
 
 def _is_app(text: str, context: dict) -> str:
     """The app *text* names: its name, or the first word of one the computer has ("notepad" -> "Notepad Lab")."""
-    t = re.sub(r"(?i)^(?:the|my|el|la|mi)\s+|\s+(?:app|application|aplicación|window|ventana|again)$", "",
-               text.strip(" .")).strip()
+    t = re.sub(r"(?i)^(?:the|my|el|la|mi) | (?:app|application|aplicación|window|ventana|again)$", "",
+               " ".join(text.split()).strip(" .")).strip()
     if not t:
         return ""
     listed = [str(a) for a in (context.get("apps") or []) if isinstance(a, str)]
@@ -223,9 +223,9 @@ def _discussed_app(context: dict) -> str:
 
 # A scope prefix: "in Slack, …", "on the left screen …", "in that window …" (sets the place, never a task alone).
 _SCOPE = re.compile(
-    r"(?i)^(?:(?:in|on|inside|within|over (?:in|on)|en)\s+(?:the\s+)?(?P<app>[\w .&'-]{2,40}?)(?:\s+(?:app|window))?"
-    r"|(?:on|in)\s+(?:the\s+)?(?P<display>left|right|other|second|main|first)\s+(?:screen|monitor|display)"
-    r"|(?:in|on)\s+(?P<that>that|this|the other)\s+window)\s*(?:[,:]\s*|\s+(?=\w)|$)")
+    r"(?i)^(?:(?:in|on|inside|within|over (?:in|on)|en) (?:the )?(?P<app>[\w.&'-]{1,30}(?: [\w.&'-]{1,30}){0,3}?)(?: (?:app|window))?"
+    r"|(?:on|in) (?:the )?(?P<display>left|right|other|second|main|first) (?:screen|monitor|display)"
+    r"|(?:in|on) (?P<that>that|this|the other) window)(?:[,:] ?| (?=\w)|$)")
 
 
 def split_scope(text: str, context: dict) -> tuple[dict, str]:
@@ -520,8 +520,8 @@ def _text_field(name: str) -> bool:
                           r"title|address|query)\b", name))
 
 
-_LEAD_APP = re.compile(r"(?i)^(?:(?:go|switch|jump) (?:to|over to)|open|bring up|ve a|abre|en|in)?\s*(?P<app>[\w .&'-]{2,30}?)\s*"
-                       r"(?:,|\band\b|\by\b|\bthen\b)\s+(?P<rest>.*)$")
+_LEAD_APP = re.compile(r"(?i)^(?:(?:go|switch|jump) (?:to|over to) |open |bring up |ve a |abre |en |in )?"
+                       r"(?P<app>[\w.&'-]{1,30}(?: [\w.&'-]{1,30}){0,3}?)(?:,| and| y| then) (?P<rest>.*)$")
 
 
 def lead_app(text: str, context: dict) -> tuple[dict, str]:
@@ -532,18 +532,22 @@ def lead_app(text: str, context: dict) -> tuple[dict, str]:
     return {"app": app}, m.group("rest")
 
 
-_TRAIL = re.compile(r"(?i)\s*(?:,|\band\b|\by\b|\bthen\b)\s+(?:open|abre|go(?: to)?|ve(?: a)?|search|busca|type|escribe|click|"
-                    r"and|then|the|el|la|um+|uh+)?\s*$")
+_TRAIL = re.compile(r"(?i)(?:,| and| y| then)(?: (?:open|abre|go to|go|ve a|ve|search|busca|type|escribe|click|"
+                    r"and|then|the|el|la|um+|uh+))?$")
 
 
 def _without_trailing_fragment(text: str) -> str:
     """"ve a Slack y abre" -> "ve a Slack": a verb with nothing after it isn't part of the instruction yet."""
-    return _TRAIL.sub("", text).strip() if _TRAIL.search(text) and len(_TRAIL.sub("", text).split()) >= 1 else text
+    text = " ".join(text.split())
+    cut = _TRAIL.sub("", text).strip()
+    return cut if cut and cut != text else text
 
 
 # Meta: stop, go on, yes/no, corrections, repeat, undo, recheck.
-_STOP = re.compile(r"(?i)^(?:(?:stop|wait|hold on|hold it|pause|cancel that|never ?mind|freeze|halt|para|espera|detente|alto|"
-                   r"no no|whoa)[,.!]?\s*)+(?:\s*(?:it|that|there|now|a (?:sec|second|moment|minute)|please|right there|ya))*$")
+_STOP_WORD = (r"(?:stop|wait|hold on|hold it|pause|cancel that|never ?mind|freeze|halt|para|espera|detente|alto|no no|"
+              r"whoa)")
+_STOP = re.compile(rf"(?i)^{_STOP_WORD}(?:[,.!]? {_STOP_WORD}){{0,5}}(?:[,.!]? (?:it|that|there|now|a (?:sec|second|moment|"
+                   r"minute)|please|right there|ya)){0,3}[,.!]?$")
 _GO_ON = re.compile(r"(?i)^(?:go on|continue|carry on|resume|keep going|go ahead|proceed|sigue|continúa|continua)$")
 _YES = re.compile(r"(?i)^(?:ok(?:ay)?|yes|yeah|yep|yup|sure|please do|do it|go for it|that one|correct|right|exactly|"
                   r"sounds good|perfect|great|fine|alright|all right|yes please|sí|si|vale|claro|dale|correcto|de acuerdo)"
@@ -565,8 +569,8 @@ _AGAIN = re.compile(r"(?i)^(?:again|do (?:it|that) again|try (?:it |that )?again
                     r"(?:a (?:little |tiny )?bit |a little )?less|not so much|too (?:much|far)|otra vez|más|un poco más|"
                     r"menos|de nuevo)$")
 _UNDO = re.compile(r"(?i)^(?:undo(?: that| it| this)?|take (?:that|it) back|revert(?: that| it)?|deshacer|deshaz)$")
-_VALUE_FIX = re.compile(r"(?i)^(?:no[,.!]?\s+|nope[,.!]?\s+|not \S+[,.]?\s+)?(?:it's|it is|its|i said|i meant|i mean|that's|"
-                        r"the name is|it should be|should be|es|dije|se escribe)\s+(?P<v>.+)$")
+_VALUE_FIX = re.compile(r"(?i)^(?:no[,.!]? |nope[,.!]? |not [^ ,.]+[,.]? )?(?:it's|it is|its|i said|i meant|i mean|that's|"
+                        r"the name is|it should be|should be|es|dije|se escribe) (?P<v>.+)$")
 _VALUE_KEYS = ("text", "name", "label", "query", "title", "option", "url", "change", "what", "app")
 
 
@@ -616,7 +620,7 @@ def offered(offer: dict | None, context: dict) -> dict | None:
     sub = {**context, "memory": {k: v for k, v in _memory(context).items() if k not in ("offer", "question")}}
     m = _OFFER_ACT.search(said)
     if m:
-        act = re.sub(r"(?i)\s+(?:instead|for you|now|then)$", "", m.group("act").strip())
+        act = re.sub(r"(?i) (?:instead|for you|now|then)$", "", " ".join(m.group("act").split()))
         got = pick_rules(act, sub)
         if got is not None and got.macro not in ("ask", "none", "yes", "no"):
             return {"macro": got.macro, "params": got.params}
@@ -699,8 +703,8 @@ def _meta(raw: str, t: str, low: str, spelled: str | None, context: dict, mem: d
     if re.fullmatch(r"(?i)(?:it'?s |es )?[a-z] (?:as in|like|de|como) \w+[,.]?", bare):
         return _p("none", LIKELY)  # one letter of a spelling: more is coming
     fix = _VALUE_FIX.match(t)
-    no_then = re.match(r"(?i)^(?:no|nope|not quite|wrong)[,.!]?\s+(?:not (?:that|this)(?: one)?[,.]?\s+)?(?:i (?:said|meant)\s+)?"
-                       r"(?:the\s+)?(?P<v>.+)$", t)
+    no_then = re.match(r"(?i)^(?:no|nope|not quite|wrong)[,.!]? (?:not (?:that|this)(?: one)?[,.]? )?(?:i (?:said|meant) )?"
+                       r"(?:the )?(?P<v>.+)$", t)
     value = ""
     if spelled and (fix or no_then or all_spelled(raw)):
         value = spelled
@@ -1259,7 +1263,7 @@ def _r_open_place(t, low, context, spelled):
     g = re.match(rf"(?i)^{_PLACE_VERBS}\s+(?:my |the |our |el |la )?(?:group (?:chat|dm|conversation|message)|grupo|chat de grupo)"
                  r"\s+(?:with|con)\s+(?P<who>.+)$", t)
     if g:
-        people = [w for w in re.split(r"(?i)\s*(?:,|\band\b|\by\b)\s*", g.group("who")) if w.strip()]
+        people = [w.strip() for w in re.split(r"(?i),|\band\b|\by\b", g.group("who")) if w.strip()]
         firsts = [resolve_name(w, context, None, kind="dm")[0] for w in people]
         groups = [n for n in _name_pool(context, "dm") if _is_group(n) and all(
             any(_compact(f.split()[0]) == _compact(part.split()[0]) for part in n.split(",")) for f in firsts if f)]
@@ -1274,7 +1278,7 @@ def _r_open_place(t, low, context, spelled):
             re.match(r"(?i)^(?:dm|message)\s+(?P<who>.+)$", t)
     if m:
         who = re.sub(r"(?i)\s+(?:on|in) (?:slack|teams|discord)$", "", m.group("who")).strip(" .")
-        who = re.sub(r"(?i)[,.]?\s*(?:it's|it is|es|se escribe)?\s*$", "", _without_spelling(who)).strip(" ,.") or who
+        who = re.sub(r"(?i)[,.]? (?:it's|it is|es|se escribe)$", "", " ".join(_without_spelling(who).split())).strip(" ,.") or who
         name, cands = resolve_name(who, context, spelled, kind="dm")
         out = Pick("open_place", {"name": name, "kind": "dm"}, place=_named_app_place(t, context),
                    alternatives=[{"macro": "open_place", "params": {"name": c, "kind": "dm"}} for c in cands])
@@ -2143,10 +2147,10 @@ def _r_refuse(t, low, context, spelled):
 
 
 def _r_context_menu(t, low, context, spelled):
-    m = re.match(r"(?i)^right[- ]?click\s+(?:on\s+)?(?:the\s+)?(?P<x>.+?)\s*(?:,|and)\s*(?:then\s+)?(?:choose|pick|select|click|"
-                 r"hit|press|go to)\s+(?P<item>.+)$", t) or \
-        re.match(r"(?i)^right[- ]?click\s+(?:on\s+)?(?:the\s+)?(?P<x>.+?)\s*(?:,|and)\s*(?:then\s+)?(?P<item>(?!choose|pick|select)\w+)"
-                 r"\s+(?:it|that|this)$", t)
+    m = re.match(r"(?i)^right[- ]?click (?:on )?(?:the )?(?P<x>[^,]+?)(?:,| and) (?:then )?(?:choose|pick|select|click|"
+                 r"hit|press|go to) (?P<item>.+)$", t) or \
+        re.match(r"(?i)^right[- ]?click (?:on )?(?:the )?(?P<x>[^,]+?)(?:,| and) (?:then )?(?P<item>(?!choose|pick|select)\w+)"
+                 r" (?:it|that|this)$", t)
     if m:
         x = _strip_quotes(m.group("x"))
         x = next((n for n in (context.get("screen_names") or [])[:300] if isinstance(n, str) and _compact(n) == _compact(x)), x)

@@ -287,3 +287,13 @@ def test_a_control_in_a_shown_widget_is_widget_set():
     ctx = {"front_app": "Slack", "widgets": ["Daily signups"], "widgets_shown": ["Daily signups"]}
     got = voice_step.pick_rules("move the slider, the one that says point at x, to 3", ctx)
     assert (got.macro, got.params) == ("widget_set", {"title": "Daily signups", "label": "point at x", "value": "3"})
+
+
+def test_whitespace_runs_stay_linear():
+    """The patterns use single spaces on one-spaced text: long runs of spaces or tabs never slow the rules down."""
+    started = time.perf_counter()
+    for text in [" " * 5000 + "x", "para" + " " * 5000, "es " + "  " * 2500, "no " + "\t\t" * 2500, "in " + "a " * 2000 + "!",
+                 "Slack " + " " * 4000 + "and", "right click " + "a " * 2000, "m i n u r a" + " underscore" * 500]:
+        voice_step.pick_rules(text, {"front_app": "Slack"})
+        voice_step.spelled_word(text)
+    assert time.perf_counter() - started < 0.5
