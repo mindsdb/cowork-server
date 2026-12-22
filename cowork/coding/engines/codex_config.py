@@ -381,6 +381,11 @@ def prepare_launch(
     elif uses_permissions_profile(permission, platform):
         private_rules, managed_writes = task_private_rules(config, workspace)
         profile = permissions_profile(permission, config.additional_dirs, config.network_access, private_rules, managed_writes)
+        if permission != PermissionMode.read_only:
+            # Codex keeps an approved command in the sandbox when a profile
+            # denies reads, so approving it alone grants nothing. This lets the
+            # agent ask for the network or a path for one command, inside it.
+            profile.append("features.exec_permission_approvals=true")
         resolved_policy = None
     overrides = [
         'model_provider="mindshub"',

@@ -74,13 +74,23 @@ def private_filesystem(roots: Iterable[Path], granted: Iterable[Path], protected
                     break
                 children.setdefault(child.parent, set()).add(child.name)
         if not children:
-            rules[str(root)] = "none"
+            rules.update(_deny_tree(root))
             continue
         rules[str(root)] = "read"
         for folder, names in children.items():
             rules.update(deny_other_children(folder, names))
-    rules.update({str(path): "none" for path in private})
+    for path in private:
+        rules.update(_deny_tree(path))
     return rules
+
+
+def _deny_tree(path: Path) -> dict[str, str]:
+    """Deny a path and everything under it, even to a command approved for more access.
+
+    An approved request can name a file under a denied folder, and Codex lets
+    the more specific path win. It never lets a path win over a denied pattern.
+    """
+    return {str(path): "none", str(path / "**"): "none"}
 
 
 def deny_other_children(folder: Path, names: set[str]) -> dict[str, str]:
