@@ -787,6 +787,13 @@ def test_the_one_suggestion_offered_and_a_dialogs_button_by_its_verb():
     dialog = {**WEEK, "screen_names": ["Send invitation emails?", "Don't send", "Send"]}
     assert voice_step.pick_rules("send them, yes", dialog).params == {"label": "Send"}
     assert voice_step.pick_rules("don't send", dialog).params == {"label": "Don't send"}
+    # A chat message ending in "?" is no dialog: "now send it" sends the widget's ask draft from the turn before.
+    widget = {"front_app": "Slack", "front_window": "Slack - acme-example", "apps": ["Slack"],
+              "screen_names": ["general", "Send", "Is everyone in?"], "memory": {
+                  "last_place": {"app": "Cowork", "window": "widget: Daily signups"},
+                  "last_macro": {"macro": "widget_change", "params": {"title": "Daily signups", "change": "add a total", "send": False}}}}
+    got = voice_step.pick_rules("now send it", widget)
+    assert (got.macro, got.place.get("app")) == ("submit", "Cowork")
 
 
 DM = {"front_app": "Slack", "front_window": "Dana Example (DM) - Acme - Slack", "apps": ["Slack"],

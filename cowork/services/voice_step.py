@@ -2982,7 +2982,8 @@ def _r_open_shown(t, low, context, spelled):
 
 
 def _r_dialog_answer(t, low, context, spelled):
-    """A dialog's question on screen ("Send invitation emails?") answered by its verb ("send them, yes"): its button."""
+    """A dialog's question on screen about an action ("Send invitation emails?") answered by its verb ("send them,
+    yes"): its button."""
     names = [n for n in context.get("screen_names") or [] if isinstance(n, str)]
     if not any(n.strip().endswith("?") for n in names):
         return None
@@ -2992,6 +2993,9 @@ def _r_dialog_answer(t, low, context, spelled):
                         or re.match(r"(?i)don'?t|cancel", verb.group("v"))):
         return None
     v = verb.group("v").replace("’", "'")
+    act = _fold(re.sub(r"(?i)^don'?t\s+", "", v))
+    if not any(n.strip().endswith("?") and re.search(rf"\b{re.escape(act)}", _fold(n)) for n in names):
+        return None  # a question on screen that isn't about this action (a chat message ending in "?") is no dialog
     button = next((n for n in names if _fold(n.rstrip(".")) == _fold(v) or _fold(n).startswith(_fold(v) + " ")
                    and not n.strip().endswith("?")), "")
     return _p("click", label=button) if button else None
