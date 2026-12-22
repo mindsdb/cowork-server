@@ -336,33 +336,6 @@ def test_codex_launch_policy_is_resolved_once_for_client_and_thread(monkeypatch)
     assert launch.thread_params["sandbox"] == "workspace-write"
 
 
-@pytest.mark.parametrize("task_mode", ["build", "plan"])
-def test_only_a_thread_that_can_ask_sends_raw_items(tmp_path, monkeypatch, task_mode) -> None:
-    from openai_codex.client import CodexClient
-
-    client = Mock(spec=CodexClient)
-    client._proc = None
-    client.request.return_value = SimpleNamespace(data=[])
-    client.thread_start.return_value.thread.id = "thread"
-    client.next_notification.side_effect = OSError("end of test stream")
-    monkeypatch.setattr("cowork.coding.engines.codex_client.PatchFilesCodexClient", lambda **_: client)
-    monkeypatch.setattr(codex_module, "model_catalog", lambda *_: contextlib.nullcontext(None))
-    session = codex_module.CodexEngineSession(
-        cowork_root=tmp_path, workspace=tmp_path,
-        config=EngineSessionConfig(
-            model="test-model", permission_mode=PermissionMode.supervised, task_mode=task_mode, session_id="task",
-            skill_roots=(), inference_api_key="capability", inference_base_url="http://127.0.0.1:1",
-        ),
-        credentials=EngineCredentials(minds_url="", minds_api_key="test-key"),
-        existing_session_id=None, approval_handler=lambda *_: {"decision": "decline"},
-    )
-    try:
-        # Only a thread that can ask sends the raw items that name a patch's files on its approval.
-        assert client.thread_start.call_args.args[0]["experimentalRawEvents"] is (task_mode != "plan")
-    finally:
-        session.close()
-
-
 def test_codex_integration_mcp_server_gets_this_installs_connector_storage(monkeypatch) -> None:
     monkeypatch.setenv("COWORK_HOME", "/Users/me/.cowork-stable")
     monkeypatch.setenv("COWORK_VAULT_DIR", "/Users/me/.cowork-stable/orgs/org-a/data-vault")

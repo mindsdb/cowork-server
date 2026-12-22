@@ -294,10 +294,7 @@ class CodexEngineSession:
             if existing_session_id:
                 response = self._client.thread_resume(existing_session_id, thread_params)
             else:
-                # A thread that can ask sends the model's raw items, so the client names a patch's files on the
-                # request to approve it (PatchFilesCodexClient). Codex takes this on a new thread only.
-                raw_events = thread_params.get("approvalPolicy") != "never"
-                response = self._client.thread_start({**thread_params, "experimentalRawEvents": raw_events})
+                response = self._client.thread_start(thread_params)
         except Exception:
             try:
                 self._client.close()

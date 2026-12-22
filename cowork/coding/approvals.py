@@ -29,7 +29,7 @@ PERMISSIONS_METHOD = "item/permissions/requestApproval"
 FILE_CHANGE_METHOD = "item/fileChange/requestApproval"
 COMMAND_METHOD = "item/commandExecution/requestApproval"
 #: Cowork's own key on a file change's request: the files of the patch it asks to apply. Codex's request names no
-#: files, so the client adds them from the model's ``apply_patch`` call (``codex_client.PatchFilesCodexClient``).
+#: files, so the client adds them from the patch's own item (``codex_client.PatchFilesCodexClient``).
 PATCH_FILES = "coworkPatchFiles"
 _TRUNCATED = " [truncated]"
 #: The most paths, or files, one card lists. The rest show under ``ApprovalGrant.other``.
