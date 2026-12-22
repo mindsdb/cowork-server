@@ -208,6 +208,8 @@ _NO_FILTER_SUBCOMMANDS = {("worktree", "list")}
 # than the working directory, whose filters and submodules ``GitRunner.run``
 # checks.
 _ELSEWHERE_OPTIONS = ("-C", "--git-dir", "--work-tree")
+# This exact listing reads names only. Other ls-files modes can inspect content.
+UNTRACKED_PATHS = ("ls-files", "--others", "--exclude-standard", "-z")
 _FILTER_KEY = re.compile(r"^filter\..+\.(clean|smudge|process)$")
 
 
@@ -471,6 +473,7 @@ class GitRunner:
                 line.command
                 and line.command[0] not in _NO_FILTER_COMMANDS
                 and line.command[:2] not in _NO_FILTER_SUBCOMMANDS
+                and tuple(line.command) != UNTRACKED_PATHS
             ):
                 drivers, active_filters = self._filter_settings(working_directory, reads)
             sandboxed_read = line.command[:1] in {("status",), ("diff",)} and bool(
