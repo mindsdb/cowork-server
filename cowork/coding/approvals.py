@@ -55,12 +55,14 @@ class ApprovalBroker:
         get_command_grants: Callable[[str], list[str]],
         is_read_only: Callable[[str], bool] = lambda _session_id: False,
         on_refuse: Callable[[str, PendingApproval], None] = lambda _session_id, _pending: None,
+        is_stopping: Callable[[str], bool] = lambda _session_id: False,
     ) -> None:
         self._on_open = on_open
         self._on_close = on_close
         self._get_command_grants = get_command_grants
         self._is_read_only = is_read_only
         self._on_refuse = on_refuse
+        self._is_stopping = is_stopping
         self._lock = threading.RLock()
         self._waiters: dict[str, _Waiter] = {}
 
@@ -78,6 +80,12 @@ class ApprovalBroker:
             command_grant=rule.grant if rule else None,
         )
         with self._lock:
+            if self._is_stopping(session_id):
+                # Stop marks the task before it clears open cards under this
+                # lock, so a request seen here either is cleared by Stop or sees
+                # the mark. A card opened after Stop would hold the engine's
+                # only reader, and with it the interrupt Stop is waiting on.
+                return {"decision": "decline"}
             if any(item.session_id == session_id and not item.closed for item in self._waiters.values()):
                 # CodingSession intentionally exposes one approval card. Fail a
                 # concurrent request closed instead of replacing the visible
