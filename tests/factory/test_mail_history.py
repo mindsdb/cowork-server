@@ -1,6 +1,6 @@
 """The agent page reads both directions without consuming an agent's mail."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import event
 
@@ -200,3 +200,46 @@ def test_upgrade_forwards_older_unread_peer_mail_to_the_last_confirmed_recipient
             """).all() == [("announced", "a"), ("held-peer", "b")]
     finally:
         engine.dispose()
+
+
+def test_only_a_mail_opened_turn_from_the_wake_on_answers_a_message(factory_home):
+    """A message is answered when the first turn that mail opened for its wake recipient, at or after the wake,
+    ends. A mail-opened turn before the wake and a turn the user opened leave it unanswered, and a later end of
+    the same turn keeps the first."""
+    uri = factory_home.db_uri
+    run_factory_migrations(db_uri=uri)
+    base = datetime.now(UTC) - timedelta(minutes=5)
+    recipients = ("answered-agent", "early-agent", "user-agent")
+    for session_id in (WRITER, *recipients):
+        launch(db_uri=uri, session_id=session_id, at=base - timedelta(minutes=1))
+
+    def turn(*, session_id, index, opened_by, started, ended):
+        envelope = dict(user_id=OWNER, project_id=PROJECT, session_id=session_id, harness="claude_code")
+        append_event(db_uri=uri, event=events.TurnStarted(
+            **envelope, source="sidecar" if opened_by == "mail" else "hook", at=base + timedelta(seconds=started),
+            data=events.TurnStartedData(turn_index=index, opened_by=opened_by),
+        ))
+        for second in ended:
+            append_event(db_uri=uri, event=events.TurnEnded(
+                **envelope, source="hook", at=base + timedelta(seconds=second),
+                data=events.TurnEndedData(turn_index=index, reason="stop"),
+            ))
+
+    with write_transaction(db_uri=uri) as db:
+        for mail_id, recipient, announced in (
+            ("answered", "answered-agent", 0), ("early", "early-agent", 2), ("user", "user-agent", 2),
+        ):
+            db.add(MailMessage(id=mail_id, user_id=OWNER, project_id=PROJECT, from_session=WRITER, to_session=recipient,
+                               kind="mail", subject=mail_id, body="test", created_at=base,
+                               announced_at=base + timedelta(seconds=announced)))
+        db.add(MailMessage(id="unwoken", user_id=OWNER, project_id=PROJECT, from_session="answered-agent",
+                           to_session=WRITER, kind="mail", subject="unwoken", body="test", created_at=base))
+    # The wake's own turn starts with it; a second end of the same turn comes later.
+    turn(session_id="answered-agent", index=1, opened_by="mail", started=0, ended=(5, 6))
+    turn(session_id="early-agent", index=1, opened_by="mail", started=1, ended=(1.5,))
+    turn(session_id="user-agent", index=1, opened_by="user", started=3, ended=(4,))
+
+    history = read_history(db_uri=uri, owner=OWNER, session_id=WRITER)
+    assert {message.id: message.answered_at for message in history.messages} == {
+        "answered": base + timedelta(seconds=5), "early": None, "user": None, "unwoken": None,
+    }

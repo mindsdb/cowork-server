@@ -20,7 +20,9 @@ from cowork.factory.ask_records import Ask, AskKind, Grant, Proposal, ask_row
 from cowork.factory.contract import FACTORY_LIBRARY_PAGES_PATH, FACTORY_SIGNED_IN_HEADER
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event
-from cowork.factory.events import SessionLaunching, SessionLaunchingData, SessionTrustPending
+from cowork.factory.events import (
+    END_AGENT_REASON, ReasonData, SessionEnded, SessionLaunching, SessionLaunchingData, SessionTrustPending,
+)
 from cowork.factory.go_records import GoPick, record_go
 from cowork.factory.library import trash_page, write_page
 from cowork.factory.library_contracts import SourcePageCreate, SourceText
@@ -556,3 +558,29 @@ def test_a_start_on_its_way_runs_its_open_work_item_as_the_side_bar_shows_it(
     with write_transaction(db_uri=uri) as db:
         _change_item(db=db, item=item, state="dropped")
     assert _search(client=library_api, q="Retry the sync job")[0]["running"] is False
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_an_agent_hit_names_its_stored_picks_launch_mode_after_the_agent_ends(
+    factory_home, factory_work_item_project, library_api,
+):
+    uri, project = factory_home.db_uri, factory_work_item_project
+    for session_id, harness, launch_mode in (
+        ("agent-mindshub", "claude_code", "mindshub"), ("agent-own", "claude_code", "own_login"),
+        ("agent-codex", "codex_engine", None),
+    ):
+        append_event(db_uri=uri, event=SessionLaunching(
+            user_id="owner", project_id=project, work_item_id=None, session_id=session_id, harness=harness,
+            source="launcher", data=SessionLaunchingData(
+                name=f"Picked {session_id}", flow_agent="build", mode="manual", launch_mode=launch_mode,
+                model="test-model", effort="high",
+            ),
+        ))
+    append_event(db_uri=uri, event=SessionEnded(
+        user_id="owner", project_id=project, session_id="agent-mindshub", harness="claude_code", source="launcher",
+        data=ReasonData(reason=END_AGENT_REASON),
+    ))
+    hits = {hit["id"]: hit for hit in _search(client=library_api, q="Picked") if hit["type"] == "agent"}
+    assert {session_id: (hit["launch_mode"], hit["state"]) for session_id, hit in hits.items()} == {
+        "agent-mindshub": ("mindshub", "done"), "agent-own": ("own_login", "starting"), "agent-codex": (None, "starting"),
+    }

@@ -11,6 +11,7 @@ from sqlalchemy.orm import defer
 from sqlmodel import col, select
 
 from cowork.factory.events import MailWakeReason, mail_blocked_source_id
+from cowork.factory.mail import wake_turn_ends
 from cowork.factory.models import PEER_HISTORY_FILTER, FactoryEventRow, FactorySessionRow, MailMessage
 from cowork.factory.session_launches import agent_names, last_launch_state_in_transaction
 from cowork.factory.write_path import read_transaction
@@ -37,6 +38,9 @@ class HistoryMessage(BaseModel):
     kind: Literal["mail", "peer_message"]
     chain_id: str | None
     wake_blocked_reason: MailWakeReason | None
+    #: When the wake recipient ended the turn this message's wake opened (``mail.wake_turn_ends``). None when the
+    #: message woke no one, that turn hasn't ended, or no turn that mail opened followed the wake.
+    answered_at: datetime | None
 
 
 class LoopSender(BaseModel):
@@ -120,8 +124,13 @@ def read_history(
                 woke = row.prior_wake_session or row.to_session
                 wakes[row.id] = WakeRecipient(session_id=woke, name=names.get(woke, woke))
 
-        # Message content is immutable. Only receipts, display names and hold decisions can change.
-        metadata = [(row.id, str(row.read_at), str(row.announced_at), row.prior_wake_session, row.to_session, reasons.get(row.id)) for row in rows]
+        woken = {row.id: (row.prior_wake_session or row.to_session, row.announced_at) for row in rows if row.announced_at}
+        answers = wake_turn_ends(session=db, user_id=owner, project_id=project, wakes=set(woken.values()))
+        answered = {mail_id: answers.get(wake) for mail_id, wake in woken.items()}
+
+        # Message content is immutable. Only receipts, answers, display names and hold decisions can change.
+        metadata = [(row.id, str(row.read_at), str(row.announced_at), row.prior_wake_session, row.to_session,
+                     reasons.get(row.id), str(answered.get(row.id))) for row in rows]
         version = hashlib.sha256(json.dumps([cursor, metadata, names, loop_mail_id], sort_keys=True).encode()).hexdigest()
         if revision == version:
             return MailHistory(loop_sender=loop_sender, messages=[], next_cursor=cursor, revision=version, unchanged=True)
@@ -135,5 +144,5 @@ def read_history(
             to_name=names.get(row.original_to_session or row.to_session, row.original_to_session or row.to_session),
             subject=row.subject, body=bodies[row.id], created_at=row.created_at, read_at=row.read_at,
             announced_at=row.announced_at, wake_recipient=wakes.get(row.id), kind=row.kind, chain_id=row.chain_id,
-            wake_blocked_reason=reasons.get(row.id),
+            wake_blocked_reason=reasons.get(row.id), answered_at=answered.get(row.id),
         ) for row in rows])
