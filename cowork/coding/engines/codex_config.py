@@ -10,6 +10,7 @@ from typing import Any
 from cowork.coding.contracts import PermissionMode, TerminalShellPreference, effective_permission_mode
 from cowork.coding.engines.base import TASK_MODEL_HEADER, EngineInputReference, EngineSessionConfig
 from cowork.coding.private_state import deny_other_children, private_filesystem, private_roots
+from cowork.coding.site_gateway import behind_proxy
 from cowork.coding.shells import resolve_shell, shell_environment
 from cowork.common.launch_environment import launch_value
 from cowork.common.private_stores import private_stores
@@ -168,6 +169,18 @@ def sandbox_policy(
 
 
 PERMISSIONS_PROFILE = "cowork"
+#: Sends every outside connection through Codex's proxy to the task's ``SiteGateway``, which decides. SOCKS is off
+#: because it wouldn't pass through the gateway. Local binding lets commands run and reach servers on localhost.
+_GATEWAY_NETWORK = (
+    "{enabled=true,enable_socks5=false,allow_upstream_proxy=true,allow_local_binding=true,"
+    'domains={"*"="allow","localhost"="allow","127.0.0.1"="allow","::1"="allow"}}'
+)
+_GATEWAY_INSTRUCTIONS = (
+    "Shell commands can already reach localhost, source hosts such as github.com, and common package registries. "
+    "To reach any other website, run the command normally: the app asks the user about that site while the command "
+    "waits. Don't request network permission or escalation for this. If that connection is then reset, the user "
+    "declined the site, so don't try it again."
+)
 
 
 def uses_permissions_profile(permission_mode: PermissionMode, platform: str | None = None) -> bool:
@@ -276,6 +289,21 @@ def interactive_shell_environment(
     return shell_environment(command, working_directory)
 
 
+def uses_site_gateway(config: EngineSessionConfig, platform: str | None = None) -> bool:
+    """Whether the task's commands reach the web through a ``SiteGateway``.
+
+    A task with network access on needs none, and Read only and Plan tasks stay offline. The gateway needs the
+    profile, a person at this computer to answer it, and a direct connection to the web. Codex's own model calls
+    must go to Cowork's local proxy: any other address would pass through the gateway as if a command had asked.
+    """
+    permission = effective_permission_mode(config.permission_mode, config.task_mode, config.writes_allowed)
+    return (
+        uses_permissions_profile(permission, platform) and permission != PermissionMode.read_only
+        and config.task_mode != "plan" and not config.network_access and not config.worker_storage_root
+        and not config.inference_base_url and not behind_proxy(dict(config.environment))
+    )
+
+
 def terminal_workspace(
     cowork_root: Path,
     session_id: str,
@@ -359,8 +387,13 @@ STREAM_MAX_RETRIES = 2
 
 def prepare_launch(
     config: EngineSessionConfig, workspace: Path, endpoint: str, *, platform: str | None = None,
+    site_gateway: bool = False,
 ) -> CodexLaunchConfig:
-    """Translate Cowork runtime controls into one consistent Codex launch policy."""
+    """Translate Cowork runtime controls into one consistent Codex launch policy.
+
+    Pass ``site_gateway`` only when the app-server's environment points at a running gateway. Without one, the
+    policy it selects would let commands reach any site.
+    """
     permission = effective_permission_mode(config.permission_mode, config.task_mode, config.writes_allowed)
     resolved_approval = "never" if config.task_mode == "plan" else approval_policy(permission)
     resolved_reviewer = approvals_reviewer(permission)
@@ -381,6 +414,9 @@ def prepare_launch(
     elif uses_permissions_profile(permission, platform):
         private_rules, managed_writes = task_private_rules(config, workspace)
         profile = permissions_profile(permission, config.additional_dirs, config.network_access, private_rules, managed_writes)
+        if site_gateway:
+            profile[-1] = f"permissions.{PERMISSIONS_PROFILE}.network={_GATEWAY_NETWORK}"
+            profile.append("features.network_proxy=true")
         if permission != PermissionMode.read_only:
             # Codex keeps an approved command in the sandbox when a profile
             # denies reads, so approving it alone grants nothing. This lets the
@@ -464,8 +500,9 @@ def prepare_launch(
     }
     if resolved_policy is not None:
         thread_params["sandbox"] = resolved_sandbox
-    if config.developer_instructions:
-        thread_params["developerInstructions"] = config.developer_instructions
+    instructions = "\n\n".join(filter(None, (config.developer_instructions, _GATEWAY_INSTRUCTIONS if site_gateway else "")))
+    if instructions:
+        thread_params["developerInstructions"] = instructions
     return CodexLaunchConfig(
         approval_policy=resolved_approval,
         approvals_reviewer=resolved_reviewer,
