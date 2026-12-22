@@ -134,7 +134,11 @@ class RuntimeWorkspaceOperations:
             raise WorkspaceError("Choose a file from this task")
         if workspace.workspace_kind != WorkspaceKind.git_worktree:
             raise WorkspaceError("Review actions require a Git task workspace")
-        self.manager.review_file_action(workspace, str(payload.get("path") or ""), str(payload.get("action") or ""))
+        version = payload.get("review_version")
+        self.manager.review_file_action(
+            workspace, str(payload.get("path") or ""), str(payload.get("action") or ""),
+            str(version) if version is not None else None,
+        )
         return self._diff({})
 
     def _branch(self, payload: dict[str, object]) -> dict[str, object]:

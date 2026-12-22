@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import logging
 import os
@@ -26,6 +27,7 @@ from cowork.coding.contracts import (
     PermissionMode,
     WorkspaceInspection,
     WorkspaceKind,
+    patch_counts,
     WorkspaceReasonCode,
 )
 from cowork.coding.git_transport import ALLOWED_GIT_PROTOCOLS
@@ -837,17 +839,84 @@ class WorkspaceManager:
                 warning=None,
             )
 
+    def _review_snapshot(
+        self, root: Path, base: str | None, renames: dict[str, str] | None = None,
+    ) -> tuple[str, dict[str, str]]:
+        """Read HEAD, staged object IDs and worktree status together, including omitted rows."""
+        digest = hashlib.sha256()
+        statuses: dict[str, str] = {}
+        if base:
+            raw = self.git.run(
+                root, "status", "--porcelain=v2", "--find-renames", "--branch", "--no-ahead-behind",
+                "-z", "--untracked-files=all", environment={"GIT_OPTIONAL_LOCKS": "0"},
+            ).stdout
+            digest.update(base.encode())
+            digest.update(raw.encode())
+            rename_sources: list[str] = []
+            records = iter(raw.split("\0"))
+            for record in records:
+                if not record or record.startswith("# "):
+                    continue
+                if record.startswith("? "):
+                    status, name = "??", record[2:]
+                else:
+                    # Ordinary, rename/copy and unmerged records have different fixed prefixes.
+                    fields = {"1": 8, "2": 9, "u": 10}.get(record[0])
+                    if fields is None or len(parts := record.split(" ", fields)) != fields + 1:
+                        raise WorkspaceError("Could not read Git review status")
+                    status, name = parts[1].replace(".", " "), parts[-1]
+                    if record[0] == "2":
+                        source = self._validated_git_path(next(records, ""))
+                        if "R" in status:
+                            # Git omits an ignored replacement at the old path.
+                            rename_sources.append(source)
+                            if renames is not None:
+                                renames[self._validated_git_path(name)] = source
+                path = self._validated_git_path(name)
+                # A staged deletion and an untracked replacement have separate records.
+                statuses[path] = "D?" if status == "??" and statuses.get(path) == "D " else status
+            paths = [*statuses, *rename_sources]
+        else:
+            paths = sorted(self.local_copies._manifest(root))
+        for path in paths:
+            if not base:
+                digest.update(path.encode() + b"\0")
+            try:
+                info = os.lstat(os.path.join(root, path))
+                stamp = (info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            except (FileNotFoundError, NotADirectoryError):
+                stamp = None
+            digest.update(repr(stamp).encode())
+        return digest.hexdigest(), statuses
+
+    def check_review(self, root: Path, base: str | None, expected: str | None) -> None:
+        if expected is not None and self._review_snapshot(root, base)[0] != expected:
+            raise WorkspaceError("Files changed since review. Review the updated changes and try again.")
+
     def diff(self, workspace_path: str, base_revision: str | None) -> list[DiffFile]:
         root = Path(workspace_path)
+        if base_revision and self._git_root(root) is None:
+            return []
+        if not base_revision:
+            # Plain Local folders have no copy baseline or review surface.
+            try:
+                self.local_copies._baseline_for(root)
+            except LocalCopyError:
+                return []
+        version, statuses = self._review_snapshot(root, base_revision)
+        files = self._diff_files(root, base_revision, statuses)
+        if files:
+            self.check_review(root, base_revision, version)
+        return [file.model_copy(update={"review_version": version}) for file in files]
+
+    def _diff_files(self, root: Path, base_revision: str | None, working_status: dict[str, str]) -> list[DiffFile]:
         if not base_revision:
             try:
                 return self.local_copies.diff(root)
             except LocalCopyError:
                 return []
-        if self._git_root(root) is None:
-            return []
-        changes = self._changes_since(root, base_revision)
-        working_status = {path: status for status, path in self._status_entries(root)}
+        renames: dict[str, str] = {}
+        changes = self._changes_since(root, base_revision, working_status, renames)
         files: list[DiffFile] = []
         remaining_bytes = MAX_TOTAL_DIFF_BYTES
         for status, rel_path in changes[:MAX_DIFF_FILES]:
@@ -883,17 +952,26 @@ class WorkspaceManager:
                 files.append(item)
                 remaining_bytes -= len(item.patch)
                 continue
+            paths = [f":(literal){rel_path}"]
+            if rel_path in renames:
+                paths.append(f":(literal){renames[rel_path]}")
             patch = self.git.run(
                 root,
                 "diff",
+                "--find-renames",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--binary",
                 "--unified=3",
                 base_revision,
                 "--",
-                rel_path,
+                *paths,
             ).stdout
+            if not patch and staged:
+                # The working file may match the base while the index holds an edit.
+                patch = self.git.run(
+                    root, "diff", "--cached", "--no-ext-diff", "--no-textconv", "HEAD", "--", *paths,
+                ).stdout
             additions, deletions = self._counts(patch)
             item = DiffFile(
                 path=rel_path,
@@ -918,36 +996,67 @@ class WorkspaceManager:
             )
         return files
 
-    def review_file_action(self, workspace_path: str, rel_path: str, action: str) -> None:
+    def review_file_action(
+        self, workspace_path: str, rel_path: str, action: str, *,
+        base_revision: str | None = None, expected_version: str | None = None,
+    ) -> None:
         """Apply one bounded Git review action to a task worktree file."""
 
         root = Path(workspace_path)
         path = self._validated_git_path(rel_path)
+        # Git still expands wildcards after --. A route like [id].tsx is a single file.
+        pathspec = f":(literal){path}"
         if self._git_root(root) != root.resolve():
             raise WorkspaceError("Review actions require a Git task workspace")
         with self._mutation_lock:
+            renames: dict[str, str] = {}
+            if expected_version is not None and base_revision:
+                version, statuses = self._review_snapshot(root, base_revision, renames)
+                if version != expected_version:
+                    raise WorkspaceError("Files changed since review. Review the updated changes and try again.")
+            else:
+                self.check_review(root, base_revision, expected_version)
+                statuses = self._review_statuses(root, renames)
+            # A literal Git pathspec still selects an entire directory. This
+            # also covers a former directory replaced by a single working file.
+            target = root / path
+            if (target.is_dir() and not target.is_symlink()) or any(p.startswith(path + "/") for p in statuses):
+                raise WorkspaceError("Review files individually when a directory replaces a file or vice versa")
+            paths = [pathspec]
+            if path in renames:
+                original = renames[path]
+                # Check even on a freshly opened review or an unversioned
+                # request. lstat also sees dangling links and fails closed.
+                try:
+                    (root / original).lstat()
+                except FileNotFoundError:
+                    occupied = False
+                except OSError as exc:
+                    raise WorkspaceError("Cannot verify the original rename path") from exc
+                else:
+                    occupied = True
+                if occupied or original in statuses:
+                    raise WorkspaceError("The original rename path has new changes. Review both paths in Git.")
+                paths.append(f":(literal){original}")
             if action == "stage":
-                self._add(root, "--", path)
+                self._add(root, "--", pathspec)
                 return
             if action == "unstage":
-                result = self.git.run(root, "restore", "--staged", "--", path, check=False)
+                result = self.git.run(root, "restore", "--staged", "--", *paths, check=False)
                 if result.returncode != 0:
-                    self.git.run(root, "reset", "HEAD", "--", path)
+                    self.git.run(root, "reset", "HEAD", "--", *paths)
                 return
             if action == "discard":
-                status = dict((entry_path, entry_status) for entry_status, entry_path in self._status_entries(root)).get(path)
+                status = statuses.get(path)
                 if status == "??":
-                    target = root / Path(*PurePosixPath(path).parts)
                     parent = target.parent.resolve()
                     try:
                         parent.relative_to(root.resolve())
                     except ValueError as exc:
                         raise WorkspaceError("The selected file is outside this task workspace") from exc
-                    if target.is_dir() and not target.is_symlink():
-                        raise WorkspaceError("Discard files individually")
                     target.unlink(missing_ok=True)
                     return
-                self.git.run(root, "restore", "--source=HEAD", "--staged", "--worktree", "--", path)
+                self.git.run(root, "restore", "--source=HEAD", "--staged", "--worktree", "--", *paths)
                 return
             raise WorkspaceError("Unsupported review action")
 
@@ -960,15 +1069,27 @@ class WorkspaceManager:
             raise WorkspaceError("Choose a file inside this task workspace")
         return path.as_posix()
 
+    def _review_statuses(self, root: Path, renames: dict[str, str] | None = None) -> dict[str, str]:
+        statuses: dict[str, str] = {}
+        for status, path in self._status_entries(root, renames):
+            # A staged deletion and a new working copy have two porcelain records.
+            statuses[path] = "D?" if status == "??" and statuses.get(path) == "D " else status
+        return statuses
+
     @staticmethod
     def _review_status(status: str | None) -> tuple[bool, bool]:
         if not status:
             return False, False
         if status == "??":
             return False, True
+        if status == "D?":
+            return True, True
         return status[0] not in {" ", "?"}, status[1] not in {" ", "?"}
 
-    def _changes_since(self, root: Path, base_revision: str) -> list[tuple[str, str]]:
+    def _changes_since(
+        self, root: Path, base_revision: str, working_status: dict[str, str] | None = None,
+        renames: dict[str, str] | None = None,
+    ) -> list[tuple[str, str]]:
         """Return committed, staged, unstaged, and untracked paths vs base."""
         raw = self.git.run(
             root,
@@ -993,13 +1114,20 @@ class WorkspaceManager:
             if status.startswith(("R", "C")):
                 if index >= len(parts):
                     break
+                original = self._validated_git_path(path)
                 path = parts[index]
                 index += 1
+                if status.startswith("R") and renames is not None:
+                    renames[self._validated_git_path(path)] = original
             if path:
                 changes[self._validated_git_path(path)] = status
-        for status, path in self._status_entries(root):
-            if status == "??":
-                changes[path] = status
+        if working_status is None:
+            working_status = self._review_statuses(root)
+        for path, status in working_status.items():
+            if status in {"??", "D?"}:
+                changes[path] = "??"
+            elif path not in changes:
+                changes[path] = status.strip()
         return [(status, path) for path, status in changes.items()]
 
     def create_branch(self, workspace_path: str, name: str) -> GitState:
@@ -1386,9 +1514,14 @@ class WorkspaceManager:
         self.git.run(root, "update-ref", "-m", "rollback: cowork commit", "HEAD", record.parent, record.revision)
         self.git.run(root, "read-tree", record.parent)
 
-    def apply_to_source(self, session_id: str, source_path: str, workspace_path: str, base_revision: str | None) -> Path | None:
+    def apply_to_source(
+        self, session_id: str, source_path: str, workspace_path: str, base_revision: str | None,
+        *, expected_version: str | None = None,
+    ) -> Path | None:
         with self._mutation_lock:
+            self.check_review(Path(workspace_path), base_revision, expected_version)
             plan = self.preflight_apply(session_id, source_path, workspace_path, base_revision)
+            self.check_review(Path(workspace_path), base_revision, expected_version)
             try:
                 self.apply_checked(source_path, workspace_path, plan)
             except Exception:
@@ -1923,8 +2056,12 @@ class WorkspaceManager:
     def source_change_paths(self, root: Path) -> list[str]:
         return [path for _, path in self._status_entries(root)]
 
-    def _status_entries(self, root: Path) -> list[tuple[str, str]]:
-        raw = self.git.run(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", environment={"GIT_OPTIONAL_LOCKS": "0"}).stdout
+    def _status_entries(self, root: Path, renames: dict[str, str] | None = None) -> list[tuple[str, str]]:
+        flags = ("--find-renames",) if renames is not None else ()
+        raw = self.git.run(
+            root, "status", "--porcelain=v1", *flags, "-z", "--untracked-files=all",
+            environment={"GIT_OPTIONAL_LOCKS": "0"},
+        ).stdout
         parts = raw.split("\0")
         entries: list[tuple[str, str]] = []
         index = 0
@@ -1937,6 +2074,8 @@ class WorkspaceManager:
             # In porcelain v1 -z, rename/copy records carry the destination in
             # the current record and source path in the next NUL record.
             if ("R" in status or "C" in status) and index < len(parts):
+                if "R" in status and renames is not None:
+                    renames[self._validated_git_path(path)] = self._validated_git_path(parts[index])
                 index += 1
             entries.append((status, self._validated_git_path(path)))
         return entries
@@ -1981,9 +2120,7 @@ class WorkspaceManager:
 
     @staticmethod
     def _counts(patch: str) -> tuple[int, int]:
-        additions = sum(1 for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++"))
-        deletions = sum(1 for line in patch.splitlines() if line.startswith("-") and not line.startswith("---"))
-        return additions, deletions
+        return patch_counts(patch)
 
     def _untracked_diff(self, root: Path, path: Path, rel_path: str) -> DiffFile:
         try:
