@@ -14,10 +14,11 @@ off, so they ask for it with ``ask_user`` and hand off in the chat when the pers
 sign-off, hands off in the chat too (``signs_off_in_chat``).
 """
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Literal
 
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import SessionScope
 from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS
@@ -423,11 +424,26 @@ def factory_frame(
     return with_frame(role, FACTORY_SAFETY_RULES)
 
 
+def launch_part_labels(*, session: Session, session_ids: Collection[str]) -> dict[str, str]:
+    """The part each of these sessions builds, from the proposal of the go that launched it, as the go itself reads
+    it, in one read. A session that no part's go launched, such as Build's own, is left out. At most one go launches
+    a session (``ux_asks_launch_session``)."""
+    if not session_ids:
+        return {}
+    gos = session.exec(select(AskRow).where(
+        col(AskRow.launch_session_id).in_(set(session_ids)),
+        col(AskRow.proposal)["part_label"].as_string().is_not(None),
+    )).all()
+    return {
+        go.launch_session_id: proposal.part_label for go in gos
+        if go.launch_session_id is not None and (proposal := proposal_of(row=go)) is not None
+        and proposal.part_label is not None
+    }
+
+
 def launch_part_label(*, session: Session, session_id: str) -> str | None:
     """The part this session builds, from the proposal of the go that launched it, as the go itself reads it."""
-    go = session.exec(select(AskRow).where(AskRow.launch_session_id == session_id)).first()
-    proposal = proposal_of(row=go) if go is not None else None
-    return proposal.part_label if proposal is not None else None
+    return launch_part_labels(session=session, session_ids=[session_id]).get(session_id)
 
 
 def builds_a_part(*, session: Session, session_id: str, item: WorkItem) -> bool:

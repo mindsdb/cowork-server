@@ -458,6 +458,34 @@ def test_the_start_line_without_cowork_skills_opens_the_first_hook_turn(process,
     opener = events_after(db_uri=process.scope.db_uri, after=process.scope.launch_seq)[-1]
     assert (opener.kind, opener.data["opened_by"]) == ("turn.started", "start_line")
 
+@pytest.mark.parametrize(("line", "spans"), [
+    ("Plan on work item 3f2a1c (feature). Read it with work_item_get.",
+     [{"start": 0, "end": 63, "origin": "start_line"}]),
+    ("Plan on work item 3f2a1c (feature). Read it with work_item_get.\nKeep the old API.",
+     [{"start": 0, "end": 63, "origin": "start_line"}, {"start": 64, "end": 81, "origin": "typed"}]),
+    ("Plan on work item 3f2a1c (feature). Read it with work_item_get.\n  ",
+     [{"start": 0, "end": 63, "origin": "start_line"}]),
+])
+def test_the_start_lines_note_is_the_persons_typed_text(process, store, line, spans):
+    """The sidecar's words take the start line's first line, and a note the person added follows on its own line."""
+    with write_transaction(db_uri=store.db_uri) as db:
+        db.get(AskRow, ASK).go_start_line = line
+    send(process, "SessionStart", source="startup")
+    send(process, "UserPromptSubmit", prompt=line, prompt_id="start")
+    opener = events_after(db_uri=process.scope.db_uri, after=process.scope.launch_seq)[-1]
+    assert (opener.data["opened_by"], opener.data["spans"]) == ("start_line", spans)
+
+
+def test_a_later_turn_with_the_start_lines_text_is_the_persons(process):
+    """Only the session's first hook turn can be the start line."""
+    send(process, "SessionStart", source="startup")
+    send(process, "UserPromptSubmit", prompt=START_LINE, prompt_id="start")
+    send(process, "Stop", prompt_id="start", last_assistant_message="finished")
+    send(process, "UserPromptSubmit", prompt=START_LINE, prompt_id="again")
+    opener = events_after(db_uri=process.scope.db_uri, after=process.scope.launch_seq)[-1]
+    assert (opener.kind, opener.data["opened_by"], opener.data["spans"]) == ("turn.started", "user", [])
+
+
 def _quit(capability) -> list[str]:
     record_exit(db_uri=capability.scope.db_uri, session_id=capability.session_id, expected_seq=capability.scope.launch_seq,
                 exited=HostedTabExit(quitting=True, pid=42, exit_code=0))

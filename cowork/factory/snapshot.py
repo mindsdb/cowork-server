@@ -44,6 +44,7 @@ from cowork.factory.change_decisions import current_work_items, undo_available
 from cowork.factory.contract import FIRST_AGENTS, AnswerHistoryWithdrawal
 from cowork.factory.coordinator_lifecycle import reviewing_replacement
 from cowork.factory.coordinator_suggestions import window_suggestions
+from cowork.factory.launch_frame import launch_part_labels
 from cowork.factory.library_contracts import ANALYSIS_KINDS
 from cowork.factory.event_stream import read_stream_position
 from cowork.factory.handoffs import (
@@ -768,6 +769,7 @@ def _read_snapshot(
         position = read_stream_position(session=session)
         rows = read_session_rows(session=session)
         owed = start_lines_owed_in_transaction(session=session, rows=rows)
+        part_labels = launch_part_labels(session=session, session_ids=[row.session_id for row in rows])
         pages = _latest_pages(session=session, owner_user_id=owner_user_id, rows=rows)
         # Only a Claude Code agent's own plan holds a go.
         held_gos = held_approvals_in_transaction(
@@ -788,7 +790,8 @@ def _read_snapshot(
                 SnapshotSessionRow(**dict(row), owes_start_line=row.session_id in owed,
                                    latest_page=pages.get(row.session_id), codex_telemetry_missing=row.session_id in missing,
                                    plan_restart=launch_restart(session=session, held=held_gos.get(row.session_id),
-                                                               launch_seq=row.launch_seq))
+                                                               launch_seq=row.launch_seq),
+                                   part_label=part_labels.get(row.session_id))
                 for row in rows
             ],
             work_items=_work_items(session=session, owner_user_id=owner_user_id, include=include),

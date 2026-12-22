@@ -1102,7 +1102,7 @@
             }
           },
           {
-            "factoryRequires": "findings-format",
+            "factoryRequires": "findings-format, work-item-format",
             "id": "find-and-fix",
             "label": "find-and-fix",
             "name": "find-and-fix",
@@ -1354,7 +1354,7 @@
             }
           },
           {
-            "factoryRequires": "cowork-review, findings-format",
+            "factoryRequires": "cowork-review, findings-format, work-item-format",
             "id": "kickoff-ticket",
             "label": "kickoff-ticket",
             "name": "kickoff-ticket",
@@ -1483,7 +1483,7 @@
           },
           {
             "factoryAgents": "review: review-own-pr",
-            "factoryRequires": "findings-format",
+            "factoryRequires": "findings-format, work-item-format",
             "id": "pr-fix",
             "label": "pr-fix",
             "name": "pr-fix",
@@ -1655,7 +1655,7 @@
             }
           },
           {
-            "factoryRequires": "cowork-review, findings-format",
+            "factoryRequires": "cowork-review, findings-format, work-item-format",
             "id": "review-own-pr",
             "label": "review-own-pr",
             "name": "review-own-pr",
@@ -1916,6 +1916,48 @@
             "id": "tests",
             "label": "tests",
             "name": "tests",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": false,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "mine",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "id": "work-item-format",
+            "label": "work-item-format",
+            "name": "work-item-format",
             "description": "<built-in text>",
             "declarative": "<built-in text>",
             "createdAt": null,
@@ -2855,7 +2897,7 @@
             }
           },
           {
-            "factoryRequires": "findings-format",
+            "factoryRequires": "findings-format, work-item-format",
             "id": "cowork-factory:find-and-fix",
             "label": "cowork-factory:find-and-fix",
             "name": "find-and-fix",
@@ -2984,7 +3026,7 @@
             }
           },
           {
-            "factoryRequires": "cowork-review, findings-format",
+            "factoryRequires": "cowork-review, findings-format, work-item-format",
             "id": "cowork-factory:kickoff-ticket",
             "label": "cowork-factory:kickoff-ticket",
             "name": "kickoff-ticket",
@@ -3072,7 +3114,7 @@
           },
           {
             "factoryAgents": "review: review-own-pr",
-            "factoryRequires": "findings-format",
+            "factoryRequires": "findings-format, work-item-format",
             "id": "cowork-factory:pr-fix",
             "label": "cowork-factory:pr-fix",
             "name": "pr-fix",
@@ -3203,7 +3245,7 @@
             }
           },
           {
-            "factoryRequires": "cowork-review, findings-format",
+            "factoryRequires": "cowork-review, findings-format, work-item-format",
             "id": "cowork-factory:review-own-pr",
             "label": "cowork-factory:review-own-pr",
             "name": "review-own-pr",
@@ -3382,6 +3424,48 @@
             "id": "cowork-factory:tests",
             "label": "cowork-factory:tests",
             "name": "tests",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": true,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "org",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "id": "cowork-factory:work-item-format",
+            "label": "cowork-factory:work-item-format",
+            "name": "work-item-format",
             "description": "<built-in text>",
             "declarative": "<built-in text>",
             "createdAt": null,

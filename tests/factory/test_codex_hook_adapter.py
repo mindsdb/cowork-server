@@ -49,7 +49,9 @@ from cowork.factory.event_stream import append_event
 from cowork.factory.hooks import ReceivedHook
 from cowork.factory.launch_frame import FACTORY_SAFETY_RULES
 from cowork.factory.mcp_bridge import QUESTION_DELIVERED, QUESTION_RECEIPT_HEADER
+from cowork.factory.models import AskRow
 from cowork.factory.records import launch_pick
+from cowork.factory.write_path import write_transaction
 from tests.factory.both_ways_standards import CASES, _fit_kind, _go, case_id
 from tests.factory.test_claude_hook_integration import rows
 from tests.factory.test_codex_permission_asks import ALLOW, DENY, recorded_calls
@@ -491,6 +493,34 @@ async def test_a_tool_output_the_mapping_or_the_append_cuts_is_marked(sidecar, f
     assert tool_marks(factory_home) == [("listed", '["output"]'), ("short", "[]"), ("long", '["output"]')]
     listed = next(data for kind, _, data in recorded(factory_home) if kind == "tool.used")
     assert json.loads(listed["output"]) == {"files": names[:100]}
+
+
+def go_start_line(home, line):
+    """A go whose launch is this tab, with the line it starts the agent on."""
+    with write_transaction(db_uri=home.db_uri) as db:
+        db.add(AskRow(ask_id="go", kind="next_agent", harness="codex_tab", source="window", user_id="owner",
+                      project_id="project", work_item_id="item", summary="Plan", questions=[], parts=[], secret=False,
+                      rules=[], messages_unchecked=False, changes=[], files=[], answerable_in=[], state="closed",
+                      opened_at=datetime.now(UTC), launch_session_id=SESSION, go_start_line=line))
+
+
+@pytest.mark.parametrize(("line", "spans"), [
+    ("Plan on work item 3f2a1c (feature).", [{"start": 0, "end": 35, "origin": "start_line"}]),
+    ("Plan on work item 3f2a1c (feature).\nKeep the old API.",
+     [{"start": 0, "end": 35, "origin": "start_line"}, {"start": 36, "end": 53, "origin": "typed"}]),
+])
+async def test_the_go_start_line_opens_a_codex_tabs_first_turn(sidecar, factory_home, line, spans):
+    """As in a Claude Code tab, the go's line opens the first turn, its note typed, and a later turn is the person's."""
+    launch(factory_home)
+    go_start_line(factory_home, line)
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await hook(server, "SessionStart", source="startup")
+        await hook(server, "UserPromptSubmit", turn_id=TURN, prompt=line)
+        await hook(server, "Stop", turn_id=TURN, last_assistant_message="done")
+        await hook(server, "UserPromptSubmit", turn_id=NEXT, prompt=line)
+    turns = [data for kind, _, data in recorded(factory_home) if kind == "turn.started"]
+    assert [(turn["opened_by"], turn["spans"]) for turn in turns] == [("start_line", spans), ("user", [])]
 
 
 async def test_tools_model_retries_turns_and_interrupt(sidecar, factory_home):
