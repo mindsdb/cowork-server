@@ -1648,12 +1648,14 @@ class AppSettings(Settings):
         description="The MindsHub model that turns a voice call's requests into app actions (cowork.services.voice_operator).",
     )
     voice_v2_enabled: bool = Field(
-        default=False,
+        default=True,
         validation_alias=AliasChoices("COWORK_VOICE_V2_ENABLED"),
         description=(
             "Serve voice computer control v2's decisions at /api/v1/voice/v2/{job} "
             "(cowork.services.voice_v2: resolve, plan, queue, route, recall, anchor, "
-            "form, method). Off (default): those routes are 404 and v1 runs as before."
+            "form, method). On by default (ENG-5836: the hybrid path, v1's steps under v2's guards, see "
+            "voice_v2_plan_path). Off (COWORK_VOICE_V2_ENABLED=false): those routes are 404 and v1 runs as before; "
+            "web voice mode never calls them."
         ),
     )
     voice_v2_plan_path: Literal["v1", "v1+strategy", "v2"] = Field(

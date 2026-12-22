@@ -2202,6 +2202,7 @@ async def test_a_tier_takes_antons_tools_only_on_the_desktop_with_v2_on(inferenc
         {"task_id": "new", "request": "what does this page say"})}}
     inference.answer = httpx.Response(200, json={"choices": [{"message": {"content": "", "tool_calls": [ask]}}]})
     body = {"messages": [{"role": "user", "content": "what does this page say"}]}
+    monkeypatch.setattr(computer, "on_desktop", lambda: False)  # the web app (org tenancy), v2 on by default
     web = await _operate(body)
     off_desktop = await _operate({**body, "tier": "think"})
     sent = [_json.loads(r.content) for r in inference.seen]

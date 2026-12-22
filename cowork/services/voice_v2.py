@@ -1,5 +1,5 @@
 """Voice computer control v2, the server's decisions (ENG-5836), behind
-``voice_v2_enabled``: v1 stays the default.
+``voice_v2_enabled`` (on by default; desktop only): the plan path stays v1's steps under v2's guards.
 
 Each job answers in the shared action catalog
 (``evals/voice_agent/datasets/v2/action_catalog.schema.json``) over the
