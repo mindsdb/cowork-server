@@ -87,6 +87,7 @@ class EngineSessionConfig:
     worker_storage_root: str | None = None
     # Fork this source thread in the new runtime, which owns the resulting child.
     fork_from_thread_id: str | None = None
+    windows_local: bool = False
 
 
 @dataclass(frozen=True)

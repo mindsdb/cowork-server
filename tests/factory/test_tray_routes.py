@@ -1053,6 +1053,53 @@ def test_a_writer_with_no_tab_for_its_open_launch_holds_the_send(*, factory_home
     assert (answer["delivered"], answer["reason"]) == ("queued", "no_input_state")
 
 
+def test_a_writer_with_no_tab_for_its_open_launch_takes_the_send_its_screen_reads_clear(
+    *, factory_home, library_api, page,
+):
+    launch(db_uri=factory_home.db_uri)
+    spawn(db_uri=factory_home.db_uri)
+    set_state(db_uri=factory_home.db_uri, state="idle")
+    # A relaunch the desktop hasn't registered a tab for yet, though its mirror reads the tab's screen.
+    launch(db_uri=factory_home.db_uri)
+    set_state(db_uri=factory_home.db_uri, state="idle")
+    answer = send(client=library_api, page_id=page, notes=[add_note(client=library_api, page_id=page)],
+                  screen_box="clear").json()
+    assert (answer["delivered"], answer["writer_state"]) == ("to_type", "idle")
+
+
+@pytest.mark.parametrize(("screen_session", "delivered", "reason", "writer_state"), [
+    (WRITER, "to_type", None, "working"),
+    # A clear box read of another session's tab changes nothing.
+    ("someone-else", "queued", "needs_you", None),
+])
+def test_a_send_whose_writers_screen_reads_a_clear_box_types_into_a_needs_you_writer(
+    *, factory_home, library_api, page, writer, screen_session, delivered, reason, writer_state,
+):
+    set_state(db_uri=factory_home.db_uri, state="needs_you", blocking=True)
+    answer = send(client=library_api, page_id=page, notes=[add_note(client=library_api, page_id=page)],
+                  screen_box="clear", screen_session=screen_session).json()
+    assert (answer["delivered"], answer["reason"], answer["writer_state"]) == (delivered, reason, writer_state)
+
+
+@pytest.mark.parametrize(("screen_session", "delivered", "writer_state"), [
+    (WRITER, "to_type", "idle"),
+    ("someone-else", "queued", None),
+])
+def test_a_release_whose_writers_screen_reads_a_clear_box_types_into_a_needs_you_writer(
+    *, factory_home, library_api, page, writer, screen_session, delivered, writer_state,
+):
+    set_state(db_uri=factory_home.db_uri, state="needs_you", blocking=True)
+    held = send(client=library_api, page_id=page, notes=[add_note(client=library_api, page_id=page)]).json()
+    assert (held["delivered"], held["reason"]) == ("queued", "needs_you")
+    # The screen reads the box clear and the turn idle, as under the ask's dialog once the user dismissed it.
+    answer = release(client=library_api, send_id=held["send_id"], screen_turn="idle", screen_box="clear",
+                     screen_session=screen_session).json()
+    assert (answer["delivered"], answer["writer_state"]) == (delivered, writer_state)
+    assert _stored(factory_home=factory_home, send_id=held["send_id"]).state == (
+        "sending" if delivered == "to_type" else "queued"
+    )
+
+
 def test_resolve_closes_an_open_send_once(*, factory_home, library_api, page, writer):
     note = add_note(client=library_api, page_id=page)
     send_id = send(client=library_api, page_id=page, notes=[note]).json()["send_id"]
@@ -1252,6 +1299,77 @@ def test_only_a_codex_tabs_screen_decides_and_only_an_idle_or_working_row_whose_
         taken += codex != before
     # The read changes cells both ways: a stuck working row reads idle, and an idle or held row reads working.
     assert taken > 0
+
+
+@pytest.mark.parametrize("harness", ["claude_code", "codex_tab"])
+@pytest.mark.parametrize(("state", "level", "cause", "blocking", "idle_under_ask", "screen", "expected"), [
+    # Must type: a needs_you row whose turn ended under the ask, and one whose turn still runs.
+    pytest.param("needs_you", "full", None, True, True, None, "idle", id="needs-you-idle-under-ask"),
+    pytest.param("needs_you", "full", None, True, False, None, "working", id="needs-you-turn-open"),
+    pytest.param("needs_you", "full", None, True, True, "working", "working", id="needs-you-screen-working"),
+    # Must type: an open ask on a row that reads idle or working.
+    pytest.param("idle", "full", None, True, False, None, "idle", id="open-ask-idle"),
+    pytest.param("working", "full", None, True, False, None, "working", id="open-ask-working"),
+    # Must type: a start and a wait outside.
+    pytest.param("starting", "full", None, False, False, None, "idle", id="starting"),
+    pytest.param("waiting_outside", "full", None, False, False, None, "idle", id="waiting-outside"),
+    # Must type: a watch level below full, for a cause other than a restart.
+    pytest.param("idle", "telemetry", "no_hooks", False, False, None, "idle", id="no-hooks"),
+    pytest.param("working", "agent_list", "all_hooks_off", False, False, None, "working", id="all-hooks-off"),
+    pytest.param("idle", "none", "trust_declined", False, False, "working", "working", id="trust-declined-working"),
+    # Must take the screen's turn over the row's.
+    pytest.param("idle", "full", None, False, False, "working", "working", id="screen-working-over-idle"),
+    pytest.param("working", "full", None, False, False, "idle", "idle", id="screen-idle-over-working"),
+])
+def test_a_clear_input_box_takes_the_send_whatever_the_ask_state_or_watch_level(
+    *, harness, state, level, cause, blocking, idle_under_ask, screen, expected,
+):
+    projection = _projection(
+        state=state, watch_level=level, blocking=blocking, harness=harness, watch_cause=cause,
+    ).model_copy(update={"idle_under_ask": idle_under_ask})
+    assert tray.writer_answer(projection=projection, terminal_running=True, screen=screen, box_clear=True) == expected
+
+
+@pytest.mark.parametrize("harness", ["claude_code", "codex_tab"])
+@pytest.mark.parametrize(("state", "terminal", "expected"), [
+    ("stopped", True, "stopped"), ("interrupted", True, "stopped"), ("failed", True, "stopped"),
+    ("stopping", True, "no_input_state"), ("limit_reached", True, "no_input_state"),
+    ("waiting_on_trust", True, "needs_you"), ("waiting_on_approval", True, "needs_you"),
+    ("waiting_on_setup", True, "needs_you"), ("done", False, "tab_gone"), ("done", True, "no_input_state"),
+])
+@pytest.mark.parametrize("screen", [None, "idle", "working"])
+def test_a_clear_input_box_never_types_into_a_stopped_limited_waiting_or_ended_writer(
+    *, harness, state, terminal, expected, screen,
+):
+    assert state in tray.BOX_HELD_STATES
+    projection = _projection(state=state, harness=harness)
+    assert tray.writer_answer(projection=projection, terminal_running=terminal, screen=screen, box_clear=True) == (
+        expected
+    )
+
+
+def test_a_clear_box_types_every_row_outside_the_held_states_and_changes_nothing_inside_them():
+    """Both ways over every row: a clear box answers a row in ``BOX_HELD_STATES`` as no box does, and every other
+    row ``idle`` or ``working``, the screen's turn when it reads one."""
+    typed = 0
+    for state, level, cause, blocking, idle_under_ask, screen, terminal, harness in product(
+        get_args(SessionState), get_args(WatchLevel), (None, *get_args(WatchCause)), (False, True), (False, True),
+        (None, "idle", "working"), (True, False), ("claude_code", "codex_tab"),
+    ):
+        projection = _projection(
+            state=state, watch_level=level, blocking=blocking, harness=harness, watch_cause=cause,
+        ).model_copy(update={"idle_under_ask": idle_under_ask})
+        before, clear = (
+            tray.writer_answer(projection=projection, terminal_running=terminal, screen=screen, box_clear=box_clear)
+            for box_clear in (False, True)
+        )
+        cell = (state, level, cause, blocking, idle_under_ask, screen, terminal, harness)
+        if state in tray.BOX_HELD_STATES:
+            assert clear == before, cell
+        else:
+            assert clear in ((screen,) if screen is not None else ("idle", "working")), cell
+        typed += clear != before
+    assert typed > 0
 
 
 _CODEX_CONVERSATION = "01a23649-2cef-75f0-9efd-87639cef119f"

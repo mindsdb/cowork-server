@@ -300,3 +300,32 @@ def test_local_integration_mcp_follows_the_desktop_database_file_only(monkeypatc
     monkeypatch.setenv("DATABASE_URI", "postgresql://example.invalid/cowork")
     mcp = tomllib.loads("\n".join(_integration_launch().config_overrides))["mcp_servers"]["mindshub_code"]
     assert "DATABASE_URI" not in mcp.get("env", {})
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_windows_local_profile_is_offline_and_protects_metadata(tmp_path, allowed):
+    (tmp_path / ".git").mkdir()
+    launch = codex_config.prepare_launch(
+        EngineSessionConfig(model="fable", permission_mode=PermissionMode.workspace,
+                            windows_local=True, writes_allowed=allowed),
+        tmp_path, "http://127.0.0.1:26866/api/v1/coding/inference",
+    )
+    parsed = tomllib.loads("\n".join(launch.config_overrides))
+    assert parsed["windows"]["sandbox"] == "elevated"
+    profile = parsed["permissions"][parsed["default_permissions"]]
+    assert profile["network"] == {"enabled": False}
+    assert profile["filesystem"] == {
+        ":minimal": "read", ":workspace_roots": "write" if allowed else "read",
+        str(tmp_path / ".git"): "read",
+    }
+    assert launch.sandbox_policy is None
+    assert "sandbox" not in launch.thread_params
+
+
+@pytest.mark.parametrize("control", [
+    {"permission_mode": PermissionMode.full_access}, {"network_access": True}, {"additional_dirs": ("extra",)},
+])
+def test_windows_local_cannot_expand_access(tmp_path, control):
+    config = {"model": "fable", "permission_mode": PermissionMode.supervised, "windows_local": True}
+    with pytest.raises(ValueError, match="Windows Local"):
+        codex_config.prepare_launch(EngineSessionConfig(**(config | control)), tmp_path, "http://localhost")
