@@ -489,15 +489,16 @@ def _not_one_step(t: str) -> bool:
     return False
 
 
-_MID_CORRECTION = re.compile(r"(?i),?\s+(?:no wait|no,? wait|wait,? no|sorry|i mean|i meant|no|no espera|perdón|perdon|digo|quiero decir)"
-                             r"[,.]\s+")
+# Single spaces: the text is already normalized (one space between words), and no unbounded run is scanned.
+_MID_CORRECTION = re.compile(r"(?i),? (?:no wait|no,? wait|wait,? no|sorry|i mean|i meant|no|no espera|perdón|perdon|digo|quiero decir)"
+                             r"[,.] ")
 
 
 def self_corrected(text: str) -> str:
     """What the person meant when they corrected themselves mid-sentence: "see you at three, no wait, at four" -> "see
     you at four"; "put 1500 in C6, no, 1250" -> "put 1250 in C6"; "subject budget review, no, budget recap" ->
     "subject budget recap". A correction at the start ("no, the other one") is left to the rules."""
-    parts = _MID_CORRECTION.split(text, maxsplit=1)
+    parts = _MID_CORRECTION.split(" ".join(text.split()), maxsplit=1)
     if len(parts) != 2 or not parts[0].strip() or not parts[1].strip() or len(parts[0].split()) < 1:
         return text
     pre, post = parts[0].strip(), parts[1].strip().rstrip(".")
