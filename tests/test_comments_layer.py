@@ -106,6 +106,12 @@ def test_serve_injects_only_with_flag():
             r = client.get(f"/api/v1/artifacts/serve/proj/index.html?{ACTIVATION_PARAM}=1")
             assert r.status_code == 200
             assert "anton-comments" in r.text
+            assert "var V2 = 1 === 2;" in r.text
+
+            # Version 2 of the layer on request.
+            r_v2 = client.get(f"/api/v1/artifacts/serve/proj/index.html?{ACTIVATION_PARAM}=2")
+            assert r_v2.status_code == 200
+            assert "var V2 = 2 === 2;" in r_v2.text
 
             # Same document without the flag → untouched.
             r2 = client.get("/api/v1/artifacts/serve/proj/index.html")

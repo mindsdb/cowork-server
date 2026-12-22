@@ -40,7 +40,7 @@ from cowork.api.v1.permissions import AuthenticatedInOrgMode, DesktopOnly, OpenB
 from cowork.api.v1.artifact_preview import (
     artifact_response_headers,
     html_preview_response,
-    wants_comment_layer,
+    comment_layer_version,
     wants_html_preview,
 )
 from cowork.api.v1.artifact_scope import (
@@ -1410,7 +1410,7 @@ async def preview_asset(token: str, rel_path: str, request: Request, scope: Scop
         # Offload the (potentially large) synchronous read so it doesn't stall
         # the event loop / other in-flight SSE streams — this endpoint is async.
         resp = await run_in_threadpool(
-            html_preview_response, target, comments=wants_comment_layer(request)
+            html_preview_response, target, comment_layer=comment_layer_version(request)
         )
         if resp is not None:
             return resp
@@ -1444,7 +1444,7 @@ def serve_artifact_file(
     # This endpoint is a sync `def`, so FastAPI already runs it in a threadpool
     # — the blocking read here doesn't touch the event loop.
     if wants_html_preview(media_type, request):
-        resp = html_preview_response(target, comments=wants_comment_layer(request))
+        resp = html_preview_response(target, comment_layer=comment_layer_version(request))
         if resp is not None:
             return resp
     return FileResponse(target, media_type=media_type, headers=artifact_response_headers(media_type))
