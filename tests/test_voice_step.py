@@ -15,7 +15,7 @@ import pytest
 from cowork.server import create_app
 from cowork.services import tool_router, voice_step
 
-CONTRACT_SHA = "875759129a247eeba15d074298d10e839566ee9c3eb775868a5ced4de8fbdfe4"
+CONTRACT_SHA = "3784356fdb06d18315de7f2c8bcf417e86438ec0ba26fca9e97b9cce0996984c"
 NAMES = ["Minura Example", "Dana Example", "acme-daily-stats", "general"]
 SLACK = {"front_app": "Slack", "screen_names": NAMES, "memory": {"last_place": {"app": "Slack"}}}
 
@@ -42,8 +42,8 @@ ROWS = [
     ("put Slack on the right", {}, "window_place", {"where": "right"}, {"app": "Slack"}),
     ("move this window to desktop 3", {}, "window_to_desktop", {"n": 3}, {}),
     ("quit Zoom", {}, "close", {"what": "app", "app": "Zoom"}, {}),
-    ("scroll up in the chat", {}, "scroll", {"dir": "up", "area": "chat"}, {}),
-    ("scroll until you see the budget row", {}, "scroll_find", {"text": "budget row"}, {}),
+    ("scroll up in the chat", {}, "scroll", {"dir": "up", "area": "messages"}, {}),
+    ("scroll until you see the budget row", {}, "scroll_find", {"text": "budget"}, {}),
     ("click Send", {}, "click", {"label": "Send"}, {}),
     ("the second link", {}, "click", {"nth": 2, "of": "link"}, {}),
     ("the last message", {}, "click", {"nth": -1}, {}),
@@ -91,7 +91,7 @@ def test_one_instruction_is_one_macro(say, context, macro, params, place):
 
 def test_messages_while_slack_is_discussed_are_slacks_dms_never_the_messages_app():
     got = voice_step.pick_rules("go to messages", SLACK)
-    assert (got.macro, got.params, got.place) == ("click", {"label": "DMs"}, {"app": "Slack"})
+    assert (got.macro, got.params, got.place) == ("open_view", {"view": "Direct messages"}, {"app": "Slack"})
     assert voice_step.pick_rules("open Messages", {"front_app": "Finder"}).params == {"app": "Messages"}
 
 
@@ -105,9 +105,10 @@ def test_corrections_replace_the_last_macros_value_and_rerun_it():
     assert other.macro == "correct" and other.rerun == {"macro": "search", "params": {"text": "Mina Example"}}
     assert voice_step.pick_rules("type it", ctx).params == {"text": "Menorah"}
     assert voice_step.pick_rules("you didn't type anything", ctx).macro == "recheck"
-    again = voice_step.pick_rules("a bit more", {"memory": {"last_macro": {"macro": "scroll", "params": {
-        "dir": "down", "amount": "bit"}}}})
+    last_scroll = {"memory": {"last_macro": {"macro": "scroll", "params": {"dir": "down", "amount": "bit"}}}}
+    again = voice_step.pick_rules("more", last_scroll)
     assert again.macro == "repeat" and again.rerun["params"]["amount"] == "page"
+    assert voice_step.pick_rules("a bit more", last_scroll).rerun["params"]["amount"] == "bit"
 
 
 def test_okay_after_an_offer_runs_it_and_no_after_an_either_or_asks():
@@ -115,7 +116,8 @@ def test_okay_after_an_offer_runs_it_and_no_after_an_either_or_asks():
     got = voice_step.pick_rules("okay", {"memory": {"offer": offer}})
     assert got.macro == "yes" and got.rerun == offer and not got.params
     no = voice_step.pick_rules("no", {"memory": {"question": {"kind": "either_or", "options": ["Mina", "Minura"]}}})
-    assert no.macro == "no" and no.confidence >= voice_step.ASK_MODEL_BELOW
+    # Neither of the two: ask for the name, offering to take it spelled.
+    assert no.macro == "ask" and no.params == {"question": "name", "offer_spelling": True}
 
 
 def test_letters_said_one_by_one_are_one_word():
@@ -217,3 +219,45 @@ async def test_the_step_route_picks_one_macro_on_the_desktop_with_v2_on(step_env
     assert (await _step({"say": "open Slack"})).status_code == 403
     step_env.usable = True
     assert (await _step({"say": "x", "context": {"blob": "x" * 70_000}})).status_code == 422
+
+
+WINDOWS = [{"app": "Chrome", "title": "Invoices – Acme Billing"}, {"app": "Ledger", "title": "budget_2026"},
+           {"app": "Ledger", "title": "headcount_plan"}, {"app": "Slack", "title": "Slack – Huddle: launch-q1"}]
+
+
+def test_a_window_by_its_title_from_the_screen_and_an_ask_when_two_fit():
+    ctx = {"front_app": "Finder", "apps": ["Chrome", "Ledger", "Slack", "Finder"], "windows": WINDOWS}
+    got = voice_step.pick_rules("go to the budget spreadsheet", ctx)
+    assert (got.macro, got.params, got.place) == ("window_pick", {"app": "Ledger", "title": "budget_2026"}, {"app": "Ledger"})
+    got = voice_step.pick_rules("show me the window with the invoices", ctx)
+    assert got.params == {"app": "Chrome", "title": "Invoices"}
+    two = voice_step.pick_rules("open the window with the spreadsheet", ctx)
+    assert two.macro == "ask" and len(two.alternatives) == 2
+
+
+def test_spoken_urls_spanish_clicks_and_spelled_text_with_words():
+    assert voice_step.pick_rules("go to docs dot example dot com slash start", {"front_app": "Chrome"}).params == {
+        "op": "url", "url": "docs.example.com/start"}
+    got = voice_step.pick_rules("abre el tercer resultado", {"front_app": "Finder"})
+    assert (got.macro, got.params) == ("click", {"nth": 3, "of": "result"})
+    got = voice_step.pick_rules("in the name field type M I N U R A space Example", {"front_app": "Form Lab"})
+    assert (got.macro, got.params) == ("type_text", {"text": "Minura Example", "field": "Name"})
+
+
+def test_send_asks_first_unless_already_a_yes_or_nothing_to_send():
+    ctx = {"front_app": "Slack", "focused": "composer", "value": "running late",
+           "screen_names": ["DM with Dana Example"]}
+    got = voice_step.pick_rules("send it", ctx)
+    assert (got.macro, got.params) == ("confirm", {"action": "send", "text": "running late", "to": "Dana Example"})
+    assert voice_step.pick_rules("sí, mándalo", ctx).macro == "submit"
+    assert voice_step.pick_rules("send it", {**ctx, "value": ""}).macro == "submit"
+
+
+def test_widgets_by_rule_and_the_previous_app_from_history():
+    ctx = {"front_app": "Slack", "widgets": ["Daily signups"]}
+    got = voice_step.pick_rules("pon el widget en todos los escritorios", ctx)
+    assert (got.macro, got.params) == ("widget_move", {"title": "Daily signups", "to": "all"})
+    got = voice_step.pick_rules("take me back", {"front_app": "Ledger", "memory": {"app_history": ["Slack@1", "Ledger@2"]}})
+    assert (got.macro, got.place) == ("go_back", {"app": "Slack"})
+    got = voice_step.pick_rules("go to view and then show path bar", {"front_app": "Finder"})
+    assert (got.macro, got.params) == ("menu", {"path": ["View", "Show Path Bar"]})

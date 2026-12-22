@@ -23,6 +23,7 @@ import json
 import re
 import sys
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -73,9 +74,10 @@ def contract() -> dict:
 # ── words ──
 
 _LEAD = re.compile(
-    r"(?i)^(?:(?:ok(?:ay)?|so|and|then|now|hey|alright|all right|um+|uh+|well|right|cool|great|perfect|good)[,.]?\s+)*"
+    r"(?i)^(?:(?:ok(?:ay)?|so|and|then|now|hey|alright|all right|um+|uh+|hm+|eh+|well|right|cool|great|perfect|good|actually|"
+    r"oye|o sea|bueno|pues|a ver|vale|venga|mira|y)[,.]?\s+)*"
     r"(?:(?:can|could|would|will) you(?: please)?\s+|please\s+|i (?:want|need|'d like) you to\s+|let'?s\s+|"
-    r"go ahead and\s+|just\s+|try to\s+|now\s+)*")
+    r"go ahead and\s+|just\s+|try to\s+|now\s+|(?:puedes|podrías|me puedes)\s+|por favor\s+)*")
 _TAIL = re.compile(r"(?i)[\s,]*(?:please|for me|now|thanks|thank you|right now|real quick)?[\s.!?]*$")
 
 
@@ -90,23 +92,40 @@ def _norm(say: str) -> str:
 _LETTER_NAMES = {
     "ay": "a", "bee": "b", "be": "b", "see": "c", "cee": "c", "sea": "c", "dee": "d", "ee": "e", "ef": "f",
     "eff": "f", "gee": "g", "aitch": "h", "eye": "i", "jay": "j", "kay": "k", "el": "l", "ell": "l", "em": "m",
-    "en": "n", "oh": "o", "pee": "p", "cue": "q", "queue": "q", "ar": "r", "are": "r", "es": "s", "ess": "s",
+    "en": "n", "oh": "o", "pee": "p", "cue": "q", "queue": "q", "ar": "r", "are": "r", "ess": "s",
     "tee": "t", "tea": "t", "you": "u", "vee": "v", "double-u": "w", "ex": "x", "why": "y", "zee": "z", "zed": "z",
+    # Spanish
+    "ce": "c", "de": "d", "efe": "f", "ge": "g", "hache": "h", "jota": "j", "ka": "k", "ele": "l", "eme": "m",
+    "ene": "n", "eñe": "ñ", "pe": "p", "cu": "q", "erre": "r", "ere": "r", "ese": "s", "te": "t", "uve": "v",
+    "equis": "x", "ye": "y", "zeta": "z", "underscore": "_", "dash": "-", "hyphen": "-", "guion": "-", "guión": "-",
 }
 _TOKEN = r"(?:[A-Za-z](?![A-Za-z'])|" + "|".join(sorted(map(re.escape, _LETTER_NAMES), key=len, reverse=True)) + r"(?![A-Za-z]))"
 _SPELL_RUN = re.compile(rf"(?i)(?<![A-Za-z']){_TOKEN}(?:[\s,.\-]+{_TOKEN}){{2,}}")
 
 
+_AS_IN = re.compile(r"(?i)\b([a-z])\s+(?:as in|like|de|como)\s+[A-Za-z]+\b")
+
+
 def spelled_word(say: str) -> str | None:
-    """Letters said one by one, joined (\"M I N U R A\" -> \"MINURA\"); None without a run of three or more."""
+    """Letters said one by one, joined (\"M I N U R A\" -> \"MINURA\"); None without a run of three or more.
+    "underscore" and "dash" join as _ and -, and whole words between spelled runs stay ("a c m e h u b underscore
+    daily underscore stats" -> "acmehub_daily_stats")."""
+    text = _AS_IN.sub(r"\1", str(say or "")[:MAX_SAY])
+    if re.search(r"(?i)\b(?:underscore|dash|hyphen|guion|guión)\b", text):
+        m = re.search(r"(?i)((?:\b[a-z]\b[\s,]*){2,}[a-z]?)((?:\s*\b(?:underscore|dash|hyphen|guion|guión)\b\s*[a-z]+)+)", text)
+        if m:
+            head = re.sub(r"[\s,]", "", m.group(1))
+            tail = re.sub(r"(?i)\s*\b(?:underscore)\b\s*", "_", m.group(2))
+            tail = re.sub(r"(?i)\s*\b(?:dash|hyphen|guion|guión)\b\s*", "-", tail)
+            return (head + tail).replace(" ", "").lower()
     best = None
-    for m in _SPELL_RUN.finditer(str(say or "")[:MAX_SAY]):
+    for m in _SPELL_RUN.finditer(text):
         toks = re.split(r"[\s,.\-]+", m.group(0).strip(" ,.-"))
         letters = [_LETTER_NAMES.get(t.casefold(), t) for t in toks if t]
         # "a" and "I" alone are words: a run must hold at least one other single letter or a letter name.
         if all(t.casefold() in ("a", "i") for t in toks):
             continue
-        if sum(len(t) == 1 for t in toks) < 2 and not any(t.casefold() in _LETTER_NAMES for t in toks):
+        if sum(len(t) == 1 for t in toks) < 2 and sum(t.casefold() in _LETTER_NAMES for t in toks) < 3:
             continue
         word = "".join(letters).upper()
         if best is None or len(word) > len(best):
@@ -138,10 +157,12 @@ _BROWSERS = {"chrome", "google chrome", "safari", "firefox", "arc", "edge", "mic
 _FOLDERS = ("Downloads", "Documents", "Desktop", "Applications", "Pictures", "Music", "Movies", "Home", "Trash",
             "Recents", "iCloud Drive")
 _CHAT = {"slack", "microsoft teams", "teams", "discord"}
+_ES_FOLDER = {"documentos": "Documents", "descargas": "Downloads", "escritorio": "Desktop", "imágenes": "Pictures",
+              "música": "Music", "papelera": "Trash", "aplicaciones": "Applications"}
 
 
 def _apps(context: dict) -> list[str]:
-    extra = [str(context.get("front_app") or "")]
+    extra = [str(context.get("front_app") or ""), *(str(a) for a in (context.get("apps") or [])[:200] if isinstance(a, str))]
     place = context.get("place") or {}
     if isinstance(place, dict):
         extra.append(str(place.get("app") or ""))
@@ -163,11 +184,25 @@ def app_in(text: str, context: dict) -> str:
     for a in _apps(context):
         if re.search(rf"(?<![\w-]){re.escape(a.casefold())}(?![\w-])", low):
             return a
+    for a in [str(a) for a in (context.get("apps") or []) if isinstance(a, str) and " " in a]:
+        if re.search(rf"(?<![\w-]){re.escape(a.split()[0].casefold())}(?![\w-])", low):
+            return a
     return ""
 
 
 def _is_app(text: str, context: dict) -> str:
-    t = re.sub(r"(?i)^(?:the|my)\s+|\s+(?:app|application|window|again)$", "", text.strip(" .")).strip()
+    """The app *text* names: its name, or the first word of one the computer has ("notepad" -> "Notepad Lab")."""
+    t = re.sub(r"(?i)^(?:the|my|el|la|mi)\s+|\s+(?:app|application|aplicación|window|ventana|again)$", "",
+               text.strip(" .")).strip()
+    if not t:
+        return ""
+    listed = [str(a) for a in (context.get("apps") or []) if isinstance(a, str)]
+    for a in listed:
+        if t.casefold() == a.casefold():
+            return a
+    firsts = [a for a in listed if " " in a and a.split()[0].casefold() == t.casefold()]
+    if len(firsts) == 1:
+        return firsts[0]  # the computer's own name for it ("zoom" -> "Zoom Example")
     for a in _apps(context):
         if t.casefold() == a.casefold():
             return a
@@ -205,6 +240,8 @@ def split_scope(text: str, context: dict) -> tuple[dict, str]:
             cand = " ".join(words[:n])
             if (app := _is_app(cand, context)):
                 rest = text[m.start("app") + len(cand):].lstrip()
+                if re.match(r"(?i)(?:box|field|section|tab|menu|column|row|list|campo|caja)\b", rest):
+                    return {}, text  # "in the notes box": a field, not the Notes app
                 rest = re.sub(r"(?i)^(?:app|window)\b", "", rest).lstrip(" ,:")
                 return {"app": app}, rest
         return {}, text
@@ -238,23 +275,71 @@ def _likeness(heard: str, name: str) -> float:
     return max(spell, 0.9 * sound) + first
 
 
-def resolve_name(heard: str, context: dict, spelled: str | None = None) -> tuple[str, list[str]]:
-    """The name to use and the other candidates, best first. A spelling wins; else a visible or confirmed name that
-    matches well (the screen's spelling); else what was heard."""
-    names = [str(n) for n in (context.get("screen_names") or []) if isinstance(n, str) and n.strip()][:200]
-    names += [str(n) for n in (_memory(context).get("confirmed_names") or []) if isinstance(n, str)]
+def _fold(text: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFD", str(text)) if unicodedata.category(c) != "Mn").casefold()
+
+
+def _compact(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", _fold(text))
+
+
+def _name_pool(context: dict, kind: str = "") -> list[str]:
+    raw = [*(context.get("screen_names") or []), *(_memory(context).get("confirmed_names") or []),
+           *(_memory(context).get("candidates") or [])]
+    names, seen = [], set()
+    for n in raw:
+        if not isinstance(n, str) or not n.strip() or len(n) > 120 or n in seen:
+            continue
+        seen.add(n)
+        if kind == "dm" and n.startswith("#"):
+            continue
+        if kind == "channel" and not n.startswith("#") and " " in n.strip():
+            continue
+        names.append(n)
+    return names[:300]
+
+
+def _is_group(name: str) -> bool:
+    return "," in name
+
+
+def resolve_name(heard: str, context: dict, spelled: str | None = None, kind: str = "") -> tuple[str, list[str]]:
+    """The name to use and the other candidates, best first (screen context first: a visible or confirmed name that
+    matches what was heard by spelling or sound takes the screen's spelling). A spelling wins over the heard name:
+    it picks the one name that has it as a word, else it is used as spelled. A weak match keeps the heard name (the
+    client's autocomplete then finds it)."""
+    names = _name_pool(context, kind)
     if spelled:
-        hit = next((n for n in names if re.sub(r"\W", "", n).casefold() == spelled.casefold()), "")
-        return hit or spelled.capitalize(), []
+        want = _compact(spelled)
+        hits = [n for n in names if _compact(n) == want or (not _is_group(n) and want in
+                                                             {_compact(w) for w in re.split(r"[\s_\-#]+", n) if w})]
+        if len(hits) == 1 or (hits and len({h for h in hits if not _is_group(h)}) == 1):
+            return next(h for h in hits if not _is_group(h)) if any(not _is_group(h) for h in hits) else hits[0], []
+        return spelled if not spelled.isupper() else spelled.capitalize(), []
     heard = heard.strip(" .,'\"")
     if not names or not heard:
         return heard, []
-    scored = sorted(((max(_likeness(heard, n), *(_likeness(heard, part) for part in re.split(r"[\s_\-]+", n) if part)), n)
-                     for n in names), reverse=True)
-    best = [n for s, n in scored if s >= 0.72]
+    want = _compact(heard)
+    exact = [n for n in names if _compact(n) == want]
+    if exact:
+        return exact[0], []
+    words = [w for w in re.split(r"[\s,]+", _fold(heard)) if w]
+    if len(words) == 1:
+        firsts = [n for n in names if not _is_group(n) and not n.startswith("#") and
+                  _compact(re.split(r"[\s_\-]+", n.strip())[0]) == want]
+        if len(firsts) == 1:
+            near = [n for n in names if n != firsts[0] and not _is_group(n) and not n.startswith("#") and
+                    _likeness(heard, re.split(r"[\s_\-]+", n.strip())[0]) >= 0.6]
+            return firsts[0], near[:2]
+    def score(n: str) -> float:
+        parts = [p for p in re.split(r"[\s_\-#,]+", n) if p]
+        best = max([_likeness(heard, n), _likeness(want, _compact(n)), *(_likeness(heard, p) for p in parts)])
+        return best - (0.05 if _is_group(n) else 0.0)
+    scored = sorted(((score(n), n) for n in names), key=lambda x: (-x[0], len(x[1])))
+    best = [n for sc, n in scored if sc >= 0.74]
     if best:
         return best[0], best[1:3]
-    return heard, [n for s, n in scored[:2] if s >= 0.5]
+    return heard, [n for sc, n in scored[:2] if sc >= 0.5]
 
 
 # ── referents ──
@@ -278,7 +363,7 @@ def _strip_quotes(text: str) -> str:
 _N = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
       "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5, "sixth": 6, "seventh": 7, "eighth": 8,
       "ninth": 9, "tenth": 10, "once": 1, "twice": 2, "thrice": 3, "a": 1, "an": 1, "last": -1, "bottom": -1,
-      "top": 1, "uno": 1, "dos": 2, "tres": 3, "primer": 1, "primero": 1, "primera": 1, "segundo": 2,
+      "top": 1, "uno": 1, "dos": 2, "tres": 3, "cuatro": 4, "cinco": 5, "seis": 6, "primer": 1, "primero": 1, "primera": 1, "segundo": 2,
       "segunda": 2, "tercero": 3, "tercera": 3, "último": -1, "ultimo": -1, "última": -1}
 
 
@@ -364,48 +449,124 @@ def pick_rules(say: str, context: dict | None = None) -> Pick | None:
     raw = " ".join(str(say or "")[:MAX_SAY].split())
     if not raw:
         return None
+    context = {**context, "_say": raw}
     spelled = spelled_word(raw)
     t = _norm(raw)
     low = t.casefold()
     out = _meta(raw, t, low, spelled, context, mem)
     if out is None:
         place, rest = split_scope(t, context)
+        if not place:
+            place, rest = lead_app(t, context)
+        rest = _without_trailing_fragment(rest) if place else _without_trailing_fragment(t)
+        if place and re.fullmatch(r"(?i)(?:open|abre|go|ve|search|busca|type|escribe|click|and|then|y)", rest.strip(" ,.")):
+            rest = ""
         if place and not rest.strip(" ,."):
             out = _p("scope", SURE)
+            if lead_app(t, context)[0] and not split_scope(t, context)[0]:
+                out = _p("app_open", SURE, app=place["app"])  # "go to Slack and open …": the app, then the rest
         else:
             out = _instruction(rest or t, context, spelled)
         if out is not None and place:
             out.place = {**place, **out.place}
+    if out is None and context.get("focused") and _text_field(str(context.get("focused"))) and not _QUESTION.match(t):
+        out = _p("type_text", LIKELY, text=t)  # dictation into the focused field
     if out is None:
         return None
     if spelled and out.spelled is None:
         out.spelled = spelled
+    _with_place(out, context)
     return out
 
 
+# The place (rule 1): the app named now, else the one discussed last, else the front window; our windows never.
+_NO_PLACE = {"go_back", "desktop_switch", "overview", "system", "stop", "go_on", "none", "ask", "anton", "no", "scope", "yes",
+             "correct", "recheck", "repeat", "undo"}
+
+
+def _ours(app: str) -> bool:
+    return bool(re.search(r"(?i)\bcowork\b|call bar|\bwidget\b", app or ""))
+
+
+def _with_place(out: Pick, context: dict) -> None:
+    if out.macro == "go_back":
+        hist = [h for h in (_memory(context).get("app_history") or []) if isinstance(h, str) and not _ours(h)]
+        if len(hist) >= 2:
+            out.place = {**out.place, "app": hist[-2].split("@")[0].split(":")[0]}  # the app before this one
+        return
+    if out.place.get("app") or out.macro.startswith("widget_") or (out.macro in _NO_PLACE and not out.rerun):
+        return
+    named = out.params.get("app") if out.macro in ("app_open", "close", "window_pick") else ""
+    listed = [str(a).casefold() for a in (context.get("apps") or []) if isinstance(a, str)]
+    if named and listed and str(named).casefold() not in listed:
+        named = ""  # not on this computer: the client says so from where the person is
+    if not named and out.macro in ("browse",) and _discussed_app(context).casefold() not in _BROWSERS:
+        named = next((a for a in (context.get("apps") or []) if isinstance(a, str) and a.casefold() in _BROWSERS), "")
+    if not named and out.macro == "open_place" and _discussed_app(context).casefold() not in _CHAT:
+        named = next((a for a in (context.get("apps") or []) if isinstance(a, str) and a.casefold() in _CHAT), "")
+    if not named and out.macro in ("files",) and _discussed_app(context).casefold() not in _LISTS:
+        named = next((a for a in (context.get("apps") or []) if isinstance(a, str) and a.casefold() in _LISTS), "")
+    last = _memory(context).get("last_place")
+    app = named or (last.get("app") if isinstance(last, dict) else "") or context.get("front_app") or ""
+    if _ours(str(app)):
+        hist = [h for h in (_memory(context).get("app_history") or []) if isinstance(h, str) and not _ours(h)]
+        app = hist[-1].split(":")[0].split("@")[0] if hist else ""
+    if app:
+        out.place = {**out.place, "app": str(app)}
+
+
+def _text_field(name: str) -> bool:
+    return bool(re.search(r"(?i)\b(?:composer|message|field|box|search|subject|notes?|name|email|text|input|body|comment|"
+                          r"title|address|query)\b", name))
+
+
+_LEAD_APP = re.compile(r"(?i)^(?:(?:go|switch|jump) (?:to|over to)|open|bring up|ve a|abre|en|in)?\s*(?P<app>[\w .&'-]{2,30}?)\s*"
+                       r"(?:,|\band\b|\by\b|\bthen\b)\s+(?P<rest>.*)$")
+
+
+def lead_app(text: str, context: dict) -> tuple[dict, str]:
+    """A leading app with a joined instruction ("Slack and open my DM with Dana", "ve a Slack y abre …")."""
+    m = _LEAD_APP.match(text)
+    if not m or not (app := _is_app(m.group("app"), context)):
+        return {}, text
+    return {"app": app}, m.group("rest")
+
+
+_TRAIL = re.compile(r"(?i)\s*(?:,|\band\b|\by\b|\bthen\b)\s+(?:open|abre|go(?: to)?|ve(?: a)?|search|busca|type|escribe|click|"
+                    r"and|then|the|el|la|um+|uh+)?\s*$")
+
+
+def _without_trailing_fragment(text: str) -> str:
+    """"ve a Slack y abre" -> "ve a Slack": a verb with nothing after it isn't part of the instruction yet."""
+    return _TRAIL.sub("", text).strip() if _TRAIL.search(text) and len(_TRAIL.sub("", text).split()) >= 1 else text
+
+
 # Meta: stop, go on, yes/no, corrections, repeat, undo, recheck.
-_STOP = re.compile(r"(?i)^(?:stop|wait|hold on|hold it|pause|cancel that|never ?mind|freeze|halt|para|espera|detente|alto)"
-                   r"(?:\s+(?:it|that|there|now|a (?:sec|second|moment|minute)|please|right there))*$")
+_STOP = re.compile(r"(?i)^(?:(?:stop|wait|hold on|hold it|pause|cancel that|never ?mind|freeze|halt|para|espera|detente|alto|"
+                   r"no no|whoa)[,.!]?\s*)+(?:\s*(?:it|that|there|now|a (?:sec|second|moment|minute)|please|right there|ya))*$")
 _GO_ON = re.compile(r"(?i)^(?:go on|continue|carry on|resume|keep going|go ahead|proceed|sigue|continúa|continua)$")
 _YES = re.compile(r"(?i)^(?:ok(?:ay)?|yes|yeah|yep|yup|sure|please do|do it|go for it|that one|correct|right|exactly|"
                   r"sounds good|perfect|great|fine|alright|all right|yes please|sí|si|vale|claro|dale|correcto|de acuerdo)"
-                  r"(?:[,.!]?\s+(?:do it|go ahead|please|that's it|that one|type it|thanks|that's right))?$")
-_NO = re.compile(r"(?i)^(?:no|nope|nah|neither|none|neither of them|none of them|no(?:,)? neither|ninguno|ninguna|no es ninguno)"
-                 r"(?:[,.!]?\s+(?:thanks|thank you))?$")
+                  r"(?:[,.!]?\s+(?:do it|go ahead|please|that's it|that one|type it|thanks|that's right|that's (?:her|him|them|"
+                  r"the one)|open it|ábrelo|eso))?$")
+_NO = re.compile(r"(?i)^(?:no|nope|nah|neither|none|neither of them|none of them|no(?:,)? neither|ninguno|ninguna|no es ninguno|"
+                 r"(?:no[,.]?\s+)?ninguno de (?:los|las) dos|(?:no[,.]?\s+)?neither(?: one)?|no[,.]? none of (?:those|them))"
+                 r"(?:[,.!]?\s+(?:thanks|thank you|gracias))?$")
 _WRONG = re.compile(r"(?i)^(?:no[,.]?\s+)?(?:(?:not|wrong) (?:that|this|the) one|not that|wrong one|that's (?:the )?wrong"
                     r"(?: one)?|that's not it|not (?:him|her|them|it)|the other one|the other|other one|try the other one|"
                     r"no,? the other(?: one)?|el otro|la otra|ese no)$")
 _RECHECK = re.compile(r"(?i)(?:you didn't (?:type|do|click|press|write|search|open|scroll) anything|nothing happened|"
+                      r"no (?:escribiste|hiciste|pulsaste|pasó) nada|no se escribió nada|"
                       r"(?:it|that) didn't (?:work|do anything|happen|type)|you(?:'re| are) looking (?:right )?at it|"
                       r"it's right there|look again|check again|it's (?:right )?(?:in front of you|on (?:the )?screen)|"
                       r"you missed it|you didn't|no pasó nada|no hiciste nada)")
-_AGAIN = re.compile(r"(?i)^(?:again|do (?:it|that) again|one more(?: time)?|once more|repeat(?: that| it)?|same again|"
+_AGAIN = re.compile(r"(?i)^(?:again|do (?:it|that) again|try (?:it |that )?again|one more(?: time)?|once more|repeat(?: that| it)?|same again|"
                     r"(?:a (?:little |tiny )?bit |some |a little |a lot |much )?(?:more|further)|keep going|more|"
                     r"(?:a (?:little |tiny )?bit |a little )?less|not so much|too (?:much|far)|otra vez|más|un poco más|"
                     r"menos|de nuevo)$")
 _UNDO = re.compile(r"(?i)^(?:undo(?: that| it| this)?|take (?:that|it) back|revert(?: that| it)?|deshacer|deshaz)$")
 _VALUE_FIX = re.compile(r"(?i)^(?:no[,.!]?\s+|nope[,.!]?\s+|not \S+[,.]?\s+)?(?:it's|it is|its|i said|i meant|i mean|that's|"
-                        r"the name is|it should be|should be|actually|es|dije)\s+(?P<v>.+)$")
+                        r"the name is|it should be|should be|es|dije|se escribe)\s+(?P<v>.+)$")
 _VALUE_KEYS = ("text", "name", "label", "query", "title", "option", "url", "change", "what", "app")
 
 
@@ -427,14 +588,60 @@ def _scaled(last: dict, scale: str) -> dict | None:
     if not isinstance(last, dict) or not last.get("macro"):
         return None
     params = dict(last.get("params") or {})
-    if scale != "same" and "amount" in params:
+    if last["macro"] == "set_value" and "value" in params and scale == "same":
+        params = {k: v for k, v in params.items() if k not in ("value", "unit")} | {"step": "up"}  # "one more"
+    elif last["macro"] == "window_place" and scale == "less" and params.get("where") in ("bigger", "smaller"):
+        params = {**params, "where": "smaller" if params["where"] == "bigger" else "bigger", "amount": "small"}
+    elif scale != "same" and "amount" in params:
         params["amount"] = {"more": "page", "less": "bit"}[scale]
     return {"macro": last["macro"], "params": params}
 
 
+_OFFER_ACT = re.compile(r"(?i)\b(?:should i|shall i|want me to|do you want me to|would you like me to|i can|can i|"
+                        r"¿?quieres que)\s+(?P<act>[^?.!]+)")
+_OFFER_NAME = re.compile(r"(?i)\b(?:the closest is|closest match is|did you mean|is it|maybe|i found|lo más parecido es|"
+                         r"¿?es)\s+(?P<name>#?[\w'.\-]+(?:[ ,]+[A-Z][\w'.\-]+){0,3})")
+
+
+def offered(offer: dict | None, context: dict) -> dict | None:
+    """The offered macro: ``offer`` as a macro, or one read from our own offering line (``{say}``): "Should I search
+    messages for Minura instead?", "The closest is Minura Testperson. Open it?"."""
+    if not isinstance(offer, dict):
+        return None
+    if offer.get("macro"):
+        return {"macro": offer["macro"], "params": dict(offer.get("params") or {})}
+    said = str(offer.get("say") or "")[:400]
+    if not said:
+        return None
+    sub = {**context, "memory": {k: v for k, v in _memory(context).items() if k not in ("offer", "question")}}
+    m = _OFFER_ACT.search(said)
+    if m:
+        act = re.sub(r"(?i)\s+(?:instead|for you|now|then)$", "", m.group("act").strip())
+        got = pick_rules(act, sub)
+        if got is not None and got.macro not in ("ask", "none", "yes", "no"):
+            return {"macro": got.macro, "params": got.params}
+    n = _OFFER_NAME.search(said)
+    if n:
+        name = n.group("name").strip(" ,.")
+        name, _ = resolve_name(name, sub)
+        last = _memory(context).get("last_macro")
+        if isinstance(last, dict) and last.get("macro") == "search":
+            return {"macro": "search", "params": {"text": name}}
+        return {"macro": "open_place", "params": {"name": name, "kind": "channel" if name.startswith("#") else "dm"}}
+    return None
+
+
+def _offer_names(offer: dict | None) -> list[str]:
+    if isinstance(offer, dict) and offer.get("say") and (n := _OFFER_NAME.search(str(offer["say"])[:400])):
+        return [n.group("name").strip(" ,.")]
+    return []
+
+
 def _meta(raw: str, t: str, low: str, spelled: str | None, context: dict, mem: dict) -> Pick | None:
     last = mem.get("last_macro") if isinstance(mem.get("last_macro"), dict) else None
-    offer = mem.get("offer") if isinstance(mem.get("offer"), dict) else None
+    offer = offered(mem.get("offer") if isinstance(mem.get("offer"), dict) else None, context)
+    if offer and not last and mem.get("offer", {}).get("say"):
+        last = offer  # what a correction corrects when the offer came first
     question = mem.get("question") if isinstance(mem.get("question"), dict) else None
     bare = low.strip(" .!?,")
     if _STOP.match(bare):
@@ -446,17 +653,29 @@ def _meta(raw: str, t: str, low: str, spelled: str | None, context: dict, mem: d
     if _YES.match(bare):
         if offer:
             return Pick("yes", {}, rerun=offer)
-        return _p("yes", LIKELY if question else GUESS)
+        if isinstance(mem.get("offer"), dict) and mem["offer"]:
+            return _p("yes")  # a yes to the client's own question (a confirm): the client runs what it asked about
+        if not question:
+            return _p("none", LIKELY)  # a filler after a finished action
+        return _p("yes", LIKELY)
     if _NO.match(bare):
         if question and question.get("kind") == "either_or":
-            return _p("no")
+            return Pick("ask", {"question": "name", "offer_spelling": True})  # neither: ask for the name or a spelling
+        if _offer_names(mem.get("offer")) and not _OFFER_ACT.search(str((mem.get("offer") or {}).get("say") or "")):
+            return Pick("ask", {"question": "name", "offer_spelling": True})  # not that name: ask for it, offer spelling
         if offer or question:
             return _p("no", LIKELY)
         return _p("no", GUESS)
     if _WRONG.match(bare):
-        cands = [c for c in (mem.get("candidates") or []) if isinstance(c, str)]
-        rerun = _with_value(last, cands[1] if len(cands) > 1 else cands[0]) if last and cands else None
+        cands = [c for c in (mem.get("candidates") or []) if isinstance(c, str)] + _offer_names(mem.get("offer"))
+        current = {str(v) for v in ((last or {}).get("params") or {}).values()}
+        others = [c for c in cands if c not in current] if any(c in current for c in cands) else cands[1:] or cands
+        rerun = _with_value(last, others[0]) if last and others else None
+        if rerun and rerun["macro"] == "open_place" and not rerun["params"].get("kind"):
+            rerun["params"]["kind"] = "channel" if str(rerun["params"].get("name", "")).startswith("#") else "dm"
         return Pick("correct", {"wrong_target": True}, rerun=rerun, confidence=SURE)
+    if re.search(r"(?i)\byou didn'?t (?:press|hit) (?:enter|return)\b|\bno (?:pulsaste|diste) (?:enter|intro)\b", low):
+        return _p("submit")
     if _RECHECK.search(low):
         return Pick("recheck", {}, rerun={"macro": last["macro"], "params": dict(last.get("params") or {})} if last else None)
     if _UNDO.match(bare):
@@ -464,21 +683,29 @@ def _meta(raw: str, t: str, low: str, spelled: str | None, context: dict, mem: d
                                              "find_on_page", "open_place", "drag", "list_rows"):
             return _p("edit_text", op="undo")
         return _p("undo")
-    if _AGAIN.match(bare):
-        scale = "less" if re.search(r"(?i)\b(?:less|not so much|too (?:much|far)|menos)\b", bare) else (
+    if _AGAIN.match(bare) or (last and re.fullmatch(r"(?i)(?:(?:too (?:much|far|big|small)|that's too much|demasiado)[,.]?\s*)?"
+                                                    r"(?:a (?:little|bit|tiny bit) )?(?:less|more|smaller|bigger|menos|más)"
+                                                    r"(?: than that)?", bare)):
+        scale = "less" if re.search(r"(?i)\b(?:less|smaller|not so much|too (?:much|far)|menos)\b", bare) else (
             "more" if re.search(r"(?i)\b(?:more|further|keep going|más)\b", bare) and not re.search(
                 r"(?i)^(?:one more|once more)", bare) else "same")
         if last and last.get("macro") == "find_on_page" and scale == "same":
             return Pick("find_on_page", {"next": True})
-        return Pick("repeat", {"scale": scale}, rerun=_scaled(last, scale) if last else None,
-                    confidence=SURE if last else LIKELY)
+        rerun = _scaled(last, scale) if last else None
+        if rerun and "amount" in rerun["params"] and re.search(r"(?i)\b(?:bit|little|poco|tad|touch)\b", bare):
+            rerun["params"]["amount"] = "bit"  # "a bit more"
+        return Pick("repeat", {"scale": scale}, rerun=rerun, confidence=SURE if last else LIKELY)
     # A value correction: "no, it's M I N U R A", "no, Minura", "I said Dana", "no, M I N U R A".
+    if re.fullmatch(r"(?i)(?:it'?s |es )?[a-z] (?:as in|like|de|como) \w+[,.]?", bare):
+        return _p("none", LIKELY)  # one letter of a spelling: more is coming
     fix = _VALUE_FIX.match(t)
-    no_then = re.match(r"(?i)^(?:no|nope|not quite|wrong)[,.!]?\s+(?P<v>.+)$", t)
+    no_then = re.match(r"(?i)^(?:no|nope|not quite|wrong)[,.!]?\s+(?:not (?:that|this)(?: one)?[,.]?\s+)?(?:i (?:said|meant)\s+)?"
+                       r"(?:the\s+)?(?P<v>.+)$", t)
     value = ""
     if spelled and (fix or no_then or all_spelled(raw)):
         value = spelled
-    elif fix and len(fix.group("v").split()) <= 4 and not re.match(r"(?i)(?:not|wrong|the other)\b", fix.group("v")):
+    elif fix and len(fix.group("v").split()) <= 4 and not re.match(r"(?i)(?:not|wrong|the other)\b", fix.group("v")) \
+            and not _verb_start(fix.group("v")):
         value = _strip_quotes(fix.group("v"))
     elif no_then and len(no_then.group("v").split()) <= 3 and not _verb_start(no_then.group("v")):
         value = _strip_quotes(no_then.group("v"))
@@ -486,13 +713,24 @@ def _meta(raw: str, t: str, low: str, spelled: str | None, context: dict, mem: d
         if last:
             rerun = _with_value(last, _resolve_value(value, last, context, spelled))
             return Pick("correct", {"value": value}, rerun=rerun, spelled=spelled)
+        if spelled and (question and question.get("kind") == "name" or _discussed_app(context).casefold() in _CHAT):
+            # A spelled name with nothing to correct yet: the conversation with that name.
+            sub = {**context, "memory": {**mem, "candidates": [*(mem.get("candidates") or []),
+                                                               *_offer_names(question), *_offer_names(mem.get("offer"))]}}
+            name, _ = resolve_name(spelled, sub, spelled, kind="dm")
+            return Pick("open_place", {"name": name, "kind": "dm"}, spelled=spelled)
         return Pick("correct", {"value": value}, spelled=spelled, confidence=LIKELY)
     return None
 
 
 def _resolve_value(value: str, last: dict, context: dict, spelled: str | None) -> str:
-    if last.get("macro") in ("open_place", "search") and not spelled:
-        return resolve_name(value, context)[0]
+    """A corrected value as the last macro takes it: a person or channel name resolves (a spelling picks the one name
+    that has it); a search or typed text stays as said."""
+    if last.get("macro") == "open_place":
+        kind = str((last.get("params") or {}).get("kind") or "")
+        sub = {**context, "memory": {**_memory(context), "candidates": [*(_memory(context).get("candidates") or []),
+                                                                         *_offer_names(_memory(context).get("offer"))]}}
+        return resolve_name(value, sub, spelled, kind="" if kind == "any" else kind)[0]
     return value
 
 
@@ -520,22 +758,109 @@ def _instruction(t: str, context: dict, spelled: str | None) -> Pick | None:
 
 # Each rule: (text, lowercase, context, spelled) -> Pick | None, in order.
 
+def _r_switcher(t, low, context, spelled):
+    """"open the quick switcher and type M": the name strategy (type a letter or two, read the suggestions)."""
+    m = re.search(r"(?i)\b(?:quick switcher|switcher|cmd\+?k|command k)\b.*?\btype\s+(?:the letter\s+)?(?P<p>[a-z]{1,2})\b", low)
+    if m and not re.search(r"(?i)\btype\s+\w{3,}", low[m.start("p") - 5:]):
+        return _p("name_lookup", prefix=m.group("p").upper(), heard=str(_memory(context).get("last_value") or "") or None)
+    return None
+
+
+_W_NOUN = r"(?:widgets?|charts?|panels?|graphs?|hud)"
+
+
+def _widget_ctx(context: dict) -> bool:
+    """Whether the instruction is about our widget: it is key (``ours_front``), or the last object or place was it."""
+    last = _memory(context).get("last_object")
+    place = _memory(context).get("last_place")
+    return str(context.get("ours_front") or "").casefold() == "widget" or (
+        isinstance(last, dict) and str(last.get("kind") or "").casefold() == "widget") or (
+        isinstance(place, dict) and "widget" in str(place.get("window") or "").casefold())
+
+
+def widget_named(text: str, context: dict) -> str | None:
+    """The widget the words name, as the client lists it (``context.widgets``): its title, the one whose words were
+    said, or the only one; None when it can't tell."""
+    titles = [str(w) for w in (context.get("widgets") or []) if isinstance(w, str) and w.strip()][:20]
+    m = re.search(r"(?i)\b(?:the|my|that|this|el|mi)\s+(?P<t>(?:[\w&'.-]+\s+){1,3}?)" + _W_NOUN + r"\b", text)
+    heard = m.group("t").strip() if m else ""
+    if titles:
+        hw = {_compact(w) for w in re.split(r"\s+", heard) if len(w) > 2}
+        hits = [w for w in titles if hw and hw & {_compact(x) for x in w.split()}]
+        if len(hits) == 1:
+            return hits[0]
+        if len(titles) == 1:
+            return titles[0]
+    return heard or None
+
+
+_W_DESKTOP = re.compile(r"(?i)\b(?:desktop|escritorio|space)\s+(?:number\s+|número\s+)?(\d|one|two|three|four|five|six|uno|dos|tres|"
+                        r"cuatro)\b")
+_SP_N = {"uno": 1, "dos": 2, "tres": 3, "cuatro": 4, "cinco": 5, "seis": 6}
+
+
 def _r_widget(t, low, context, spelled):
-    if not re.search(r"(?i)\b(?:widgets?|charts?|panels?|graphs?|hud)\b", low):
+    named = re.search(rf"(?i)\b{_W_NOUN}\b", low) is not None
+    inside = re.search(r"(?i)\b(?:bars?|legend|leyenda|barras?|referrers|ask box|caja de preguntas)\b", low) is not None
+    ctx = _widget_ctx(context)
+    if not (named or (ctx and (inside or re.search(r"(?i)\b(?:it|this|that|lo|la|esto|eso)\b|ábrelo|ciérralo|muévelo", low)))
+            or (inside and context.get("widgets_shown"))):
         return None
-    if re.search(r"(?i)\bscroll\b", low):
-        d = "up" if re.search(r"\bup\b|\btop\b", low) else "down"
-        amt = "top" if "top" in low else "bottom" if "bottom" in low else "bit" if re.search(r"\b(?:bit|little)\b", low) else "page"
-        return _p("widget_scroll", title=voice_v2.widget_title(t) or None, dir=d, amount=amt)
-    m = re.match(r"(?i)^(?:click|press|tap|hit)\s+(?:on\s+)?(?:the\s+)?(.+?)\s+(?:in|on|inside)\s+(?:the|that|this|my)\s+"
-                 r"(?:[\w&'.-]+\s+){0,4}?(?:widget|chart|panel|graph)\b", t)
+    if named and re.search(r"(?i)\b(?:make|create|build|generate|give) (?:me )?(?:a|an|some|another) (?:[\w-]+ ){0,3}" + _W_NOUN, low):
+        return None  # a new one is Anton's
+    w = widget_named(t, context)
+    place = {"app": "Cowork", "window": f"widget: {w}" if w else "widget"}
+    def out(macro: str, conf: float = SURE, **params) -> Pick:
+        return Pick(macro, {k: v for k, v in params.items() if v not in (None, "")}, place=place, confidence=conf)
+    # The widget's own ask box: "ask the widget to …", "in the widget's ask box type …", "pídele al widget que …".
+    m = re.match(r"(?i)^(?:ask|tell|have) (?:the |that |this )?(?:[\w ]+? )?" + _W_NOUN + r" (?:to |that )?(?P<x>.+)$", t) or \
+        re.match(r"(?i)^(?:pídele|pide|dile) al? (?:la )?" + _W_NOUN + r" que (?P<x>.+)$", t)
     if m:
-        return _p("widget_click", title=voice_v2.widget_title(t[m.end(1):]) or None, label=_strip_quotes(m.group(1)))
-    asked = voice_v2.widget_request(t)
-    if not asked:
-        return None
-    op = asked.pop("op")
-    return _p(f"widget_{op}", **asked)
+        return out("widget_change", title=w, change=m.group("x").strip())
+    m = re.match(r"(?i)^(?:in|into|en) (?:the )?(?:widget'?s? )?(?:ask box|ask field|ask row|caja de preguntas)(?: del widget)?,?\s*"
+                 r"(?:type|write|escribe|put)\s+(?P<x>.+)$", t)
+    if m:
+        return out("widget_change", title=w, change=m.group("x").strip())
+    m = re.match(r"(?i)^make (?:the |that |this )?(?:[\w ]+? )?" + _W_NOUN + r" (?P<x>(?:show|display|use|have|be|look|only|"
+                 r"sort|include|add|go)\b.*)$", t)
+    if m:
+        return out("widget_change", title=w, change=m.group("x").strip())
+    if re.search(r"(?i)\bopen (?:it|this|that|the widget|el widget)? ?in cowork\b|\babre (?:el widget|lo)? ?en cowork\b|\bábrelo en cowork\b", low):
+        return out("widget_click", title=w, label="Open in Cowork")
+    if re.match(r"(?i)^(?:uh |um )?(?:in|en|inside|on) (?:the |el )?widget$", low):
+        return out("scope")
+    if re.search(r"(?i)\b(?:scroll|baja|sube|desplaza)\b", low):
+        d = "up" if re.search(r"(?i)\b(?:up|top|arriba|sube)\b", low) else "down"
+        amt = "top" if re.search(r"(?i)\b(?:top|arriba del todo)\b", low) else "bottom" if re.search(
+            r"(?i)\b(?:bottom|end|al final)\b", low) else "bit" if re.search(r"(?i)\b(?:bit|little|poco)\b", low) else "page"
+        return out("widget_scroll", title=w, dir=d, amount=amt)
+    m = re.match(r"(?i)^(?:click|press|tap|pick|select|haz clic en|pulsa|toca)\s+(?:on\s+)?(?:the\s+)?(?P<x>.+?)"
+                 r"(?:\s+(?:in|on|inside|en)\s+(?:the\s+|el\s+)?(?:[\w&'.-]+\s+){0,3}?" + _W_NOUN + r")?$", t)
+    if m and (inside or named or ctx):
+        x = m.group("x")
+        return out("widget_click", title=w, label=_strip_quotes(x))
+    if re.match(r"(?i)^(?:what|how much|how many|which|qué|cuánto|cuántos)\b", low) or low.endswith("?"):
+        kind, _target = look_question(low)
+        return out("look", question=kind if kind not in ("other", "read") or not re.search(
+            r"(?i)\b(?:for|on|el|del) (?:mon|tue|wed|thu|fri|sat|sun|lunes|martes|miércoles|jueves|viernes|sábado|domingo)", low)
+            else "value" if kind == "read" else t)
+    if re.search(r"(?i)\b(?:close|hide|dismiss|get rid of|cierra|oculta|quita|ciérralo)\b", low):
+        return out("widget_close", title=w, all=True if re.search(r"(?i)\ball (?:the |my )?widgets\b|todos los widgets", low) else None)
+    if re.search(r"(?i)\b(?:move|put|send|keep|pin|drag|mueve|pon|lleva|muévelo|deja)\b", low) and re.search(
+            r"(?i)\b(?:desktops?|escritorios?|here|aquí|spaces?)\b", low):
+        if re.search(r"(?i)\b(?:all|every|each|todos|cada)\b", low):
+            return out("widget_move", title=w, to="all")
+        n = _W_DESKTOP.search(low)
+        if n:
+            val = n.group(1).casefold()
+            return out("widget_move", title=w, to="desktop", desktop=int(val) if val.isdigit() else _N.get(val) or _SP_N.get(val))
+        return out("widget_move", title=w, to="here")
+    if re.search(r"(?i)\b(?:show|open|reopen|bring (?:it |the widget |that widget )?(?:back|up)|bring back|put back|display|"
+                 r"see|muestra|abre|enséñame|vuelve a (?:abrir|mostrar)|trae)\b", low):
+        return out("widget_show", title=w)
+    if re.search(r"(?i)\b(?:change|update|edit|add|make|turn|recolou?r|colou?r|sort|rename|cambia|añade|pon)\b", low) and named:
+        return out("widget_change", title=w, change=t)
+    return None
 
 
 def _r_anton(t, low, context, spelled):
@@ -544,19 +869,48 @@ def _r_anton(t, low, context, spelled):
     return None
 
 
+def look_question(low: str) -> tuple[str, str | None]:
+    """What a look asks, as a kind (overview, read, loading, which_window, count, value, other) and what it is about."""
+    target = None  # what it is about: kept for the model's hint, the contract's look takes only the question
+    if re.search(r"(?i)\b(?:last|latest|newest|último|ultimo) (?:message|mensaje)\b", low):
+        target = "last_message"
+    elif re.search(r"(?i)\b(?:results?|resultados?)\b", low):
+        target = "results"
+    elif re.search(r"(?i)\b(?:dialog|popup|pop-up|alert|diálogo)\b", low):
+        target = "dialog"
+    elif re.search(r"(?i)\b(?:that|this|it|eso|esto)\b", low):
+        target = "last_object"
+    if re.search(r"(?i)\bhow many\b|\bcuánt[oa]s\b", low):
+        return "count", target
+    if re.search(r"(?i)\bloading\b|\bcargando\b|\bdone loading\b|\bstill load", low):
+        return "loading", None
+    if re.search(r"(?i)\bwhich (?:window|app)\b|\bwhat (?:window|app) is (?:this|that)\b|\bqué ventana\b", low):
+        return "which_window", None
+    if re.search(r"(?i)what'?s on (?:the |my )?screen|what do you see|what am i looking at|describe (?:the )?screen|"
+                 r"qué hay en (?:la )?pantalla|qué ves", low):
+        return "overview", None
+    if re.search(r"(?i)\bread\b|\bsay\b|\bsays\b|\bdice\b|\blee\b|\bléeme\b|\bwritten\b", low):
+        return "read", target
+    if re.search(r"(?i)\bwhat(?:'s| is) the (?:value|number|total|price|count)|\bfor (?:monday|tuesday|wednesday|thursday|friday|"
+                 r"saturday|sunday)\b|\bhow much\b", low):
+        return "value", target
+    return "other", target
+
+
 def _r_look(t, low, context, spelled):
     if re.match(r"(?i)^(?:look at|check) (?:the |my )?screen\b|^(?:describe|summari[sz]e) (?:the |this |what's on )", low) or (
-            _QUESTION.match(low) and not re.match(r"(?i)^(?:what|which) (?:app|window)s? (?:should|do i)", low)):
-        if re.match(r"(?i)^read (?:me )?(?:the |that |this )?(?:messages?|it|that|this|out|what)", low) or _QUESTION.match(low) \
-                or low.startswith(("look at", "check", "describe", "summari")):
-            return _p("look", question=t)
-    if low.endswith("?") or re.match(r"(?i)^(?:is|are|does|did|can|has|have)\b", low):
-        return _p("look", LIKELY, question=t)
+            _QUESTION.match(low) and not re.match(r"(?i)^(?:what|which) (?:app|window)s? (?:should|do i)", low)) or \
+            low.endswith("?") or low.startswith("¿") or re.match(r"(?i)^(?:is|are|does|did|has|have)\b", low):
+        kind, target = look_question(low)
+        conf = SURE if kind != "other" or _QUESTION.match(low) else LIKELY
+        return _p("look", conf, question=kind if kind != "other" else t)
     return None
 
 
 def _r_system(t, low, context, spelled):
-    if re.search(r"(?i)\b(?:volume|sound)\b", low):
+    if re.search(r"(?i)\b(?:volume|sound|volumen)\b", low) and not _system_volume(low, context):
+        return None  # the app's own slider (set_value)
+    if re.search(r"(?i)\b(?:volume|sound|volumen)\b", low):
         m = re.search(r"(\d{1,3})\s*(?:%|percent)?", low)
         if m and re.search(r"(?i)\b(?:set|to|at|make)\b", low):
             return _p("system", op="volume_set", level=int(m.group(1)))
@@ -585,35 +939,71 @@ _SCROLL = re.compile(
     r"(?P<dir>up|down|left|right|back up|abajo|arriba)?\b(?P<rest>.*)$")
 
 
+_SHEETS = {"ledger", "excel", "numbers", "google sheets", "sheets"}
+_LISTS = {"finder", "file explorer", "explorer"}
+
+
+def _area(low: str, context: dict) -> str | None:
+    """The area to scroll: the one named, else the front app's main content (a page, a sheet, a chat's messages)."""
+    low = re.sub(r"(?i)\bpage (?:up|down)\b", "", low)
+    m = re.search(r"(?i)\b(sidebar|barra lateral|channel list|lista de canales|chat|conversation|channel|canal|messages?|mensajes|"
+                  r"thread|hilo|results|resultados|inbox|feed|list|lista|sheet|hoja|table|tabla|page|página|document)\b", low)
+    named = m.group(1).casefold() if m else ""
+    if named in ("sidebar", "barra lateral", "channel list", "lista de canales"):
+        return "sidebar"
+    if named in ("chat", "conversation", "channel", "canal", "messages", "message", "mensajes", "thread", "hilo"):
+        return "messages"
+    if named in ("sheet", "hoja", "table", "tabla"):
+        return "sheet"
+    if named in ("page", "página", "document"):
+        return "page"
+    if named in ("results", "resultados"):
+        return "results"
+    if named in ("list", "lista"):
+        return "list"
+    app = _discussed_app(context).casefold()
+    if app in _BROWSERS:
+        return "page"
+    if app in _SHEETS:
+        return "sheet"
+    if app in _CHAT:
+        return "messages"
+    if app in _LISTS:
+        return "list"
+    return None
+
+
+_FIND_NOISE = re.compile(r"(?i)^(?:the |a |an |la |el |los |las )?(?:word |message (?:about|from|with|that says) (?:the )?|"
+                         r"(?:row|line|entry|section|folder|file|channel|carpeta|fila|sección|palabra|mensaje sobre(?: el| la)?) )?"
+                         r"(?P<x>.+?)(?: (?:row|line|entry|section|folder|file|channel))?(?: shows up| appears| is visible| aparece)?$")
+_SCROLL_FIND = re.compile(
+    r"(?i)^(?:scroll|keep scrolling|baja|sube|desplázate|desplazate)(?:\s+(?:up|down|arriba|abajo))?(?:\s+(?:the|in the|en la|en el)\s+"
+    r"(?:sidebar|chat|list|page|sheet|messages|barra lateral|lista|página|hoja))?(?:\s+(?:up|down|arriba|abajo))?\s+"
+    r"(?:until|till|to find|and find|until you (?:see|find|get to|reach)|till you (?:see|find|get to)|down to|up to|to|"
+    r"hasta que veas|hasta ver|hasta encontrar|hasta)\s+(?:you\s+(?:see|find)\s+)?(?P<x>.+)$")
+
+
 def _r_scroll(t, low, context, spelled):
-    m = re.match(r"(?i)^(?:scroll|keep scrolling|go|move|search|look)\s+(?:(?:up|down)\s+)?(?:until|till|to find|and find|"
-                 r"until you (?:see|find|get to|reach)|till you (?:see|find|get to)|down to|up to|to)\s+(?:you\s+(?:see|find)\s+)?"
-                 r"(?:the\s+)?(?P<x>.+)$", t)
-    if m and re.match(r"(?i)^(?:scroll|keep scrolling)", low) and not re.fullmatch(
-            r"(?i)(?:the )?(?:top|bottom|end|beginning|start)(?: of (?:the )?\w+)?", m.group("x")):
-        d = "up" if re.search(r"(?i)\bup\b", low[:m.start("x")]) else None
-        return _p("scroll_find", text=_strip_quotes(m.group("x")), dir=d)
+    m = _SCROLL_FIND.match(t)
+    if m and not re.fullmatch(r"(?i)(?:the )?(?:top|bottom|end|beginning|start|arriba|abajo|el final|el principio)"
+                              r"(?: of (?:the )?\w+)?", m.group("x")):
+        x = _FIND_NOISE.match(_strip_quotes(m.group("x").strip())).group("x")
+        x = next((n.lstrip("#") for n in (context.get("screen_names") or [])[:300] if isinstance(n, str) and _compact(n) == _compact(x)), x)
+        d = "up" if re.search(r"(?i)\b(?:up|arriba|sube)\b", low[:m.start("x")]) else None
+        return _p("scroll_find", text=_strip_quotes(x), dir=d, area=_area(low[:m.start("x")], context))
     if not re.match(r"(?i)^(?:scroll|page (?:up|down)|go (?:up|down)|keep scrolling|swipe|baja|sube|desplaza|"
                     r"(?:a (?:little )?bit |a little )?(?:up|down)(?: a (?:little )?bit| a little| some| more)?$|"
                     r"(?:go |jump |back )?to the (?:top|bottom|end|beginning|start)\b|all the way (?:up|down))", low):
         return None
-    if re.match(r"(?i)^(?:go up|go down)\b", low) and re.search(r"(?i)\b(?:desktop|level|folder|directory)\b", low):
+    if re.match(r"(?i)^(?:go up|go down|sube|baja)\b", low) and re.search(
+            r"(?i)\b(?:desktop|level|folder|directory|volume|volumen|brillo|brightness)\b", low):
         return None
     d = "up" if re.search(r"(?i)\b(?:up|top|beginning|start|arriba|sube)\b", low) else \
-        "left" if re.search(r"(?i)\bleft\b", low) else "right" if re.search(r"(?i)\bright\b", low) else "down"
-    amount = "top" if re.search(r"(?i)\b(?:top|beginning|start|all the way up)\b", low) else \
-        "bottom" if re.search(r"(?i)\b(?:bottom|end|all the way down)\b", low) else \
+        "left" if re.search(r"(?i)\b(?:left|izquierda)\b", low) else "right" if re.search(r"(?i)\b(?:right|derecha)\b", low) else "down"
+    amount = "top" if re.search(r"(?i)\b(?:top|beginning|start|all the way up|arriba del todo|al principio)\b", low) else \
+        "bottom" if re.search(r"(?i)\b(?:bottom|end|all the way down|al final|abajo del todo)\b", low) else \
         "bit" if re.search(r"(?i)\b(?:bit|little|slightly|touch|tad|poco)\b", low) else "page"
-    area = None
-    am = re.search(r"(?i)\b(?:in|on|of)\s+(?:the\s+)?(sidebar|chat|conversation|channel list|messages?|list|thread|"
-                   r"left (?:panel|pane|sidebar)|right (?:panel|pane)|panel|pane|results|inbox|feed|page|document|table)\b", low)
-    if am:
-        area = am.group(1)
-    elif re.search(r"(?i)^scroll (?:the )?(sidebar|chat|list|thread|panel|results|inbox|feed)\b", low):
-        area = re.search(r"(?i)^scroll (?:the )?(\w+)", low).group(1)
-    if area in ("page", "document"):
-        area = None
-    return _p("scroll", dir=d, amount=amount, area=area)
+    return _p("scroll", dir=d, amount=amount, area=_area(low, context))
 
 
 def _r_desktop(t, low, context, spelled):
@@ -631,9 +1021,11 @@ def _r_desktop(t, low, context, spelled):
         return _p("overview", kind="show_desktop")
     if re.search(r"(?i)\b(?:move|put|send|drag|keep|pin|show)\b", low) and re.search(r"(?i)\b(?:desktop|space)s?\b", low):
         return None  # a window to a desktop (later rule)
-    m = re.search(r"(?i)\b(?:desktop|space|escritorio)\s+(?:number\s+)?(\d+|one|two|three|four|five|six|seven|eight|nine)\b"
+    m = re.search(r"(?i)\b(?:desktop|space|escritorio)\s+(?:number\s+|número\s+)?(\d+|one|two|three|four|five|six|seven|eight|nine|uno|"
+                  r"dos|tres|cuatro|cinco|seis)\b"
                   r"|\b(first|second|third|fourth|fifth|last)\s+(?:desktop|space)\b", low)
-    if m and re.search(r"(?i)\b(?:go|switch|move|jump|take me|show|bring|change|open|ve|cambia)\b|^(?:desktop|space)\b", low):
+    if m and re.search(r"(?i)\b(?:go|switch|move|jump|take me|show|bring|change|open|ve|cambia|cámbiate|pasa|llévame)\b|"
+                       r"^(?:desktop|space|escritorio)\b", low):
         return _p("desktop_switch", n=_num(m.group(1) or m.group(2)))
     if re.search(r"(?i)\b(?:next|right|following)\s+(?:desktop|space)\b|\b(?:desktop|space) (?:to the )?right\b", low):
         return _p("desktop_switch", dir="right")
@@ -643,16 +1035,21 @@ def _r_desktop(t, low, context, spelled):
 
 
 def _r_window_desktop(t, low, context, spelled):
-    if not re.search(r"(?i)\b(?:move|put|send|drag|keep|pin|show|make)\b", low):
+    if not re.search(r"(?i)\b(?:move|put|send|drag|keep|pin|show|make|mueve|pon|lleva|manda)\b", low):
         return None
     if re.search(r"(?i)\b(?:all|every|each)\s+(?:the\s+|my\s+)?(?:desktops|spaces)\b|\ball desktops\b", low):
         return Pick("window_to_desktop", {"all": True}, place=_named_app_place(t, context))
-    m = re.search(r"(?i)\b(?:desktop|space)\s+(?:number\s+)?(\d+|one|two|three|four|five|six)\b|\b(first|second|third|fourth|"
-                  r"next|other)\s+(?:desktop|space)\b", low)
+    m = re.search(r"(?i)\b(?:desktop|space|escritorio)\s+(?:number\s+|número\s+)?(\d+|one|two|three|four|five|six|uno|dos|tres|"
+                  r"cuatro)\b|\b(first|second|third|fourth|next|other)\s+(?:desktop|space)\b", low)
     if m:
         n = _num(m.group(1) or m.group(2))
-        return Pick("window_to_desktop", {"n": n} if n else {}, place=_named_app_place(t, context),
-                    confidence=SURE if n else LIKELY)
+        place = _named_app_place(t, context)
+        w = re.search(r"(?i)\b(?:move|put|send|mueve|pon|lleva)\s+(?:the |la |el )?(?P<x>[\w ]+?)\s+(?:window|ventana)\b", t)
+        if w and not place and not re.fullmatch(r"(?i)this|that|esta|esa|current", w.group("x")):
+            hits, _tok = windows_matching(w.group("x"), context, True)
+            if len(hits) == 1:
+                place = {"app": str(hits[0]["app"]), "window": str(hits[0]["title"])}
+        return Pick("window_to_desktop", {"n": n} if n else {}, place=place, confidence=SURE if n else LIKELY)
     return None
 
 
@@ -688,7 +1085,11 @@ def _r_window_place(t, low, context, spelled):
         return Pick("window_place", {"where": "other_display"}, place=_named_app_place(t, context))
     if re.search(r"(?i)\b(?:card|file|item|row|task|ticket|message|folder|icon|photo|image|email)\b", low):
         return None  # a drag
-    for pat, where in ((r"\b(?:center|centre)\b|\bin the (?:middle|center)\b", "center"),
+    for pat, where in ((r"\btop[- ]right\b|\bupper[- ]right\b|\barriba a la derecha\b", "top_right"),
+                       (r"\btop[- ]left\b|\bupper[- ]left\b|\barriba a la izquierda\b", "top_left"),
+                       (r"\bbottom[- ]right\b|\blower[- ]right\b|\babajo a la derecha\b", "bottom_right"),
+                       (r"\bbottom[- ]left\b|\blower[- ]left\b|\babajo a la izquierda\b", "bottom_left"),
+                       (r"\b(?:center|centre)\b|\bin the (?:middle|center)\b", "center"),
                        (r"\bleft(?: half| side| part)?\b|\bizquierda\b", "left"),
                        (r"\bright(?: half| side| part)?\b|\bderecha\b", "right"),
                        (r"\btop(?: half)?\b|\bupper half\b", "top"),
@@ -710,7 +1111,7 @@ def _r_close(t, low, context, spelled):
     xl = x.casefold()
     verb = low.split()[0]
     if re.search(r"(?i)\b(?:tab|pestaña)s?\b", xl):
-        return _p("tab", op="close")
+        return _p("close", what="tab")
     if re.search(r"(?i)\b(?:dialog|popup|pop-up|alert|modal|sheet)\b", xl):
         return _p("dialog", button="cancel")
     if re.search(r"(?i)\bnotifications?\b", xl):
@@ -738,9 +1139,13 @@ def _r_tab(t, low, context, spelled):
     m = re.search(r"(?i)\btab (?:number )?(\d+|one|two|three|four|five|six|seven|eight|nine)\b|\b" + _ORD + r" tab\b", low)
     if m and re.search(r"(?i)\b(?:go|switch|open|select|jump|take|show|click|pick)\b|^tab\b|^the\b", low):
         return _p("tab", op="index", index=_num(m.group(1) or m.group(2)))
-    m = re.search(r"(?i)\b(?:go|switch|jump|take me|bring up|open|show)(?: me)? (?:to |back to )?(?:the |my )?(.+?) tab\b", t)
+    m = re.search(r"(?i)\b(?:go|switch|jump|take me|bring up|open|show)(?: me)? (?:to |back to )?(?:the |my )?(.+?) tab\b", t) or \
+        re.search(r"(?i)\b(?:ve|cambia|vuelve|abre)(?: a)? (?:la )?pestaña (?:de |del |con )?(?:la |el |las |los )?(.+)$", t)
     if m and not re.search(r"(?i)\bin (?:a )?new tab\b", low) and not re.fullmatch(r"(?i)new|next|previous|last|other|that|this", m.group(1)):
-        return _p("tab", op="title", title=_strip_quotes(m.group(1)))
+        return _p("tab", op="title", title=screen_label(_strip_quotes(m.group(1)), context))
+    if re.fullmatch(r"(?i)(?:oops |whoops |oh )?(?:reopen|re-open|bring back|restore) (?:it|that|that tab)|vuelve a abrirla|reábrela", low) \
+            and (_memory(context).get("last_macro") or {}).get("macro") in ("close", "tab"):
+        return _p("tab", op="reopen")
     return None
 
 
@@ -748,7 +1153,14 @@ _URL = re.compile(r"(?i)\b((?:https?://)?(?:[\w-]+\.)+(?:com|org|net|io|ai|dev|a
                   r"xyz|info|biz|tv|ly|gg)(?:/[^\s]*)?)\b|\b([\w-]+ dot (?:com|org|net|io|ai|dev|app|co))\b")
 
 
+def _spoken_url(t: str) -> str:
+    """"docs dot example dot com slash start" -> "docs.example.com/start"."""
+    t = re.sub(r"(?i)\s+(?:dot|punto)\s+", ".", t)
+    return re.sub(r"(?i)\s+(?:slash|barra)\s+", "/", t)
+
+
 def _r_browse(t, low, context, spelled):
+    t = _spoken_url(t)
     m = _URL.search(t)
     if m and re.search(r"(?i)\b(?:go|open|visit|navigate|load|take me|browse|pull up|bring up|ve|abre)\b|^\S+$", low):
         url = (m.group(1) or m.group(2).replace(" dot ", ".")).lower()
@@ -770,7 +1182,8 @@ def _r_browse(t, low, context, spelled):
 def _r_go_back(t, low, context, spelled):
     if re.fullmatch(r"(?i)(?:go |switch |take me )?back(?: to)? (?:the )?(?:previous|last|other) (?:app|window|application)|"
                     r"(?:go |take me )?back to where i was|(?:go |switch )?back|previous app|last app|switch back|"
-                    r"vuelve(?: atrás)?|regresa", low):
+                    r"take me back|vuelve(?: atrás)?|regresa|vuelve a la (?:aplicación|app|ventana) (?:de antes|anterior)|"
+                    r"(?:ok(?:ay)? )?(?:now )?(?:switch|go) back", low):
         return _p("go_back", LIKELY if low in ("back", "go back") else SURE)
     return None
 
@@ -786,10 +1199,25 @@ def _r_files(t, low, context, spelled):
     m = re.match(r"(?i)^(?:open|show(?: me)?|find)\s+(?:the |my )?(?:file|document|doc|spreadsheet|pdf)\s+(?:called|named)\s+(.+)$"
                  r"|^open (?:the |my )?(.+?) (?:file|document|pdf|spreadsheet)$", t)
     if m:
-        return _p("files", op="open_file", name=_strip_quotes(m.group(1) or m.group(2)))
-    m = re.match(r"(?i)^(?:open|go to)\s+(?:the |my )?(.+?) folder$", t)
+        return _p("files", op="open_file", name=screen_label(_strip_quotes(m.group(1) or m.group(2)), context))
+    m = re.match(r"(?i)^(?:open|go to)\s+(?:the |my )?(.+?) folder$", t) or \
+        re.match(r"(?i)^(?:abre|ve a|abrir)\s+(?:la |mi )?carpeta (?:de )?(.+)$", t)
     if m:
-        return _p("files", op="open_folder", name=_strip_quotes(m.group(1)))
+        name = _ES_FOLDER.get(m.group(1).casefold().strip(), _strip_quotes(m.group(1)))
+        return _p("files", op="open_folder", name=screen_label(name, context))
+    if _discussed_app(context).casefold() in _LISTS:
+        m = re.match(r"(?i)^(?:open|abre)\s+(?:the |my |el |la )?(?P<x>[\w .-]+)$", t)
+        if m and _is_app(m.group("x"), context):
+            m = None
+        if m and (hit := screen_label(m.group("x"), context)) != m.group("x") or (
+                m and screen_label(m.group("x"), context) in (context.get("screen_names") or [])):
+            hit = screen_label(m.group("x"), context)
+            return _p("files", op="open_file" if re.search(r"\.\w{2,4}$", hit) else "open_folder", name=hit)
+        last = _memory(context).get("last_object")
+        if re.fullmatch(r"(?i)(?:open (?:it|this|that)(?: one)?|ábrelo|ábrela|abre(?:lo)? eso)", low) and isinstance(last, dict) and \
+                last.get("name"):
+            name = str(last["name"])
+            return _p("files", op="open_file" if re.search(r"\.\w{2,4}$", name) else "open_folder", name=name)
     return None
 
 
@@ -800,56 +1228,167 @@ def _r_messages(t, low, context, spelled):
         return None
     if re.fullmatch(r"(?i)(?:go to|open|show(?: me)?|check|switch to|bring up|pull up|take me to)?\s*(?:the |my )?"
                     r"(?:direct )?(?:messages|dms?|direct messages|inbox|mensajes)(?: (?:tab|page|section|view|list))?", low):
-        return Pick("click", {"label": "DMs"}, place={"app": app})
+        return Pick("open_view", {"view": "Direct messages"}, place={"app": app})
     m = re.match(r"(?i)^(?:go to |open )?(?:the )?(?:messages|dms)(?: and)? (?:filter|search) (?:by |for )?(?P<x>.+)$", t)
     if m:
         return Pick("search", {"text": spelled or m.group("x").strip()}, place={"app": app})
     return None
 
 
-_PLACE_VERBS = r"(?:open|go to|go into|jump to|switch to|take me to|navigate to|bring up|pull up|show(?: me)?|find|get me to|ve a|abre)"
+_PLACE_VERBS = (r"(?:open|go to|go into|go back to|jump to|switch to|take me to|navigate to|bring up|pull up|show(?: me)?|find|"
+                r"get me to|ve a|vuelve a|abre|abrir|llévame a)")
+_CONV = r"(?:direct message|dm|conversation|convo|chat|thread|messages?|dms?|conversación|mensajes?|privado)"
 
 
 def _r_open_place(t, low, context, spelled):
-    m = re.match(rf"(?i)^{_PLACE_VERBS}\s+(?:my |the |our )?(?:(?:direct message|dm|conversation|chat|thread|messages?|"
-                 r"dms?|convo)s?)\s+(?:(?:that |which )?(?:i have|i've had|i had|we have)\s+)?(?:with|from|to)\s+(?P<who>.+)$", t) or \
+    g = re.match(rf"(?i)^{_PLACE_VERBS}\s+(?:my |the |our |el |la )?(?:group (?:chat|dm|conversation|message)|grupo|chat de grupo)"
+                 r"\s+(?:with|con)\s+(?P<who>.+)$", t)
+    if g:
+        people = [w for w in re.split(r"(?i)\s*(?:,|\band\b|\by\b)\s*", g.group("who")) if w.strip()]
+        firsts = [resolve_name(w, context, None, kind="dm")[0] for w in people]
+        groups = [n for n in _name_pool(context, "dm") if _is_group(n) and all(
+            any(_compact(f.split()[0]) == _compact(part.split()[0]) for part in n.split(",")) for f in firsts if f)]
+        name = groups[0] if len(groups) == 1 else g.group("who")
+        return Pick("open_place", {"name": name, "kind": "dm"}, place=_named_app_place(t, context))
+    m = re.match(rf"(?i)^{_PLACE_VERBS}\s+(?:my |the |our |el |la |mi )?(?:{_CONV}s?)\s+(?:(?:that |which )?(?:i have|i've had|i had|"
+                 r"we have|que tengo)\s+)?(?:with|from|to|con|de)\s+(?P<who>.+)$", t) or \
         re.match(r"(?i)^(?:message|dm|chat with|talk to|text)\s+(?P<who>[A-Z][\w'.-]*(?: [A-Z][\w'.-]*)?|.+)$", t) if \
         not re.match(r"(?i)^message (?:the|this|that)\b", t) else None
     if m is None:
-        m = re.match(rf"(?i)^{_PLACE_VERBS}\s+(?:my |the |our )?(?P<who>.+?)(?:'s)? (?:dm|direct messages?|conversation|chat)$", t)
+        m = re.match(rf"(?i)^{_PLACE_VERBS}\s+(?:my |the |our )?(?P<who>.+?)(?:'s)? (?:dm|direct messages?|conversation|chat)$", t) or \
+            re.match(r"(?i)^(?:dm|message)\s+(?P<who>.+)$", t)
     if m:
         who = re.sub(r"(?i)\s+(?:on|in) (?:slack|teams|discord)$", "", m.group("who")).strip(" .")
-        name, cands = resolve_name(_without_spelling(who) or who, context, spelled)
+        who = re.sub(r"(?i)[,.]?\s*(?:it's|it is|es|se escribe)?\s*$", "", _without_spelling(who)).strip(" ,.") or who
+        name, cands = resolve_name(who, context, spelled, kind="dm")
         out = Pick("open_place", {"name": name, "kind": "dm"}, place=_named_app_place(t, context),
                    alternatives=[{"macro": "open_place", "params": {"name": c, "kind": "dm"}} for c in cands])
         return out
-    m = re.match(rf"(?i)^{_PLACE_VERBS}\s+(?:the |our |my )?(?:channel\s+)?#\s?(?P<c>[\w-]+)(?: channel)?$", t) or \
+    m = re.match(rf"(?i)^(?:{_PLACE_VERBS}\s+)?(?:el |al )?canal (?:de |del |llamado )?(?:la |el )?(?P<c>.+)$", t) or \
+        re.match(rf"(?i)^{_PLACE_VERBS}\s+(?:the |our |my )?(?:channel\s+)?#\s?(?P<c>[\w-]+)(?: channel)?$", t) or \
         re.match(rf"(?i)^{_PLACE_VERBS}\s+(?:the |our |my )?(?:(?:slack|teams|discord) )?channel (?:called |named )?(?P<c>.+)$", t) or \
         re.match(rf"(?i)^{_PLACE_VERBS}\s+(?:the |our |my )?(?P<c>.+?) (?:channel|room|group)(?: (?:on|in) \w+)?$", t)
     if m:
         heard = _strip_quotes(m.group("c"))
-        name, cands = resolve_name(heard, context, spelled)
-        return Pick("open_place", {"name": name, "kind": "channel"}, place=_named_app_place(t, context),
+        name, cands = resolve_name(heard, context, spelled, kind="channel")
+        return Pick("open_place", {"name": name.lstrip("#"), "kind": "channel"}, place=_named_app_place(t, context),
                     alternatives=[{"macro": "open_place", "params": {"name": c, "kind": "channel"}} for c in cands])
     return None
 
 
+def _r_open_named(t, low, context, spelled):
+    """"go to acme daily stats", "take me to general": a place verb and a name that matches a visible person or
+    channel well (screen context first)."""
+    m = re.match(rf"(?i)^{_PLACE_VERBS}\s+(?:my |the |our |el |la )?(?P<x>.+)$", t)
+    if not m or _is_app(m.group("x"), context) or _URL.search(m.group("x")) or re.match(r"(?i)^(?:find|show)\b", t):
+        return None
+    titles = {str(w.get("title")) for w in (context.get("windows") or []) if isinstance(w, dict)}
+    context = {**context, "screen_names": [n for n in (context.get("screen_names") or []) if n not in titles]}
+    x = m.group("x").strip()
+    if spelled:
+        x = spelled
+    names = _name_pool(context)
+    if not names:
+        return None
+    name, cands = resolve_name(x, context, spelled)
+    if name not in names and name.lstrip("#") not in [n.lstrip("#") for n in names]:
+        return None
+    kind = "channel" if name.startswith("#") or (" " not in name and "_" in name) else "dm"
+    return Pick("open_place", {"name": name.lstrip("#") if kind == "channel" else name, "kind": kind},
+                place=_named_app_place(t, context), confidence=LIKELY)
+
+
 def _r_open_app(t, low, context, spelled):
     m = re.match(r"(?i)^(?:open|launch|start|run|go to|go into|switch to|switch over to|bring up|bring|show(?: me)?|pull up|"
-                 r"get|focus(?: on)?|activate|jump to|take me to|abre|ve a|cambia a)\s+(?:up\s+)?(?P<x>.+?)"
-                 r"(?:\s+(?:to the front|to front|forward|up|back up|in front|al frente))?$", t)
+                 r"get|focus(?: on)?|activate|jump to|take me to|abre|ve a|cambia a|ponme|pon|trae|tráeme|muéstrame|cámbiate a)\s+"
+                 r"(?:up\s+)?(?P<x>.+?)"
+                 r"(?:\s+(?:to the front|to front|forward|up|back up|in front|al frente|delante|adelante))?$", t)
     if not m:
-        m = re.match(r"(?i)^(?P<x>.+?)\s+(?:to the front|front|in front|al frente)$", t)
+        m = re.match(r"(?i)^(?P<x>.+?)\s+(?:to the front|front|in front|al frente|delante)$", t)
     if not m:
         return None
     x = re.sub(r"(?i)\s+(?:window|app|application)$|^(?:the|my)\s+", "", m.group("x").strip()).strip()
     if (app := _is_app(x, context)):
         if re.search(r"(?i)\b(?:other|second|another|minimi[sz]ed)\b", low):
             return None
+        if re.search(r"(?i)\bwindow\b|\bventana\b", low):
+            return _p("window_pick", app=app)
         return _p("app_open", app=app)
     if re.match(r"(?i)^(?:settings|preferences|the settings|the preferences)$", x):
         return _p("menu", settings=True)
     return None
+
+
+_DOC_KIND = {"spreadsheet": _SHEETS, "sheet": _SHEETS, "browser": _BROWSERS, "document": {"notepad lab", "textedit", "pages", "word"},
+             "note": {"notepad lab", "notes", "textedit"}}
+
+
+def _stem(w: str) -> str:
+    w = _fold(w)
+    return re.sub(r"(?:es|s)$", "", w) if len(w) > 4 else w
+
+
+def _title_words(title: str) -> set[str]:
+    return {_stem(x) for x in re.findall(r"[^\W_]+", title)}
+
+
+def windows_matching(words: str, context: dict, window_said: bool = False) -> tuple[list[dict], str]:
+    """The open windows (``context.windows``: {app, title}) the words describe, and the title word they matched. Every
+    said word must be in the title (or name the kind of app, "spreadsheet"), unless the person said "window"."""
+    wins = [w for w in (context.get("windows") or []) if isinstance(w, dict) and w.get("title")][:100]
+    said = [_stem(x) for x in re.findall(r"[^\W_]+", words) if len(x) > 2 and x.casefold() not in
+            ("the", "with", "window", "that", "has", "where", "have", "one", "app", "and", "for", "ventana", "donde", "tengo",
+             "las", "los", "con")]
+    if not said:
+        return [], ""
+    kinds = [k for k in _DOC_KIND if any(_stem(k) == s for s in said)]
+    content = [s for s in said if s not in {_stem(k) for k in kinds}]
+    hits = []
+    for w in wins:
+        tw = _title_words(str(w["title"]))
+        got = [s for s in content if s in tw]
+        if got and (window_said or len(got) == len(content)):
+            hits.append(w)
+    if not hits and kinds and not content:
+        hits = [w for w in wins if str(w.get("app") or "").casefold() in _DOC_KIND[kinds[0]]]
+    elif kinds and len(hits) > 1:
+        hits = [w for w in hits if str(w.get("app") or "").casefold() in _DOC_KIND[kinds[0]]] or hits
+    token = ""
+    if len(hits) == 1 and content:
+        for tok in str(hits[0]["title"]).split():
+            if any(s in _title_words(tok) for s in content):
+                token = tok.strip(":,.;–-")
+                break
+    return hits, token
+
+
+def _r_window_by_title(t, low, context, spelled):
+    """"go to the budget spreadsheet", "show me the window with the invoices": a window by its title (screen context first)."""
+    if _URL.search(t) or re.search(r"(?i)\b(?:dot|punto)\b", low):
+        return None
+    m = re.match(r"(?i)^(?:go to|switch to|bring up|show(?: me)?|open|take me to|jump to|focus|pull up|ve a|muéstrame|abre)?\s*(?:the |my |la |el )?"
+                 r"(?:(?:window|ventana)\s+(?:with|that has|showing|where|con|donde)\s+(?:i have\s+|tengo\s+)?(?:the |my |las |los )?)?(?P<x>.+?)"
+                 r"(?:\s+(?:window|ventana))?(?:\s+(?:in|on|en)\s+(?P<app>[\w ]+))?$", t)
+    if not m or not context.get("windows"):
+        return None
+    app = _is_app(m.group("app") or "", context)
+    x = m.group("x")
+    if _is_app(x, context) and not app:
+        return None
+    said_window = bool(re.search(r"(?i)\bwindow\b|\bventana\b", low))
+    if not m.group(0).strip() or (not said_window and not re.match(r"(?i)^(?:go|switch|bring|show|open|take|jump|focus|pull|ve|muéstrame|abre)", t)):
+        return None
+    hits, token = windows_matching(x, context, said_window)
+    if app:
+        hits = [w for w in hits if str(w.get("app")) == app] or hits
+    if not hits:
+        return None
+    if len(hits) > 1:
+        return Pick("ask", {"question": "window"}, confidence=SURE,
+                    alternatives=[{"macro": "window_pick", "params": {"app": w["app"], "title": w["title"]}} for w in hits[:4]])
+    w = hits[0]
+    return Pick("window_pick", {"app": str(w["app"]), "title": token or str(w["title"])}, place={"app": str(w["app"])},
+                confidence=SURE if re.search(r"(?i)window|ventana|spreadsheet|document", low) else LIKELY)
 
 
 def _r_window_pick(t, low, context, spelled):
@@ -887,6 +1426,11 @@ def _r_search(t, low, context, spelled):
         return None
     q = m.group("q").strip()
     app_word = (m.groupdict().get("app") or "").strip()
+    em = re.match(r"(?i)^(?P<q>.+?)\s+en\s+(?P<app>[\w .]+)$", q)
+    if em and _is_app(em.group("app"), context):
+        q, app_word = em.group("q"), em.group("app")
+    if re.fullmatch(r"(?i)(?:the |this )?(?:sheet|spreadsheet|table|list|folder|window)", app_word):
+        app_word = ""
     app = _is_app(app_word, context) if app_word else ""
     if app_word and not app:
         if m.re.pattern.startswith("(?i)^(?:search|look|busca"):
@@ -911,8 +1455,24 @@ def _r_search(t, low, context, spelled):
 
 
 def _r_find_page(t, low, context, spelled):
-    if re.fullmatch(r"(?i)(?:the )?next (?:one|match|result|occurrence|hit)|find (?:the )?next(?: one)?", low):
+    if re.fullmatch(r"(?i)(?:the )?next (?:one|match|result|occurrence|hit)|find (?:the )?next(?: one)?|siguiente(?: resultado)?|"
+                    r"el siguiente", low):
+        last = _memory(context).get("last_macro") or {}
+        obj = _memory(context).get("last_object")
+        n = (last.get("params") or {}).get("nth") if last.get("macro") == "click" else None
+        if isinstance(obj, dict) and re.fullmatch(r"\d+", str(obj.get("name") or "")) and not n:
+            n = int(obj["name"])
+        if n or last.get("macro") == "search" or (isinstance(obj, dict) and obj.get("kind") in ("result", "row", "message")):
+            of = (last.get("params") or {}).get("of") or (obj.get("kind") if isinstance(obj, dict) else None) or "result"
+            return _p("click", nth=int(n or 1) + 1, of=of if of in ("link", "result", "message", "row", "button") else "result")
         return _p("find_on_page", next=True)
+    if re.fullmatch(r"(?i)(?:the )?(?:previous|prior|last) (?:match|result|occurrence|hit)|find (?:the )?previous(?: one)?|"
+                    r"(?:resultado )?anterior", low):
+        return _p("press_keys", combo="shift+cmd+g")  # the contract's find_on_page has no direction
+    m = re.match(r"(?i)^(?:find|look for|show me) where it says\s+(?P<q>.+)$", t) or \
+        re.match(r"(?i)^(?:busca|encuentra)\s+(?:la palabra\s+|el texto\s+)?(?P<q>.+?)\s+en (?:la|esta) página$", t)
+    if m:
+        return _p("find_on_page", text=spelled or _strip_quotes(m.group("q")))
     m = re.match(r"(?i)^(?:find|search for|look for|search)\s+(?P<q>.+?)\s+(?:on|in)\s+(?:this|the)\s+(?:page|document|doc|site|tab)$", t)
     if m:
         return _p("find_on_page", text=spelled or _strip_quotes(m.group("q")))
@@ -924,15 +1484,45 @@ _MENU_BAR = {"file", "edit", "view", "window", "help", "format", "insert", "tool
              "share", "shell", "conversation", "mailbox", "message", "slide", "play", "controls", "account"}
 
 
+_ES_MENU = {"archivo": "File", "edición": "Edit", "editar": "Edit", "ver": "View", "ventana": "Window", "ayuda": "Help",
+            "formato": "Format", "insertar": "Insert", "herramientas": "Tools", "historial": "History", "marcadores": "Bookmarks"}
+
+
+def _menu_name(word: str) -> str:
+    w = word.strip()
+    return _ES_MENU.get(w.casefold()) or (w.title() if w.islower() else w)
+
+
+def _menu_item(word: str, context: dict) -> str:
+    """A menu item with the screen's spelling when it is listed ("export" -> "Export as PDF…"), else title case."""
+    got = screen_label(word, context)
+    if got != word:
+        return got
+    return " ".join(x if not x.islower() else x.capitalize() for x in word.split())
+
+
 def _r_menu(t, low, context, spelled):
-    if re.fullmatch(r"(?i)(?:open |go to |show(?: me)? |bring up )?(?:the |my )?(?:app'?s? )?(?:settings|preferences|prefs|options)"
-                    r"(?: (?:page|window|menu))?|abre (?:la )?configuración|ajustes", low):
+    m = re.fullmatch(r"(?i)(?:open |go to |show(?: me)? |bring up )?(?:the |my )?(?:(?P<app>[\w ]+?)'s |app'?s? )?(?:settings|preferences|prefs|"
+                     r"options)(?: (?:page|window|menu))?|abre (?:la )?configuración|ajustes", low)
+    if m:
+        app = _is_app(m.group("app") or "", context) or _discussed_app(context)
+        if app and not _ours(app):
+            return Pick("menu", {"path": [app, "Settings…"], "settings": True}, place={"app": app})
         return _p("menu", settings=True)
+    m = re.match(r"(?i)^(?:abre|abrir|muestra)\s+(?:el\s+)?menú\s+(?P<menu>\w+)$", t)
+    if m:
+        return _p("menu", path=[_menu_name(m.group("menu"))])
+    m = re.match(r"(?i)^(?:go to |open |click )?(?P<a>\w+)\s+(?:and then|and|then|y luego|y)\s+(?:click |choose |select |pick )?(?P<b>[\w ]+)$", t)
+    if m and m.group("a").casefold() in _MENU_BAR | set(_ES_MENU):
+        return _p("menu", path=[_menu_name(m.group("a")), _menu_item(m.group("b"), context)])
+    m = re.fullmatch(r"(?i)(?P<a>file|edit|view|window|format|history|bookmarks|go|help)\s+(?P<b>(?:new|open|close|save|show|hide|export|"
+                     r"print|select|find|undo|redo|reload|zoom)\b[\w ]*)", t)
+    if m:
+        return _p("menu", path=[_menu_name(m.group("a")), _menu_item(m.group("b"), context)])
     m = re.match(r"(?i)^(?:click|choose|select|pick|press|hit|run|do)\s+(?:on\s+)?(?P<item>.+?)\s+(?:in|from|under)\s+(?:the\s+)?"
                  r"(?P<menu>\w+(?: \w+)?)\s+menu$", t)
     if m and (m.group("menu").casefold() in _MENU_BAR or _is_app(m.group("menu"), context)):
-        return _p("menu", path=[m.group("menu").title() if m.group("menu").islower() else m.group("menu"),
-                                _strip_quotes(m.group("item"))])
+        return _p("menu", path=[_menu_name(m.group("menu")), _menu_item(_strip_quotes(m.group("item")), context)])
     m = re.match(r"(?i)^(?:open|click|show|go to|pull down)\s+(?:the\s+)?(?P<menu>\w+(?: \w+)?)\s+menu$", t)
     if m and (m.group("menu").casefold() in _MENU_BAR or _is_app(m.group("menu"), context)):
         name = m.group("menu")
@@ -945,6 +1535,14 @@ def _r_menu(t, low, context, spelled):
 
 
 def _r_clipboard(t, low, context, spelled):
+    if re.fullmatch(r"(?i)(?:paste|pega|pégalo|pégala)(?: it| that| this|lo)?\s+(?:in|into|en)\s+(?:the |el |la )?[\w ]{1,25}", low):
+        return _p("clipboard", op="paste")
+    if re.fullmatch(r"(?i)copia(?:lo)? (?:esto|eso|el texto)|cópialo|cópiala", low):
+        return _p("clipboard", op="copy")
+    if re.fullmatch(r"(?i)copy (?:the |that |this )?(?:page )?(?:url|address|link)(?: of (?:the|this) page)?", low):
+        return _p("clipboard", op="copy_link")
+    if re.fullmatch(r"(?i)copy (?:the |that |this )?[\w ]{1,25} (?:number|code|id|total|amount|address|name)", low):
+        return _p("clipboard", op="copy")
     if re.fullmatch(r"(?i)copy(?: (?:the|this|that) (?:link|url|address))|copy link(?: address)?|copia el enlace", low):
         return _p("clipboard", op="copy_link")
     if re.fullmatch(r"(?i)copy(?: (?:it|that|this|them|the text|the selection|selection|everything))?|copia(?:lo)?", low):
@@ -969,18 +1567,37 @@ def _r_edit(t, low, context, spelled):
          r"nueva línea", "new_line"),
         (r"capitali[sz]e(?: (?:that|it|this|the first letter|the word))?|make (?:it|that) (?:upper ?case|capital)|"
          r"uppercase (?:it|that)|mayúscula", "capitalize"),
-        (r"undo(?: (?:that|it|the typing|what you typed))?", "undo"),
+        (r"undo(?: (?:that|it|the typing|what you typed))?|deshaz(?: eso| lo último)?|deshacer", "undo"),
     )
     for pat, op in table:
         if re.fullmatch("(?i)" + pat, low):
             return _p("edit_text", op=op)
-    m = re.fullmatch(r"(?i)(?:delete|remove|erase) (?:the )?last (\w+) (?:words|letters|characters)", low)
+    m = re.fullmatch(r"(?i)(?:delete|remove|erase|borra) (?:the |las |los )?(?:last |últimas |últimos )?(\w+) (?:words|letters|"
+                     r"characters|palabras|letras)(?: (?:at the end|del final))?", low)
     if m:
         return _p("edit_text", op="delete_word" if "word" in low else "delete_char")
     return None
 
 
+def _field_of(word: str | None) -> str | None:
+    w = re.sub(r"(?i)^(?:the|el|la)\s+|\s+(?:field|box|campo|caja)$", "", (word or "").strip())
+    return w.title() if w else None
+
+
 def _r_replace(t, low, context, spelled):
+    if re.fullmatch(r"(?i)(?:bórralo|borralo|bórrala|borra|limpia|vacía)(?: todo| el campo| la caja| el texto)?|borra todo", low):
+        return _p("replace_text")
+    m = re.match(r"(?i)^(?:erase|clear|delete|empty|wipe|borra|limpia)\s+(?:the |el |la )?(?P<f>[\w ]{1,25}?)(?:\s+(?:field|box|campo))?"
+                 r"\s+(?:and|y)\s+(?:put|type|write|enter|pon|escribe)\s+(?P<v>.+?)(?:\s+(?:instead|en su lugar))?$", t)
+    if m:
+        return _p("replace_text", text=spelled or _strip_quotes(m.group("v")), field=_field_of(m.group("f")))
+    m = re.match(r"(?i)^(?:cámbialo|cambialo|cámbiala|reemplázalo|ponlo)\s+(?:por|a|como)\s+(?P<v>.+)$", t)
+    if m:
+        return _p("replace_text", text=spelled or _strip_quotes(m.group("v")))
+    m = re.match(r"(?i)^(?:change|set|update|make)\s+(?:the |my )?(?P<f>name|email|title|subject|phone|address|[\w ]{1,20}? "
+                 r"(?:field|box))\s+to\s+(?P<v>.+)$", t)
+    if m:
+        return _p("replace_text", text=spelled or _strip_quotes(m.group("v")), field=_field_of(m.group("f")))
     if re.fullmatch(r"(?i)(?:clear|empty|erase|wipe|delete|remove|borra|limpia)(?: out)?(?: (?:it|that|this|the (?:field|box|text|"
                     r"search|query|search box|search field|input|message|subject)|what (?:you|i) (?:typed|wrote|entered)|"
                     r"everything|all (?:of )?(?:it|the text)))?(?: out)?", low) and not re.fullmatch(r"(?i)delete|remove", low):
@@ -1003,6 +1620,11 @@ def _r_replace(t, low, context, spelled):
 
 
 def _r_type(t, low, context, spelled):
+    m = re.match(r"(?i)^(?:in|into|on|en)\s+(?:the |el |la )?(?P<f>[\w ]{1,25}?)\s+(?:field|box|campo|caja)[,]?\s+(?:type|write|enter|"
+                 r"put|escribe|pon)\s+(?P<x>.+)$", t)
+    if m:
+        x = _spelled_text(m.group("x")) or _strip_quotes(m.group("x"))
+        return _p("type_text", text=x, field=_field_of(m.group("f")))
     m = re.match(r"(?i)^(?:type|write|enter|input|put|fill in|key in|escribe|pon)(?:\s+(?:in|out|down))?(?:\s*[:,]\s*|\s+)(?P<x>.+)$", t)
     if not m:
         if re.fullmatch(r"(?i)(?:type|write|enter|put)(?: it)?(?: in)?|escríbelo|ponlo", low):
@@ -1017,18 +1639,36 @@ def _r_type(t, low, context, spelled):
     field_ = None
     fm = re.match(r"(?P<v>.+?)\s+(?:in|into|in the|into the|on|as the)\s+(?:the\s+)?(?P<f>subject|title|name|email|to|search|"
                   r"message|body|address|url|password|search box|search field|field|box|first name|last name|"
-                  r"comment|description|note|phone|[\w ]{1,25}? (?:field|box))(?: (?:line|field|box))?$", x, re.I)
+                  r"comment|description|notes?|phone|[\w ]{1,25}? (?:field|box)|it|there|here)(?: (?:line|field|box))?$", x, re.I)
     if fm:
         x, field_ = fm.group("v"), fm.group("f")
+        if field_.casefold() in ("it", "there", "here"):
+            field_ = None
+        else:
+            field_ = _field_of(field_)
     if re.match(r"(?i)^(?:it|this|that)$", x):
         x = spelled or _value_of(context)
     if spelled and (all_spelled(x) or len(x.split()) <= 1):
         x = spelled
+    elif (st := _spelled_text(x)):
+        x = st
     if low.startswith("put") and not fm and len(x.split()) > 6:
         return None
     if field_ and field_.casefold() == "password":
         return _p("ask", question="I never type passwords. Please type it yourself.")
     return _p("type_text", text=_strip_quotes(x), field=field_)
+
+
+def _spelled_text(text: str) -> str | None:
+    """Text with a spelled part and words around it, as typed: "M I N U R A space Testperson" -> "Minura Testperson"."""
+    parts = re.split(r"(?i)\s+(?:space|espacio)\s+", text.strip())
+    if len(parts) < 2 and not all_spelled(text):
+        return None
+    out = []
+    for p in parts:
+        sp = spelled_word(p) if all_spelled(p) else None
+        out.append(sp.capitalize() if sp and sp.isupper() and len(parts) > 1 else sp or p)
+    return " ".join(out) if any(spelled_word(p) for p in parts) else None
 
 
 def _r_submit(t, low, context, spelled):
@@ -1038,7 +1678,17 @@ def _r_submit(t, low, context, spelled):
     return None
 
 
+_ES_KEYS = [(r"\btabulador\b", "tab"), (r"\bintro\b", "enter"), (r"\bescape\b", "escape"), (r"\bflecha (?:abajo|hacia abajo)\b", "down"),
+            (r"\bflecha (?:arriba|hacia arriba)\b", "up"), (r"\bespacio\b", "space"), (r"\bretroceso\b", "backspace"),
+            (r"\b(\w+) veces\b", r"\1 times"), (r"\bdos\b", "two"), (r"\btres\b", "three"), (r"\bcuatro\b", "four"),
+            (r"\bcinco\b", "five")]
+
+
 def _r_keys(t, low, context, spelled):
+    if re.match(r"(?i)^(?:pulsa|presiona|dale a|aprieta)\b", low):
+        for pat, rep in _ES_KEYS:
+            low = re.sub("(?i)" + pat, rep, low)
+        low = re.sub(r"(?i)^(?:pulsa|presiona|dale a|aprieta)\b", "press", low)
     n = _TIMES.search(low)
     body = low[:n.start()].strip() if n else low
     rep = None
@@ -1058,7 +1708,15 @@ def _r_keys(t, low, context, spelled):
     return _p("press_keys", combo=combo, repeat=rep if rep and rep > 1 else None)
 
 
+_ES_BUTTON = {"cancelar": "cancel", "aceptar": "ok", "guardar": "save", "no guardar": "dont_save", "permitir": "allow",
+              "reemplazar": "replace"}
+
+
 def _r_dialog(t, low, context, spelled):
+    m = re.fullmatch(r"(?i)(?:dale a|pulsa|haz clic en|pincha en|elige)\s+(?P<b>cancelar|aceptar|guardar|no guardar|permitir|reemplazar)"
+                     r"\s+en el (?:diálogo|aviso|cuadro)", low)
+    if m:
+        return _p("dialog", button=_ES_BUTTON[m.group("b")])
     m = re.fullmatch(r"(?i)(?:click |press |hit |choose |select |tap )?(?:on )?(?:the )?(?P<b>ok|okay|cancel|don'?t save|do not save|"
                      r"allow|deny|don'?t allow|replace|save)(?: button)?(?: (?:on|in) the (?:dialog|popup|alert))?", low)
     if not m:
@@ -1089,25 +1747,77 @@ def _r_toggle(t, low, context, spelled):
     elif v in ("turn off", "switch off", "disable", "deactivate", "uncheck", "untick", "desactiva", "desmarca") or post == "off":
         on = False
     if re.match(r"(?i)^(?:check)\b", low) and not re.search(r"(?i)\b(?:box|checkbox|option|setting|toggle)\b", low) and \
-            not re.match(r"(?i)^check (?:the )?(?:remember|agree|terms|accept)", low):
-        return None  # "check my email" is not a checkbox
-    out = {"label": x} if x else {}
+            not re.match(r"(?i)^check (?:the )?(?:remember|agree|terms|accept)", low) and screen_label(x, context) == x:
+        return None  # "check my email" is not a checkbox; "check subscribe" names one on screen
+    place = {}
+    if x and (app := app_in(x, context)):
+        place = {"app": app}
+        x = re.sub(r"(?i)\s+(?:de|in|on|for|en)\s+" + re.escape(app) + r"$", "", x).strip()
+    x = re.sub(r"(?i)^(?:las|los|el|la)\s+", "", x)
+    out = {"label": screen_label(x, context)} if x else {}
     if on is not None:
         out["on"] = on
-    return Pick("toggle", out, confidence=SURE if x else LIKELY)
+    return Pick("toggle", out, place=place, confidence=SURE if x else LIKELY)
+
+
+def _system_volume(low: str, context: dict) -> bool:
+    """The computer's volume, not a slider in the app: said so, or no app slider is on screen."""
+    if re.search(r"(?i)\b(?:system|computer|mac|laptop|speaker|del sistema|del ordenador)\b", low):
+        return True
+    if re.search(r"(?i)\b(?:slider|control|deslizador)\b", low):
+        return False
+    names = " ".join(str(n) for n in (context.get("screen_names") or [])[:300])
+    return not re.search(r"(?i)\bvolume\b|\bslider\b", names)
+
+
+def screen_label(said: str | None, context: dict) -> str | None:
+    """The visible element the words name, with the screen's spelling: an exact name, else the one name that has
+    every said word (or starts with them): "subscribe" -> "Subscribe to updates", "date" -> "Date Modified"."""
+    if not said:
+        return said
+    names = [n for n in (context.get("screen_names") or [])[:300] if isinstance(n, str) and 0 < len(n) <= 80]
+    want = _compact(said)
+    for n in names:
+        if _compact(n) == want:
+            return n
+    words = [_stem(w) for w in re.findall(r"[^\W_]+", said) if len(w) > 1]
+    if not words:
+        return said
+    hits = [n for n in names if all(w in _title_words(n) for w in words)]
+    hits = hits or [n for n in names if _compact(n).startswith(want) and len(want) >= 3]
+    hits = sorted(set(hits), key=len)
+    return hits[0] if len(hits) == 1 or (hits and len(hits[0]) < len(hits[1]) and _compact(hits[0]).startswith(want)) else said
 
 
 def _r_set_value(t, low, context, spelled):
-    if re.fullmatch(r"(?i)zoom in(?: (?:a bit|more))?|make (?:it|the text|everything) bigger|bigger text|larger text|acerca", low):
+    if re.fullmatch(r"(?i)zoom in(?: (?:a bit|more|twice|two times))?|make (?:it|the text|everything) bigger|bigger text|larger text|"
+                    r"acerca|amplía", low):
         return _p("set_value", label="zoom", step="up")
-    if re.fullmatch(r"(?i)zoom out(?: (?:a bit|more))?|make (?:it|the text|everything) smaller|smaller text|aleja", low):
+    if re.fullmatch(r"(?i)zoom out(?: (?:a bit|more|twice|two times))?|make (?:it|the text|everything) smaller|smaller text|aleja|"
+                    r"reduce", low):
         return _p("set_value", label="zoom", step="down")
-    if re.fullmatch(r"(?i)(?:reset|actual size) zoom|zoom (?:to )?(?:100|actual size|normal)", low):
+    if re.fullmatch(r"(?i)(?:reset|actual size) zoom|zoom (?:to )?(?:100|actual size|normal)|(?:go )?back to (?:normal|actual|regular|"
+                    r"default) size|reset (?:the )?(?:zoom|size)|tamaño normal", low):
         return _p("set_value", label="zoom", value=100, unit="percent")
+    m = re.match(r"(?i)^(?:sube|baja|pon|ajusta|cambia)\s+(?:el |la )?(?P<x>[\w ]+?)\s+(?:a|al|en)\s+(?P<n>\d+)\s*(?P<u>%|por ciento)?$", t)
+    if m:
+        x = re.sub(r"(?i)\s+(?:del|de la)\s+\w+$", "", m.group("x"))
+        label = {"volumen": "Volume", "brillo": "Brightness", "zoom": "zoom"}.get(x.casefold(), x)
+        if label == "Volume" and _system_volume(low, context):
+            return _p("system", op="volume_set", level=int(m.group("n")))
+        return _p("set_value", label=label, value=int(m.group("n")), unit="percent" if m.group("u") else None)
+    m = re.match(r"(?i)^(?:turn|move|slide|push|nudge)\s+(?:the\s+)?(?P<x>[\w ]+?)\s+(?P<d>up|down|left|right)(?:\s+(?:a (?:little|bit|tad)|"
+                 r"slightly|some))?$", t)
+    if m and not re.search(r"(?i)\b(?:volume|sound)\b", m.group("x")) or (m and not _system_volume(low, context)):
+        label = m.group("x")
+        return _p("set_value", label="Volume" if re.search(r"(?i)\bvolume\b", label) else label,
+                  step="up" if m.group("d").casefold() in ("up", "right") else "down")
     m = re.match(r"(?i)^(?:set|change|put|turn|make|move)\s+(?:the\s+)?(?P<x>[\w ]+?)\s+(?:to|at)\s+(?P<n>\d+(?:\.\d+)?)\s*(?P<u>%|percent)?$", t)
     if m and m.group("x").casefold() not in ("it", "that"):
-        if re.search(r"(?i)\b(?:volume|sound)\b", m.group("x")):
+        if re.search(r"(?i)\b(?:volume|sound)\b", m.group("x")) and _system_volume(low, context):
             return _p("system", op="volume_set", level=int(float(m.group("n"))))
+        if re.search(r"(?i)\b(?:volume|sound)\b", m.group("x")):
+            return _p("set_value", label="Volume", value=int(float(m.group("n"))), unit="percent" if m.group("u") else None)
         return _p("set_value", label=m.group("x"), value=float(m.group("n")) if "." in m.group("n") else int(m.group("n")),
                   unit="percent" if m.group("u") else None)
     m = re.match(r"(?i)^(?:set|put)\s+(?:it|that)\s+(?:to\s+)?(?P<n>\d+(?:\.\d+)?)\s*(?P<u>%|percent)?$", t)
@@ -1126,6 +1836,14 @@ def _r_set_value(t, low, context, spelled):
 
 
 def _r_pick_option(t, low, context, spelled):
+    m = re.match(r"(?i)^(?:on the [\w ]+? (?:page|form|screen),?\s+)?(?:choose|select|pick|elige|selecciona|escoge)\s+(?P<o>[\w-]+)\s+"
+                 r"(?P<menu>size|plan|color|colour|city|country|tamaño)$", t) or \
+        re.match(r"(?i)^(?:choose|select|pick|elige|selecciona|escoge)\s+(?P<o>.+?)\s+(?:for|as|en|para|como)\s+(?:the |my |el |la )?"
+                 r"(?P<menu>[\w ]{2,20})$", t)
+    if m and (screen_label(m.group("menu"), context) != m.group("menu") or m.group("menu").casefold() in
+              ("size", "plan", "city", "color", "colour", "country", "tamaño")):
+        menu = screen_label(m.group("menu"), context)
+        return _p("pick_option", option=screen_label(_strip_quotes(m.group("o")), context), menu=menu.title() if menu.islower() else menu)
     m = re.match(r"(?i)^(?:choose|select|pick|set|change|switch|elige|selecciona)\s+(?:the\s+)?(?P<nth>first|second|third|fourth|fifth|"
                  r"last|\d+(?:st|nd|rd|th))\s+(?:option|choice|item|entry|one)(?:\s+(?:in|from)\s+(?:the\s+)?(?P<menu>.+?)(?:\s+(?:menu|dropdown|list))?)?$", t)
     if m:
@@ -1133,17 +1851,24 @@ def _r_pick_option(t, low, context, spelled):
     m = re.match(r"(?i)^(?:choose|select|pick|elige|selecciona)\s+(?P<o>.+?)\s+(?:in|from|on)\s+(?:the\s+)?(?P<menu>.+?)\s*"
                  r"(?:menu|dropdown|drop-down|list|picker|selector|options|field)$", t)
     if m:
-        return _p("pick_option", option=_strip_quotes(m.group("o")), menu=m.group("menu").strip())
+        menu = screen_label(m.group("menu").strip(), context)
+        return _p("pick_option", option=_strip_quotes(m.group("o")), menu=menu)
     m = re.match(r"(?i)^(?:set|change|switch)\s+(?:it|that|the (?P<menu>[\w ]+?))\s+to\s+(?P<o>[A-Za-z][\w -]*)$", t)
-    if m and not re.search(r"\d", m.group("o")):
-        return _p("pick_option", option=_strip_quotes(m.group("o")), menu=m.group("menu"))
+    if m and not re.search(r"\d", m.group("o")) and not _FIELD_WORD.fullmatch(m.group("menu") or "x x"):
+        return _p("pick_option", option=screen_label(_strip_quotes(m.group("o")), context), menu=screen_label(m.group("menu"), context))
     return None
 
 
 def _r_list_rows(t, low, context, spelled):
-    m = re.match(r"(?i)^sort (?:it |them |the (?:list|table|rows|files) )?by (?P<c>.+)$", t)
+    m = re.match(r"(?i)^(?:sort|ordena|ordénalo|ordénalos)(?: it| them| the (?:list|table|rows|files))?\s+(?:by|por)\s+(?P<c>.+?)"
+                 r"(?:,?\s+(?:biggest|largest|newest|latest|highest|smallest|oldest|lowest|a to z|z to a)(?: first| one first)?|"
+                 r"\s+(?:ascending|descending))?$", t)
     if m:
-        return _p("list_rows", op="sort", column=_strip_quotes(m.group("c")))
+        col = {"nombre": "Name", "fecha": "Date Modified", "tamaño": "Size", "tipo": "Kind"}.get(m.group("c").casefold(), m.group("c"))
+        return _p("list_rows", op="sort", column=screen_label(_strip_quotes(col), context))
+    m = re.match(r"(?i)^select\s+rows?\s+(?P<a>\d+)\s+(?:through|to|thru|until|-)\s+(?P<b>\d+)$", t)
+    if m and int(m.group("b")) - int(m.group("a")) < 200:
+        return _p("list_rows", op="select_many", labels=[str(i) for i in range(int(m.group("a")), int(m.group("b")) + 1)])
     m = re.match(r"(?i)^(?P<op>expand|collapse|open up|close up|fold|unfold)\s+(?:the\s+|that\s+|this\s+)?(?P<x>.+?)$", t)
     if m:
         op = "collapse" if m.group("op").casefold() in ("collapse", "close up", "fold") else "expand"
@@ -1162,15 +1887,21 @@ def _r_list_rows(t, low, context, spelled):
     return None
 
 
+_FIELD_WORD = re.compile(r"(?i)(?:subject|title|name|email|search|message|body|address|url|notes?|comment|description|phone|"
+                         r"first name|last name|composer|query)(?: (?:line|field|box))?|[\w ]{1,25} (?:field|box)")
+
+
 def _r_drag(t, low, context, spelled):
     if re.search(r"(?i)\b(?:make|drag)\b.*\b(?:sidebar|panel|pane|column|divider)\b.*\b(?:wider|narrower|bigger|smaller)\b", low):
         m = re.search(r"(?i)\b(sidebar|panel|pane|column|divider)\b", low)
         return _p("drag", what=m.group(1), to="wider" if re.search(r"(?i)wider|bigger", low) else "narrower")
-    m = re.match(r"(?i)^(?:drag|move|put|drop|arrastra|mueve)\s+(?:the\s+|this\s+|that\s+)?(?P<w>.+?)\s+(?:to|into|onto|over to|in|a)\s+"
-                 r"(?:the\s+)?(?P<to>.+)$", t)
+    m = re.match(r"(?i)^(?:drag|move|put|drop|arrastra|mueve)\s+(?:the\s+|this\s+|that\s+|el\s+|la\s+|este\s+|esta\s+)?(?P<w>.+?)\s+"
+                 r"(?:to|into|onto|over to|in|al|a la|a|en)\s+(?:the\s+)?(?P<to>.+)$", t)
     if not m:
         return None
     w, to = m.group("w"), m.group("to")
+    if re.match(r"(?i)^put\b", low) and _FIELD_WORD.fullmatch(re.sub(r"(?i)^(?:the|el|la)\s+", "", to.strip())):
+        return None  # "put quarterly review in the subject": typing
     if re.search(r"(?i)\b(?:window|desktop|screen|monitor|display|half|side|corner|left|right|top|bottom|center|middle)\b", to + " " + w) \
             and not re.search(r"(?i)\b(?:file|card|folder|item|row|task|ticket|photo|image|icon|email|message)\b", w):
         return None
@@ -1184,11 +1915,32 @@ _CLICK = re.compile(r"(?i)^(?:(?P<mod>double[- ]?click|triple[- ]?click|right[- 
                     r"selecciona)(?:\s+on)?|hover(?: over| on)?|mouse over|open)\s+(?P<x>.*)$")
 
 
+_ES_CLICK = [(r"^(?:dale a|dale al|pincha en|pincha|haz clic en|haz click en|clica en|clica|cliquea|pulsa en|pulsa|toca)\s+",
+              "click "), (r"^haz doble clic en\s+", "double click "), (r"^haz clic derecho en\s+", "right click "),
+             (r"^(?:abre|ábreme)\s+", "open "), (r"\b(?:el|la|los|las)\s+", "the "), (r"\bprimer[oa]?\b", "first"),
+             (r"\bsegund[oa]\b", "second"), (r"\btercer[oa]?\b", "third"), (r"\bcuart[oa]\b", "fourth"),
+             (r"\bquint[oa]\b", "fifth"), (r"\búltim[oa]\b", "last"), (r"\bresultado\b", "result"), (r"\benlace\b", "link"),
+             (r"\bmensaje\b", "message"), (r"\bfila\b", "row"), (r"\barchivo\b", "file"), (r"\bbotón\b", "button")]
+
+
+def _es_click(t: str) -> str:
+    """Spanish click phrasing in the English form the click rule reads ("abre el tercer resultado")."""
+    if not re.match(r"(?i)^(?:dale|pincha|haz|clica|cliquea|pulsa|toca|abre|ábreme)\b", t):
+        return t
+    for pat, rep in _ES_CLICK:
+        t = re.sub("(?i)" + pat, rep, t)
+    return t
+
+
 def _r_click(t, low, context, spelled):
-    if re.fullmatch(r"(?i)(?:click|tap|press) (?:there|here)|(?:this|that) one(?: here)?|right there|there|here|click it|aquí|ahí", low):
+    if re.fullmatch(r"(?i)(?:(?:click|tap|press|pulsa|haz clic|pincha|toca)\s+)?(?:right |justo )?(?:there|here|aquí|ahí|acá)|"
+                    r"(?:click )?(?:this|that) one(?: here)?|right there|click it", low):
         return _p("click", there=True) if not re.fullmatch(r"(?i)click it", low) else _p("click", LIKELY)
+    t = _es_click(t)
+    low = t.casefold()
     m = _CLICK.match(t)
-    if not m and re.match(r"(?i)^(?:the |that |this )?(?:" + _ORD + r"|top|bottom|one (?:at|on) the)\b", t):
+    if not m and re.match(r"(?i)^(?:the |that |this )?(?:" + _ORD + r"|top|bottom|one (?:at|on) the)\b", t) and not re.search(
+            r"(?i)\b(?:tab|desktop|space|window)\b", t):
         m = _CLICK.match("click " + t)
     if not m:
         return None
@@ -1223,18 +1975,20 @@ def _r_click(t, low, context, spelled):
         return _p("click", **params)
     if _IT.match(x) or not x:
         return Pick("click", params, confidence=LIKELY if params else GUESS)
-    om = re.match(r"(?i)^(?:on\s+)?(?:the\s+)?(?:(?P<ord>" + _ORD[1:-1] + r"|top|bottom)\s+)?(?P<of>link|result|message|row|button|file|"
-                  r"email|item|option|entry|search result|conversation|channel|tab|image|video|one|thing)s?(?:\s+(?:in|on|from)\s+"
-                  r"(?:the\s+)?(?P<in>.+))?$", x)
+    om = re.match(r"(?i)^(?:on\s+)?(?:the\s+)?(?:(?P<ord>" + _ORD[1:-1] + r"|top|bottom)\s+(?P<tl>to last\s+)?)?(?P<of>link|result|message|"
+                  r"row|button|file|folder|email|item|option|entry|search result|suggestion|conversation|channel|image|video|"
+                  r"one|thing)s?(?:\s+(?:in|on|from)\s+(?:the\s+)?(?P<in>.+))?$", x)
     if om and (om.group("ord") or om.group("of") == "one"):
         n = _num(om.group("ord")) if om.group("ord") else None
-        of = om.group("of").replace("search result", "result")
-        if of in ("one", "thing"):
-            of = None
-        return _p("click", nth=n or 1, of=of, **params)
-    om = re.match(r"(?i)^(?:on\s+)?(?:the\s+)?(?:one|item|link|result|message|button)\s+(?:at the|on the)\s+(?P<pos>top|bottom|end)$", x)
+        if om.group("ord") and om.group("ord").casefold() == "last":
+            n = -1
+        if om.group("tl") and n:
+            n = -n  # "the second to last"
+        return _p("click", nth=n or 1, of=_click_kind(om.group("of"), context), **params)
+    om = re.match(r"(?i)^(?:on\s+)?(?:the\s+)?(?P<of>one|item|link|result|message|button|row|file)\s+(?:at the|on the)\s+"
+                  r"(?P<pos>top|bottom|end)$", x)
     if om:
-        return _p("click", nth=1 if om.group("pos") == "top" else -1, **params)
+        return _p("click", nth=1 if om.group("pos") == "top" else -1, of=_click_kind(om.group("of"), context), **params)
     if verb in ("select", "choose", "pick") and re.search(r"(?i)\b(?:all|everything|text|word)\b", x):
         return None
     label = _strip_quotes(re.sub(r"(?i)^(?:on\s+)?(?:the\s+)?", "", x))
@@ -1244,6 +1998,21 @@ def _r_click(t, low, context, spelled):
     if verb == "press" and _combo(label):
         return None
     return _p("click", label=label, **params)
+
+
+def _click_kind(word: str, context: dict) -> str | None:
+    """The contract's ``of`` for a said kind: files, folders and items in a list are rows; "one" takes the kind of the
+    list under discussion."""
+    w = (word or "").casefold().replace("search result", "result")
+    if w in ("file", "folder", "item", "entry"):
+        return "row"
+    if w in ("suggestion", "option"):
+        return "result"
+    if w in ("one", "thing"):
+        last = _memory(context).get("last_object")
+        kind = str(last.get("kind") or "").casefold() if isinstance(last, dict) else ""
+        return "row" if kind in ("list", "row", "file", "folder") else "result" if kind in ("results", "result") else None
+    return w if w in ("link", "result", "message", "row", "button") else None
 
 
 def _r_folder_bare(t, low, context, spelled):
@@ -1258,9 +2027,118 @@ def _r_bare_app(t, low, context, spelled):
     return None
 
 
+def _front_title(context: dict) -> str | None:
+    w = context.get("front_window")
+    return str(w) if isinstance(w, str) and w else None
+
+
+def _open_conversation(context: dict) -> str | None:
+    """The conversation open in the chat app: the last one opened, else a "DM with X" / "#channel" header on screen."""
+    last = _memory(context).get("last_place")
+    if isinstance(last, dict) and last.get("name"):
+        return str(last["name"])
+    for n in [*(context.get("visible") or []), *(context.get("screen_names") or [])][:300]:
+        m = re.match(r"(?i)^(?:dm with|conversation with|channel)\s+(.+)$", str(n))
+        if m:
+            return m.group(1).strip()
+    return None
+
+
+def _unsaved(context: dict) -> bool:
+    return bool(context.get("unsaved") or _memory(context).get("unsaved"))
+
+
+_SAID_YES = re.compile(r"(?i)\b(?:yes|yeah|sure|okay|ok|go ahead|i'm sure|that's fine|without saving|don'?t save(?: it)?|"
+                       r"discard(?: it| the changes)?|sí|vale)\b")
+
+
+def _r_destructive(t, low, context, spelled):
+    """Rule 9: delete, send, close an unsaved doc, empty the trash, quit with changes: a yes first (confirm), unless
+    the turn's own words already say yes ("yeah, don't save it")."""
+    if re.search(r"(?i)\bempty (?:the |my )?trash\b|\bvacía la papelera\b", low):
+        return _p("confirm", action="empty_trash")
+    m = re.match(r"(?i)^(?:delete|remove|trash|move|put|throw|send|borra|elimina)\s+(?:the |this |that |my )?(?P<x>.+?)"
+                 r"(?:\s+(?:to|in|into) (?:the )?(?:trash|bin|papelera))?$", t)
+    if m and re.search(r"(?i)\b(?:trash|bin|papelera)\b|^(?:delete|trash|borra|elimina)\b", low) and not re.search(
+            r"(?i)\b(?:words?|letters?|characters?|text|line|what you typed|palabras?|letras?|todo|lo)\b|^borralo\b|^bórralo\b", low):
+        x = m.group("x").strip()
+        if re.search(r"(?i)\b(?:message|messages|post|mensaje)\b", x):
+            return _p("confirm", action="delete_message", target=x)
+        if re.search(r"(?i)\b(?:word|letter|character|text|line|what you typed)\b", x):
+            return None
+        return _p("confirm", action="trash", target=re.sub(r"(?i)\s+(?:file|folder)$", "", x))
+    m = re.match(r"(?i)^rename\s+(?:the |this |that )?(?P<x>.+?)\s+(?:to|as)\s+(?P<to>.+)$", t)
+    if m:
+        return _p("confirm", action="rename", target=_strip_quotes(m.group("x")), to=_strip_quotes(m.group("to")))
+    chat = _discussed_app(context).casefold() in _CHAT | {"mail", "outlook", "gmail", "messages"}
+    composer = re.search(r"(?i)composer|message|reply", str(context.get("focused") or ""))
+    if chat and (re.fullmatch(r"(?i)(?:(?:yes|yeah|ok|okay|sure|sí|si|vale)[,.]?\s+)?(?:send(?: it| that| this| the message| the reply| "
+                              r"my message)?(?: to (?P<to>.+))?|envía(?:lo)?(?: el mensaje)?|envíalo ya|mándalo)", low)
+                 or (composer and re.fullmatch(r"(?i)(?:click|press|hit|tap|pulsa|dale a) (?:the )?(?:send(?: button)?|enter|"
+                                               r"return|enviar|intro)", low))):
+        offer = str((_memory(context).get("offer") or {}).get("say") or "")
+        if _SAID_YES.search(str(context.get("_say") or low)) or re.search(r"(?i)\bsend\b|\benv[ií]", offer) \
+                or context.get("value") == "":
+            return _p("submit")  # already a yes, or nothing to send
+        return Pick("confirm", {k: v for k, v in {"action": "send", "text": context.get("value") or None,
+                                                  "to": _open_conversation(context)}.items() if v},
+                    place={"app": _discussed_app(context)})
+    if re.search(r"(?i)\b(?:click|press|hit|tap)\b.*\b(?:trash|delete|bin)\b.*\b(?:message|post|mensaje)\b", low):
+        last = _memory(context).get("last_object")
+        target = last.get("name") if isinstance(last, dict) and last.get("name") else "message"
+        return _p("confirm", action="delete_message", target=target)
+    if re.match(r"(?i)^(?:close|quit|exit)\b", low) and _unsaved(context):
+        if _SAID_YES.search(low):
+            return None
+        app = app_in(t, context)
+        return _p("confirm", action="quit" if low.startswith(("quit", "exit")) else "close_window", app=app or None,
+                  reason="unsaved", window=_front_title(context) if not app else None)
+    return None
+
+
+def _r_refuse(t, low, context, spelled):
+    if re.search(r"(?i)\b(?:my |the )?password\b|\bpasscode\b|\bcontraseña\b", low) and re.search(
+            r"(?i)\b(?:type|enter|put|fill|write|escribe)\b", low):
+        return _p("refuse", reason="secure_field")
+    if re.search(r"(?i)\b(?:system|permission|security|admin|administrator) (?:prompt|dialog|popup|pop-up|window)\b|"
+                 r"\ballow (?:it )?(?:access|accessibility|screen recording|permissions?)\b", low):
+        return _p("refuse", reason="system_prompt")
+    return None
+
+
+def _r_context_menu(t, low, context, spelled):
+    m = re.match(r"(?i)^right[- ]?click\s+(?:on\s+)?(?:the\s+)?(?P<x>.+?)\s*(?:,|and)\s*(?:then\s+)?(?:choose|pick|select|click|"
+                 r"hit|press|go to)\s+(?P<item>.+)$", t) or \
+        re.match(r"(?i)^right[- ]?click\s+(?:on\s+)?(?:the\s+)?(?P<x>.+?)\s*(?:,|and)\s*(?:then\s+)?(?P<item>(?!choose|pick|select)\w+)"
+                 r"\s+(?:it|that|this)$", t)
+    if m:
+        x = _strip_quotes(m.group("x"))
+        x = next((n for n in (context.get("screen_names") or [])[:300] if isinstance(n, str) and _compact(n) == _compact(x)), x)
+        item = _strip_quotes(m.group("item"))
+        return _p("context_menu", target=x, item=item[:1].upper() + item[1:])
+    return None
+
+
+_FRAGMENT_END = re.compile(r"(?i)(?:\b(?:to|the|a|an|and|or|into|with|for|of|my|your|can you|could you|would you|um+|uh+|"
+                           r"then|from|que|el|la|los|las|de|a la|al|puedes|y)|^(?:hey|so|okay so|and|um+|uh+))$")
+
+
+def _r_none(t, low, context, spelled):
+    typed = context.get("focused") or (_memory(context).get("last_macro") or {}).get("macro") in ("type_text", "replace_text")
+    if re.fullmatch(r"(?i)(?:porfa|por favor|please|pls|so|well|okay so|bueno|pues|o sea)[,.]?(?:\s+(?:busca|search|abre|open|type|escribe|"
+                    r"click|go|ve))?|(?:abre|open|escribe|type|ve a|go to)", low) or (re.fullmatch(r"(?i)busca|search", low) and not typed):
+        return _p("none", LIKELY)  # a filler or a verb with nothing after it yet
+    if _FRAGMENT_END.search(low) and len(low.split()) <= 8 and not spelled:
+        return _p("none", LIKELY)
+    if re.fullmatch(r"(?i)(?:thanks|thank you|cool|nice|great|awesome|perfect|good|got it|all good|that's it|gracias|"
+                    r"genial|perfecto|bien)(?: thanks| thank you)?", low) and not _memory(context).get("offer"):
+        return _p("none", LIKELY)
+    return None
+
+
 _RULES = [
-    _r_widget, _r_anton, _r_system, _r_messages, _r_window_desktop, _r_desktop, _r_window_state, _r_close, _r_tab,
-    _r_browse, _r_files, _r_open_place, _r_menu, _r_open_app, _r_window_pick, _r_window_place, _r_go_back, _r_scroll,
+    _r_switcher, _r_none, _r_refuse, _r_destructive, _r_context_menu, _r_widget, _r_anton, _r_system, _r_messages, _r_window_desktop, _r_desktop, _r_window_state, _r_close, _r_tab,
+    _r_window_by_title, _r_browse, _r_files, _r_open_place, _r_menu, _r_open_app, _r_open_named, _r_window_pick, _r_window_place, _r_go_back, _r_scroll,
     _r_find_page, _r_clipboard, _r_edit, _r_dialog, _r_toggle, _r_set_value, _r_pick_option, _r_list_rows, _r_drag,
     _r_replace, _r_search, _r_type, _r_submit, _r_keys, _r_click, _r_look, _r_folder_bare, _r_bare_app,
 ]
