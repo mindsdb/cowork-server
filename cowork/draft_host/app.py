@@ -28,7 +28,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, PlainTextResponse, Response
 from starlette.routing import Match, Route
 
-from cowork.api.v1.artifact_preview import wants_comment_layer
+from cowork.api.v1.artifact_preview import comment_layer_version
 from cowork.api.v1.artifact_scope import review_artifact_and_read
 from cowork.api.v1.endpoints.artifact_workspace import (
     _draft_file_response,
@@ -222,7 +222,7 @@ async def _draft_response(request: Request, grant: _DraftGrant) -> Response:
             _draft_file_response,
             rel_path=request.path_params["rel_path"],
             scope=scope,
-            comments=wants_comment_layer(request),
+            comment_layer=comment_layer_version(request),
             # Root-relative: the frame's origin is opaque, and the shim adds
             # location.origin, which still names this host.
             pdf_assets=f"/_t/{request.path_params['token']}/{pdf_viewer.ASSET_PREFIX}",

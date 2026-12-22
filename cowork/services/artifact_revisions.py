@@ -1642,6 +1642,18 @@ class RevisionContent:
     current: bool = False
 
 
+def revision_page_path(folder: Path, revision_id: str) -> str:
+    """The page path a revision was saved from (it may differ from today's
+    primary after a rename). FileNotFoundError for an unknown revision;
+    RevisionValidationError for a manifest that does not read."""
+    with artifact_lock(folder):
+        _recover_pending_source_write(folder)
+        revision = _read_manifest(folder).revision(revision_id)
+    if revision is None:
+        raise FileNotFoundError("Revision not found")
+    return revision.path
+
+
 def revision_content(folder: Path, revision_id: str) -> RevisionContent:
     """The saved bytes of a document revision, for the viewer's preview of an
     earlier version. A text revision is refused: its content is in
