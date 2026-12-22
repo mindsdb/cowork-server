@@ -52,10 +52,24 @@ The normalized comment shape the layer renders (parent produces it):
   {id, selector, status, author, author_user_id, text, edited_at, created_at (epoch s),
    replies:[{id, author, author_user_id, text, edited_at, created_at}]}
 Owner-only edit/delete affordances render when author_user_id === viewer.user_id.
+
+Version 2 (``__antonComments=2``) never writes. The artifact's own code runs
+in this frame and can post anything this layer can, so the app treats every
+message from here as untrusted and keeps the composer, thread and replies in
+its own panel:
+  layer -> parent : {type:"ready", version:2}
+                    {type:"pick", selector, label}   // element clicked in comment mode
+                    {type:"open", id}                // pin clicked
+                    {type:"mode"|"anchor-states"|"count"|"shortcut", ...}
+  parent -> layer : {type:"list", comments:[{id, selector, status, reply_count}]}
+                    {type:"draft", selector|null}    // ghost pin while the panel composes
+                    {type:"focus"|"hl-on"|"hl-off"|"markers"|"enter-mode"|"exit-mode", ...}
+Any other value of the parameter gets version 1, the contract above.
 """
 
 import json
 import re
+from collections.abc import Mapping
 
 # The layer only arms itself when the renderer opts in via this query flag on
 # the iframe's entry-document URL, so ordinary previews are untouched.
@@ -353,10 +367,14 @@ _LAYER_CSS = (
     ".act-marker.act-new .act-pin{animation:none!important;}}"
 )
 
-LAYER_JS = r"""
+_LAYER_TEMPLATE = r"""
 (function(){
   if (window.__antonCommentsLayer) return;
   window.__antonCommentsLayer = true;
+  // Version 2 reports picks and pin clicks to the app, which writes from its
+  // own panel; version 1 keeps the in-page popover for older apps.
+  var V2 = __LAYER_VERSION__ === 2;
+  var draftGhost = null;
   var ICONS = __ICONS__;
   var mode = false, comments = [], hoverEl = null, pop = null, menu = null;
   var meViewer = null;  // parent-echoed {user_id,email}; gates edit/delete UI
@@ -597,8 +615,10 @@ LAYER_JS = r"""
   var markerEls = {};   // id -> {el, target}
   var markersVisible = true;
 
+  // v2 gets only a reply count: the texts stay with the app.
+  function pinCount(c){ return V2 ? (c.reply_count | 0) + 1 : (c.replies || []).length + 1; }
   function markerHTML(c){
-    var n = (c.replies || []).length + 1;
+    var n = pinCount(c);
     return '<div class="act-pin' + (n > 9 ? ' act-2d' : '') + '">' + n + '</div>';
   }
   function syncMarkers(){
@@ -613,6 +633,8 @@ LAYER_JS = r"""
     Object.keys(markerEls).forEach(function(id){
       if (!live[id]) { markerEls[id].el.remove(); delete markerEls[id]; }
     });
+    // v2: the active pin's thread left the list (resolved in the panel).
+    if (V2 && mk.classList.contains('act-focus') && !mk.querySelector('.act-active')) setActivePin(null);
     // Create/update the rest. New markers play a staggered entrance (20ms/pin)
     // so a batch reads as intentional, not as popping in.
     var born = 0;
@@ -625,13 +647,15 @@ LAYER_JS = r"""
         node.innerHTML = markerHTML(c);
         node.firstChild.style.animationDelay = (born++ * 20) + 'ms';
         node.addEventListener('click', function(ev){
-          ev.stopPropagation(); openThread(c.id); });
+          ev.stopPropagation();
+          if (V2) { setActivePin(c.id); send({type:'open', id: c.id}); return; }
+          openThread(c.id); });
         mk.appendChild(node);
         markerEls[id] = m = {el: node};
         setTimeout(function(){ node.classList.remove('act-new'); }, 500 + born * 20);
       } else {
         var pin = m.el.firstChild;
-        var n = (c.replies || []).length + 1;
+        var n = pinCount(c);
         if (pin.textContent !== String(n)) m.el.innerHTML = markerHTML(c);
       }
       m.target = live[id].el;
@@ -1154,6 +1178,36 @@ LAYER_JS = r"""
   }
 
   // ── Comment mode (hover highlight + place) ───────────────────────────────
+  // ── v2: the app holds the composer; the page only says what was picked ──
+  // textContent, cut before it is cleaned: innerText would lay out the whole
+  // subtree, and the body's text is the whole page.
+  function labelOf(el){
+    var tag = String(el.tagName || '').toLowerCase();
+    if (el === document.body) return tag;
+    var text = String(el.textContent || '').slice(0, 200).replace(/\s+/g, ' ').trim().slice(0, 40).trim();
+    return text ? tag + ' "' + text + '"' : tag;
+  }
+  // Drawn only when the app accepted the pick, so the ghost and the panel's
+  // anchor never disagree.
+  function setDraft(selector){
+    if (draftGhost) { draftGhost.remove(); draftGhost = null; }
+    if (!selector) return;
+    var el = null;
+    try { el = document.querySelector(selector); } catch (e) {}
+    if (!el || !isShown(el)) return;
+    var r = rectOf(el);
+    var docW = document.documentElement.scrollWidth;
+    draftGhost = document.createElement('div');
+    draftGhost.className = 'act-marker act-new';
+    draftGhost.style.pointerEvents = 'none';
+    draftGhost.style.zIndex = '2147483641';
+    draftGhost.innerHTML = '<div class="act-pin"></div>';
+    draftGhost.style.transform = 'translate('
+      + Math.min(r.right + window.scrollX, docW - 32) + 'px,'
+      + Math.max(0, r.top + window.scrollY - 28) + 'px)';
+    document.body.appendChild(draftGhost);
+  }
+
   function setMode(on){
     mode = on;
     document.body.classList.toggle('act-mode', on);
@@ -1192,6 +1246,7 @@ LAYER_JS = r"""
     if (el && isPageBg(el) && !hoverExpanded)
       el = elementAtPointByBox(e.clientX, e.clientY) || document.body;
     if (!el) { closePop(); return; }
+    if (V2) { send({type:'pick', selector: cssPath(el), label: labelOf(el)}); return; }
     openAdd(el);
   }, true);
 
@@ -1220,6 +1275,15 @@ LAYER_JS = r"""
       if (e.target.closest && e.target.closest('.act-pop,.act-menu,#act-mk'))
         e.stopPropagation();
     });
+  });
+
+  // v2 has no popover whose closing clears the active pin: a click on the
+  // page away from the pins does.
+  document.addEventListener('click', function(e){
+    if (!V2) return;
+    var t = e.target;
+    if (t.closest && t.closest('#act-mk')) return;
+    setActivePin(null);
   });
 
   // Menu closes on ANY outside click — capture phase, so clicks inside the
@@ -1295,6 +1359,16 @@ LAYER_JS = r"""
       if (!c) return;
       var el = null;
       if (c.selector) { try { el = document.querySelector(c.selector); } catch (e) {} }
+      if (V2) {
+        if (!el) return;
+        var pinId = c.id;
+        reveal(el, function(found){
+          if (!found) return;
+          el.scrollIntoView({behavior:'smooth', block:'center'});
+          setActivePin(pinId);
+        });
+        return;
+      }
       if (!el) { openThread(c.id, d.at || null); return; }  // unanchored / orphaned: notice
       // Take the page to the comment first (another slide, a closed tab or
       // section), then open it there; if it can't be reached, the card
@@ -1306,6 +1380,7 @@ LAYER_JS = r"""
         setTimeout(function(){ openThread(focusId); }, 250);
       });
     }
+    else if (d.type === 'draft' && V2) setDraft(typeof d.selector === 'string' ? d.selector : null);
     else if (d.type === 'hl-on') {
       if (mode) return;
       var hc = comments.filter(function(x){ return x.id === d.commentId; })[0];
@@ -1321,13 +1396,23 @@ LAYER_JS = r"""
   });
 
   // Announce readiness so the parent pushes the current comment list.
-  send({type:'ready'});
+  send({type:'ready', version: __LAYER_VERSION__});
 })();
 """
 
-LAYER_JS = (LAYER_JS
-            .replace("__ICONS__", _ICONS_JS)
-            .replace("__LAYER_CSS__", json.dumps(_LAYER_CSS)))
+_LAYER_TEMPLATE = (_LAYER_TEMPLATE
+                   .replace("__ICONS__", _ICONS_JS)
+                   .replace("__LAYER_CSS__", json.dumps(_LAYER_CSS)))
+
+
+def _layer_js(version: int) -> str:
+    return _LAYER_TEMPLATE.replace("__LAYER_VERSION__", str(version))
+
+
+LAYER_JS_V1 = _layer_js(1)
+LAYER_JS_V2 = _layer_js(2)
+# The v1 layer under its historical name.
+LAYER_JS = LAYER_JS_V1
 
 
 def script_tag(js: str) -> str:
@@ -1340,21 +1425,35 @@ def script_tag(js: str) -> str:
     return "<script>%s</script>" % js.replace("</script>", "<\\/script>")
 
 
-# Precomputed once: the JS is a constant blob.
-_SCRIPT_TAG = script_tag(LAYER_JS)
+# Precomputed once: the JS is a constant blob per version.
+_SCRIPT_TAGS = {1: script_tag(LAYER_JS_V1), 2: script_tag(LAYER_JS_V2)}
 # Case-insensitive so we anchor to the real body close in mixed-case documents,
 # without allocating a full lowercased copy of the (possibly large) HTML.
 _BODY_CLOSE_RE = re.compile(r"</body\s*>", re.IGNORECASE)
 
 
-def inject_layer(html: str) -> str:
-    """Append the comment marker layer to an artifact's HTML document.
+def layer_version(query_params: Mapping[str, str]) -> int | None:
+    """Which layer the renderer asked for: 2 for ``2``, 1 for any other value,
+    ``None`` without the parameter.
+
+    Any value but ``2`` keeps the v1 layer, so an app that predates v2 still
+    gets the popover it knows how to answer.
+    """
+    raw = query_params.get(ACTIVATION_PARAM)
+    if raw is None:
+        return None
+    return 2 if raw.strip() == "2" else 1
+
+
+def inject_layer(html: str, version: int = 1) -> str:
+    """Append the comment marker layer of ``version`` to an artifact's HTML document.
 
     Inserts before the last ``</body>`` when present (so the layer's absolutely
     positioned nodes live inside the body), else falls back to appending.
     """
+    tag = _SCRIPT_TAGS.get(version, _SCRIPT_TAGS[1])
     matches = list(_BODY_CLOSE_RE.finditer(html))
     if matches:
         idx = matches[-1].start()
-        return html[:idx] + _SCRIPT_TAG + html[idx:]
-    return html + _SCRIPT_TAG
+        return html[:idx] + tag + html[idx:]
+    return html + tag
