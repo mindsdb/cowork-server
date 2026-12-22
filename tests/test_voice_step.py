@@ -15,7 +15,7 @@ import pytest
 from cowork.server import create_app
 from cowork.services import tool_router, voice_step
 
-CONTRACT_SHA = "3784356fdb06d18315de7f2c8bcf417e86438ec0ba26fca9e97b9cce0996984c"
+CONTRACT_SHA = "797d35b85cbfe4783d4752ef4dc9c606baef505f1300b11372b285a63a85434e"
 NAMES = ["Minura Example", "Dana Example", "acme-daily-stats", "general"]
 SLACK = {"front_app": "Slack", "screen_names": NAMES, "memory": {"last_place": {"app": "Slack"}}}
 
@@ -239,7 +239,7 @@ def test_spoken_urls_spanish_clicks_and_spelled_text_with_words():
     assert voice_step.pick_rules("go to docs dot example dot com slash start", {"front_app": "Chrome"}).params == {
         "op": "url", "url": "docs.example.com/start"}
     got = voice_step.pick_rules("abre el tercer resultado", {"front_app": "Finder"})
-    assert (got.macro, got.params) == ("click", {"nth": 3, "of": "result"})
+    assert (got.macro, got.params) == ("click", {"nth": 3, "of": "result", "open": True})
     got = voice_step.pick_rules("in the name field type M I N U R A space Example", {"front_app": "Form Lab"})
     assert (got.macro, got.params) == ("type_text", {"text": "Minura Example", "field": "Name"})
 
@@ -261,3 +261,23 @@ def test_widgets_by_rule_and_the_previous_app_from_history():
     assert (got.macro, got.place) == ("go_back", {"app": "Slack"})
     got = voice_step.pick_rules("go to view and then show path bar", {"front_app": "Finder"})
     assert (got.macro, got.params) == ("menu", {"path": ["View", "Show Path Bar"]})
+
+
+def test_step_macros_3_params_counts_find_direction_targets_and_order():
+    ctx = {"front_app": "Notepad Lab"}
+    assert voice_step.pick_rules("delete the last two words", ctx).params == {"op": "delete_word", "count": 2}
+    assert voice_step.pick_rules("go to the end of the line", ctx).params == {"op": "move_cursor", "to": "line_end"}
+    got = voice_step.pick_rules("replace Tuesday with Wednesday", {"front_app": "Form Lab", "focused": "Notes"})
+    assert got.params == {"text": "Wednesday", "find": "Tuesday", "field": "Notes"}
+    assert voice_step.pick_rules("previous match", {"front_app": "Chrome"}).params == {"next": True, "dir": "previous"}
+    assert voice_step.pick_rules("paste it in the search box", {"front_app": "Slack"}).params == {"op": "paste", "into": "Search"}
+    got = voice_step.pick_rules("close the pricing tab", {"front_app": "Chrome", "screen_names": ["Pricing – Acme Example"]})
+    assert got.params == {"what": "tab", "title": "Pricing – Acme Example"}
+    got = voice_step.pick_rules("sort by size biggest first", {"front_app": "Finder", "screen_names": ["Name", "Size"]})
+    assert got.params == {"op": "sort", "column": "Size", "order": "descending"}
+    assert voice_step.pick_rules("select rows 2 through 4", {"front_app": "Ledger"}).params == {"op": "select_many", "rows": [2, 3, 4]}
+    got = voice_step.pick_rules("open the group chat with dana and minura", {
+        "front_app": "Slack", "screen_names": ["Dana Example", "Minura Example", "Dana Example, Jonas Mock, Minura Example"]})
+    assert got.params == {"name": "Dana Example, Jonas Mock, Minura Example", "kind": "group_dm"}
+    got = voice_step.pick_rules("in the widget's ask box type add a weekly total", {"front_app": "Slack", "widgets": ["Daily signups"]})
+    assert got.params == {"title": "Daily signups", "change": "add a weekly total", "send": False}

@@ -1,6 +1,6 @@
 """Step-by-step voice (ENG-5770): one spoken instruction -> exactly one named macro and its params.
 
-The contract is ``evals/voice_agent/datasets/v2/fixtures/step_macros.json`` (step-macros.1), shared with the desktop
+The contract is ``evals/voice_agent/datasets/v2/fixtures/step_macros.json`` (step-macros.3), shared with the desktop
 client, which runs the macro (bring the place up, act visibly, check, say what the check saw). The server only
 picks: the rules first (``pick_rules``), and one call to the person's decisions model when the rules are unsure
 (``pick``). Nothing here plans several steps: a request that is more than one step is ``anton``.
@@ -820,7 +820,7 @@ def _r_widget(t, low, context, spelled):
     m = re.match(r"(?i)^(?:in|into|en) (?:the )?(?:widget'?s? )?(?:ask box|ask field|ask row|caja de preguntas)(?: del widget)?,?\s*"
                  r"(?:type|write|escribe|put)\s+(?P<x>.+)$", t)
     if m:
-        return out("widget_change", title=w, change=m.group("x").strip())
+        return out("widget_change", title=w, change=m.group("x").strip(), send=False)
     m = re.match(r"(?i)^make (?:the |that |this )?(?:[\w ]+? )?" + _W_NOUN + r" (?P<x>(?:show|display|use|have|be|look|only|"
                  r"sort|include|add|go)\b.*)$", t)
     if m:
@@ -838,6 +838,9 @@ def _r_widget(t, low, context, spelled):
                  r"(?:\s+(?:in|on|inside|en)\s+(?:the\s+|el\s+)?(?:[\w&'.-]+\s+){0,3}?" + _W_NOUN + r")?$", t)
     if m and (inside or named or ctx):
         x = m.group("x")
+        o = re.match(r"(?i)^(?P<ord>first|second|third|fourth|fifth|sixth|seventh|last|\d+(?:st|nd|rd|th))\s+bar$", x)
+        if o:
+            return Pick("click", {"nth": _num(o.group("ord")), "of": "bar"}, place=place)
         return out("widget_click", title=w, label=_strip_quotes(x))
     if re.match(r"(?i)^(?:what|how much|how many|which|qué|cuánto|cuántos)\b", low) or low.endswith("?"):
         kind, _target = look_question(low)
@@ -995,6 +998,8 @@ def _r_scroll(t, low, context, spelled):
                     r"(?:a (?:little )?bit |a little )?(?:up|down)(?: a (?:little )?bit| a little| some| more)?$|"
                     r"(?:go |jump |back )?to the (?:top|bottom|end|beginning|start)\b|all the way (?:up|down))", low):
         return None
+    if re.search(r"(?i)\b(?:end|start|beginning) of (?:the |this )?line\b|\bfinal de la línea\b", low):
+        return None  # the cursor (edit_text move_cursor)
     if re.match(r"(?i)^(?:go up|go down|sube|baja)\b", low) and re.search(
             r"(?i)\b(?:desktop|level|folder|directory|volume|volumen|brillo|brightness)\b", low):
         return None
@@ -1111,7 +1116,11 @@ def _r_close(t, low, context, spelled):
     xl = x.casefold()
     verb = low.split()[0]
     if re.search(r"(?i)\b(?:tab|pestaña)s?\b", xl):
-        return _p("close", what="tab")
+        tm = re.match(r"(?i)^(?:the |la )?(?P<n>.+?) (?:tab|pestaña)$|^(?:la )?pestaña (?:de |del )?(?P<m>.+)$", x)
+        name = (tm.group("n") or tm.group("m")) if tm else None
+        if name and re.fullmatch(r"(?i)this|that|current|esta|esa|actual|other|otra", name):
+            name = None
+        return _p("close", what="tab", title=screen_label(name, context) if name else None)
     if re.search(r"(?i)\b(?:dialog|popup|pop-up|alert|modal|sheet)\b", xl):
         return _p("dialog", button="cancel")
     if re.search(r"(?i)\bnotifications?\b", xl):
@@ -1249,7 +1258,7 @@ def _r_open_place(t, low, context, spelled):
         groups = [n for n in _name_pool(context, "dm") if _is_group(n) and all(
             any(_compact(f.split()[0]) == _compact(part.split()[0]) for part in n.split(",")) for f in firsts if f)]
         name = groups[0] if len(groups) == 1 else g.group("who")
-        return Pick("open_place", {"name": name, "kind": "dm"}, place=_named_app_place(t, context))
+        return Pick("open_place", {"name": name, "kind": "group_dm"}, place=_named_app_place(t, context))
     m = re.match(rf"(?i)^{_PLACE_VERBS}\s+(?:my |the |our |el |la |mi )?(?:{_CONV}s?)\s+(?:(?:that |which )?(?:i have|i've had|i had|"
                  r"we have|que tengo)\s+)?(?:with|from|to|con|de)\s+(?P<who>.+)$", t) or \
         re.match(r"(?i)^(?:message|dm|chat with|talk to|text)\s+(?P<who>[A-Z][\w'.-]*(?: [A-Z][\w'.-]*)?|.+)$", t) if \
@@ -1468,7 +1477,7 @@ def _r_find_page(t, low, context, spelled):
         return _p("find_on_page", next=True)
     if re.fullmatch(r"(?i)(?:the )?(?:previous|prior|last) (?:match|result|occurrence|hit)|find (?:the )?previous(?: one)?|"
                     r"(?:resultado )?anterior", low):
-        return _p("press_keys", combo="shift+cmd+g")  # the contract's find_on_page has no direction
+        return _p("find_on_page", next=True, dir="previous")
     m = re.match(r"(?i)^(?:find|look for|show me) where it says\s+(?P<q>.+)$", t) or \
         re.match(r"(?i)^(?:busca|encuentra)\s+(?:la palabra\s+|el texto\s+)?(?P<q>.+?)\s+en (?:la|esta) página$", t)
     if m:
@@ -1535,14 +1544,20 @@ def _r_menu(t, low, context, spelled):
 
 
 def _r_clipboard(t, low, context, spelled):
-    if re.fullmatch(r"(?i)(?:paste|pega|pégalo|pégala)(?: it| that| this|lo)?\s+(?:in|into|en)\s+(?:the |el |la )?[\w ]{1,25}", low):
-        return _p("clipboard", op="paste")
+    m = re.fullmatch(r"(?i)(?:paste|pega|pégalo|pégala)(?: it| that| this|lo)?\s+(?:in|into|en)\s+(?:the |el |la )?(?P<f>[\w ]{1,25})", low)
+    if m:
+        f = m.group("f")
+        f = "composer" if re.fullmatch(r"(?i)(?:message|mensaje|chat|reply|composer)(?: box)?", f) else _field_of(f)
+        return _p("clipboard", op="paste", into=screen_label(f, context) if f != "composer" else f)
+    if re.fullmatch(r"(?i)(?:paste|pega|pégalo)(?: it| that| this|lo)? (?:here|aquí)", low) and context.get("focused"):
+        return _p("clipboard", op="paste", into=str(context["focused"]))
     if re.fullmatch(r"(?i)copia(?:lo)? (?:esto|eso|el texto)|cópialo|cópiala", low):
         return _p("clipboard", op="copy")
     if re.fullmatch(r"(?i)copy (?:the |that |this )?(?:page )?(?:url|address|link)(?: of (?:the|this) page)?", low):
         return _p("clipboard", op="copy_link")
-    if re.fullmatch(r"(?i)copy (?:the |that |this )?[\w ]{1,25} (?:number|code|id|total|amount|address|name)", low):
-        return _p("clipboard", op="copy")
+    m = re.fullmatch(r"(?i)copy (?:the |that |this )?(?P<w>[\w ]{1,25} (?:number|code|id|total|amount|address|name))", low)
+    if m:
+        return _p("clipboard", op="copy", what=screen_label(m.group("w"), context))
     if re.fullmatch(r"(?i)copy(?: (?:the|this|that) (?:link|url|address))|copy link(?: address)?|copia el enlace", low):
         return _p("clipboard", op="copy_link")
     if re.fullmatch(r"(?i)copy(?: (?:it|that|this|them|the text|the selection|selection|everything))?|copia(?:lo)?", low):
@@ -1571,11 +1586,18 @@ def _r_edit(t, low, context, spelled):
     )
     for pat, op in table:
         if re.fullmatch("(?i)" + pat, low):
-            return _p("edit_text", op=op)
+            return _p("edit_text", op=op, count=1 if op in ("delete_word", "delete_char") else None)
     m = re.fullmatch(r"(?i)(?:delete|remove|erase|borra) (?:the |las |los )?(?:last |últimas |últimos )?(\w+) (?:words|letters|"
                      r"characters|palabras|letras)(?: (?:at the end|del final))?", low)
     if m:
-        return _p("edit_text", op="delete_word" if "word" in low else "delete_char")
+        return _p("edit_text", op="delete_word" if re.search(r"(?i)word|palabra", low) else "delete_char",
+                  count=_num(m.group(1)) or None)
+    m = re.fullmatch(r"(?i)(?:go|move|jump|put the cursor|ve|ir) (?:to |al |a la )?(?:the )?(?P<w>end|start|beginning|final|principio|inicio)"
+                     r" (?:of |de )?(?:the |la |el )?(?P<u>line|línea|document|doc|documento|text|texto)", low)
+    if m:
+        end = m.group("w").casefold() in ("end", "final")
+        doc = not m.group("u").casefold().startswith(("line", "lín"))
+        return _p("edit_text", op="move_cursor", to=("doc_" if doc else "line_") + ("end" if end else "start"))
     return None
 
 
@@ -1613,9 +1635,10 @@ def _r_replace(t, low, context, spelled):
                 not low.startswith(("replace", "change it to", "change the")):
             return None
         return _p("replace_text", text=spelled or _strip_quotes(v))
-    m = re.match(r"(?i)^replace (?P<a>.+?) with (?P<b>.+)$", t)
+    m = re.match(r"(?i)^(?:replace|change|cambia) (?P<a>.+?) (?:with|to|for|por) (?P<b>.+)$", t)
     if m:
-        return _p("replace_text", text=spelled or _strip_quotes(m.group("b")))
+        return _p("replace_text", text=spelled or _strip_quotes(m.group("b")), find=_strip_quotes(m.group("a")),
+                  field=_field_of(str(context.get("focused"))) if context.get("focused") else None)
     return None
 
 
@@ -1861,14 +1884,17 @@ def _r_pick_option(t, low, context, spelled):
 
 def _r_list_rows(t, low, context, spelled):
     m = re.match(r"(?i)^(?:sort|ordena|ordénalo|ordénalos)(?: it| them| the (?:list|table|rows|files))?\s+(?:by|por)\s+(?P<c>.+?)"
-                 r"(?:,?\s+(?:biggest|largest|newest|latest|highest|smallest|oldest|lowest|a to z|z to a)(?: first| one first)?|"
-                 r"\s+(?:ascending|descending))?$", t)
+                 r"(?:,?\s+(?P<ord>biggest|largest|newest|latest|highest|smallest|oldest|lowest|a to z|z to a)(?: first| one first)?|"
+                 r"\s+(?P<ord2>ascending|descending))?$", t)
     if m:
+        o = (m.group("ord") or m.group("ord2") or "").casefold()
+        order = "descending" if o in ("biggest", "largest", "newest", "latest", "highest", "z to a", "descending") else \
+            "ascending" if o else None
         col = {"nombre": "Name", "fecha": "Date Modified", "tamaño": "Size", "tipo": "Kind"}.get(m.group("c").casefold(), m.group("c"))
-        return _p("list_rows", op="sort", column=screen_label(_strip_quotes(col), context))
+        return _p("list_rows", op="sort", column=screen_label(_strip_quotes(col), context), order=order)
     m = re.match(r"(?i)^select\s+rows?\s+(?P<a>\d+)\s+(?:through|to|thru|until|-)\s+(?P<b>\d+)$", t)
     if m and int(m.group("b")) - int(m.group("a")) < 200:
-        return _p("list_rows", op="select_many", labels=[str(i) for i in range(int(m.group("a")), int(m.group("b")) + 1)])
+        return _p("list_rows", op="select_many", rows=list(range(int(m.group("a")), int(m.group("b")) + 1)))
     m = re.match(r"(?i)^(?P<op>expand|collapse|open up|close up|fold|unfold)\s+(?:the\s+|that\s+|this\s+)?(?P<x>.+?)$", t)
     if m:
         op = "collapse" if m.group("op").casefold() in ("collapse", "close up", "fold") else "expand"
@@ -1976,7 +2002,7 @@ def _r_click(t, low, context, spelled):
     if _IT.match(x) or not x:
         return Pick("click", params, confidence=LIKELY if params else GUESS)
     om = re.match(r"(?i)^(?:on\s+)?(?:the\s+)?(?:(?P<ord>" + _ORD[1:-1] + r"|top|bottom)\s+(?P<tl>to last\s+)?)?(?P<of>link|result|message|"
-                  r"row|button|file|folder|email|item|option|entry|search result|suggestion|conversation|channel|image|video|"
+                  r"row|button|file|folder|email|item|option|entry|search result|suggestion|bar|conversation|channel|image|video|"
                   r"one|thing)s?(?:\s+(?:in|on|from)\s+(?:the\s+)?(?P<in>.+))?$", x)
     if om and (om.group("ord") or om.group("of") == "one"):
         n = _num(om.group("ord")) if om.group("ord") else None
@@ -1984,6 +2010,8 @@ def _r_click(t, low, context, spelled):
             n = -1
         if om.group("tl") and n:
             n = -n  # "the second to last"
+        if verb == "open":
+            params["open"] = True
         return _p("click", nth=n or 1, of=_click_kind(om.group("of"), context), **params)
     om = re.match(r"(?i)^(?:on\s+)?(?:the\s+)?(?P<of>one|item|link|result|message|button|row|file)\s+(?:at the|on the)\s+"
                   r"(?P<pos>top|bottom|end)$", x)
@@ -2007,7 +2035,9 @@ def _click_kind(word: str, context: dict) -> str | None:
     if w in ("file", "folder", "item", "entry"):
         return "row"
     if w in ("suggestion", "option"):
-        return "result"
+        return "suggestion"
+    if w == "bar":
+        return "bar"
     if w in ("one", "thing"):
         last = _memory(context).get("last_object")
         kind = str(last.get("kind") or "").casefold() if isinstance(last, dict) else ""
