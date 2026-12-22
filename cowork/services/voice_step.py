@@ -1,6 +1,6 @@
 """Step-by-step voice (ENG-5770): one spoken instruction -> exactly one named macro and its params.
 
-The contract is ``evals/voice_agent/datasets/v2/fixtures/step_macros.json`` (step-macros.3), shared with the desktop
+The contract is ``evals/voice_agent/datasets/v2/fixtures/step_macros.json`` (step-macros.4), shared with the desktop
 client, which runs the macro (bring the place up, act visibly, check, say what the check saw). The server only
 picks: the rules first (``pick_rules``), and one call to the person's decisions model when the rules are unsure
 (``pick``). Nothing here plans several steps: a request that is more than one step is ``anton``.
@@ -801,7 +801,9 @@ _SP_N = {"uno": 1, "dos": 2, "tres": 3, "cuatro": 4, "cinco": 5, "seis": 6}
 
 def _r_widget(t, low, context, spelled):
     named = re.search(rf"(?i)\b{_W_NOUN}\b", low) is not None
-    inside = re.search(r"(?i)\b(?:bars?|legend|leyenda|barras?|referrers|ask box|caja de preguntas)\b", low) is not None
+    inside = re.search(r"(?i)\b(?:bars?|legend|leyenda|barras?|referrers|ask box|caja de preguntas)\b", low) is not None or (
+        bool(context.get("widgets_shown")) and re.search(r"(?i)\b(?:slider|toggle|knob|dial|stepper|deslizador)\b", low) is not None
+        and not app_in(t, context))
     ctx = _widget_ctx(context)
     if not (named or (ctx and (inside or re.search(r"(?i)\b(?:it|this|that|lo|la|esto|eso)\b|ábrelo|ciérralo|muévelo", low)))
             or (inside and context.get("widgets_shown"))):
@@ -829,6 +831,10 @@ def _r_widget(t, low, context, spelled):
         return out("widget_click", title=w, label="Open in Cowork")
     if re.match(r"(?i)^(?:uh |um )?(?:in|en|inside|on) (?:the |el )?widget$", low):
         return out("scope")
+    from cowork.services import voice_operator
+
+    if voice_operator.control_change(t, []) and (setting := voice_operator.control_value(t)):
+        return out("widget_set", title=w, **setting)  # a control inside the widget: the page sets it
     if re.search(r"(?i)\b(?:scroll|baja|sube|desplaza)\b", low):
         d = "up" if re.search(r"(?i)\b(?:up|top|arriba|sube)\b", low) else "down"
         amt = "top" if re.search(r"(?i)\b(?:top|arriba del todo)\b", low) else "bottom" if re.search(

@@ -409,6 +409,8 @@ DESKTOP_TOOLS.append(_tool(
 #: The app's own widgets on screen (ENG-5836 draft.14): the client lists these four only on the desktop with voice v2
 #: on, and answers each with one line the operator speaks.
 WIDGET_SHOW, WIDGET_CLOSE, WIDGET_MOVE, WIDGET_CHANGE = "widget_show", "widget_close", "widget_move", "widget_change"
+#: draft.15: a control inside a widget (a slider, a toggle, an input) set to a value by the widget page itself.
+WIDGET_SET = "widget_set"
 _WIDGET_TITLE_ARG = {"type": "string", "description": (
     "Optional: the widget's title or subject as the person said it (\"Acme stock\"); left out for the one on screen "
     "or the last one.")}
@@ -444,8 +446,21 @@ DESKTOP_TOOLS.extend([
         {"title": _WIDGET_TITLE_ARG, "change": {"type": "string", "description": "The change, in the person's words."}},
         ["change"],
     ),
+    _tool(
+        WIDGET_SET,
+        "Set a control inside one of this app's widgets to a value (\"move the slider to 3\", \"turn the toggle on\", "
+        "\"set the rate field to 40\"): the widget page sets it and reads it back. For a change to what the widget shows, "
+        "widget_change.",
+        {
+            "title": _WIDGET_TITLE_ARG,
+            "label": {"type": "string", "description": "The control as the person said it (\"point at x\"), or \"slider\" "
+                                                       "when it is the only one."},
+            "value": {"type": "string", "description": "The value to set, as said (\"3\", \"on\")."},
+        },
+        ["label", "value"],
+    ),
 ])
-SCREEN_WIDGET_TOOLS = frozenset({WIDGET_SHOW, WIDGET_CLOSE, WIDGET_MOVE, WIDGET_CHANGE})
+SCREEN_WIDGET_TOOLS = frozenset({WIDGET_SHOW, WIDGET_CLOSE, WIDGET_MOVE, WIDGET_CHANGE, WIDGET_SET})
 CAPABILITIES = frozenset(t["function"]["name"] for t in DESKTOP_TOOLS)
 #: Desktop tools that also need the decisions model.
 _JEV_TOOLS = frozenset({OPERATE_COMPUTER})
@@ -545,14 +560,42 @@ def control_change(request: str, apps: list[str]) -> bool:
     return bool(_CONTROL.search(words) and _CONTROL_CHANGE.search(words)) and not _named_app(words, apps)
 
 
+_SAYS = re.compile(r"(?i)\b(?:the one (?:that )?(?:says|reads|is labell?ed|labell?ed|called|named|for)|labell?ed|called|named)\s+"
+                   r"[\"']?(?P<l>[^,\"']+?)[\"']?(?=,|\s+to\s+(?:be\s+)?-?\d|\s+to\s+be\b|$)")
+_VALUE = re.compile(r"(?i)(?<!opposed )(?<!rather than )\b(?:to|at|a|en)\s+(?:be\s+|ser\s+)?(?P<v>-?\d+(?:\.\d+)?%?|on|off)\b")
+_ON_OFF = re.compile(r"(?i)\b(?:turn|switch|flip|set)\b.*?\b(?P<v>on|off)\b|\b(?P<w>check|tick|enable|activa|marca|uncheck|untick|"
+                     r"disable|desactiva|desmarca)\b")
+
+
+def control_value(request: str) -> dict[str, str] | None:
+    """``{label, value}`` for a control change ("move the slider, the one that says point at x, to be 3 as opposed to
+    2" -> label "point at x", value "3"), or None when no value was said."""
+    words = " ".join(str(request or "")[:MAX_MESSAGE_CHARS].split())
+    m = _VALUE.search(re.sub(r"(?i)\b(?:as opposed to|instead of|rather than|not|from|en vez de|en lugar de)\s+-?\d+(?:\.\d+)?%?",
+                             "", words))
+    o = _ON_OFF.search(words)
+    value = m.group("v") if m else (o.group("v") or ("off" if re.match(r"(?i)un|dis|des", o.group("w")) else "on")) if o else ""
+    if not value:
+        return None
+    said = _SAYS.search(words)
+    label = said.group("l").strip() if said else ""
+    if not label:
+        c = re.search(r"(?i)\b(?:the|that|this|el|la)\s+(?P<l>(?:[\w'-]+\s+){0,3}?)(?P<c>slider|toggle|switch|checkbox|check box|knob|dial|"
+                      r"dropdown|input|field|stepper)\b", words)
+        label = ((c.group("l") or "").strip() or c.group("c")) if c else "slider"
+    return {"label": label[:80], "value": value}
+
+
 def widget_call(request: str, offered: frozenset[str], apps: list[str] | None = None) -> dict[str, Any] | None:
     """The app's widget tool for a request about a widget on screen (show, open again, close, move, change), with
     no model, when the client offers it; None otherwise. A control change with no app named ("move the slider, the
     one that says point at x, to 3") is widget_change: never a round with no call."""
     from cowork.services import voice_v2
 
-    asked = voice_v2.widget_request(request) if request else None
-    if asked is None and request and WIDGET_CHANGE in offered and control_change(request, apps or []):
+    control = bool(request) and bool(offered & {WIDGET_SET, WIDGET_CHANGE}) and control_change(request, apps or [])
+    setting = control_value(request) if control and WIDGET_SET in offered else None
+    asked = {"op": "set", **setting} if setting else voice_v2.widget_request(request) if request else None
+    if asked is None and control:
         asked = {"op": "change", "change": " ".join(request.split())[:300]}
     name = f"widget_{asked['op']}" if asked else ""
     if not asked or name not in offered:
@@ -1192,8 +1235,8 @@ WIDGET_RULE = ("Reopening a widget or chart (\"open the widget again\", \"show t
 SCREEN_WIDGET_RULE = ("A widget, chart or panel already on screen (show it, open it again, close it, move it, change it): "
                       "call widget_show, widget_close, widget_move or widget_change. Never operate_computer, open_task, "
                       "show_cowork, change_artifact or look_at_screen for it. Their line is the answer: say it, don't "
-                      "try another tool. A control in it (move its slider, flip its toggle, set its input) is widget_change "
-                      "with their words. Never say something is done unless a tool ran and its result says so.")
+                      "try another tool. A control in it (move its slider, flip its toggle, set its input) is widget_set "
+                      "(the control and the value), or widget_change with their words when widget_set isn't offered. Never say something is done unless a tool ran and its result says so.")
 #: "open / show / bring back the widget (again)".
 _REOPEN_WIDGET = re.compile(r"(?i)\b(?:open|show|bring back|bring up|reopen|pull up|put back)(?: me)? (?:the|that|my|this) "
                             r"(?:widget|chart|graph|infographic|dashboard)\b")

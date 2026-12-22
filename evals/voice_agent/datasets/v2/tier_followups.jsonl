@@ -42,5 +42,5 @@
 {"id": "tf_42", "kind": "widget", "title": "a widget on screen is the app's widget tools", "say": "make the Acme revenue chart blue", "want": {"op": "change", "title": "Acme revenue"}}
 {"id": "tf_43", "kind": "widget", "title": "not a widget on screen", "say": "build me a widget of the weekly signups", "want": null}
 {"id": "tf_44", "kind": "widget", "title": "not a widget on screen", "say": "what does the chart say", "want": null}
-{"id": "tf_45", "kind": "widget_control", "title": "a control in a widget on screen is widget_change, never no call", "say": "could you move the slider, the one labeled point at x, to 4 instead of 3", "apps": ["Form Lab", "Chrome"], "want": {"tool": "widget_change"}}
+{"id": "tf_45", "kind": "widget_control", "title": "a control in a widget on screen is widget_change, never no call", "say": "could you move the slider, the one labeled point at x, to 4 instead of 3", "apps": ["Form Lab", "Chrome"], "want": {"tool": "widget_set", "label": "point at x", "value": "4"}}
 {"id": "tf_46", "kind": "widget_control", "title": "a control in a named app stays the computer's", "say": "move the volume slider in Form Lab to 40", "apps": ["Form Lab", "Chrome"], "want": null}

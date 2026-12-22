@@ -1962,9 +1962,13 @@ def test_the_22_01_followup_rows(row):
         assert vo.handover(messages + [vo.OperatorMessage(role="assistant", tool_calls=[{"id": "srv-1", "function": {
             "name": "ask_anton", "arguments": "{}"}}])], row["apps"]) is None  # once
     elif row["kind"] == "widget_control":
-        got = vo.widget_call(row["say"], frozenset(_WIDGET_CAPS), row["apps"])
+        got = vo.widget_call(row["say"], frozenset([*_WIDGET_CAPS, "widget_set"]), row["apps"])
         assert (got is None) == (row["want"] is None)
-        assert got is None or got["tool_calls"][0]["name"] == row["want"]["tool"]
+        if got is not None:
+            call = got["tool_calls"][0]
+            assert call["name"] == row["want"]["tool"]
+            assert {k: call["arguments"].get(k) for k in row["want"] if k != "tool"} == {
+                k: v for k, v in row["want"].items() if k != "tool"}
     elif row["kind"] == "widget":
         got = voice_v2.widget_request(row["say"])
         want = row["want"]
@@ -2236,11 +2240,29 @@ def test_the_widget_parsers_are_linear():
         assert time.monotonic() - started < 0.5
 
 
-def test_a_control_in_a_widget_on_screen_is_widget_change_never_a_round_with_no_call(monkeypatch):
+def test_a_control_in_a_widget_on_screen_is_widget_set_never_a_round_with_no_call(monkeypatch):
     say = "can you move the slider, the one that says point at x, to be 4 as opposed to 3"
+    done, asked = _operate_round(monkeypatch, say, capabilities=[*_WIDGET_CAPS, "widget_set", "operate_computer"])
+    [call] = done.answer["tool_calls"]
+    assert (call["name"], asked, done.route) == ("widget_set", 0, "decision")
+    assert call["arguments"] == {"label": "point at x", "value": "4"}
+    # A client without widget_set: widget_change with the person's words.
     done, asked = _operate_round(monkeypatch, say, capabilities=[*_WIDGET_CAPS, "operate_computer"])
     [call] = done.answer["tool_calls"]
-    assert (call["name"], asked, done.route) == ("widget_change", 0, "decision") and "slider" in call["arguments"]["change"]
+    assert (call["name"], asked) == ("widget_change", 0) and "slider" in call["arguments"]["change"]
+
+
+def test_control_values_are_read_from_the_words():
+    from cowork.services import voice_operator as vo
+
+    assert vo.control_value("turn the dark mode toggle on") == {"label": "dark mode", "value": "on"}
+    assert vo.control_value("set it from 2 to 5, the slider labeled speed") == {"label": "speed", "value": "5"}
+    assert vo.control_value("move the slider") is None
+    started = time.perf_counter()
+    for text in ["the one that says " + "x " * 3000, "to be " * 2000 + "3", "slider " * 3000]:
+        vo.control_value(text)
+        vo.control_change(text, ["Form Lab"])
+    assert time.perf_counter() - started < 0.2
 
 
 @pytest.mark.parametrize("content", ["Done.", "I moved the point slider to x = 4.", "", "Listo, ya está."])

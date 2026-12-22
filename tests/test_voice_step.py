@@ -15,7 +15,7 @@ import pytest
 from cowork.server import create_app
 from cowork.services import tool_router, voice_step
 
-CONTRACT_SHA = "797d35b85cbfe4783d4752ef4dc9c606baef505f1300b11372b285a63a85434e"
+CONTRACT_SHA = "82e91d6563b9b2ab07cc46a2aa5b09344a5023c5dccecddf60c4e0464089c498"
 NAMES = ["Minura Example", "Dana Example", "acme-daily-stats", "general"]
 SLACK = {"front_app": "Slack", "screen_names": NAMES, "memory": {"last_place": {"app": "Slack"}}}
 
@@ -281,3 +281,9 @@ def test_step_macros_3_params_counts_find_direction_targets_and_order():
     assert got.params == {"name": "Dana Example, Jonas Mock, Minura Example", "kind": "group_dm"}
     got = voice_step.pick_rules("in the widget's ask box type add a weekly total", {"front_app": "Slack", "widgets": ["Daily signups"]})
     assert got.params == {"title": "Daily signups", "change": "add a weekly total", "send": False}
+
+
+def test_a_control_in_a_shown_widget_is_widget_set():
+    ctx = {"front_app": "Slack", "widgets": ["Daily signups"], "widgets_shown": ["Daily signups"]}
+    got = voice_step.pick_rules("move the slider, the one that says point at x, to 3", ctx)
+    assert (got.macro, got.params) == ("widget_set", {"title": "Daily signups", "label": "point at x", "value": "3"})

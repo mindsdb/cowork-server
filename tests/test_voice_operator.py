@@ -1011,7 +1011,7 @@ def test_the_desktop_tools_as_the_model_sees_them():
     }
     assert [t["function"]["name"] for t in operator.DESKTOP_TOOLS] == [
         "open_app", "call_contact", "show_cowork", "operate_computer", "look_at_screen",
-        "widget_show", "widget_close", "widget_move", "widget_change",
+        "widget_show", "widget_close", "widget_move", "widget_change", "widget_set",
     ]
     assert set(by_name["look_at_screen"]["parameters"]["properties"]) == {"display", "app"}
     assert by_name["look_at_screen"]["parameters"]["required"] == []
