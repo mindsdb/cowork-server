@@ -682,3 +682,47 @@ def test_an_email_or_a_form_field_address_is_still_typed():
     assert voice_step.pick_rules("type dana@example.com", chrome).macro == "type_text"
     assert voice_step.pick_rules("type acme.com in the website field", chrome).macro == "type_text"
     assert voice_step.pick_rules("open a new tab", chrome).params == {"op": "new"}
+
+
+ACME_SLACK = {"front_app": "Slack", "apps": ["Slack", "Google Chrome"],
+              "screen_names": ["#general", "#marketing-ideas", "Dana Example", "Minura Testperson"],
+              "windows": [{"app": "Slack", "title": "Slack - acme-example"},
+                          {"app": "Google Chrome", "title": "Inbox (3) - dana@example.com - Gmail"}]}
+
+
+def test_a_dm_is_a_place_in_the_chat_app_never_a_window_title_or_an_email():
+    got = voice_step.pick_rules("go to my DM with dana", ACME_SLACK)
+    assert (got.macro, got.params) == ("open_place", {"name": "Dana Example", "kind": "dm"})
+
+
+def test_posting_in_a_channel_and_leaving_one_ask_first():
+    got = voice_step.pick_rules("post lunch at one works in general", {**ACME_SLACK, "front_app": "Google Chrome"})
+    assert (got.macro, got.params, got.place.get("app")) == (
+        "confirm", {"action": "send", "text": "lunch at one works", "target": "#general"}, "Slack")
+    got = voice_step.pick_rules("uh leave the marketing ideas channel", ACME_SLACK)
+    assert (got.macro, got.params) == ("confirm", {"action": "leave", "target": "#marketing-ideas"})
+
+
+def test_closing_a_tab_with_an_open_draft_asks_first():
+    chrome = {"front_app": "Google Chrome", "front_window": "Inbox (3) - dana@example.com - Gmail", "draft": True}
+    got = voice_step.pick_rules("close the gmail tab", chrome)
+    assert got.macro == "confirm" and got.params["action"] == "close" and got.params["reason"] == "discards the open draft"
+    assert voice_step.pick_rules("close the gmail tab", {**chrome, "draft": False}).macro == "close"
+
+
+def test_the_gmail_page_is_their_mail_and_the_search_page_takes_words_as_the_query():
+    gmail = {"front_app": "Google Chrome", "front_window": "Inbox (3) - dana@example.com - Gmail", "apps": ["Mail", "Google Chrome"]}
+    got = voice_step.pick_rules("search my mail for invoice", gmail)
+    assert got.macro == "search" and got.params == {"text": "invoice"} and got.place.get("app") != "Mail"
+    google = {"front_app": "Google Chrome", "front_window": "Google"}
+    assert voice_step.pick_rules("best pizza near me", google).params == {"text": "best pizza near me"}
+    assert voice_step.pick_rules("google acme pricing", google).params == {"text": "acme pricing"}
+
+
+def test_an_unfinished_instruction_types_nothing_and_the_first_suggestion_is_picked_by_name():
+    gmail = {"front_app": "Google Chrome", "front_window": "Inbox - Gmail", "focused": "Body"}
+    assert voice_step.pick_rules("in the body write", gmail).macro == "none"
+    to = {"front_app": "Google Chrome", "front_window": "Inbox - Gmail", "screen_names": ["Minura Testperson", "Miranda Sample"],
+          "memory": {"last_macro": {"macro": "type_text", "params": {"text": "minura", "field": "To"}}}}
+    got = voice_step.pick_rules("the first suggestion", to)
+    assert (got.macro, got.params) == ("pick_option", {"option": "Minura Testperson", "menu": "To"})

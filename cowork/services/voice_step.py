@@ -1285,7 +1285,12 @@ def _r_close(t, low, context, spelled):
         name = (tm.group("n") or tm.group("m")) if tm else None
         if name and re.fullmatch(r"(?i)this|that|current|esta|esa|actual|other|otra|the|la|el", name):
             name = None
-        return _p("close", what="tab", title=tab_title(name, context) if name else None)
+        title = tab_title(name, context) if name else None
+        if (context.get("draft") or _unsaved(context)) and not _SAID_YES.search(low):
+            # A draft open there is lost with the tab: a yes first.
+            return _p("confirm", action="close", target=title or _front_title(context),
+                      reason="discards the open draft" if context.get("draft") else "unsaved")
+        return _p("close", what="tab", title=title)
     if re.search(r"(?i)\b(?:dialog|popup|pop-up|alert|modal|sheet)\b", xl):
         return _p("dialog", button="cancel")
     if re.search(r"(?i)\bnotifications?\b", xl):
@@ -1632,7 +1637,8 @@ def _stem(w: str) -> str:
 
 
 def _title_words(title: str) -> set[str]:
-    return {_stem(x) for x in re.findall(r"[^\W_]+", title)}
+    """A title's words, without email addresses ("dana@example.com" in a mail window names no one)."""
+    return {_stem(x) for x in re.findall(r"[^\W_]+", re.sub(r"\S+@\S+", " ", title))}
 
 
 def windows_matching(words: str, context: dict, window_said: bool = False) -> tuple[list[dict], str]:
@@ -1669,6 +1675,8 @@ def _r_window_by_title(t, low, context, spelled):
     """"go to the budget spreadsheet", "show me the window with the invoices": a window by its title (screen context first)."""
     if _URL.search(t) or re.search(r"(?i)\b(?:dot|punto)\b", low):
         return None
+    if re.search(rf"(?i)\b{_CONV}s?\b|\bchannel\b|\bcanal\b", low) and not re.search(r"(?i)\bwindow\b|\bventana\b", low):
+        return None  # a conversation or a channel is a place in the chat app, never a window's title
     m = re.match(r"(?i)^(?:go to|switch to|bring up|show(?: me)?|open|take me to|jump to|focus|pull up|ve a|muéstrame|abre)?\s*(?:the |my |la |el )?"
                  r"(?:(?:window|ventana)\s+(?:with|that has|showing|where|con|donde)\s+(?:i have\s+|tengo\s+)?(?:the |my |las |los )?)?(?P<x>.+?)"
                  r"(?:\s+(?:window|ventana))?(?:\s+(?:in|on|en)\s+(?P<app>[\w ]+))?$", t)
@@ -1750,6 +1758,8 @@ def _r_search(t, low, context, spelled):
     if re.fullmatch(r"(?i)(?:the |this )?(?:sheet|spreadsheet|table|list|folder|window)", app_word):
         app_word = ""
     app = _is_app(app_word, context) if app_word else ""
+    if app and app_kind(context) == "gmail" and re.fullmatch(r"(?i)(?:my |the )?(?:e?mail|inbox|correo)", app_word):
+        app, app_word = "", ""  # the Gmail page in front is their mail, not the Mail app
     if app_word and not app:
         if m.re.pattern.startswith("(?i)^(?:search|look|busca"):
             q = f"{app_word} {q}".strip() if "for" not in low.split()[:2] else q
@@ -2621,6 +2631,10 @@ def _r_apps(t, low, context, spelled):
         if kind in kinds and re.fullmatch(r"(?i)(?:(?:uh+|um+|okay|ok|now|and)[,]?\s+)*(?:(?:go )?back to )?(?:" + words + ")", low):
             return _p("click", label=label)
     bare = re.sub(r"(?i)^(?:(?:uh+|um+|okay|ok|now)[,]?\s+)+", "", low)
+    if kind == "gsearch" and not _verb_start(bare) and not _QUESTION.match(bare) and 0 < len(bare.split()) <= 8 and \
+            not _r_none(t, low, context, spelled) and not re.search(r"(?i)\b(?:tab|window|page|back|scroll|click|link|result)s?\b", bare):
+        q = re.sub(r"(?i)^(?:google|search(?: for)?|look up)\s+", "", _strip_quotes(t))  # "google acme pricing"
+        return _p("search", text=q)  # words said on the search page are the query
     if kind == "opentable":
         m = re.fullmatch(r"(?i)(?:a )?(?:party of|table for|mesa para|para) (?P<n>\w+)(?: people| personas)?|(?P<n2>\w+) (?:people|personas)",
                          bare)
@@ -2865,6 +2879,60 @@ def _r_refuse(t, low, context, spelled):
     return None
 
 
+def _r_suggestion(t, low, context, spelled):
+    """"The first suggestion" after typing in a field: the shown name that holds what was typed, picked in that field
+    (its suggestions list); without one shown, the rules after this read it."""
+    m = re.fullmatch(r"(?i)(?:(?:pick|choose|select|take|use) )?(?:the )?(?:first|top) (?:suggestion|one|option|match)|"
+                     r"(?:la )?primera (?:sugerencia|opción)", low)
+    last = _memory(context).get("last_macro") or {}
+    typed = str((last.get("params") or {}).get("text") or "")
+    if not m or last.get("macro") != "type_text" or not typed.strip():
+        return None
+    shown = sorted((n for n in _name_pool(context) if isinstance(n, str) and _compact(typed) and
+                    any(_compact(w).startswith(_compact(typed)) for w in re.split(r"[\s,_\-]+", n) if w)), key=len)
+    if not shown:
+        return None
+    field = (last.get("params") or {}).get("field")
+    return _p("pick_option", option=shown[0], **({"menu": field} if field else {}))
+
+
+def _chat_app(context: dict) -> str:
+    """The chat app the person is in, else the one on this computer ("" without one)."""
+    if _discussed_app(context).casefold() in _CHAT:
+        return _discussed_app(context)
+    return next((a for a in (context.get("apps") or []) if isinstance(a, str) and a.casefold() in _CHAT), "")
+
+
+def _channel(heard: str, context: dict) -> str:
+    """A channel said by its words ("marketing ideas"): its shown name ("#marketing-ideas"), else "#" and the words."""
+    slug = "-".join(_fold(heard.strip(" #")).split())
+    shown = [n for n in _name_pool(context, "channel") if isinstance(n, str) and n.startswith("#")]
+    same = next((n for n in shown if _compact(n) == _compact(slug)), "")
+    if same:
+        return same
+    name, _ = resolve_name(heard, {**context, "screen_names": shown}, kind="channel")
+    return name if name.startswith("#") else f"#{slug}"
+
+
+_CHANNEL_SAID = r"(?:the )?#?\s?(?P<c>[\w-]+(?: [\w-]+){0,2}?)(?: channel)?"
+
+
+def _r_chat_place(t, low, context, spelled):
+    """Posting in a channel and leaving one, in the chat app: both ask first (confirm), as a send does."""
+    chat = _chat_app(context)
+    if not chat:
+        return None
+    m = re.fullmatch(rf"(?i)(?:post|send|say|write)\s+(?P<x>.+?)\s+(?:in|to|on|into)\s+{_CHANNEL_SAID}", t)
+    if m and (low.startswith("post") or re.search(r"(?i)\bchannel\b|#", low)) and not re.search(r"(?i)@|\bdm\b", low):
+        return Pick("confirm", {"action": "send", "text": _strip_quotes(m.group("x")), "target": _channel(m.group("c"), context)},
+                    place={"app": chat})
+    m = re.fullmatch(rf"(?i)(?:leave|exit|quit|get out of|salte de|sal del canal)\s+{_CHANNEL_SAID}", t)
+    if m and (re.search(r"(?i)\bchannel\b|#|canal", low) or _discussed_app(context).casefold() in _CHAT) and \
+            not _is_app(m.group("c"), context):
+        return Pick("confirm", {"action": "leave", "target": _channel(m.group("c"), context)}, place={"app": chat})
+    return None
+
+
 def _r_context_menu(t, low, context, spelled):
     m = re.match(r"(?i)^right[- ]?click (?:on )?(?:the )?(?P<x>[^,]+?)(?:,| and) (?:then )?(?:choose|pick|select|click|"
                  r"hit|press|go to) (?P<item>.+)$", t) or \
@@ -2879,6 +2947,7 @@ def _r_context_menu(t, low, context, spelled):
 
 
 _FRAGMENT_END = re.compile(r"(?i)(?:\b(?:to|the|a|an|and|or|into|with|for|of|my|your|can you|could you|would you|um+|uh+|"
+                           r"(?:in|on) the \w+ (?:write|type|put|enter|add|say)|(?:can you |please |now |and )write|"
                            r"then|from|que|el|la|los|las|de|a la|al|puedes|y)|^(?:hey|so|okay so|and|um+|uh+))$")
 
 
@@ -2896,7 +2965,7 @@ def _r_none(t, low, context, spelled):
 
 
 _RULES = [
-    _r_switcher, _r_web_address, _r_google_site, _r_event, _r_apps, _r_none, _r_refuse, _r_destructive, _r_context_menu, _r_widget, _r_anton, _r_system, _r_messages, _r_window_desktop, _r_desktop, _r_window_state, _r_close, _r_tab,
+    _r_switcher, _r_web_address, _r_google_site, _r_event, _r_apps, _r_suggestion, _r_none, _r_refuse, _r_chat_place, _r_destructive, _r_context_menu, _r_widget, _r_anton, _r_system, _r_messages, _r_window_desktop, _r_desktop, _r_window_state, _r_close, _r_tab,
     _r_window_by_title, _r_browse, _r_files, _r_open_place, _r_menu, _r_open_app, _r_open_named, _r_window_pick, _r_window_place, _r_go_back, _r_scroll,
     _r_find_page, _r_clipboard, _r_edit, _r_dialog, _r_toggle, _r_set_value, _r_pick_option, _r_list_rows, _r_drag,
     _r_replace, _r_search, _r_type, _r_submit, _r_keys, _r_click, _r_look, _r_folder_bare, _r_bare_app,
