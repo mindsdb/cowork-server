@@ -692,7 +692,7 @@ Each of the three secrets is 32 to 128 lowercase hex characters, and the server 
 
 **Stdin after the hand-off.** With value `2` the server moves the app's pipe off descriptor 0 before it reads the line: it keeps the pipe on a descriptor no child process inherits and points descriptor 0 at the null device, so git, terminals and the agents' processes read an empty stdin. The desktop app adds `"stdin_held_open": true` to the line and keeps stdin open until it stops the server. When that pipe closes while the server runs, as when the app stops the server, quits or crashes, the server logs `desktop_stdin_closed` and shuts down as it does on SIGTERM: it waits 1 s for open responses, runs its shutdown (which interrupts running turns and stops Code mode runtimes), and exits. A pipe that closes while the server is still starting lets the startup finish, migrations included, before the shutdown begins. A shutdown still running 3.5 s after the pipe closed, or after the startup finished when that came later, is cut short with `desktop_stdin_closed_forced_exit`: the server first stops its child processes, waiting up to 0.3 s before it kills them, and then exits. Without the key, as from an app that closes stdin after the line, and with no value at all, as from a terminal, the end of stdin stops nothing.
 
-**The routes that ask for the window proof.** The bearer token says a caller may use this server, and the window proof says the caller is the app itself: only Cowork's main window, on its main-frame `fetch` requests, and the app's main process send it. While the server holds the hand-off, every route that approves an agent's action, reveals or writes a credential, or changes a gate on what the agent may do declares `WindowProof` ([Declaring who may call a route](#declaring-who-may-call-a-route)), and so does every Code mode route that takes a method other than `GET`, and every write to a project's repositories. Such a route answers a request without the proof with 403, `{"detail": "window_proof_required"}` and the header `X-Cowork-Reason: window_proof_required`. So agent code on the same machine that holds the bearer token still can't, through the API, approve its own Code task's commands or plan, answer its own questions, start, steer or deliver a Code task, start a chat's turn or run a scheduled task, change the skills, memory, project instructions or custom connector notes Anton reads, attach a folder to a chat, add a repository, a folder or a command to a project, publish in the person's name, start an artifact's backend or open an artifact file, read or write a provider key or the server's `.env`, connect, change or remove a connection, sign the person out, or set up a messaging channel or route its outside chats. `tests/test_window_proof_pin.py` lists each of these routes with what an agent could do with it otherwise. It also walks every route that takes a method other than `GET`: each one that skips the proof says why, in `WRITES_WITHOUT_THE_PROOF` or the open-by-design pin. In Code mode only the inference proxy and the remote runtime's routes skip it, because their callers hold a credential of their own (a session's `inference` token, or a runtime, registration or run token) and never the proof. The walk leaves `GET` routes out, so review is still what catches a new privileged read. Without the hand-off (value `1`, no value, or a server `uvicorn` starts, as in MindsHub mode) the check is a no-op: nothing there holds a proof, and the hosted web build sends none.
+**The routes that ask for the window proof.** The bearer token says a caller may use this server, and the window proof says the caller is the app itself: only Cowork's main window, on its main-frame `fetch` requests, and the app's main process send it. While the server holds the hand-off, every route that approves an agent's action, reveals or writes a credential, or changes a gate on what the agent may do declares `WindowProof` ([Declaring who may call a route](#declaring-who-may-call-a-route)), and so does every Code mode route that takes a method other than `GET`, and every write to a project's repositories. Such a route answers a request without the proof with 403, `{"detail": "window_proof_required"}` and the header `X-Cowork-Reason: window_proof_required`. So agent code on the same machine that holds the bearer token still can't, through the API, approve its own Code task's commands or plan, answer its own questions, start, steer or deliver a Code task, start a chat's turn or run a scheduled task, change the skills, memory, project instructions or custom connector notes Anton reads, attach a folder to a chat, add a repository, a folder or a command to a project, publish in the person's name, start an artifact's backend or open an artifact file, read or write a provider key or the server's `.env`, connect, change or remove a connection, sign the person out, or set up a messaging channel or route its outside chats. The second caller that holds the bearer token alone is a page in a desktop preview frame, so the routes that create, change, delete or stop the person's own work, and a published page's tracking and email gate, ask for the proof too. Comment writes ask for it and comment reads don't. `tests/test_window_proof_pin.py` lists each of these routes with what an agent could do with it otherwise. It also walks every route that takes a method other than `GET`: each one that skips the proof says why, in `WRITES_WITHOUT_THE_PROOF` or the open-by-design pin. In Code mode only the inference proxy and the remote runtime's routes skip it, because their callers hold a credential of their own (a session's `inference` token, or a runtime, registration or run token) and never the proof. The walk leaves `GET` routes out, so review is still what catches a new privileged read. Without the hand-off (value `1`, no value, or a server `uvicorn` starts, as in MindsHub mode) the check is a no-op: nothing there holds a proof, and the hosted web build sends none.
 
 **The security switches.** The desktop app sets `COWORK_REQUIRE_AUTH=true`, `COWORK_TENANCY_MODE=local`, `COWORK_TRUST_IDENTITY_HEADERS=false` and `COWORK_ALLOWED_ORIGINS` in the server's launch environment, and settings read the environment above every `.env` file. So a `.env` line for one of these switches has no effect on the server the app starts. The files are `<COWORK_HOME>/.env` (and `~/.anton/.env` while `COWORK_HOME` is unset), the working folder's `.env`, and the one `cowork-server` loads into its environment (python-dotenv's `find_dotenv`, which walks up from the `cowork` package's folder). When one of them sets a switch to another value, the server starts as usual, even when the line's value is malformed, and logs a warning that names the file and the switch (`event` `env_line_ignored`, with `env_file`, `env_name` and `env_value`). `GET /api/v1/security/events` returns one `env_line_ignored` event per such line for this start, as `{"events": [{"kind": "env_line_ignored", "file": "<absolute path>", "name": "COWORK_REQUIRE_AUTH", "value": "false", "at": "<UTC time>"}]}`. The route declares `LoopbackDesktopOnly`. Its list holds such lines for any `cowork-server` start whose environment sets a switch, from the desktop app or a terminal, and it is empty for a server that `uvicorn cowork.server:app` starts. Settings fold names with `str.lower()`, so a line spelled `cowork_require_auth`, or with U+212A KELVIN SIGN for the K, names the same switch. A line whose value settings read as the launched one, such as `True` for `true`, is no event. `cowork-server` also drops each variable that `load_dotenv` would add under another spelling of a name the launch environment sets, and logs the dropped names once (`event` `env_names_dropped`, with `env_names`, never their values). Settings objects built after that load read the environment again and keep the last spelling. Each turn's `AntonSettings` is one, so without the drop an `anton_analytics_enabled=true` line would win over the `ANTON_ANALYTICS_ENABLED=false` the desktop app sets when usage events are off. The drop reaches other names too: a developer who exports `HTTPS_PROXY` and spells it `https_proxy` in that `.env` gets the exported value. A hand-off start whose launch environment turns `COWORK_REQUIRE_AUTH` off refuses to start with `cowork-server: the desktop app's launch hand-off needs bearer auth on, and the launch environment turns it off (COWORK_REQUIRE_AUTH)`. The same value in a `.env` file alone doesn't stop the start, because the hand-off keeps the bearer check on.
 
@@ -1545,8 +1545,8 @@ Production accepts only final dependency versions. `scripts/release_contract.py
 `pyproject.toml` before tagging, publishing, or building the production image.
 A pre-release in a bound such as `anton-agent>=2.0rc1` lets pip and uv install
 newer pre-releases from PyPI, so it is refused like a pre-release pin. Staging
-may still lock and require release candidates, and the anton relock raises a
-candidate floor to the final it locks.
+may still lock and require release candidates, and the anton relock to a final
+raises a candidate floor to that final.
 
 `[tool.cowork.release.allow-prerelease]` in `pyproject.toml` lets a production
 release name one exact pre-release of a project, as `anton-agent =
@@ -1564,15 +1564,39 @@ allowance applied. PRs into `main` from any other branch, such as hotfixes, keep
 the pre-release rule only.
 
 `.github/workflows/anton-final-lock.yml` relocks staging when anton publishes a
-final, and on a six-hour schedule. Outside the freeze it replaces a locked candidate
-with a final that sorts above it. While staging is frozen (the `staging_frozen`
-repository property), it relocks to PyPI's newest final whenever the locked
-version was uploaded before it, which covers an older final. A candidate anton
-cut after its final stays, and ships only under an allowance. Each run then
-reruns `final-release-lock` on the open release PR when its result is out of
-date, so the check goes red within minutes of anton's notice of a newer final,
-or at the next six-hourly run. `release-lock-ready.yml` reruns it when the
-release PR is marked ready for review.
+final, and hourly. It keeps one bot PR into staging, which a newer version
+updates.
+
+- Outside the freeze, it locks PyPI's newest anton release candidate when that
+  sorts above staging's lock, so staging tests the agent code that ships next.
+  It never moves staging to a final, such as a mid-week anton hotfix, or below
+  the lock. It leaves the `anton-agent` floor alone (uv locks a candidate under
+  a final floor) and removes an anton-agent allowance that no longer names the
+  lock. Once every check passes, the release-train App merges the PR, waiting
+  up to 30 minutes for the checks. The App bypasses staging's rulesets, so the
+  bot first checks that staging isn't frozen; that the PR is the one commit it
+  built or confirmed this run, on lock files staging still has; that it changes
+  only `uv.lock` and `cowork/release-requirements.txt`, and no production pin
+  besides anton-agent's; and that every check passed, with the ruleset's
+  required ones and `PR tests` from their own app. A PR that also removes a
+  person's allowance from `pyproject.toml`, moves another production pin, or
+  fails a check is left to a person: the description names other pin changes,
+  and the run's log names a failing check. To stop a merge, mark the PR a draft
+  or request changes, even while its checks run; to take it over, push to it,
+  and the bot leaves it alone outside the freeze. Closing the PR skips that
+  candidate, and once the bot has merged a candidate it doesn't propose it
+  again after a revert.
+- While staging is frozen (the `staging_frozen` repository property), it
+  proposes no candidate and closes an open candidate PR, even one a person
+  pushed to, whose commits stay on it. It relocks to PyPI's
+  newest final whenever the locked version was uploaded before it, which
+  covers an older final. A candidate anton cut after its final stays, and ships
+  only under an allowance. A person merges this PR.
+
+Each run then reruns `final-release-lock` on the open release PR when its
+result is out of date, so the check goes red within minutes of anton's notice
+of a newer final, or at the next hourly run. `release-lock-ready.yml` reruns it
+when the release PR is marked ready for review.
 
 A repository administrator must also require the `final-release-lock` GitHub
 Actions status check on `main`. This is a branch-rule setting, not something

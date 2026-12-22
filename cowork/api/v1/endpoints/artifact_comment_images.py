@@ -19,7 +19,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFil
 from cowork.api.body_limits import UploadFormRoute
 from cowork.api.v1.artifact_scope import review_artifact_and_read
 from cowork.api.v1.endpoints.artifact_workspace import ArtifactIdDep, ScopeDep
-from cowork.api.v1.permissions import AuthenticatedInOrgMode, require
+from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, require
 from cowork.services.comment_images import (
     IMAGE_RESPONSE_HEADERS,
     MAX_IMAGE_BYTES,
@@ -36,7 +36,7 @@ _REFUSAL_STATUS = {
 }
 
 
-@router.post("/workspace/{project_ref}/{artifact_id}/comment-images")
+@router.post("/workspace/{project_ref}/{artifact_id}/comment-images", dependencies=[Depends(require(WindowProof))])
 async def upload_comment_image(
     project_ref: str,
     artifact_id: ArtifactIdDep,

@@ -384,6 +384,11 @@ class WindowProof:
     method other than GET and doesn't declare this says why there, in
     WRITES_WITHOUT_THE_PROOF, or is open by design.
 
+    A route that creates, changes, deletes or stops the person's own work
+    declares it too. These routes were exempt while agent code on this
+    computer was the only bearer-only caller considered; a page in a desktop
+    preview frame is the caller they now keep out.
+
     The check runs only while the server holds a launch hand-off
     (``app_secret.held_handoff()``), which only ``cowork-server`` started with
     ``COWORK_APP_SECRET_STDIN=2`` reads (``cowork.cli.main``). A server started

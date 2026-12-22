@@ -186,7 +186,7 @@ def update_artifact(req: _UpdateBody, request: Request, scope: ScopeDep):
 
 # Plain `def`: it waits for the folder's publish lock, which a publish
 # running in the threadpool may hold.
-@router.delete("/")
+@router.delete("/", dependencies=[Depends(require(WindowProof))])
 def unpublish_artifact(
     scope: ScopeDep,
     path: str = Query(..., description="Absolute path to the published HTML artifact"),
@@ -275,7 +275,7 @@ def artifact_stats_endpoint(
         raise _stats.stats_http_exception(e, desktop=True) from e
 
 
-@router.put("/stats/tracking")
+@router.put("/stats/tracking", dependencies=[Depends(require(WindowProof))])
 def set_stats_tracking_endpoint(req: _StatsTrackingBody, scope: ScopeDep):
     api_key, publish_url = _stats_credential()
     try:
@@ -305,7 +305,7 @@ def artifact_stats_viewer_endpoint(
         raise _stats.stats_http_exception(e, desktop=True) from e
 
 
-@router.delete("/stats", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/stats", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require(WindowProof))])
 def delete_artifact_stats_endpoint(
     scope: ScopeDep,
     path: str = Query(..., description="Absolute path to the published artifact"),

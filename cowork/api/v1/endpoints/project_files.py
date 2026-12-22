@@ -2364,7 +2364,12 @@ def _write_project_file(
 
 # Unset fields stay out of each result: a written file has no error, a refused
 # one no size.
-@router.post("/{project_name}/files/upload", response_model=ProjectUploadResponse, response_model_exclude_unset=True)
+@router.post(
+    "/{project_name}/files/upload",
+    response_model=ProjectUploadResponse,
+    response_model_exclude_unset=True,
+    dependencies=[Depends(require(WindowProof))],
+)
 async def upload_project_files(
     project_name: str,
     scope: ScopeDep,
@@ -2556,7 +2561,7 @@ def _project_import_lock(project_id: UUID) -> Iterator[None]:
 
 @router.post(
     "/{project_name}/files/import/sharepoint",
-    dependencies=[Depends(require(DesktopOnly))],
+    dependencies=[Depends(require(DesktopOnly)), Depends(require(WindowProof))],
     response_model=SharePointImportResponse,
 )
 def import_sharepoint_files(
@@ -2750,7 +2755,8 @@ def _delete_project_file(
 
 
 @router.delete(
-    "/{project_name}/skill_drafts/{slug}", status_code=status.HTTP_204_NO_CONTENT
+    "/{project_name}/skill_drafts/{slug}", status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require(WindowProof))],
 )
 async def delete_skill_draft(
     project_name: str,
