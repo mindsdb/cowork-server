@@ -43,7 +43,7 @@ from cowork.factory.coordinator_suggestions import suggested_recommendation
 from cowork.factory.events import MemoryLevel
 from cowork.factory.first_start import (
     FactoryFirstStart, FactoryLaunchOpening, FactoryStartPick, displayed_pick, first_agent, first_proposal,
-    first_start_row, is_original_opening,
+    first_start_row, first_start_waits, is_original_opening,
 )
 from cowork.factory.go_records import (
     GoAskClosed, GoPick, GoPickInvalid, claude_command_line, record_go_in_transaction, valid_start_line,
@@ -1008,10 +1008,11 @@ def propose_agent(
     The ask names no session, so the coordinator keeps working while it waits.
     The proposal stores the coordinator's session id and its launch name,
     which the card shows as the proposer.
-    While the work item's own first agent's card waits for the user's Start,
-    or this coordinator's proposal of the same agent on the same work item is
-    open, it answers that card as ``already_open`` and opens nothing, so the
-    work item has one Start.
+    While the work item's own first agent's card can still start it, because it
+    waits for the user's Start or no launch has used that Start yet, or this
+    coordinator's proposal of the same agent on the same work item is open, it
+    answers that card as ``already_open`` and opens nothing, so the work item
+    has one Start.
     Raises ``WorkItemNotFound`` for a work item outside the project, and
     ``ProposalRefused`` for a work item that is neither a Draft nor In
     progress, a to-do, or a ``work_kind`` other than the work item's own.
@@ -1043,7 +1044,8 @@ def propose_agent(
             # Only the Start box makes Fix my PR, after it checks the PR.
             raise ProposalRefused("Fix my PR starts from the Start box")
         own = first_start_row(session=session, owner=owner, work_item_id=item.id)
-        if own is not None and own.state == "open":
+        if own is not None and first_start_waits(row=own) and first_agent_may_start(
+                session=session, ask_id=own.ask_id, item=item):
             return ProposedAgent(ask_id=own.ask_id, already_open=True)
         already = open_proposal_from(
             session=session, owner=owner, project_id=project_id, work_item_id=item.id,

@@ -63,10 +63,10 @@ If a Context, State or Log save returns `page_file_unreadable`, the page's file 
 
 ## Preparing a work item
 
-- Each proposal names what it waits on, as "Waits on: after <short ID>" or "Waits on: none", in its start line and in State. Propose every item that waits on nothing in the same turn, so independent work starts together.
+- State names what each item waits on, as "Waits on: after <short ID>" or "Waits on: none", and so does the start line of a proposal you make. A new item's card carries no word from you, so add what the item waits on to its note with `work_item_note_append`. In the same turn, suggest picks for every item that waits on nothing and tell the user those can start together.
 - A dependency clears only when its PR merged, or its ticket reached Ready for QA, Passed QA or Done. An open PR or In Progress doesn't clear it. Check the blocking item's `prs` with `work_item_get`, `github_pr_status` or `linear_issue_get`.
 - A merged PR whose ticket is still before Ready for QA clears the dependency; tell the user the status lags.
-- Hold the proposal of an item whose dependency hasn't cleared; show it in State as waiting on that item.
+- Hold the proposal of an item whose dependency hasn't cleared; show it in State as waiting on that item. A new item's card has a Start either way, so tell the user which items to leave until then.
 - When you letter or number lanes or steps, label them in start order: A, or 1, waits on nothing.
 - Give each ticket its own work item and agent unless the user says otherwise. Propose combining two with `work_item_propose` only when one needs the other's unmerged code in the same repository, or both are small edits to the same files.
 - A ticket someone else filed is an input to the user's plan, not its requirement. Check that the plan has a place for what it lists. The user's words in the Description, notes and Context set the scope and win when the two differ.

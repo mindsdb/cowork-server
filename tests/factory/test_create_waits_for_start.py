@@ -197,6 +197,104 @@ async def test_a_proposal_on_a_draft_whose_card_waits_opens_no_second_card(api, 
         _set_ask_state(factory_home, own, "withdrawn")
         opened = _propose_beside(factory_home, body, item_id, flow_agent, work_kind)
         assert (opened.already_open, _next_agent_asks(factory_home, item_id)) == (False, [opened.ask_id])
+        # A work item with no kind takes no Start from a proposal, so its own card is the only one that could work.
+        refused = await _click_start(client, _ask(factory_home, opened.ask_id))
+        assert (refused.status_code, refused.json()["detail"]) == (422, "unsupported_start_proposal")
+
+
+@pytest.mark.parametrize("kind", [None, "pr_review"])
+async def test_a_proposal_after_the_users_start_and_before_its_launch_opens_no_second_card(api, body, factory_home, kind):
+    """The app can quit, or a launch check can hold the start, between the click and the launch."""
+    _launch_coordinator(factory_home.db_uri, body["project_id"])
+    agent = first_agent(kind)
+    async with api as client:
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, "work_kind": kind, "coordinator_prepares": True})
+        assert posted.status_code == 201, posted.text
+        item_id, own = posted.json()["id"], posted.json()["proposal_ask_id"]
+        assert (await _click_start(client, _ask(factory_home, own))).status_code == 200
+        assert _propose_beside(factory_home, body, item_id, agent) == ProposedAgent(ask_id=own, already_open=True)
+        assert _next_agent_asks(factory_home, item_id) == []
+        # The go the user gave still starts the agent, and only then does a proposal open a card.
+        launch = await check(client, session_id=str(uuid4()), ask_id=own)
+        assert launch.status_code == 200, launch.text
+        opened = _propose_beside(factory_home, body, item_id, "build")
+        assert (opened.already_open, _next_agent_asks(factory_home, item_id)) == (False, [opened.ask_id])
+
+
+async def test_a_card_that_can_start_nothing_holds_up_no_proposal(api, body, factory_home):
+    """A store an earlier build wrote can keep the own card open after a coordinator's proposal started the item."""
+    _launch_coordinator(factory_home.db_uri, body["project_id"])
+    async with api as client:
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START,
+                                   json={**body, "work_kind": "pr_review", "coordinator_prepares": True})
+        item_id, own = posted.json()["id"], posted.json()["proposal_ask_id"]
+        _set_ask_state(factory_home, own, "withdrawn")
+        proposed = _propose_beside(factory_home, body, item_id).ask_id
+        assert (await _click_start(client, _ask(factory_home, proposed))).status_code == 200
+        assert (await check(client, session_id=str(uuid4()), ask_id=proposed)).status_code == 200
+        _set_ask_state(factory_home, own, "open")
+        opened = _propose_beside(factory_home, body, item_id, "build")
+        assert (opened.already_open, opened.ask_id == own) == (False, False)
+
+
+@pytest.mark.parametrize("source", ["box", "todo"])
+async def test_auto_leaves_the_first_agents_card_to_the_user(api, body, factory_home, source):
+    pick = {**PICK, "launch_mode": "mindshub"}
+    async with api as client:
+        request = {**body, "pick": pick, "mode": "auto", "coordinator_prepares": True}
+        if source == "todo":
+            request["work_item_id"] = (await _todo(client, body["project_id"]))["id"]
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)
+        assert posted.status_code == 201, posted.text
+        assert _item(factory_home, posted.json()["id"]).mode == "auto"
+        # Auto answers only an ask whose snapshot row carries its answer, and the sidecar refuses one sent anyway.
+        (ask,) = read_factory_state(db_uri=factory_home.db_uri).open_asks
+        assert (ask.ask_id, ask.auto) == (posted.json()["proposal_ask_id"], None)
+        by_auto = await client.post(f"/api/v1/factory/asks/{ask.ask_id}/answer", headers=START, json={
+            "decision": "start", "opened_seq": ask.opened_seq, "memory_level": None, "pick": pick, "by_auto": True,
+        })
+        assert by_auto.status_code == 422, by_auto.text
+        assert _next_agent_asks(factory_home, posted.json()["id"]) == [ask.ask_id]
+        await _start_the_card(client, factory_home, posted.json(), pick)
+
+
+@pytest.mark.parametrize("starts", ["own-card", "proposal"])
+@pytest.mark.parametrize("fails", ["before-the-drop", "while-dropped", "never"])
+async def test_a_drop_and_undo_around_a_failed_first_launch_keeps_one_start(api, body, factory_home, starts, fails):
+    _launch_coordinator(factory_home.db_uri, body["project_id"])
+    async with api as client:
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START,
+                                   json={**body, "work_kind": "pr_review", "coordinator_prepares": True})
+        item_id, card = posted.json()["id"], posted.json()["proposal_ask_id"]
+        if starts == "proposal":
+            _set_ask_state(factory_home, card, "withdrawn")
+            card = _propose_beside(factory_home, body, item_id).ask_id
+        assert (await _click_start(client, _ask(factory_home, card))).status_code == 200
+        session_id = str(uuid4())
+        assert (await check(client, session_id=session_id, ask_id=card)).status_code == 200
+
+        def fail():
+            fail_launch(db_uri=factory_home.db_uri, session_id=session_id, reason="spawn_failed")
+
+        if fails == "before-the-drop":
+            fail()
+        root = f"{FACTORY_WORK_ITEMS_PATH}/{item_id}/drop"
+        dropped = (await client.post(root, headers=START)).json()
+        if not dropped["dropped"]:
+            dropped = (await client.post(root, headers=START, json={"confirm": True, "confirmation_token": dropped["confirmation_token"]})).json()
+        assert dropped["dropped"], dropped
+        if fails == "while-dropped":
+            fail()
+        undone = await client.post(FACTORY_WORK_ITEMS_PATH + "/bulk/undo", headers=START, json={"undo_token": dropped["undo_token"]})
+        assert undone.json()["results"][0]["state"] == "in_progress"
+        if fails == "never":
+            assert _next_agent_asks(factory_home, item_id) == []
+            return
+        assert _next_agent_asks(factory_home, item_id) == [card]
+        reopened = _ask(factory_home, card)
+        assert reopened.launch_failure_reason == "spawn_failed"
+        assert (await _click_start(client, reopened)).status_code == 200
+        assert (await check(client, session_id=str(uuid4()), ask_id=card)).status_code == 200
 
 
 @pytest.mark.parametrize("starts", ["proposal", "own-card"])

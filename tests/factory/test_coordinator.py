@@ -983,6 +983,11 @@ async def test_a_go_on_an_item_closed_since_its_start_closes_its_ask(
     )
 
 
+def _set_ask_state(home, ask_id: str, state: str) -> None:
+    with write_transaction(db_uri=home.db_uri) as session:
+        session.get(AskRow, ask_id).state = state
+
+
 async def test_a_held_start_box_go_cant_join_a_second_first_agent(api, factory_home, factory_work_item_project):
     """Desktop main holds the Start box's launch on a launch warning, so its go waits unused while the item is a
     Draft. Meanwhile the user starts the same Draft from a coordinator's proposal. The held go's check then closes
@@ -991,7 +996,11 @@ async def test_a_held_start_box_go_cant_join_a_second_first_agent(api, factory_h
     async with api as client:
         boxed = (await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=_box(factory_work_item_project))).json()
         box_ask = boxed["proposal_ask_id"]
+        # A held go opens no proposal beside it now. A store an earlier build wrote can hold both.
+        assert _propose(factory_home, project_id=factory_work_item_project, work_item_id=boxed["id"]) == box_ask
+        _set_ask_state(factory_home, box_ask, "withdrawn")
         ask_id = _propose(factory_home, project_id=factory_work_item_project, work_item_id=boxed["id"])
+        _set_ask_state(factory_home, box_ask, "answered")
         assert (await _start_card(client, ask_id=ask_id)).status_code == 200
         session_id = str(uuid4())
         assert (await check(client, session_id=session_id, ask_id=ask_id)).status_code == 200
