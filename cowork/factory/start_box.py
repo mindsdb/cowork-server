@@ -62,6 +62,7 @@ from cowork.factory.pr_fix_start import PrFixRefused, PrFixTarget, check_own_pr
 from cowork.factory.project_modes import remember_mode
 from cowork.factory.schemas import FactoryStartedRows
 from cowork.factory.session_launches import active_agent_launch_in_transaction
+from cowork.factory.short_title import short_title
 from cowork.factory.work_item_contracts import (
     CLOSED_WORK_ITEM_STATES, FLOW_AGENT_LABELS, PR_FIX, FlowAgent, Origin, RepositorySelection, SourceLink, WorkItem,
     WorkItemCreate, WorkItemMode, WorkItemPatch, WorkKind,
@@ -387,7 +388,8 @@ def _image_link_alts(line: str) -> list[str] | None:
 def _draft(*, text: str, kind: WorkKind | None, pr: PrFixTarget | None = None) -> WorkItemCreate:
     """The work item the Start box's ``text`` describes. Its description keeps the whole text. Its title leaves out
     each line that holds only one provider link and each line that holds only image links. When nothing is left,
-    the title is the one provider item's reference, else the first image's alt text, else "Image"."""
+    the title is the one provider item's reference, else the first image's alt text, else "Image". The title is then
+    shortened to its first sentence (``short_title``)."""
     sources = {}
     kept_lines = []
     removed_link = False
@@ -417,6 +419,7 @@ def _draft(*, text: str, kind: WorkKind | None, pr: PrFixTarget | None = None) -
             title = next(iter(sources.values())).ref
         elif image_alts:
             title = image_alts[0].strip() or "Image"
+    title = short_title(title)
     # Fix my PR works in the PR's repository alone, from the PR's own base.
     repositories = [RepositorySelection(resource_id=pr.resource_id, base_branch=pr.base)] if pr else None
     return WorkItemCreate(
