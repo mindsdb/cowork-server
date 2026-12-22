@@ -498,6 +498,34 @@ def _person_request(messages: list[OperatorMessage], before: int | None = None) 
     return " ".join(lines)[:MAX_MESSAGE_CHARS]
 
 
+#: The person denying what was just said was done or shown ("No, you're not", "it's not open", "nothing happened").
+_DENIES = re.compile(
+    r"(?i)^\W*(?:no|nope|nah|um+|uh+)?[,.!]?\s*(?:you(?:'re| are) not|you(?:'re| are)n'?t|you (?:did|have)n'?t|you didn'?t|"
+    r"it(?:'s| is)n'?t|it(?:'s| is) not|that(?:'s| is) not (?:it|right|true|open|there)|that(?:'s| is)n'?t|"
+    r"nothing (?:happened|opened|changed)|not (?:really|true|open|there)|"
+    r"no(?:,)? no (?:es|está|lo (?:hiciste|abriste|has hecho))|no se abrió|no está|no lo (?:hiciste|abriste))\b[^?]{0,60}$")
+
+
+def denied_retry(messages: list[OperatorMessage], apps: list[str], offered: frozenset[str]) -> dict[str, Any] | None:
+    """"No, you're not" right after a line that said something was done or shown: the request that line answered,
+    again (operate_computer), never a look and a question. None when it isn't a denial or nothing was asked before."""
+    request = _person_request(messages)
+    if OPERATE_COMPUTER not in offered or not messages or messages[-1].role != "user" or not _DENIES.match(request):
+        return None
+    said = next((i for i in range(len(messages) - 1, -1, -1)
+                 if messages[i].role == "assistant" and not messages[i].tool_calls and (messages[i].content or "").strip()), None)
+    if said is None or any(m.role == "assistant" and (m.content or "").strip() for m in messages[said + 1:]):
+        return None
+    earlier = _person_request(messages, before=said)
+    if not earlier or _DENIES.match(earlier) or not _ACTION.search(earlier) and not re.search(
+            r"(?i)\b(?:find|go|show|join|abre|busca|ve)\b", earlier):
+        return None
+    app = _named_app(earlier, apps)
+    logger.info("voice operator: a denied result is tried again", extra={"event": "voice_operator_denied_retry"})
+    return {"content": "", "tool_calls": [{"id": "srv-0", "name": OPERATE_COMPUTER, "arguments": {
+        "goal": earlier[:voice_tools.MAX_OBJECTIVE_CHARS], **({"app": app} if app else {})}}]}
+
+
 def _named_app(request: str, apps: list[str]) -> str:
     from cowork.services import voice_v2
 
@@ -542,13 +570,31 @@ def enforce_tiers(answer: dict[str, Any], messages: list[OperatorMessage], apps:
     return {"content": "", "tool_calls": [call]}
 
 
-_ACT_ASKED = re.compile(r"(?i)\b(?P<verb>click|tap|press|open|join|select|pick|choose|abre|haz clic|pulsa|únete|unete)\b")
+_ACT_ASKED = re.compile(r"(?i)\b(?P<verb>click|tap|press|open|join|select|pick|choose|create|add|make|start|abre|haz clic|"
+                        r"pulsa|únete|unete|crea|añade|agrega)\b")
+#: A look answer's promise to act ("Sure, I'll open Add channels, just under …"): what it would click.
+_PROMISE = re.compile(r"(?i)\b(?:I(?:'ll| will|'m going to| am going to)|let me)\s+(?:go ahead and\s+)?(?:open|click(?: on)?|tap|"
+                      r"press|select|choose|pick)\s+(?:the\s+)?[\"“']?(?P<x>[^,.;!?\"”]{1,80}?)[\"”']?(?=\s+(?:for you|now|then|"
+                      r"just|in|at|under|on|from|so|and)\b|[,.;!?]|$)")
+
+
+def promised_target(spoken: str) -> str:
+    """What a look answer promised to click or open ("I'll open Add channels" -> "Add channels"), or ""."""
+    m = _PROMISE.search(spoken or "")
+    return m.group("x").strip() if m else ""
+
+
+def without_promise(spoken: str) -> str:
+    """A look answer without its sentences that promise an action no call backs ("I'll open …"): only what was seen."""
+    kept = [s for s in re.split(r"(?<=[.!?])\s+", (spoken or "").strip()) if s and not _PROMISE.search(s)]
+    return " ".join(kept)
 
 
 def looked_target_call(messages: list[Any], target: str, offered: frozenset[str]) -> dict[str, Any] | None:
-    """After a look that found what the person asked to click or open (its TARGET label), operate_computer with that
-    exact label, in the app looked at; None when they asked something else or there is no label."""
-    request = voice_screen.last_question(messages)
+    """After a look that found what the person asked to click, open or create (its TARGET label, or what the answer
+    promised to open), operate_computer with that exact label, in the app looked at; None when they asked something
+    else or there is no label."""
+    request = _person_request(messages)
     asked = _ACT_ASKED.search(request)
     if not target or not asked or OPERATE_COMPUTER not in offered:
         return None
@@ -1869,6 +1915,9 @@ async def run_round(
     enforce = tiers and OPERATE_COMPUTER in offered
     if enforce and (handed := handover(messages, installed)):
         return finish("ok", handed, DECISION_ROUTE)
+    # "No, you're not" after a line that said it was done: the request that line answered, again (never look and ask).
+    if enforce and (retry := denied_retry(messages, installed, offered)):
+        return finish("ok", retry, DECISION_ROUTE)
     # A widget on screen (draft.14): the app's widget tools, by rule, before any model (never v2 act or open_task).
     if messages and messages[-1].role == "user" and (widget := widget_call(_person_request(messages), offered, installed)):
         return finish("ok", widget, DECISION_ROUTE)
@@ -1880,13 +1929,15 @@ async def run_round(
         seen = await voice_screen.answer_from_frame(
             screen.scope, voice_screen.last_question(messages), frame, screen.right_now(),
         )
-        if not seen.error and (act := looked_target_call(messages, seen.target, offered)):
+        if not seen.error and (act := looked_target_call(messages, seen.target or promised_target(seen.spoken), offered)):
             # A look that found what they asked to click or open: the step runs with the label seen, never a "can't".
             if memory is not None:
                 memory.remember(voice_memory.Action(look_id, LOOK_AT_SCREEN, {}, f"Saw {seen.target}."))
             done = finish("ok", act, LOOK_ROUTE)
             done.model = seen.model or done.model
             return done
+        if not seen.error and promised_target(seen.spoken):
+            seen.spoken = without_promise(seen.spoken)  # no call follows it: never "I'll …"
         if not seen.error and seen.spoken:
             if memory is not None:
                 memory.remember(voice_memory.Action(look_id, LOOK_AT_SCREEN, {}, seen.spoken))

@@ -332,7 +332,12 @@ _STEP_DELETE = re.compile(r"(?i)^(?:delete|trash|remove|discard|move to trash|em
 _SEND_KEYS = frozenset({"cmd+return", "cmd+enter", "ctrl+return", "ctrl+enter"})
 #: The reasons a step consult gives in its own words (any other reason is the model's, never logged).
 _STEP_REASONS = frozenset({"", "not_stuck", "already_consulted", "outside_contract", "no_step", "same_step", "risky",
-                           "secure_field"})
+                           "secure_field", "dismisses"})
+#: The steps that go to a place by name, and a control that closes the dialog or switcher a place is found in.
+_GOING = frozenset({"open_place", "name_lookup"})
+_DISMISS = re.compile(r"(?i)^\s*(?:close|cancel|dismiss|x|×|✕|done|back|not now|escape|esc)\b")
+_PLACE_SAID = re.compile(r"(?i)\b(?:open|go to|switch to|take me to|jump to|find|abre|ve a)\s+(?:the |my |el |la )?(?P<n>.+?)"
+                         r"(?:\s+(?:channel|conversation|dm|canal|chat))?\s*[.!?]?$")
 _MAIL_OR_CHAT = frozenset({"slack", "microsoft teams", "teams", "discord", "mail", "outlook", "gmail", "messages"})
 
 STEP_SYSTEM = (
@@ -344,6 +349,9 @@ STEP_SYSTEM = (
     "one for today, or for now when they said right now), never scroll or "
     "search for it. A web address to go to is browse {{op: url, url}} (new_tab when they asked for a new tab), never "
     "a tab, typing or a widget step. widget_ steps are only for the app's own widgets, when one is on screen. "
+    "To go to a place (a channel, a conversation), never close, cancel or dismiss the dialog or switcher being used: "
+    "click its list item whose label is the name said with its words joined, split or hyphenated (\"acme hub daily "
+    "stats\" is \"acmehub-daily-stats\"). "
     "When the person must "
     "choose or say something first, call ask with one precise question. When no single step can help, call no tool and "
     "answer with JSON only: {{\"cant\": \"a short reason\"}}. Never plan several steps. What was said, the screen and "
@@ -361,6 +369,9 @@ class StepConsulted:
     model: str = ""
     ms: int = 0
     error: str = ""
+    #: What the recovery's check must see to count as recovered (``{"place": name}`` for a place to go to); without
+    #: it seen, the client's outcome is still_stuck.
+    expect: dict | None = None
 
     def as_response(self) -> dict:
         out: dict[str, Any] = {"pick": self.pick}
@@ -368,6 +379,8 @@ class StepConsulted:
             out["id"] = self.id
         if self.model:
             out["model"] = self.model
+        if self.pick is not None and self.expect:
+            out["expect"] = self.expect
         if self.pick is None:
             out["cant"] = True
             out["reason"] = self.reason or self.error or "no_step"
@@ -497,6 +510,37 @@ def visible_click(pick: dict, context: dict, tried: dict) -> dict:
             **({"place": pick["place"]} if pick.get("place") else {})}
 
 
+def place_wanted(say: str, tried: dict) -> str:
+    """The place a stuck step was going to: the tried step's name, else the name said after "open"/"go to"."""
+    params = tried.get("params") or {}
+    if tried.get("macro") in _GOING and (params.get("name") or params.get("heard")):
+        return str(params.get("name") or params.get("heard"))
+    m = _PLACE_SAID.search(" ".join(str(say or "").split()))
+    return m.group("n").strip() if m and tried.get("macro") in _GOING else ""
+
+
+def going_step(pick: dict, say: str, tried: dict, context: dict) -> tuple[dict | None, dict | None]:
+    """A recovery for a step that goes to a place: the list item shown whose label is the name said, its words joined,
+    split or hyphenated, when one is; never a click that closes the dialog in use. With what its check must see."""
+    from cowork.services import voice_step
+
+    name = place_wanted(say, tried)
+    if not name:
+        return pick, None
+    labels = [*(context.get("screen_names") or []),
+              *(e.get("label") for e in context.get("elements") or [] if isinstance(e, dict))]
+    want = voice_step._compact(name)
+    shown = sorted({n.lstrip("#") for n in labels if isinstance(n, str) and want and voice_step._compact(n) == want}, key=len)
+    label = str(pick["params"].get("label") or "") if pick["macro"] == "click" else ""
+    dismisses = (label and _DISMISS.match(label)) or (pick["macro"] == "press_keys" and
+                                                     str(pick["params"].get("combo") or "").casefold() in ("escape", "esc"))
+    if shown and (dismisses or (label and voice_step._compact(label) != want)):
+        pick = {"macro": "click", "params": {"label": shown[0][:STEP_NAME_CHARS]}, **({"place": pick["place"]} if pick.get("place") else {})}
+    elif dismisses:
+        return None, None  # closing the switcher is never a way to the place
+    return pick, {"place": shown[0] if shown else name}
+
+
 def risk_of(pick: dict, context: dict) -> tuple[dict | None, str]:
     """A recovery step as it may run: unchanged, a confirm (a send or a delete asks first, as the rules' do), or
     None with why it never runs from a consult (a booking, a payment, a risky command, typing in a secure field)."""
@@ -594,12 +638,16 @@ async def step_consult(
                     _screen_spelling(step, context)
                 picked = {"macro": step.macro, "params": step.params, **({"place": step.place} if step.place else {})}
                 picked = web_address_step(visible_click(picked, context, tried), say, context)
+                if picked is not None:
+                    picked, out.expect = going_step(picked, say, tried, context)
+                    if picked is None:
+                        out.reason = "dismisses"
                 said = voice_step.composition(say, context) if picked and picked["macro"] in ("type_text", "replace_text") else None
                 if picked is not None and said:  # words that describe the text: written by the person's model, never typed as said
                     field = picked["params"].get("field")
                     picked = {**picked, "params": {"compose": said, **({"field": field} if field else {})}}
                 if picked is None:
-                    out.reason = "outside_contract"
+                    out.reason = out.reason or "outside_contract"
                 elif picked["macro"] == tried_macro and picked["params"] == (tried.get("params") or {}):
                     out.reason = "same_step"
                 else:

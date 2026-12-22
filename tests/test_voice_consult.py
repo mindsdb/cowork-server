@@ -532,3 +532,22 @@ async def test_a_recovery_never_types_a_description_and_reply_only_opens_a_draft
     got = (await _consult(_step_body(say="reply to it", instruction="i-reply",
                                      tried={"macro": "press_keys", "params": {"combo": "r"}}))).json()
     assert got["pick"]["macro"] == "click" and got["pick"]["params"]["label"] == "Reply"
+
+
+async def test_a_recovery_to_a_place_never_closes_the_switcher_and_says_what_its_check_must_see(step_mode, llm):
+    switcher = {"front_app": "Slack", "front_window": "acme-team - Slack",
+                "screen_names": ["Close", "acmehub-daily-stats", "acmehub-design", "general"],
+                "memory": {"last_place": {"app": "Slack"}}}
+    tried = {"macro": "name_lookup", "params": {"heard": "acme hub daily stats", "prefix": "A"}}
+    llm.llm = FakeLLM(calls=[_call("click", label="Close")])
+    got = (await _consult(_step_body(say="open the acme hub daily stats channel", context=switcher, tried=tried,
+                                     instruction="i-go-1"))).json()
+    assert (got["pick"]["macro"], got["pick"]["params"]) == ("click", {"label": "acmehub-daily-stats"})
+    assert got["expect"] == {"place": "acmehub-daily-stats"}
+    # With no such item shown, closing the switcher is never a recovery.
+    llm.llm = FakeLLM(calls=[_call("click", label="Close")])
+    got = (await _consult(_step_body(say="open the acme hub daily stats channel", instruction="i-go-2", tried=tried,
+                                     context={**switcher, "screen_names": ["Close", "general"]}))).json()
+    assert got["pick"] is None and got["reason"] == "dismisses"
+    said = json.loads(llm.llm.seen[0][1]["messages"][0]["content"][0]["text"]) and llm.llm.seen[0][1]["system"]
+    assert "never close, cancel or dismiss" in said

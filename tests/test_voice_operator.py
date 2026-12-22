@@ -2367,3 +2367,56 @@ def test_two_domains_said_one_after_the_other_are_never_glued_into_one_host():
         "goal": "Open a new tab and go to mail.calendar.mail.google.com", "app": "Google Chrome"}}]}
     fixed = operator.said_address_goals(answer, "go to mail dot calendar mail dot google.com")
     assert fixed["tool_calls"][0]["arguments"]["goal"] == "Open a new tab and go to mail.google.com"
+
+
+async def test_a_look_that_promises_to_open_something_opens_it_or_never_says_it_will(
+        monkeypatch, inference, decisions_model, mac, no_server_work):
+    from cowork.services import voice_screen
+
+    async def answer_from_frame(scope, question, frame, right_now):
+        return voice_screen.VisionAnswer(
+            spoken="Sure, I'll open Add channels, just under acme-support in your sidebar, and you can pick the option.",
+            model="vision")
+
+    monkeypatch.setattr(voice_screen, "answer_from_frame", answer_from_frame)
+    looked = _looked_for("Now, create a new channel. It's right here, look", app="Slack")
+    looked["messages"].insert(1, {"role": "user", "content": "This one"})
+    body = (await _operate(looked)).json()
+    [call] = body["tool_calls"]
+    assert call["name"] == "operate_computer" and call["arguments"] == {"goal": "Click Add channels", "app": "Slack"}
+    # Asked nothing to do: what was seen, never "I'll …".
+    body = (await _operate(_looked_for("What's in my sidebar?", app="Slack"))).json()
+    assert body["tool_calls"] == [] and "I'll" not in body["content"]
+
+
+def test_a_look_answers_promise_is_read_and_dropped():
+    assert operator.promised_target("Sure, I'll open Add channels, just under acme-support.") == "Add channels"
+    assert operator.promised_target("Let me click \"Join\" for you.") == "Join"
+    assert operator.promised_target("Add channels is under acme-support.") == ""
+    assert operator.without_promise("It's in your sidebar. I'll open it now.") == "It's in your sidebar."
+    assert "never say you will" in __import__("cowork.services.voice_screen", fromlist=["x"]).VISION_SYSTEM
+
+
+def _said(*turns):
+    out = []
+    for role, text in turns:
+        out.append(operator.OperatorMessage(role=role, content=text))
+    return out
+
+
+def test_a_denied_claim_tries_the_request_again_never_looks_and_asks():
+    offered = frozenset({operator.OPERATE_COMPUTER, operator.LOOK_AT_SCREEN})
+    history = _said(("user", "In Slack, find the channel"), ("user", "acme hub daily stats"),
+                    ("assistant", "Slack is up. I'm showing the acme hub daily stats channel."), ("user", "No, you're not"))
+    got = operator.denied_retry(history, ["Slack"], offered)
+    [call] = got["tool_calls"]
+    assert call["name"] == operator.OPERATE_COMPUTER
+    assert call["arguments"] == {"goal": "In Slack, find the channel acme hub daily stats", "app": "Slack"}
+    for denial in ("it's not open", "nothing happened", "no, that's not it", "No, no está"):
+        assert operator.denied_retry([*history[:-1], operator.OperatorMessage(role="user", content=denial)],
+                                     ["Slack"], offered) is not None, denial
+    # Not a denial, nothing asked before, or no way to act: the round goes on as before.
+    assert operator.denied_retry([*history[:-1], operator.OperatorMessage(role="user", content="no, open general")],
+                                 ["Slack"], offered) is None
+    assert operator.denied_retry(_said(("assistant", "Hi, I'm here."), ("user", "No, you're not")), ["Slack"], offered) is None
+    assert operator.denied_retry(history, ["Slack"], frozenset({operator.LOOK_AT_SCREEN})) is None
