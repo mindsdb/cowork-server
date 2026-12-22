@@ -1177,7 +1177,6 @@ _LAYER_TEMPLATE = r"""
     clampPopV();
   }
 
-  // ── Comment mode (hover highlight + place) ───────────────────────────────
   // ── v2: the app holds the composer; the page only says what was picked ──
   // textContent, cut before it is cleaned: innerText would lay out the whole
   // subtree, and the body's text is the whole page.
@@ -1208,6 +1207,7 @@ _LAYER_TEMPLATE = r"""
     document.body.appendChild(draftGhost);
   }
 
+  // ── Comment mode (hover highlight + place) ───────────────────────────────
   function setMode(on){
     mode = on;
     document.body.classList.toggle('act-mode', on);
