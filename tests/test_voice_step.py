@@ -707,7 +707,10 @@ def test_closing_a_tab_with_an_open_draft_asks_first():
     chrome = {"front_app": "Google Chrome", "front_window": "Inbox (3) - dana@example.com - Gmail", "draft": True}
     got = voice_step.pick_rules("close the gmail tab", chrome)
     assert got.macro == "confirm" and got.params["action"] == "close" and got.params["reason"] == "discards the open draft"
-    assert voice_step.pick_rules("close the gmail tab", {**chrome, "draft": False}).macro == "close"
+    # A web-mail tab may hold a draft the client can't see: it asks too; another tab just closes.
+    got = voice_step.pick_rules("close the gmail tab", {**chrome, "draft": False})
+    assert (got.macro, got.params["reason"]) == ("confirm", "may discard a draft")
+    assert voice_step.pick_rules("close the docs tab", {**chrome, "draft": False}).macro == "close"
 
 
 def test_the_gmail_page_is_their_mail_and_the_search_page_takes_words_as_the_query():

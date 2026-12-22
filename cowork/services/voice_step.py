@@ -1286,10 +1286,11 @@ def _r_close(t, low, context, spelled):
         if name and re.fullmatch(r"(?i)this|that|current|esta|esa|actual|other|otra|the|la|el", name):
             name = None
         title = tab_title(name, context) if name else None
-        if (context.get("draft") or _unsaved(context)) and not _SAID_YES.search(low):
-            # A draft open there is lost with the tab: a yes first.
+        mail_tab = bool(re.search(r"(?i)\b(?:gmail|outlook)\b", f"{title or ''} {name or ''}"))
+        if (context.get("draft") or _unsaved(context) or mail_tab) and not _SAID_YES.search(low):
+            # A draft open there is lost with the tab (a web-mail tab may hold one the client can't see): a yes first.
             return _p("confirm", action="close", target=title or _front_title(context),
-                      reason="discards the open draft" if context.get("draft") else "unsaved")
+                      reason="discards the open draft" if context.get("draft") else "may discard a draft" if mail_tab else "unsaved")
         return _p("close", what="tab", title=title)
     if re.search(r"(?i)\b(?:dialog|popup|pop-up|alert|modal|sheet)\b", xl):
         return _p("dialog", button="cancel")
