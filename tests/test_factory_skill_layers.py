@@ -368,12 +368,25 @@ def test_a_managed_winner_takes_what_it_leaves_out_from_the_built_in_alone(resol
     assert (copied.metadata["cowork.requires"], copied.description) == (SHIPPED_REQUIRES, BUILT_IN.description)
 
 
+THIN_OF_BUILT_IN = {"cowork.adapted_form": "thin", "cowork.adapted_from": f"built-in@{'0' * 64}"}
+THIN_OF_TEAM = {"cowork.adapted_form": "thin", "cowork.adapted_from": "team:source@revision"}
+
+
 @pytest.mark.parametrize(("winner", "below", "inherited"), [
     ({}, [{"cowork.requires": "a"}, {"cowork.requires": "b"}], {"cowork.requires": "a"}),
     ({}, [{}, {"cowork.requires": "b", "cowork.agents": "c"}], {"cowork.requires": "b", "cowork.agents": "c"}),
     ({"cowork.requires": ""}, [{"cowork.requires": "b"}], {}),
     ({}, [{"cowork.requires": ""}, {"cowork.requires": "b"}], {"cowork.requires": ""}),
     ({"version": "2"}, [{"version": "6", "cowork.builtin": NAME}], {}),
+    # A thin version gains what the text it follows requires now: the built-in's from the lowest layer, or the team's.
+    (THIN_OF_BUILT_IN | {"cowork.requires": "a, mine"}, [{"cowork.requires": "a, b"}], {"cowork.requires": "a, mine, b"}),
+    (THIN_OF_BUILT_IN | {"cowork.requires": "a"}, [{"cowork.requires": "a, team"}, {"cowork.requires": "a, b"}],
+     {"cowork.requires": "a, b"}),
+    (THIN_OF_TEAM | {"cowork.requires": "a"}, [{"cowork.requires": "a, team"}, {"cowork.requires": "a, b"}],
+     {"cowork.requires": "a, team"}),
+    (THIN_OF_BUILT_IN | {"cowork.requires": "a, b"}, [{"cowork.requires": "b, a"}], {}),
+    (THIN_OF_BUILT_IN | {"cowork.requires": ""}, [{"cowork.requires": "b"}], {}),
+    (THIN_OF_BUILT_IN | {"cowork.adapted_form": "copy", "cowork.requires": "a"}, [{"cowork.requires": "a, b"}], {}),
 ])
 def test_inherited_metadata_takes_only_the_cascaded_keys_the_winner_leaves_out(winner, below, inherited):
     assert inherited_metadata(winner=winner, below=below) == inherited
@@ -1499,6 +1512,19 @@ def test_packaged_graph_preserves_default_bundles_and_old_items(own, kind, agent
     assert graph.preview.refusal is None
     assert graph.preview.warnings == []
     assert [skill.name for skill in graph.preview.skills] == list(starter_skill_names(kind, agent))
+
+
+@pytest.mark.parametrize(("form", "gets_it"), [("thin", True), ("copy", False)])
+def test_a_thin_version_saved_before_the_built_in_required_a_skill_gets_it(own, form, gets_it):
+    # A copy's own text is as old as its list, so it names no skill the list lacks.
+    write(own.root / "kickoff-ticket", text=skill_md(name="kickoff-ticket", claims="kickoff-ticket", metadata=THIN_OF_BUILT_IN | {
+        "cowork.adapted_form": form, "cowork.requires": "cowork-review, findings-format",
+    }))
+    graph = _graph(own)
+    assert graph.preview.refusal is None
+    build = next(skill for skill in graph.preview.skills if skill.name == "kickoff-ticket")
+    assert build.layer == "yours"
+    assert ("work-item-format" in {skill.name for skill in graph.preview.skills}) is gets_it
 
 
 def test_an_edited_packaged_helper_supplies_its_own_body_and_dependencies(resolver, own):

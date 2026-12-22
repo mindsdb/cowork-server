@@ -55,7 +55,10 @@ from anton.core.tools.skill_format import SKILL_FILE, parse_skill_text, validate
 
 from cowork.coding.guidance_items import discover_guidance_items
 from cowork.coding.skill_layers import (
+    ADAPTED_FORM,
+    ADAPTED_FROM,
     REPLACED_TEAM,
+    SOURCE_PREFIX,
     FolderFile,
     SkillFolderTooLarge,
     _clone_head,
@@ -110,11 +113,6 @@ from cowork.services.skills import (
 if TYPE_CHECKING:
     from cowork.coding.skill_library import SkillLibraryService
 
-#: Flat metadata keys an adapted skill's SKILL.md carries.
-ADAPTED_FROM = "cowork.adapted_from"
-ADAPTED_FORM = "cowork.adapted_form"
-#: ``ADAPTED_FROM`` names the shipped text as this prefix and its fingerprint.
-SOURCE_PREFIX = "built-in@"
 #: ``ADAPTED_FROM`` names a team's skill as this prefix, its Git skill source's id, ``@`` and the revision the source
 #: had applied when the person adapted it or last kept theirs: ``team:<source id>@<revision>``.
 TEAM_SOURCE_PREFIX = "team:"
