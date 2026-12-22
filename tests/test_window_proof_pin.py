@@ -458,6 +458,12 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
         "delete one of the person's saved doc themes, which only the person's editor writes"
     ),
     # Anton: run a program on this computer.
+    ("/api/v1/artifacts/drafts/{project_ref}/{artifact_id}/link", ("POST",)): (
+        "hand out a link that opens the person's files without the bearer"
+    ),
+    ("/api/v1/projects/preview-mount-file", ("POST",)): (
+        "hand out a link that opens the person's files without the bearer"
+    ),
     ("/api/v1/artifacts/preview-mount", ("POST",)): (
         "start a full-stack artifact's backend, a program that runs on this computer outside any sandbox"
     ),
@@ -622,7 +628,6 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/comments-access", ("POST",)): ORG_TENANCY_ONLY,
     ("/api/v1/artifacts/shared-preview", ("POST",)): ORG_TENANCY_ONLY,
-    ("/api/v1/artifacts/drafts/{project_ref}/{artifact_id}/link", ("POST",)): SIGNED_IN_ONLY,
     ("/api/v1/artifacts/live-app-share", ("POST",)): SIGNED_IN_ONLY,
     ("/api/v1/artifacts/live-app-share/{share_id}", ("DELETE",)): SIGNED_IN_ONLY,
     ("/api/v1/artifacts/live-app-duplicate", ("POST",)): SIGNED_IN_ONLY,
@@ -664,7 +669,6 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     # only, and only a private project of their own.
     ("/api/v1/projects/{project_id}/default", ("PUT",)): SIGNED_IN_ONLY,
     ("/api/v1/projects/{project_id}/artifacts/{slug}/remove", ("POST",)): SIGNED_IN_ONLY,
-    ("/api/v1/projects/preview-mount-file", ("POST",)): CHANGES_NOTHING,
     # Notices: reading the inbox off. Nothing the agent does waits on one.
     ("/api/v1/notices/read-all", ("POST",)): "marks the person's notices read; no gate reads a notice's state",
     ("/api/v1/notices/{notice_id}/read", ("POST",)): "marks one of the person's notices read; no gate reads it",
@@ -832,8 +836,9 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     161: voice's consult outcome, which writes a lesson into memory (ENG-5748).
     216: the person's own work, comment writes, stopping work (voice's pending desktop actions included)
     and a published page's tracking and email gate, now that a page in a desktop preview frame may hold
-    the bearer token."""
-    assert len(proof_routes) <= 216, (
+    the bearer token.
+    218: the two routes that hand out preview-listener links."""
+    assert len(proof_routes) <= 218, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )
