@@ -17,6 +17,7 @@ import sys
 import types
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal
 
 import pytest
 from fastapi import FastAPI
@@ -271,6 +272,17 @@ def test_the_contract_fixture_registers_and_delete_clears(handoff_held):
     response = client.delete(ROUTE)
     assert response.status_code == 200 and response.json() == {"ok": True}
     assert runtime_credential.get_computer_bridge() is None
+
+
+def test_a_windows_helper_registers_as_win32(handoff_held):
+    """ENG-5822: the Windows helper registers the same body with platform
+    win32; it is held, and the voice agent's words and keys follow it."""
+    from cowork.services import computer_platform
+
+    response = _loopback_client(headers=_proof_headers()).put(ROUTE, json={**REGISTRATION, "platform": "win32"})
+    assert response.status_code == 200, response.text
+    assert runtime_credential.get_computer_bridge().platform == "win32"
+    assert computer_platform.current() == "win32" and computer_platform.words().computer == "PC"
 
 
 def test_the_key_is_never_logged(handoff_held, caplog):
@@ -656,6 +668,59 @@ def test_an_older_config_without_decisions_still_gets_the_bridge(anton_without_d
     runtime_credential.set_computer_bridge(BRIDGE)
     config = _turn_config(_settings(computer_control_enabled=True))
     assert config == anton_without_decisions(url=REGISTRATION["url"], key=KEY, version=1)
+
+
+class _PlatformComputerConfig(_AntonComputerConfig):
+    """anton's ``ComputerConfig`` with ``platform`` (mindsdb/anton#1000)."""
+
+    platform: Literal["darwin", "win32"] | None = None
+
+
+@pytest.mark.parametrize(("registered", "platform"), [
+    ("win32", "win32"), ("Win32", "win32"), ("darwin", "darwin"), ("DARWIN", "darwin"), ("", "darwin"),
+])
+def test_the_helpers_platform_reaches_a_config_that_takes_it(monkeypatch, registered, platform):
+    """ENG-5822: anton learns which computer it drives; normalize only ever says darwin or win32."""
+    _install_anton_computer(monkeypatch, _PlatformComputerConfig)
+    config = svc.desktop_computer_config(BRIDGE.model_copy(update={"platform": registered}))
+    assert isinstance(config, _PlatformComputerConfig) and config.platform == platform
+
+
+def test_a_mac_bridge_with_a_config_without_platform_is_given_none(anton_has_computer):
+    """An older anton's config refuses unknown fields: a Mac's bridge gets its config, without platform."""
+    assert "platform" not in anton_has_computer.model_fields
+    for platform in ("darwin", "", "DARWIN"):
+        config = svc.desktop_computer_config(BRIDGE.model_copy(update={"platform": platform}))
+        assert config is not None and config.url == REGISTRATION["url"]
+
+
+@pytest.mark.parametrize("platform", ["win32", "Win32", "linux", "darwin2"])
+def test_a_pc_or_unknown_bridge_with_a_config_without_platform_fails_closed(anton_has_computer, platform):
+    """ENG-5822: an anton that can't be told it drives a PC would drive it as a
+    Mac: no computer at all, and the status says why."""
+    bridge = BRIDGE.model_copy(update={"platform": platform})
+    assert svc.desktop_computer_config(bridge) is None
+    expected = "agent_unsupported_platform" if platform.lower() == "win32" else "unsupported_platform"
+    assert svc.platform_reason(bridge, anton_has_computer) == expected
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin2", "WINDOWS"])
+def test_an_unknown_platform_fails_closed_even_for_a_platform_aware_anton(monkeypatch, platform):
+    _install_anton_computer(monkeypatch, _PlatformComputerConfig)
+    bridge = BRIDGE.model_copy(update={"platform": platform})
+    assert svc.desktop_computer_config(bridge) is None
+    # Voice steps run on the helper, not anton: an unknown platform keeps them off too.
+    assert svc.platform_reason(bridge, None, agent=False) == "unsupported_platform"
+    assert svc.platform_reason(BRIDGE.model_copy(update={"platform": "win32"}), None, agent=False) is None
+
+
+def test_the_status_says_a_pc_needs_a_newer_agent(client, zdr, live_voice, anton_has_computer):
+    client.put("/api/v1/settings/computer_control_enabled", json={"value": "true"})
+    runtime_credential.set_computer_bridge(BRIDGE.model_copy(update={"platform": "win32"}))
+    answer = _status(client)
+    assert (answer["available"], answer["reason"]) == (False, "agent_unsupported_platform")
+    runtime_credential.set_computer_bridge(BRIDGE.model_copy(update={"platform": "linux"}))
+    assert _status(client)["reason"] == "unsupported_platform"
 
 
 def _turn_config(user, *, channel_context=None, zdr=ZdrState.OFF):

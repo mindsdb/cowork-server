@@ -39,6 +39,12 @@ jobs:
       - name: Check exported release dependencies
         run: python scripts/release_contract.py --check
 
+      - name: Check the route walk on the newest FastAPI
+        # Lockless installs get a newer FastAPI than the lock, and 0.137 hid every route from the walk (ENG-3364).
+        run: >-
+          uv run --locked --with 'fastapi>=0.137' python -m pytest -n 0 -p no:cacheprovider
+          tests/test_route_walker.py tests/test_dump_routes.py
+
       - name: Collect the complete broad selection
         run: >-
           uv run --locked python -m pytest tests/ --ignore=tests/integration

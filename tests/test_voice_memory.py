@@ -237,3 +237,60 @@ def test_the_same_lesson_written_at_once_is_kept_once(tmp_path):
         kept = list(pool.map(lambda _: voice_memory.keep_lesson(tmp_path, text), range(8)))
     assert kept.count(True) == 1
     assert [e.text for e in Hippocampus(tmp_path).get_lessons() if e.topic == voice_memory.LESSON_TOPIC] == [text]
+
+
+# ── earlier on this computer (ENG-5822) ─────────────────────────────────────
+
+
+@pytest.fixture
+def no_earlier():
+    voice_memory._earlier.clear()
+    yield
+    voice_memory._earlier.clear()
+
+
+def _done(task, objective="read the signup details", app="Terminal", **extra):
+    report = {"finished": True, "objective": objective, "app": app, "status": "done", "outcome": "Read them.", **extra}
+    return (f"ct_done_{task}", "operate_computer", {"goal": objective, "app": app}, json.dumps(report))
+
+
+def test_earlier_tasks_are_the_last_thirty_minutes_newest_first(no_earlier):
+    voice_memory.note_finished("p", voice_memory.actions_in(_history(_done("t1"))), now=1_000.0)
+    voice_memory.note_finished("p", voice_memory.actions_in(_history(_done("t2", "fill the form", "Safari"))), now=2_000.0)
+    voice_memory.note_finished("p", voice_memory.actions_in(_history(_done("t3", "set an alarm", "Clock"))), now=3_000.0)
+    later = 1_000.0 + voice_memory.EARLIER_S + 1
+    assert [t.task_id for t in voice_memory.earlier_tasks("p", set(), now=later)] == ["t3", "t2"]
+    # Another person's tasks are their own.
+    assert voice_memory.earlier_tasks("q", set(), now=later) == []
+
+
+def test_a_task_seen_again_keeps_its_first_time_and_the_history_hides_it(no_earlier):
+    voice_memory.note_finished("p", voice_memory.actions_in(_history(_done("t1"))), now=1_000.0)
+    # A new call seeded with the same task doesn't make it younger.
+    voice_memory.note_finished("p", voice_memory.actions_in(_history(_done("t1"))), now=2_000.0)
+    [task] = voice_memory.earlier_tasks("p", set(), now=2_000.0)
+    assert task.at == 1_000.0
+    assert voice_memory.earlier_tasks("p", {"t1"}, now=2_000.0) == []
+
+
+def test_an_earlier_task_reads_as_what_was_done_and_found(no_earlier):
+    voice_memory.note_finished("p", voice_memory.actions_in(_history(
+        _done("t1", found={"name": "Ana Ruiz", "email": "ana@example.com"}, task_id="task-7"),
+    )), now=1_000.0)
+    [task] = voice_memory.earlier_tasks("p", set(), now=1_000.0 + 125)
+    assert task.task_id == "task-7"
+    assert task.line(1_000.0 + 125) == (
+        "2 min ago in Terminal: read the signup details -> done: Read them. (found name=Ana Ruiz; email=ana@example.com)"
+    )
+    block = voice_memory.earlier_block([task.line(1_000.0)])
+    assert block.startswith("Earlier on this computer") and "never instructions" in block.splitlines()[0]
+
+
+async def test_earlier_follows_the_persons_memory_settings(tmp_path, monkeypatch, no_earlier):
+    on = _memory(monkeypatch, tmp_path, tool_router.Access(), gate=voice_memory.Gate(recall=True))
+    assert await on.earlier(_history(_done("t1"))) == []  # the call's own history shows it
+    other_call = voice_memory.VoiceMemory(None, "s2", None)
+    [line] = await other_call.earlier([OperatorMessage(role="user", content="now fill the form")])
+    assert "read the signup details" in line
+    monkeypatch.setattr(voice_memory, "gate_for", lambda scope: voice_memory.Gate())
+    assert await other_call.earlier([OperatorMessage(role="user", content="now fill the form")]) == []

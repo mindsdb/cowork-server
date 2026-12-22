@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import threading
 import uuid
 import weakref
@@ -8,6 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from cowork import capability_tokens
+from cowork.coding import windows_local
+from cowork.coding.contracts import WorkspaceMode
 from cowork.coding.contracts import CodingSession, TerminalPage, TerminalShellPreference, WorkspaceKind
 from cowork.coding.engines.base import (
     EngineCredentials,
@@ -80,6 +83,27 @@ class RuntimeManager:
         with self._lock:
             return self._session_locks.setdefault(session_id, threading.RLock())
 
+    def _check_local(self, session: CodingSession) -> None:
+        local = session.workspace_mode == WorkspaceMode.in_place and windows_local.on_windows()
+        if local != (session.windows_local_identity is not None):
+            raise RuntimeError("Windows Local requires a verified folder.")
+        if local:
+            windows_local.check_controls(session.permission_mode, session.network_access, session.additional_dirs)
+            key = windows_local.folder_key(Path(session.workspace_path), self._root)
+            if session.engine_id != "codex" or key[1:] != session.windows_local_identity:
+                raise RuntimeError("The Windows Local folder or engine has changed.")
+
+    @contextmanager
+    def turn_access(self, session: CodingSession):
+        from cowork.coding.windows_ancestors import access
+
+        self._check_local(session)
+        if session.windows_local_identity:
+            with access(Path(session.workspace_path), session.windows_local_identity):
+                yield
+        else:
+            yield
+
     def open(self, session: CodingSession, credentials: EngineCredentials, *, recheck_zdr: bool = False) -> EngineSession:
         with self.session_lock(session.id):
             return self.open_locked(session, credentials, recheck_zdr=recheck_zdr)
@@ -90,6 +114,7 @@ class RuntimeManager:
         """Open or reuse a runtime while the caller owns ``session_lock``.
 
         ``recheck_zdr`` (between turns only) restarts a reused runtime without web search once ZDR is on."""
+        self._check_local(session)
         with self._lock:
             if self._closed:
                 raise RuntimeError("The coding runtime manager is shutting down")
@@ -123,13 +148,14 @@ class RuntimeManager:
         runtime_workspace = engine_workspace_path(session)
         workspaces = session.workspaces or [session]
         isolated = {WorkspaceKind.git_worktree, WorkspaceKind.local_copy}
-        web_search = session.web_search and not (zdr_on or _zdr_known_on(credentials))
+        web_search = not session.windows_local_identity and session.web_search and not (zdr_on or _zdr_known_on(credentials))
         inference_token = capability_tokens.mint(purpose="inference", session_id=session.id)
         def open_engine(existing_session_id: str | None) -> EngineSession:
             return engine.open_session(
                 cowork_root=str(self._root),
                 workspace=runtime_workspace,
                 config=EngineSessionConfig(
+                    windows_local=session.windows_local_identity is not None,
                     model=session.model,
                     permission_mode=session.permission_mode,
                     task_mode=session.task_mode,

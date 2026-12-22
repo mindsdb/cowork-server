@@ -15,6 +15,7 @@ from uuid import UUID
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from cowork.build_info import account_kwargs, supported_kwargs, surface_kwarg
+from cowork.preview_policy import preview_policy_kwargs
 from cowork.desktop_sandbox import build_seatbelt_sandbox, desktop_sandbox_on
 from cowork.code_sandbox import (
     build_cell_sandbox,
@@ -2311,7 +2312,16 @@ class AntonHarness:
         # sent with `computer: true` (ENG-5748): anton registers its
         # `computer` tool only then. Dropped, with its prompt note, by an
         # anton without the field.
-        turn_computer = await _computer_config(user, channel_context=channel_context, zdr=zdr)
+        # With voice_anton_desktop_tool on, such a turn gets the `desktop`
+        # tool instead (ENG-5836): one driver, so no `computer` tool beside it.
+        if await _desktop_tool_offered(user, channel_context=channel_context, interactive=interactive, zdr=zdr):
+            from .desktop_tools import build_desktop_tool
+            from cowork.services.voice_desktop import owner_of
+
+            schedule_tools.append(build_desktop_tool(conversation_id=str(conversation.id), owner=owner_of(_units_scope())))
+            turn_computer = None
+        else:
+            turn_computer = await _computer_config(user, channel_context=channel_context, zdr=zdr)
         computer_kwargs = (
             supported_kwargs(ChatSessionConfig, computer=turn_computer) if turn_computer is not None else {}
         )
@@ -2327,7 +2337,7 @@ class AntonHarness:
             + _project_file_actions_rule(anton_settings.act_first)
             + _file_access_rules(folder_paths, sandboxed=sandboxed)
             + _desktop_sandbox_rule(desktop_platform)
-            + "Read text files with `read_text_file` (`end_line=-1` returns the whole file), several in one step. Read in the scratchpad only data that goes straight into scratchpad code or a file that needs special parsing: printed scratchpad output stops at 10,000 characters. Use the scratchpad for everything else you do with files. "
+            + "Read text files with `read_text_file` (`end_line=-1` returns the whole file), several in one step. Read in the scratchpad only data that goes straight into scratchpad code or a file that needs special parsing: printed scratchpad output over 12,000 characters is cut in the middle. Use the scratchpad for everything else you do with files. "
             f"Your scratchpad's working directory is {str(base)} — bare relative paths like `open('data.csv')` resolve from the project root."
             # Each turn's scratchpad processes are killed when the turn ends
             # (close_session_scratchpads), with their whole process group.
@@ -2713,7 +2723,7 @@ class AntonHarness:
                         + f"{output_context}"
                         + f"{skill_output_context}"
                         + f"{integration_guidance}"
-                        + (_COMPUTER_WIDGET_CONTEXT if computer_kwargs else "")
+                        + (computer_widget_context() if computer_kwargs else "")
                     ),
                 ),
                 workspace=workspace,
@@ -2766,6 +2776,9 @@ class AntonHarness:
                 # styles. Dropped by an anton without the field, whose pages
                 # then follow only the Brand guidelines skill the agent reads.
                 **supported_kwargs(ChatSessionConfig, brand=brand),
+                # The hosts the turn's pages may load from. Dropped by an anton
+                # without the field, which then builds pages to its own default.
+                **preview_policy_kwargs(ChatSessionConfig),
                 # The artifact editor's "does it run in the open preview?"
                 # check (ENG-4207). Dropped by an anton without the field,
                 # whose editor then has no preview check at all.
@@ -2858,10 +2871,18 @@ class AntonHarness:
 
 #: What a turn with the `computer` tool hears about where it is (ENG-5748):
 #: the person spoke from the floating widget, and its answer card is small.
-_COMPUTER_WIDGET_CONTEXT = (
-    "\n\nThe user is talking to you from the floating voice widget on their Mac. Act on the Mac with the "
-    "`computer` tool. Keep every reply to one or two short sentences: it shows in a small answer card."
+#: ``{computer}`` is the registered helper's computer, "Mac" or "PC" (ENG-5822).
+_COMPUTER_WIDGET_CONTEXT_TEMPLATE = (
+    "\n\nThe user is talking to you from the floating voice widget on their {computer}. Act on the {computer} "
+    "with the `computer` tool. Keep every reply to one or two short sentences: it shows in a small answer card."
 )
+
+
+def computer_widget_context(platform: str | None = None) -> str:
+    """``_COMPUTER_WIDGET_CONTEXT_TEMPLATE`` for *platform*, the registered helper's when None."""
+    from cowork.services import computer_platform
+
+    return _COMPUTER_WIDGET_CONTEXT_TEMPLATE.format(computer=computer_platform.words(platform).computer)
 
 
 async def _computer_config(
@@ -2896,6 +2917,28 @@ async def _computer_config(
     return desktop_computer_config(
         decisions=computer_decisions(user, zdr_on=turn_zdr is not ZdrState.OFF), user_settings=user,
     )
+
+
+async def _desktop_tool_offered(
+    user, *, channel_context: ChannelContext | None, interactive: bool, zdr: ZdrState | None = None,
+) -> bool:
+    """Whether an in-process turn gets the `desktop` tool (ENG-5836):
+    ``voice_anton_desktop_tool`` on, a turn someone watches in the app (no
+    channel turn), and the computer usable by the same check as the
+    `computer` tool's (computer_reason), minus anton having that tool: so
+    only a turn that asked for the computer, since every other runs with
+    computer_control_enabled off."""
+    from cowork.services import voice_desktop
+    from cowork.services.computer import computer_reason
+
+    if not voice_desktop.enabled() or channel_context is not None or not interactive:
+        return False
+
+    async def read_zdr() -> ZdrState:
+        return zdr if zdr is not None else await _turn_zdr_state(user)
+
+    reason, _zdr = await computer_reason(user, read_zdr=read_zdr, agent=False)
+    return reason is None
 
 
 async def _browser_config(

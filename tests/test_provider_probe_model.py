@@ -595,3 +595,34 @@ def test_any_other_403_is_still_a_rejected_key(monkeypatch, detail):
     assert asyncio.run(validate_minds("mdb_x", _gateway_base())) == {"ok": False, "error": "Invalid API key"}
     ping = asyncio.run(ping_provider({"type": "minds-cloud", "apiKey": "mdb_x", "mindsUrl": _gateway_base()}))
     assert ping.status == "fail"
+
+
+def test_validate_minds_names_a_view_only_workspace_rather_than_an_invalid_key(monkeypatch):
+    class _Client(_CapturingClient):
+        async def post(self, url, headers=None, json=None):
+            return httpx.Response(
+                403,
+                headers={"X-MindsHub-Deny-Detail": "workspace_read_only"},
+                json={"error": {"message": "You can only view the workspace this API key belongs to."}},
+            )
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", _Client)
+    result = asyncio.run(validate_minds("mdb_x", "https://api.mindshub.ai"))
+
+    assert result["ok"] is False
+    assert result["error"] == "You can only view the workspace this API key belongs to."
+
+
+def test_openai_compatible_names_a_view_only_workspace_on_mindshub(monkeypatch):
+    class _Client(_CapturingClient):
+        async def post(self, url, headers=None, json=None):
+            return httpx.Response(
+                403,
+                headers={"X-MindsHub-Deny-Detail": "workspace_read_only"},
+                json={"error": {"message": "You can only view the workspace this API key belongs to."}},
+            )
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", _Client)
+    result = asyncio.run(validate_provider("openai-compatible", "mdb_x", "https://api.mindshub.ai/v1", None))
+
+    assert result == {"ok": False, "error": "You can only view the workspace this API key belongs to."}

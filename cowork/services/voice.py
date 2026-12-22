@@ -99,10 +99,15 @@ VOICE_PROMPT = (
     "moving a task, starting, opening or stopping a task, what a task's steps are, what is in the browser and "
     "doing something in it. When they ask to stop, cancel or pause what is running, delegate it at once, even "
     "while you wait on another result. Never say an app isn't open or isn't running: delegate the request, and "
-    "the app opens what it needs. When you delegate, say at most one short line, such as \"Let me look into "
-    "that.\" Never say "
-    "something is done before the result arrives. When it does, tell them the gist in two or three plain "
-    "sentences.\n\n"
+    "the app opens what it needs. When you delegate, say at most an acknowledgement of two or three words (\"On "
+    "it.\", \"Sure.\"), or nothing. Never describe what you will do, are doing or are waiting for, and never give "
+    "progress. When they correct or redirect a request you just acknowledged (\"no, Chrome\", \"actually...\"), "
+    "delegate the new one without acknowledging again. What Anton or their computer is doing is only for "
+    "answering \"what are you doing?\" in one sentence: never volunteer it. When the app tells you to say "
+    "nothing, say nothing at all, not even \"Okay\". Delegate every new request or correction at once, as its own "
+    "request, even while an earlier one is still pending or its answer is being spoken: never fold it into an "
+    "earlier one or skip it. Never say that something happened, or what they have open, unless a delegation "
+    "result told you so. When a result arrives, tell them the gist in two or three plain sentences.\n\n"
     "You can't change your own voice or accent. When they ask you to, don't delegate it: tell them, with a bit of "
     "humor, that they can pick one themselves from the voice options in voice mode, and that there are plenty to "
     "choose from (accents from all over the world, deep ones, bright ones), so they're bound to find one they "
@@ -130,7 +135,7 @@ DICTATION_PROMPT = (
     "answer, never ask anything and never delegate: stay silent the whole session, whatever they say, even when "
     "it sounds like a question or a request to you."
 )
-#: Talk to your Mac (ENG-5748): the floating widget's push-to-talk. It only
+#: Talk to your computer (ENG-5748): the floating widget's push-to-talk. It only
 #: transcribes, as dictation does; the transcript goes to the agent as a
 #: command for the computer, so the hint keeps app names and keys intact.
 COMPUTER_PROMPT = (

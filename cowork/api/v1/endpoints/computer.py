@@ -1,18 +1,21 @@
-"""/computer: Talk to your Mac (ENG-5748), for Settings and the floating widget.
+"""/computer: Talk to your Mac or PC (ENG-5748, ENG-5822), for Settings and the floating widget.
 
-GET /computer/status  whether the widget's turns can drive this Mac, and if not, why
+GET /computer/status  whether the widget's turns can drive this computer, and if not, why
 
 The answer's ``reason`` is the first that applies, from the same check a
 turn's tool is built on (``computer.computer_reason``): ``not_desktop`` off
 the desktop app (org tenancy, or a server that serves several people),
 ``agent_unsupported`` on an anton without the computer tool, ``disabled``
 while ``computer_control_enabled`` is off, ``not_registered`` until the app
-registers its bridge (``PUT /runtime-credential/computer``), ``org_disabled``
+registers its bridge (``PUT /runtime-credential/computer``),
+``unsupported_platform`` for a bridge whose platform this server doesn't
+know, ``agent_unsupported_platform`` for a PC's bridge with an anton whose
+computer can't be told it is a PC (ENG-5822), ``org_disabled``
 where the organization turned the agent's browser off (its switch stands for
 the computer's for now), and ``zdr_restricted`` under zero data retention,
-since the tool sends screenshots of the Mac to the model. The organization's
+since the tool sends screenshots of the computer to the model. The organization's
 switch and ZDR are read only once the local checks pass.
-``permissions`` repeats what the bridge last reported about macOS's
+``permissions`` repeats what the bridge last reported about the OS's
 permissions. ``decisions_model`` says what scores a step's risk ("own",
 "mindshub", or null, when anton confirms every risky-looking step), and
 ``voice_available`` / ``voice_reason`` whether the widget can listen, as
