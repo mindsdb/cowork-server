@@ -29,7 +29,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from starlette.datastructures import MutableHeaders
 
 from cowork.api.body_limits import BodyLimitMiddleware
-from cowork.api.v1.route_walker import contradictory_routes, route_key, undeclared_routes
+from cowork.api.v1.route_walker import checked_routes, contradictory_routes, route_key, undeclared_routes
 from cowork.api.v1.router import api_router as v1_router
 from cowork.realtime.router import ws_router as realtime_ws_router
 from starlette.responses import JSONResponse
@@ -1526,6 +1526,9 @@ def create_app() -> FastAPI:
     # walker can tell "open on purpose" from "someone forgot the line" — see
     # route_walker.py and its docstring. Boot-time, not just CI, so a gap
     # can't reach any environment undetected.
+    if not checked_routes(app):
+        # ENG-3364: an empty walk passes every check below, so it must not boot.
+        raise RuntimeError("the route walk found no routes, so no Permission was checked (ENG-2094, ENG-3364)")
     gaps = undeclared_routes(app)
     if gaps:
         # route_key, not route.methods: APIWebSocketRoute has no .methods, so
@@ -1568,16 +1571,13 @@ def _warn_if_the_front_door_outranks_the_identity_layer(app: FastAPI) -> None:
     if settings.tenancy_mode != "org" or settings.identity_enforce == "enforce":
         return
 
-    from fastapi.routing import APIRoute, APIWebSocketRoute
-
     from cowork.api.v1.permissions import Authenticated
     from cowork.api.v1.route_walker import declared_permissions
 
     still_enforcing = sum(
         1
-        for route in app.routes
-        if isinstance(route, (APIRoute, APIWebSocketRoute))
-        and any(issubclass(cls, Authenticated) for cls in declared_permissions(route))
+        for route in checked_routes(app)
+        if any(issubclass(cls, Authenticated) for cls in declared_permissions(route))
     )
     logger.warning(
         "identity_enforce=%s applies to TrustedHeaderMiddleware only. %d route(s) "
