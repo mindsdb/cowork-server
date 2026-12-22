@@ -556,3 +556,12 @@ def test_the_first_apps_steps(ctx, say, macro, params):
     got = voice_step.pick_rules(say, ctx)
     assert got.macro == macro, (say, got)
     assert {k: got.params.get(k) for k in params} == params, (say, got.params)
+
+
+def test_a_running_program_and_an_open_palette_take_the_words():
+    term = {"front_app": "Terminal", "running": True}
+    assert voice_step.pick_rules("stop it", term).params == {"combo": "ctrl+c"}
+    assert voice_step.pick_rules("stop it", {"front_app": "Terminal"}).macro == "stop"  # nothing runs: our own stop
+    assert voice_step.pick_rules("tell it to add a changelog", term).params == {"text": "add a changelog", "submit": True}
+    got = voice_step.pick_rules("toggle minimap", {"front_app": "VS Code", "palette_open": True})
+    assert (got.macro, got.params) == ("type_text", {"text": "Toggle Minimap", "submit": True})

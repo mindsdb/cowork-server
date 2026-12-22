@@ -763,8 +763,9 @@ def _meta(raw: str, t: str, low: str, spelled: str | None, context: dict, mem: d
         last = offer  # what a correction corrects when the offer came first
     question = mem.get("question") if isinstance(mem.get("question"), dict) else None
     bare = low.strip(" .!?,")
-    if _STOP.match(bare):
-        return _p("stop")
+    if _STOP.match(bare) and not (context.get("running") and app_kind(context) in ("terminal", "vscode") and
+                                  not re.search(r"(?i)\b(?:you|yourself|talking|everything|para ya)\b", bare)):
+        return _p("stop")  # (a program running in the front terminal is stopped there: ctrl+C, by the rules)
     if _GO_ON.match(bare) and not (bare == "keep going" and last and last.get("macro") in ("scroll", "widget_scroll")):
         if bare in ("go ahead",) and offer:
             return Pick("yes", {}, rerun=offer)
@@ -2626,11 +2627,27 @@ def _r_apps(t, low, context, spelled):
             if _RISKY_COMMAND.match(cmd) and not said_yes:
                 return _p("confirm", action="run", text=cmd)
             return _p("type_text", text=cmd, submit=True, field="terminal" if kind == "vscode" else None)
+        last = _memory(context).get("last_macro") or {}
+        running = bool(context.get("running")) or (last.get("macro") == "type_text" and (last.get("params") or {}).get("submit"))
+        if running and re.fullmatch(r"(?i)(?:(?:ok(?:ay)?|now|and)[,]?\s+)*(?:stop|kill|cancel|interrupt|end|para|detén|deten|cancela)"
+                                    r"(?: it| that| the (?:server|process|command|tests)| eso| el proceso)?", low):
+            return _p("press_keys", combo="ctrl+c")  # the running command, not our own step (the client says what runs)
+        m = re.fullmatch(r"(?i)(?:tell|ask) (?:it|claude) (?:to )?(?P<x>.+)|(?:dile|pídele) (?:que )?(?P<y>.+)", t)
+        if m and context.get("running"):
+            return _p("type_text", text=(m.group("x") or m.group("y")).strip(), submit=True)  # a prompt to the program running
         if re.fullmatch(r"(?i)(?:start|open|launch|run) claude(?: code)?|abre claude(?: code)?", low):
             return _p("type_text", text="claude", submit=True)
         if re.fullmatch(r"(?i)clear(?: the)?(?: screen| terminal)?|limpia(?: la)?(?: pantalla| terminal)?", low):
             return _p("press_keys", combo="cmd+k")
     if kind == "vscode":
+        last = _memory(context).get("last_macro") or {}
+        opened = str((last.get("params") or {}).get("combo") or "") if last.get("macro") == "press_keys" else ""
+        if opened == "ctrl+g" and (n := _count_word(bare)):
+            return _p("type_text", text=str(n), submit=True)  # the line to go to
+        if opened == "cmd+p" and re.fullmatch(r"[\w.-]+(?:\.\w+)?", bare):
+            return _p("type_text", text=bare, submit=True)  # the file to open
+        if (context.get("palette_open") or opened == "cmd+shift+p") and not re.match(r"(?i)(?:open|close|escape|cancel)\b", bare):
+            return _p("type_text", text=" ".join(w if w.isupper() else w.capitalize() for w in t.strip(" .").split()), submit=True)
         for rx, combo in ((r"(?:open |show )?(?:the )?command palette|abre la paleta de comandos", "cmd+shift+p"),
                           (r"(?:open )?quick open|go to file", "cmd+p"),
                           (r"(?:open |show |toggle )?(?:the )?terminal(?: panel)?|abre la terminal", "ctrl+`"),
