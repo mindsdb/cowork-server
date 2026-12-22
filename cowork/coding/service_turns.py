@@ -936,6 +936,8 @@ class CodingTurnOperations:
         session_id: str,
         credentials: EngineCredentials,
         instruction_id: str | None = None,
+        *,
+        user_requested: bool = False,
     ) -> CodingSession:
         """Start the oldest persisted instruction once the task is idle.
 
@@ -944,7 +946,7 @@ class CodingTurnOperations:
         succeeded) is a conflict and nothing runs.
         """
         session = self.get_session(session_id)
-        self._require_queue_head(session, instruction_id)
+        self._require_queue_head(session, instruction_id, user_requested)
         if not session.queued_instructions:
             return session
         if self._is_remote(session):
@@ -953,15 +955,17 @@ class CodingTurnOperations:
             session_id,
             "Wait for the active turn to finish before resuming queued work",
         ):
-            return self._run_reserved_queue(session_id, credentials, instruction_id)
+            return self._run_reserved_queue(session_id, credentials, instruction_id, user_requested=user_requested)
 
     def _run_reserved_queue(
         self, session_id: str, credentials: EngineCredentials, instruction_id: str | None = None,
+        *, user_requested: bool = False,
     ) -> CodingSession:
         expected_instruction_id = instruction_id
         while True:
             session = self.get_session(session_id)
-            self._require_queue_head(session, expected_instruction_id)
+            self._require_queue_head(session, expected_instruction_id, user_requested)
+            user_requested = False
             expected_instruction_id = None
             if not session.queued_instructions:
                 return session
@@ -1000,7 +1004,9 @@ class CodingTurnOperations:
                 )
                 raise
             # A Stop's wrap-up turn is the agent's last, so nothing queued runs after it.
-            if attempt_id is not None or result.status in {SessionStatus.running, SessionStatus.awaiting_approval}:
+            if attempt_id is not None or result.status in {
+                SessionStatus.running, SessionStatus.awaiting_approval, SessionStatus.cancelled, SessionStatus.failed,
+            }:
                 return result
 
     def _wrap_up_is_current(self, session_id: str, attempt_id: str) -> bool:
@@ -1013,7 +1019,12 @@ class CodingTurnOperations:
         return wrap_up_is_current(db_uri=self.factory_db_uri, session_id=session_id, attempt_id=attempt_id)
 
     @staticmethod
-    def _require_queue_head(session: CodingSession, instruction_id: str | None) -> None:
+    def _require_queue_head(session: CodingSession, instruction_id: str | None, user_requested: bool) -> None:
+        # Automatic retries also name the head for idempotency. Only Send can
+        # restart a stopped queue, and only for the item the user saw.
+        if session.queued_instructions and session.status in {SessionStatus.cancelled, SessionStatus.failed}:
+            if not user_requested or not instruction_id:
+                raise StateConflict("Choose Send to resume queued work after a stopped or failed turn")
         if instruction_id is None:
             return
         head = session.queued_instructions[0].id if session.queued_instructions else None

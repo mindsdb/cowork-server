@@ -834,6 +834,7 @@ class ModeTurnRequest(TurnRequest):
 
 
 class QueueRunRequest(BaseModel):
+    user_requested: bool = Field(default=False, strict=True)
     instruction_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
