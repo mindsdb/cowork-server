@@ -776,3 +776,40 @@ async def test_mail_waits_for_the_users_turn_while_a_restored_agent_offers_conti
     assert not request.done()
     end(receiver.scope, receiver.session_id)
     assert await asyncio.wait_for(request, 5) == QUIET
+
+
+async def test_each_message_reads_answered_when_the_turn_its_own_wake_opened_ends(mailroom):
+    recipient = mailroom.agents["start-13"]
+    _tab(agent=recipient, mode="default", available=False)
+
+    def history(**kwargs):
+        return read_history(db_uri=recipient.scope.db_uri, owner=recipient.scope.user_id,
+                            session_id=recipient.session_id, **kwargs)
+
+    def ended_at(index):
+        with read_transaction(db_uri=recipient.scope.db_uri) as db:
+            return db.exec(select(FactoryEventRow.at).where(
+                FactoryEventRow.session_id == recipient.session_id, FactoryEventRow.kind == "turn.ended",
+                col(FactoryEventRow.data)["turn_index"].as_integer() == index,
+            )).one()
+
+    wait = await _arm(room=mailroom, agent=recipient)
+    _, first = await mailroom.send("start-12", "start-13", "first")
+    assert (await asyncio.wait_for(wait, 5))["exit_code"] == 2
+    opened = history()
+    [message] = opened.messages
+    assert message.announced_at is not None and message.answered_at is None
+    _finish(agent=recipient, index=2)
+    answered = history(revision=opened.revision)
+    assert not answered.unchanged
+    assert [(row.id, row.answered_at) for row in answered.messages] == [(first["id"], ended_at(2))]
+
+    mailroom.clock.advance(1)
+    wait = await _arm(room=mailroom, agent=recipient)
+    _, second = await mailroom.send("start-12", "start-13", "second")
+    assert (await asyncio.wait_for(wait, 5))["exit_code"] == 2
+    assert [(row.id, row.answered_at) for row in history().messages] == [(first["id"], ended_at(2)), (second["id"], None)]
+    _finish(agent=recipient, index=3)
+    assert [(row.id, row.answered_at) for row in history().messages] == [
+        (first["id"], ended_at(2)), (second["id"], ended_at(3)),
+    ]

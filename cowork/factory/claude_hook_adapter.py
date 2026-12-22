@@ -22,9 +22,9 @@ from cowork.factory.contract import SESSION_ID_PATTERN, WRAP_UP_TEXT
 from cowork.factory.event_stream import append_in_transaction, bounded_data
 from cowork.factory.measurement_boundaries import last_turn_index, recorded_boundary
 from cowork.factory.models import (
-    AskRow, FactoryClaudeHookState, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryPromptSubmission,
+    FactoryClaudeHookState, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryPromptSubmission,
 )
-from cowork.factory.prompt_origins import consume_terminal_spans
+from cowork.factory.prompt_origins import consume_terminal_spans, opens_with_start_line, start_line_spans
 from cowork.factory.resume_effort import observe_stop_effort
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.session_rows import finish_managed_hook_gap
@@ -483,17 +483,7 @@ def _store_in_transaction(
     else:
         opened_by = "user"
         if isinstance(payload, hook_inputs.UserPromptSubmit):
-            # The session's first prompt of the writer's hooks may be the go's
-            # start line, or its line without Cowork's skills. The agent list's
-            # turns, which may come first, hold no prompt.
-            prior_turn = select(FactoryEventRow.seq).where(
-                FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "turn.started",
-                FactoryEventRow.source == "hook",
-            ).exists()
-            start = db.exec(select(AskRow.go_start_line, AskRow.go_start_line_without_plugin).where(
-                AskRow.launch_session_id == session_id, ~prior_turn,
-            )).first()
-            if start is not None and payload.prompt in {line for line in start if line is not None}:
+            if opens_with_start_line(db=db, session_id=session_id, prompt=payload.prompt):
                 opened_by = "start_line"
             elif payload.prompt == WRAP_UP_TEXT and text_typed(db=db, session_id=session_id):
                 opened_by = "wrap_up"
@@ -524,7 +514,7 @@ def _store_in_transaction(
             if payload.agent_id or payload.agent_type:
                 spans = []
             if opened_by == "start_line" and event.data.prompt:
-                spans = [events.PromptSpan(start=0, end=len(event.data.prompt), origin="start_line")]
+                spans = start_line_spans(event.data.prompt)
             event = event.model_copy(update={"data": event.data.model_copy(update={
                 "spans": spans, "hook_started_at": hook.relay_started_at(),
             })})

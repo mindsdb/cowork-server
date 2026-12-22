@@ -663,7 +663,23 @@ class WorkspaceInspection(BaseModel):
     warning: str | None = None
 
 
+def patch_counts(patch: str) -> tuple[int, int]:
+    additions = deletions = 0
+    in_hunk = False
+    for line in patch.splitlines():
+        if line.startswith("diff --git "):
+            in_hunk = False
+        elif line.startswith("@@ "):
+            in_hunk = True
+        elif in_hunk and line.startswith("+"):
+            additions += 1
+        elif in_hunk and line.startswith("-"):
+            deletions += 1
+    return additions, deletions
+
+
 class DiffFile(BaseModel):
+    review_version: str | None = None
     folder_id: str | None = None
     folder_name: str | None = None
     path: str
@@ -818,6 +834,7 @@ class ModeTurnRequest(TurnRequest):
 
 
 class QueueRunRequest(BaseModel):
+    user_requested: bool = Field(default=False, strict=True)
     instruction_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 

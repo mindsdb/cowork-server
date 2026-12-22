@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from concurrent.futures import Future
 from dataclasses import dataclass
 from threading import Event
@@ -16,6 +17,8 @@ from cowork.coding.contracts import (
 from cowork.coding.questions import PendingQuestion, QuestionBroker, QuestionResponse
 
 USER_INPUT_METHOD = "item/tool/requestUserInput"
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -55,7 +58,17 @@ class LocalEngineRequests:
         return InputRequest(future=reply, abandon=approval.abandon, withdraw=approval.withdraw)
 
     def __call__(self, method: str, params: dict | None) -> dict:
-        return self.begin(method, params).future.result()
+        # This runs on the engine client's only reader. An exception there
+        # ends the client and with it the task's turn, so a request that
+        # cannot be shown is refused instead.
+        try:
+            return self.begin(method, params).future.result()
+        except Exception as exc:
+            # Validation exceptions may contain the agent's original input.
+            logger.warning("Coding task %s could not handle the engine's %s request (%s)", self.session_id, method, type(exc).__name__)
+            if method == USER_INPUT_METHOD:
+                return {"answers": {}}
+            return engine_reply(method, "decline", params)
 
 
 class CodingQuestionOperations:

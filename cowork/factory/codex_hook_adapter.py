@@ -31,6 +31,7 @@ from cowork.factory.models import (
     AskRow, FactoryClaudeHookState, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactorySessionRow,
 )
 from cowork.factory.notifier import notifier_for
+from cowork.factory.prompt_origins import opens_with_start_line, start_line_spans
 from cowork.factory.session_launches import after_launch, last_launch_state_in_transaction, runs_the_trust_step
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.session_wrap_up import text_typed
@@ -325,13 +326,19 @@ def _map(*, db: Session, state: FactoryClaudeHookState, payload: inputs.CodexHoo
             # keeps the running turn's index and opens no turn of its own. Its turn.started still confirms the
             # typed send it holds (``tray_joins``).
             turn_index = _started_turn(db=db, state=state, turn_id=payload.turn_id)
+            opened_by: events.TurnOpener = "user"
             if turn_index is None:
+                # The session's first turn opens with the go's start line, as in a Claude Code tab.
+                if opens_with_start_line(db=db, session_id=state.session_id, prompt=payload.prompt):
+                    opened_by = "start_line"
                 state.turn_index += 1
                 turn_index = state.turn_index
             # The text desktop main types for a Stop opens the wrap-up's turn, as in a Claude Code tab.
-            wrap_up = payload.prompt == WRAP_UP_TEXT and text_typed(db=db, session_id=state.session_id)
+            if payload.prompt == WRAP_UP_TEXT and text_typed(db=db, session_id=state.session_id):
+                opened_by = "wrap_up"
             event = events.TurnStarted(**envelope, source_event_id=key, data=events.TurnStartedData(
-                turn_index=turn_index, opened_by="wrap_up" if wrap_up else "user", prompt=payload.prompt,
+                turn_index=turn_index, opened_by=opened_by, prompt=payload.prompt,
+                spans=start_line_spans(payload.prompt) if opened_by == "start_line" and payload.prompt else [],
             ))
         case inputs.Stop() | inputs.Interrupt():
             stop = isinstance(payload, inputs.Stop)

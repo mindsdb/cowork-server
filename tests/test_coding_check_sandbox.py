@@ -1306,3 +1306,46 @@ def test_an_edit_made_right_after_staging_is_still_reported(tmp_path: Path, monk
 
     assert git(repo, "show", "HEAD:README.md") == "task"
     assert state.dirty
+
+
+def test_windows_names_the_profile_folder_its_sandbox_never_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cowork.coding.check_sandbox import sandbox_excluded_folder
+
+    profile = tmp_path / "me"
+    monkeypatch.setenv("USERPROFILE", str(profile))
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    assert sandbox_excluded_folder(profile / ".config" / "repo") == profile / ".config"
+    # Codex matches these names without regard to case.
+    assert sandbox_excluded_folder(profile / ".AWS" / "tools") == profile / ".AWS"
+    assert sandbox_excluded_folder(profile / "Documents" / ".config") is None
+    assert sandbox_excluded_folder(profile) is None
+    assert sandbox_excluded_folder(tmp_path / "elsewhere" / ".config") is None
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert sandbox_excluded_folder(profile / ".config" / "repo") is None
+
+
+def test_a_sandboxed_command_in_an_excluded_folder_is_refused_before_it_starts(
+    tmp_path: Path, checks: CheckPolicy, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cowork.coding import check_sandbox
+
+    folder = tmp_path / ".config" / "repo"
+    monkeypatch.setattr(check_sandbox, "sandbox_excluded_folder", lambda path: tmp_path / ".config" if ".config" in str(path) else None)
+    monkeypatch.setattr(check_sandbox.subprocess, "run", lambda *_args, **_kwargs: pytest.fail("the sandbox started"))
+
+    with pytest.raises(WorkspaceError, match=r"keeps the sandbox out of .*\.config"):
+        check_sandbox.run_sandboxed(["git", "status"], cwd=folder, policy=checks, environment={}, writable=[folder])
+
+
+def test_choosing_a_folder_the_sandbox_never_reads_explains_why(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cowork.coding import check_sandbox
+
+    repo = repository(tmp_path / ".config" / "repo")
+    monkeypatch.setattr(check_sandbox, "sandbox_excluded_folder", lambda path: tmp_path / ".config" if ".config" in str(path) else None)
+
+    inspection = WorkspaceManager(tmp_path / "coding").inspect(str(repo))
+
+    assert inspection.is_git
+    assert inspection.warning and "keeps the sandbox out of" in inspection.warning
