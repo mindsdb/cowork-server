@@ -493,7 +493,10 @@ def code_team_skill_folder(
     path: str | None = Query(default=None, max_length=2_000),
 ):
     """One file of a team skill from a folder source, read from the source's own folder rather than its clone."""
-    return _call(TeamSkillFolders(_service().skill_library).read, item_id, path=path)
+    folders = TeamSkillFolders(_service().skill_library)
+    # A closure, not a `path=` keyword: _call passes its keywords to every operation it is given, and the query's
+    # path would then read as reaching the review actions' own `path` parameter.
+    return _call(lambda: folders.read(item_id, path=path))
 
 
 @router.put(
