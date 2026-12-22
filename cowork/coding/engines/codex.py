@@ -9,6 +9,7 @@ import re
 import sys
 import threading
 import time
+import tomllib
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,12 +19,14 @@ import httpx
 import psutil
 
 from cowork.common.settings import runtime_credential
+from cowork.coding import windows_setup
 from cowork.coding.contracts import (
     CodingEvent,
     EngineCapabilities,
     EngineCommand,
     EventType,
     ExtensionInventory,
+    PermissionMode,
     RuntimePlatformStatus,
     TerminalShellPreference,
 )
@@ -219,6 +222,8 @@ class CodexEngineSession:
         codex_home = codex_config.prepare_home(cowork_root=cowork_root)
         self._config_path = codex_home / "config.toml"
         self._config_path.touch(exist_ok=True)
+        self._windows_local = config.windows_local
+        self._full_access = config.permission_mode == PermissionMode.full_access
         endpoint = config.inference_base_url or codex_config.local_inference_base_url(get_app_settings().port)
         launch = codex_config.prepare_launch(config, workspace, endpoint)
         client_config = CodexConfig(
@@ -325,6 +330,7 @@ class CodexEngineSession:
         prompt: str,
         attachments: tuple[EngineInputReference, ...] = (),
     ) -> str:
+        self._require_windows_sandbox()
         before = {root: turn_files.untracked(root) for root in self._turn_roots}
         response = self._client.turn_start(
             self._session_id,
@@ -352,12 +358,38 @@ class CodexEngineSession:
         self._file_baselines[response.turn.id] = before
         return response.turn.id
 
+    def _windows_sandbox_home(self) -> Path | None:
+        """The Codex home whose sandbox this session's commands run in, on Windows."""
+        if sys.platform != "win32" or self._full_access:
+            return None
+        if not self._windows_local:
+            # Setting the sandbox up from Task settings records it here. Without it the agent's
+            # commands don't use this sandbox.
+            try:
+                config = tomllib.loads(self._config_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return None
+            if (config.get("windows") or {}).get("sandbox") != "elevated":
+                return None
+        return self._config_path.parent
+
+    def _require_windows_sandbox(self, event: CodingEvent | None = None) -> None:
+        """Refuse to go on when the next command would show Windows' administrator prompt."""
+        home = self._windows_sandbox_home()
+        if home is None:
+            return
+        if event is not None:
+            windows_setup.note_output(home, str(event.data.get("aggregatedOutput") or event.text))
+        windows_setup.require(home)
+
     def start_goal(self, objective: str) -> str:
+        self._require_windows_sandbox()
         state, turn_id = self._client.start_goal_operation(self._session_id, objective)
         self._goal_states[turn_id] = state
         return turn_id
 
     def resume_goal(self) -> str:
+        self._require_windows_sandbox()
         from openai_codex.generated.v2_all import ThreadGoalStatus
 
         goal = self.goal_status()
@@ -405,6 +437,7 @@ class CodexEngineSession:
         return self.goal_status()
 
     def start_review(self) -> str:
+        self._require_windows_sandbox()
         from openai_codex.generated.v2_all import ReviewStartResponse
 
         response = self._client.request(
@@ -420,6 +453,14 @@ class CodexEngineSession:
         return response.turn.id
 
     def events(self, turn_id: str) -> Iterator[CodingEvent]:
+        for event in self._turn_events(turn_id):
+            yield event
+            # After a declined prompt the agent just tries the next command, which asks again. Ending the turn here
+            # closes the runtime.
+            if event.type == EventType.command and event.phase in ("completed", "failed"):
+                self._require_windows_sandbox(event)
+
+    def _turn_events(self, turn_id: str) -> Iterator[CodingEvent]:
         goal_state = self._goal_states.get(turn_id)
         if goal_state is not None:
             try:
