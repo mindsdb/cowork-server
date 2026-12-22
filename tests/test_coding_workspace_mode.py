@@ -11,7 +11,7 @@ import pytest
 from tests.support.coding.service_fakes import CREDS, FakeEngine, git, repository, service_with, wait_for_status, wait_for_workspace
 
 from cowork.coding.contracts import (
-    CodingSession, SessionCreateRequest, SessionStatus, WorkspaceKind, WorkspaceMode, WorkspaceReasonCode,
+    CodingSession, SessionCreateRequest, SessionStatus, SessionUpdateRequest, WorkspaceKind, WorkspaceMode, WorkspaceReasonCode,
 )
 from cowork.coding.workspace import WorkspaceError
 from cowork.coding.project_models import ProjectCreateRequest, ProjectFolder, ProjectUpdateRequest
@@ -769,6 +769,9 @@ def test_a_windows_local_task_shows_web_search_off(windows_local_task):
     )
     assert created.windows_local_identity is not None and not created.web_search
     assert not wait_for_workspace(service, created.id).web_search
+    with pytest.raises(ValueError, match="Web search is unavailable"):
+        service.update_session_config(created.id, SessionUpdateRequest(web_search=True, network_access=False))
+    assert not service.get_session(created.id).web_search
 
 
 def test_windows_local_rechecks_identity_after_pinning_before_any_grant(windows_local_task, monkeypatch):
