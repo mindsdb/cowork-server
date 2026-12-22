@@ -160,3 +160,37 @@ async def test_project_mount_link(live_listener, tmp_path, page, one_file):
     cap = _cap(result["previewUrl"])
     assert cap.source == "project_asset" and cap.ref["token"] == result["token"]
     assert cap.ref["file"] == (result["entry"] if one_file else "")
+
+
+async def test_no_folder_listing_without_a_listener(monkeypatch, tmp_path):
+    monkeypatch.setattr(L, "_current", None)
+    base = tmp_path.resolve() / "project"
+    (base / "reports").mkdir(parents=True)
+    (base / "reports" / "q4.html").write_text("<p>x</p>", encoding="utf-8")
+    name = f"preview-{uuid4().hex[:8]}"
+    with unit_session(scope=LOCAL_SCOPE) as session:
+        session.add(Project(name=name, path=str(base)))
+
+    def never(*_args):
+        raise AssertionError("fileOnly must not be computed without a listener")
+
+    monkeypatch.setattr(project_files_ep, "_mount_is_one_file", never)
+    try:
+        result = await project_files_ep.preview_mount_file(
+            project_files_ep._PreviewMountRequest(name=name, path="reports/q4.html"), LOCAL_SCOPE
+        )
+    finally:
+        with unit_session(scope=LOCAL_SCOPE) as session:
+            session.delete(session.exec(session.select(Project).where(Project.name == name)).one())
+    assert "fileOnly" not in result and "previewUrl" not in result
+
+
+def test_an_unreadable_folder_counts_as_one_file(monkeypatch, tmp_path):
+    base = tmp_path.resolve()
+    (base / "reports").mkdir()
+
+    def refuse(_self):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(type(base), "iterdir", refuse)
+    assert project_files_ep._mount_is_one_file(base / "reports", base) is True

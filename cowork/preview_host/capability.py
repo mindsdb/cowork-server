@@ -54,7 +54,7 @@ def _b64decode(text: str) -> bytes:
 
 
 def _canonical(value: dict) -> bytes:
-    return json.dumps(value, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return json.dumps(value, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode("utf-8")
 
 
 def _checked_ref(source: object, ref: object) -> dict[str, str]:

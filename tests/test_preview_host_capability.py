@@ -58,3 +58,11 @@ def test_a_desktop_capability_is_refused_by_the_cloud_checker():
     _, token = CapabilityKeys(b"k" * 32).issue("draft", DRAFT)
     with pytest.raises(DraftTokenError):
         verify_draft_token(token, env="x", keys={"k": "k" * 32})
+
+
+def test_a_long_non_ascii_name_still_verifies():
+    keys = CapabilityKeys(b"k" * 32)
+    ref = {"token": "t", "file": "\u0436" * 255, "page": "\u4e2d" * 255}
+    _, token = keys.issue("project_asset", ref)
+    assert token.isascii()
+    assert keys.verify(token).ref == ref

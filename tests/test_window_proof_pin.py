@@ -457,13 +457,14 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/doc-themes/{theme_id}", ("DELETE",)): (
         "delete one of the person's saved doc themes, which only the person's editor writes"
     ),
-    # Anton: run a program on this computer.
+    # Hand out a preview link that opens files without the bearer.
     ("/api/v1/artifacts/drafts/{project_ref}/{artifact_id}/link", ("POST",)): (
         "hand out a link that opens the person's files without the bearer"
     ),
     ("/api/v1/projects/preview-mount-file", ("POST",)): (
         "hand out a link that opens the person's files without the bearer"
     ),
+    # Anton: run a program on this computer.
     ("/api/v1/artifacts/preview-mount", ("POST",)): (
         "start a full-stack artifact's backend, a program that runs on this computer outside any sandbox"
     ),

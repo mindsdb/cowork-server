@@ -37,7 +37,7 @@ from cowork.api.v1.endpoints.connectors.sharepoint import (
     _granted_site,
     _stored_connection,
 )
-from cowork.preview_host.listener import preview_url
+from cowork.preview_host.listener import current_preview_listener, preview_url
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, DesktopOnly, WindowProof, require
 from cowork.api.v1.pinned_response import PinnedStreamingResponse
 
@@ -2813,8 +2813,9 @@ async def preview_mount_file(
     req: _PreviewMountRequest,
     scope: ScopeDep,
 ):
-    result = await run_efs_unit(partial(_preview_mount_file, req=req), scope=scope)
-    file_only = result.pop("fileOnly")
+    listening = current_preview_listener() is not None
+    result = await run_efs_unit(partial(_preview_mount_file, req=req, need_file_only=listening), scope=scope)
+    file_only = result.pop("fileOnly", False)
     url = preview_url(
         "project_asset",
         {"token": result["token"], "file": result["entry"] if file_only else "", "page": result["entry"]},
@@ -2831,20 +2832,21 @@ def _mount_is_one_file(parent: Path, base: Path) -> bool:
     folder holding either of them (names compared case-insensitively, as a
     case-insensitive file system resolves them)."""
     rel = tuple(part.casefold() for part in parent.relative_to(base).parts)
-    children = {child.name.casefold() for child in parent.iterdir()} if parent.is_dir() else set()
-    return (
-        not rel
-        or ".anton" in rel
-        or rel == (CONVERSATIONS_DIRNAME.casefold(),)
-        or CONVERSATIONS_DIRNAME.casefold() in children
-        or ".anton" in children
-    )
+    if not rel or ".anton" in rel or rel == (CONVERSATIONS_DIRNAME.casefold(),):
+        return True
+    try:
+        children = {child.name.casefold() for child in parent.iterdir()}
+    except OSError:
+        # An unreadable folder fails closed: the link reads the page alone.
+        return True
+    return CONVERSATIONS_DIRNAME.casefold() in children or ".anton" in children
 
 
 def _preview_mount_file(
     scoped: ScopedSession,
     *,
     req: _PreviewMountRequest,
+    need_file_only: bool = False,
 ):
     base = _project_dir(req.name, scoped)
     target = _safe_relpath(req.path, base)
@@ -2859,12 +2861,14 @@ def _preview_mount_file(
     token = _register_preview_mount(
         target, base, scoped.scope, visible_artifacts=_artifacts_visible_to_mount(target, base, scoped)
     )
-    return {
+    result = {
         "token": token,
         "entry": target.name,
         "relUrl": f"/projects/preview-asset/{token}/{target.name}",
-        "fileOnly": _mount_is_one_file(target.parent, base.resolve()),
     }
+    if need_file_only:
+        result["fileOnly"] = _mount_is_one_file(target.parent, base.resolve())
+    return result
 
 
 @router.get("/preview-asset/{token}/{rel_path:path}")
