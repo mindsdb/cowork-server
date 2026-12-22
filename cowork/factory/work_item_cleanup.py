@@ -24,7 +24,7 @@ from sqlmodel import Session, select
 
 from cowork.coding.git_transport import is_valid_branch_name
 from cowork.coding.project_models import MAX_PROJECT_RESOURCES
-from cowork.coding.workspace import GitRunner, WorkspaceError, git_timed_out
+from cowork.coding.workspace import GitRunner, WorkspaceError, git_timed_out, _sandbox_home
 from cowork.common.paths import (
     O_NOFOLLOW, PinnedDir, dir_atomic_write, dir_exists, dir_lstat, dir_open, dir_rename_exclusively,
     dir_rmdir, dir_rmtree, dir_scandir, dir_unlink,
@@ -183,7 +183,7 @@ def _git(cwd: Path, *args: str, allowed: tuple[int, ...] = (0,), input_text: str
     # A sandboxed status on Windows keeps Codex's account setup in the sandbox's home. Every
     # close reuses one home, the one Factory's WorkspaceManager gives the legacy root
     # (worktrees._manager), so each read doesn't set the sandbox up again.
-    runner.sandbox_home = legacy_root() / "check-sandbox"
+    runner.sandbox_home = _sandbox_home(legacy_root())
     result = runner.run(
         cwd, "--no-replace-objects", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
         "-c", f"core.hooksPath={os.devnull}", *args, input_text=input_text, check=False,
