@@ -462,6 +462,8 @@ class Anchor(BaseModel):
 
 
 class PageListItem(LibraryPage):
+    # The work item owns the upload destination of its shared findings document.
+    is_findings_document: bool = False
     writer_name: str | None
     answered_at: AwareDatetime | None = None
     work_item_title: str | None

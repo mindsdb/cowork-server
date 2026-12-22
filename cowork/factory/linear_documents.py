@@ -1,7 +1,7 @@
 """Read and write an issue's findings document through its project's selected Linear connection."""
 
 from functools import cached_property
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel
@@ -22,6 +22,8 @@ class DocumentBody(BaseModel):
 
 
 class DocumentProvider(LinearProvider):
+    container_kind: Literal["issue", "project"] = "issue"
+
     @cached_property
     def _account_call(self):
         return self.integrations.pin_project_linear_graphql(project=self.project, connection_name=self.connection)
@@ -42,7 +44,7 @@ class DocumentProvider(LinearProvider):
         nodes = self._query(
             """query FactoryFindingsDocument($filter: DocumentFilter!) {
                  documents(first: 1, filter: $filter, includeArchived: true) {
-                   nodes { id content url archivedAt trashed issue { id } }
+                   nodes { id content url archivedAt trashed issue { id } project { id } }
                  }
                }""",
             filter={"id": {"eq": document_id}},
@@ -50,7 +52,7 @@ class DocumentProvider(LinearProvider):
         if not nodes:
             return None
         doc = nodes[0]
-        if (doc["id"] != document_id or (doc["issue"] or {}).get("id") != issue_id
+        if (doc["id"] != document_id or (doc[self.container_kind] or {}).get("id") != issue_id
                 or doc["trashed"] or doc["archivedAt"]):
             raise LinearRefusal("document_unavailable")
         url = urlsplit(doc["url"])
@@ -64,7 +66,7 @@ class DocumentProvider(LinearProvider):
             """mutation FactoryFindingsCreate($input: DocumentCreateInput!) {
                  documentCreate(input: $input) { success }
                }""",
-            "documentCreate", input={"id": document_id, "issueId": issue_id, "title": title, "content": body},
+            "documentCreate", input={"id": document_id, f"{self.container_kind}Id": issue_id, "title": title, "content": body},
         )
 
     @_refuses_unexpected_replies

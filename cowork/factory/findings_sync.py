@@ -1,12 +1,12 @@
-"""Reconcile one work item's Library record with the Linear issue its owner approved."""
+"""Reconcile a Library page with the Linear document its owner approved."""
 
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from difflib import SequenceMatcher
+from functools import partial
 from hashlib import sha256
-from typing import Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from pydantic import BaseModel
@@ -15,16 +15,19 @@ from sqlmodel import Session, col, select
 from cowork.coding.project_models import CodeProject
 from cowork.factory import library
 from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES
-from cowork.factory.findings_document import findings_page_id
+from cowork.factory.findings_document import findings_page_id, shared_findings
 from cowork.factory.library_contracts import PageActor
+from cowork.factory.library_linear_images import local_image_comparison, prepare_images, restore_images, upload_image
+from cowork.factory.library_linear_contracts import LibrarySyncState, PageSyncTarget, SyncProgress
 from cowork.factory.linear_contracts import LinearRefusal
 from cowork.factory.linear_documents import DocumentBody, DocumentIdentity, DocumentProvider
+from cowork.factory.linear_library_provider import LibraryDocumentProvider, TargetKind
 from cowork.factory.linear_provider import _normalized
 from cowork.factory.linear_writes import _connection
 from cowork.factory.models import FindingsSyncRow, LibraryPageRow, PageVersionRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.work_item_contracts import SourceLink
-from cowork.factory.work_item_lock import linear_write_lock
+from cowork.factory.work_item_lock import library_linear_lock, linear_write_lock
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
 from cowork.factory.write_path import read_transaction, write_transaction
 
@@ -40,22 +43,17 @@ class SyncTarget(DocumentIdentity):
     ticket_url: str
 
 
-class SyncState(BaseModel):
-    page_id: str
-    state: Literal["local", "needs_consent", "stopped", "pending", "synced", "conflict", "unavailable"]
+class SyncState(SyncProgress):
     destination: SyncTarget | None = None
-    document_url: str | None = None
-    last_synced_at: datetime | None = None
-    error: str | None = None
-    common_version: int | None = None
-    conflict_version: int | None = None
+
+
+type Target = SyncTarget | PageSyncTarget
 
 
 @dataclass
 class Scope:
     page: LibraryPageRow
     source: SourceLink | None
-    work_item_id: str
 
 
 def _scope(db: Session, owner: str, item_id: str) -> Scope:
@@ -64,7 +62,7 @@ def _scope(db: Session, owner: str, item_id: str) -> Scope:
     if page.work_item_id != item.id or page.project_id != item.project_id or page.kind != "findings":
         raise WorkItemNotFound
     source = next((link for link in item.sources if link.provider == "linear"), None)
-    return Scope(page, source, item.id)
+    return Scope(page, source)
 
 
 def _enabled(db: Session, page_id: str) -> FindingsSyncRow | None:
@@ -100,7 +98,47 @@ def _destination(db_uri: str, owner: str, item_id: str) -> Iterator[tuple[SyncTa
                          connection=name, team=team), provider
 
 
-def _check(db: Session, target: SyncTarget) -> Scope:
+def page_scope(*, db: Session, owner: str, page_id: str) -> Scope:
+    page = library.owned_page(session=db, owner_user_id=owner, page_id=page_id)
+    if shared_findings(page):
+        raise LinearRefusal("findings_document")
+    return Scope(page, None)
+
+
+@contextmanager
+def page_provider(*, db_uri: str, owner: str, page_id: str, kind: TargetKind) -> Iterator[tuple[LibraryDocumentProvider, dict]]:
+    with read_transaction(db_uri=db_uri) as db:
+        scope = page_scope(db=db, owner=owner, page_id=page_id)
+        project, name, team = _provider_config(db, scope)
+        fields = dict(page_id=scope.page.page_id, project_id=scope.page.project_id, owner_user_id=owner,
+                      connection=name, team=team)
+    with LibraryDocumentProvider(project=project, connection=name, team=team, sources=[], target_kind=kind) as provider:
+        yield provider, fields
+
+
+@contextmanager
+def _current_destination(*, db_uri: str, target: Target):
+    if isinstance(target, SyncTarget):
+        with _destination(db_uri, target.owner_user_id, target.work_item_id) as (current, provider):
+            if current != target:
+                raise LinearRefusal("destination_changed")
+            yield provider
+    else:
+        with page_provider(db_uri=db_uri, owner=target.owner_user_id, page_id=target.page_id, kind=target.kind) as (provider, fields):
+            identity = provider.identify_target(kind=target.kind, ref=target.ref)
+            current = PageSyncTarget(**fields, **identity.model_dump())
+            if current.model_dump(exclude={"label", "url"}) != target.model_dump(exclude={"label", "url"}):
+                raise LinearRefusal("destination_changed")
+            yield provider
+
+
+def _check(db: Session, target: Target) -> Scope:
+    if isinstance(target, PageSyncTarget):
+        scope = page_scope(db=db, owner=target.owner_user_id, page_id=target.page_id)
+        _, name, team = _provider_config(db, scope)
+        if (scope.page.project_id, name, team) != (target.project_id, target.connection, target.team):
+            raise LinearRefusal("destination_changed")
+        return scope
     scope = _scope(db, target.owner_user_id, target.work_item_id)
     _, name, team = _provider_config(db, scope)
     if (name != target.connection or team != target.team or scope.page.project_id != target.project_id
@@ -109,7 +147,7 @@ def _check(db: Session, target: SyncTarget) -> Scope:
     return scope
 
 
-def _granted(db: Session, target: SyncTarget) -> tuple[Scope, FindingsSyncRow]:
+def _granted(db: Session, target: Target) -> tuple[Scope, FindingsSyncRow]:
     scope = _check(db, target)
     row = _enabled(db, target.page_id)
     if row is None or row.destination != target.model_dump():
@@ -117,8 +155,10 @@ def _granted(db: Session, target: SyncTarget) -> tuple[Scope, FindingsSyncRow]:
     return scope, row
 
 
-def _state(target: SyncTarget, scope: Scope, row: FindingsSyncRow | None) -> SyncState:
-    state = SyncState(page_id=target.page_id, state="needs_consent", destination=target)
+def _state(target: Target, scope: Scope, row: FindingsSyncRow | None) -> SyncState | LibrarySyncState:
+    state = (LibrarySyncState(page_id=target.page_id, state="needs_consent", destination=target)
+             if isinstance(target, PageSyncTarget)
+             else SyncState(page_id=target.page_id, state="needs_consent", destination=target))
     if row is None or row.destination != target.model_dump():
         return state
     state.common_version = row.common_version
@@ -233,15 +273,30 @@ def _import(db: Session, page: LibraryPageRow, remote: str) -> int:
 class Push:
     body: str
     title: str
+    version: int
 
 
-def _compare(db_uri: str, target: SyncTarget, remote: DocumentBody | None) -> Push | None:
+def _compare(db_uri: str, target: Target, remote: DocumentBody | None) -> Push | None:
     """Commit the receipt before sending, or import Linear's head together with the recoverable local version."""
     with write_transaction(db_uri=db_uri) as db:
         scope, row = _granted(db, target)
         page = scope.page
         library._keep_outside_edit_before_save(session=db, page=page, at=datetime.now(UTC))
         local = _version(db, page.page_id, page.head_version)
+
+        def comparable(text: str) -> str:
+            if isinstance(target, PageSyncTarget):
+                return _normalized(local_image_comparison(markdown=text, page_path=library._stored_path(page=page)))
+            return text
+
+        if isinstance(target, PageSyncTarget) and remote is not None:
+            sent_version = row.pending_version or row.common_version
+            sent_body = _version(db, page.page_id, sent_version) if sent_version is not None else None
+            path = library._stored_path(page=page)
+            restored = restore_images(markdown=remote.content, page_path=path, receipts=row.image_receipts or {},
+                                      base_markdown=sent_body)
+        else:
+            restored = remote.content if remote is not None else ""
         if remote is None:
             if row.common_version is not None:
                 raise LinearRefusal("document_unavailable")
@@ -252,12 +307,12 @@ def _compare(db_uri: str, target: SyncTarget, remote: DocumentBody | None) -> Pu
             # A lost reply can leave a confirmed push outstanding while the user continues to edit.
             if row.pending_version is not None:
                 sent = _version(db, page.page_id, row.pending_version)
-                if _normalized(sent) == _normalized(remote.content):
+                if _normalized(comparable(sent)) == _normalized(comparable(restored)):
                     row.common_version = row.pending_version
                     row.remote_digest = digest
                     row.pending_version = None
             base = _version(db, page.page_id, row.common_version) if row.common_version else None
-            if local == remote.content:
+            if comparable(local) == comparable(restored):
                 row.common_version = page.head_version
                 row.remote_digest = digest
                 row.last_synced_at = checked_at
@@ -279,7 +334,7 @@ def _compare(db_uri: str, target: SyncTarget, remote: DocumentBody | None) -> Pu
                 if base is None or local != base:
                     row.conflict_base_version = head.base_version if stale_local else row.common_version
                     row.conflict_version = page.head_version
-                row.common_version = _import(db, page, remote.content)
+                row.common_version = _import(db, page, restored)
                 row.remote_digest = digest
                 row.last_synced_at = checked_at
                 row.pending_version = None
@@ -288,18 +343,41 @@ def _compare(db_uri: str, target: SyncTarget, remote: DocumentBody | None) -> Pu
                 return None
         if row.conflict_version is not None:
             # New local changes made during an unresolved clash stay recoverable alongside the current Linear head.
-            if remote is not None and local != remote.content:
+            if remote is not None and comparable(local) != comparable(restored):
                 row.conflict_base_version = row.common_version
                 row.conflict_version = page.head_version
-                row.common_version = _import(db, page, remote.content)
+                row.common_version = _import(db, page, restored)
             db.add(row)
             return None
         row.pending_version = page.head_version
         db.add(row)
-        return Push(local, page.title)
+        return Push(local, page.title, page.head_version)
 
 
-def _run(db_uri: str, target: SyncTarget, provider: DocumentProvider) -> None:
+def _project_for_linear(*, db_uri: str, target: PageSyncTarget, provider: LibraryDocumentProvider, push: Push) -> str:
+    with read_transaction(db_uri=db_uri) as db:
+        scope, row = _granted(db, target)
+        path = library._stored_path(page=scope.page)
+        initial = row.first_upload if row.common_version is None else None
+        receipts = dict(row.image_receipts or {})
+        if initial and (scope.page.head_version, scope.page.title) != (push.version, push.title):
+            raise LinearRefusal("preview_changed")
+
+    def remember(key: str, url: str) -> None:
+        with write_transaction(db_uri=db_uri) as db:
+            _, row = _granted(db, target)
+            row.image_receipts = {**(row.image_receipts or {}), key: url}
+            db.add(row)
+
+    with prepare_images(db_uri=db_uri, owner_user_id=target.owner_user_id, page_id=target.page_id,
+                        page_path=path, markdown=push.body) as manifest:
+        if initial is not None and initial != {"version": push.version, "title": push.title, "digest": manifest.digest}:
+            raise LinearRefusal("preview_changed")
+
+        return manifest.project(receipts=receipts, upload=partial(upload_image, provider=provider), remember=remember)
+
+
+def _run(db_uri: str, target: Target, provider: DocumentProvider) -> None:
     before = None
     try:
         with read_transaction(db_uri=db_uri) as db:
@@ -307,8 +385,10 @@ def _run(db_uri: str, target: SyncTarget, provider: DocumentProvider) -> None:
             doc_id = row.document_id
             before = scope.page.head_version
 
+        container_id = target.id if isinstance(target, PageSyncTarget) else target.issue_id
+
         def read() -> DocumentBody | None:
-            return provider.read_document(issue_id=target.issue_id, document_id=doc_id)
+            return provider.read_document(issue_id=container_id, document_id=doc_id)
 
         remote = read()
         push = _compare(db_uri, target, remote)
@@ -318,17 +398,28 @@ def _run(db_uri: str, target: SyncTarget, provider: DocumentProvider) -> None:
             if remote != latest:
                 _compare(db_uri, target, latest)
                 return
-            identity = provider.identify(target.ticket)
-            if (identity.issue_id, identity.workspace_id, identity.viewer_id) != (
-                target.issue_id, target.workspace_id, target.viewer_id,
-            ):
-                raise LinearRefusal("destination_changed")
+            if isinstance(target, PageSyncTarget):
+                identity = provider.identify_target(kind=target.kind, ref=target.ref)
+                if (identity.id, identity.workspace_id, identity.viewer_id) != (
+                    target.id, target.workspace_id, target.viewer_id,
+                ):
+                    raise LinearRefusal("destination_changed")
+                body = _project_for_linear(db_uri=db_uri, target=target, provider=provider, push=push)
+            else:
+                identity = provider.identify(target.ticket)
+                if (identity.issue_id, identity.workspace_id, identity.viewer_id) != (
+                    target.issue_id, target.workspace_id, target.viewer_id,
+                ):
+                    raise LinearRefusal("destination_changed")
+                body = push.body
             with read_transaction(db_uri=db_uri) as db:
                 _granted(db, target)
             if remote is None:
-                provider.create_document(document_id=doc_id, issue_id=target.issue_id, title=push.title, body=push.body)
+                provider.create_document(document_id=doc_id, issue_id=container_id, title=push.title, body=body)
             else:
-                provider.update_document(document_id=doc_id, body=push.body)
+                if isinstance(target, PageSyncTarget) and read() != remote:
+                    return
+                provider.update_document(document_id=doc_id, body=body)
             confirmed = read()
             if confirmed is None:
                 raise LinearRefusal("document_unavailable")
@@ -346,30 +437,32 @@ def _run(db_uri: str, target: SyncTarget, provider: DocumentProvider) -> None:
             notifier_for(db_uri=db_uri).publish_state_change()
 
 
-def _remember_error(db_uri: str, target: SyncTarget, error: Exception) -> None:
+def _remember_error(db_uri: str, target: Target, error: Exception) -> None:
     with write_transaction(db_uri=db_uri) as db:
         row = _enabled(db, target.page_id)
         if row and row.destination == target.model_dump():
             row.last_error = sync_error_code(error)
-            if row.last_error == "destination_changed":
+            if row.last_error == "preview_changed" or (
+                    row.last_error == "destination_changed" and isinstance(target, SyncTarget)):
                 row.enabled = False
             db.add(row)
 
 
 def reconcile_page(*, db_uri: str, owner_user_id: str, page_id: str) -> None:
-    """Reconcile an enabled page, with no provider call for an ordinary or unapproved Library page."""
+    """Reconcile an enabled page. An unapproved page makes no provider call."""
     with read_transaction(db_uri=db_uri) as db:
         row = _enabled(db, page_id)
         if row is None or row.destination["owner_user_id"] != owner_user_id:
             return
-        target = SyncTarget.model_validate(row.destination)
-    with linear_write_lock(work_item_id=target.work_item_id, target="findings"):
+        target = (PageSyncTarget.model_validate(row.destination) if "kind" in row.destination
+                  else SyncTarget.model_validate(row.destination))
+    lock = (library_linear_lock(page_id=target.page_id) if isinstance(target, PageSyncTarget)
+            else linear_write_lock(work_item_id=target.work_item_id, target="findings"))
+    with lock:
         try:
             with read_transaction(db_uri=db_uri) as db:
                 _granted(db, target)
-            with _destination(db_uri, owner_user_id, target.work_item_id) as (current, provider):
-                if current != target:
-                    raise LinearRefusal("destination_changed")
+            with _current_destination(db_uri=db_uri, target=target) as provider:
                 _run(db_uri, target, provider)
         except (LinearRefusal, library.LibraryError, WorkItemNotFound) as error:
             _remember_error(db_uri, target, error)
@@ -422,39 +515,47 @@ def resolve_conflict(*, db_uri: str, owner_user_id: str, work_item_id: str, loca
         with _destination(db_uri, owner_user_id, work_item_id) as (target, provider):
             if shown != target:
                 raise LinearRefusal("destination_changed")
-            _run(db_uri, target, provider)
-            chosen: bytes | None = None
-            if apply:
-                # The two versions are immutable. Compare their content outside the writer lock and
-                # revalidate the destination, conflict and head before saving the result.
-                with read_transaction(db_uri=db_uri) as db:
-                    _, row = _granted(db, target)
-                    if row.conflict_version != local_version or row.common_version != common_version:
-                        raise LinearRefusal("conflict_changed")
-                    body = _version(db, target.page_id, local_version)
-                    remote = _version(db, target.page_id, common_version)
-                    base = (_version(db, target.page_id, row.conflict_base_version)
-                            if row.conflict_base_version is not None else None)
-                chosen = (body if base is None else _apply_local_edits(base, body, remote)).encode("utf-8")
-                if len(chosen) > LIBRARY_MAX_BODY_BYTES:
-                    raise LinearRefusal("too_large")
-            with write_transaction(db_uri=db_uri) as db:
-                scope, row = _granted(db, target)
-                library._keep_outside_edit_before_save(session=db, page=scope.page, at=datetime.now(UTC))
-                if (row.last_error or row.conflict_version != local_version or row.common_version != common_version
-                        or scope.page.head_version != common_version):
-                    raise LinearRefusal("conflict_changed")
-                if chosen is not None:
-                    library._refuse_a_file_the_save_cannot_write(session=db, page=scope.page, size=len(chosen))
-                    library._save_as_user(session=db, owner_user_id=owner_user_id, page=scope.page,
-                                          body=chosen, base_version=common_version,
-                                          summary="Applied the local findings edit", save_id=str(uuid4()),
-                                          restored_from=None)
-                row.conflict_version = None
-                row.conflict_base_version = None
-                db.add(row)
-            if apply:
-                _run(db_uri, target, provider)
-            with read_transaction(db_uri=db_uri) as db:
-                scope, row = _granted(db, target)
-                return _state(target, scope, row)
+            return settle_conflict(db_uri=db_uri, target=target, provider=provider,
+                                   local_version=local_version, common_version=common_version, apply=apply)
+
+
+def settle_conflict(*, db_uri: str, target: Target, provider: DocumentProvider, local_version: int,
+                    common_version: int, apply: bool):
+    """Resolve exactly the two versions shown, while the caller holds the page's sync lock."""
+    _run(db_uri, target, provider)
+    chosen: bytes | None = None
+    if apply:
+        # The two versions are immutable. Compare their content outside the writer lock and
+        # revalidate the destination, conflict and head before saving the result.
+        with read_transaction(db_uri=db_uri) as db:
+            _, row = _granted(db, target)
+            if row.conflict_version != local_version or row.common_version != common_version:
+                raise LinearRefusal("conflict_changed")
+            body = _version(db, target.page_id, local_version)
+            remote = _version(db, target.page_id, common_version)
+            base = (_version(db, target.page_id, row.conflict_base_version)
+                    if row.conflict_base_version is not None else None)
+        chosen = (body if base is None else _apply_local_edits(base, body, remote)).encode("utf-8")
+        if len(chosen) > LIBRARY_MAX_BODY_BYTES:
+            raise LinearRefusal("too_large")
+    with write_transaction(db_uri=db_uri) as db:
+        scope, row = _granted(db, target)
+        library._keep_outside_edit_before_save(session=db, page=scope.page, at=datetime.now(UTC))
+        if (row.last_error or row.conflict_version != local_version or row.common_version != common_version
+                or scope.page.head_version != common_version):
+            raise LinearRefusal("conflict_changed")
+        if chosen is not None:
+            library._refuse_a_file_the_save_cannot_write(session=db, page=scope.page, size=len(chosen))
+            library._save_as_user(session=db, owner_user_id=target.owner_user_id, page=scope.page,
+                                  body=chosen, base_version=common_version,
+                                  summary=("Applied the local findings edit" if isinstance(target, SyncTarget)
+                                           else "Applied the local edit"), save_id=str(uuid4()),
+                                  restored_from=None)
+        row.conflict_version = None
+        row.conflict_base_version = None
+        db.add(row)
+    if apply:
+        _run(db_uri, target, provider)
+    with read_transaction(db_uri=db_uri) as db:
+        scope, row = _granted(db, target)
+        return _state(target, scope, row)

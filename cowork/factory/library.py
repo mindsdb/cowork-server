@@ -2808,7 +2808,7 @@ def _list_items(
     results = []
     for page, writer_name, answered_at in rows:
         title = items.get((page.project_id, page.work_item_id))
-        extra = {}
+        extra = {"is_findings_document": True} if shared_findings(page) else {}
         if include_note_body and page.kind == "note":
             extra["body_markdown"] = _markdown(body=_head_body(session=session, page=page))
         summary = LibraryPage.model_validate(page)

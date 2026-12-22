@@ -48,6 +48,12 @@ def linked_path(*, source: str, href: str) -> str | None:
     """The path in the Library folder that the link ``href`` names in the page stored at ``source``. A ``source`` of
     "" resolves from the top of the folder. None when the link isn't a relative one, names no Markdown file, doesn't
     decode, or climbs past the Library folder."""
+    path = relative_file_path(source=source, href=href)
+    return path if path and names_markdown_file(path=path) else None
+
+
+def relative_file_path(*, source: str, href: str) -> str | None:
+    """Resolve a file in the Library relative to its page, as the desktop reader does."""
     if not href or _NOT_RELATIVE.match(href):
         return None
     parts = source.split("/")[:-1]
@@ -63,4 +69,4 @@ def linked_path(*, source: str, href: str) -> str | None:
             parts.pop()
         elif decoded not in ("", "."):
             parts.append(decoded)
-    return "/".join(parts) if names_markdown_file(path=name) else None
+    return "/".join(parts) if name not in ("", ".", "..") else None
