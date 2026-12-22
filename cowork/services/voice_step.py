@@ -1,6 +1,6 @@
 """Step-by-step voice (ENG-5770): one spoken instruction -> exactly one named macro and its params.
 
-The contract is ``evals/voice_agent/datasets/v2/fixtures/step_macros.json`` (step-macros.4), shared with the desktop
+The contract is ``evals/voice_agent/datasets/v2/fixtures/step_macros.json`` (step-macros.5), shared with the desktop
 client, which runs the macro (bring the place up, act visibly, check, say what the check saw). The server only
 picks: the rules first (``pick_rules``), and one call to the person's decisions model when the rules are unsure
 (``pick``). Nothing here plans several steps: a request that is more than one step is ``anton``.
@@ -1150,7 +1150,7 @@ def _r_close(t, low, context, spelled):
         name = (tm.group("n") or tm.group("m")) if tm else None
         if name and re.fullmatch(r"(?i)this|that|current|esta|esa|actual|other|otra", name):
             name = None
-        return _p("close", what="tab", title=screen_label(name, context) if name else None)
+        return _p("close", what="tab", title=tab_title(name, context) if name else None)
     if re.search(r"(?i)\b(?:dialog|popup|pop-up|alert|modal|sheet)\b", xl):
         return _p("dialog", button="cancel")
     if re.search(r"(?i)\bnotifications?\b", xl):
@@ -1181,7 +1181,7 @@ def _r_tab(t, low, context, spelled):
     m = re.search(r"(?i)\b(?:go|switch|jump|take me|bring up|open|show)(?: me)? (?:to |back to )?(?:the |my )?(.+?) tab\b", t) or \
         re.search(r"(?i)\b(?:ve|cambia|vuelve|abre)(?: a)? (?:la )?pestaña (?:de |del |con )?(?:la |el |las |los )?(.+)$", t)
     if m and not re.search(r"(?i)\bin (?:a )?new tab\b", low) and not re.fullmatch(r"(?i)new|next|previous|last|other|that|this", m.group(1)):
-        return _p("tab", op="title", title=screen_label(_strip_quotes(m.group(1)), context))
+        return _p("tab", op="title", title=tab_title(_strip_quotes(m.group(1)), context))
     if re.fullmatch(r"(?i)(?:oops |whoops |oh )?(?:reopen|re-open|bring back|restore) (?:it|that|that tab)|vuelve a abrirla|reábrela", low) \
             and (_memory(context).get("last_macro") or {}).get("macro") in ("close", "tab"):
         return _p("tab", op="reopen")
@@ -1456,7 +1456,8 @@ def _r_window_pick(t, low, context, spelled):
 
 
 def _r_search(t, low, context, spelled):
-    m = re.match(r"(?i)^(?:search|look|busca|buscar)\s+(?P<app>[\w .]+?\s+)?(?:for|up)\s+(?P<q>.+)$", t) or \
+    m = re.match(r"(?i)^(?:search|busca)(?:,| and| y)? (?:type|escribe) (?P<q>.+)$", t) or \
+        re.match(r"(?i)^(?:search|look|busca|buscar)\s+(?P<app>[\w .]+?\s+)?(?:for|up)\s+(?P<q>.+)$", t) or \
         re.match(r"(?i)^(?:search|look up|busca|buscar)\s+(?P<q>.+?)(?:\s+(?:in|on)\s+(?P<app>[\w .]+))?$", t) or \
         re.match(r"(?i)^(?:find|look for)\s+(?P<q>.+?)(?:\s+(?:in|on)\s+(?P<app>[\w .]+?))?$", t) or \
         re.match(r"(?i)^replace (?:the |my )?(?:query|search|text|search text) with (?P<q>.+?)(?: and (?:search|hit enter|press enter|"
@@ -1784,8 +1785,9 @@ def _r_dialog(t, low, context, spelled):
     button = {"okay": "ok", "dont save": "dont_save", "do not save": "dont_save", "dont allow": "cancel", "deny": "cancel"}.get(b, b)
     if button == "ok" and not low.startswith(("click", "press", "hit", "choose", "select", "tap")):
         return None
-    if button == "save" and not re.search(r"(?i)\b(?:button|dialog|popup)\b", low):
-        return _p("click", LIKELY, label="Save")
+    sheet = any(isinstance(n, str) and re.fullmatch(r"(?i)don'?t save", n) for n in (context.get("screen_names") or []))
+    if button == "save" and not sheet and not re.search(r"(?i)\b(?:button|dialog|popup)\b", low):
+        return _p("click", LIKELY, label=screen_label("Save", context))
     return _p("dialog", button=button)
 
 
@@ -1829,6 +1831,16 @@ def _system_volume(low: str, context: dict) -> bool:
     return not re.search(r"(?i)\bvolume\b|\bslider\b", names)
 
 
+def tab_title(said: str, context: dict) -> str:
+    """A tab or window title the words name ("the pricing tab" -> "Pricing – Acme Example"): titles first, so a link
+    on the page with the same word never wins; else the plain screen label."""
+    words = [_stem(w) for w in re.findall(r"[^\W_]+", said or "") if len(w) > 1]
+    titles = {w.get("title") for w in (context.get("windows") or []) if isinstance(w, dict) and isinstance(w.get("title"), str)}
+    titles |= {n for n in (context.get("screen_names") or [])[:300] if isinstance(n, str) and re.search(r" [–—-] ", n)}
+    hits = sorted({t for t in titles if t and words and all(w in _title_words(t) for w in words)}, key=len)
+    return hits[0] if len(hits) == 1 else screen_label(said, context)
+
+
 def screen_label(said: str | None, context: dict) -> str | None:
     """The visible element the words name, with the screen's spelling: an exact name, else the one name that has
     every said word (or starts with them): "subscribe" -> "Subscribe to updates", "date" -> "Date Modified"."""
@@ -1848,13 +1860,22 @@ def screen_label(said: str | None, context: dict) -> str | None:
     return hits[0] if len(hits) == 1 or (hits and len(hits[0]) < len(hits[1]) and _compact(hits[0]).startswith(want)) else said
 
 
+def _times(low: str) -> int | None:
+    """ "twice" / "two times" / "3 times" -> the count (step-macros.5); once is the default, so None."""
+    m = re.search(r"(?i)\b(twice|thrice|(\w+) times)\b", low)
+    if not m:
+        return None
+    n = {"twice": 2, "thrice": 3}.get(m.group(1).casefold()) or _num(m.group(2) or "")
+    return n if isinstance(n, int) and 1 < n <= 20 else None
+
+
 def _r_set_value(t, low, context, spelled):
     if re.fullmatch(r"(?i)zoom in(?: (?:a bit|more|twice|two times))?|make (?:it|the text|everything) bigger|bigger text|larger text|"
                     r"acerca|amplía", low):
-        return _p("set_value", label="zoom", step="up")
+        return _p("set_value", label="zoom", step="up", count=_times(low))
     if re.fullmatch(r"(?i)zoom out(?: (?:a bit|more|twice|two times))?|make (?:it|the text|everything) smaller|smaller text|aleja|"
                     r"reduce", low):
-        return _p("set_value", label="zoom", step="down")
+        return _p("set_value", label="zoom", step="down", count=_times(low))
     if re.fullmatch(r"(?i)(?:reset|actual size) zoom|zoom (?:to )?(?:100|actual size|normal)|(?:go )?back to (?:normal|actual|regular|"
                     r"default) size|reset (?:the )?(?:zoom|size)|tamaño normal", low):
         return _p("set_value", label="zoom", value=100, unit="percent")
@@ -1919,6 +1940,15 @@ def _r_pick_option(t, low, context, spelled):
 
 
 def _r_list_rows(t, low, context, spelled):
+    m = re.fullmatch(r"(?i)(?:select |pick |click )?the (?:one|row|file|item) (?P<d>below|above|under|after|before)(?: (?:it|that|this|that one))?|"
+                     r"(?:el|la) de (?P<es>abajo|arriba)", low)
+    last = _memory(context).get("last_object")
+    if m and isinstance(last, dict) and isinstance(last.get("name"), str):
+        names = [n for n in (context.get("screen_names") or []) if isinstance(n, str)]
+        if last["name"] in names:  # the screen lists rows in order: the neighbour of the last one
+            i = names.index(last["name"]) + (1 if (m.group("d") or m.group("es")).casefold() in ("below", "under", "after", "abajo") else -1)
+            if 0 <= i < len(names):
+                return _p("list_rows", op="select", label=names[i])
     m = re.match(r"(?i)^(?:sort|ordena|ordénalo|ordénalos)(?: it| them| the (?:list|table|rows|files))?\s+(?:by|por)\s+(?P<c>.+?)"
                  r"(?:,?\s+(?P<ord>biggest|largest|newest|latest|highest|smallest|oldest|lowest|a to z|z to a)(?: first| one first)?|"
                  r"\s+(?P<ord2>ascending|descending))?$", t)

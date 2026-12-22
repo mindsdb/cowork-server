@@ -15,7 +15,7 @@ import pytest
 from cowork.server import create_app
 from cowork.services import tool_router, voice_step
 
-CONTRACT_SHA = "82e91d6563b9b2ab07cc46a2aa5b09344a5023c5dccecddf60c4e0464089c498"
+CONTRACT_SHA = "f77ed01cb678637b3c8aa2091423ae591dda4c1242b6c4e16689128e9f853712"
 NAMES = ["Minura Example", "Dana Example", "acme-daily-stats", "general"]
 SLACK = {"front_app": "Slack", "screen_names": NAMES, "memory": {"last_place": {"app": "Slack"}}}
 
@@ -314,3 +314,18 @@ def test_full_pipeline_shapes():
     assert voice_step.pick_rules("haz doble clic en la carpeta Projects", {"front_app": "Finder"}).params["label"] == "Projects"
     widget = {"front_app": "Slack", "memory": {"last_macro": {"macro": "widget_change", "place": {"app": "Cowork"}}}}
     assert voice_step.pick_rules("now send it", widget).place == {"app": "Cowork"}
+
+
+def test_step_macros_5_counts_neighbour_rows_save_sheet_and_tab_titles():
+    assert voice_step.pick_rules("zoom out twice", {"front_app": "Chrome"}).params == {"label": "zoom", "step": "down", "count": 2}
+    assert voice_step.pick_rules("zoom in", {"front_app": "Chrome"}).params == {"label": "zoom", "step": "up"}
+    rows = {"front_app": "Ledger", "screen_names": ["Dana Example", "Donna Placeholder"],
+            "memory": {"last_object": {"kind": "row", "name": "Dana Example"}}}
+    assert voice_step.pick_rules("the one below", rows).params == {"op": "select", "label": "Donna Placeholder"}
+    sheet = {"front_app": "Notepad Lab", "screen_names": ["body", "Don't Save", "Cancel", "Save"]}
+    assert (voice_step.pick_rules("hit save", sheet).macro, voice_step.pick_rules("hit save", sheet).params) == ("dialog", {"button": "save"})
+    form = {"front_app": "Form Lab", "screen_names": ["Cancel", "Save changes"]}
+    assert voice_step.pick_rules("hit save", form).params == {"label": "Save changes"}
+    tabs = {"front_app": "Chrome", "screen_names": ["Acme Docs – Getting started", "Pricing – Acme Example", "Pricing", "Docs"]}
+    assert voice_step.pick_rules("close the pricing tab", tabs).params == {"what": "tab", "title": "Pricing – Acme Example"}
+    assert voice_step.pick_rules("Go to Slack, search, type M", {"front_app": "Slack", "apps": ["Slack"]}).params == {"text": "M"}
