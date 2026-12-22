@@ -451,3 +451,15 @@ async def test_step_consult_is_where_voice_step_is(step_mode, llm):
     # The step loop's consult is unchanged.
     llm.llm = FakeLLM(content='{"plan": ["Open Sound"], "confident": false}')
     assert (await _consult(_body())).status_code == 200
+
+
+async def test_a_recovery_that_looks_for_something_on_screen_clicks_its_full_label(step_mode, llm):
+    chip = "11:30am to 12pm, Acme Standup, Dana Example, Accepted, December 22, 2026"
+    calendar = {"front_app": "Google Chrome", "front_window": "Google Calendar - Week of December 21, 2026",
+                "screen_names": ["Today", "Create"], "elements": [{"role": "button", "label": chip}, {"role": "button", "label": "Create"}]}
+    llm.llm = FakeLLM(calls=[_call("scroll_find", text="Acme Standup")])
+    got = (await _consult(_step_body(say="click the Acme Standup meeting", context=calendar, instruction="i-chip",
+                                     tried={"macro": "click", "params": {"label": "Acme Standup", "of": "event"}}))).json()
+    assert got["pick"]["macro"] == "click" and got["pick"]["params"] == {"label": chip, "of": "event"}
+    said = json.loads(llm.llm.seen[0][1]["messages"][0]["content"][0]["text"])
+    assert said["elements"][0] == {"role": "button", "label": chip}  # the whole label, its date kept

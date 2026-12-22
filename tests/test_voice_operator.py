@@ -2279,3 +2279,58 @@ def test_guidance_for_the_voice_model_is_never_said():
     assert operator.spoken({"content": "Opened it. Say only that.", "tool_calls": []})["content"] == "Opened it."
     for said in ("Say hi to Rowan for me.", "Could you say that again?", "Say that again? I missed it."):
         assert operator.spoken({"content": said, "tool_calls": []})["content"] == said
+
+
+def _looked_for(request, app="Google Chrome"):
+    return {
+        "messages": [
+            {"role": "user", "content": request},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "l1", "type": "function", "function": {"name": "look_at_screen", "arguments": json.dumps({"app": app})}},
+            ]},
+            {"role": "tool", "tool_call_id": "l1", "content": PARTS},
+        ],
+        "capabilities": ["look_at_screen"], "screen": SCREEN,
+    }
+
+
+async def test_a_look_that_finds_what_to_click_runs_the_step_with_the_label_seen(
+        monkeypatch, inference, decisions_model, mac, no_server_work):
+    from cowork.services import voice_screen
+
+    async def answer_from_frame(scope, question, frame, right_now):
+        return voice_screen.VisionAnswer(spoken="Acme Standup is at 11:30 today.", target="Acme Standup, 11:30am", model="vision")
+
+    monkeypatch.setattr(voice_screen, "answer_from_frame", answer_from_frame)
+    answered = await _operate(_looked_for("There is a meeting called Acme Standup. Click on it"))
+    assert answered.status_code == 200, answered.text
+    body = answered.json()
+    assert body["content"] == ""
+    [call] = body["tool_calls"]
+    assert call["name"] == "operate_computer"
+    assert call["arguments"] == {"goal": "Click Acme Standup, 11:30am", "app": "Google Chrome"}
+    assert answered.headers["X-Operator-Route"] == "look" and inference.seen == []
+
+    # A question about the screen keeps its words, without a TARGET step.
+    answered = await _operate(_looked_for("What's on my calendar today?"))
+    assert answered.json()["content"] == "Acme Standup is at 11:30 today." and answered.json()["tool_calls"] == []
+
+
+def test_a_look_answer_never_says_the_computer_cant_click():
+    from cowork.services import voice_screen
+
+    spoken, detail, target = voice_screen.vision_parts(
+        "I can't click for you, but there are two Acme Standup events at 11:30 AM.\nTARGET: Acme Standup, Tuesday")
+    assert spoken == "There are two Acme Standup events at 11:30 AM." and target == "Acme Standup, Tuesday" and detail == ""
+    assert voice_screen.without_cant_act("I'm unable to click on things. It's in the top row.") == "It's in the top row."
+    assert voice_screen.without_cant_act("The Send button is greyed out.") == "The Send button is greyed out."
+    assert "never say it can't" in voice_screen.VISION_SYSTEM and "TARGET:" in voice_screen.VISION_SYSTEM
+    assert "never say you can't" in operator.screen_rules()
+
+
+async def test_the_operator_never_says_it_cant_click_while_it_can(inference, decisions_model, mac, no_server_work):
+    inference.answer = httpx.Response(200, json={"choices": [{"message": {
+        "content": "I can't click for you, but the Acme Standup event is at 11:30."}}]})
+    body = (await _operate({"messages": [{"role": "user", "content": "where is the standup?"}], "snapshot": HOME,
+                            "capabilities": ["look_at_screen"], "screen": SCREEN})).json()
+    assert body["content"] == "The Acme Standup event is at 11:30."

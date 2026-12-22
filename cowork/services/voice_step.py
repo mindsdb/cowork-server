@@ -1,6 +1,6 @@
 """Step-by-step voice (ENG-5770): one spoken instruction -> exactly one named macro and its params.
 
-The contract is ``evals/voice_agent/datasets/v2/fixtures/step_macros.json`` (step-macros.7), shared with the desktop
+The contract is ``evals/voice_agent/datasets/v2/fixtures/step_macros.json`` (step-macros.8), shared with the desktop
 client, which runs the macro (bring the place up, act visibly, check, say what the check saw). The server only
 picks: the rules first (``pick_rules``), and one call to the person's decisions model when the rules are unsure
 (``pick``). Nothing here plans several steps: a request that is more than one step is ``anton``.
@@ -20,6 +20,7 @@ import argparse
 import asyncio
 import difflib
 import json
+import logging
 import re
 import sys
 import time
@@ -30,6 +31,8 @@ from pathlib import Path
 from typing import Any
 
 from cowork.services import tool_router, voice_v2
+
+logger = logging.getLogger(__name__)
 
 CONTRACT_PATH = Path(__file__).resolve().parents[2] / "evals/voice_agent/datasets/v2/fixtures/step_macros.json"
 #: The most of an utterance read.
@@ -1349,6 +1352,80 @@ def _r_browse(t, low, context, spelled):
         return _p("click", label=name) if name else _p("browse", op="open_link")  # the link talked about last, by its text
     if re.fullmatch(r"(?i)(?:go )?back(?: a page| one page)?|previous page|atrás", low) and browser:
         return _p("browse", op="back")
+    return None
+
+
+#: Google's own sites, said by name ("go to calendar" in Chrome, "open Google Calendar"): their addresses.
+_GOOGLE_SITES = {"calendar": "calendar.google.com", "gmail": "mail.google.com",
+                 "docs": "docs.google.com", "sheets": "sheets.google.com", "slides": "slides.google.com",
+                 "drive": "drive.google.com", "meet": "meet.google.com"}
+_GOOGLE_SITE = re.compile(
+    r"(?i)^(?:(?:hey|hi|okay|ok|so|now|please|can you|could you|just)[,]?\s+)*(?:(?:open|launch|bring up) (?:google )?(?:chrome|"
+    r"the browser|my browser)(?:,)? (?:and|then|and then) )?(?:open|go to|go into|take me to|bring up|pull up|show(?: me)?|"
+    r"navigate to|ve a|abre) (?:the |my )?(?P<g>google )?(?P<s>" + "|".join(_GOOGLE_SITES) + r")\b(?P<rest>.*)$")
+
+
+def _r_google_site(t, low, context, spelled):
+    """A Google site said by name: its address in the browser, when "Google" is said or the browser is where the person
+    is ("go to calendar" in Chrome); the Calendar app otherwise keeps app_open."""
+    m = _GOOGLE_SITE.match(low)
+    if not m or _URL.search(_spoken_url(t)) or re.search(r"(?i)\b(?:event|meeting|invite|tab|window)\b", m.group("rest")):
+        return None
+    browser_said = re.search(r"(?i)\b(?:chrome|browser)\b", low)
+    in_browser = _discussed_app(context).casefold() in _BROWSERS
+    if not (m.group("g") or browser_said or in_browser or re.search(r"(?i)\bgoogle\b", m.group("rest"))
+            or m.group("s").casefold() in ("gmail", "drive", "meet")):  # Google's by name alone
+        return None
+    out = _p("browse", op="url", url=_GOOGLE_SITES[m.group("s").casefold()])
+    if browser_said and not in_browser:
+        out.place = {"app": next((a for a in (context.get("apps") or []) if isinstance(a, str) and a.casefold() in _BROWSERS),
+                                 "Google Chrome")}
+    return out
+
+
+#: A calendar event said to click or open: "the meeting happening right now, Acme Sync", "the Acme Sync event",
+#: "there's a meeting called Acme Sync, click on it", "that meeting" (the one named last).
+_EV = r"(?:meeting|event|call|invite|reunión|reunion|evento)"
+_EV_VERB = (r"(?:(?:just|please|now|okay|ok|so)[,]?\s+)*(?:click|tap|open|select|join|go (?:to|into)|haz clic en|abre|únete a|"
+            r"unete a)(?: on| into)?")
+_EV_WHEN = (r"(?:,? (?:that(?:'s| is) )?(?:happening|going on|on|starting)? ?(?P<w>right now|now|today|this morning|this "
+            r"afternoon|ahora|hoy))")
+_EV_THEN_NAME = re.compile(rf"(?i)^{_EV_VERB} (?:the |that |this |my )?{_EV}{_EV_WHEN}?(?:[,:]\s*|\s+(?:called|named|"
+                           rf"titled|llamad[ao])\s+)(?P<x>.+)$")
+_EV_NAME_THEN = re.compile(rf"(?i)^{_EV_VERB} (?:the |my )?(?P<x>.+?) {_EV}{_EV_WHEN}?(?: (?:in|on) (?:google )?calendar)?$")
+_EV_THERE = re.compile(rf"(?i)^there(?:'s| is) (?:a |an )?{_EV} (?:called|named|call|titled) (?P<x>.+?)[.,]?\s*"
+                       rf"(?:click|open|tap|select)(?: on)? (?:it|that)$")
+_EV_THAT = re.compile(rf"(?i)^{_EV_VERB} (?:that|the|this) {_EV}{_EV_WHEN}?$")
+
+
+def _event_name(said: str, context: dict) -> str:
+    name = _strip_quotes(re.sub(rf"(?i)\s+{_EV}$", "", said.strip(" ,.")))
+    same = next((n for n in _name_pool(context) if isinstance(n, str) and _compact(n) == _compact(name)), "")
+    return same or name
+
+
+def _r_event(t, low, context, spelled):
+    """A calendar event by its name, as click of event (when: now or today for which showing); "that meeting" is the
+    event named last. In Zoom a meeting is the call itself: its own rules."""
+    if app_kind(context) == "zoom":
+        return None
+    def when(m):
+        w = (m.group("w") or "").casefold() if m else ""
+        return {"right now": "now", "now": "now", "ahora": "now"}.get(w, "today" if w else None)
+    for rx in (_EV_THEN_NAME, _EV_THERE, _EV_NAME_THEN):
+        m = rx.match(t)
+        if m and m.group("x").strip() and not _PRONOUN_TARGET.fullmatch(m.group("x").strip()) and not re.search(
+                r"(?i)\b(?:new|next|zoom|google meet)\b", m.group("x")):
+            return _p("click", label=_event_name(m.group("x"), context), of="event",
+                      **({"when": when(m)} if "w" in rx.groupindex and when(m) else {}))
+    m = _EV_THAT.match(t)
+    if m:
+        mem = _memory(context)
+        last = mem.get("last_object") if isinstance(mem.get("last_object"), dict) else {}
+        named = str(last.get("name") or "") or str(((mem.get("last_macro") or {}).get("params") or {}).get("label") or "")
+        if named:
+            return _p("click", label=named, of="event", **({"when": when(m)} if when(m) else {}))
+        return _p("ask", GUESS, question="Which meeting: what's it called?")
     return None
 
 
@@ -2777,7 +2854,7 @@ def _r_none(t, low, context, spelled):
 
 
 _RULES = [
-    _r_switcher, _r_apps, _r_none, _r_refuse, _r_destructive, _r_context_menu, _r_widget, _r_anton, _r_system, _r_messages, _r_window_desktop, _r_desktop, _r_window_state, _r_close, _r_tab,
+    _r_switcher, _r_google_site, _r_event, _r_apps, _r_none, _r_refuse, _r_destructive, _r_context_menu, _r_widget, _r_anton, _r_system, _r_messages, _r_window_desktop, _r_desktop, _r_window_state, _r_close, _r_tab,
     _r_window_by_title, _r_browse, _r_files, _r_open_place, _r_menu, _r_open_app, _r_open_named, _r_window_pick, _r_window_place, _r_go_back, _r_scroll,
     _r_find_page, _r_clipboard, _r_edit, _r_dialog, _r_toggle, _r_set_value, _r_pick_option, _r_list_rows, _r_drag,
     _r_replace, _r_search, _r_type, _r_submit, _r_keys, _r_click, _r_look, _r_folder_bare, _r_bare_app,
@@ -2861,6 +2938,8 @@ def model_gate(say: str, ruled: Pick | None, context: dict) -> str:
     """Why this turn goes to the decisions model ("" when the rules' pick is a clear match and stands): the rules
     are unsure, it refers back or corrects, it spells a name, it has words no rule reads, or a name in the pick isn't
     on the screen as said."""
+    if ruled is not None and ruled.macro == "ask":
+        return "ask"  # a question for the person goes to the model first: it may know the step
     if ruled is None or ruled.confidence < ASK_MODEL_BELOW:
         return "unsure"
     if ruled.macro == "correct" or _REFERENCE.search(say):
@@ -2910,6 +2989,36 @@ def _filled(macro: str, ruled: dict, args: dict, context: dict) -> dict:
     return out
 
 
+_ASK_FILLER = re.compile(r"(?i)^(?:(?:hey|hi|okay|ok|so|now|please|just|can you|could you|would you|i want you to|"
+                         r"go ahead and)[,]?\s+)+")
+
+
+def specific_question(say: str, context: dict) -> str:
+    """The question for the person when no step is known: about what is missing (which of the names on screen, which
+    meeting, where the thing said is), never a bare "what should I do"."""
+    t = _ASK_FILLER.sub("", " ".join(str(say or "")[:MAX_SAY].split())).strip(" ,.?!")
+    obj = re.sub(r"(?i)^(?:on|to|into|up)\b\s*", "", _VERBS.sub("", t).strip()).strip(" ,.?!")
+    obj = re.sub(r"(?i)^(?:the|that|this|my|a|an)\s+", "", obj)
+    if re.search(rf"(?i)\b{_EV}\b", obj):
+        name = re.sub(rf"(?i)\b(?:{_EV})\b|\b(?:that(?:'s| is)?|happening|going on|right now|now|today|in google calendar)\b",
+                      " ", obj)
+        name = " ".join(name.split()).strip(" ,.")
+        return f"The {name} meeting: today's?" if name else "Which meeting: what's it called?"
+    if not obj or _IT.fullmatch(obj) or re.fullmatch(r"(?i)(?:um+|uh+|hmm+|er+|ah+)", obj):
+        return "What should I click or open first?"
+    name, others = resolve_name(obj, context)
+    shown = [n for n in dict.fromkeys([name, *others]) if not _off_screen(n, context)][:2]
+    if len(shown) == 2:
+        return f"Which one: {shown[0]} or {shown[1]}?"
+    if shown:
+        return f"Do you mean {shown[0]}?"
+    return f"Where is {obj[:80]}: in which app or page?"
+
+
+def _asked(say: str, context: dict, **kw: Any) -> Pick:
+    return Pick("ask", {"question": specific_question(say, context)}, confidence=GUESS, **kw)
+
+
 INSTRUCTIONS = (
     "The person is guiding their computer one step at a time by voice. Pick exactly one macro for what they just said, "
     "with its params, from the call's memory and the screen. Never plan several steps: a request that needs several "
@@ -2932,8 +3041,9 @@ async def pick(say: str, context: dict | None = None, *, access: tool_router.Acc
         ruled.ms = int((time.monotonic() - started) * 1000)
         return ruled
     if access is None or access.target is None:
-        return Pick("ask", {"question": "What should I do, step by step?"}, confidence=GUESS, by="none",
-                    ms=int((time.monotonic() - started) * 1000), error="no_model")
+        out = _asked(say, context, by="none", ms=int((time.monotonic() - started) * 1000), error="no_model", asked=why)
+        _log(out)
+        return out
     mem = _memory(context)
     state = {"say": " ".join(str(say)[:MAX_SAY].split()), "front_app": context.get("front_app"),
              "front_window": context.get("front_window"), "place": context.get("place"), "memory": mem,
@@ -2946,15 +3056,17 @@ async def pick(say: str, context: dict | None = None, *, access: tool_router.Acc
                                          threshold=0.0, timeout_seconds=timeout, purpose="voice_step",
                                          instructions=INSTRUCTIONS, none="None of these fits one step.")
     except Exception as exc:  # noqa: BLE001 -- the rules' guess (or an ask) stands when the model can't answer
-        out = ruled or Pick("ask", {"question": "What should I do, step by step?"}, confidence=GUESS)
+        out = ruled or _asked(say, context)
         out.error = f"model_failed: {type(exc).__name__}"
         out.ms = int((time.monotonic() - started) * 1000)
+        out.asked = why
+        _log(out)
         return out
     name, args = voice_v2._call(result)
     args = args if isinstance(args, dict) else {}
     if not name or (why in ("name", "spelled", "unseen") and ruled is not None and name != ruled.macro):
         # No better step, or the rules' step was sure and only its params in doubt: the rules' step stands.
-        out = ruled or Pick("ask", {"question": "What should I do, step by step?"}, confidence=GUESS, by="model")
+        out = ruled or _asked(say, context, by="model")
     elif ruled is not None and name == ruled.macro:
         out = Pick(name, _filled(name, ruled.params, args, context), place=dict(ruled.place),
                    confidence=max(ruled.confidence, float(result.p or 0)),
@@ -2977,7 +3089,15 @@ async def pick(say: str, context: dict | None = None, *, access: tool_router.Acc
     out.model = str(access.model or "")  # asked, whichever step stands
     out.asked = why
     out.ms = int((time.monotonic() - started) * 1000)
+    _log(out, model_said=name or "")
     return out
+
+
+def _log(out: Pick, model_said: str = "") -> None:
+    """Which step stood and why the model was asked: names only, never what was said or the screen."""
+    logger.info("voice step: %s by %s in %d ms", out.macro, out.by, out.ms,
+                extra={"event": "voice_step_pick", "macro": out.macro, "by": out.by, "asked": out.asked,
+                       "model_said": model_said, "model": out.model, "error": out.error, "ms": out.ms})
 
 
 # ── batch CLI (the client's offline eval runner) ──

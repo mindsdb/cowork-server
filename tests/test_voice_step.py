@@ -15,7 +15,7 @@ import pytest
 from cowork.server import create_app
 from cowork.services import tool_router, voice_step
 
-CONTRACT_SHA = "0dc873d84a20e382eb90780336b986adef332a246257f88d8d475bae6a414c47"
+CONTRACT_SHA = "46f91cb0fcedeb220a4a46785fa40912748ed380cc67c7f8b891224e74718ce0"
 NAMES = ["Minura Example", "Dana Example", "acme-daily-stats", "general"]
 SLACK = {"front_app": "Slack", "screen_names": NAMES, "memory": {"last_place": {"app": "Slack"}}}
 
@@ -582,3 +582,75 @@ def test_a_sheet_column_sorts_by_its_header():
     ctx = {"front_app": "Chrome", "front_window": "Costs – Google Sheets", "screen_names": ["Region", "Spend"]}
     got = voice_step.pick_rules("sort the spend column from high to low", ctx)
     assert (got.macro, got.params) == ("list_rows", {"op": "sort", "column": "Spend", "order": "descending"})
+
+
+CALENDAR = {"front_app": "Google Chrome", "front_window": "Google Calendar - Week of December 21, 2026",
+            "screen_names": ["Acme Standup", "Today", "Create"], "apps": ["Slack", "Google Chrome", "Calendar"]}
+
+
+def test_a_google_site_by_name_opens_in_the_browser():
+    away = {"front_app": "Slack", "apps": ["Slack", "Google Chrome", "Calendar"]}
+    for say, ctx in [("Open Google Calendar for the Google account", away),
+                     ("hey, can you open Google Chrome and go to calendar, the Google account", away),
+                     ("go to calendar", CALENDAR)]:
+        got = voice_step.pick_rules(say, ctx)
+        assert (got.macro, got.params) == ("browse", {"op": "url", "url": "calendar.google.com"}), say
+        assert got.place.get("app") == "Google Chrome", say
+    # The Calendar app said by name alone stays the app; a spoken address stays itself.
+    assert voice_step.pick_rules("open calendar", away).macro == "app_open"
+    assert voice_step.pick_rules("open the mail from Dana Example", {"front_app": "Google Chrome",
+                                 "front_window": "Inbox - Gmail"}).params != {"op": "url", "url": "mail.google.com"}
+
+
+def test_a_calendar_event_by_its_name_is_click_of_event():
+    for say, when in [("click on that meeting that is happening right now, Acme Standup", "now"),
+                      ("Open the Acme Standup meeting happening right now in Google Calendar", "now"),
+                      ("Click the Acme Standup meeting in Google Calendar", None),
+                      ("There is a meeting called Acme Standup. Click on it", None),
+                      ("open the acme standup event today", "today")]:
+        got = voice_step.pick_rules(say, CALENDAR)
+        assert (got.macro, got.params.get("label"), got.params.get("of"), got.params.get("when")) == (
+            "click", "Acme Standup", "event", when), say
+        assert voice_step.model_gate(say, got, CALENDAR) == "", say
+    # "That meeting" is the one named last; with none named, a question about which.
+    named = {**CALENDAR, "memory": {"last_object": {"kind": "event", "name": "Acme Standup"}}}
+    got = voice_step.pick_rules("just, open that meeting", named)
+    assert (got.macro, got.params) == ("click", {"label": "Acme Standup", "of": "event"})
+    got = voice_step.pick_rules("just open that meeting", CALENDAR)
+    assert got.macro == "ask" and "meeting" in got.params["question"]
+    # In Zoom a meeting is the call: not an event to click.
+    assert voice_step.pick_rules("open the Acme Standup meeting", {"front_app": "Zoom"}) is None or \
+        voice_step.pick_rules("open the Acme Standup meeting", {"front_app": "Zoom"}).params.get("of") != "event"
+
+
+async def test_an_ask_from_the_rules_goes_to_the_model_before_the_person(monkeypatch):
+    calls = []
+
+    async def route(**kwargs):
+        calls.append(kwargs)
+        return tool_router.RouterResult(tool_calls=[{"id": "r", "type": "function", "function": {
+            "name": "click", "arguments": json.dumps({"label": "Acme Standup", "of": "event"})}}], model="m", ms=1,
+            fast_path=False, chosen="click", p=0.9)
+
+    monkeypatch.setattr(tool_router, "route", route)
+    ruled = voice_step.pick_rules("just open that meeting", CALENDAR)
+    assert ruled.macro == "ask" and voice_step.model_gate("just open that meeting", ruled, CALENDAR) == "ask"
+    got = await voice_step.pick("just open that meeting", CALENDAR,
+                                access=tool_router.Access(target=object(), model="the-persons-model"))
+    assert (got.macro, got.params, got.asked, len(calls)) == ("click", {"label": "Acme Standup", "of": "event"}, "ask", 1)
+
+
+@pytest.mark.parametrize("say, ctx, question", [
+    ("open the zebra report", {"front_app": "Finder", "screen_names": ["Zebra Report 2026", "Zebra Report 2025"]},
+     "Which one: Zebra Report 2026 or Zebra Report 2025?"),
+    ("click the quarterly thing", {"front_app": "Finder", "screen_names": ["Documents"]},
+     "Where is quarterly thing: in which app or page?"),
+    ("open that meeting", {"front_app": "Google Chrome"}, "Which meeting: what's it called?"),
+    ("click the Acme Standup meeting that is happening right now", {"front_app": "Google Chrome"},
+     "The Acme Standup meeting: today's?"),
+    ("um", {}, "What should I click or open first?"),
+])
+async def test_the_question_without_a_step_says_what_is_missing(say, ctx, question):
+    assert voice_step.specific_question(say, ctx) == question
+    got = await voice_step.pick("Menorah", {})
+    assert got.macro == "ask" and got.params["question"] != "What should I do, step by step?"
