@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import copy
+import inspect
 import logging
-
-from cowork.build_info import supported_kwargs
+from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -31,15 +31,16 @@ def connect_hosts() -> list[str]:
     return list(dict.fromkeys(hosts))
 
 
-def preview_policy_kwargs(config_cls) -> dict:
-    """``{"preview_policy": ...}`` for an in-process ``ChatSessionConfig``, or ``{}`` on an anton without it."""
+def preview_policy_kwargs(target: Callable) -> dict:
+    """``{"preview_policy": ...}`` for an anton class or function that takes it, or ``{}`` for one that does not."""
     try:
         from anton.core.artifacts.preview_policy import parse_preview_policy
     except ImportError:
         return {}
     try:
-        policy = parse_preview_policy(preview_policy())
-    except Exception:  # never fail a turn over this; anton then uses its default
-        logger.warning("could not parse the preview policy for anton", exc_info=True)
+        if "preview_policy" not in inspect.signature(target).parameters:
+            return {}
+        return {"preview_policy": parse_preview_policy(preview_policy())}
+    except Exception:  # never fail a turn or an edit over this; anton then uses its default
+        logger.warning("could not build the preview policy for anton", exc_info=True)
         return {}
-    return supported_kwargs(config_cls, preview_policy=policy)

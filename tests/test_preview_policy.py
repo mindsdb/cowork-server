@@ -90,6 +90,12 @@ def test_an_older_anton_gets_no_policy(monkeypatch):
     assert preview_policy_kwargs(_NewConfig) == {}
 
 
+def test_an_anton_function_gets_the_policy_only_when_it_takes_it(monkeypatch):
+    _anton_parser(monkeypatch, lambda value: "parsed")
+    assert preview_policy_kwargs(lambda *, preview_policy=None: None) == {"preview_policy": "parsed"}
+    assert preview_policy_kwargs(lambda *, brand=None: None) == {}
+
+
 def test_a_parser_that_fails_never_fails_the_turn(monkeypatch):
     def broken(value):
         raise RuntimeError("boom")
