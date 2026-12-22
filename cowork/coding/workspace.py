@@ -325,6 +325,22 @@ def _without_command_config(environment: dict[str, str] | None) -> dict[str, str
 GitResult = subprocess.CompletedProcess[str]
 
 
+def _sandbox_home(root: Path) -> Path:
+    """The Codex home that keeps sandbox state for Git steps and checks.
+
+    On Windows that state holds the sandbox accounts' passwords. Each
+    elevated setup resets them and records the new ones in its own home
+    only, so a second home and the agent's would keep invalidating each
+    other, and each would ask for administrator approval again. Windows
+    therefore shares the agent's home.
+    """
+    if sys.platform == "win32":
+        from cowork.coding.engines.codex_config import persistent_home
+
+        return persistent_home(root)
+    return root / "check-sandbox"
+
+
 def _git_executable() -> str:
     if sys.platform != "win32" or shutil.which("git"):
         return "git"
@@ -643,6 +659,8 @@ class GitRunner:
             raise GitUnavailableError("Git is not installed or is not available on PATH") from exc
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise WorkspaceError(f"Git could not run: {exc}") from exc
+        if sandboxed_read and (unread := check_sandbox.unread_git_settings(result.stderr)) is not None:
+            raise unread
         if check and result.returncode != 0:
             detail = (result.stderr or result.stdout or "Git command failed").strip()
             if (
@@ -687,8 +705,9 @@ class WorkspaceManager:
         self.snapshots_root = root / "snapshots"
         self.scratch_root = root / "scratch"
         self.git = git or GitRunner()
+        self.sandbox_home = _sandbox_home(root)
         if getattr(self.git, "sandbox_home", None) is None:
-            self.git.sandbox_home = root / "check-sandbox"
+            self.git.sandbox_home = self.sandbox_home
         self.local_copies = LocalCopyManager(root, self.worktrees_root)
         # Under the coding root so moving a task folder here is a same-disk rename.
         self.pending_removals = pending_removals if pending_removals is not None else PendingRemovals(root / "pending-removal")
@@ -1431,16 +1450,45 @@ class WorkspaceManager:
                 if checks is None:
                     self._add(root, "--all")
                 else:
-                    self._run_sandboxed_git_step(
-                        root, checks, "Staging", ["git", *_platform_config_args(), "add", "--all"], [root], workspace_kind,
-                        new_objects,
-                    )
+                    self._stage_commit(root, checks, workspace_kind, new_objects)
                 if checks is not None:
                     self._run_commit_hooks(root, message_file, checks, workspace_kind, new_objects)
                 record = self._record_commit(root, message_file.read_text(encoding="utf-8"))
                 if on_recorded is not None:
                     on_recorded(record)
             return self.git_state(str(root), str(root), checks, committed=True)
+
+    def _stage_commit(
+        self, root: Path, checks: CheckPolicy, workspace_kind: WorkspaceKind | None, new_objects: Path,
+    ) -> None:
+        # Git can stage ignored files and still exit successfully when it
+        # cannot read the ignore rules. Only publish an index we accepted.
+        index = root / self.git.run(root, "rev-parse", "--git-path", "index").stdout.rstrip("\r\n")
+        lock = index.with_name(index.name + ".lock")
+        staging = new_objects.parent.resolve() / "staging"
+        staging.mkdir()
+        private = staging / "index"
+        try:
+            output = lock.open("xb")
+        except FileExistsError as exc:
+            raise WorkspaceError("The Git index is locked. Wait for the other Git operation to finish.") from exc
+        try:
+            with output:
+                if index.is_file():
+                    shutil.copyfile(index, private)
+                self._run_sandboxed_git_step(
+                    root, checks, "Staging", ["git", *_platform_config_args(), "add", "--all"],
+                    [root, private.parent], workspace_kind, new_objects,
+                    environment={"GIT_INDEX_FILE": str(private)},
+                )
+                if not stat.S_ISREG(private.lstat().st_mode) or not os.path.samestat(lock.lstat(), os.fstat(output.fileno())):
+                    raise WorkspaceError("Git staging files changed, so nothing was committed")
+                with os.fdopen(open_fd(private, os.O_RDONLY | O_NOFOLLOW), "rb") as staged:
+                    shutil.copyfileobj(staged, output)
+            os.replace(lock, index)
+        except BaseException:
+            lock.unlink(missing_ok=True)
+            raise
 
     def check_no_operation_in_progress(self, workspace_path: str) -> None:
         """Refuse to commit over a merge, cherry-pick, revert or rebase Git is in the middle of.
@@ -1602,6 +1650,8 @@ class WorkspaceManager:
             raise WorkspaceError(f"{label} tried to change Git's configuration, so nothing was committed") from failure
         if failure is not None:
             raise failure
+        if (unread := check_sandbox.unread_git_settings(result.stderr)) is not None:
+            raise unread
         if result.returncode != 0:
             output = "\n".join(part.strip() for part in (result.stdout, result.stderr) if part.strip())
             raise WorkspaceError((f"{label} failed" + (f":\n{output}" if output else ""))[:4_000])
@@ -1620,7 +1670,7 @@ class WorkspaceManager:
         from cowork.coding.check_sandbox import CheckPolicy
 
         # No task is at hand here, so this is the narrowest policy that can stage.
-        policy = CheckPolicy.for_task(PermissionMode.workspace, False, sandbox_home=self.root / "check-sandbox")
+        policy = CheckPolicy.for_task(PermissionMode.workspace, False, sandbox_home=self.sandbox_home)
         # A caller's private index is written by the staging step too.
         writable = [root]
         if environment and "GIT_INDEX_FILE" in environment:
@@ -1664,7 +1714,7 @@ class WorkspaceManager:
             permission_mode,
             network_access,
             cache_root=self.root / "check-caches" / managed_key(owner_id),
-            sandbox_home=self.root / "check-sandbox",
+            sandbox_home=self.sandbox_home,
         )
 
     def check_git_identity(self, workspace_path: str) -> None:
@@ -2265,6 +2315,8 @@ class WorkspaceManager:
                 )
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise WorkspaceError(f"Could not check Git status: {exc}") from exc
+            if (unread := check_sandbox.unread_git_settings(result.stderr)) is not None:
+                raise unread
             if result.returncode:
                 raise WorkspaceError((result.stderr or "Could not check Git status").strip()[:4_000])
         return result.stdout.splitlines()
