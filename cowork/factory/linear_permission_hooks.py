@@ -35,11 +35,16 @@ _waiting: Counter[tuple[str, str]] = Counter()
 
 def shows_linear_prompt(*, db: Session, db_uri: str, session_id: str) -> bool:
     """Whether the dialog on the session's screen is a Linear write's, which its Linear card already shows or is about
-    to show, so no other card opens for it."""
-    return _waiting[db_uri, session_id] > 0 or db.exec(select(AskRow.ask_id).where(
+    to show, so no other card opens for it: a hook of the session waits for a Linear card, or a card a hook opened
+    waits for the tab's own prompt, as no tool call took it over yet. A card a tool call holds names its call
+    (``LinearBinding.call_id``), and the call holds no prompt on the screen, so a dialog beside it gets its own card."""
+    if _waiting[db_uri, session_id] > 0:
+        return True
+    cards = db.exec(select(AskRow.linear_binding).where(
         AskRow.session_id == session_id, AskRow.state == "open", AskRow.source == "mcp",
-        col(AskRow.linear_write).is_not(None),
-    ).limit(1)).first() is not None
+        col(AskRow.linear_write).is_not(None), col(AskRow.linear_binding).is_not(None),
+    )).all()
+    return any(LinearBinding.model_validate(binding).call_id is None for binding in cards)
 
 
 def _deny(reason: str) -> HookAnswer:

@@ -1628,9 +1628,16 @@ def test_the_agent_list_route_and_bodies():
     # cowork's src/renderer/cowork/factory/asks/types.ts mirrors it as ASK_TERMINAL_REASONS.
     assert get_args(TerminalReason) == ("still_asks",)
     assert list(contract.AgentViewPoll.model_fields) == ["polled_at", "sessions"]
-    assert list(contract.AgentViewSession.model_fields) == ["session_id", "launch_seq", "pid", "spawned_at", "row"]
+    assert list(contract.AgentViewSession.model_fields) == [
+        "session_id", "launch_seq", "pid", "spawned_at", "row", "screen",
+    ]
     assert contract.AgentViewSession.model_fields["session_id"].metadata[-1].max_length == contract.STOP_SESSION_ID_MAX_CHARS
     assert list(contract.AgentViewRow.model_fields) == ["status", "waiting_for"]
+    assert contract.AGENT_VIEW_SCREEN_TOOL_MAX_CHARS == 200
+    assert get_args(contract.AgentViewScreenDialog) == ("permission", "unreadable")
+    assert list(contract.AgentViewScreen.model_fields) == ["dialog", "tool"]
+    tool = contract.AgentViewScreen.model_fields["tool"]
+    assert tool.metadata[-1].max_length == contract.AGENT_VIEW_SCREEN_TOOL_MAX_CHARS
     assert list(contract.AgentViewAnswer.model_fields) == ["sessions"]
     assert list(contract.AgentViewTurn.model_fields) == ["session_id", "turn_index", "harness_session_id"]
     poll = contract.AgentViewPoll.model_validate_json(
@@ -1639,6 +1646,19 @@ def test_the_agent_list_route_and_bodies():
         '"spawned_at":"2026-12-06T08:00:00.000Z","row":{"status":"waiting","waiting_for":"permission prompt"}}]}'
     )
     assert poll.polled_at.utcoffset() == timedelta(0) and poll.sessions[0].row is None
+    # A body from before the screen read names none.
+    assert [session.screen for session in poll.sessions] == [None, None]
+    screens = contract.AgentViewPoll.model_validate_json(
+        '{"polled_at":"2026-12-06T09:00:00.000Z","sessions":[{"session_id":"s","launch_seq":3,"pid":42,'
+        '"spawned_at":"2026-12-06T08:59:30.000Z","row":null,"screen":{"dialog":"permission",'
+        '"tool":"Claude Docs — Create doc, tab, or comment"}},{"session_id":"t","launch_seq":4,"pid":43,'
+        '"spawned_at":"2026-12-06T08:00:00.000Z","row":null,"screen":{"dialog":"unreadable","tool":null}},'
+        '{"session_id":"u","launch_seq":5,"pid":44,"spawned_at":"2026-12-06T08:00:00.000Z","row":null,"screen":null}]}'
+    )
+    assert [session.screen for session in screens.sessions] == [
+        contract.AgentViewScreen(dialog="permission", tool="Claude Docs — Create doc, tab, or comment"),
+        contract.AgentViewScreen(dialog="unreadable"), None,
+    ]
     assert poll.sessions[0].spawned_at == poll.polled_at - timedelta(seconds=30)
     for spawned_at in ('', ',"spawned_at":"2026-12-06T08:59:30"'):
         with pytest.raises(ValidationError):

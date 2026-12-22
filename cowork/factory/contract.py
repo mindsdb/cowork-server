@@ -1245,6 +1245,28 @@ class AgentViewRow(BaseModel):
     waiting_for: str | None = Field(default=None, max_length=AGENT_VIEW_WAITING_FOR_MAX_CHARS)
 
 
+#: The longest ``tool`` one screen read carries. Mirrored in cowork's src/shared/factory-contract.ts.
+AGENT_VIEW_SCREEN_TOOL_MAX_CHARS = 200
+
+#: The dialog that blocks the agent on its tab's screen: Claude Code's tool permission dialog (``permission``), or a
+#: dialog that is neither that nor one Factory handles or leaves alone on purpose (``unreadable``). Mirrored in cowork's
+#: src/shared/factory-contract.ts (``AGENT_VIEW_SCREEN_DIALOGS``).
+AgentViewScreenDialog = Literal["permission", "unreadable"]
+
+
+class AgentViewScreen(BaseModel):
+    """What desktop main read off a Claude Code tab's screen mirror at the poll. Mirrored in cowork's
+    src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    dialog: AgentViewScreenDialog
+    #: The label Claude Code draws for the tool a permission dialog asks about, such as ``Bash``, or a connector's name
+    #: and its tool's title for an MCP tool, cut to the bound; None when the screen didn't show one desktop main could
+    #: read.
+    tool: str | None = Field(default=None, max_length=AGENT_VIEW_SCREEN_TOOL_MAX_CHARS)
+
+
 class AgentViewSession(BaseModel):
     """One running Claude Code process desktop main launched, and its row.
     Mirrored in cowork's src/shared/factory-contract.ts."""
@@ -1261,6 +1283,9 @@ class AgentViewSession(BaseModel):
     #: None when the agent list had no row with this pid, as while Claude
     #: Code shows its folder-trust prompt.
     row: AgentViewRow | None
+    #: The dialog that blocks the agent on its tab's screen; None when none shows, or when desktop main could not read
+    #: the screen.
+    screen: AgentViewScreen | None = None
 
 
 class AgentViewPoll(BaseModel):

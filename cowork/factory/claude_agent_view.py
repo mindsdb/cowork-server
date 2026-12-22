@@ -24,9 +24,24 @@ launch when that comes later.
   pressed Esc, which sends no Stop hook. A turn of the launch that a later
   turn followed with no end of its own, as after an Esc and a quick prompt,
   ends on the next listed poll.
-- A waiting row opens a Terminal-only ask when no ask is open, and a row that
-  moves on, or waits for something else, closes the ask as answered in the
-  Terminal.
+- A waiting row opens a Terminal-only ask when no open ask can be the dialog on
+  screen, and a row that moves on, or waits for something else, closes the ask
+  as answered in the Terminal. Only Claude Code's own dialogs show on screen: an
+  ask a hook opened whose answer Claude Code can't have taken yet and whose tool
+  hasn't reported, the list's own card, or a sent allow whose prompt may still
+  show (``_on_screen``).
+  A submitted sign-off, a Cowork tool call's card, or an answer Claude Code
+  already took shows nothing there.
+- A dialog that blocks the agent on the tab's screen, as desktop main reads it
+  (``AgentViewScreen``), opens the same Terminal-only ask when it shows on two
+  polls in a row and no open ask can be it, whatever the row says, so a hook's
+  own ask comes first. A permission dialog's ask names its tool, and so does a
+  card Claude Code's reminder opened for it. A screen desktop main could not
+  read reads as no dialog too, so the screen counts as changed only once a new
+  reading shows on two polls in a row (``_Step.held_screen``). The list's card,
+  and a card only a reminder opened, stays while the screen holds a dialog, and
+  closes as answered in the Terminal once the screen holds that dialog no
+  longer, unless a waiting row says the agent still waits.
 - A permission prompt that still shows 5 seconds after the window's allow of
   the oldest open wait, the one on screen, with no hook since but Claude
   Code's reminder of that prompt, sends that ask back to the Terminal, once.
@@ -63,7 +78,9 @@ from cowork.factory.ask_broker import (
 from cowork.factory.ask_records import Ask, AskKind, HookMatch, opened_ahead
 from cowork.factory.claude_hook_watch import open_window, policy_at
 from cowork.factory.claude_trust import named_wait_folders, wait_folders
-from cowork.factory.contract import AgentViewAnswer, AgentViewPoll, AgentViewSession, AgentViewStatus, AgentViewTurn
+from cowork.factory.contract import (
+    AgentViewAnswer, AgentViewPoll, AgentViewScreen, AgentViewSession, AgentViewStatus, AgentViewTurn,
+)
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
     AdapterDegraded, AdapterDegradedData, SessionTrustPending, SessionTrustPendingData, TurnEnded, TurnEndedData,
@@ -89,6 +106,8 @@ HOOK_TIMEOUT = timedelta(seconds=10)
 ESC_QUIET = timedelta(seconds=2)
 #: How long after the window's allow a permission prompt may still show.
 ALLOW_SETTLE = timedelta(seconds=5)
+#: How long after the window sends an answer Claude Code may not have applied it yet, so its dialog may still show.
+ANSWER_GRACE = timedelta(seconds=1)
 #: How long the tracker keeps a session that no poll reported, counted back from the newest poll.
 SEEN_TTL = timedelta(minutes=10)
 #: The ``waiting_for`` of Claude Code's own permission dialog.
@@ -111,6 +130,10 @@ class _Seen:
     listed: bool
     #: The open asks a waiting poll showed since each opened.
     waited_asks: frozenset[str]
+    #: The dialog the newest poll read off the tab's screen; None when it read none.
+    screen: AgentViewScreen | None = None
+    #: The reading the screen showed on two polls in a row, kept until another one does (``_Step.held_screen``).
+    held_screen: AgentViewScreen | None = None
 
 
 class AgentViewTracker:
@@ -258,6 +281,29 @@ def _reported(wait: AskRow) -> bool:
     return wait.hook_match is not None and HookMatch.model_validate(wait.hook_match).reported_tool_id is not None
 
 
+def hook_ask_shows(wait: AskRow, *, at: datetime) -> bool:
+    """Whether an open ask a hook opened can still be its dialog on the agent's screen at ``at``.
+
+    Its tool hasn't reported (``_reported``), and its answer wasn't sent, or was sent within ``ANSWER_GRACE``, before
+    Claude Code can have applied it. A sent allow can still show while another hook holds its prompt: for
+    ``ALLOW_SETTLE`` after the send, and then only once ``_still_asks`` sent it back to the Terminal."""
+    mark = HookMatch.model_validate(wait.hook_match)
+    if mark.reported_tool_id is not None:
+        return False
+    if wait.sent_at is None or mark.terminal_reason == "still_asks" or at - wait.sent_at < ANSWER_GRACE:
+        return True
+    return wait.decision in ALLOWS and at - wait.sent_at < ALLOW_SETTLE
+
+
+def _tab_card(wait: AskRow) -> bool:
+    """Whether the open wait is a Terminal card that no hook holds and no tool report settles: the list's own, or one
+    only Claude Code's reminder of a dialog opened (origin ``permission_prompt``), which a PermissionRequest that takes
+    it over gives its own origin. The screen settles it."""
+    if wait.source == "agent_view":
+        return True
+    return wait.source == "hook" and HookMatch.model_validate(wait.hook_match).origin == "permission_prompt"
+
+
 @dataclass
 class _Step:
     """One matched session in one poll."""
@@ -279,6 +325,15 @@ class _Step:
     @property
     def session_id(self) -> str:
         return self.observed.session_id
+
+    @property
+    def held_screen(self) -> AgentViewScreen | None:
+        """The reading the screen showed on this poll and the one before, or else the one it held before. A screen
+        desktop main could not read reads as no dialog, so one failed read changes nothing."""
+        previous = self.previous
+        if previous is None:
+            return None
+        return self.observed.screen if previous.screen == self.observed.screen else previous.held_screen
 
     @property
     def overdue(self) -> bool:
@@ -447,6 +502,9 @@ class _Step:
         for row in waits:
             if row.harness != "claude_code" or row.source not in ("hook", "agent_view"):
                 continue
+            if _tab_card(row) and self.held_screen is not None:
+                # The screen still holds a dialog, which the card stands for whatever the row says.
+                continue
             if row.sent_at is not None:
                 if (not idle and row.hook_match is not None
                         and HookMatch.model_validate(row.hook_match).terminal_reason == "still_asks"):
@@ -463,10 +521,61 @@ class _Step:
                 self.changes.released.append(row.ask_id)
                 self.changes.stored = True
 
-    def _open_wait(self, *, waiting_for: str | None) -> str | None:
-        """Open a Terminal-only ask for a wait no hook reported. Returns its id when it is open."""
-        kind: AskKind = "permission" if waiting_for == PERMISSION_PROMPT else "question"
-        summary = "Permission" if kind == "permission" else one_line_summary(text=waiting_for) or "Question"
+    def _on_screen(self, *, wait: AskRow) -> bool:
+        """Whether an open wait can be the dialog on the agent's screen now, so no other card opens for it.
+
+        Only Claude Code's own dialogs show there: the list's own card, or an ask a hook opened that can still show
+        (``hook_ask_shows``), since Claude Code takes a hook's answer at once. A submitted sign-off, a Cowork tool
+        call's card and a Linear card (``shows_linear_prompt``) hold no dialog on this screen."""
+        if wait.source == "agent_view":
+            return True
+        return wait.source == "hook" and hook_ask_shows(wait, at=self.polled_at)
+
+    def _screen_moved(self, *, waits: list[AskRow], waiting: bool) -> list[AskRow]:
+        """Close each Terminal card no hook holds (``_tab_card``) as answered in the Terminal once the screen that held
+        a dialog holds another one, or none while no waiting row says the agent still waits (``held_screen``). Returns
+        the waits still open.
+
+        A screen desktop main could not read shows none too, so one such read leaves the card open, and only a
+        reading on two polls in a row closes it."""
+        previous = self.previous
+        before = previous.held_screen if previous is not None else None
+        held = self.held_screen
+        if before is None or before == held or (waiting and held is None):
+            return waits
+        for row in waits:
+            if _tab_card(row):
+                finish_in_transaction(
+                    session=self.db, row=row, state="answered_in_tab", source="agent_view", at=self.polled_at,
+                )
+                self.changes.released.append(row.ask_id)
+                self.changes.stored = True
+        return [wait for wait in waits if wait.state == "open"]
+
+    def _name_screens_tool(self, *, waits: list[AskRow]) -> None:
+        """Name the tool of the permission dialog the screen showed on this poll and the one before on each Terminal
+        card that stands for it with no tool named (``_tab_card``), as one Claude Code's reminder opened, or one a
+        waiting row opened before the screen showed the dialog."""
+        screen = self.observed.screen
+        previous = self.previous
+        if (screen is None or screen.dialog != "permission" or not screen.tool or previous is None
+                or previous.screen != screen):
+            return
+        for card in waits:
+            if _tab_card(card) and card.summary == "Permission":
+                card.summary = one_line_summary(text=f"Permission: {screen.tool}") or card.summary
+                self.changes.state_changed = True
+
+    def _open_wait(self, *, waiting_for: str | None, screen: AgentViewScreen | None) -> str | None:
+        """Open a Terminal-only ask for a wait no hook reported, named after the tool a permission dialog on screen
+        shows. Returns its id when it is open."""
+        shown = screen.tool if screen is not None and screen.dialog == "permission" else None
+        permission = waiting_for == PERMISSION_PROMPT or (screen is not None and screen.dialog == "permission")
+        kind: AskKind = "permission" if permission else "question"
+        if kind == "permission":
+            summary = (one_line_summary(text=f"Permission: {shown}") if shown else None) or "Permission"
+        else:
+            summary = one_line_summary(text=waiting_for) or "Question"
         ask = Ask(
             ask_id=str(uuid4()), kind=kind, summary=summary, session_id=self.session_id,
             work_item_id=self.launch.work_item_id, harness="claude_code", opened_at=self.polled_at,
@@ -479,15 +588,37 @@ class _Step:
         self.changes.stored |= opened
         return admitted.ask_id if admitted is not None and admitted.state == "open" else None
 
+    def _open_unshown(self, *, waits: list[AskRow], waits_now: bool, waiting_for: str | None) -> str | None:
+        """Open the list's card for a wait the row shows (``waits_now``), or for a dialog the screen showed on this poll
+        and the one before, when no open ask can be the dialog on screen. Returns the card's id when it opened.
+
+        A process that sent no hook and that the list never showed shows its folder-trust prompt or Claude Code's
+        first-run setup, which ``session.trust_pending`` speaks for, so its screen opens nothing. Nor does the screen
+        while a Linear write's prompt shows, which its own card stands for."""
+        screen = self.observed.screen
+        previous = self.previous
+        screen_waits = (screen is not None and previous is not None and previous.screen == screen
+                        and (self.hook is not None or previous.listed))
+        if not (waits_now or screen_waits) or any(self._on_screen(wait=wait) for wait in waits):
+            return None
+        if shows_linear_prompt(db=self.db, db_uri=self.db_uri, session_id=self.session_id):
+            return None
+        return self._open_wait(waiting_for=waiting_for, screen=screen)
+
     def run(self) -> _Seen:
         row = self.observed.row
         previous = self.previous
         waited = previous.waited_asks if previous is not None else frozenset()
+        screen = self.observed.screen
         if row is None:
             self._trust_pending()
+            waits = self._screen_moved(waits=_open_waits(db=self.db, session_id=self.session_id), waiting=False)
+            self._name_screens_tool(waits=waits)
+            self._open_unshown(waits=waits, waits_now=False, waiting_for=None)
             return _Seen(
                 launch_seq=self.launch.seq, polled_at=self.polled_at, status=None, waiting_for=None, waiting_polls=0,
-                listed=previous is not None and previous.listed, waited_asks=waited,
+                listed=previous is not None and previous.listed, waited_asks=waited, screen=screen,
+                held_screen=self.held_screen,
             )
         last_hook = self.hook.last_accepted_at if self.hook is not None else None
         hookless = last_hook is None
@@ -531,6 +662,8 @@ class _Step:
             waits = [wait for wait in waits if wait.state == "open"]
         if row.status == "waiting" and row.waiting_for == PERMISSION_PROMPT:
             self._still_asks(waits=waits)
+        waits = self._screen_moved(waits=waits, waiting=row.status == "waiting")
+        self._name_screens_tool(waits=waits)
         if not hookless:
             self._skipped_turns()
         if hooks_missing or unheard:
@@ -543,11 +676,10 @@ class _Step:
             waiting_polls = 1 if switched or previous is None else previous.waiting_polls + 1
         # A hook reports its own ask, so a hooked session waits one more poll for it.
         follows_waits = hooks_missing if hookless else waiting_polls >= 2
-        opened = None
-        if row.status == "waiting" and not waits and follows_waits and not shows_linear_prompt(
-            db=self.db, db_uri=self.db_uri, session_id=self.session_id,
-        ):
-            opened = self._open_wait(waiting_for=row.waiting_for)
+        opened = self._open_unshown(
+            waits=waits, waits_now=row.status == "waiting" and follows_waits,
+            waiting_for=row.waiting_for if row.status == "waiting" else None,
+        )
         waited = waited & {wait.ask_id for wait in waits}
         if row.status == "waiting":
             waited |= {wait.ask_id for wait in waits if wait.opened_at <= self.polled_at}
@@ -555,7 +687,8 @@ class _Step:
                 waited |= {opened}
         return _Seen(
             launch_seq=self.launch.seq, polled_at=self.polled_at, status=row.status, waiting_for=waiting_for,
-            waiting_polls=waiting_polls, listed=True, waited_asks=frozenset(waited),
+            waiting_polls=waiting_polls, listed=True, waited_asks=frozenset(waited), screen=screen,
+            held_screen=self.held_screen,
         )
 
 
@@ -609,8 +742,8 @@ def observe_agent_view(*, db_uri: str, poll: AgentViewPoll, now: datetime) -> Ag
 
 def open_agent_list_ask_in_transaction(*, db: Session, session_id: str) -> AskRow | None:
     """The session's open card that the agent list opened for a wait no hook reported, which a hook's later report
-    of that wait takes over (``claude_permission_asks._agent_list_card``). The list opens one only while the session
-    has no open wait."""
+    of that wait takes over (``claude_permission_asks._agent_list_card``). The list opens one only while no open ask
+    can be the dialog on screen (``_Step._on_screen``)."""
     return db.exec(select(AskRow).where(
         AskRow.session_id == session_id, AskRow.source == "agent_view", AskRow.state == "open",
     ).order_by(AskRow.opened_seq).limit(1)).first()

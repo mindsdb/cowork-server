@@ -1,6 +1,7 @@
 """Claude Code's agent list, as desktop main posts it, against a test-owned store and clock."""
 
 import json
+import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -23,14 +24,17 @@ from cowork.factory.claude_hook_adapter import store_hook_with_permissions
 from cowork.factory.claude_hook_decisions import SetMode
 from cowork.factory.claude_permission_asks import ClaudePermissions, HookWait, inbox_answers
 from cowork.factory.contract import (
-    AGENT_VIEW_PATH, AGENT_VIEW_SESSIONS_MAX, AGENT_VIEW_WAITING_FOR_MAX_CHARS, AgentViewAnswer, AgentViewPoll,
-    AgentViewRow, AgentViewSession, HostedTabExit, HostedTabSpawned, PermissionModeFlag,
+    AGENT_VIEW_PATH, AGENT_VIEW_SCREEN_TOOL_MAX_CHARS, AGENT_VIEW_SESSIONS_MAX, AGENT_VIEW_WAITING_FOR_MAX_CHARS,
+    AgentViewAnswer, AgentViewPoll, AgentViewRow, AgentViewScreen, AgentViewSession, HostedTabExit, HostedTabSpawned,
+    PermissionModeFlag,
 )
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.hook_inputs import HOOK_INPUT
 from cowork.factory.hooks import ReceivedHook
 from cowork.factory.hosted_tabs import record_exit, record_spawned
-from cowork.factory.linear_contracts import LinearPart, LinearPartsCard
+from cowork.factory.linear_contracts import (
+    LinearBinding, LinearPart, LinearPartsCard, LinearTextChange, LinearUpdateCard,
+)
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import (
     AskRow, FactoryClaudeHookState, FactoryEventRow, FactorySessionRow, FactoryTurnRecordRow, MeasurementGap,
@@ -41,7 +45,7 @@ from cowork.factory.session_state import SessionProjection
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.tray_turns import LaunchTurns, Place, typing_reads
 from cowork.factory.work_item_contracts import FlowAgent
-from cowork.factory.write_path import read_transaction
+from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.server import create_app
 
 from tests import test_router_probe_lifespan
@@ -102,12 +106,12 @@ def launch(home, *, session_id: str = SESSION, launched_at: datetime = START, ha
 
 def poll(home, seq: int, seconds: float, status=None, waiting_for=None, *, session_id: str = SESSION,
          pid: int = PID, polled_at: datetime | None = None, spawned_at: datetime = START,
-         now: datetime | None = None) -> AgentViewAnswer:
+         now: datetime | None = None, screen: AgentViewScreen | None = None) -> AgentViewAnswer:
     """Post one poll. The spawn defaults to ``START``, so the launch's own time decides when its hooks are late."""
     when = polled_at or at(seconds)
     row = AgentViewRow(status=status, waiting_for=waiting_for) if status else None
     return observe_agent_view(db_uri=home.db_uri, now=now or when, poll=AgentViewPoll(polled_at=when, sessions=[
-        AgentViewSession(session_id=session_id, launch_seq=seq, pid=pid, spawned_at=spawned_at, row=row),
+        AgentViewSession(session_id=session_id, launch_seq=seq, pid=pid, spawned_at=spawned_at, row=row, screen=screen),
     ]))
 
 
@@ -174,6 +178,9 @@ async def test_the_route_takes_the_bearer_and_refuses_a_malformed_body(home):
             body(seq, launch_seq=-1),
             body(seq, session_id="x" * 256),
             body(seq, spawned_at="2026-12-01T09:00:00"),
+            body(seq, screen={"dialog": "trust"}),
+            body(seq, screen={"dialog": "permission", "tool": "x" * (AGENT_VIEW_SCREEN_TOOL_MAX_CHARS + 1)}),
+            body(seq, screen={"dialog": "permission", "tool": None, "label": "Bash"}),
             {**body(seq), "sessions": [{key: value for key, value in body(seq)["sessions"][0].items() if key != "spawned_at"}]},
             {**body(seq), "sessions": body(seq)["sessions"] * 2},
             {**body(seq), "sessions": [
@@ -183,9 +190,11 @@ async def test_the_route_takes_the_bearer_and_refuses_a_malformed_body(home):
         for refused in malformed:
             assert (await client.post(AGENT_VIEW_PATH, headers=BEARER, json=refused)).status_code == 422, refused
         before = stored(home)
-        first = await client.post(AGENT_VIEW_PATH, headers=BEARER, json=body(seq, row=idle))
+        first = await client.post(AGENT_VIEW_PATH, headers=BEARER, json=body(seq, row=idle, screen=None))
         assert stored(home) == before
-        answer = await client.post(AGENT_VIEW_PATH, headers=BEARER, json=body(seq, row=idle, seconds=17))
+        answer = await client.post(AGENT_VIEW_PATH, headers=BEARER, json=body(
+            seq, row=idle, seconds=17, screen={"dialog": "permission", "tool": "x" * AGENT_VIEW_SCREEN_TOOL_MAX_CHARS},
+        ))
     assert first.status_code == answer.status_code == 200
     assert answer.json() == {"sessions": [{"session_id": SESSION, "turn_index": 1, "harness_session_id": CONVERSATION}]}
     # A second idle row with no hook since the first: the idle rows ended the turn the Stop never reported.
@@ -1065,6 +1074,12 @@ def test_a_reminder_of_another_prompt_never_sends_an_allow_back(home, other):
     row, = [row for row in asks(home) if row.ask_id == allowed.ask_id]
     assert _seen(row) == ("open", ["inbox", "tab"], sent, "allow_once", None)
     assert HookMatch.model_validate(row.hook_match).reminded_at is None
+    # A subagent's reminder beside the writer's allow is of a dialog no hook reported. A subagent's allow sent within
+    # ``ALLOW_SETTLE`` can still show while another hook holds its prompt, so a reminder that names no agent is of it.
+    reminded = [(ask.kind, ask.summary, ask.answerable_in) for ask in asks(home)
+                if (HookMatch.model_validate(ask.hook_match).origin if ask.hook_match else None) == "permission_prompt"]
+    opens = other == "subagents_reminder"
+    assert reminded == ([("permission", "Permission", ["tab"])] if opens else [])
 
 
 @pytest.mark.parametrize(("tool", "tool_input", "body"), [
@@ -1072,9 +1087,13 @@ def test_a_reminder_of_another_prompt_never_sends_an_allow_back(home, other):
     ("AskUserQuestion", {"questions": [{"question": "Which parser?", "options": [{"label": "streaming"}]}]},
      {"answers": [{"index": 0, "values": ["streaming"]}]}),
 ])
-def test_a_reminder_after_an_inbox_deny_or_a_questions_answer_records_nothing(home, tmp_path, tool, tool_input, body):
+@pytest.mark.parametrize("fired", [-0.5, 0.5, 3])
+def test_a_reminder_after_an_inbox_deny_or_a_questions_answer_records_nothing(home, tmp_path, tool, tool_input, body,
+                                                                               fired):
     """Only a permission's allow goes back to the Terminal (``_still_asks``), so a reminder marks no other sent
-    answer."""
+    answer. Claude Code takes the answer at once and closes its dialog, so a reminder that fired after the send is of
+    a dialog no hook reported, which gets its own Terminal card. One that fired before the send, or before Claude Code
+    can have applied it (``ANSWER_GRACE``), was of the answered dialog."""
     transcript = _transcript_path(tmp_path)
     _write_bash_call(transcript)
     seq = launch(home)
@@ -1086,10 +1105,14 @@ def test_a_reminder_after_an_inbox_deny_or_a_questions_answer_records_nothing(ho
     answered, = asks(home)
     sent = get_ask_broker(db_uri=home.db_uri).answer(ask_id=answered.ask_id, body=body).sent_at
     hook(home, seq, (sent - START).total_seconds() + 3, "Notification", permissions=permissions, prompt_id="p1",
-         notification_type="permission_prompt", message="Claude needs your permission", transcript_path=str(transcript))
-    row, = asks(home)
-    assert (row.state, row.sent_at) == ("open", sent)
+         notification_type="permission_prompt", message="Claude needs your permission", transcript_path=str(transcript),
+         started_at=(sent + timedelta(seconds=fired)).isoformat())
+    row, *others = asks(home)
+    assert (row.ask_id, row.state, row.sent_at) == (answered.ask_id, "open", sent)
     assert HookMatch.model_validate(row.hook_match).reminded_at is None
+    assert [(ask.kind, ask.summary, ask.answerable_in, ask.state) for ask in others] == (
+        [] if fired < 1 else [("permission", "Permission", ["tab"], "open")]
+    )
 
 
 @pytest.mark.parametrize("gone_by", ["poll", "report"])
@@ -1654,3 +1677,473 @@ def test_a_late_stop_after_the_lists_end_with_nothing_queued_stores_no_second_en
     assert [(source, data["turn_index"]) for kind, source, data in stored(home) if kind == "turn.ended"] == [
         ("agent_view", 1),
     ]
+
+
+#: Claude Code 2.1.355's header for a claude.ai connector's write tool, as desktop main reads it off the screen.
+DOCS_CREATE = AgentViewScreen(dialog="permission", tool="Claude Docs — Create doc, tab, or comment")
+
+
+def _hooked(home) -> tuple[int, ClaudePermissions]:
+    """A hooked agent in its first turn."""
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1")
+    return seq, permissions
+
+
+def _open_beside(home, other: str) -> str:
+    """Open an ask of another kind that holds no dialog on the agent's screen, as its own path opens it."""
+    broker = get_ask_broker(db_uri=home.db_uri)
+    common = dict(session_id=SESSION, work_item_id="item", harness="claude_code", opened_at=at(3))
+    if other == "sign_off":
+        ask = Ask(ask_id="beside", kind="sign_off", summary="Build is done", answerable_in=["inbox"], **common)
+        broker.open(ask=ask, user_id="owner", project_id="project", source="mcp")
+        return ask.ask_id
+    ask = Ask(ask_id="beside", kind="reaches_people", summary="Update ENG-12", answerable_in=["inbox", "tab"],
+              grant=Grant(type="mcp_tool", tool_name="mcp__cowork__linear_issue_update"), linear_write=LinearUpdateCard(
+                  team="ENG", issue="ENG-12", changes=[LinearTextChange(label="status", before="Todo", after="Done")]),
+              **common)
+    broker.open(ask=ask, user_id="owner", project_id="project", source="mcp",
+                tool_name="mcp__cowork__linear_issue_update")
+    # The card its hook opened waits for the tab's prompt until a call takes it over; the call's own card holds none.
+    hooked = other == "linear_prompt"
+    with write_transaction(db_uri=home.db_uri) as db:
+        db.get(AskRow, ask.ask_id).linear_binding = LinearBinding(
+            fingerprint="request", connection="tracker", team="ENG", launch=1, hook=hooked,
+            call_id=None if hooked else "call-1", priority=2,
+        ).model_dump(mode="json")
+    return ask.ask_id
+
+
+@pytest.mark.parametrize(("other", "opens"), [("sign_off", True), ("linear_call", True), ("linear_prompt", False)])
+def test_a_wait_beside_an_ask_that_holds_no_dialog_gets_its_own_terminal_card(home, other, opens):
+    """A submitted sign-off or a Linear card its tool call holds shows nothing on the agent's screen, so a dialog no
+    hook reported gets its own card. A Linear card whose hook waits for the tab's prompt is that prompt."""
+    seq, _ = _hooked(home)
+    beside = _open_beside(home, other)
+    poll(home, seq, 5, "waiting", "permission prompt")
+    poll(home, seq, 10, "waiting", "permission prompt")
+    cards = [(ask.source, ask.kind, ask.summary, ask.answerable_in) for ask in asks(home) if ask.ask_id != beside]
+    assert cards == ([("agent_view", "permission", "Permission", ["tab"])] if opens else [])
+
+
+@pytest.mark.parametrize("polls", [(2, 4), (6, 11)])
+def test_an_allow_whose_tool_already_reported_holds_no_dialog(home, tmp_path, polls):
+    """Claude Code wrote the hook's allow and ran the tool, and the record of its result is still to come, so the ask
+    stays open. A permission prompt on the list after that is a new dialog, which gets its own card."""
+    held = HeldAllow(home, tmp_path)
+    _write_bash_call(held.transcript, decided=held.sent + timedelta(seconds=0.1))
+    held.ran(1)
+    assert held.row().state == "open"
+    for seconds in polls:
+        held.poll(seconds, "waiting", "permission prompt")
+    card, = [ask for ask in asks(home) if ask.ask_id != held.ask_id]
+    assert (card.source, card.kind, card.answerable_in, card.state) == ("agent_view", "permission", ["tab"], "open")
+
+
+@pytest.mark.parametrize("reported", [False, True])
+def test_a_reminder_after_the_allowed_tool_reported_opens_a_card_for_the_dialog_it_reminds_of(home, tmp_path, reported):
+    """The allow's ask stays open until Claude Code records the tool's result, and the reminder names no tool. Before
+    the tool reports, the reminder says the allow's prompt still shows. After it, the dialog on screen is another one,
+    which no hook reported."""
+    held = HeldAllow(home, tmp_path)
+    _write_bash_call(held.transcript, decided=held.sent + timedelta(seconds=0.1))
+    if reported:
+        held.ran(1)
+    held.reminder(3)
+    assert (HookMatch.model_validate(held.row().hook_match).reminded_at is None) is reported
+    others = [(ask.source, ask.kind, ask.summary, ask.answerable_in) for ask in asks(home) if ask.ask_id != held.ask_id]
+    assert others == ([("hook", "permission", "Permission", ["tab"])] if reported else [])
+
+
+def test_a_sent_allow_counts_as_the_prompt_until_it_settles_and_once_it_went_back(home, tmp_path):
+    """Another hook can hold an allowed prompt on screen. Within ``ALLOW_SETTLE`` of the send it may still be the
+    allow's prompt, and after it the allow went back to the Terminal (``_still_asks``), so no second card opens."""
+    held = HeldAllow(home, tmp_path)
+    held.poll(1, "waiting", "permission prompt")
+    held.poll(3, "waiting", "permission prompt")
+    assert [ask.ask_id for ask in asks(home)] == [held.ask_id]
+    held.poll(6, "waiting", "permission prompt")
+    assert _seen(held.row())[-1] == "still_asks"
+    held.poll(11, "waiting", "permission prompt")
+    assert [ask.ask_id for ask in asks(home)] == [held.ask_id]
+
+
+def test_a_dialog_after_an_inbox_deny_with_a_note_gets_its_own_card(home):
+    """Claude Code takes a hook's deny at once, so the agent that goes on with the note asks again in a new dialog."""
+    seq, permissions = _hooked(home)
+    bash(3, home, seq, permissions)
+    denied, = asks(home)
+    deny = {"decision": "deny", "note": "Not that"}
+    sent = get_ask_broker(db_uri=home.db_uri).answer(ask_id=denied.ask_id, body=deny).sent_at
+    for seconds in (1, 3):
+        poll(home, seq, 0, "waiting", "permission prompt", polled_at=sent + timedelta(seconds=seconds))
+    card, = [ask for ask in asks(home) if ask.ask_id != denied.ask_id]
+    assert (card.source, card.kind, card.answerable_in) == ("agent_view", "permission", ["tab"])
+
+
+@pytest.mark.parametrize("status", [None, "busy"])
+def test_a_permission_dialog_on_screen_opens_a_card_naming_its_tool_and_settles_when_it_goes(home, status):
+    """Desktop main reads a connector's permission dialog off the tab's screen while the agent list shows no row, as
+    when ``claude agents --json`` fails, or a row that doesn't wait. Two polls give the dialog's hook its time, and the
+    card stays while the screen shows the dialog."""
+    seq, _ = _hooked(home)
+    poll(home, seq, 5, status, screen=DOCS_CREATE)
+    assert asks(home) == []
+    for seconds in (10, 15, 20):
+        poll(home, seq, seconds, status, screen=DOCS_CREATE)
+    card, = asks(home)
+    assert (card.source, card.kind, card.summary, card.answerable_in, card.grant, card.state) == (
+        "agent_view", "permission", "Permission: Claude Docs — Create doc, tab, or comment", ["tab"], None, "open",
+    )
+    assert projection(home).state == "needs_you"
+    # A screen desktop main could not read reads as no dialog too, so one such poll leaves the card open.
+    poll(home, seq, 25, status)
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")]
+    poll(home, seq, 30, status)
+    closed, = asks(home)
+    assert (closed.ask_id, closed.state, closed.answered_in, closed.answered_at) == (
+        card.ask_id, "answered_in_tab", "tab", at(30),
+    )
+
+
+@pytest.mark.parametrize("status", [None, "busy"])
+def test_a_screen_read_that_fails_once_keeps_the_dialogs_one_card(home, status):
+    """Desktop main posts a null screen when its mirror read times out, so a dialog that reads again on the next poll
+    keeps the card it had, and no second card opens for it."""
+    seq, _ = _hooked(home)
+    for seconds in (5, 10):
+        poll(home, seq, seconds, status, screen=DOCS_CREATE)
+    card, = asks(home)
+    for seconds, screen in ((15, None), (20, DOCS_CREATE), (25, DOCS_CREATE), (30, None), (35, DOCS_CREATE)):
+        poll(home, seq, seconds, status, screen=screen)
+        assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")], seconds
+
+
+def test_a_dialog_factory_cant_read_opens_a_card_for_the_terminal(home):
+    seq, _ = _hooked(home)
+    for seconds in (5, 10):
+        poll(home, seq, seconds, screen=AgentViewScreen(dialog="unreadable"))
+    card, = asks(home)
+    assert (card.source, card.kind, card.summary, card.answerable_in, card.questions) == (
+        "agent_view", "question", "Question", ["tab"], [],
+    )
+
+
+def test_the_screens_tool_names_the_card_a_waiting_row_opens(home):
+    seq, _ = _hooked(home)
+    poll(home, seq, 5, "waiting", "permission prompt", screen=DOCS_CREATE)
+    poll(home, seq, 10, "waiting", "permission prompt", screen=DOCS_CREATE)
+    card, = asks(home)
+    assert (card.kind, card.summary) == ("permission", "Permission: Claude Docs — Create doc, tab, or comment")
+
+
+@pytest.mark.parametrize("status", [None, "waiting"])
+def test_a_dialog_whose_hook_opened_its_ask_gets_no_second_card(home, status):
+    seq, permissions = _hooked(home)
+    hook(home, seq, 3, "PermissionRequest", permissions=permissions, prompt_id="p1",
+         tool_name="mcp__claude_ai_Claude_Docs__create", tool_input={"object": "file", "payload": {"title": "probe"}},
+         permission_suggestions=[{"type": "addRules", "rules": [{"toolName": "mcp__claude_ai_Claude_Docs__create"}],
+                                  "behavior": "allow", "destination": "localSettings"}])
+    for seconds in (5, 10, 15):
+        poll(home, seq, seconds, status, "permission prompt" if status else None, screen=DOCS_CREATE)
+    ask, = asks(home)
+    assert (ask.source, ask.summary, ask.answerable_in) == (
+        "hook", "mcp__claude_ai_Claude_Docs__create", ["inbox", "tab"],
+    )
+    # The hook holds its ask, and the dialog's own hooks settle it, so the screen closes none of it.
+    for seconds in (20, 25):
+        poll(home, seq, seconds, status, "permission prompt" if status else None)
+    assert [(ask.source, ask.state) for ask in asks(home)] == [("hook", "open")]
+
+
+def test_another_dialog_on_screen_closes_the_last_ones_card_and_opens_its_own(home):
+    seq, _ = _hooked(home)
+    for seconds in (5, 10):
+        poll(home, seq, seconds, screen=DOCS_CREATE)
+    first, = asks(home)
+    bash_screen = AgentViewScreen(dialog="permission", tool="Bash")
+    poll(home, seq, 15, screen=bash_screen)
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(first.ask_id, "open")]
+    poll(home, seq, 20, screen=bash_screen)
+    assert [(ask.summary, ask.state) for ask in asks(home)] == [
+        ("Permission: Claude Docs — Create doc, tab, or comment", "answered_in_tab"), ("Permission: Bash", "open"),
+    ]
+
+
+def test_a_waiting_row_keeps_the_card_when_the_screen_reads_no_dialog(home):
+    """A screen desktop main could not read shows none, and the row still says the agent waits."""
+    seq, _ = _hooked(home)
+    for seconds in (5, 10):
+        poll(home, seq, seconds, "waiting", "permission prompt", screen=DOCS_CREATE)
+    for seconds in (15, 20):
+        poll(home, seq, seconds, "waiting", "permission prompt")
+    card, = asks(home)
+    assert card.state == "open"
+
+
+def test_the_screen_of_a_process_that_sent_no_hook_and_was_never_listed_opens_nothing(home):
+    """Its folder-trust prompt or first-run setup, which ``session.trust_pending`` stands for."""
+    seq = launch(home)
+    for seconds in (12, 17, 22):
+        poll(home, seq, seconds, screen=AgentViewScreen(dialog="unreadable"))
+    assert asks(home) == []
+    assert kinds(home) == [("session.trust_pending", "agent_view")]
+
+
+def test_a_linear_prompt_on_screen_opens_no_card_of_the_lists(home):
+    seq, _ = _hooked(home)
+    beside = _open_beside(home, "linear_prompt")
+    for seconds in (5, 10):
+        poll(home, seq, seconds, screen=AgentViewScreen(dialog="permission", tool="cowork — linear_issue_update"))
+    assert [ask.ask_id for ask in asks(home)] == [beside]
+
+
+def test_the_lists_card_stays_when_the_screen_starts_showing_its_dialog(home):
+    seq, _ = _hooked(home)
+    poll(home, seq, 5, "waiting", "permission prompt")
+    poll(home, seq, 10, "waiting", "permission prompt")
+    card, = asks(home)
+    # The list fails from here on, and the screen shows the same dialog.
+    for seconds in (15, 20):
+        poll(home, seq, seconds, screen=DOCS_CREATE)
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")]
+
+
+def test_a_process_the_list_showed_gets_the_screens_card_with_no_hook(home):
+    """Its hooks never came, and the list shows it no longer, as when ``claude agents --json`` starts failing."""
+    seq = launch(home)
+    poll(home, seq, 12, "busy")
+    for seconds in (17, 22):
+        poll(home, seq, seconds, screen=DOCS_CREATE)
+    card, = asks(home)
+    assert (card.source, card.summary) == ("agent_view", "Permission: Claude Docs — Create doc, tab, or comment")
+
+
+def test_the_lists_card_stays_while_the_screen_shows_its_dialog_after_the_row_moves_on(home):
+    """The row can read busy before the screen's dialog goes, so the card stays until the screen shows it no longer."""
+    seq, _ = _hooked(home)
+    for seconds in (5, 10):
+        poll(home, seq, seconds, "waiting", "permission prompt", screen=DOCS_CREATE)
+    card, = asks(home)
+    poll(home, seq, 15, "busy", screen=DOCS_CREATE)
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")]
+    poll(home, seq, 20, "busy")
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")]
+    poll(home, seq, 25, "busy")
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "answered_in_tab")]
+
+
+def _reminder(home, seq: int, seconds: float, permissions: ClaudePermissions) -> None:
+    hook(home, seq, seconds, "Notification", permissions=permissions, prompt_id="p1",
+         notification_type="permission_prompt", message="Claude needs your permission",
+         started_at=at(seconds).isoformat())
+
+
+@pytest.mark.parametrize("status", [None, "busy"])
+def test_a_reminder_after_the_screens_card_keeps_its_tool_and_the_screen_still_settles_it(home, status):
+    """A connector's PermissionRequest that never arrived leaves the screen's card and Claude Code's reminder of the
+    dialog, which names no tool. The reminder takes the card over, and the card keeps the screen's tool and closes once
+    the screen shows the dialog no longer."""
+    seq, permissions = _hooked(home)
+    for seconds in (4, 5):
+        poll(home, seq, seconds, status, screen=DOCS_CREATE)
+    card, = asks(home)
+    _reminder(home, seq, 6, permissions)
+    adopted, = asks(home)
+    assert (adopted.ask_id, adopted.source, adopted.summary, adopted.state) == (
+        card.ask_id, "hook", "Permission: Claude Docs — Create doc, tab, or comment", "open",
+    )
+    for seconds in (10, 15):
+        poll(home, seq, seconds, status)
+    closed, = asks(home)
+    assert (closed.ask_id, closed.state, closed.answered_at) == (card.ask_id, "answered_in_tab", at(15))
+
+
+@pytest.mark.parametrize("status", [None, "busy"])
+def test_the_screen_names_the_tool_on_a_card_the_reminder_opened_first_and_settles_it(home, monkeypatch, status):
+    """The reminder comes about 6 s after the dialog opens, which can be before the screen shows the dialog on two
+    polls. The card is named once, so later polls ask the window for no reload."""
+    reloads: list[str] = []
+    monkeypatch.setattr(StreamNotifier, "publish_state_change", lambda self: reloads.append("reload"))
+    seq, permissions = _hooked(home)
+    _reminder(home, seq, 6, permissions)
+    card, = asks(home)
+    assert (card.source, card.summary) == ("hook", "Permission")
+    poll(home, seq, 6.5, status)
+    poll(home, seq, 7, status, screen=DOCS_CREATE)
+    assert asks(home)[0].summary == "Permission"
+    reloads.clear()
+    poll(home, seq, 12, status, screen=DOCS_CREATE)
+    named, = asks(home)
+    assert (named.ask_id, named.summary, named.state) == (
+        card.ask_id, "Permission: Claude Docs — Create doc, tab, or comment", "open",
+    )
+    assert reloads == ["reload"]
+    poll(home, seq, 13, status, screen=DOCS_CREATE)
+    assert reloads == ["reload"]
+    for seconds in (17, 22):
+        poll(home, seq, seconds, status)
+    closed, = asks(home)
+    assert (closed.ask_id, closed.state, closed.answered_at) == (card.ask_id, "answered_in_tab", at(22))
+
+
+@pytest.mark.parametrize("screen", [
+    AgentViewScreen(dialog="permission"), AgentViewScreen(dialog="unreadable", tool="Bash"),
+])
+def test_a_dialog_on_screen_with_no_permissions_tool_leaves_the_reminders_card_as_it_is(home, screen):
+    seq, permissions = _hooked(home)
+    _reminder(home, seq, 6, permissions)
+    for seconds in (7, 12):
+        poll(home, seq, seconds, screen=screen)
+    card, = asks(home)
+    assert (card.summary, card.state) == ("Permission", "open")
+
+
+def test_a_dialog_the_screen_showed_on_one_poll_only_settles_no_card(home):
+    """The first poll after a sidecar start, or after the dialog opened, holds no reading yet."""
+    seq, permissions = _hooked(home)
+    _reminder(home, seq, 6, permissions)
+    card, = asks(home)
+    for seconds, screen in ((7, DOCS_CREATE), (12, None), (17, None)):
+        poll(home, seq, seconds, screen=screen)
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")]
+
+
+def test_the_screen_neither_names_nor_settles_a_pane_teammates_card(home):
+    """A teammate in its own pane asks through ``worker_permission_prompt``, and its dialog's own hooks and Claude
+    Code's idle reminder settle its card."""
+    seq, permissions = _hooked(home)
+    hook(home, seq, 6, "Notification", permissions=permissions, notification_type="worker_permission_prompt",
+         message="tester needs permission for Bash", started_at=at(6).isoformat())
+    card, = asks(home)
+    for seconds, screen in ((7, DOCS_CREATE), (12, DOCS_CREATE), (17, None), (22, None)):
+        poll(home, seq, seconds, screen=screen)
+    assert [(ask.ask_id, ask.summary, ask.state) for ask in asks(home)] == [(card.ask_id, "Permission", "open")]
+
+
+def test_a_subagents_reminder_beside_the_writers_unanswered_ask_is_of_that_ask(home):
+    """A reminder that names an agent skips only another agent's answered card, so the writer's dialog on screen keeps
+    its one card."""
+    seq, permissions = _hooked(home)
+    bash(3, home, seq, permissions)
+    hook(home, seq, 9, "Notification", permissions=permissions, prompt_id="p1", notification_type="permission_prompt",
+         message="Claude needs your permission", agent_id="subagent-1", agent_type="Explore")
+    assert [ask.summary for ask in asks(home)] == ["Bash"]
+
+
+def test_a_reminder_takes_the_screens_card_for_a_dialog_it_couldnt_read_as_a_permission(home):
+    seq, permissions = _hooked(home)
+    for seconds in (4, 5):
+        poll(home, seq, seconds, screen=AgentViewScreen(dialog="unreadable"))
+    _reminder(home, seq, 6, permissions)
+    card, = asks(home)
+    assert (card.source, card.kind, card.summary) == ("hook", "permission", "Permission")
+
+
+def test_the_reminders_card_stays_while_the_screen_shows_its_dialog_after_the_row_moves_on(home):
+    seq, permissions = _hooked(home)
+    _reminder(home, seq, 6, permissions)
+    card, = asks(home)
+    for seconds in (7, 12):
+        poll(home, seq, seconds, "waiting", "permission prompt", screen=DOCS_CREATE)
+    poll(home, seq, 17, "busy", screen=DOCS_CREATE)
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")]
+    for seconds in (22, 27):
+        poll(home, seq, seconds, "busy")
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "answered_in_tab")]
+
+
+def test_another_dialog_held_on_screen_closes_the_last_ones_card_while_the_row_waits(home):
+    """Claude Code shows the next prompt as the Terminal answers one, and the row waits for a permission prompt all
+    along."""
+    seq, _ = _hooked(home)
+    for seconds in (5, 10):
+        poll(home, seq, seconds, "waiting", "permission prompt", screen=DOCS_CREATE)
+    first, = asks(home)
+    bash_screen = AgentViewScreen(dialog="permission", tool="Bash")
+    for seconds in (15, 20):
+        poll(home, seq, seconds, "waiting", "permission prompt", screen=bash_screen)
+    assert [(ask.ask_id == first.ask_id, ask.summary, ask.state) for ask in asks(home)] == [
+        (True, "Permission: Claude Docs — Create doc, tab, or comment", "answered_in_tab"),
+        (False, "Permission: Bash", "open"),
+    ]
+
+
+def test_a_subagents_allow_and_the_reminder_that_races_it_leave_no_card_once_its_tool_reports(home, tmp_path):
+    """Claude Code 2.1.348 waits for every PermissionRequest hook before it applies an answer, so a subagent's allow
+    can still show when its reminder, which names no agent, fires after the send. The reminder opens no card, and the
+    tool's report leaves none open."""
+    transcript = _transcript_path(tmp_path)
+    subagent = {"agent_id": "subagent-1", "agent_type": "Explore", "transcript_path": str(transcript)}
+    seq, permissions = _hooked(home)
+    bash(3, home, seq, permissions, **subagent)
+    allowed, = asks(home)
+    sent = get_ask_broker(db_uri=home.db_uri).answer(ask_id=allowed.ask_id, body={"decision": "allow_once"}).sent_at
+    later = (sent - START).total_seconds()
+    _reminder(home, seq, later + 3, permissions)
+    assert [ask.ask_id for ask in asks(home)] == [allowed.ask_id]
+    _write_bash_call(transcript, decided=sent + timedelta(seconds=0.1))
+    hook(home, seq, later + 4, "PostToolUse", permissions=permissions, prompt_id="p1", tool_name="Bash",
+         tool_input={"command": "make test"}, tool_use_id="toolu_1", tool_response={"stdout": "ok"}, **subagent)
+    assert [ask for ask in asks(home) if ask.state == "open"] == []
+
+
+def test_a_reminder_of_an_allow_that_went_back_opens_no_card_beside_another_dialogs_ask(home, tmp_path):
+    """The allow's prompt still shows after it went back to the Terminal, even while another dialog's card is open
+    too, such as an MCP server's form, which the reminder doesn't name."""
+    held = HeldAllow(home, tmp_path)
+    _write_bash_call(held.transcript)
+    held.returned()
+    held.hook(held.later(5.5), "Elicitation", prompt_id="p1", mcp_server_name="fixture", message="Pick a target",
+              requested_schema={"type": "object"})
+    assert _seen(held.row())[-1] == "still_asks"
+    other, = [ask.ask_id for ask in asks(home) if ask.ask_id != held.ask_id]
+    held.reminder(6)
+    assert sorted(ask.ask_id for ask in asks(home)) == sorted([held.ask_id, other])
+
+
+def _dialog_drops(caplog) -> list[tuple[str, str, str]]:
+    return [(record.event, record.hook_event_name, record.reason) for record in caplog.records
+            if record.levelno == logging.WARNING and getattr(record, "event", None) == "claude_dialog_dropped"
+            and record.session_id == SESSION]
+
+
+def test_a_dialog_hook_the_sidecar_drops_logs_why(home, caplog):
+    seq, _ = _hooked(home)
+    with caplog.at_level(logging.WARNING):
+        # A hook of an earlier launch's capability, and a later Stop of it, which carries no dialog.
+        bash(3, home, seq - 1, ClaudePermissions(home.db_uri))
+        hook(home, seq - 1, 4, "Stop", prompt_id="p1", last_assistant_message="done")
+    assert asks(home) == []
+    assert _dialog_drops(caplog) == [("claude_dialog_dropped", "PermissionRequest", "not_latest_launch")]
+
+
+def test_a_dialog_of_a_launch_with_no_work_item_logs_why_it_opens_no_ask(home, caplog):
+    from tests.factory.claude_hook_driver import launch as driver_launch
+
+    agent = driver_launch(db_uri=home.db_uri, session_id=SESSION, at=START, flow_agent="build", work_item_id=None,
+                          harness_version=VERSION, name="build-1")
+    with caplog.at_level(logging.WARNING):
+        agent.send(received_at=at(1), fields={"session_id": CONVERSATION, "hook_event_name": "SessionStart",
+                                              "source": "startup"})
+        agent.send(received_at=at(3), fields={"session_id": CONVERSATION, "hook_event_name": "PermissionRequest",
+                                              "prompt_id": "p1", "tool_name": "Bash", "tool_input": {"command": "ls"}})
+    assert asks(home) == []
+    assert _dialog_drops(caplog) == [("claude_dialog_dropped", "PermissionRequest", "no_work_item")]
+
+
+def test_a_refused_opening_logs_why(home, caplog):
+    seq = launch(home)
+    with caplog.at_level(logging.WARNING, logger="cowork.factory.ask_broker"):
+        refused = get_ask_broker(db_uri=home.db_uri).open(
+            ask=Ask(ask_id="late", kind="permission", summary="Permission", session_id=SESSION, work_item_id="item",
+                    harness="claude_code", opened_at=at(3), answerable_in=["tab"]),
+            user_id="owner", project_id="project", source="agent_view", launch_seq=seq + 1,
+        )
+    assert refused is None and asks(home) == []
+    logged, = [record for record in caplog.records if record.name == "cowork.factory.ask_broker"]
+    assert (logged.levelno, logged.event, logged.session_id, logged.source, logged.kind, logged.reason) == (
+        logging.WARNING, "ask_opening_refused", SESSION, "agent_view", "permission", "not_current_launch_or_turn",
+    )

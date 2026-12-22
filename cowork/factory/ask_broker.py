@@ -876,6 +876,10 @@ def record_opening_in_transaction(
     if ask.session_id is not None and not sidecar_owned and not _current_opening(
         db=db, ask=ask, user_id=user_id, project_id=project_id, launch_seq=launch_seq, turn_seq=turn_seq,
     ):
+        logger.warning("An ask's opening was refused", extra={
+            "event": "ask_opening_refused", "session_id": ask.session_id, "source": source, "kind": ask.kind,
+            "reason": "not_current_launch_or_turn",
+        })
         return None, False
     row = ask_row(ask=ask, user_id=user_id, project_id=project_id, source=source)
     row.hook_match = hook_match

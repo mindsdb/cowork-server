@@ -30,7 +30,7 @@ from cowork.factory.ask_broker import (
     get_ask_broker, prompt_gone_in_transaction, record_opening_in_transaction,
 )
 from cowork.factory.ask_records import Ask, AskKind, AskQuestion, DraftPr, Grant, HookMatch, TerminalReason
-from cowork.factory.claude_agent_view import open_agent_list_ask_in_transaction
+from cowork.factory.claude_agent_view import hook_ask_shows, open_agent_list_ask_in_transaction
 from cowork.factory.claude_hook_decisions import (
     QUESTION_TOOL, GoMode, HookAnswer, StopAnswer, ask_questions, plan_decision, plan_text, question_decision,
     question_display, question_fits, restart_stop,
@@ -113,9 +113,19 @@ class ClaudePermissions:
         scope = hook.capability.scope
         # The coordinator joins no work item, and its dialogs open asks as any agent's do, with no work item.
         if (scope is None or scope.db_uri != self.db_uri or scope.launch_seq != launch.seq
-                or not (scope.work_item_id or scope.flow_agent == "coordinator")
                 or (launch.user_id, launch.project_id, launch.harness, launch.work_item_id) != (
                     scope.user_id, scope.project_id, scope.harness, scope.work_item_id)):
+            reason = "scope_mismatch"
+        elif not (scope.work_item_id or scope.flow_agent == "coordinator"):
+            reason = "no_work_item"
+        else:
+            reason = None
+        if reason is not None:
+            if opens_dialog(hook.payload):
+                logger.warning("A Claude Code dialog opened no ask", extra={
+                    "event": "claude_dialog_dropped", "session_id": hook.capability.session_id,
+                    "hook_event_name": hook.payload.hook_event_name, "reason": reason,
+                })
             return
         if not _changes_asks(hook.payload):
             with self._lock:
@@ -160,6 +170,14 @@ def parse_release(version: str | None) -> tuple[int, int, int] | None:
     """A bare release's numbers, such as ``(2, 1, 337)`` for "2.1.337", or None for any other reading."""
     parts = _RELEASE.fullmatch(version or "")
     return None if parts is None else (int(parts[1]), int(parts[2]), int(parts[3]))
+
+
+def opens_dialog(payload: ClaudeHook) -> bool:
+    """Whether the hook reports a dialog that opens an ask: a PermissionRequest, an Elicitation, or Claude Code's
+    reminder of a dialog on screen."""
+    if isinstance(payload, Notification):
+        return payload.notification_type in _DIALOG_NOTIFICATIONS
+    return isinstance(payload, (PermissionRequest, Elicitation))
 
 
 def _changes_asks(payload: ClaudeHook) -> bool:
@@ -918,20 +936,34 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook, changes: Permis
     return closed
 
 
-def _remind_sent_allow(*, rows: list[AskRow], payload: Notification, began: datetime, at: datetime) -> None:
-    """Record on a sent allow that Claude Code reminded the user of its prompt after the allow, at ``at``.
+def _remind_sent_allow(*, rows: list[AskRow], payload: Notification, began: datetime, at: datetime) -> bool:
+    """Record on a sent allow that Claude Code reminded the user of its prompt after the allow, at ``at``. Returns
+    whether it did.
 
     The reminder names no tool, so it counts only when the allow's prompt is the one it can mean: the writer's own,
     of the same prompt, and the conversation's only open ask, since a subagent's or a teammate's dialog, a parallel
     prompt or an unanswered request would each be on screen too. A reminder whose shim started before the send says
-    nothing of the prompt after it."""
+    nothing of the prompt after it, and one after the allowed tool reported is of another dialog."""
     if payload.notification_type != "permission_prompt" or payload.agent_id is not None or len(rows) != 1:
-        return
+        return False
     row, = rows
     if (row.kind != "permission" or _sent_behavior(row) != "allow" or row.sent_at is None or began < row.sent_at
-            or not _writers_own(row) or not _dialog_match(row, payload)):
-        return
+            or not _writers_own(row) or not _dialog_match(row, payload)
+            or HookMatch.model_validate(row.hook_match).reported_tool_id is not None):
+        return False
     row.hook_match = HookMatch.model_validate(row.hook_match).model_copy(update={"reminded_at": at}).model_dump(mode="json")
+    return True
+
+
+def _reminds_of(*, row: AskRow, payload: Notification, began: datetime) -> bool:
+    """Whether a reminder whose shim started at ``began`` can be of ``row``'s dialog, which still showed then
+    (``claude_agent_view.hook_ask_shows``). Claude Code takes a hook's answer once the hook's response reaches it and
+    closes the dialog, so an answer sent well before the reminder fired, other than an allow another hook can hold,
+    left no dialog to remind of. A reminder that names an agent is of that agent's dialog, so it can't be another
+    agent's answered one."""
+    if row.sent_at is not None and payload.agent_id is not None and not _owners(row, payload):
+        return False
+    return hook_ask_shows(row, at=began)
 
 
 def _requires_user_interaction(payload: PermissionRequest) -> bool:
@@ -1090,7 +1122,13 @@ def _observe_hook(
             origins = {_WORKER_NOTICE}
         else:
             origins = {"permission_prompt", "PermissionRequest"}
-        matching = [row for row in rows if row.hook_match["origin"] in origins and _dialog_match(row, payload)]
+        began = hook.relay_started_at() or hook.received_at
+        # It comes only while a dialog shows, so after an Inbox allow it says the allow's prompt still shows, when
+        # nothing else can.
+        if _remind_sent_allow(rows=rows, payload=payload, began=began, at=hook.received_at):
+            return
+        matching = [row for row in rows if row.hook_match["origin"] in origins and _dialog_match(row, payload)
+                    and _reminds_of(row=row, payload=payload, began=began)]
         if not matching and origin == "permission_prompt" and payload.agent_id is None:
             # Claude can send a reminder while its Linear hook waits. The Linear card is already the prompt.
             if shows_linear_prompt(db=db, db_uri=scope.db_uri, session_id=session_id):
@@ -1101,17 +1139,16 @@ def _observe_hook(
             # while any dialog is open as that dialog's, a pane teammate's too.
             matching = [
                 row for row in rows if row.hook_match["origin"] in ("PermissionRequest", _WORKER_NOTICE)
-                and not _writers_own(row)
+                and not _writers_own(row) and _reminds_of(row=row, payload=payload, began=began)
             ]
         if matching:
             # Claude Code reminds the user of the dialog on screen about 6 s
             # after it opens, so a notification that finds a dialog's card open
             # is that dialog's reminder, as desktop main reads it, and changes
-            # no card: the dialog's own hooks close it. It comes only while a
-            # dialog shows, so after an Inbox allow it says the allow's prompt
-            # still shows, when nothing else can (``_remind_sent_allow``).
-            _remind_sent_allow(rows=rows, payload=payload, began=hook.relay_started_at() or hook.received_at,
-                               at=hook.received_at)
+            # no card: the dialog's own hooks close it. A card whose answer
+            # Claude Code took before the reminder fired has no dialog left
+            # (``_reminds_of``), so the reminder is of one no hook reported,
+            # which gets its own card.
             return
         kind = "question" if origin in _ELICITATION_NOTICES else "permission"
         summary = "Permission" if kind == "permission" else "MCP"
@@ -1165,10 +1202,13 @@ def _observe_hook(
                 "permission_notice": first.origin == "permission_prompt",
             })
         prepared = prepare_opening(ask=ask, tool_name=tool)
+        # A reminder names no tool, so the list's card keeps the tool the screen named.
+        named = (isinstance(payload, Notification) and placeholder.source == "agent_view"
+                 and placeholder.kind == prepared.kind)
         # An agent list's card becomes this hook's card, which later hooks settle.
         placeholder.source = "hook"
         placeholder.kind = prepared.kind
-        placeholder.summary = prepared.summary
+        placeholder.summary = placeholder.summary if named else prepared.summary
         placeholder.grant = prepared.grant.model_dump(mode="json") if prepared.grant else None
         placeholder.draft_pr = prepared.draft_pr.model_dump(mode="json") if prepared.draft_pr else None
         placeholder.questions = [question.model_dump(mode="json") for question in prepared.questions]

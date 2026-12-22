@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import time
 from uuid import uuid4
 
@@ -280,18 +281,23 @@ async def test_two_cancellations_during_observer_admission_release_the_opened_ho
     assert receiver._queue.empty()
 
 
-async def test_a_store_that_fails_after_a_wait_keeps_the_hooks_time(client, receiver, recorded):
+async def test_a_store_that_fails_after_a_wait_keeps_the_hooks_time(client, receiver, recorded, caplog):
     """A store that fails, as one does after SQLite's busy timeout, answers 503, and the hook's time counts with
-    its wait, so the slow day's p95 holds it."""
+    its wait, so the slow day's p95 holds it. The failure is logged with its session."""
 
     def failing(hook):
         time.sleep(0.2)
         raise RuntimeError("database is locked")
 
     receiver._consumer = failing
-    response = await client.post(HOOKS_PATH, json=payload("Stop"))
+    with caplog.at_level(logging.ERROR, logger="cowork.factory.hooks"):
+        response = await client.post(HOOKS_PATH, json=payload("Stop"))
 
     assert (response.status_code, response.json()) == (503, {"detail": "Hook storage unavailable"})
+    logged, = [record for record in caplog.records if record.name == "cowork.factory.hooks"]
+    assert (logged.levelno, logged.event, logged.operation, logged.session_id, logged.exc_info[0]) == (
+        logging.ERROR, "operation_failed", "store_hook", "first", RuntimeError,
+    )
     timing, = recorded.timings
     assert (timing.user_id, timing.harness, timing.kind) == ("user", "claude_code", "Stop")
     assert timing.handling_ms >= 200
