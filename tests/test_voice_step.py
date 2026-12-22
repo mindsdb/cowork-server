@@ -393,3 +393,34 @@ def test_something_inside_a_widget_is_its_content_never_close(say):
 def test_the_widget_itself_is_close_or_show(say, macro):
     ctx = {"front_app": "Slack", "widgets": ["Daily signups"], "widgets_shown": ["Daily signups"]}
     assert voice_step.pick_rules(say, ctx).macro == macro
+
+
+@pytest.mark.parametrize(("say", "macro", "params"), [
+    # politeness and filler around one instruction (English and Spanish)
+    ("open slack for me, please", "app_open", {"app": "Slack"}),
+    ("could you open slack real quick", "app_open", {"app": "Slack"}),
+    ("abre Slack porfa", "app_open", {"app": "Slack"}),
+    # Spanish imperatives with a "for me" clitic
+    ("ábreme Slack", "app_open", {"app": "Slack"}),
+    ("ponme el zoom a 120", "set_value", {"label": "zoom", "value": 120}),
+    # positions: the Nth matching element
+    ("click the third link", "click", {"nth": 3, "of": "link"}),
+    ("open the second file", "click", {"nth": 2, "of": "row", "open": True}),
+    ("selecciona la segunda carpeta", "click", {"nth": 2, "of": "row"}),
+    ("abre el primer resultado", "click", {"nth": 1, "of": "result", "open": True}),
+    # common verbs
+    ("export this as a PDF", "menu", {"path": ["File", "Export as PDF…"]}),
+    ("make a new folder in here", "files", {"op": "new_folder"}),
+    ("crea una carpeta nueva", "files", {"op": "new_folder"}),
+    ("bump the seats up to 12", "set_value", {"label": "Seats", "value": 12}),
+])
+def test_general_phrasings_from_the_catalog(say, macro, params):
+    got = voice_step.pick_rules(say, {"front_app": "Finder", "apps": ["Slack", "Finder"], "screen_names": ["Seats"]})
+    assert (got.macro, got.params) == (macro, params)
+
+
+@pytest.mark.parametrize("say", ["take me back to what I was in before", "go back to whatever I was using a minute ago",
+                                 "vuelve a lo que tenía antes"])
+def test_back_to_before_is_the_previous_app(say):
+    got = voice_step.pick_rules(say, {"front_app": "Finder", "memory": {"app_history": ["Slack", "Finder"]}})
+    assert (got.macro, got.place) == ("go_back", {"app": "Slack"})

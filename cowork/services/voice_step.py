@@ -77,14 +77,54 @@ _LEAD = re.compile(
     r"(?i)^(?:(?:ok(?:ay)?|so|and|then|now|hey|alright|all right|um+|uh+|hm+|eh+|well|right|cool|great|perfect|good|actually|"
     r"oye|o sea|bueno|pues|a ver|vale|venga|mira|y)[,.]?\s+)*"
     r"(?:(?:can|could|would|will) you(?: please)?\s+|please\s+|i (?:want|need|'d like) you to\s+|let'?s\s+|"
-    r"go ahead and\s+|just\s+|try to\s+|now\s+|(?:puedes|podrías|me puedes)\s+|por favor\s+)*")
-_TAIL = re.compile(r"(?i),? (?:please|for me|now|thanks|thank you|right now|real quick)$")
+    r"go ahead and\s+|just\s+|try to\s+|now\s+|quickly\s+|real quick\s+|(?:puedes|podrías|me puedes|me podrías)\s+|"
+    r"por favor\s+|porfa\s+|hazme el favor de\s+|(?:necesito|quiero) que\s+|i need to\s+|help me\s+)*")
+_TAIL = re.compile(r"(?i),? (?:please|pls|for me|now|thanks|thank you|right now|real quick|quickly|if you can|if you could|"
+                   r"would you|will you|could you|whatever|or whatever|porfa|por favor|gracias|ya|rapidito)$")
+
+
+# Spanish imperatives with a "for me / to it" clitic: "ábreme Slack" = "abre Slack", "bájale al volumen" = "baja el volumen".
+# Only -me/-le/-nos: -lo/-la name the object ("ciérralo"), which the rules read as "it".
+_ES_CLITIC_BASE = {"ábreme": "abre", "abreme": "abre", "ponme": "pon", "pónme": "pon", "bájale": "baja", "bajale": "baja",
+                   "súbele": "sube", "subele": "sube", "ciérrame": "cierra", "cierrame": "cierra", "muéstrame": "muestra",
+                   "muestrame": "muestra", "enséñame": "enseña", "enseñame": "enseña", "búscame": "busca", "buscame": "busca",
+                   "cámbiame": "cambia", "cambiame": "cambia", "llévame": "ve", "llevame": "ve", "pásame": "pasa",
+                   "pasame": "pasa", "ábrenos": "abre", "escríbeme": "escribe", "escribeme": "escribe", "dale": "dale"}
+_ES_CLITIC = re.compile(r"(?i)(?<![\w])(" + "|".join(k for k in _ES_CLITIC_BASE if k != "dale") + r")(?![\w])( al | a la )?")
+_ES_ORD = {"primer": "first", "primero": "first", "primera": "first", "segundo": "second", "segunda": "second", "tercer": "third",
+           "tercero": "third", "tercera": "third", "cuarto": "fourth", "cuarta": "fourth", "quinto": "fifth", "quinta": "fifth",
+           "último": "last", "última": "last", "ultimo": "last", "ultima": "last"}
+_ES_KIND = {"carpeta": "folder", "archivo": "file", "enlace": "link", "vínculo": "link", "resultado": "result", "botón": "button",
+            "boton": "button", "pestaña": "tab", "opción": "option", "opcion": "option", "fila": "row", "mensaje": "message",
+            "sugerencia": "suggestion", "correo": "email", "uno": "one", "una": "one", "elemento": "item"}
+_ES_ORD_VERB = {"selecciona": "select", "elige": "pick", "escoge": "pick", "abre": "open", "haz clic en": "click",
+                "haz click en": "click", "pincha en": "click", "pulsa": "click", "dale a": "click", "toca": "click"}
+_ES_ORD_RE = re.compile(r"(?i)^(?:(?P<v>" + "|".join(_ES_ORD_VERB) + r") )?(?:el|la) (?P<o>" + "|".join(_ES_ORD) + r") (?P<k>" +
+                        "|".join(_ES_KIND) + r")$")
+
+
+def _es_ordinal(text: str) -> str:
+    """ "selecciona la segunda carpeta" -> "select the second folder": a Spanish ordinal pick in the words the position
+    rules read; anything else unchanged."""
+    m = _ES_ORD_RE.match(text)
+    if not m:
+        return text
+    verb = _ES_ORD_VERB.get((m.group("v") or "").casefold(), "click" if m.group("v") is None else "click")
+    return f"{verb if m.group('v') else 'the'} the {_ES_ORD[m.group('o').casefold()]} {_ES_KIND[m.group('k').casefold()]}".replace(
+        "the the", "the")
 
 
 def _norm(say: str) -> str:
     s = " ".join(str(say or "")[:MAX_SAY].replace("\u2019", "'").split())
     s = _LEAD.sub("", s)
-    s = _TAIL.sub("", s.rstrip(" .!?,"))  # the text is one-spaced: the patterns use single spaces
+    for _ in range(3):  # "open Slack for me, please": every polite tail
+        cut = _TAIL.sub("", s.rstrip(" .!?,"))  # the text is one-spaced: the patterns use single spaces
+        if cut == s:
+            break
+        s = cut
+    s = _ES_CLITIC.sub(lambda m: _ES_CLITIC_BASE[m.group(1).casefold()] + (" el " if (m.group(2) or "").strip() == "al" else
+                                                                          m.group(2) or ""), s)
+    s = _es_ordinal(s)
     return s.strip(" ,.;:!?")
 
 
@@ -1268,13 +1308,16 @@ def _r_go_back(t, low, context, spelled):
     if re.fullmatch(r"(?i)(?:go |switch |take me )?back(?: to)? (?:the )?(?:previous|last|other) (?:app|window|application)|"
                     r"(?:go |take me )?back to where i was|(?:go |switch )?back|previous app|last app|switch back|"
                     r"take me back|vuelve(?: atrás)?|regresa|vuelve a la (?:aplicación|app|ventana) (?:de antes|anterior)|"
-                    r"(?:ok(?:ay)? )?(?:now )?(?:switch|go) back", low):
+                    r"(?:ok(?:ay)? )?(?:now )?(?:switch|go) back|(?:go |switch |flip |take |bring )?(?:me )?back to (?:what(?:ever)?|"
+                    r"where|the (?:app|window|thing)) i was (?:in|on|using|at|doing)(?: before| a (?:sec|second|minute) ago)?|"
+                    r"(?:vuelve|regresa|llévame) a (?:lo|donde) (?:que )?(?:tenía|estaba)(?: antes)?", low):
         return _p("go_back", LIKELY if low in ("back", "go back") else SURE)
     return None
 
 
 def _r_files(t, low, context, spelled):
-    if re.fullmatch(r"(?i)(?:make |create )?(?:a )?new folder(?: here)?(?: called .+)?|nueva carpeta", low):
+    if re.fullmatch(r"(?i)(?:make |create |add )?(?:a )?new folder(?: (?:here|in here|in this folder|right here))?(?: called .+)?|"
+                    r"(?:crea |haz |añade )?(?:una )?(?:nueva carpeta|carpeta nueva)(?: aquí)?(?: llamada .+)?", low):
         m = re.search(r"(?i)called (.+)$", t)
         return _p("files", op="new_folder", name=_strip_quotes(m.group(1)) if m else None)
     m = re.match(r"(?i)^(?:open|go to|show(?: me)?|take me to|bring up|abre|ve a)\s+(?:the |my )?(?P<f>" +
@@ -1283,7 +1326,7 @@ def _r_files(t, low, context, spelled):
         return _p("files", op="open_folder", name=m.group("f").title() if m.group("f").islower() else m.group("f"))
     m = re.match(r"(?i)^(?:open|show(?: me)?|find)\s+(?:the |my )?(?:file|document|doc|spreadsheet|pdf)\s+(?:called|named)\s+(.+)$"
                  r"|^open (?:the |my )?(.+?) (?:file|document|pdf|spreadsheet)$", t)
-    if m:
+    if m and not re.fullmatch(r"(?i)" + _ORD + r"|next|previous|other|top|bottom", (m.group(1) or m.group(2)).strip()):
         return _p("files", op="open_file", name=screen_label(_strip_quotes(m.group(1) or m.group(2)), context))
     m = re.match(r"(?i)^(?:open|go to)\s+(?:the |my )?(.+?) folder$", t) or \
         re.match(r"(?i)^(?:abre|ve a|abrir)\s+(?:la |mi )?carpeta (?:de )?(.+)$", t)
@@ -1602,6 +1645,10 @@ def _menu_item(word: str, context: dict) -> str:
 
 
 def _r_menu(t, low, context, spelled):
+    m = re.fullmatch(r"(?i)(?:export|save|print|guarda|exporta)(?: (?:this|it|the (?:document|doc|file|page|note))| esto| el documento)?"
+                     r" (?:as|to|into|como|en)(?: an?| un)? (?P<f>pdf)(?: file)?|(?:make|save) (?:a|this as a) pdf(?: of (?:this|it))?", low)
+    if m:  # the File menu's export, with the screen's spelling when the menu is listed
+        return _p("menu", path=["File", screen_label("Export as PDF…", context)])
     m = re.fullmatch(r"(?i)(?:open |go to |show(?: me)? |bring up )?(?:the |my )?(?:(?P<app>[\w ]+?)'s |app'?s? )?(?:settings|preferences|prefs|"
                      r"options)(?: (?:page|window|menu))?|abre (?:la )?configuración|ajustes", low)
     if m:
@@ -1954,14 +2001,17 @@ def _r_set_value(t, low, context, spelled):
         label = m.group("x")
         return _p("set_value", label="Volume" if re.search(r"(?i)\bvolume\b", label) else label,
                   step="up" if m.group("d").casefold() in ("up", "right") else "down")
-    m = re.match(r"(?i)^(?:set|change|put|turn|make|move)\s+(?:the\s+)?(?P<x>[\w ]+?)\s+(?:to|at)\s+(?P<n>\d+(?:\.\d+)?)\s*(?P<u>%|percent)?$", t)
-    if m and m.group("x").casefold() not in ("it", "that"):
-        if re.search(r"(?i)\b(?:volume|sound)\b", m.group("x")) and _system_volume(low, context):
+    m = re.match(r"(?i)^(?:set|change|put|turn|make|move|slide|drag|bump|raise|increase|lower|decrease|drop|push|crank|"
+                 r"turn up|turn down|bump up|bump down)\s+(?:the\s+)?(?P<x>[\w' ]+?)(?:\s+(?:up|down))?\s+(?:to|at)\s+"
+                 r"(?P<n>\d+(?:\.\d+)?)\s*(?P<u>%|percent)?$", t)
+    label = re.sub(r"(?i)^(?:[\w]+'s |(?:form|page|app) )", "", m.group("x")).strip() if m else ""  # "the form's volume"
+    if m and label.casefold() not in ("it", "that", ""):
+        if re.search(r"(?i)\b(?:volume|sound)\b", label) and _system_volume(low, context):
             return _p("system", op="volume_set", level=int(float(m.group("n"))))
-        if re.search(r"(?i)\b(?:volume|sound)\b", m.group("x")):
+        if re.search(r"(?i)\b(?:volume|sound)\b", label):
             return _p("set_value", label="Volume", value=int(float(m.group("n"))), unit="percent" if m.group("u") else None)
-        return _p("set_value", label=m.group("x"), value=float(m.group("n")) if "." in m.group("n") else int(m.group("n")),
-                  unit="percent" if m.group("u") else None)
+        return _p("set_value", label=screen_label(label, context), value=float(m.group("n")) if "." in m.group("n") else
+                  int(m.group("n")), unit="percent" if m.group("u") else None)
     m = re.match(r"(?i)^(?:set|put)\s+(?:it|that)\s+(?:to\s+)?(?P<n>\d+(?:\.\d+)?)\s*(?P<u>%|percent)?$", t)
     if m:
         return _p("set_value", value=int(float(m.group("n"))), unit="percent" if m.group("u") else None)
@@ -2133,8 +2183,8 @@ def _r_click(t, low, context, spelled):
         if not re.match(r"(?i)^(?:the |that |this )?(?:" + _ORD + r"|top|bottom)\b|^(?:the |that |this )?(?:link|result|email|message|"
                         r"file|item|one|row|it|that|this)\b", x):
             return None
-    x = re.sub(r"(?i)\s+(?:button|link|icon|tab|option|menu item|item)$", lambda mm: "" if not x.casefold().startswith(
-        ("the first", "the second", "the last")) else mm.group(0), x).strip()
+    x = re.sub(r"(?i)\s+(?:button|link|icon|tab|option|menu item|item)$", lambda mm: "" if not re.match(
+        r"(?i)(?:the |on the )?" + _ORD + r"\b", x) else mm.group(0), x).strip()  # "the third link" keeps its kind
     there = re.fullmatch(r"(?i)(?:it )?(?:there|here)|(?:this|that) one(?: here)?|on (?:it|that)? ?there", x)
     if there:
         params["there"] = True
