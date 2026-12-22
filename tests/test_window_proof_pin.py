@@ -607,6 +607,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/voice/consult/outcome", ("POST",)): (
         "turn a voice fix into a lesson in the person's memory, which later voice prompts read"
     ),
+    ("/api/v1/ws/tickets", ("POST",)): (
+        "mint the single-use ticket that opens the realtime WebSocket as this window's user"
+    ),
     # Connections and their credentials.
     ("/api/v1/connectors/oauth/{engine}/credentials", ("GET",)): (
         "read a built-in connector's bundled OAuth client values, which ship in every installer and "

@@ -76,6 +76,7 @@ from cowork.api.v1.endpoints.compat.stubs import (
 )
 
 from cowork.factory import router as factory
+from cowork.realtime.router import ticket_router as realtime_ticket_router
 from cowork.services.project_access import bind_project_viewer
 
 V1_PREFIX = "/api/v1"
@@ -158,6 +159,8 @@ V1_ROUTERS = (
     (styles.router, "/styles", ["styles"]),
     # Online images an artifact uses, for the app's preview (ENG-5493).
     (asset_images.router, "/assets/image", ["assets"]),
+    # The single-use ticket that opens the realtime WebSocket (ENG-5840).
+    (realtime_ticket_router, "/ws", ["realtime"]),
     (factory.router, "/factory", ["factory"]),
 
     # ── Compat routes (SHIM:client-compat — delete this section) ────────

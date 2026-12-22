@@ -76,6 +76,14 @@ EVENT_FIELDS = frozenset(
         "attempt",
         "attempts",
         "count",
+        # A realtime WebSocket connection, how it closed, and the ticket that
+        # opened it as a sha256 prefix, never the ticket (cowork.realtime).
+        "connection_id",
+        "close_code",
+        "ticket_digest",
+        # The page origin a refused realtime handshake named; "host" above
+        # carries the Host it was sent to (cowork.api.v1.permissions).
+        "origin",
         # A heal sweep pass's projects that fell short, and those it listed
         # again only because an earlier pass fell short
         # (cowork.services.artifact_heal_sweep.run_heal_sweep).

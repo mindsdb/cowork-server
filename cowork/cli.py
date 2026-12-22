@@ -28,6 +28,7 @@ from cowork.common.settings.app_settings import (
     get_export_pdf_settings,
 )
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
+from cowork.realtime.limits import uvicorn_ws_options
 
 # Long enough for in-flight requests to finish, short enough that a supervisor
 # never has to escalate to SIGKILL.
@@ -71,6 +72,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     # Taken from the spawn environment only, before the .env file below joins
     # it: that file is writable by agent code.
     stdin_protocol = os.environ.get(app_secret.STDIN_FLAG)
+    app_secret.record_launch_protocol(stdin_protocol)
     # The launch hand-off comes first, before anything else could read stdin,
     # and whatever the settings say about tenancy: the .env file could
     # otherwise name org tenancy to skip it. A hand-off that is missing, late
@@ -164,6 +166,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         workers=1,
         log_config=str(Path(__file__).with_name("logging.json")),
         timeout_graceful_shutdown=SHUTDOWN_GRACE_SECONDS,
+        **uvicorn_ws_options(),
     )
     server = uvicorn.Server(config)
     stdin_closed = threading.Event()

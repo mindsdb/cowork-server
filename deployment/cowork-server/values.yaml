@@ -494,6 +494,10 @@ deployment:
     # flag is written here and read there.
     - name: COWORK_STREAM_BACKEND
       value: "redis"
+
+    # Off until templates/ingress-websocket.yaml lets /api/v1/ws past auth-url.
+    - name: COWORK_WS_ENABLED
+      value: "false"
     
     - name: COWORK_TURN_AUTH_INTERNAL_BASE_URL
       value: "http://auth:80"

@@ -132,10 +132,10 @@ class TrustedHeaderMiddleware(BaseHTTPMiddleware):
         # pass-through below: otherwise a path like ``/%2e%2e/api/...`` reads as
         # the page shell here, names no person, and then normalizes onto an API
         # route served as the operator view. The proxy already blocks this; this
-        # is the same guard on the server side.
-        if self._personal_partitions and any(
-            segment in (".", "..") for segment in request.url.path.split("/")
-        ):
+        # is the same guard on the server side. It applies in every mode: behind
+        # the cloud's no-auth WebSocket Ingress such a path could otherwise carry
+        # identity headers nobody verified onto a route.
+        if any(segment in (".", "..") for segment in request.url.path.split("/")):
             return JSONResponse({"detail": "Bad Request"}, status_code=400)
 
         # Every data route sits under /api/. The rest is the web UI's page
