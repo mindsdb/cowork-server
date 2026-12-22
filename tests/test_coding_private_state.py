@@ -254,6 +254,7 @@ class _StandInModel(ThreadingHTTPServer):
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), _StandInHandler)
         self.arguments: dict = {}
+        self.tools: set[str] = set()
         self.output: str | None = None
         self.url = f"http://127.0.0.1:{self.server_port}"
 
@@ -271,6 +272,7 @@ class _StandInHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        self.server.tools = {tool.get("name") for tool in body["tools"]}
         outputs = [item["output"] for item in body["input"] if item.get("type") == "function_call_output"]
         if outputs:
             self.server.output = outputs[-1]
@@ -347,6 +349,7 @@ def test_an_approved_command_gets_what_its_card_grants_and_never_a_private_file(
         model.shutdown()
         model.server_close()
 
+    assert "update_plan" in model.tools
     assert model.output is not None
     assert ("reached" in model.output) is (grant == "network"), model.output
     # Shell redirection reports the error before the path, cat after it.
