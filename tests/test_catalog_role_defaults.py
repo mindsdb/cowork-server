@@ -716,6 +716,34 @@ def test_settings_are_told_which_gate_decides_turns(monkeypatch):
     assert "gate" in payload
 
 
+def test_settings_say_whether_the_caller_can_manage_the_org(monkeypatch):
+    """`canManageOrg` is true on a local server and for an org admin, false for any other org member."""
+    import dataclasses
+
+    from cowork.principal import ORG_MANAGE_ROLE, Principal
+
+    _stub_listing(
+        monkeypatch,
+        ids=["mindshub_air", "sonnet"],
+        enabled={"mindshub_air": True, "sonnet": True},
+        role_defaults={"planning": "sonnet", "coding": "sonnet", "router": "sonnet"},
+    )
+    org_scope = dataclasses.replace(LOCAL_SCOPE, org_mode=True)
+    member = Principal(user_id="u", org_id="o", roles=frozenset())
+    admin = Principal(user_id="u", org_id="o", roles=frozenset({ORG_MANAGE_ROLE}))
+
+    def call(scope, principal):
+        from cowork.api.v1.endpoints.settings import recommended_models
+
+        return asyncio.run(recommended_models(FakeRequest(), scope, principal=principal))["canManageOrg"]
+
+    with _Endpoint():
+        assert call(LOCAL_SCOPE, None) is True
+        assert call(org_scope, admin) is True
+        assert call(org_scope, member) is False
+        assert call(org_scope, None) is False
+
+
 def test_settings_are_told_zdr_with_jev_switched_off(monkeypatch):
     """Classify and voice run on MindsHub without Jev gating turns, so the flag goes out there too."""
     _stub_listing(

@@ -1387,6 +1387,8 @@ async def recommended_models(
         **({"mindsCatalog": minds_catalog} if minds_catalog else {}),
         "gate": gate,
         "routing": routing,
+        # Whether the caller may change organization settings, so the UI shows them read-only otherwise.
+        "canManageOrg": not scope.org_mode or can_manage_org(principal),
     }
 
 
