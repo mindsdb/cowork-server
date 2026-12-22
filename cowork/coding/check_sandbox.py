@@ -420,6 +420,49 @@ def hook_argv(path: Path, *args: str) -> list[str]:
     return ["git", "-c", f"core.hooksPath={path.parent}", "hook", "run", path.name, "--", *args]
 
 
+# Folders in the user's profile that Codex's Windows sandbox setup never lets
+# its accounts read (USERPROFILE_ROOT_EXCLUSIONS in windows-sandbox-rs).
+_SANDBOX_EXCLUDED_PROFILE_FOLDERS = frozenset({
+    ".ssh", ".tsh", ".brev", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".config", ".npm", ".pki", ".terraform.d",
+})
+
+
+def sandbox_excluded_folder(path: Path | str) -> Path | None:
+    """The profile folder that keeps ``path`` out of the Windows sandbox, if any.
+
+    Waiting or retrying never helps there, so callers say so up front instead
+    of reporting the sandbox's launch error.
+    """
+    if sys.platform != "win32":
+        return None
+    profile = os.path.abspath(os.environ.get("USERPROFILE") or Path.home())
+    folder = os.path.abspath(path)
+    try:
+        # normcase: Windows compares paths without regard to case.
+        if os.path.commonpath([os.path.normcase(folder), os.path.normcase(profile)]) != os.path.normcase(profile):
+            return None
+    except ValueError:  # another drive
+        return None
+    parts = Path(os.path.relpath(folder, profile)).parts
+    if not parts or parts[0].casefold() not in _SANDBOX_EXCLUDED_PROFILE_FOLDERS:
+        return None
+    return Path(profile) / parts[0]
+
+
+def excluded_folder_message(folder: Path) -> str:
+    return (
+        f"Windows keeps the sandbox out of {folder}, so Code tasks can't work in a project there. "
+        "Move the project to another folder, such as Documents, and choose it again."
+    )
+
+
+def refuse_excluded_folder(*paths: Path | str | None) -> None:
+    for path in paths:
+        folder = sandbox_excluded_folder(path) if path else None
+        if folder is not None:
+            raise WorkspaceError(excluded_folder_message(folder))
+
+
 def run_sandboxed(
     argv: Sequence[str],
     *,
@@ -434,6 +477,8 @@ def run_sandboxed(
 ) -> subprocess.CompletedProcess[str]:
     if _org_mode():
         raise WorkspaceError("Local Code Project commands are not available on this deployment")
+    if policy.sandboxed:
+        refuse_excluded_folder(cwd, git.common if git is not None else None)
     return subprocess.run(
         sandboxed_argv(argv, policy, writable, git=git, read_only=read_only, storage=storage),
         cwd=str(cwd),

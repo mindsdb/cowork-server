@@ -404,6 +404,27 @@ def test_emit_logs_projection_conflicts_and_propagates_unexpected_errors(tmp_pat
         service._emit(session.id, CodingEvent(type=EventType.session, phase="progress"))
 
 
+@pytest.mark.parametrize(("mode", "refused"), [(PermissionMode.workspace, True), (PermissionMode.full_access, False)])
+def test_a_sandboxed_task_is_refused_in_a_folder_the_windows_sandbox_never_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: PermissionMode, refused: bool,
+) -> None:
+    from cowork.coding import check_sandbox
+
+    (tmp_path / ".config").mkdir()
+    repo = repository(tmp_path / ".config")
+    monkeypatch.setattr(check_sandbox, "sandbox_excluded_folder", lambda path: tmp_path / ".config" if ".config" in str(path) else None)
+    service = service_with(tmp_path, FakeEngine())
+    request = SessionCreateRequest(path=str(repo), prompt="Go", permission_mode=mode)
+
+    if refused:
+        with pytest.raises(WorkspaceError, match="keeps the sandbox out of"):
+            service.create_session(request, CREDS, "fake", "fake-model")
+        assert service.list_sessions().items == []
+    else:
+        created = service.create_session(request, CREDS, "fake", "fake-model")
+        wait_for_status(service, created.id, SessionStatus.completed)
+
+
 def test_completed_task_persists_events_and_reuses_live_engine_runtime(tmp_path: Path) -> None:
     repo = repository(tmp_path)
     engine = FakeEngine()

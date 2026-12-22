@@ -526,6 +526,8 @@ class GitRunner:
                     # task operation, Git reads get no writes or network.
                     from cowork.coding import check_sandbox
 
+                    check_sandbox.refuse_excluded_folder(working_directory)
+
                     launcher_temp: Path | None = None
                     if sys.platform == "win32" and self.sandbox_home is not None:
                         # The offline account setup marker belongs to CODEX_HOME.
@@ -707,6 +709,10 @@ class WorkspaceManager:
             return WorkspaceInspection(path=str(Path(raw_path).expanduser()), exists=False, is_directory=False, is_git=False)
         if not path.is_dir():
             return WorkspaceInspection(path=str(path), exists=True, is_directory=False, is_git=False)
+        from cowork.coding.check_sandbox import excluded_folder_message, sandbox_excluded_folder
+
+        excluded = sandbox_excluded_folder(path)
+        excluded_warning = excluded_folder_message(excluded) if excluded is not None else None
         root = self._git_root(path)
         if root is None:
             return WorkspaceInspection(
@@ -714,8 +720,11 @@ class WorkspaceManager:
                 exists=True,
                 is_directory=True,
                 is_git=False,
+                warning=excluded_warning,
             )
-        status = self._status_lines(root)
+        # Git reads there run in the sandbox whenever a filter is set, as Git
+        # for Windows sets one, so they would only fail.
+        status = [] if excluded is not None else self._status_lines(root)
         branch_result = self.git.run(root, "symbolic-ref", "--short", "-q", "HEAD", check=False)
         branch = branch_result.stdout.strip() or None
         revision = self._head_revision(root)
@@ -728,7 +737,7 @@ class WorkspaceManager:
             branch=branch,
             revision=revision,
             dirty=bool(status),
-            warning=(
+            warning=excluded_warning or (
                 "The source repository has local changes. The task starts from the current HEAD in an isolated worktree; uncommitted source changes are not copied."
                 if status and revision
                 else None
