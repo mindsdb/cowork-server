@@ -46,7 +46,7 @@ from cowork.factory.session_launches import (
     active_launch_in_transaction, last_launch_state_in_transaction, session_boundary, started_no_agent,
 )
 from cowork.factory.session_state import SessionProjection
-from cowork.factory.stage_steps import DEFAULT_STEP_IDS
+from cowork.factory.stage_steps import CUSTOMIZABLE_STAGES, DEFAULT_STEP_IDS
 from cowork.factory.starter_skills import approval_instruction, review_facts_instruction, skills_instruction
 from cowork.factory.suggested_picks import SuggestionRefused, runs_on_mindshub, suggested_pick
 from cowork.factory.work_item_contracts import (
@@ -1265,12 +1265,16 @@ def _submit(
     new Next, Final or Sign-off ask, or that fills the one the user opened from the window. ``launch_name`` is the
     name of the agent's current launch."""
     existing = outstanding_handoff(session=session, item=item, subject_session_id=session_id)
+    if args.agent_step is not None and item.flow_step not in flow_agents(item.work_kind):
+        raise HandoffError("invalid_argument")
     steps = skill_stops.stage_steps(db=session, item=item, session_id=session_id)
     reported = next((step for step in steps if step.id == args.agent_step), None)
-    if args.agent_step is not None and (reported is None or item.flow_step not in flow_agents(item.work_kind)):
+    if args.agent_step is not None and reported is None:
         hint = _step_hint(item=item, step=args.agent_step)
-        allowed = ", ".join(step.id for step in steps)
-        raise HandoffError("invalid_argument", hint=f"{hint} Available steps: {allowed}." if hint else f"Available steps: {allowed}.")
+        if item.flow_step in CUSTOMIZABLE_STAGES:
+            available = "Available steps: " + ", ".join(step.id for step in steps) + "."
+            hint = f"{hint} {available}" if hint else available
+        raise HandoffError("invalid_argument", hint=hint)
     if any(step.label is not None for step in steps) and not skill_stops.running(db=session, session_id=session_id):
         raise HandoffError("wrong_agent")
     if any(step.label is not None and step.kind == "stop" for step in steps):
