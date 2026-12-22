@@ -41,6 +41,7 @@ from cowork.models.conversation import Conversation
 from cowork.models.message import Message
 from cowork.models.project import Project
 from cowork.schemas.responses import ResponsesRequest
+from cowork.services.conversations import ConversationService
 from cowork.services.skills import SkillService
 from cowork.streaming.buffer import FileStreamBuffer
 from cowork.streaming.registry import RunRegistry, TurnLifecycle, mark_question_saved
@@ -623,6 +624,12 @@ async def test_the_go_answers_once_the_real_first_turn_saves_its_question(
             with Session(get_engine(factory_home.db_uri)) as db:
                 saved = db.exec(select(Message.content).where(Message.conversation_id == UUID(session_id))).one()
             assert saved.endswith(answer.json()["start_line"])
+            # The chat reads which part of the question is the start line, while the turn still runs.
+            monkeypatch.setattr(anton_events, "registered_anton_store", lambda: factory_home.db_uri)
+            with Session(get_engine(factory_home.db_uri)) as db:
+                [question] = ConversationService(ScopedSession(db, LOCAL_SCOPE)).get_messages(UUID(session_id))
+            assert question["start_line"] == answer.json()["start_line"]
+            assert question["content"] == saved
             gate.release.set()
             await asyncio.wait_for(run.task, 10)
     finally:
