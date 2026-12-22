@@ -331,7 +331,7 @@ def _proposal(*, factory_home, project_id: str, flow_agent: str = "start_work") 
         db_uri=factory_home.db_uri, owner=OWNER, project_id=project_id, proposed_by_session_id="coord",
         proposed_by_name="coord-alpha",
         proposal=AgentProposal(flow_agent=flow_agent, work_item_id=item.id, start_line="Work on the login test."),
-    )
+    ).ask_id
     return item.id, ask_id
 
 
@@ -785,7 +785,7 @@ async def test_a_coordinators_proposal_opens_on_claude_codes_defaults_and_its_la
             proposed_by_session_id="coord", proposed_by_name="coord-name",
             proposal=AgentProposal(flow_agent="start_work", work_item_id=item.id, start_line="Work on it.",
                                    recommended_model="claude-haiku-5-5", recommended_effort="max"),
-        )
+        ).ask_id
         (card,) = read_factory_state(db_uri=factory_home.db_uri).open_asks
         source, model, effort = opened_on
         assert (card.proposal.harness, card.proposal.launch_mode, card.proposal.model, card.proposal.effort) == (
@@ -852,7 +852,7 @@ def _propose(
         db_uri=factory_home.db_uri, owner=OWNER, project_id=project_id, proposed_by_session_id=by,
         proposed_by_name=f"{by}-name",
         proposal=AgentProposal(flow_agent=flow_agent, work_item_id=work_item_id, start_line="Work on it."),
-    )
+    ).ask_id
 
 
 async def test_a_failed_launch_leaves_no_started_notice(api, factory_home, factory_work_item_project):

@@ -320,6 +320,16 @@ class AgentProposal(BaseModel):
         return self
 
 
+class ProposedAgent(BaseModel):
+    """The card a coordinator's proposal has now. ``already_open`` says it waited before the proposal, which changed
+    nothing on it."""
+
+    model_config = ConfigDict(frozen=True)
+
+    ask_id: str
+    already_open: bool = False
+
+
 class ProposalRefused(ValueError):
     """The work item or current coordinator cannot take this proposal: a work item that is neither a Draft nor In
     progress, a to-do, or a kind of work other than the item's own, or a replacement the current coordinator can't
@@ -992,16 +1002,16 @@ def start_coordinator(
 def propose_agent(
     *, db_uri: str, owner: str, project_id: str, proposed_by_session_id: str, proposed_by_name: str,
     proposal: AgentProposal,
-) -> str:
-    """Open a next-agent proposal on a work item, or the current coordinator's replacement card, and return its ask id.
+) -> ProposedAgent:
+    """Open a next-agent proposal on a work item, or the current coordinator's replacement card, and answer the card.
 
     The ask names no session, so the coordinator keeps working while it waits.
     The proposal stores the coordinator's session id and its launch name,
     which the card shows as the proposer.
     While the work item's own first agent's card waits for the user's Start,
-    it returns that card's ask id and opens nothing, so the work item has one
-    Start. While this coordinator's proposal of the same agent on the same
-    work item is open, it returns that proposal's ask id and opens nothing.
+    or this coordinator's proposal of the same agent on the same work item is
+    open, it answers that card as ``already_open`` and opens nothing, so the
+    work item has one Start.
     Raises ``WorkItemNotFound`` for a work item outside the project, and
     ``ProposalRefused`` for a work item that is neither a Draft nor In
     progress, a to-do, or a ``work_kind`` other than the work item's own.
@@ -1012,7 +1022,9 @@ def propose_agent(
         if proposal.replaces not in (proposed_by_session_id, proposed_by_name):
             raise ProposalRefused("a coordinator may replace only itself")
         try:
-            return propose_replacement(db_uri=db_uri, owner=owner, project_id=project_id, session_id=proposed_by_session_id)
+            return ProposedAgent(ask_id=propose_replacement(
+                db_uri=db_uri, owner=owner, project_id=project_id, session_id=proposed_by_session_id,
+            ))
         except CoordinatorChanged as exc:
             raise ProposalRefused("the coordinator changed") from exc
     assert proposal.work_item_id is not None
@@ -1032,13 +1044,13 @@ def propose_agent(
             raise ProposalRefused("Fix my PR starts from the Start box")
         own = first_start_row(session=session, owner=owner, work_item_id=item.id)
         if own is not None and own.state == "open":
-            return own.ask_id
+            return ProposedAgent(ask_id=own.ask_id, already_open=True)
         already = open_proposal_from(
             session=session, owner=owner, project_id=project_id, work_item_id=item.id,
             proposed_by_session_id=proposed_by_session_id, flow_agent=proposal.flow_agent,
         )
         if already is not None:
-            return already
+            return ProposedAgent(ask_id=already, already_open=True)
         # The card starts Claude Code only and follows no kind's row, so it opens on Claude Code's defaults with
         # no kind of work: the user's default pick, or else the recommendation.
         opening = resolve_start_prefill(
@@ -1055,7 +1067,7 @@ def propose_agent(
         row = _open_proposal(session=session, ask_id=ask_id, owner=owner, project_id=project_id, proposal=opened)
         row.start_opening = opening.model_dump(mode="json")
     notifier_for(db_uri=db_uri).publish()
-    return ask_id
+    return ProposedAgent(ask_id=ask_id)
 
 
 def get_launch_opening(*, db_uri: str, owner: str, work_item_id: str, ask_id: str | None) -> FactoryLaunchOpening:

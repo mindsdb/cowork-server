@@ -20,7 +20,7 @@ from cowork.factory.launches import fail_launch
 from cowork.factory.models import AskRow, FactorySessionRow
 from cowork.factory.project_modes import remember_mode
 from cowork.factory.snapshot import read_factory_state
-from cowork.factory.start_box import AgentProposal, add_coordinator_work_item, propose_agent
+from cowork.factory.start_box import AgentProposal, ProposedAgent, add_coordinator_work_item, propose_agent
 from cowork.factory.work_item_contracts import PR_FIX, WorkItemRepository, WorkKind
 from cowork.factory.work_item_repositories import uncloned_repositories
 from cowork.factory.work_items import get_work_item
@@ -157,7 +157,7 @@ async def test_no_agent_starts_before_the_users_start_and_that_start_works(
     assert (item.state, item.session_ids) == ("in_progress", [session_id])
 
 
-def _propose_beside(home, body: dict, item_id: str, flow_agent: str = "pr_review", work_kind: str | None = None) -> str:
+def _propose_beside(home, body: dict, item_id: str, flow_agent: str = "pr_review", work_kind: str | None = None) -> ProposedAgent:
     return propose_agent(
         db_uri=home.db_uri, owner=OWNER, project_id=body["project_id"], proposed_by_session_id=COORDINATOR,
         proposed_by_name="coord-alpha",
@@ -191,11 +191,12 @@ async def test_a_proposal_on_a_draft_whose_card_waits_opens_no_second_card(api, 
                 description="The export drops its last row.", source=None,
             ).id
         (own,) = _next_agent_asks(factory_home, item_id)
-        assert _propose_beside(factory_home, body, item_id, flow_agent, work_kind) == own
+        assert _propose_beside(factory_home, body, item_id, flow_agent, work_kind) == ProposedAgent(ask_id=own, already_open=True)
         assert _next_agent_asks(factory_home, item_id) == [own]
         # Its allowed twin: once no card waits, the proposal opens its own.
         _set_ask_state(factory_home, own, "withdrawn")
-        assert _propose_beside(factory_home, body, item_id, flow_agent, work_kind) != own
+        opened = _propose_beside(factory_home, body, item_id, flow_agent, work_kind)
+        assert (opened.already_open, _next_agent_asks(factory_home, item_id)) == (False, [opened.ask_id])
 
 
 @pytest.mark.parametrize("starts", ["proposal", "own-card"])
@@ -210,7 +211,7 @@ async def test_the_coordinators_proposal_that_starts_a_draft_withdraws_the_draft
         own = posted.json()["proposal_ask_id"]
         # A store an earlier build wrote can hold both cards, which wait until an agent starts.
         _set_ask_state(factory_home, own, "withdrawn")
-        proposed = _propose_beside(factory_home, body, posted.json()["id"])
+        proposed = _propose_beside(factory_home, body, posted.json()["id"]).ask_id
         _set_ask_state(factory_home, own, "open")
         assert [_ask(factory_home, ask_id).state for ask_id in (own, proposed)] == ["open", "open"]
         if starts == "own-card":

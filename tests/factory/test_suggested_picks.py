@@ -378,7 +378,7 @@ async def test_a_coordinators_suggestion_is_never_the_launchs_recommendation(
             flow_agent="start_work", work_item_id=item.id, start_line="Work on the login test.",
             recommended_model=SONNET, recommended_effort="low",
         ),
-    )
+    ).ask_id
     suggested = {**PICK, "model": SONNET, "effort": "low"}
     async with api as client:
         if not suggest:

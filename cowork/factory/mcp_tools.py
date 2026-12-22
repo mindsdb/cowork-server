@@ -210,8 +210,9 @@ class WorkItemListResult(ToolResult):
 
 class SessionProposeResult(ToolResult):
     proposal_ask_id: str
-    #: The proposal is open: the user hasn't answered it yet.
-    state: Literal["open"] = "open"
+    #: ``open``: this call opened the card, or a replacement's. ``already_open``: the card waited before this call,
+    #: and the start line and the picks this call sent are not on it. The user has answered neither yet.
+    state: Literal["open", "already_open"]
 
 
 class WorkItemProposeResult(ToolResult):
@@ -670,7 +671,7 @@ def _work_item_list(caller: Caller, args: WorkItemListInput) -> WorkItemListResu
 def _session_propose(caller: Caller, args: SessionProposeInput) -> SessionProposeResult:
     scope = caller.scope
     try:
-        ask_id = propose_agent(
+        proposed = propose_agent(
             db_uri=scope.db_uri, owner=scope.user_id, project_id=scope.project_id,
             proposed_by_session_id=caller.session_id, proposed_by_name=_caller_name(caller), proposal=args,
         )
@@ -678,7 +679,9 @@ def _session_propose(caller: Caller, args: SessionProposeInput) -> SessionPropos
         raise ToolRefusal("not_your_work_item") from None
     except ProposalRefused:
         raise ToolRefusal("invalid_argument") from None
-    return SessionProposeResult(proposal_ask_id=ask_id)
+    return SessionProposeResult(
+        proposal_ask_id=proposed.ask_id, state="already_open" if proposed.already_open else "open",
+    )
 
 
 def _work_item_propose(caller: Caller, args: ChangeProposalInput) -> WorkItemProposeResult:
@@ -1331,11 +1334,12 @@ SESSION_PROPOSE = Tool(
     description=(
         "Propose an agent on a Draft or In progress work item in the project you coordinate. The user sees a"
         " card and decides whether to start it, and you keep working meanwhile. Opening the card starts nothing."
-        " A work item from work_item_create or the user's Create already has its first agent's card. Until the user"
-        " starts it, this call returns that card's proposal_ask_id and opens nothing: suggest its picks with"
-        " work_item_suggest."
-        " While your proposal of the same agent on the same work item is open, a second call returns its"
-        " proposal_ask_id and opens nothing. To propose replacing yourself, set flow_agent to coordinator and"
+        " A work item from work_item_create or the user's Create already has its first agent's card, and until the"
+        " user starts it this call opens nothing: suggest its picks with work_item_suggest, and put what the agent"
+        " should know in the description with work_item_note_append."
+        " While your proposal of the same agent on the same work item is open, a second call opens nothing either."
+        " Both answer the waiting card's proposal_ask_id with state already_open, and the card takes neither the"
+        " start line nor the picks you sent, so never tell the user it has them. To propose replacing yourself, set flow_agent to coordinator and"
         " replaces to your own name or session ID. Omit work_item_id, start_line, and the work-item settings."
         " The user reviews the successor's start line and settings in the coordinator panel."
     ),
