@@ -170,18 +170,36 @@ async def test_project_asset_keeps_ordinary_names_and_refuses_secrets(tmp_path):
         token=token, rel_path="openapi.json", scope=LOCAL_SCOPE, refuse_service_files_for="index.html",
     )
     assert await served_body(served) == b"{}"
-    with pytest.raises(HTTPException):
+    with pytest.raises(HTTPException) as caught:
         project_files_ep._preview_asset(
             token=token, rel_path=".env", scope=LOCAL_SCOPE, refuse_service_files_for="index.html",
         )
+    assert caught.value.status_code == 404
 
 
-async def test_project_asset_refuses_a_hard_link(tmp_path):
-    base, _page, token = _project_mount(tmp_path, "docs/index.html")
+async def test_project_asset_refuses_a_hard_link_but_not_for_the_page(tmp_path):
+    base, page, token = _project_mount(tmp_path, "docs/index.html")
     outside = tmp_path / "outside.txt"
     outside.write_text("someone else's", encoding="utf-8")
     os.link(outside, base / "docs" / "copy.txt")
-    with pytest.raises(HTTPException):
+    with pytest.raises(HTTPException) as caught:
         project_files_ep._preview_asset(
             token=token, rel_path="copy.txt", scope=LOCAL_SCOPE, refuse_service_files_for="index.html",
         )
+    assert caught.value.status_code == 404
+    os.link(page, tmp_path / "page-twin.html")
+    served = project_files_ep._preview_asset(
+        token=token, rel_path="index.html", scope=LOCAL_SCOPE, refuse_service_files_for="index.html",
+    )
+    assert await served_body(served) == b"<p>page</p>"
+
+
+async def test_project_asset_refuses_a_link_to_a_service_file(tmp_path):
+    base, _page, token = _project_mount(tmp_path, "docs/index.html")
+    (base / "docs" / ".env").write_text("SECRET=1", encoding="utf-8")
+    os.symlink(base / "docs" / ".env", base / "docs" / "pic.png")
+    with pytest.raises(HTTPException) as caught:
+        project_files_ep._preview_asset(
+            token=token, rel_path="pic.png", scope=LOCAL_SCOPE, refuse_service_files_for="index.html",
+        )
+    assert caught.value.status_code == 404

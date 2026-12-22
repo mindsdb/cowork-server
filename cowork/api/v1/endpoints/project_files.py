@@ -2888,9 +2888,10 @@ def _preview_asset(
             for candidate in (rel_path, target.relative_to(parent).as_posix())
         ):
             raise HTTPException(status_code=404, detail="Asset not found")
-        # A cell can hard-link any of the person's files into the project.
+        # A cell can hard-link any of the person's files into the project. The
+        # page is the file the person chose to open, so it is exempt.
         try:
-            if target.lstat().st_nlink != 1:
+            if target != (parent / refuse_service_files_for).resolve() and target.lstat().st_nlink != 1:
                 raise HTTPException(status_code=404, detail="Asset not found")
         except OSError as exc:
             raise HTTPException(status_code=404, detail="Asset not found") from exc
