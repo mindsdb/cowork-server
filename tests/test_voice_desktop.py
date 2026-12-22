@@ -62,12 +62,13 @@ def _user(**values):
 # ── the settings ───────────────────────────────────────────────────────────
 
 
-def test_the_settings_default_to_the_computer_for_voice_and_no_desktop_tool(monkeypatch):
+def test_the_settings_default_to_no_computer_for_voice_and_no_desktop_tool(monkeypatch):
     monkeypatch.delenv("COWORK_VOICE_ANTON_COMPUTER", raising=False)
     monkeypatch.delenv("COWORK_VOICE_ANTON_DESKTOP_TOOL", raising=False)
     get_app_settings.cache_clear()
     settings = get_app_settings()
-    assert settings.voice_anton_computer is True and settings.voice_anton_desktop_tool is False
+    # Off by default since the tiers (ENG-5836): the call keeps the computer; Anton gets the agent tier's work.
+    assert settings.voice_anton_computer is False and settings.voice_anton_desktop_tool is False
     assert "stopgap while the desktop tool" in type(settings).model_fields["voice_anton_computer"].description.lower()
     _flags(monkeypatch, computer_on=False, desktop_tool=True)
     assert get_app_settings().voice_anton_computer is False and voice_desktop.enabled() is True

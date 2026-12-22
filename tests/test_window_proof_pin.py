@@ -208,6 +208,7 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/coding/project-resources/inspect", ("POST",)): (
         "learn whether any path on this computer is a folder or a Git repository"
     ),
+    ("/api/v1/coding/workspace/windows-local", ("POST",)): "trigger elevated sandbox setup and authorize direct Local work in a chosen folder",
     ("/api/v1/coding/workspace/initialize-git", ("POST",)): "make any folder on this computer a Git repository",
     ("/api/v1/coding/git/identity", ("PUT",)): (
         "set the Git author name and email for commits on this computer where none is set"
@@ -820,8 +821,9 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     publishing) and the other writes the criterion covers are the rest. Both
     walkers put each new write route in it unless the route says why not.
     161: voice's consult outcome, which writes a lesson into memory (ENG-5748).
-    162: the preview check answer, which decides whether the agent's edit is kept."""
-    assert len(proof_routes) <= 162, (
+    162: Windows local setup, which authorizes direct work in a chosen folder.
+    163: the preview check answer, which decides whether the agent's edit is kept."""
+    assert len(proof_routes) <= 163, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

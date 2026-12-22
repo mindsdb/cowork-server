@@ -116,3 +116,46 @@ def test_the_client_keeps_only_the_latest_patches(tmp_path, monkeypatch):
 ])
 def test_a_patch_call_names_the_files_it_writes(item, files):
     assert patch_files(item) == files
+
+
+# Answers an interrupt only once nothing holds the reader.
+STOP_PEER = """
+import json
+import sys
+
+def send(message):
+    print(json.dumps(message), flush=True)
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "ask":
+        send({"id": "late", "method": "item/commandExecution/requestApproval",
+              "params": {"threadId": "parent", "turnId": "t1", "itemId": "i1", "command": "make", "cwd": "/tmp"}})
+    elif msg.get("method") == "turn/interrupt":
+        send({"id": msg["id"], "result": {}})
+"""
+
+
+def test_an_approval_sent_after_stop_does_not_hold_the_interrupt(tmp_path):
+    stopping = False
+    opened = Queue()
+    approvals = ApprovalBroker(
+        lambda _, item: opened.put(item), lambda *_: None, lambda _: [], is_stopping=lambda _: stopping,
+    )
+    config = CodexConfig(cwd=str(tmp_path), launch_args_override=(sys.executable, "-u", "-c", STOP_PEER))
+    client = PatchFilesCodexClient(
+        config=config, approval_handler=lambda method, params: approvals.request("parent", method, params),
+    )
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        client.start()
+        try:
+            # Stop marks the task and clears open cards; Codex had already sent one more.
+            stopping = True
+            approvals.cancel_session("parent")
+            client._write_message({"method": "ask"})
+            interrupt = executor.submit(client._request_raw, "turn/interrupt", {"threadId": "parent", "turnId": "t1"})
+            assert interrupt.result(timeout=5) == {}
+            assert opened.empty()
+        finally:
+            approvals.cancel_session("parent")
+            client.close()
