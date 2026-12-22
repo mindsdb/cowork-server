@@ -424,3 +424,10 @@ def test_general_phrasings_from_the_catalog(say, macro, params):
 def test_back_to_before_is_the_previous_app(say):
     got = voice_step.pick_rules(say, {"front_app": "Finder", "memory": {"app_history": ["Slack", "Finder"]}})
     assert (got.macro, got.place) == ("go_back", {"app": "Slack"})
+
+
+def test_go_back_names_the_app_when_history_is_short_or_our_window_is_key():
+    one = {"front_app": "Finder", "memory": {"app_history": ["Slack"]}}
+    assert voice_step.pick_rules("go back", one).place == {"app": "Slack"}
+    ours = {"front_app": "Cowork", "memory": {"app_history": ["Finder"]}}
+    assert voice_step.pick_rules("switch back", ours).place == {"app": "Finder"}

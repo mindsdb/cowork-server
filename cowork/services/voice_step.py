@@ -557,8 +557,14 @@ def _ours(app: str) -> bool:
 def _with_place(out: Pick, context: dict) -> None:
     if out.macro == "go_back":
         hist = [h for h in (_memory(context).get("app_history") or []) if isinstance(h, str) and not _ours(h)]
-        if len(hist) >= 2:
-            out.place = {**out.place, "app": hist[-2].split("@")[0].split(":")[0]}  # the app before this one
+        apps = [h.split("@")[0].split(":")[0] for h in hist]
+        front = str(context.get("front_app") or "")
+        if len(apps) >= 2:
+            out.place = {**out.place, "app": apps[-2]}  # the app before this one
+        elif apps and apps[-1] != front and not _ours(front):
+            out.place = {**out.place, "app": apps[-1]}  # the one app used before the front one
+        elif apps and _ours(front):
+            out.place = {**out.place, "app": apps[-1]}  # our window is key: back to the app the person was in
         return
     if out.place.get("app") or out.macro.startswith("widget_") or (out.macro in _NO_PLACE and not out.rerun):
         return
