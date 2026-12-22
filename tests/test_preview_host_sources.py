@@ -111,6 +111,8 @@ async def test_asset_injects_the_comments_layer_into_its_page(monkeypatch, tmp_p
 
 
 async def test_draft_passes_the_listener_options(monkeypatch):
+    from cowork.services.comments_layer import ACTIVATION_PARAM
+
     seen = {}
 
     async def fake_review(scope, project, artifact, *, read):
@@ -119,7 +121,9 @@ async def test_draft_passes_the_listener_options(monkeypatch):
 
     monkeypatch.setattr(sources, "review_artifact_and_read", fake_review)
     cap = Capability(label="l", source="draft", ref={"proj": "local", "art": "a" * 32})
-    assert await sources.read_source(cap, "TOK", "index.html", _request()) == "response"
+    request = _request(f"{ACTIVATION_PARAM}=2".encode())
+    assert await sources.read_source(cap, "TOK", "index.html", request) == "response"
+    assert seen["comment_layer"] == 2
     assert seen["pdf_assets"].startswith("/_t/TOK/")
     assert seen["cors"] is True
     assert seen["refuse_service_files"] is True
