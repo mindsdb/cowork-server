@@ -311,3 +311,53 @@ def test_wrong_reader_and_changed_account_never_send_pending_edits(page_world):
     provider.viewer = "viewer"
     sync.reconcile_page(db_uri=uri, owner_user_id="owner", page_id=page)
     assert provider.updates == ["Only the approved account may send this"] and len(provider.creates) == 1
+
+
+@pytest.mark.usefixtures("handoff_held")
+async def test_polling_an_idle_reader_pulls_a_later_remote_edit(page_world, library_api, monkeypatch):
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+
+    from cowork.factory import findings_sync_worker as workers
+    from cowork.factory.models import FindingsSyncRow
+
+    uri, page, provider = page_world
+    args = {"db_uri": uri, "owner": "owner", "page_id": page}
+    route = f"/api/v1/factory/library/pages/{page}/linear-sync"
+    worker = workers.FindingsSyncWorker(db_uri=uri)
+    monkeypatch.setattr(library_api.app.state, "findings_sync_worker", worker, raising=False)
+    monkeypatch.setattr(workers, "factory_owner_user_id", lambda: "owner")
+    reconciled = asyncio.Event()
+    def observed(**kwargs):
+        sync.reconcile_page(**kwargs)
+        worker.loop.call_soon_threadsafe(reconciled.set)
+    monkeypatch.setattr(workers, "reconcile_page", observed)
+
+    # An open but unlinked page and a freshly confirmed page schedule no extra requests.
+    assert library_api.get(route, headers=HEADERS).json()["state"] == "local"
+    shown = library_linear.preview(**args, choice=library_linear.TargetChoice(kind="issue", ref=provider.issue))
+    confirmed = library_linear.confirm(**args, shown=shown)
+    assert library_api.get(route, headers=HEADERS).json()["common_version"] == confirmed.common_version
+    await asyncio.sleep(0)
+    assert not worker.opened
+
+    task = asyncio.create_task(worker.run())
+    try:
+        # Finish the startup check first. The remote edit must arrive while the reader is idle.
+        await asyncio.wait_for(reconciled.wait(), 5)
+        reconciled.clear()
+        doc = next(iter(provider.documents))
+        provider.documents[doc] = "Changed by a teammate while the page stayed open"
+        with write_transaction(db_uri=uri) as db:
+            db.get(FindingsSyncRow, (page, provider.issue)).last_synced_at = datetime.now(UTC) - timedelta(minutes=1)
+        assert due_pages(db_uri=uri, owner="owner") == {}
+        assert library_api.get(route, headers=HEADERS).json()["common_version"] == confirmed.common_version
+        await asyncio.wait_for(reconciled.wait(), 5)
+        state = library_api.get(route, headers=HEADERS).json()
+        assert state["common_version"] > confirmed.common_version
+        assert library.get_page(db_uri=uri, owner_user_id="owner", page_id=page).body_markdown == provider.documents[doc]
+        assert not provider.updates
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task

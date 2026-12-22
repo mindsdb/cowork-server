@@ -1,8 +1,9 @@
 """The signed-in Library page's Linear upload, approval, and conflict controls."""
 
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 
 from cowork.api.v1.permissions import WindowProof, require
 from cowork.common.settings.app_settings import get_app_settings
@@ -19,15 +20,23 @@ from cowork.factory.library_linear_contracts import (
 from cowork.factory.start_routes import start_owner
 
 Owner = Annotated[str, Depends(start_owner)]
+# Several windows can display the same page. Their status polls share the last completed remote read.
+MIN_REFRESH_AGE = timedelta(seconds=15)
 
 router = APIRouter(prefix="/library/pages/{page_id}/linear-sync", dependencies=[Depends(require(WindowProof))])
 
 
 @router.get("")
-def page_sync_status(page_id: str, owner: Owner) -> LibrarySyncState:
+def page_sync_status(page_id: str, request: Request, owner: Owner) -> LibrarySyncState:
     with _errors():
-        return library_linear.status(db_uri=get_app_settings().database.uri, owner=owner,
-                                     page_id=page_id)
+        state = library_linear.status(db_uri=get_app_settings().database.uri, owner=owner, page_id=page_id)
+    # The open reader polls even when its local version is unchanged. The worker checks the
+    # remote document asynchronously; local writes and failed transfers already have their own queue.
+    worker = getattr(request.app.state, "findings_sync_worker", None)
+    if (worker is not None and state.state in ("synced", "conflict")
+            and state.last_synced_at is not None and datetime.now(UTC) - state.last_synced_at >= MIN_REFRESH_AGE):
+        worker.page_opened(owner=owner, page_id=state.page_id)
+    return state
 
 
 @router.get("/targets")
