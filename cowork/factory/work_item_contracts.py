@@ -134,6 +134,8 @@ class Part(WorkItemFields):
     ticket_ref: str | None = None
     state: Literal["proposed", "running", "done", "failed", "merged", "dropped"]
     agent_step: str | None = None
+    #: Why a failed part stopped, in one line such as "2 tests fail on a 503"; None on every other part.
+    failure: str | None = None
 
 
 PullRequestState = Literal["draft", "open", "merged", "closed"]

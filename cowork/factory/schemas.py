@@ -248,6 +248,11 @@ class SnapshotSessionRow(SessionRow):
     #: (``contract.ClaudeRelaunchAnswer``).
     #: Mirrored in cowork's src/shared/factory-contract.ts.
     plan_restart: PlanRestart | None = None
+    #: The label of the part this agent builds, such as ``b``, from the proposal of the go that launched it
+    #: (``launch_frame.launch_part_labels``); None for every agent that builds no part, Build's own included. A
+    #: part's agent carries it from its launch, before the work item's ``parts`` name its session. cowork nests
+    #: such an agent under Build in the Agents list.
+    part_label: str | None = None
 
 
 class SessionCost(BaseModel):
