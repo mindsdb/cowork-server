@@ -74,6 +74,32 @@ def terminal_submission(*, session_id: str, body: TerminalSubmission, request: R
                  at=now, prompt=digest, spans=[span.model_dump() for span in body.spans]))
 
 
+def opens_with_start_line(*, db: Session, session_id: str, prompt: str | None) -> bool:
+    """Whether ``prompt`` is the go's start line opening the session's first hook turn: the line the go check wrote,
+    or that line without Cowork's skills. The agent list's turns, which may come first, hold no prompt."""
+    if not prompt:
+        return False
+    prior_turn = select(FactoryEventRow.seq).where(
+        FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "turn.started",
+        FactoryEventRow.source == "hook",
+    ).exists()
+    start = db.exec(select(AskRow.go_start_line, AskRow.go_start_line_without_plugin).where(
+        AskRow.launch_session_id == session_id, ~prior_turn,
+    )).first()
+    return start is not None and prompt in {line for line in start if line is not None}
+
+
+def start_line_spans(prompt: str) -> list[PromptSpan]:
+    """Where a start line's text came from. The sidecar's own words take the line's first line, and the person's
+    note follows on a line of its own (``handoffs._proposal``), so the rest is typed. A line the person edited on
+    the card is their words throughout, and its first line still shows as the start."""
+    head, _, note = prompt.partition("\n")
+    spans = [PromptSpan(start=0, end=len(head), origin="start_line")]
+    if note.strip():
+        spans.append(PromptSpan(start=len(head) + 1, end=len(prompt), origin="typed"))
+    return spans
+
+
 def consume_terminal_spans(*, db: Session, launch_seq: int, event: TurnStarted) -> list[PromptSpan]:
     receipt = db.get(FactoryPromptSubmission, (launch_seq, "next"))
     if receipt is None:
