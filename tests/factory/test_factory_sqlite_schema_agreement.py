@@ -23,11 +23,8 @@ import sqlalchemy as sa
 from cowork.factory import measurement_rollup_tables  # noqa: F401  (adds its tables to the metadata)
 from cowork.factory.models import FACTORY_METADATA
 from cowork.factory.postgres_lineage import SQLITE_REVISION_ONLY_OBJECTS
-from tests.factory import postgres_databases
-
-pytestmark = pytest.mark.skipif(
-    postgres_databases.factory_tests_on_postgresql(), reason="reads the SQLite head's file"
-)
+# Both tests read the SQLite head's file.
+pytestmark = pytest.mark.sqlite_only
 
 _CHECK = re.compile(r"CONSTRAINT (\w+) CHECK")
 
