@@ -320,6 +320,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/voice/consult/outcome", ("POST",)): (
         "turn a voice fix into a lesson in the person's memory, which later voice prompts read"
     ),
+    ("/api/v1/ws/tickets", ("POST",)): (
+        "mint the single-use ticket that opens the realtime WebSocket as this window's user"
+    ),
     # Connections and their credentials.
     ("/api/v1/connectors/oauth/{engine}/credentials", ("GET",)): (
         "read a built-in connector's bundled OAuth client values, which ship in every installer and "
@@ -832,8 +835,9 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     161: voice's consult outcome, which writes a lesson into memory (ENG-5748).
     216: the person's own work, comment writes, stopping work (voice's pending desktop actions included)
     and a published page's tracking and email gate, now that a page in a desktop preview frame may hold
-    the bearer token."""
-    assert len(proof_routes) <= 216, (
+    the bearer token.
+    217: the realtime WebSocket's ticket route."""
+    assert len(proof_routes) <= 217, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )
