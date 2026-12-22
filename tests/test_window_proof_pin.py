@@ -6,7 +6,10 @@ the hand-off. A route that approves an agent's action, reveals or writes a
 credential, or changes a gate on what the agent may do declares it, and so
 does every Code mode write route except those whose callers hold a credential
 of their own and never the proof (CODE_MODE_WRITES_WITHOUT_THE_PROOF), so
-agent code on the same machine can't do those things for itself.
+agent code on the same machine can't do those things for itself. A
+route that creates, changes or deletes the person's own work, or stops it,
+declares it too: a page in a desktop preview frame that got the bearer
+token must not do that, though the person's own agent could.
 
 The pin matters in both directions, so the assertions run both ways. A route
 that loses the declaration lets an agent holding the bearer token act as the
@@ -128,9 +131,20 @@ ROUTE_OUTSIDE_MESSAGES = (
     "bind a messaging channel's outside group or thread to a project or chat, with the instructions and "
     "trigger rule the caller wrote, so outside messages prompt the agent there"
 )
+#: A page in a desktop preview frame holding the bearer token is the caller
+#: these two keep out; the person's own agent could do the same anyway.
+CHANGE_THE_PERSONS_WORK = (
+    "create, change, move or delete the person's chats, tasks, projects, files, attachments, artifacts, "
+    "comments, pins, comparisons or analytics in their name"
+)
+STOP_THE_PERSONS_WORK = (
+    "take down the person's publication, delete or pause a scheduled task, detach a channel binding "
+    "or a chat's folder, withdraw a picked file, or cancel a running turn"
+)
 
-#: (path, methods) -> what an agent holding the bearer token could do with
-#: the route if it did not ask for the window proof.
+#: (path, methods) -> what a caller holding the bearer token alone (agent code
+#: on this computer, or a page in a desktop preview frame) could do with the
+#: route if it did not ask for the window proof.
 WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     # Code mode: answer for the person, or widen a task's own sandbox.
     ("/api/v1/coding/sessions/{session_id}/approvals/{approval_id}", ("POST",)): (
@@ -490,7 +504,9 @@ CODE_MODE_WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
 }
 
 # Why a write route outside Code mode doesn't ask for the proof. Each reason
-# says why the criterion at the top of this file doesn't cover the route.
+# says why the criterion at the top of this file doesn't cover the route, and
+# holds for both callers that hold the bearer token alone: agent code on this
+# computer and a page in a desktop preview frame.
 
 CHANGES_THE_PERSONS_OWN_WORK = (
     "creates, edits, organizes or deletes the person's own chats, tasks, projects, files, artifacts, "
@@ -503,7 +519,9 @@ STOPS_OR_NARROWS = (
 )
 CHANGES_NOTHING = (
     "reads, checks, tests, searches, shows or reloads what is already there, or gives a fixed answer; "
-    "it stores and approves nothing, and a stored key goes only to the address saved with it"
+    "it stores and approves nothing, and a stored key goes only to the address saved with it. Like a "
+    "GET's, its answer is kept from a foreign page by limiting which frames get the bearer token, not "
+    "by the proof"
 )
 ASKS_A_MODEL = (
     "asks a model, with the MindsHub credential the caller sends, for an answer only (a voice call, or "
@@ -511,9 +529,8 @@ ASKS_A_MODEL = (
     "own routes"
 )
 CHANGES_A_PREFERENCE = (
-    "changes a preference of the person or their organization (the active MindsHub workspace, the "
-    "app's look, the harness channel chats run on, a published artifact's analytics) that approves "
-    "nothing, holds no credential and widens no gate"
+    "changes a preference of the person or their organization (the app's look, a published "
+    "artifact's analytics) that approves nothing, holds no credential, widens no gate and removes nothing"
 )
 RECORDS_A_PROVIDER_GRANT = (
     "records the files the person picked in a provider's own picker; the provider's grant, not this "
