@@ -682,3 +682,92 @@ def test_windows_local_repairs_existing_session_without_opening_runtime(tmp_path
     with pytest.raises(ValueError, match="folder has changed"):
         service.setup_windows_sandbox("task", CREDS)
     assert calls == [local.root]
+
+
+@pytest.fixture
+def windows_local_task(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from cowork.coding import windows_local, workspace_mode
+
+    for module in (windows_local, workspace_mode):
+        monkeypatch.setattr(module, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(windows_local, "_setup", lambda root: None)
+    monkeypatch.setattr(windows_local.WindowsLocal, "status", lambda self: "ready")
+    engine = FakeEngine()
+    engine.id = "codex"
+    service = service_with(tmp_path, engine)
+    folder = tmp_path / "project"
+    folder.mkdir()
+    service.session_factory.windows_local.enable(folder)
+    return service, folder
+
+
+def test_windows_local_failed_consent_save_never_enables_folder(windows_local_task, monkeypatch):
+    import os
+
+    service, folder = windows_local_task
+    local = service.session_factory.windows_local
+    other = folder.parent / "other"
+    other.mkdir()
+
+    def denied(*args):
+        raise PermissionError("cannot save")
+
+    monkeypatch.setattr(os, "replace", denied)
+    with pytest.raises((PermissionError, RuntimeError), match="save"):
+        local.enable(other)
+    assert not local.has_consent(other)
+    assert local.has_consent(folder)
+
+
+def test_windows_local_rejects_inherited_full_access_before_preparing(windows_local_task):
+    service, folder = windows_local_task
+    project = service.projects.create(ProjectCreateRequest(
+        name="Local", folders=[ProjectFolder(id="app", name="App", path=str(folder))],
+        default_engine_id="codex", default_model="fake-model", permission_mode="full_access",
+    ))
+    with pytest.raises(ValueError, match="Windows Local"):
+        service.session_factory.begin(SessionCreateRequest(
+            project_id=project.id, prompt="Build", workspace_mode="in_place",
+        ), CREDS, "codex", "fake-model")
+    assert not service.list_sessions().items
+
+
+def test_windows_local_cannot_switch_to_reapproved_replacement_during_preparation(windows_local_task):
+    service, folder = windows_local_task
+    factory = service.session_factory
+    pending = factory.begin(SessionCreateRequest(
+        path=str(folder), prompt="Build", workspace_mode="in_place",
+    ), CREDS, "codex", "fake-model")
+    folder.rename(folder.parent / "original")
+    folder.mkdir()
+    factory.windows_local.enable(folder)
+    with pytest.raises(ValueError, match="folder changed"):
+        factory.complete(pending, lambda: False, deleted=lambda: False)
+
+
+def test_windows_local_rechecks_identity_after_pinning_before_any_grant(windows_local_task, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from cowork.coding import windows_ancestors, windows_local
+    from cowork.coding.contracts import PermissionMode
+
+    service, folder = windows_local_task
+    session = SimpleNamespace(
+        workspace_path=str(folder), windows_local_identity=windows_local.folder_key(folder, service.root)[1:],
+        workspace_mode=WorkspaceMode.in_place, permission_mode=PermissionMode.workspace, engine_id="codex",
+        network_access=False, additional_dirs=[],
+    )
+
+    @contextmanager
+    def pin(path):
+        path.rename(path.parent / "original")
+        path.mkdir()
+        yield
+
+    monkeypatch.setattr(windows_ancestors, "_pin", pin)
+    monkeypatch.setattr(windows_ancestors, "_parents", lambda path: [path.parent])
+    monkeypatch.setattr(windows_ancestors, "_grant", lambda path: pytest.fail("granted a replacement folder"))
+    with pytest.raises(RuntimeError, match="folder.*changed"):
+        with service.runtimes.turn_access(session):
+            pytest.fail("opened a replacement folder")

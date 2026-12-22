@@ -109,6 +109,7 @@ class PendingLocalSession:
     reasoning_effort: str | None
     workspace_mode: WorkspaceMode
     control_snapshot: TaskControlSnapshot
+    windows_key: windows_local.FolderKey | None
     code_skills: CodeSkillService | None
 
 
@@ -308,13 +309,14 @@ class CodingSessionFactory:
             )
             runs_locally = control_snapshot.computer.id == self.control.local_computer.id
             explicit_mode = request.explicit_workspace_mode
-            windows_ready = False
+            windows_key = None
             if runs_locally and windows_local.on_windows() and not _org_mode() and explicit_mode != WorkspaceMode.worktree:
                 try:
                     folder = self.windows_folder(project, request.path)
-                    windows_ready = self.windows_local.configured(folder)
+                    windows_key = self.windows_local.configured_key(folder)
                 except (OSError, WorkspaceError, ValueError):
                     pass
+            windows_ready = windows_key is not None
             moved_from_busy_folder = False
             try:
                 workspace_mode = resolve_workspace_mode(
@@ -394,7 +396,11 @@ class CodingSessionFactory:
             if workspace_mode == WorkspaceMode.in_place and windows_local.on_windows():
                 if engine_id != "codex" or not windows_ready:
                     raise ValueError("Set up the Windows sandbox for this folder first.")
-                windows_local.check_controls(request.permission_mode, request.network_access, request.additional_dirs)
+                permission = (
+                    project.permission_mode if project and "permission_mode" not in request.model_fields_set
+                    else request.permission_mode
+                )
+                windows_local.check_controls(permission, request.network_access, request.additional_dirs)
             validate_directories(request.additional_dirs)
         except Exception:
             with suppress(KeyError, ValueError):
@@ -402,6 +408,7 @@ class CodingSessionFactory:
             raise
         self.control.set_run_status(control_snapshot.run.id, RunStatus.preparing)
         pending = PendingLocalSession(
+            windows_key=windows_key if workspace_mode == WorkspaceMode.in_place else None,
             session_id=session_id,
             request=request,
             project=project,
@@ -497,12 +504,15 @@ class CodingSessionFactory:
         request = pending.request
         preparation: LocalSessionPreparation | None = None
         try:
+            if pending.windows_key and self.windows_local.consented_key(pending.windows_key[0]) != pending.windows_key:
+                raise ValueError("The Windows Local folder changed. Set up the folder again.")
             preparation = self._prepare_local_session(
                 session_id, request, pending.project, pending.workspace_mode, deleted=deleted,
             )
             contexts = list(request.source_contexts)
             skill_resolution = self.skills.resolve(session_id, preparation.project, pending.code_skills)
             session = self._build_local_session(
+                windows_key=pending.windows_key,
                 session_id=session_id,
                 request=request,
                 engine_id=pending.engine_id,
@@ -563,6 +573,7 @@ class CodingSessionFactory:
         snapshot = pending.control_snapshot
         return CodingSession(
             id=pending.session_id,
+            windows_local_identity=pending.windows_key[1:] if pending.windows_key else None,
             title=task_title(request.prompt),
             engine_id=pending.engine_id,
             engine_adapter_version=pending.adapter_version,
@@ -756,6 +767,7 @@ class CodingSessionFactory:
         model: str,
         control_snapshot: TaskControlSnapshot,
         preparation: LocalSessionPreparation,
+        windows_key: windows_local.FolderKey | None,
         skill_resolution: SkillResolution,
         contexts: list[SourceContext],
         reasoning_effort: str | None,
@@ -779,9 +791,9 @@ class CodingSessionFactory:
         identity = None
         if windows_local.on_windows() and workspace_mode == WorkspaceMode.in_place:
             folder = Path(primary.workspace_path)
-            if not self.windows_local.has_consent(folder):
+            if windows_key is None or self.windows_local.consented_key(folder) != windows_key:
                 raise ValueError("The Windows Local folder changed. Set up the folder again.")
-            identity = windows_local.folder_key(folder, self.workspaces.root)[1:]
+            identity = windows_key[1:]
         return CodingSession(
             windows_local_identity=identity,
             id=session_id,

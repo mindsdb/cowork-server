@@ -106,7 +106,10 @@ def _setup(root: Path) -> None:
             raise RuntimeError(_ERROR)
 
 
-def folder_key(folder: Path, root: Path) -> tuple[Path, int, int]:
+FolderKey = tuple[Path, int, int]
+
+
+def folder_key(folder: Path, root: Path) -> FolderKey:
     if folder.drive.startswith("\\\\") or any(p.is_junction() or p.is_symlink() for p in (folder, *folder.parents)):
         raise ValueError("Choose a local folder without redirects.")
     folder = folder.resolve(strict=True)
@@ -141,15 +144,19 @@ class WindowsLocal:
             log.warning("Ignoring unreadable Windows Local folder list")
             return set()
 
-    def _save(self) -> None:
+    def _save(self, enabled: set[FolderKey]) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._path.with_suffix(".tmp")
-        items = sorted([str(path), dev, ino] for path, dev, ino in self.enabled)
+        items = sorted([str(path), dev, ino] for path, dev, ino in enabled)
         tmp.write_text(json.dumps(items), encoding="utf8")
         os.replace(tmp, self._path)
 
+    def consented_key(self, folder: Path) -> FolderKey | None:
+        key = folder_key(folder, self.root)
+        return key if key in self.enabled else None
+
     def has_consent(self, folder: Path) -> bool:
-        return folder_key(folder, self.root) in self.enabled
+        return self.consented_key(folder) is not None
 
     def status(self) -> str:
         """Query the isolated home without setup, elevation or opening a task."""
@@ -162,9 +169,15 @@ class WindowsLocal:
             log.warning("Could not verify Windows Local sandbox readiness", exc_info=True)
             return "unknown"
 
+    def configured_key(self, folder: Path) -> FolderKey | None:
+        key = self.consented_key(folder)
+        if key is None or self.status() != "ready":
+            return None
+        # The readiness probe can take seconds. Keep the original identity.
+        return key if self.consented_key(folder) == key else None
+
     def configured(self, folder: Path) -> bool:
-        # Consent survives a restart. Sandbox provisioning can change independently.
-        return self.has_consent(folder) and self.status() == "ready"
+        return self.configured_key(folder) is not None
 
     def enable(self, folder: Path, *, expected_identity: tuple[int, int] | None = None) -> None:
         if sys.platform != "win32":
@@ -182,9 +195,11 @@ class WindowsLocal:
                 raise RuntimeError(_ERROR) from exc
             if key != folder_key(folder, self.root):
                 raise ValueError("The selected folder changed during setup. Choose it again.")
-            self.enabled.add(key)
-        finally:
+            enabled = self.enabled | {key}
             try:
-                self._save()
-            finally:
-                _SETUP.release()
+                self._save(enabled)
+            except OSError as exc:
+                raise RuntimeError("Could not save Windows Local folder consent. Try setup again.") from exc
+            self.enabled = enabled
+        finally:
+            _SETUP.release()

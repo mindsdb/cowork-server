@@ -187,9 +187,11 @@ def _shared(path: Path):
 
 
 @contextmanager
-def access(folder: Path):
+def access(folder: Path, expected_identity: tuple[int, int]):
     with ExitStack() as stack:
         stack.enter_context(_pin(folder))
+        if tuple(_identity(folder)) != expected_identity:
+            raise RuntimeError("The Windows Local folder has changed.")
         for path in _parents(folder):
             stack.enter_context(_shared(path))
         yield
