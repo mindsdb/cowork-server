@@ -1,7 +1,8 @@
 """WindowProof asked of every route, both ways.
 
 Builds the app as ``create_app()`` builds it and calls each method of every
-HTTP route (the app has no websocket route), with a placeholder for each path
+HTTP route (its one websocket route, /api/v1/ws, takes a single-use ticket
+instead (WebSocketTicket)), with a placeholder for each path
 parameter and no body, from a loopback client in local tenancy. Every guard in
 front of WindowProof therefore passes for real, with no dependency override:
 ``require_local`` sees a loopback peer, socket and host, and the tenancy
