@@ -330,8 +330,9 @@ def _git_executable() -> str:
         return "git"
     # A new installer updates the registry PATH, not the running app's copy.
     # Recheck standard Git for Windows locations while Git is missing, and put
-    # the one found on this process's PATH: that also reaches sandboxed steps
-    # that run a plain "git", and every process started afterwards.
+    # the one found on this process's PATH for every process started
+    # afterwards. A sandboxed command still needs Git's full path: see
+    # ``check_sandbox.sandboxed_argv``.
     locations = [
         (os.environ.get("ProgramFiles"), Path("Git/cmd")),
         (os.environ.get("ProgramFiles(x86)"), Path("Git/cmd")),
@@ -573,13 +574,6 @@ class GitRunner:
                         self.filter_storage(working_directory, (working_directory / common.stdout.strip()).resolve(), reads)
                         if common.returncode == 0 else []
                     )
-                    if sys.platform == "win32":
-                        # The runner starts under a different account whose search
-                        # path may not find Git. A Git installed under the user's
-                        # profile may still be unreadable to that account.
-                        executable = shutil.which("git.exe")
-                        if executable and os.path.isabs(executable):
-                            argv[0] = executable
                     argv = check_sandbox.sandboxed_argv(argv, policy, (), storage=storage)
 
                 def run_once(remaining: float) -> subprocess.CompletedProcess[str]:
@@ -1426,10 +1420,13 @@ class WorkspaceManager:
             # here without the project-level preflight.
             self.check_git_identity(str(root))
             self.check_no_operation_in_progress(str(root))
-            with tempfile.TemporaryDirectory(prefix="cowork-commit-", ignore_cleanup_errors=True) as scratch:
-                message_file = Path(scratch) / "COMMIT_EDITMSG"
+            # The sandbox writes the message and new objects here. On Windows a
+            # tempfile folder would leave them owned by the sandbox account and
+            # unreadable to this process.
+            with _shared_scratch(self.scratch_root) as scratch:
+                message_file = scratch / "COMMIT_EDITMSG"
                 message_file.write_text(message.strip() + "\n", encoding="utf-8")
-                new_objects = Path(scratch).resolve() / "objects"
+                new_objects = scratch.resolve() / "objects"
                 new_objects.mkdir()
                 if checks is None:
                     self._add(root, "--all")
@@ -1624,11 +1621,15 @@ class WorkspaceManager:
 
         # No task is at hand here, so this is the narrowest policy that can stage.
         policy = CheckPolicy.for_task(PermissionMode.workspace, False, sandbox_home=self.root / "check-sandbox")
-        with tempfile.TemporaryDirectory(prefix="cowork-stage-", ignore_cleanup_errors=True) as scratch:
-            new_objects = Path(scratch).resolve() / "objects"
+        # A caller's private index is written by the staging step too.
+        writable = [root]
+        if environment and "GIT_INDEX_FILE" in environment:
+            writable.append(Path(environment["GIT_INDEX_FILE"]).parent)
+        with _shared_scratch(self.scratch_root) as scratch:
+            new_objects = scratch.resolve() / "objects"
             new_objects.mkdir()
             self._run_sandboxed_git_step(
-                root, policy, "Staging", ["git", *_platform_config_args(), "add", *args], [root], None, new_objects,
+                root, policy, "Staging", ["git", *_platform_config_args(), "add", *args], writable, None, new_objects,
                 environment=environment,
             )
 
@@ -1996,8 +1997,9 @@ class WorkspaceManager:
             "GIT_COMMITTER_NAME": "Cowork", "GIT_COMMITTER_EMAIL": "cowork@localhost",
         }
         index_path = Path(self.git.run(worktree, "rev-parse", "--path-format=absolute", "--git-path", "index").stdout.strip())
-        with tempfile.TemporaryDirectory(prefix="cowork-release-") as temporary:
-            private = Path(temporary) / "index"
+        # A scripted filter stages into this index from the sandbox.
+        with _shared_scratch(self.scratch_root) as temporary:
+            private = temporary / "index"
             if index_path.is_file():
                 shutil.copy2(index_path, private)
             environment = {"GIT_INDEX_FILE": str(private), "GIT_OPTIONAL_LOCKS": "0", **identity}

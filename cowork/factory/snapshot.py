@@ -13,7 +13,9 @@ the ask's Code Project. ``agent_folder`` is also None for that ask alone when
 a folder on the way to its agent's folder can't be searched. The snapshot
 logs each once per Project. Both are None for a coordinator's proposal of a
 later agent while no hand-off to that agent is open, since its card shows no
-permission line until that hand-off can take its Start.
+permission line until that hand-off can take its Start. An open sign-off whose
+answer opens a next agent (``then.next_agent``) carries both for that next agent,
+since its picks menu shows the checks before that agent starts.
 """
 
 import logging
@@ -403,7 +405,7 @@ class _AskSettings:
         mode = self._modes[row.project_id]
         return None if mode is None else engine_permission(flow_agent=flow_agent, project_mode=mode)
 
-    def agent_folder(self, *, row: AskRow, proposal: Proposal) -> AgentFolder | None:
+    def agent_folder(self, *, row: AskRow, flow_agent: FlowAgent, part_label: str | None) -> AgentFolder | None:
         """The folder the agent would work in first on Claude Code (``AgentFolders``)."""
         if row.work_item_id is None or row.project_id in self._unreadable:
             return None
@@ -414,7 +416,7 @@ class _AskSettings:
         except WorkItemNotFound:
             return None
         try:
-            return self._folders.folder(item=item, flow_agent=proposal.flow_agent, part_label=proposal.part_label)
+            return self._folders.folder(item=item, flow_agent=flow_agent, part_label=part_label)
         except WorkItemNotFound:
             return None
         except ValidationError:
@@ -544,7 +546,12 @@ def _open_asks(
             row=row, proposal=proposal, handoff=handoff, open_handoffs=open_handoffs,
         ):
             permission = settings.permission(row=row, flow_agent=proposal.flow_agent)
-            agent_folder = settings.agent_folder(row=row, proposal=proposal)
+            agent_folder = settings.agent_folder(row=row, flow_agent=proposal.flow_agent, part_label=proposal.part_label)
+        elif handoff is not None and handoff.then is not None and (next_agent := handoff.then.next_agent) is not None:
+            # An open sign-off (only a sign-off carries ``then``) reads for the agent its answer opens, whose
+            # checks its picks menu shows. Its preview takes no part, so neither does the folder.
+            permission = settings.permission(row=row, flow_agent=next_agent)
+            agent_folder = settings.agent_folder(row=row, flow_agent=next_agent, part_label=None)
         # The broker takes only the head of the queue. Share the card's reads with Auto once the ask reaches it.
         offer = None if queue_blocked else auto_offer(
             session=session, row=row, claude_skips_asks=settings.claude_skips_asks,

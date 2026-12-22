@@ -304,7 +304,7 @@ def record_go_in_transaction(
     if not engine_go_holds(session=db, project_id=row.project_id, pick=pick):
         raise GoPermissionChanged("the Code Project's permission mode is not the one the ask showed")
     row.memory_level = memory_level
-    row.launch_failure_reason = None
+    row.launch_failure_reason = row.launch_failure_folder = None
     row.go_pick = pick.model_dump(mode="json")
     row.go_start_line = start_line
     # The go check writes the line without Cowork's skills beside the line it rewrites.

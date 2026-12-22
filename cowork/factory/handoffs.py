@@ -2,6 +2,7 @@
 
 import re
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Literal, NamedTuple, get_args
 from uuid import uuid4
@@ -546,6 +547,12 @@ def _start_line_head(*, item: WorkItem, next_agent: FlowAgent, harness: Harness,
             + approval_instruction(next_agent, harness=harness))
 
 
+def _start_line_heads(*, item: WorkItem, next_agent: FlowAgent, update_page_id: str | None) -> dict[StartHarness, str]:
+    """The opening words of a hand-off's start line on each harness a Start can pick (``Proposal.start_line_heads``)."""
+    return {harness: _start_line_head(item=item, next_agent=next_agent, harness=harness, update_page_id=update_page_id)
+            for harness in get_args(StartHarness)}
+
+
 def start_line_for_harness(
     *, start_line: str, item: WorkItem, next_agent: FlowAgent, update_page_id: str | None, proposed: Harness,
     picked: Harness,
@@ -582,8 +589,7 @@ def _proposal(
                                   update_page_id=update_page_id)
     if note:
         start_line += "\n" + note
-    heads = {harness: _start_line_head(item=item, next_agent=next_agent, harness=harness, update_page_id=update_page_id)
-             for harness in get_args(StartHarness)}
+    heads = _start_line_heads(item=item, next_agent=next_agent, update_page_id=update_page_id)
     recommended = {} if suggestion is None else {
         "recommended_harness": pick.harness, "recommended_model": pick.model, "recommended_effort": pick.effort,
         "recommended_ultracode": pick.ultracode, "suggested_by": suggestion.by,
@@ -773,6 +779,7 @@ def _open(
                                 draft=summary if kind == "sign_off" else "",
                             ),
                             suggested=kept, sent_back=sent_back_mark,
+                            sent_back_at=datetime.now(UTC) if sent_back_mark is not None else None,
                             then=sign_off_then(session=session, item=item, flow_agent=item.flow_step, launch=launch,
                                                suggested=kept) if kind == "sign_off" else None),
         ),
@@ -850,7 +857,8 @@ def sign_off_then(
     buttons and that its answer acts on (``handoff_answers``). ``launch`` is the signed-off agent's newest launch,
     whose harness decides what its Sign off leaves due, and ``suggested`` is the suggestion the sign-off keeps. A
     next agent's ``next_pick`` is the pick its opened ask would propose: the hand-off's opening with ``suggested``
-    laid over it, as ``_open`` lays it.
+    laid over it, as ``_open`` lays it, and its ``next_start_line_heads`` the opening words of that ask's start line,
+    which a Sign off opens with no note and no Library page to update.
 
     None while the work item has no kind, since no agent follows Plan yet. None too where the agent's own work goes
     on and only Cowork's line would carry it there, on a harness Cowork has no sender for
@@ -873,7 +881,10 @@ def sign_off_then(
                                      suggested=suggested, signed_off=True)
             pick = suggestion.pick if suggestion else opening.prefill
             next_pick = NextStagePick.model_validate(pick.model_dump(include=set(NextStagePick.model_fields)))
-            return SignOffThen(next_agent=next_agent, send_back_to=send_back_to, next_pick=next_pick)
+            return SignOffThen(
+                next_agent=next_agent, send_back_to=send_back_to, next_pick=next_pick,
+                next_start_line_heads=_start_line_heads(item=item, next_agent=next_agent, update_page_id=None),
+            )
         goes_on = "own_work"
     if launch.harness not in LINE_HARNESSES:
         return None
@@ -882,10 +893,11 @@ def sign_off_then(
 
 def sign_off_buttons(then: SignOffThen | None) -> SignOffThen | None:
     """What the buttons of a sign-off with ``then`` name: all of it but ``next_pick``, the pick the window's picks
-    pill opens on. The one-click Start sends the pick the pill shows, so a pick that changed after the sign-off
-    opened, as when the person turned off "Suggest each agent's picks", changes no button, and the answer takes the
-    click as it is. The next agent's ask then proposes the pick as it stands."""
-    return then.model_copy(update={"next_pick": None}) if then is not None else None
+    pill opens on, and ``next_start_line_heads``, the start line its menu shows. The one-click Start sends the pick
+    the pill shows, so a pick that changed after the sign-off opened, as when the person turned off "Suggest each
+    agent's picks", changes no button, and the answer takes the click as it is. The next agent's ask then proposes
+    the pick and the start line as they stand."""
+    return then.model_copy(update={"next_pick": None, "next_start_line_heads": None}) if then is not None else None
 
 
 #: The agents whose sign-off takes Stop here (``handoff_answers``) on a work item whose kind has an agent after them:
