@@ -1150,6 +1150,8 @@ class PartStateData(EventData):
     #: The part's label on its work item, such as ``b``.
     label: str = Field(min_length=1)
     state: Literal["proposed", "running", "done", "failed", "merged", "dropped"]
+    #: Why a failed part stopped, in one line such as "2 tests fail on a 503"; None for every other state.
+    failure: str | None = None
 
 
 class PartState(_Envelope):
