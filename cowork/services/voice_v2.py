@@ -649,6 +649,25 @@ _COMPOSES = re.compile(
     r"(?: [\w'-]+[.:,]?){1,3}? (?:\w-)?(?:whether|if|to|about|that|what|when|why|how|are|is|do|does|did|can|could"
     r"|will|would|know)\b"
     r"|\bmessage (?:to|asking|saying|telling)\b|\bsaying (?:that )?(?:i|we|you|it)\b"
+    # telling, asking, reminding or thanking someone in their words ("tell her I'm running late": indirect speech)
+    r"|^(?:(?:please|can you|could you|now|and|just|then|ok(?:ay)?)[,]? )*(?:tell|ask|remind|inform|warn|thank)"
+    r" (?!me\b|us\b|it\b|this\b|that\b|anton\b|jev\b|cowork\b)[\w'-]+(?: [A-Z][\w'-]+)?[,:]? \S"
+    r"|^(?:(?:please|now|and|just|then)[,]? )*let (?!me\b|us\b)[\w'-]+(?: [A-Z][\w'-]+)? know\b"
+    # a reply or an answer described, not said ("reply that I'll be late", "answer her question about the budget")
+    r"|^(?:(?:please|now|and|just|then)[,]? )*(?:reply|respond|answer|write back)\b.{0,40}?\b(?:that|saying|with|about"
+    r"|thanking|asking|telling|question|questions)\b"
+    # a written thing asked for by its kind or tone ("write a nice reply …", "write an email to Dana about …")
+    r"|\b(?:write|draft|compose)(?: (?:me|her|him|them|us))? (?:a|an)\b"
+    r"|\b(?:write|send|reply|email|message)\b.{0,60}?\babout (?:the|my|our|her|his|their|this|that|it)\b"
+    # a tone or a rewrite ("make it sound professional", "say thanks but make it sound …")
+    r"|\bmake (?:it|this|that|the (?:message|reply|email|draft|text|note))(?: sound)? (?:more |less |a (?:bit|little) "
+    r"(?:more |less )?)?(?:friendl|polite|formal|casual|professional|warm|nice|short|long|clear|concise|kind|fun|serious"
+    r"|gentle|firm|apologetic|enthusiastic)\w*|\b(?:rewrite|reword|rephrase|polish) (?:it|this|that|the)\b"
+    r"|^say\b.{0,60}?\b(?:but|make it|sound|something|politely|nicely|kindly|professionally|about)\b"
+    r"|^say (?:that )?(?:i|i'm|we|we're|she|he|they|it)\b|\bthank(?:ing)? (?:her|him|them|[\w'-]+) for\b"
+    # the same in Spanish ("dile que llego tarde", "respóndele que sí", "escribe un correo a Dana")
+    r"|^(?:dile|pregúntale|recuérdale|avísale|agradécele|contéstale|respóndele)\b|^dile a\b"
+    r"|^(?:responde|contesta)(?:le)? (?:que|diciendo|dando)\b|^(?:escribe|redacta)(?:le)? (?:un|una)\b"
 )
 #: The named input a v1 step types for composed text (an input the client doesn't hold: the server fills its text),
 #: and the resolver's text choice for it.

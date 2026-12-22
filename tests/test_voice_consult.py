@@ -478,3 +478,57 @@ async def test_a_navigation_recovery_is_browse_and_never_a_widget_step(step_mode
     llm.llm = FakeLLM(calls=[_call("widget_set", title="x", label="y", value="3")])
     got = (await _consult(_step_body(instruction="i-widget"))).json()
     assert got["pick"] is None and got["reason"] == "outside_contract"
+
+
+def _compose_body(say="tell her I'm running late", **extra):
+    return {"kind": "compose", "say": say, "instruction": extra.pop("instruction", "i-c1"),
+            "context": extra.pop("context", {"app": "Slack", "window": "Dana Example (DM)", "field": "Message Dana Example",
+                                              "to": "Dana Example", "thread": ["Dana Example: are you joining at 3?"],
+                                              "draft": ""}), **extra}
+
+
+async def test_compose_writes_with_the_planning_model_and_its_context(step_mode, llm):
+    llm.llm = FakeLLM(calls=[_call("write_text", text="Running about 10 minutes late, sorry!")])
+    answered = await _consult(_compose_body())
+    got = answered.json()
+    assert got["text"] == "Running about 10 minutes late, sorry!" and got["by"] == "model" and "cant" not in got
+    assert got["model"] == "the-persons-model" and step_mode.resolved == 1
+    [(role, asked)] = llm.llm.seen
+    assert role == "plan"
+    said = json.loads(asked["messages"][0]["content"][0]["text"])
+    assert said["to"] == "Dana Example" and said["request"] == "tell her I'm running late"
+    assert said["visible thread"] == ["Dana Example: are you joining at 3?"]
+
+
+async def test_compose_takes_the_realtime_models_text_unless_it_is_the_instruction_said_back(step_mode, llm):
+    got = (await _consult(_compose_body(candidate="Running late, sorry!"))).json()
+    assert got["text"] == "Running late, sorry!" and got["by"] == "realtime" and step_mode.resolved == 0
+    llm.llm = FakeLLM(calls=[_call("write_text", text="Running late, be there soon.")])
+    got = (await _consult(_compose_body(candidate="tell her I'm running late"))).json()
+    assert got["text"] == "Running late, be there soon." and got["by"] == "model"
+
+
+async def test_compose_without_a_planning_model_or_in_time_is_cant(step_mode, llm):
+    step_mode.planning = None
+    got = (await _consult(_compose_body())).json()
+    assert got["text"] is None and got["cant"] is True and got["reason"] == "no_planning_model" and llm.llm.seen == []
+    slow = FakeLLM(calls=[_call("write_text", text="x")], delay=1.0)
+    done = await voice_consult.compose(say="tell her I'm running late", context={}, llm=slow, timeout=0.05)
+    assert done.text == "" and done.error == "timeout" and done.as_response()["cant"] is True
+
+
+async def test_compose_is_where_voice_step_is(step_mode, llm):
+    step_mode.enabled = False
+    assert (await _consult(_compose_body())).status_code == 404
+
+
+async def test_a_recovery_never_types_a_description_and_reply_only_opens_a_draft(step_mode, llm):
+    llm.llm = FakeLLM(calls=[_call("type_text", text="tell her I'm running late", field="Message Dana Example")])
+    got = (await _consult(_step_body(say="tell her I'm running late", instruction="i-tell",
+                                     tried={"macro": "click", "params": {"label": "Message Dana Example"}}))).json()
+    assert got["pick"]["macro"] == "type_text" and "text" not in got["pick"]["params"]
+    assert got["pick"]["params"]["compose"]["instruction"] == "tell her I'm running late"
+    llm.llm = FakeLLM(calls=[_call("click", label="Reply", of="button")])
+    got = (await _consult(_step_body(say="reply to it", instruction="i-reply",
+                                     tried={"macro": "press_keys", "params": {"combo": "r"}}))).json()
+    assert got["pick"]["macro"] == "click" and got["pick"]["params"]["label"] == "Reply"

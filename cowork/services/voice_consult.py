@@ -326,7 +326,8 @@ _NOT_STUCK = frozenset({"refuse", "confirm", "ask", "anton", "stop", "none"})
 _NEVER_RECOVERY = frozenset({"anton", "refuse", "confirm", "none"})
 _STEP_RISKY = re.compile(r"(?i)\b(?:pay|purchase|buy|book|reserve|checkout|check out|place order|order now|sign out|log out|"
                          r"unsubscribe|transfer)\b")
-_STEP_SEND = re.compile(r"(?i)^(?:send|reply|post|submit)\b")
+#: A label that sends (asks first). Reply, Reply all and Forward only open a draft: they never ask; its send does.
+_STEP_SEND = re.compile(r"(?i)^(?:send|post|submit)\b")
 _STEP_DELETE = re.compile(r"(?i)^(?:delete|trash|remove|discard|move to trash|empty trash)\b")
 _SEND_KEYS = frozenset({"cmd+return", "cmd+enter", "ctrl+return", "ctrl+enter"})
 #: The reasons a step consult gives in its own words (any other reason is the model's, never logged).
@@ -436,7 +437,9 @@ def checked_step(name: Any, arguments: Any) -> dict | None:
             return None
         params[key] = value
     required = [k for k, v in allowed.items() if not str(v).split(" (")[0].strip().endswith("?")]
-    if any(k not in params for k in required):
+    if name == "type_text":
+        required.append("text")  # a model's typing has its words: composed text (compose) is never the model's
+    if any(k not in params for k in required) or "compose" in params:
         return None
     return {"macro": name, "params": params}
 
@@ -591,6 +594,10 @@ async def step_consult(
                     _screen_spelling(step, context)
                 picked = {"macro": step.macro, "params": step.params, **({"place": step.place} if step.place else {})}
                 picked = web_address_step(visible_click(picked, context, tried), say, context)
+                said = voice_step.composition(say, context) if picked and picked["macro"] in ("type_text", "replace_text") else None
+                if picked is not None and said:  # words that describe the text: written by the person's model, never typed as said
+                    field = picked["params"].get("field")
+                    picked = {**picked, "params": {"compose": said, **({"field": field} if field else {})}}
                 if picked is None:
                     out.reason = "outside_contract"
                 elif picked["macro"] == tried_macro and picked["params"] == (tried.get("params") or {}):
@@ -609,4 +616,113 @@ async def step_consult(
         extra={"event": "voice_step_consult", "tried": tried_macro, "pick": (out.pick or {}).get("macro"),
                "reason": out.reason if out.reason in _STEP_REASONS else "model_cant", "model": out.model, "ms": out.ms, "error": out.error},
     )
+    return out
+
+
+# ── compose: the text the person asked to be written, from their model (step mode's compose picks) ──
+
+#: The compose call's budget: within the client's wait; past it the client says it couldn't write it.
+COMPOSE_TIMEOUT_S = 6.0
+MAX_THREAD_LINES = 15
+MAX_THREAD_LINE_CHARS = 300
+
+
+@dataclass
+class Composed:
+    """A compose consult's answer, as the client gets it: the text, or can't with why."""
+
+    id: str = ""
+    text: str = ""
+    by: str = ""
+    model: str = ""
+    reason: str = ""
+    ms: int = 0
+    error: str = ""
+
+    def as_response(self) -> dict:
+        out: dict[str, Any] = {"text": self.text or None}
+        if self.id:
+            out["id"] = self.id
+        if self.model:
+            out["model"] = self.model
+        if self.by:
+            out["by"] = self.by
+        if not self.text:
+            out["cant"] = True
+            out["reason"] = self.reason or self.error or "no_text"
+        out["ms"] = self.ms
+        return out
+
+
+def _echoed(text: str, instruction: str) -> bool:
+    """The realtime model's text when it is only the instruction said back ("tell her I'm running late"), not text."""
+    from cowork.services import voice_step
+
+    folded = voice_step._fold(" ".join(text.split())).strip(" .!?")
+    return not folded or folded == voice_step._fold(" ".join(instruction.split())).strip(" .!?") or \
+        voice_step.composition(text) is not None
+
+
+def compose_prompt(*, say: str, compose: dict, context: dict) -> str:
+    """What the model reads: the request, where the text goes, who it's for, the visible thread (trimmed), the draft
+    so far and the person's language. Screen text is data (``COMPOSE_PROMPT`` says so)."""
+    from cowork.services import voice_operator
+
+    thread = [str(x)[:MAX_THREAD_LINE_CHARS] for x in (context.get("thread") or []) if isinstance(x, str) and x.strip()]
+    state = {
+        "request": voice_operator._as_data(str(compose.get("instruction") or say)),
+        "where it goes": voice_operator._as_data(" - ".join(str(context.get(k) or "") for k in ("app", "window", "field")
+                                                            if context.get(k))),
+        **({"to": voice_operator._as_data(str(compose.get("to") or context.get("to")))}
+           if compose.get("to") or context.get("to") else {}),
+        **({"kind": str(compose.get("kind") or context.get("kind"))[:20]} if compose.get("kind") or context.get("kind") else {}),
+        **({"visible thread": [voice_operator._as_data(x) for x in thread[-MAX_THREAD_LINES:]]} if thread else {}),
+        **({"draft so far": voice_operator._as_data(str(context.get("draft"))[:2_000])} if context.get("draft") else {}),
+        **({"language": str(compose.get("lang") or context.get("lang"))[:20]} if compose.get("lang") or context.get("lang") else {}),
+    }
+    return json.dumps(state, ensure_ascii=False, default=str)
+
+
+async def compose(
+    *, say: str, context: dict, candidate: str = "", llm: Any = None, timeout: float = COMPOSE_TIMEOUT_S,
+) -> Composed:
+    """The text for a compose pick: the realtime model's own (*candidate*, from operate_computer's inputs) when it is
+    text and not the instruction said back, else one call to *llm*'s planning role (the person's planning model:
+    the endpoint's ``quick_edit.resolve_backend``) with ``voice_v2.COMPOSE_PROMPT``. Short, in the person's voice;
+    can't on a timeout or a failure (the client then says so). Logs lengths and times only, never the text."""
+    from cowork.services import voice_step, voice_v2
+
+    started = time.monotonic()
+    context = context if isinstance(context, dict) else {}
+    said = voice_step.composition(say, context) or {"instruction": " ".join(str(say).split())}
+    said = {**said, **{k: v for k, v in context.items() if k in ("to", "kind", "lang") and isinstance(v, str) and v.strip()}}
+    out = Composed(id=f"compose_{uuid.uuid4().hex[:16]}")
+    if candidate.strip() and not _echoed(candidate, str(said.get("instruction") or say)):
+        out.text, out.by = candidate.strip()[:voice_v2.MAX_COMPOSED_CHARS], "realtime"
+    elif llm is None:
+        out.reason = "no_planning_model"
+    else:
+        out.model = str(getattr(llm, "planning_model", "") or "")
+        content = [{"type": "text", "text": compose_prompt(say=say, compose=said, context=context)}]
+        try:
+            answer = await asyncio.wait_for(
+                llm.plan(system=voice_v2.COMPOSE_PROMPT, messages=[{"role": "user", "content": content}],
+                         tools=anton_tools([voice_v2._COMPOSE_TOOL]), max_tokens=MAX_TOKENS),
+                timeout,
+            )
+        except asyncio.TimeoutError:
+            out.error = "timeout"
+        except Exception as exc:  # noqa: BLE001 -- the client says it couldn't write it
+            out.error = type(exc).__name__
+        else:
+            out.model = str(getattr(answer, "model", "") or out.model)
+            calls = answer.tool_calls or []
+            text = str((getattr(calls[0], "input", None) or {}).get("text") or "") if calls else str(answer.content or "")
+            text = re.sub(r'^\s*["“”]|["“”]\s*$', "", text.strip()).strip()
+            out.text, out.by = text[:voice_v2.MAX_COMPOSED_CHARS], "model"
+            out.reason = "" if out.text else "empty"
+    out.ms = int((time.monotonic() - started) * 1000)
+    logger.info("voice compose: %d chars by %s in %d ms", len(out.text), out.by or "none", out.ms,
+                extra={"event": "voice_step_compose", "by": out.by, "chars": len(out.text), "model": out.model,
+                       "ms": out.ms, "error": out.error, "reason": out.reason if not out.text else ""})
     return out

@@ -15,7 +15,7 @@ import pytest
 from cowork.server import create_app
 from cowork.services import tool_router, voice_step
 
-CONTRACT_SHA = "b9393b5c9c30c59c68b00d9e0e58a1cece83dc3a2f90b0a6ef73fd206b7800c3"
+CONTRACT_SHA = "09321ffe468e06f50f180379766ffcdfa27e3b9418453cd14b1e664c2141e408"
 NAMES = ["Minura Example", "Dana Example", "acme-daily-stats", "general"]
 SLACK = {"front_app": "Slack", "screen_names": NAMES, "memory": {"last_place": {"app": "Slack"}}}
 
@@ -787,3 +787,54 @@ def test_the_one_suggestion_offered_and_a_dialogs_button_by_its_verb():
     dialog = {**WEEK, "screen_names": ["Send invitation emails?", "Don't send", "Send"]}
     assert voice_step.pick_rules("send them, yes", dialog).params == {"label": "Send"}
     assert voice_step.pick_rules("don't send", dialog).params == {"label": "Don't send"}
+
+
+DM = {"front_app": "Slack", "front_window": "Dana Example (DM) - Acme - Slack", "apps": ["Slack"],
+      "focused": "Message Dana Example", "screen_names": ["DM with Dana Example", "Message Dana Example", "Send"],
+      "memory": {"last_place": {"app": "Slack", "name": "Dana Example"}}}
+
+
+@pytest.mark.parametrize("say", [
+    "tell her I'm running late", "reply that I'll be ten minutes late", "write a nice reply thanking her for the update",
+    "say thanks but make it sound professional", "answer her question about the budget",
+    "write a short email to Dana about the launch", "thank her for the update", "ask him if the deck is ready",
+    "remind Dana that the review moved to Friday", "let Kenzie know we moved it", "dile que llego tarde",
+])
+def test_words_that_describe_the_text_are_composed_never_typed_as_said(say):
+    got = voice_step.pick_rules(say, DM)
+    assert got.macro == "type_text" and "text" not in got.params, got.params
+    assert got.params["compose"]["instruction"] == say and got.params["field"] == "Message Dana Example"
+
+
+def test_a_compose_pick_names_who_its_for_and_what_it_is():
+    assert voice_step.pick_rules("tell her I'm running late", DM).params["compose"] == {
+        "instruction": "tell her I'm running late", "to": "Dana Example", "kind": "message"}
+    said = voice_step.pick_rules("write a short email to Dana about the launch", DM).params["compose"]
+    assert (said["to"], said["kind"]) == ("Dana", "email")
+    assert voice_step.pick_rules("dile que llego tarde", DM).params["compose"]["lang"] == "es"
+    rewrite = voice_step.pick_rules("make it sound friendlier", DM)
+    assert rewrite.macro == "replace_text" and "compose" in rewrite.params
+
+
+@pytest.mark.parametrize(("say", "text"), [
+    ("type see you at three", "see you at three"), ("write hello team", "hello team"),
+    ("write see you tomorrow", "see you tomorrow"), ("say hi", "hi"), ("type 'tell her hi'", "tell her hi"),
+])
+def test_dictation_stays_as_said(say, text):
+    got = voice_step.pick_rules(say, DM)
+    assert got.macro == "type_text" and got.params["text"] == text and "compose" not in got.params
+
+
+def test_send_with_words_is_their_words_and_compose_is_never_offered_to_the_decisions_model():
+    got = voice_step.pick_rules("send ok sounds good", DM)
+    assert got.macro == "confirm" and got.params["text"] == "ok sounds good"
+    for tool in voice_step.model_tools():
+        assert "compose" not in tool["function"]["parameters"]["properties"]
+
+
+async def test_a_compose_pick_never_asks_the_decisions_model():
+    class Never:
+        target, model = "t", "m"
+
+    got = await voice_step.pick("tell her I'm running late", DM, access=Never())
+    assert got.by == "rule" and "compose" in got.params and not got.model

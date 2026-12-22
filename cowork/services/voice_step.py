@@ -1,6 +1,6 @@
 """Step-by-step voice (ENG-5770): one spoken instruction -> exactly one named macro and its params.
 
-The contract is ``evals/voice_agent/datasets/v2/fixtures/step_macros.json`` (step-macros.9), shared with the desktop
+The contract is ``evals/voice_agent/datasets/v2/fixtures/step_macros.json`` (step-macros.10), shared with the desktop
 client, which runs the macro (bring the place up, act visibly, check, say what the check saw). The server only
 picks: the rules first (``pick_rules``), and one call to the person's decisions model when the rules are unsure
 (``pick``). Nothing here plans several steps: a request that is more than one step is ``anton``.
@@ -552,6 +552,8 @@ def pick_rules(say: str, context: dict | None = None) -> Pick | None:
             out.place = {**place, **out.place}
     if out is None and context.get("focused") and _text_field(str(context.get("focused"))) and not _QUESTION.match(t):
         out = _p("type_text", LIKELY, text=t)  # dictation into the focused field
+    if not spelled:
+        out = _composed_pick(t, out, context)
     if out is None:
         return None
     if out.macro == "scope" and re.search(r"(?i)\bwidget\b", low) and (w := widget_named(t, context)):
@@ -2012,6 +2014,64 @@ def _r_type(t, low, context, spelled):
     return _p("type_text", text=_strip_quotes(x), field=field_)
 
 
+#: Words that rewrite the draft in the field rather than add to it ("make it sound friendlier", "rephrase it").
+_REWRITE = re.compile(r"(?i)^(?:(?:please|now|and|just|can you|could you)[,]? )*(?:make (?:it|this|that|the \w+)\b|"
+                      r"(?:rewrite|reword|rephrase|polish) (?:it|this|that|the)\b)")
+_PRONOUN_TO = re.compile(r"(?i)^(?:her|him|them|everyone|everybody|le|les)$")
+
+
+def composition(say: str, context: dict | None = None) -> dict | None:
+    """``{instruction, to?, kind?, lang?}`` when *say* describes the text to write instead of being it ("tell her I'm
+    running late", "write a nice reply thanking her"), else None (dictation: typed as said). The text then comes
+    from the person's model (``/voice/consult`` kind "compose"), never from the decisions model or these rules."""
+    from cowork.services import voice_v2
+
+    context = context if isinstance(context, dict) else {}
+    t = " ".join(str(say or "")[:MAX_SAY].split())
+    if not t or not voice_v2.composes(t):
+        return None
+    out: dict[str, Any] = {"instruction": t}
+    who = re.match(r"(?i)^(?:(?:please|can you|could you|now|and|just|then|ok(?:ay)?)[,]? )*(?:tell|ask|remind|inform|"
+                   r"warn|thank|let|dile a|pregúntale a|recuérdale a|avísale a)\s+(?P<w>[\w'-]+(?: [A-Z][\w'-]+)?)", t) or \
+        re.search(r"\b(?:to|a)\s+(?P<w>[A-Z][\w'-]+(?: [A-Z][\w'-]+)?)\b(?:\s+(?:about|that|saying|que|sobre)\b|$)", t)
+    words = (who.group("w") if who else "").split()
+    name = " ".join(words[:2] if len(words) > 1 and words[1][:1].isupper() and not re.match(r"I\b|I'", words[1])
+                    and not _PRONOUN_TO.match(words[0]) else words[:1])
+    if not name or _PRONOUN_TO.match(name) or re.match(r"(?i)^(?:dile|pregúntale|recuérdale|avísale)$", t.split()[0]):
+        focused = re.match(r"(?i)^(?:message|reply to|mensaje a)\s+#?(?P<n>.+)$", str(context.get("focused") or "").strip())
+        name = _open_conversation(context) or (focused.group("n").strip() if focused else "")
+    if name and not re.match(r"(?i)^(?:know|me|us|que)$", name):
+        out["to"] = name
+    low = t.casefold()
+    kind = ("email" if re.search(r"\b(?:e-?mail|mail|correo)\b", low) or app_kind(context) == "gmail" else
+            "reply" if re.search(r"\b(?:repl(?:y|ies)|respond|answer|write back|responde|contesta|respóndele|contéstale)\b", low) else
+            "message" if _discussed_app(context).casefold() in _CHAT else "")
+    if kind:
+        out["kind"] = kind
+    if re.match(r"(?i)^(?:dile|pregúntale|recuérdale|avísale|agradécele|contéstale|respóndele|responde|contesta|escribe|"
+                r"redacta)\b", t):
+        out["lang"] = "es"
+    return out
+
+
+def _composed_pick(t: str, out: Pick | None, context: dict) -> Pick | None:
+    """The rules' typing pick, or none, as a compose pick when the words describe the text: never typed as said. Only
+    where text goes (a focused field, a chat or mail app, or a typing pick already)."""
+    if out is not None and out.macro not in ("type_text", "replace_text"):
+        return out
+    where = out is not None or (context.get("focused") and _text_field(str(context.get("focused")))) or \
+        _discussed_app(context).casefold() in _CHAT or app_kind(context) == "gmail"
+    said = composition(t, context) if where else None
+    if said is None:
+        if out is not None and out.macro == "type_text" and out.params.get("text") == t and \
+                (m := re.fullmatch(r"(?i)say\s+(?P<x>.+)", t)):
+            out.params["text"] = _strip_quotes(m.group("x"))  # "say see you soon": the words after "say"
+        return out
+    field = (out.params.get("field") if out is not None else None)
+    return Pick("replace_text" if _REWRITE.match(t) else "type_text", {"compose": said, **({"field": field} if field else {})},
+                confidence=SURE)
+
+
 def _spelled_text(text: str) -> str | None:
     """Text with a spelled part and words around it, as typed: "M I N U R A space Testperson" -> "Minura Testperson"."""
     parts = re.split(r"(?i)\s+(?:space|espacio)\s+", text.strip())
@@ -3102,6 +3162,7 @@ def model_tools(say: str = "", guess: Pick | None = None, meta_macros: tuple[str
     tools = []
     for name, spec in [*((k, doc["macros"][k]) for k in names), *((k, doc["meta"][k]) for k in meta)]:
         params = spec.get("params") or {}
+        params = {k: v for k, v in params.items() if k != "compose"}  # composed text is never the decisions model's
         props = {k: _param_schema(v) for k, v in params.items()}
         required = [k for k, v in params.items() if not str(v).split(" (")[0].strip().endswith("?") and k not in (
             "label", "option", "text") and name not in ("click", "replace_text", "look", "pick_option", "find_on_page")]
@@ -3233,6 +3294,9 @@ async def pick(say: str, context: dict | None = None, *, access: tool_router.Acc
     started = time.monotonic()
     context = context if isinstance(context, dict) else {}
     ruled = pick_rules(say, context)
+    if ruled is not None and "compose" in ruled.params:
+        ruled.ms = int((time.monotonic() - started) * 1000)
+        return ruled  # the text comes from the person's model (consult kind "compose"): the decisions model never writes it
     why = model_gate(say, ruled, context)
     if ruled is not None and (not why or access is None or access.target is None):
         ruled.ms = int((time.monotonic() - started) * 1000)
@@ -3279,6 +3343,8 @@ async def pick(say: str, context: dict | None = None, *, access: tool_router.Acc
                              {"macro": last["macro"], "params": dict(last.get("params") or {})})
         if ruled and ruled.place:
             out.place = dict(ruled.place)
+    if out.by == "model" and out.macro in ("type_text", "replace_text") and (said := composition(say, context)):
+        out.params = {"compose": said, **({"field": out.params["field"]} if out.params.get("field") else {})}
     if out.by == "model":
         _tidy_params(out, context)
         _on_screen_names(out, context)

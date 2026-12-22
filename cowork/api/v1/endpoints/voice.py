@@ -407,9 +407,19 @@ class VoiceStepConsultRequest(VoiceStepRequest):
     instruction: str = Field(default="", max_length=100)
 
 
+class VoiceComposeRequest(VoiceStepRequest):
+    """Step mode's compose pick (step-macros.10): what was said, where the text goes and what's around it
+    (``context``: app, window, field, to, thread, draft, lang, kind), and the realtime model's own text when it wrote
+    one (``candidate``, operate_computer's inputs)."""
+
+    kind: Literal["compose"]
+    instruction: str = Field(default="", max_length=100)
+    candidate: str = Field(default="", max_length=voice_v2.MAX_COMPOSED_CHARS * 2)
+
+
 @router.post("/consult", dependencies=[Depends(require(AuthenticatedInOrgMode))])
 async def voice_consult_route(
-    body: VoiceStepConsultRequest | VoiceConsultRequest, request: Request, response: Response,
+    body: VoiceComposeRequest | VoiceStepConsultRequest | VoiceConsultRequest, request: Request, response: Response,
     scope: TenantScope = Depends(get_tenant_scope),
 ) -> dict:
     """``{id, plan, next, confident, where}`` from the person's own agent
@@ -418,8 +428,9 @@ async def voice_consult_route(
     a model failure; 400 on an observe answer it can't read; 403 under ZDR.
     ``kind: "step"`` is step mode's stuck step: ``{id, model, pick, cant?,
     reason?, ms}`` from the person's planning model (``voice_consult.step_consult``),
-    404 where ``/voice/step`` is."""
-    if isinstance(body, VoiceStepConsultRequest):
+    404 where ``/voice/step`` is. ``kind: "compose"`` is a compose pick's text:
+    ``{text, id, by, model?, ms}``, or ``{text: null, cant, reason}`` (``voice_consult.compose``)."""
+    if isinstance(body, (VoiceStepConsultRequest, VoiceComposeRequest)):
         from cowork.services import computer
 
         if not get_app_settings().voice_v2_enabled or not computer.on_desktop():
@@ -432,6 +443,8 @@ async def voice_consult_route(
 
     if isinstance(body, VoiceStepConsultRequest):
         return await _step_consult(body, response, scope)
+    if isinstance(body, VoiceComposeRequest):
+        return await _compose(body, response, scope)
 
     try:
         backend = await quick_edit.resolve_backend(scope)
@@ -454,18 +467,43 @@ async def voice_consult_route(
     return done.as_response()
 
 
-async def _step_consult(body: VoiceStepConsultRequest, response: Response, scope: TenantScope) -> dict:
+async def _planning_backend(scope: TenantScope) -> Any:
     """The planning model the person selected, through their providers (``resolved_planning_model``, as their turns
-    plan); none set or reachable is can't, never another model."""
+    plan); None when none is set or reachable, never another model."""
     from cowork.services import quick_edit
 
     try:
         settings = await quick_edit.load_user_settings(scope)
         planning = getattr(settings, "resolved_planning_model", None)
-        backend = await quick_edit.resolve_backend(scope, settings) if planning else None
+        return await quick_edit.resolve_backend(scope, settings) if planning else None
     except Exception:
         logger.warning("voice step consult: no planning model to ask", exc_info=True)
-        backend = None
+        return None
+
+
+async def _compose(body: VoiceComposeRequest, response: Response, scope: TenantScope) -> dict:
+    """A compose pick's text: the realtime model's own when it wrote it, else the person's planning model's."""
+    candidate = body.candidate.strip()
+    backend = None
+    if not candidate or voice_consult._echoed(candidate, body.say):
+        backend = await _planning_backend(scope)
+        if backend is None:
+            return voice_consult.Composed(reason="no_planning_model").as_response()
+    try:
+        done = await voice_consult.compose(say=body.say, context=body.context, candidate=candidate,
+                                           llm=backend.llm if backend is not None else None)
+    finally:
+        if backend is not None:
+            await backend.close()
+    response.headers["X-Consult-Ms"] = str(done.ms)
+    if done.model:
+        response.headers["X-Consult-Model"] = done.model
+    return done.as_response()
+
+
+async def _step_consult(body: VoiceStepConsultRequest, response: Response, scope: TenantScope) -> dict:
+    """The planning model the person selected (``_planning_backend``); none set or reachable is can't."""
+    backend = await _planning_backend(scope)
     if backend is None:
         return voice_consult.StepConsulted(reason="no_planning_model").as_response()
     try:
