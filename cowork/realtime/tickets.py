@@ -114,7 +114,14 @@ class RedisTicketStore:
                     raw, _deleted = await pipe.execute()
         except (RedisError, OSError, TimeoutError) as error:
             raise TicketStoreUnavailable(type(error).__name__) from error
-        return None if raw is None else TicketClaims.from_json(raw)
+        if raw is None:
+            return None
+        try:
+            return TicketClaims.from_json(raw)
+        except (ValueError, KeyError, TypeError) as error:
+            # A record this replica cannot read, e.g. written by a newer
+            # rollout: the client backs off and retries instead of giving up.
+            raise TicketStoreUnavailable("unreadable ticket") from error
 
 
 _store: MemoryTicketStore | RedisTicketStore | None = None

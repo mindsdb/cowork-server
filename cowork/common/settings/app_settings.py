@@ -1695,14 +1695,15 @@ class AppSettings(Settings):
         ),
     )
     voice_anton_computer: bool = Field(
-        default=True,
+        default=False,
         validation_alias=AliasChoices("COWORK_VOICE_ANTON_COMPUTER"),
         description=(
             "A voice call's hand-off to Anton (a turn sent with origin \"voice\") asks for the computer as the "
             "floating widget's turns do (computer: true), so Anton gets the computer while the person's computer "
             "control is on and usable (cowork.services.computer.voice_handoff_computer). A stopgap while the "
-            "desktop tool (voice_anton_desktop_tool) is off by default. Off: a voice hand-off runs as any typed turn "
-            "does."
+            "desktop tool (voice_anton_desktop_tool) is off by default. Off (default, ENG-5836 tiers): a voice hand-off "
+            "runs as any typed turn does; the computer stays with the voice call (the act tier), and Anton gets the "
+            "agent tier's work (connectors, web, files, code, widgets)."
         ),
     )
     voice_anton_desktop_tool: bool = Field(
