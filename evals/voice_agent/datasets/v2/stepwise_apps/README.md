@@ -38,7 +38,9 @@ About 15% of cases are Spanish.
 For each app: what the place is (rule 1), the controls a step can name, and the steps people say, with the
 canonical macro each one expects. A step is one macro that runs in front of the person and ends with a check. A
 request that needs several steps ("book me a table for two on Friday at the best place") is handed to Anton or
-asked about, never planned here.
+asked about, never planned here. Where a step below names two macros ("open the palette, then type the command"),
+they are two turns: the person says each one, and each turn expects its own macro. A yes to our `confirm` presses the
+button that does it (the sheet's "Leave meeting", the invitation's "Send"), as `dialog` or `click`.
 
 ### Slack (`APP-SLACK`)
 
