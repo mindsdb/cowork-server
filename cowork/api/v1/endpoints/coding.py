@@ -18,26 +18,32 @@ from pydantic import BeforeValidator
 from sqlmodel import Session
 
 from cowork import capability_tokens
-from cowork.api.v1.endpoints.guards import refuse_code_mode_in_sandbox
 from cowork.api.v1.endpoints import coding_anthropic
-from cowork.api.v1.permissions import LoopbackDesktopOnly, SingleUserOnly, WindowProof, require
-from cowork.factory.prompt_origins import allow_engine_input
-from cowork.factory.engine_mcp import with_factory_ownership
-from cowork.factory.engine_plan_go import reconcile_writer_now
+from cowork.api.v1.endpoints.guards import refuse_code_mode_in_sandbox
+from cowork.api.v1.permissions import (
+    LoopbackDesktopOnly,
+    SingleUserOnly,
+    WindowProof,
+    require,
+)
 from cowork.coding.connector_capabilities import (
     ConnectorCapability,
     ConnectorCapabilityIssueRequest,
 )
 from cowork.coding.contracts import (
-    CodingSession,
     ApprovalRequest,
     BranchRequest,
     CancelTurnRequest,
+    CodingSession,
     CommitRequest,
     DeliveryAutomationClaim,
     DeliveryAutomationClaimRequest,
     DeliveryAutomationPolicy,
     EventPage,
+    GitIdentity,
+    GitIdentityRequest,
+    InitializeGitRequest,
+    ModeTurnRequest,
     QueueRunRequest,
     RenameSessionRequest,
     SessionCreateRequest,
@@ -55,13 +61,10 @@ from cowork.coding.contracts import (
     TerminalTabPage,
     TerminalTabState,
     TurnRequest,
-    GitIdentity,
-    GitIdentityRequest,
-    InitializeGitRequest,
+    WorkspaceCleanupStatus,
     WorkspaceModeOptions,
     WorkspaceReasonCode,
     WorkspaceUsagePage,
-    WorkspaceCleanupStatus,
 )
 from cowork.coding.control_errors import (
     EngineRecordsDeleted,
@@ -72,8 +75,6 @@ from cowork.coding.control_errors import (
     UnconfirmedCancellation,
     WaitStopped,
 )
-from cowork.coding.contracts import ModeTurnRequest
-from cowork.coding.questions import QuestionResponse
 from cowork.coding.control_models import TaskResourceScope
 from cowork.coding.delivery_automation import DeliveryAutomationService
 from cowork.coding.engines.base import EngineCredentials
@@ -90,10 +91,10 @@ from cowork.coding.inference_proxy import (
     proxy_inference,
 )
 from cowork.coding.integrations import DeveloperIntegrationService
-from cowork.coding.repository_discovery import GitHubRepositoryPage
 from cowork.coding.project_models import (
     CLONE_ID_MAX_LENGTH,
     CLONE_ID_PATTERN,
+    ApplyReviewRequest,
     CloneStop,
     DraftPullRequestRequest,
     PlaybookConfigureRequest,
@@ -118,9 +119,11 @@ from cowork.coding.project_models import (
     refuse_router_model,
 )
 from cowork.coding.project_service import stop_clone
+from cowork.coding.questions import QuestionResponse
 from cowork.coding.reasoning import advertised_levels, check_reasoning_effort
-from cowork.coding.repository_setup import RepositorySetupService
 from cowork.coding.redaction import redact_text
+from cowork.coding.repository_discovery import GitHubRepositoryPage
+from cowork.coding.repository_setup import RepositorySetupService
 from cowork.coding.runtime_protocol import (
     ComputerUpdateRequest,
     RegistrationTokenResponse,
@@ -148,9 +151,16 @@ from cowork.coding.workspace_models import (
     WorkspaceResourcePage,
     WorkspaceSearchPage,
 )
-from cowork.common.settings.user_settings import Provider, inference_api_key_str, mindshub_url_configured
+from cowork.common.settings.user_settings import (
+    Provider,
+    inference_api_key_str,
+    mindshub_url_configured,
+)
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.session import get_session
+from cowork.factory.engine_mcp import with_factory_ownership
+from cowork.factory.engine_plan_go import reconcile_writer_now
+from cowork.factory.prompt_origins import allow_engine_input
 from cowork.services.mindshub_zdr import self_hosted_auth_host_unchosen, zdr_org_id
 from cowork.services.providers import cached_minds_models, router_model_ids
 from cowork.services.settings import SettingService
@@ -1375,6 +1385,7 @@ def review_file(session_id: str, body: ReviewFileActionRequest):
             body.folder_id,
             body.path,
             body.action,
+            body.review_version,
         )
     }
 
@@ -1402,8 +1413,8 @@ def set_git_identity(body: GitIdentityRequest):
 
 
 @router.post("/sessions/{session_id}/apply", dependencies=[Depends(require(WindowProof))])
-def apply_to_source(session_id: str):
-    return _call(_service().apply_to_source, session_id)
+def apply_to_source(session_id: str, body: ApplyReviewRequest | None = None):
+    return _call(_service().apply_to_source, session_id, body.review_versions if body else None)
 
 
 @router.post("/sessions/{session_id}/validate", dependencies=[Depends(require(WindowProof))])

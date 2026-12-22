@@ -61,7 +61,9 @@ class ProjectTaskOperations:
             return self.project_workspaces.diff(session.workspaces)
         return self.workspaces.diff(session.workspace_path, session.base_revision)
 
-    def review_file_action(self, session_id: str, folder_id: str | None, path: str, action: str):
+    def review_file_action(
+        self, session_id: str, folder_id: str | None, path: str, action: str, review_version: str | None = None,
+    ):
         with self.maintenance_session(
             session_id,
             "Wait for the active turn to finish before changing review state",
@@ -72,11 +74,15 @@ class ProjectTaskOperations:
                     raise WorkspaceError("Choose a file from this task")
                 if not is_git_workspace(selected):
                     raise WorkspaceError("Review actions require a Git task workspace")
-                self.workspaces.review_file_action(selected.workspace_path, path, action)
+                self.workspaces.review_file_action(
+                    selected.workspace_path, path, action, base_revision=selected.base_revision, expected_version=review_version,
+                )
             else:
                 if session.base_revision is None:
                     raise WorkspaceError("Review actions require a Git task workspace")
-                self.workspaces.review_file_action(session.workspace_path, path, action)
+                self.workspaces.review_file_action(
+                    session.workspace_path, path, action, base_revision=session.base_revision, expected_version=review_version,
+                )
             if session.workspaces:
                 return self.project_workspaces.diff(session.workspaces)
             return self.workspaces.diff(session.workspace_path, session.base_revision)
@@ -147,7 +153,9 @@ class ProjectTaskOperations:
             )
             return state
 
-    def apply_to_source(self, session_id: str) -> dict[str, str | None]:
+    def apply_to_source(
+        self, session_id: str, review_versions: dict[str, str] | None = None,
+    ) -> dict[str, str | None]:
         with self.maintenance_session(
             session_id,
             "Wait for the active turn to finish before applying task changes",
@@ -156,7 +164,7 @@ class ProjectTaskOperations:
             if session.workspace_mode == WorkspaceMode.in_place:
                 raise WorkspaceError("This task works in the original folders, so its changes are already there")
             if session.workspaces:
-                applied = self.project_workspaces.apply(session.id, session.workspaces)
+                applied = self.project_workspaces.apply(session.id, session.workspaces, review_versions)
                 text = (
                     f"Applied reviewed changes across {len(applied)} project folders."
                     if applied else "No changes to apply."
@@ -173,6 +181,7 @@ class ProjectTaskOperations:
                 session.source_path,
                 session.workspace_path,
                 session.base_revision,
+                expected_version=review_versions.get("", "") if review_versions is not None else None,
             )
             text = (
                 "Applied the task diff to the source working tree. A recovery patch was saved first."

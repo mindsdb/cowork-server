@@ -16,7 +16,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-from cowork.coding.contracts import DiffFile
+from cowork.coding.contracts import DiffFile, patch_counts
 from cowork.coding.workspace_key import managed_key
 
 logger = logging.getLogger(__name__)
@@ -165,8 +165,7 @@ class LocalCopyManager:
             new = after.get(relative)
             status = "A" if old is None else "D" if new is None else "M"
             patch, binary = self._patch(baseline / relative, workspace / relative, relative)
-            additions = sum(1 for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++"))
-            deletions = sum(1 for line in patch.splitlines() if line.startswith("-") and not line.startswith("---"))
+            additions, deletions = patch_counts(patch)
             files.append(
                 DiffFile(
                     path=relative,

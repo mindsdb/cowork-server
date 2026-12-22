@@ -640,8 +640,12 @@ class ProjectWorkspaceManager:
                 files.append(file.model_copy(update={"folder_id": workspace.folder_id, "folder_name": workspace.folder_name}))
         return files
 
-    def review_file_action(self, workspace: TaskWorkspace, path: str, action: str) -> None:
-        self.workspaces.review_file_action(workspace.workspace_path, path, action)
+    def review_file_action(
+        self, workspace: TaskWorkspace, path: str, action: str, review_version: str | None = None,
+    ) -> None:
+        self.workspaces.review_file_action(
+            workspace.workspace_path, path, action, base_revision=workspace.base_revision, expected_version=review_version,
+        )
 
     def git_states(self, workspaces: list[TaskWorkspace]) -> list[GitState]:
         return [
@@ -693,7 +697,9 @@ class ProjectWorkspaceManager:
                 + ". All task changes remain available to retry."
             ) from exc
 
-    def apply(self, session_id: str, workspaces: list[TaskWorkspace]) -> list[str]:
+    def apply(
+        self, session_id: str, workspaces: list[TaskWorkspace], review_versions: dict[str, str] | None = None,
+    ) -> list[str]:
         """Preflight every folder before mutating any source folder."""
         with self._lock:
             plans = [
@@ -705,6 +711,12 @@ class ProjectWorkspaceManager:
                 )
                 for workspace in workspaces
             ]
+            if review_versions is not None:
+                # A formerly clean folder has no row in the reviewed list.
+                for workspace, plan in zip(workspaces, plans, strict=True):
+                    version = review_versions.get(workspace.folder_id)
+                    if plan.has_changes or version is not None:
+                        self.workspaces.check_review(Path(workspace.workspace_path), workspace.base_revision, version or "")
             applied: list[str] = []
             rollback: list[tuple[TaskWorkspace, ApplyPlan]] = []
             try:
