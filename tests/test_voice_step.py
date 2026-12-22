@@ -758,9 +758,11 @@ WEEK = {"front_app": "Google Chrome", "front_window": "Calendar - Week of Decemb
                          "Lunch with Kenzie, 12:30 PM, December 23, 2026", "Launch review - Google Slides"]}
 
 
-def test_the_one_name_shown_that_holds_the_words_is_clicked_in_english_too():
+def test_the_one_name_shown_that_holds_the_words_is_clicked():
     assert voice_step.pick_rules("open the design review", WEEK).params == {"label": "Design review"}
-    assert voice_step.pick_rules("abre el almuerzo con kenzie", WEEK).params == {"label": "Lunch with Kenzie"}
+    # Said in another language than the screen's: no rule guesses; the decisions model reads it against the names.
+    assert voice_step.pick_rules("abre el almuerzo con kenzie", WEEK) is None
+    assert voice_step.model_gate("abre el almuerzo con kenzie", None, WEEK) == "unsure"
     # Two names hold "review": the rules don't guess.
     assert voice_step.pick_rules("open the review", WEEK) is None
 
