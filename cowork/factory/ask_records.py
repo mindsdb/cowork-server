@@ -829,9 +829,8 @@ class OpenAsk(Ask):
     #: When an ask in ``recent_expired_asks`` expired, one in ``recent_restarted_asks`` was withdrawn, or one in
     #: the answer history closed (``cowork.factory.schemas.AnswerHistory``); an open ask sends none.
     closed_at: AwareDatetime | None = Field(default=None, exclude_if=lambda value: value is None)
-    #: Why an ask in ``recent_restarted_asks`` or a withdrawn ask in the answer history was withdrawn, the reason
-    #: its ``ask.withdrawn`` event gives; every other ask sends none, and so does a withdrawal whose reason is
-    #: none of these.
+    #: The reason an ask in ``recent_restarted_asks`` was withdrawn, from its closing event.
+    #: The answers route also names page answers in ``schemas.AnsweredAsk``.
     withdrawal_reason: EngineWithdrawal | None = Field(default=None, exclude_if=lambda value: value is None)
     # A next-agent ask with a work item carries both of these, whatever its proposal's harness, since its card
     # lets the user switch harness; ``cowork.factory.snapshot`` says when either is None.

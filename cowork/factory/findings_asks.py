@@ -22,7 +22,7 @@ from sqlmodel import Session, col, select
 from cowork.coding.redaction import sanitize
 from cowork.factory.ask_broker import record_opening_in_transaction, withdraw_in_transaction
 from cowork.factory.ask_records import Ask, AskQuestion
-from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES
+from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES, AnswerHistoryWithdrawal
 from cowork.factory.findings_section import NeedsYourWordItem, answer_line, read_needs_your_word
 from cowork.factory.models import AskRow, LibraryPageRow
 
@@ -33,7 +33,7 @@ MAX_OPEN_ASKS = 10
 FINDINGS_KIND = "findings"
 
 DROPPED_REASON = "A newer version of the page is available"
-ANSWERED_ON_PAGE_REASON = "answered on the page"
+ANSWERED_ON_PAGE_REASON: AnswerHistoryWithdrawal = "answered on the page"
 TRASHED_REASON = "The page was archived"
 
 class CrossedAnswer(NamedTuple):
