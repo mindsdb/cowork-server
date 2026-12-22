@@ -328,6 +328,8 @@ def test_v2_draft_pin_moves_and_hides_with_the_other_pins():
         "mk.appendChild(draftGhost);",
         "draftTarget.isConnected ? draftTarget.getBoundingClientRect() : null",
         "draftGhost.style.display = shown ? '' : 'none';",
+        "draftTarget = document.querySelector(draftSelector) || draftTarget;",
+        "if (!mk.isConnected) document.body.appendChild(mk);",
         "if (t === mk || (t.closest && t.closest('#act-mk,",
     ):
         assert token in LAYER_JS_V2, token

@@ -374,7 +374,7 @@ _LAYER_TEMPLATE = r"""
   // Version 2 reports picks and pin clicks to the app, which writes from its
   // own panel; version 1 keeps the in-page popover for older apps.
   var V2 = __LAYER_VERSION__ === 2;
-  var draftGhost = null, draftTarget = null;
+  var draftGhost = null, draftTarget = null, draftSelector = '';
   var ICONS = __ICONS__;
   var mode = false, comments = [], hoverEl = null, pop = null, menu = null;
   var meViewer = null;  // parent-echoed {user_id,email}; gates edit/delete UI
@@ -669,6 +669,12 @@ _LAYER_TEMPLATE = r"""
   }
   // Measure phase then write phase — avoids interleaved layout thrash.
   function positionMarkers(){
+    // A page that rewrites its body drops the container.
+    if (!mk.isConnected) document.body.appendChild(mk);
+    // A re-rendered element is a new node: find the draft's again. Real pins
+    // get theirs from the next list.
+    if (draftGhost && !draftTarget.isConnected)
+      draftTarget = document.querySelector(draftSelector) || draftTarget;
     var ids = Object.keys(markerEls);
     var rects = ids.map(function(id){
       var t = markerEls[id].target;
@@ -1206,13 +1212,15 @@ _LAYER_TEMPLATE = r"""
     var el = null;
     try { el = document.querySelector(selector); } catch (e) {}
     if (!el) return;
-    draftTarget = el;
-    draftGhost = document.createElement('div');
+    draftTarget = el; draftSelector = selector;
+    var node = draftGhost = document.createElement('div');
     draftGhost.className = 'act-marker act-new act-draft';
     draftGhost.style.pointerEvents = 'none';
     draftGhost.style.zIndex = '3';
     draftGhost.innerHTML = '<div class="act-pin"></div>';
     mk.appendChild(draftGhost);
+    // Or the entrance replays each time the element is shown again.
+    setTimeout(function(){ node.classList.remove('act-new'); }, 500);
     positionMarkers();
   }
 
