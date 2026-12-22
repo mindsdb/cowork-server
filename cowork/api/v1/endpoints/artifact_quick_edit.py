@@ -76,7 +76,7 @@ from pydantic import BaseModel, Field
 
 from cowork.api.v1.endpoints import artifact_workspace
 from cowork.api.v1.endpoints.artifact_workspace import ArtifactIdDep, ScopeDep, _not_found_detail, _owner_workspace
-from cowork.api.v1.permissions import AuthenticatedInOrgMode, require
+from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, require
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import TenantScope
 from cowork.db.units import run_db, run_efs, run_to_completion
@@ -846,7 +846,7 @@ async def _drive(run: QuickEditRun, queue: asyncio.Queue) -> None:
         queue.put_nowait(None)
 
 
-@router.post("/workspace/{project_ref}/{artifact_id}/quick-edits")
+@router.post("/workspace/{project_ref}/{artifact_id}/quick-edits", dependencies=[Depends(require(WindowProof))])
 async def quick_edit_artifact(
     project_ref: str,
     artifact_id: ArtifactIdDep,
@@ -942,7 +942,10 @@ class _UndoBody(BaseModel):
     expectedRevisionId: str | None = Field(default=None, min_length=1, max_length=80)
 
 
-@router.post("/workspace/{project_ref}/{artifact_id}/quick-edits/{edit_id}/undo")
+@router.post(
+    "/workspace/{project_ref}/{artifact_id}/quick-edits/{edit_id}/undo",
+    dependencies=[Depends(require(WindowProof))],
+)
 async def undo_quick_edit(
     project_ref: str,
     artifact_id: ArtifactIdDep,

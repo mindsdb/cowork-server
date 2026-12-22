@@ -37,6 +37,54 @@ class PendingQuestion(BaseModel):
         return self
 
 
+def _fit(value: object, limit: int) -> str:
+    text = value if isinstance(value, str) else ""
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def pending_from_engine(params: dict) -> PendingQuestion:
+    """Show what fits of an agent's question rather than refusing all of it.
+
+    Extra questions and options are left out and long text is shortened. An
+    identifier or option label is never changed. Both are answer keys.
+    """
+    raw = params.get("questions")
+    if not isinstance(raw, list):
+        raise ValueError("The agent's question has no questions")
+    questions = []
+    for item in raw[:3]:
+        if not isinstance(item, dict):
+            raise ValueError("The agent's question is malformed")
+        options = item.get("options")
+        questions.append({
+            "id": item.get("id"),
+            "header": _fit(item.get("header") or "Question", 256),
+            "question": _fit(item.get("question"), 8_000),
+            "options": [
+                {"label": option.get("label"), "description": _fit(option.get("description"), 4_000)}
+                for option in options[:12]
+                if isinstance(option, dict)
+            ] if isinstance(options, list) else None,
+            "isOther": item.get("isOther", True),
+            "isSecret": item.get("isSecret", False),
+        })
+    pending = PendingQuestion.model_validate({"questions": questions})
+    for question in pending.questions:
+        labels = [option.label for option in question.options or []]
+        # Answers strip outer whitespace. Refuse choices that would change
+        # on the way back to the engine or share the same radio value.
+        if len(set(labels)) != len(labels) or any(label != label.strip() for label in labels):
+            raise ValueError("The agent's answer choices cannot be represented uniquely")
+    return pending
+
+
+def unavailable_answers(params: dict | None, message: str) -> dict:
+    """Answer every question with a note, so the agent knows nobody saw it."""
+    raw = (params or {}).get("questions")
+    ids = [item["id"] for item in raw if isinstance(item, dict) and isinstance(item.get("id"), str)] if isinstance(raw, list) else []
+    return {"answers": {question_id: {"answers": [message]} for question_id in ids}}
+
+
 class QuestionResponse(BaseModel):
     answers: dict[str, list[AnswerText]] = Field(max_length=3)
 
@@ -77,7 +125,7 @@ class QuestionBroker:
         self._waiters: dict[str, _Waiter] = {}
 
     def request(self, session_id: str, params: dict) -> dict:
-        pending = PendingQuestion.model_validate({"questions": params.get("questions")})
+        pending = pending_from_engine(params)
         waiter = _Waiter(session_id, pending)
         with self._lock:
             if any(item.session_id == session_id for item in self._waiters.values()):
