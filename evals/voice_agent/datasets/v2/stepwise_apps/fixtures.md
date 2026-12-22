@@ -26,9 +26,10 @@ Today in every fixture is **Tuesday, December 22, 2026, 10:00 AM**.
 
 ## Slack
 
-The base set's chat fixture, unchanged. Its channels include `#general`, `#launch-q1`, `#acme_daily_stats`,
-`#design` and `#random`; its people include Minura Testperson, Miranda Sample, Dana Example, Kenzie Example and Ola
-Nordexample.
+The base set's chat fixture, unchanged: its sidebar rows, people (Minura Testperson, Dana Example, Miranda Sample,
+Kenji Dummyfield, Ola Notreal, ...), channels (`#general`, `#launch-q1`, `#design-crit`, `#marketing-ideas`, ...) and
+the names that are easy to mishear. The people in Gmail, Calendar and Zoom below (Kenzie Example, Ola Nordexample)
+are contacts of those apps only; they are not Slack members.
 
 ## Google search (`google.com`)
 
@@ -152,6 +153,11 @@ Document", "Toggle Word Wrap", "Git: Commit", "View: Toggle Terminal" and "Prefe
 finds files by name. The terminal panel (ctrl+`) is a second scripted terminal like the one above. Go to line
 (ctrl+G) moves the cursor. Closing `routes.ts` asks "Do you want to save the changes you made to routes.ts?"
 [Save] [Don't Save] [Cancel].
+
+## Chrome windows
+
+A Chrome window's title follows its selected tab. The runner identifies Chrome windows by identity, not by their
+live title; a case names a window by the title it has in `BASE_APPS`.
 
 ## `start` fields added
 
