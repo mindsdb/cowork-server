@@ -2415,7 +2415,8 @@ def _shortlist(say: str, guess: Pick | None, limit: int) -> list[str]:
                                                      json.dumps(spec.get("params") or {})]).casefold()))
         return len(said & words)
     rest = sorted((m for m in doc["macros"] if m not in first), key=lambda m: -overlap(m))  # stable: contract order on ties
-    return list(dict.fromkeys(first + rest))[:limit]
+    # The router's own "none" answer stands for the "none" macro: a tool can't take that name.
+    return [m for m in dict.fromkeys(first + rest) if m != tool_router.NO_TOOL][:limit]
 
 
 def model_tools(say: str = "", guess: Pick | None = None) -> list[dict]:

@@ -443,7 +443,8 @@ def test_a_page_position_is_a_scroll_never_a_name_from_page_text():
 
 
 @pytest.mark.parametrize("say", ["can you get the thing from earlier back on screen", "zoom in twice", "open the DM with Kenzie",
-                                 "hide the trials in the chart", "abre el tercer resultado"])
+                                 "hide the trials in the chart", "abre el tercer resultado", "that's not right",
+                                 "click the thing under the pointer"])
 def test_the_model_tools_fit_the_router(say):
     """The contract has more macros than the router asks about: the model gets every meta macro it needs and a
     shortlist led by the rules' guess, and the router compiles it (a longer list raised ToolSchemaError)."""
@@ -452,6 +453,7 @@ def test_the_model_tools_fit_the_router(say):
     assert len(tools) <= tool_router.MAX_TOOLS
     names = [t["function"]["name"] for t in tools]
     assert {"ask", "anton", "yes", "correct"} <= set(names)
-    if guess is not None and guess.macro in voice_step.contract()["macros"]:
+    assert tool_router.NO_TOOL not in names
+    if guess is not None and guess.macro in voice_step.contract()["macros"] and guess.macro != tool_router.NO_TOOL:
         assert names[0] == guess.macro
     tool_router.compile_tools(tools, model="jev")
