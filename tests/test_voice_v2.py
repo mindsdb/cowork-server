@@ -2190,6 +2190,10 @@ def test_the_widget_tools_line_is_the_answer_never_a_retry(monkeypatch):
     done, _ = _operate_round(monkeypatch, "", capabilities=[*_WIDGET_CAPS, "show_cowork"], messages=messages,
                              llm_calls=[("show_cowork", {})])
     assert done.answer["tool_calls"] == [] and done.answer["content"] == line
+    messages[-1] = vo.OperatorMessage(role="tool", tool_call_id="srv-0", content=json.dumps({"handled": True, "error": line}))
+    done, _ = _operate_round(monkeypatch, "", capabilities=[*_WIDGET_CAPS, "show_cowork"], messages=messages,
+                             llm_calls=[("open_task", {"task_id": "t1"})])
+    assert done.answer["tool_calls"] == [] and done.answer["content"] == line
 
 
 def test_an_agent_request_that_makes_a_widget_says_so_at_once(monkeypatch):

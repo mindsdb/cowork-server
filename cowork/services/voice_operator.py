@@ -553,8 +553,19 @@ def after_widget_tool(answer: dict[str, Any], messages: list[OperatorMessage]) -
     if not any(c.id == call_id and c.function.name in SCREEN_WIDGET_TOOLS for m in messages[-3:-1] for c in m.tool_calls or []):
         return answer
     calls = [c for c in answer.get("tool_calls") or [] if c["name"] not in _NOT_FOR_WIDGETS | SCREEN_WIDGET_TOOLS]
-    content = answer.get("content") or ("" if calls else (messages[-1].content or "").strip())
+    content = answer.get("content") or ("" if calls else _widget_line(messages[-1].content or ""))
     return {**answer, "content": content, "tool_calls": calls}
+
+
+def _widget_line(result: str) -> str:
+    """A widget tool's line to say: the client's ``{handled, ok, line}`` / ``{handled, error}``, or plain text."""
+    try:
+        parsed = json.loads(result)
+    except ValueError:
+        return result.strip()
+    if isinstance(parsed, dict):
+        return str(parsed.get("line") or parsed.get("error") or "").strip()[:MAX_MESSAGE_CHARS]
+    return result.strip()
 
 
 def with_produces(answer: dict[str, Any]) -> dict[str, Any]:
