@@ -89,18 +89,12 @@ def test_standalone_server_keeps_its_saved_and_pending_destinations(engine, noth
         assert service.load_pending({"minds_url": "http://next.example:9002"}).minds_url == "http://next.example:9002"
 
 
-def test_desktop_write_and_read_report_the_same_destinations(private_inference_launch, monkeypatch, tmp_path):
+def test_desktop_write_and_read_report_the_same_destinations(private_inference_launch, isolated_settings_database):
     from fastapi.testclient import TestClient
 
-    from cowork.common.settings.app_settings import get_app_settings
-    from cowork.db.session import get_engine
     from cowork.server import create_app
     from tests._launch_handoff import PROOF, TOKEN
 
-    uri = f"sqlite:///{tmp_path / 'settings.db'}"
-    monkeypatch.setenv("DATABASE_URI", uri)
-    get_app_settings.cache_clear()
-    SQLModel.metadata.create_all(get_engine(uri))
     client = TestClient(create_app(), client=("127.0.0.1", 50000))
     client.headers.update({"Authorization": f"Bearer {TOKEN}", "X-Cowork-Window-Proof": PROOF})
     for name in ("minds_url", "publish_url"):

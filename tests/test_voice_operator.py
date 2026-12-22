@@ -2188,3 +2188,32 @@ def test_ask_anton_marks_separate_work_without_changing_new():
     assert params["properties"]["separate"]["type"] == "boolean" and "separate" not in params["required"]
     assert params["properties"]["task_id"]["description"] == "A task id from the snapshot, or 'new'."
     assert "separate: true" in operator.OPERATOR_PROMPT and "task_id 'new'" in operator.OPERATOR_PROMPT
+
+
+async def test_a_tier_takes_antons_tools_only_on_the_desktop_with_v2_on(inference, monkeypatch):
+    """ENG-5836 draft.12: a desktop v2 turn whose tier is act or think is never offered ask_anton or queue_for_anton,
+    and an ask_anton the model makes anyway is dropped; the web (no tier, or off the desktop) is as before."""
+    import json as _json
+
+    from cowork.api.v1.endpoints import voice as voice_ep
+    from cowork.services import computer
+
+    # The prompt names the minute, and the requests compared here can fall on two.
+    monkeypatch.setattr(operator, "local_now", lambda tz_name, now=None: "Friday, December 18, 2026, 9:00 AM (UTC)")
+    ask = {"id": "c1", "type": "function", "function": {"name": "ask_anton", "arguments": _json.dumps(
+        {"task_id": "new", "request": "what does this page say"})}}
+    inference.answer = httpx.Response(200, json={"choices": [{"message": {"content": "", "tool_calls": [ask]}}]})
+    body = {"messages": [{"role": "user", "content": "what does this page say"}]}
+    web = await _operate(body)
+    off_desktop = await _operate({**body, "tier": "think"})
+    sent = [_json.loads(r.content) for r in inference.seen]
+    assert web.json() == off_desktop.json() and sent[0] == sent[1]  # the web: the same request and answer
+    assert [c["name"] for c in web.json()["tool_calls"]] == ["ask_anton"]
+    monkeypatch.setattr(computer, "on_desktop", lambda: True)
+    monkeypatch.setattr(voice_ep, "voice_tier", lambda tier: tier)  # the desktop with voice v2 on
+    thought = await _operate({**body, "tier": "think"})
+    request = _json.loads(inference.seen[-1].content)
+    assert "ask_anton" not in {t["function"]["name"] for t in request["tools"]}
+    assert thought.json()["tool_calls"] == []
+    agent = await _operate({**body, "tier": "agent"})
+    assert _json.loads(inference.seen[-1].content) == sent[0] and agent.json() == web.json()

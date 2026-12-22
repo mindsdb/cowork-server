@@ -21,8 +21,9 @@ logger = logging.getLogger(__name__)
 
 PONG = json.dumps({"type": "pong"})
 _PING_MAX_CHARS = 64
-# Client close, page gone, lease end, server restart.
-_NORMAL_CLOSE_CODES = frozenset({1000, 1001, 4401, 1012})
+# Client close, page gone, lease end, server restart, and a dropped link with
+# no Close frame (sleep, network change, keepalive timeout).
+_NORMAL_CLOSE_CODES = frozenset({1000, 1001, 4401, 1012, 1005, 1006})
 
 
 @cache
@@ -51,8 +52,12 @@ def _is_ping(text: str) -> bool:
 def _send_ended(exc: Exception, connection: Connection) -> bool:
     """The send failed because the socket is closing, not because of a bug."""
     # WebSocketDisconnect: the peer is gone. RuntimeError after our own close:
-    # Starlette refuses every send once a close message has gone out.
-    return isinstance(exc, WebSocketDisconnect) or (isinstance(exc, RuntimeError) and connection.close_code is not None)
+    # Starlette refuses every send once a close message has gone out. uvicorn
+    # closes on its own after a keepalive timeout without telling Starlette,
+    # and then refuses the send with a message naming 'websocket.close'.
+    if isinstance(exc, WebSocketDisconnect):
+        return True
+    return isinstance(exc, RuntimeError) and (connection.close_code is not None or "'websocket.close'" in str(exc))
 
 
 async def _end_lease(connection: Connection, seconds: float) -> None:

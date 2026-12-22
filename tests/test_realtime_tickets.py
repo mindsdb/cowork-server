@@ -99,3 +99,13 @@ def test_the_store_follows_the_stream_backend(monkeypatch):
     tickets.reset_ticket_store_for_tests()
     assert isinstance(tickets.get_ticket_store(), MemoryTicketStore)
     tickets.reset_ticket_store_for_tests()
+
+
+@pytest.mark.parametrize("raw", ["not json", '{"issued_at": 1.0}', '{"principal": {"user_id": "u"}, "issued_at": 1.0}'])
+async def test_an_unreadable_record_is_unavailable_not_a_crash(fake_redis, raw):
+    store = RedisTicketStore(client=fake_redis)
+    ticket = await store.put(TicketClaims(principal=None, issued_at=1.0), ttl_s=60)
+    keys = await fake_redis.keys("cowork:ws:ticket:*")
+    await fake_redis.set(keys[0], raw)
+    with pytest.raises(TicketStoreUnavailable):
+        await store.take(ticket)

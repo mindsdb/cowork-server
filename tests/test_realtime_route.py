@@ -359,3 +359,47 @@ async def test_a_handler_send_to_a_closed_peer_is_not_a_handler_error(caplog):
     await serve_connection(socket, _claims())
     assert _failed_records(caplog) == []
     assert [(r.levelno, r.close_code) for r in _closed_records(caplog)] == [(logging.INFO, 1000)]
+
+
+class _KeepaliveClosedSocket(_ClosingPeerSocket):
+    """uvicorn closed the socket itself after a keepalive timeout: Starlette
+    still thinks it is open, and uvicorn refuses the next send."""
+
+    async def send_text(self, data: str) -> None:
+        if len(self.sent) >= self._fail_from:
+            raise RuntimeError("Unexpected ASGI message 'websocket.send', after sending 'websocket.close'.")
+        self.sent.append(data)
+
+
+async def test_a_pong_after_a_keepalive_timeout_is_not_a_handler_error(caplog):
+    caplog.set_level(logging.INFO)
+    socket = _KeepaliveClosedSocket(
+        {"type": "websocket.receive", "text": '{"type": "ping"}'},
+        {"type": "websocket.disconnect", "code": 1005},
+        fail_from=1,
+    )
+    await serve_connection(socket, _claims())
+    assert _failed_records(caplog) == []
+    assert [(r.levelno, r.close_code) for r in _closed_records(caplog)] == [(logging.INFO, 1005)]
+
+
+async def test_a_handler_runtime_error_is_still_a_handler_error(caplog):
+    caplog.set_level(logging.INFO)
+
+    async def handler(connection, frame):
+        raise RuntimeError("a bug in the handler")
+
+    hub_mod.get_connection_hub().set_message_handler(handler)
+
+    class _Socket(_ClosingPeerSocket):
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            self.closed_with = code
+
+    socket = _Socket(
+        {"type": "websocket.receive", "text": "x"},
+        {"type": "websocket.disconnect", "code": 1011},
+        fail_from=99,
+    )
+    await serve_connection(socket, _claims())
+    assert len(_failed_records(caplog)) == 1
+    assert socket.closed_with == 1011
