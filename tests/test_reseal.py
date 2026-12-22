@@ -124,13 +124,20 @@ def run(deployment, *arguments: str) -> int:
 
 
 def tree(root: Path) -> dict[str, object]:
-    """Every file under ``root`` by its bytes, and every link by its target."""
+    """Every file under ``root`` by its bytes, and every link by its target.
+
+    The database's ``-shm`` file is listed by name only. It is SQLite's
+    shared-memory index of the write-ahead log, which every read rewrites and
+    which holds no row; the database file and its ``-wal`` log, which hold
+    every row, are compared by their bytes like any file."""
     found: dict[str, object] = {}
     for folder, folders, files in os.walk(root, followlinks=False):
         for name in folders + files:
             path = Path(folder) / name
             if path.is_symlink():
                 found[str(path)] = ("link", os.readlink(path))
+            elif name.endswith(".db-shm"):
+                found[str(path)] = "write-ahead log index"
             elif path.is_file():
                 found[str(path)] = path.read_bytes()
     return found

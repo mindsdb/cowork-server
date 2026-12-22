@@ -74,15 +74,19 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from cowork.api.v1.endpoints import artifact_workspace
 from cowork.api.v1.endpoints.artifact_workspace import ArtifactIdDep, ScopeDep, _not_found_detail, _owner_workspace
-from cowork.api.v1.permissions import AuthenticatedInOrgMode, require
+from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, require
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import TenantScope
 from cowork.db.units import run_db, run_efs, run_to_completion
 from cowork.harnesses.anton_harness.preview_checker import ask_preview
+from cowork.preview_policy import preview_policy_kwargs
+from cowork.principal import caller_bearer
 from cowork.services import artifact_quick_edits
 from cowork.services.artifact_metadata import ArtifactMetadata
 from cowork.services import quick_edit as quick_edit_service
+from cowork.services import artifact_bundle
 from cowork.services.artifact_revisions import (
     RepairAlreadyPending,
     RevisionConflict,
@@ -130,7 +134,9 @@ REPLY_TIMEOUT_S = 30.0
 _REPLY_GRACE_S = 5.0
 
 #: The route event's reason when no decisions model serves the caller.
-NO_DECISIONS_REASON = "no_decisions_model"
+NO_DECISIONS_REASON = quick_edit_service.NO_DECISIONS_REASON
+#: The route event's reason when the decisions model is Jev on MindsHub and the org has ZDR on.
+ZDR_ON_REASON = quick_edit_service.ZDR_ON_REASON
 #: The route event's reason for a document the editor can't change itself.
 DOCUMENT_NOT_EDITABLE_REASON = "document_not_editable"
 
@@ -398,6 +404,28 @@ def _check_json(check: Any) -> dict | None:
     }
 
 
+def _follows_edits(scope: TenantScope | None) -> bool:
+    """Whether a published page follows a quick edit by itself: in MindsHub
+    mode, where every change is published for the person. Desktop instead
+    opens the review of the change, with Publish this change and Keep as
+    draft (ENG-4409), and publishes nothing on its own."""
+    return bool(getattr(scope, "org_mode", False))
+
+
+def _has_published_page(folder: Path, *, org_mode: bool) -> bool:
+    """Whether the artifact has a published page to follow its edits. Only
+    decides whether the bar says "Publishing": the same check
+    _sync_live_artifact makes first (publish.published_artifact_access),
+    which raises for a draft."""
+    from cowork.services.publish import published_artifact_access
+
+    try:
+        published_artifact_access(folder, artifacts_base=folder.parent, org_mode=org_mode)
+    except Exception:
+        return False
+    return True
+
+
 def _done(
     *,
     status_: str,
@@ -407,6 +435,7 @@ def _done(
     changed: list[str] | None = None,
     check: dict | None = None,
     edit_id: str | None = None,
+    published: bool | None = None,
     started: float,
 ) -> str:
     return sse_frame("done", {
@@ -420,6 +449,10 @@ def _done(
         # edit applied and its undo was kept.
         "editId": edit_id,
         "undoable": edit_id is not None,
+        # A published artifact's page follows the edit, as after a save
+        # (_sync_live_artifact): True once it went out, False when it
+        # failed, None for a draft that isn't published.
+        "published": published,
         "ms": _ms(started),
     })
 
@@ -443,6 +476,9 @@ class QuickEditRun:
     base_revision_id: str
     started: float
     lock_key: str
+    # The artifact's project, for republishing a published artifact's page
+    # once the edit lands.
+    project_id: str | None = None
     broker: PreviewCheckBroker = preview_checks
     # The bar's images as ``(base64, media type)``, checked; sent to the
     # editor's model with the request (quick_edit.with_request_images).
@@ -454,6 +490,8 @@ class QuickEditRun:
     resolve_backend: Callable[[TenantScope], Any] | None = None
     # None reads EDIT_TIMEOUT_S at call time.
     edit_timeout_s: float | None = None
+    # The caller's own credential on the web, for the ZDR read.
+    org_bearer: str = ""
     _released: bool = field(default=False, init=False)
     # The context the router got, for a quick reply to read too.
     _route_context: dict = field(default_factory=dict, init=False)
@@ -601,7 +639,10 @@ class QuickEditRun:
         checkers = self.anton.checkers
         slug = self.folder.name
         if checkers is not None and hasattr(checkers, "select_checker"):
-            return checkers.select_checker(self.kind, slug=slug, preview_checker=preview_checker)
+            return checkers.select_checker(
+                self.kind, slug=slug, preview_checker=preview_checker,
+                **preview_policy_kwargs(checkers.select_checker),
+            )
         if checkers is not None and hasattr(checkers, "PreviewChecker"):
             return checkers.PreviewChecker(preview_checker, slug=slug)
         return None
@@ -650,13 +691,16 @@ class QuickEditRun:
                 }))
                 emit(_done(status_="agent", started=self.started))
                 return
-            user, decisions = await quick_edit_service.decisions_for_scope(self.anton, self.scope)
-            if not decisions.available:
+            user, decisions, blocked = await quick_edit_service.decisions_to_ask(
+                self.anton, self.scope, org_bearer=self.org_bearer,
+            )
+            if blocked is not None:
                 # No decisions model serves this person's provider (their own
-                # OpenAI or Anthropic keys, say): neither Jev nor the editor
-                # runs, not even when the app forces the edit, and the app
-                # sends the message to the chat.
-                emit(sse_frame("route", {"route": "agent", "confidence": 1.0, "ms": 0, "reason": NO_DECISIONS_REASON}))
+                # OpenAI or Anthropic keys, say), or it is Jev and MindsHub
+                # refuses it under ZDR: neither Jev nor the editor runs, not
+                # even when the app forces the edit, and the app sends the
+                # message to the chat.
+                emit(sse_frame("route", {"route": "agent", "confidence": 1.0, "ms": 0, "reason": blocked}))
                 emit(_done(status_="agent", started=self.started))
                 return
             backend = await (self.resolve_backend or quick_edit_service.resolve_backend)(
@@ -695,6 +739,8 @@ class QuickEditRun:
                         checker=self._checker(emit),
                         history=[entry.model_dump() for entry in self.body.history],
                         on_progress=on_progress,
+                        **artifact_bundle.multi_file_kwargs(self.anton.run_quick_edit),
+                        **preview_policy_kwargs(self.anton.run_quick_edit),
                     ),
                     timeout=timeout_s,
                 )
@@ -709,9 +755,22 @@ class QuickEditRun:
                 status_ = "failed"
             changed = [str(path) for path in (getattr(result, "changed", None) or [])]
             summary = str(getattr(result, "summary", "") or "")
-            revision = edit_id = None
+            revision = edit_id = published = None
             if status_ == "applied":
                 revision, edit_id = await self._save(result, before)
+                if (
+                    revision is not None
+                    and _follows_edits(self.scope)
+                    and await run_efs(
+                        partial(_has_published_page, self.folder, org_mode=True), scope=self.scope,
+                    )
+                ):
+                    # A published page follows the edit, as after a save: the
+                    # same change from the source editor goes live at once.
+                    emit(sse_frame("progress", {"stage": "publishing"}))
+                    published = await asyncio.shield(
+                        artifact_workspace._sync_live_artifact(self.scope, self.folder, project_id=self.project_id)
+                    )
                 if self.body.conversationId is not None:
                     await quick_edit_service.record_quick_edit_in_conversation(
                         self.scope,
@@ -736,6 +795,7 @@ class QuickEditRun:
                 changed=changed,
                 check=_check_json(getattr(result, "check", None)),
                 edit_id=edit_id,
+                published=published,
                 started=self.started,
             ))
         except asyncio.CancelledError:
@@ -791,7 +851,7 @@ async def _drive(run: QuickEditRun, queue: asyncio.Queue) -> None:
         queue.put_nowait(None)
 
 
-@router.post("/workspace/{project_ref}/{artifact_id}/quick-edits")
+@router.post("/workspace/{project_ref}/{artifact_id}/quick-edits", dependencies=[Depends(require(WindowProof))])
 async def quick_edit_artifact(
     project_ref: str,
     artifact_id: ArtifactIdDep,
@@ -815,7 +875,7 @@ async def quick_edit_artifact(
         images = [decode_request_image(image.data) for image in body.images]
     except ImageRefused as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    _source, folder, metadata, _capabilities = await _owner_workspace(scope, project_ref, artifact_id)
+    source, folder, metadata, _capabilities = await _owner_workspace(scope, project_ref, artifact_id)
     model, reasoning_effort = await _model_choice(request, scope, body)
 
     lock_key = _lock_key(scope, artifact_id)
@@ -868,6 +928,8 @@ async def quick_edit_artifact(
         base_revision_id=begun["revision"]["id"],
         started=started,
         lock_key=lock_key,
+        org_bearer=caller_bearer(request),
+        project_id=getattr(source, "project_id", None),
     )
     try:
         return StreamingResponse(
@@ -885,7 +947,10 @@ class _UndoBody(BaseModel):
     expectedRevisionId: str | None = Field(default=None, min_length=1, max_length=80)
 
 
-@router.post("/workspace/{project_ref}/{artifact_id}/quick-edits/{edit_id}/undo")
+@router.post(
+    "/workspace/{project_ref}/{artifact_id}/quick-edits/{edit_id}/undo",
+    dependencies=[Depends(require(WindowProof))],
+)
 async def undo_quick_edit(
     project_ref: str,
     artifact_id: ArtifactIdDep,
@@ -903,7 +968,7 @@ async def undo_quick_edit(
     ten are).
     """
     await require_product_permission(scope, "artifact.manage")
-    _source, folder, metadata, _capabilities = await _owner_workspace(scope, project_ref, artifact_id)
+    source, folder, metadata, _capabilities = await _owner_workspace(scope, project_ref, artifact_id)
     lock_key = _lock_key(scope, artifact_id)
     if not quick_edit_service.quick_edit_locks.acquire(lock_key):
         raise HTTPException(
@@ -929,6 +994,11 @@ async def undo_quick_edit(
                 await quick_edit_service.record_undo_in_conversation(
                     scope, conversation_id=conversation_uuid, edit_id=edit_id,
                 )
+        # The published page goes back too, as after a revision restore.
+        undone["published"] = (
+            await artifact_workspace._sync_live_artifact(scope, folder, project_id=getattr(source, "project_id", None))
+            if undone.get("revision") and _follows_edits(scope) else None
+        )
         return undone
     except artifact_quick_edits.QuickEditFilesChanged as exc:
         raise HTTPException(

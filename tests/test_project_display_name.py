@@ -11,6 +11,8 @@ may change a slug, a path, or how a project is addressed.
 from __future__ import annotations
 
 import pytest
+
+from _project_sharing import projects_shared_with_the_org  # noqa: F401
 from fastapi import HTTPException
 from sqlmodel import Session, SQLModel, create_engine
 from sqlalchemy.pool import StaticPool
@@ -289,6 +291,7 @@ def org_engine(tmp_path, monkeypatch):
     get_app_settings.cache_clear()
 
 
+@pytest.mark.usefixtures("projects_shared_with_the_org")
 def test_org_same_slug_rename_moves_the_label_and_stays_gated(org_engine):
     """The org path's label-only rename: gated, and it actually writes.
 

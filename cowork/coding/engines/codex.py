@@ -17,6 +17,7 @@ from typing import Any
 import httpx
 import psutil
 
+from cowork.common.settings import runtime_credential
 from cowork.coding.contracts import (
     CodingEvent,
     EngineCapabilities,
@@ -27,7 +28,7 @@ from cowork.coding.contracts import (
     TerminalShellPreference,
 )
 from cowork.coding.control_errors import ModelDiscoveryAuthenticationError, ModelDiscoveryUnavailableError
-from cowork.coding.engines import codex_config, codex_events
+from cowork.coding.engines import codex_config, codex_events, turn_files
 from cowork.coding.engines.base import (
     ApprovalHandler,
     EngineCredentials,
@@ -171,8 +172,8 @@ class CodexEngine:
         for row in payload.get("data", []) if isinstance(payload, dict) else []:
             if not isinstance(row, dict) or not isinstance(row.get("id"), str):
                 continue
-            # Image models share the listing too and cannot run a coding task.
-            if row.get("kind") in ("decision", "image") or row.get("embedding") is True:
+            # Image models share the listing too and cannot run a coding task, nor can a router.
+            if row.get("kind") in ("decision", "image", "router") or row.get("embedding") is True:
                 continue
             # Discovery describes what the MindsHub Responses API can run, not
             # what the current wallet can start right now. Keep disabled rows
@@ -202,14 +203,19 @@ class CodexEngineSession:
         if code_sandbox_on():
             raise RuntimeError(NO_CODE_MODE_DETAIL)
 
-        from openai_codex.client import CodexClient, CodexConfig
+        from openai_codex.client import CodexConfig
+
+        from cowork.coding.engines.codex_client import PatchFilesCodexClient
 
         if not credentials.minds_api_key:
-            raise RuntimeError("MindsHub is not connected. Sign in or configure a MindsHub API key first.")
+            raise RuntimeError(runtime_credential.missing_minds_key_message())
         # Thread IDs stored in CodingSession are only resumable from the Codex
         # home that owns their rollout files. Keep that home under Cowork's
         # persistent data root instead of inheriting the launching shell's
         # CODEX_HOME (or the user's unrelated Codex Desktop state).
+        if config.windows_local:
+            from cowork.coding.windows_local import local_home
+            cowork_root = local_home(cowork_root)
         codex_home = codex_config.prepare_home(cowork_root=cowork_root)
         self._config_path = codex_home / "config.toml"
         self._config_path.touch(exist_ok=True)
@@ -230,8 +236,10 @@ class CodexEngineSession:
             client_name="mindshub_cowork",
             client_title="MindsHub Cowork",
         )
-        self._client = CodexClient(config=client_config, approval_handler=approval_handler)
+        self._client = PatchFilesCodexClient(config=client_config, approval_handler=approval_handler)
         self._workspace = workspace
+        self._turn_roots = tuple(dict.fromkeys([workspace, *map(Path, config.additional_dirs)]))
+        self._file_baselines: dict[str, dict[Path, set[str] | None]] = {}
         self._terminal_workspace = codex_config.terminal_workspace(
             cowork_root,
             config.session_id,
@@ -272,20 +280,24 @@ class CodexEngineSession:
                 client_config.config_overrides += (
                     f"model_catalog_json={codex_config.toml_string(str(catalog_path))}",
                 )
-            elif self._approvals_reviewer == "auto_review":
-                # The catalog is what points the reviewer at a model MindsHub
-                # serves. Without it every review would fail and deny, so ask
-                # the person instead.
-                logger.warning("No Codex model catalog for %s; approvals go to the person, not the reviewer", config.model)
-                self._approvals_reviewer = "user"
-            thread_params = {**launch.thread_params, "approvalsReviewer": self._approvals_reviewer}
+            compact_limit = codex_config.auto_compact_token_limit(has_catalog=bool(catalog_path))
+            if compact_limit:
+                client_config.config_overrides += (f"model_auto_compact_token_limit={compact_limit}",)
+            thread_params = launch.thread_params
             self._client.start()
             self._client.initialize()
+            if config.windows_local:
+                from cowork.coding.windows_local import ready
+                if not ready(self._client):
+                    raise RuntimeError("The Windows sandbox is not ready. Set up Local again.")
             self._register_skill_roots()
             if existing_session_id:
                 response = self._client.thread_resume(existing_session_id, thread_params)
             else:
-                response = self._client.thread_start(thread_params)
+                # A thread that can ask sends the model's raw items, so the client names a patch's files on the
+                # request to approve it (PatchFilesCodexClient). Codex takes this on a new thread only.
+                raw_events = thread_params.get("approvalPolicy") != "never"
+                response = self._client.thread_start({**thread_params, "experimentalRawEvents": raw_events})
         except Exception:
             try:
                 self._client.close()
@@ -313,6 +325,7 @@ class CodexEngineSession:
         prompt: str,
         attachments: tuple[EngineInputReference, ...] = (),
     ) -> str:
+        before = {root: turn_files.untracked(root) for root in self._turn_roots}
         response = self._client.turn_start(
             self._session_id,
             codex_config.turn_input(prompt, attachments),
@@ -324,7 +337,7 @@ class CodexEngineSession:
                 "personality": self._personality,
                 "approvalPolicy": self._approval_policy,
                 "approvalsReviewer": self._approvals_reviewer,
-                "sandboxPolicy": self._sandbox_policy,
+                **self._sandbox_params(self._sandbox_policy),
                 "summary": "concise",
                 "collaborationMode": {
                     "mode": "plan" if self._task_mode == "plan" else "default",
@@ -336,6 +349,7 @@ class CodexEngineSession:
                 },
             },
         )
+        self._file_baselines[response.turn.id] = before
         return response.turn.id
 
     def start_goal(self, objective: str) -> str:
@@ -414,9 +428,14 @@ class CodexEngineSession:
                 self._finish_cancel_watchdog(turn_id)
                 self._reap_turn_commands()
             return
+        before = self._file_baselines.pop(turn_id, {})
         try:
             while True:
                 notification = self._client.next_turn_notification(turn_id)
+                if notification.method == "turn/completed" and before:
+                    extra = turn_files.new_files_event(before, turn_id)
+                    if extra is not None:
+                        yield codex_events.redact_event(extra, self._secrets)
                 event = codex_events.map_codex_notification(notification.method, notification.payload)
                 if event is not None:
                     event = codex_events.redact_event(event, self._secrets)
@@ -623,8 +642,8 @@ class CodexEngineSession:
         return inventory
 
     def fork(self, workspace: str, additional_dirs: tuple[str, ...] = ()) -> str:
-        sandbox_policy = dict(self._sandbox_policy)
-        if sandbox_policy.get("type") == "workspaceWrite":
+        sandbox_policy = self._sandbox_policy and dict(self._sandbox_policy)
+        if sandbox_policy and sandbox_policy.get("type") == "workspaceWrite":
             sandbox_policy["writableRoots"] = [workspace, *additional_dirs]
         response = self._client.thread_fork(
             self._session_id,
@@ -633,10 +652,16 @@ class CodexEngineSession:
                 "model": self._model,
                 "approvalPolicy": self._approval_policy,
                 "approvalsReviewer": self._approvals_reviewer,
-                "sandboxPolicy": sandbox_policy,
+                **self._sandbox_params(sandbox_policy),
             },
         )
         return response.thread.id
+
+    @staticmethod
+    def _sandbox_params(policy: dict | None) -> dict:
+        # With no policy the launch's permissions profile applies. Naming one
+        # here would replace the profile and what it denies.
+        return {"sandboxPolicy": policy} if policy is not None else {}
 
     def platform_status(self) -> RuntimePlatformStatus:
         if os.name != "nt":

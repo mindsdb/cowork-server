@@ -25,17 +25,8 @@
 # kubelet would take the deployment down.
 #
 # BEFORE ENABLING THIS IN A NEW ENVIRONMENT: whatever deploys the release must
-# be able to create the kind. dev, staging and prod deploy with `helm upgrade`
-# in-cluster as `system:serviceaccount:infrastructure:<env>-gha-runner`, which
-# holds `create networkpolicies` only in the namespaces its deploy role lists.
-# Anywhere else the release fails and --atomic rolls the whole deploy back.
-# Check it, do not assume:
-#   kubectl --context <ctx> -n <ns> auth can-i create networkpolicies \
-#     --as=system:serviceaccount:infrastructure:<env>-gha-runner
-# A server-side dry-run under your own kubeconfig does NOT answer this: it tells
-# you the API server accepts the manifest, not that the deployer may create it.
-# PR environments deploy through Argo CD instead, whose PR-environment project
-# allows the kind.
+# be able to create the kind. Every environment deploys through Argo CD, whose
+# projects allow it.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

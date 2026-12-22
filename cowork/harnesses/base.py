@@ -6,6 +6,7 @@ from typing_extensions import TypedDict
 from cowork.models.conversation import Conversation
 
 if TYPE_CHECKING:
+    from cowork.services.mindshub_teams import ZdrState
     from cowork.streaming.liveness import ModelWaitTicker
 
 
@@ -44,7 +45,7 @@ class ChannelContext:
 class HarnessProvider(Protocol):
     id: str
     label: str
-    # Called as formatter(stream, model, event_sink, form_blocks=...); the
+    # Called as formatter(stream, model, event_sink, form_blocks=..., routers=...); the
     # in-process UI turn passes form_blocks=True (format_responses_stream).
     formatter: AsyncIterator[str]
     # Whether this harness is offered in org (multi-tenant) deployments.
@@ -99,6 +100,13 @@ class HarnessProvider(Protocol):
         # harness with doc tools registers them then. Others accept and
         # ignore it.
         docs: bool = False,
+        # The org's ZDR state the handler read for this turn (with the caller's
+        # bearer); None when it read none. Harnesses without ZDR rules ignore it.
+        zdr: "ZdrState | None" = None,
+        # The org's brand for the agent's artifact builders (ENG-5738,
+        # cowork.services.org_branding.turn_brand); None without one.
+        # Harnesses without artifact builders ignore it.
+        brand: dict | None = None,
     ) -> AsyncIterator[str]:
         ...
 

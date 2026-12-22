@@ -15,6 +15,7 @@ import re
 import stat
 import tempfile
 import threading
+import time
 import urllib.error
 from collections import OrderedDict
 from collections.abc import Callable
@@ -26,15 +27,17 @@ from urllib.parse import urlparse
 from fastapi import HTTPException
 from pydantic import SecretStr
 
+from cowork import app_secret
 from cowork.code_sandbox import refuse_planted_links
 from cowork.common.launch_environment import launch_value
 from cowork.common.logger import log_context
-from cowork.common.minds_tls import minds_ssl_verify
+from cowork.common.minds_tls import PublisherUnavailable, publisher_request_ssl_verify
 from cowork.common.paths import cowork_home, pod_local_only
 # Imported for its side effect on the module namespace as well as its use:
 # tests monkeypatch `publish.get_app_settings`, so removing it because a
 # linter sees no local call breaks them. noqa keeps that from recurring.
 from cowork.common.settings.app_settings import get_app_settings  # noqa: F401
+from cowork.services.artifact_bundle import multi_file_kwargs
 
 from cowork.models.artifact_owner_choice import AccessMode
 from cowork.schemas.artifact_access import (
@@ -75,11 +78,16 @@ from cowork.services.sharing_contract import (
     REPORT_ID_PATTERN,
     SHARE_ORG_REQUIRED_CODE,
     AudienceField,
+    SharedKind,
+    checked_roles,
     mindshub_artifact_id,
 )
 from cowork.services.providers import (
+    desktop_minds_credentials,
+    desktop_publish_url,
     is_mindshub_publish_url,
     normalize_publish_url,
+    publish_url_for_desktop_origin,
     publish_url_for_endpoint,
 )
 from cowork.common.settings.user_settings import Provider, get_user_settings, provider_api_key
@@ -117,8 +125,16 @@ if TYPE_CHECKING:
     from cowork.db.scoped import TenantScope
     from cowork.services.artifact_access import ArtifactRule
     from cowork.services.artifact_owner_choice import Narrowing
+    from cowork.services.artifact_rename import AntonTitles
 
 logger = logging.getLogger(__name__)
+
+
+class PublishUrlMissing(ValueError):
+    """A self-hosted server names no publisher; it publishes only where the operator says."""
+
+    def __init__(self) -> None:
+        super().__init__("This self-hosted server has no publisher. Set ANTON_PUBLISH_URL.")
 
 
 class ComparisonPublishRefused(ValueError):
@@ -150,16 +166,6 @@ def is_widget_folder(folder: Path) -> bool:
         return False
     metadata = _load_metadata(folder)
     return metadata is not None and is_widget(metadata.display)
-
-
-class PublisherUnavailable(RuntimeError):
-    """A local publish dependency (anton.publisher, markdown) failed to import.
-
-    Distinct from RuntimeError so the endpoint layer can map it to 503
-    without parsing message text — see the "unavailable" substring sentinel
-    this replaced, which broke once upstream error text could itself contain
-    that word (e.g. an HTTP 503 reason phrase or a timeout advice string).
-    """
 
 
 class _CodedRefusal(HTTPException):
@@ -339,6 +345,11 @@ ARTIFACT_ORG_REFUSAL = (
 )
 
 
+# Why a publish that names roles and isn't the owner's own save of the
+# Share dialog in MindsHub mode is refused.
+ROLES_OWNER_SAVE_ONLY = "Roles can only be set by the artifact's owner, from its Share dialog, in an organization."
+
+
 class ShareOrgRequired(PublishRejected):
     """Sharing an artifact with everyone in its organization was refused to
     someone without MindsHub's artifacts.share_org. MindsHub refuses a
@@ -389,6 +400,90 @@ class AccessModeChanged(PublishRejected):
         super().__init__("The artifact's sharing changed outside the Share dialog")
 
 
+# html_upload's refusals of a website publish (400, field access/mode), which
+# publish_artifact also raises itself before an upload that would get one.
+WEBSITE_REQUIRES_PUBLISH_KEY_CODE = "website_requires_publish_key"
+WEBSITE_NOT_SUPPORTED_CODE = "website_not_supported"
+WEBSITE_REQUIRES_OWNER_CODE = "website_requires_owner"
+WEBSITE_NOT_ENABLED_CODE = "website_not_enabled"
+WEBSITE_REFUSALS = {
+    WEBSITE_REQUIRES_PUBLISH_KEY_CODE: (
+        "A public website can only be published from an organization's Share panel in Cowork."
+    ),
+    WEBSITE_NOT_SUPPORTED_CODE: "Only static artifacts can be published as a public website.",
+    WEBSITE_REQUIRES_OWNER_CODE: (
+        "Only the artifact's owner can make it a public website, by choosing \"Public website\" "
+        "in the Share panel."
+    ),
+    WEBSITE_NOT_ENABLED_CODE: (
+        "Public websites are turned off on this deployment. Choose another access option in the Share panel."
+    ),
+}
+
+
+class WebsiteRefused(PublishRejected):
+    """A website publish refused before anything changed: by html_upload, or
+    by publish_artifact before the upload. The same publish is refused again
+    until the artifact's access changes. Autopublish remembers only
+    website_requires_owner (for WEBSITE_REFUSAL_TTL_S, or until a successful publish);
+    the other codes are retried on its next pass. ``status_code`` and ``code`` are what a
+    route answers, with refusal()."""
+
+    status_code: int = 409
+
+    def __init__(self, code: str, *, remembered: bool = False) -> None:
+        super().__init__(WEBSITE_REFUSALS[code])
+        self.code = code
+        # True when this server answered from _website_refusals, with no upload.
+        self.remembered = remembered
+
+    def refusal(self) -> Refusal:
+        return Refusal(detail=str(self), code=self.code)
+
+
+# A website re-publish the upload service refused with
+# WEBSITE_REQUIRES_OWNER_CODE, by published folder: the stamp of the entry it
+# was refused under and when this memory ends. The refusal repeats until the
+# owner saves, and each try uploads the whole bundle, so a re-publish that
+# isn't the owner's save skips it meanwhile. A successful publish of the folder
+# forgets it. Per process.
+WEBSITE_REFUSAL_TTL_S = 15 * 60.0
+_website_refusals: dict[str, tuple[tuple, float]] = {}
+# Autopublish threads, live sync and request threads all touch the table.
+_website_refusals_lock = threading.Lock()
+
+
+def _clock() -> float:
+    return time.monotonic()
+
+
+def _entry_stamp(entry: Any) -> tuple:
+    """What identifies the stored entry a publish read; an owner's save on
+    any replica changes it."""
+    entry = entry if isinstance(entry, dict) else {}
+    return (entry.get("report_id"), entry.get("mode"), entry.get("published_mtime"), entry.get("last_md5"))
+
+
+def _website_refusal_remembered(published_dir: Path, entry: Any) -> bool:
+    with _website_refusals_lock:
+        remembered = _website_refusals.get(str(published_dir))
+        if remembered is None:
+            return False
+        stamp, until = remembered
+        if _clock() >= until or stamp != _entry_stamp(entry):
+            _website_refusals.pop(str(published_dir), None)
+            return False
+        return True
+
+
+def _remember_website_refusal(published_dir: Path, entry: Any) -> None:
+    now = _clock()
+    with _website_refusals_lock:
+        for key in [k for k, (_, until) in _website_refusals.items() if until <= now]:
+            del _website_refusals[key]
+        _website_refusals[str(published_dir)] = (_entry_stamp(entry), now + WEBSITE_REFUSAL_TTL_S)
+
+
 class UploadError(NamedTuple):
     """An upload-service answer `classify_upload_error` left to its caller."""
 
@@ -397,11 +492,14 @@ class UploadError(NamedTuple):
     error: str | None
 
 
-def _read_http_error_body(exc: Exception) -> tuple[str, str | None, str | None]:
+def _read_http_error_body(
+    exc: Exception, *, publish_url: str | None = None, route: str = "",
+) -> tuple[str, str | None, str | None]:
     """(body, code, error) of an HTTPError, from a single read.
 
     A second `read()` returns nothing, so every consumer goes through here once.
     Any failure to read gives an empty body rather than replacing `exc`.
+    A missing route on the selected desktop publisher raises PublisherUnavailable.
     """
     try:
         body = exc.read(65_536).decode("utf-8", errors="replace")  # type: ignore[attr-defined]
@@ -410,37 +508,57 @@ def _read_http_error_body(exc: Exception) -> tuple[str, str | None, str | None]:
     try:
         payload = json.loads(body)
     except ValueError:
-        return body, None, None
+        payload = None
     if not isinstance(payload, dict):
-        return body, None, None
+        payload = {}
     code = payload.get("code")
     error = payload.get("error")
+    if not isinstance(error, str) or not error.strip():
+        error = payload.get("detail")
     if not isinstance(error, str) and getattr(exc, "code", None) == 429:
         # API Gateway's throttling text. Its other `message` answers, such as
         # "Missing Authentication Token" for a wrong URL, would mislead.
         error = payload.get("message")
-    return (
-        body,
-        code if isinstance(code, str) else None,
-        error if isinstance(error, str) else None,
-    )
+    code = code if isinstance(code, str) else None
+    error = error.strip() if isinstance(error, str) else None
+    if (
+        publish_url and publish_url == desktop_publish_url()
+        and isinstance(exc, urllib.error.HTTPError) and exc.geturl() == f"{publish_url}/{route}"
+        and exc.code in {404, 405, 501}
+    ):
+        # A private publisher can return plain text or a JSON error. Keep an
+        # unknown or resource-specific answer distinct from a missing route.
+        detail = error or payload.get("message") or body.strip()
+        route_errors = {"", "{}", "not found", "route not found", "404 page not found"}
+        if exc.code in {405, 501} or code in {"route_not_found", "method_not_allowed", "not_implemented"} or (
+            not code and isinstance(detail, str) and detail.lower() in route_errors
+        ):
+            raise PublisherUnavailable("Publishing is unavailable on this MindsHub deployment.") from exc
+        if isinstance(detail, str):
+            error = detail
+    return body, code, error
 
 
-def classify_upload_error(exc: Exception) -> UploadError | None:
+def classify_upload_error(
+    exc: Exception, *, publish_url: str | None = None, route: str = "upload",
+) -> UploadError | None:
     """Raise the typed error for an upload-service refusal, or return it for wording.
 
     413 is too large. A 503 is an auth outage only when the service says so
     (`auth_unavailable`); any other 503 is the upload service itself. A 403 is
     a denial with `permission_denied`, and MindsHub's refusal of a share with
     everyone with SHARE_ORG_REQUIRED_CODE (ShareOrgRequired, its reason,
-    clipped, as the text). Every other HTTP answer comes back as an
-    UploadError; a failure that got no HTTP answer returns None.
+    clipped, as the text). A 400 with one of html_upload's website codes is
+    WebsiteRefused. A desktop deployment without an upload route raises
+    PublisherUnavailable. Other HTTP answers come back as an UploadError;
+    a failure that got no HTTP answer returns None.
 
     A failed asynchronous job (`PublishJobFailed`) carries the status /upload
-    would have answered. The server records the answer's code too, but anton
-    does not pass it on, so a job's refusal maps by status alone: its 503 is
-    the upload service itself, and a 403 share_org_required or permission_denied
-    comes back as an UploadError.
+    would have answered, and the answer's code when the job recorded one. A
+    400 with a website code is WebsiteRefused, as for a synchronous answer.
+    Any other refusal maps by status alone: its 503 is the upload service
+    itself, and a 403 share_org_required or permission_denied comes back as an
+    UploadError.
     """
     from cowork.services.product_permissions import ProductPermissionDenied, ProductPermissionUnavailable
 
@@ -452,23 +570,36 @@ def classify_upload_error(exc: Exception) -> UploadError | None:
             PublishTooLarge,
             UploadServiceUnavailable,
             ShareOrgRequired,
+            WebsiteRefused,
         ),
     ):
         raise exc
     if isinstance(exc, PublishJobFailed):
-        if exc.status_code == 503:
+        status, code, body, error = exc.status_code, getattr(exc, "code", None), str(exc), None
+    elif isinstance(exc, urllib.error.HTTPError):
+        status = exc.code
+        body, code, error = _read_http_error_body(exc, publish_url=publish_url, route=route)
+    else:
+        return None
+    if status == 400 and code in WEBSITE_REFUSALS:
+        # Leaves publish_artifact before its own failure log. The deployments'
+        # log keeps only this template, so the status and code go in fields it
+        # keeps too.
+        logger.warning(
+            "Publish service answered HTTP %s code=%s body=%r", status, code, body[:200],
+            extra={"status_code": status, "reason": code},
+        )
+        raise WebsiteRefused(code) from exc
+    if isinstance(exc, PublishJobFailed):
+        if status == 503:
             # Leaves publish_artifact before its failure log, like the typed
             # refusals below; str(exc) names the job to find in the worker's log.
             logger.warning(
-                "Publish service answered HTTP %s code=%s body=%r", 503, None, str(exc)[:200],
+                "Publish service answered HTTP %s code=%s body=%r", 503, None, body[:200],
                 extra={"status_code": 503, "reason": "publish_job_failed"},
             )
             raise UploadServiceUnavailable() from exc
-        return UploadError(exc.status_code, None, exc.message)
-    if not isinstance(exc, urllib.error.HTTPError):
-        return None
-    status = exc.code
-    body, code, error = _read_http_error_body(exc)
+        return UploadError(status, None, exc.message)
     typed: HTTPException | ShareOrgRequired | None = None
     if status == 413:
         typed = PublishTooLarge()
@@ -753,6 +884,8 @@ def desktop_artifact_and_base(
 def desktop_publish_credential() -> tuple[str, str]:
     """(api_key, publish_url) from the active provider, for the desktop path."""
     publish_url, api_key = _resolve_publish_endpoint(get_user_settings())
+    if not publish_url:
+        raise PublishUrlMissing()
     if not api_key:
         raise ValueError("Configure your provider API key in Settings before publishing")
     return api_key, publish_url
@@ -832,6 +965,10 @@ def _resolve_publish_target(
 
 
 def _shared_publish_token() -> str:
+    # This token belongs to the operator-configured publisher of a standalone
+    # server. A desktop hand-off selects the account's deployment instead.
+    if app_secret.held_handoff() is not None:
+        return ""
     return _secret_str(get_app_settings().publish_token).strip()
 
 
@@ -844,9 +981,9 @@ def uses_shared_publish_token(scope: TenantScope | None) -> bool:
 
 
 def _resolve_publish_endpoint(settings) -> tuple[str, str]:
-    """Resolve the (publish base URL, api key) for the active provider's env.
+    """Resolve the desktop's launch-pinned publisher, or the standalone publisher.
 
-    Publishing follows the env the provider points at: a custom OpenAI-compatible
+    In standalone mode publishing follows the env the provider points at: a custom OpenAI-compatible
     MindsHub endpoint (dev/staging) wins over the default minds_url (prod) and
     authenticates with that provider's own key — so pointing the provider at
     dev/staging publishes there too. api key is "" when the chosen provider has none.
@@ -867,7 +1004,19 @@ def _resolve_publish_endpoint(settings) -> tuple[str, str]:
 
     A result on the retired 4nton.ai host becomes the prod publish host
     (`normalize_publish_url`): a saved setting may still name it.
+
+    A self-hosted server never derives one: without 1. or 2. it answers
+    ``("", "")`` and callers refuse with ``PublishUrlMissing``, taking a page
+    down included: the link a publish record names is no opt-in.
     """
+    desktop = desktop_minds_credentials(settings=settings)
+    if desktop is not None:
+        origin, key = desktop
+        return publish_url_for_desktop_origin(origin=origin), key
+
+    env_publish_url = os.environ.get("ANTON_PUBLISH_URL", "").strip()
+    if not env_publish_url and not settings.publish_url and get_app_settings().deployment_kind == "self-hosted":
+        return "", ""
     oai_host = (urlparse(settings.openai_base_url or "").hostname or "").lower()
     if oai_host.startswith("api") and oai_host.endswith(".mindshub.ai"):
         endpoint = settings.openai_base_url
@@ -875,7 +1024,6 @@ def _resolve_publish_endpoint(settings) -> tuple[str, str]:
     else:
         endpoint, api_key = settings.minds_url, _secret_str(settings.minds_api_key)
     api_key = _shared_publish_token() or api_key
-    env_publish_url = os.environ.get("ANTON_PUBLISH_URL", "").strip()
     publish_url = normalize_publish_url(
         env_publish_url or settings.publish_url or publish_url_for_endpoint(endpoint)
     )
@@ -1268,17 +1416,16 @@ def _publish_markdown_body(md_text: str) -> str:
 
 
 def kept_access(entry: Any, *, org_mode: bool) -> ArtifactAccessRequest:
-    """The access a re-publish that isn't a person's save keeps (live sync,
-    autopublish, an update): the entry's mode and password. In MindsHub mode
-    a restricted entry doesn't say who the rule shares with, so this names
-    nobody and publish_artifact takes all of it from MindsHub's rule
-    (_plan_access); ``owner_only`` keeps a rule that names nobody restricted
-    to its owner, never public. The pod can write the entry, so in MindsHub
-    mode publish_artifact checks the mode this builds before anything
-    uploads: one that isn't restricted while MindsHub still holds a rule, or
-    one wider than the sharing the owner last chose
-    (cowork.services.artifact_owner_choice), is refused (AccessModeChanged).
-    Elsewhere the entry is the record (anton's access_from_owner_side)."""
+    """The access a re-publish that isn't a person's save keeps (live sync, autopublish, an update):
+    the entry's mode and password. A website entry is kept as a website without the owner's
+    confirmation, so the upload service keeps it only where its own row already says website
+    (_upload_access). In MindsHub mode a restricted entry doesn't say who the rule shares with, so
+    this names nobody and publish_artifact takes all of it from MindsHub's rule (_plan_access);
+    ``owner_only`` keeps a rule that names nobody restricted to its owner, never public. The pod can
+    write the entry, so in MindsHub mode publish_artifact checks the mode this builds before
+    anything uploads: one that isn't restricted while MindsHub still holds a rule, or one wider than
+    the sharing the owner last chose (cowork.services.artifact_owner_choice), is refused
+    (AccessModeChanged). Elsewhere the entry is the record (anton's access_from_owner_side)."""
     publisher_access = access_from_owner_side(entry)
     if org_mode and publisher_access.get("mode") == AccessMode.RESTRICTED:
         # The entry's audience fields aren't the record here, so they are
@@ -1397,18 +1544,30 @@ def _plan_access(
             effective_access, pwd_version, access_version, owner_side, audience, AudienceChanges()
         )
     named = {field.value: [str(v) for v in getattr(access, field) or []] for field in ORG_AUDIENCE_FIELDS}
-    changes = AudienceChanges(**{
-        field: values for field, values in named.items() if set(values) != set(getattr(stored, field))
-    })
-    if changes and prev_restricted:
-        # A changed audience invalidates the viewer grants already issued, as
-        # a changed email list does.
-        access_version = max(access_version, (previous.get("access_version", 0) or 0) + 1)
     audience = ArtifactRule(
         org_allowed=bool(owner_side.get(AudienceField.ORG_ALLOWED)),
         allowed_emails=list(owner_side.get(PUBLISHER_EMAILS_FIELD) or []),
+        principal_roles=stored.principal_roles,
         **named,
     )
+    # Roles only the owner's save names (publish_artifact refuses them on any
+    # other publish), checked again against the audience this publish leaves,
+    # and written only when they differ from what the rule holds.
+    roles = (
+        checked_roles(SharedKind.ARTIFACT, access.roles, principals=audience.principals())
+        if access.roles is not None
+        else None
+    )
+    if roles is not None:
+        audience = audience.model_copy(update={"principal_roles": roles})
+    changes = AudienceChanges(
+        **{field: values for field, values in named.items() if set(values) != set(getattr(stored, field))},
+        principal_roles=roles if roles is not None and roles != stored.roles() else None,
+    )
+    if changes and prev_restricted:
+        # A changed audience or role invalidates the viewer grants already
+        # issued, as a changed email list does.
+        access_version = max(access_version, (previous.get("access_version", 0) or 0) + 1)
     owner_side = {
         **{k: v for k, v in owner_side.items() if k not in ENTRY_AUDIENCE_FIELDS},
         "access_version": access_version,
@@ -1789,6 +1948,81 @@ def pending_datasources(raw_path: str, *, scope: TenantScope | None) -> list[dic
     return datasource_labels(vault, pending) if pending else []
 
 
+CONFIRMED_BY_OWNER_FIELD = "confirmed_by_owner"
+
+
+def _refuse_a_website(
+    *, scope: TenantScope | None, owner_save: bool, is_fullstack: bool, project_id: str | None, artifact_slug: str,
+) -> None:
+    """Raise WebsiteRefused for a website publish this server never sends:
+    outside MindsHub mode (only its publish key can carry one), for a
+    full-stack artifact, or as the owner's save while websites are off here.
+    Any other website publish goes to the upload service, which keeps a
+    website only where its own access row already says so."""
+    if scope is None or not scope.org_mode:
+        code = WEBSITE_REQUIRES_PUBLISH_KEY_CODE
+    elif is_fullstack:
+        code = WEBSITE_NOT_SUPPORTED_CODE
+    elif owner_save and not get_app_settings().artifact_websites_enabled():
+        code = WEBSITE_NOT_ENABLED_CODE
+    else:
+        return
+    logger.warning(
+        "Refused a website publish before upload",
+        extra={
+            "event": "artifact_website_refused",
+            "reason": code,
+            **log_context(project_id=project_id, artifact_slug=artifact_slug),
+        },
+    )
+    raise WebsiteRefused(code)
+
+
+def _upload_access(effective_access: dict[str, Any], *, owner_save: bool) -> dict[str, Any]:
+    """The access block anton's publisher sends. Only the owner's own save of
+    a website carries CONFIRMED_BY_OWNER_FIELD, which lets the upload service
+    create a website; every other publish goes without it, whatever reached
+    this far."""
+    access = {key: value for key, value in effective_access.items() if key != CONFIRMED_BY_OWNER_FIELD}
+    if owner_save and access.get("mode") == AccessMode.WEBSITE:
+        access[CONFIRMED_BY_OWNER_FIELD] = True
+    return access
+
+
+def _link_title_for_publish(
+    titles: AntonTitles, publish_target: Path, published_dir: Path, published_key: str, artifacts_base: Path, publish_url: str,
+) -> tuple[Path | None, str | None]:
+    """(artifact root, link title) to send with this publish; (None, None)
+    when no title goes out. The title is optional: a failed lookup never
+    fails the publish."""
+    from cowork.services.artifact_rename import artifact_link_title, artifact_root
+
+    if not titles.publish_takes_title or not is_mindshub_publish_url(publish_url):
+        return None, None
+    try:
+        root = artifact_root(publish_target, artifacts_base)
+        if root is None:
+            return None, None
+        return root, artifact_link_title(root, published_dir, published_key, artifacts_base)
+    except Exception:
+        logger.warning("Could not read the artifact's link title", exc_info=True)
+        return None, None
+
+
+def _send_link_title(titles: AntonTitles, report_id: str, title: str, **kwargs) -> bool:
+    """Best effort: the next rename, turn end or publish retries a failure.
+    Whether the title was sent."""
+    if titles.set_title is None:
+        return False
+    try:
+        # Runs holding the publication owner and the artifact lock: bound it.
+        titles.send(report_id, title, timeout=10, **kwargs)
+    except Exception:
+        logger.warning("Could not update the link title after a publish", exc_info=True)
+        return False
+    return True
+
+
 def publish_artifact(
     artifact: Path,
     *,
@@ -1825,8 +2059,8 @@ def publish_artifact(
     into the URL, so the key decides who owns the published artifact.
 
     `scope` selects the connector vault the publisher reads datasource secrets
-    from; it is org-keyed, so an unscoped lookup would resolve to the shared
-    namespace root. Optional because the loose-file and Markdown paths carry no
+    from; in org mode it is per member, so an unscoped lookup would resolve to
+    the shared namespace root. Optional because the loose-file and Markdown paths carry no
     datasources at all, and because `vault_for_scope` fail-closes on an org
     deployment when it is missing - a caller that forgets it gets an error, not
     another org's secrets.
@@ -1882,6 +2116,11 @@ def publish_artifact(
     entry names no key for can't be checked: either is refused
     (AccessModeChanged) and logged before anything is uploaded.
 
+    A website publish is refused here outside MindsHub mode, for a full-stack
+    artifact, and as the owner's save while COWORK_ARTIFACT_WEBSITES is off
+    (_refuse_a_website). Only the owner's save sends confirmed_by_owner
+    (_upload_access).
+
     In MindsHub mode the owner's save also records the mode it publishes in
     (cowork.services.artifact_owner_choice), where the pod can't write, and
     every other publish is checked against that record before anything
@@ -1932,12 +2171,28 @@ def publish_artifact(
     # them only to answer 400.
     if is_fullstack and not is_mindshub_publish_url(publish_url):
         raise ValueError(FULLSTACK_PUBLISH_UNSUPPORTED)
+    def refuse_website(resolved: ArtifactAccessRequest | None) -> None:
+        if resolved is not None and resolved.mode == AccessMode.WEBSITE:
+            _refuse_a_website(
+                scope=scope, owner_save=owner_save, is_fullstack=is_fullstack,
+                project_id=project_id, artifact_slug=published_dir.name,
+            )
+
+    refuse_website(access)
+    # Roles are the owner's own save's to set, in MindsHub mode: no other
+    # publish (live sync, autopublish, Publish changes, the desktop) sends
+    # them, so none can raise a role.
+    if access is not None and access.roles is not None and (
+        not owner_save or scope is None or not scope.org_mode
+    ):
+        raise ValueError(ROLES_OWNER_SAVE_ONLY)
 
     try:
         from anton.publisher import ArtifactOwnedByOtherUserError, StatePublishBlocked, publish
     except Exception as exc:
         raise PublisherUnavailable("Anton publisher is unavailable") from exc
 
+    ssl_verify = publisher_request_ssl_verify()
     from cowork.services.artifact_owner_choice import (
         OwnerChoice,
         narrow_before_save,
@@ -1967,6 +2222,9 @@ def publish_artifact(
         # The link this publish replaces with a new one, when no owner record
         # names its page: that page stays live with the old content.
         replaced_link: str | None = None
+        # Whether MindsHub took the request to email the people this save
+        # added: None when it asked nobody.
+        notified: bool | None = None
         if ownership is not None:
             previous_url = previous.get("url", "") if isinstance(previous, dict) else ""
             claim = ownership.claim(report_id, url=previous_url)
@@ -1981,7 +2239,29 @@ def publish_artifact(
         access = default_publish_access(
             access, password, report_id=report_id, previous=previous, scope=scope
         )
+        # A republish without an access keeps the entry's mode, which can be a
+        # website: the gate applies to the mode the publish resolves to.
+        refuse_website(access)
+        if access is not None and access.mode == AccessMode.WEBSITE:
+            if not owner_save and _website_refusal_remembered(published_dir, previous):
+                logger.warning(
+                    "Skipped a website re-publish the upload service refused",
+                    extra={
+                        "event": "artifact_website_refused",
+                        "reason": WEBSITE_REQUIRES_OWNER_CODE,
+                        **log_context(project_id=project_id, artifact_slug=published_dir.name),
+                    },
+                )
+                raise WebsiteRefused(WEBSITE_REQUIRES_OWNER_CODE, remembered=True)
         canonical_artifact_key = _authorization_key(published_dir, artifacts_base, project_id, scope)
+        from cowork.services.artifact_rename import anton_titles, artifact_name, link_title
+
+        # The artifact's name, sent once and compared after the upload: a
+        # rename while a long upload runs is sent right after it.
+        titles = anton_titles()
+        title_root, sent_title = _link_title_for_publish(
+            titles, publish_target, published_dir, published_key, artifacts_base, publish_url,
+        )
         datasource_vault = None
         if is_fullstack:
             if not canonical_artifact_key:
@@ -2096,7 +2376,8 @@ def publish_artifact(
                 md_tmp_dir.cleanup()
             raise
 
-        ssl_verify = minds_ssl_verify()
+        title_kwargs = {"title": sent_title} if titles.publish_takes_title else {}
+        title_kwargs |= multi_file_kwargs(publish)
         try:
             result = publish(
                 publish_source,
@@ -2104,7 +2385,7 @@ def publish_artifact(
                 report_id=report_id,
                 publish_url=publish_url,
                 ssl_verify=ssl_verify,
-                access=plan.effective_access,
+                access=_upload_access(plan.effective_access, owner_save=owner_save),
                 access_version=plan.access_version,
                 pwd_version=plan.pwd_version,
                 artifact_key=canonical_artifact_key,
@@ -2112,7 +2393,7 @@ def publish_artifact(
                 # (`~/.cowork/data-vault`), not anton's default
                 # (`~/.anton/data_vault`) — otherwise secrets are missed and
                 # the published artifact has no DB connection in the cloud.
-                # Org-keyed: the persisted vault is per organization, and an
+                # Scoped: in org mode the vault is per member, and an
                 # unscoped lookup would resolve to the shared namespace root.
                 vault=datasource_vault
                 if datasource_vault is not None
@@ -2122,6 +2403,7 @@ def publish_artifact(
                 previous_access=previous if isinstance(previous, dict) else None,
                 job_budget_s=job_budget_s,
                 on_job_accepted=on_job_accepted,
+                **title_kwargs,
             )
         except ArtifactOwnedByOtherUserError as exc:
             # Not a failure to log or wrap: the upload service holds this
@@ -2147,7 +2429,12 @@ def publish_artifact(
                     artifact_key=canonical_artifact_key,
                     owner_side=owner_side,
                 )
-            upload_error = classify_upload_error(exc)
+            try:
+                upload_error = classify_upload_error(exc, publish_url=publish_url)
+            except WebsiteRefused as refused:
+                if refused.code == WEBSITE_REQUIRES_OWNER_CODE:
+                    _remember_website_refusal(published_dir, previous)
+                raise
             logger.exception("Publishing failed")
             # A 401's text ("Invalid token") says less than the credentials advice below.
             if (
@@ -2168,13 +2455,15 @@ def publish_artifact(
                 headline, advice = describe_minds_connection_error(exc)
                 raise PublishRejected(f"Publishing failed. {headline} {advice}") from exc
             # These texts come from the upload service or anton, never local paths.
-            if isinstance(exc, (StatePublishBlocked, PublishJobFailed, PublishJobTimeout)):
+            if isinstance(exc, (StatePublishBlocked, PublishJobFailed, PublishJobTimeout)) or _is_bundle_refusal(exc):
                 raise PublishRejected(f"Publishing failed: {exc}") from exc
             raise RuntimeError(f"Publishing failed: {exc}") from exc
         finally:
             if md_tmp_dir is not None:
                 md_tmp_dir.cleanup()
 
+        with _website_refusals_lock:
+            _website_refusals.pop(str(published_dir), None)
         # Owner-side state for the next publish, stored in the entry below and
         # never part of the response.
         password_hash = result.pop("password_hash", None)
@@ -2233,15 +2522,44 @@ def publish_artifact(
                 # folder with no editable source.
                 "published_revision_id": published_revision_id,
                 "published": True,
+                # The address above is the one the upload service hands out
+                # now: its link where it has one. An entry without this field
+                # predates the check, and autopublish publishes it once more
+                # so an address from before the artifact hosts becomes the
+                # app's link (artifact_autopublish.has_current_link).
+                "link_checked": True,
                 **owner_side,
             }
             if password_hash:
                 entry["password_hash"] = password_hash
+            if app_secret.held_handoff() is not None:
+                entry["publisher_origin"] = publish_url
+            if sent_title is not None:
+                # The title the link was given, so a turn end skips an unchanged name.
+                entry["link_title"] = sent_title
             published_map[published_key] = entry
             _write_published_map(published_json, published_map)
+            if sent_title is not None:
+                # The page is known to be the artifact's own: re-read the name only.
+                current_title = link_title(artifact_name(title_root))
+                if current_title and current_title != sent_title and _send_link_title(
+                    titles, returned_report_id, current_title, artifact_key=canonical_artifact_key,
+                    api_key=api_key, publish_url=publish_url, ssl_verify=ssl_verify,
+                ):
+                    entry["link_title"] = current_title
+                    _write_published_map(published_json, published_map)
             if chosen is not None and owner_save:
                 record_owner_choice(
-                    key=_rule_key(canonical_artifact_key, entry), choice=chosen, scope=org_scope
+                    key=_rule_key(canonical_artifact_key, entry),
+                    choice=chosen,
+                    scope=org_scope,
+                    # "Only me": other members of its project don't see it
+                    # in the app either (ENG-4943).
+                    owner_only=(
+                        chosen.access_mode is AccessMode.RESTRICTED
+                        and audience is not None
+                        and audience.names_nobody
+                    ),
                 )
             recipients = (
                 notify_within(notify, audience)
@@ -2253,6 +2571,7 @@ def publish_artifact(
                 if recipients
                 else None
             )
+            notified = None if notice is None else True
             if plan.changes:
                 # Only a restricted publish in MindsHub mode plans changes.
                 assert org_scope is not None and audience is not None
@@ -2260,7 +2579,8 @@ def publish_artifact(
                     artifact_id=_rule_key(canonical_artifact_key, entry), scope=org_scope,
                     access_version=plan.access_version, changes=plan.changes, notice=notice,
                 )
-                audience = audience.model_copy(update=echoed.model_dump())
+                # Roles an answer leaves out stay the plan's.
+                audience = audience.model_copy(update=echoed.model_dump(exclude_unset=True))
             elif notice is not None:
                 # No teams or people changed, so the lambda's write was the
                 # whole change; this one only asks MindsHub to email the
@@ -2272,13 +2592,15 @@ def publish_artifact(
                         artifact_id=_rule_key(canonical_artifact_key, entry), scope=org_scope,
                         access_version=plan.access_version, changes=AudienceChanges(), notice=notice,
                     )
-                    audience = audience.model_copy(update=echoed.model_dump())
+                    audience = audience.model_copy(update=echoed.model_dump(exclude_unset=True))
                 except Exception:
+                    notified = False
                     logger.warning(
                         "Could not ask MindsHub to notify the people an artifact was shared with",
                         exc_info=True,
                     )
-            if notice is not None and notices is not None:
+            # Only a request MindsHub took: the access route pushes the same people.
+            if notified and notices is not None:
                 notices.append(notice)
             state = _load_state(scope=scope)
             state["publish_history"] = [history_item, *state.get("publish_history", [])][:100]
@@ -2303,9 +2625,21 @@ def publish_artifact(
             artifact_key=response_key or "",
             unapproved_datasources=unapproved,
             replaced_link=replaced_link,
+            notified=notified,
             result={k: v for k, v in result.items() if k != "file_payload"},
             **ArtifactAudienceView.of(audience).model_dump(),
         ).model_dump(by_alias=True, mode="json")
+
+
+def _is_bundle_refusal(exc: BaseException) -> bool:
+    """anton's refusal of a page whose bundle breaks a limit or rule
+    (``PublishBundleError``): its text is written for the person and names
+    no local path, so it is shown as is."""
+    try:
+        from anton.publisher import PublishBundleError
+    except ImportError:
+        return False
+    return isinstance(exc, PublishBundleError)
 
 
 def compute_publish_md5(artifact: Path, *, artifacts_base: Path) -> str | None:
@@ -2352,7 +2686,7 @@ def compute_publish_md5(artifact: Path, *, artifacts_base: Path) -> str | None:
         if is_fullstack:
             zipped, _included = _zip_fullstack(publish_source)
         else:
-            zipped = _zip_html(publish_source)
+            zipped = _zip_html(publish_source, **multi_file_kwargs(_zip_html))
     except MarkdownRenderBusy:
         raise
     except Exception:
@@ -2363,26 +2697,112 @@ def compute_publish_md5(artifact: Path, *, artifacts_base: Path) -> str | None:
     return hashlib.md5(zipped).hexdigest()
 
 
+def _verify_desktop_publication(entry: dict, *, identifier: str, publish_url: str, api_key: str) -> bool:
+    """Check the publisher. Return True if its current account lists this exact link."""
+    if publish_url != desktop_publish_url():
+        raise ValueError("The publisher does not match the desktop launch.")
+    recorded_origin = entry.get("publisher_origin")
+    if recorded_origin == publish_url:
+        return False
+    if recorded_origin is None and entry.get("url"):
+        # Older shares recorded only their viewer URL. The viewer may be on
+        # a separate host, so ask this account's pinned publisher for its list.
+        from anton.publisher import list_published
+
+        try:
+            pages = list_published(api_key=api_key, publish_url=publish_url, ssl_verify=publisher_request_ssl_verify())
+        except urllib.error.HTTPError as exc:
+            classify_upload_error(exc, publish_url=publish_url, route="list")
+            raise RuntimeError("Could not verify this share with the current publisher.") from exc
+        except (OSError, ValueError) as exc:
+            raise RuntimeError("Could not verify this share with the current publisher.") from exc
+        if isinstance(pages, list) and any(
+            isinstance(page, dict) and page.get("report_id") == identifier and page.get("view_url") == entry["url"]
+            for page in pages
+        ):
+            return True
+    raise ValueError("Could not confirm this share belongs to the current publisher. Its link may still be live.")
+
+
+def unpublish_identifier(identifier: str, entry: dict, *, api_key: str, publish_url: str) -> None:
+    """Take down a recorded page before Stop sharing or deleting its local files."""
+    if not publish_url:
+        raise PublishUrlMissing()
+    if not api_key:
+        raise ValueError("Unpublishing requires an API key")
+    desktop = app_secret.held_handoff() is not None
+    account_listed_page = False
+    if desktop:
+        if entry.get("published") is False:
+            return
+        account_listed_page = _verify_desktop_publication(
+            entry, identifier=identifier, publish_url=publish_url, api_key=api_key,
+        )
+    try:
+        from anton.publisher import unpublish
+    except Exception as exc:
+        raise PublisherUnavailable("Anton publisher is unavailable") from exc
+
+    ssl_verify = publisher_request_ssl_verify()
+    try:
+        result = unpublish(identifier, api_key=api_key, publish_url=publish_url, ssl_verify=ssl_verify)
+    except Exception as exc:
+        route = f"delete/{identifier}"
+        failure = classify_upload_error(exc, publish_url=publish_url, route=route)
+        message = str(exc) or "Unpublishing failed."
+        if desktop:
+            # A report 404 is scoped to the account. Without proof that this
+            # account owned the link it may still be live under another owner.
+            if account_listed_page and (
+                isinstance(exc, urllib.error.HTTPError) and exc.geturl() == f"{publish_url}/{route}"
+                and failure is not None and failure.status == 404
+                and (failure.code in {"report_not_found", "artifact_not_found"}
+                     or (failure.error or "").lower() in {"report not found", "report does not exist"})
+            ):
+                return
+            raise RuntimeError("Could not confirm removal. The shared link may still be live.") from exc
+        if "404" in message or "not found" in message.lower():
+            logger.warning("orphaned_publish identifier=%s url=%s reason=unpublish_404", identifier, entry.get("url", ""))
+            return
+        logger.exception("Unpublishing failed (identifier=%s)", identifier)
+        raise RuntimeError(f"Unpublishing failed: {message}") from exc
+    if desktop and (
+        not isinstance(result, dict)
+        or result.get("deleted") is not True
+        or result.get("report_id") != identifier
+    ):
+        raise RuntimeError("Could not confirm removal. The shared link may still be live.")
+
+
 def unpublish_artifact(
     artifact: Path, *, artifacts_base: Path, api_key: str, publish_url: str,
     scope: TenantScope | None = None,
 ) -> dict:
     """Soft-delete a published artifact: drop it upstream, keep `report_id`.
 
-    Same explicit-input contract as `publish_artifact`. A 404 from upstream is
-    treated as "already gone" (pre-existing behavior) - but it can also mean the
-    remote object is alive under a DIFFERENT owner prefix, because the delete
-    lambda scopes by the token's user_dir. Once the local record is cleared there
-    is nothing left to find it by, so that case is logged as `orphaned_publish`.
+    Desktop launches verify the publisher and distinguish a missing report
+    from an unavailable route. Standalone servers retain their 404 handling.
     """
-    if not api_key:
-        raise ValueError("Unpublishing requires an API key")
-
     # Mirror publish: resolve the same .published.json location + key
     # (primary file name) whether a folder or a file was passed.
     _publish_target, published_dir, published_key, _is_fullstack = _resolve_publish_target(
         artifact, container_dirs=[artifacts_base]
     )
+    published_json = published_dir / ".published.json"
+    if not published_json.is_file():
+        raise FileNotFoundError("Artifact has no publish record")
+    if not publish_url:
+        # Nothing on file for this page answers 404, as a publisher without page ownership does;
+        # an unreadable record refuses.
+        try:
+            entry = json.loads(published_json.read_text(encoding="utf-8")).get(published_key)
+        except (OSError, ValueError, AttributeError):
+            raise PublishUrlMissing() from None
+        if not (isinstance(entry, dict) and (entry.get("report_id") or entry.get("last_md5"))):
+            raise FileNotFoundError("No published version on file")
+        raise PublishUrlMissing()
+    if not api_key:
+        raise ValueError("Unpublishing requires an API key")
     from cowork.services.published_page_ownership import PageClaim, publication_owner
 
     with publication_owner(
@@ -2417,35 +2837,7 @@ def unpublish_artifact(
         if not identifier:
             raise FileNotFoundError("No published version on file")
 
-        try:
-            from anton.publisher import unpublish
-        except Exception as exc:
-            raise PublisherUnavailable("Anton publisher is unavailable") from exc
-
-        ssl_verify = minds_ssl_verify()
-        try:
-            unpublish(
-                identifier,
-                api_key=api_key,
-                publish_url=publish_url,
-                ssl_verify=ssl_verify,
-            )
-        except Exception as exc:
-            classify_upload_error(exc)
-            msg = str(exc) or "Unpublishing failed."
-            if "404" in msg or "not found" in msg.lower():
-                # Already gone upstream, OR still alive under another owner's prefix
-                # and now unreachable — see the docstring. cowork-server has no
-                # metrics backend, so this structured log line IS the metric; keep
-                # the `orphaned_publish` prefix stable.
-                logger.warning(
-                    "orphaned_publish identifier=%s url=%s reason=unpublish_404",
-                    identifier,
-                    entry.get("url", "") if isinstance(entry, dict) else "",
-                )
-            else:
-                logger.exception("Unpublishing failed (identifier=%s)", identifier)
-                raise RuntimeError(f"Unpublishing failed: {msg}") from exc
+        unpublish_identifier(identifier, entry, api_key=api_key, publish_url=publish_url)
 
         # Soft-delete: keep report_id (and url) so a later re-publish reuses the
         # same public URL. Only flip `published` off so readers stop showing it as
@@ -2537,9 +2929,9 @@ def _resolve_report_id(raw_path: str, *, scope: TenantScope | None) -> ResolvedR
     return ResolvedReport(published_json, published_key, report_id)
 
 
-def _publisher_http_detail(exc: Exception) -> str:
+def _publisher_http_detail(exc: Exception, *, publish_url: str | None = None, route: str = "") -> str:
     """Best-effort human message from an upstream HTTPError JSON body."""
-    body, _code, error = _read_http_error_body(exc)
+    body, _code, error = _read_http_error_body(exc, publish_url=publish_url, route=route)
     return error or body or str(exc)
 
 
@@ -2551,6 +2943,8 @@ def list_versions(raw_path: str, *, scope: TenantScope | None) -> dict:
     """
     settings = get_user_settings()
     publish_url, api_key = _resolve_publish_endpoint(settings)
+    if not publish_url:
+        raise PublishUrlMissing()
     if not api_key:
         raise ValueError("Configure your provider API key in Settings to view versions")
 
@@ -2561,12 +2955,12 @@ def list_versions(raw_path: str, *, scope: TenantScope | None) -> dict:
     except Exception as exc:
         raise PublisherUnavailable("Anton publisher is unavailable") from exc
 
-    ssl_verify = minds_ssl_verify()
+    ssl_verify = publisher_request_ssl_verify()
     from urllib.error import HTTPError
     try:
         data = _list_versions(report_id, api_key=api_key, publish_url=publish_url, ssl_verify=ssl_verify)
     except HTTPError as exc:
-        detail = _publisher_http_detail(exc)
+        detail = _publisher_http_detail(exc, publish_url=publish_url, route=f"versions/{report_id}")
         if exc.code == 404:
             raise FileNotFoundError(detail or "Report not found")
         raise RuntimeError(detail or "Could not fetch versions")
@@ -2607,6 +3001,8 @@ def activate_version(raw_path: str, md5: str, *, scope: TenantScope | None) -> d
 
     settings = get_user_settings()
     publish_url, api_key = _resolve_publish_endpoint(settings)
+    if not publish_url:
+        raise PublishUrlMissing()
     if not api_key:
         raise ValueError("Configure your provider API key in Settings before rolling back")
 
@@ -2632,12 +3028,12 @@ def activate_version(raw_path: str, md5: str, *, scope: TenantScope | None) -> d
             report.published_json, report.published_key, report.report_id
         )
 
-        ssl_verify = minds_ssl_verify()
+        ssl_verify = publisher_request_ssl_verify()
         from urllib.error import HTTPError
         try:
             result = _activate_version(report_id, md5, api_key=api_key, publish_url=publish_url, ssl_verify=ssl_verify)
         except HTTPError as exc:
-            detail = _publisher_http_detail(exc)
+            detail = _publisher_http_detail(exc, publish_url=publish_url, route=f"activate/{report_id}")
             # 404 (unknown/pruned version), 409 (fullstack not supported), 400 (bad
             # request) are all caller-correctable → surface the message verbatim.
             if exc.code in (400, 404, 409):

@@ -3,7 +3,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from datetime import timedelta
 from typing import Annotated
 from urllib.parse import quote
@@ -52,7 +55,12 @@ from cowork.coding.contracts import (
     WorkspaceUsagePage,
     WorkspaceCleanupStatus,
 )
-from cowork.coding.control_errors import ModelDiscoveryAuthenticationError, ModelDiscoveryUnavailableError, StateConflict
+from cowork.coding.control_errors import (
+    ModelDiscoveryAuthenticationError,
+    ModelDiscoveryUnavailableError,
+    StateConflict,
+    WaitStopped,
+)
 from cowork.coding.contracts import ModeTurnRequest
 from cowork.coding.questions import QuestionResponse
 from cowork.coding.control_models import TaskResourceScope
@@ -86,11 +94,13 @@ from cowork.coding.project_models import (
     ProjectUpdateRequest,
     PublishRequest,
     PullRequestActionRequest,
+    ApplyReviewRequest,
     ReviewFileActionRequest,
     SourceActionRequest,
     SourceContextRequest,
     WorkItemSearchRequest,
     canonical_model_id,
+    refuse_router_model,
 )
 from cowork.coding.reasoning import advertised_levels, check_reasoning_effort
 from cowork.coding.repository_setup import RepositorySetupService
@@ -116,10 +126,11 @@ from cowork.coding.workspace_models import (
     WorkspaceResourcePage,
     WorkspaceSearchPage,
 )
-from cowork.common.settings.user_settings import Provider, provider_api_key_str
+from cowork.common.settings.user_settings import Provider, inference_api_key_str, mindshub_url_configured
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.session import get_session
-from cowork.services.providers import cached_minds_models
+from cowork.services.mindshub_zdr import self_hosted_auth_host_unchosen, zdr_org_id
+from cowork.services.providers import cached_minds_models, router_model_ids
 from cowork.services.settings import SettingService
 from cowork.services.skills import CodeSkillService
 
@@ -141,6 +152,17 @@ router = APIRouter(
 )
 logger = logging.getLogger(__name__)
 
+# The longest a stream waits for new output before it sends a keep-alive.
+STREAM_WAIT_SECONDS = 15.0
+# Terminal stream waits block a thread each. They run on this pool, never on
+# asyncio's default executor, which the chat handler and the Anton harness
+# share; a stream past this many waits until one ends.
+TERMINAL_WAIT_THREADS = 32
+_terminal_waits = ThreadPoolExecutor(
+    max_workers=TERMINAL_WAIT_THREADS,
+    thread_name_prefix="coding-terminal-wait",
+)
+
 
 @router.get("/terminal-shells", response_model=TerminalShellInventory)
 def terminal_shells():
@@ -159,17 +181,30 @@ def _settings(session: Session, scope: TenantScope):
     return SettingService(session, scope).load()
 
 
-def _credentials(settings) -> EngineCredentials:
+def _credentials(settings, scope: TenantScope) -> EngineCredentials:
+    # A self-hosted server without MINDS_URL gives Code mode no MindsHub key or URL, as it does the agent.
+    if not mindshub_url_configured(settings):
+        return EngineCredentials(minds_url="", minds_api_key="")
     return EngineCredentials(
         minds_url=settings.minds_url,
-        minds_api_key=provider_api_key_str(settings, Provider.MINDS_CLOUD),
+        minds_api_key=inference_api_key_str(settings, Provider.MINDS_CLOUD),
+        org_id=zdr_org_id(scope),
+        user_id=scope.user_id or "",
+        reads_zdr=not self_hosted_auth_host_unchosen(settings),
     )
 
 
 def _model_levels(settings):
-    """The cached MindsHub listing fetched with this install's own credential."""
+    """The cached MindsHub listing, fetched with the key turns bill with."""
     return cached_minds_models(
-        settings.minds_url, api_key=provider_api_key_str(settings, Provider.MINDS_CLOUD)
+        settings.minds_url, api_key=inference_api_key_str(settings, Provider.MINDS_CLOUD)
+    )
+
+
+def _routers(settings, scope: TenantScope | None) -> frozenset[str]:
+    """The router ids (Auto) this caller can see; Code never runs on one."""
+    return router_model_ids(
+        settings, org_id=scope.org_id if scope else None, user_id=scope.user_id if scope else None
     )
 
 
@@ -297,10 +332,16 @@ def workspace_modes(
     return _call(_service().workspace_mode_options, project_id, computer_id, path)
 
 
+@router.post("/workspace/windows-local", response_model=WorkspaceModeOptions, dependencies=[Depends(require(WindowProof))])
+def setup_windows_local(body: InitializeGitRequest):
+    """Explicit desktop action. Listing modes must never start elevated setup."""
+    return _call(_service().setup_windows_local, body.path, body.project_id)
+
+
 @router.get("/models")
 def models(session: SessionDep, scope: ScopeDep, engine_id: str = Query(default="codex", alias="engineId")):
     settings = _settings(session, scope)
-    return {"items": _call(_service().discover_models, engine_id, _credentials(settings))}
+    return {"items": _call(_service().discover_models, engine_id, _credentials(settings, scope))}
 
 
 @router.post("/runtime/prepare-shutdown", dependencies=[Depends(require(WindowProof))])
@@ -361,7 +402,7 @@ def issue_connector_capability(run_id: str, body: ConnectorCapabilityIssueReques
 @router.api_route("/inference/{path:path}", methods=["GET", "POST"])
 async def inference_proxy(path: str, request: Request, session: SessionDep, scope: ScopeDep):
     _require_inference_client(request)
-    credentials = _credentials(_settings(session, scope))
+    credentials = _credentials(_settings(session, scope), scope)
     return await proxy_inference(request, path, credentials)
 
 
@@ -371,8 +412,8 @@ async def inference_proxy(path: str, request: Request, session: SessionDep, scop
     dependencies=[Depends(require(WindowProof))],
 )
 def initialize_git(body: InitializeGitRequest):
-    """Make a folder on this computer a Git repository so tasks on it can use a worktree."""
-    return _call(_service().initialize_git, body.path)
+    """Make a folder, or a project's folders, on this computer ready for a worktree task."""
+    return _call(_service().initialize_git, body.path, body.project_id)
 
 
 @router.get("/workspace/inspect")
@@ -466,6 +507,8 @@ def list_code_projects():
 
 @router.post("/projects", dependencies=[Depends(require(WindowProof))])
 def create_code_project(body: ProjectCreateRequest, session: SessionDep, scope: ScopeDep):
+    if body.default_model:
+        _call(refuse_router_model, canonical_model_id(body.default_model), _routers(_settings(session, scope), scope))
     if body.default_reasoning_effort is not None:
         settings = _settings(session, scope)
         model = canonical_model_id(body.default_model or settings.coding_agent_model)
@@ -480,6 +523,8 @@ def get_code_project(project_id: str):
 
 @router.patch("/projects/{project_id}", dependencies=[Depends(require(WindowProof))])
 def update_code_project(project_id: str, body: ProjectUpdateRequest, session: SessionDep, scope: ScopeDep):
+    if body.default_model:
+        _call(refuse_router_model, canonical_model_id(body.default_model), _routers(_settings(session, scope), scope))
     if body.default_reasoning_effort is not None:
         current = _call(_service().projects.get, project_id)
         model = canonical_model_id(body.default_model) if body.default_model else current.default_model
@@ -619,11 +664,12 @@ def create_session(body: SessionCreateRequest, session: SessionDep, scope: Scope
     return _call(
         _service().create_session,
         body,
-        _credentials(settings),
+        _credentials(settings, scope),
         default_engine=settings.coding_agent_engine,
         default_model=settings.coding_agent_model,
         code_skills=CodeSkillService(scope),
         model_levels=_model_levels(settings),
+        routers=_routers(settings, scope),
     )
 
 
@@ -700,7 +746,7 @@ def extensions(session_id: str, session: SessionDep, scope: ScopeDep):
     return _call(
         _service().extension_inventory,
         session_id,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
     )
 
 
@@ -709,7 +755,7 @@ def platform_status(session_id: str, session: SessionDep, scope: ScopeDep):
     return _call(
         _service().platform_status,
         session_id,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
     )
 
 
@@ -718,12 +764,14 @@ def setup_windows_sandbox(session_id: str, session: SessionDep, scope: ScopeDep)
     return _call(
         _service().setup_windows_sandbox,
         session_id,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
     )
 
 
 @router.patch("/sessions/{session_id}", dependencies=[Depends(require(WindowProof))])
 def update_session(session_id: str, body: SessionUpdateRequest, session: SessionDep, scope: ScopeDep):
+    if body.model:
+        _call(refuse_router_model, canonical_model_id(body.model), _routers(_settings(session, scope), scope))
     if body.model or body.reasoning_effort is not None:
         current = _call(_service().get_session, session_id)
         model = canonical_model_id(body.model) if body.model else current.model
@@ -781,7 +829,7 @@ def fork_session(session_id: str, session: SessionDep, scope: ScopeDep):
     return _call(
         _service().fork_session,
         session_id,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
     )
 
 
@@ -802,16 +850,38 @@ async def stream_events(request: Request, session_id: str, after: int = Query(de
 
     async def generate():
         cursor = after
-        yield "retry: 1000\n\n"
-        while not await request.is_disconnected():
-            page = await asyncio.to_thread(service.wait_for_events, session_id, cursor, 15.0)
-            if not page.items:
-                yield ": keep-alive\n\n"
-                continue
-            for event in page.items:
-                cursor = event.seq
-                payload = event.model_dump(mode="json")
-                yield f"id: {event.seq}\nevent: coding-event\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        loop = asyncio.get_running_loop()
+        changed = asyncio.Event()
+
+        def wake() -> None:
+            # An append after the event loop closed has no stream left to wake.
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(changed.set)
+
+        # Watch before the first read, so an event appended after that read
+        # still wakes the wait below. No thread is held while waiting.
+        unwatch = service.watch_events(session_id=session_id, callback=wake)
+        try:
+            yield "retry: 1000\n\n"
+            while not await request.is_disconnected():
+                changed.clear()
+                try:
+                    page = await asyncio.to_thread(service.events, session_id, cursor)
+                except KeyError:
+                    # The task was deleted; the stream ends without an error.
+                    return
+                if not page.items:
+                    try:
+                        await asyncio.wait_for(changed.wait(), timeout=STREAM_WAIT_SECONDS)
+                    except TimeoutError:
+                        yield ": keep-alive\n\n"
+                    continue
+                for event in page.items:
+                    cursor = event.seq
+                    payload = event.model_dump(mode="json")
+                    yield f"id: {event.seq}\nevent: coding-event\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        finally:
+            unwatch()
 
     return StreamingResponse(generate(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
@@ -822,7 +892,7 @@ def submit_turn(session_id: str, body: TurnRequest, session: SessionDep, scope: 
         _service().submit_turn,
         session_id,
         body.prompt,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
         body.attachments,
     )
 
@@ -834,7 +904,7 @@ def steer(session_id: str, body: TurnRequest):
 
 @router.post("/sessions/{session_id}/mode-turns", dependencies=[Depends(require(WindowProof))])
 def submit_mode_turn(session_id: str, body: ModeTurnRequest, session: SessionDep, scope: ScopeDep):
-    return _call(_service().submit_mode_turn, session_id, body, _credentials(_settings(session, scope)))
+    return _call(_service().submit_mode_turn, session_id, body, _credentials(_settings(session, scope), scope))
 
 
 @router.post("/sessions/{session_id}/queue", dependencies=[Depends(require(WindowProof))])
@@ -862,8 +932,9 @@ def run_next_queued(
     return _call(
         _service().run_next_queued,
         session_id,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
         instruction_id=body.instruction_id if body is not None else None,
+        user_requested=body.user_requested if body is not None else False,
     )
 
 
@@ -878,12 +949,13 @@ def answer_question(session_id: str, question_id: str, body: QuestionResponse):
 
 
 @router.post("/sessions/{session_id}/recover", dependencies=[Depends(require(WindowProof))])
-def recover(session_id: str, body: SessionRecoverRequest):
+def recover(session_id: str, body: SessionRecoverRequest, scope: ScopeDep):
     return _call(
         _service().recover,
         session_id,
         body.computer_id,
         allow_recreate=body.allow_recreate,
+        code_skills=CodeSkillService(scope),
     )
 
 
@@ -912,7 +984,7 @@ def run_project_action(
         _service().run_project_action,
         session_id,
         body,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
     )
 
 
@@ -974,7 +1046,7 @@ def start_terminal_tab(
         _service().start_terminal_tab,
         session_id,
         terminal_id,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
         body.cols,
         body.rows,
         body.shell,
@@ -1006,13 +1078,14 @@ async def stream_terminal_tab(
     service = _service()
     _call(service.terminal_tab, session_id, terminal_id)
     return _terminal_stream_response(
-        request,
-        after,
-        lambda cursor, timeout: service.wait_for_terminal_tab(
+        request=request,
+        after=after,
+        wait_for_page=lambda cursor, timeout, stop: service.wait_for_terminal_tab(
             session_id,
             terminal_id,
             cursor,
             timeout,
+            stop=stop,
         ),
     )
 
@@ -1032,7 +1105,7 @@ def start_terminal(
     return _call(
         _service().start_terminal,
         session_id,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
         body.cols,
         body.rows,
         body.shell,
@@ -1059,36 +1132,49 @@ async def stream_terminal(request: Request, session_id: str, after: int = Query(
     service = _service()
     _call(service.get_session, session_id)
     return _terminal_stream_response(
-        request,
-        after,
-        lambda cursor, timeout: service.wait_for_terminal(session_id, cursor, timeout),
+        request=request,
+        after=after,
+        wait_for_page=lambda cursor, timeout, stop: service.wait_for_terminal(session_id, cursor, timeout, stop=stop),
     )
 
 
 def _terminal_stream_response(
+    *,
     request: Request,
     after: int,
-    wait_for_page: Callable[[int, float], TerminalPage],
+    wait_for_page: Callable[[int, float, threading.Event], TerminalPage],
 ) -> StreamingResponse:
+    """Stream a terminal's output; ``wait_for_page`` returns early once its event is set."""
 
     async def generate():
         cursor = after
-        yield "retry: 1000\n\n"
-        while not await request.is_disconnected():
-            page = await asyncio.to_thread(wait_for_page, cursor, 15.0)
-            for chunk in page.items:
-                cursor = chunk.seq
-                payload = chunk.model_dump(mode="json")
-                yield f"id: {chunk.seq}\nevent: terminal-output\ndata: {json.dumps(payload)}\n\n"
-            if page.status != TerminalStatus.running:
-                payload = page.model_dump(mode="json", exclude={"items"})
-                # Keep terminal-state frames compatible with the TerminalPage
-                # contract without replaying the buffered output a second time.
-                payload["items"] = []
-                yield f"event: terminal-state\ndata: {json.dumps(payload)}\n\n"
-                return
-            if not page.items:
-                yield ": keep-alive\n\n"
+        loop = asyncio.get_running_loop()
+        stop = threading.Event()
+        try:
+            yield "retry: 1000\n\n"
+            while not await request.is_disconnected():
+                try:
+                    page = await loop.run_in_executor(
+                        _terminal_waits, wait_for_page, cursor, STREAM_WAIT_SECONDS, stop,
+                    )
+                except WaitStopped:
+                    return
+                for chunk in page.items:
+                    cursor = chunk.seq
+                    payload = chunk.model_dump(mode="json")
+                    yield f"id: {chunk.seq}\nevent: terminal-output\ndata: {json.dumps(payload)}\n\n"
+                if page.status != TerminalStatus.running:
+                    payload = page.model_dump(mode="json", exclude={"items"})
+                    # Keep terminal-state frames compatible with the TerminalPage
+                    # contract without replaying the buffered output a second time.
+                    payload["items"] = []
+                    yield f"event: terminal-state\ndata: {json.dumps(payload)}\n\n"
+                    return
+                if not page.items:
+                    yield ": keep-alive\n\n"
+        finally:
+            # A client that leaves mid-wait frees the waiting thread.
+            stop.set()
 
     return StreamingResponse(
         generate(),
@@ -1126,6 +1212,7 @@ def review_file(session_id: str, body: ReviewFileActionRequest):
             body.folder_id,
             body.path,
             body.action,
+            body.review_version,
         )
     }
 
@@ -1153,8 +1240,8 @@ def set_git_identity(body: GitIdentityRequest):
 
 
 @router.post("/sessions/{session_id}/apply", dependencies=[Depends(require(WindowProof))])
-def apply_to_source(session_id: str):
-    return _call(_service().apply_to_source, session_id)
+def apply_to_source(session_id: str, body: ApplyReviewRequest | None = None):
+    return _call(_service().apply_to_source, session_id, body.review_versions if body else None)
 
 
 @router.post("/sessions/{session_id}/validate", dependencies=[Depends(require(WindowProof))])

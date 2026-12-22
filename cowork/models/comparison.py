@@ -59,7 +59,7 @@ class ComparisonSide(BaseSQLModel, table=True):
     )
     # Plain UUIDs, no FK: once a side is continued its conversation belongs to
     # a real project and the user can delete it like any task. An FK here
-    # would make that delete fail on Postgres (SQLite never enforces it).
+    # would make that delete fail.
     project_id: UUID = Field(description="The side's sandbox project")
     conversation_id: UUID = Field(index=True, description="The side's conversation")
     continued_at: datetime | None = Field(
@@ -80,7 +80,7 @@ class ComparisonSide(BaseSQLModel, table=True):
     usage_snapshot: dict | None = Field(
         default=None,
         sa_type=sa.JSON,  # type: ignore
-        description="Last-read estimated cost and tokens: estimated_cost_usd, tokens, partial",
+        description="Last-read estimated cost and tokens: estimated_cost_usd, tokens, partial, included_calls",
     )
     org_id: str | None = Field(default=None, max_length=36, description="Owning organization; NULL on local/desktop rows")
     created_by: str | None = Field(default=None, max_length=36, description="User who created the row; NULL on local/desktop rows")

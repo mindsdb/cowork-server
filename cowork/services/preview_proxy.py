@@ -37,9 +37,11 @@ from cowork.services.artifacts import (
     _org_mode,
     backend_port_is_the_callers,
     preview_mount_for,
+    _ADOPTED_SNAPSHOTS,
+    adopted_backend_port,
 )
 from cowork.services.artifact_metadata import ArtifactMetadata
-from cowork.services.comments_layer import ACTIVATION_PARAM
+from cowork.services.comments_layer import layer_version
 from cowork.services.preview_html import prepare_preview_html
 
 logger = logging.getLogger(__name__)
@@ -67,6 +69,11 @@ _CORS_RESPONSE_HEADERS = {
     "access-control-expose-headers",
     "access-control-max-age",
 }
+
+# Backend response headers that would reach past the artifact's own path on
+# the API origin: a service worker scope wider than the proxy path, and wiping
+# the origin's cache and execution contexts. The draft host drops these too.
+_REMOVED_BACKEND_RESPONSE_HEADERS = frozenset({"service-worker-allowed", "clear-site-data"})
 
 # Headers the upstream `httpx` request must not carry — `Content-Length`
 # is recomputed by httpx itself, and `Host` is rewritten below. The other
@@ -103,14 +110,25 @@ def _cors_headers(req: Request) -> dict[str, str]:
 
 def _strip_hop_headers(headers, *, drop_cors: bool) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
-    for k, v in headers.items():
+    # multi_items, not items: items joins repeated headers with ", ", which
+    # turns several Set-Cookie headers into one the browser reads as one cookie.
+    for k, v in httpx.Headers(headers).multi_items():
         lk = k.lower()
         if lk in _HOP_HEADERS:
+            continue
+        if lk in _REMOVED_BACKEND_RESPONSE_HEADERS:
             continue
         if drop_cors and lk in _CORS_RESPONSE_HEADERS:
             continue
         out.append((k, v))
     return out
+
+
+def _with_headers(response: Response, headers: list[tuple[str, str]]) -> Response:
+    # Starlette's headers argument is a mapping, which keeps one value per name.
+    for name, value in headers:
+        response.headers.append(name, value)
+    return response
 
 
 def _build_upstream_headers(req: Request, backend_port: int) -> list[tuple[str, str]]:
@@ -182,7 +200,8 @@ async def proxy_artifact_request(
     # several people's connections, forward to none (as mount_preview does).
     if _backends_cross_people():
         return PlainTextResponse(_SHARED_PROJECT_BACKEND_DETAIL, status_code=409, headers=cors)
-    backend_port = _read_backend_port(artifact_dir)
+    backend_port = (adopted_backend_port(token, artifact_dir) if token in _ADOPTED_SNAPSHOTS
+                    else _read_backend_port(artifact_dir))
     if backend_port is None or not backend_port_is_the_callers(
         artifact_dir, port=backend_port, scope=scope
     ):
@@ -250,21 +269,19 @@ async def proxy_artifact_request(
         try:
             patched = prepare_preview_html(
                 patched.decode("utf-8"),
-                comments=ACTIVATION_PARAM in request.query_params,
+                comment_layer=layer_version(request.query_params),
             ).encode("utf-8")
         except UnicodeDecodeError:
             pass
-        resp_headers = dict(_strip_hop_headers(upstream.headers, drop_cors=True))
-        resp_headers.update(cors)
         # Drop Content-Length — the patched body may be larger than the
-        # original; let the ASGI layer set the correct value.
-        resp_headers.pop("content-length", None)
-        resp_headers.pop("Content-Length", None)
-        return Response(
-            content=patched,
-            status_code=upstream.status_code,
-            headers=resp_headers,
-        )
+        # original; Response sets the correct value.
+        resp_headers = [
+            (k, v)
+            for k, v in _strip_hop_headers(upstream.headers, drop_cors=True)
+            if k.lower() != "content-length"
+        ]
+        resp_headers.extend(cors.items())
+        return _with_headers(Response(content=patched, status_code=upstream.status_code), resp_headers)
 
     resp_headers = _strip_hop_headers(upstream.headers, drop_cors=True)
     resp_headers.extend(cors.items())
@@ -276,8 +293,4 @@ async def proxy_artifact_request(
         finally:
             await upstream.aclose()
 
-    return StreamingResponse(
-        body_iter(),
-        status_code=upstream.status_code,
-        headers=dict(resp_headers),
-    )
+    return _with_headers(StreamingResponse(body_iter(), status_code=upstream.status_code), resp_headers)

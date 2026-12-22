@@ -265,6 +265,11 @@ def test_archiving_releases_and_using_the_task_restores_its_changes(tmp_path: Pa
     assert archived.workspace_released_at is not None
     assert not workspace.exists()
 
+    with pytest.raises(ValueError, match="/status does not accept an argument"):
+        service.submit_turn(session_id, "/status extra", CREDS)
+    assert service.get_session(session_id).workspace_released_at == archived.workspace_released_at
+    assert not workspace.exists()
+
     files = service.diff(session_id)
 
     assert [item.path for item in files] == ["README.md"]

@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import os
 import re
 from importlib.metadata import version, PackageNotFoundError
 
@@ -9,13 +10,20 @@ from cowork import app_secret
 from cowork.api.v1.permissions import OpenByDesign, require
 from cowork.code_sandbox import live_apps_on
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.preview_host.listener import current_preview_listener
 from cowork.common.settings.user_settings import (
     Provider,
     UserSettings,
     get_user_settings,
 )
+from cowork.realtime.availability import websocket_available
 
 router = APIRouter()
+
+
+def _preview_port() -> int | None:
+    listener = current_preview_listener()
+    return listener.port if listener is not None else None
 
 
 def _pkg_version(name: str) -> str | None:
@@ -124,6 +132,12 @@ def health_proof(*, key: str, nonce: str | None, port: int | None) -> str | None
 # check the server it spawned is the one answering. The owner echo stays for
 # apps that predate the proof.
 #
+# `app_secret_proof` (cowork.app_secret.proof) answers the
+# X-Cowork-App-Challenge header while this server holds the app secret the
+# launch handed it. `server_pid` and `app_secret_pid_proof`
+# (cowork.app_secret.pid_proof) come with it, so the app can require that the
+# only listener on its port is the process that proved the secret.
+#
 # OpenByDesign, standalone reason: this is the pre-auth readiness probe every
 # client polls before it can authenticate at all, so it has to answer with no
 # credential of any kind. Not "the middleware exempts it" — that the middleware
@@ -137,13 +151,23 @@ def health_probe(request: Request, nonce: str | None = None) -> dict:
         port=server[1] if server else None,
     )
     body = {**health(), "proof": proof}
-    secret_proof = app_secret.proof(request.headers.get(app_secret.CHALLENGE_HEADER))
+    challenge = request.headers.get(app_secret.CHALLENGE_HEADER)
+    secret_proof = app_secret.proof(challenge)
     if secret_proof is not None:
         body["app_secret_proof"] = secret_proof
+        body["server_pid"] = os.getpid()
+        body["app_secret_pid_proof"] = app_secret.pid_proof(challenge)
         # Beside the proof, so the app believes it only from the server that
         # holds its secret: only that server keeps custom MCP settings in memory.
         body["custom_mcp"] = 1
     return body
+
+
+def _computer_tool_available() -> bool:
+    """Whether the installed anton has the computer tool (ENG-5748)."""
+    from cowork.services.computer import computer_config_class
+
+    return computer_config_class() is not None
 
 
 def health() -> dict:
@@ -166,7 +190,25 @@ def health() -> dict:
         # development an older published sidecar can still answer /health while
         # returning 404 for every Code Mode route. Keep this list additive so a
         # client can require the capability it needs before adopting a sidecar.
-        "capabilities": ["coding", "pending-credential-clear", "health-proof"],
+        # STDIN_WATCH_CAPABILITY: the launch hand-off's pipe leaves
+        # descriptor 0 and is watched (cowork.app_secret), so a desktop can
+        # keep it open without the server's children inheriting it.
+        # computer_control: PUT/DELETE /runtime-credential/computer,
+        # GET /computer/status, `computer: true` on /responses and voice
+        # mode "computer" (ENG-5748); listed only with an anton that has
+        # the computer tool.
+        # websocket: the realtime WebSocket at /api/v1/ws and its ticket
+        # route; off with COWORK_WS_ENABLED=false or a launch without the
+        # hand-off.
+        "capabilities": [
+            "coding", "pending-credential-clear", "health-proof",
+            app_secret.STDIN_WATCH_CAPABILITY, app_secret.CONNECTOR_SECRETS_CAPABILITY,
+            *(["computer_control"] if _computer_tool_available() else []),
+            *(["websocket"] if websocket_available() else []),
+        ],
+        # The desktop preview listener's port while it runs, else None: the
+        # app frames artifact previews there (cowork/preview_host).
+        "preview_port": _preview_port(),
         "anton_available": True,
         "mode": "anton",
         "server_version": _pkg_version("cowork-server"),
@@ -184,6 +226,8 @@ def health() -> dict:
         # through signed links (cowork/draft_host). The web client reads it at
         # boot and then opens an HTML draft by link instead of through srcdoc.
         "draft_links": get_app_settings().draft_links_enabled(),
+        # Whether the Share panel offers "Public website" (MindsHub mode only).
+        "artifact_websites": get_app_settings().artifact_websites_offered(),
         # Whether the agent works on docs here: always on the desktop; in org
         # mode only with remote docs and ask_user both on, because doc tools
         # answer the pod on the stdin only an interactive turn keeps open.

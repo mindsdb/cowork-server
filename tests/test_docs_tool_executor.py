@@ -160,6 +160,8 @@ def test_in_process_only_list_docs_is_offered_up_front_and_the_rest_wait_for_the
     # The always-on prompt names the skill; the writing rules stay in it.
     assert f"`recall_skill` with the label `{DOC_SKILL_LABEL}`" in DOC_PROMPT
     assert "Doc Markdown" in DOC_SKILL_MD and "Doc Markdown" not in DOC_PROMPT
+    # "A document" must not be read as a request for a Word file.
+    assert "not a Word file" in DOC_PROMPT
 
 
 async def test_a_stale_edit_is_refused_even_when_the_doc_cannot_be_read_again(ctx, monkeypatch):

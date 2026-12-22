@@ -47,6 +47,9 @@ from cowork.coding.contracts import (
     SessionUpdateRequest,
     SourceContext,
     TaskCapabilities,
+    TerminalPage,
+    TerminalStatus,
+    TerminalTab,
     WorkspaceKind,
     utc_now,
     WorkspaceMode,
@@ -54,7 +57,7 @@ from cowork.coding.contracts import (
 from cowork.api.v1.endpoints import coding
 from cowork.api.v1.endpoints.guards import require_local
 from cowork.coding.context import is_context_exhaustion_error
-from cowork.coding.control_errors import StateConflict
+from cowork.coding.control_errors import StateConflict, WaitStopped
 from cowork.coding.control_models import (
     CodeTask,
     Computer,
@@ -340,6 +343,27 @@ def test_emit_swallows_only_missing_runs_and_state_conflicts(tmp_path: Path, mon
     service._emit(session.id, CodingEvent(type=EventType.session, phase="started"), mark_running)
     with pytest.raises(ValueError, match="unexpected"):
         service._emit(session.id, CodingEvent(type=EventType.session, phase="progress"))
+
+
+@pytest.mark.parametrize(("mode", "refused"), [(PermissionMode.workspace, True), (PermissionMode.full_access, False)])
+def test_a_sandboxed_task_is_refused_in_a_folder_the_windows_sandbox_never_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: PermissionMode, refused: bool,
+) -> None:
+    from cowork.coding import check_sandbox
+
+    (tmp_path / ".config").mkdir()
+    repo = repository(tmp_path / ".config")
+    monkeypatch.setattr(check_sandbox, "sandbox_excluded_folder", lambda path: tmp_path / ".config" if ".config" in str(path) else None)
+    service = service_with(tmp_path, FakeEngine())
+    request = SessionCreateRequest(path=str(repo), prompt="Go", permission_mode=mode)
+
+    if refused:
+        with pytest.raises(WorkspaceError, match="keeps the sandbox out of"):
+            service.create_session(request, CREDS, "fake", "fake-model")
+        assert service.list_sessions().items == []
+    else:
+        created = service.create_session(request, CREDS, "fake", "fake-model")
+        wait_for_status(service, created.id, SessionStatus.completed)
 
 
 def test_completed_task_persists_events_and_reuses_live_engine_runtime(tmp_path: Path) -> None:
@@ -946,6 +970,29 @@ def remote_task(tmp_path: Path, service, prompt: str = "Build remotely"):
     return created, remote
 
 
+def test_a_runtime_cannot_lease_a_remote_task_before_its_session_is_saved(tmp_path: Path, monkeypatch) -> None:
+    service = service_with(tmp_path, FakeEngine())
+    factory = service.session_factory
+    build_settings = factory.remote_settings
+    polls: list[concurrent.futures.Future] = []
+
+    def poll_while_creating(*args, **kwargs):
+        # The run is queued by now and its session is not saved yet.
+        computer_id = service.control.store.list_runs()[0].computer_id
+        poll = executor.submit(service.remote.acquire_lease, computer_id)
+        with pytest.raises(concurrent.futures.TimeoutError):
+            poll.result(timeout=0.2)
+        polls.append(poll)
+        return build_settings(*args, **kwargs)
+
+    monkeypatch.setattr(factory, "remote_settings", poll_while_creating)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        created, _ = remote_task(tmp_path, service)
+        lease = polls[0].result(timeout=5)
+
+    assert lease.task.id == created.task_id
+
+
 def runtime_event(service, run: TaskRun, lease_id: str, seq: int, kind: str, payload: dict[str, object]) -> TaskRun:
     return service.accept_runtime_event(RuntimeEvent(
         run_id=run.id,
@@ -995,6 +1042,40 @@ def test_release_workspace_timeout_reports_the_offline_computer(
 
     assert service.control.store.get_run(run.id).status == RunStatus.ready
     assert {command.kind for command in service.control.store.list_commands(run.id)} == {"start", "release"}
+
+
+def test_a_remote_terminal_wait_raises_wait_stopped_soon_after_stop(tmp_path: Path) -> None:
+    service = service_with(tmp_path, FakeEngine())
+    created, _remote = remote_task(tmp_path, service)
+    service.store.update_session(
+        created.id,
+        lambda current: current.terminal_tabs.append(TerminalTab(id="terminal-1", label="Terminal 1")),
+        touch_updated_at=False,
+    )
+    stop = threading.Event()
+    stopped: list[float] = []
+
+    def wait(read) -> None:
+        try:
+            read()
+        except WaitStopped:
+            stopped.append(time.monotonic())
+
+    for read in (
+        lambda: service.wait_for_terminal_tab(created.id, "terminal-1", 0, 15.0, stop=stop),
+        lambda: service.wait_for_terminal(created.id, 0, 15.0, stop=stop),
+    ):
+        stop.clear()
+        stopped.clear()
+        waiter = threading.Thread(target=wait, args=(read,))
+        waiter.start()
+        time.sleep(0.2)
+        stopped_at = time.monotonic()
+        stop.set()
+        waiter.join(timeout=2)
+
+        assert stopped, "the remote terminal wait did not stop"
+        assert stopped[0] - stopped_at < 0.2
 
 
 def spy_on_control_store_writes(store, monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -1147,6 +1228,38 @@ def test_successful_turn_commands_report_completion_but_operations_stay_silent(t
     assert result.data == {"command": "cancel", "commandId": claimed["cancel"].id}
 
 
+def test_a_remote_turn_that_failed_shows_as_failed_and_keeps_its_queue(tmp_path: Path) -> None:
+    service = service_with(tmp_path, FakeEngine())
+    created, remote = remote_task(tmp_path, service)
+    run, lease_id = service.control.acquire_lease(remote.id)
+    runtime_event(service, run, lease_id, 1, "status", {"status": "ready"})
+    runtime_event(service, run, lease_id, 2, "status", {"status": "running"})
+    service.queue_turn(created.id, "Run this after the current work")
+
+    runtime_event(service, run, lease_id, 3, "turn_completed", {
+        "status": "completed", "outcome": "failed", "error": "Model refused the request",
+    })
+
+    session = service.get_session(created.id)
+    assert session.status == SessionStatus.failed
+    assert session.last_error == "Model refused the request"
+    assert len(session.queued_instructions) == 1
+    last = service.store.events_after(created.id)[-1]
+    assert (last.title, last.phase, last.text) == ("Coding agent failed", "failed", "Model refused the request")
+
+
+def test_a_remote_turn_from_an_older_worker_still_completes(tmp_path: Path) -> None:
+    service = service_with(tmp_path, FakeEngine())
+    created, remote = remote_task(tmp_path, service)
+    run, lease_id = service.control.acquire_lease(remote.id)
+    runtime_event(service, run, lease_id, 1, "status", {"status": "ready"})
+    runtime_event(service, run, lease_id, 2, "status", {"status": "running"})
+
+    runtime_event(service, run, lease_id, 3, "turn_completed", {"status": "completed"})
+
+    assert service.get_session(created.id).status == SessionStatus.completed
+
+
 def test_failed_queued_start_is_reported_without_requeuing_the_instruction(tmp_path: Path) -> None:
     service = service_with(tmp_path, FakeEngine())
     created, remote = remote_task(tmp_path, service)
@@ -1170,6 +1283,37 @@ def test_failed_queued_start_is_reported_without_requeuing_the_instruction(tmp_p
     assert service.get_session(created.id).queued_instructions == []
 
 
+@pytest.mark.parametrize("outcome", [SessionStatus.cancelled, SessionStatus.failed])
+def test_stopped_queue_needs_an_explicit_send_for_the_same_head(tmp_path: Path, outcome: SessionStatus) -> None:
+    engine = FakeEngine(block_until_cancel=outcome == SessionStatus.cancelled)
+    if outcome == SessionStatus.failed:
+        engine.block_until_release = True
+        engine.turn_failure_message = "Turn failed"
+    service = service_with(tmp_path, engine)
+    task = service.create_session(
+        SessionCreateRequest(path=str(repository(tmp_path)), prompt="First"), CREDS, "fake", "fake-model"
+    )
+    assert engine.started.wait(timeout=2)
+    head = service.queue_turn(task.id, "Follow up").queued_instructions[0].id
+    if outcome == SessionStatus.cancelled:
+        service.cancel(task.id)
+    else:
+        engine.release_events.set()
+    wait_for_status(service, task.id, outcome)
+    wait_for_turn_thread(task.id)
+
+    for expected in (None, head):
+        with pytest.raises(StateConflict, match="Choose Send"):
+            service.run_next_queued(task.id, CREDS, expected)
+    assert engine.prompts == ["First"]
+    assert service.get_session(task.id).queued_instructions[0].id == head
+    engine.block_until_cancel = False
+    engine.turn_failure_message = ""
+    service.run_next_queued(task.id, CREDS, head, user_requested=True)
+    wait_for_status(service, task.id, SessionStatus.completed)
+    assert engine.prompts == ["First", "Follow up"]
+
+
 def test_queue_run_accepts_an_optional_body_over_http(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     service = service_with(tmp_path, FakeEngine())
     created, remote = remote_task(tmp_path, service)
@@ -1181,7 +1325,7 @@ def test_queue_run_accepts_an_optional_body_over_http(tmp_path: Path, monkeypatc
     runtime_event(service, run, lease_id, 3, "turn_completed", {"status": "cancelled"})
     monkeypatch.setattr(coding, "_service", lambda: service)
     monkeypatch.setattr(coding, "_settings", lambda _session, _scope: None)
-    monkeypatch.setattr(coding, "_credentials", lambda _settings: CREDS)
+    monkeypatch.setattr(coding, "_credentials", lambda _settings, _scope: CREDS)
     app = FastAPI()
     app.include_router(coding.router, prefix="/api/v1/coding")
     app.dependency_overrides[require_local] = lambda: None
@@ -1190,7 +1334,11 @@ def test_queue_run_accepts_an_optional_body_over_http(tmp_path: Path, monkeypatc
 
     with TestClient(app) as client:
         stale = client.post(f"/api/v1/coding/sessions/{created.id}/queue/run", json={"instruction_id": "not-the-head"})
-        started = client.post(f"/api/v1/coding/sessions/{created.id}/queue/run", json={"instruction_id": instruction_id})
+        url = f"/api/v1/coding/sessions/{created.id}/queue/run"
+        assert client.post(url).status_code == 409
+        assert client.post(url, json={"instruction_id": instruction_id}).status_code == 409
+        assert client.post(url, json={"user_requested": True}).status_code == 409
+        started = client.post(url, json={"instruction_id": instruction_id, "user_requested": True})
         bodiless = client.post(f"/api/v1/coding/sessions/{created.id}/queue/run")
 
     assert stale.status_code == 409
@@ -1212,17 +1360,17 @@ def test_queue_run_with_an_instruction_id_is_idempotent(tmp_path: Path, monkeypa
     assert [item.id for item in service.get_session(created.id).queued_instructions] == [instruction_id]
     monkeypatch.setattr(coding, "_service", lambda: service)
     monkeypatch.setattr(coding, "_settings", lambda _session, _scope: None)
-    monkeypatch.setattr(coding, "_credentials", lambda _settings: CREDS)
+    monkeypatch.setattr(coding, "_credentials", lambda _settings, _scope: CREDS)
 
     def run_queued(body: QueueRunRequest | None) -> CodingSession:
         return coding.run_next_queued(created.id, session=None, scope=None, body=body)
 
     with pytest.raises(HTTPException) as stale:
-        run_queued(QueueRunRequest(instruction_id="not-the-head"))
+        run_queued(QueueRunRequest(instruction_id="not-the-head", user_requested=True))
     assert stale.value.status_code == 409
     assert [item.id for item in service.get_session(created.id).queued_instructions] == [instruction_id]
 
-    started = run_queued(QueueRunRequest(instruction_id=instruction_id))
+    started = run_queued(QueueRunRequest(instruction_id=instruction_id, user_requested=True))
     assert started.queued_instructions == []
     starts = [item for item in service.control.store.list_commands(run.id) if item.idempotency_key == f"queued-turn-{instruction_id}"]
     assert len(starts) == 1
@@ -1413,7 +1561,9 @@ def test_local_context_exhaustion_recovers_ready_with_a_fresh_agent_session(tmp_
     run.last_error = context_error
     service.control.store.save_run(run)
 
-    restored = service.recover(created.id)
+    [option] = service.recovery_plan(created.id).options
+    assert (option.computer.id, option.mode) == (service.control.local_computer.id, "restore")
+    restored = service.recover(created.id, option.computer.id)
 
     assert restored.status == SessionStatus.ready
     assert restored.run_status == RunStatus.ready.value
@@ -1608,6 +1758,277 @@ def test_service_shutdown_marks_an_active_turn_interrupted(tmp_path: Path) -> No
     assert sum(event.title == "Task interrupted" for event in service.events(created.id).items) == 1
 
 
+def test_a_stream_that_raises_once_shutdown_closes_its_runtime_leaves_the_task_interrupted(tmp_path: Path) -> None:
+    """The app's shutdown asks every running turn to cancel and to stop as
+    interrupted, then closes the runtimes, and a closed Codex client makes the
+    turn's stream raise. The task stays interrupted, with its resume notice,
+    after close_all and after a restart; it is not "Task stopped"."""
+    repo = repository(tmp_path)
+    engine = FakeEngine()
+    engine.block_until_release = True
+    engine.events_error_when_closed = True
+    service = service_with(tmp_path, engine)
+    created = service.create_session(
+        SessionCreateRequest(path=str(repo), prompt="Long-running turn"), CREDS, "fake", "fake-model"
+    )
+    assert engine.started.wait(timeout=1)
+
+    service.close_all()
+    wait_for_turn_thread(created.id)
+
+    closed = wait_for_run_to_follow(service, created.id)
+    assert (closed.status, closed.run_status) == (SessionStatus.interrupted, "interrupted")
+    titles = [event.title for event in service.events(created.id).items]
+    assert "Task interrupted" in titles
+    assert "Task stopped" not in titles
+    restarted = service_with(tmp_path, FakeEngine())
+    after_restart = restarted.get_session(created.id)
+    assert (after_restart.status, after_restart.run_status) == (SessionStatus.interrupted, "interrupted")
+
+
+def test_a_restart_after_the_server_died_mid_turn_interrupts_the_run_too(tmp_path: Path) -> None:
+    """A server that dies before close_all leaves the task and its run
+    running. The next start marks the task interrupted, and its run follows,
+    so the task reads as interrupted and not as working."""
+    repo = repository(tmp_path)
+    engine = FakeEngine()
+    engine.block_until_release = True
+    # The first server never gets past this turn while the test runs, as if
+    # it had died there.
+    engine.release_timeout = 60
+    service = service_with(tmp_path, engine)
+    created = service.create_session(
+        SessionCreateRequest(path=str(repo), prompt="Long-running turn"), CREDS, "fake", "fake-model"
+    )
+    assert engine.started.wait(timeout=1)
+    running = wait_for_run_to_follow(service, created.id)
+    assert (running.status, running.run_status) == (SessionStatus.running, "running")
+
+    restarted = service_with(tmp_path, FakeEngine())
+
+    after_restart = restarted.get_session(created.id)
+    assert (after_restart.status, after_restart.run_status) == (SessionStatus.interrupted, "interrupted")
+
+
+@pytest.mark.parametrize(
+    ("run_status", "session_status", "expected", "new_notices"),
+    [
+        (RunStatus.ready, SessionStatus.running, RunStatus.interrupted, 1),
+        (RunStatus.running, SessionStatus.interrupted, RunStatus.interrupted, 0),
+        (RunStatus.interrupted, SessionStatus.awaiting_approval, RunStatus.interrupted, 1),
+        (RunStatus.recovering, SessionStatus.ready, RunStatus.interrupted, 1),
+        (RunStatus.running, SessionStatus.completed, RunStatus.completed, 0),
+        (RunStatus.completed, SessionStatus.completed, RunStatus.completed, 0),
+        (RunStatus.ready, SessionStatus.ready, RunStatus.ready, 0),
+    ],
+)
+def test_restart_reconciles_partial_local_writes_once(
+    tmp_path: Path, run_status: RunStatus, session_status: SessionStatus, expected: RunStatus, new_notices: int,
+) -> None:
+    legacy = stored_local_session(tmp_path, SessionStatus.ready)
+    first = service_with(tmp_path, FakeEngine())
+    session = first.store.load_session(legacy.id)
+    run = first.control.store.get_run(session.run_id)
+    run.status = run_status
+    if run_status == RunStatus.interrupted:
+        run.lease_id = "old-local-lease"
+        run.lease_expires_at = utc_now() + timedelta(minutes=1)
+    saved = first.control.store.save_run(run)
+    session.status = session_status
+    if session_status == SessionStatus.awaiting_approval:
+        session.active_turn_id = "turn"
+        session.pending_approval = PendingApproval(
+            id="approval", method="command", kind="command", title="Run", detail="ls", risk="low", scope="once",
+        )
+    first.store.save_session(session)
+
+    previous = saved
+    for restart in range(2):
+        restarted = service_with(tmp_path, FakeEngine())
+        recovered = restarted.get_session(session.id)
+        durable = restarted.control.store.get_run(run.id)
+        assert durable.lease_id is None
+        assert durable.lease_expires_at is None
+        if restart or (run_status == expected and saved.lease_id is None):
+            assert durable == previous
+        previous = durable
+        assert recovered.run_status == recovered.status.value == expected.value
+        assert recovered.active_turn_id is None
+        assert recovered.pending_approval is None
+        assert [event.title for event in restarted.events(session.id).items].count("Task interrupted") == new_notices
+
+
+def test_retry_after_an_interrupted_startup_keeps_one_notice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    session = stored_local_session(tmp_path, SessionStatus.running)
+    save_session = CodingStore.save_session
+
+    def stop_during_recovery(store, current, **kwargs):
+        if current.status == SessionStatus.interrupted:
+            raise OSError("stopped after appending the interruption notice")
+        save_session(store, current, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CodingStore, "save_session", stop_during_recovery)
+        with pytest.raises(OSError, match="after appending"):
+            service_with(tmp_path, FakeEngine())
+
+    restarted = service_with(tmp_path, FakeEngine())
+    restored = restarted.get_session(session.id)
+    assert (restored.status, restored.run_status) == (SessionStatus.interrupted, "interrupted")
+    assert [event.title for event in restarted.events(session.id).items] == ["Task interrupted"]
+    assert restored.event_count == 1
+
+
+def test_restart_interrupts_a_local_run_saved_before_its_session(tmp_path: Path) -> None:
+    first = service_with(tmp_path, FakeEngine())
+    run = first.control.store.save_run(TaskRun(
+        id="run-before-session", task_id="task", computer_id=first.control.local_computer.id, status=RunStatus.preparing,
+    ))
+
+    restarted = service_with(tmp_path, FakeEngine())
+
+    assert restarted.control.store.get_run(run.id).status == RunStatus.interrupted
+    assert restarted.control.list_computers().items[0].active_run_count == 0
+
+
+def test_recreated_build_leases_the_original_project_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    first = service_with(tmp_path, FakeEngine())
+    portable_task, remote = remote_task(tmp_path, first)
+    assert first.remote.acquire_lease(remote.id).task.id == portable_task.id
+    project = first.projects.get(portable_task.project_id)
+    environment = ProjectEnvironment(variables={"APP_STAGE": "review"})
+    first.projects.update(project.id, ProjectUpdateRequest(
+        environment=environment,
+        resources=[*project.resources, RepositoryResource(
+            id="extra", name="Unselected repository", source_url="https://example.test/extra.git",
+        )],
+    ))
+    repo = tmp_path / "repo"
+    (repo / "AGENTS.md").write_text("Run the project checks before delivery.\n", encoding="utf-8")
+    git(repo, "add", "AGENTS.md")
+    git(repo, "commit", "-m", "Project guidance")
+    git(repo, "branch", "review-playbook")
+    first.playbooks.configure(project.id, str(repo), "review-playbook")
+    request = SessionCreateRequest(
+        project_id=project.id, resource_ids=["repo"], computer_id=remote.id,
+        prompt="Build", engine_id="fake", workspace_mode="worktree",
+    )
+    original = first.create_session(request, CREDS, "fake", "fake-model")
+    ordinary = first.remote.acquire_lease(remote.id)
+    assert ordinary.task.id == original.id
+    pending = first.session_factory.begin(
+        request.model_copy(update={"computer_id": first.control.local_computer.id}),
+        CREDS, "fake", "fake-model",
+    )
+    first.projects.update(project.id, ProjectUpdateRequest(environment=ProjectEnvironment(variables={"APP_STAGE": "later"})))
+    first.playbooks.set_enabled(project.id, [])
+    restarted = service_with(tmp_path, FakeEngine())
+    [option] = restarted.recovery_plan(pending.session_id).options
+    assert (option.computer.id, option.mode, option.recommended) == (remote.id, "recreate", True)
+
+    def fail_save(*_args, **_kwargs):
+        raise OSError("could not persist worker settings")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(restarted.store, "save_session", fail_save)
+        with pytest.raises(OSError, match="worker settings"):
+            restarted.recover(pending.session_id, option.computer.id, allow_recreate=True)
+    assert restarted.remote.acquire_lease(remote.id) is None
+    assert restarted.get_session(pending.session_id).run_status == "interrupted"
+    moved = restarted.recover(pending.session_id, option.computer.id, allow_recreate=True)
+    assert (moved.computer_id, moved.run_status) == (remote.id, RunStatus.recovering.value)
+    recreated = restarted.remote.acquire_lease(remote.id)
+    assert recreated.task.id == moved.id
+    assert recreated.execution.environment == ordinary.execution.environment == {"APP_STAGE": "review"}
+    assert recreated.execution.developer_instructions == ordinary.execution.developer_instructions
+    assert "Run the project checks before delivery." in recreated.execution.developer_instructions
+    assert "Unselected repository" not in recreated.execution.developer_instructions
+
+
+def test_legacy_build_without_a_workspace_or_snapshot_stays_on_its_original_computer(tmp_path: Path) -> None:
+    first = service_with(tmp_path, FakeEngine())
+    session, worker = remote_task(tmp_path, first)
+    task = first.control.store.get_task(session.task_id)
+    task.execution_project = None
+    first.control.store.save_task(task)
+    # Before snapshots, recovery could move an unprepared remote task to the desktop.
+    run = first.control.store.get_run(session.run_id)
+    run.computer_id = first.control.local_computer.id
+    run.status = RunStatus.recovering
+    first.control.store.save_run(run)
+    first.store.update_session(session.id, lambda current: setattr(current, "computer_id", run.computer_id))
+
+    restarted = service_with(tmp_path, FakeEngine())
+    before = restarted.control.store.get_run(run.id)
+    assert restarted.recovery_plan(session.id).options == []
+    with pytest.raises(RuntimeError, match="resources that only exist on its original computer"):
+        restarted.recover(session.id, worker.id, allow_recreate=True)
+    assert restarted.control.store.get_task(task.id).execution_project is None
+    assert restarted.control.store.get_run(run.id) == before
+    assert restarted.remote.acquire_lease(worker.id) is None
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+def test_plan_recovery_only_reopens_a_prepared_local_workspace(tmp_path: Path, prepared: bool) -> None:
+    first = service_with(tmp_path, FakeEngine())
+    portable_task, remote = remote_task(tmp_path, first)
+    local_id = first.control.local_computer.id
+    pending = first.session_factory.begin(SessionCreateRequest(
+        project_id=portable_task.project_id, computer_id=local_id, task_mode="plan", prompt="Plan", engine_id="fake",
+    ), CREDS, "fake", "fake-model")
+    if prepared:
+        first.session_factory.complete(pending, lambda: False, deleted=lambda: False)
+    restarted = service_with(tmp_path, FakeEngine())
+    options = restarted.recovery_plan(pending.session_id).options
+    assert [(option.computer.id, option.mode) for option in options] == ([(local_id, "restore")] if prepared else [])
+    with pytest.raises(RuntimeError, match="Plan mode"):
+        restarted.recover(pending.session_id, remote.id, allow_recreate=True)
+    if prepared:
+        reopened = restarted.recover(pending.session_id)
+        assert (reopened.computer_id, reopened.task_mode, reopened.run_status) == (local_id, "plan", "ready")
+    else:
+        with pytest.raises(RuntimeError, match="no prepared workspace"):
+            restarted.recover(pending.session_id)
+        assert restarted.get_session(pending.session_id).run_status == "interrupted"
+
+
+def test_old_assignment_cannot_recover_or_lease_a_plan_on_a_worker(tmp_path: Path) -> None:
+    service = service_with(tmp_path, FakeEngine())
+    task, remote = remote_task(tmp_path, service)
+    service.store.update_session(task.id, lambda current: setattr(current, "task_mode", "plan"))
+    run = service.control.store.get_run(task.run_id)
+    run.status = RunStatus.recovering
+    service.control.store.save_run(run)
+    assert service.recovery_plan(task.id).options == []
+    with pytest.raises(RuntimeError, match="Plan mode"):
+        service.recover(task.id, remote.id, allow_recreate=True)
+    assert service.remote.acquire_lease(remote.id) is None
+    stopped = service.control.store.get_run(run.id)
+    assert stopped.status == RunStatus.failed and stopped.lease_id is None
+
+
+def test_restart_preserves_a_remote_approval_even_with_a_stale_session_computer(tmp_path: Path) -> None:
+    first = service_with(tmp_path, FakeEngine())
+    created, remote = remote_task(tmp_path, first)
+    run, lease = first.control.acquire_lease(remote.id)
+    runtime_event(first, run, lease, 1, "status", {"status": "ready"})
+    runtime_event(first, run, lease, 2, "status", {"status": "running"})
+    runtime_event(first, run, lease, 3, "status", {"status": "awaiting_approval"})
+    runtime_event(first, run, lease, 4, "approval", {"approvalId": "approval-1", "method": "command"})
+    before = first.control.store.get_run(run.id)
+    session = first.store.load_session(created.id)
+    session.computer_id = "stale-owner"
+    first.store.save_session(session)
+
+    restarted = service_with(tmp_path, FakeEngine())
+
+    assert restarted.control.store.get_run(run.id) == before
+    assert restarted.store.load_session(created.id) == session
+    assert restarted.get_session(created.id).pending_approval.id == "approval-1"
+    runtime_event(restarted, run, lease, 5, "turn_completed", {"status": "completed"})
+    assert restarted.get_session(created.id).status == SessionStatus.completed
+
+
 def test_terminal_replays_output_and_shares_runtime_across_turns(tmp_path: Path) -> None:
     repo = repository(tmp_path)
     engine = FakeEngine()
@@ -1703,6 +2124,42 @@ def test_task_terminals_run_independently_and_keep_their_names(tmp_path: Path) -
     assert service.terminals(created.id).items == []
     assert second_process in engine.terminal_stops
     assert service.get_session(created.id).updated_at == task_updated_at
+
+
+def test_a_local_terminal_wait_returns_soon_after_stop(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    service = service_with(tmp_path, FakeEngine())
+    created = service.create_session(
+        SessionCreateRequest(path=str(repo), prompt="First turn"), CREDS, "fake", "fake-model"
+    )
+    wait_for_status(service, created.id, SessionStatus.completed)
+    tab = service.create_terminal_tab(created.id)
+    service.start_terminal_tab(created.id, tab.id, CREDS, 100, 30)
+    stop = threading.Event()
+    returned: list[float] = []
+    pages: list[TerminalPage] = []
+
+    def wait(read) -> None:
+        pages.append(read())
+        returned.append(time.monotonic())
+
+    for read in (
+        lambda: service.wait_for_terminal_tab(created.id, tab.id, 0, 15.0, stop=stop),
+        lambda: service.wait_for_terminal(created.id, 0, 15.0, stop=stop),
+    ):
+        stop.clear()
+        returned.clear()
+        pages.clear()
+        waiter = threading.Thread(target=wait, args=(read,))
+        waiter.start()
+        time.sleep(0.2)
+        stopped_at = time.monotonic()
+        stop.set()
+        waiter.join(timeout=2)
+
+        assert returned, "the local terminal wait did not return after stop"
+        assert returned[0] - stopped_at < 0.5
+        assert (pages[0].status, pages[0].items) == (TerminalStatus.running, [])
 
 
 def test_terminal_start_reads_config_after_acquiring_runtime_lock(tmp_path: Path) -> None:
@@ -1924,7 +2381,10 @@ def test_review_command_uses_codex_native_review_lifecycle(tmp_path: Path) -> No
     assert engine.prompts == ["First turn"]
 
 
-def test_task_controls_persist_and_restart_idle_runtime(tmp_path: Path) -> None:
+def test_task_controls_persist_and_restart_idle_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cowork.coding import runtime as runtime_module
+
+    monkeypatch.setattr(runtime_module, "_zdr_known_on", lambda _credentials: False)
     repo = repository(tmp_path)
     engine = FakeEngine()
     service = service_with(tmp_path, engine)
@@ -1962,6 +2422,396 @@ def test_task_controls_persist_and_restart_idle_runtime(tmp_path: Path) -> None:
     assert config.network_access is True
     assert config.web_search is True
 
+
+
+@pytest.mark.parametrize(("state", "web_search"), [("on", False), ("off", True), ("unknown", True)])
+def test_zdr_turns_off_codex_web_search_only_when_known_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str, web_search: bool,
+) -> None:
+    # Codex runs on MindsHub, which drops web search under ZDR; a failed read keeps it.
+    from cowork.services import mindshub_zdr
+    from cowork.services.mindshub_teams import ZdrState
+
+    asked: list[str] = []
+
+    async def zdr_state_quietly(*, bearer_token, org_id, user_id):
+        asked.append(bearer_token)
+        return ZdrState(state)
+
+    monkeypatch.setattr(mindshub_zdr, "zdr_state_quietly", zdr_state_quietly)
+    repo = repository(tmp_path)
+    engine = FakeEngine()
+    service = service_with(tmp_path, engine)
+    created = service.create_session(
+        SessionCreateRequest(path=str(repo), prompt="First turn", web_search=False), CREDS, "fake", "fake-model"
+    )
+    wait_for_status(service, created.id, SessionStatus.completed)
+    assert engine.configs[-1].web_search is False
+    assert asked == []
+
+    service.update_session_config(created.id, SessionUpdateRequest(web_search=True))
+    engine.is_closed = False
+    service.submit_turn(created.id, "Second turn", CREDS)
+    wait_for_status(service, created.id, SessionStatus.completed)
+
+    assert engine.configs[-1].web_search is web_search
+    assert asked == [CREDS.minds_api_key]
+
+
+def _reopening_engine() -> FakeEngine:
+    """A FakeEngine whose reopened runtime is live again after a restart closed the last one."""
+    engine = FakeEngine()
+    open_session = engine.open_session
+
+    def reopen(**kwargs):
+        engine.is_closed = False
+        return open_session(**kwargs)
+
+    engine.open_session = reopen
+    return engine
+
+
+@pytest.mark.parametrize(("later", "restarted"), [("on", True), ("off", False), ("unknown", False)])
+def test_reused_codex_runtime_drops_web_search_once_zdr_is_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, later: str, restarted: bool,
+) -> None:
+    # A runtime opened before ZDR came on restarts without web search at the next turn, resuming its thread.
+    from dataclasses import replace
+
+    from cowork.services import mindshub_zdr
+    from cowork.services.mindshub_teams import ZdrState
+
+    state = {"zdr": "off"}
+    asked: list[tuple[str, str, str]] = []
+
+    async def zdr_state_quietly(*, bearer_token, org_id, user_id):
+        asked.append((bearer_token, org_id, user_id))
+        return ZdrState(state["zdr"])
+
+    monkeypatch.setattr(mindshub_zdr, "zdr_state_quietly", zdr_state_quietly)
+    creds = replace(CREDS, org_id="org-1", user_id="user-1")
+    repo = repository(tmp_path)
+    engine = _reopening_engine()
+    service = service_with(tmp_path, engine)
+    created = service.create_session(
+        SessionCreateRequest(path=str(repo), prompt="First turn"), creds, "fake", "fake-model"
+    )
+    wait_for_status(service, created.id, SessionStatus.completed)
+    service.update_session_config(created.id, SessionUpdateRequest(web_search=True))
+    service.submit_turn(created.id, "Second turn", creds)
+    wait_for_status(service, created.id, SessionStatus.completed)
+    assert engine.configs[-1].web_search is True
+    opens, closes = len(engine.configs), engine.closed
+
+    state["zdr"] = later
+    service.submit_turn(created.id, "Third turn", creds)
+    wait_for_status(service, created.id, SessionStatus.completed)
+
+    assert asked[-1] == (CREDS.minds_api_key, "org-1", "user-1")
+    assert engine.prompts[-1] == "Third turn"
+    if restarted:
+        assert engine.closed == closes + 1
+        assert len(engine.configs) == opens + 1
+        assert engine.configs[-1].web_search is False
+        assert engine.existing_ids[-1] == "engine-session-1"
+    else:
+        assert engine.closed == closes
+        assert len(engine.configs) == opens
+
+
+def _web_search_task(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A task whose runtime runs with web search on while ZDR is off; flip ``state["zdr"]`` to change it."""
+    from cowork.services import mindshub_zdr
+    from cowork.services.mindshub_teams import ZdrState
+
+    state = {"zdr": "off"}
+
+    async def zdr_state_quietly(*, bearer_token, org_id, user_id):
+        return ZdrState(state["zdr"])
+
+    monkeypatch.setattr(mindshub_zdr, "zdr_state_quietly", zdr_state_quietly)
+    engine = _reopening_engine()
+    service = service_with(tmp_path, engine)
+    created = service.create_session(
+        SessionCreateRequest(path=str(repository(tmp_path)), prompt="First turn"), CREDS, "fake", "fake-model"
+    )
+    wait_for_status(service, created.id, SessionStatus.completed)
+    service.update_session_config(created.id, SessionUpdateRequest(web_search=True))
+    service.submit_turn(created.id, "Second turn", CREDS)
+    wait_for_status(service, created.id, SessionStatus.completed)
+    assert engine.configs[-1].web_search is True
+    return service, engine, created, state
+
+
+def _run_turn(service, session_id: str, prompt: str) -> None:
+    service.submit_turn(session_id, prompt, CREDS)
+    wait_for_status(service, session_id, SessionStatus.completed)
+
+
+def test_zdr_restart_waits_for_a_running_terminal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A restart would kill the terminal, so the runtime keeps web search until the terminal stops.
+    service, engine, created, state = _web_search_task(tmp_path, monkeypatch)
+    service.start_terminal(created.id, CREDS, 120, 40)
+    opens, closes = len(engine.configs), engine.closed
+
+    state["zdr"] = "on"
+    _run_turn(service, created.id, "Third turn")
+    assert (len(engine.configs), engine.closed) == (opens, closes)
+    assert service.terminal(created.id).status.value == "running"
+
+    engine.terminal_exit(0, None)
+    _run_turn(service, created.id, "Fourth turn")
+    assert engine.closed == closes + 1
+    assert engine.configs[-1].web_search is False
+
+
+def test_zdr_restart_waits_out_a_compaction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # /compact runs in the background, so the next turn keeps the runtime and the one after re-checks.
+    service, engine, created, state = _web_search_task(tmp_path, monkeypatch)
+    state["zdr"] = "on"
+    service.submit_turn(created.id, "/compact", CREDS)
+    assert engine.compactions == 1
+    opens, closes = len(engine.configs), engine.closed
+
+    _run_turn(service, created.id, "Third turn")
+    assert (len(engine.configs), engine.closed) == (opens, closes)
+
+    _run_turn(service, created.id, "Fourth turn")
+    assert engine.closed == closes + 1
+    assert engine.configs[-1].web_search is False
+
+
+def test_zdr_restart_resumes_the_runtimes_own_thread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A task that only ran commands (a first /goal) hasn't saved its thread id; the restart must not start afresh.
+    service, engine, created, state = _web_search_task(tmp_path, monkeypatch)
+    unsaved = service.get_session(created.id).model_copy(update={"engine_session_id": None})
+    state["zdr"] = "on"
+
+    service.runtimes.open(unsaved, CREDS, recheck_zdr=True)
+
+    assert engine.configs[-1].web_search is False
+    assert engine.existing_ids[-1] == "engine-session-1"
+
+
+def test_zdr_restart_falls_back_to_the_tasks_thread_when_the_runtimes_cant_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A command-opened thread may have no history yet; the reopen then uses the task's own id.
+    service, engine, created, state = _web_search_task(tmp_path, monkeypatch)
+    unsaved = service.get_session(created.id).model_copy(update={"engine_session_id": None})
+    open_session = engine.open_session
+    attempts: list[str | None] = []
+
+    def resume_fails_once(**kwargs):
+        attempts.append(kwargs["existing_session_id"])
+        if len(attempts) == 1:
+            raise RuntimeError("no rollout for this thread")
+        return open_session(**kwargs)
+
+    engine.open_session = resume_fails_once
+    state["zdr"] = "on"
+
+    service.runtimes.open(unsaved, CREDS, recheck_zdr=True)
+
+    assert attempts == ["engine-session-1", None]
+    assert engine.configs[-1].web_search is False
+
+
+def test_zdr_restart_uses_the_orgs_recent_answer_when_mindshub_cant_say(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The real ZDR read runs; MindsHub answers unknown and the org's recent "on" answer stands in.
+    from dataclasses import replace
+
+    from cowork.services import mindshub_teams
+    from cowork.services.mindshub_teams import MindsHubPermissions, ZdrState
+
+    answer = {"value": MindsHubPermissions(zdr_mode="off", organization_id="org-1")}
+
+    async def cached_read(_cache, **_kwargs):
+        return answer["value"]
+
+    monkeypatch.setattr(mindshub_teams, "_cached_read", cached_read)
+    creds = replace(CREDS, org_id="org-1", user_id="user-1")
+    engine = _reopening_engine()
+    service = service_with(tmp_path, engine)
+    created = service.create_session(
+        SessionCreateRequest(path=str(repository(tmp_path)), prompt="First turn", web_search=True),
+        creds, "fake", "fake-model",
+    )
+    wait_for_status(service, created.id, SessionStatus.completed)
+    assert engine.configs[-1].web_search is True
+
+    answer["value"] = MindsHubPermissions()
+    mindshub_teams._org_zdr_seen["org-1"] = (ZdrState.ON, time.monotonic())
+    service.submit_turn(created.id, "Second turn", creds)
+    wait_for_status(service, created.id, SessionStatus.completed)
+
+    assert engine.closed == 1
+    assert engine.configs[-1].web_search is False
+
+
+def test_closing_the_runtime_clears_the_compaction_mark(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    service, engine, created, state = _web_search_task(tmp_path, monkeypatch)
+    service.submit_turn(created.id, "/compact", CREDS)
+    service.update_session_config(created.id, SessionUpdateRequest(web_search=True))
+    _run_turn(service, created.id, "Third turn")
+    assert engine.configs[-1].web_search is True
+    closes = engine.closed
+
+    state["zdr"] = "on"
+    _run_turn(service, created.id, "Fourth turn")
+    assert engine.closed == closes + 1
+    assert engine.configs[-1].web_search is False
+
+
+def test_two_compactions_keep_the_runtime_for_one_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    service, engine, created, state = _web_search_task(tmp_path, monkeypatch)
+    service.submit_turn(created.id, "/compact", CREDS)
+    service.submit_turn(created.id, "/compact", CREDS)
+    state["zdr"] = "on"
+    closes = engine.closed
+
+    _run_turn(service, created.id, "Third turn")
+    assert engine.closed == closes
+    _run_turn(service, created.id, "Fourth turn")
+    assert engine.closed == closes + 1
+    assert engine.configs[-1].web_search is False
+
+
+def test_reused_codex_runtime_without_web_search_skips_the_zdr_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cowork.services import mindshub_zdr
+    from cowork.services.mindshub_teams import ZdrState
+
+    asked: list[str] = []
+
+    async def zdr_state_quietly(*, bearer_token, org_id, user_id):
+        asked.append(bearer_token)
+        return ZdrState.ON
+
+    monkeypatch.setattr(mindshub_zdr, "zdr_state_quietly", zdr_state_quietly)
+    repo = repository(tmp_path)
+    engine = FakeEngine()
+    service = service_with(tmp_path, engine)
+    created = service.create_session(
+        SessionCreateRequest(path=str(repo), prompt="First turn", web_search=False), CREDS, "fake", "fake-model"
+    )
+    wait_for_status(service, created.id, SessionStatus.completed)
+    service.submit_turn(created.id, "Second turn", CREDS)
+    wait_for_status(service, created.id, SessionStatus.completed)
+
+    assert asked == []
+    assert engine.closed == 0
+    assert len(engine.configs) == 1
+
+
+def _task_with_a_running_turn(tmp_path: Path, engine: FakeEngine, mode: PermissionMode):
+    engine.block_until_release = True
+    service = service_with(tmp_path, engine)
+    created = service.create_session(
+        SessionCreateRequest(path=str(repository(tmp_path)), prompt="First turn", permission_mode=mode),
+        CREDS, "fake", "fake-model",
+    )
+    assert engine.started.wait(timeout=1)
+    return service, created
+
+
+@pytest.mark.parametrize(("before", "after"), [
+    (PermissionMode.supervised, PermissionMode.full_access),
+    (PermissionMode.full_access, PermissionMode.supervised),
+])
+def test_a_permission_chosen_mid_turn_starts_with_the_next_turn(
+    tmp_path: Path, before: PermissionMode, after: PermissionMode,
+) -> None:
+    engine = _reopening_engine()
+    service, created = _task_with_a_running_turn(tmp_path, engine, before)
+
+    updated = service.update_session_config(created.id, SessionUpdateRequest(permission_mode=after))
+    assert (updated.permission_mode, updated.next_permission_mode) == (before, after)
+    assert engine.closed == 0
+    # Queued work is the next turn, with nothing sent by hand in between.
+    service.queue_turn(created.id, "Second turn")
+    engine.release_events.set()
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline and engine.prompts[-1] != "Second turn":
+        time.sleep(0.01)
+    wait_for_status(service, created.id, SessionStatus.completed)
+
+    assert [config.permission_mode for config in engine.configs] == [before, after]
+    settled = service.get_session(created.id)
+    assert (settled.permission_mode, settled.next_permission_mode) == (after, None)
+    assert settled.network_access is True
+
+
+def test_permission_changed_after_reservation_waits_for_the_following_turn(tmp_path: Path, monkeypatch) -> None:
+    engine = _reopening_engine()
+    service, created = _task_with_a_running_turn(tmp_path, engine, PermissionMode.supervised)
+    engine.release_events.set()
+    wait_for_status(service, created.id, SessionStatus.completed)
+
+    # Hold the worker after the server has accepted the turn but before it opens the runtime.
+    release = threading.Event()
+    execute = service.turns.execute
+
+    def delayed_execute(*args, **kwargs):
+        assert release.wait(timeout=5)
+        execute(*args, **kwargs)
+
+    monkeypatch.setattr(service.turns, "execute", delayed_execute)
+    service.submit_turn(created.id, "Second turn", CREDS)
+    try:
+        service.update_session_config(created.id, SessionUpdateRequest(permission_mode=PermissionMode.full_access))
+    finally:
+        release.set()
+    wait_for_status(service, created.id, SessionStatus.completed)
+    assert engine.configs[-1].permission_mode == PermissionMode.supervised
+    assert service.get_session(created.id).next_permission_mode == PermissionMode.full_access
+    _run_turn(service, created.id, "Third turn")
+    assert engine.configs[-1].permission_mode == PermissionMode.full_access
+
+
+def test_choosing_the_running_permission_again_drops_the_change(tmp_path: Path) -> None:
+    engine = _reopening_engine()
+    service, created = _task_with_a_running_turn(tmp_path, engine, PermissionMode.supervised)
+
+    service.update_session_config(created.id, SessionUpdateRequest(permission_mode=PermissionMode.full_access))
+    back = service.update_session_config(created.id, SessionUpdateRequest(permission_mode=PermissionMode.supervised))
+    assert back.next_permission_mode is None
+    engine.release_events.set()
+    wait_for_status(service, created.id, SessionStatus.completed)
+    _run_turn(service, created.id, "Second turn")
+    assert len(engine.configs) == 1
+
+
+def test_only_the_permission_can_change_mid_turn(tmp_path: Path) -> None:
+    engine = _reopening_engine()
+    service, created = _task_with_a_running_turn(tmp_path, engine, PermissionMode.supervised)
+
+    with pytest.raises(RuntimeError, match="Wait for the active turn"):
+        service.update_session_config(
+            created.id, SessionUpdateRequest(permission_mode=PermissionMode.full_access, model="other-model")
+        )
+    assert service.get_session(created.id).next_permission_mode is None
+    engine.release_events.set()
+    wait_for_status(service, created.id, SessionStatus.completed)
+
+
+def test_a_chosen_permission_waits_for_the_task_terminal(tmp_path: Path) -> None:
+    # Applying it restarts the runtime, which would end the terminal.
+    engine = _reopening_engine()
+    service, created = _task_with_a_running_turn(tmp_path, engine, PermissionMode.supervised)
+    service.update_session_config(created.id, SessionUpdateRequest(permission_mode=PermissionMode.full_access))
+    engine.release_events.set()
+    wait_for_status(service, created.id, SessionStatus.completed)
+
+    service.start_terminal(created.id, CREDS, 120, 40)
+    with pytest.raises(RuntimeError, match="Stop the task terminal"):
+        service.submit_turn(created.id, "Second turn", CREDS)
+    engine.terminal_exit(0, None)
+    _run_turn(service, created.id, "Second turn")
+    assert engine.configs[-1].permission_mode == PermissionMode.full_access
 
 
 def test_task_controls_clear_the_effort_only_on_an_explicit_null(tmp_path: Path) -> None:
@@ -2532,6 +3382,33 @@ def test_effort_levels_follow_what_the_gateway_advertises_for_the_task_model(tmp
     assert other_model.reasoning_effort is None
     wait_for_status(service, inherited.id, SessionStatus.completed)
     wait_for_status(service, other_model.id, SessionStatus.completed)
+
+
+def test_a_task_never_runs_on_a_router_model(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    service = service_with(tmp_path, FakeEngine())
+    project = service.projects.create(ProjectCreateRequest(
+        name="Router",
+        folders=[ProjectFolder(id="repo", name="Repo", path=str(repo))],
+        default_engine_id="fake",
+        default_model="auto",
+    ))
+
+    # Picked for the task, inherited from the project, or the settings default: all refused.
+    for request, default in (
+        (SessionCreateRequest(workspace_mode=WorkspaceMode.worktree, project_id=project.id, prompt="Pick it", model="auto"), "fake-model"),
+        (SessionCreateRequest(workspace_mode=WorkspaceMode.worktree, project_id=project.id, prompt="Inherit it"), "fake-model"),
+        (SessionCreateRequest(path=str(repo), prompt="Default"), "auto"),
+    ):
+        with pytest.raises(ValueError, match="Code can't run on it"):
+            service.create_session(request, CREDS, "fake", default, routers=frozenset({"auto"}))
+    assert service.list_sessions(False).items == []
+
+    fixed = service.create_session(
+        SessionCreateRequest(workspace_mode=WorkspaceMode.worktree, project_id=project.id, prompt="Fixed", model="fake-model"),
+        CREDS, "fake", "fake-model", routers=frozenset({"auto"}),
+    )
+    wait_for_status(service, fixed.id, SessionStatus.completed)
 
 
 def test_failed_fork_preparation_does_not_leave_control_records(

@@ -34,6 +34,7 @@ from cowork.db.scoped import (
     unsafe_unscoped_session,
 )
 from cowork.models.project import Project
+from cowork.services.project_access import is_org_general
 from cowork.services.shared_resources import RESOURCE_LOCK_TIMEOUT_SECONDS
 from cowork.turnqueue.redis_client import SYNC_CALL_BUDGET_S, redis_deadline
 
@@ -54,6 +55,21 @@ GENERAL_PROJECT_ID = UUID("00000000-0000-0000-0000-000000000001")
 # (the filesystem artifact scan, the publish path) sees a directory name, not
 # a row.
 COMPARISON_SANDBOX_PREFIX = "_comparison-"
+
+
+# Name prefix of a person's built-in private project (ENG-4943), one per
+# person in an org. It read as "General" until ENG-5823 and now reads as
+# "My workspace" (OWN_DEFAULT_LABEL); its person may rename the label, never
+# the slug. Reserved like COMPARISON_SANDBOX_PREFIX: `_sanitize_name` strips a
+# leading `_`, so only `ProjectService.ensure_own_default` makes one. It
+# answers to `general` wherever a project is named for its default, such as
+# a skill scoped to `general` (cowork.services.skills._used_in).
+OWN_GENERAL_PREFIX = "_general-"
+
+
+def is_own_general(name: str | None) -> bool:
+    """Whether a project name is a person's built-in private project."""
+    return bool(name) and name.startswith(OWN_GENERAL_PREFIX)
 
 
 def is_comparison_sandbox(name: str | None) -> bool:
@@ -117,7 +133,15 @@ def display_label(project: "Project") -> str:
     # getattr, not attribute access: the harness passes project-shaped objects
     # (SimpleNamespace in tests, and any caller predating the column), and a
     # label helper must not be the thing that raises.
-    return getattr(project, "display_name", None) or project.name
+    label = getattr(project, "display_name", None)
+    if label:
+        return label
+    if is_own_general(project.name):
+        # A built-in project's slug is an id, never something to read.
+        from cowork.services.project_access import OWN_DEFAULT_LABEL
+
+        return OWN_DEFAULT_LABEL
+    return project.name
 
 
 def _rename_rewrites_skill_store(scope: TenantScope) -> bool:
@@ -279,6 +303,9 @@ class ProjectService:
         partition its own: one seeded id can't serve N tenants (the first org
         claimed it, the rest got None → 404). `uq_projects_default_per_org`
         holds one per org_id. Idempotent — called on every request.
+
+        In MindsHub mode this is the org's General, shared with everyone; a
+        person's default is their own (`ensure_default_for_caller`, ENG-4943).
         """
         scope = self.session.scope
         if not scope.partitioned_for(PersonalResource.PROJECTS) or scope.org_id is None:
@@ -304,6 +331,206 @@ class ProjectService:
         self._insert_general_if_absent(path)
         return self.get_project_by_name_or_none(GENERAL_PROJECT)
 
+    def ensure_default_for_caller(self) -> Project | None:
+        """The caller's default project: in MindsHub mode the private project
+        they picked, else their built-in "My workspace" (`ensure_own_default`,
+        ENG-4943, ENG-5823); elsewhere, and for work with no person in scope,
+        the deployment's or org's General (`ensure_general_for_scope`)."""
+        if self._per_person():
+            return self.ensure_own_default()
+        return self.ensure_general_for_scope()
+
+    def _per_person(self) -> bool:
+        """Whether projects are each person's own until shared (ENG-4943):
+        MindsHub mode, for a person."""
+        from cowork.services.project_access import visibility_applies
+
+        return visibility_applies(self.session.scope)
+
+    def own_default_or_none(self) -> Project | None:
+        """The person's current default project (ENG-5823): the private
+        project they picked, else their built-in one. None until either is
+        provisioned."""
+        from cowork.services.project_access import own_default_row
+
+        row = own_default_row(self.session, self.session.scope.user_id)
+        return self.session.get(Project, row.project_id) if row is not None else None
+
+    def builtin_personal_or_none(self, owner_user_id: str | None = None) -> Project | None:
+        """A person's built-in "My workspace" (the caller's, unless
+        `owner_user_id` names another), found by its reserved slug prefix and
+        its owner, whether or not it is their default."""
+        from cowork.models.project_access import ProjectAccess
+
+        owner = owner_user_id or self.session.scope.user_id
+        if not owner:
+            return None
+        return self.session.exec(
+            self.session.select(Project)
+            .join(ProjectAccess, ProjectAccess.project_id == Project.id)  # type: ignore[arg-type]
+            .where(
+                ProjectAccess.owner_user_id == owner,  # type: ignore[arg-type]
+                Project.name.startswith(OWN_GENERAL_PREFIX, autoescape=True),  # type: ignore[union-attr]
+            )
+            .order_by(Project.created_at)  # type: ignore[arg-type]
+        ).first()
+
+    def ensure_own_default(self, *, make_dir: bool = True) -> Project:
+        """The person's current default project, with their built-in "My
+        workspace" provisioned if it is missing. The built-in project becomes
+        the default only when the person has none, as on first use or once
+        the default they picked was deleted (ENG-5823)."""
+        current = self.own_default_or_none()
+        builtin = current if current is not None and is_own_general(current.name) else None
+        if builtin is None:
+            builtin = self.builtin_personal_or_none() or self._provision_builtin_personal(
+                make_dir=make_dir, as_default=current is None
+            )
+        if current is None:
+            current = self._default_to_builtin(builtin)
+        if make_dir:
+            self.ensure_dir_exists(current)
+        return current
+
+    def _default_to_builtin(self, builtin: Project) -> Project:
+        """Make `builtin` the caller's default when they have none; the loser
+        of a race adopts the winner's default."""
+        from cowork.services.project_access import stage_default
+
+        current = self.own_default_or_none()
+        if current is not None:
+            return current
+        try:
+            stage_default(self.session, builtin, self.session.scope.user_id)
+            self.session.commit()
+        except sa.exc.IntegrityError:
+            self.session.rollback()
+            current = self.own_default_or_none()
+            if current is None:
+                raise
+            return current
+        return builtin
+
+    def _provision_builtin_personal(self, *, make_dir: bool, as_default: bool) -> Project:
+        """The person's built-in project, made on first use: a private project
+        read as "My workspace", in a folder of its own (`_general-<id>`: names
+        stay unique per org on disk). Made the default when `as_default`;
+        `uq_project_access_default_per_owner` holds one per person, so the
+        loser of a race adopts the winner's row.
+
+        With `make_dir` off this is database work only, as a listing's
+        database unit may do: the row is written with the path its folder
+        will have, and the folder is made on first use (`ensure_dir_exists`,
+        or a turn's artifacts folder), as for any project that lost its
+        directory."""
+        from cowork.models.project_access import ProjectAccess
+        from cowork.services.project_access import OWN_DEFAULT_LABEL
+
+        user_id = self.session.scope.user_id
+        # The reserved prefix keeps every other create off this name, so the
+        # database read is enough to pick it; the access row's index settles
+        # the same person's concurrent first requests.
+        name = self._unique_name(f"{OWN_GENERAL_PREFIX}{user_id.replace('-', '')[:12]}")
+        path = self._project_path(name) if make_dir else self._project_path_without_io(name)
+        project = Project(
+            name=name,
+            display_name=OWN_DEFAULT_LABEL,
+            path=str(path),
+            is_active=False,
+            created_by=user_id,
+        )
+        try:
+            self.session.add(project)
+            self.session.flush()
+            self.session.add(
+                ProjectAccess(project_id=project.id, owner_user_id=user_id, is_default=as_default)
+            )
+            self.session.commit()
+        except sa.exc.IntegrityError:
+            self.session.rollback()
+            winner = self.builtin_personal_or_none()
+            if winner is None:
+                raise
+            return winner
+        if make_dir:
+            self._mkdir_in_root(path, exist_ok=True)
+        return project
+
+    def _project_path_without_io(self, name: str) -> Path:
+        """`_project_path`'s answer without touching the file store: the
+        projects root under the shared root resolved at startup
+        (`resolved_shared_root`) instead of resolving it now. Only for a name
+        this service chose."""
+        if not name or _NAME_DISALLOWED.search(name) or name in {".", ".."}:
+            raise ValueError("Invalid project name")
+        root = self._root_dir()
+        configured = Path(get_app_settings().storage.shared_root)
+        try:
+            root = resolved_shared_root() / root.relative_to(configured)
+        except ValueError:
+            pass
+        return root / name
+
+    def set_default_project(self, project_id: UUID) -> Project:
+        """Make a project the caller's default for new tasks (ENG-5823): one
+        they own that only they can see, never the org's General
+        (project_access.refuse_default_change raises DefaultProjectRefused
+        otherwise). The old default's flag is cleared and the new one set in
+        one transaction."""
+        from cowork.services.project_access import (
+            DEFAULT_UNAVAILABLE,
+            DefaultProjectRefused,
+            lock_project_row,
+            refuse_default_change,
+            stage_default,
+        )
+
+        if not self._per_person():
+            raise DefaultProjectRefused(DEFAULT_UNAVAILABLE, 404)
+        # Provisions the built-in project first, so it is there to fall back
+        # to. It may commit, so it comes before the lock below.
+        self.ensure_own_default(make_dir=False)
+        # Before anything reads its access row: a sharing save of the same
+        # project takes the same lock (_save_project_sharing), so the check
+        # below and the save never interleave on PostgreSQL.
+        lock_project_row(self.session, project_id)
+        project = self.get_project(project_id)
+        refuse_default_change(self.session, project)
+        try:
+            stage_default(self.session, project, self.session.scope.user_id)
+            self.session.commit()
+        except sa.exc.IntegrityError:
+            # Another PUT of the same person's default committed first
+            # (uq_project_access_default_per_owner): theirs stands, and the
+            # caller reads the resulting state.
+            self.session.rollback()
+            return self.own_default_or_none() or project
+        except Exception:
+            self.session.rollback()
+            raise
+        return project
+
+    def _stage_default_fallback(self, project: Project) -> None:
+        """When `project` is someone's default, give the default back to their
+        built-in project, in the transaction that deletes it (ENG-5823). The
+        old flag is cleared and flushed first, for the unique index."""
+        from cowork.services.project_access import access_rows
+
+        row = access_rows(self.session, [project.id]).get(project.id)
+        if row is None or not row.is_default:
+            return
+        row.is_default = False
+        self.session.add(row)
+        self.session.flush()
+        builtin = self.builtin_personal_or_none(row.owner_user_id)
+        if builtin is None or builtin.id == project.id:
+            # Provisioned, as the default, on the person's next request.
+            return
+        builtin_row = access_rows(self.session, [builtin.id]).get(builtin.id)
+        if builtin_row is not None:
+            builtin_row.is_default = True
+            self.session.add(builtin_row)
+
     def default_project_id(self) -> UUID | None:
         """Id of the caller's default project — never the fixed constant.
 
@@ -311,7 +538,7 @@ class ProjectService:
         org mode (the seeded row keeps org_id NULL) and every "no project given"
         caller 404'd. Provisions on first use, so it doubles as the bootstrap.
         """
-        project = self.ensure_general_for_scope()
+        project = self.ensure_default_for_caller()
         return project.id if project is not None else None
 
     def _insert_general_if_absent(self, path: Path) -> None:
@@ -612,7 +839,9 @@ class ProjectService:
         cleaned = (raw or "").strip()
         return cleaned[:_DISPLAY_NAME_MAX_LEN] if cleaned else fallback
 
-    def _unique_display_name(self, base: str, *, exclude_id: UUID | None = None) -> str:
+    def _unique_display_name(
+        self, base: str, *, exclude_id: UUID | None = None, owner_id: str | None = None
+    ) -> str:
         """`base`, or `base 2` / `base 3` when another project already reads that way.
 
         Compared against the RESOLVED label of every other project, so a new
@@ -629,11 +858,14 @@ class ProjectService:
         same way in the sidebar -- which is where every non-Latin project
         already was before this ticket -- and renaming either one fixes it.
         """
-        taken = {
-            (p.display_name or p.name)
-            for p in self.session.exec(self.session.select(Project)).all()
-            if p.id != exclude_id
-        }
+        rows = self.session.exec(self.session.select(Project)).all()
+        if self._per_person():
+            # Labels may repeat across owners (ENG-4943): only the owner's
+            # own projects are compared (`owner_id`, a renamed project's
+            # creator; else the caller, who creates it).
+            owner = owner_id or self.session.scope.user_id
+            rows = [p for p in rows if p.created_by == owner]
+        taken = {(p.display_name or p.name) for p in rows if p.id != exclude_id}
         if base not in taken:
             return base
         i = 2
@@ -685,13 +917,23 @@ class ProjectService:
             cleaned = f"{cleaned}-x"
         return cleaned
 
-    def list_projects(self) -> list[Project]:
-        """Every project in scope, comparison sandboxes included.
-
-        Lookups and filesystem inventories need the sandboxes. Anything that
-        shows projects to a person uses `list_visible_projects`.
-        """
+    def list_org_projects(self) -> list[Project]:
+        """Every project in scope, whoever can see it. For work on the
+        partition itself (names, folders, give-back), never to answer a
+        person."""
         return list(self.session.exec(self.session.select(Project)).all())
+
+    def list_projects(self) -> list[Project]:
+        """Every project in scope the person can see, comparison sandboxes
+        included (cowork.services.project_access.visible_projects).
+
+        Lookups need the sandboxes. Anything that shows projects to a person
+        uses `list_visible_projects`; work on the whole partition (filesystem
+        inventories, give-back) uses `list_org_projects`.
+        """
+        from cowork.services.project_access import visible_projects
+
+        return visible_projects(self.session, self.list_org_projects())
 
     def list_visible_projects(self) -> list[Project]:
         """The projects a person sees in lists: everything but comparison sandboxes."""
@@ -722,16 +964,23 @@ class ProjectService:
             raise
         return project
 
+    def _visible(self, project: Project | None) -> Project | None:
+        """``project`` when the person can see it (ENG-4943): one they can't
+        is not found, as a missing one is."""
+        if project is None or not self._per_person():
+            return project
+        from cowork.services.project_access import is_visible
+
+        return project if is_visible(self.session, project) else None
+
     def get_project(self, project_id: UUID) -> Project:
-        project = self.session.get(Project, project_id)
+        project = self._visible(self.session.get(Project, project_id))
         if project is None:
             raise ProjectNotFoundError("Project not found")
         return project
 
     def get_project_by_name(self, name: str) -> Project:
-        project = self.session.exec(
-            self.session.select(Project).where(Project.name == name)
-        ).first()
+        project = self.get_project_by_name_or_none(name)
         if project is None:
             raise ProjectNotFoundError("Project not found")
         return project
@@ -740,23 +989,38 @@ class ProjectService:
         # Ordered: `.first()` on an unordered select picks an arbitrary row, so a
         # pre-index duplicate would resolve differently per call. Oldest wins,
         # matching the migration's de-dupe.
-        return self.session.exec(
-            self.session.select(Project)
-            .where(Project.name == name)
-            .order_by(Project.created_at, Project.id)
-        ).first()
+        return self._visible(
+            self.session.exec(
+                self.session.select(Project)
+                .where(Project.name == name)
+                .order_by(Project.created_at, Project.id)
+            ).first()
+        )
 
     def get_or_provision_by_name_or_none(self, name: str) -> Project | None:
         """Resolve a name, provisioning the org's default on a `general` miss.
 
         `general` is lazily created per org, so a plain by-name lookup can 404 before the
         org's first `GET /projects/` provisions its row. Every other name stays exact.
+        In MindsHub mode `general` here is the person's built-in "My workspace"
+        (ENG-4943), whichever project they picked as their default (ENG-5823): a
+        reference by that name keeps its target, as a skill scoped to `general` does
+        (cowork.services.skills._used_in). Only work naming no project goes to the
+        picked default (`default_project_id`). The org's General is addressed by its
+        id like any shared project.
         The single home for this self-heal: callers that must not auto-provision stay on
         the plain primitives, and it can't fold into those (`ensure_general_for_scope`
         calls `get_project_by_name_or_none`, so self-healing there would recurse).
         """
         if name == GENERAL_PROJECT:
-            return self.ensure_general_for_scope()
+            if not self._per_person():
+                return self.ensure_general_for_scope()
+            # Provisions the built-in project when it is missing.
+            self.ensure_own_default(make_dir=False)
+            builtin = self.builtin_personal_or_none()
+            if builtin is not None:
+                self.ensure_dir_exists(builtin)
+            return builtin
         return self.get_project_by_name_or_none(name)
 
     def get_or_provision_by_name(self, name: str) -> Project:
@@ -963,7 +1227,9 @@ class ProjectService:
         untouched and still change what every member sees.
         """
         return self._unique_display_name(
-            self._display_base(name, project.name), exclude_id=project.id
+            self._display_base(name, project.name),
+            exclude_id=project.id,
+            owner_id=project.created_by,
         )
 
     def resolve_update_name(self, project: Project, name: str) -> str:
@@ -1067,6 +1333,12 @@ class ProjectService:
     ) -> None:
         if is_active is None:
             return
+        if self._per_person():
+            # Each person's own selection (ENG-4943); the org-wide flag stays.
+            from cowork.services.project_access import stage_selection
+
+            stage_selection(self.session, project, is_active)
+            return
         if is_active:
             for other in self.session.exec(self.session.select(Project)).all():
                 if other.id != project.id and other.is_active:
@@ -1095,14 +1367,17 @@ class ProjectService:
         `_sanitize_name`, which is lossy for exactly the input ENG-1676 is
         about: every Cyrillic name sanitizes to `untitled-project`.
         """
-        project = self.session.get(Project, project_id)
+        project = self._visible(self.session.get(Project, project_id))
         if project is None:
             raise ProjectNotFoundError("Project not found")
         stage = None
         try:
             if resolved_name is not None and resolved_name != project.name:
-                if project.name == GENERAL_PROJECT:
+                if is_org_general(project):
                     raise ValueError("Cannot rename the General project")
+                if is_own_general(project.name):
+                    # Its label is renamed; its folder never moves (ENG-5823).
+                    raise ValueError("Cannot move the folder of your built-in project")
                 if self.directory_is_external(project):
                     # Refused here rather than inside the move: _rename_in_root
                     # would raise "not a direct child of a trusted projects
@@ -1124,6 +1399,7 @@ class ProjectService:
                 project.display_name = self._unique_display_name(
                     self._display_base(display_label, project.name),
                     exclude_id=project.id,
+                    owner_id=project.created_by,
                 )
             self._apply_active_selection(project, is_active)
             self.session.add(project)
@@ -1224,9 +1500,7 @@ class ProjectService:
         name: str | None = None,
         is_active: bool | None = None,
     ) -> Project:
-        project = self.session.get(Project, project_id)
-        if project is None:
-            raise ProjectNotFoundError("Project not found")
+        project = self.get_project(project_id)
         # A rename allocates a name the same way a create does, so it takes the
         # same lock. Only when one is being resolved: an is_active toggle
         # touches no name and should not queue behind an unrelated create.
@@ -1235,6 +1509,9 @@ class ProjectService:
             resolved_name = (
                 self.resolve_update_name(project, name) if name is not None else None
             )
+            if is_own_general(project.name):
+                # A rename of the built-in project is its label alone (ENG-5823).
+                resolved_name = None
             updated, stage = self.stage_project_update(
                 project_id,
                 resolved_name=resolved_name,
@@ -1254,11 +1531,13 @@ class ProjectService:
         *,
         before_commit: Callable[[], None] | None = None,
     ) -> bool:
-        project = self.session.get(Project, project_id)
+        project = self._visible(self.session.get(Project, project_id))
         if project is None:
             return False
-        if project.name == GENERAL_PROJECT:
+        if is_org_general(project):
             raise ValueError("Cannot delete the General project")
+        if is_own_general(project.name):
+            raise ValueError("Cannot delete your built-in project")
         self._refuse_while_others_use(project_id)
         # Cascade to the project's conversations FIRST (ENG-701). Deleting a
         # project used to only rmtree its dir + drop the row, orphaning every
@@ -1340,13 +1619,16 @@ class ProjectService:
                     project.path,
                 )
         try:
-            if project.is_active:
+            if project.is_active and not self._per_person():
                 # By name, not the fixed id: an org's default row has its own
                 # uuid. Keep this selection change in the project-delete commit.
                 general = self.get_project_by_name_or_none(GENERAL_PROJECT)
                 if general is not None and not general.is_active:
                     general.is_active = True
                     self.session.add(general)
+            # Deleting someone's default gives it back to their built-in
+            # project (ENG-5823).
+            self._stage_default_fallback(project)
             if before_commit is not None:
                 before_commit()
             self.session.delete(project)
@@ -1406,8 +1688,7 @@ class ProjectService:
 
         A person's delete reaches only rows their scope can delete. The
         scoped select misses another partition's conversations, which the
-        ``conversations.project_id`` foreign key then refuses on Postgres, or
-        which are left pointing at nothing on SQLite; and the schedules
+        ``conversations.project_id`` foreign key then refuses; and the schedules
         cascade loads another partition's schedule, which the flush hook
         refuses. This covers a shared project another person still uses, and a
         personal project the operator view wrote into (a NULL-org row an

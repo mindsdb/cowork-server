@@ -54,6 +54,9 @@ The NetworkPolicy decides who may reach the pod. dev, staging and prod each
 turn it on and set nothing else in it, the base keeps it off, and every
 rendering admits only the labeled ingress controller pods in
 ``infrastructure``.
+
+The ingress's body limit is the server's largest body cap, so the ingress
+never refuses a body the server would take.
 """
 
 from __future__ import annotations
@@ -67,7 +70,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from _hosted_command import graceful_shutdown_seconds, hosted_command, image_cmd
+from _hosted_command import graceful_shutdown_seconds, hosted_command, image_cmd, image_env
 from cowork.common.settings.app_settings import AppSettings, TurnQueueSettings
 from cowork.services.connectors.datasource_capabilities import DatasourceManifest, load_datasource_capabilities
 
@@ -88,6 +91,10 @@ CUSTOM_API_FLAG = "COWORK_TURN_CUSTOM_API_ENABLED"
 # Environments where auth, the inference gateway and the pod's anton serve custom
 # API connections; the change that turns one on adds it here and to its values file.
 CUSTOM_API_ENVIRONMENTS: frozenset[str] = frozenset({"staging", "prod"})
+CUSTOM_MCP_FLAG = "COWORK_TURN_CUSTOM_MCP_ENABLED"
+# Environments whose turns carry custom MCP servers; the change that turns one on
+# adds it here and to its values file, after auth's and the gateway's switch.
+CUSTOM_MCP_ENVIRONMENTS: frozenset[str] = frozenset({"staging"})
 # The exact methods each enabled environment offers.
 OFFERED_METHODS: dict[str, frozenset[str]] = {
     "staging": frozenset({"mysql:host-password", "postgres:host-port"}),
@@ -235,6 +242,42 @@ def test_custom_api_turns_are_off_in_the_code_and_the_base_and_on_only_where_lis
         assert not [e for e in _env(env_values) if e.name == CUSTOM_API_FLAG], (
             f"{env_values.name} declares {CUSTOM_API_FLAG}; set deployment.customApiTurnsEnabled instead"
         )
+
+
+def test_custom_mcp_turns_are_off_in_the_code_and_the_base_and_on_only_where_listed(base, monkeypatch):
+    """Each environment's own change, after auth's and the gateway's, turns it on; a PR
+    environment, which renders the base alone, stays off."""
+    monkeypatch.delenv(CUSTOM_MCP_FLAG, raising=False)
+    assert TurnQueueSettings().custom_mcp_enabled is False
+    assert _deployment(BASE)["customMcpTurnsEnabled"] == "false"
+    assert _entry(base, CUSTOM_MCP_FLAG).value == "{{ $.Values.customMcpTurnsEnabled }}"
+    for env_values in ENVIRONMENTS:
+        environment = env_values.stem.removeprefix("values-")
+        expected = "true" if environment in CUSTOM_MCP_ENVIRONMENTS else None
+        assert _deployment(env_values).get("customMcpTurnsEnabled") == expected, f"{env_values.name} flips custom MCP turns"
+        assert not [e for e in _env(env_values) if e.name == CUSTOM_MCP_FLAG], (
+            f"{env_values.name} declares {CUSTOM_MCP_FLAG}; set deployment.customMcpTurnsEnabled instead"
+        )
+
+
+WEBSITES_FLAG = "COWORK_ARTIFACT_WEBSITES"
+# Environments where mindshub_services serves websites (ArtifactWebsites=on);
+# prod joins once spec section 8's prerequisites are met.
+WEBSITES_ENVIRONMENTS: frozenset[str] = frozenset({"dev", "staging"})
+
+
+def test_websites_are_off_in_the_code_and_the_base_and_on_only_where_listed(base, monkeypatch):
+    """A PR environment, which renders the base alone, offers no websites."""
+    monkeypatch.delenv(WEBSITES_FLAG, raising=False)
+    assert AppSettings().artifact_websites_enabled() is False
+    assert not [e for e in base if e.name == WEBSITES_FLAG]
+    for env_values in ENVIRONMENTS:
+        environment = env_values.stem.removeprefix("values-")
+        declared = [e for e in _env(env_values) if e.name == WEBSITES_FLAG]
+        if environment in WEBSITES_ENVIRONMENTS:
+            assert [e.value for e in declared] == ["on"], f"{env_values.name} must turn websites on"
+        else:
+            assert declared == [], f"{env_values.name} turns websites on"
 
 
 def test_datasource_methods_are_offered_exactly_where_the_gate_passed(base):
@@ -419,6 +462,41 @@ def test_the_image_command_is_the_final_stages_last_cmd(monkeypatch, tmp_path):
     assert image_cmd() == ["final", "--timeout-graceful-shutdown", "20"]
 
 
+def test_the_image_bounds_mallocs_arenas():
+    """Without a bound, glibc keeps up to 8 arenas per CPU the pod sees, each
+    holding the memory its threads freed, and a hosted pod climbs to its limit
+    between deploys (the Dockerfile's ENV comment has the prod numbers)."""
+    arenas = image_env().get("MALLOC_ARENA_MAX")
+    assert arenas is not None, "the image no longer sets MALLOC_ARENA_MAX"
+    assert arenas.isdigit() and 1 <= int(arenas) <= 4, f"MALLOC_ARENA_MAX={arenas!r} is not a small bound"
+
+
+@pytest.mark.parametrize("values", RENDERED, ids=lambda p: p.name)
+def test_no_values_file_replaces_the_images_arena_bound(values):
+    """A container env entry replaces the image's ENV, so a values file could
+    drop the bound with no change to the Dockerfile."""
+    assert "MALLOC_ARENA_MAX" not in [entry.name for entry in _env(values)], f"{values.name} sets MALLOC_ARENA_MAX"
+
+
+def test_the_image_env_is_the_final_stages_and_skips_comments(monkeypatch, tmp_path):
+    """Docker sets only the final stage's ENV, joins continuation lines and
+    drops comment lines inside them, so a comment naming the setting must
+    never count as setting it."""
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text(
+        "FROM python AS builder\n"
+        "ENV MALLOC_ARENA_MAX=9\n"
+        "FROM python AS final\n"
+        "# ENV MALLOC_ARENA_MAX=2\n"
+        'ENV PATH="/app/.venv/bin:$PATH" \\\n'
+        "    # MALLOC_ARENA_MAX=3 \\\n"
+        "    HOME=/home/app\n"
+    )
+    monkeypatch.setattr("_hosted_command.DOCKERFILE", dockerfile)
+
+    assert image_env() == {"PATH": "/app/.venv/bin:$PATH", "HOME": "/home/app"}
+
+
 @pytest.mark.parametrize("values", RENDERED, ids=lambda p: p.name)
 def test_the_pod_leaves_the_ingress_before_sigterm(values):
     assert _rendered(values)["lifecycle"] == {"preStop": {"exec": {"command": PRESTOP}}}
@@ -592,3 +670,19 @@ def test_every_named_environment_admits_only_the_ingress_controllers():
         assert policy["nodeCidrs"] == [], path.name
         assert (policy["port"], policy["podSelectorLabels"]) == ("", {}), path.name
         assert policy["extraIngress"] == [], path.name
+
+
+def test_the_ingress_body_limit_is_the_servers_largest_body_cap():
+    """The ingress and the server cap request bodies together (README.md,
+    "Request size limits"). A smaller ingress limit refuses an upload the
+    server accepts, with nginx's own page in place of the server's sentence,
+    and every rendering keeps the base's annotation."""
+    from cowork.api import body_limits
+
+    largest = max(body_limits.DEFAULT_BODY_MAX_BYTES, *(route.max_bytes for route in body_limits.UPLOAD_ROUTES))
+    assert largest == body_limits.UPLOAD_MAX_BYTES
+    for path in RENDERED:
+        size = _rendered(path)["ingress"]["annotations"]["nginx.ingress.kubernetes.io/proxy-body-size"]
+        match = re.fullmatch(r"(\d+)m", size)
+        assert match, (path.name, size)
+        assert int(match.group(1)) * 1024 * 1024 == largest, path.name

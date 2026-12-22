@@ -38,9 +38,6 @@ SERVER_LOGGER = "cowork.common.logger"
 @pytest.fixture(autouse=True)
 def _restore_sigterm_and_registry(monkeypatch):
     original = signal.getsignal(signal.SIGTERM)
-    # The migration tests' alembic env calls fileConfig, which disables every
-    # logger that existed before it for the rest of the session.
-    monkeypatch.setattr(logging.getLogger(SERVER_LOGGER), "disabled", False)
     yield
     signal.signal(signal.SIGTERM, original)
     registry.reset()
@@ -391,3 +388,29 @@ def test_a_turn_refused_for_shutdown_is_answered_as_a_busy_server():
     assert response.status_code == 503
     assert response.json() == {"detail": "Cowork is busy. Try again in about 1 second.", "code": "server_busy"}
     assert response.headers["Retry-After"] == "1"
+
+
+async def test_turn_keys_are_revoked_even_when_a_later_teardown_step_raises(monkeypatch, quiet_lifespan):
+    """A quit or restart sends SIGTERM, not a blank hand-over, so the teardown revokes the keys itself."""
+    from cowork.common.settings import runtime_credential
+    from cowork.services import inference_key
+
+    revoked = []
+    monkeypatch.setattr(inference_key, "revoke_all_inference_keys", revoked.append)
+
+    async def _fails():
+        raise RuntimeError("adapter shutdown failed")
+
+    app = FastAPI()
+    runtime_credential.set_minds_credential("session-jwt")
+    try:
+        with pytest.raises(RuntimeError, match="adapter shutdown failed"):
+            async with server.lifespan(app):
+                app.state.channel_adapters = SimpleNamespace(shutdown=_fails)
+    finally:
+        held = runtime_credential.get_minds_credential()
+        runtime_credential.clear_minds_credential()
+
+    assert revoked == ["session-jwt"]
+    # Cleared first, so a mint still in flight revokes its own key at its post-install check.
+    assert held is None

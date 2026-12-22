@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -25,7 +27,9 @@ from cowork.coding.contracts import (
     EventPage,
     EventType,
     PendingApproval,
+    QueuedInstruction,
     PermissionMode,
+    RuntimePlatformStatus,
     SessionPage,
     SessionStatus,
     SessionUpdateRequest,
@@ -33,11 +37,12 @@ from cowork.coding.contracts import (
     TaskCapability,
     WorkspaceInspection,
     WorkspaceMode,
+    WorkspaceReasonCode,
     WorkspaceModeOptions,
     WorkspaceUsagePage,
 )
 from cowork.coding.control_errors import StateConflict
-from cowork.coding.control_models import CodeTask, RunStatus
+from cowork.coding.control_models import TERMINAL_RUN_STATUSES, CodeTask, RunStatus, TaskRun
 from cowork.coding.control_service import ControlPlaneService
 from cowork.coding.control_store import ControlPlaneStore
 from cowork.coding.delivery import ProjectDeliveryService
@@ -58,7 +63,7 @@ from cowork.coding.project_store import CodeProjectStore
 from cowork.coding.project_tasks import ProjectTaskOperations
 from cowork.coding.project_workspaces import ProjectWorkspaceManager
 from cowork.coding.remote_execution import RemoteExecutionCoordinator
-from cowork.coding.run_state import InvalidRunTransition
+from cowork.coding.run_state import InvalidRunTransition, close_abandoned_local_run
 from cowork.coding.runtime import RuntimeManager
 from cowork.coding.service_delivery import CodingDeliveryOperations
 from cowork.coding.service_terminals import CodingTerminalOperations
@@ -72,12 +77,13 @@ from cowork.coding.skill_runtime import SkillRuntimeResolver
 from cowork.coding.store import CodingStore
 from cowork.coding.task_delivery import TaskDeliveryService
 from cowork.coding.terminal_service import TaskTerminalService
-from cowork.coding.turns import RunningTurn, TurnExecutor, fail_turn
-from cowork.coding.workspace import WorkspaceError, WorkspaceManager, _org_mode
+from cowork.coding.turns import RunningTurn, TurnExecutor, finish_turn, interrupt_turn
+from cowork.coding.workspace import GitUnavailableError, WorkspaceError, WorkspaceManager, _org_mode
 from cowork.coding.workspace_mode import without_in_place, without_worktree, workspace_mode_options
 from cowork.coding.workspace_retention import RetentionPolicy, WorkspaceRetention
 from cowork.coding.workspace_usage import WorkspaceUsage
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.services.skills import CodeSkillService
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +109,9 @@ class CodingService(
         expiry_interval_seconds: float = EXPIRY_INTERVAL_SECONDS,
     ) -> None:
         self.root = root
+        if os.name == "nt" and not _org_mode():
+            from cowork.coding.windows_ancestors import recover
+            recover()
         self.root.mkdir(parents=True, exist_ok=True)
         self.registry = registry or engine_registry
         self.store = store or CodingStore(root)
@@ -132,7 +141,9 @@ class CodingService(
         )
         self.playbooks = PlaybookService(root, self.project_store, self.workspaces.git)
         self.skill_runtime = SkillRuntimeResolver(self.skill_library)
-        self.project_workspaces = ProjectWorkspaceManager(self.workspaces, repository_credentials=local_repository_credentials)
+        self.project_workspaces = ProjectWorkspaceManager(
+            self.workspaces, repository_credentials=local_repository_credentials, computer_id=self.control.local_computer.id,
+        )
         self.delivery = ProjectDeliveryService(self.workspaces.git)
         self._lock = threading.RLock()
         self._running: dict[str, RunningTurn] = {}
@@ -147,6 +158,9 @@ class CodingService(
                 self.store.load_session(session_id).permission_mode == PermissionMode.read_only
             ),
             on_refuse=lambda session_id, pending: self._emit(session_id, read_only_refusal(pending)),
+            # Read without the service lock: the broker calls this under its
+            # own lock, and Stop takes the two in the other order.
+            is_stopping=self._stop_requested,
         )
         self.questions = QuestionBroker(self._question_opened, self._question_closed)
         self.runtimes = RuntimeManager(root, self.registry, self._engine_request)
@@ -209,6 +223,7 @@ class CodingService(
             self.store,
             self.projects,
             self.get_session,
+            self.session_factory,
         )
         self.task_delivery = TaskDeliveryService(
             self.store,
@@ -241,9 +256,8 @@ class CodingService(
             self._emit,
             self.run_next_queued,
         )
-        self.store.reconcile_interrupted()
+        sessions_by_run: dict[str, CodingSession] = {}
         for session in self.store.list_sessions():
-            session = self._fail_abandoned_preparation(session)
             try:
                 project = self.projects.get(session.project_id) if session.project_id else None
             except (KeyError, ValueError) as exc:
@@ -265,7 +279,9 @@ class CodingService(
                 session.runtime_epoch = snapshot.run.epoch
                 session.resource_ids = [item.resource_id for item in snapshot.workspaces]
                 self.store.save_session(session, touch_updated_at=False)
+            sessions_by_run[snapshot.run.id] = session
             self.project_workspaces.restore_ports(session.id, session.allocated_ports)
+        self._reconcile_local_runs(sessions_by_run)
         self._expiry_stop = threading.Event()
         # The first retention pass waits one expiry interval so startup is not delayed.
         self._next_retention_at = time.monotonic()
@@ -351,13 +367,31 @@ class CodingService(
         """
         project = self.projects.get(project_id) if project_id else None
         runs_locally = computer_id in {None, self.control.local_computer.id}
+        setup = ready = False
+        if sys.platform == "win32" and runs_locally and not _org_mode() and (project or path):
+            try:
+                folder = self.session_factory.windows_folder(project, path)
+                ready = self.session_factory.windows_local.configured(folder)
+                setup = not ready
+            except (ValueError, WorkspaceError, OSError):
+                pass
         options = workspace_mode_options(
             project.default_workspace_mode if project else None,
             runs_locally=runs_locally,
-            org_mode=_org_mode(),
+            org_mode=_org_mode(), windows_ready=ready,
         )
+        options.windows_local_setup = setup
+        options.windows_local_ready = ready
         if not runs_locally:
             return options
+        if sys.platform == "win32" and not _org_mode():
+            try:
+                self.workspaces.git.run(self.root, "--version", timeout=10)
+            except GitUnavailableError as exc:
+                # Initialization cannot repair a missing executable. Keep this
+                # separate from a folder that merely needs a repository.
+                problem = WorkspaceError(str(exc), reason=WorkspaceReasonCode.git_unavailable)
+                return without_worktree(options, problem)
         if WorkspaceMode.in_place in options.supported and (project is not None or path):
             try:
                 self.session_factory.in_place_roots(project, None, path)
@@ -365,22 +399,35 @@ class CodingService(
                 options = without_in_place(options, exc)
         if project is not None:
             problem = self.project_workspaces.worktree_problem(project)
-            return without_worktree(options, problem) if problem else options
+            if not problem:
+                return options
+            fixable = not _org_mode() and self.project_workspaces.folders_to_initialize(project) is not None
+            return without_worktree(options, problem, can_initialize_git=fixable)
         if not path:
             return options
         try:
             self.workspaces.check_source(path)
         except WorkspaceError as exc:
-            inspection = self.workspaces.inspect(path)
             options = without_worktree(
-                options,
-                exc,
-                can_initialize_git=inspection.is_directory and not inspection.is_git and not _org_mode(),
+                options, exc, can_initialize_git=not _org_mode() and self.workspaces.can_initialize_git(path),
             )
         return options
 
-    def initialize_git(self, path: str) -> WorkspaceModeOptions:
-        """Make a folder on this computer a Git repository, then say what it allows."""
+    def setup_windows_local(self, path: str | None, project_id: str | None) -> WorkspaceModeOptions:
+        if sys.platform != "win32" or _org_mode() or bool(path) == bool(project_id):
+            raise ValueError("Choose one folder on this Windows computer.")
+        project = self.projects.get(project_id) if project_id else None
+        folder = self.session_factory.windows_folder(project, path)
+        self.session_factory.windows_local.enable(folder)
+        return self.workspace_mode_options(project_id, None, path)
+
+    def initialize_git(self, path: str | None, project_id: str | None = None) -> WorkspaceModeOptions:
+        """Make a folder, or a project's folders, ready for a worktree task, then say what they allow."""
+        if project_id:
+            self.project_workspaces.initialize_git(self.projects.get(project_id))
+            return self.workspace_mode_options(project_id, None)
+        if not path:
+            raise ValueError("Choose a folder or a project")
         self.workspaces.initialize_git(path)
         return self.workspace_mode_options(None, None, path)
 
@@ -406,25 +453,48 @@ class CodingService(
             raise RuntimeError("The task workspace is still being prepared")
         return session
 
-    def _fail_abandoned_preparation(self, session: CodingSession) -> CodingSession:
-        # A local task with no workspace was preparing when the previous
-        # process stopped; nothing will finish that preparation now.
-        if session.workspace_path or not session.run_id or self._is_remote(session):
-            return session
-        try:
-            run = self.control.store.get_run(session.run_id)
-        except KeyError:
-            return session
-        if run.status != RunStatus.preparing:
-            return session
+    def _reconcile_local_runs(self, sessions_by_run: dict[str, CodingSession]) -> None:
+        """A process can die between writing the run, session and event history."""
+        local_id = self.control.local_computer.id
+        for run in self.control.store.list_runs():
+            if run.computer_id != local_id:
+                continue
+            session = sessions_by_run.get(run.id)
+            if run.status not in TERMINAL_RUN_STATUSES:
+                run = self.control.store.update_run(
+                    run.id, lambda current: close_abandoned_local_run(current, local_id, session),
+                )
+            if session is None or run.computer_id != local_id:
+                continue
+            if run.status == RunStatus.interrupted:
+                self._record_startup_interruption(session, run)
+            elif run.status in TERMINAL_RUN_STATUSES and session.status.value != run.status.value:
+                self.store.update_session(session.id, lambda current: finish_turn(current, SessionStatus(run.status.value)))
+
+    def _record_startup_interruption(self, session: CodingSession, run: TaskRun) -> None:
         message = "The app stopped before the task workspace was ready. Start the task again."
+        if session.status == SessionStatus.interrupted and (session.workspace_path or session.last_error == message):
+            return
+
+        def mark_interrupted(current: CodingSession) -> None:
+            interrupt_turn(current)
+            if not current.workspace_path:
+                current.last_error = message
+
         self.store.append_event(
             session.id,
-            CodingEvent(type=EventType.error, title="Task did not start", text=message, phase="failed"),
-            lambda current: fail_turn(current, False, message),
+            CodingEvent(
+                type=EventType.session if session.workspace_path else EventType.error,
+                title="Task interrupted" if session.workspace_path else "Task did not start",
+                text=(
+                    "The app stopped while this task was running. Send a follow-up to resume the same coding session."
+                    if session.workspace_path else message
+                ),
+                phase="failed",
+                source_event_id=f"startup-interruption:{run.id}:{run.epoch}",
+            ),
+            mark_interrupted,
         )
-        self.control.set_run_status(run.id, RunStatus.failed)
-        return self.store.load_session(session.id)
 
     def _control_view(self, session: CodingSession) -> CodingSession:
         """Project canonical Task Run state onto the compatibility session."""
@@ -530,10 +600,13 @@ class CodingService(
         items = self.store.events_after(session_id, max(0, after))
         return EventPage(items=items, next_seq=items[-1].seq if items else max(0, after))
 
-    def wait_for_events(self, session_id: str, after: int, timeout: float = 15.0) -> EventPage:
-        self.get_session(session_id)
-        items = self.store.wait_for_events(session_id, max(0, after), timeout)
-        return EventPage(items=items, next_seq=items[-1].seq if items else max(0, after))
+    def watch_events(self, *, session_id: str, callback: Callable[[], None]) -> Callable[[], None]:
+        """Call ``callback`` after each event appended to the task and when it is deleted.
+
+        The callback runs on the writing thread and must return quickly.
+        Returns a function that stops the calls.
+        """
+        return self.store.watch(session_id=session_id, callback=callback)
 
     def recovery_plan(self, session_id: str):
         return self.remote.recovery_plan(session_id)
@@ -544,12 +617,13 @@ class CodingService(
         computer_id: str | None = None,
         *,
         allow_recreate: bool = False,
+        code_skills: CodeSkillService | None = None,
     ) -> CodingSession:
-        return self.remote.recover(
-            session_id,
-            computer_id,
-            allow_recreate=allow_recreate,
-        )
+        # Mode changes and recovery must agree on where this task may run.
+        with self.runtimes.session_lock(session_id):
+            return self.remote.recover(
+                session_id, computer_id, allow_recreate=allow_recreate, code_skills=code_skills,
+            )
 
     def resolve_approval(self, session_id: str, approval_id: str, decision: ApprovalDecision) -> CodingSession:
         session = self.get_session(session_id)
@@ -587,7 +661,9 @@ class CodingService(
         self.ensure_workspace(session_id)
         return self.project_tasks.diff(session_id)
 
-    def review_file_action(self, session_id: str, folder_id: str | None, path: str, action: str):
+    def review_file_action(
+        self, session_id: str, folder_id: str | None, path: str, action: str, review_version: str | None = None,
+    ):
         session = self.get_session(session_id)
         if self._is_remote(session):
             self.remote.require_idle(session, "changing review state")
@@ -595,9 +671,10 @@ class CodingService(
                 "folder_id": folder_id,
                 "path": path,
                 "action": action,
+                "review_version": review_version,
             }).get("files") or [])
         self.ensure_workspace(session_id)
-        return self.project_tasks.review_file_action(session_id, folder_id, path, action)
+        return self.project_tasks.review_file_action(session_id, folder_id, path, action, review_version)
 
     def create_branch(self, session_id: str, name: str):
         session = self.get_session(session_id)
@@ -615,12 +692,14 @@ class CodingService(
         self.ensure_workspace(session_id)
         return self.project_tasks.commit(session_id, message)
 
-    def apply_to_source(self, session_id: str) -> dict[str, str | None]:
+    def apply_to_source(
+        self, session_id: str, review_versions: dict[str, str] | None = None,
+    ) -> dict[str, str | None]:
         session = self.get_session(session_id)
         if self._is_remote(session):
             raise RuntimeError("Publish remote task changes with a branch or pull request")
         self.ensure_workspace(session_id)
-        return self.project_tasks.apply_to_source(session_id)
+        return self.project_tasks.apply_to_source(session_id, review_versions)
 
     def validate_project(self, session_id: str) -> list[dict]:
         session = self.get_session(session_id)
@@ -642,16 +721,38 @@ class CodingService(
     def platform_status(self, session_id: str, credentials: EngineCredentials):
         session = self._prepared_session(session_id)
         self._require_task_capability(session, TaskCapability.platform_settings)
+        if session.windows_local_identity:
+            status = self.session_factory.windows_local.status()
+            return RuntimePlatformStatus(platform=sys.platform, windows_sandbox=status)
         return self.runtimes.open(session, credentials).platform_status()
 
     def setup_windows_sandbox(self, session_id: str, credentials: EngineCredentials):
         session = self._prepared_session(session_id)
         self._require_task_capability(session, TaskCapability.platform_settings)
+        if session.windows_local_identity:
+            # A runtime that requires readiness cannot be the way to repair it.
+            if _org_mode() or self._is_remote(session):
+                raise ValueError("Windows Local requires the Windows desktop app.")
+            self.session_factory.windows_local.enable(
+                Path(session.workspace_path), expected_identity=session.windows_local_identity,
+            )
+            return RuntimePlatformStatus(platform=sys.platform, windows_sandbox="ready")
         return self.runtimes.open(session, credentials).setup_windows_sandbox()
 
     def update_session_config(self, session_id: str, updates: SessionUpdateRequest) -> CodingSession:
-        self._require_task_capability(self.get_session(session_id), TaskCapability.task_controls)
-        with self.runtimes.session_lock(session_id):  # noqa: SIM117 - preserve lock ordering.
+        current = self.get_session(session_id)
+        self._require_task_capability(current, TaskCapability.task_controls)
+        if current.windows_local_identity:
+            from cowork.coding.windows_local import check_controls
+            if updates.web_search:
+                raise ValueError("Web search is unavailable for Windows Local tasks.")
+            check_controls(updates.permission_mode or current.permission_mode,
+                           updates.network_access or False, updates.additional_dirs or [])
+        with self.runtimes.session_lock(session_id):
+            if updates.model_fields_set == {"permission_mode"} and updates.permission_mode is not None:
+                with self._lock:
+                    if session_id in self._running:
+                        return self._set_next_permission(session_id, updates.permission_mode)
             with self._maintenance_session(
                 session_id,
                 "Wait for the active turn to finish before changing task controls",
@@ -672,6 +773,17 @@ class CodingService(
                     session_id,
                     lambda current: self._apply_config_update(current, values),
                 )
+
+    def _set_next_permission(self, session_id: str, permission_mode: PermissionMode) -> CodingSession:
+        """Keep a mode chosen during a turn for the next one: Codex fixes a turn's permissions when it starts."""
+        # Applying it restarts the runtime, which would end the terminal.
+        if self.runtimes.terminal_is_running(session_id):
+            raise RuntimeError("Stop the task terminal before changing task controls")
+
+        def choose(current: CodingSession) -> None:
+            current.next_permission_mode = None if permission_mode == current.permission_mode else permission_mode
+
+        return self.store.update_session(session_id, choose)
 
     def run_project_action(
         self,
@@ -773,6 +885,10 @@ class CodingService(
         self.runtimes.close_all()
         self._expiry_thread.join(timeout=1)
 
+    def _stop_requested(self, session_id: str) -> bool:
+        running = self._running.get(session_id)
+        return running is not None and running.cancel_requested
+
     def prepare_shutdown(self) -> int:
         """Checkpoint active turns before the desktop terminates the sidecar tree."""
         with self._lock:
@@ -865,6 +981,8 @@ class CodingService(
             for name in ("permission_mode", "network_access", "additional_dirs", "writes_allowed")
         ):
             session.command_approval_grants = []
+        if "permission_mode" in values:
+            session.next_permission_mode = None
         for name, value in values.items():
             setattr(session, name, value)
 

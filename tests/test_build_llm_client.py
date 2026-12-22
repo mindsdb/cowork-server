@@ -583,6 +583,22 @@ def test_an_unset_or_empty_router_effort_is_omitted(build, router_effort):
     assert "reasoning_effort" not in calls["openai"][0]
 
 
+def test_a_saved_router_summary_model_takes_no_effort(build):
+    # openai_compatible only so the gate runs the summary model; then only the router check keeps the effort off.
+    settings = UserSettings(
+        planning_provider=Provider.OPENAI_COMPATIBLE,
+        coding_provider=Provider.OPENAI_COMPATIBLE,
+        router_provider=Provider.OPENAI_COMPATIBLE,
+        planning_model="gpt-5.6-sol", coding_model="gpt-5.6-luna", router_model="auto",
+        router_reasoning_effort="low", minds_router_models='["auto"]',
+        openai_compatible_api_key=SecretStr("sk-compat"),
+        openai_base_url="https://example-resource.openai.azure.com/openai/v1",
+    )
+    client, calls = build(settings)
+    assert client.router_model == "auto"
+    assert "reasoning_effort" not in calls["openai"][0]
+
+
 def test_the_composer_effort_never_replaces_the_router_effort(build):
     # The per-task pick is chosen for the chat model; the router keeps its own.
     _client, calls = build(
@@ -752,3 +768,132 @@ def test_openai_compatible_stays_on_chat_completions_unless_switched(
     anton_responses_ready()
     _client, calls = build(_openai_compatible())
     assert all("flavor" not in kw for kw in calls["openai"])
+
+
+def _pin(monkeypatch, *, token="session-jwt", key="mdb_turn_a"):
+    """A desktop that sent its mounted organization and holds a key for it."""
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.setattr(runtime_credential, "_minds_credential", token)
+    monkeypatch.setattr(runtime_credential, "_organization_id", "org-a")
+    monkeypatch.setattr(
+        runtime_credential,
+        "_inference_key",
+        runtime_credential.InferenceKey(
+            value=key,
+            organization_id="org-a",
+            instance_id="desktop-1",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=30),
+        )
+        if key
+        else None,
+    )
+
+
+def _minds_settings(key="session-jwt"):
+    return UserSettings(
+        planning_provider=Provider.MINDS_CLOUD,
+        coding_provider=Provider.MINDS_CLOUD,
+        minds_api_key=SecretStr(key),
+        minds_url="https://api.mindshub.ai",
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_pinned_desktop_bills_its_turn_key_not_the_session_token(build, monkeypatch):
+    _pin(monkeypatch)
+
+    _client, calls = build(_minds_settings())
+
+    assert all(kw["api_key"] == "mdb_turn_a" for kw in calls["openai"])
+    # A web switch hands over a token for another org; the key doesn't follow it.
+    monkeypatch.setattr(runtime_credential, "_minds_credential", "token-now-org-b")
+    assert [await kw["api_key_provider"]() for kw in calls["openai"]] == ["mdb_turn_a"] * 3
+
+
+def test_a_pinned_desktop_without_a_key_refuses_to_build(build, monkeypatch):
+    _pin(monkeypatch, key=None)
+
+    with pytest.raises(ProviderAuthError):
+        build(_minds_settings())
+
+
+def test_inference_key_str_falls_back_to_settings_without_a_hand_over():
+    from cowork.common.settings.user_settings import inference_api_key_str
+
+    assert inference_api_key_str(_minds_settings("stored-key"), Provider.MINDS_CLOUD) == "stored-key"
+
+
+def test_inference_key_str_pins_only_minds_cloud(monkeypatch):
+    from cowork.common.settings.user_settings import inference_api_key_str
+
+    _pin(monkeypatch)
+    settings = UserSettings(minds_api_key=SecretStr("session-jwt"), openai_api_key=SecretStr("sk-openai"))
+
+    assert inference_api_key_str(settings, Provider.MINDS_CLOUD) == "mdb_turn_a"
+    assert inference_api_key_str(settings, Provider.OPENAI) == "sk-openai"
+
+
+def test_inference_key_str_is_empty_when_pinned_without_a_key(monkeypatch):
+    from cowork.common.settings.user_settings import inference_api_key_str
+
+    _pin(monkeypatch, key=None)
+
+    assert inference_api_key_str(_minds_settings(), Provider.MINDS_CLOUD) == ""
+
+
+# ── A router composer pick (`auto`) ─────────────────────────────────────
+
+@pytest.mark.parametrize("effort", [None, "low"])
+def test_a_router_override_reaches_every_role_and_takes_no_effort(build, effort):
+    settings = UserSettings(
+        planning_provider=Provider.OPENAI, coding_provider=Provider.OPENAI,
+        router_provider=Provider.OPENAI, openai_api_key=SecretStr("test-key"),
+        planning_model="old", coding_model="old-coding", router_model="old-router",
+        planning_reasoning_effort="high", coding_reasoning_effort="high",
+        router_reasoning_effort="low", minds_router_models='["auto"]',
+    )
+    client, calls = build(settings, model_override="auto", effort_override=effort)
+    assert (client.planning_model, client.coding_model, client.router_model) == ("auto", "auto", "auto")
+    # No role sends an effort to the router.
+    assert [kw.get("reasoning_effort") for kw in calls["openai"]][-3:] == [None, None, None]
+
+
+def test_a_router_override_skips_a_coding_role_on_another_provider(build):
+    settings = UserSettings(
+        planning_provider=Provider.OPENAI, coding_provider=Provider.ANTHROPIC,
+        router_provider=Provider.OPENAI, openai_api_key=SecretStr("test-key"),
+        anthropic_api_key=SecretStr("sk-ant-test"),
+        planning_model="old", coding_model="claude-coding", router_model="old-router",
+        minds_router_models='["auto"]',
+    )
+    client, _calls = build(settings, model_override="auto")
+    assert (client.planning_model, client.coding_model, client.router_model) == ("auto", "claude-coding", "auto")
+
+
+def test_a_saved_router_coding_model_takes_no_effort(build):
+    settings = UserSettings(
+        planning_provider=Provider.OPENAI, coding_provider=Provider.OPENAI,
+        router_provider=Provider.OPENAI, openai_api_key=SecretStr("test-key"),
+        planning_model="old", coding_model="auto", router_model="old-router",
+        planning_reasoning_effort="high", coding_reasoning_effort="high",
+        minds_router_models='["auto"]',
+    )
+    client, calls = build(settings)
+    assert client.coding_model == "auto"
+    assert [kw.get("reasoning_effort") for kw in calls["openai"]][-2:] == ["high", None]
+
+
+def test_a_router_override_reaches_summaries_when_the_stored_router_list_is_empty(build, monkeypatch):
+    # The cached listing's `kind: "router"` rows still name `auto`.
+    listing = providers.MindsModelListing(["air", "auto"], {}, {}, {}, {}, {}, {}, {}, {}, {}, ("auto",))
+    monkeypatch.setattr(providers, "cached_minds_models", lambda *a, **kw: listing)
+    settings = UserSettings(
+        planning_provider=Provider.OPENAI, coding_provider=Provider.OPENAI,
+        router_provider=Provider.OPENAI, openai_api_key=SecretStr("test-key"),
+        minds_api_key=SecretStr("mdb_test"), minds_url="https://api.mindshub.ai",
+        planning_model="old", coding_model="old-coding", router_model="old-router",
+        minds_router_models="[]",
+    )
+    client, _calls = build(settings, model_override="auto")
+    assert (client.planning_model, client.coding_model, client.router_model) == ("auto", "auto", "auto")

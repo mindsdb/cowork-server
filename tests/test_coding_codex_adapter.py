@@ -6,6 +6,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -73,6 +74,7 @@ def test_codex_model_discovery_keeps_models_that_need_credits(monkeypatch) -> No
                     {"id": "other-decision-model", "kind": "decision", "enabled": True},
                     {"id": "gpt-image-2.6-flare", "kind": "image", "enabled": True},
                     {"id": "gpt-image-2.6-sunburst", "kind": "image", "enabled": False},
+                    {"id": "auto", "kind": "router", "enabled": True},
                 ],
             }
 
@@ -165,6 +167,8 @@ def test_codex_child_environment_never_contains_the_real_mindshub_key() -> None:
     assert environment == {
         "CODEX_HOME": "/tmp/codex-home",
         "MINDSHUB_CODEX_API_KEY": "session-inference-token",
+        "CODEX_API_KEY": "",
+        "CODEX_ACCESS_TOKEN": "",
     }
     assert "mdb_real-secret" not in environment.values()
 
@@ -306,6 +310,7 @@ def test_codex_launch_policy_is_resolved_once_for_client_and_thread(monkeypatch)
         ),
         Path("/workspace"),
         "http://127.0.0.1:26866/api/v1/coding/inference",
+        platform="linux",
     )
 
     assert launch.approval_policy == "on-request"
@@ -319,16 +324,64 @@ def test_codex_launch_policy_is_resolved_once_for_client_and_thread(monkeypatch)
     assert 'model_reasoning_effort="high"' in launch.config_overrides
     assert 'service_tier="priority"' in launch.config_overrides
     assert 'web_search="live"' in launch.config_overrides
-    assert (
-        f"model_auto_compact_token_limit={codex_config.DEFAULT_AUTO_COMPACT_TOKEN_LIMIT}"
-        in launch.config_overrides
-    )
+    # The engine adds a compaction limit only once it knows whether the
+    # catalog loaded.
+    assert not any(item.startswith("model_auto_compact_token_limit=") for item in launch.config_overrides)
     assert any(item.startswith("mcp_servers.mindshub_code.command=") for item in launch.config_overrides)
     assert any('"cowork.coding.integration_mcp","/cowork-data","task-123"' in item for item in launch.config_overrides)
+    assert "mcp_servers.mindshub_code.required=true" in launch.config_overrides
     assert launch.thread_params["developerInstructions"] == "Use the project playbook."
     assert launch.thread_params["approvalPolicy"] == launch.approval_policy
     assert launch.thread_params["approvalsReviewer"] == "auto_review"
     assert launch.thread_params["sandbox"] == "workspace-write"
+
+
+@pytest.mark.parametrize("task_mode", ["build", "plan"])
+def test_only_a_thread_that_can_ask_sends_raw_items(tmp_path, monkeypatch, task_mode) -> None:
+    from openai_codex.client import CodexClient
+
+    client = Mock(spec=CodexClient)
+    client._proc = None
+    client.request.return_value = SimpleNamespace(data=[])
+    client.thread_start.return_value.thread.id = "thread"
+    client.next_notification.side_effect = OSError("end of test stream")
+    monkeypatch.setattr("cowork.coding.engines.codex_client.PatchFilesCodexClient", lambda **_: client)
+    monkeypatch.setattr(codex_module, "model_catalog", lambda *_: contextlib.nullcontext(None))
+    session = codex_module.CodexEngineSession(
+        cowork_root=tmp_path, workspace=tmp_path,
+        config=EngineSessionConfig(
+            model="test-model", permission_mode=PermissionMode.supervised, task_mode=task_mode, session_id="task",
+            skill_roots=(), inference_api_key="capability", inference_base_url="http://127.0.0.1:1",
+        ),
+        credentials=EngineCredentials(minds_url="", minds_api_key="test-key"),
+        existing_session_id=None, approval_handler=lambda *_: {"decision": "decline"},
+    )
+    try:
+        # Only a thread that can ask sends the raw items that name a patch's files on its approval.
+        assert client.thread_start.call_args.args[0]["experimentalRawEvents"] is (task_mode != "plan")
+    finally:
+        session.close()
+
+
+def test_codex_integration_mcp_server_gets_this_installs_connector_storage(monkeypatch) -> None:
+    monkeypatch.setenv("COWORK_HOME", "/Users/me/.cowork-stable")
+    monkeypatch.setenv("COWORK_VAULT_DIR", "/Users/me/.cowork-stable/orgs/org-a/data-vault")
+    monkeypatch.setenv("CONNECTOR_VAULT_DIR", "/legacy/vault")
+    launch = codex_config.prepare_launch(
+        EngineSessionConfig(
+            model="gpt",
+            permission_mode=PermissionMode.workspace,
+            session_id="task-123",
+            cowork_root="/cowork-data",
+            project_linked=True,
+        ),
+        Path("/workspace"),
+        "http://127.0.0.1:26866/api/v1/coding/inference",
+    )
+
+    assert 'mcp_servers.mindshub_code.env.COWORK_HOME="/Users/me/.cowork-stable"' in launch.config_overrides
+    assert 'mcp_servers.mindshub_code.env.COWORK_VAULT_DIR="/Users/me/.cowork-stable/orgs/org-a/data-vault"' in launch.config_overrides
+    assert 'mcp_servers.mindshub_code.env.CONNECTOR_VAULT_DIR="/legacy/vault"' in launch.config_overrides
 
 
 def test_codex_folder_task_without_a_project_launches_no_integration_mcp_server() -> None:
@@ -346,23 +399,37 @@ def test_codex_folder_task_without_a_project_launches_no_integration_mcp_server(
     assert not any(item.startswith("mcp_servers.") for item in launch.config_overrides)
 
 
-def test_codex_auto_compact_threshold_can_be_tuned_for_runtime_verification(monkeypatch) -> None:
+@pytest.mark.parametrize("has_catalog", [True, False])
+def test_codex_auto_compact_threshold_can_be_tuned_for_runtime_verification(monkeypatch, has_catalog) -> None:
     monkeypatch.setenv(codex_config.AUTO_COMPACT_TOKEN_LIMIT_ENV, "12000")
 
-    launch = codex_config.prepare_launch(
-        EngineSessionConfig(model="gpt", permission_mode=PermissionMode.workspace),
-        Path("/workspace"),
-        "http://127.0.0.1:26866/api/v1/coding/inference",
-    )
+    assert codex_config.auto_compact_token_limit(has_catalog=has_catalog) == 12000
 
-    assert "model_auto_compact_token_limit=12000" in launch.config_overrides
+
+def test_codex_auto_compact_threshold_comes_from_the_catalog_window(monkeypatch) -> None:
+    monkeypatch.delenv(codex_config.AUTO_COMPACT_TOKEN_LIMIT_ENV, raising=False)
+
+    assert codex_config.auto_compact_token_limit(has_catalog=True) is None
+
+
+def test_codex_fallback_threshold_clears_the_fixed_prompt_prefix(monkeypatch) -> None:
+    # Instructions plus forwarded Linear and GitHub tool schemas come to
+    # roughly 35k tokens, and each tool call adds about 3k. A limit that
+    # leaves little room above the prefix compacts every call.
+    monkeypatch.delenv(codex_config.AUTO_COMPACT_TOKEN_LIMIT_ENV, raising=False)
+    fixed_prefix, tokens_per_call = 35_000, 3_000
+
+    limit = codex_config.auto_compact_token_limit(has_catalog=False)
+
+    assert (limit - fixed_prefix) // tokens_per_call >= 20
 
 
 @pytest.mark.parametrize("value", ["not-a-number", "0", "-1"])
 def test_codex_auto_compact_threshold_ignores_invalid_overrides(monkeypatch, value: str) -> None:
     monkeypatch.setenv(codex_config.AUTO_COMPACT_TOKEN_LIMIT_ENV, value)
 
-    assert codex_config.auto_compact_token_limit() == codex_config.DEFAULT_AUTO_COMPACT_TOKEN_LIMIT
+    assert codex_config.auto_compact_token_limit(has_catalog=True) is None
+    assert codex_config.auto_compact_token_limit(has_catalog=False) == codex_config.FALLBACK_AUTO_COMPACT_TOKEN_LIMIT
 
 
 def test_extension_inventory_normalizes_codex_skills_and_mcp_servers() -> None:
@@ -744,6 +811,7 @@ def _cancellable_session(client) -> codex_module.CodexEngineSession:
     engine_session._cancel_watchdogs = {}
     engine_session._cancel_lock = codex_module.threading.Lock()
     engine_session._goal_states = {}
+    engine_session._file_baselines = {}
     engine_session._closed = codex_module.threading.Event()
     engine_session._secrets = ()
     engine_session._terminal_handlers = {"terminal-1": lambda *_args: None}
@@ -1133,6 +1201,7 @@ def test_a_finished_turn_reaps_its_command_trees_but_keeps_codex_helpers(monkeyp
     session._cancel_watchdogs = {}
     session._cancel_lock = threading.Lock()
     session._goal_states = {}
+    session._file_baselines = {}
     session._mcp_servers = (("node", ("mcp.js",)),)
     session._terminal_commands = {("/bin/bash", "--login")}
 

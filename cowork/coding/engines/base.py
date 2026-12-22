@@ -15,6 +15,10 @@ from cowork.coding.contracts import (
     TaskMode,
 )
 
+# Names the task's model on every inference request, for the proxy to review
+# approvals with.
+TASK_MODEL_HEADER = "x-cowork-task-model"
+
 # The SDK routes all server requests through this callback, including user input.
 ApprovalHandler = Callable[[str, dict[str, Any] | None], dict[str, Any]]
 TerminalOutputHandler = Callable[[str, str, bool], None]
@@ -25,6 +29,11 @@ TerminalExitHandler = Callable[[int | None, str | None], None]
 class EngineCredentials:
     minds_url: str
     minds_api_key: str
+    # Who the key acts for, so ZDR reads name the org (and fall back to its last answer).
+    org_id: str = ""
+    user_id: str = ""
+    # False where the key must not ask MindsHub for ZDR (a self-hosted server's unchosen auth host).
+    reads_zdr: bool = True
 
 
 @dataclass(frozen=True)
@@ -47,6 +56,9 @@ class EngineSessionConfig:
     network_access: bool = False
     web_search: bool = False
     additional_dirs: tuple[str, ...] = ()
+    # Server-owned paths recorded when the task workspaces were prepared.
+    managed_workspaces: tuple[str, ...] = ()
+    backing_repositories: tuple[str, ...] = ()
     # False holds a sandboxed task to read-only while it has no starting commit.
     writes_allowed: bool = True
     developer_instructions: str = ""
@@ -61,6 +73,9 @@ class EngineSessionConfig:
     inference_base_url: str = ""
     inference_api_key: str = ""
     mcp_servers: tuple[EngineMcpServer, ...] = ()
+    # The connected worker keeps its identity and run credentials beside its coding tree.
+    worker_storage_root: str | None = None
+    windows_local: bool = False
 
 
 @dataclass(frozen=True)

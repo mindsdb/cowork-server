@@ -407,7 +407,7 @@ def test_the_shim_carries_no_document_tags():
 def test_the_comment_layer_lands_after_the_shim_on_a_page_without_a_closing_body():
     from cowork.services.preview_html import prepare_preview_html
 
-    out = prepare_preview_html("<html><head></head><body><p>text</p>", comments=True)
+    out = prepare_preview_html("<html><head></head><body><p>text</p>", comment_layer=1)
     assert out.index("</script>") < out.index("anton-comments")
 
 
@@ -532,6 +532,9 @@ class El {
 }
 const all = (root) => [root].concat(...root.children.map(all));
 const html = new El('html');
+html.style.setProperty = (name, value) => { html.style[name] = String(value); };
+html.style.removeProperty = (name) => { delete html.style[name]; };
+const hostVars = () => Object.fromEntries(Object.entries(html.style).filter(([k]) => k.startsWith('--host-')));
 const body = html.add(new El('body'));
 const fakeDocument = {
   body, documentElement: html,
@@ -591,6 +594,7 @@ advance(20000);
 process.stdout.write(JSON.stringify({
   posted, reloads: reloads.length,
   theme: { dataset: html.dataset.theme || null, colorScheme: html.style.colorScheme || null },
+  hostVars: hostVars(),
 }));
 """
 
@@ -931,6 +935,86 @@ def test_a_theme_that_came_early_is_set_again_once_the_page_has_loaded():
         "fire('load', {});"
     )
     assert out == {"dataset": "dark", "colorScheme": "dark"}
+
+
+def _run_host_vars(scenario: str) -> dict:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    script = _VIEW_HARNESS.replace("__SHIM__", _node_shim()).replace("__SCENARIO__", _THEME + scenario)
+    done = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30, check=True)
+    return json.loads(done.stdout)["hostVars"]
+
+
+_HOST_VARS = {
+    "bg": "#ffffff", "surface": "#f4f4f5", "text": "#111111", "muted": "rgb(0 0 0 / 55%)",
+    "border": "#e4e4e7", "accent": "#d43f1e", "radius": "8px", "font": "'Inter', system-ui, sans-serif",
+}
+
+
+def _vars(values: dict, mode: str = "light") -> str:
+    data = {"source": "anton-preview-parent", "type": "theme", "mode": mode, "vars": values}
+    return f"theme('{mode}', {{ data: {json.dumps(data)} }});"
+
+
+def test_a_themes_vars_land_on_the_root_as_host_variables():
+    assert _run_host_vars(_vars(_HOST_VARS)) == {f"--host-{k}": v for k, v in _HOST_VARS.items()}
+
+
+def test_host_variables_follow_every_theme_message():
+    out = _run_host_vars(_vars(_HOST_VARS) + _vars({"bg": "#111111", "accent": "#ff5500"}, "dark"))
+    # A key the later message leaves out is removed.
+    assert out == {"--host-bg": "#111111", "--host-accent": "#ff5500"}
+    # A theme without vars keeps the last ones.
+    assert _run_host_vars(_vars({"accent": "#d43f1e"}) + "theme('dark');") == {"--host-accent": "#d43f1e"}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "red; background: url(https://evil.example/x)",
+        "red}body{display:none",
+        "url(https://evil.example/x)",
+        "URL (x)",
+        "image-set('x.png' 1x)",
+        "expression(alert(1))",
+        "@import 'x'",
+        "</style><script>",
+        "a\\62 c",
+        "red\nx",
+        "x" * 301,
+        3,
+        None,
+        {"toString": "red"},
+    ],
+)
+def test_a_value_that_isnt_a_plain_css_value_is_dropped(value):
+    out = _run_host_vars(_vars({"accent": value, "bg": "#ffffff"}))
+    assert out == {"--host-bg": "#ffffff"}
+
+
+def test_only_the_known_keys_are_taken():
+    out = _run_host_vars(_vars({"accent": "#d43f1e", "evil": "red", "__proto__": "red", "constructor": "red"}))
+    assert out == {"--host-accent": "#d43f1e"}
+
+
+def test_host_variables_come_from_the_parent_only_with_its_tag():
+    data = {"source": "anton-preview-parent", "type": "theme", "mode": "dark", "vars": {"accent": "#d43f1e"}}
+    out = _run_host_vars(
+        f"theme('dark', {{ data: {json.dumps(data)}, source: {{}} }});\n"
+        f"theme('dark', {{ data: {json.dumps(data)}, isTrusted: false }});\n"
+        f"theme('dark', {{ data: {json.dumps({**data, 'source': 'anton-preview'})} }});\n"
+        f"theme('dark', {{ data: {json.dumps({**data, 'mode': 'sepia'})} }});"
+    )
+    assert out == {}
+
+
+def test_host_variables_that_came_early_are_set_again_once_the_page_has_loaded():
+    out = _run_host_vars(
+        "fakeDocument.documentElement = null;" + _vars({"accent": "#d43f1e"}) + "fakeDocument.documentElement = html;\n"
+        "fire('doc:DOMContentLoaded', {});"
+    )
+    assert out == {"--host-accent": "#d43f1e"}
 
 
 def test_a_theme_does_not_take_the_restore():
@@ -1422,3 +1506,39 @@ def test_the_snapshot_does_not_take_the_state_or_the_restore():
     )
     assert out["probes"] == [[], None]
     assert out["states"] == []
+
+
+# A slide deck's Export > PDF: the parent posts `print` on the restore's
+# channel, and the page opens the print dialog on itself.
+_PRINT = """
+fakeWindow.print = () => posted.push({ printed: true });
+const print = (more = {}) => fire('message', Object.assign({
+  isTrusted: true, source: fakeWindow.parent,
+  data: { source: 'anton-preview-parent', type: 'print' },
+}, more));
+"""
+
+
+def _prints(scenario: str) -> int:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    script = _VIEW_HARNESS.replace("__SHIM__", _node_shim()).replace(
+        "__SCENARIO__", _PRINT + scenario
+    )
+    done = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30, check=True)
+    return sum(1 for message in json.loads(done.stdout)["posted"] if message.get("printed"))
+
+
+def test_the_parent_can_ask_the_page_to_print():
+    assert _prints("print();") == 1
+
+
+def test_print_is_taken_from_the_parent_only_with_its_tag():
+    assert _prints(
+        "print({ source: {} });\n"
+        "print({ isTrusted: false });\n"
+        "print({ data: { source: 'anton-preview', type: 'print' } });\n"
+        "print({ data: { type: 'print' } });\n"
+        "print({ data: 'print' });"
+    ) == 0

@@ -196,7 +196,7 @@ def refused_for_shutdown(monkeypatch, caplog, due_schedule):
     import cowork.handlers.responses as responses_mod
 
     class ClosedRegistryHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             pass
 
         async def handle(self, request):
@@ -206,9 +206,6 @@ def refused_for_shutdown(monkeypatch, caplog, due_schedule):
             )
 
     monkeypatch.setattr(responses_mod, "ResponsesHandler", ClosedRegistryHandler)
-    # The migration tests' alembic env calls fileConfig, which disables every
-    # logger that existed before it for the rest of the session.
-    monkeypatch.setattr(scheduler.logger, "disabled", False)
     caplog.set_level(logging.INFO, logger=scheduler.logger.name)
     registry.close()
     yield due_schedule
@@ -299,7 +296,7 @@ async def test_a_run_whose_turn_claim_redis_cannot_answer_leaves_its_slot_due_an
     from _fakes import UnreachableRedis
 
     class ClaimingHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             pass
 
         async def handle(self, request):
@@ -311,7 +308,6 @@ async def test_a_run_whose_turn_claim_redis_cannot_answer_leaves_its_slot_due_an
     for module in (turn_claim, turn_index):
         monkeypatch.setattr(module, "get_redis", lambda: UnreachableRedis())
     monkeypatch.setattr(responses_mod, "ResponsesHandler", ClaimingHandler)
-    monkeypatch.setattr(scheduler.logger, "disabled", False)
     caplog.set_level(logging.INFO, logger=scheduler.logger.name)
 
     await scheduler.execute_schedule(due_schedule.id, is_manual=False)
@@ -344,7 +340,7 @@ async def test_a_run_a_shutdown_cancels_before_its_turn_starts_tells_its_owner_n
     starting = asyncio.Event()
 
     class StartingHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             pass
 
         async def handle(self, request):
@@ -386,7 +382,7 @@ async def test_a_run_a_shutdown_cancels_mid_turn_is_saved_failed_and_its_slot_st
     streaming = asyncio.Event()
 
     class MidTurnHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             pass
 
         async def handle(self, request):

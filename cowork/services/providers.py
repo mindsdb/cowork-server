@@ -9,19 +9,27 @@ import os
 import re
 import time
 from collections import OrderedDict
-from collections.abc import Collection
-from typing import TYPE_CHECKING, Any, NamedTuple, Optional, TypedDict
+from collections.abc import Collection, Mapping
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Optional, TypedDict
 from urllib.parse import urlparse
 
 import httpx
 from pydantic import SecretStr
 
+from cowork.app_secret import desktop_minds_api_origin
 from cowork.build_info import supported_kwargs, surface
 from cowork.coding.inference_trace import SURFACE_TAG_PREFIX
 from cowork.common.settings import runtime_credential
 from cowork.common.settings.app_settings import CATALOG_ROLE_NAMES, IMAGE_ROLE, default_minds_api_host
-from cowork.handlers.turn_errors import GatewayDenial, gateway_denial
+from cowork.handlers.turn_errors import WORKSPACE_READ_ONLY_USER_MESSAGE, GatewayDenial, gateway_denial
 from cowork.schemas.mindshub_usage import PLAN_TIERS, is_one_of
+from cowork.services.connectors.egress import (
+    EgressHostNotPublic,
+    EgressHostUnresolved,
+    EgressRefused,
+    PublicAddressTransport,
+)
 from cowork.services.mindshub_client import sweep_cache
 
 if TYPE_CHECKING:
@@ -77,7 +85,8 @@ def minds_chat_base_url(minds_url: str) -> str:
     base = minds_url.rstrip("/")
     if base.endswith("/v1"):
         return base
-    return f"{base}/api/v1" if "mdb.ai" in base else f"{base}/v1"
+    host = (_url_host(base if "://" in base else f"//{base}") or "").rstrip(".")
+    return f"{base}/api/v1" if host == "mdb.ai" or host.endswith(".mdb.ai") else f"{base}/v1"
 
 
 def is_minds_host(url: str | None) -> bool:
@@ -124,11 +133,64 @@ def is_minds_host(url: str | None) -> bool:
     return host in ("mindshub.ai", "mdb.ai") or host.endswith((".mindshub.ai", ".mdb.ai"))
 
 
+def _url_host(url: str) -> str | None:
+    """The URL's hostname, or None when it has none or cannot be parsed.
+
+    `.hostname` raises ValueError on an unbalanced `[` or `]`, the same case
+    `is_minds_host` guards, and a stored provider URL is free text nothing
+    validates.
+    """
+    try:
+        return urlparse(url).hostname
+    except ValueError:
+        return None
+
+
 # Prod publish host. The view host serves the publishing API (/upload, /list,
 # /delete/{id}, /versions, /activate); prod's api host (api.mindshub.ai) does
 # not. So prod, plus anything we can't map to a non-prod MindsHub env, falls
 # back here.
 PUBLISH_FAILSAFE_URL = "https://view.mindshub.ai"
+
+
+def publish_url_for_desktop_origin(*, origin: str) -> str:
+    if origin == "https://api.mindshub.ai":
+        return PUBLISH_FAILSAFE_URL
+    # Dev, staging and per-PR APIs serve the publish routes themselves.
+    # A private deployment owns its publisher on this exact origin too.
+    return origin
+
+
+def desktop_publish_url() -> str | None:
+    """The publisher for the desktop's launched API, or None on other servers."""
+    origin = desktop_minds_api_origin()
+    return publish_url_for_desktop_origin(origin=origin) if origin is not None else None
+
+
+def matches_desktop_origin(*, url: str | None, origin: str) -> bool:
+    """Whether a provider URL names the launched origin without embedded credentials."""
+    launched = httpx.URL(origin)
+    try:
+        provider = httpx.URL(url or "")
+    except httpx.InvalidURL:
+        return False
+    # HTTPX normalizes hosts and default ports. Callers append their own paths.
+    return not provider.userinfo and (provider.scheme, provider.netloc) == (launched.scheme, launched.netloc)
+
+
+def desktop_minds_credentials(*, settings: UserSettings) -> tuple[str, str] | None:
+    """The launch origin and its credential for desktop comments and publishing."""
+    from cowork.common.settings.user_settings import Provider, provider_api_key
+
+    origin = desktop_minds_api_origin()
+    if origin is None:
+        return None
+
+    key = settings.minds_api_key
+    if matches_desktop_origin(url=settings.openai_base_url, origin=origin):
+        key = provider_api_key(settings, Provider.OPENAI_COMPATIBLE) or key
+    return origin, key.get_secret_value() if isinstance(key, SecretStr) else key or ""
+
 
 # The former prod publish host. It serves the same API but is being retired
 # for publishing, while saved settings may still name it.
@@ -187,10 +249,10 @@ async def _current_runtime_minds_credential() -> str:
     the seed captured when the chat session was created. That seed can be an
     expired access token after the desktop refreshes or signs out.
     """
-    credential = runtime_credential.get_minds_credential()
+    credential = runtime_credential.get_inference_credential()
     if credential is None:
         raise _provider_auth_error(
-            "The MindsHub session credential is no longer available."
+            "The MindsHub credential for this organization is not available."
         )
     return credential
 
@@ -347,11 +409,24 @@ class MindsModelListing(NamedTuple):
     # Model id -> the cheapest subscription tier whose included allowance
     # covers it ("free", "plus" or "pro"), from the row's `covered_by_tier`
     # (ENG-4186). Absent for a row that sends null or nothing, which includes
-    # every MindsHub that predates the field. Display-only: the wallet pays for
-    # any model on any tier, so this never decides whether a model is usable;
-    # ``enabled`` and ``disabled_reasons`` do. Required for the same reason as
-    # ``role_defaults``.
+    # every MindsHub that predates the field. Display-only: it never decides
+    # whether a model is usable; ``enabled`` and ``disabled_reasons`` do.
+    # Required for the same reason as ``role_defaults``.
     covered_by_tier: dict[str, str]
+    # The `kind: "router"` ids (MindsHub's `auto`), enabled or not, in the gateway's order.
+    # Also in ``ids``/``enabled`` for every chat role; never a default or fallback.
+    # An immutable default, so the shared-default hazard above does not apply.
+    router_models: tuple[str, ...] = ()
+    # False when the `?kind=router` fetch failed: the listing then says nothing about routers.
+    routers_known: bool = True
+    # Every `kind: "decision"` row (Jev, and Liquid's d1 models once the catalog
+    # publishes them), in the gateway's order -> whether the caller may use it
+    # (True when the row publishes no `enabled`). Never in ``ids``: a decisions
+    # model can't chat. The decision-model picker's whole list, and what the
+    # chosen ``decision_model`` is checked against (``jev_route.decision_model_for``).
+    # Read-only and defaulted to an immutable empty map, so the shared-default
+    # hazard above does not apply.
+    decision_models: Mapping[str, bool] = MappingProxyType({})
 
 
 def _empty_listing() -> MindsModelListing:
@@ -368,11 +443,28 @@ def _empty_listing() -> MindsModelListing:
 
 # The `kind` a `/v1/models` row carries for an image-generation model.
 _IMAGE_KIND = "image"
+# The `kind` of a decisions model (Jev, d1), asked at /v1/decisions, never for chat.
+DECISION_KIND = "decision"
+# The `kind` of a smart router (`auto`), which picks a model per request.
+ROUTER_KIND = "router"
+# The router fetch's own budget, inside the listing's, so a slow one costs only the routers.
+_ROUTER_MODELS_TIMEOUT_S = 4.0
+# How long the listing waits for the router fetch once the chat and image fetches are done.
+_ROUTER_MODELS_GRACE_S = 0.5
+# Label and provider of each router a router fetch last named, so a carried one still shows "Auto".
+_router_display: dict[str, dict[str, str]] = {}
+
+
+def router_display(model_id: str) -> dict[str, str]:
+    """The ``label`` and ``provider`` a router fetch last gave ``model_id``, or {}."""
+    return _router_display.get(model_id, {})
 
 # The listing's ``disabled_reason`` for a model an admin's model rule restricts
 # for the caller. Unlike the billing reasons, it is true for the caller alone
 # (see ``persist_org_model_availability``).
-_MODEL_RESTRICTED_REASON = "model_restricted"
+MODEL_RESTRICTED_REASON = "model_restricted"
+# The reason for a model zero data retention rules out for the whole org.
+ZDR_RESTRICTED_REASON = "zdr_restricted"
 
 
 class _ListingCacheKey(NamedTuple):
@@ -554,7 +646,8 @@ async def fetch_minds_models(
     """Fetch supported models from MindsHub's OpenAI-compatible `/v1/models`.
 
     Returns a :class:`MindsModelListing`. ``ids`` is the model-id list (or None
-    on any failure so the caller falls back to the static list), ``efforts`` maps
+    on any failure, where ``recommended_models`` lists the stored availability
+    maps instead), ``efforts`` maps
     a model id to ``{"efforts": [...], "default": "..."}`` for every model that
     advertises ``reasoning_efforts``, ``enabled`` maps a model id to its
     ``enabled`` flag, ``labels`` maps a model id to MindsHub's human-readable
@@ -585,6 +678,9 @@ async def fetch_minds_models(
     Never raises and never runs longer than ``_MINDS_MODELS_TIMEOUT_S`` — a
     slow/degraded gateway (hang, redirect loop, trickled body) returns an empty
     listing that is negatively cached, so callers on the boot path can't hang.
+    Each fetch that fails logs one ``model_listing_fetch_failed`` line, at
+    WARNING for MindsHub; a read of the cached failure logs nothing. For
+    MindsHub, a readable answer that lists no chat model counts as a failure.
     """
     if not minds_url or not api_key:
         return _empty_listing()
@@ -643,16 +739,80 @@ async def fetch_minds_models(
         # extension fields `reasoning_efforts` (list), `default_reasoning_effort`
         # (str), `enabled` (bool), and `label` / `provider` / `family` (str) —
         # OpenAI clients ignore unknown keys; we surface them for the picker.
-        if r.status_code >= 400:
-            logger.debug("minds /models fetch returned HTTP %s", r.status_code)
+        # A body that is not JSON is an unexpected body, not a request error.
+        # json.JSONDecodeError and UnicodeDecodeError are both ValueErrors.
+        try:
+            data = r.json()
+        except ValueError:
             return None
-        data = r.json()
         rows = data.get("data") if isinstance(data, dict) else data
         return rows if isinstance(rows, list) else None
 
+    def _failed(
+        *,
+        reason: str,
+        status_code: int | None = None,
+        error_type: str | None = None,
+        listing: MindsModelListing | None = None,
+    ) -> MindsModelListing:
+        """Log a fetch that listed no chat model, then cache it as a failure.
+
+        Only a fetch that went out reaches here; a cached failure returns above
+        without one. WARNING for MindsHub, whose failure sends a signed-in
+        user's picker to the stored catalog (``recommended_models``), or to an
+        empty list when nothing is stored. DEBUG for a custom endpoint, where a
+        server that lists no models is expected and the picker takes a typed
+        model id instead. The host alone: ``minds_url`` can carry credentials,
+        and the token is never logged.
+
+        ``listing`` is what a readable answer with no chat model still carries,
+        such as its image models and role defaults, and this caller gets it
+        back. Every other failure answers the empty listing.
+        """
+        logger.log(
+            logging.WARNING if mindshub else logging.DEBUG,
+            "Model listing fetch failed",
+            extra={
+                "event": "model_listing_fetch_failed",
+                "operation": "fetch_minds_models",
+                "reason": reason,
+                "status_code": status_code,
+                "error_type": error_type,
+                "duration_ms": round((time.monotonic() - started) * 1000),
+                "host": _url_host(base),
+            },
+        )
+        return _remember(listing if listing is not None else _empty_listing())
+
+    # Why the router fetch failed, logged only once the listing itself succeeded,
+    # so a failed listing still logs one line.
+    router_failure: dict | None = None
+
+    def _router_failed(*, reason: str, status_code: int | None = None, error_type: str | None = None) -> None:
+        nonlocal router_failure
+        router_failure = {"reason": reason, "status_code": status_code, "error_type": error_type}
+
+    async def _router_rows() -> list | None:
+        # Optional: a failure leaves routers unknown (None) rather than failing the listing.
+        try:
+            r = await asyncio.wait_for(_fetch(f"?kind={ROUTER_KIND}"), _ROUTER_MODELS_TIMEOUT_S)
+        except Exception as exc:
+            _router_failed(reason="request_error", error_type=type(exc).__name__)
+            return None
+        if r.status_code >= 400:
+            _router_failed(reason="http_error", status_code=r.status_code)
+            return None
+        rows = _rows(r)
+        if rows is None:
+            _router_failed(reason="unexpected_body")
+        return rows
+
     # MindsHub lists image models only when asked for with `?kind=image`, so a
     # chat picker that predates `kind` never offers one. One listing: either half failing fails it.
+    started = time.monotonic()
     fetches = [_fetch()] + ([_fetch(f"?kind={_IMAGE_KIND}")] if mindshub else [])
+    router_fetch = asyncio.ensure_future(_router_rows()) if mindshub else None
+    router_rows: list | None = None
     try:
         # Hard TOTAL budget: httpx.Timeout is per-operation, so it alone does
         # not bound a redirect chain or a trickled response. asyncio.wait_for
@@ -663,12 +823,30 @@ async def fetch_minds_models(
         for response in responses:
             if isinstance(response, BaseException):
                 raise response
-        parsed = [_rows(r) for r in responses]
+        # An error status is checked before any body is read, so its log names
+        # the status rather than the unreadable body of a non-JSON error page.
+        rejected = next((r.status_code for r in responses if r.status_code >= 400), None)
+        parsed = [] if rejected is not None else [_rows(r) for r in responses]
+        if router_fetch is not None and rejected is None and all(part is not None for part in parsed):
+            # Wait as long again as the chat fetch took (at least the grace), within
+            # the router fetch's own budget, so a router endpoint slower than chat still lands.
+            elapsed = time.monotonic() - started
+            grace = min(max(_ROUTER_MODELS_GRACE_S, elapsed), max(0.0, _ROUTER_MODELS_TIMEOUT_S - elapsed))
+            await asyncio.wait({router_fetch}, timeout=grace)
+            if router_fetch.done():
+                router_rows = router_fetch.result()
+            else:
+                _router_failed(reason="timeout", error_type="TimeoutError")
     except Exception as exc:
-        logger.debug("minds /models fetch failed: %s", exc)
-        return _remember(_empty_listing())
+        return _failed(reason="request_error", error_type=type(exc).__name__)
+    finally:
+        # Also on CancelledError, so the router fetch never outlives the request.
+        if router_fetch is not None and not router_fetch.done():
+            router_fetch.cancel()
+    if rejected is not None:
+        return _failed(reason="http_error", status_code=rejected)
     if any(part is None for part in parsed):
-        return _remember(_empty_listing())
+        return _failed(reason="unexpected_body")
     rows = parsed[0]
     if mindshub:
         # Only the image rows: a gateway that ignores `kind` answers with its whole listing.
@@ -676,6 +854,11 @@ async def fetch_minds_models(
         rows = rows + [
             row for row in parsed[1]
             if isinstance(row, dict) and row.get("kind") == _IMAGE_KIND and str(row.get("id")).strip() not in listed
+        ]
+        listed |= {str(row.get("id")).strip() for row in rows if isinstance(row, dict)}
+        rows = rows + [
+            row for row in router_rows or ()
+            if isinstance(row, dict) and row.get("kind") == ROUTER_KIND and str(row.get("id")).strip() not in listed
         ]
     ids: list[str] = []
     efforts: dict[str, dict] = {}
@@ -686,7 +869,9 @@ async def fetch_minds_models(
     role_defaults: dict[str, str] = {}
     disabled_reasons: dict[str, str] = {}
     image_models: dict[str, bool] = {}
+    decision_models: dict[str, bool] = {}
     covered_by_tier: dict[str, str] = {}
+    router_models: list[str] = []
 
     def _text(row: dict, key: str) -> Optional[str]:
         """A non-empty string field, or None. Anything else is treated as absent.
@@ -716,9 +901,22 @@ async def fetch_minds_models(
         # `image_models`: the image picker lists them and the image role resolves
         # against them.
         kind = row.get("kind")
-        is_image = kind == _IMAGE_KIND
-        if (kind and kind not in ("chat", _IMAGE_KIND)) or _is_embedding_row(row, model_id):
+        if kind == DECISION_KIND:
+            # Decisions models are recorded apart (`decision_models`), with their
+            # label for the picker, and never reach a chat role.
+            decision_models[model_id] = bool(row.get("enabled")) if "enabled" in row else True
+            if label := _text(row, "label"):
+                labels[model_id] = label
             continue
+        is_image = kind == _IMAGE_KIND
+        # A locked router is parsed like any locked row; the picker hides it (recommended_models).
+        is_router = kind == ROUTER_KIND
+        if is_router and model_id in ids:
+            continue
+        if (kind and kind not in ("chat", _IMAGE_KIND, ROUTER_KIND)) or _is_embedding_row(row, model_id):
+            continue
+        if is_router:
+            router_models.append(model_id)
         # A model the org's wallet can't currently pay for (or whose free
         # allowance is spent, or that an admin restricted) is listed with
         # enabled=false so the picker can show it as locked. Missing → available.
@@ -743,7 +941,8 @@ async def fetch_minds_models(
         if is_one_of(tier := row.get("covered_by_tier"), PLAN_TIERS):
             covered_by_tier[model_id] = tier
         levels = row.get("reasoning_efforts")
-        if isinstance(levels, list) and levels:
+        # A router picks the model per request, so it takes no effort level.
+        if isinstance(levels, list) and levels and not is_router:
             entry: dict = {"efforts": [str(x) for x in levels]}
             default = row.get("default_reasoning_effort")
             if default:
@@ -783,15 +982,40 @@ async def fetch_minds_models(
         # claim no other: the policy gate enforces both, and a claim that slipped
         # past it would hand a chat role a model that cannot chat, or the
         # reverse.
-        for role in row.get("default_for") or ():
+        # A router is never a role's default: defaults must name a specific model.
+        for role in () if is_router else (row.get("default_for") or ()):
             if isinstance(role, str) and role in CATALOG_ROLE_NAMES and (role == IMAGE_ROLE) == is_image:
                 role_defaults.setdefault(role, model_id)
-    return _remember(
-        MindsModelListing(
-            (ids or None), efforts, enabled, labels, providers, families, role_defaults,
-            disabled_reasons, image_models, covered_by_tier,
-        )
+    # A router alone is no chat model: it routes to chat models the listing must name.
+    has_chat = bool(set(ids) - set(router_models))
+    listing = MindsModelListing(
+        (ids if has_chat else None), efforts, enabled, labels, providers, families, role_defaults,
+        disabled_reasons, image_models, covered_by_tier, tuple(router_models),
+        routers_known=router_fetch is None or router_rows is not None,
+        decision_models=decision_models,
     )
+    if mindshub and not has_chat:
+        # A readable MindsHub answer with no chat model (`{"data": []}`, or only
+        # embedding rows) is cached as a failure like the ones above, and the
+        # picker falls back the same way, so it is logged as one.
+        return _failed(reason="no_chat_models", listing=listing)
+    if router_rows is not None:
+        for mid in router_models:
+            shown = {"label": labels.get(mid), "provider": providers.get(mid)}
+            _router_display[mid] = {k: v for k, v in shown.items() if v}
+    if router_failure is not None:
+        # Routers become unknown, not absent: the stored ones are carried forward.
+        logger.warning(
+            "Router model listing fetch failed",
+            extra={
+                "event": "router_listing_fetch_failed",
+                "operation": "fetch_minds_models",
+                **router_failure,
+                "duration_ms": round((time.monotonic() - started) * 1000),
+                "host": _url_host(base),
+            },
+        )
+    return _remember(listing)
 
 
 def _org_catalog_url() -> str:
@@ -806,6 +1030,31 @@ def _org_catalog_url() -> str:
 def cached_org_model_catalog(*, org_id: str, user_id: str) -> MindsModelListing | None:
     """The org catalog ``fetch_org_model_catalog`` last cached for this member, or None."""
     return cached_minds_models(_org_catalog_url(), tenant_key=org_id, user_id=user_id)
+
+
+def router_model_ids(settings: UserSettings, *, org_id: str | None = None, user_id: str | None = None) -> frozenset[str]:
+    """The router ids (``auto``): the stored list plus the cached listing's ``kind: "router"`` rows.
+
+    The cached listing is the org member's with ``org_id`` and ``user_id``, else the
+    desktop's, fetched with the key turns bill with. Never raises.
+    """
+    try:
+        routers = settings._minds_router_ids()
+    except Exception:
+        logger.debug("router ids: stored list unreadable", exc_info=True)
+        routers = frozenset()
+    try:
+        if org_id and user_id:
+            listing = cached_org_model_catalog(org_id=org_id, user_id=user_id)
+        else:
+            from cowork.common.settings.user_settings import Provider, inference_api_key_str
+
+            key = inference_api_key_str(settings, Provider.MINDS_CLOUD)
+            listing = cached_minds_models(settings.minds_url, api_key=key) if key else None
+    except Exception:
+        logger.debug("router ids: cached listing unreadable", exc_info=True)
+        listing = None
+    return routers | frozenset(listing.router_models) if listing is not None else routers
 
 
 async def fetch_org_model_catalog(
@@ -967,20 +1216,24 @@ async def model_value_rejection(
 
         if provider_attr is not None and getattr(settings, provider_attr, None) != Provider.MINDS_CLOUD:
             return None
-        stored_key = settings.minds_api_key
-        api_key = stored_key.get_secret_value() if stored_key is not None else ""
+        from cowork.common.settings.user_settings import inference_api_key_str, mindshub_url_configured
+
+        # The key turns bill with, so validation answers for the billed organization.
+        api_key = inference_api_key_str(settings, Provider.MINDS_CLOUD)
     except Exception:
         # Settings shapes vary across versions/scopes; a resolution failure is
         # not grounds to block a write.
         logger.debug("model validation: could not resolve provider for %s", key, exc_info=True)
         return None
 
+    bare = value[len(_LEGACY_MODEL_PREFIX):] if value.startswith(_LEGACY_MODEL_PREFIX) else value
+
     try:
         if org_id and user_id and bearer_token:
             listing = await fetch_org_model_catalog(
                 org_id=org_id, user_id=user_id, bearer_token=bearer_token
             )
-        elif api_key and settings.minds_url:
+        elif api_key and settings.minds_url and mindshub_url_configured(settings):
             listing = await fetch_minds_models(settings.minds_url, api_key, mindshub=True)
         else:
             return None
@@ -994,6 +1247,15 @@ async def model_value_rejection(
     # no chat models; in both cases we hold no evidence, so we allow. An image
     # model is refused by any good catalog that lacks it, even one listing none.
     served = list(listing.image_models) if image else listing.ids
+    if (
+        not image
+        and not listing.routers_known
+        and bare in settings._minds_router_ids()
+        and settings._minds_enabled_map().get(bare)
+    ):
+        # The router fetch failed, so the live ids lack a router the picker still
+        # offers from the stored list; a pick of it is allowed for any role.
+        return None
     if image and not served and (listing.ids or listing.enabled):
         return (
             f"'{value}' is not an image model this provider offers. "
@@ -1027,6 +1289,7 @@ def persist_enabled_model_map(
     *,
     member_restricted: Collection[str] = (),
     key: str = "minds_model_enabled",
+    carried: Collection[str] = (),
 ) -> bool:
     """Guarded write of an availability map, `minds_model_enabled` unless ``key``
     names the image models' `minds_image_model_enabled` (persist_image_model_map).
@@ -1075,6 +1338,8 @@ def persist_enabled_model_map(
       caller's own model rules restrict (``persist_org_model_availability``),
       and the org-mode map is read by every member, so each keeps the flag the
       map already held for it, or ``True`` when it held none.
+    - Keep the stored entry of each ``carried`` id the listing left out: the
+      routers, when the router fetch failed (``carried_router_ids``).
 
     Returns True iff the stored map was updated.
     """
@@ -1109,6 +1374,9 @@ def persist_enabled_model_map(
         # No flags AND no catalogue — no evidence at all (a fetch failure), so
         # hold the known-good map rather than clobber it with an empty one.
         return False
+    for mid in carried:
+        if mid not in live_enabled and mid in prior:
+            live_enabled[mid] = prior[mid]
 
     desired = json.dumps(live_enabled)
     if desired == json.dumps(prior):
@@ -1135,31 +1403,99 @@ def persist_org_model_availability(
     is written the same way, and the one restriction list covers both.
 
     ``scope`` must name the caller: ``minds_model_restricted`` is a personal
-    setting. ``prior`` is the caller's loaded settings. The restriction list
-    follows the map's evidence rule: a listing that publishes no ``enabled``
-    flags says nothing about locks, so it leaves the stored list alone. One that
-    does is the whole answer, and an empty restriction set clears the list.
-    Stored sorted and written only on a change, like ``persist_role_defaults_map``.
+    setting. ``prior`` is the caller's loaded settings. The restriction list is
+    written by ``persist_member_restrictions``, here because the map writes
+    above leave the caller's restricted ids out and rely on that list to lock
+    them for the caller.
 
     Returns True iff any row was updated.
     """
-    from cowork.services.settings import SettingService
-
-    restricted = sorted(
-        mid for mid, reason in listing.disabled_reasons.items() if reason == _MODEL_RESTRICTED_REASON
-    )
+    restricted = _restricted_ids(listing)
     changed = persist_enabled_model_map(
         session, scope, prior.minds_model_enabled, listing.enabled, listing.ids,
-        member_restricted=restricted,
+        member_restricted=restricted, carried=carried_router_ids(prior, listing),
     )
     changed = persist_image_model_map(
         session, scope, prior.minds_image_model_enabled, listing, member_restricted=restricted,
     ) or changed
+    changed = persist_decision_model_map(session, scope, prior.minds_decision_model_enabled, listing) or changed
+    # No member in scope (a channel turn's refresh): only the org rows are written.
+    if not scope.user_id:
+        return changed
+    return persist_member_restrictions(session, scope, prior=prior, listing=listing) or changed
+
+
+def carried_router_ids(prior: UserSettings, listing: MindsModelListing) -> frozenset[str]:
+    """The stored router ids to keep when the listing's router fetch failed, else none.
+
+    Carrying assumes the router endpoint is as reliable as the chat one: both are
+    the same inference ``/models`` route, so a router fetch fails only briefly.
+    """
+    return frozenset() if listing.routers_known else prior._minds_router_ids()
+
+
+def _restricted_ids(listing: MindsModelListing) -> list[str]:
+    """The ids the listing marks ``model_restricted`` for its caller, sorted."""
+    return sorted(mid for mid, reason in listing.disabled_reasons.items() if reason == MODEL_RESTRICTED_REASON)
+
+
+def persist_member_restrictions(session, scope, *, prior: UserSettings, listing: MindsModelListing) -> bool:
+    """Store the ids the listing marks ``model_restricted`` in ``minds_model_restricted``.
+
+    Org mode reads it to lock those ids for this member alone (see
+    ``persist_org_model_availability``). The desktop keeps them as ``False``
+    in its own map as well. In both modes a failed listing
+    (``recommended_models``) reads this list to keep their ``model_restricted``
+    reason, since credits cannot lift an admin's rule.
+
+    The list follows the map's evidence rule: a listing that publishes no
+    ``enabled`` flags says nothing about locks, so it leaves the stored list
+    alone. One that does is the whole answer, and an empty restriction set
+    clears the list. Stored sorted and written only on a change, like
+    ``persist_role_defaults_map``.
+
+    Returns True iff the list was updated.
+    """
+    from cowork.services.settings import SettingService
+
     if not listing.enabled:
-        return changed
+        return False
+    # A failed router fetch keeps the stored routers' restrictions.
+    kept = prior._minds_restricted_ids() & carried_router_ids(prior, listing)
+    restricted = sorted(set(_restricted_ids(listing)) | kept)
     if restricted == sorted(prior._minds_restricted_ids()):
-        return changed
+        return False
     SettingService(session, scope).upsert_setting("minds_model_restricted", json.dumps(restricted))
+    return True
+
+
+def zdr_blocked_ids(listing: MindsModelListing) -> frozenset[str]:
+    """The listing's ids MindsHub refuses under zero data retention."""
+    return frozenset(mid for mid, reason in listing.disabled_reasons.items() if reason == ZDR_RESTRICTED_REASON)
+
+
+def persist_zdr_blocked(
+    session, scope, prior_json: str | None, listing: MindsModelListing, *, carried: Collection[str] = (),
+) -> bool:
+    """Cache the ids MindsHub refuses under zero data retention (``minds_model_zdr_blocked``).
+
+    Same evidence rule as the restriction list: a listing with no ``enabled`` flags
+    says nothing, so the stored list stays. Written sorted, only on a change.
+    A ``carried`` id (a router the listing could not fetch) keeps its stored entry.
+    """
+    from cowork.common.settings.user_settings import _id_set
+    from cowork.services.settings import SettingService
+
+    if not (listing.enabled or listing.image_models):
+        return False
+    try:
+        prior = json.loads(prior_json or "[]")
+    except (ValueError, TypeError):
+        prior = None
+    blocked = sorted(set(zdr_blocked_ids(listing)) | (_id_set(prior_json) & set(carried)))
+    if prior == blocked:
+        return False
+    SettingService(session, scope).upsert_setting("minds_model_zdr_blocked", json.dumps(blocked))
     return True
 
 
@@ -1191,6 +1527,50 @@ def persist_image_model_map(
         session, scope, prior_json, listing.image_models, list(listing.image_models),
         member_restricted=member_restricted, key="minds_image_model_enabled",
     )
+
+
+def persist_decision_model_map(session, scope, prior_json: str | None, listing: MindsModelListing) -> bool:
+    """``persist_image_model_map`` for the decisions models' own map
+    (``minds_decision_model_enabled``), which ``jev_route.decision_model_for``
+    checks the chosen ``decision_model`` against without a network call.
+
+    A failed fetch leaves the stored map alone. A good one that lists no
+    decisions model empties it, so the choice is then trusted as stored.
+    """
+    if not listing.decision_models:
+        if not (listing.ids or listing.enabled) or _parsed_map(prior_json) == {}:
+            return False
+        from cowork.services.settings import SettingService
+
+        SettingService(session, scope).upsert_setting("minds_decision_model_enabled", "{}")
+        return True
+    return persist_enabled_model_map(
+        session, scope, prior_json, dict(listing.decision_models), list(listing.decision_models),
+        key="minds_decision_model_enabled",
+    )
+
+
+def persist_router_models(session, scope, prior_json: str | None, listing: MindsModelListing) -> bool:
+    """Cache the listing's router ids (``minds_router_models``), so fallbacks skip them offline.
+
+    A listing whose router fetch answered replaces the list; one whose router fetch
+    failed adds to it, keeping the stored routers. Either way an id the chat listing
+    names as a chat model leaves it. Written only from a listing that named chat
+    models, sorted, and only on a change.
+    """
+    from cowork.common.settings.user_settings import _id_set
+    from cowork.services.settings import SettingService
+
+    if not listing.ids:
+        return False
+    stored = _id_set(prior_json)
+    live = set(listing.router_models)
+    chat = set(listing.ids) - live
+    routers = sorted((live if listing.routers_known else stored | live) - chat)
+    if routers == sorted(stored):
+        return False
+    SettingService(session, scope).upsert_setting("minds_router_models", json.dumps(routers))
+    return True
 
 
 def persist_role_defaults_map(session, scope, prior_json: str | None, live_role_defaults: dict) -> bool:
@@ -1260,23 +1640,38 @@ async def warm_enabled_model_map(session, scope=None) -> bool:
     so a degraded gateway can't stall the caller, and ``persist_enabled_model_map``
     never writes an empty map — so an unreachable MindsHub leaves the stored map
     untouched and is never worse than today. The image models' map is warmed
-    alongside, under the same rules, for a stored image pin. Returns True iff
-    either map was updated.
+    alongside, under the same rules, for a stored image pin, and so is the
+    restriction list (``persist_member_restrictions``), which
+    ``UserSettings._minds_enabled_map`` lays over both maps: a rule lifted since
+    the last listing must not stay locked by the old list. Returns True iff any
+    of them was updated.
     """
     from cowork.db.scoped import LOCAL_SCOPE
     from cowork.services.settings import SettingService
 
     scope = scope if scope is not None else LOCAL_SCOPE
     s = SettingService(session, scope).load()
-    if s.minds_api_key is None or not s.minds_url:
+    from cowork.common.settings.user_settings import Provider, inference_api_key_str, mindshub_url_configured
+
+    # The key turns bill with, so the stored map is the billed organization's.
+    minds_key = inference_api_key_str(s, Provider.MINDS_CLOUD)
+    if not minds_key or not s.minds_url or not mindshub_url_configured(s):
         return False
-    listing = await fetch_minds_models(
-        s.minds_url, s.minds_api_key.get_secret_value(), mindshub=True
-    )
+    listing = await fetch_minds_models(s.minds_url, minds_key, mindshub=True)
+    if not listing.routers_known:
+        # Carry the routers' current entries, not ones read before the fetch.
+        s = SettingService(session, scope).load()
     changed = persist_enabled_model_map(
-        session, scope, s.minds_model_enabled, listing.enabled, listing.ids
+        session, scope, s.minds_model_enabled, listing.enabled, listing.ids,
+        carried=carried_router_ids(s, listing),
     )
-    return persist_image_model_map(session, scope, s.minds_image_model_enabled, listing) or changed
+    changed = persist_image_model_map(session, scope, s.minds_image_model_enabled, listing) or changed
+    changed = persist_decision_model_map(session, scope, s.minds_decision_model_enabled, listing) or changed
+    changed = persist_zdr_blocked(
+        session, scope, s.minds_model_zdr_blocked, listing, carried=carried_router_ids(s, listing)
+    ) or changed
+    changed = persist_router_models(session, scope, s.minds_router_models, listing) or changed
+    return persist_member_restrictions(session, scope, prior=s, listing=listing) or changed
 
 
 # ── Config readiness ─────────────────────────────────────────────────
@@ -1293,6 +1688,128 @@ def check_config_status(settings: UserSettings) -> dict[str, Any]:
 
 
 # ── Provider pinging ─────────────────────────────────────────────────
+
+#: A probe that reached no host.
+CANNOT_CONNECT = "Cannot connect"
+#: A probe the hosted server refused to send. One answer for a URL that is not
+#: https, a name that resolves to a private address and a name that does not
+#: resolve: separate answers would tell a caller which names exist inside the
+#: cluster.
+PROBE_ADDRESS_REFUSED = "Can't check this address: use a public https address"
+_ADDRESS_REFUSALS = (EgressRefused, EgressHostNotPublic, EgressHostUnresolved)
+
+
+class ProbeFailed(Exception):
+    """A vetted probe that got no response, carrying the fixed text it answers."""
+
+    def __init__(self, answer: str) -> None:
+        super().__init__(answer)
+        self.answer = answer
+
+
+def _url_origin(url: str) -> str:
+    """``scheme://host[:port]`` as httpx, which sends the probe, reads ``url``; "" when it names no host."""
+    try:
+        parsed = httpx.URL(url)
+    except (httpx.InvalidURL, TypeError):
+        return ""
+    # A trailing dot names the same host as no dot.
+    host = parsed.host.rstrip(".")
+    if not host:
+        return ""
+    port = f":{parsed.port}" if parsed.port is not None else ""
+    return f"{parsed.scheme}://{host}{port}"
+
+
+def _own_minds_origins() -> frozenset[str]:
+    """The origins of this deployment's own MindsHub, all from its operator's configuration.
+
+    The turn's endpoint (``_org_catalog_url``: ``COWORK_TURN_MINDS_BASE_URL``,
+    else the turn host, which a per-PR environment derives from its
+    namespace) and the environment's MindsHub host, where a minds-cloud probe
+    with no URL goes. Never a URL an organization stored: an organization
+    owner can store any URL.
+    """
+    from cowork.common.settings.app_settings import default_turn_minds_api_host
+
+    urls = (_org_catalog_url(), default_turn_minds_api_host(), default_minds_api_host())
+    return frozenset(origin for origin in map(_url_origin, urls) if origin)
+
+
+def _org_tenancy() -> bool:
+    """Whether this server is the hosted one, serving organizations."""
+    from cowork.common.settings.app_settings import get_app_settings
+
+    return get_app_settings().tenancy_mode == "org"
+
+
+def _vets_probe_target(url: str) -> bool:
+    """Whether a probe to ``url`` goes only to a public address over https, with a fixed answer.
+
+    True on the hosted server (org tenancy) for every host but this
+    deployment's own MindsHub. Most probe URLs come from the member, and the
+    pod reaches addresses the member can't, the cluster's services and the
+    cloud's metadata address among them. One rule for every URL, a fixed
+    provider host's included, leaves no probe that skips it. On the desktop
+    and a self-hosted stack (local tenancy), the server runs on the person's
+    machine or inside the operator's own network, where a private model host
+    is a normal setup.
+    """
+    if not _org_tenancy():
+        return False
+    return _url_origin(url) not in _own_minds_origins()
+
+
+async def _probe_send(
+    *,
+    method: Literal["GET", "POST"],
+    url: str,
+    headers: dict[str, str],
+    timeout: httpx.Timeout,
+    vetted: bool,
+    json: dict[str, Any] | None = None,
+    follow_redirects: bool = True,
+) -> httpx.Response:
+    """Send one probe request and return its response, body read.
+
+    An unvetted probe is sent as it always was, except that on the hosted
+    server it follows no redirect. A vetted one
+    (``_vets_probe_target``) goes through ``PublicAddressTransport``, which
+    vets every redirect hop too. A vetted request that gets no response
+    raises ``ProbeFailed`` with a fixed answer instead of the error's own
+    text.
+    """
+    if not vetted:
+        if _org_tenancy():
+            # This deployment's own MindsHub never redirects a probe, and a hop
+            # it named would reach an address nothing vetted.
+            follow_redirects = False
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=follow_redirects) as client:
+            if method == "GET":
+                return await client.get(url, headers=headers)
+            return await client.post(url, headers=headers, json=json)
+    try:
+        async with httpx.AsyncClient(
+            timeout=timeout, follow_redirects=follow_redirects, transport=PublicAddressTransport()
+        ) as client:
+            if method == "GET":
+                return await client.get(url, headers=headers)
+            return await client.post(url, headers=headers, json=json)
+    except _ADDRESS_REFUSALS as exc:
+        # The host only: a URL can carry a key in its query. The refused hop
+        # may be a redirect from this host, which error_type tells apart.
+        logger.warning(
+            "Refused a provider probe",
+            extra={
+                "event": "provider_probe_refused",
+                "operation": "_probe_send",
+                "host": _url_host(url),
+                "error_type": type(exc).__name__,
+            },
+        )
+        raise ProbeFailed(PROBE_ADDRESS_REFUSED) from exc
+    except Exception as exc:
+        raise ProbeFailed(CANNOT_CONNECT) from exc
 
 
 def _provider_error_message(resp: httpx.Response) -> Optional[str]:
@@ -1321,6 +1838,37 @@ def _provider_error_message(resp: httpx.Response) -> Optional[str]:
     return msg.strip() if isinstance(msg, str) and msg.strip() else None
 
 
+_ZDR_RESTRICTED = "zdr_restricted"
+
+
+# MindsHub's deny detail for a key whose owner may only view the key's workspace.
+WORKSPACE_READ_ONLY_DETAIL = "workspace_read_only"
+_WORKSPACE_READ_ONLY_FALLBACK = WORKSPACE_READ_ONLY_USER_MESSAGE
+
+
+def _deny_detail(resp: httpx.Response) -> Optional[str]:
+    """MindsHub's deny detail on a 403, from the header or the body's ``error.deny_detail``."""
+    if resp.status_code != 403:
+        return None
+    header = resp.headers.get("X-MindsHub-Deny-Detail")
+    if header:
+        return header
+    try:
+        data = resp.json()
+    except Exception:
+        return None
+    err = data.get("error") if isinstance(data, dict) else None
+    detail = err.get("deny_detail") if isinstance(err, dict) else None
+    return detail if isinstance(detail, str) else None
+
+
+def _zdr_restricted(resp: httpx.Response) -> bool:
+    """Whether MindsHub refused the model only because the org's ZDR rules out its provider.
+
+    The key itself was accepted. Read from the deny-detail header or the body's ``deny_detail``."""
+    return _deny_detail(resp) == _ZDR_RESTRICTED
+
+
 # Auth-SHAPED provider messages: only the genuinely "your key is bad" phrasings.
 # A bare "api key" substring also appears in permission ("The API key does not
 # have permission to use this model") and quota ("Quota exceeded for this API
@@ -1342,6 +1890,17 @@ def _is_auth_error(status_code: int, msg: Optional[str]) -> bool:
     if status_code in (401, 403):
         return True
     return bool(msg and _AUTH_SHAPED_RE.search(msg))
+
+
+def _vetted_failure_detail(response: httpx.Response) -> str:
+    """A vetted probe's fail detail: the status, and whether the key was refused.
+
+    The upstream's message still decides whether the key was refused, as
+    ``_is_auth_error`` reads it, but its own text is never shown.
+    """
+    if _is_auth_error(response.status_code, _provider_error_message(response)):
+        return f"HTTP {response.status_code}: Invalid API key"
+    return f"HTTP {response.status_code}"
 
 
 class ProviderPing(NamedTuple):
@@ -1407,20 +1966,26 @@ def _probe_denial(*, response: httpx.Response) -> GatewayDenial | None:
         return None
 
 
-async def ping_provider(p: dict[str, Any]) -> ProviderPing:
-    """Ping a single provider and return its :class:`ProviderPing`."""
+async def ping_provider(p: dict[str, Any], *, minds_fallback_url: str | None = None) -> ProviderPing:
+    """Ping a single provider and return its :class:`ProviderPing`.
+
+    A minds-cloud card with no ``mindsUrl`` goes to ``minds_fallback_url``, the
+    default MindsHub host when it is None, and fails when it is ""."""
     ptype = p.get("type")
     key = (p.get("apiKey") or "").strip()
     timeout = httpx.Timeout(12.0)
 
     async def _check(url: str, headers: dict[str, str]) -> ProviderPing:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-            r = await client.get(url, headers=headers)
+        vetted = _vets_probe_target(url)
+        r = await _probe_send(method="GET", url=url, headers=headers, timeout=timeout, vetted=vetted)
         if r.status_code < 400:
             return ProviderPing(status="ok", detail=f"HTTP {r.status_code}")
         # Include the provider's own message in the fail detail so the Settings
         # dot tooltip distinguishes a bad key from a real outage — Gemini returns
-        # 400 "Please pass a valid API key", not 401 (ENG-1145).
+        # 400 "Please pass a valid API key", not 401 (ENG-1145). A vetted probe
+        # (_vets_probe_target) names a refused key without the message.
+        if vetted:
+            return ProviderPing(status="fail", detail=_vetted_failure_detail(r))
         msg = _provider_error_message(r)
         return ProviderPing(
             status="fail",
@@ -1443,15 +2008,22 @@ async def ping_provider(p: dict[str, Any]) -> ProviderPing:
         from cowork.db.units import run_on_unit_threads
 
         payload = {"model": model, "max_tokens": 20, "messages": [{"role": "user", "content": "ping"}]}
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-            r = await client.post(url, headers=headers, json=payload)
+        vetted = _vets_probe_target(url)
+        r = await _probe_send(method="POST", url=url, headers=headers, timeout=timeout, vetted=vetted, json=payload)
         if r.status_code < 400:
             return ProviderPing(status="ok", detail=f"HTTP {r.status_code}")
+        # Under ZDR the free probe model is refused, but the key was accepted.
+        if _zdr_restricted(r):
+            return ProviderPing(status="ok", detail="HTTP 403: key accepted; the probe model is not available under ZDR")
         # Same as _check: surface the gateway's own message so minds-cloud's
         # Settings dot carries the actionable reason (wallet/allowance/model)
         # instead of a bare "HTTP 502"/"HTTP 429". _chat_probe exercises real
         # chat completions, so its failures carry exactly that (ENG-1145 review,
-        # ENG-576). Body read after close is safe — non-streaming POST.
+        # ENG-576). Body read after close is safe — non-streaming POST. A
+        # vetted probe's host is not this deployment's MindsHub, so it names no
+        # gateway reason and shows no message.
+        if vetted:
+            return ProviderPing(status="fail", detail=_vetted_failure_detail(r))
         msg = _provider_error_message(r)
         # The message is prose. The denial is the gateway's reason word, so the
         # Settings notice can tell a velocity limit or the free-Air fuse from
@@ -1488,7 +2060,10 @@ async def ping_provider(p: dict[str, Any]) -> ProviderPing:
         if ptype == "minds-cloud":
             if not key:
                 return ProviderPing(status="fail", detail="missing API key")
-            base = (p.get("mindsUrl") or default_minds_api_host()).rstrip("/")
+            fallback = default_minds_api_host() if minds_fallback_url is None else minds_fallback_url
+            if not p.get("mindsUrl") and not fallback:
+                return ProviderPing(status="fail", detail="missing MindsHub URL: set MINDS_URL")
+            base = (p.get("mindsUrl") or fallback).rstrip("/")
             chat_url = minds_chat_base_url(base)
             # Probe with a UNIVERSALLY-CALLABLE model, never the configured/
             # default one. This is a connectivity + auth check for the provider,
@@ -1511,6 +2086,8 @@ async def ping_provider(p: dict[str, Any]) -> ProviderPing:
                 },
                 MINDS_PROBE_MODEL,
             )
+    except ProbeFailed as e:
+        return ProviderPing(status="fail", detail=e.answer)
     except httpx.HTTPError as e:
         return ProviderPing(status="fail", detail=f"{type(e).__name__}: {e}")
     except Exception as e:
@@ -1519,9 +2096,14 @@ async def ping_provider(p: dict[str, Any]) -> ProviderPing:
     return ProviderPing(status="fail", detail="unknown provider type")
 
 
-async def ping_providers(providers: list[dict[str, Any]]) -> ProviderPingResults:
+async def ping_providers(
+    providers: list[dict[str, Any]], *, minds_fallback_url: str | None = None
+) -> ProviderPingResults:
     """Ping multiple providers in parallel. Returns their results keyed by type."""
-    results = await asyncio.gather(*[ping_provider(p) for p in providers], return_exceptions=True)
+    results = await asyncio.gather(
+        *[ping_provider(p, minds_fallback_url=minds_fallback_url) for p in providers],
+        return_exceptions=True,
+    )
     statuses: dict[str, str] = {}
     details: dict[str, str] = {}
     denials: dict[str, GatewayDenial] = {}
@@ -1548,19 +2130,28 @@ async def ping_providers(providers: list[dict[str, Any]]) -> ProviderPingResults
 
 
 async def validate_anthropic(api_key: str, model: str = "claude-sonnet-4-6") -> dict[str, Any]:
+    url = "https://api.anthropic.com/v1/messages"
     try:
-        timeout = httpx.Timeout(15.0)
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            r = await client.post(
-                "https://api.anthropic.com/v1/messages",
-                headers={"x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
-                json={"model": model, "max_tokens": 20, "messages": [{"role": "user", "content": "ping"}]},
-            )
-            if r.status_code in (200, 201):
-                return {"ok": True}
-            return {"ok": False, "error": _provider_error_message(r) or f"HTTP {r.status_code}"}
+        vetted = _vets_probe_target(url)
+        r = await _probe_send(
+            method="POST",
+            url=url,
+            headers={"x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
+            json={"model": model, "max_tokens": 20, "messages": [{"role": "user", "content": "ping"}]},
+            timeout=httpx.Timeout(15.0),
+            vetted=vetted,
+            follow_redirects=False,
+        )
+        if r.status_code in (200, 201):
+            return {"ok": True}
+        if vetted:
+            refused_key = _is_auth_error(r.status_code, _provider_error_message(r))
+            return {"ok": False, "error": "Invalid API key" if refused_key else f"HTTP {r.status_code}"}
+        return {"ok": False, "error": _provider_error_message(r) or f"HTTP {r.status_code}"}
+    except ProbeFailed as exc:
+        return {"ok": False, "error": exc.answer}
     except Exception:
-        return {"ok": False, "error": "Cannot connect"}
+        return {"ok": False, "error": CANNOT_CONNECT}
 
 
 async def validate_minds(api_key: str, base_url: str = "") -> dict[str, Any]:
@@ -1570,32 +2161,48 @@ async def validate_minds(api_key: str, base_url: str = "") -> dict[str, Any]:
     # keys, which blocked onboarding with a working key. A 1-token chat
     # completion is the same surface a real task exercises.
     try:
-        chat_base = minds_chat_base_url(base_url.rstrip("/"))
-        timeout = httpx.Timeout(15.0)
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-            r = await client.post(
-                f"{chat_base}/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                    **_minds_probe_headers(),
-                },
-                json={"model": MINDS_PROBE_MODEL, "max_tokens": 20,
-                      "messages": [{"role": "user", "content": "ping"}]},
-            )
+        chat_url = f"{minds_chat_base_url(base_url.rstrip('/'))}/chat/completions"
+        vetted = _vets_probe_target(chat_url)
+        r = await _probe_send(
+            method="POST",
+            url=chat_url,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                **_minds_probe_headers(),
+            },
+            json={"model": MINDS_PROBE_MODEL, "max_tokens": 20,
+                  "messages": [{"role": "user", "content": "ping"}]},
+            timeout=httpx.Timeout(15.0),
+            vetted=vetted,
+        )
+        # Under ZDR the free probe model is refused, but the key was accepted.
+        if _zdr_restricted(r):
+            return {"ok": True}
+        # A real key whose owner may only view its workspace: say so rather than "invalid".
+        if _deny_detail(r) == WORKSPACE_READ_ONLY_DETAIL:
+            shown = None if vetted else _provider_error_message(r)
+            return {"ok": False, "error": shown or _WORKSPACE_READ_ONLY_FALLBACK}
         if r.status_code in (401, 403):
             return {"ok": False, "error": "Invalid API key"}
         if 200 <= r.status_code < 300:
             return {"ok": True}
-        return {"ok": False, "error": _provider_error_message(r) or f"HTTP {r.status_code}"}
+        shown = None if vetted else _provider_error_message(r)
+        return {"ok": False, "error": shown or f"HTTP {r.status_code}"}
+    except ProbeFailed as exc:
+        return {"ok": False, "error": exc.answer}
     except Exception:
-        return {"ok": False, "error": "Cannot connect"}
+        return {"ok": False, "error": CANNOT_CONNECT}
 
 
 async def validate_openai_compatible(api_key: str, base_url: str = "https://api.openai.com/v1",
                                      model: str | None = None,
-                                     max_tokens: int | None = None) -> dict[str, Any]:
+                                     max_tokens: int | None = None,
+                                     probe: bool = False) -> dict[str, Any]:
     """Probe an openai-compatible chat endpoint.
+
+    `probe`: `model` is MindsHub's free probe model rather than one the person
+    picked, so a ZDR refusal of it still passes the key.
 
     `max_tokens` is opt-in, and deliberately not sent by default. It belongs on a
     probe we know the shape of: MindsHub bills per model, so an uncapped probe
@@ -1627,31 +2234,51 @@ async def validate_openai_compatible(api_key: str, base_url: str = "https://api.
         # the probe from the Traces list.
         if is_minds_host(normalized):
             headers.update(_minds_probe_headers())
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-            r = await client.post(chat_url, headers=headers, json=payload)
-            if r.status_code in (200, 201):
-                return {"ok": True}
-            msg = _provider_error_message(r)
-            # Gemini (and some others) return 400 — not 401/403 — for a bad key,
-            # so key on an auth-shaped message too, or a bad key reads as an
-            # opaque "HTTP 400" the user can't act on. Tight match: a permission
-            # or quota message also contains "api key" but is not a bad key
-            # (ENG-1145 review).
-            if _is_auth_error(r.status_code, msg):
-                return {"ok": False, "error": "Invalid API key"}
-            return {"ok": False, "error": msg or f"HTTP {r.status_code}"}
+        vetted = _vets_probe_target(chat_url)
+        r = await _probe_send(
+            method="POST", url=chat_url, headers=headers, json=payload, timeout=timeout, vetted=vetted
+        )
+        if r.status_code in (200, 201):
+            return {"ok": True}
+        msg = _provider_error_message(r)
+        # The message decides the failure's class either way, but a vetted
+        # probe (_vets_probe_target) never shows the upstream's own text.
+        shown = None if vetted else msg
+        # A ZDR refusal accepted the key: a pass for the probe model, else the model's own failure.
+        if is_minds_host(normalized) and _zdr_restricted(r):
+            return {"ok": True} if probe else {"ok": False, "error": shown or "Not available under zero data retention"}
+        # A real key whose owner may only view its workspace: not an invalid key.
+        if is_minds_host(normalized) and _deny_detail(r) == WORKSPACE_READ_ONLY_DETAIL:
+            return {"ok": False, "error": shown or _WORKSPACE_READ_ONLY_FALLBACK}
+        # Gemini (and some others) return 400 — not 401/403 — for a bad key,
+        # so key on an auth-shaped message too, or a bad key reads as an
+        # opaque "HTTP 400" the user can't act on. Tight match: a permission
+        # or quota message also contains "api key" but is not a bad key
+        # (ENG-1145 review).
+        if _is_auth_error(r.status_code, msg):
+            return {"ok": False, "error": "Invalid API key"}
+        return {"ok": False, "error": shown or f"HTTP {r.status_code}"}
+    except ProbeFailed as exc:
+        return {"ok": False, "error": exc.answer}
     except Exception:
-        return {"ok": False, "error": "Cannot connect"}
+        return {"ok": False, "error": CANNOT_CONNECT}
 
 
 async def validate_provider(provider: str, api_key: str,
                             base_url: str | None = None,
-                            model: str | None = None) -> dict[str, Any]:
-    """Validate credentials for a given provider type."""
+                            model: str | None = None,
+                            *, minds_fallback_url: str | None = None) -> dict[str, Any]:
+    """Validate credentials for a given provider type.
+
+    ``minds`` with no ``base_url`` goes to ``minds_fallback_url``, the default
+    MindsHub host when it is None, and is refused when it is ""."""
     if provider == "anthropic":
         return await validate_anthropic(api_key, model or "claude-sonnet-4-6")
     if provider == "minds":
-        return await validate_minds(api_key, base_url or default_minds_api_host())
+        fallback = default_minds_api_host() if minds_fallback_url is None else minds_fallback_url
+        if not base_url and not fallback:
+            return {"ok": False, "error": "missing MindsHub URL: set MINDS_URL"}
+        return await validate_minds(api_key, base_url or fallback)
     if provider == "openai-compatible":
         resolved_base = base_url or "https://api.openai.com/v1"
         # A caller that omits the model against a MindsHub host gets the free
@@ -1673,7 +2300,7 @@ async def validate_provider(provider: str, api_key: str,
             # the reason _chat_probe documents. Only here, because max_tokens is
             # not safe to send to an arbitrary endpoint (see
             # validate_openai_compatible).
-            return await validate_openai_compatible(api_key, resolved_base, model, max_tokens=20)
+            return await validate_openai_compatible(api_key, resolved_base, model, max_tokens=20, probe=True)
         return await validate_openai_compatible(api_key, resolved_base, model)
     return {"ok": False, "error": "Unknown provider"}
 
@@ -1731,7 +2358,7 @@ _WEB_TOOL_ENV = {
 _OFF_VALUES = frozenset({"0", "false", "no", "off"})
 
 
-def web_tool_kwargs_for(planning_provider: Provider) -> WebToolKwargs:
+def web_tool_kwargs_for(planning_provider: Provider, *, zdr_on: bool = False) -> WebToolKwargs:
     """ChatSessionConfig web-tool kwargs for a session that plans on ``planning_provider``.
 
     On anton's Responses flavor either web flag becomes OpenAI's hosted
@@ -1745,17 +2372,18 @@ def web_tool_kwargs_for(planning_provider: Provider) -> WebToolKwargs:
     ``ANTON_WEB_SEARCH_ENABLED`` / ``ANTON_WEB_FETCH_ENABLED`` set to a false
     value in the server's env turn that tool off for every session this server
     runs, and ``ANTON_INTERNET_RESEARCH_ENABLED`` turns internet research off;
-    they never turn anything on. Org turns run in a pod through
+    they never turn anything on. Under ZDR (*zdr_on*) MindsHub drops native web
+    tools, so a session planning there runs with both off. Org turns run in a pod through
     ``anton.cloud_turn``, which doesn't read this env. A field the installed
     anton's ChatSessionConfig lacks is dropped (``supported_kwargs``): passing
     it would fail every turn.
     """
     from anton.core.session import ChatSessionConfig
 
-    return WebToolKwargs(**supported_kwargs(ChatSessionConfig, **web_tool_switches(planning_provider)))
+    return WebToolKwargs(**supported_kwargs(ChatSessionConfig, **web_tool_switches(planning_provider, zdr_on=zdr_on)))
 
 
-def web_tool_switches(planning_provider: Provider) -> WebToolKwargs:
+def web_tool_switches(planning_provider: Provider, *, zdr_on: bool = False) -> WebToolKwargs:
     """The web tools this server turns off for a session on `planning_provider`,
     before `web_tool_kwargs_for` drops the fields the installed anton lacks.
     For callers that apply them themselves, such as the direct answer."""
@@ -1764,7 +2392,8 @@ def web_tool_switches(planning_provider: Provider) -> WebToolKwargs:
     if (
         planning_provider is Provider.OPENAI_COMPATIBLE
         and openai_compatible_agent_api() == "responses"
-    ):
+    ) or (zdr_on and planning_provider is Provider.MINDS_CLOUD):
+        # Under ZDR MindsHub drops native web tools, so they would answer from memory.
         kwargs = WebToolKwargs(web_search_enabled=False, web_fetch_enabled=False)
     else:
         kwargs = WebToolKwargs()
@@ -1819,12 +2448,14 @@ def build_llm_client(
     from cowork.common.settings.user_settings import (
         Provider,
         get_user_settings,
+        inference_api_key_str,
         provider_api_key,
     )
 
     if settings is None:
         settings = get_user_settings()
     same_coding_provider = settings.resolved_coding_provider == settings.resolved_planning_provider
+    routers = router_model_ids(settings)
     planning_model = model_override or settings.resolved_planning_model
     coding_model = (
         model_override
@@ -1883,8 +2514,13 @@ def build_llm_client(
         # or misroute another's key.
         key = provider_api_key(settings, role)
         if role == Provider.MINDS_CLOUD:
+            # The construction-time key: an anton without a live supplier keeps it, so it must be the pinned one.
             if key is None:
                 raise ValueError(f"{role.label} API key is not configured")
+            key = SecretStr(inference_api_key_str(settings, role))
+            if not key.get_secret_value():
+                # Pinned with no live key: the same Reconnect card a mid-turn loss shows.
+                raise _provider_auth_error("The MindsHub credential for this organization is not available.")
             # The runtime credential is local-only by contract. A static
             # settings/env key and every org-mode per-turn credential leave
             # this callback unset and keep their existing lifetime.
@@ -1896,11 +2532,8 @@ def build_llm_client(
             # desktop refreshes; passing the unsupported kwarg would TypeError
             # on every signed-in MindsHub turn.
             #
-            # This refreshes the MAIN-PROCESS provider only. anton snapshots
-            # export_connection_info().api_key once per ChatSession and hands
-            # that string to the scratchpad subprocess, which has no supplier —
-            # so a pad-side LLM call still runs on the construction-time token.
-            # ENG-2116 scopes that out; it needs a pad IPC contract.
+            # anton passes the same supplier to the scratchpad as its
+            # coding_api_key_supplier, so pad-side calls follow it too.
             credential_kw: dict = {}
             if runtime_credential.get_minds_credential() is not None:
                 if supports_api_key_provider:
@@ -2021,7 +2654,7 @@ def build_llm_client(
     # default, Haiku 4.5, takes no effort at all.
     router_effort = (
         _effort_for(settings.router_model, router_model, settings.router_reasoning_effort)
-        if settings.resolved_gate_model == router_model
+        if settings.resolved_gate_model == router_model and router_model not in routers
         else None
     )
     router_kw: dict = {}
@@ -2042,6 +2675,9 @@ def build_llm_client(
         planning_model,
         settings.planning_reasoning_effort,
     )
+    if planning_model in routers:
+        # A router advertises no effort levels, so none is sent for it.
+        planning_effort = None
     coding_effort = (
         effort_override if not model_override or same_coding_provider else None
     ) or _effort_for(
@@ -2049,6 +2685,8 @@ def build_llm_client(
         coding_model,
         settings.coding_reasoning_effort,
     )
+    if coding_model in routers:
+        coding_effort = None
 
     # Use the *resolved* provider/model (not the raw stored fields) so a
     # configured key takes effect even when planning_provider still points at
@@ -2072,14 +2710,14 @@ def build_llm_client(
 
 
 def resolve_stored_key(settings: UserSettings, ptype: str) -> str:
-    """Get the stored (unmasked) API key for a UI provider type."""
+    """Get the stored (unmasked) API key for a UI provider type, as the Test button pings with."""
     from cowork.common.settings.user_settings import (
         UI_TYPE_TO_PROVIDER,
-        provider_api_key_str,
+        inference_api_key_str,
     )
     provider = UI_TYPE_TO_PROVIDER.get(ptype)
     if provider is None:
         return ""
-    # provider_api_key_str applies the gemini/openai-compatible → openai fallback,
-    # so existing single-key configs still resolve here (Test button, key reveal).
-    return provider_api_key_str(settings, provider)
+    # The key turns bill with: a desktop's ping spends its pinned organization and fails with
+    # its turns. Applies the gemini/openai-compatible → openai fallback for single-key configs.
+    return inference_api_key_str(settings, provider)

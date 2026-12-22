@@ -2,6 +2,7 @@ from pathlib import Path
 from uuid import UUID
 
 import pytest
+from _project_sharing import share_with_org
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy.pool import StaticPool
@@ -316,6 +317,8 @@ def _org_project(engine, path: Path) -> UUID:
     scoped.add(project)
     scoped.commit()
     scoped.refresh(project)
+    # Shared with the org, so every member works in it (ENG-4943).
+    share_with_org(scoped, project)
     return project.id
 
 

@@ -489,7 +489,7 @@ def staged_in_org(monkeypatch):
     monkeypatch.setattr(store, "stage", lambda **kwargs: staged.append(kwargs) or "sub_x")
 
     class NoProbe:
-        def __init__(self, *, scope):
+        def __init__(self, *, scope, **_):
             raise AssertionError("an org-mode custom form must not reach the probe")
 
     monkeypatch.setattr(submissions_endpoint, "ProbeHandler", NoProbe)
@@ -564,15 +564,11 @@ def test_an_org_stored_custom_connector_is_refused_before_it_is_staged(org_clien
     ("datadog", "api-key", {"api_key": PASSWORD, "application_key": "app-key", "region": "us1"}),
 ], ids=["linear personal-api-key", "hubspot private-app", "datadog api-key"])
 def test_an_org_token_form_for_a_built_in_is_refused_before_it_is_staged(
-    org_client, relay, monkeypatch, tmp_path, caplog, connector_id, method, values
+    org_client, relay, caplog, connector_id, method, values
 ):
     """A token for a built-in that auth does not store would only be kept on
     this server, which no org turn reads. It is refused before it is staged,
-    probed or saved, and no probe env file is written."""
-    from cowork.services.connectors import probe as probe_service
-
-    probe_dir = tmp_path / "probe"
-    monkeypatch.setattr(probe_service, "_probe_tmp_dir", lambda: probe_dir)
+    probed or saved."""
     recorded, _ = relay
 
     with caplog.at_level(logging.DEBUG):
@@ -589,7 +585,6 @@ def test_an_org_token_form_for_a_built_in_is_refused_before_it_is_staged(
     )
     assert PASSWORD not in res.text and PASSWORD not in caplog.text
     assert recorded == []
-    assert not probe_dir.exists() or list(probe_dir.iterdir()) == []
 
 
 REPLACES_PATH = "/api/v1/connectors/submissions/replaces"
@@ -762,7 +757,7 @@ def test_a_desktop_submission_still_stages_and_probes(local_client, monkeypatch)
         return staged["submission_id"]
 
     class FakeProbeHandler:
-        def __init__(self, *, scope):
+        def __init__(self, *, scope, **_):
             probed["scope"] = scope
 
         async def run(self, submission_id, connector_id, method, name, conversation_id):
@@ -798,7 +793,7 @@ def test_a_desktop_managed_service_submission_still_stages_and_probes(local_clie
         return staged["submission_id"]
 
     class FakeProbeHandler:
-        def __init__(self, *, scope):
+        def __init__(self, *, scope, **_):
             pass
 
         async def run(self, submission_id, connector_id, method, name, conversation_id):
@@ -833,7 +828,7 @@ def test_a_desktop_handcrafted_submission_still_stages_its_own_form(local_client
         return real_stage(**kwargs)
 
     class FakeProbeHandler:
-        def __init__(self, *, scope):
+        def __init__(self, *, scope, **_):
             pass
 
         async def run(self, *args):

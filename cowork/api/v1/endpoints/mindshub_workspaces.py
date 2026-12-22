@@ -11,13 +11,11 @@ The listing is answered whatever its length. Whether a client draws a control
 is the client's decision, and Cowork's is to draw nothing below two rows.
 
 **Which workspace a usage row carries is decided by the credential the turn
-presents, not by this selector directly.** A desktop turn still runs against a
-long-lived key bound to a user and an organization only. A cloud turn now
-carries this stored pick: the remote producer reads `hub_workspace_id` and
-forwards it to the turn-key and artifact-publish-key mints (`cowork/turnqueue/
-producer.py`, `cowork/services/artifact_autopublish.py`), which bind the key's
-`workspace_id` to it. So the desktop path is still workspace-blind; the cloud
-path picks this up as soon as a caller uses the selector below.
+presents, not by this selector directly.** Both paths now carry this stored pick.
+A cloud turn's producer forwards it to the turn-key and artifact-publish-key
+mints (`cowork/turnqueue/producer.py`, `cowork/services/artifact_autopublish.py`).
+A desktop mints its own turn key with it (`cowork/services/inference_key.py`),
+and a switch below re-mints at once.
 
 **The stored key has a second writer, and it grants nothing.**
 ``hub_workspace_id`` is a declared ``UserSettings`` field, so
@@ -38,12 +36,14 @@ and talked the refusal into accepting it.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, require
+from cowork.common.settings import runtime_credential
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.units import run_db
 from cowork.principal import mindshub_credential
@@ -53,10 +53,12 @@ from cowork.schemas.mindshub_workspaces import (
     MindsHubWorkspaceView,
 )
 from cowork.services.mindshub_workspaces import (
+    clear_pick_if_still,
     fetch_mindshub_workspaces,
     resolve_active,
     selectable,
 )
+from cowork.services.inference_key import refresh_inference_key
 from cowork.services.settings import unit_setting_service
 
 logger = logging.getLogger(__name__)
@@ -77,6 +79,8 @@ async def _build_view(request: Request, scope: TenantScope) -> MindsHubWorkspace
     stored = await run_db(
         lambda session: unit_setting_service(session).load().hub_workspace_id, scope=scope
     )
+    if stored and any(w.id == stored and w.can_use is False for w in listing.workspaces):
+        await _forget_view_only_pick(scope, stored)
     active = resolve_active(listing.workspaces, stored)
     active_id = active.id if active else None
     return MindsHubWorkspaceView(
@@ -88,6 +92,22 @@ async def _build_view(request: Request, scope: TenantScope) -> MindsHubWorkspace
         ],
         active_workspace_id=active_id,
     )
+
+
+async def _forget_view_only_pick(scope: TenantScope, stored: str) -> None:
+    """Clear a pick the caller may now only view, and on a desktop re-mint so turns bill Default now.
+
+    Best effort: the menu already shows Default, and a turn's own mint falls back there too.
+    """
+    try:
+        await run_db(
+            lambda session: clear_pick_if_still(unit_setting_service(session), stored), scope=scope
+        )
+        token, organization_id = runtime_credential.get_minds_credential(), runtime_credential.get_organization()
+        if token and organization_id:
+            await asyncio.to_thread(refresh_inference_key, token, organization_id)
+    except Exception:
+        logger.warning("could not clear a view-only hub workspace pick", exc_info=True)
 
 
 @router.get("/", response_model=MindsHubWorkspaceView)
@@ -111,11 +131,12 @@ async def set_active_mindshub_workspace(
     nothing resolves to the default workspace on the next read, which would look
     like the switch silently doing nothing.
 
-    Two refusals rather than one, because "you may not" and "not any more" are
-    different answers and the client can only act on one of them. A workspace
-    missing from the listing is a grant the caller does not hold, and that is a
-    403. A workspace in the listing but stamped archived is a 409, so the UI can
-    say retrying will not help instead of offering a loop with no exit.
+    Three refusals, because "you may not", "not any more" and "only to look" are
+    different answers. A workspace missing from the listing is a grant the caller
+    does not hold, and that is a 403. A workspace in the listing but stamped
+    archived is a 409, so the UI can say retrying will not help instead of
+    offering a loop with no exit. One the caller may only view is a 403 naming
+    read-only access: MindsHub would refuse every turn's key there.
     """
     bearer = mindshub_credential(request)
     org_id = scope.org_id or ""
@@ -148,9 +169,20 @@ async def set_active_mindshub_workspace(
             status_code=status.HTTP_409_CONFLICT,
             detail="that workspace is archived",
         )
+    # Visible but view-only: MindsHub would refuse every turn's key there, so don't store it.
+    if target.can_use is False:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="read-only access to that workspace",
+        )
 
     await run_db(
         lambda session: unit_setting_service(session).upsert_setting(SETTING_KEY, body.workspace_id),
         scope=scope,
     )
+    # On a desktop, bill the new workspace from the next LLM call, not the next re-mint.
+    # Both are None in org mode, where every turn mints its own key.
+    token, organization_id = runtime_credential.get_minds_credential(), runtime_credential.get_organization()
+    if token and organization_id:
+        await asyncio.to_thread(refresh_inference_key, token, organization_id)
     return await _build_view(request, scope)

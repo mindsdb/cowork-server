@@ -259,18 +259,22 @@ class ProviderErrorFilter(logging.Filter):
 
 def _add_privacy_filters(*, target: logging.Filterer) -> None:
     """Deduplicate before privacy filters clear the exception's diagnostic marker."""
-    for filter_type in (ServerDiagnosticFilter, DatabaseErrorFilter, ProviderErrorFilter):
+    for filter_type in (ServerDiagnosticFilter, DatabaseErrorFilter, ProviderErrorFilter, WebSocketQueryFilter):
         if not any(isinstance(existing, filter_type) for existing in target.filters):
             target.addFilter(filter_type())
 
 
 class AccessQueryFilter(logging.Filter):
-    """Keep the path and redact the query in Uvicorn's access line.
+    """Redact the query in the arguments of Uvicorn's access record.
 
     Uvicorn logs each request at INFO, whatever LOG_LEVEL says, with the
     arguments (client, method, path?query, HTTP version, status). A query can
     carry an OAuth callback's code or a webhook's verify token. Uvicorn
     percent-encodes a ``?`` inside the path, so the first one starts the query.
+    This filter sits on the logger, so every handler gets the redacted
+    arguments. ``AccessLogFilter`` on the access handler then drops the path
+    from the line and keeps the method and status as fields, and the formatter
+    adds the request ID that ``RequestLoggingMiddleware`` binds.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
@@ -279,6 +283,29 @@ class AccessQueryFilter(logging.Filter):
             path, separator, _ = args[2].partition("?")
             if separator:
                 record.args = (args[0], args[1], f"{path}?[redacted]", args[3], args[4])
+        return True
+
+
+class WebSocketQueryFilter(logging.Filter):
+    """Redact the query in Uvicorn's WebSocket handshake records.
+
+    Uvicorn logs ``'%s - "WebSocket %s" [accepted]'`` (and the rejected
+    variant) with the request path and query before the handshake is
+    authorized, and the realtime ticket travels in that query.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if (
+            isinstance(args, tuple)
+            and len(args) in (2, 3)
+            and isinstance(args[1], str)
+            and isinstance(record.msg, str)
+            and '"WebSocket %s"' in record.msg
+        ):
+            path, separator, _ = args[1].partition("?")
+            if separator:
+                record.args = (args[0], f"{path}?[redacted]", *args[2:])
         return True
 
 

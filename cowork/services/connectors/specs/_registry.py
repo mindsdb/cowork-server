@@ -6,6 +6,8 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from cowork.common.settings.app_settings import OAuthSettings
+from cowork.services.connectors.teams import client as teams_client
+from cowork.services.connectors.teams.bot import TeamsSettings
 from cowork.schemas.connectors import (
     ConnectorMetadataResponse,
     ConnectorSpecResponse,
@@ -36,6 +38,15 @@ def _takes_api_key(c: dict) -> bool:
     return False
 
 
+# The Microsoft Teams (Bot) connector: listed only where the Teams bot is set up, which is only a
+# self-hosted Cowork, and never offered to the agent as a data source.
+TEAMS_BOT_CONNECTOR = "microsoft_teams_bot"
+
+
+def _teams_bot_listed() -> bool:
+    return teams_client.teams_available() and not TeamsSettings().missing()
+
+
 def connector_metadata(c: dict) -> ConnectorMetadataResponse:
     """Return a raw connector spec's directory entry, defaults filled in."""
     return ConnectorMetadataResponse(
@@ -52,23 +63,33 @@ def connector_metadata(c: dict) -> ConnectorMetadataResponse:
         custom=c.get("custom", False),
         needs_rebuild=c.get("needs_rebuild", False),
         api_key=_takes_api_key(c),
+        bot=c.get("bot", False),
     )
 
 
-def _without_slack_mcp(form: dict) -> dict:
-    """Slack's form while its `mcp` method is switched off, as it was before
-    that method: `mcp` hidden, the bot token the default, and the
-    bring-your-own-app `oauth` method visible again."""
+def _slack_form(form: dict, *, mcp_enabled: bool) -> dict:
+    """Slack's form with one of its two sign-ins shown under the same label:
+    the `mcp` method when Slack's MCP is switched on, else the REST method
+    (`browser_oauth_builtin`), which Slack allows for a distributed app.
+    The bring-your-own-app `oauth` method stays hidden either way."""
+    shown, hidden = ("mcp", "browser_oauth_builtin") if mcp_enabled else ("browser_oauth_builtin", "mcp")
     methods = []
     for method in form.get("methods") or []:
-        if isinstance(method, dict) and method.get("id") == "mcp":
+        if isinstance(method, dict) and method.get("id") == shown:
+            method = {**method, "hidden": False, "recommended": True}
+        elif isinstance(method, dict) and method.get("id") in (hidden, "oauth"):
             method = {**method, "hidden": True, "recommended": False}
-        elif isinstance(method, dict) and method.get("id") == "bot-token":
-            method = {**method, "recommended": True}
-        elif isinstance(method, dict) and method.get("id") == "oauth":
-            method = {**method, "hidden": False}
         methods.append(method)
     return {**form, "methods": methods}
+
+
+def served_form(connector: dict) -> dict:
+    """A connector's form as clients should show it: the raw spec's, except
+    Slack's, where the switch picks which of its two sign-ins is shown."""
+    form = connector.get("form") or {}
+    if connector.get("id") == "slack":
+        form = _slack_form(form, mcp_enabled=OAuthSettings().slack_connector_enabled)
+    return form
 
 
 class ConnectorSpecRegistry:
@@ -95,7 +116,15 @@ class ConnectorSpecRegistry:
     def get_connectors(self) -> dict[str, dict]:
         if self._cache is None:
             self._cache = self._load_all()
+            # Decided once per load: the Teams settings come from the environment. Dropping it from
+            # the cache, rather than returning a filtered copy, keeps additions to the cache in it.
+            if not _teams_bot_listed():
+                self._cache.pop(TEAMS_BOT_CONNECTOR, None)
         return self._cache
+
+    def _data_connectors(self) -> list[dict]:
+        """The connectors the agent may offer to connect: every one but the bot, which holds no data."""
+        return [c for cid, c in self.get_connectors().items() if cid != TEAMS_BOT_CONNECTOR]
 
     def get_connector(self, connector_id: str) -> ConnectorSpecResponse | None:
         c = self.get_connectors().get(connector_id)
@@ -132,9 +161,7 @@ class ConnectorSpecRegistry:
         return items
 
     def _to_connector_spec_response(self, c: dict) -> ConnectorSpecResponse:
-        form = c.get("form", {})
-        if c.get("id") == "slack" and not OAuthSettings().slack_connector_enabled:
-            form = _without_slack_mcp(form)
+        form = served_form(c)
         return ConnectorSpecResponse(
             id=c.get("id"),
             label=c.get("label", c.get("id", "")),
@@ -149,6 +176,7 @@ class ConnectorSpecRegistry:
             custom=c.get("custom", False),
             needs_rebuild=c.get("needs_rebuild", False),
             api_key=_takes_api_key(c),
+            bot=c.get("bot", False),
             keywords=c.get("keywords", []),
             form=form,
             check=c.get("check"),
@@ -166,7 +194,7 @@ class ConnectorSpecRegistry:
         nq = self._normalize(query)
         if not nq:
             return None
-        for c in self.get_connectors().values():
+        for c in self._data_connectors():
             if self._normalize(c.get("id", "")) == nq:
                 return c["id"]
             for alias in c.get("aliases", []):
@@ -203,7 +231,7 @@ class ConnectorSpecRegistry:
             )
 
         scored: list[tuple[float, str]] = []
-        for c in self.get_connectors().values():
+        for c in self._data_connectors():
             s = self._token_score(query, c)
             if s > 0:
                 scored.append((s, c["id"]))

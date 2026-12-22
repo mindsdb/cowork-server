@@ -705,6 +705,31 @@ def test_cross_computer_recovery_recreates_only_portable_scoped_resources(tmp_pa
     assert migrated.path == ""
 
 
+def test_restart_upgrades_the_local_run_limit_and_preserves_the_remote_limit(tmp_path: Path) -> None:
+    previous = ControlPlaneService(tmp_path, capabilities(max_runs=4))
+    remote, _ = register(previous, max_runs=1)
+
+    current = ControlPlaneService(tmp_path, ControlPlaneService.default_capabilities(["codex"], ["bash"]))
+    computers = {item.id: item for item in current.list_computers().items}
+
+    assert computers[previous.local_computer.id].capabilities.max_concurrent_runs is None
+    assert computers[remote.id].capabilities.max_concurrent_runs == 1
+
+
+def test_remote_worker_can_omit_its_run_limit(tmp_path: Path) -> None:
+    service = ControlPlaneService(tmp_path, capabilities())
+    worker = ComputerCapabilities(platform="linux", architecture="test", runtime_version="1", agent_engines=["codex"])
+    remote, _ = service.register_runtime(service.issue_registration_token(), "Worker", worker)
+    service.heartbeat(remote.id, active_run_count=4)
+
+    task = service.create_task_run(
+        task_id="next", title="Next", prompt="Continue", project=None,
+        requested_resource_ids=None, computer_id=remote.id, engine_id="codex",
+    )
+    assert task.run.computer_id == remote.id
+    assert task.run.status == RunStatus.queued
+
+
 def test_capacity_counts_only_computer_work_not_idle_task_history(tmp_path: Path) -> None:
     service = ControlPlaneService(tmp_path, capabilities(max_runs=1))
     remote, _ = register(service, max_runs=1)

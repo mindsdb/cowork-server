@@ -2,9 +2,10 @@ import re
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from cowork.services.connectors.custom_mcp import is_custom_mcp
+from cowork.services.sharing_contract import MAX_PEOPLE_PER_RULE, MAX_TEAMS_PER_RULE
 
 # Method ids are free-form per-connector strings (e.g. "personal-api-key",
 # "service-account", "browser_oauth_builtin") — over a hundred distinct
@@ -101,6 +102,25 @@ class OAuthConfig(BaseModel):
         if v not in {"127.0.0.1", "localhost", "::1"}:
             raise ValueError("redirect_host must be a loopback hostname")
         return v
+
+    # A provider that refuses http redirect URLs (Slack, once the app is
+    # distributed) gets an HTTPS one on the MindsHub auth host instead, which
+    # forwards the browser to the loopback listener on `redirect_port`. The
+    # desktop prefixes the auth host of its own environment, so this is a path.
+    redirect_relay_path: str | None = None
+
+    @field_validator("redirect_relay_path")
+    @classmethod
+    def _validate_redirect_relay_path(cls, v: str | None) -> str | None:
+        if v is not None and not re.fullmatch(r"/v1/oauth/[a-z0-9-]+/desktop-callback", v):
+            raise ValueError("redirect_relay_path must be /v1/oauth/<service>/desktop-callback")
+        return v
+
+    @model_validator(mode="after")
+    def _relay_needs_a_fixed_port(self) -> "OAuthConfig":
+        if self.redirect_relay_path and not self.redirect_port:
+            raise ValueError("redirect_relay_path needs redirect_port: the relay forwards to a fixed port")
+        return self
 
     # Set on the zero-field OAuth method (`browser_oauth_builtin`, or `mcp`
     # for HubSpot) — the service-id slug
@@ -250,6 +270,9 @@ class ConnectorMetadataResponse(BaseModel):
     # run yet, so the directory can list it under a desktop-only group instead
     # of hiding it. Always True on desktop, where the whole registry works.
     cloud_available: bool = True
+    # A bot people ask from another app, not a data source (Microsoft Teams
+    # (Bot)): the directory labels it, and connecting it saves no credential.
+    bot: bool = False
     # Built in Cowork and stored per org (or per local install), not shipped
     # in the static registry.
     custom: bool = False
@@ -451,6 +474,9 @@ class ConnectionSummaryResponse(BaseModel):
     # connections are left shared, another person's base-vault entry the caller
     # didn't create (LayeredDataVault.is_shared).
     shared: bool = False
+    # A member's custom MCP server in org mode: the address auth stored, which
+    # the web panel shows. None for every other connection.
+    server_url: str | None = None
     # How it was connected ("mcp", "browser_oauth_builtin", ...), and for an
     # MCP connection its tool access ("read" | "write" | "none"), so the card
     # can show the access without fetching each connection's detail.
@@ -545,6 +571,18 @@ class OAuthStartRequest(BaseModel):
     extra_fields: dict[str, str] = Field(default_factory=dict)
 
 
+class OAuthFinishRequest(BaseModel):
+    """The one-time completion id auth put in the finish page's address fragment.
+
+    Only bounded here: auth decides whether it is a valid id and answers any
+    other with 410 ``expired``, so the finish page shows one message for both.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    completion: str = Field(max_length=256)
+
+
 class OAuthStartResponse(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
@@ -560,6 +598,9 @@ class DisabledConnection(BaseModel):
     # Hosted datasource names are editable. The schedule stores the credential's
     # stable id, while other connectors use their immutable engine and slug.
     datasource_id: int | None = Field(default=None, ge=1, strict=True, exclude_if=lambda value: value is None)
+    # A connection another member shared: matched by its id only, never a name.
+    # The server sets it from the person's listing; what a request sends is ignored.
+    shared: bool | None = Field(default=None, exclude_if=lambda value: value is not True)
 
 
 class DatasourceTls(BaseModel):
@@ -577,6 +618,17 @@ class DatasourceTls(BaseModel):
 
     mode: Literal["system", "custom_ca", "encrypted", "disabled", "prefer"] = "prefer"
     ca_pem: str | None = None
+
+
+class DatasourceAudience(BaseModel):
+    """Who besides its managers may use a connection. A manager sees all of
+    it; anyone else only org_allowed, their own teams and themselves."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    org_allowed: bool
+    allowed_team_ids: list[str]
+    allowed_user_ids: list[str]
 
 
 class DatasourceCreateRequest(BaseModel):
@@ -602,6 +654,10 @@ class DatasourceCreateRequest(BaseModel):
     username: str | None = None
     password: str | None = None
     tls: DatasourceTls | None = None
+    # The connection's query budget; auth applies its defaults when left out,
+    # and accepts them only while datasource sharing is on.
+    max_concurrent: int | None = Field(default=None, ge=1)
+    max_per_minute: int | None = Field(default=None, ge=1, le=600)
 
 
 class DatasourceEditRequest(DatasourceCreateRequest):
@@ -644,6 +700,74 @@ class DatasourceConnectionResponse(BaseModel):
     validation_code: str | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    # Present only while datasource sharing is on.
+    description: str | None = None
+    managed_by: Literal["person", "org_admins"] | None = None
+    audience: DatasourceAudience | None = None
+    editable: bool | None = None
+    max_concurrent: int | None = None
+    max_per_minute: int | None = None
+
+
+class DatasourceSharedItem(BaseModel):
+    """A connection another member shared with the caller: no host, port,
+    database, username, credential or budget ever reaches this shape."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: int
+    connector_id: str
+    name: str
+    description: str = ""
+    status: str
+    audience: DatasourceAudience
+    editable: bool = False
+
+
+class DatasourceSharingAbility(BaseModel):
+    """What the app needs for the caller's Share button, as auth answers it."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    can_share: bool
+
+
+class DatasourceSharedResponse(BaseModel):
+    """The connections shared with the caller, and whether the caller may
+    share. Empty and null while datasource sharing is off, and ``sharing``
+    null when auth could not read the caller's roles."""
+
+    shared_with_you: list[DatasourceSharedItem] = Field(default_factory=list)
+    sharing: DatasourceSharingAbility | None = None
+
+
+class DatasourceSharingRequest(BaseModel):
+    """Who besides its managers may use a connection, replaced whole, and the
+    name and description they see. All three audience fields are required, as
+    auth requires them; an empty audience means its managers only."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    org_allowed: bool
+    allowed_team_ids: list[str] = Field(max_length=MAX_TEAMS_PER_RULE)
+    allowed_user_ids: list[str] = Field(max_length=MAX_PEOPLE_PER_RULE)
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    description: str | None = Field(default=None, max_length=500)
+
+
+class DatasourceSharingResponse(BaseModel):
+    """A connection's name, description, manager and audience after a share."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: int
+    name: str
+    description: str = ""
+    managed_by: Literal["person", "org_admins"]
+    revision: int
+    org_allowed: bool
+    allowed_team_ids: list[str]
+    allowed_user_ids: list[str]
 
 
 class ConnectorTestAnswer(BaseModel):

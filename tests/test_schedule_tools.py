@@ -406,6 +406,39 @@ async def test_a_task_changed_while_its_card_is_open_is_left_alone(action, tc_in
         assert schedule.title == "Daily sales"
 
 
+@pytest.mark.parametrize("action", ["update", "delete", "resume"])
+async def test_a_one_offs_time_passes_while_its_card_is_open(monkeypatch, action):
+    from cowork import schedule_lifecycle
+    from cowork.services import schedules
+
+    due = datetime.now(timezone.utc) + timedelta(hours=1)
+    task = await _create_confirmed(cadence="once", next_run_at=due.isoformat())
+    target = {"schedule_id": task["schedule_id"]}
+    await _call(MANAGE_TOOL_NAME, _Session(_Card(CONFIRM)), {"action": "pause", **target})
+
+    class AfterDeadline(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (due + timedelta(minutes=1)).astimezone(tz)
+
+    class AnsweredLate(_Card):
+        async def ask(self, question_id, request):
+            monkeypatch.setattr(schedule_lifecycle, "datetime", AfterDeadline)
+            monkeypatch.setattr(schedules, "datetime", AfterDeadline)
+            return await super().ask(question_id, request)
+
+    changes = {"title": "Renamed"} if action == "update" else {}
+    result = await _call(MANAGE_TOOL_NAME, _Session(AnsweredLate(CONFIRM)), {"action": action, **target, **changes})
+    tasks = await _page_schedules()
+    if action == "update":
+        assert tasks[0]["title"] == "Renamed"
+    elif action == "delete":
+        assert tasks == []
+    else:
+        assert "time has passed" in result["result"]
+        assert tasks[0]["state"] == "paused"
+
+
 async def test_an_edit_cannot_land_between_the_check_and_the_write(monkeypatch):
     # The Scheduled Tasks page's edit route runs in its own session. Once the
     # confirmed write has checked the task, that edit must wait for the write

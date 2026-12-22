@@ -28,6 +28,7 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
+from cowork.common.settings import runtime_credential
 from cowork.services.mindshub_client import CallerCacheKey, CallerTtlCache, get_mindshub_json
 
 logger = logging.getLogger(__name__)
@@ -41,8 +42,11 @@ class MindsHubWorkspace(BaseModel):
 
     ``role`` is the caller's own strongest standing on this workspace, which MindsHub
     derives per row. Unvalidated against a fixed set on purpose: MindsHub owns the
-    vocabulary (``manager`` / ``member`` today), and a value this repo does not
-    recognize should render as itself rather than fail the whole listing.
+    vocabulary (``manager`` / ``member`` / ``viewer`` today), and a value this repo does
+    not recognize should render as itself rather than fail the whole listing.
+
+    ``can_use`` is False on a workspace the caller may only view: no keys, no turns.
+    None (an older MindsHub that does not send it) counts as usable.
     """
 
     id: str
@@ -51,6 +55,7 @@ class MindsHubWorkspace(BaseModel):
     is_default: bool = False
     archived_at: Optional[str] = None
     role: str = ""
+    can_use: Optional[bool] = None
 
 
 class MindsHubWorkspaceListing(BaseModel):
@@ -75,7 +80,7 @@ _listing_cache: CallerTtlCache[MindsHubWorkspaceListing] = CallerTtlCache()
 async def fetch_mindshub_workspaces(*, bearer_token: str, org_id: str, user_id: str) -> MindsHubWorkspaceListing:
     """The workspaces this caller may use in their active organization.
 
-    Reads ``GET /v1/organizations/current/workspaces/``, which MindsHub gates on its
+    Reads ``GET /v1/organizations/current/workspaces/`` (``<id>`` for a pinned desktop), which MindsHub gates on its
     role catalog rather than the relationship engine, so it answers in an
     environment with no OpenFGA configured. Every route under
     ``/v1/workspaces/<id>/`` does not, and would answer 503 there.
@@ -94,12 +99,18 @@ async def fetch_mindshub_workspaces(*, bearer_token: str, org_id: str, user_id: 
     if not bearer_token:
         return MindsHubWorkspaceListing()
 
+    # A desktop lists the organization it bills, not the one Keycloak has active,
+    # which follows a switch on the web. None in org mode.
+    pinned = runtime_credential.get_organization()
+    org_id = pinned or org_id
+    path = f"/organizations/{pinned}/workspaces/" if pinned else "/organizations/current/workspaces/"
+
     cache_key = CallerCacheKey.for_caller(org_id=org_id, user_id=user_id, bearer_token=bearer_token)
     cached = _listing_cache.fresh(cache_key)
     if cached is not None:
         return cached
 
-    payload = await get_mindshub_json("/organizations/current/workspaces/", bearer_token)
+    payload = await get_mindshub_json(path, bearer_token)
     listing = _parse_listing(payload)
     _listing_cache.put(cache_key, listing)
     return listing
@@ -142,12 +153,23 @@ def resolve_active(
     """
     if stored_id:
         for workspace in workspaces:
-            if workspace.id == stored_id:
+            # A pick the caller may now only view falls through, as MindsHub's own session pick does.
+            if workspace.id == stored_id and workspace.can_use is not False:
                 return workspace
     for workspace in workspaces:
         if workspace.is_default:
             return workspace
-    return workspaces[0] if workspaces else None
+    # Never land on a view-only row when a usable one exists.
+    usable = [workspace for workspace in workspaces if workspace.can_use is not False]
+    return (usable or workspaces)[0] if workspaces else None
+
+
+def clear_pick_if_still(settings, workspace_id: str) -> bool:
+    """Clear the stored pick only while it still names ``workspace_id``; a newer pick survives."""
+    if settings.load().hub_workspace_id != workspace_id:
+        return False
+    settings.upsert_setting("hub_workspace_id", "")
+    return True
 
 
 def forget_stale_mindshub_workspace(*, org_id: str, user_id: str, workspace_id: str) -> None:
@@ -170,9 +192,7 @@ def forget_stale_mindshub_workspace(*, org_id: str, user_id: str, workspace_id: 
     session = None
     try:
         session = get_open_session()
-        settings = SettingService(session, scope)
-        if settings.load().hub_workspace_id == workspace_id:
-            settings.upsert_setting("hub_workspace_id", "")
+        clear_pick_if_still(SettingService(session, scope), workspace_id)
     except Exception:
         logger.warning(
             "could not clear stale hub workspace pick for org %s user %s",
@@ -190,13 +210,14 @@ def selectable(
 
     Archiving stamps a date and changes nothing else, so MindsHub keeps returning an
     archived workspace in every listing and the filtering is the client's to do.
+    A workspace the caller may only view is left off too: no turn can run there.
     The active one stays on the list either way, so the row under the check can
     never vanish from beneath it. Matches the console's rule.
     """
     return [
         workspace
         for workspace in workspaces
-        if not workspace.archived_at or workspace.id == active_id
+        if workspace.id == active_id or (not workspace.archived_at and workspace.can_use is not False)
     ]
 
 

@@ -5,7 +5,7 @@ This module aggregates all v1 endpoints into a single router
 that can be included in the main FastAPI application.
 """
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
 from cowork.api.v1.endpoints import (
     artifact_checks,
@@ -15,11 +15,14 @@ from cowork.api.v1.endpoints import (
     artifact_workspace,
     browse,
     docs,
+    doc_themes,
     capabilities,
     channels,
     comments,
     comparisons,
+    decide,
     coding,
+    computer,
     coding_personal_skills,
     coding_runtime,
     conversations,
@@ -28,6 +31,7 @@ from cowork.api.v1.endpoints import (
     health,
     mindshub_account_deletion,
     mindshub_org_icons,
+    asset_images,
     mindshub_people,
     mindshub_teams,
     mindshub_usage,
@@ -38,6 +42,7 @@ from cowork.api.v1.endpoints import (
     org_branding,
     pins,
     project_files,
+    project_repositories,
     projects,
     publish,
     push,
@@ -46,9 +51,11 @@ from cowork.api.v1.endpoints import (
     schedules,
     shared_projects,
     search,
+    security,
     settings,
     skill_sharing,
     skills,
+    styles,
     voice,
 )
 from cowork.api.v1.endpoints.connectors import (
@@ -56,6 +63,7 @@ from cowork.api.v1.endpoints.connectors import (
     custom,
     custom_connections,
     custom_mcp,
+    custom_mcp_cloud,
     datasources,
     notion,
     oauth,
@@ -72,13 +80,19 @@ from cowork.api.v1.endpoints.compat.stubs import (
     scratchpad_router,
 )
 
-# Create the v1 API router
-api_router = APIRouter(prefix="/api/v1")
+from cowork.realtime.router import ticket_router as realtime_ticket_router
+from cowork.services.project_access import bind_project_viewer
+
+# Create the v1 API router. Every route binds who its caller is for project
+# visibility (ENG-4943): no I/O, and a no-op outside MindsHub mode.
+api_router = APIRouter(prefix="/api/v1", dependencies=[Depends(bind_project_viewer)])
 
 # ── Canonical routes ─────────────────────────────────────────────────
 api_router.include_router(health.router, prefix="/health", tags=["health"])
 api_router.include_router(browse.router, prefix="/browse", tags=["browser"])
 api_router.include_router(voice.router, prefix="/voice", tags=["voice"])
+api_router.include_router(decide.router, prefix="/decide", tags=["voice"])
+api_router.include_router(computer.router, prefix="/computer", tags=["computer"])
 api_router.include_router(
     capabilities.router, prefix="/capabilities", tags=["capabilities"]
 )
@@ -87,6 +101,7 @@ api_router.include_router(custom.router, prefix="/connectors/custom", tags=["con
 api_router.include_router(
     custom_connections.router, prefix="/connectors/custom-connections", tags=["connectors"]
 )
+api_router.include_router(custom_mcp_cloud.router, prefix="/connectors/custom-mcp", tags=["connectors"])
 api_router.include_router(submissions.router, prefix="/connectors/submissions", tags=["connectors"])
 api_router.include_router(posthog.router, prefix="/connectors/posthog", tags=["connectors"])
 api_router.include_router(notion.router, prefix="/connectors/notion", tags=["connectors"])
@@ -98,6 +113,7 @@ api_router.include_router(connections.router, prefix="/connectors/connections", 
 api_router.include_router(datasources.router, prefix="/connectors/datasources", tags=["connectors"])
 api_router.include_router(oauth.router, prefix="/connectors/oauth", tags=["connectors"])
 api_router.include_router(projects.router, prefix="/projects", tags=["projects"])
+api_router.include_router(project_repositories.router, prefix="/projects", tags=["projects"])
 api_router.include_router(project_files.router, prefix="/projects", tags=["project-files"])
 api_router.include_router(shared_projects.router, prefix="/shared-projects", tags=["shared-projects"])
 api_router.include_router(conversations.router, prefix="/conversations", tags=["conversations"])
@@ -128,12 +144,14 @@ api_router.include_router(artifact_comment_images.router, prefix="/artifacts", t
 api_router.include_router(comments.router, prefix="/artifact-comments", tags=["artifact-comments"])
 api_router.include_router(live_apps.router, prefix="/live-apps", tags=["live-apps"])
 api_router.include_router(docs.router, prefix="/docs", tags=["docs"])
+api_router.include_router(doc_themes.router, prefix="/doc-themes", tags=["docs"])
 api_router.include_router(publish.router, prefix="/publish", tags=["publish"])
 api_router.include_router(settings.router, prefix="/settings", tags=["settings"])
 api_router.include_router(
     runtime_credential.router, prefix="/runtime-credential", tags=["runtime-credential"]
 )
 api_router.include_router(search.router, prefix="/search", tags=["search"])
+api_router.include_router(security.router, prefix="/security", tags=["security"])
 api_router.include_router(coding.router, prefix="/coding", tags=["coding"])
 api_router.include_router(coding_personal_skills.router, prefix="/coding/skills/personal", tags=["coding"])
 api_router.include_router(coding_runtime.router, prefix="/coding/runtime", tags=["coding-runtime"])
@@ -146,6 +164,11 @@ api_router.include_router(
     mindshub_account_deletion.router, prefix="/hub/deletion-request", tags=["mindshub-account-deletion"]
 )
 api_router.include_router(org_branding.router, prefix="/org-branding", tags=["org-branding"])
+# anton's page styles, for org branding's Advanced section (ENG-5738).
+api_router.include_router(styles.router, prefix="/styles", tags=["styles"])
+# Online images an artifact uses, for the app's preview (ENG-5493).
+api_router.include_router(asset_images.router, prefix="/assets/image", tags=["assets"])
+api_router.include_router(realtime_ticket_router, prefix="/ws", tags=["realtime"])
 
 # ── Compat routes (SHIM:client-compat — delete this section) ────────
 api_router.include_router(integrations_router, prefix="/integrations", tags=["compat"])

@@ -345,8 +345,12 @@ class ConversationService:
         created_at: datetime | None = None,
         *,
         pending: bool = False,
+        origin: str | None = None,
     ) -> Message:
         """Persist a user message with the next monotonic `seq` (see _next_seq).
+
+        `origin` is where it came from when not typed ("voice"), returned
+        with it wherever messages are listed (_hydrate_message_items).
 
         `pending=True` marks the message in-flight (ENG-1231): the streaming path
         persists it at turn start so a mid-turn refresh shows the question, but it
@@ -360,6 +364,7 @@ class ConversationService:
             seq=self._next_seq(conversation_id),
             created_at=created_at,
             pending=pending,
+            origin=origin,
         )
         self.session.add(message)
         self.session.commit()
@@ -605,13 +610,24 @@ class ConversationService:
         """`conversation_id` lets the caller adopt a client-allocated id —
         the composer allocates one up front so attachments can be uploaded
         against it before the first stream creates the conversation.
-        `channel_type` is set only by the channel runtime, never from a request."""
+        `channel_type` is set only by the channel runtime, never from a request.
+
+        A task is started in a project only by its owner or an editor: a
+        viewer of it is refused with ProjectRoleRefused (ENG-5283)."""
         # Anchor the parent: the target project must be visible in scope —
         # otherwise org A could link a conversation to org B's project and
         # leak its name/path through serialization.
         target_project_id = project_id or self._default_project_id()
-        if self.session.get(Project, target_project_id) is None:
+        # A project the caller can't see (ENG-4943) is not found either.
+        from cowork.services.project_access import (
+            VIEWER_RUN_REFUSAL,
+            require_project_editor,
+            visible_project_or_none,
+        )
+
+        if visible_project_or_none(self.session, target_project_id) is None:
             raise ValueError("Project not found")
+        require_project_editor(self.session, target_project_id, refusal=VIEWER_RUN_REFUSAL)
         conversation = Conversation(
             topic=topic,
             project_id=target_project_id,
@@ -648,9 +664,18 @@ class ConversationService:
         if topic is not None:
             conversation.topic = topic
         if project_id is not None:
-            # Anchor the move target: the project must be visible in scope.
-            if self.session.get(Project, project_id) is None:
+            # Anchor the move target: the project must be visible in scope,
+            # and to the caller (ENG-4943), who must be its owner or an
+            # editor to bring a task into it (ENG-5283).
+            from cowork.services.project_access import (
+                VIEWER_RUN_REFUSAL,
+                require_project_editor,
+                visible_project_or_none,
+            )
+
+            if visible_project_or_none(self.session, project_id) is None:
                 raise ValueError("Project not found")
+            require_project_editor(self.session, project_id, refusal=VIEWER_RUN_REFUSAL)
             conversation.project_id = project_id
         self.session.add(conversation)
         self.session.commit()
@@ -806,11 +831,10 @@ class ConversationService:
         # Three more tables point at this conversation, and unlike the rows above
         # they are not the conversation's own data: a schedule and its runs record
         # the conversation a run produced, and a channel binding records the one
-        # its external chat is pinned to. No foreign key in this schema declares
-        # an `ondelete`, so Postgres refuses the delete below while any of them
-        # still points here, and SQLite (desktop, and the whole test suite) runs
-        # with foreign keys off and orphans them instead. Each owning service
-        # releases its own link and keeps its rows, staged into this transaction.
+        # its external chat is pinned to. None of their foreign keys declares
+        # an `ondelete`, so the database refuses the delete below while any of
+        # them still points here. Each owning service releases its own link and
+        # keeps its rows, staged into this transaction.
         ScheduleService(self.session).release_conversation(conversation_id)
         ChannelBindingService(self.session).release_conversation(conversation_id)
         # anton snapshots the scratchpad namespace to
@@ -1346,6 +1370,8 @@ class ConversationService:
             }
             if message.harness:
                 item["harness"] = message.harness
+            if message.origin:
+                item["origin"] = message.origin
             result.append(item)
         return result
 

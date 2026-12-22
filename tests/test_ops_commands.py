@@ -34,6 +34,7 @@ from cowork.api.v1.endpoints import skills as skills_ep
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import ScopedSession
 from cowork.db.session import get_open_session
+from cowork.harnesses.memory import store as store_mod
 from cowork.harnesses.memory.registry import MemorySlot
 from cowork.managed import readonly_skill_dirs
 from cowork.models.project import Project
@@ -270,6 +271,26 @@ def test_shared_memory_refuses_a_link_in_place_of_the_project_tiers(stack, monke
         assert "where its projects/ folder should be is refused, never followed" in err
     assert (store / "rules.md").is_file() and (store / "projects").is_symlink()
     assert _tree(store) == stored and _tree(outside) == pointed_at
+
+
+def test_shared_memory_clear_answers_a_locked_slot_with_its_own_message(
+    stack, monkeypatch, capsys, tmp_path
+):
+    """A slot a writer still holds stops the clear with a message naming the
+    lock, not the link-refusal text that OSError gets."""
+    _share_memory(monkeypatch)
+    alice_general = _general(ALICE, tmp_path)
+    _remember(ALICE, alice_general, rule="- Shared rule", lesson="- Shared lesson")
+
+    def busy():
+        raise store_mod.MemorySlotBusyError("This memory is being rewritten; try again in a moment")
+
+    monkeypatch.setattr(memory_ops, "clear_deployment_memory", busy)
+
+    status, out, err = _run(memory_ops.main, ["clear"], capsys)
+
+    assert status == 1 and out == ""
+    assert "A slot still locked by a writer stops the clear partway" in err
 
 
 @pytest.mark.parametrize(

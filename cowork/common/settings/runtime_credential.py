@@ -27,6 +27,11 @@ org tenancy, and on a local deployment that trusts identity headers
 (cowork.db.scoped.tenant_scope_required), so one person's browser can never
 answer another person's turn.
 
+The desktop app's computer bridge (LocalComputerBridge, ENG-5748) is handed
+over and held the same way: its loopback address, bearer key and protocol
+version reach anton only as the in-process turn's computer config
+(cowork.services.computer.desktop_computer_config).
+
 Held in a module global with no lock. Uvicorn runs sync endpoints on a thread
 pool, so the write and the reads land on different threads, but rebinding a
 single name is atomic under the GIL and there is no read-modify-write here to
@@ -35,11 +40,27 @@ tear.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pydantic import BaseModel, ConfigDict, SecretStr
 
 from cowork.common.settings.app_settings import get_app_settings
 
 _minds_credential: str | None = None
+# The organization the desktop has mounted, and the turn key pinned to it.
+# Set only by a desktop that sends its organization; older ones leave both None.
+_organization_id: str | None = None
+_inference_key: InferenceKey | None = None
+
+
+@dataclass(frozen=True)
+class InferenceKey:
+    value: str = field(repr=False)
+    organization_id: str
+    instance_id: str
+    expires_at: datetime
+    # The desktop's workspace pick it was minted for; None is the org's Default.
+    workspace_id: str | None = None
 
 
 def _org_mode() -> bool:
@@ -62,8 +83,60 @@ def set_minds_credential(value: str) -> None:
 
 def clear_minds_credential() -> None:
     """Drop the held credential. Sign-out and a failed hand-over both land here."""
-    global _minds_credential
+    global _minds_credential, _organization_id, _inference_key
     _minds_credential = None
+    _organization_id = None
+    _inference_key = None
+
+
+def set_organization(organization_id: str | None) -> None:
+    global _organization_id
+    if not _org_mode():
+        _organization_id = organization_id
+
+
+def get_organization() -> str | None:
+    return None if _org_mode() else _organization_id
+
+
+def set_inference_key(key: InferenceKey | None) -> None:
+    global _inference_key
+    if not _org_mode():
+        _inference_key = key
+
+
+def get_inference_key() -> InferenceKey | None:
+    return None if _org_mode() else _inference_key
+
+
+def get_inference_credential() -> str | None:
+    """The credential LLM calls bill with.
+
+    With a mounted organization, only a live key pinned to it: the session
+    token would bill whatever organization Keycloak has active right now.
+    """
+    if _org_mode():
+        return None
+    if _organization_id is None:
+        return get_minds_credential()
+    key = _inference_key
+    if (
+        key
+        and key.organization_id == _organization_id
+        and key.expires_at > datetime.now(timezone.utc)
+    ):
+        return key.value
+    return None
+
+
+def missing_minds_key_message() -> str:
+    """Why a MindsHub call has no key: signed out, or a pinned desktop whose turn key couldn't be minted."""
+    if get_app_settings().deployment_kind == "self-hosted":
+        # Its MINDS_API_KEY is always set: MindsHub stays off until the operator sets MINDS_URL.
+        return "MindsHub is not connected. Set MINDS_URL on this server to use MindsHub."
+    if get_organization() and get_minds_credential():
+        return "The MindsHub credential for this organization is not available. Reconnect and try again."
+    return "MindsHub is not connected. Sign in or configure a MindsHub API key first."
 
 
 def get_minds_credential() -> str | None:
@@ -115,3 +188,48 @@ def get_browser_host() -> LocalBrowserHost | None:
     if _shared_process():
         return None
     return _browser_host
+
+
+class LocalComputerBridge(BaseModel):
+    """The desktop app's computer bridge for this launch (ENG-5748): where it
+    listens, the bearer key that opens it, its protocol version, its platform
+    (``darwin`` or ``win32``) and what the OS last said about its
+    permissions. Built only from the checked hand-over body
+    (cowork.api.v1.endpoints.runtime_credential.ComputerBridgeBody). Held like
+    the browser: in memory, refused where more than one person may share this
+    process, and the key never leaves as anything but a SecretStr."""
+
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
+
+    #: ``http://127.0.0.1:<port>``, exactly.
+    url: str
+    key: SecretStr
+    version: int
+    platform: str = ""
+    permissions: dict[str, bool] = {}
+
+
+_computer_bridge: LocalComputerBridge | None = None
+
+
+def set_computer_bridge(bridge: LocalComputerBridge) -> None:
+    """Hold ``bridge`` as the desktop app's computer bridge for the life of this
+    process. Ignored where more than one person may share this process."""
+    global _computer_bridge
+    if _shared_process():
+        return
+    _computer_bridge = bridge
+
+
+def clear_computer_bridge() -> None:
+    """Drop the held bridge. The app sends DELETE when it stops its bridge."""
+    global _computer_bridge
+    _computer_bridge = None
+
+
+def get_computer_bridge() -> LocalComputerBridge | None:
+    """The held bridge, or ``None`` when the app has registered none or more
+    than one person may share this process."""
+    if _shared_process():
+        return None
+    return _computer_bridge
