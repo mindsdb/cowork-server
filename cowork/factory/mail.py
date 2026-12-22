@@ -25,7 +25,8 @@ import asyncio
 import math
 import threading
 import time
-from collections.abc import Sequence
+from bisect import bisect_left
+from collections.abc import Collection, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import NamedTuple, NotRequired, TypedDict
 from uuid import uuid4
@@ -289,6 +290,49 @@ def _sending_chain(*, session: Session, scope: SessionScope, session_id: str) ->
             if chain is not None:
                 return chain
     return f"chain_{uuid4().hex}"
+
+
+def wake_turn_ends(
+    *, session: Session, user_id: str, project_id: str, wakes: Collection[tuple[str, datetime]],
+) -> dict[tuple[str, datetime], datetime]:
+    """When the turn each wake opened ended, keyed by the wake's recipient and its ``announced_at``.
+
+    A wake's turn is its recipient's first turn that mail opened (``turn.started`` with ``opened_by``
+    ``mail``) at or after the wake, placed by the turn's own time and then its sequence.
+    ``mail_wake._confirm_offer`` stamps the messages a wake announces and opens that turn in one write
+    at one time, which ``_sending_chain`` reads from the turn's side. A wake whose turn has no
+    ``turn.ended`` yet, or that no mail-opened turn followed, is left out."""
+    if not wakes:
+        return {}
+    turn_index = col(FactoryEventRow.data)["turn_index"].as_integer()
+    starts = session.exec(select(FactoryEventRow.session_id, FactoryEventRow.at, turn_index).where(
+        FactoryEventRow.user_id == user_id, FactoryEventRow.project_id == project_id,
+        col(FactoryEventRow.session_id).in_(sorted({recipient for recipient, _ in wakes})),
+        FactoryEventRow.kind == "turn.started",
+        col(FactoryEventRow.data)["opened_by"].as_string() == "mail",
+        col(FactoryEventRow.at) >= min(announced for _, announced in wakes),
+    ).order_by(col(FactoryEventRow.at), col(FactoryEventRow.seq))).all()
+    starts_by_recipient: dict[str, list[tuple[datetime, int]]] = {}
+    for recipient, at, index in starts:
+        starts_by_recipient.setdefault(recipient, []).append((at, index))
+    opened: dict[tuple[str, datetime], tuple[str, int]] = {}
+    for recipient, announced in wakes:
+        later = starts_by_recipient.get(recipient, [])
+        first = bisect_left(later, announced, key=lambda start: start[0])
+        if first < len(later):
+            opened[(recipient, announced)] = (recipient, later[first][1])
+    if not opened:
+        return {}
+    # Turn indexes span a session's launches, so a session and an index name one turn.
+    ends = session.exec(select(FactoryEventRow.session_id, turn_index, FactoryEventRow.at).where(
+        FactoryEventRow.user_id == user_id, FactoryEventRow.project_id == project_id,
+        col(FactoryEventRow.session_id).in_(sorted({recipient for recipient, _ in opened.values()})),
+        FactoryEventRow.kind == "turn.ended", turn_index.in_(sorted({index for _, index in opened.values()})),
+    ).order_by(col(FactoryEventRow.at), col(FactoryEventRow.seq))).all()
+    ended: dict[tuple[str, int], datetime] = {}
+    for recipient, index, at in ends:
+        ended.setdefault((recipient, index), at)
+    return {wake: ended[turn] for wake, turn in opened.items() if turn in ended}
 
 
 def _own_message(*, session: Session, scope: SessionScope, session_id: str, mail_id: str) -> MailMessage:

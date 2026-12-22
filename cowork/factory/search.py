@@ -11,6 +11,7 @@ from sqlmodel import Session
 from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.ask_records import NONBLOCKING_ASK_KINDS, AskKind, Harness
+from cowork.factory.contract import LaunchMode
 from cowork.factory.library import page_writer_name, project_labels
 from cowork.factory.library_contracts import PageKind
 from cowork.factory.library_listing import listed
@@ -60,6 +61,8 @@ class AgentHit(_Hit):
     type: Literal["agent"] = "agent"
     work_item_title: str | None
     harness: Harness
+    #: Claude Code only: which Claude path the agent's stored pick runs on. None when the pick names none.
+    launch_mode: LaunchMode | None
     model: str | None
     effort: Effort | None
     state: SessionState
@@ -176,6 +179,7 @@ def _agents(*, session: Session, owner: str, needle: str) -> list[AgentHit]:
     query = select(
         agent.session_id.label("id"), agent.project_id, name.label("title"), _items.title.label("work_item_title"),
         projection["harness"].as_string().label("harness"), projection["state"].as_string().label("state"),
+        projection[("pick", "launch_mode")].as_string().label("launch_mode"),
         projection[("pick", "model")].as_string().label("model"), projection[("pick", "effort")].as_string().label("effort"),
     ).select_from(_sessions.outerjoin(_members, _members.c.session_id == agent.session_id).outerjoin(FactoryWorkItemRow.__table__, _item_link(
         owner=owner, project=agent.project_id, item_id=projection["work_item_id"].as_string(), include_membership=True,
