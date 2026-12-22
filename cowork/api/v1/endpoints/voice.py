@@ -365,19 +365,73 @@ class VoiceConsultRequest(BaseModel):
         return value
 
 
+class VoiceStepRequest(BaseModel):
+    """One step-by-step instruction (ENG-5770, step_macros.json): what was said and the call's context (front app,
+    the place said, visible names, the call's memory)."""
+
+    say: str = Field(min_length=1, max_length=voice_step.MAX_SAY)
+    context: dict = Field(default_factory=dict)
+
+    @field_validator("context")
+    @classmethod
+    def _bounded(cls, value: dict) -> dict:
+        if len(json.dumps(value, default=str)) > 64_000:
+            raise ValueError("context is at most 64 KB")
+        return value
+
+
+class StepTried(BaseModel):
+    """The step that ran and failed: a step-macros pick."""
+
+    macro: str = Field(min_length=1, max_length=40)
+    params: dict = Field(default_factory=dict)
+
+
+class StepCheck(BaseModel):
+    """What the step's check saw."""
+
+    ok: bool = False
+    line: str = Field(default="", max_length=500)
+    checked: str | None = Field(default=None, max_length=60)
+
+
+class VoiceStepConsultRequest(VoiceStepRequest):
+    """Step mode's stuck step (ENG-5822): what was said and a fresh read of the screen (``/voice/step``'s context),
+    the step tried, what its check saw and its error; ``instruction`` is the client's id for the instruction (one
+    consult each)."""
+
+    kind: Literal["step"]
+    tried: StepTried
+    check: StepCheck = Field(default_factory=StepCheck)
+    error: str | None = Field(default=None, max_length=voice_consult.MAX_STUCK_CHARS)
+    instruction: str = Field(default="", max_length=100)
+
+
 @router.post("/consult", dependencies=[Depends(require(AuthenticatedInOrgMode))])
 async def voice_consult_route(
-    body: VoiceConsultRequest, request: Request, response: Response, scope: TenantScope = Depends(get_tenant_scope)
+    body: VoiceStepConsultRequest | VoiceConsultRequest, request: Request, response: Response,
+    scope: TenantScope = Depends(get_tenant_scope),
 ) -> dict:
     """``{id, plan, next, confident, where}`` from the person's own agent
     model (``voice_consult.consult``); ``next`` is a voice_step tool call
     over the observed table, or null. Not confident on a timeout (6 s) or
-    a model failure; 400 on an observe answer it can't read; 403 under ZDR."""
+    a model failure; 400 on an observe answer it can't read; 403 under ZDR.
+    ``kind: "step"`` is step mode's stuck step: ``{id, model, pick, cant?,
+    reason?, ms}`` from the person's planning model (``voice_consult.step_consult``),
+    404 where ``/voice/step`` is."""
+    if isinstance(body, VoiceStepConsultRequest):
+        from cowork.services import computer
+
+        if not get_app_settings().voice_v2_enabled or not computer.on_desktop():
+            raise HTTPException(status_code=404, detail="Not Found")
     if (zdr := await _zdr_state(request, scope)) is not ZdrState.OFF:
         raise _refuse_under_zdr(zdr)
     if not await _computer_usable(scope, zdr):
         raise HTTPException(status_code=403, detail={"code": "computer_unavailable", "message": "Computer control is off."})
     from cowork.services import quick_edit
+
+    if isinstance(body, VoiceStepConsultRequest):
+        return await _step_consult(body, response, scope)
 
     try:
         backend = await quick_edit.resolve_backend(scope)
@@ -392,6 +446,33 @@ async def voice_consult_route(
         )
     except tool_router.ToolSchemaError as exc:
         raise HTTPException(status_code=400, detail={"code": "bad_state", "message": str(exc)}) from exc
+    finally:
+        await backend.close()
+    response.headers["X-Consult-Ms"] = str(done.ms)
+    if done.model:
+        response.headers["X-Consult-Model"] = done.model
+    return done.as_response()
+
+
+async def _step_consult(body: VoiceStepConsultRequest, response: Response, scope: TenantScope) -> dict:
+    """The planning model the person selected, through their providers (``resolved_planning_model``, as their turns
+    plan); none set or reachable is can't, never another model."""
+    from cowork.services import quick_edit
+
+    try:
+        settings = await quick_edit.load_user_settings(scope)
+        planning = getattr(settings, "resolved_planning_model", None)
+        backend = await quick_edit.resolve_backend(scope, settings) if planning else None
+    except Exception:
+        logger.warning("voice step consult: no planning model to ask", exc_info=True)
+        backend = None
+    if backend is None:
+        return voice_consult.StepConsulted(reason="no_planning_model").as_response()
+    try:
+        done = await voice_consult.step_consult(
+            scope, say=body.say, context=body.context, tried=body.tried.model_dump(), check=body.check.model_dump(),
+            error=body.error or "", llm=backend.llm, instruction=body.instruction,
+        )
     finally:
         await backend.close()
     response.headers["X-Consult-Ms"] = str(done.ms)
@@ -646,21 +727,6 @@ async def _v2_answer(job: str, access: tool_router.Access, body: VoiceV2Request,
     if job == "anchor":
         return await voice_v2.resolve_anchor(access, body.say, body.items)
     return await voice_v2.bg_method(access, body.say, body.given)
-
-
-class VoiceStepRequest(BaseModel):
-    """One step-by-step instruction (ENG-5770, step_macros.json): what was said and the call's context (front app,
-    the place said, visible names, the call's memory)."""
-
-    say: str = Field(min_length=1, max_length=voice_step.MAX_SAY)
-    context: dict = Field(default_factory=dict)
-
-    @field_validator("context")
-    @classmethod
-    def _bounded(cls, value: dict) -> dict:
-        if len(json.dumps(value, default=str)) > 64_000:
-            raise ValueError("context is at most 64 KB")
-        return value
 
 
 @router.post("/step", dependencies=[Depends(require(AuthenticatedInOrgMode))])

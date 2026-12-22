@@ -2820,11 +2820,11 @@ def _shortlist(say: str, guess: Pick | None, limit: int) -> list[str]:
     return [m for m in dict.fromkeys(first + rest) if m != tool_router.NO_TOOL][:limit]
 
 
-def model_tools(say: str = "", guess: Pick | None = None) -> list[dict]:
+def model_tools(say: str = "", guess: Pick | None = None, meta_macros: tuple[str, ...] = _MODEL_META) -> list[dict]:
     """The contract's macros (and the meta macros) as the decisions model's tools: every meta macro the model needs
-    and a shortlist of the step macros, so the list stays within what the router can ask about."""
+    (*meta_macros*) and a shortlist of the step macros, so the list stays within what the router can ask about."""
     doc = contract()
-    meta = [k for k in _MODEL_META if k in doc.get("meta", {})]
+    meta = [k for k in meta_macros if k in doc.get("meta", {})]
     names = _shortlist(say, guess, tool_router.MAX_TOOLS - len(meta)) if say or guess else list(doc["macros"])
     tools = []
     for name, spec in [*((k, doc["macros"][k]) for k in names), *((k, doc["meta"][k]) for k in meta)]:

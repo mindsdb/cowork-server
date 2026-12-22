@@ -290,3 +290,164 @@ async def test_a_bare_tool_call_is_confident_and_empty_fields_are_listed(llm):
         {"n": 4, "role": "securetextfield", "name": "Password", "value": ""},
         {"n": 5, "role": "button", "name": "Go"},
     ]}}) == ["c1 'Full name'"]
+
+
+# ── step mode (ENG-5822): one consult of the person's planning model for a stuck step ──
+
+@pytest.fixture
+def step_mode(monkeypatch, llm):
+    """Voice v2 on the desktop, and a person whose selected planning model is set."""
+    from cowork.api.v1.endpoints import voice as voice_ep
+    from cowork.services import computer, quick_edit
+
+    state = SimpleNamespace(planning="the-planning-model", resolved=0, enabled=True)
+    monkeypatch.setattr(voice_ep, "get_app_settings", lambda: SimpleNamespace(voice_v2_enabled=state.enabled))
+    monkeypatch.setattr(computer, "on_desktop", lambda: True)
+
+    async def settings(scope):
+        return SimpleNamespace(resolved_planning_model=state.planning)
+
+    resolve = quick_edit.resolve_backend
+
+    async def counted(scope, *args, **kwargs):
+        state.resolved += 1
+        return await resolve(scope, *args, **kwargs)
+
+    monkeypatch.setattr(quick_edit, "load_user_settings", settings)
+    monkeypatch.setattr(quick_edit, "resolve_backend", counted)
+    voice_consult._step_asked.clear()
+    return state
+
+
+SLACK = {"front_app": "Slack", "front_window": "acme-team - Slack",
+         "screen_names": ["acmehub-payments", "acmehub-design", "general", "Send"],
+         "memory": {"last_place": {"app": "Slack"}}}
+
+
+def _step_body(say="open acme payments", tried=None, **extra):
+    return {"kind": "step", "say": say, "context": extra.pop("context", SLACK),
+            "tried": tried or {"macro": "open_place", "params": {"name": "acme payments"}},
+            "check": {"ok": False, "line": "Still in general.", "checked": "place"},
+            "error": None, "instruction": extra.pop("instruction", "i-1"), **extra}
+
+
+async def test_a_stuck_step_gets_one_recovery_step_in_the_screens_spelling(step_mode, llm):
+    llm.llm = FakeLLM(calls=[_call("click", label="Acmehub-Payments", of="row")])
+    answered = await _consult(_step_body())
+
+    assert answered.status_code == 200, answered.text
+    got = answered.json()
+    assert got["pick"]["macro"] == "click" and got["pick"]["params"] == {"label": "acmehub-payments", "of": "row"}
+    assert got["pick"]["place"] == {"app": "Slack"}
+    assert got["model"] == "the-persons-model" and got["id"].startswith("consult_") and "cant" not in got
+    assert answered.headers["X-Consult-Model"] == "the-persons-model" and "X-Consult-Ms" in answered.headers
+    [(role, asked)] = llm.llm.seen
+    assert role == "plan"  # the planning role: the person's selected planning model
+    names = {t["name"] for t in asked["tools"]}
+    assert {"click", "ask"} <= names and not names & {"anton", "refuse", "confirm", "yes", "none"}
+    said = json.loads(asked["messages"][0]["content"][0]["text"])
+    assert said["tried"] == {"macro": "open_place", "params": {"name": "acme payments"}}
+    assert said["check"] == {"ok": False, "line": "Still in general.", "checked": "place"}
+    assert "acmehub-payments" in said["screen_names"]
+    assert llm.closed == 1
+
+
+@pytest.mark.parametrize("call", [
+    _call("anton", request="do it all"),           # never a recovery
+    _call("confirm", action="send"),               # nor a confirm the model makes up
+    _call("click", label="x", colour="red"),       # a param the contract doesn't have
+    _call("click", label="x", nth="two"),          # a param of the wrong type
+    _call("type_text", field="Search"),            # without the text it requires
+    _call("list_rows", op="shuffle"),              # a value outside the contract's
+    _call("teleport", to="Slack"),                 # no such macro
+])
+async def test_a_recovery_outside_the_contract_is_cant(step_mode, llm, call):
+    llm.llm = FakeLLM(calls=[call])
+    got = (await _consult(_step_body())).json()
+    assert got["pick"] is None and got["cant"] is True and got["reason"] == "outside_contract"
+
+
+async def test_the_model_may_say_it_cant_or_ask_one_question(step_mode, llm):
+    llm.llm = FakeLLM(content='{"cant": "The channel is not in the sidebar."}')
+    got = (await _consult(_step_body(instruction="i-cant"))).json()
+    assert got["pick"] is None and got["cant"] is True and got["reason"] == "The channel is not in the sidebar."
+
+    llm.llm = FakeLLM(calls=[_call("ask", question="Payments or design?")])
+    got = (await _consult(_step_body(instruction="i-ask"))).json()
+    assert got["pick"] == {"macro": "ask", "params": {"question": "Payments or design?"}}
+
+
+async def test_one_consult_per_instruction(step_mode, llm):
+    llm.llm = FakeLLM(calls=[_call("click", label="acmehub-payments", of="row")])
+    first = (await _consult(_step_body(instruction="i-once"))).json()
+    again = (await _consult(_step_body(instruction="i-once"))).json()
+    assert first["pick"]["macro"] == "click"
+    assert again["pick"] is None and again["reason"] == "already_consulted" and "id" not in again
+    assert len(llm.llm.seen) == 1
+
+
+async def test_without_an_instruction_id_what_was_said_is_the_instruction(step_mode, llm):
+    llm.llm = FakeLLM(calls=[_call("click", label="acmehub-payments", of="row")])
+    await _consult(_step_body(instruction=""))
+    again = (await _consult(_step_body(say="Open  ACME payments", instruction=""))).json()
+    assert again["reason"] == "already_consulted" and len(llm.llm.seen) == 1
+
+
+async def test_a_slow_model_times_out_as_cant():
+    slow = FakeLLM(calls=[_call("click", label="acmehub-payments")], delay=1.0)
+    voice_consult._step_asked.clear()
+    done = await voice_consult.step_consult(
+        SimpleNamespace(org_id="o", user_id="u"), say="open acme payments", context=SLACK,
+        tried={"macro": "open_place", "params": {"name": "acme payments"}}, llm=slow, timeout=0.05,
+    )
+    assert done.pick is None and done.error == "timeout" and done.ms < 1000
+    assert done.as_response()["cant"] is True and done.as_response()["reason"] == "timeout"
+    assert voice_consult.STEP_TIMEOUT_S < 8.0  # within the client's wait
+
+
+@pytest.mark.parametrize("body", [
+    _step_body(tried={"macro": "confirm", "params": {"action": "send"}}, instruction="i-confirm"),
+    _step_body(tried={"macro": "refuse", "params": {"reason": "secure_field"}}, instruction="i-refuse"),
+    _step_body(say="type my password", tried={"macro": "type_text", "params": {"text": "x"}}, instruction="i-pw"),
+])
+async def test_no_consult_after_a_refuse_or_a_confirm(step_mode, llm, body):
+    got = (await _consult(body)).json()
+    assert got["pick"] is None and got["reason"] == "not_stuck" and llm.llm.seen == []
+
+
+async def test_a_risky_recovery_still_asks_or_never_runs(step_mode, llm):
+    llm.llm = FakeLLM(calls=[_call("submit")])
+    got = (await _consult(_step_body(say="get the reply out", tried={"macro": "press_keys", "params": {"combo": "return"}},
+                                     instruction="i-send"))).json()
+    assert got["pick"]["macro"] == "confirm" and got["pick"]["params"]["action"] == "send"
+
+    llm.llm = FakeLLM(calls=[_call("click", label="Book now", of="button")])
+    got = (await _consult(_step_body(say="pick the first hotel", instruction="i-book"))).json()
+    assert got["pick"] is None and got["reason"] == "risky"
+
+    llm.llm = FakeLLM(calls=[_call("type_text", text="rm -rf build", submit=True)])
+    terminal = {"front_app": "Terminal", "front_window": "acme - zsh", "screen_names": []}
+    got = (await _consult(_step_body(say="clean the build", context=terminal, instruction="i-rm",
+                                     tried={"macro": "type_text", "params": {"text": "make clean", "submit": True}}))).json()
+    assert got["pick"] is None and got["reason"] == "risky"
+
+
+async def test_the_same_step_again_is_cant(step_mode, llm):
+    llm.llm = FakeLLM(calls=[_call("open_place", name="ACMEHUB-payments")])  # the screen's name, as tried
+    got = (await _consult(_step_body(instruction="i-same", tried={"macro": "open_place", "params": {"name": "acmehub-payments"}}))).json()
+    assert got["pick"] is None and got["reason"] == "same_step"
+
+
+async def test_no_selected_planning_model_is_cant_and_asks_no_other(step_mode, llm):
+    step_mode.planning = None
+    got = (await _consult(_step_body(instruction="i-none"))).json()
+    assert got == {"pick": None, "cant": True, "reason": "no_planning_model", "ms": 0}
+    assert step_mode.resolved == 0 and llm.llm.seen == []
+
+
+async def test_step_consult_is_where_voice_step_is(step_mode, llm):
+    step_mode.enabled = False
+    assert (await _consult(_step_body(instruction="i-off"))).status_code == 404
+    # The step loop's consult is unchanged.
+    llm.llm = FakeLLM(content='{"plan": ["Open Sound"], "confident": false}')
+    assert (await _consult(_body())).status_code == 200
