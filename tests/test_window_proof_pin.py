@@ -150,6 +150,8 @@ STOP_THE_PERSONS_WORK = (
 WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/library/pages/actions", ("POST",)): "hide, mark read or trash selected pages on the person's behalf",
     ("/api/v1/factory/library/pages/actions/{action_id}/undo", ("POST",)): "reverse the person's changes to selected pages",
+    ("/api/v1/factory/library/preferences", ("PATCH",)): "change how the person's Library lists its pages",
+    ("/api/v1/factory/agents/preferences", ("PATCH",)): "change how the person's Agents page lists their agents",
     ("/api/v1/factory/notifier/cursor", ("PUT",)): "skip notifications that the user's desktop has yet to deliver",
     ("/api/v1/factory/kind-of-work/{work_kind}", ("PUT",)): "change the harness, model and starting mode for future work",
     ("/api/v1/factory/kind-of-work/{work_kind}", ("DELETE",)): "remove the user's picks for this kind of work",
@@ -912,8 +914,6 @@ FACTORY_TELEMETRY_EXPORTER = (
 #: WindowProof. Every other write route outside CODE_MODE_PREFIX declares
 #: it, or is open by design (tests/test_open_by_design_pin.py).
 WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
-    ("/api/v1/factory/library/preferences", ("PATCH",)): CHANGES_A_PREFERENCE,
-    ("/api/v1/factory/agents/preferences", ("PATCH",)): CHANGES_A_PREFERENCE,
     ("/api/v1/factory/otlp/v1/logs", ("POST",)): FACTORY_TELEMETRY_EXPORTER,
     ("/api/v1/factory/otlp/v1/metrics", ("POST",)): FACTORY_TELEMETRY_EXPORTER,
     ("/api/v1/factory/sessions/{session_id}/tokens", ("PUT",)): (

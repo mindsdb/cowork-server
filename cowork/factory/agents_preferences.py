@@ -2,10 +2,11 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel, ConfigDict, Field
 from sqlmodel import Session
 
+from cowork.api.v1.permissions import WindowProof, require
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.library_routes import library_owner
 from cowork.factory.models import AgentsViewRow
@@ -43,7 +44,7 @@ def read_agents_preferences() -> AgentsPreferences:
         return _saved(session=session, owner=owner)
 
 
-@router.patch("")
+@router.patch("", dependencies=[Depends(require(WindowProof))])
 def save_agents_preferences(*, patch: AgentsPreferences) -> AgentsPreferences:
     """Change the fields the body names and keep the others. A work item
     filter is kept only on a work item the store holds, so a window restored
