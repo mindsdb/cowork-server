@@ -2198,6 +2198,8 @@ async def test_a_tier_takes_antons_tools_only_on_the_desktop_with_v2_on(inferenc
     from cowork.api.v1.endpoints import voice as voice_ep
     from cowork.services import computer
 
+    # The prompt names the minute, and the requests compared here can fall on two.
+    monkeypatch.setattr(operator, "local_now", lambda tz_name, now=None: "Friday, December 18, 2026, 9:00 AM (UTC)")
     ask = {"id": "c1", "type": "function", "function": {"name": "ask_anton", "arguments": _json.dumps(
         {"task_id": "new", "request": "what does this page say"})}}
     inference.answer = httpx.Response(200, json={"choices": [{"message": {"content": "", "tool_calls": [ask]}}]})
