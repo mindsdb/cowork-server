@@ -6,7 +6,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, status
 
 from cowork.api.v1.endpoints.responses import _shared_turn
-from cowork.api.v1.permissions import AuthenticatedInOrgMode, require
+from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, require
 from cowork.db.scoped import ScopedSession, ScopedSessionDep, TenantScope, get_tenant_scope
 from cowork.db.units import run_db, run_efs_unit
 from cowork.models.comparison import Comparison
@@ -125,7 +125,7 @@ def list_comparisons(scoped: ScopedSessionDep, limit: int = 50, offset: int = 0)
     }
 
 
-@router.post("/", status_code=status.HTTP_201_CREATED)
+@router.post("/", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require(WindowProof))])
 async def create_comparison(body: ComparisonCreateRequest, scope: ScopeDep):
     """Copies the source project's files into each side's sandbox, so it runs
     as one unit on the file store's threads (run_efs_unit)."""
@@ -198,7 +198,7 @@ async def get_comparison_usage(comparison_id: UUID, request: Request, scope: Sco
     return usage.model_dump(by_alias=True)
 
 
-@router.delete("/{comparison_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{comparison_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require(WindowProof))])
 async def delete_comparison(comparison_id: UUID, scope: ScopeDep):
     # The sides are read in one unit and the delete runs in another, so no
     # pooled connection is held while another replica is asked about them.
@@ -226,7 +226,7 @@ async def delete_comparison(comparison_id: UUID, scope: ScopeDep):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
 
 
-@router.put("/{comparison_id}/verdicts/{turn_index}")
+@router.put("/{comparison_id}/verdicts/{turn_index}", dependencies=[Depends(require(WindowProof))])
 def record_verdict(comparison_id: UUID, turn_index: int, body: ComparisonVerdictRequest, scoped: ScopedSessionDep):
     service = ComparisonService(scoped)
     try:
@@ -266,7 +266,7 @@ def _continue_side(
     return _Continued(str(conversation.id), str(conversation.project_id), continued.carried_all)
 
 
-@router.post("/{comparison_id}/sides/{label}/continue")
+@router.post("/{comparison_id}/sides/{label}/continue", dependencies=[Depends(require(WindowProof))])
 async def continue_side(
     comparison_id: UUID,
     body: ComparisonContinueRequest,
