@@ -275,7 +275,7 @@ def artifact_stats_endpoint(
         raise _stats.stats_http_exception(e, desktop=True) from e
 
 
-@router.put("/stats/tracking")
+@router.put("/stats/tracking", dependencies=[Depends(require(WindowProof))])
 def set_stats_tracking_endpoint(req: _StatsTrackingBody, scope: ScopeDep):
     api_key, publish_url = _stats_credential()
     try:

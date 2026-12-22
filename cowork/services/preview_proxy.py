@@ -71,10 +71,9 @@ _CORS_RESPONSE_HEADERS = {
 }
 
 # Backend response headers that would reach past the artifact's own path on
-# the API origin: a service worker scope wider than the proxy path, an
-# HttpOnly cookie on 127.0.0.1 (cookies ignore the port), and wiping the
-# origin's cache and execution contexts. The draft host drops these too.
-_REMOVED_BACKEND_RESPONSE_HEADERS = frozenset({"service-worker-allowed", "set-cookie", "clear-site-data"})
+# the API origin: a service worker scope wider than the proxy path, and wiping
+# the origin's cache and execution contexts. The draft host drops these too.
+_REMOVED_BACKEND_RESPONSE_HEADERS = frozenset({"service-worker-allowed", "clear-site-data"})
 
 # Headers the upstream `httpx` request must not carry — `Content-Length`
 # is recomputed by httpx itself, and `Host` is rewritten below. The other

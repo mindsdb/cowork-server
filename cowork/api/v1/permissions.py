@@ -383,10 +383,11 @@ class WindowProof:
     tests/test_window_proof_pin.py names. Every other route that takes a
     method other than GET and doesn't declare this says why there, in
     WRITES_WITHOUT_THE_PROOF, or is open by design.
+
     A route that creates, changes, deletes or stops the person's own work
-    declares it too: a page in a desktop preview frame is the other caller
-    that may hold the bearer token alone, and it must not do what the
-    person's own agent could do anyway.
+    declares it too. These routes were exempt while agent code on this
+    computer was the only bearer-only caller considered; a page in a desktop
+    preview frame is the caller they now keep out.
 
     The check runs only while the server holds a launch hand-off
     (``app_secret.held_handoff()``), which only ``cowork-server`` started with

@@ -2056,7 +2056,10 @@ async def read_artifact_stats(
     return await _call_stats_service(scope, folder, stats.fetch_stats)
 
 
-@router.put("/workspace/{project_ref}/{artifact_id}/stats/tracking")
+@router.put(
+    "/workspace/{project_ref}/{artifact_id}/stats/tracking",
+    dependencies=[Depends(require(WindowProof))],
+)
 async def set_artifact_stats_tracking(
     project_ref: str,
     artifact_id: ArtifactIdDep,

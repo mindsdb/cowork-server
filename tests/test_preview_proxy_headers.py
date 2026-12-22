@@ -89,7 +89,6 @@ async def test_the_backend_gets_none_of_the_apps_credentials(backend):
 #: What a backend may answer that the proxy must not pass on to the frame.
 DROPPED = {
     "Service-Worker-Allowed": "/",
-    "Set-Cookie": "session=1; HttpOnly; Path=/",
     "Clear-Site-Data": '"cache", "executionContexts"',
 }
 
@@ -100,7 +99,7 @@ def answering_with_dropped_headers(monkeypatch, backend):
     with the headers the proxy drops and one it keeps."""
 
     def answer(request: httpx.Request) -> httpx.Response:
-        headers = {**DROPPED, "X-Backend-Header": "kept"}
+        headers = {**DROPPED, "Set-Cookie": "session=1; HttpOnly; Path=/", "X-Backend-Header": "kept"}
         if request.url.path == "/":
             return httpx.Response(200, html="<html><head></head><body>app</body></html>", headers=headers)
         return httpx.Response(200, json={"ok": True}, headers=headers)
@@ -121,3 +120,5 @@ async def test_the_frame_gets_none_of_the_backends_origin_wide_headers(answering
     for name in DROPPED:
         assert name.lower() not in response.headers
     assert response.headers["x-backend-header"] == "kept"
+    # Cookie sessions of a fullstack app keep working.
+    assert response.headers["set-cookie"] == "session=1; HttpOnly; Path=/"

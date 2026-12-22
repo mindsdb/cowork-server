@@ -1,7 +1,8 @@
 """Artifact-comments endpoints: local journal or a proxy to the cloud service.
 
-Mounted at /api/v1/artifact-comments. The renderer calls these without auth; the
-proxy attaches the user's MindsHub credential upstream (see comments_proxy).
+Mounted at /api/v1/artifact-comments. The renderer sends no MindsHub credential (the
+proxy attaches it upstream, see comments_proxy). On the desktop, writes ask for the
+window proof and reads don't.
 
 Publishing is what switches the source. The renderer always addresses an
 artifact by its canonical `artifact/<uuid>` key, which - since the stable-key

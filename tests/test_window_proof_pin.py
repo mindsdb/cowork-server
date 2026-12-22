@@ -9,7 +9,8 @@ of their own and never the proof (CODE_MODE_WRITES_WITHOUT_THE_PROOF), so
 agent code on the same machine can't do those things for itself. A
 route that creates, changes or deletes the person's own work, or stops it,
 declares it too: a page in a desktop preview frame that got the bearer
-token must not do that, though the person's own agent could.
+token must not do that. These routes were exempt while agent code on this
+computer was the only caller considered that holds the bearer token alone.
 
 The pin matters in both directions, so the assertions run both ways. A route
 that loses the declaration lets an agent holding the bearer token act as the
@@ -132,14 +133,15 @@ ROUTE_OUTSIDE_MESSAGES = (
     "trigger rule the caller wrote, so outside messages prompt the agent there"
 )
 #: A page in a desktop preview frame holding the bearer token is the caller
-#: these two keep out; the person's own agent could do the same anyway.
+#: these two keep out. They were exempt while agent code on this computer was
+#: the only bearer-only caller considered.
 CHANGE_THE_PERSONS_WORK = (
     "create, change, move or delete the person's chats, tasks, projects, files, attachments, artifacts, "
     "comments, pins, comparisons or analytics in their name"
 )
 STOP_THE_PERSONS_WORK = (
     "take down the person's publication, delete or pause a scheduled task, detach a channel binding "
-    "or a chat's folder, withdraw a picked file, or cancel a running turn"
+    "or a chat's folder, withdraw a picked file, take back an added message, or cancel a running turn"
 )
 
 #: (path, methods) -> what a caller holding the bearer token alone (agent code
@@ -480,6 +482,8 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/publish/", ("DELETE",)): STOP_THE_PERSONS_WORK,
     ("/api/v1/publish/stats", ("DELETE",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/stats/tracking", ("PUT",)): PUBLISH_IN_THE_PERSONS_NAME,
+    ("/api/v1/publish/stats/tracking", ("PUT",)): PUBLISH_IN_THE_PERSONS_NAME,
     ("/api/v1/channels/agent", ("PUT",)): (
         "switch the agent messaging channels run on, which detaches every channel's chats from their "
         "conversations"
@@ -587,8 +591,8 @@ ASKS_A_MODEL = (
     "own routes"
 )
 CHANGES_A_PREFERENCE = (
-    "changes a preference of the person or their organization (the app's look, a published "
-    "artifact's analytics) that approves nothing, holds no credential, widens no gate and removes nothing"
+    "changes a preference of the person or their organization (the app's look) that approves nothing, "
+    "holds no credential, widens no gate and removes nothing"
 )
 RECORDS_A_PROVIDER_GRANT = (
     "records the files the person picked in a provider's own picker; the provider's grant, not this "
@@ -613,14 +617,12 @@ CALLER_WITHOUT_THE_PROOF = (
 WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     # Artifacts.
     ("/api/v1/artifacts/checks/{check_id}", ("POST",)): CHANGES_NOTHING,
-    ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/stats/tracking", ("PUT",)): CHANGES_A_PREFERENCE,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/comments-access", ("POST",)): ORG_TENANCY_ONLY,
     ("/api/v1/artifacts/shared-preview", ("POST",)): ORG_TENANCY_ONLY,
     ("/api/v1/artifacts/drafts/{project_ref}/{artifact_id}/link", ("POST",)): SIGNED_IN_ONLY,
     ("/api/v1/artifacts/live-app-share", ("POST",)): SIGNED_IN_ONLY,
     ("/api/v1/artifacts/live-app-share/{share_id}", ("DELETE",)): SIGNED_IN_ONLY,
     ("/api/v1/artifacts/live-app-duplicate", ("POST",)): SIGNED_IN_ONLY,
-    ("/api/v1/publish/stats/tracking", ("PUT",)): CHANGES_A_PREFERENCE,
     ("/api/v1/content-reports/", ("POST",)): ORG_TENANCY_ONLY,
     ("/api/v1/content-reports/artifact", ("POST",)): ORG_TENANCY_ONLY,
     # A member's custom MCP servers on the web: org tenancy only, where auth holds the sign-in.
@@ -827,9 +829,9 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     publishing) and the other writes the criterion covers are the rest. Both
     walkers put each new write route in it unless the route says why not.
     161: voice's consult outcome, which writes a lesson into memory (ENG-5748).
-    213: the person's own work, comment writes and stopping work, now that a
-    page in a desktop preview frame may hold the bearer token."""
-    assert len(proof_routes) <= 213, (
+    215: the person's own work, comment writes, stopping work and a published page's tracking and email
+    gate, now that a page in a desktop preview frame may hold the bearer token."""
+    assert len(proof_routes) <= 215, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )
