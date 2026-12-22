@@ -1837,6 +1837,28 @@ class AppSettings(Settings):
             return 0
         return v
 
+    preview_port: int = Field(
+        default=0,
+        ge=0,
+        le=65535,
+        validation_alias=AliasChoices("COWORK_PREVIEW_PORT"),
+        description=(
+            "Preferred port of the desktop preview listener; the desktop app "
+            "passes one per app run so a restarted server keeps its previews' "
+            "address. 0 (default) takes any free port."
+        ),
+    )  # COWORK_PREVIEW_PORT
+
+    @field_validator("preview_port", mode="before")
+    @classmethod
+    def _unreadable_preview_port_is_any(cls, v: object) -> object:
+        # Only a preference: a bad value must not keep the server from starting.
+        try:
+            port = int(str(v).strip()) if v not in (None, "") else 0
+        except ValueError:
+            return 0
+        return port if 0 <= port <= 65535 else 0
+
     def draft_host_names(self) -> frozenset[str]:
         """COWORK_DRAFT_HOSTS as lower-case host names, without a trailing dot."""
         return frozenset(

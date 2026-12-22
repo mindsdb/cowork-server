@@ -53,6 +53,12 @@ _REFUSAL_REASONS = frozenset(
         "agent_running",
         "unknown_agent",
         "records_delete_cleanup_failed",
+        # The preview listener (cowork/preview_host/app.py).
+        "preview_no_fetch_metadata",
+        "preview_token_malformed",
+        "preview_token_signature",
+        "preview_token_purpose",
+        "preview_host_mismatch",
     }
 )
 

@@ -10,6 +10,7 @@ from cowork import app_secret
 from cowork.api.v1.permissions import OpenByDesign, require
 from cowork.code_sandbox import live_apps_on
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.preview_host.listener import current_preview_listener
 from cowork.common.settings.user_settings import (
     Provider,
     UserSettings,
@@ -18,6 +19,11 @@ from cowork.common.settings.user_settings import (
 from cowork.realtime.availability import websocket_available
 
 router = APIRouter()
+
+
+def _preview_port() -> int | None:
+    listener = current_preview_listener()
+    return listener.port if listener is not None else None
 
 
 def package_version(name: str) -> str | None:
@@ -203,6 +209,9 @@ def health() -> dict:
             *(["computer_control"] if _computer_tool_available() else []),
             *(["websocket"] if websocket_available() else []),
         ],
+        # The desktop preview listener's port while it runs, else None: the
+        # app frames artifact previews there (cowork/preview_host).
+        "preview_port": _preview_port(),
         "anton_available": True,
         "mode": "anton",
         "server_version": package_version("cowork-server"),
