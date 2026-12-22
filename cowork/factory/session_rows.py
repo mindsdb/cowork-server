@@ -10,7 +10,7 @@ from sqlmodel import Session, col, select
 
 from cowork.factory.contract import HOSTED_HARNESSES
 from cowork.factory.coordinator_successors import visible_coordinator
-from cowork.factory.events import STREAM_SOURCES, Stopped
+from cowork.factory.events import Stopped
 from cowork.factory.claude_hook_watch import open_window
 from cowork.factory.models import ClaudeHookPolicy, FactoryEventRow, FactoryHostedTab, FactorySessionRow
 from cowork.factory.session_launches import (
@@ -165,12 +165,6 @@ def project_session_event(*, session: Session, row: FactoryEventRow) -> SessionE
         finish_managed_hook_gap(session=session, session_id=row.session_id, until=row.at)
         current = current.model_copy(update={"managed_hook_gap_since": None})
     updated = reduce_session(current, row)
-    if (stored is not None and stored.coordinator_first_started_at is None and current.flow_agent == "coordinator"
-            and row.kind == "session.started" and (
-                row.source == STREAM_SOURCES.get(row.harness, "hook")
-                or row.harness == "codex_tab" and row.source == "otel" and updated != current
-            )):
-        stored.coordinator_first_started_at = row.at
     effects = SessionEffects()
     if current is not None and updated is not None and (current.stop_attempt or current.past_stops):
         updated, effects = _stop_effects(session, current, updated, row)

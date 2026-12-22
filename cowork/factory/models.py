@@ -302,10 +302,10 @@ class EngineAdapterCursor(FactoryModel, table=True):
     cancel_requested: bool = False
 
 
-# Shared with the timer query so SQLite can use its partial index on each tick.
-COORDINATOR_REMINDER_CANDIDATE = sa.text(
+# The restart query uses this predicate to scan only the stopped coordinators in its partial index.
+STOPPED_COORDINATOR = sa.text(
     "json_extract(projection, '$.flow_agent') = 'coordinator' AND "
-    "json_extract(projection, '$.state') IN ('working', 'idle', 'needs_you', 'waiting_outside', 'limit_reached', 'stopped')"
+    "json_extract(projection, '$.state') = 'stopped'"
 )
 
 
@@ -314,14 +314,12 @@ class FactorySessionRow(FactoryModel, table=True):
 
     __tablename__ = "factory_session_rows"
     __table_args__ = (
-        sa.Index("ix_factory_coordinator_reminders", "coordinator_first_started_at", sqlite_where=COORDINATOR_REMINDER_CANDIDATE),
+        sa.Index("ix_factory_stopped_coordinators", "session_id", sqlite_where=STOPPED_COORDINATOR),
     )
 
     session_id: str = Field(primary_key=True, max_length=255)
     user_id: str = Field(max_length=255)
     project_id: str = Field(max_length=255)
-    # A live coordinator keeps its original four-hour clock when the user deletes its journal.
-    coordinator_first_started_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
     #: A SessionProjection, including the reducer's inputs for the next event.
     projection: dict[str, Any] = Field(sa_type=sa.JSON)  # type: ignore[call-overload]
 

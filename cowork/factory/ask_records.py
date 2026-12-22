@@ -185,9 +185,8 @@ class OwnEffort(BaseModel):
     ultracode: StrictBool
 
 
-#: Why Cowork offers to replace the coordinator: it ran four hours, it compacted, a second start found it running,
-#: or it proposed its own replacement (``cowork.factory.coordinator_lifecycle``).
-ReplaceReason = Literal["four_hours", "compacted", "second_start", "proposed"]
+#: Why Cowork offers to replace the coordinator. Mirrored by cowork's REPLACE_REASONS.
+ReplaceReason = Literal["compacted", "second_start", "proposed"]
 
 
 class Proposal(BaseModel):
