@@ -576,8 +576,7 @@ async def test_current_coordinator_reads_the_work_items_auto_findings(caller, fa
                             item=WorkItemCreate(title="Check the fixture"))
     with write_transaction(db_uri=scope.db_uri) as session:
         page_id = library.append_auto_decision(
-            session=session, owner_user_id=scope.user_id, project_id=scope.project_id, work_item_id=item.id,
-            title="Auto decision log", line="Auto started Review.", summary="Review started", at=datetime.now(UTC),
+            session=session, item=item, line="Auto started Review.", summary="Review started", at=datetime.now(UTC),
         )
     library.publish_pending_page(db_uri=scope.db_uri, page_id=page_id)
     coordinator = agent_token(scope, "coord", flow_agent="coordinator", work_item_id=None)

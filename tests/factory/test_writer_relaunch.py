@@ -28,7 +28,7 @@ from cowork.factory.contract import (
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.events import SessionStarted, SessionStartedData
-from cowork.factory.library import write_page
+from cowork.factory.library import get_page, write_page
 from cowork.factory.models import AskRow, FactoryHostedTab, FactorySessionRow, FactoryWorkItemRow, LibraryTraySendRow
 from cowork.factory.project_extra_folders import ExtraFolderUnavailable
 from cowork.factory.tray_reopen import ReopenRefused, take_branch_back
@@ -416,19 +416,19 @@ async def test_an_ended_builds_send_offers_no_reopen_on_a_closed_work_item(
         await _go_moves_on(client, factory_home, ask_id=answer["reopen"]["ask_id"])
 
 
-async def _reopen(client, home, build: str, send_id: str):
+async def _reopen(client, home, build: str, send_id: str, *, notes=()):
     """Desktop main's reopen of Build with the send's notes, on Build's newest launch."""
     with read_transaction(db_uri=home.db_uri) as db:
         seq = db.get(FactoryHostedTab, build).launch_seq
     return await client.post(HOSTED_TAB_REOPEN_PATH.format(session_id=build), headers={
         **DESKTOP, LAUNCH_SEQ_HEADER: str(seq),
-    }, json={"send_id": send_id, "harness_version": HARNESS_VERSION, "telemetry": "cowork"})
+    }, json={"send_id": send_id, "harness_version": HARNESS_VERSION, "telemetry": "cowork", "notes": list(notes)})
 
 
-async def _composer_send(client, send_id: str):
+async def _composer_send(client, send_id: str, *, notes=()):
     """The user's Send from the Chat composer that holds the Proposed send's notes."""
     return await client.post(FACTORY_TRAY_REOPEN_PATH.replace("{send_id}", send_id), headers=TRAY,
-                             json={"attempt_id": "ra_" + uuid4().hex})
+                             json={"attempt_id": "ra_" + uuid4().hex, "notes": list(notes)})
 
 
 def _send_state(home, send_id: str) -> tuple[str, str | None]:
@@ -590,7 +590,9 @@ async def test_a_send_that_leaves_proposed_with_its_go_gives_back_the_branch_a_f
                                       json={"attempt_id": "ra_" + uuid4().hex}, headers=TRAY)
         elif path == FACTORY_LIBRARY_THREAD_PATH:
             moved = await client.patch(path.format(page_id=page_id, thread_id=answer["send_id"]), headers=TRAY,
-                                       json={"action": "resolve", "revision": 1, "version": 1})
+                                       json={"action": "resolve", "revision": 1, "version": get_page(
+                                           db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page_id,
+                                       ).version})
         else:
             moved = await client.post(path.replace("{send_id}", answer["send_id"]), headers=TRAY)
         assert moved.status_code == 200, moved.text
@@ -707,12 +709,18 @@ async def test_a_reopen_of_a_writer_that_runs_again_and_lost_its_branch_takes_th
             assert db.get(FactorySessionRow, build).projection["state"] == "stopped"
         launched = _launch_count(factory_home)
 
-        refused = await _reopen(client, factory_home, build, second["send_id"])
+        # The handoff to Review added a change-log entry. The reader re-resolves the selected Build passage.
+        head = get_page(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page_id)
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            ((link, note),) = tray._carried_notes(session=db, send_id=second["send_id"])
+            resolved = [{"note_id": link.note_id, "resolved_version": head.version,
+                         "line": head.body_markdown.splitlines().index(note.anchor["quote"]) + 1}]
+        refused = await _reopen(client, factory_home, build, second["send_id"], notes=resolved)
         assert (refused.status_code, refused.json()) == (409, {"detail": "not_reopenable"})
         assert _go_state(factory_home, second["reopen"]["ask_id"])[2] is None
         assert _launch_count(factory_home) == launched
         assert await _authorized(client, review)
-        retried = await _composer_send(client, second["send_id"])
+        retried = await _composer_send(client, second["send_id"], notes=resolved)
         assert retried.status_code == 200, retried.text
         assert (retried.json()["delivered"], retried.json()["reason"]) == ("queued", "stopped")
         assert _launch_count(factory_home) == launched
@@ -801,7 +809,9 @@ async def test_an_engine_build_reopen_whose_passage_went_stale_gives_the_branch_
             write_page(
                 db_uri=factory_home.db_uri, owner_user_id=OWNER, project_id=project_id, session_id=build,
                 flow_agent="build", harness="codex_engine", work_item_id=item, kind="findings", title="Clock test",
-                markdown=FIRST + "\nA later line.\n", page_id=page_id, base_version=1,
+                markdown=FIRST + "\nA later line.\n", page_id=page_id, base_version=get_page(
+                    db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page_id,
+                ).version,
             )
 
         if after_pin:

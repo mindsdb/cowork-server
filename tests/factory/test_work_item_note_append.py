@@ -422,7 +422,9 @@ async def test_library_write_still_refuses_a_work_items_note(caller, factory_hom
         assert (over, new) == ("not_your_page", "not_your_page")
     assert versions(factory_home, item.notes_page_id) == [(1, None, "user", scope.user_id)]
     assert note_text(factory_home, item.notes_page_id) == ORIGINAL
-    assert factory_home.rows(sql="SELECT kind, count(*) FROM library_pages GROUP BY kind") == [("note", 1)]
+    assert factory_home.rows(sql="SELECT kind, count(*) FROM library_pages GROUP BY kind ORDER BY kind") == [
+        ("findings", 1), ("note", 1),
+    ]
 
 
 def test_two_sessions_appending_at_once_both_land_every_line(caller, factory_home, factory_work_item_project):

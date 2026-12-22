@@ -25,6 +25,7 @@ from cowork.factory.contract import (
     PastedImageRefusal,
     SaveRefusal,
 )
+from cowork.factory.findings_document import findings_page_id
 from cowork.factory.environment import factory_owner_user_id, require_signed_in_owner
 from cowork.factory.library import (
     LibraryError,
@@ -85,6 +86,7 @@ class PageList(BaseModel):
 
 
 class WindowPageDetail(PageDetail):
+    is_findings_document: bool = False
     writer_context: TrayWriterContext | None = None
     watcher_stopped: WatcherStopStatus | None = None
 
@@ -235,7 +237,7 @@ def undo_library_action(request: Request, action_id: UUID, undo: LibraryUndoRequ
 
 
 @pages_router.get("/{page_id}", response_model=WindowPageDetail)
-def read_library_page(page_id: str) -> WindowPageDetail:
+def read_library_page(page_id: str, request: Request) -> WindowPageDetail:
     """The page as its file holds it. A page whose file its first read can't
     keep as version 1 answers 409 with the file's refusal and its details,
     and one whose first read the store refused answers as a save does: 503
@@ -250,9 +252,13 @@ def read_library_page(page_id: str) -> WindowPageDetail:
         if status_code is None:
             raise
         raise _refused(error=error, status_code=status_code) from None
+    worker = getattr(request.app.state, "findings_sync_worker", None)
+    canonical = page.work_item_id is not None and page.page_id == findings_page_id(page.work_item_id)
+    if worker and canonical:
+        worker.page_opened(owner=owner, page_id=page.page_id)
     stopped = watcher_status(db_uri=db_uri, owner=owner, project_id=page.project_id, page_id=page.page_id)
     context = page_writer_context(db_uri=db_uri, owner=owner, page_id=page.page_id) if page.writer_session_id else None
-    return WindowPageDetail(**page.model_dump(), watcher_stopped=stopped, writer_context=context)
+    return WindowPageDetail(**page.model_dump(), is_findings_document=canonical, watcher_stopped=stopped, writer_context=context)
 
 
 @pages_router.get("/{page_id}/versions/{version}", response_model=PageVersionDetail)

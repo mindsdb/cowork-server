@@ -15,6 +15,7 @@ from sqlalchemy import or_
 from sqlmodel import Session, col, select
 
 from cowork.factory import tray
+from cowork.factory.findings_document import findings_writer
 from cowork.factory.contract import TRAY_LINE_MAX, TRAY_NOTE_MAX_CHARS
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.library_contracts import ANCHOR_QUOTE_PART, Anchor
@@ -146,7 +147,7 @@ class _Conversation:
             return "queued"
         return None
 
-    def view(self, *, page: LibraryPageRow) -> LibraryThread:
+    def view(self, *, session: Session, page: LibraryPageRow) -> LibraryThread:
         anchor = Anchor.model_validate(self.row.anchor)
         recipient = self.picked_recipient
         if recipient is None and self.sends and self.row.thread_id.startswith("snd_"):
@@ -157,7 +158,7 @@ class _Conversation:
             thread_id=self.row.thread_id, page_id=page.page_id, anchor=anchor,
             matched_version=self.row.matched_version or anchor.version,
             matched_line=self.row.matched_line or anchor.block_line,
-            state=self.state(), revision=self.row.revision, to=recipient if page.writer_session_id else "coordinator",
+            state=self.state(), revision=self.row.revision, to=recipient if findings_writer(session=session, page=page, anchors=[anchor]) else "coordinator",
             entries=sorted(self.entries, key=lambda entry: entry.created_at),
             send_ids=[send.send_id for send in self.sends], resolve_wait=self.wait(),
             returned=self.returned,
@@ -242,7 +243,7 @@ def list_threads(*, db_uri: str, owner_user_id: str, page_id: str) -> list[Libra
         page = tray._owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
         groups = _conversations(session=session, page=page)
         ordered = sorted(groups.values(), key=lambda group: (group.row.created_at, group.row.thread_id))
-        return [group.view(page=page) for group in ordered]
+        return [group.view(session=session, page=page) for group in ordered]
 
 
 def create_thread(*, db_uri: str, owner_user_id: str, page_id: str, create: ThreadCreate) -> LibraryThread:
@@ -261,7 +262,7 @@ def create_thread(*, db_uri: str, owner_user_id: str, page_id: str, create: Thre
                 or Anchor.model_validate(existing.original_anchor) != create.anchor
             ):
                 raise tray.TrayError(code="request_conflict")
-            return _conversation(session=session, page=page, thread_id=existing.thread_id).view(page=page)
+            return _conversation(session=session, page=page, thread_id=existing.thread_id).view(session=session, page=page)
         _check_anchor(page=page, anchor=create.anchor)
         anchor = create.anchor.model_dump(mode="json")
         row = LibraryThreadRow(
@@ -271,7 +272,7 @@ def create_thread(*, db_uri: str, owner_user_id: str, page_id: str, create: Thre
         )
         session.add(row)
         session.flush()
-        return _conversation(session=session, page=page, thread_id=row.thread_id).view(page=page)
+        return _conversation(session=session, page=page, thread_id=row.thread_id).view(session=session, page=page)
 
 
 def _resolve(*, session: Session, group: _Conversation) -> set[str]:
@@ -316,7 +317,7 @@ def change_thread(
             else:
                 row.matched_version, row.matched_line = change.version, change.line
                 session.add(row)
-            return group.view(page=page)
+            return group.view(session=session, page=page)
         if change.action == "resolve" and state in ("open", "orphaned"):
             writers_to_release = _resolve(session=session, group=group)
         elif change.action == "reopen" and state == "resolved":
@@ -333,7 +334,7 @@ def change_thread(
             raise tray.TrayError(code="request_conflict")
         row.revision += 1
         session.add(row)
-        result = group.view(page=page)
+        result = group.view(session=session, page=page)
     for writer in writers_to_release:
         tray.give_branch_back(db_uri=db_uri, owner=owner_user_id, session_id=writer)
     if change.action == "resolve" and result.send_ids:

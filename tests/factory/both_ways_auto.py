@@ -209,6 +209,7 @@ from cowork.factory.event_stream import append_event
 from cowork.factory.go_records import GoPick
 from cowork.factory.handoffs import StepDoneInput, step_done
 from cowork.factory.kind_pick_contract import FACTORY_KIND_OF_WORK_PATH
+from cowork.factory.findings_document import findings_page_id
 from cowork.factory.library import publish_pending_page, write_page
 from cowork.factory.mcp_questions import QuestionInput, QuestionRequest, question_calls
 from cowork.factory.models import (
@@ -1702,23 +1703,17 @@ def _wrong(cell: AutoCell, send: Send) -> Send:
 
 
 def auto_log(bench: Bench, item_id: str | None) -> list[str]:
-    """The lines of the work item's Auto decision log, newest first, without their times: its findings page whose
-    first version Auto wrote. Empty when it has none."""
+    """Auto's dated lines under Decisions in this work item's shared document, newest first."""
     if item_id is None:
         return []
     with read_transaction(db_uri=bench.db_uri) as db:
-        pages = db.exec(select(LibraryPageRow).where(LibraryPageRow.work_item_id == item_id,
-                                                     LibraryPageRow.kind == "findings")).all()
-        for page in pages:
-            first = db.exec(select(PageVersionRow).where(PageVersionRow.page_id == page.page_id,
-                                                         PageVersionRow.version == 1)).first()
-            if first is None or (first.actor or {}).get("kind") != "auto":
-                continue
-            head = db.exec(select(PageVersionRow).where(PageVersionRow.page_id == page.page_id,
-                                                        PageVersionRow.version == page.head_version)).one()
-            text = db.get(PageBlobRow, head.sha256).body.decode()
-            return [line.split(" · ", 1)[1] for line in text.splitlines() if line.startswith("**")]
-    return []
+        page = db.get(LibraryPageRow, findings_page_id(item_id))
+        if page is None:
+            return []
+        head = db.get(PageVersionRow, (page.page_id, page.head_version))
+        text = db.get(PageBlobRow, head.sha256).body.decode()
+        decisions = text.partition("\n## Decisions\n")[2].split("\n## ", 1)[0]
+        return [line.split(" · ", 1)[1] for line in decisions.splitlines() if line.startswith("**")]
 
 
 def _relaunch_own(bench: Bench, ask_id: str) -> None:
