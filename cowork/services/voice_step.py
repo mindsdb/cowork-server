@@ -473,6 +473,12 @@ def pick_rules(say: str, context: dict | None = None) -> Pick | None:
         out = _p("type_text", LIKELY, text=t)  # dictation into the focused field
     if out is None:
         return None
+    if out.macro == "scope" and re.search(r"(?i)\bwidget\b", low) and (w := widget_named(t, context)):
+        out.place = {"app": "Cowork", "window": f"widget: {w}"}  # "in the widget": our widget is the place
+    place = _memory(context).get("last_place")
+    if out.macro == "list_rows" and isinstance(place, dict) and "widget" in str(place.get("window") or "").casefold():
+        w = str(place["window"]).split(":", 1)[-1].strip()
+        out = Pick("widget_change", {"title": w, "change": raw, "send": True}, place={}, confidence=out.confidence)  # the widget's list
     if spelled and out.spelled is None:
         out.spelled = spelled
     for k in ("target", "item", "control", "label", "to") + (("what",) if out.macro == "drag" else ()):
@@ -799,7 +805,14 @@ def _widget_ctx(context: dict) -> bool:
     place = _memory(context).get("last_place")
     return str(context.get("ours_front") or "").casefold() == "widget" or (
         isinstance(last, dict) and str(last.get("kind") or "").casefold() == "widget") or (
-        isinstance(place, dict) and "widget" in str(place.get("window") or "").casefold())
+        isinstance(place, dict) and "widget" in str(place.get("window") or "").casefold()) or (
+        str((_memory(context).get("last_macro") or {}).get("macro") or "").startswith("widget_")) or _widget_front(context)
+
+
+def _widget_front(context: dict) -> bool:
+    """Our widget is what the person sees in front: it is key, or the last step showed or changed it (not closed it)."""
+    last = str((_memory(context).get("last_macro") or {}).get("macro") or "")
+    return str(context.get("ours_front") or "").casefold() == "widget" or (last.startswith("widget_") and last != "widget_close")
 
 
 def widget_named(text: str, context: dict) -> str | None:
@@ -830,7 +843,7 @@ def _r_widget(t, low, context, spelled):
         and not app_in(t, context))
     ctx = _widget_ctx(context)
     if not (named or (ctx and (inside or re.search(r"(?i)\b(?:it|this|that|lo|la|esto|eso)\b|ábrelo|ciérralo|muévelo", low)))
-            or (inside and context.get("widgets_shown"))):
+            or (inside and context.get("widgets_shown")) or (_widget_front(context) and re.match(r"(?i)(?:scroll|baja|sube|desplaza)\b", low))):
         return None
     if named and re.search(r"(?i)\b(?:make|create|build|generate|give) (?:me )?(?:a|an|some|another) (?:[\w-]+ ){0,3}" + _W_NOUN, low):
         return None  # a new one is Anton's
@@ -1148,7 +1161,7 @@ def _r_close(t, low, context, spelled):
     if re.search(r"(?i)\b(?:tab|pestaña)s?\b", xl):
         tm = re.match(r"(?i)^(?:the |la )?(?P<n>.+?) (?:tab|pestaña)$|^(?:la )?pestaña (?:de |del )?(?P<m>.+)$", x)
         name = (tm.group("n") or tm.group("m")) if tm else None
-        if name and re.fullmatch(r"(?i)this|that|current|esta|esa|actual|other|otra", name):
+        if name and re.fullmatch(r"(?i)this|that|current|esta|esa|actual|other|otra|the|la|el", name):
             name = None
         return _p("close", what="tab", title=tab_title(name, context) if name else None)
     if re.search(r"(?i)\b(?:dialog|popup|pop-up|alert|modal|sheet)\b", xl):
@@ -1916,6 +1929,15 @@ def _r_set_value(t, low, context, spelled):
 
 
 def _r_pick_option(t, low, context, spelled):
+    out = _pick_option(t, low, context, spelled)
+    last = _memory(context).get("last_object")
+    if out is not None and not out.params.get("menu") and isinstance(last, dict) and isinstance(last.get("name"), str) and \
+            re.search(r"(?i)radio|popup|pop_up|menu|select|dropdown|combo|option", str(last.get("kind") or "")):
+        out.params["menu"] = last["name"]  # "the second option" / "set it to large": the control talked about last
+    return out
+
+
+def _pick_option(t, low, context, spelled):
     m = re.match(r"(?i)^(?:on the [\w ]+? (?:page|form|screen),?\s+)?(?:choose|select|pick|elige|selecciona|escoge)\s+(?P<o>[\w-]+)\s+"
                  r"(?P<menu>size|plan|color|colour|city|country|tamaño)$", t) or \
         re.match(r"(?i)^(?:choose|select|pick|elige|selecciona|escoge)\s+(?P<o>.+?)\s+(?:for|as|en|para|como)\s+(?:the |my |el |la )?"
@@ -1975,7 +1997,9 @@ def _r_list_rows(t, low, context, spelled):
         return _p("list_rows", op="select_many")
     m = re.match(r"(?i)^select\s+(?P<a>[\w .'-]+?)(?:,\s*|\s+and\s+)(?P<b>[\w .'-]+?)(?:,?\s+and\s+(?P<c>[\w .'-]+))?$", t)
     if m and not re.search(r"(?i)\b(?:all|everything|text|word)\b", low):
-        return _p("list_rows", op="select_many", labels=[x.strip() for x in (m.group("a"), m.group("b"), m.group("c")) if x])
+        said = [re.sub(r"(?i)(?:'s)?(?: (?:row|line|file|entry|item))?(?: too| as well| also)?$", "", x.strip()) for x in
+                (m.group("a"), m.group("b"), m.group("c")) if x]
+        return _p("list_rows", op="select_many", labels=[resolve_name(x, context)[0] for x in said if x])
     return None
 
 

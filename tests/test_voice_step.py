@@ -329,3 +329,20 @@ def test_step_macros_5_counts_neighbour_rows_save_sheet_and_tab_titles():
     tabs = {"front_app": "Chrome", "screen_names": ["Acme Docs – Getting started", "Pricing – Acme Example", "Pricing", "Docs"]}
     assert voice_step.pick_rules("close the pricing tab", tabs).params == {"what": "tab", "title": "Pricing – Acme Example"}
     assert voice_step.pick_rules("Go to Slack, search, type M", {"front_app": "Slack", "apps": ["Slack"]}).params == {"text": "M"}
+
+
+def test_widget_place_rows_and_named_options():
+    assert voice_step.pick_rules("close the tab", {"front_app": "Chrome"}).params == {"what": "tab"}
+    rows = {"front_app": "Ledger", "screen_names": ["Dana Example", "Minura Testperson", "Donna Placeholder"]}
+    assert voice_step.pick_rules("select dana's row and minura's row too", rows).params["labels"] == ["Dana Example", "Minura Testperson"]
+    radio = {"front_app": "Form Lab", "memory": {"last_object": {"kind": "radio_group", "name": "Size"}}}
+    assert voice_step.pick_rules("select the second option", radio).params == {"nth": 2, "menu": "Size"}
+    shown = {"front_app": "Slack", "widgets": ["Daily signups"], "widgets_shown": ["Daily signups"]}
+    assert voice_step.pick_rules("uh in the widget", shown).place == {"app": "Cowork", "window": "widget: Daily signups"}
+    there = {"front_app": "Slack", "widgets": ["Daily signups"], "memory": {"last_place": {"app": "Cowork", "window": "widget: Daily signups"}}}
+    got = voice_step.pick_rules("sort the list by name", there)
+    assert (got.macro, got.params) == ("widget_change", {"title": "Daily signups", "change": "sort the list by name", "send": True})
+    after = {"front_app": "Slack", "widgets": ["Daily signups"], "memory": {"last_macro": {"macro": "widget_show"}}}
+    assert voice_step.pick_rules("scroll down", after).macro == "widget_scroll"
+    closed = {"front_app": "Slack", "widgets": ["Daily signups"], "memory": {"last_macro": {"macro": "widget_close"}}}
+    assert voice_step.pick_rules("scroll down", closed).macro == "scroll"
