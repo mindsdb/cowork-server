@@ -114,6 +114,7 @@ def test_tied_settings_keep_the_same_first_observation_in_both_readers(tab):
     assert store.rows(sql="SELECT cause FROM factory_claude_hook_policies") == [("all_hooks_off",)]
 
 
+@pytest.mark.sqlite_only  # It runs the SQLite lineage.
 @pytest.mark.parametrize("second_snapshot", [False, True])
 def test_upgrade_keeps_legacy_settings_without_inventing_receipt_order(tab, second_snapshot):
     store, first = tab

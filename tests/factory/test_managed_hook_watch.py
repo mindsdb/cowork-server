@@ -414,6 +414,7 @@ async def test_settings_delivery_preserves_idle_time(registered_tab, factory_hom
                                  parameters=(SESSION,)) == [(0, 1200)]
 
 
+@pytest.mark.sqlite_only  # It runs the SQLite lineage.
 async def test_upgrade_corrects_a_legacy_managed_gap_and_keeps_an_independent_outage(registered_tab, factory_home):
     tab, server = registered_tab
     await _export(server=server, session=SESSION, batch=_report(switches={"disableAllHooks": True}))

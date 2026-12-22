@@ -30,3 +30,23 @@
     fact about the deployment's speed, not a defect. It also skips in every CI
     run: it needs two pods reached directly, and CI has no path to a pod, so
     it runs only by hand.
+
+- test: tests/factory/test_repository_facts.py::test_evidence_must_keep_its_own_exit_code
+  reason: >-
+    A case of the matrix, not a missing prerequisite. Codex cites only the
+    command, so the cases that cite a tool_use_id skip for codex_engine. The
+    factory-postgres job runs this file with COWORK_REQUIRE_SERVICES on.
+
+- test: tests/factory/test_ask_hunks.py::test_windows_workspace_file_read_and_outside_refusal
+  reason: >-
+    Windows only. The factory-postgres job runs on Linux.
+
+- test: tests/factory/test_library_folder_both_ways.py::test_each_row_gets_what_it_must[a-folder-on-another-volume]
+  reason: >-
+    It needs COWORK_TEST_OTHER_VOLUME, a writable folder on a second volume,
+    and the factory-postgres job's runner has one disk.
+
+- test: tests/factory/test_anton_events.py::test_paired_observer_stays_with_the_producing_task_after_a_coordinator_turn
+  reason: >-
+    It needs anton.core.llm.call_usage, which the anton-agent release uv.lock
+    pins doesn't ship yet; the test imports it with importorskip.
