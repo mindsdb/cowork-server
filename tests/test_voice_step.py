@@ -751,3 +751,37 @@ def test_owner_call_regressions_in_chat():
     assert (got.macro, got.params) == ("confirm", {"action": "send", "text": "see you at three", "to": "Dana Example"})
     # With nothing asked, a "no" changes nothing and never asks for a name.
     assert voice_step.pick_rules("no", dm).macro == "none"
+
+
+WEEK = {"front_app": "Google Chrome", "front_window": "Calendar - Week of December 21, 2026", "apps": ["Google Chrome"],
+        "screen_names": ["Create", "Today", "Design review, 2:00 PM, December 22, 2026",
+                         "Lunch with Kenzie, 12:30 PM, December 23, 2026", "Launch review - Google Slides"]}
+
+
+def test_the_one_name_shown_that_holds_the_words_is_clicked_in_english_too():
+    assert voice_step.pick_rules("open the design review", WEEK).params == {"label": "Design review"}
+    assert voice_step.pick_rules("abre el almuerzo con kenzie", WEEK).params == {"label": "Lunch with Kenzie"}
+    # Two names hold "review": the rules don't guess.
+    assert voice_step.pick_rules("open the review", WEEK) is None
+
+
+def test_saving_an_event_with_guests_asks_and_save_is_never_typed():
+    editor = {**WEEK, "screen_names": ["Planning", "Save", "Guests"], "focused": "Add title",
+              "event": {"title": "Planning", "guests": ["Minura Testperson"]}}
+    got = voice_step.pick_rules("save it", editor)
+    assert (got.macro, got.params) == ("confirm", {"action": "send_invites", "target": "Planning", "to": "Minura Testperson"})
+    got = voice_step.pick_rules("save it", {**editor, "event": {"title": "Planning", "guests": []}})
+    assert (got.macro, got.params) == ("click", {"label": "Save"})
+    plain = {k: v for k, v in editor.items() if k != "event"}
+    assert voice_step.pick_rules("save it", plain).macro == "click"
+    assert voice_step.pick_rules("save it", {"front_app": "TextEdit"}).params == {"combo": "cmd+s"}
+
+
+def test_the_one_suggestion_offered_and_a_dialogs_button_by_its_verb():
+    guests = {**WEEK, "screen_names": ["You", "Guests"], "focused": "Add guests", "memory": {
+        "last_macro": {"macro": "type_text", "params": {"text": "minura", "field": "guests"}},
+        "suggestions": ["Minura Testperson <minura@example.com>"]}}
+    assert voice_step.pick_rules("yeah her", guests).params == {"option": "Minura Testperson", "menu": "guests"}
+    dialog = {**WEEK, "screen_names": ["Send invitation emails?", "Don't send", "Send"]}
+    assert voice_step.pick_rules("send them, yes", dialog).params == {"label": "Send"}
+    assert voice_step.pick_rules("don't send", dialog).params == {"label": "Don't send"}

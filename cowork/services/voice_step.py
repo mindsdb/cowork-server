@@ -2643,6 +2643,12 @@ def _r_apps(t, low, context, spelled):
             return _p("pick_option", option=f"{n} {'person' if n == 1 else 'people'}", menu="party size")
         if (clock := _clock(bare)) and int(clock.split(":")[0]) in range(6, 11) and clock.endswith("PM"):
             return _p("pick_option", option=clock, menu="time")
+    event = context.get("event") if isinstance(context.get("event"), dict) else {}
+    if kind == "calendar" and event and re.fullmatch(r"(?i)(?:(?:ok(?:ay)?|now)[,]?\s+)?(?:save|guarda)(?: it| this| the event| (?:el|lo))?", bare):
+        guests = [str(g) for g in event.get("guests") or [] if str(g).strip()]
+        if guests and not said_yes:  # invites go out with the save: a yes first, naming who gets them
+            return _p("confirm", action="send_invites", target=str(event.get("title") or "") or None, to=", ".join(guests[:5]))
+        return _p("click", label="Save")
     if kind == "calendar":
         m = re.fullmatch(r"(?i)(?:make it |have it )?(?P<w>start|end|begin|finish)(?:s)? at (?P<c>.+)|(?:que )?(?P<es>empiece|termine) a las (?P<c2>.+)", bare)
         if m and (clock := _clock("at " + (m.group("c") or m.group("c2")), evening=False)):
@@ -2889,12 +2895,78 @@ def _r_pending_field(t, low, context, spelled):
     return _p("type_text", text=_strip_quotes(t), field=field)
 
 
+#: Spanish words a name on screen is often in English for ("el almuerzo con Kenzie" is "Lunch with Kenzie").
+_ES_EN = {"almuerzo": "lunch", "comida": "lunch", "cena": "dinner", "desayuno": "breakfast", "reunión": "meeting",
+          "reunion": "meeting", "llamada": "call", "revisión": "review", "revision": "review", "con": "with", "de": "of",
+          "plan": "plan", "planificación": "planning", "diseño": "design", "equipo": "team", "semanal": "weekly"}
+_OPEN_SHOWN = re.compile(r"(?i)^(?:(?:please|just|now|okay|ok)[,]?\s+)*(?:open|click(?: on)?|select|show(?: me)?|abre|haz clic en|"
+                         r"selecciona|muéstrame)\s+(?:the |that |this |my |el |la |los |las |mi )?(?P<x>.+)$")
+_NAME_STOP = frozenset({"the", "a", "an", "el", "la", "los", "las", "un", "una", "my", "mi", "on", "in", "en"})
+
+
+def _words_in(name: str) -> set[str]:
+    return {_stem(_fold(w)) for w in re.findall(r"[^\W_]+", re.sub(r"\S+@\S+", " ", name))}
+
+
+def _r_open_shown(t, low, context, spelled):
+    """"open the design review": the one name shown that holds every word said (or their English, for a Spanish
+    request), clicked by those words as the screen writes them; with several such names, the rules after read it."""
+    m = _OPEN_SHOWN.match(t)
+    if not m or _is_app(m.group("x"), context) or _verb_start(m.group("x")):
+        return None
+    said = [w for w in re.findall(r"[^\W_]+", m.group("x").casefold()) if w not in _NAME_STOP]
+    if not said:
+        return None
+    for words in (said, [_ES_EN.get(w, w) for w in said]):
+        want = {_stem(_fold(w)) for w in words}
+        shown = [n for n in context.get("screen_names") or [] if isinstance(n, str) and want <= _words_in(n)]
+        if len(shown) == 1:
+            first = re.split(r",\s*", shown[0])[0]
+            return _p("click", label=first if want <= _words_in(first) else shown[0])
+        if len(shown) > 1:
+            return None
+    return None
+
+
+def _r_dialog_answer(t, low, context, spelled):
+    """A dialog's question on screen ("Send invitation emails?") answered by its verb ("send them, yes"): its button."""
+    names = [n for n in context.get("screen_names") or [] if isinstance(n, str)]
+    if not any(n.strip().endswith("?") for n in names):
+        return None
+    verb = re.match(r"(?i)^(?:(?:yes|yeah|ok(?:ay)?|sure|sí)[,.]?\s+)?(?P<v>send|save|delete|discard|replace|allow|keep|leave|"
+                    r"don'?t send|don'?t save|cancel)\b", low)
+    if not verb or not (re.search(r"(?i)\b(?:yes|yeah|ok(?:ay)?|sure|sí|please|it|them|that)\b|^\S+$", low)
+                        or re.match(r"(?i)don'?t|cancel", verb.group("v"))):
+        return None
+    v = verb.group("v").replace("’", "'")
+    button = next((n for n in names if _fold(n.rstrip(".")) == _fold(v) or _fold(n).startswith(_fold(v) + " ")
+                   and not n.strip().endswith("?")), "")
+    return _p("click", label=button) if button else None
+
+
+def _r_save(t, low, context, spelled):
+    """"save it": the Save button shown, else the save keys; never typed into the focused field."""
+    if not re.fullmatch(r"(?i)(?:(?:ok(?:ay)?|now|and)[,]?\s+)?(?:save|guarda)(?: it| this| the (?:file|document|doc|changes|event)|"
+                        r" (?:el|lo|los cambios))?", low):
+        return None
+    if any(isinstance(n, str) and n.strip().casefold() == "save" for n in context.get("screen_names") or []):
+        return _p("click", label="Save")
+    return _p("press_keys", combo="cmd+s")
+
+
 def _r_suggestion(t, low, context, spelled):
     """"The first suggestion" after typing in a field: the shown name that holds what was typed, picked in that field
     (its suggestions list); without one shown, the rules after this read it."""
     m = re.fullmatch(r"(?i)(?:(?:pick|choose|select|take|use) )?(?:the )?(?:first|top) (?:suggestion|one|option|match)|"
                      r"(?:la )?primera (?:sugerencia|opción)", low)
     last = _memory(context).get("last_macro") or {}
+    offered = [str(x) for x in _memory(context).get("suggestions") or [] if isinstance(x, str) and x.strip()]
+    field = (last.get("params") or {}).get("field")
+    if offered and (m or (len(offered) == 1 and re.fullmatch(
+            r"(?i)(?:(?:yes|yeah|yep|sure|ok(?:ay)?|sí)[,.]?\s*)?(?:her|him|them|that one|that|this one|the one|ella|él|esa|ese)?|"
+            r"(?:yes|yeah|yep|sure|ok(?:ay)?|sí)", low))):
+        name = re.sub(r"\s*<[^>]*>\s*$", "", offered[0]).strip()  # "Minura Testperson <minura@example.com>"
+        return _p("pick_option", option=name, **({"menu": field} if field else {}))
     typed = str((last.get("params") or {}).get("text") or "")
     if not m or last.get("macro") != "type_text" or not typed.strip():
         return None
@@ -2902,7 +2974,6 @@ def _r_suggestion(t, low, context, spelled):
                     any(_compact(w).startswith(_compact(typed)) for w in re.split(r"[\s,_\-]+", n) if w)), key=len)
     if not shown:
         return None
-    field = (last.get("params") or {}).get("field")
     return _p("pick_option", option=shown[0], **({"menu": field} if field else {}))
 
 
@@ -2985,10 +3056,10 @@ def _r_none(t, low, context, spelled):
 
 
 _RULES = [
-    _r_switcher, _r_pending_field, _r_web_address, _r_google_site, _r_event, _r_apps, _r_suggestion, _r_none, _r_refuse, _r_chat_place, _r_destructive, _r_context_menu, _r_widget, _r_anton, _r_system, _r_messages, _r_window_desktop, _r_desktop, _r_window_state, _r_close, _r_tab,
+    _r_switcher, _r_pending_field, _r_web_address, _r_google_site, _r_event, _r_apps, _r_suggestion, _r_dialog_answer, _r_save, _r_none, _r_refuse, _r_chat_place, _r_destructive, _r_context_menu, _r_widget, _r_anton, _r_system, _r_messages, _r_window_desktop, _r_desktop, _r_window_state, _r_close, _r_tab,
     _r_window_by_title, _r_browse, _r_files, _r_open_place, _r_menu, _r_open_app, _r_open_named, _r_window_pick, _r_window_place, _r_go_back, _r_scroll,
     _r_find_page, _r_clipboard, _r_edit, _r_dialog, _r_toggle, _r_set_value, _r_pick_option, _r_list_rows, _r_drag,
-    _r_replace, _r_search, _r_type, _r_submit, _r_keys, _r_click, _r_look, _r_folder_bare, _r_bare_app,
+    _r_replace, _r_search, _r_type, _r_submit, _r_keys, _r_open_shown, _r_click, _r_look, _r_folder_bare, _r_bare_app,
 ]
 
 
