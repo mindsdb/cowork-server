@@ -738,3 +738,16 @@ def test_the_words_after_an_unfinished_instruction_go_in_its_field():
     # A new instruction is read as one.
     other = voice_step.pick_rules("open the drafts", gmail)
     assert other is None or other.macro != "type_text"
+
+
+def test_owner_call_regressions_in_chat():
+    slack = {"front_app": "Slack", "apps": ["Slack"], "screen_names": ["#general", "#eng-oncall", "Dana Example"]}
+    # "call" in a channel's name is no calendar event off the calendar.
+    got = voice_step.pick_rules("open eng on call", slack)
+    assert (got.macro, got.params) == ("open_place", {"name": "eng-oncall", "kind": "channel"})
+    # "send <words>" in the open conversation sends the words, after a yes; "send" is never typed.
+    dm = {**slack, "focused": "Message Dana Example", "value": "", "memory": {"last_place": {"app": "Slack"}}}
+    got = voice_step.pick_rules("send see you at three", dm)
+    assert (got.macro, got.params) == ("confirm", {"action": "send", "text": "see you at three", "to": "Dana Example"})
+    # With nothing asked, a "no" changes nothing and never asks for a name.
+    assert voice_step.pick_rules("no", dm).macro == "none"

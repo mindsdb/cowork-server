@@ -789,7 +789,7 @@ def _meta(raw: str, t: str, low: str, spelled: str | None, context: dict, mem: d
             return Pick("ask", {"question": "name", "offer_spelling": True})  # not that name: ask for it, offer spelling
         if offer or question:
             return _p("no", LIKELY)
-        return _p("no", GUESS)
+        return _p("none", LIKELY)  # nothing asked: a "no" changes nothing, and never asks for a name
     if _WRONG.match(bare):
         cands = [c for c in (mem.get("candidates") or []) if isinstance(c, str)] + _offer_names(mem.get("offer"))
         current = {str(v) for v in ((last or {}).get("params") or {}).values()}
@@ -1455,8 +1455,8 @@ def _event_name(said: str, context: dict) -> str:
 def _r_event(t, low, context, spelled):
     """A calendar event by its name, as click of event (when: now or today for which showing); "that meeting" is the
     event named last. In Zoom a meeting is the call itself: its own rules."""
-    if app_kind(context) == "zoom":
-        return None
+    if app_kind(context) == "zoom" or not (app_kind(context) == "calendar" or re.search(r"(?i)\bcalendar\b", low)):
+        return None  # an event chip is on the calendar: elsewhere "call" or "meeting" is a word of a name
     def when(m):
         w = (m.group("w") or "").casefold() if m else ""
         return {"right now": "now", "now": "now", "ahora": "now"}.get(w, "today" if w else None)
@@ -2932,6 +2932,16 @@ def _r_chat_place(t, low, context, spelled):
     chat = _chat_app(context)
     if not chat:
         return None
+    composer = re.search(r"(?i)composer|message|reply|mensaje", str(context.get("focused") or ""))
+    m = re.fullmatch(r"(?i)(?:send|envía|manda)\s+(?P<x>.+)", t)
+    if m and composer and _discussed_app(context).casefold() in _CHAT and not re.fullmatch(
+            r"(?i)(?:it|that|this|the message|my message|the reply|lo|eso)(?: to .+)?|(?:a |the )?(?:message|dm|reply) to .+|to .+",
+            m.group("x").strip()):
+        # "send see you at three" in the open conversation: a send of the words, never typing "send".
+        focused = re.match(r"(?i)^(?:message|reply to|mensaje a)\s+#?(?P<n>.+)$", str(context.get("focused") or "").strip())
+        to = _open_conversation(context) or (focused.group("n").strip() if focused else None)
+        return Pick("confirm", {"action": "send", "text": _strip_quotes(m.group("x")), **({"to": to} if to else {})},
+                    place={"app": _discussed_app(context)})
     m = re.fullmatch(rf"(?i)(?:post|send|say|write)\s+(?P<x>.+?)\s+(?:in|to|on|into)\s+{_CHANNEL_SAID}", t)
     if m and (low.startswith("post") or re.search(r"(?i)\bchannel\b|#", low)) and not re.search(r"(?i)@|\bdm\b", low):
         return Pick("confirm", {"action": "send", "text": _strip_quotes(m.group("x")), "target": _channel(m.group("c"), context)},
