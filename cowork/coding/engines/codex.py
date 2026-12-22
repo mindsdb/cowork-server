@@ -223,6 +223,9 @@ class CodexEngineSession:
         # configuration home so direct Code and trusted workspace connectors
         # cannot become part of a Factory thread.
         self._factory_mcp = config.factory_mcp
+        if config.windows_local:
+            from cowork.coding.windows_local import local_home
+            cowork_root = local_home(cowork_root)
         codex_home = codex_config.prepare_home(cowork_root=cowork_root, factory=self._factory_mcp is not None)
         self._config_path = codex_home / "config.toml"
         self._config_path.touch(exist_ok=True)
@@ -330,6 +333,10 @@ class CodexEngineSession:
             self._client.initialize()
             if self._factory_mcp:
                 self._check_factory_mcp(workspace, self._factory_mcp)
+            if config.windows_local:
+                from cowork.coding.windows_local import ready
+                if not ready(self._client):
+                    raise RuntimeError("The Windows sandbox is not ready. Set up Local again.")
             self._register_skill_roots(roots)
             self._skill_policy.refresh(self._client)
             if config.fork_from_thread_id:

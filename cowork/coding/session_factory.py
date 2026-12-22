@@ -54,6 +54,7 @@ from cowork.coding.workspace import (
     WorkspaceManager,
     _org_mode,
 )
+from cowork.coding import windows_local
 from cowork.coding.workspace_mode import resolve_workspace_mode
 from cowork.services.skills import CodeSkillService
 
@@ -159,6 +160,7 @@ class PendingLocalSession:
 # can produce. Everything else on a placeholder is owned by the user or the
 # turn lifecycle while the task prepares.
 _PREPARED_FIELDS = (
+    "windows_local_identity",
     "resource_ids",
     "source_path",
     "workspace_path",
@@ -285,6 +287,7 @@ class CodingSessionFactory:
         self.registry = registry
         self.store = store
         self.workspaces = workspaces
+        self.windows_local = windows_local.WindowsLocal(workspaces.root)
         self.projects = projects
         self.playbooks = playbooks
         self.skills = skills
@@ -397,6 +400,17 @@ class CodingSessionFactory:
             )
             runs_locally = control_snapshot.computer.id == self.control.local_computer.id
             explicit_mode = request.explicit_workspace_mode
+            windows_ready = False
+            # Windows Local is for the user's own folder. A Factory agent works in
+            # the folders Factory prepared, as on any other platform, and never
+            # gets the user's folder in place on Windows.
+            if (factory_workspace is None and runs_locally and windows_local.on_windows() and not _org_mode()
+                    and explicit_mode != WorkspaceMode.worktree):
+                try:
+                    folder = self.windows_folder(project, request.path)
+                    windows_ready = self.windows_local.configured(folder)
+                except (OSError, WorkspaceError, ValueError):
+                    pass
             moved_from_busy_folder = False
             try:
                 org_mode = _org_mode()
@@ -410,7 +424,7 @@ class CodingSessionFactory:
                         (request.workspace_mode if request.workspace_mode_is_default else None)
                         or (project.default_workspace_mode if project else None),
                         runs_locally=runs_locally,
-                        org_mode=org_mode,
+                        org_mode=org_mode, windows_ready=windows_ready,
                     )
                 if workspace_mode == WorkspaceMode.in_place and request.repository_setup is not None:
                     if explicit_mode is not None:
@@ -473,11 +487,15 @@ class CodingSessionFactory:
                     try:
                         workspace_mode = resolve_workspace_mode(
                             WorkspaceMode.in_place, None,
-                            runs_locally=runs_locally, org_mode=_org_mode(),
+                            runs_locally=runs_locally, org_mode=_org_mode(), windows_ready=windows_ready,
                         )
                         self.in_place_roots(project, request.resource_ids, request.path)
                     except (ValueError, WorkspaceError) as exc:
                         raise problem from exc
+            if workspace_mode == WorkspaceMode.in_place and windows_local.on_windows() and factory_workspace is None:
+                if engine_id != "codex" or not windows_ready:
+                    raise ValueError("Set up the Windows sandbox for this folder first.")
+                windows_local.check_controls(request.permission_mode, request.network_access, request.additional_dirs)
             validate_directories(request.additional_dirs)
             pinned_skills = None
             if factory_workspace is not None and factory_workspace.skill_graph is not None:
@@ -551,6 +569,19 @@ class CodingSessionFactory:
             self.abandon(pending)
             raise
         return pending
+
+    def windows_folder(self, project: CodeProject | None, path: str | None) -> Path:
+        if project is not None:
+            if len(project.resources) != 1:
+                raise ValueError("Windows Local supports one folder per task.")
+            [(resource, folder)] = self.project_workspaces.in_place_roots(project)
+            path = resource.path
+        else:
+            folder = self.workspaces.in_place_root(path or "")
+        # Do not silently widen permission from a subdirectory to its repository.
+        if not path or windows_local.folder_key(Path(path).expanduser(), self.workspaces.root)[0] != folder:
+            raise ValueError("Choose the project root.")
+        return folder
 
     def in_place_roots(
         self,
@@ -853,8 +884,8 @@ class CodingSessionFactory:
             "resources": [resource for resource in project.resources if resource.id in selected],
         })
 
-    @staticmethod
     def _build_local_session(
+        self,
         *,
         session_id: str,
         request: SessionCreateRequest,
@@ -884,7 +915,14 @@ class CodingSessionFactory:
         untracked = workspace_mode == WorkspaceMode.in_place and any(
             not item.base_revision for item in (preparation.task_workspaces or (primary,))
         )
+        identity = None
+        if windows_local.on_windows() and workspace_mode == WorkspaceMode.in_place and not factory:
+            folder = Path(primary.workspace_path)
+            if not self.windows_local.has_consent(folder):
+                raise ValueError("The Windows Local folder changed. Set up the folder again.")
+            identity = windows_local.folder_key(folder, self.workspaces.root)[1:]
         return CodingSession(
+            windows_local_identity=identity,
             id=session_id,
             title=task_title(request.prompt),
             engine_id=engine_id,
