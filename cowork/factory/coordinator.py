@@ -179,10 +179,9 @@ _SHORT_ID_WORDS = "<short id>"
 def coordinator_start_line(*, label: str) -> str:
     """The coordinator's first prompt, which names its project, its tools, the project pages it keeps, and what the
     two typed lines of new work ask (``send_record_contracts.COORDINATOR_PREPARE_LINE`` and
-    ``COORDINATOR_SUGGEST_LINE``). On either line, and in its first turn, it first suggests for each open to-do that
-    has no suggestion, since no line reached it for a to-do added while it was down. A resumed coordinator keeps its
-    conversation and this line with it, and Start's resume is always followed by the prepare line, so the sweep runs
-    whether the coordinator was started again or resumed.
+    ``COORDINATOR_SUGGEST_LINE``). On either line, and in its first turn, it first suggests for each other unstarted
+    work item and open to-do that has no suggestion, since no line reached it for one added while it was down. A
+    resumed coordinator keeps its conversation and this line with it, so its next typed line runs the sweep.
 
     No Factory skill reaches a Codex tab (``factory_skills_reach``), so the line itself carries the project pages'
     rules for a Codex tab coordinator, and names no skill.
@@ -211,14 +210,17 @@ def coordinator_start_line(*, label: str) -> str:
         "what you know about it to its description with work_item_note_append, and store your suggestion with "
         "work_item_suggest, with the repositories its work needs from work_item_get's project_repositories: read "
         "its linked ticket, its Start text and the project's Context, pick the fewest repositories the work changes, "
-        "and say which you read in repositories_from. "
+        "and say which you read in repositories_from. Give as the reason one plain sentence on what the work changes, "
+        "since its card shows it as what Plan will do. "
         f'When the user types "{suggest}", the user just added that to-do: read it with '
-        "work_item_get and store your suggestion with work_item_suggest. Each line names the item by its short id, "
+        "work_item_get and store your suggestion with work_item_suggest, with its repositories and its reason as for "
+        "a work item. Each line names the item by its short id, "
         "the first eight characters of the id work_item_list gives, and neither asks you to start anything. "
-        "On either line, first store a suggestion with work_item_suggest for every open to-do of this project that "
-        "has none, then answer the line, so a to-do added while you were stopped or not running gets one. "
-        "In this first turn, store a suggestion with work_item_suggest for every open to-do of this project that has "
-        "none: work_item_list with state draft and limit 200 lists each to-do with item_type todo, and suggested false "
+        "On either line, first store a suggestion with work_item_suggest for every other unstarted work item and open "
+        "to-do of this project that has none, then answer the line, so one added while you were stopped or not running "
+        "gets one. "
+        "In this first turn, store a suggestion with work_item_suggest for every unstarted work item and open to-do of "
+        "this project that has none: work_item_list with state draft and limit 200 lists both, with suggested false "
         "for one with no suggestion."
     )
 

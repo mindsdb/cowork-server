@@ -514,6 +514,32 @@ async def test_the_first_start_line_names_each_image_the_description_links_on_ev
     assert item.title == "Fix the login test."
 
 
+async def test_the_cards_start_names_an_image_added_after_the_create(api, body, factory_home):
+    """The go's line is the work item's as it is at the user's Start, on the harness the card already showed."""
+    images = library.store_library_folder(db_uri=factory_home.db_uri) / body["project_id"] / "images"
+    images.mkdir(parents=True)
+    chart = images / "0123456789abcdef0123456789abcdef.png"
+    chart.write_bytes(b"\x89PNG")
+    async with api as client:
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, "coordinator_prepares": True})
+        assert posted.status_code == 201, posted.text
+        receipt = posted.json()
+        card = (await client.get(f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}/first-start", headers=START)).json()
+        item = get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=receipt["id"])
+        library.save_page_version(
+            db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=item.notes_page_id, base_version=1,
+            markdown=f"Fix the login test.\n{CHART}\n", summary=None, save_id=str(uuid4()),
+        )
+        answered = await client.post(f"/api/v1/factory/asks/{card['ask_id']}/answer", headers=START, json={
+            "decision": "start", "opened_seq": card["opened_seq"], "pick": card["pick"], "memory_level": None,
+        })
+        assert answered.status_code == 200, answered.text
+        launch = await check(client, session_id=str(uuid4()), ask_id=receipt["proposal_ask_id"])
+        assert launch.status_code == 200, launch.text
+    assert launch.json()["start_line"].count(
+        f" Its description links an image: '{chart}'. Open it with your file tools.") == 1
+
+
 def test_the_start_line_quotes_each_image_path_as_a_shell_reads_it(tmp_path):
     first, second = tmp_path / "Team's Library" / "images" / "a.png", tmp_path / "b.png"
     assert first_start.images_instruction([]) == ""
@@ -901,6 +927,57 @@ async def test_drop_undo_restores_the_retryable_draft_start_with_a_fresh_opening
         assert next_start["opened_seq"] > retry["opened_seq"]
 
 
+async def _drop_and_undo(client, item_id: str, *, between=None) -> str:
+    """Drop the work item, run ``between``, undo the drop, and answer the state the work item comes back in."""
+    dropped = (await client.post(f"{FACTORY_WORK_ITEMS_PATH}/{item_id}/drop", headers=START)).json()
+    assert dropped["dropped"], dropped
+    if between is not None:
+        await between()
+    restored = await client.post(FACTORY_WORK_ITEMS_PATH + "/bulk/undo", headers=START,
+                                 json={"undo_token": dropped["undo_token"]})
+    return restored.json()["results"][0]["state"]
+
+
+@pytest.mark.parametrize("checked_while_dropped", [True, False])
+async def test_a_drop_between_the_go_and_the_launch_keeps_a_start_once_undone(
+    api, body, factory_home, checked_while_dropped,
+):
+    async with api as client:
+        created = (await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body)).json()
+        root = f"{FACTORY_WORK_ITEMS_PATH}/{created['id']}"
+
+        async def go_check():
+            refused = await check(client, session_id=str(uuid4()), ask_id=created["proposal_ask_id"])
+            assert (refused.status_code, refused.json()["detail"]) == (409, "go_work_item_closed")
+
+        assert await _drop_and_undo(client, created["id"], between=go_check if checked_while_dropped else None) == "draft"
+        card = (await client.get(root + "/first-start", headers=START)).json()
+        if checked_while_dropped:
+            # The go check withdrew the go, so the card opens again and waits for another click.
+            assert (card["state"], card["pick"]["model"]) == ("open", PICK["model"])
+            assert (await check(client, session_id=str(uuid4()), ask_id=card["ask_id"])).status_code == 404
+            started = await client.post(f"/api/v1/factory/asks/{card['ask_id']}/answer", headers=START, json={
+                "decision": "start", "opened_seq": card["opened_seq"], "pick": card["pick"], "memory_level": None,
+            })
+            assert started.status_code == 200, started.text
+        else:
+            # No go check ran while it was dropped, so the click still stands.
+            assert card["state"] == "approved"
+        launch = await check(client, session_id=str(uuid4()), ask_id=card["ask_id"])
+        assert launch.status_code == 200, launch.text
+
+
+async def test_a_drop_and_undo_of_started_work_opens_no_first_start(api, body, factory_home):
+    async with api as client:
+        created = (await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body)).json()
+        with write_transaction(db_uri=factory_home.db_uri) as session:
+            session.get(FactoryWorkItemRow, created["id"]).state = "in_progress"
+            session.get(AskRow, created["proposal_ask_id"]).state = "withdrawn"
+        assert await _drop_and_undo(client, created["id"]) == "in_progress"
+        with read_transaction(db_uri=factory_home.db_uri) as session:
+            assert session.get(AskRow, created["proposal_ask_id"]).state == "withdrawn"
+
+
 # Start on a to-do
 
 
@@ -1168,7 +1245,7 @@ async def test_each_todo_refusal_the_routes_answer_is_one_of_the_todo_refusals(a
 async def test_the_answer_carries_the_new_work_items_row_as_the_lean_state_does(api, body, factory_home, prepares):
     """The window draws a Start's new row from the answer, before its next read of the state: the answer's started
     rows hold the work item and its open asks as the lean state then carries them, at a position the state reaches.
-    The box's own Start answers its first agent's card in the same write, so only a Start the coordinator prepares
+    The box's own Start answers its first agent's card in the same write, so only a Create
     leaves that card open in the answer."""
     request = body
     if prepares:

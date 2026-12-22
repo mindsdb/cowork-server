@@ -1,6 +1,5 @@
-"""Start while the project's coordinator prepares new work: the Draft and its first agent's card with no go, the
-user's Start on that card as the go, the refusal with no coordinator at all, the window's model menu, and the
-suggestion a start records as the proposer's picks."""
+"""New work the project's coordinator prepares: the Draft and its first agent's card with no go, the user's Start on
+that card as the go, the window's model menu, and the suggestion a start records as the proposer's picks."""
 
 import json
 from pathlib import Path
@@ -139,41 +138,20 @@ async def test_a_start_the_coordinator_prepares_opens_start_works_card_with_no_g
     assert read_session_record(db_uri=factory_home.db_uri, session_id=session_id).started_by == "user"
 
 
-@pytest.mark.parametrize("prepares", [True, False])
-async def test_a_start_that_asks_for_no_go_is_refused_where_the_project_has_no_coordinator(
-    api, body, factory_home, prepares,
-):
+async def test_a_start_without_the_field_starts_at_once_with_no_coordinator(api, body, factory_home):
     async with api as client:
-        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, "coordinator_prepares": prepares})
-        if prepares:
-            assert (posted.status_code, posted.json()) == (409, {"reason": "no_coordinator"})
-            assert (_kinds(factory_home), _count(factory_home, FactoryWorkItemRow), _count(factory_home, AskRow)) == (
-                [], 0, 0)
-            # Once the project has a coordinator, the same request waits for it.
-            _launch_coordinator(factory_home.db_uri, body["project_id"])
-            posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, "coordinator_prepares": True})
-            assert posted.status_code == 201, posted.text
-            assert "ask.answered" not in _kinds(factory_home)
-        else:
-            # Without a coordinator, a Start that records the go starts at once, as it always has.
-            assert posted.status_code == 201, posted.text
-            assert _kinds(factory_home) == ["work_item.created", "ask.opened", "ask.answered"]
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, "coordinator_prepares": False})
+        assert posted.status_code == 201, posted.text
+        assert _kinds(factory_home) == ["work_item.created", "ask.opened", "ask.answered"]
 
 
-@pytest.mark.parametrize("coordinator", [False, True], ids=["no-coordinator", "coordinator"])
 @pytest.mark.parametrize(("kind", "agent"), [("pr_review", "pr_review"), ("pr_fix", "review")])
-async def test_pr_review_and_fix_my_pr_start_at_once_whatever_the_window_sends(
-    api, pr_body, factory_home, monkeypatch, kind, agent, coordinator,
+async def test_an_older_windows_pr_review_and_fix_my_pr_start_at_once(
+    api, pr_body, factory_home, monkeypatch, kind, agent,
 ):
-    """Only Plan's card waits while the coordinator prepares the work item: the first agent of PR review and of
-    Fix my PR starts on the box's click, so a true field is read as false there, and refuses nothing."""
     monkeypatch.setattr(start_box, "check_own_pr", lambda **kwargs: PR_TARGET)
-    if coordinator:
-        _launch_coordinator(factory_home.db_uri, pr_body["project_id"])
     async with api as client:
-        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={
-            **pr_body, "work_kind": kind, "coordinator_prepares": True,
-        })
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**pr_body, "work_kind": kind})
         assert posted.status_code == 201, posted.text
         assert _kinds(factory_home)[-3:] == ["work_item.created", "ask.opened", "ask.answered"]
         launch = await check(client, session_id=str(uuid4()), ask_id=posted.json()["proposal_ask_id"])

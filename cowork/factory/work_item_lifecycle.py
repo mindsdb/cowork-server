@@ -25,6 +25,7 @@ from cowork.factory.ask_records import draft_pr_of, linear_kind_of
 from cowork.factory.branch_worktrees import branch_operation_lock
 from cowork.factory.contract import SESSION_ID_PATTERN, SessionCloseEnd
 from cowork.factory.environment import factory_owner_user_id
+from cowork.factory.first_start import first_start_row
 from cowork.factory.handoffs import starts_on_their_way, wrote_closing_note
 from cowork.factory.inbox_new import read_waiting_line
 from cowork.factory.lifecycle_contracts import (
@@ -200,13 +201,16 @@ def _commit(db: Session, *, check: Check, action: Action, group: str | None, whe
                 else:
                     row.state = _dropped_from(row) or "in_progress"
                 first = read_receipt(stored=row.lifecycle_receipt).first_start
-                if first:
-                    ask = session.get(AskRow, first.ask_id)
-                    if (ask and ask.opened_seq == first.opened_seq and ask.state == "withdrawn"
-                            and ask.user_id == row.owner_user_id and ask.project_id == row.project_id and ask.work_item_id == row.id
-                            and ask.start_request_digest and ask.proposal):
-                        reopen_launch_ask(session=session, row=ask, reason=ask.launch_failure_reason,
-                                          folder=ask.launch_failure_folder)
+                ask = session.get(AskRow, first.ask_id) if first else None
+                if first is None and row.state == "draft":
+                    # A Start clicked just before the drop left no open ask for the receipt to name, and its go check
+                    # withdrew the ask, as the work item had closed.
+                    ask = first_start_row(session=session, owner=row.owner_user_id, work_item_id=row.id)
+                if (ask and (first is None or ask.opened_seq == first.opened_seq) and ask.state == "withdrawn"
+                        and ask.user_id == row.owner_user_id and ask.project_id == row.project_id and ask.work_item_id == row.id
+                        and ask.start_request_digest and ask.proposal):
+                    reopen_launch_ask(session=session, row=ask, reason=ask.launch_failure_reason,
+                                      folder=ask.launch_failure_folder)
                 row.closed_reason = row.undo_token = row.dropped_from = None
             else:
                 if action == "drop":

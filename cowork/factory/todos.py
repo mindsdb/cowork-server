@@ -26,6 +26,7 @@ from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
     WorkItemCommentAdded, WorkItemCommentAddedData, WorkItemDeleted, WorkItemDeletedData,
 )
+from cowork.factory.kind_of_work import starting_mode
 from cowork.factory.library import (
     LibraryError, PageLocationError, delete_work_item_note_in_transaction, owned_page,
     page_file_holds_what_cowork_wrote, publish_pending_page,
@@ -178,8 +179,8 @@ def _note_body(*, session: Session, owner: str, capture: TodoCapture) -> str:
 
 
 def capture_todo(*, db_uri: str, owner: str, capture: TodoCapture) -> WorkItem:
-    """Make a Draft to-do with its note in one write. ``TodoCapture`` stores the title on one line with no hidden
-    characters.
+    """Make a Draft to-do with its note in one write, in the mode the Project's next work item starts in, which its
+    page shows and its Start keeps. ``TodoCapture`` stores the title on one line with no hidden characters.
 
     Raises ``WorkItemProjectNotFound``, ``WorkItemRepositoryError`` and ``OriginPageUnknown``, each before anything
     is written and before the ticket lookup calls Linear."""
@@ -199,6 +200,7 @@ def capture_todo(*, db_uri: str, owner: str, capture: TodoCapture) -> WorkItem:
                 priority=capture.priority, due=capture.due,
             ),
             item_type="todo", flow_step=None, origin=capture.origin,
+            mode=starting_mode(session=session, owner=owner, project_id=capture.project_id, work_kind=None),
         )
     notifier_for(db_uri=db_uri).publish()
     assert created.notes_page_id is not None

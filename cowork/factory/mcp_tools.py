@@ -360,11 +360,14 @@ class WorkItemSuggestInput(ToolInput):
     ))
     reason: str = Field(
         min_length=1, max_length=SUGGESTION_REASON_MAX_CHARS,
-        description="One sentence on why. Line breaks become spaces.",
+        description=(
+            "One plain sentence on what the work changes. The card shows it as what Plan will do. Line breaks become"
+            " spaces."
+        ),
     )
     repositories: list[Annotated[str, Field(min_length=1, max_length=200)]] | None = Field(
         default=None, min_length=1, max_length=24, description=(
-            "Only for a work item: the repositories its work needs, each named as work_item_get's"
+            "The repositories the work needs, for a work item or a to-do, each named as work_item_get's"
             " project_repositories lists it, by name or owner/name. Plan and each later agent get folders only there."
         ),
     )
@@ -1533,18 +1536,19 @@ WORK_ITEM_SUGGEST = Tool(
     name="work_item_suggest",
     description=(
         "Store your suggestion for a work item or a to-do in the project you coordinate: a kind of work, a model from"
-        " the default harness's model menu and a depth, with one sentence on why. The kind's row already sets Plan's"
-        " model, effort and Ultracode, for the kind the user picked or else the kind you suggest, and"
-        " work_item_get's kind_rows lists each kind's row, and its model_menu each model you can suggest. Leave out"
-        " each pick that equals that row: work_kind when the item has a kind, model when the row's model fits, and"
-        " depth when the row's effort and Ultracode fit. Send only the reason when every pick fits. Pick"
+        " the default harness's model menu and a depth, with one plain sentence on what the work changes as the reason,"
+        " which the card shows as what Plan will do. The kind's row already sets Plan's model, effort and Ultracode,"
+        " for the kind the user picked or else the kind you suggest, and work_item_get's kind_rows lists each kind's"
+        " row, and its model_menu each model you can suggest. Leave out each pick that equals that row: work_kind when"
+        " the item has a kind, model when the row's model fits, and depth when the row's effort and Ultracode fit."
+        " Send only the reason when every pick fits. Pick"
         " thorough for a change across several modules, a security change, or work you can't size, and"
-        " lean otherwise. For a work item, also pick the repositories its work needs from the ticket, the Start text"
+        " lean otherwise. Also pick the repositories the work needs from the ticket, the Start text"
         " and the project's Context, with repositories_from naming which: Plan and each later agent get folders only"
         " in them, so pick the fewest the work needs, and an agent can ask to add one later. A newer call replaces"
-        " your older suggestion. Your repositories become the work item's at once while the user hasn't changed its"
-        " list, and the Start card lists them. Storing changes nothing else: no kind, pick or mode changes, no agent"
-        " starts and no ask opens, and only the user's Start applies the rest."
+        " your older suggestion. Your repositories become the work item's or the to-do's at once while the user hasn't"
+        " changed its list or started it, and its card lists them. Storing changes nothing else: no kind, pick or mode"
+        " changes, no agent starts and no ask opens, and only the user's Start applies the rest."
     ),
     input_model=WorkItemSuggestInput,
     allowed_agents=frozenset({"coordinator"}),
