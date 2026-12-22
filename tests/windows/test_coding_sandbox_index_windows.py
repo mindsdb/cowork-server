@@ -127,6 +127,24 @@ def test_only_a_sandboxed_read_needs_its_index_outside_tempfile(
         assert staged_diff(manager, repo, Path(private)).returncode == 0
 
 
+def test_a_sandboxed_commit_respects_custom_global_ignore_rules(
+    manager: WorkspaceManager, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = repository(manager.root.parent / "global-ignore")
+    config = manager.root.parent / "custom-config"
+    (config / "git").mkdir(parents=True)
+    (config / "git/ignore").write_text("cowork-ignore-me.txt\n", encoding="utf-8")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+    (repo / "cowork-ignore-me.txt").write_text("ignored", encoding="utf-8")
+    (repo / "added.txt").write_text("included", encoding="utf-8")
+
+    manager.commit(str(repo), "Change", manager.check_policy("commit", PermissionMode.workspace, False))
+
+    names = subprocess.check_output(["git", "ls-tree", "--name-only", "HEAD"], cwd=repo, text=True)
+    assert names.splitlines() == ["README.md", "added.txt"]
+
+
 def test_a_sandboxed_commit_records_what_the_sandbox_staged(manager: WorkspaceManager) -> None:
     # Staging runs in the sandbox and writes Git objects the app copies in
     # afterwards. Git marks them read-only, which Windows refuses to delete.
