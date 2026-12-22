@@ -89,7 +89,8 @@ from cowork.factory.project_extra_folders import ExtraFolderUnavailable, refusal
 from cowork.factory.launches import (
     hosted_skill_runtime,
     CheckoutChanged, GoRefused, GoWorkItemClosed, LaunchNotFound, PermissionChanged, drop_closed_auto_go, fail_launch,
-    read_sideload, refresh_changed_checkout, reinstall_mcp_shim_if_missing, reopen_changed_permission, use_go,
+    read_sideload, refresh_changed_checkout, reinstall_mcp_shim_if_missing, reopen_changed_permission,
+    reopen_refused_send_back_go, use_go,
 )
 from cowork.factory.relaunch import RelaunchRefused, StaleRelaunch, relaunch, reopen, restorable_tabs
 from cowork.factory.tray_contracts import TrayReopenAnswer, TrayReopenRequest
@@ -248,6 +249,8 @@ def check_go(body: GoCheckRequest, db_uri: RegistrationStore, request: Request,
             _reopen_refused_anton_go(body=body, db_uri=db_uri, reason="anton_git_source_unwritable")
         raise HTTPException(status_code=refusal.status_code, detail=refusal.detail, headers=refusal.headers) from None
     except ExtraFolderUnavailable as unavailable:
+        reopen_refused_send_back_go(db_uri=db_uri, owner=factory_owner_user_id(), ask_id=body.ask_id,
+                                    opened_seq=body.expected_opened_seq, folder=unavailable.folder)
         raise _extra_folder_unavailable(unavailable) from None
 
 

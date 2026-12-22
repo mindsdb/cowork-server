@@ -72,6 +72,7 @@ from cowork.factory.contract import (
     ERROR_SKILL_HEADER,
     ERROR_SKILL_LAYER_HEADER,
     ERROR_SKILL_SOURCE_HEADER,
+    EXTRA_FOLDER_UNAVAILABLE,
     GO_CHECK_BUDGET_SECONDS,
     HOSTED_HARNESSES,
     PLUGIN_SKILLS_MAX,
@@ -824,6 +825,27 @@ def reopen_changed_permission(*, db_uri: str, ask_id: str, opened_seq: int) -> N
         else:
             reason = "permission_changed"
         auto_log_page_id = reopen_launch_ask(session=db, row=row, reason=reason)
+    notifier_for(db_uri=db_uri).publish()
+    _publish_auto_log(db_uri=db_uri, page_id=auto_log_page_id)
+
+
+def reopen_refused_send_back_go(*, db_uri: str, owner: str | None, ask_id: str, opened_seq: int | None,
+                                folder: str) -> None:
+    """Give a Send back's new attempt that the go check refused for the Project's extra ``folder`` its card again,
+    with the reason and the folder (``Ask.launch_failure_folder``), so the person sees the note they sent back and
+    why the agent didn't start. A Send back records its own go (``Handoff.sent_back`` ``starts``), so no card
+    showed a Start the refusal could answer. The reopened card waits on the person's Start (``sent_back`` ``waits``),
+    and the go check refuses that Start again with no write while the folder is still missing. A go of another
+    opening than ``opened_seq`` names, a go that was used, and a go whose work item is gone or closed stay as they
+    are. Each fact is read again here, in the write."""
+    with write_transaction(db_uri=db_uri) as db:
+        row = db.get(AskRow, ask_id)
+        if (row is None or row.user_id != owner or (opened_seq is not None and row.opened_seq != opened_seq)
+                or row.state != "answered" or row.decision != GO_DECISION or row.go_used_at is not None
+                or row.launch_session_id is not None or row.handoff is None or row.handoff.get("sent_back") != "starts"
+                or go_item_closed(session=db, row=row)):
+            return
+        auto_log_page_id = reopen_launch_ask(session=db, row=row, reason=EXTRA_FOLDER_UNAVAILABLE, folder=folder)
     notifier_for(db_uri=db_uri).publish()
     _publish_auto_log(db_uri=db_uri, page_id=auto_log_page_id)
 

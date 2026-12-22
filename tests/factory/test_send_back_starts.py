@@ -2,19 +2,24 @@
 picks, marked ``sent_back`` ``starts``, and the window's Start marked ``by_send_back`` starts it with no click on the
 card. The mark holds for that opening only, on that pick and line, and nowhere else."""
 
+from uuid import UUID, uuid4
+
 import pytest
 
 from cowork.coding.project_models import RepositoryResource
 from cowork.factory.ask_broker import reopen_launch_ask
 from cowork.factory.ask_records import Handoff
+from cowork.factory.contract import ExtraFoldersWrite
+from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.start_box import AgentProposal, propose_agent
 from cowork.factory.models import AskRow, FactorySessionRecordRow
+from cowork.factory.project_extra_folders import save_extra_folders
 from cowork.factory.work_items import get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_handoff_answers import (
     _answer, _branch_start, _gate, _launch_writer, _only_card, _release, _start_item, _submit_draft,
 )
-from tests.factory.test_launch_go import OWNER
+from tests.factory.test_launch_go import OWNER, check
 from tests.factory.test_worktrees import git
 from tests.factory.test_start_box import PICK, api, body  # noqa: F401 - api and body are fixtures
 from tests.factory.test_worktrees import make_repository
@@ -218,3 +223,36 @@ async def test_a_reviews_send_back_starts_build_again_on_builds_own_picks_throug
         assert started.status_code == 200, started.text
     row = _row(factory_home, redo.ask_id)
     assert (row.decision, row.go_by, Handoff.model_validate(row.handoff).sent_back) == ("start", "click", "starts")
+
+
+async def test_a_send_backs_start_an_extra_folder_stops_reopens_its_card_with_the_note_and_the_folder(
+    api, body, factory_home, tmp_path, monkeypatch,
+):
+    """The Send back's go met a missing extra folder at the go check: the redo's card opens again, waiting on the
+    person's Start, with the note on its line and the folder it names. Its next Start the folder still stops is
+    refused with no write."""
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, OWNER)
+    async with api as client:
+        _, redo = await _sent_back_plan(client, body, factory_home)
+        fixtures = tmp_path / "fixtures"
+        fixtures.mkdir()
+        save_extra_folders(db_uri=factory_home.db_uri, project_id=UUID(redo.project_id),
+                           write=ExtraFoldersWrite(folders=[str(fixtures)]))
+        fixtures.rmdir()
+        started = await _answer(client, redo, "start", pick=ATTEMPT, by_send_back=True)
+        assert started.status_code == 200, started.text
+        refused = await check(client, session_id=str(uuid4()), ask_id=redo.ask_id)
+        assert (refused.status_code, refused.json()["detail"]) == (409, "extra_folder_unavailable")
+        card = _only_card(factory_home)
+        assert (card.ask_id, card.state, card.handoff.sent_back) == (redo.ask_id, "open", "waits")
+        assert (card.launch_failure_reason, card.launch_failure_folder) == ("extra_folder_unavailable", str(fixtures))
+        assert card.handoff.sent_back_at == redo.handoff.sent_back_at
+        assert card.proposal.start_line.endswith("\n" + NOTE)
+        again = await _answer(client, card, "start", pick=ATTEMPT)
+        assert again.status_code == 200, again.text
+        still = await check(client, session_id=str(uuid4()), ask_id=redo.ask_id)
+        assert (still.status_code, still.json()["detail"]) == (409, "extra_folder_unavailable")
+    row = _row(factory_home, redo.ask_id)
+    assert (row.state, row.go_used_at, row.launch_session_id) == ("answered", None, None)
+    assert row.go_recorded_at is not None
+
