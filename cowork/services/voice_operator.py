@@ -531,12 +531,29 @@ def enforce_tiers(answer: dict[str, Any], messages: list[OperatorMessage], apps:
 _NOT_FOR_WIDGETS = frozenset({OPERATE_COMPUTER, LOOK_AT_SCREEN, "show_cowork", "open_task", "change_artifact", "open_app"})
 
 
-def widget_call(request: str, offered: frozenset[str]) -> dict[str, Any] | None:
+#: A change to a control ("move the slider … to 3", "turn the toggle on", "set the input to 40"): with a widget on
+#: screen and no app named, it is the widget's (the client's line says so when the widget has no such control).
+_CONTROL = re.compile(r"(?i)\b(?:slider|toggle|switch|checkbox|check box|knob|dial|dropdown|drop-down|input|field|stepper|"
+                      r"deslizador|interruptor|casilla)\b")
+_CONTROL_CHANGE = re.compile(r"(?i)\b(?:move|set|slide|drag|change|turn|put|make|switch|flip|check|uncheck|tick|bump|raise|"
+                             r"lower|increase|decrease|mueve|pon|cambia|sube|baja|activa|desactiva|marca)\b")
+
+
+def control_change(request: str, apps: list[str]) -> bool:
+    """Whether *request* changes a control (a slider, a toggle, an input) without naming an app it is in."""
+    words = " ".join(str(request or "")[:MAX_MESSAGE_CHARS].split())
+    return bool(_CONTROL.search(words) and _CONTROL_CHANGE.search(words)) and not _named_app(words, apps)
+
+
+def widget_call(request: str, offered: frozenset[str], apps: list[str] | None = None) -> dict[str, Any] | None:
     """The app's widget tool for a request about a widget on screen (show, open again, close, move, change), with
-    no model, when the client offers it; None otherwise."""
+    no model, when the client offers it; None otherwise. A control change with no app named ("move the slider, the
+    one that says point at x, to 3") is widget_change: never a round with no call."""
     from cowork.services import voice_v2
 
     asked = voice_v2.widget_request(request) if request else None
+    if asked is None and request and WIDGET_CHANGE in offered and control_change(request, apps or []):
+        asked = {"op": "change", "change": " ".join(request.split())[:300]}
     name = f"widget_{asked['op']}" if asked else ""
     if not asked or name not in offered:
         return None
@@ -763,6 +780,36 @@ NARRATOR_RULE = (
     "(it started, or its finished report), reply with no words at all, even when it stopped or needs something "
     "from them: the app has already said so. Answer only a question they asked."
 )
+
+
+#: A line that says something was done: "Done.", "All set", "I moved the slider", "Listo".
+_DONE_CLAIM = re.compile(
+    r"(?i)^\W*(?:done|all set|all done|finished|there you go|ok(?:ay)?,? done|listo|hecho|ya está)\b|"
+    r"\bI(?:'ve| have)?\s+(?:just\s+)?(?:moved|set|changed|clicked|pressed|opened|closed|turned|typed|sent|updated|switched|"
+    r"selected|toggled|dragged|filled|saved|deleted)\b|\b(?:it'?s|that'?s) (?:done|set|changed|updated)\b|"
+    r"\b(?:he|ya he) (?:movido|cambiado|puesto|abierto|cerrado|enviado)\b")
+#: A request to do something on the computer, for the empty-answer case.
+_ACTION = re.compile(r"(?i)\b(?:open|close|click|press|type|send|move|set|change|turn|put|make|drag|scroll|select|pick|"
+                     r"delete|save|switch|go to|show|hide|abre|cierra|pulsa|escribe|envía|mueve|pon|cambia)\b")
+#: What the operator says instead of a claim no tool backs: what it can't do, never that it did it.
+CANT_DO_LINE = "I couldn't do that: I have no way to change it from here, so nothing changed."
+
+
+def no_unbacked_done(answer: dict[str, Any], messages: list[OperatorMessage]) -> dict[str, Any]:
+    """*answer* without a done or success line that no tool backs: a round that answers the person's request (no
+    tool ran since it) with no call says what it can't do. An empty answer gets that line too, since an older client
+    says "Done." for one. A question back or an answer from what is known stays."""
+    if answer.get("tool_calls") or not messages or messages[-1].role != "user":
+        return answer
+    content = (answer.get("content") or "").strip()
+    if content and not _DONE_CLAIM.search(content):
+        return answer
+    if not content and not (_ACTION.search(_person_request(messages)) or _CONTROL_CHANGE.search(_person_request(messages))):
+        return answer  # nothing was asked to be done ("um", "thanks"): silence is fine
+    logger.info("voice operator: a done line with no tool call was replaced", extra={
+        "event": "voice_operator_unbacked_done", "empty": not content,
+    })
+    return {**answer, "content": CANT_DO_LINE}
 
 
 def spoken(answer: dict[str, Any]) -> dict[str, Any]:
@@ -1145,7 +1192,8 @@ WIDGET_RULE = ("Reopening a widget or chart (\"open the widget again\", \"show t
 SCREEN_WIDGET_RULE = ("A widget, chart or panel already on screen (show it, open it again, close it, move it, change it): "
                       "call widget_show, widget_close, widget_move or widget_change. Never operate_computer, open_task, "
                       "show_cowork, change_artifact or look_at_screen for it. Their line is the answer: say it, don't "
-                      "try another tool.")
+                      "try another tool. A control in it (move its slider, flip its toggle, set its input) is widget_change "
+                      "with their words. Never say something is done unless a tool ran and its result says so.")
 #: "open / show / bring back the widget (again)".
 _REOPEN_WIDGET = re.compile(r"(?i)\b(?:open|show|bring back|bring up|reopen|pull up|put back)(?: me)? (?:the|that|my|this) "
                             r"(?:widget|chart|graph|infographic|dashboard)\b")
@@ -1711,7 +1759,7 @@ async def run_round(
     if enforce and (handed := handover(messages, installed)):
         return finish("ok", handed, DECISION_ROUTE)
     # A widget on screen (draft.14): the app's widget tools, by rule, before any model (never v2 act or open_task).
-    if messages and messages[-1].role == "user" and (widget := widget_call(_person_request(messages), offered)):
+    if messages and messages[-1].role == "user" and (widget := widget_call(_person_request(messages), offered, installed)):
         return finish("ok", widget, DECISION_ROUTE)
 
     frame = (messages[-1].image if messages else None) or (screen.frame if screen is not None else None)
@@ -1810,6 +1858,7 @@ async def run_round(
         if enforce:
             answer = enforce_tiers(answer, messages, installed)
         answer = with_produces(after_widget_tool(answer, messages))
+        answer = no_unbacked_done(answer, messages)
         if repeats_itself(answer["content"], messages):
             repeated = True
             answer = {**answer, "content": ""}

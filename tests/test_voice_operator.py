@@ -56,7 +56,7 @@ def inference(monkeypatch):
     seen: list[httpx.Request] = []
 
     class Fake:
-        answer = httpx.Response(200, json={"choices": [{"message": {"content": "Done."}}]})
+        answer = httpx.Response(200, json={"choices": [{"message": {"content": "Which one do you mean?"}}]})
         answers: list[httpx.Response] = []
 
         # Seconds each answer takes, so Jev can answer first.
@@ -92,7 +92,7 @@ async def test_asks_the_model_as_the_caller_with_the_snapshot_and_the_fixed_tool
     answered = await _operate({"messages": [{"role": "user", "content": "Make a project called Sales."}], "snapshot": "Projects: general"})
 
     assert answered.status_code == 200, answered.text
-    assert answered.json() == {"content": "Done.", "tool_calls": []}
+    assert answered.json() == {"content": "Which one do you mean?", "tool_calls": []}
     [request] = inference.seen
     assert str(request.url) == "https://api-pr-cowork-1.dev.mindshub.ai/v1/chat/completions"
     assert request.headers["Authorization"] == BEARER
@@ -818,7 +818,7 @@ async def test_an_unsure_pick_or_none_is_the_llms(inference, decisions_model, an
 
     answered = await _ask("Find churn")
 
-    assert answered.json() == {"content": "Done.", "tool_calls": []}
+    assert answered.json() == {"content": "Which one do you mean?", "tool_calls": []}
     assert answered.headers["X-Operator-Route"] == "llm"
     assert len(decisions_model.seen) == 1 and len(inference.seen) == 1
 

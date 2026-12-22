@@ -1961,6 +1961,10 @@ def test_the_22_01_followup_rows(row):
         assert vo.HANDOVER_DATA in handed["arguments"]["request"] and "widget" in handed["arguments"]["request"]
         assert vo.handover(messages + [vo.OperatorMessage(role="assistant", tool_calls=[{"id": "srv-1", "function": {
             "name": "ask_anton", "arguments": "{}"}}])], row["apps"]) is None  # once
+    elif row["kind"] == "widget_control":
+        got = vo.widget_call(row["say"], frozenset(_WIDGET_CAPS), row["apps"])
+        assert (got is None) == (row["want"] is None)
+        assert got is None or got["tool_calls"][0]["name"] == row["want"]["tool"]
     elif row["kind"] == "widget":
         got = voice_v2.widget_request(row["say"])
         want = row["want"]
@@ -2230,3 +2234,34 @@ def test_the_widget_parsers_are_linear():
         voice_v2.widget_request(text)
         voice_v2.produces_widget(text)
         assert time.monotonic() - started < 0.5
+
+
+def test_a_control_in_a_widget_on_screen_is_widget_change_never_a_round_with_no_call(monkeypatch):
+    say = "can you move the slider, the one that says point at x, to be 4 as opposed to 3"
+    done, asked = _operate_round(monkeypatch, say, capabilities=[*_WIDGET_CAPS, "operate_computer"])
+    [call] = done.answer["tool_calls"]
+    assert (call["name"], asked, done.route) == ("widget_change", 0, "decision") and "slider" in call["arguments"]["change"]
+
+
+@pytest.mark.parametrize("content", ["Done.", "I moved the point slider to x = 4.", "", "Listo, ya está."])
+def test_no_tool_call_means_no_done_line(monkeypatch, content):
+    """The operator never says it did something no tool ran: it says what it can't do."""
+    from cowork.services import voice_operator as vo
+
+    async def fake_ask(bearer, body):
+        return {"content": content, "tool_calls": []}
+
+    monkeypatch.setattr(vo, "_ask", fake_ask)
+    msgs = [vo.OperatorMessage(role="user", content="set the zoom dial to 4")]
+    done = __import__("asyncio").run(vo.run_round("tok", msgs, "", capabilities=["show_cowork"]))
+    assert done.answer["tool_calls"] == [] and done.answer["content"] == vo.CANT_DO_LINE
+
+
+def test_answers_and_silence_that_claim_nothing_stay():
+    from cowork.services import voice_operator as vo
+
+    ask = [vo.OperatorMessage(role="user", content="what time is it in Tokyo")]
+    assert vo.no_unbacked_done({"content": "It's 9 pm in Tokyo.", "tool_calls": []}, ask)["content"] == "It's 9 pm in Tokyo."
+    assert vo.no_unbacked_done({"content": "", "tool_calls": []}, [vo.OperatorMessage(role="user", content="thanks")])["content"] == ""
+    after_tool = [*ask, vo.OperatorMessage(role="tool", tool_call_id="x", content="ok")]
+    assert vo.no_unbacked_done({"content": "Done.", "tool_calls": []}, after_tool)["content"] == "Done."
