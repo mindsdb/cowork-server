@@ -1283,6 +1283,37 @@ def test_failed_queued_start_is_reported_without_requeuing_the_instruction(tmp_p
     assert service.get_session(created.id).queued_instructions == []
 
 
+@pytest.mark.parametrize("outcome", [SessionStatus.cancelled, SessionStatus.failed])
+def test_stopped_queue_needs_an_explicit_send_for_the_same_head(tmp_path: Path, outcome: SessionStatus) -> None:
+    engine = FakeEngine(block_until_cancel=outcome == SessionStatus.cancelled)
+    if outcome == SessionStatus.failed:
+        engine.block_until_release = True
+        engine.turn_failure_message = "Turn failed"
+    service = service_with(tmp_path, engine)
+    task = service.create_session(
+        SessionCreateRequest(path=str(repository(tmp_path)), prompt="First"), CREDS, "fake", "fake-model"
+    )
+    assert engine.started.wait(timeout=2)
+    head = service.queue_turn(task.id, "Follow up").queued_instructions[0].id
+    if outcome == SessionStatus.cancelled:
+        service.cancel(task.id)
+    else:
+        engine.release_events.set()
+    wait_for_status(service, task.id, outcome)
+    wait_for_turn_thread(task.id)
+
+    for expected in (None, head):
+        with pytest.raises(StateConflict, match="Choose Send"):
+            service.run_next_queued(task.id, CREDS, expected)
+    assert engine.prompts == ["First"]
+    assert service.get_session(task.id).queued_instructions[0].id == head
+    engine.block_until_cancel = False
+    engine.turn_failure_message = ""
+    service.run_next_queued(task.id, CREDS, head, user_requested=True)
+    wait_for_status(service, task.id, SessionStatus.completed)
+    assert engine.prompts == ["First", "Follow up"]
+
+
 def test_queue_run_accepts_an_optional_body_over_http(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     service = service_with(tmp_path, FakeEngine())
     created, remote = remote_task(tmp_path, service)
@@ -1303,7 +1334,11 @@ def test_queue_run_accepts_an_optional_body_over_http(tmp_path: Path, monkeypatc
 
     with TestClient(app) as client:
         stale = client.post(f"/api/v1/coding/sessions/{created.id}/queue/run", json={"instruction_id": "not-the-head"})
-        started = client.post(f"/api/v1/coding/sessions/{created.id}/queue/run", json={"instruction_id": instruction_id})
+        url = f"/api/v1/coding/sessions/{created.id}/queue/run"
+        assert client.post(url).status_code == 409
+        assert client.post(url, json={"instruction_id": instruction_id}).status_code == 409
+        assert client.post(url, json={"user_requested": True}).status_code == 409
+        started = client.post(url, json={"instruction_id": instruction_id, "user_requested": True})
         bodiless = client.post(f"/api/v1/coding/sessions/{created.id}/queue/run")
 
     assert stale.status_code == 409
@@ -1331,11 +1366,11 @@ def test_queue_run_with_an_instruction_id_is_idempotent(tmp_path: Path, monkeypa
         return coding.run_next_queued(created.id, session=None, scope=None, body=body)
 
     with pytest.raises(HTTPException) as stale:
-        run_queued(QueueRunRequest(instruction_id="not-the-head"))
+        run_queued(QueueRunRequest(instruction_id="not-the-head", user_requested=True))
     assert stale.value.status_code == 409
     assert [item.id for item in service.get_session(created.id).queued_instructions] == [instruction_id]
 
-    started = run_queued(QueueRunRequest(instruction_id=instruction_id))
+    started = run_queued(QueueRunRequest(instruction_id=instruction_id, user_requested=True))
     assert started.queued_instructions == []
     starts = [item for item in service.control.store.list_commands(run.id) if item.idempotency_key == f"queued-turn-{instruction_id}"]
     assert len(starts) == 1

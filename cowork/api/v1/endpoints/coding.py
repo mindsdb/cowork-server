@@ -928,6 +928,7 @@ def run_next_queued(
         session_id,
         _credentials(_settings(session, scope), scope),
         instruction_id=body.instruction_id if body is not None else None,
+        user_requested=body.user_requested if body is not None else False,
     )
 
 
