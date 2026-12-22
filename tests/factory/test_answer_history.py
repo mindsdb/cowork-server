@@ -1,6 +1,7 @@
 """The answer history: a work item's or an agent's closed asks, newest first, through the Factory API."""
 
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 from sqlmodel import select
 
@@ -17,7 +18,7 @@ from cowork.factory.work_items import get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory import test_start_box, test_tray_reopen as tray
 from tests.factory.test_ask_http import CountingHold
-from tests.factory.test_findings_asks import answer, open_by_key, page, questions
+from tests.factory.test_findings_asks import PAGES, WINDOW, answer, open_by_key, page, questions
 from tests.factory.test_handoff_answers import _answer, _launch, _only_card, _start_item, _submit_draft
 from tests.factory.test_launch_go import ASK, BEARER, OWNER
 from tests.factory.test_start_box import PICK, START
@@ -307,17 +308,28 @@ def test_a_library_questions_history_keeps_its_typed_answer_out_and_its_close(
     holds the question, and keeps its close time all the same."""
     typed = "Ship both together, after the slow suite."
     written = write_report(title="Release plan", markdown=page(*questions(3)))
-    dropped = open_by_key(factory_home, written.page_id)["q3"]
-    write_report(markdown=page(*questions(2)), page_id=written.page_id, base_version=1)
-    answered = open_by_key(factory_home, written.page_id)["q1"]
+    by_key = open_by_key(factory_home, written.page_id)
+    answered, edited, dropped = (by_key[key] for key in ("q1", "q2", "q3"))
+    page_reply = "Run them separately."
+    answer_line = f"  **Answer (user):** {page_reply}"
+    saved = library_api.post(f"{PAGES}/{written.page_id}/versions", headers=WINDOW, json={
+        "base_version": written.version,
+        "body_markdown": page(*questions(2), answer_line, questions(3)[2]),
+        "save_id": str(uuid4()),
+    })
+    assert saved.status_code == 201, saved.text
+    write_report(markdown=page(*questions(2), answer_line), page_id=written.page_id, base_version=saved.json()["version"])
     assert answer(library_api, answered.ask_id, typed).status_code == 200
 
     for params in ({"work_item_id": "wi_12"}, {"session_id": "start-12"}):
         response = library_api.get(FACTORY_ANSWERS_PATH, params=params)
         assert response.status_code == 200, response.text
-        assert typed not in response.text
+        assert typed not in response.text and page_reply not in response.text
         listed = {ask["ask_id"]: ask for ask in response.json()["asks"]}
-        assert list(listed) == [answered.ask_id, dropped.ask_id]
+        assert list(listed) == [answered.ask_id, dropped.ask_id, edited.ask_id]
+        assert listed[edited.ask_id]["state"] == listed[dropped.ask_id]["state"] == "withdrawn"
+        assert listed[edited.ask_id].get("withdrawal_reason") == "answered on the page"
+        assert "withdrawal_reason" not in listed[dropped.ask_id]
         typed_answer = listed[answered.ask_id]
         assert (typed_answer["answer_chars"], typed_answer.get("answer_text")) == (len(typed), None)
         assert {ask["page_title"] for ask in listed.values()} == {"Release plan"}

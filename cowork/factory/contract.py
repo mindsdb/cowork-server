@@ -92,14 +92,17 @@ PastedImageRefusal = Literal[
 #: "Request canceled" when the MCP client of a Claude Code or Codex tab
 #: cancels its ``pr_create_draft`` or Linear call, as the user's Esc does, and
 #: "Denied by another hook" when another PermissionRequest hook of the user's
-#: denied a Claude Code tab's call while its card had no answer sent. The
-#: answer history reports only these reasons, and the desktop labels each one.
+#: denied a Claude Code tab's call while its card had no answer sent.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 EngineWithdrawal = Literal[
     "Agent withdrew the request", "Approval could not start", "Agent withdrew the question", "Agent interrupted",
     "Cowork restarted", "Hold lost", "Agent ended", "Agent relaunched", "Agent failed",
     "Superseded by a newer request", "Request canceled", "Denied by another hook",
 ]
+
+#: Reasons reported by the answers route. A findings page edit closes a question
+#: with its own reason even though no engine held the ask.
+AnswerHistoryWithdrawal = Literal[EngineWithdrawal, "answered on the page"]
 
 #: Why a record holds or closed: the sidecar's answer of the writer's state
 #: on a queued record (``needs_you``, ``no_input_state``, ``stopped``), the

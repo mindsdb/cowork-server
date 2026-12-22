@@ -11,7 +11,7 @@ from typing import Literal, Self, get_args
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, NonNegativeInt, StrictBool, model_validator
 
 from cowork.factory.ask_records import Harness, OpenAsk, PlanRestart
-from cowork.factory.contract import ClaudeStartEffort, ModelId
+from cowork.factory.contract import AnswerHistoryWithdrawal, ClaudeStartEffort, ModelId
 from cowork.factory.event_stream import FactoryEventFrame
 from cowork.factory.go_records import GoPick
 from cowork.factory.inbox_new import UnreadEntry
@@ -434,6 +434,9 @@ class AnswerHistoryQuery(BaseModel):
 class AnsweredAsk(OpenAsk):
     """A closed ask as the answer history carries it."""
 
+    #: History includes the reason a finding question closed when an answer appeared on the page.
+    withdrawal_reason: AnswerHistoryWithdrawal | None = Field(default=None, exclude_if=lambda value: value is None)
+
     #: The picks the user clicked Start on, for a next-agent ask whose go is recorded; None for every other
     #: ask, such as one closed with Not now.
     go_pick: GoPick | None = None
@@ -443,7 +446,7 @@ class AnswerHistory(BaseModel):
     """One page of the signed-in owner's closed asks of a work item or an agent, newest close first.
 
     Each ask is answered, answered in its tab, withdrawn or expired, and carries ``closed_at``. A withdrawn ask
-    carries ``withdrawal_reason`` when its reason is one ``OpenAsk`` names. An answered sign-off that Send back
+    carries ``withdrawal_reason`` when its reason is one ``AnswerHistoryWithdrawal`` names. An answered sign-off that Send back
     answered carries the user's note as ``handoff.note``. A typed answer to a question keeps only its length,
     ``answer_chars``, never its words, a Library page question's included. The page is empty when no owner is
     signed in.
