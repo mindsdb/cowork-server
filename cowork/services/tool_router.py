@@ -36,6 +36,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -181,6 +182,27 @@ def _enum_options(schema: dict) -> dict[str, str] | None:
 #: What ``__tool`` asks, and what ``none`` means, unless the caller says.
 TOOL_INSTRUCTIONS = "Which one of these is the right next step, given the state?"
 NONE_DESCRIPTION = "None of these fits what is needed next, or nothing needs doing."
+
+
+def within_limit(tools: list[dict], *, say: str = "", first: tuple[str, ...] = ()) -> list[dict]:
+    """At most ``MAX_TOOLS`` of *tools* for one question, never a reserved name (``none``, ``__…``): every tool when they
+    fit; else the ones named in *first* (in their order), then the rest by how many words of *say* their name and
+    description share, in their own order on ties."""
+    usable = [t for t in tools if isinstance(t, dict) and isinstance(t.get("function"), dict)
+              and t["function"].get("name") not in (TOOL_QUESTION, NO_TOOL) and "__" not in str(t["function"].get("name"))]
+    if len(usable) <= MAX_TOOLS:
+        return usable
+    said = {w for w in re.findall(r"[a-z]+", say.casefold()) if len(w) > 2}
+
+    def overlap(tool: dict) -> int:
+        fn = tool["function"]
+        words = set(re.findall(r"[a-z]+", f"{fn['name'].replace('_', ' ')} {fn.get('description') or ''}".casefold()))
+        return len(said & words)
+
+    order = {name: i for i, name in enumerate(first)}
+    head = sorted((t for t in usable if t["function"]["name"] in order), key=lambda t: order[t["function"]["name"]])
+    rest = sorted((t for t in usable if t["function"]["name"] not in order), key=lambda t: -overlap(t))
+    return [*head, *rest][:MAX_TOOLS]
 
 
 def compile_tools(

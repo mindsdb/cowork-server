@@ -2219,3 +2219,33 @@ async def test_a_tier_takes_antons_tools_only_on_the_desktop_with_v2_on(inferenc
     assert thought.json()["tool_calls"] == []
     agent = await _operate({**body, "tier": "agent"})
     assert _json.loads(inference.seen[-1].content) == sent[0] and agent.json() == web.json()
+
+
+@pytest.mark.parametrize("v2", [False, True])
+@pytest.mark.parametrize("computer", [False, True])
+@pytest.mark.parametrize("widgets", [False, True])
+@pytest.mark.parametrize("tier", [None, "agent", "act", "think"])
+def test_the_decision_tools_always_compile_with_the_router(v2, computer, widgets, tier):
+    """Every desktop round's tool list fits the decisions model's question (a longer one raised ToolSchemaError and
+    the decide call was skipped), with no reserved name, and stopping, hanging up and the computer always in it."""
+    from cowork.services import tool_router
+
+    client = ["open_app", "call_contact", "show_cowork", *(sorted(operator.SCREEN_WIDGET_TOOLS) if widgets else [])]
+    caps = operator.usable_capabilities(client, jev=v2, computer=computer)
+    tools = operator.decision_tools(caps, operator.hidden_for(tier), "open the launch channel in Slack")
+    names = [t["function"]["name"] for t in tools]
+    assert len(tools) <= tool_router.MAX_TOOLS and tool_router.NO_TOOL not in names
+    assert {"hang_up", "stop_task", "open_app"} <= set(names)
+    if v2 and computer:
+        assert "operate_computer" in names
+    tool_router.compile_tools(tools, model="jev")
+
+
+def test_the_widest_desktop_round_is_cut_to_the_router_limit_by_the_request():
+    from cowork.services import tool_router
+
+    caps = operator.usable_capabilities(["open_app", "call_contact", "show_cowork", *operator.SCREEN_WIDGET_TOOLS],
+                                        jev=True, computer=True)
+    assert len(operator.offered_tools(caps)) > tool_router.MAX_TOOLS  # what the LLM round gets stays whole
+    names = [t["function"]["name"] for t in operator.decision_tools(caps, request="move the slider in the widget to 40")]
+    assert len(names) == tool_router.MAX_TOOLS and "widget_set" in names

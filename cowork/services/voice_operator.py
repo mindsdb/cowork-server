@@ -681,6 +681,18 @@ def offered_tools(capabilities: list[str] | None = None, hidden: frozenset[str] 
     return [t for t in tools if t["function"]["name"] not in hidden] if hidden else tools
 
 
+#: Kept first when a round's tools are more than the decisions model is asked about: stopping, hanging up, answering,
+#: Anton and the computer, before tools ranked by the request's words.
+_DECIDE_FIRST = ("hang_up", "stop_task", "cancel_step", "answer_question", "ask_anton", "queue_for_anton", "operate_computer",
+                 "look_at_screen", "open_app", "call_contact", "show_cowork")
+
+
+def decision_tools(capabilities: list[str] | None = None, hidden: frozenset[str] = frozenset(), request: str = "") -> list[dict[str, Any]]:
+    """The round's tools (``offered_tools``) as the decisions model is asked about them: all when they fit the router's
+    limit, else the ones it must always see and those the request's words point to (``tool_router.within_limit``)."""
+    return tool_router.within_limit(offered_tools(capabilities, hidden), say=request, first=_DECIDE_FIRST)
+
+
 def usable_capabilities(capabilities: list[str] | None, *, jev: bool, computer: bool) -> list[str]:
     """The desktop tools this round offers: the client's own (open_app,
     call_contact) as it names them, and operate_computer when the server
@@ -1690,7 +1702,7 @@ async def decide(
     request, recent = asked
     try:
         return await tool_router.route(
-            target=access.target, model=access.model, tools=offered_tools(capabilities, hidden),
+            target=access.target, model=access.model, tools=decision_tools(capabilities, hidden, request),
             state=voice_tools.route_state(
                 request=request, recent=recent, screen=_screen(snapshot), task=task_state, earlier=earlier,
                 open_apps=open_apps,
