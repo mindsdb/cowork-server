@@ -373,6 +373,37 @@ def test_a_sandboxed_command_names_git_by_its_full_path_on_windows(
     assert command(["npm", "test"]) == ["npm", "test"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Simulate Windows cleanup on a host with unprivileged symlinks")
+def test_windows_cleanup_only_clears_read_only_on_regular_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cowork.coding.local_copy import force_remove
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    target = tmp_path / "outside"
+    target.touch(mode=0o400)
+    link = scratch / "link"
+    link.symlink_to(target)
+    obj = scratch / "object"
+    obj.touch(mode=0o400)
+
+    def remove_object(name: str) -> None:
+        assert os.lstat(name).st_mode & stat.S_IWUSR
+        os.unlink(name)
+
+    def retry_removal(path, *, onexc):
+        onexc(os.unlink, str(link), PermissionError())
+        onexc(remove_object, str(obj), PermissionError())
+        path.rmdir()
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(shutil, "rmtree", retry_removal)
+    force_remove(scratch)
+    assert not scratch.exists()
+    assert not target.stat().st_mode & stat.S_IWUSR
+
+
 def test_a_read_only_task_cannot_commit(tmp_path: Path) -> None:
     repo = repository(tmp_path / "repo")
     (repo / "README.md").write_text("changed\n", encoding="utf-8")

@@ -80,7 +80,7 @@ def force_remove(path: Path) -> None:
         with suppress(OSError):
             os.chmod(parent, stat.S_IMODE(os.lstat(parent).st_mode) | stat.S_IWUSR | stat.S_IXUSR)
             # Windows also refuses to delete a read-only file, such as a Git object.
-            if not os.path.isdir(failed):
+            if sys.platform == "win32" and stat.S_ISREG(os.lstat(failed).st_mode):
                 os.chmod(failed, stat.S_IWRITE | stat.S_IREAD)
             function(failed)
 
