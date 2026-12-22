@@ -445,12 +445,12 @@ LOGS = "![](../images/fedcba9876543210fedcba9876543210.jpg)"
     # A line of image links leaves the title; the text around it stays.
     (f"Fix the login test.\n{CHART}\n", "Fix the login test.", []),
     (f"{CHART} {LOGS}\r\nFix the login test.", "Fix the login test.", []),
-    (f"Fix the login test.\n  {CHART}  \nIt fails one run in ten.", "Fix the login test.\nIt fails one run in ten.", []),
+    (f"Fix the login test.\n  {CHART}  \nIt fails one run in ten.", "Fix the login test.", []),
     # Text only: the first image's alt text, else "Image".
     (f"{CHART}\n{LOGS}", "Login chart", []),
     (f"{LOGS}\n{CHART}", "Image", []),
     # An image link inside a sentence stays in the title.
-    (f"See {CHART} for the failure.", f"See {CHART} for the failure.", []),
+    (f"See {CHART} first.", f"See {CHART} first.", []),
     # A lone provider link still leaves the title, and wins over an image's alt text when nothing else is left.
     (f"https://github.com/acme/widgets/issues/45\n{CHART}", "acme/widgets#45", ["acme/widgets#45"]),
     (f"Fix the login test.\nhttps://linear.app/acme/issue/ENG-45\n{CHART}", "Fix the login test.", ["ENG-45"]),
@@ -459,6 +459,30 @@ def test_a_line_of_image_links_leaves_the_title_and_stays_in_the_description(tex
     draft = start_box._draft(text=text, kind="feature")
     assert (draft.text, draft.title) == (text, title)
     assert [link.ref for link in draft.sources] == refs
+
+
+#: A four-sentence prompt, as a person types it in the New work item box.
+LONG_PROMPT = (
+    "Verify two independent behaviors of the disposable factory-sample: creating a note and listing notes. "
+    "Plan two separate local test groups, one for each behavior. Run each group on its own. "
+    "Report what passed and what failed."
+)
+
+
+@pytest.mark.parametrize(("text", "title"), [
+    (LONG_PROMPT, "Verify two independent behaviors of the disposable factory-sample"),
+    ("Why does the login test fail one run in ten? It started last week.",
+     "Why does the login test fail one run in ten?"),
+    ("Fix the flaky login test", "Fix the flaky login test"),
+    # A short sentence keeps its first line only.
+    ("Fix the flaky login test\nIt fails one run in ten.", "Fix the flaky login test"),
+    # A link line leaves first, then the rest is shortened.
+    (f"https://linear.app/acme/issue/ENG-45\n{LONG_PROMPT}",
+     "Verify two independent behaviors of the disposable factory-sample"),
+])
+def test_a_start_box_work_item_takes_a_short_title_and_keeps_the_whole_text(text, title):
+    draft = start_box._draft(text=text, kind="feature")
+    assert (draft.title, draft.text) == (title, text)
 
 
 async def test_the_first_start_line_names_each_image_the_description_links_on_every_harness(api, body, factory_home):
