@@ -6,6 +6,7 @@ import sys
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import UUID
 
 import httpx
 import pytest
@@ -14,11 +15,13 @@ from sqlmodel import select
 from cowork import capability_tokens
 from cowork.capability_tokens import SessionScope
 from cowork.factory import events, hook_listener, mail
+from cowork.factory.contract import MessageSessionsWrite
 from cowork.factory.credentials import MCP_PATH, MCP_TOKEN_HEADER
 from cowork.factory.event_stream import append_event
 from cowork.factory.hooks import create_hook_app
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.mail_history import read_history
+from cowork.factory.message_sessions import save_message_sessions
 from cowork.factory.models import AskRow, MailMessage
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_factory_mcp import end, launch, rpc
@@ -53,6 +56,8 @@ class Mailroom:
     home: Any
     clock: Clock
     agents: dict[str, Agent]
+    #: The index of the newest turn ``turn`` started.
+    turn_index: int = 0
 
     def start(self, name: str, *, session_id: str | None = None, **fields: Any) -> Agent:
         """Launch an agent and mint its mcp token, as the launcher does."""
@@ -87,12 +92,15 @@ class Mailroom:
     def event_kinds(self) -> list[str]:
         return [kind for kind, in self.home.rows(sql="SELECT kind FROM factory_events ORDER BY seq")]
 
-    def turn(self, name: str, *, opened_by: str, source: str = "hook") -> None:
+    def turn(self, name: str, *, opened_by: str, source: str = "hook", joins: bool = False) -> None:
+        """Start the agent's next turn, or with ``joins`` store the start of a prompt that joined its running turn."""
         agent = self.agents[name]
+        if not joins:
+            self.turn_index += 1
         append_event(db_uri=agent.scope.db_uri, event=events.TurnStarted(
             user_id=agent.scope.user_id, project_id=agent.scope.project_id, session_id=agent.session_id,
             harness=agent.scope.harness, work_item_id=agent.scope.work_item_id, source=source,
-            data=events.TurnStartedData(turn_index=0, opened_by=opened_by),
+            data=events.TurnStartedData(turn_index=self.turn_index, opened_by=opened_by),
         ))
 
     def announce(self, *mail_ids: str, at: datetime) -> None:
@@ -182,6 +190,34 @@ async def test_an_agent_cannot_mail_itself(mailroom):
         True, {"error": "invalid_argument", "message": "You can't send mail to yourself."},
     )
     assert mailroom.rows() == []
+
+
+@pytest.mark.parametrize(("harness", "advice"), [
+    ("claude_code", "Use SendMessage to message that session."),
+    ("codex_tab", "Only a Claude Code agent can message that session. Mail one of this project's agents instead."),
+])
+async def test_mail_to_a_listed_claude_code_session_says_who_can_message_it(
+    mailroom, factory_work_item_project, harness, advice,
+):
+    """A name on the project's list of Claude Code sessions (``message_sessions``) is no agent's, unless one has it."""
+    save_message_sessions(db_uri=mailroom.home.db_uri, project_id=UUID(factory_work_item_project),
+                          write=MessageSessionsWrite(names=["infra-*"]))
+    mailroom.start("writer", project_id=factory_work_item_project, harness=harness,
+                   launch_mode="own_login" if harness == "claude_code" else None)
+    mailroom.start("infra-build", project_id=factory_work_item_project)
+
+    error, refused = await mailroom.send("writer", "Infra-lead", "Which cluster?")
+    assert error and refused == {
+        "error": "unknown_session", "names": ["writer", "infra-build"], "message": (
+            "That name is on this project's list of Claude Code sessions, and mail_send reaches only Cowork agents. "
+            + advice
+        ),
+    }
+    assert mailroom.rows() == []
+    error, unlisted = await mailroom.send("writer", "design", "Which cluster?")
+    assert error and unlisted == {"error": "unknown_session", "names": ["writer", "infra-build"]}
+    error, sent = await mailroom.send("writer", "infra-build", "Which cluster?")
+    assert not error and sent["delivered"] is True
 
 
 async def test_a_reply_goes_back_to_the_sender_on_the_same_thread(mailroom):
@@ -453,6 +489,11 @@ async def test_a_mail_from_a_user_turn_starts_a_chain_and_a_mail_turn_continues_
     assert mailroom.row(on_chain["id"]).chain_id == second.chain_id
     error, replied = await mailroom.call("start-13", "mail_reply", id=first.id, body="reply by id")
     assert not error and mailroom.row(replied["id"]).chain_id == second.chain_id
+
+    # A message from another Claude Code session that joins the turn leaves it on its chain.
+    mailroom.turn("start-13", opened_by="peer_message", joins=True)
+    _, joined = await mailroom.send("start-13", "start-15", "reply after the message")
+    assert mailroom.row(joined["id"]).chain_id == second.chain_id
 
     # Any other opener starts a new chain.
     for opener in ("start_line", "resume", "peer_message", "task_notification", "wrap_up"):

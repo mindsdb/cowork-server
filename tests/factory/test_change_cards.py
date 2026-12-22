@@ -53,8 +53,8 @@ class Coordinator:
     def read(self, item):
         return get_work_item(db_uri=self.scope.db_uri, owner_user_id=self.scope.user_id, work_item_id=item.id)
 
-    def turn(self, *, start, index=1):
-        return boundary(self.scope, start=start, index=index, session_id=COORDINATOR, text="Plan the week")
+    def turn(self, *, start, index=1, opener="user"):
+        return boundary(self.scope, start=start, index=index, session_id=COORDINATOR, text="Plan the week", opener=opener)
 
     def state(self, owner=None):
         return read_factory_state(db_uri=self.scope.db_uri, owner_user_id=owner or self.scope.user_id)
@@ -392,3 +392,15 @@ async def test_recent_change_cards_keep_a_day_and_every_undo_still_open(coordina
         assert (await window.patch(f"{FACTORY_WORK_ITEMS_PATH}/{item.id}", headers=WINDOW, json={"priority": 3})).status_code == 200
     assert [card.ask_id for card in coordinator.state().recent_change_cards] == [asked[21]]
     assert coordinator.state(owner="another-owner").recent_change_cards == []
+
+
+async def test_a_message_that_joins_the_turn_keeps_its_one_card(coordinator):
+    item = coordinator.item("Fix the login test")
+    coordinator.turn(start=True)
+    first = await coordinator.propose(action="set_priority", work_item_id=item.id, value=1, reason="It blocks the release.")
+    coordinator.turn(start=True, opener="peer_message")
+    second = await coordinator.propose(action="set_kind", work_item_id=item.id, value="docs", reason="It is a guide.")
+    assert second["change_ask_id"] == first["change_ask_id"]
+    coordinator.turn(start=False)
+    card, = coordinator.cards()
+    assert (card.ask_id, len(card.changes)) == (first["change_ask_id"], 2)

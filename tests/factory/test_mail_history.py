@@ -243,3 +243,24 @@ def test_only_a_mail_opened_turn_from_the_wake_on_answers_a_message(factory_home
     assert {message.id: message.answered_at for message in history.messages} == {
         "answered": base + timedelta(seconds=5), "early": None, "user": None, "unwoken": None,
     }
+
+
+def test_a_message_to_an_outside_session_shows_its_name_and_a_refresh_sees_its_delivery_change(factory_home):
+    uri = factory_home.db_uri
+    run_factory_migrations(db_uri=uri)
+    launch(db_uri=uri)
+    now = datetime.now(UTC)
+    with write_transaction(db_uri=uri) as db:
+        db.add(MailMessage(id="mail", user_id=OWNER, project_id=PROJECT, from_session="review", to_session=WRITER,
+                           kind="mail", subject="", body="to an agent", created_at=now))
+        db.add(MailMessage(id="peer", user_id=OWNER, project_id=PROJECT, from_session=WRITER, to_session="claude_session:Docs site",
+                           kind="peer_message", subject="", body="outside", created_at=now, peer_msg_id="m1", delivery="sent"))
+    history = read_history(db_uri=uri, owner=OWNER, session_id=WRITER)
+    assert [(row.id, row.to_name, row.to_fallback, row.from_fallback, row.delivery) for row in history.messages] == [
+        ("mail", history.messages[0].to_name, None, None, None), ("peer", "Docs site", "claude_session", None, "sent")]
+    assert history.messages[1].to_session == "claude_session:Docs site"
+    assert read_history(db_uri=uri, owner=OWNER, session_id=WRITER, revision=history.revision).unchanged
+    with write_transaction(db_uri=uri) as db:
+        db.get(MailMessage, "peer").delivery = "held"
+    refreshed = read_history(db_uri=uri, owner=OWNER, session_id=WRITER, revision=history.revision)
+    assert not refreshed.unchanged and refreshed.messages[1].delivery == "held"

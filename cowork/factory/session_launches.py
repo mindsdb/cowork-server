@@ -381,6 +381,26 @@ def open_hosted_launches_in_transaction(
     ).order_by(col(FactoryEventRow.seq))).all())
 
 
+def hosting_launch_in_transaction(*, session: Session, harness_session_id: str) -> FactoryEventRow | None:
+    """The open Claude Code launch whose tab holds the conversation ``harness_session_id``, in any account and project
+    of the store, or None for a conversation no agent of Cowork's runs. A first launch's conversation has the
+    agent's own session ID, so that ID counts too until a process registers on the launch (``registered_on``) with
+    its conversation."""
+    # An alias, so the closed-tab check in ``_launch_is_active`` keeps its own FROM.
+    tab = aliased(FactoryHostedTab)
+    return session.exec(select(FactoryEventRow).outerjoin(tab, tab.tab_id == FactoryEventRow.session_id).where(
+        FactoryEventRow.source == "launcher", FactoryEventRow.kind == "session.launching",
+        FactoryEventRow.harness == "claude_code",
+        or_(
+            tab.harness_session_id == harness_session_id,
+            and_(FactoryEventRow.session_id == harness_session_id,
+                 or_(col(tab.harness_session_id).is_(None),
+                     col(tab.launch_seq).is_distinct_from(FactoryEventRow.seq))),
+        ),
+        _launch_is_active(),
+    ).limit(1)).first()
+
+
 def active_launch_in_transaction(*, session: Session, session_id: str) -> FactoryEventRow | None:
     result = last_launch_state_in_transaction(session=session, session_id=session_id)
     return result[0] if result and result[1] else None

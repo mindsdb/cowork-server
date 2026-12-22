@@ -37,6 +37,10 @@ from cowork.factory.kind_pick_contract import FACTORY_DEFAULT_PICKS_PATH, FACTOR
 logger = logging.getLogger(__name__)
 
 HOOKS_PATH = "/api/v1/factory/hooks"
+#: Where the desktop's hook on a Claude Code agent's SendMessage asks whether the message may go
+#: (``cowork.factory.send_gate``). It takes the session's ``hooks`` token, as ``HOOKS_PATH`` does.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+SEND_GATE_PATH = HOOKS_PATH + "/send-gate"
 MCP_PATH = "/mcp"
 MAIL_WAIT_PATH = MCP_PATH + "/mail-wait"
 #: The ``cowork-mcp hooks`` bridge's relay of a Codex tab's ``permission_request`` calls. It takes the
@@ -116,7 +120,7 @@ class SocketCapabilityMiddleware:
             return
         request = Request(scope)
         path = scope["path"].rstrip("/")
-        if path == HOOKS_PATH:
+        if path in (HOOKS_PATH, SEND_GATE_PATH):
             refusal = await _authorize(
                 request, token=request.headers.get(HOOK_TOKEN_HEADER), purpose="hooks", db_uri=self.db_uri,
             )
@@ -179,7 +183,7 @@ class FactoryBearerTokenMiddleware(BearerTokenMiddleware):
                         "event": "operation_failed", "operation": "record_window_refusal",
                     })
             return response
-        if path.rstrip("/") in (HOOKS_PATH, MCP_PATH, MAIL_WAIT_PATH, MCP_HOOKS_PATH):
+        if path.rstrip("/") in (HOOKS_PATH, SEND_GATE_PATH, MCP_PATH, MAIL_WAIT_PATH, MCP_HOOKS_PATH):
             if path.rstrip("/") in (MCP_PATH, MAIL_WAIT_PATH, MCP_HOOKS_PATH) and MCP_TOKEN_HEADER in request.headers:
                 return _unauthorized()
             return JSONResponse({"detail": "Not Found"}, status_code=404)

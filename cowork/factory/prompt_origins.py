@@ -100,16 +100,27 @@ def start_line_spans(prompt: str) -> list[PromptSpan]:
     return spans
 
 
+def _receipt_proves(*, receipt: FactoryPromptSubmission, native_turn: str, prompt: str, at: datetime) -> bool:
+    """Whether the window's ``receipt`` is of ``prompt``, submitted just before ``at`` to open ``native_turn``."""
+    return (receipt.native_turn == native_turn and timedelta() <= at - receipt.at <= timedelta(seconds=10)
+            and hmac.compare_digest(receipt.prompt, _digest(sha256=hashlib.sha256(prompt.encode("utf-8", "surrogatepass")).hexdigest())))
+
+
+def typed_in_window(*, db: Session, launch_seq: int, native_turn: str, prompt: str, at: datetime) -> bool:
+    """Whether the window's own receipt shows that the user submitted ``prompt`` to open ``native_turn``. The receipt
+    stays for ``consume_terminal_spans``."""
+    receipt = db.get(FactoryPromptSubmission, (launch_seq, "next"))
+    return receipt is not None and _receipt_proves(receipt=receipt, native_turn=native_turn, prompt=prompt, at=at)
+
+
 def consume_terminal_spans(*, db: Session, launch_seq: int, event: TurnStarted) -> list[PromptSpan]:
     receipt = db.get(FactoryPromptSubmission, (launch_seq, "next"))
     if receipt is None:
         return []
     db.delete(receipt)
     prompt = event.data.prompt
-    if (event.data.opened_by != "user" or not prompt or event.at is None
-            or receipt.native_turn != f"{event.harness_session_id}:{event.data.turn_index}"
-            or not timedelta() <= event.at - receipt.at <= timedelta(seconds=10)
-            or not hmac.compare_digest(receipt.prompt, _digest(sha256=hashlib.sha256(prompt.encode("utf-8", "surrogatepass")).hexdigest()))):
+    if (event.data.opened_by != "user" or not prompt or event.at is None or not _receipt_proves(
+            receipt=receipt, native_turn=f"{event.harness_session_id}:{event.data.turn_index}", prompt=prompt, at=event.at)):
         return []
     return [PromptSpan.model_validate(span) for span in receipt.spans]
 

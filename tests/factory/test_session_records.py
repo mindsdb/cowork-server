@@ -920,8 +920,10 @@ def test_a_failed_steer_count_keeps_the_steer_and_logs_it(engine_task, store, mo
     assert_log_fields(logged.output(), log_level="ERROR", error_type="RuntimeError", session_id=session_id)
 
 
-@pytest.mark.parametrize(("queued", "line"), [(False, "stopped"), (True, "stopped_then_sent")])
-def test_one_stop_intervention_and_turn_boundary_at_the_harness_confirmation(store, project, queued, line):
+@pytest.mark.parametrize(("next_opener", "line"), [
+    (None, "stopped"), ("user", "stopped_then_sent"), ("peer_message", "stopped_then_peer_message"),
+])
+def test_one_stop_intervention_and_turn_boundary_at_the_harness_confirmation(store, project, next_opener, line):
     _launch(store=store, project=project, session_id="tab", work_item_id=None)
     scope = _envelope(project=project, session_id="tab")
 
@@ -940,8 +942,8 @@ def test_one_stop_intervention_and_turn_boundary_at_the_harness_confirmation(sto
     emit("turn.ended", "hook", 5, turn_index=1, reason="stop")
     assert store.rows(sql="SELECT COUNT(*) FROM factory_turn_records") == [(0,)]
     assert read_interventions(db_uri=store.db_uri, session_id="tab") == []
-    if queued:
-        emit("turn.started", "hook", 8, turn_index=2, opened_by="user")
+    if next_opener:
+        emit("turn.started", "hook", 8, turn_index=2, opened_by=next_opener)
     else:
         emit("turn.ended", "agent_view", 8, turn_index=1, reason="interrupt")
     # A replay of an old interrupt keeps the new turn and the one human intervention.

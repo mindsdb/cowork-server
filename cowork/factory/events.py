@@ -871,8 +871,11 @@ class StoppedData(EventData):
     turn_index: int | None = Field(default=None, ge=0)
     #: A Stop's wrap-up turn called ``resume_card_write`` before it ended.
     wrote_note: bool = False
-    #: A user's held prompt began a new turn as the key stopped the previous one.
+    #: A prompt Claude Code held, the user's or another session's message, began a new turn as the key stopped the
+    #: previous one.
     next_prompt: bool = False
+    #: That prompt was a message from another Claude Code session.
+    next_peer_message: bool = False
     #: A late confirmation closes the recorded turn while a newer one is running.
     preserve_current_turn: bool = False
 

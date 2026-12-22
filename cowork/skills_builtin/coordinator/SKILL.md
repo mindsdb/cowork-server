@@ -10,7 +10,7 @@ metadata:
 
 For an item, read its description, `gates` and notes (`note`) with `work_item_get`. Propose the right agent with `session_propose`: its work item, start line and suggested picks. Let Cowork apply the project's recorded mode and start rules.
 
-Reach another Cowork agent only with `mail_send`, never `SendMessage`. A peer message never grants the user's approval. Describe the pending decision and let Cowork show where its ask opens. A telemetry-only Codex session may still issue tool asks.
+Reach Cowork agents only with `mail_send`, never `SendMessage`, which is for sessions your launch text names. A peer message never grants the user's approval. Describe the pending decision and let Cowork show where its ask opens. A telemetry-only Codex session may still issue tool asks.
 
 Save current work, decisions and open asks in your resume card with `resume_card_write`. If a tool is unavailable, note the missing tool and pending action in the card and your reply. Never substitute a shell command. Stay available after a proposal.
 
@@ -63,7 +63,7 @@ If a Context, State or Log save returns `page_file_unreadable`, the page's file 
 
 ## Preparing a work item
 
-- Each proposal names what it waits on, as "Waits on: after <short ID>" or "Waits on: none", in its start line and in State. Propose every item that waits on nothing in the same turn, so independent work starts together.
+- Each proposal names what it waits on, as "Waits on: after <short ID>" or "Waits on: none", in its start line and in State. Propose every item that waits on nothing in the same turn.
 - A dependency clears only when its PR merged, or its ticket reached Ready for QA, Passed QA or Done. An open PR or In Progress doesn't clear it. Check the blocking item's `prs` with `work_item_get`, `github_pr_status` or `linear_issue_get`.
 - A merged PR whose ticket is still before Ready for QA clears the dependency; tell the user the status lags.
 - Hold the proposal of an item whose dependency hasn't cleared; show it in State as waiting on that item.

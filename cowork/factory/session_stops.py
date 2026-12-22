@@ -174,9 +174,10 @@ def _feedback(*, row: SessionProjection, event: FactoryEventRow, attempt: StopAt
         if (historical and not queued) or event.data.get("preserve_current_turn"):
             return row
         state = "working" if queued else "stopped"
+        next_line = "stopped_then_peer_message" if event.data.get("next_peer_message") is True else "stopped_then_sent"
         return row.model_copy(update={
             "state": state, "state_since": event.at if state != row.state else row.state_since,
-            "line_code": "stopped_then_sent" if queued else "stopped", "line_args": type(row.line_args)(),
+            "line_code": next_line if queued else "stopped", "line_args": type(row.line_args)(),
             "action_code": None if queued else "resume", "last_signal_at": max(row.last_signal_at, event.at),
             "background_tasks": 0, "last_stop_sent_at": attempt.sent_at,
         })
@@ -248,7 +249,7 @@ def _terminal_signal(row: SessionProjection, event: FactoryEventRow) -> bool:
 
 def _queued_prompt(row: SessionProjection, attempt: StopAttempt, event: FactoryEventRow) -> bool:
     return (row.harness == "claude_code" and event.source == "hook" and event.kind == "turn.started"
-            and event.data.get("opened_by") == "user" and attempt.turn_index is not None
+            and event.data.get("opened_by") in {"user", "peer_message"} and attempt.turn_index is not None
             and event.data.get("turn_index", -1) > attempt.turn_index)
 
 
@@ -280,7 +281,8 @@ def confirmation(*, current: SessionProjection, reduced: SessionProjection, even
         session_id=current.session_id, harness=current.harness, harness_session_id=attempt.harness_session_id or event.harness_session_id,
         source="sidecar" if attempt.deferred else "window", at=event.at, source_event_id=f"stopped:{attempt.id}",
         data=StoppedData(attempt_id=attempt.id, how="force" if attempt.phase == "forced" and event.at >= (attempt.phase_at or attempt.requested_at) else "now",
-                         turn_index=attempt.turn_index if queued else turn, next_prompt=queued, preserve_current_turn=preserve),
+                         turn_index=attempt.turn_index if queued else turn, next_prompt=queued,
+                         next_peer_message=queued and event.data["opened_by"] == "peer_message", preserve_current_turn=preserve),
     )
 
 
