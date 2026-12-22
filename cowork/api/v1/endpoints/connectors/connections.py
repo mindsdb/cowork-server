@@ -482,7 +482,7 @@ _ORG_PICKED_FILE_REMOVAL_ENGINES = frozenset({"notion"})
 # stick for them yet (auth has no route for them).
 @router.delete(
     "/{engine}/{name}/picked-files/{file_id}",
-    dependencies=[Depends(require(AuthenticatedInOrgMode))],
+    dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))],
 )
 async def delete_picked_file(
     engine: str, name: str, file_id: str, project: str, scope: ScopeDep, request: Request = None,

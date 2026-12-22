@@ -1030,7 +1030,7 @@ _PDF_FAILURE_DETAIL = {
 }
 
 
-@router.post("/workspace/{project_ref}/{artifact_id}/export")
+@router.post("/workspace/{project_ref}/{artifact_id}/export", dependencies=[Depends(require(WindowProof))])
 async def export_workspace_artifact(
     project_ref: str,
     artifact_id: ArtifactIdDep,
@@ -2055,7 +2055,10 @@ async def read_artifact_stats(
     return await _call_stats_service(scope, folder, stats.fetch_stats)
 
 
-@router.put("/workspace/{project_ref}/{artifact_id}/stats/tracking")
+@router.put(
+    "/workspace/{project_ref}/{artifact_id}/stats/tracking",
+    dependencies=[Depends(require(WindowProof))],
+)
 async def set_artifact_stats_tracking(
     project_ref: str,
     artifact_id: ArtifactIdDep,
@@ -2123,6 +2126,7 @@ async def read_artifact_stats_viewer(
 @router.delete(
     "/workspace/{project_ref}/{artifact_id}/stats",
     status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require(WindowProof))],
 )
 async def delete_artifact_stats(
     project_ref: str,
@@ -2470,7 +2474,7 @@ async def restore_artifact_revision(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-@router.post("/workspace/{project_ref}/{artifact_id}/agent-repairs")
+@router.post("/workspace/{project_ref}/{artifact_id}/agent-repairs", dependencies=[Depends(require(WindowProof))])
 async def request_agent_repair(
     project_ref: str,
     artifact_id: ArtifactIdDep,
