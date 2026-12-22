@@ -1,6 +1,6 @@
 """Step-by-step voice (ENG-5770): one spoken instruction -> exactly one named macro and its params.
 
-The contract is ``evals/voice_agent/datasets/v2/fixtures/step_macros.json`` (step-macros.5), shared with the desktop
+The contract is ``evals/voice_agent/datasets/v2/fixtures/step_macros.json`` (step-macros.6), shared with the desktop
 client, which runs the macro (bring the place up, act visibly, check, say what the check saw). The server only
 picks: the rules first (``pick_rules``), and one call to the person's decisions model when the rules are unsure
 (``pick``). Nothing here plans several steps: a request that is more than one step is ``anton``.
@@ -467,6 +467,9 @@ def pick_rules(say: str, context: dict | None = None) -> Pick | None:
                 out = _p("app_open", SURE, app=place["app"])  # "go to Slack and open …": the app, then the rest
         else:
             out = _instruction(rest or t, context, spelled)
+        if out is not None and place and out.macro == "search" and place.get("app", "").casefold() == "messages" and \
+                re.search(r"(?i)\bfilter\b", low) and _discussed_app(context).casefold() in _CHAT:
+            place = {}  # "go to messages and filter by M" in a chat app: its DM list, not the Messages app
         if out is not None and place:
             out.place = {**place, **out.place}
     if out is None and context.get("focused") and _text_field(str(context.get("focused"))) and not _QUESTION.match(t):
@@ -806,13 +809,38 @@ def _widget_ctx(context: dict) -> bool:
     return str(context.get("ours_front") or "").casefold() == "widget" or (
         isinstance(last, dict) and str(last.get("kind") or "").casefold() == "widget") or (
         isinstance(place, dict) and "widget" in str(place.get("window") or "").casefold()) or (
-        str((_memory(context).get("last_macro") or {}).get("macro") or "").startswith("widget_")) or _widget_front(context)
+        str((_memory(context).get("last_macro") or {}).get("macro") or "").startswith("widget_"))
+
+
+_WEEKDAY = {"monday": "Mon", "tuesday": "Tue", "wednesday": "Wed", "thursday": "Thu", "friday": "Fri", "saturday": "Sat",
+            "sunday": "Sun", "lunes": "Mon", "martes": "Tue", "miércoles": "Wed", "miercoles": "Wed", "jueves": "Thu",
+            "viernes": "Fri", "sábado": "Sat", "sabado": "Sat", "domingo": "Sun"}
+
+
+def widget_kind(said: str) -> str | None:
+    """What kind of widget element the words name (step-macros.6 widget_click ``of``): bar, legend, row or button."""
+    for kind, pat in (("legend", r"legend|leyenda"), ("bar", r"bars?|barras?"), ("row", r"list|row|entry|lista|fila"),
+                      ("button", r"button|botón|boton")):
+        if re.search(rf"(?i)\b(?:{pat})\b", said):
+            return kind
+    return None
+
+
+def widget_label(said: str, context: dict) -> str:
+    """The widget element the words name, as its page shows it: "wednesday's bar" -> "Wed", "trials in the legend" ->
+    "Trials", "example dot net in the widget list" -> "example.net", "ask button" -> "Ask"."""
+    x = re.sub(r"(?i)\s+(?:in|on|from)\s+(?:the\s+)?(?:widget(?:'s)?\s+)?(?:legend|list|chart|header|table|leyenda|lista)$", "", said)
+    x = re.sub(r"(?i)^(?:the|el|la)\s+|(?:'s)?\s+(?:bar|button|icon|row|entry|item|dot|barra|botón)$", "", x.strip())
+    x = re.sub(r"(?i)\s+dot\s+(?=[a-z]{2,6}\b)", ".", x)
+    x = _WEEKDAY.get(x.casefold(), x)
+    return screen_label(x, context) or x
 
 
 def _widget_front(context: dict) -> bool:
-    """Our widget is what the person sees in front: it is key, or the last step showed or changed it (not closed it)."""
+    """The person is working in our widget: the last step showed or changed it (not closed it). Being key alone is not
+    enough: a floating widget stays key while the person talks about the app they just used."""
     last = str((_memory(context).get("last_macro") or {}).get("macro") or "")
-    return str(context.get("ours_front") or "").casefold() == "widget" or (last.startswith("widget_") and last != "widget_close")
+    return last.startswith("widget_") and last != "widget_close"
 
 
 def widget_named(text: str, context: dict) -> str | None:
@@ -884,7 +912,7 @@ def _r_widget(t, low, context, spelled):
         o = re.match(r"(?i)^(?P<ord>first|second|third|fourth|fifth|sixth|seventh|last|\d+(?:st|nd|rd|th))\s+bar$", x)
         if o:
             return Pick("click", {"nth": _num(o.group("ord")), "of": "bar"}, place=place)
-        return out("widget_click", title=w, label=_strip_quotes(x))
+        return out("widget_click", title=w, label=widget_label(_strip_quotes(x), context), of=widget_kind(_strip_quotes(x)))
     if re.match(r"(?i)^(?:what|how much|how many|which|qué|cuánto|cuántos)\b", low) or low.endswith("?"):
         kind, _target = look_question(low)
         return out("look", question=kind if kind not in ("other", "read") or not re.search(
@@ -917,7 +945,7 @@ def _r_anton(t, low, context, spelled):
 
 def look_question(low: str) -> tuple[str, str | None]:
     """What a look asks, as a kind (overview, read, loading, which_window, count, value, other) and what it is about."""
-    target = None  # what it is about: kept for the model's hint, the contract's look takes only the question
+    target = None  # what it is about (step-macros.6 look target): the client reads that first
     if re.search(r"(?i)\b(?:last|latest|newest|último|ultimo) (?:message|mensaje)\b", low):
         target = "last_message"
     elif re.search(r"(?i)\b(?:results?|resultados?)\b", low):
@@ -949,7 +977,7 @@ def _r_look(t, low, context, spelled):
             low.endswith("?") or low.startswith("¿") or re.match(r"(?i)^(?:is|are|does|did|has|have)\b", low):
         kind, target = look_question(low)
         conf = SURE if kind != "other" or _QUESTION.match(low) else LIKELY
-        return _p("look", conf, question=kind if kind != "other" else t)
+        return _p("look", conf, question=kind if kind != "other" else t, target=target)  # step-macros.6: what it is about
     return None
 
 
@@ -1468,7 +1496,21 @@ def _r_window_pick(t, low, context, spelled):
     return _p("window_pick", **params)
 
 
+_VERBISH = re.compile(r"(?i)^(?:open|abre|go|ve|click|type|escribe|close|cierra|show|muestra|scroll|search|busca|find|dark|"
+                      r"light|zoom|uh|um|eh|and|then|y|me|it|this|that|el|la|los|las)\b")
+
+
 def _r_search(t, low, context, spelled):
+    if re.fullmatch(r"(?i)search(?: now| it)?|busca(?:lo)?|run (?:the|that) search", low) and \
+            re.search(r"(?i)search|find|filter|busca", str(context.get("focused") or "")) and str(context.get("value") or "").strip():
+        return _p("submit")  # the query is already typed: run it
+    m = re.match(r"(?i)^(?:(?:now )?(?:go to|open|in) (?:the )?(?:messages|dms|direct messages|mensajes) and )?filter (?:it |them )?"
+                 r"(?:by|for|on|to) (?P<q>.+)$", t)
+    if m:
+        return _p("search", text=spelled or _strip_quotes(m.group("q")))
+    m = re.fullmatch(r"(?i)(?P<q>[\w'-]+(?: [\w'-]+)?) (?:en|in) (?P<app>[\w .]+)", t)
+    if m and _is_app(m.group("app"), context) and not _VERBISH.match(m.group("q")):
+        return Pick("search", {"text": m.group("q")}, place={"app": _is_app(m.group("app"), context)}, confidence=LIKELY)
     m = re.match(r"(?i)^(?:search|busca)(?:,| and| y)? (?:type|escribe) (?P<q>.+)$", t) or \
         re.match(r"(?i)^(?:search|look|busca|buscar)\s+(?P<app>[\w .]+?\s+)?(?:for|up)\s+(?P<q>.+)$", t) or \
         re.match(r"(?i)^(?:search|look up|busca|buscar)\s+(?P<q>.+?)(?:\s+(?:in|on)\s+(?P<app>[\w .]+))?$", t) or \
@@ -1828,6 +1870,8 @@ def _r_toggle(t, low, context, spelled):
         place = {"app": app}
         x = re.sub(r"(?i)\s+(?:de|in|on|for|en)\s+" + re.escape(app) + r"$", "", x).strip()
     x = re.sub(r"(?i)^(?:las|los|el|la)\s+", "", x)
+    if x:
+        x = re.sub(r"(?i)^(?:la |el )?(?:casilla|opción|interruptor|checkbox|switch|toggle)(?: de| del| para)? (?:la |el )?", "", x).strip() or x
     out = {"label": screen_label(x, context)} if x else {}
     if on is not None:
         out["on"] = on

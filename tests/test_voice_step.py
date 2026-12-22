@@ -15,7 +15,7 @@ import pytest
 from cowork.server import create_app
 from cowork.services import tool_router, voice_step
 
-CONTRACT_SHA = "f77ed01cb678637b3c8aa2091423ae591dda4c1242b6c4e16689128e9f853712"
+CONTRACT_SHA = "3b7a7ce285eb8a76910a43b478d9a8e7231d55d2ddae7599f744aa9cdc306645"
 NAMES = ["Minura Example", "Dana Example", "acme-daily-stats", "general"]
 SLACK = {"front_app": "Slack", "screen_names": NAMES, "memory": {"last_place": {"app": "Slack"}}}
 
@@ -346,3 +346,26 @@ def test_widget_place_rows_and_named_options():
     assert voice_step.pick_rules("scroll down", after).macro == "widget_scroll"
     closed = {"front_app": "Slack", "widgets": ["Daily signups"], "memory": {"last_macro": {"macro": "widget_close"}}}
     assert voice_step.pick_rules("scroll down", closed).macro == "scroll"
+
+
+def test_a_key_widget_is_not_the_place_after_an_app_step():
+    ctx = {"front_app": "Slack", "ours_front": "widget", "widgets": ["Daily signups"],
+           "memory": {"last_place": {"app": "Slack"}, "last_macro": {"macro": "open_place", "params": {"name": "acme_daily_stats"}}}}
+    assert voice_step.pick_rules("scroll down", ctx).macro == "scroll"
+
+
+def test_bare_search_filters_telegraphic_and_widget_labels():
+    assert voice_step.pick_rules("search", {"front_app": "Finder", "focused": "Search", "value": "invoice"}).macro == "submit"
+    got = voice_step.pick_rules("presupuesto en Slack", {"front_app": "Chrome", "apps": ["Slack", "Chrome"]})
+    assert (got.macro, got.params, got.place) == ("search", {"text": "presupuesto"}, {"app": "Slack"})
+    got = voice_step.pick_rules("now go to messages and filter by M", {"front_app": "Slack", "apps": ["Slack"]})
+    assert (got.macro, got.params, got.place) == ("search", {"text": "M"}, {"app": "Slack"})
+    w = {"front_app": "Slack", "widgets": ["Daily signups"], "widgets_shown": ["Daily signups"]}
+    assert voice_step.pick_rules("click wednesday's bar", w).params["label"] == "Wed"
+    assert voice_step.pick_rules("click trials in the legend", w).params == {"title": "Daily signups", "label": "trials", "of": "legend"}
+    assert voice_step.pick_rules("click example dot net in the widget list", w).params["label"] == "example.net"
+    assert voice_step.pick_rules("marca la casilla de suscribirse", {"front_app": "Form Lab"}).params["label"] == "suscribirse"
+
+
+def test_step_macros_6_look_target():
+    assert voice_step.pick_rules("what's the last message say", {"front_app": "Slack"}).params == {"question": "read", "target": "last_message"}
