@@ -79,7 +79,7 @@ def test_stop_uses_signal_fields_only(event, state, line):
     assert agent.apply("session.launching", "launcher", name="new", mode="manual", flow_agent="build").state == "starting"
 
 
-BLOCKING_KINDS = {"permission", "question", "plan_review", "sign_off", "reaches_people", "repository_add"}
+BLOCKING_KINDS = {"permission", "question", "plan_review", "sign_off", "skill_stop", "reaches_people", "repository_add"}
 NONBLOCKING_KINDS = {
     "next_agent", "rule_proposal", "work_item_change", "memory_change", "session_close",
     "coordinator_replace", "coordinator_restart", "writer_reopen", "kept_ask",
@@ -96,7 +96,10 @@ def test_every_ask_kind_and_session_state_has_a_classification():
 def test_blocking_asks_wait_until_answered(ask_kind):
     agent = Agent()
     agent.working()
-    row = ask(agent, ask_kind, "mcp")
+    if ask_kind == "skill_stop":
+        row = ask(agent, ask_kind, "sidecar", skill_step_id="design", answerable_in=["inbox"])
+    else:
+        row = ask(agent, ask_kind, "mcp")
     assert (row.state, row.group) == ("needs_you", "needs_you")
     assert agent.apply("turn.ended", reason="stop", turn_index=0).state == "needs_you"
     assert agent.apply("turn.started", opened_by="user", turn_index=1).state == "needs_you"
