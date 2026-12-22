@@ -45,6 +45,7 @@ from cowork.factory.watched_files import is_link
 from cowork.factory.starter_skills import FACTORY_BUILTIN_ORIGIN, FACTORY_PLUGIN_SKILL_PREFIX, FACTORY_SKILL_SLUGS
 from cowork.managed import ManagedSkills, readonly_skill_dirs
 from cowork.models.skill import Skill
+from cowork.schemas.skills import AdaptedForm
 from cowork.services.skills import SkillService, reaches_project
 
 logger = logging.getLogger(__name__)
@@ -75,6 +76,11 @@ REPLACED_TEAM = f"{REPLACED_FOLDER}/team.md"
 REPLACED_TEAM_FOLDER = f"{REPLACED_FOLDER}/team"
 #: The metadata keys a winner that leaves one out takes from the next layer below that has it.
 CASCADED_KEYS = ("cowork.agents", "cowork.requires")
+#: Flat metadata keys an adapted skill's ``SKILL.md`` carries (``cowork.services.skill_adaptation``).
+ADAPTED_FROM = "cowork.adapted_from"
+ADAPTED_FORM = "cowork.adapted_form"
+#: ``ADAPTED_FROM`` names the shipped text as this prefix and its fingerprint.
+SOURCE_PREFIX = "built-in@"
 #: Claude Code keeps a skill with this key set out of the agent's own reach, so the bundle's copy drops it.
 DISABLE_MODEL_INVOCATION = "disable-model-invocation"
 
@@ -456,10 +462,32 @@ def layer_candidates(
     return [candidate for layer in SKILL_LAYERS if (candidate := found[layer]) is not None]
 
 
+def _skill_names(value: str) -> list[str]:
+    return [name for item in value.split(",") if (name := item.strip())]
+
+
+def _thin_requires(*, winner: Mapping[str, str], below: Sequence[Mapping[str, str]]) -> str | None:
+    """The requirements of a thin version (``AdaptedForm.THIN``) whose own list lacks a skill that the text it follows
+    requires now: its own list, then each one it lacks. The version saves its list when it is made, and the text it
+    follows can require a new skill later. None when the list lacks nothing, and when it is empty, which clears it."""
+    own = _skill_names(winner.get("cowork.requires", ""))
+    if not own or winner.get(ADAPTED_FORM) != AdaptedForm.THIN:
+        return None
+    # ``replaced/built-in.md`` is the lowest layer's text, and ``replaced/team.md`` the next layer's.
+    followed = below[-1:] if winner.get(ADAPTED_FROM, "").startswith(SOURCE_PREFIX) else below
+    current = next((metadata["cowork.requires"] for metadata in followed if "cowork.requires" in metadata), "")
+    missing = [name for name in _skill_names(current) if name not in own]
+    return ", ".join([*own, *missing]) if missing else None
+
+
 def inherited_metadata(*, winner: Mapping[str, str], below: Sequence[Mapping[str, str]]) -> dict[str, str]:
     """Each of ``CASCADED_KEYS`` the winner leaves out, with its value in the next layer below that has it. A key
-    present with an empty value counts as present, so it clears the key for every layer under it."""
+    present with an empty value counts as present, so it clears the key for every layer under it. A thin version's
+    own requirements also gain what the text it follows requires (``_thin_requires``)."""
     inherited: dict[str, str] = {}
+    requires = _thin_requires(winner=winner, below=below)
+    if requires is not None:
+        inherited["cowork.requires"] = requires
     for key in CASCADED_KEYS:
         if key in winner:
             continue
@@ -534,7 +562,7 @@ def adapt_skill_markdown(
     differs, since Claude Code and Codex list a skill by that field and the agent loads its skill by the folder's
     name; ``description`` where the frontmatter has none or an empty one, since Codex skips a skill without one;
     without ``disable-model-invocation``, top-level or in ``metadata``, so the agent can load every skill in its
-    bundle; and with each ``inherit`` key added to ``metadata``. The frontmatter is the YAML mapping, dumped again,
+    bundle; and with each ``inherit`` key set in ``metadata``. The frontmatter is the YAML mapping, dumped again,
     so Claude Code's own top-level keys stay where they are, while comments and quoting change, and so does a
     scalar YAML 1.1 reads as another type: ``on`` and ``no`` are written as ``true`` and ``false``, ``1.10`` as
     ``1.1`` and ``1:20`` as ``80``. The closing delimiter and the body keep their bytes, and a text with nothing to
