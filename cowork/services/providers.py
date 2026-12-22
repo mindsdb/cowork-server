@@ -22,7 +22,7 @@ from cowork.build_info import supported_kwargs, surface
 from cowork.coding.inference_trace import SURFACE_TAG_PREFIX
 from cowork.common.settings import runtime_credential
 from cowork.common.settings.app_settings import CATALOG_ROLE_NAMES, IMAGE_ROLE, default_minds_api_host
-from cowork.handlers.turn_errors import GatewayDenial, gateway_denial
+from cowork.handlers.turn_errors import WORKSPACE_READ_ONLY_USER_MESSAGE, GatewayDenial, gateway_denial
 from cowork.schemas.mindshub_usage import PLAN_TIERS, is_one_of
 from cowork.services.connectors.egress import (
     EgressHostNotPublic,
@@ -1841,20 +1841,32 @@ def _provider_error_message(resp: httpx.Response) -> Optional[str]:
 _ZDR_RESTRICTED = "zdr_restricted"
 
 
+# MindsHub's deny detail for a key whose owner may only view the key's workspace.
+WORKSPACE_READ_ONLY_DETAIL = "workspace_read_only"
+_WORKSPACE_READ_ONLY_FALLBACK = WORKSPACE_READ_ONLY_USER_MESSAGE
+
+
+def _deny_detail(resp: httpx.Response) -> Optional[str]:
+    """MindsHub's deny detail on a 403, from the header or the body's ``error.deny_detail``."""
+    if resp.status_code != 403:
+        return None
+    header = resp.headers.get("X-MindsHub-Deny-Detail")
+    if header:
+        return header
+    try:
+        data = resp.json()
+    except Exception:
+        return None
+    err = data.get("error") if isinstance(data, dict) else None
+    detail = err.get("deny_detail") if isinstance(err, dict) else None
+    return detail if isinstance(detail, str) else None
+
+
 def _zdr_restricted(resp: httpx.Response) -> bool:
     """Whether MindsHub refused the model only because the org's ZDR rules out its provider.
 
     The key itself was accepted. Read from the deny-detail header or the body's ``deny_detail``."""
-    if resp.status_code != 403:
-        return False
-    if resp.headers.get("X-MindsHub-Deny-Detail") == _ZDR_RESTRICTED:
-        return True
-    try:
-        data = resp.json()
-    except Exception:
-        return False
-    err = data.get("error") if isinstance(data, dict) else None
-    return isinstance(err, dict) and err.get("deny_detail") == _ZDR_RESTRICTED
+    return _deny_detail(resp) == _ZDR_RESTRICTED
 
 
 # Auth-SHAPED provider messages: only the genuinely "your key is bad" phrasings.
@@ -2167,6 +2179,10 @@ async def validate_minds(api_key: str, base_url: str = "") -> dict[str, Any]:
         # Under ZDR the free probe model is refused, but the key was accepted.
         if _zdr_restricted(r):
             return {"ok": True}
+        # A real key whose owner may only view its workspace: say so rather than "invalid".
+        if _deny_detail(r) == WORKSPACE_READ_ONLY_DETAIL:
+            shown = None if vetted else _provider_error_message(r)
+            return {"ok": False, "error": shown or _WORKSPACE_READ_ONLY_FALLBACK}
         if r.status_code in (401, 403):
             return {"ok": False, "error": "Invalid API key"}
         if 200 <= r.status_code < 300:
@@ -2231,6 +2247,9 @@ async def validate_openai_compatible(api_key: str, base_url: str = "https://api.
         # A ZDR refusal accepted the key: a pass for the probe model, else the model's own failure.
         if is_minds_host(normalized) and _zdr_restricted(r):
             return {"ok": True} if probe else {"ok": False, "error": shown or "Not available under zero data retention"}
+        # A real key whose owner may only view its workspace: not an invalid key.
+        if is_minds_host(normalized) and _deny_detail(r) == WORKSPACE_READ_ONLY_DETAIL:
+            return {"ok": False, "error": shown or _WORKSPACE_READ_ONLY_FALLBACK}
         # Gemini (and some others) return 400 — not 401/403 — for a bad key,
         # so key on an auth-shaped message too, or a bad key reads as an
         # opaque "HTTP 400" the user can't act on. Tight match: a permission

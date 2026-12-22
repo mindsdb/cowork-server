@@ -65,7 +65,7 @@ def desktop_workspace_pick() -> str | None:
     return get_user_settings().hub_workspace_id or None
 
 
-def refresh_inference_key(token: str, organization_id: str) -> None:
+def refresh_inference_key(token: str, organization_id: str, *, force: bool = False) -> None:
     """Mint a key for ``organization_id`` and the desktop's workspace pick, unless a fresh one is held.
 
     A failed mint keeps a still-valid key only for the same organization and
@@ -82,7 +82,7 @@ def refresh_inference_key(token: str, organization_id: str) -> None:
         _drop_key_unless_for(organization_id)
         return
     try:
-        _refresh(token, organization_id, deadline)
+        _refresh(token, organization_id, deadline, force=force)
     except Exception as exc:
         # A failed settings read must not fail the hand-over or end the retries.
         # Fields, not %s args: the structured logger drops positional values.
@@ -95,13 +95,14 @@ def refresh_inference_key(token: str, organization_id: str) -> None:
         _mint_lock.release()
 
 
-def _refresh(token: str, organization_id: str, deadline: float) -> None:
+def _refresh(token: str, organization_id: str, deadline: float, *, force: bool = False) -> None:
     owner = runtime_credential.turn_key_owner(token)
     current = runtime_credential.get_inference_key()
     workspace_id = desktop_workspace_pick()
     now = datetime.now(timezone.utc)
     if (
-        current
+        not force
+        and current
         and current.organization_id == organization_id
         and current.workspace_id == workspace_id
         and current.expires_at - now > _REMINT_WHEN_LEFT
@@ -173,6 +174,19 @@ def _refresh(token: str, organization_id: str, deadline: float) -> None:
     if _unanswered:
         # Off the hand-over's clock: these only free cap slots.
         threading.Thread(target=_revoke_unanswered, args=(token,), daemon=True).start()
+
+
+def remint_after_view_only() -> None:
+    """MindsHub refused the held key as view-only: mint a fresh one now, off the caller's thread.
+
+    Desktop only (a hand-over is held); the new mint falls back to Default when the pick is view-only.
+    """
+    token, organization_id = runtime_credential.get_minds_credential(), runtime_credential.get_organization()
+    if not (token and organization_id):
+        return
+    threading.Thread(
+        target=refresh_inference_key, args=(token, organization_id), kwargs={"force": True}, daemon=True
+    ).start()
 
 
 def _drop_key_unless_for(organization_id: str) -> None:
