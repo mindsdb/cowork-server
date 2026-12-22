@@ -39,7 +39,7 @@ from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.units import FilesystemBusy, run_efs
 from cowork.harnesses.memory.policy import memory_reads_off
 from cowork.principal import caller_bearer, hub_credential_for, mindshub_credential
-from cowork.services import computer_platform, tool_router, voice, voice_apps, voice_consult, voice_memory, voice_operator, voice_screen, voice_tools, voice_v2
+from cowork.services import computer_platform, tool_router, voice, voice_apps, voice_consult, voice_memory, voice_operator, voice_screen, voice_step, voice_tools, voice_v2
 from cowork.services.memory import build_turn_memory
 from cowork.services.mindshub_zdr import ZdrState, zdr_state
 
@@ -646,6 +646,46 @@ async def _v2_answer(job: str, access: tool_router.Access, body: VoiceV2Request,
     if job == "anchor":
         return await voice_v2.resolve_anchor(access, body.say, body.items)
     return await voice_v2.bg_method(access, body.say, body.given)
+
+
+class VoiceStepRequest(BaseModel):
+    """One step-by-step instruction (ENG-5770, step_macros.json): what was said and the call's context (front app,
+    the place said, visible names, the call's memory)."""
+
+    say: str = Field(min_length=1, max_length=voice_step.MAX_SAY)
+    context: dict = Field(default_factory=dict)
+
+    @field_validator("context")
+    @classmethod
+    def _bounded(cls, value: dict) -> dict:
+        if len(json.dumps(value, default=str)) > 64_000:
+            raise ValueError("context is at most 64 KB")
+        return value
+
+
+@router.post("/step", dependencies=[Depends(require(AuthenticatedInOrgMode))])
+async def voice_step_pick(
+    body: VoiceStepRequest, request: Request, response: Response, scope: TenantScope = Depends(get_tenant_scope),
+) -> dict:
+    """Step-by-step voice: exactly one macro and its params for one instruction (``voice_step.pick``): the rules
+    first, one call to the person's decisions model when they're unsure. ``{macro, params, place?, spelled,
+    confidence, rerun?, alternatives?, by}``. 404 with ``voice_v2_enabled`` off or off the desktop; 403 under ZDR or
+    with computer control off, as the v2 jobs."""
+    from cowork.services import computer
+
+    if not get_app_settings().voice_v2_enabled or not computer.on_desktop():
+        raise HTTPException(status_code=404, detail="Not Found")
+    if (zdr := await _zdr_state(request, scope)) is not ZdrState.OFF:
+        raise _refuse_under_zdr(zdr)
+    if not await _computer_usable(scope, zdr):
+        raise HTTPException(status_code=403, detail={"code": "computer_unavailable", "message": "Computer control is off."})
+    ruled = voice_step.pick_rules(body.say, body.context)
+    access = None
+    if ruled is None or ruled.confidence < voice_step.ASK_MODEL_BELOW:
+        access = await tool_router.access_for(scope, bearer=mindshub_credential(request), org_bearer=caller_bearer(request))
+    done = await voice_step.pick(body.say, body.context, access=access)
+    response.headers["X-Voice-Step-Ms"] = str(done.ms)
+    return done.as_reply()
 
 
 class VoiceAntonEpoch(BaseModel):

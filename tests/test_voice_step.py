@@ -1,0 +1,219 @@
+"""Step-by-step voice (ENG-5770): one instruction -> one macro from step_macros.json (voice_step), its CLI and
+/api/v1/voice/step."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import time
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from cowork.server import create_app
+from cowork.services import tool_router, voice_step
+
+CONTRACT_SHA = "875759129a247eeba15d074298d10e839566ee9c3eb775868a5ced4de8fbdfe4"
+NAMES = ["Minura Example", "Dana Example", "acme-daily-stats", "general"]
+SLACK = {"front_app": "Slack", "screen_names": NAMES, "memory": {"last_place": {"app": "Slack"}}}
+
+
+def test_the_contract_is_the_one_shared_with_the_client():
+    assert hashlib.sha256(voice_step.CONTRACT_PATH.read_bytes()).hexdigest() == CONTRACT_SHA
+
+
+def _macros() -> set[str]:
+    doc = voice_step.contract()
+    return set(doc["macros"]) | set(doc["meta"])
+
+
+ROWS = [
+    # (say, context, macro, params subset, place subset)
+    ("open Slack", {}, "app_open", {"app": "Slack"}, {}),
+    ("bring Slack to the front", {}, "app_open", {"app": "Slack"}, {}),
+    ("the other Chrome window", {}, "window_pick", {"app": "Chrome", "which": "other"}, {}),
+    ("the Slack window on my second screen", {}, "window_pick", {"which": "display:2"}, {}),
+    ("go back to the previous app", {}, "go_back", {}, {}),
+    ("go to desktop 2", {}, "desktop_switch", {"n": 2}, {}),
+    ("show the desktop", {}, "overview", {"kind": "show_desktop"}, {}),
+    ("make it full screen", {}, "window_state", {"state": "fullscreen"}, {}),
+    ("put Slack on the right", {}, "window_place", {"where": "right"}, {"app": "Slack"}),
+    ("move this window to desktop 3", {}, "window_to_desktop", {"n": 3}, {}),
+    ("quit Zoom", {}, "close", {"what": "app", "app": "Zoom"}, {}),
+    ("scroll up in the chat", {}, "scroll", {"dir": "up", "area": "chat"}, {}),
+    ("scroll until you see the budget row", {}, "scroll_find", {"text": "budget row"}, {}),
+    ("click Send", {}, "click", {"label": "Send"}, {}),
+    ("the second link", {}, "click", {"nth": 2, "of": "link"}, {}),
+    ("the last message", {}, "click", {"nth": -1}, {}),
+    ("right-click the file", {}, "click", {"button": "right"}, {}),
+    ("type hello", {}, "type_text", {"text": "hello"}, {}),
+    ("replace it with M I N U R A", {}, "replace_text", {"text": "MINURA"}, {}),
+    ("delete the last word", {}, "edit_text", {"op": "delete_word"}, {}),
+    ("press Enter", {}, "submit", {}, {}),
+    ("search Slack for budget", {}, "search", {"text": "budget"}, {"app": "Slack"}),
+    ("open my DM with Dana", SLACK, "open_place", {"name": "Dana Example", "kind": "dm"}, {}),
+    ("open the conversation I have with Menorah", SLACK, "open_place", {"name": "Minura Example"}, {}),
+    ("go to #acme-daily-stats", SLACK, "open_place", {"name": "acme-daily-stats", "kind": "channel"}, {}),
+    ("down arrow three times", {}, "press_keys", {"combo": "down", "repeat": 3}, {}),
+    ("hit cmd K", {}, "press_keys", {"combo": "cmd+k"}, {}),
+    ("choose Team in the plan menu", {}, "pick_option", {"option": "Team"}, {}),
+    ("turn off notifications", {}, "toggle", {"label": "notifications", "on": False}, {}),
+    ("click Export in the File menu", {}, "menu", {"path": ["File", "Export"]}, {}),
+    ("go to tab 3", {}, "tab", {"op": "index", "index": 3}, {}),
+    ("go to example.com", {}, "browse", {"op": "url", "url": "example.com"}, {}),
+    ("find 'invoice' on this page", {}, "find_on_page", {"text": "invoice"}, {}),
+    ("sort by date", {}, "list_rows", {"op": "sort", "column": "date"}, {}),
+    ("move the card to Done", {}, "drag", {"what": "card", "to": "Done"}, {}),
+    ("don't save", {}, "dialog", {"button": "dont_save"}, {}),
+    ("open Downloads", {}, "files", {"op": "open_folder", "name": "Downloads"}, {}),
+    ("copy the link", {}, "clipboard", {"op": "copy_link"}, {}),
+    ("turn on Do Not Disturb", {}, "system", {"op": "dnd_on"}, {}),
+    ("what does it say", {}, "look", {}, {}),
+    ("close the Acme stock widget", {}, "widget_close", {"title": "Acme stock"}, {}),
+    ("scroll down in the Acme revenue widget", {}, "widget_scroll", {"dir": "down"}, {}),
+    ("research CRM pricing and then write a summary", {}, "anton", {}, {}),
+    ("stop", {}, "stop", {}, {}),
+    ("in Slack", {}, "scope", {}, {"app": "Slack"}),
+    ("in Slack, search for Dana", {}, "search", {"text": "Dana"}, {"app": "Slack"}),
+]
+
+
+@pytest.mark.parametrize(("say", "context", "macro", "params", "place"), ROWS, ids=[r[0] for r in ROWS])
+def test_one_instruction_is_one_macro(say, context, macro, params, place):
+    got = voice_step.pick_rules(say, context)
+    assert got is not None and got.macro == macro, got
+    assert got.macro in _macros()
+    assert {k: got.params.get(k) for k in params} == params
+    assert {k: got.place.get(k) for k in place} == place
+
+
+def test_messages_while_slack_is_discussed_are_slacks_dms_never_the_messages_app():
+    got = voice_step.pick_rules("go to messages", SLACK)
+    assert (got.macro, got.params, got.place) == ("click", {"label": "DMs"}, {"app": "Slack"})
+    assert voice_step.pick_rules("open Messages", {"front_app": "Finder"}).params == {"app": "Messages"}
+
+
+def test_corrections_replace_the_last_macros_value_and_rerun_it():
+    ctx = {**SLACK, "memory": {**SLACK["memory"], "last_value": "Menorah", "candidates": ["Minura Example", "Mina Example"],
+                               "last_macro": {"macro": "search", "params": {"text": "Menorah"}}}}
+    got = voice_step.pick_rules("no, M I N U R A", ctx)
+    assert (got.macro, got.params, got.spelled) == ("correct", {"value": "MINURA"}, "MINURA")
+    assert got.rerun == {"macro": "search", "params": {"text": "MINURA"}}
+    other = voice_step.pick_rules("the other one", ctx)
+    assert other.macro == "correct" and other.rerun == {"macro": "search", "params": {"text": "Mina Example"}}
+    assert voice_step.pick_rules("type it", ctx).params == {"text": "Menorah"}
+    assert voice_step.pick_rules("you didn't type anything", ctx).macro == "recheck"
+    again = voice_step.pick_rules("a bit more", {"memory": {"last_macro": {"macro": "scroll", "params": {
+        "dir": "down", "amount": "bit"}}}})
+    assert again.macro == "repeat" and again.rerun["params"]["amount"] == "page"
+
+
+def test_okay_after_an_offer_runs_it_and_no_after_an_either_or_asks():
+    offer = {"macro": "open_place", "params": {"name": "Minura Example", "kind": "dm"}}
+    got = voice_step.pick_rules("okay", {"memory": {"offer": offer}})
+    assert got.macro == "yes" and got.rerun == offer and not got.params
+    no = voice_step.pick_rules("no", {"memory": {"question": {"kind": "either_or", "options": ["Mina", "Minura"]}}})
+    assert no.macro == "no" and no.confidence >= voice_step.ASK_MODEL_BELOW
+
+
+def test_letters_said_one_by_one_are_one_word():
+    assert voice_step.spelled_word("no, it's M I N U R A") == "MINURA"
+    assert voice_step.spelled_word("em eye en you ar ay") == "MINURA"
+    assert voice_step.spelled_word("M-I-N-U-R-A please") == "MINURA"
+    assert voice_step.spelled_word("I want a coffee") is None
+
+
+def test_every_rule_pick_is_a_contract_macro():
+    for say, context, *_ in ROWS:
+        got = voice_step.pick_rules(say, context)
+        assert got.macro in _macros(), say
+    assert {t["function"]["name"] for t in voice_step.model_tools()} == _macros()
+
+
+def test_the_rules_are_linear():
+    for text in ["click " + "a " * 3000, "M " * 1500, "in " * 2000 + "Slack", "search for " + "x" * 5000,
+                 "scroll until you see " + "the " * 2000, "open my DM with " + "a" * 5000]:
+        started = time.monotonic()
+        voice_step.pick_rules(text, SLACK)
+        assert time.monotonic() - started < 1.0, text[:40]
+
+
+async def test_the_model_is_asked_only_when_the_rules_are_unsure(monkeypatch):
+    calls = []
+
+    async def route(**kwargs):
+        calls.append(kwargs)
+        return tool_router.RouterResult(tool_calls=[{"id": "r", "type": "function", "function": {
+            "name": "click", "arguments": json.dumps({"label": "Minura Example"})}}], model="m", ms=1, fast_path=False,
+            chosen="click", p=0.9)
+
+    monkeypatch.setattr(tool_router, "route", route)
+    access = tool_router.Access(target=object(), model="the-persons-model")
+    sure = await voice_step.pick("open Slack", {}, access=access)
+    assert sure.by == "rule" and not calls
+    unsure = await voice_step.pick("Menorah", SLACK, access=access)
+    assert (unsure.macro, unsure.by, len(calls)) == ("click", "model", 1)
+    assert calls[0]["model"] == "the-persons-model" and calls[0]["purpose"] == "voice_step"
+    offline = await voice_step.pick("Menorah", SLACK)
+    assert offline.macro == "ask" and offline.error == "no_model"
+
+
+def test_the_batch_cli_reads_requests_and_writes_replies(monkeypatch, capsys):
+    lines = [{"id": "c1", "say": "open Slack", "context": {"front_app": "Finder"}},
+             {"id": "c2", "say": "no, M I N U R A", "context": {"memory": {"last_macro": {"macro": "search", "params": {
+                 "text": "Menorah"}}}}}]
+    monkeypatch.setattr("sys.stdin", io.StringIO("\n".join(json.dumps(x) for x in lines) + "\n"))
+    assert voice_step._main(["pick", "--rules-only"]) == 0
+    out = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
+    assert [(o["id"], o["macro"]) for o in out] == [("c1", "app_open"), ("c2", "correct")]
+    assert out[1]["rerun"] == {"macro": "search", "params": {"text": "MINURA"}} and out[1]["spelled"] == "MINURA"
+
+
+@pytest.fixture
+def step_env(monkeypatch):
+    from cowork.api.v1.endpoints import voice as voice_ep
+    from cowork.services import computer
+    from cowork.services.mindshub_zdr import ZdrState
+
+    state = SimpleNamespace(enabled=True, desktop=True, usable=True, asked=0)
+
+    async def zdr(request, scope):
+        return ZdrState.OFF
+
+    async def usable(scope, z):
+        return state.usable
+
+    async def access_for(scope, **kwargs):
+        state.asked += 1
+        return tool_router.Access(error="no_model")
+
+    monkeypatch.setattr(voice_ep, "_zdr_state", zdr)
+    monkeypatch.setattr(voice_ep, "_computer_usable", usable)
+    monkeypatch.setattr(voice_ep, "get_app_settings", lambda: SimpleNamespace(voice_v2_enabled=state.enabled))
+    monkeypatch.setattr(computer, "on_desktop", lambda: state.desktop)
+    monkeypatch.setattr(tool_router, "access_for", access_for)
+    return state
+
+
+async def _step(body: dict) -> httpx.Response:
+    transport = httpx.ASGITransport(app=create_app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        return await client.post("/api/v1/voice/step", headers={"X-MindsHub-Authorization": "Bearer t"}, json=body)
+
+
+async def test_the_step_route_picks_one_macro_on_the_desktop_with_v2_on(step_env):
+    got = await _step({"say": "in Slack, search for Dana", "context": {"front_app": "Finder"}})
+    assert got.status_code == 200 and got.json()["macro"] == "search" and got.json()["place"] == {"app": "Slack"}
+    assert step_env.asked == 0  # a sure rule never resolves the model
+    got = await _step({"say": "Menorah", "context": SLACK})
+    assert got.json()["macro"] == "ask" and step_env.asked == 1
+    step_env.enabled = False
+    assert (await _step({"say": "open Slack"})).status_code == 404
+    step_env.enabled, step_env.desktop = True, False
+    assert (await _step({"say": "open Slack"})).status_code == 404
+    step_env.desktop, step_env.usable = True, False
+    assert (await _step({"say": "open Slack"})).status_code == 403
+    step_env.usable = True
+    assert (await _step({"say": "x", "context": {"blob": "x" * 70_000}})).status_code == 422
