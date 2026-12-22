@@ -1011,6 +1011,48 @@ class WorkspaceManager:
             self.git.run(root, "switch", "-c", name)
             return self.git_state(str(root), str(root))
 
+    def create_branches(self, paths: list[str], name: str) -> list[GitState]:
+        """Check the whole project before switching the first repository."""
+        with self._mutation_lock:
+            plan = []
+            for path in paths:
+                root = Path(path)
+                valid = self.git.run(root, "check-ref-format", "--branch", name, check=False)
+                if valid.returncode or valid.stdout.strip() != name:
+                    raise WorkspaceError("Enter a valid Git branch name")
+                ref = f"refs/heads/{name}"
+                if self.git.run(root, "show-ref", "--verify", "--quiet", ref, check=False).returncode == 0:
+                    raise WorkspaceError(f"Branch {name} already exists in {root.name}")
+                previous = self.git.run(root, "branch", "--show-current").stdout.strip()
+                head = self.git.run(root, "rev-parse", "--verify", "HEAD").stdout.strip()
+                plan.append((root, previous, head))
+
+            switched = []
+            try:
+                for root, previous, head in plan:
+                    self.git.run(root, "switch", "-c", name)
+                    switched.append((root, previous, head))
+                return [self.git_state(path, path) for path in paths]
+            except Exception as error:
+                retained = []
+                for root, previous, head in reversed(switched):
+                    # Never force a checkout or remove a branch another process advanced.
+                    try:
+                        current = self.git.run(root, "branch", "--show-current").stdout.strip()
+                        if current != name or self._head_revision(root) != head:
+                            retained.append(str(root))
+                            continue
+                        if previous:
+                            self.git.run(root, "switch", "--no-guess", previous)
+                        else:
+                            self.git.run(root, "switch", "--detach", head)
+                        self.git.run(root, "update-ref", "-d", f"refs/heads/{name}", head)
+                    except WorkspaceError:
+                        retained.append(str(root))
+                if retained:
+                    raise WorkspaceError(f"{error}. Check branch {name} in {', '.join(retained)}") from error
+                raise
+
     def branch_revision(self, repository_root: str | Path, name: str) -> str | None:
         """Resolve a validated branch name without allowing ref option injection."""
         root = Path(repository_root)

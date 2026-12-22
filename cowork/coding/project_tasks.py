@@ -87,22 +87,17 @@ class ProjectTaskOperations:
             "Wait for the active turn to finish before changing task branches",
         ) as session:
             if session.workspaces:
-                states = []
-                for workspace in session.workspaces:
-                    if not is_git_workspace(workspace):
-                        continue
-                    state = self.workspaces.create_branch(workspace.workspace_path, name)
-                    states.append(state.model_copy(update={
-                        "folder_id": workspace.folder_id,
-                        "folder_name": workspace.folder_name,
-                    }))
+                folders = [item for item in session.workspaces if is_git_workspace(item)]
+                states = self.workspaces.create_branches([item.workspace_path for item in folders], name)
                 if not states:
                     raise WorkspaceError("This project does not contain a Git folder")
                 self.emit(
                     session.id,
                     CodingEvent(type=EventType.session, title="Branches created", text=name, phase="completed"),
                 )
-                return states[0]
+                return states[0].model_copy(update={
+                    "folder_id": folders[0].folder_id, "folder_name": folders[0].folder_name,
+                })
             if session.base_revision is None:
                 raise WorkspaceError("This task is not using a Git worktree")
             state = self.workspaces.create_branch(session.workspace_path, name)

@@ -1139,3 +1139,27 @@ def test_git_installation_fallback_is_windows_only_and_ignores_relative_location
     monkeypatch.chdir(tmp_path)
     assert workspace_module._git_executable() == "git"
     assert os.environ["PATH"] == "/stale"
+
+
+@pytest.mark.parametrize("collision", [True, False])
+def test_project_branch_failure_preserves_every_checkout(tmp_path: Path, collision: bool) -> None:
+    first = repository(tmp_path)
+    second = tmp_path / "second"
+    git(tmp_path, "clone", str(first), str(second))
+    manager = WorkspaceManager(tmp_path / "coding")
+    original = git(first, "branch", "--show-current")
+    (first / "keep.txt").write_text("local edit\n", encoding="utf-8")
+    if collision:
+        git(second, "branch", "feature")
+    else:
+        # A ref prefix blocks the second switch even after exact-name preflight.
+        git(second, "branch", "feature/other")
+        git(first, "switch", "--detach")
+    with pytest.raises(WorkspaceError):
+        manager.create_branches([str(first), str(second)], "feature")
+    assert git(first, "branch", "--show-current") == (original if collision else "")
+    assert git(first, "branch", "--list", "feature") == ""
+    assert (first / "keep.txt").read_text() == "local edit\n"
+    assert git(second, "branch", "--list", "feature*") == ("feature" if collision else "feature/other")
+    assert len(manager.create_branches([str(first), str(second)], "other")) == 2
+    assert all(git(folder, "branch", "--show-current") == "other" for folder in (first, second))
