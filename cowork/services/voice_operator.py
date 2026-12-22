@@ -340,10 +340,10 @@ OPERATE_COMPUTER = "operate_computer"
 DESKTOP_TOOLS.append(_tool(
     OPERATE_COMPUTER,
     "Do something in an app on the person's computer that open_app and call_contact can't, a step at a "
-    "time: say in words what to achieve (\"start a Zoom call with Alejandro\"). Text that has to be typed "
-    "goes in inputs, by name (e.g. {\"contact\": \"Alejandro\"}), never in the goal alone; so does a name "
-    "to go to (a channel, a conversation, a file: {\"channel\": \"Daily Stats\"}), or the app has nothing "
-    "to type. When the person names another app to take information from first (\"look at the terminal, then "
+    "time: say in words what to achieve, naming its target (\"start a Zoom call with Alejandro\", \"go to the Daily "
+    "Stats channel in Slack\"), never only its kind (\"go to the channel\"). Text that has to be typed also goes in "
+    "inputs, by name (e.g. {\"contact\": \"Alejandro\"}); so does a name to go to (a channel, a conversation, a "
+    "file: {\"channel\": \"Daily Stats\"}), or the app has nothing to type. When the person names another app to take information from first (\"look at the terminal, then "
     "fill the form in my browser\", \"using what's in Notes, write the email\"), that app goes in read_first "
     "and the goal and app are the act itself, so neither part is lost. Returns one line: what was done, or where "
     "it stopped and why. Don't ask before calling it: the app asks the person once, at the risky click. It "
@@ -622,10 +622,10 @@ def _widget_line(result: str) -> str:
     try:
         parsed = json.loads(result)
     except ValueError:
-        return result.strip()
+        return line_and_guidance(result)[0]
     if isinstance(parsed, dict):
-        return str(parsed.get("line") or parsed.get("error") or "").strip()[:MAX_MESSAGE_CHARS]
-    return result.strip()
+        return line_and_guidance(str(parsed.get("line") or parsed.get("error") or ""))[0][:MAX_MESSAGE_CHARS]
+    return line_and_guidance(result)[0]
 
 
 def with_produces(answer: dict[str, Any]) -> dict[str, Any]:
@@ -867,12 +867,40 @@ def no_unbacked_done(answer: dict[str, Any], messages: list[OperatorMessage]) ->
     return {**answer, "content": CANT_DO_LINE}
 
 
+#: A sentence that tells the voice model how to speak, never words to say ("Say only that, in a few words, then wait for
+#: what they say next.").
+_GUIDANCE = re.compile(r"(?i)^(?:say (?:only|just) (?:that|this|it)\b|say (?:it|that|this) (?:briefly|in (?:a few|one|few))|"
+                       r"say nothing (?:else|more)|don'?t (?:say|add) anything|do not (?:say|add) anything|"
+                       r"(?:then )?wait for what (?:they|the person) say|keep it (?:short|brief)\.?$|speak (?:only|briefly)\b)")
+
+
+def line_and_guidance(text: str) -> tuple[str, str]:
+    """A result split into the line to say and the guidance for the voice model: ``{line, guidance}`` JSON, or text
+    whose sentences that tell the model how to speak are guidance, never part of the line."""
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict) and ("line" in parsed or "guidance" in parsed):
+        return str(parsed.get("line") or "").strip(), str(parsed.get("guidance") or "").strip()
+    line, guide = [], []
+    for sentence in re.split(r"(?<=[.!?])\s+", str(text or "").strip()):
+        (guide if _GUIDANCE.match(sentence.strip()) else line).append(sentence.strip())
+    return " ".join(x for x in line if x), " ".join(guide)
+
+
 def spoken(answer: dict[str, Any]) -> dict[str, Any]:
     """*answer* as the person hears it (ENG-5822): no words of its own with a
-    call the app narrates (operate_computer). The call stands, and any
-    other call it makes."""
+    call the app narrates (operate_computer), and never a sentence of
+    guidance meant for the voice model. The call stands, and any other call
+    it makes."""
     if (answer.get("content") or "").strip() and any(c.get("name") in NARRATED for c in answer.get("tool_calls") or []):
         return {**answer, "content": ""}
+    content = answer.get("content") or ""
+    if content.strip():
+        line, guide = line_and_guidance(content)
+        if guide:
+            return {**answer, "content": line}
     return answer
 
 
@@ -1854,7 +1882,7 @@ async def run_round(
                 # The same checks as the LLM's calls: declared arguments only, a
                 # widget's.
                 answer = _turn({"content": "", "tool_calls": decided.tool_calls}, offered, widgets)
-                answer = said_inputs(answer, messages)
+                answer = named_goals(said_inputs(answer, messages))
                 if enforce:
                     answer = enforce_tiers(answer, messages, installed)
                 answer = with_produces(answer)
@@ -1909,7 +1937,7 @@ async def run_round(
             right_now=right_now.strip(), **({"hidden": hidden} if hidden else {}),
         )
         message = await _ask(bearer, body)
-        answer = _with_app(_turn(message, offered, widgets), app, installed)
+        answer = _with_app(named_goals(_turn(message, offered, widgets)), app, installed)
         if enforce:
             answer = enforce_tiers(answer, messages, installed)
         answer = with_produces(after_widget_tool(answer, messages))
@@ -1997,6 +2025,36 @@ def _sound_read_first(arguments: dict[str, Any], heard: str) -> bool:
         and 0 < len(source.split()) <= _MAX_APP_WORDS and 0 < len(act.split()) <= _MAX_APP_WORDS
         and _folded(act) != _folded(source)
     )
+
+
+_PLACE_KINDS = r"channel|conversation|dm|direct message|chat|thread|file|folder|document|doc|tab|page|contact|call|meeting|project"
+_KIND_ONLY = re.compile(rf"(?i)^(?P<verb>.*?\b(?:to|open|into|in|with|join|call))\s+(?:the|a|my|that)\s+(?:(?P<app>[A-Z][\w.&-]*)\s+)?"
+                        rf"(?P<kind>{_PLACE_KINDS})\s*(?P<rest>(?:in|on)\s+[\w .&-]+)?[.!]?$")
+
+
+def named_goal(goal: str, inputs: Any, app: str = "") -> str:
+    """operate_computer's goal with its target named: a goal that names only a kind of place ("Go to the Slack
+    channel") takes the one name in inputs ("Go to the Daily Stats channel in Slack"), so the steps can't lose it.
+    Any other goal is kept as it is."""
+    names = [v.strip() for v in (inputs.values() if isinstance(inputs, dict) else []) if isinstance(v, str) and v.strip()]
+    m = _KIND_ONLY.match(" ".join(str(goal or "").split()))
+    if not m or len(names) != 1 or _folded(names[0]) in _folded(goal):
+        return goal
+    where = m.group("rest") or (f"in {m.group('app') or app}" if (m.group("app") or app) else "")
+    return " ".join(x for x in (m.group("verb"), "the", names[0], m.group("kind"), where) if x)
+
+
+def named_goals(answer: dict[str, Any]) -> dict[str, Any]:
+    """*answer* with each operate_computer goal naming its target (``named_goal``)."""
+    calls = []
+    for call in answer.get("tool_calls") or []:
+        args = call.get("arguments") or {}
+        if call.get("name") == OPERATE_COMPUTER and isinstance(args.get("goal"), str):
+            goal = named_goal(args["goal"], args.get("inputs"), str(args.get("app") or ""))
+            if goal != args["goal"]:
+                call = {**call, "arguments": {**args, "goal": goal[:voice_tools.MAX_OBJECTIVE_CHARS]}}
+        calls.append(call)
+    return {**answer, "tool_calls": calls}
 
 
 def said_inputs(answer: dict[str, Any], messages: list[OperatorMessage]) -> dict[str, Any]:

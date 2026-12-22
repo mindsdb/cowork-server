@@ -2249,3 +2249,33 @@ def test_the_widest_desktop_round_is_cut_to_the_router_limit_by_the_request():
     assert len(operator.offered_tools(caps)) > tool_router.MAX_TOOLS  # what the LLM round gets stays whole
     names = [t["function"]["name"] for t in operator.decision_tools(caps, request="move the slider in the widget to 40")]
     assert len(names) == tool_router.MAX_TOOLS and "widget_set" in names
+
+
+@pytest.mark.parametrize("goal, inputs, app, want", [
+    ("Go to the Slack channel", {"channel": "Garden Club"}, "Slack", "Go to the Garden Club channel in Slack"),
+    ("Open the conversation", {"contact": "Rowan Example"}, "Slack", "Open the Rowan Example conversation in Slack"),
+    ("Go to the file in Finder", {"file": "notes-2026.txt"}, "", "Go to the notes-2026.txt file in Finder"),
+    ("Go to the Garden Club channel in Slack", {"channel": "Garden Club"}, "Slack", "Go to the Garden Club channel in Slack"),
+    ("Start a call with Rowan", {"contact": "Rowan"}, "Zoom", "Start a call with Rowan"),
+    ("Go to the channel", {}, "Slack", "Go to the channel"),
+])
+def test_operate_computers_goal_names_its_target(goal, inputs, app, want):
+    assert operator.named_goal(goal, inputs, app) == want
+
+
+def test_a_decided_or_llm_goal_takes_the_name_from_inputs():
+    answer = {"content": "", "tool_calls": [{"id": "c1", "name": "operate_computer", "arguments": {
+        "goal": "Go to the Slack channel", "app": "Slack", "inputs": {"channel": "Garden Club"}}}]}
+    assert operator.named_goals(answer)["tool_calls"][0]["arguments"]["goal"] == "Go to the Garden Club channel in Slack"
+    [tool] = [t["function"] for t in operator.DESKTOP_TOOLS if t["function"]["name"] == "operate_computer"]
+    assert "never only its kind" in tool["description"]
+
+
+def test_guidance_for_the_voice_model_is_never_said():
+    line, guide = operator.line_and_guidance("Slack's up. Say only that, in a few words, then wait for what they say next.")
+    assert (line, guide) == ("Slack's up.", "Say only that, in a few words, then wait for what they say next.")
+    assert operator.line_and_guidance('{"line": "The chart is back.", "guidance": "Keep it short."}') == (
+        "The chart is back.", "Keep it short.")
+    assert operator.spoken({"content": "Opened it. Say only that.", "tool_calls": []})["content"] == "Opened it."
+    for said in ("Say hi to Rowan for me.", "Could you say that again?", "Say that again? I missed it."):
+        assert operator.spoken({"content": said, "tool_calls": []})["content"] == said
