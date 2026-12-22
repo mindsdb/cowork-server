@@ -1,4 +1,5 @@
-"""Exercise engine writers through the same prepare, start and reclaim routes as desktop, in the Code Project's own mode."""
+"""Exercise engine writers through the same prepare, start and reclaim routes as desktop, on a Code Project in
+each of its permission modes."""
 
 import asyncio
 import json
@@ -281,19 +282,20 @@ PRIVATE_FOLDER = {"path": None, "base_ref": None}
 
 
 @pytest.mark.parametrize(("kind", "harness", "project_mode", "permission", "agent_folder"), [
-    ("feature", "codex_engine", "full_access", {"engine_mode": "full_access", "skips_asks": True}, None),
-    ("feature", "codex_engine", "workspace", {"engine_mode": "workspace", "skips_asks": True}, None),
+    ("feature", "codex_engine", "full_access", {"engine_mode": "full_access", "skips_asks": False}, None),
+    ("feature", "codex_engine", "workspace", {"engine_mode": "workspace", "skips_asks": False}, None),
     ("feature", "codex_engine", "supervised", {"engine_mode": "supervised", "skips_asks": False}, None),
     ("feature", "codex_engine", "read_only", {"engine_mode": "read_only", "skips_asks": False}, None),
     ("general", "codex_engine", "full_access", {"engine_mode": "read_only", "skips_asks": False}, PRIVATE_FOLDER),
-    ("feature", "claude_code", "full_access", {"engine_mode": "full_access", "skips_asks": True}, None),
+    ("feature", "claude_code", "full_access", {"engine_mode": "full_access", "skips_asks": False}, None),
     ("feature", "codex_engine", None, None, None),
 ], ids=["build_full_access", "build_workspace", "build_supervised", "build_read_only", "answer_full_access",
         "claude_code", "project_gone"])
 async def test_an_engine_next_agent_ask_shows_the_agents_permission_setting(
     api, body, factory_home, kind, harness, project_mode, permission, agent_folder,
 ):
-    """The Inbox reads whether the next agent would send it permission asks, from its Code Project's mode now."""
+    """The Inbox shows the Code Project's mode now, which its click sends back, and warns of no skipped asks, since a
+    writer builds in Ask for approval on any Project that writes."""
     if harness == "codex_engine":
         _engine_proposals(factory_home, body["project_id"], kind)
     async with api as client:
@@ -332,7 +334,7 @@ async def test_a_next_agent_ask_carries_both_harnesses_settings_whatever_it_prop
         assert state.status_code == 200, state.text
     ask, = state.json()["open_asks"]
     assert (ask["proposal"]["flow_agent"], ask["proposal"]["harness"]) == ("build", harness)
-    assert ask["permission"] == {"engine_mode": "full_access", "skips_asks": True}
+    assert ask["permission"] == {"engine_mode": "full_access", "skips_asks": False}
     assert ask["agent_folder"] == {"path": str(original), "base_ref": "staging"}
 
 
@@ -577,18 +579,20 @@ async def test_a_build_parts_folder_names_the_ref_its_new_branch_starts_at(
 
 
 @pytest.mark.parametrize(("project_mode", "pick", "runs"), [
-    *[(mode.value, {"engine_permission_mode": mode.value}, mode.value) for mode in PermissionMode],
+    ("read_only", {"engine_permission_mode": "read_only"}, "read_only"),
+    ("supervised", {"engine_permission_mode": "supervised"}, "supervised"),
+    ("workspace", {"engine_permission_mode": "workspace"}, "supervised"),
+    ("full_access", {"engine_permission_mode": "full_access"}, "supervised"),
     ("full_access", {"engine_permission_mode": "full_access", "ask_first": True}, "supervised"),
-    ("read_only", {"engine_permission_mode": "read_only", "ask_first": True}, "read_only"),
     ("full_access", {}, "supervised"),
-], ids=["read_only", "supervised", "workspace", "full_access", "ask_first", "ask_first_read_only", "older_window"])
-async def test_build_runs_in_the_project_mode_its_ask_showed(
+], ids=["read_only", "supervised", "workspace", "full_access", "sent_ask_first", "older_window"])
+async def test_build_plans_and_builds_in_ask_for_approval_or_read_only(
     api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources,
     project_mode, pick, runs,
 ):
-    """Build runs in its Code Project's own mode once its plan is approved, and in plan task mode with its network
-    off until then. Ask in the Inbox runs it supervised, or read only on a Read only Project, and a pick from a
-    window that showed no mode runs supervised."""
+    """Build runs in Ask for approval on every Code Project that writes, and read only on a Read only Project: in plan
+    task mode with its network off, and once its plan is approved. The pick a window reads back leaves out Ask in the
+    Inbox, which every Codex go sets."""
     service, engine = local_engine
     _parser_repository(tmp_path, add_work_item_project_resources)
     _project_mode(factory_home, body["project_id"], project_mode)
@@ -602,7 +606,8 @@ async def test_build_runs_in_the_project_mode_its_ask_showed(
         assert approved.status_code == 200, approved.text
         launch = await client.get(f"{FACTORY_WORK_ITEMS_PATH}/{item_id}/launch-opening", headers=START,
                                   params={"ask_id": ask_id})
-        assert (launch.json()["state"], launch.json()["pick"]) == ("approved", clicked)
+        assert (launch.json()["state"], launch.json()["pick"]) == ("approved", {**ENGINE, **{
+            name: value for name, value in pick.items() if name != "ask_first"}})
         session_id, prepared, go = await _go(client, card)
         assert go.status_code == 200, go.text
         task = await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
@@ -617,16 +622,14 @@ async def test_build_runs_in_the_project_mode_its_ask_showed(
         _, writable = task_private_rules(planned, workspace)
         assert (workspace in map(Path, writable)) is (runs != "read_only")
         prepare_launch(planned, workspace, "http://127.0.0.1:9", platform="darwin")
-        if runs == "full_access":
-            # After the plan go, Full access runs with no sandbox, so the build still reaches the network.
-            plan = await asyncio.to_thread(open_plan, db_uri=factory_home.db_uri, service=service,
-                                           session_id=session_id, flow_agent="build")
-            assert (await approve_plan(client, plan)).status_code == 200
-            await asyncio.to_thread(wait_for_build, service, engine, session_id, "build")
-            built = engine.configs[-1]
-            assert (built.task_mode, built.permission_mode) == ("build", PermissionMode.full_access)
-            launch = prepare_launch(built, Path(task.workspace_path), "http://127.0.0.1:9")
-            assert launch.sandbox_policy == {"type": "dangerFullAccess"}
+        plan = await asyncio.to_thread(open_plan, db_uri=factory_home.db_uri, service=service,
+                                       session_id=session_id, flow_agent="build")
+        assert (await approve_plan(client, plan)).status_code == 200
+        await asyncio.to_thread(wait_for_build, service, engine, session_id, "build")
+        built = engine.configs[-1]
+        assert (built.task_mode, built.permission_mode.value) == ("build", runs)
+        launch = prepare_launch(built, Path(task.workspace_path), "http://127.0.0.1:9", platform="linux")
+        assert launch.sandbox_policy["type"] == ("readOnly" if runs == "read_only" else "workspaceWrite")
 
 
 async def test_a_project_mode_changed_before_the_click_refuses_the_go(
@@ -675,7 +678,7 @@ async def test_a_project_mode_changed_before_the_click_refuses_the_go(
 async def test_ask_in_the_inbox_still_binds_the_project_mode_its_card_showed(
     api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources,
 ):
-    """Ask in the Inbox runs Build read only on a Read only Project, so a click whose card showed Full access is
+    """Build runs read only on a Read only Project, so a click whose card showed Full access is
     refused once the Project is Read only, and the card stays open for a click on the current mode."""
     _parser_repository(tmp_path, add_work_item_project_resources)
     _project_mode(factory_home, body["project_id"], "full_access")
@@ -751,13 +754,13 @@ async def test_a_project_mode_changed_after_the_click_refuses_the_launch_and_reo
         reopened = _only_card(factory_home)
         assert (reopened.ask_id, reopened.state, reopened.launch_failure_reason) == (card.ask_id, "open", "permission_changed")
         assert reopened.opened_seq > card.opened_seq
-        assert reopened.permission == EnginePermission(engine_mode=PermissionMode.full_access, skips_asks=True)
+        assert reopened.permission == EnginePermission(engine_mode=PermissionMode.full_access, skips_asks=False)
         again = await _branch_start(client, reopened, pick={**ENGINE, "engine_permission_mode": "full_access"}, name=BRANCH)
         assert again.status_code == 200, again.text
         session_id, _, go = await _go(client, reopened)
         assert go.status_code == 200, go.text
         task = await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
-    assert (task.task_mode, task.permission_mode.value) == ("plan", "full_access")
+    assert (task.task_mode, task.permission_mode.value) == ("plan", "supervised")
 
 
 @pytest.mark.parametrize(("request_mode", "reserved_mode", "project_mode", "refusal"), [

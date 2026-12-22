@@ -16,12 +16,13 @@ from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import NamedTuple, get_args
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
+from sqlmodel import col, delete
 
 from cowork.coding import service as coding_service
-from cowork.coding.contracts import ModeTurnRequest, SessionStatus
+from cowork.coding.contracts import ModeTurnRequest, PermissionMode, SessionStatus
 from cowork.coding.control_errors import StateConflict
 from cowork.coding.contracts import SessionCreateRequest
 from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS
@@ -32,6 +33,7 @@ from cowork.factory.ask_broker import record_opening_in_transaction
 from cowork.factory.ask_records import Ask, Handoff
 from cowork.factory.contract import GO_CHECK_PATH, SESSION_END_PATH, STOP_NOW_PATH
 from cowork.factory.engine_mcp import engine_scope
+from cowork.factory.event_stream import events_after
 from cowork.factory.engine_plan_go import (
     build_line, build_turn_allowed, plan_holds_build, send_build_turn, send_due_build_turns, writers_with_plans,
 )
@@ -43,13 +45,16 @@ from cowork.factory.snapshot import read_factory_state
 from cowork.factory.work_item_contracts import NO_CODE_AGENTS, WRITERS, FlowAgent, WorkItemCreate, short_work_item_id
 from cowork.factory.work_items import create_work_item, get_work_item, start_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.models.project import Project
 from cowork.services.skills import BUILTIN_SKILLS_DIR
 from tests.factory import test_engine_launch
 from tests.factory import test_factory_mcp as mcp
 from tests.factory.engine_plan_steps import APPROVE, PLAN, approve_plan, open_plan, until, wait_for_build
 from tests.factory.test_engine_launch import _go, _prepare, _start
 from tests.factory.test_handoff_answers import _answer, _branch_start, _gate, _only_card, _start_item
-from tests.factory.test_handoff_engine_roles import BRANCH, ENGINE, _parser_repository, prepare, start_engine
+from tests.factory.test_handoff_engine_roles import (
+    BRANCH, ENGINE, _parser_repository, _project_mode, prepare, start_engine,
+)
 from tests.factory.test_handoffs import asks
 from tests.factory.test_launch_go import DESKTOP, WINDOW
 from tests.factory.test_start_box import START
@@ -323,6 +328,112 @@ async def test_a_codex_writer_builds_only_after_its_plan_go(
     assert (built.task_mode, built.permission_mode) == ("build", planned.permission_mode)
     # Each turn that ended before the go found no go and tried nothing.
     assert _warnings(caplog) == []
+
+
+#: What a person can set on a writer in Chat while it plans, none of which its build may keep.
+PICKED_IN_CHAT = {"permission_mode": PermissionMode.full_access, "next_permission_mode": PermissionMode.workspace,
+                  "command_approval_grants": ["git push"], "network_access": True}
+
+
+def _pick_in_chat(service, session_id: str) -> None:
+    def pick(task) -> None:
+        for name, value in PICKED_IN_CHAT.items():
+            setattr(task, name, value)
+
+    service.store.update_session(session_id, pick)
+
+
+def _permission_changes(*, factory_home, service, session_id: str) -> list[tuple[str, str]]:
+    """The permission changes the writer's records follow, as (from, to)."""
+    service.engine_events.drain(session_id=session_id)
+    return [(event.data["from_permission_mode"], event.data["to_permission_mode"])
+            for event in events_after(db_uri=factory_home.db_uri, after=0)
+            if event.session_id == session_id and event.kind == "permission_mode.changed"]
+
+
+@pytest.mark.parametrize(("project_mode", "builds_in"), [
+    ("read_only", "read_only"), ("supervised", "supervised"), ("workspace", "supervised"),
+    ("full_access", "supervised"),
+])
+async def test_the_plans_go_sets_the_permission_its_writer_builds_in(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources, project_mode, builds_in,
+):
+    """The launch's pick names no Project mode, as Fix my PR's from the Start box names none, so the go reads the
+    Project's mode itself: Read only stays Read only, and any other mode builds in Ask for approval. The build keeps
+    nothing the person set in Chat while the writer planned, and the permission change reaches the agent's records."""
+    service, engine = local_engine
+    _parser_repository(tmp_path, add_work_item_project_resources)
+    _project_mode(factory_home, body["project_id"], project_mode)
+    async with api as client:
+        session_id = await _writer(client, factory_home, service, body, role="build")
+        await asyncio.to_thread(_pick_in_chat, service, session_id)
+        plan = await asyncio.to_thread(open_plan, db_uri=factory_home.db_uri, service=service, session_id=session_id,
+                                       flow_agent="build")
+        assert (await approve_plan(client, plan)).status_code == 200
+        built = await asyncio.to_thread(wait_for_build, service, engine, session_id, "build")
+    opened = engine.configs[-1]
+    assert (opened.task_mode, opened.permission_mode, opened.network_access) == ("build", builds_in, False)
+    assert (built.permission_mode, built.next_permission_mode, built.command_approval_grants, built.network_access) == (
+        builds_in, None, [], False,
+    )
+    changes = await asyncio.to_thread(_permission_changes, factory_home=factory_home, service=service,
+                                      session_id=session_id)
+    assert changes == [("full_access", builds_in)]
+
+
+async def test_a_build_turn_that_fails_to_start_restores_what_the_task_held(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources, monkeypatch,
+):
+    """The go stays due after a failed start, and the task keeps its plan and each setting it held, in its own
+    metadata and in its records."""
+    service, _ = local_engine
+    _parser_repository(tmp_path, add_work_item_project_resources)
+    async with api as client:
+        session_id = await _writer(client, factory_home, service, body, role="build")
+    await asyncio.to_thread(_pick_in_chat, service, session_id)
+    plan = await asyncio.to_thread(open_plan, db_uri=factory_home.db_uri, service=service, session_id=session_id,
+                                   flow_agent="build")
+    await asyncio.to_thread(_record_go, db_uri=factory_home.db_uri, plan=plan)
+    submitted = []
+
+    def fail(*_args, **_fields):
+        submitted.append(service.get_session(session_id))
+        raise RuntimeError("cannot start")
+
+    monkeypatch.setattr(service, "_submit_turn", fail)
+    with pytest.raises(RuntimeError, match="cannot start"):
+        await asyncio.to_thread(send_build_turn, db_uri=factory_home.db_uri, session_id=session_id, service=service,
+                                credentials=CREDS)
+    during, = submitted
+    assert (during.task_mode, during.permission_mode, during.next_permission_mode, during.command_approval_grants,
+            during.network_access) == ("build", "supervised", None, [], False)
+    restored = await asyncio.to_thread(service.get_session, session_id)
+    assert restored.task_mode == "plan"
+    assert {name: getattr(restored, name) for name in PICKED_IN_CHAT} == PICKED_IN_CHAT
+    assert _go_used_at(db_uri=factory_home.db_uri, ask_id=plan.ask_id) is None
+    changes = await asyncio.to_thread(_permission_changes, factory_home=factory_home, service=service,
+                                      session_id=session_id)
+    assert changes == [("full_access", "supervised"), ("supervised", "full_access")]
+
+
+async def test_a_go_on_a_project_that_is_gone_starts_no_build_turn(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources,
+):
+    """With no Project there is no mode to build in, so the writer stays in plan and its go stays due."""
+    service, engine = local_engine
+    _parser_repository(tmp_path, add_work_item_project_resources)
+    async with api as client:
+        session_id = await _writer(client, factory_home, service, body, role="build")
+    plan = await asyncio.to_thread(open_plan, db_uri=factory_home.db_uri, service=service, session_id=session_id,
+                                   flow_agent="build")
+    await asyncio.to_thread(_record_go, db_uri=factory_home.db_uri, plan=plan)
+    with write_transaction(db_uri=factory_home.db_uri) as db:
+        db.exec(delete(Project).where(col(Project.id) == UUID(body["project_id"])))
+    sent = len(engine.prompts)
+    assert await asyncio.to_thread(send_build_turn, db_uri=factory_home.db_uri, session_id=session_id,
+                                   service=service, credentials=CREDS) is False
+    assert (service.get_session(session_id).task_mode, engine.prompts[sent:]) == ("plan", [])
+    assert _go_used_at(db_uri=factory_home.db_uri, ask_id=plan.ask_id) is None
 
 
 def _plan_turn_ending(service, session_id: str) -> str:
@@ -767,9 +878,9 @@ async def test_the_gos_mode_turn_passes_the_turn_start_hold(
     held_at_submit = []
     submit = service.submit_mode_turn
 
-    def submit_after_reading_the_hold(session_id, request, credentials):
+    def submit_after_reading_the_hold(session_id, request, credentials, **fields):
         held_at_submit.append(plan_holds_build(db_uri=factory_home.db_uri, session_id=session_id))
-        return submit(session_id, request, credentials)
+        return submit(session_id, request, credentials, **fields)
 
     monkeypatch.setattr(service, "submit_mode_turn", submit_after_reading_the_hold)
     async with api as client:

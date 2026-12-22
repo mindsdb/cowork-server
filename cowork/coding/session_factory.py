@@ -188,9 +188,8 @@ def _adopt_preparation(current: CodingSession, prepared: CodingSession) -> None:
 def _network_access(*, request: SessionCreateRequest, permission_mode: PermissionMode, factory: bool) -> bool:
     """Whether a new local task starts with network access: when its request asks for it, or on Full access.
 
-    A Factory task plans first, in a read-only sandbox that asks nothing, so on Full access it starts with its
-    network off and reaches nothing before the user approves its plan. After that go, Full access runs with no
-    sandbox, which leaves the network open.
+    A Factory task starts with its network off whatever its mode, so a writer reaches nothing while it plans, and its
+    plan's go turns the network off again (``CodingPlanningOperations.submit_mode_turn``).
     """
     return request.network_access or (permission_mode == PermissionMode.full_access and not factory)
 
@@ -316,11 +315,11 @@ class CodingSessionFactory:
         if factory_workspace is not None:
             # An agent that writes no code reads in build mode and stays Read only;
             # Codex's plan mode instructions would keep it from calling Cowork's
-            # tools. An agent that writes code plans first, and its go picks the
-            # mode (cowork.factory.go_records.engine_task_mode): read only on a
-            # Read only Project, supervised when the user asked first, else the
-            # Project's own, which the go check binds. Only that last case may
-            # carry Approve for me or Full access.
+            # tools. An agent that writes code plans first, in the mode its go gives
+            # (cowork.factory.go_records.engine_task_mode): read only on a Read only
+            # Project, else supervised, and its plan's go sets the mode it builds in
+            # (cowork.factory.go_records.engine_build_mode). No go gives Approve for me
+            # or Full access, and one that did would need its Project to hold it.
             task_mode = "plan" if factory_workspace.writes_code else "build"
             if (project is None or request.engine_id != "codex" or request.task_mode != task_mode
                     or request.workspace_mode != WorkspaceMode.in_place
@@ -330,8 +329,7 @@ class CodingSessionFactory:
                         and request.permission_mode != project.permission_mode)):
                 raise ValueError("A Factory start requires a Project and the approved local Codex task")
             # Every agent that writes code, and every mode that writes, starts in the
-            # Factory's own worktrees, a writer on a Read only Project included. Full
-            # access is not confined to them: after the plan go it runs with no sandbox.
+            # Factory's own worktrees, a writer on a Read only Project included.
             if (factory_workspace.writes_code or request.permission_mode != PermissionMode.read_only) and (
                 not factory_workspace.uses_managed_folders() or not all(folder.base_revision for folder in factory_workspace.folders)
             ):

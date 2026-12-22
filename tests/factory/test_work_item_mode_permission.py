@@ -1,9 +1,11 @@
-"""A work item's mode sets its Claude Code agents' permission mode at each go (``first_start.claude_permission``)."""
+"""A work item's mode sets its Claude Code agents' permission mode at each go (``first_start.claude_permission``), and
+each Codex agent starts with Ask in the Inbox in both Modes (``go_records.codex_asks_first``)."""
 
 import pytest
 
 from cowork.factory.contract import claude_model_version, lacks_auto_mode, runs_auto_mode
 from cowork.factory.first_start import FactoryStartPick
+from cowork.factory.schemas import factory_api_markers
 
 PICK = {"model": "claude-opus-5-5", "effort": "high", "ultracode": False}
 
@@ -29,11 +31,25 @@ def test_the_coordinator_starts_as_manual_starts_an_agent(sent_ask_first):
 
 @pytest.mark.parametrize("mode", ["manual", "auto"])
 @pytest.mark.parametrize("sent_ask_first", [False, True])
-def test_a_codex_tab_keeps_the_windows_ask_in_the_inbox_in_each_mode(mode, sent_ask_first):
-    """A Codex tab takes no Claude Code flag in either mode, and its Ask in the Inbox stays as the window sent it."""
-    pick = FactoryStartPick(harness="codex_tab", model=None, effort=None, ultracode=False, ask_first=sent_ask_first)
+@pytest.mark.parametrize("harness", ["codex_tab", "codex_engine"])
+def test_a_codex_agent_starts_with_ask_in_the_inbox_in_each_mode(harness, mode, sent_ask_first):
+    """A Codex agent takes no Claude Code flag, and Manual and Auto both start it with Ask in the Inbox, whatever the
+    window sent."""
+    pick = FactoryStartPick(harness=harness, model=None, effort=None, ultracode=False, ask_first=sent_ask_first)
     go = pick.go_pick(flow_agent="build", mode=mode)
-    assert (go.mode, go.permission_mode, go.ask_first) == (mode, None, sent_ask_first)
+    assert (go.mode, go.permission_mode, go.ask_first) == (mode, None, True)
+
+
+def test_the_sidecar_names_the_codex_rule_among_its_api_markers():
+    """The desktop's card says a Codex agent asks first, which holds only on a sidecar that speaks this marker."""
+    assert "work-item-mode-codex" in factory_api_markers()
+
+
+@pytest.mark.parametrize("sent_ask_first", [False, True])
+def test_a_codex_coordinator_starts_with_ask_in_the_inbox(sent_ask_first):
+    pick = FactoryStartPick(harness="codex_tab", model=None, effort=None, ultracode=False, ask_first=sent_ask_first)
+    go = pick.go_pick(flow_agent="coordinator", mode=None)
+    assert (go.permission_mode, go.ask_first) == (None, True)
 
 
 @pytest.mark.parametrize(("model", "permission_mode", "ask_first"), [

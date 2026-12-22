@@ -784,17 +784,21 @@ class CodingService(
                 if getattr(next_permission, "value", next_permission) == "full_access":
                     values["network_access"] = True
                 self.runtimes.close_locked(session_id)
-                if self.engine_events is not None and self.engine_events.owns(session_id=session_id):
-                    from cowork.factory.engine_event_map import settings_event
+                return self._save_config(session, values, lambda current: self._apply_config_update(current, values))
 
-                    changed = settings_event(task=session, values=values)
-                    if changed is not None:
-                        self.store.append_event(session_id, changed, lambda current: self._apply_config_update(current, values))
-                        return self.store.load_session(session_id)
-                return self.store.update_session(
-                    session_id,
-                    lambda current: self._apply_config_update(current, values),
-                )
+    def _save_config(
+        self, session: CodingSession, values: dict, update: Callable[[CodingSession], None],
+    ) -> CodingSession:
+        """Save a settings change that sets ``values`` on ``session`` in one store update. A Factory agent's change
+        of its model, effort or permission also adds the event its records follow (``settings_event``)."""
+        if self.engine_events is not None and self.engine_events.owns(session_id=session.id):
+            from cowork.factory.engine_event_map import settings_event
+
+            changed = settings_event(task=session, values=values)
+            if changed is not None:
+                self.store.append_event(session.id, changed, update)
+                return self.store.load_session(session.id)
+        return self.store.update_session(session.id, update)
 
     def _set_next_permission(self, session_id: str, permission_mode: PermissionMode) -> CodingSession:
         """Keep a mode chosen during a turn for the next one: Codex fixes a turn's permissions when it starts."""

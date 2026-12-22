@@ -1,6 +1,7 @@
 """A work item's mode, both ways: each cell of work_item_mode_both_ways.py runs at the head and is held to the rule
-the head states, from the cell's own fields and its outcome at the base, the merge base 69d28e41e (factory-m0).
-``FIXTURE`` holds the base's outcomes, which work_item_mode_both_ways.py captured in an export of that commit.
+the head states, from the cell's own fields and its outcome at the base, the merge base 69d28e41e (factory-m0), or
+82f5afab1 for the Codex groups (``CODEX_GROUPS``). ``BASES`` names each group's base, whose fixture holds its
+outcomes, which work_item_mode_both_ways.py captured in an export of that commit.
 
 The head's rule, per cell:
 
@@ -11,7 +12,8 @@ The head's rule, per cell:
   the base).
 - A work item starts in the mode the Mode pill picked, else the project's last pick, else its kind's mode, which
   is the base's mode with no pick (``project_pick`` where that differs from the base).
-- A Codex tab and the Codex engine start as they did at the base. The project's coordinator runs on no work item
+- A Codex tab and the Codex engine start with Ask in the Inbox in both modes, whatever the window sent
+  (``codex_asks`` where that differs from the base). The project's coordinator runs on no work item
   and starts as Manual starts an agent, whatever the window sent. So does a coordinator's replacement, whatever go
   it copies, and its go keeps Manual's pick for its relaunches (``coordinator_manual`` where that differs from the
   base).
@@ -32,12 +34,16 @@ The head's rule, per cell:
   launches nothing. The go check answers 409 ``go_changed``, and the card opens again with ``work_item_mode_changed``,
   so the next click binds the mode the card shows (``mode_changed``). A switch there and back, or one that leaves
   the permission mode as it was, launches the go as recorded.
+- In ``codex_held_go``, a go whose work item's mode at the go check is not the mode it recorded opens its card again
+  the same way, though both modes start a Codex agent alike. Any other go launches with Ask in the Inbox and keeps
+  it, an older go recorded without it included. So does a coordinator's replacement in ``codex_coordinator``.
 - In ``shown_mode``, a Start with no pick starts when the mode its pill shows is the mode its work item starts in
   (the project's last pick, else its kind's mode), and otherwise refuses with 409 ``mode_changed``, naming that
   mode. The base refused the shown mode as a field it doesn't know (``shown_mode``).
 
 WORK_ITEM_MODE_BOTH_WAYS_OUT=<file> writes this commit's capture, for the export of a base, under the commit named
-by WORK_ITEM_MODE_BOTH_WAYS_COMMIT. WORK_ITEM_MODE_BOTH_WAYS_TABLE=<file> writes the counts per 100 cells, both ways,
+by WORK_ITEM_MODE_BOTH_WAYS_COMMIT, of the groups WORK_ITEM_MODE_BOTH_WAYS_GROUPS names (comma-separated), or of
+every group. WORK_ITEM_MODE_BOTH_WAYS_TABLE=<file> writes the counts per 100 cells, both ways,
 the changes by reason, and each changed cell with its reason as Markdown, once every group ran in one process
 (``-n 0``).
 """
@@ -52,6 +58,7 @@ import cowork
 import pytest
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from cowork.factory import launch_routes
 from cowork.factory.work_item_contracts import FlowAgent, WorkItemMode
 from tests.factory import test_start_box
 from tests.factory.test_codex_tab_handoffs import parser_checkout  # noqa: F401
@@ -62,6 +69,8 @@ from tests.factory.work_item_mode_both_ways import (
     PICK,
     WRITERS_AND_READERS,
     Approval,
+    CodexCoordinatorCell,
+    CodexHeldGoCell,
     CoordinatorCell,
     FirstStartCell,
     GoCheck,
@@ -84,16 +93,19 @@ from tests.factory.work_item_mode_both_ways import (
 api = test_start_box.api
 FIXTURES = Path(__file__).parent / "fixtures"
 BASE_COMMIT = "69d28e41e"
+#: The groups of Codex cells alone, and the merge base their base column was captured at.
+CODEX_GROUPS = ("codex_held_go", "codex_coordinator")
+CODEX_BASE_COMMIT = "82f5afab1"
+#: The base each group is held to.
+BASES: dict[str, str] = {group: CODEX_BASE_COMMIT if group in CODEX_GROUPS else BASE_COMMIT for group in GROUPS}
 OUT_VAR = "WORK_ITEM_MODE_BOTH_WAYS_OUT"
 COMMIT_VAR = "WORK_ITEM_MODE_BOTH_WAYS_COMMIT"
+GROUPS_VAR = "WORK_ITEM_MODE_BOTH_WAYS_GROUPS"
 TABLE_VAR = "WORK_ITEM_MODE_BOTH_WAYS_TABLE"
 
 
 def fixture_path(commit: str) -> Path:
     return FIXTURES / f"work_item_mode_both_ways_{commit}.json"
-
-
-FIXTURE = fixture_path(BASE_COMMIT)
 
 
 class ColumnPair(BaseModel):
@@ -105,7 +117,7 @@ class ColumnPair(BaseModel):
     head: str
 
 
-#: The head column captured at its commit, and the base it was measured against.
+#: The Claude Code rule's head column captured at its commit, and the base it was measured against.
 HEAD_COLUMN_PAIR = ColumnPair(base="69d28e41e", head="c0243f79e")
 
 
@@ -128,6 +140,7 @@ REASONS = {
     "manual_asks": ("Manual, or Auto on a model with no auto mode, starts a Claude Code agent in default with Ask in "
                     "the Inbox, and the person's approval of a writer's plan adds its worktree rules."),
     "auto_mode": "Auto starts a Claude Code agent in Claude Code's auto mode, with no Ask in the Inbox.",
+    "codex_asks": "Every Codex go starts its agent with Ask in the Inbox, in Manual and in Auto.",
     "coordinator_manual": "The coordinator and its replacements start as Manual starts an agent.",
     "auto_after_plan": ("Approve plan sends an agent that started in auto mode back to it while its work item holds "
                         "Auto."),
@@ -135,8 +148,8 @@ REASONS = {
                          "on in default with a writer's worktree rules, and a restore keeps that."),
     "auto_mode_off": ("Settings turned auto mode off, so an Auto agent's approval sends it on in default with a "
                       "writer's worktree rules, and a restore keeps that."),
-    "mode_changed": ("The work item's mode changed the go's permission mode since the click, so the go check launches "
-                     "nothing and the card opens again."),
+    "mode_changed": ("The work item's mode changed the go's permission mode since the click, or changed at all for a "
+                     "Codex go, so the go check launches nothing and the card opens again."),
     "shown_mode": ("The Start box sends the mode its pill shows, which the base refused as a field it doesn't know. "
                    "A Start whose shown mode is the mode its work item starts in starts, and any other refuses with "
                    "409 mode_changed, naming that mode, and writes nothing."),
@@ -198,6 +211,13 @@ def _held(cell: HeldGoCell) -> ModeOutcome:
     return ModeOutcome(cell=cell, go=_go(cell.pill, recorded), check=GoCheck(status=200))
 
 
+def _codex_held(cell: CodexHeldGoCell) -> ModeOutcome:
+    if cell.switch == "other":
+        return ModeOutcome(cell=cell, check=GoCheck(status=409, detail="go_changed", reopened="work_item_mode_changed"))
+    go = GoStart(mode=cell.pill, ask_first=True)
+    return ModeOutcome(cell=cell, go=go, check=GoCheck(status=200), kept=go)
+
+
 def _shown(cell: ShownModeCell) -> ModeOutcome:
     mode = cell.picked or KIND_MODES[cell.kind]
     if cell.shown != mode:
@@ -217,7 +237,8 @@ def _expected(base: ModeOutcome) -> ModeOutcome:
             assert base.go is not None
             return base.model_copy(update={"go": _go(base.go.mode, MANUAL)})
         if cell.harness != "claude_code":
-            return base
+            assert base.go is not None
+            return base.model_copy(update={"go": base.go.model_copy(update={"ask_first": True})})
         assert base.go is not None and cell.mode is not None
         return base.model_copy(update={"go": _go(base.go.mode, _start(cell.mode, cell.model))})
     if isinstance(cell, PlanGoCell):
@@ -231,12 +252,23 @@ def _expected(base: ModeOutcome) -> ModeOutcome:
         return _held(cell)
     if isinstance(cell, ShownModeCell):
         return _shown(cell)
-    assert isinstance(cell, CoordinatorCell) and base.go is not None
+    if isinstance(cell, CodexHeldGoCell):
+        return _codex_held(cell)
+    assert base.go is not None
+    if isinstance(cell, CodexCoordinatorCell):
+        go = GoStart(mode=base.go.mode, ask_first=True)
+        return base.model_copy(update={"go": go, "kept": go})
+    assert isinstance(cell, CoordinatorCell)
     return base.model_copy(update={"go": _go(base.go.mode, MANUAL), "kept": _go(base.go.mode, MANUAL)})
 
 
 def _coordinator(cell: ModeCell) -> bool:
     return isinstance(cell, CoordinatorCell) or (isinstance(cell, LaterGoCell) and cell.flow_agent == "coordinator")
+
+
+def _codex(cell: ModeCell) -> bool:
+    return (isinstance(cell, CodexHeldGoCell | CodexCoordinatorCell)
+            or (isinstance(cell, LaterGoCell) and cell.harness != "claude_code"))
 
 
 def _after_plan(cell: ModeCell) -> str:
@@ -255,14 +287,14 @@ def reasons(base: ModeOutcome, expected: ModeOutcome) -> list[str]:
         if base.go.mode != expected.go.mode:
             found.add("project_pick")
         if (base.go.permission_mode, base.go.ask_first) != (expected.go.permission_mode, expected.go.ask_first):
-            found.add("coordinator_manual" if _coordinator(cell)
+            found.add("codex_asks" if _codex(cell) else "coordinator_manual" if _coordinator(cell)
                       else "auto_mode" if expected.go.permission_mode == "auto" else "manual_asks")
     if base.check != expected.check:
         found.add("mode_changed")
     if base.start != expected.start:
         found.add("shown_mode")
-    if base.kept != expected.kept:
-        found.add("coordinator_manual")
+    if base.kept is not None and expected.kept is not None and base.kept != expected.kept:
+        found.add("codex_asks" if _codex(cell) else "coordinator_manual")
     if base.approval is not None and expected.approval is not None:
         if base.approval.set_mode != expected.approval.set_mode:
             found.add("auto_after_plan" if expected.approval.set_mode == "auto" else _after_plan(cell))
@@ -318,6 +350,16 @@ def load_capture(path: Path) -> ModeCapture:
                        outcomes=[entry.outcome(by_label[(entry.group, entry.id)]) for entry in flat.cells])
 
 
+def base_outcomes() -> list[ModeOutcome]:
+    """Every cell's outcome at its group's base (``BASES``), in the order of ``CELLS``."""
+    outcomes = []
+    for commit in dict.fromkeys(BASES.values()):
+        captured = load_capture(fixture_path(commit))
+        assert (captured.commit, captured.tree) == (commit, f"base-{commit}")
+        outcomes += [outcome for outcome in captured.outcomes if BASES[outcome.cell.group] == commit]
+    return outcomes
+
+
 def misses(base: list[ModeOutcome], head: list[ModeOutcome]) -> dict[str, str]:
     """Each cell whose head outcome isn't the rule's, by its group and label."""
     assert [outcome.cell for outcome in head] == [outcome.cell for outcome in base]
@@ -357,12 +399,12 @@ def _per_100(count: int, total: int) -> str:
     return f"{100 * count / total:.1f}"
 
 
-def table(base: ModeCapture, head: ModeCapture) -> str:
+def table(base: list[ModeOutcome], head: ModeCapture) -> str:
     """The pull request's table: per group, the changed cells and the cells whose asks leave or reach the Inbox, per
     100 cells; the changes by reason; and each changed cell."""
     rows, changed, fewer, more, by_reason = [], Counter(), Counter(), Counter(), Counter()
-    by_group = Counter(outcome.cell.group for outcome in base.outcomes)
-    for old, new in zip(base.outcomes, head.outcomes, strict=True):
+    by_group = Counter(outcome.cell.group for outcome in base)
+    for old, new in zip(base, head.outcomes, strict=True):
         found = reasons(old, _expected(old))
         if not found:
             continue
@@ -373,7 +415,8 @@ def table(base: ModeCapture, head: ModeCapture) -> str:
         fewer[group] += was == "inbox" and now != "inbox"
         more[group] += was != "inbox" and now == "inbox"
         rows.append(f"| {group} | `{old.cell.id}` | {_words(old)} | {_words(new)} | {', '.join(found)} |")
-    lines = [f"Base {base.commit} ({base.tree}), head {head.commit} ({head.tree}).", "",
+    lines = [f"Base {BASE_COMMIT}, or {CODEX_BASE_COMMIT} for {' and '.join(CODEX_GROUPS)}, head {head.commit} "
+             f"({head.tree}).", "",
              "| Group | Cells | Changed | Per 100 | Asks leave the Inbox | Per 100 | Asks reach the Inbox | Per 100 |",
              "| --- | --- | --- | --- | --- | --- | --- | --- |"]
     for group, total in by_group.items():
@@ -400,18 +443,31 @@ def test_each_reason_names_a_change_and_each_cell_label_is_its_own():
     cell in an older capture."""
     labels = Counter((cell.group, cell.id) for cell in CELLS)
     assert [label for label, count in labels.items() if count > 1] == []
-    base = load_capture(FIXTURE)
-    assert {outcome.cell.kind: outcome.go.mode for outcome in base.outcomes if isinstance(outcome.cell, FirstStartCell)
+    base = base_outcomes()
+    assert [outcome.cell for outcome in base] == list(CELLS)
+    assert {outcome.cell.kind: outcome.go.mode for outcome in base if isinstance(outcome.cell, FirstStartCell)
             and outcome.cell.pill is None and outcome.cell.kind in KIND_MODES and outcome.go is not None} == KIND_MODES
-    assert {name for outcome in base.outcomes for name in reasons(outcome, _expected(outcome))} <= set(REASONS)
+    assert {name for outcome in base for name in reasons(outcome, _expected(outcome))} <= set(REASONS)
 
 
-async def test_the_capture_writes_this_commits_outcomes(api, factory_home, add_factory_project, store, parser_checkout):  # noqa: F811
+@pytest.fixture
+def engine_tasks(monkeypatch):
+    """Stand in for Code mode's task creation, which binds the go before its engine starts. No engine runs here."""
+    def create(*, body, factory_workspace) -> None:
+        factory_workspace.before_start("0" * 64)
+
+    monkeypatch.setattr(launch_routes, "engine_task_creator", lambda *, db_uri: create)
+
+
+async def test_the_capture_writes_this_commits_outcomes(
+    api, factory_home, add_factory_project, store, parser_checkout, engine_tasks,  # noqa: F811
+):
     out = os.environ.get(OUT_VAR)
     if not out:
         pytest.skip(f"{OUT_VAR} names no file")
     result = await capture(client=api, home=factory_home, add_project=add_factory_project, store=store,
-                           commit=os.environ[COMMIT_VAR])
+                           commit=os.environ[COMMIT_VAR],
+                           groups=os.environ[GROUPS_VAR].split(",") if GROUPS_VAR in os.environ else GROUPS)
     Path(out).write_text(result.dump(), encoding="utf-8")
 
 
@@ -423,14 +479,12 @@ HEAD_RUNS: dict[str, list[ModeOutcome]] = {}
 @pytest.mark.timeout(600)
 @pytest.mark.parametrize("group", GROUPS)
 async def test_each_cell_gives_the_heads_rule_and_each_change_has_its_reason(
-    api, factory_home, add_factory_project, store, parser_checkout, group,  # noqa: F811
+    api, factory_home, add_factory_project, store, parser_checkout, engine_tasks, group,  # noqa: F811
 ):
-    base = load_capture(FIXTURE)
-    assert (base.commit, base.tree) == (BASE_COMMIT, f"base-{BASE_COMMIT}")
     head = await capture(client=api, home=factory_home, add_project=add_factory_project, store=store,
                          commit=os.environ.get(COMMIT_VAR, "head"), groups={group})
     HEAD_RUNS[group] = head.outcomes
-    found = misses([outcome for outcome in base.outcomes if outcome.cell.group == group], head.outcomes)
+    found = misses([outcome for outcome in base_outcomes() if outcome.cell.group == group], head.outcomes)
     assert not found, "\n".join(f"{cell}: {miss}" for cell, miss in found.items())
 
 
@@ -441,17 +495,19 @@ def _write_table():
     if (path := os.environ.get(TABLE_VAR)) and set(HEAD_RUNS) == set(GROUPS):
         head = ModeCapture(commit=os.environ.get(COMMIT_VAR, "head"), tree=Path(cowork.__path__[0]).parent.name,
                            outcomes=[outcome for group in GROUPS for outcome in HEAD_RUNS[group]])
-        Path(path).write_text(table(load_capture(FIXTURE), head), encoding="utf-8")
+        Path(path).write_text(table(base_outcomes(), head), encoding="utf-8")
 
 
 def test_the_head_column_captured_at_its_commit_holds_the_rule():
-    """The head's column as captured in an export of ``HEAD_COLUMN_PAIR.head``, the last commit that changes the rule,
-    held to the rule against the base it was measured with, both kept as fixtures."""
+    """The head's column as captured in an export of ``HEAD_COLUMN_PAIR.head``, the last commit that changes the Claude
+    Code rule, held to the rule against the base it was measured with, both kept as fixtures. That commit's Codex goes
+    follow an older rule, so each run above holds the Codex cells instead."""
     base = load_capture(fixture_path(HEAD_COLUMN_PAIR.base))
     head = load_capture(fixture_path(HEAD_COLUMN_PAIR.head))
     assert (base.commit, base.tree) == (HEAD_COLUMN_PAIR.base, f"base-{HEAD_COLUMN_PAIR.base}")
     assert (head.commit, head.tree) == (HEAD_COLUMN_PAIR.head, f"head-{HEAD_COLUMN_PAIR.head}")
-    found = misses(base.outcomes, head.outcomes)
+    claude = [[outcome for outcome in capture.outcomes if not _codex(outcome.cell)] for capture in (base, head)]
+    found = misses(*claude)
     assert not found, "\n".join(f"{cell}: {miss}" for cell, miss in found.items())
 
 

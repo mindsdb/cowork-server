@@ -2,9 +2,11 @@
 
 The report's rows (Start work, Build and Review in each mode) come from real runs through the routes desktop calls
 (both_ways_engine.py): at the head here, and at the base from the fixture below, which the same module captured in
-an export of that commit. A row records whether the ask warned, the mode the task ran in, and whether the Inbox
-still gets asks from the agent after its plan go. The Claude Code and Codex cells live in cowork's
-src/main/factory/permission-reading.test.ts. BOTH_WAYS_TABLE=<file> writes the rows for the report.
+an export of that commit. A row records whether the ask warned, the mode the task planned in and the mode it built
+in, and whether the Inbox still gets asks from the agent after its plan go. The Claude Code and Codex cells live in
+cowork's src/main/factory/permission-reading.test.ts. BOTH_WAYS_TABLE=<file> writes the rows for the report.
+PERMISSION_BOTH_WAYS_OUT=<file> writes this commit's runs, for the export of a base, under the commit named by
+PERMISSION_BOTH_WAYS_COMMIT, once each mode ran in this process (``-n 0``).
 """
 
 import json
@@ -14,37 +16,40 @@ from pathlib import Path
 import pytest
 
 from cowork.coding.contracts import PermissionMode
-from cowork.factory.go_records import GoPick, engine_task_mode
+from cowork.factory.first_start import FactoryStartPick
+from cowork.factory.go_records import engine_task_mode
 from cowork.factory.permission_contracts import engine_permission
 from cowork.factory.work_item_contracts import NO_CODE_AGENTS
 from tests.factory import test_engine_launch
-from tests.factory.both_ways_engine import REPORTED_AGENTS, EngineRuns, run_agents
+from tests.factory.both_ways_engine import REPORTED_AGENTS, EngineRun, EngineRuns, run_agents
 
 api = test_engine_launch.api
 body = test_engine_launch.body
 local_engine = test_engine_launch.local_engine
 
-# The base runs, captured once per mode at factory-m0's commit before this change by an earlier revision of
-# both_ways_engine.py. The current module imports helpers that commit lacks, so it can't run there.
-BASE = EngineRuns.model_validate_json(
-    (Path(__file__).parent / "fixtures" / "permission_both_ways_ad00701ffe97.json").read_text(encoding="utf-8"),
-)
+# The base runs, captured once per mode in an export of the merge base.
+FIXTURE = Path(__file__).parent / "fixtures" / "permission_both_ways_82f5afab1.json"
+OUT_VAR = "PERMISSION_BOTH_WAYS_OUT"
+COMMIT_VAR = "PERMISSION_BOTH_WAYS_COMMIT"
 ROWS: list[dict[str, object]] = []
+CAPTURED: list[EngineRun] = []
 
-# (agent, the Project's mode, warns at the head, the task's mode at the head)
+# (agent, the Project's mode, the mode it plans and builds in at the head). No agent warns at the head.
 CELLS = [
-    *[(agent, mode, False, PermissionMode.read_only) for agent in ("start_work", "answer", "pr_review")
+    *[(agent, mode, PermissionMode.read_only) for agent in ("start_work", "answer", "pr_review")
       for mode in PermissionMode],
-    *[(agent, mode, mode in {PermissionMode.workspace, PermissionMode.full_access}, mode)
+    *[(agent, mode, PermissionMode.read_only if mode == PermissionMode.read_only else PermissionMode.supervised)
       for agent in ("build", "debug", "review") for mode in PermissionMode],
 ]
 
 
-def _go(agent: str, mode: PermissionMode, *, ask_first: bool) -> PermissionMode:
-    return engine_task_mode(pick=GoPick(
-        flow_agent=agent, harness="codex_engine", mode="manual", ask_first=ask_first,
+def _go(agent: str, mode: PermissionMode) -> PermissionMode:
+    """The mode the go of a click on the ask starts the task in."""
+    pick = FactoryStartPick(
+        harness="codex_engine", model=None, effort=None, ultracode=False,
         engine_permission_mode=engine_permission(flow_agent=agent, project_mode=mode).engine_mode,
-    ))
+    )
+    return engine_task_mode(pick=pick.go_pick(flow_agent=agent, mode="manual"))
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -53,38 +58,59 @@ def _write_table():
     if path := os.environ.get("BOTH_WAYS_TABLE"):
         with open(path, "w", encoding="utf-8") as table:
             json.dump(ROWS, table, indent=2)
+    if CAPTURED:
+        Path(os.environ[OUT_VAR]).write_text(
+            EngineRuns(commit=os.environ[COMMIT_VAR], runs=CAPTURED).model_dump_json(indent=2) + "\n", encoding="utf-8")
 
 
-@pytest.mark.parametrize(("agent", "mode", "warns", "task_mode"), CELLS, ids=lambda value: str(getattr(value, "value", value)))
-def test_engine_cell(agent, mode, warns, task_mode):
-    assert engine_permission(flow_agent=agent, project_mode=mode).skips_asks is warns
-    assert _go(agent, mode, ask_first=False) == task_mode
-    # Ask in the Inbox runs an agent that writes code on Ask for approval, and never looser than its Project, so
-    # an agent that writes no code and a Read only Project stay read only.
-    read_only = agent in NO_CODE_AGENTS or mode == PermissionMode.read_only
-    assert _go(agent, mode, ask_first=True) == (PermissionMode.read_only if read_only else PermissionMode.supervised)
+@pytest.mark.parametrize(("agent", "mode", "task_mode"), CELLS, ids=lambda value: str(getattr(value, "value", value)))
+def test_engine_cell(agent, mode, task_mode):
+    """The ask carries the Project's own mode for an agent that writes code, which the click sends back."""
+    shown = engine_permission(flow_agent=agent, project_mode=mode)
+    assert (shown.engine_mode, shown.skips_asks) == (
+        PermissionMode.read_only if agent in NO_CODE_AGENTS else mode, False,
+    )
+    assert _go(agent, mode) == task_mode
+
+
+@pytest.mark.parametrize("mode", list(PermissionMode), ids=lambda mode: mode.value)
+async def test_the_capture_records_this_commits_runs(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources, mode,
+):
+    if OUT_VAR not in os.environ:
+        pytest.skip(f"{OUT_VAR} names no file")
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True, exist_ok=True)
+    async with api as client:
+        CAPTURED.extend(await run_agents(
+            client=client, body=body, local_engine=local_engine, factory_home=factory_home, tmp_path=tmp_path,
+            add_resources=add_work_item_project_resources, mode=mode,
+        ))
 
 
 @pytest.mark.parametrize("mode", list(PermissionMode), ids=lambda mode: mode.value)
 async def test_the_reported_agents_both_ways(
     api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources, mode,
 ):
-    """Each agent warns exactly where the Inbox gets no asks from it after the go, and runs as its cell says."""
+    """Each agent warns exactly where the Inbox gets no asks from it after the go, which is nowhere, and it
+    plans and builds as its cell says. At the base a writer ran in its Project's own mode, so its ask warned under
+    Approve for me and Full access."""
     (factory_home.home / "projects" / "alpha").mkdir(parents=True, exist_ok=True)
     async with api as client:
         head = await run_agents(client=client, body=body, local_engine=local_engine, factory_home=factory_home,
                                 tmp_path=tmp_path, add_resources=add_work_item_project_resources, mode=mode)
     assert [run.agent for run in head] == list(REPORTED_AGENTS)
-    cells = {(agent, cell_mode): (warns, task_mode) for agent, cell_mode, warns, task_mode in CELLS}
+    captured = EngineRuns.model_validate_json(FIXTURE.read_text(encoding="utf-8"))
+    cells = {(agent, cell_mode): task_mode for agent, cell_mode, task_mode in CELLS}
     for run in head:
-        base, = (row for row in BASE.runs if (row.agent, row.project_mode) == (run.agent, mode))
-        warns, task_mode = cells[run.agent, mode]
-        assert (run.warns, run.runs) == (warns, task_mode)
-        assert run.warns is run.skips_asks
+        base, = (row for row in captured.runs if (row.agent, row.project_mode) == (run.agent, mode))
+        task_mode = cells[run.agent, mode]
+        assert (run.warns, run.skips_asks, run.runs, run.builds) == (False, False, task_mode, task_mode)
+        assert (base.runs, base.builds) == ((mode, mode) if run.agent not in NO_CODE_AGENTS else (task_mode, task_mode))
+        assert base.warns is base.skips_asks
         ROWS.append({
             "harness": "Codex · MindsHub", "agent": run.agent, "setting": mode.value,
             "base_warns": base.warns, "head_warns": run.warns,
             "base_skips_asks": base.skips_asks, "head_skips_asks": run.skips_asks,
             "base_runs": base.runs.value, "head_runs": run.runs.value,
-            "ask_in_inbox_runs": _go(run.agent, mode, ask_first=True).value if run.warns else None,
+            "base_builds": base.builds.value, "head_builds": run.builds.value,
         })

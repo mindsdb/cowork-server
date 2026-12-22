@@ -99,7 +99,10 @@ from cowork.factory.events import (
 )
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.first_start import claude_permission, first_agent, is_original_opening, reopen_for_kind
-from cowork.factory.go_records import GO_DECISION, GoPick, auto_may_start, auto_needs_click, engine_go_holds
+from cowork.factory.go_records import (
+    CODEX_HARNESSES, GO_DECISION, GoPick, auto_may_start, auto_needs_click, codex_asks_first, engine_go_holds,
+    recorded_pick,
+)
 from cowork.factory.hook_listener import install_mcp_shim
 from cowork.factory.kind_of_work import resolve_start_prefill
 from cowork.factory.kind_pick_contract import StartPrefill
@@ -664,31 +667,36 @@ def _coordinator_project(*, session: Session, row: AskRow) -> CoordinatorProject
 CommittedRefusal = Literal["go_changed", "go_work_item_closed", "coordinator_running"]
 
 
-def _first_agent_refused(
+def _first_agent_refusal(
     *, session: Session, row: AskRow, proposal: Proposal | None, pick: GoPick, item: WorkItem,
 ) -> CommittedRefusal | None:
     """The Start's check again, for a first agent's go: the Start box's or a coordinator's proposal. The go
-    launches on a Draft, or again on the item its own failed launch started. Once the item closed, or another
-    first agent started it, the go's ask closes in this write and its proposer, if a coordinator, gets the
-    notice, so no answered ask keeps a go that can't launch. A later agent's go joins the In progress item."""
+    launches on a Draft, or again on the item its own failed launch started, and never once the item closed or
+    another first agent started it. A later agent's go joins the In progress item."""
     by_coordinator = proposal is not None and proposal.proposed_by_session_id is not None
     if row.start_request_digest is None and not by_coordinator:
         return None
-    refused: CommittedRefusal
-    not_started: NotStarted
     if item.state not in ("draft", "in_progress"):
-        refused, not_started = "go_work_item_closed", "work_item_closed"
+        return "go_work_item_closed"
+    if by_coordinator:
+        starts = coordinator_proposal_starts(
+            session=session, ask_id=row.ask_id, flow_agent=pick.flow_agent, item=item,
+        )
     else:
-        if by_coordinator:
-            starts = coordinator_proposal_starts(
-                session=session, ask_id=row.ask_id, flow_agent=pick.flow_agent, item=item,
-            )
-        else:
-            # The Start box's own go. Its kind check follows, and reopens its card for a changed Draft kind.
-            starts = first_agent_may_start(session=session, ask_id=row.ask_id, item=item)
-        if starts:
-            return None
-        refused, not_started = "go_changed", "work_item_changed"
+        # The Start box's own go. Its kind check follows, and reopens its card for a changed Draft kind.
+        starts = first_agent_may_start(session=session, ask_id=row.ask_id, item=item)
+    return None if starts else "go_changed"
+
+
+def _first_agent_refused(
+    *, session: Session, row: AskRow, proposal: Proposal | None, pick: GoPick, item: WorkItem,
+) -> CommittedRefusal | None:
+    """A first agent's refusal (``_first_agent_refusal``), whose go's ask closes in this write. Its proposer, if a
+    coordinator, gets the notice, so no answered ask keeps a go that can't launch."""
+    refused = _first_agent_refusal(session=session, row=row, proposal=proposal, pick=pick, item=item)
+    if refused is None:
+        return None
+    not_started: NotStarted = "work_item_closed" if refused == "go_work_item_closed" else "work_item_changed"
     withdraw_in_transaction(session=session, row=row, reason=refused)
     notify_proposer_in_transaction(session=session, row=row, started=None, not_started=not_started)
     return refused
@@ -759,7 +767,7 @@ def coordinator_go_pick(*, pick: GoPick) -> GoPick:
     """The pick a coordinator's go launches. The coordinator holds no work item, so on Claude Code it starts as
     Manual starts an agent (``first_start.claude_permission``), whatever its go holds: a replacement's go copies the
     pick of the go it replaces (``note_continuation``), and a go an older build recorded can hold Ask in the Inbox
-    off. A Codex tab's pick stays as it is."""
+    off. A Codex pick stays as it is, since ``approved_launch`` gave it Ask in the Inbox."""
     if pick.harness != "claude_code":
         return pick
     manual = claude_permission(mode="manual", model=pick.model)
@@ -787,24 +795,28 @@ def _auto_go_left_auto(*, session: Session, row: AskRow) -> bool:
     return item is not None and item.mode != "auto"
 
 
-def _claude_mode_changed(*, row: AskRow, pick: GoPick, item: WorkItem | None) -> bool:
-    """Whether ``row``'s Claude Code go recorded another permission mode than the one its work item's Mode gives the
-    pick's model at the go check (``first_start.claude_permission``), as after a switch on the work item's page. Its
-    card opens again, so the next click binds the Mode the card shows. A continuation keeps the mode its agent
-    started in, the coordinator holds no work item, and a go recorded with no permission mode, as an older build
-    recorded it, launches as it was clicked."""
-    if (pick.harness != "claude_code" or pick.permission_mode is None or item is None
-            or row.note_continuation is not None):
+def _work_item_mode_changed(*, row: AskRow, pick: GoPick, item: WorkItem | None) -> bool:
+    """Whether ``row``'s go no longer fits its work item's Mode at the go check, as after a switch on the work item's
+    page. Its card opens again, so the next click binds the Mode the card shows. A Codex go fits while the work item
+    holds the Mode the go recorded, though both Modes start a Codex agent alike. A Claude Code go fits while the Mode
+    gives the pick's model the permission mode the go recorded (``first_start.claude_permission``), and one recorded
+    with no permission mode, as an older build recorded it, launches as it was clicked. A continuation keeps the mode
+    its agent started in, and the coordinator holds no work item."""
+    if item is None or row.note_continuation is not None:
+        return False
+    if pick.harness in CODEX_HARNESSES:
+        return pick.mode != item.mode
+    if pick.harness != "claude_code" or pick.permission_mode is None:
         return False
     return pick.permission_mode != claude_permission(mode=item.mode, model=pick.model).permission_mode
 
 
 def reopen_changed_permission(*, db_uri: str, ask_id: str, opened_seq: int) -> None:
     """Give an unused go that no longer stands a fresh card, so the user's next click binds what the card shows
-    then: a go whose Code Project's permission mode changed, a Claude Code go whose work item's Mode changed since
-    the click (``_claude_mode_changed``), a go Auto recorded for a work item that went back to Manual, and a go Auto
-    recorded whose agent would not run on MindsHub or would not ask before it writes. A go whose work
-    item is gone or closed (``go_item_closed``) gets no card, as in ``fail_launch``, since no go on that work item
+    then: a go whose Code Project's permission mode changed, a Claude Code or Codex go whose work item's Mode
+    changed since the click (``_work_item_mode_changed``), a go Auto recorded for a work item that went back to
+    Manual, and a go Auto recorded whose agent would not run on MindsHub or would not ask before it writes. A go whose
+    work item is gone or closed (``go_item_closed``) gets no card, as in ``fail_launch``, since no go on that work item
     can start. Each is read again here, in the write."""
     with write_transaction(db_uri=db_uri) as db:
         row = db.get(AskRow, ask_id)
@@ -816,7 +828,7 @@ def reopen_changed_permission(*, db_uri: str, ask_id: str, opened_seq: int) -> N
             reason = GO_MODE_CHANGED
         elif row.go_by == "auto" and not auto_may_start(session=db, pick=pick):
             reason = GO_OWN_LOGIN_CHANGED
-        elif _claude_mode_changed(row=row, pick=pick, item=_go_work_item(session=db, row=row)):
+        elif _work_item_mode_changed(row=row, pick=pick, item=_go_work_item(session=db, row=row)):
             reason = GO_WORK_ITEM_MODE_CHANGED
         elif engine_go_holds(session=db, project_id=row.project_id, pick=pick) and not (
                 row.go_by == "auto" and auto_needs_click(project_id=row.project_id, pick=pick)):
@@ -862,7 +874,9 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
         raise GoRefused(status_code=404, detail="go_not_found")
     if row.go_used_at is not None or row.launch_session_id is not None:
         raise GoRefused(status_code=409, detail="go_used")
-    pick = GoPick.model_validate(row.go_pick)
+    # A go an older build recorded can hold Ask in the Inbox off on Codex. The go check's write keeps the pick it
+    # launches (``go_write_in_transaction``).
+    pick = codex_asks_first(pick=GoPick.model_validate(row.go_pick))
     # record_go refuses such a go; this refuses any other way one was stored.
     if row.go_by not in ("click", "auto"):
         raise GoRefused(status_code=409, detail="go_invalid_origin")
@@ -934,7 +948,13 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
             raise GoRefused(status_code=404, detail="work_item_not_found")
         if pick.flow_agent == "coordinator" or pick.permission_mode or pick.ultracode:
             raise GoRefused(status_code=409, detail="go_unsupported")
-        if not engine_go_holds(session=session, project_id=row.project_id, pick=pick):
+        # The engine's folders and task are prepared from this read, so a switched Mode is refused here, before them.
+        # A hosted tab's go is checked in the write (``go_write_in_transaction``), after a first agent's refusal, so
+        # an engine go with such a refusal goes on to the write, which closes its ask rather than opening its card.
+        mode_changed = _work_item_mode_changed(row=row, pick=pick, item=work_item) and _first_agent_refusal(
+            session=session, row=row, proposal=proposal_of(row=row), pick=pick, item=work_item,
+        ) is None
+        if mode_changed or not engine_go_holds(session=session, project_id=row.project_id, pick=pick):
             raise PermissionChanged(row.opened_seq)
     return ApprovedLaunch(row=row, pick=pick, item=work_item)
 
@@ -982,12 +1002,11 @@ def go_write_in_transaction(
     none."""
     row, pick, work_item = approved_launch(session=session, request=request)
     if pick.flow_agent == "coordinator":
-        # A coordinator, a replacement included, starts as Manual starts an agent (``coordinator_go_pick``). The go
-        # keeps the pick it launches, which each relaunch and the next replacement read.
-        launched = coordinator_go_pick(pick=pick)
-        if launched != pick:
-            pick = launched
-            row.go_pick = pick.model_dump(mode="json")
+        # A coordinator, a replacement included, starts as Manual starts an agent.
+        pick = coordinator_go_pick(pick=pick)
+    if pick != recorded_pick(go=row):
+        # The go keeps the pick it launches, which each relaunch and the next replacement read.
+        row.go_pick = pick.model_dump(mode="json")
     proposal = proposal_of(row=row)
     if pick.flow_agent == "coordinator" and row.note_continuation is None:
         from cowork.factory.coordinator_lifecycle import stale_start
@@ -1029,10 +1048,10 @@ def go_write_in_transaction(
         if row.start_opening is None and not is_original_opening(session=session, row=row):
             # Older starts kept the displayed pick only on a reopened proposal.
             prefill = HarnessPick.model_validate({**proposal.model_dump(), "mode": "manual"})
-    # A Claude Code go binds the permission mode its work item's Mode gave it at the click. After a switch of the
-    # Mode, its card opens again (``reopen_changed_permission``), after the refusals above that close the go or
-    # reopen its card for a changed kind.
-    if _claude_mode_changed(row=row, pick=pick, item=work_item):
+    # A Claude Code or Codex go binds its work item's Mode at the click. After a switch of the Mode, its card opens
+    # again (``reopen_changed_permission``), after the refusals above that close the go or reopen its card for a
+    # changed kind.
+    if _work_item_mode_changed(row=row, pick=pick, item=work_item):
         raise PermissionChanged(row.opened_seq)
     if row.start_opening is not None:
         opening = StartPrefill.model_validate(row.start_opening)
