@@ -656,7 +656,10 @@ class VoiceAntonEpoch(BaseModel):
     group_id: str | None = Field(default=None, max_length=200)
 
 
-@router.post("/anton/epoch", dependencies=[Depends(require(AuthenticatedInOrgMode))])
+@router.post(
+    "/anton/epoch",
+    dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))],
+)
 async def voice_anton_epoch(body: VoiceAntonEpoch, scope: TenantScope = Depends(get_tenant_scope)) -> dict:
     """A voice stop or a new epoch reaches Anton's pending desktop requests
     (``voice_desktop.stop``): each matching do, tell or show answers

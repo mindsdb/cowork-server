@@ -993,7 +993,7 @@ async def list_artifacts(
 # list_artifacts above.
 @router.delete(
     "/{slug}", status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require(AuthenticatedInOrgMode))],
+    dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))],
 )
 async def delete_artifact_by_slug(
     slug: str,
@@ -1514,7 +1514,7 @@ def _resolve_reveal_path(path: str, session: ScopedSession) -> Path:
     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Path is not in a known project or artifact directory")
 
 
-@router.post("/reveal", dependencies=[Depends(require(DesktopOnly))])
+@router.post("/reveal", dependencies=[Depends(require(DesktopOnly)), Depends(require(WindowProof))])
 async def reveal_artifact(req: _PathBody, session: ScopedSessionDep):
     if session.scope.personal:
         # Same refusal as /open, before the path resolves: the server's file
@@ -1561,7 +1561,11 @@ async def proxy(token: str, rel_path: str, request: Request, scope: ScopeDep):
     return await proxy_artifact_request(token, rel_path, request, scope=scope)
 
 
-@router.delete("/", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require(DesktopOnly))])
+@router.delete(
+    "/",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require(DesktopOnly)), Depends(require(WindowProof))],
+)
 def delete_artifact_endpoint(scope: ScopeDep, path: str = Query(...)):
     try:
         from cowork.services.publish import (
