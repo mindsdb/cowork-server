@@ -142,7 +142,7 @@ wheels = [
 
 [[package]]
 name = "anton-agent"
-version = "2.26.12.21.1rc6"
+version = "2.26.12.22.1rc1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anthropic" },
@@ -165,9 +165,9 @@ dependencies = [
     { name = "truststore" },
     { name = "typer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/12/39/47b708da2dfabcb965dac530e517406bf7b9eead0fcd15670ba3d028acd8/anton_agent-2.26.12.21.1rc6.tar.gz", hash = "sha256:667fefdbc155d48edbb87c44e268f4d7ff729043211cdcb2e30d34128679c5cf", size = 10411356, upload-time = "2026-12-21T16:27:35.694Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/76/bd/12ccfe9813fd1fb0553e9646158969e96e7b3b7d6165c501e346f203e74c/anton_agent-2.26.12.22.1rc1.tar.gz", hash = "sha256:a49386d8de173045be4d71c2b002a2f20877ebb2c5269c4cf70d9237f24ab5d0", size = 10414532, upload-time = "2026-12-22T04:38:21.35Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1a/05/818deae6093e3c76a0839f4b59a45a7e71a12b336e7e075766b62b517cfd/anton_agent-2.26.12.21.1rc6-py3-none-any.whl", hash = "sha256:4d3f9da748a49726d94a4cded3238909a98e9bd09d21859ebcd361b309f9ace6", size = 6930020, upload-time = "2026-12-21T16:27:33.663Z" },
+    { url = "https://files.pythonhosted.org/packages/ee/8f/5f4e26e414ffd397f4cc23173706d06bf676d9ce47131c9a2c7c91f12bce/anton_agent-2.26.12.22.1rc1-py3-none-any.whl", hash = "sha256:5b097600d01bf2aa55138eb61e78267bbda1eef6b8c350882f3e6f085bc1fe12", size = 6932530, upload-time = "2026-12-22T04:38:18.706Z" },
 ]
 
 [[package]]
