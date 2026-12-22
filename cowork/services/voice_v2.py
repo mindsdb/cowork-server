@@ -73,6 +73,9 @@ class Decision:
     #: Turn answers (draft.13): a compound request's parts, the computer part first, then the agent part that takes
     #: its result ({say, tier, after?, input?}); empty otherwise.
     parts: list[dict] = field(default_factory=list)
+    #: Turn answers (draft.14): {kind: "widget", title} when the agent's work will make a widget (the client opens the
+    #: generating window at once).
+    produces: dict = field(default_factory=dict)
     group: dict = field(default_factory=dict)
     replan: dict = field(default_factory=dict)
     #: Turn and plan answers: whether what follows takes long (the planning model, a replan, consult, the bg lane, an
@@ -118,7 +121,7 @@ class Decision:
             out["slow"], out["expected_ms"] = self.slow, self.expected_ms
             if self.slow_kind:
                 out["slow_kind"] = self.slow_kind
-        for key in ("op", "route", "tier", "parts", "picked", "form", "method", "said", "group", "p", "error"):
+        for key in ("op", "route", "tier", "parts", "produces", "picked", "form", "method", "said", "group", "p", "error"):
             value = getattr(self, key)
             if value not in ("", None, [], {}):
                 out[key] = value
@@ -2139,6 +2142,7 @@ async def decide_turn(access: tool_router.Access, say: str, given: dict, *, task
     elif out.route in ("goal", "question", "command") and (parts := tier_parts(say, given)):
         # The computer part first, then Anton's on its result: one request group with a dependency.
         out.parts, out.tier, out.route = parts, parts[0]["tier"], "goal"
+    _mark_produces(out, say)
     if out.parts and out.group.get("decision") in ("new", "independent"):
         out.group = {**out.group, "split": out.parts}
     one_step = (raw.get("one_step") or {}).get("noul")
@@ -2167,7 +2171,7 @@ _BUILDS = re.compile(r"(?i)\b(?:give me|i want|i need|i'd like|i would like) (?:
                      r"(?:widgets?|charts?|graphs?|plots?|dashboards?|infographics?|visuali[sz]ations?|diagrams?)\b"
                      r"|\b(?:make|create|build|generate|draw|design|put together|set up|turn (?:this|it|that) into)\b"
                      r"[\w ,'-]{0,40}?\b(?:widgets?|charts?|graphs?|plots?|dashboards?|artifacts?|apps?|spreadsheets?|"
-                     r"documents?|docs?|reports?|slides?|decks?|tables?|visuali[sz]ations?|diagrams?)\b"
+                     r"documents?|docs?|reports?|slides?|decks?|tables?|visuali[sz]ations?|diagrams?|infographics?)\b"
                      r"|\b(?:plot|chart|graph|visuali[sz]e|tabulate)\b (?:it|this|that|them|these|those|the\b)"
                      r"|\b(?:widget|dashboard|artifact)\b")
 #: The person's accounts, the web, files, code, or work that runs on: the agent.
@@ -2326,6 +2330,89 @@ def tier_parts(say: str, given: dict, apps: list[str] | None = None) -> list[dic
         return [{"goal": first, "tier": first_part_tier(first, given)},
                 {"goal": rest, "tier": "agent", "after": 0, "input": "result"}]
     return []
+
+
+# ── widgets on screen (draft.14): the app shows, closes, moves and changes its own widgets ──
+
+_WIDGET_NOUN = r"(?:widgets?|charts?|panels?|graphs?|infographics?|dashboards?|hud)"
+#: A widget already on screen: "the/that/this/my … widget", "it" after a widget verb.
+_WIDGET_ON_SCREEN = re.compile(rf"(?i)\b(?:the|that|this|those|these|my|our)\b(?: [\w&'.-]+){{0,6}}? {_WIDGET_NOUN}\b")
+_WIDGET_OPS = (
+    ("close", re.compile(r"(?i)\b(?:close|hide|dismiss|get rid of|kill|shut)\b")),
+    ("move", re.compile(r"(?i)\b(?:move|put|send|drag|pin|place)\b.{0,60}\b(?:desktops?|here|monitor|all|every|"
+                        r"side|corner|left|right|top|bottom)\b")),
+    ("change", re.compile(r"(?i)\b(?:change|update|edit|add|remove the|make (?:it|the|that|this)|turn (?:it|the|that|this)|"
+                          r"recolou?r|colou?r|sort|rename|resize|bigger|smaller|switch (?:it|the) to)\b")),
+    ("show", re.compile(r"(?i)\b(?:show|open|reopen|bring (?:back|up)|pull up|put back|see|display|where(?:'s| is))\b")),
+)
+#: A short title from "the Acme stock widget", "the widget about this performance".
+_WIDGET_TITLE = re.compile(rf"(?i)\b(?:the|that|this|my|our) ((?:[\w&'.-]+ ){{1,5}}?){_WIDGET_NOUN}\b"
+                           rf"|\b{_WIDGET_NOUN} (?:about|for|of|on|with|showing) ((?:the |this |that |my )?[\w&'.-]+(?: [\w&'.-]+){{0,4}})")
+_DESKTOP_N = re.compile(r"(?i)\bdesktop (?:number )?(\d|one|two|three|four|five|six)\b|\b(first|second|third|fourth) desktop\b")
+_ORDINAL = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "first": 1, "second": 2, "third": 3, "fourth": 4}
+
+
+def widget_title(text: str) -> str:
+    """The person's words for a widget ("Acme stock", "this performance"), "" when none."""
+    m = _WIDGET_TITLE.search(" ".join(str(text or "")[:MAX_SAY].split()))
+    if not m:
+        return ""
+    title = (m.group(1) or m.group(2) or "").strip()
+    title = re.sub(r"(?i)^(?:same|new|old|other|last|latest|whole)\b ?", "", title).strip()
+    title = re.sub(r"(?i) (?:again|back|please|now|too)$", "", title).strip()
+    return title[:60]
+
+
+def widget_request(say: str) -> dict | None:
+    """A request about a widget already on screen (show, open again, close, move, change): ``{op, title?, ...}`` for
+    the app's widget tools, or None (making a new one is the agent's)."""
+    words = " ".join(str(say or "")[:MAX_SAY].split())
+    if not _WIDGET_ON_SCREEN.search(words) or re.search(rf"(?i)\b(?:make|create|build|generate|give) (?:me )?(?:a|an|some|another) "
+                                                         rf"(?:[\w-]+ ){{0,3}}{_WIDGET_NOUN}\b", words):
+        return None
+    op = next((name for name, pat in _WIDGET_OPS if pat.search(words)), "")
+    if not op:
+        return None
+    out: dict = {"op": op}
+    if (title := widget_title(words)):
+        out["title"] = title
+    if op == "close" and re.search(r"(?i)\b(?:all|every|each)\b.{0,20}" + _WIDGET_NOUN, words):
+        out["all"] = True
+    if op == "move":
+        n = _DESKTOP_N.search(words)
+        if n:
+            val = (n.group(1) or n.group(2) or "").casefold()
+            out.update(to="desktop", desktop=int(val) if val.isdigit() else _ORDINAL.get(val, 1))
+        elif re.search(r"(?i)\b(?:all|every) (?:desktops|spaces|screens)\b", words):
+            out["to"] = "all"
+        else:
+            out["to"] = "here"
+    if op == "change":
+        out["change"] = words[:300]
+    return out
+
+
+def _mark_produces(out: "Decision", say: str) -> None:
+    """The produces signal on an agent turn, or on a compound's agent part."""
+    for part in out.parts:
+        if part.get("tier") == "agent" and (made := produces_widget(part["goal"])):
+            part["produces"] = made
+    if out.tier == "agent" and not out.parts and (made := produces_widget(say)):
+        out.produces = made
+
+
+def produces_widget(say: str) -> dict | None:
+    """``{kind: "widget", title}`` when an agent request will make a widget, chart, plot, dashboard or infographic,
+    so the client can open the generating window at once; None otherwise."""
+    words = " ".join(str(say or "")[:MAX_SAY * 2].split())
+    m = re.search(r"(?i)\b(?:widget|chart|graph|plot|dashboard|infographic|visuali[sz]ation)s?\b", words)
+    if not m or not (_BUILDS.search(words) or re.search(r"(?i)\bplot\b", words)):
+        return None
+    tail = words[m.end():]
+    t = re.search(r"(?i)^ (?:about|of|for|on|with|showing|that shows) ((?:[\w&%'.-]+ ?){1,6})", tail)
+    title = (t.group(1).strip() if t else widget_title(words)) or m.group(0)
+    title = re.sub(r"(?i)^(?:(?:the|this|that|me|a|an|all) )+", "", title).strip() or m.group(0)
+    return {"kind": "widget", "title": (title[:1].upper() + title[1:])[:40]}
 
 
 #: The two answers to the split question (in the turn's one decisions call) when the rules aren't sure.
@@ -2858,6 +2945,7 @@ def offline_turn(say: str, given: dict, *, task: dict | None = None, groups: dic
         out.parts, out.tier, out.route = parts, parts[0]["tier"], "goal"
         if out.group.get("decision") in ("new", "independent"):
             out.group = {**out.group, "split": parts}
+    _mark_produces(out, say)
     out.ms = int((time.monotonic() - started) * 1000)
     return expect(out, "rule")
 

@@ -1961,6 +1961,11 @@ def test_the_22_01_followup_rows(row):
         assert vo.HANDOVER_DATA in handed["arguments"]["request"] and "widget" in handed["arguments"]["request"]
         assert vo.handover(messages + [vo.OperatorMessage(role="assistant", tool_calls=[{"id": "srv-1", "function": {
             "name": "ask_anton", "arguments": "{}"}}])], row["apps"]) is None  # once
+    elif row["kind"] == "widget":
+        got = voice_v2.widget_request(row["say"])
+        want = row["want"]
+        assert (got is None) == (want is None)
+        assert want is None or {k: got.get(k) for k in want} == want
     else:
         items = [{"kind": "utterance", "text": t} for t in row["items"]] + [{"kind": "utterance", "text": row["say"]}]
         assert voice_v2.told_place(items, {}) == row["want"]
@@ -2108,3 +2113,116 @@ def test_the_0333_parsers_are_linear():
         voice_v2.place_named(text)
         voice_v2.needs_text(text)
     assert time.perf_counter() - started < 0.2
+
+
+# ── the owner's 03:43–03:50 calls (draft.14): widgets on screen are the app's widget tools ──
+
+_WIDGET_CAPS = ["widget_show", "widget_close", "widget_move", "widget_change"]
+
+
+def _operate_round(monkeypatch, say, *, capabilities, llm_calls=(), messages=None, decided=None):
+    """One run_round with the LLM and the decision stubbed; returns (round, how many times the LLM was asked)."""
+    import asyncio
+
+    from cowork.services import voice_operator as vo
+
+    asked = []
+
+    async def fake_ask(bearer, body):
+        asked.append(body)
+        return {"content": "", "tool_calls": [{"id": f"m{i}", "type": "function", "function": {
+            "name": name, "arguments": json.dumps(args)}} for i, (name, args) in enumerate(llm_calls)]}
+
+    async def fake_decide(*a, **k):
+        return decided
+
+    monkeypatch.setattr(vo, "_ask", fake_ask)
+    monkeypatch.setattr(vo, "decide", fake_decide)
+    msgs = messages or [vo.OperatorMessage(role="user", content=say)]
+    done = asyncio.run(vo.run_round("tok", msgs, "", capabilities=capabilities, tiers=True))
+    return done, len(asked)
+
+
+@pytest.mark.parametrize(("say", "tool", "args"), [
+    ("Move the widget to the desktop", "widget_move", {"to": "here"}),
+    ("Close the Acme stock widget", "widget_close", {"title": "Acme stock"}),
+    ("Open the widget about this performance again", "widget_show", {"title": "this performance"}),
+    ("move the Acme revenue chart to desktop 3", "widget_move", {"title": "Acme revenue", "to": "desktop", "desktop": 3}),
+    ("make the Acme revenue chart a bar chart", "widget_change", {"title": "Acme revenue"}),
+])
+def test_a_widget_on_screen_is_the_apps_widget_tool_by_rule(monkeypatch, say, tool, args):
+    done, asked = _operate_round(monkeypatch, say, capabilities=[*_WIDGET_CAPS, "show_cowork", "operate_computer"],
+                                 llm_calls=[("operate_computer", {"goal": say, "inputs": {}})])
+    [call] = done.answer["tool_calls"]
+    assert (call["name"], asked, done.route) == (tool, 0, "decision")
+    assert {k: call["arguments"].get(k) for k in args} == args
+    if tool == "widget_change":
+        assert call["arguments"]["change"]
+
+
+def test_the_decision_route_never_opens_a_task_for_a_widget_on_screen(monkeypatch):
+    from cowork.services import tool_router
+
+    decided = tool_router.RouterResult(tool_calls=[{"id": "d1", "type": "function", "function": {
+        "name": "open_task", "arguments": json.dumps({"task_id": "t1"})}}], model="m", ms=1, fast_path=False,
+        chosen="open_task", p=0.9)
+    done, _ = _operate_round(monkeypatch, "open the widget about the Acme numbers again",
+                             capabilities=[*_WIDGET_CAPS, "show_cowork"], decided=decided)
+    assert [c["name"] for c in done.answer["tool_calls"]] == ["widget_show"]
+
+
+def test_without_the_widget_tools_a_widget_request_is_as_before(monkeypatch):
+    done, asked = _operate_round(monkeypatch, "close the Acme stock widget", capabilities=["show_cowork"],
+                                 llm_calls=[("show_cowork", {})])
+    assert asked == 1 and [c["name"] for c in done.answer["tool_calls"]] == ["show_cowork"]
+
+
+def test_the_widget_tools_line_is_the_answer_never_a_retry(monkeypatch):
+    from cowork.services import voice_operator as vo
+
+    line = "No widget by that name is open; the open ones are: Acme weekly."
+    messages = [
+        vo.OperatorMessage(role="user", content="close the Acme stock widget"),
+        vo.OperatorMessage(role="assistant", tool_calls=[{"id": "srv-0", "function": {
+            "name": "widget_close", "arguments": json.dumps({"title": "Acme stock"})}}]),
+        vo.OperatorMessage(role="tool", tool_call_id="srv-0", content=line),
+    ]
+    done, _ = _operate_round(monkeypatch, "", capabilities=[*_WIDGET_CAPS, "show_cowork"], messages=messages,
+                             llm_calls=[("show_cowork", {})])
+    assert done.answer["tool_calls"] == [] and done.answer["content"] == line
+
+
+def test_an_agent_request_that_makes_a_widget_says_so_at_once(monkeypatch):
+    request = "build me a widget with a chart of the Acme weekly signups"
+    done, _ = _operate_round(monkeypatch, request, capabilities=[],
+                             llm_calls=[("ask_anton", {"request": request, "task_id": "new"})])
+    [call] = done.answer["tool_calls"]
+    assert call["name"] == "ask_anton" and call["produces"]["kind"] == "widget"
+    assert 0 < len(call["produces"]["title"]) <= 40 and "arguments" in call and "produces" not in call["arguments"]
+    done, _ = _operate_round(monkeypatch, "research CRM pricing", capabilities=[],
+                             llm_calls=[("ask_anton", {"request": "research CRM pricing", "task_id": "new"})])
+    assert "produces" not in done.answer["tool_calls"][0]
+
+
+def test_an_agent_turn_and_an_agent_part_carry_produces():
+    assert voice_v2.produces_widget("create an infographic of the Acme weekly numbers") == {
+        "kind": "widget", "title": "Acme weekly numbers"}
+    assert voice_v2.produces_widget("summarize the Acme weekly report") is None
+    out = voice_v2.Decision(route="goal", tier="agent")
+    voice_v2._mark_produces(out, "make a chart of the Acme signups")
+    assert out.produces["kind"] == "widget" and "produces" in out.as_response()
+    out = voice_v2.Decision(route="goal", tier="act", parts=[
+        {"goal": "read the Acme stats in Slack", "tier": "act"},
+        {"goal": "make a chart of it", "tier": "agent", "after": 0, "input": "result"}])
+    voice_v2._mark_produces(out, "")
+    assert "produces" not in out.parts[0] and out.parts[1]["produces"]["kind"] == "widget" and not out.produces
+
+
+def test_the_widget_parsers_are_linear():
+    import time
+
+    for text in ["the " + "a " * 3000 + "widget", "close the " + "x" * 6000, "widget about " + "a " * 3000]:
+        started = time.monotonic()
+        voice_v2.widget_request(text)
+        voice_v2.produces_widget(text)
+        assert time.monotonic() - started < 0.5
