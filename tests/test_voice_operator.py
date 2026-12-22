@@ -2420,3 +2420,12 @@ def test_a_denied_claim_tries_the_request_again_never_looks_and_asks():
                                  ["Slack"], offered) is None
     assert operator.denied_retry(_said(("assistant", "Hi, I'm here."), ("user", "No, you're not")), ["Slack"], offered) is None
     assert operator.denied_retry(history, ["Slack"], frozenset({operator.LOOK_AT_SCREEN})) is None
+
+
+def test_heard_lines_are_user_messages_the_denial_retry_reads():
+    heard = [operator.OperatorMessage(role="user", name="heard", content="In Slack, find the channel"),
+             operator.OperatorMessage(role="user", name="heard", content="acme hub daily stats"),
+             operator.OperatorMessage(role="assistant", name="spoken", content="I'm showing the acme hub daily stats channel."),
+             operator.OperatorMessage(role="user", name="heard", content="No, you're not")]
+    got = operator.denied_retry(heard, ["Slack"], frozenset({operator.OPERATE_COMPUTER}))
+    assert got["tool_calls"][0]["arguments"]["goal"] == "In Slack, find the channel acme hub daily stats"

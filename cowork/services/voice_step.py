@@ -1,6 +1,6 @@
 """Step-by-step voice (ENG-5770): one spoken instruction -> exactly one named macro and its params.
 
-The contract is ``evals/voice_agent/datasets/v2/fixtures/step_macros.json`` (step-macros.10), shared with the desktop
+The contract is ``evals/voice_agent/datasets/v2/fixtures/step_macros.json`` (step-macros.11), shared with the desktop
 client, which runs the macro (bring the place up, act visibly, check, say what the check saw). The server only
 picks: the rules first (``pick_rules``), and one call to the person's decisions model when the rules are unsure
 (``pick``). Nothing here plans several steps: a request that is more than one step is ``anton``.
@@ -520,6 +520,37 @@ def self_corrected(text: str) -> str:
     return " ".join(words[:-len(fix)] + fix)  # the last words said again
 
 
+#: Words that point at the screen ("this one", "right here", "look"): the control under the pointer is what they mean.
+_POINTS = re.compile(r"(?i)\b(?:this one|that one|this|that|right here|here|right there|over here|look|este|esta|ese|esa|"
+                     r"aquí|aqui|ahí|ahi|mira)\b")
+_CREATES = re.compile(r"(?i)\b(?:create|crea)\b|\b(?:make|start|add|haz|añade|agrega)\s+(?:a|an|un|una)\s+(?:new\s+|nuevo\s+|nueva\s+)?"
+                      r"(?!one\b)\w+")
+_ACTS = re.compile(r"(?i)\b(?:click|open|press|select|choose|pick|join|tap|hit|abre|pulsa|selecciona|elige|únete|unete)\b")
+
+
+def _pointed_name(context: dict) -> str:
+    pointed = context.get("pointed") if isinstance(context.get("pointed"), dict) else {}
+    return " ".join(str(pointed.get("name") or "").split())[:160]
+
+
+def pointed_pick(t: str, context: dict) -> Pick | None:
+    """Words that point ("create a new channel, it's right here, this one") with the control under the pointer
+    (``context.pointed``, the client's read of it): creating something asks once (confirm create, then that control);
+    another action, or just "this one", clicks it. None without a pointer or pointing words."""
+    label = _pointed_name(context)
+    if not label or not _POINTS.search(t):
+        return None
+    if _CREATES.search(t):
+        m = re.search(r"(?i)\b(?:create|make|add|start|crea|haz|añade|agrega)\s+(?P<w>(?:a|an|the|un|una)?\s*(?:new\s+|nuevo\s+|nueva\s+)?"
+                      r"[\w-]+)", t)
+        what = m.group("w").strip() if m else label
+        return Pick("confirm", {"action": "create", "what": what, "label": label}, confidence=SURE)
+    if _ACTS.search(t) or re.fullmatch(r"(?i)\W*(?:(?:um+|uh+|and|so|yes|yeah)[,.]?\s+)*(?:this one|that one|this|that|here|"
+                                       r"right here|este|esta|ese|esa|aquí|aqui)\W*", t):
+        return Pick("click", {"label": label}, confidence=SURE)
+    return None
+
+
 def pick_rules(say: str, context: dict | None = None) -> Pick | None:
     """The rules' pick for one instruction, or None when they don't know (``pick`` then asks the model)."""
     context = context if isinstance(context, dict) else {}
@@ -531,6 +562,9 @@ def pick_rules(say: str, context: dict | None = None) -> Pick | None:
     spelled = spelled_word(raw)
     t = self_corrected(_norm(raw))
     low = t.casefold()
+    if (pointed := pointed_pick(t, context)) is not None:
+        _with_place(pointed, context)
+        return pointed
     out = _meta(raw, t, low, spelled, context, mem)
     if out is None:
         place, rest = split_scope(t, context)
@@ -3302,9 +3336,11 @@ async def pick(say: str, context: dict | None = None, *, access: tool_router.Acc
     started = time.monotonic()
     context = context if isinstance(context, dict) else {}
     ruled = pick_rules(say, context)
-    if ruled is not None and "compose" in ruled.params:
+    if ruled is not None and ("compose" in ruled.params or (_pointed_name(context) and pointed_pick(
+            self_corrected(_norm(" ".join(str(say or "")[:MAX_SAY].split()))), context) is not None)):
         ruled.ms = int((time.monotonic() - started) * 1000)
-        return ruled  # the text comes from the person's model (consult kind "compose"): the decisions model never writes it
+        # Composed text comes from the person's model (consult kind "compose"); a pointed control is what they mean.
+        return ruled
     why = model_gate(say, ruled, context)
     if ruled is not None and (not why or access is None or access.target is None):
         ruled.ms = int((time.monotonic() - started) * 1000)

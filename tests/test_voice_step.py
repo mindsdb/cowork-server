@@ -15,7 +15,7 @@ import pytest
 from cowork.server import create_app
 from cowork.services import tool_router, voice_step
 
-CONTRACT_SHA = "09321ffe468e06f50f180379766ffcdfa27e3b9418453cd14b1e664c2141e408"
+CONTRACT_SHA = "262e184d0cb82bb6d2688f1a705883cc2d3aeba49e417f94c3627070dda8ff92"
 NAMES = ["Minura Example", "Dana Example", "acme-daily-stats", "general"]
 SLACK = {"front_app": "Slack", "screen_names": NAMES, "memory": {"last_place": {"app": "Slack"}}}
 
@@ -845,3 +845,27 @@ async def test_a_compose_pick_never_asks_the_decisions_model():
 
     got = await voice_step.pick("tell her I'm running late", DM, access=Never())
     assert got.by == "rule" and "compose" in got.params and not got.model
+
+
+SIDEBAR = {"front_app": "Slack", "front_window": "acme-team - Slack", "apps": ["Slack"],
+           "screen_names": ["Add channels", "general"], "pointed": {"name": "Add channels", "role": "button", "app": "Slack"}}
+
+
+def test_words_that_point_take_the_control_under_the_pointer():
+    got = voice_step.pick_rules("Now, create a new channel. It's right here, look. This one", SIDEBAR)
+    assert (got.macro, got.params) == ("confirm", {"action": "create", "what": "a new channel", "label": "Add channels"})
+    assert voice_step.pick_rules("this one", SIDEBAR).params == {"label": "Add channels"}
+    assert voice_step.pick_rules("click this", SIDEBAR).params == {"label": "Add channels"}
+    # A question about it, words that don't point, or no pointer: the rules as before.
+    assert voice_step.pick_rules("what is this", SIDEBAR).macro == "look"
+    assert voice_step.pick_rules("open general", SIDEBAR).macro == "open_place"
+    assert voice_step.pick_rules("add this to the list", SIDEBAR) is None or \
+        voice_step.pick_rules("add this to the list", SIDEBAR).macro != "confirm"
+
+
+async def test_a_pointed_pick_never_asks_the_decisions_model():
+    class Never:
+        target, model = "t", "m"
+
+    got = await voice_step.pick("this one", SIDEBAR, access=Never())
+    assert got.by == "rule" and got.params == {"label": "Add channels"} and not got.model
