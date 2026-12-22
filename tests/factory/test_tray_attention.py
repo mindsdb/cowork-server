@@ -499,6 +499,25 @@ def test_retry_types_a_stalled_send_again_under_the_same_send_id(*, factory_home
     assert _state(factory_home=factory_home, send_id=send_id) == ("read", None)
 
 
+@pytest.mark.parametrize(("screen_session", "delivered", "reason"), [
+    (WRITER, "to_type", None),
+    # A clear box read of another session's tab changes nothing.
+    (OTHER, "queued", "needs_you"),
+])
+def test_a_retry_whose_writers_screen_reads_a_clear_box_types_into_a_needs_you_writer(
+    *, factory_home, library_api, writer, screen_session, delivered, reason,
+):
+    page_id, capability = writer
+    send_id = _needs_attention(factory_home=factory_home, library_api=library_api, page_id=page_id,
+                               capability=capability)
+    set_state(db_uri=factory_home.db_uri, state="needs_you", blocking=True)
+    retried = library_api.post(FACTORY_TRAY_RETRY_PATH.replace("{send_id}", send_id), headers=MAIN, json={
+        "attempt_id": "ra_" + "6" * 32, "screen": {"session_id": screen_session, "turn": "idle", "box": "clear"},
+    })
+    assert retried.status_code == 200, retried.text
+    assert (retried.json()["delivered"], retried.json()["reason"]) == (delivered, reason)
+
+
 def test_retry_of_a_send_whose_passage_is_stale_returns_its_notes(*, factory_home, library_api, writer):
     page_id, capability = writer
     send_id = _needs_attention(factory_home=factory_home, library_api=library_api, page_id=page_id,

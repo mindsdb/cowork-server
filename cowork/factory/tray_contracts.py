@@ -216,9 +216,9 @@ TrayQueuedReason = Literal[
 #: for a send. ``idle`` only on a positive idle sign, such as "? for
 #: shortcuts" in a normal-mode footer under an empty input, or the finished
 #: turn's row right above the input box. ``working`` only on a positive
-#: running sign. Desktop main sends no screen read when the screen can't
-#: tell, as during a streamed reply in a vim launch or with a draft in the
-#: input.
+#: running sign. A screen read carries no turn (``TrayScreenRead.turn`` is
+#: None) when the screen can't tell, as during a streamed reply in a vim
+#: launch, with a draft in the input, or under auto mode's footer.
 TrayScreenTurn = Literal["idle", "working"]
 
 #: What the screen showed at the user's take-back key (``TrayDelivery.evidence``).
@@ -455,14 +455,27 @@ class TraySendNote(BaseModel):
 
 
 class TrayScreenRead(BaseModel):
-    """What desktop main's mirror of one hosted tab read of its turn."""
+    """What desktop main's mirror of one hosted tab read of its turn and its
+    input box. A writer whose own tab reads a clear box takes a send whatever
+    its ask state or watch level says, unless it is stopped, stopping,
+    limited, waiting on trust, approval or setup, or ended
+    (``tray.writer_answer``).
+
+    Mirrored by TrayScreenRead in cowork's src/shared/factory-contract.ts.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     #: The Cowork session whose tab the mirror read. The sidecar ignores a
     #: read of any session other than the writer it resolves for the page.
     session_id: str = Field(min_length=1)
-    turn: TrayScreenTurn
+    #: The tab's turn, or None when the screen can't tell, so a read can
+    #: carry a clear box under a turn it can't read.
+    turn: TrayScreenTurn | None = None
+    #: ``clear`` when desktop main's screen verdict reads clear, so the input
+    #: box shows, holds nothing and nothing covers it; None when the screen
+    #: can't tell or shows anything else.
+    box: Literal["clear"] | None = None
 
 
 class TrayThreadReply(BaseModel):
