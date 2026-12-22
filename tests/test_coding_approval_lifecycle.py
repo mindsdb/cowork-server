@@ -223,8 +223,9 @@ def test_late_approval_after_stop_cannot_reopen_a_card_or_use_a_grant(tmp_path, 
     service.submit_turn(task.id, "Continue", CREDS)
     try:
         service.cancel(task.id)
-        with pytest.raises(RuntimeError, match="no longer accepting approvals"):
-            service._requests_for_session(task.id).begin(METHOD, request())
+        # Stop's mark declines the request before a card opens or a remembered grant is read.
+        late = service._requests_for_session(task.id).begin(METHOD, request())
+        assert late.future.result(timeout=5) == {"decision": "decline"}
         assert service.get_session(task.id).pending_approval is None
     finally:
         engine.release_events.set()

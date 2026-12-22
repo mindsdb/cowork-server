@@ -16,7 +16,7 @@ from openai_codex.errors import TransportClosedError
 from cowork.coding.approvals import ApprovalBroker
 from cowork.coding.contracts import ApprovalDecision, ChangedFile
 from cowork.coding.engines import codex_client
-from cowork.coding.engines.codex_client import LocalCodexClient, patch_files
+from cowork.coding.engines.codex_client import LocalCodexClient, PatchFilesCodexClient, patch_files
 from cowork.coding.questions import QuestionBroker, QuestionResponse
 from cowork.coding.service_questions import LocalEngineRequests
 
