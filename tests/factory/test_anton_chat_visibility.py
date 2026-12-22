@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 import pytest
 from sqlmodel import SQLModel
 
+from cowork import app_secret
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.db.units import unit_session
@@ -17,7 +18,11 @@ from cowork.factory.session_end import end_session
 from cowork.factory.write_path import write_transaction
 from cowork.models.conversation import Conversation
 from cowork.services.conversations import ConversationService
+from tests._launch_handoff import PROOF
 from tests.factory.test_anton_events import launch_anton
+
+#: The window's conversation writes carry its proof (ENG-5844).
+PROVED = {app_secret.WINDOW_PROOF_HEADER: PROOF}
 
 
 @pytest.mark.usefixtures("handoff_held")
@@ -48,7 +53,7 @@ def test_factory_chat_is_hidden_through_end_and_record_deletion(
         assert found.status_code == 200, found.text
         assert [hit["id"] for hit in found.json()["results"] if hit["type"] == "task"] == [ordinary_id]
         for method, suffix in (("patch", ""), ("post", "/move")):
-            moved = getattr(library_api, method)(f"/api/v1/conversations/{agent}{suffix}",
+            moved = getattr(library_api, method)(f"/api/v1/conversations/{agent}{suffix}", headers=PROVED,
                                                 json={"project_id": destination})
             assert moved.status_code == 409, moved.text
         direct = library_api.get(f"/api/v1/conversations/{agent}")
@@ -61,7 +66,7 @@ def test_factory_chat_is_hidden_through_end_and_record_deletion(
         db.get(Conversation, UUID(agent)).project_id = UUID(destination)
     listed = library_api.get("/api/v1/conversations/", params={"project_id": destination})
     assert listed.status_code == 200 and not listed.json()["conversations"]
-    repaired = library_api.patch(f"/api/v1/conversations/{agent}", json={"project_id": str(project)})
+    repaired = library_api.patch(f"/api/v1/conversations/{agent}", headers=PROVED, json={"project_id": str(project)})
     assert repaired.status_code == 200, repaired.text
     end_session(db_uri=factory_home.db_uri, session_id=agent)
     check()
@@ -69,9 +74,9 @@ def test_factory_chat_is_hidden_through_end_and_record_deletion(
         assert delete_session_records(session=db, session_id=agent, user_id="owner") is not None
         assert db.get(FactorySessionRecordRow, agent) is None
     check()
-    moved = library_api.post(f"/api/v1/conversations/{ordinary_id}/move", json={"project_id": destination, "move_objects": False})
+    moved = library_api.post(f"/api/v1/conversations/{ordinary_id}/move", headers=PROVED, json={"project_id": destination, "move_objects": False})
     assert moved.status_code == 200, moved.text
-    restored = library_api.patch(f"/api/v1/conversations/{ordinary_id}", json={"project_id": str(project)})
+    restored = library_api.patch(f"/api/v1/conversations/{ordinary_id}", headers=PROVED, json={"project_id": str(project)})
     assert restored.status_code == 200, restored.text
 
 
