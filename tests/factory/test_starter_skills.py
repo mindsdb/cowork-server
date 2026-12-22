@@ -30,7 +30,7 @@ STEPS = {
     "pr-review": ("Read the ask", "Review", "Reconcile", "Draft comments", "Sign-off", "Post"),
 }
 AGENTS = (*STEPS, "coordinator")
-SHARED = {"findings-format", "cowork-review", "anton-git-pr"}
+SHARED = {"findings-format", "cowork-review", "anton-git-pr", "work-item-format"}
 PICKS = {"recommended_harness", "recommended_model", "recommended_effort", "recommended_mode"}
 STEP_IDS = {
     "Create the ticket": "create_ticket", "Sign-off": "sign_off", "Build plan": "plan", "Find the cause": "find_cause",
@@ -79,7 +79,7 @@ def in_order(text, *actions):
 
 def test_starter_catalog_is_complete_and_versioned():
     expected = set(KINDS) | set(AGENTS) | SHARED
-    assert len(expected) == 22
+    assert len(expected) == 23
     assert FACTORY_SKILL_SLUGS == expected
     assert expected <= BUILTIN_SKILL_SLUGS
     for slug in sorted(expected):
@@ -100,7 +100,11 @@ def test_kind_declares_its_roles_and_each_agent_gets_its_own_bundle(kind, roles)
         declared[role.strip()] = slug.strip()
     assert list(declared.items()) == list(roles.items())
     for role, slug in roles.items():
-        requires = {"findings-format", "cowork-review"} if role in ("build", "review") else {"findings-format"}
+        requires = {"findings-format"}
+        if role in ("build", "review", "debug"):
+            requires.add("work-item-format")
+        if role in ("build", "review"):
+            requires.add("cowork-review")
         assert {item.strip() for item in packaged(slug).metadata["cowork.requires"].split(",")} == requires
         bundle = starter_skill_names(kind.replace("-", "_"), role.replace("-", "_"))
         assert set(bundle) == {kind, slug, *requires}
@@ -142,8 +146,50 @@ def test_a_review_in_a_codex_tab_gets_its_skills_time_to_read_the_facts_on_its_s
         assert review_facts_instruction(agent, harness=harness) == ""
 
 
+def test_each_built_in_that_opens_a_pr_requires_the_skill_that_gives_its_shape():
+    """``pr_create_draft`` takes any title and body, so only this skill tells the agent what a PR says. Every packaged
+    skill is read, so a new one that calls the tool is held to it too."""
+    callers = {slug for slug in BUILTIN_SKILL_SLUGS if "pr_create_draft" in packaged(slug).instructions}
+    assert callers == {"find-and-fix", "kickoff-ticket", "pr-fix", "review-own-pr"}
+    for slug in sorted(callers):
+        requires = {item.strip() for item in packaged(slug).metadata["cowork.requires"].split(",")}
+        assert "work-item-format" in requires, slug
+
+
+@pytest.mark.parametrize("name", ("find-and-fix", "kickoff-ticket", "review-own-pr"))
+def test_an_agent_that_opens_a_pr_writes_its_title_and_body_in_the_pr_shape(name):
+    sentence = next(part for part in re.split(r"(?<=\.) ", prose(name)) if "work-item-format" in part)
+    in_order(sentence, "title", "body", "pr shape")
+    assert "narrat" in sentence and "the diff" in sentence or "no diff narration" in sentence
+
+
+def test_fix_my_pr_leaves_the_persons_title_and_body_alone():
+    in_order(prose("pr-fix"), "never opens a second one", "the pr keeps its own title and body")
+
+
+def test_the_pr_shape_starts_with_the_ticket_and_ends_with_a_line_per_criterion():
+    body = prose("work-item-format")
+    in_order(body[body.index("## a pr"):], "<type>(<scope>): <subject> (<ticket id>)",
+             "the ticket's link alone on the body's first line", "user story", "why this matters", "what should happen",
+             "test plan", "one line per acceptance criterion",
+             "leave out machine names, commits, times and raw test output", "in a public repository")
+
+
+@pytest.mark.parametrize(("request_kind", "outcomes"), [
+    ("Draft only", ("Sign-off", "findings page", "no tracker write")),
+    ("File or update", ("Create the ticket", "returned issue")),
+])
+def test_the_ticket_shape_says_what_each_request_ends_with(request_kind, outcomes):
+    rows = [line.split("|") for line in packaged("work-item-format").instructions.splitlines() if line.startswith("|")]
+    [outcome] = [cells[2] for cells in rows if cells[1].strip() == request_kind]
+    for expected in outcomes:
+        assert expected in outcome
+
+
 def test_older_items_and_the_project_coordinator_have_no_kind_requirement():
-    assert set(starter_skill_names(None, "build")) == {"kickoff-ticket", "cowork-review", "findings-format"}
+    assert set(starter_skill_names(None, "build")) == {
+        "kickoff-ticket", "cowork-review", "findings-format", "work-item-format",
+    }
     assert starter_skill_names(None, "coordinator") == ("coordinator",)
 
 
