@@ -1410,7 +1410,7 @@ class ConversationService:
         from cowork.factory.anton_events import registered_anton_store
         from cowork.factory.dialect import bound_db_uri
 
-        return registered_anton_store() == bound_db_uri(self.session)
+        return registered_anton_store() == bound_db_uri(self.session.get_bind())
 
     def _start_line(self, conversation_id: UUID) -> StartLine | None:
         """The start line a Factory Anton agent's chat opened with, or None for any other chat. The chat's first
