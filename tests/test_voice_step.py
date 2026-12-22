@@ -162,6 +162,35 @@ async def test_the_model_is_asked_only_when_the_rules_are_unsure(monkeypatch):
     assert offline.macro == "ask" and offline.error == "no_model"
 
 
+def test_the_gate_keeps_clear_matches_and_sends_doubtful_ones():
+    screen = {"front_app": "Finder", "apps": ["Finder", "Slack"], "screen_names": ["Documents", "Downloads", "Projects"]}
+    for say in ["open Slack", "open the Downloads folder", "scroll down"]:
+        assert voice_step.model_gate(say, voice_step.pick_rules(say, screen), screen) == "", say
+    for say, why in [("no, the other one", "reference"), ("search for M I N U R A", "spelled"),
+                     ("open the Projetcs folder", "name"), ("Menorah", "unsure")]:
+        assert voice_step.model_gate(say, voice_step.pick_rules(say, screen), screen) == why, say
+
+
+async def test_the_models_params_fill_the_rules_step_and_names_take_the_screens_spelling(monkeypatch):
+    answer = {}
+
+    async def route(**kwargs):
+        return tool_router.RouterResult(tool_calls=[{"id": "r", "type": "function", "function": answer}], model="m", ms=1,
+                                        fast_path=False, chosen=answer["name"], p=0.9)
+
+    monkeypatch.setattr(tool_router, "route", route)
+    access = tool_router.Access(target=object(), model="the-persons-model")
+    screen = {"front_app": "Finder", "apps": ["Finder"], "screen_names": ["Documents", "Downloads", "Projects"]}
+    ruled = voice_step.pick_rules("open the Projetcs folder", screen)
+    answer.update(name=ruled.macro, arguments=json.dumps({"name": "projects"}))
+    got = await voice_step.pick("open the Projetcs folder", screen, access=access)
+    assert (got.macro, got.by, got.model, got.asked) == (ruled.macro, "model", "the-persons-model", "name")
+    assert got.params["name"] == "Projects" and got.params["op"] == ruled.params["op"]
+    answer.update(name="scroll", arguments=json.dumps({"dir": "down"}))  # only a name was in doubt: the step stands
+    kept = await voice_step.pick("open the Projetcs folder", screen, access=access)
+    assert (kept.macro, kept.by, kept.model) == (ruled.macro, "rule", "the-persons-model")
+
+
 def test_the_batch_cli_reads_requests_and_writes_replies(monkeypatch, capsys):
     lines = [{"id": "c1", "say": "open Slack", "context": {"front_app": "Finder"}},
              {"id": "c2", "say": "no, M I N U R A", "context": {"memory": {"last_macro": {"macro": "search", "params": {
