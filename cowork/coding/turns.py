@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import ExitStack
+import logging
 import threading
 import time
 from collections.abc import Callable
@@ -15,6 +17,18 @@ from cowork.coding.engines.base import (
 )
 from cowork.coding.runtime import RuntimeManager
 from cowork.coding.store import CodingStore
+
+log = logging.getLogger(__name__)
+
+
+def _release(access: ExitStack, session_id: str) -> None:
+    """Folder grants end with the turn. Removal refuses rather than overwrite a
+    concurrent ACL change; that is logged, never a reason to fail the turn."""
+    try:
+        access.close()
+    except Exception:  # noqa: BLE001 - Win32 and journal errors alike.
+        log.warning("Windows Local grant cleanup failed for %s", session_id, exc_info=True)
+
 
 _TERMINAL_STATUSES = {
     "completed": SessionStatus.completed,
@@ -190,6 +204,7 @@ class TurnExecutor:
         *,
         restart_runtime: bool = False,
     ) -> None:
+        access = ExitStack()
         engine_session: EngineSession | None = None
         turn_id = ""
         finished_status: SessionStatus | None = None
@@ -201,6 +216,8 @@ class TurnExecutor:
                 self._runtimes.close_session(session_id)
             session = self._get_session(session_id)
             model = session.model
+            if session.windows_local_identity:
+                access.enter_context(self._runtimes.turn_access(session))
             # A new turn re-reads ZDR, so a runtime opened before ZDR came on loses web search.
             engine_session = self._runtimes.open(session, credentials, recheck_zdr=True)
             self._store.update_session(
@@ -228,6 +245,7 @@ class TurnExecutor:
                     engine_session.steer(turn_id, pending_prompt, pending_attachments)
 
             status, terminal_event, error_text = self._collect_events(session_id, engine_session, turn_id)
+            _release(access, session_id)
             if self._interruption_requested(session_id):
                 status = SessionStatus.interrupted
                 terminal_event = None
@@ -264,6 +282,7 @@ class TurnExecutor:
                         # final teardown fallback.
                         pass
             finally:
+                _release(access, session_id)
                 with self._state_lock:
                     self._record_failure(session_id, classify_engine_failure(str(exc), credentials, model))
                     self._running.pop(session_id, None)

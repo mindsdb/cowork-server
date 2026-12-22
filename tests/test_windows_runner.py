@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from cowork.coding import check_sandbox, workspace
+from cowork.coding.engines.codex_config import persistent_home
 
 ERROR = "windows sandbox failed: CreateProcessWithLogonW failed: 267"
 
@@ -36,7 +37,7 @@ def test_windows_runner_during_initialization(tmp_path, monkeypatch, filtered):
         if argv[:2] != ["codex.exe", "sandbox"]:
             return run(argv, **kwargs)
         calls.append(Path(kwargs["cwd"]))
-        assert Path(kwargs["env"]["CODEX_HOME"]) == manager.root / "check-sandbox"
+        assert Path(kwargs["env"]["CODEX_HOME"]) == persistent_home(manager.root)
         assert 'windows.sandbox="elevated"' in argv
         assert "permissions.checks.network={enabled=false}" in argv
         assert 'permissions.checks.filesystem={":root"="read"}' in argv
