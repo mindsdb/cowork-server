@@ -10,6 +10,7 @@ shell snapshots. Only those task paths are excepted inside a private home.
 from __future__ import annotations
 
 import os
+from itertools import batched
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -94,7 +95,14 @@ def _deny_tree(path: Path) -> dict[str, str]:
 
 
 def deny_other_children(folder: Path, names: set[str]) -> dict[str, str]:
-    return {str(folder / pattern): "none" for pattern in _other_child_patterns(names)}
+    # Codex emits a Seatbelt rule for each ancestor of each glob. Group
+    # alternatives so multi-repository tasks fit in macOS's argument limit.
+    # Keep patterns containing a slash separate for ancestor matching.
+    patterns = list(_other_child_patterns(names))
+    separate = [pattern for pattern in patterns if "/" in pattern]
+    for group in batched((pattern for pattern in patterns if "/" not in pattern), 16):
+        separate.append("{" + ",".join(group) + "}" if len(group) > 1 else group[0])
+    return {str(folder / pattern): "none" for pattern in separate}
 
 
 def _class_chars(chars: set[str]) -> str:
@@ -109,7 +117,7 @@ def _other_child_patterns(names: set[str]) -> Iterable[str]:
     at some character. The trailing double star also covers its descendants.
     At a complete allowed name the separator must remain traversable.
     """
-    if any(not all(char.isprintable() and char not in '*?[]!"^\\' for char in name) for name in names):
+    if any(not all(char.isprintable() and char not in '*?[]{},!"^\\' for char in name) for name in names):
         raise ValueError("Codex cannot safely represent this private workspace path")
     prefixes: dict[str, set[str]] = {}
     for name in sorted(names):

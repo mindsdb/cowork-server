@@ -309,8 +309,10 @@ def test_an_approved_command_gets_what_its_card_grants_and_never_a_private_file(
     threading.Thread(target=model.serve_forever, daemon=True).start()
     try:
         _, workspace, launch = _launch(tmp_path, monkeypatch, PermissionMode.supervised, endpoint=model.url)
+        target = quote(str(secret))
+        probe = f"printf changed > {target}" if grant == "private_write" else f"cat {target}"
         model.arguments = {
-            "cmd": f"curl -sS --noproxy '*' {model.url}/; cat {quote(str(secret))}", "yield_time_ms": 30_000,
+            "cmd": f"curl -sS --noproxy '*' {model.url}/; {probe}", "yield_time_ms": 30_000,
             **({"sandbox_permissions": "with_additional_permissions", "additional_permissions": permissions,
                 "justification": "Run it?"} if permissions else {}),
         }
@@ -336,7 +338,10 @@ def test_an_approved_command_gets_what_its_card_grants_and_never_a_private_file(
 
     assert model.output is not None
     assert ("reached" in model.output) is (grant == "network"), model.output
-    assert f"{secret}: Operation not permitted" in model.output
+    # Shell redirection reports the error before the path, cat after it.
+    assert any(str(secret) in line and "operation not permitted" in line.lower()
+               for line in model.output.splitlines()), model.output
+    assert secret.read_text() == "private\n"
     if permissions is None:
         assert not asked
     else:
