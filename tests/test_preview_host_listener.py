@@ -15,6 +15,15 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
+def _ipv6_loopback_available() -> bool:
+    try:
+        with socket.socket(socket.AF_INET6) as s:
+            s.bind(("::1", 0))
+    except OSError:
+        return False
+    return True
+
+
 def _close(socks):
     for s in socks:
         s.close()
@@ -25,7 +34,8 @@ def test_binds_both_loopbacks_on_the_preferred_port():
     socks = L.bind_preview_sockets(port)
     try:
         assert socks[0].getsockname()[:2] == ("127.0.0.1", port)
-        if len(socks) == 2:
+        if _ipv6_loopback_available():
+            assert len(socks) == 2
             assert socks[1].getsockname()[:2] == ("::1", port)
     finally:
         _close(socks)
@@ -77,8 +87,10 @@ def test_no_ipv6_keeps_ipv4_only(monkeypatch, code):
 
     monkeypatch.setattr(L, "_bind_one", fake_bind)
     socks = L.bind_preview_sockets(0)
-    assert len(socks) == 1
-    _close(socks)
+    try:
+        assert len(socks) == 1
+    finally:
+        _close(socks)
 
 
 def test_gives_up_after_the_attempts(monkeypatch):
@@ -134,10 +146,12 @@ async def test_only_the_preview_route_is_served(monkeypatch):
 async def test_a_listener_that_stopped_by_itself_is_gone(monkeypatch):
     monkeypatch.setattr(L, "preview_listener_wanted", lambda: True)
     listener = await L.start_preview_listener()
-    listener.server.should_exit = True
-    await listener.task
-    assert L.current_preview_listener() is None
-    await L.stop_preview_listener(listener)
+    try:
+        listener.server.should_exit = True
+        await listener.task
+        assert L.current_preview_listener() is None
+    finally:
+        await L.stop_preview_listener(listener)
 
 
 async def test_a_bind_failure_does_not_stop_the_server(monkeypatch, caplog):
@@ -148,7 +162,9 @@ async def test_a_bind_failure_does_not_stop_the_server(monkeypatch, caplog):
 
     monkeypatch.setattr(L, "bind_preview_sockets", busy)
     assert await L.start_preview_listener() is None
-    assert any(r.levelname == "WARNING" for r in caplog.records)
+    assert any(
+        r.levelname == "WARNING" and getattr(r, "event", None) == "preview_host_no_start" for r in caplog.records
+    )
 
 
 async def test_any_start_error_closes_the_sockets(monkeypatch):

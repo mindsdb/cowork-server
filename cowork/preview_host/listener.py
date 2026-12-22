@@ -11,7 +11,6 @@ when it cannot.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import errno
 import logging
 import socket
@@ -22,6 +21,7 @@ import uvicorn
 from cowork import app_secret
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import tenant_scope_required
+from cowork.draft_host.listener import _DraftServer
 from cowork.preview_host.capability import CapabilityKeys
 
 logger = logging.getLogger(__name__)
@@ -85,12 +85,6 @@ def preview_listener_wanted() -> bool:
     return app_secret.held_handoff() is not None and not tenant_scope_required()
 
 
-class _PreviewServer(uvicorn.Server):
-    @contextlib.contextmanager
-    def capture_signals(self):
-        yield
-
-
 class PreviewListener:
     def __init__(self, server: uvicorn.Server, task: asyncio.Task, port: int, keys: CapabilityKeys) -> None:
         self.server = server
@@ -145,6 +139,7 @@ async def start_preview_listener() -> PreviewListener | None:
 
 async def _start() -> PreviewListener:
     sockets = bind_preview_sockets(get_app_settings().preview_port)
+    task: asyncio.Task | None = None
     try:
         from cowork.preview_host import app as preview_app
 
@@ -159,7 +154,7 @@ async def _start() -> PreviewListener:
             proxy_headers=False,
             timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_SECONDS,
         )
-        server = _PreviewServer(config)
+        server = _DraftServer(config)
         task = asyncio.create_task(server.serve(sockets=sockets), name="preview-listener")
         while not server.started:
             if task.done():
@@ -167,6 +162,8 @@ async def _start() -> PreviewListener:
                 raise RuntimeError("the preview listener stopped before it listened")
             await asyncio.sleep(0.01)
     except BaseException:
+        if task is not None and not task.done():
+            task.cancel()
         for sock in sockets:
             sock.close()
         raise
