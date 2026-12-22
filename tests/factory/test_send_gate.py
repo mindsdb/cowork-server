@@ -27,19 +27,19 @@ CONVERSATION = "d8fa06ed-1d8f-4ea6-8ec9-3908192358b3"
 #: A Claude Code session the user runs outside Cowork.
 OUTSIDE = "63b4d617-9300-44b2-885f-ac9fe7e24eb4"
 SOCKET = "/tmp/cc-socks/5426.sock"
-ALLOW = {"decision": "allow", "reason": ""}
+ALLOW = {"decision": "allow", "reason": "", "own_agent": False}
 WHERE = 'Project settings, under Factory, in "Claude Code sessions"'
 
 
 def not_listed(name: str) -> dict[str, str]:
-    return {"decision": "deny", "reason": (
+    return {"decision": "deny", "own_agent": False, "reason": (
         f"Cowork refused this message: {name} isn't on this project's list of Claude Code sessions its agents can "
         f"message. The user can add it in {WHERE}. If you meant your own subagent, use its agent ID."
     )}
 
 
 def not_running(to: str) -> dict[str, str]:
-    return {"decision": "deny", "reason": (
+    return {"decision": "deny", "own_agent": False, "reason": (
         f"Cowork refused this message: no Claude Code session named {to} is running on this computer. Agents can "
         f"message only the sessions the user lists in {WHERE}. To message your own subagent, use its agent ID."
     )}
@@ -184,7 +184,7 @@ async def test_a_cowork_agent_with_a_listed_name_is_refused(gate, registered):
     gate.lists("infra-lead")
     gate.hosts("build-2", conversation=OUTSIDE if registered else None)
     assert await gate.ask(to="infra-lead", name="infra-lead", session_id=OUTSIDE if registered else "build-2") == {
-        "decision": "deny",
+        "decision": "deny", "own_agent": False,
         "reason": "Cowork refused this message: infra-lead is a Cowork agent. Use mail_send to message it.",
     }
     assert gate.stored() == []
@@ -195,7 +195,7 @@ async def test_an_agent_of_another_project_is_refused(gate, add_factory_project,
     gate.lists("infra-lead")
     gate.hosts("build-2", conversation=OUTSIDE, project_id=add_factory_project(name="beta"), user_id=user_id)
     assert await gate.ask(to="infra-lead", name="infra-lead") == {
-        "decision": "deny",
+        "decision": "deny", "own_agent": False,
         "reason": "Cowork refused this message: infra-lead is an agent of another Cowork project.",
     }
 
@@ -229,6 +229,18 @@ async def test_the_senders_own_teammate_gets_the_message_and_nothing_is_stored(g
     await gate.spawns("scout")
     assert await gate.ask(to="scout") == ALLOW
     assert gate.stored() == []
+
+
+async def test_a_teammate_with_a_listed_sessions_name_is_marked_so_its_message_stays_its_own(gate):
+    await gate.hook("SessionStart", source="startup")
+    await gate.spawns("Infra-Lead")
+    gate.lists("infra-lead")
+    assert await gate.ask(to="Infra-Lead", name="infra-lead") == {**ALLOW, "own_agent": True}
+    # The session's own name, its address and an unlisted session are judged as the session.
+    assert await gate.ask(to="infra-lead", name="infra-lead") == ALLOW
+    assert await gate.ask(to=f"uds:{SOCKET}", name="infra-lead") == ALLOW
+    gate.lists()
+    assert await gate.ask(to="Infra-Lead", name="infra-lead") == not_listed("infra-lead")
 
 
 @pytest.mark.parametrize("to", ["Scout", "scout ", "scou", "scout-2"])

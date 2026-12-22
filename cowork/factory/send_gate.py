@@ -57,6 +57,9 @@ class SendGateAnswer(BaseModel):
     decision: Literal["allow", "deny"]
     #: What the agent reads on a deny; "" on an allow.
     reason: str = ""
+    #: The recipient is also a name the agent gave its own subagent, which gets the message, so the desktop leaves an
+    #: allowed recipient as the agent wrote it.
+    own_agent: bool = False
 
 
 _ALLOW = SendGateAnswer(decision="allow")
@@ -111,7 +114,9 @@ def _decide(*, session: Session, scope: SessionScope, session_id: str, request: 
         return _deny(f"{_shown(target.name)} is an agent of another Cowork project.")
     listed = project_message_sessions(session=session, project_id=scope.project_id)
     if names_a_listed_session(names=listed, name=target.name):
-        return _ALLOW
+        return SendGateAnswer(
+            decision="allow", own_agent=_names_own_agent(session=session, session_id=session_id, to=request.to),
+        )
     return _deny(
         f"{_shown(target.name)} isn't on this project's list of Claude Code sessions its agents can message. The user "
         'can add it in Project settings, under Factory, in "Claude Code sessions". If you meant your own subagent, use '
