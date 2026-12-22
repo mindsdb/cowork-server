@@ -72,7 +72,7 @@ The desktop window previews a stopped agent’s latest resume note with `GET /ap
 
 ## Project coordinators
 
-Each user has one coordinator per Factory project. The sidecar offers a replacement every four hours from the first session start, on compaction, or when a second Start encounters the running coordinator. The window can cancel the offer or ask the coordinator to write its resume note. Starting the successor from the reviewed note preserves the attempt and redirects mail, including unread peer mail and replies to the old coordinator. Restart resumes the stopped coordinator on its existing conversation.
+Each user has one coordinator per Factory project. The sidecar offers a replacement when the coordinator compacts its context, a second Start finds it running, or it proposes its own replacement. The window can cancel the offer or ask the coordinator to write its resume note. Starting the successor from the reviewed note preserves the attempt and redirects mail, including unread peer mail and replies to the old coordinator. Restart resumes the stopped coordinator on its existing conversation.
 
 The coordinator proposes changes to work items with `work_item_propose`: a kind of work, a priority, a split or a combine. One turn's proposals wait on one card in the coordinator's panel, and the user ticks the rows to apply. A kind or priority row applies under the work item PATCH's rules, a combine or split row is refused until those routes exist, and Undo sends the earlier value back through the PATCH. [Desktop Factory asks](FACTORY.md#desktop-factory-asks)
 

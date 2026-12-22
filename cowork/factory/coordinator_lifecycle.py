@@ -3,12 +3,11 @@
 import asyncio
 import logging
 from collections.abc import Iterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID, uuid4
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict
-from sqlalchemy import or_
 from sqlmodel import Session, col, select
 
 from cowork.factory.ask_broker import finish_in_transaction, record_opening_in_transaction, withdraw_in_transaction
@@ -19,7 +18,7 @@ from cowork.factory.library import _head_body, _markdown
 from cowork.factory.library_contracts import PageActor
 from cowork.factory.library_listing import listed
 from cowork.factory.models import (
-    COORDINATOR_REMINDER_CANDIDATE, AskRow, FactoryEventRow, FactorySessionRow, LibraryPageRow, PageVersionRow,
+    STOPPED_COORDINATOR, AskRow, FactoryEventRow, FactorySessionRow, LibraryPageRow, PageVersionRow,
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import active_agent_launch_in_transaction, uncancelled_launch
@@ -29,7 +28,6 @@ from cowork.factory.stop_commands import StopBatch, StopRequest, claim_stop, lif
 from cowork.factory.write_path import read_transaction, write_transaction
 
 logger = logging.getLogger(__name__)
-INTERVAL = timedelta(hours=4)
 LifecycleKind = Literal["coordinator_replace", "coordinator_restart"]
 
 
@@ -116,20 +114,15 @@ def _open_card(
     return row
 
 
-def _canceled_since(session: Session, record: FactorySessionRow, kind: LifecycleKind, since: datetime) -> bool:
-    """Whether the person closed a ``kind`` card of the coordinator ``record`` with its cancel at or after ``since``."""
-    return session.exec(_asks(owner=record.user_id, project_id=record.project_id, session_id=record.session_id)
-                        .where(AskRow.kind == kind, AskRow.state == "answered", AskRow.decision == "cancel",
-                               col(AskRow.closed_at) >= since).limit(1)).first() is not None
-
-
 def left_stopped(session: Session, record: FactorySessionRow) -> bool:
     """Whether the person closed the coordinator ``record``'s Restart card with Leave it stopped during its current
     stop. A later stop has a later ``state_since``, so it clears this, and a coordinator that isn't stopped never is."""
     if record.projection.get("state") != "stopped":
         return False
     stopped = SessionProjection.model_validate(record.projection).state_since
-    return _canceled_since(session, record, "coordinator_restart", stopped)
+    return session.exec(_asks(owner=record.user_id, project_id=record.project_id, session_id=record.session_id)
+                        .where(AskRow.kind == "coordinator_restart", AskRow.state == "answered",
+                               AskRow.decision == "cancel", col(AskRow.closed_at) >= stopped).limit(1)).first() is not None
 
 
 def _restart_offered(session: Session, record: FactorySessionRow) -> bool:
@@ -329,7 +322,7 @@ def observe_event(*, session: Session, event: FactoryEventRow) -> None:
         _open_card(session, launch, "coordinator_replace", event.received_at, "compacted")
 
 
-def _due(session: Session, now: datetime) -> Iterator[tuple[FactoryEventRow, LifecycleKind]]:
+def _due_restarts(session: Session) -> Iterator[FactoryEventRow]:
     # Exclude existing offers in SQL, including accepted replacements writing their note. Most periodic reads
     # see only an empty result. Stopped rows from older stores get a restart offer on the first reconciliation.
     open_card = select(AskRow.ask_id).where(
@@ -339,41 +332,31 @@ def _due(session: Session, now: datetime) -> Iterator[tuple[FactoryEventRow, Lif
     ).exists()
     candidates = session.exec(select(FactorySessionRow).where(
         ~open_card, visible_coordinator(col(FactorySessionRow.session_id)),
-        COORDINATOR_REMINDER_CANDIDATE,
-        or_(col(FactorySessionRow.coordinator_first_started_at) <= now - INTERVAL,
-            col(FactorySessionRow.projection)["state"].as_string() == "stopped"),
+        STOPPED_COORDINATOR,
     ))
     for record in candidates:
-        if record.projection["state"] == "stopped":
-            if not _restart_offered(session, record):
-                continue
-            kind: LifecycleKind = "coordinator_restart"
-        else:
-            first = record.coordinator_first_started_at
-            assert first is not None
-            if _canceled_since(session, record, "coordinator_replace", first + ((now - first) // INTERVAL) * INTERVAL):
-                continue
-            kind = "coordinator_replace"
+        if not _restart_offered(session, record):
+            continue
         launch = current_launch(session=session, owner=record.user_id, project_id=record.project_id)
         if launch and launch.session_id == record.session_id:
-            yield launch, kind
+            yield launch
 
 
-def check_thresholds(*, db_uri: str, now: datetime | None = None) -> None:
+def reconcile_stopped_coordinators(*, db_uri: str, now: datetime | None = None) -> None:
     now = now or datetime.now(UTC)
     with read_transaction(db_uri=db_uri) as reader:
-        if next(_due(reader, now), None) is None:
+        if next(_due_restarts(reader), None) is None:
             return
     with write_transaction(db_uri=db_uri) as session:
-        for launch, kind in list(_due(session, now)):
-            _open_card(session, launch, kind, now, "four_hours" if kind == "coordinator_replace" else None)
+        for launch in list(_due_restarts(session)):
+            _open_card(session, launch, "coordinator_restart", now, None)
     notifier_for(db_uri=db_uri).publish_state_change()
 
 
 async def watch_coordinators(*, db_uri: str) -> None:
     while True:
         try:
-            await asyncio.to_thread(check_thresholds, db_uri=db_uri)
+            await asyncio.to_thread(reconcile_stopped_coordinators, db_uri=db_uri)
         except Exception:
-            logger.exception("Could not check coordinator replacement times")
+            logger.exception("Could not check stopped coordinators for restart")
         await asyncio.sleep(5)

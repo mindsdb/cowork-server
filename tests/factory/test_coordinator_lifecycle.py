@@ -1,6 +1,7 @@
 """The same coordinator lifecycle ask survives duplicate signals, cancel and the window's Stop receipts."""
 
 from datetime import UTC, datetime, timedelta
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -16,7 +17,7 @@ from cowork.factory.contract import (
     FACTORY_COORDINATOR_LIFECYCLE_PATH, FACTORY_COORDINATOR_PATH, STOP_OBSERVATION_PATH, STOP_READY_PATH, WRAP_UP_TEXT,
 )
 from cowork.factory.coordinator_lifecycle import (
-    INTERVAL, CoordinatorChanged, _due, _open_card, check_thresholds, current_launch, propose_replacement,
+    CoordinatorChanged, _due_restarts, _open_card, current_launch, propose_replacement, reconcile_stopped_coordinators,
 )
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event
@@ -71,35 +72,55 @@ async def answer(client, store, card, action, headers=START_HEADERS):
     })
 
 
-async def test_first_start_clock_cancel_and_compaction(store):
+@pytest.mark.parametrize("hours", [4, 5, 8])
+async def test_elapsed_time_alone_never_opens_a_replace_card(store, hours):
     async with _client() as client:
-        now = datetime.now(UTC)
-        first = now - INTERVAL
-        agent = await coordinator(client, store, first)
-        # A later SessionStart on the same stable session never resets the threshold.
-        scope = hook_scope(store=store, agent=agent)
-        append_event(db_uri=store.db_uri, event=ev.SessionStarted(**scope, at=now, data=ev.SessionStartedData(cwd="/work/wt")))
-        check_thresholds(db_uri=store.db_uri, now=now - timedelta(seconds=1))
+        first = datetime.now(UTC)
+        await coordinator(client, store, first)
+        reconcile_stopped_coordinators(db_uri=store.db_uri, now=first + timedelta(hours=hours))
         assert await card(client, store) is None
-        check_thresholds(db_uri=store.db_uri, now=now)
-        first_card = await card(client, store)
-        assert (first_card["kind"], first_card["stage"]) == ("coordinator_replace", "offer")
+        assert _lifecycle_cards(store) == []
+
+
+async def test_an_aged_coordinator_still_offers_replace_after_compaction(store, monkeypatch):
+    async with _client() as client:
+        first = datetime.now(UTC)
+        agent = await coordinator(client, store, first)
+        write_note(store=store, agent=agent, text="Continue the project", coordinator=True)
+        scope = hook_scope(store=store, agent=agent)
+        # Advance both the hook's receipt time and the watcher's and cancel action's wall clock.
+        clock = Mock(wraps=datetime)
+        monkeypatch.setattr("cowork.factory.event_stream.datetime", clock)
+        monkeypatch.setattr("cowork.factory.coordinator_lifecycle.datetime", clock)
+
+        async def compact(source_event_id):
+            append_event(db_uri=store.db_uri, event=ev.Compacted(
+                **scope, source_event_id=source_event_id, data=ev.CompactedData(trigger="manual"),
+            ))
+            panel = await card(client, store)
+            assert (panel["kind"], panel["stage"], panel["session_id"]) == (
+                "coordinator_replace", "offer", agent.session_id,
+            )
+            inbox, = read_factory_state(db_uri=store.db_uri, owner_user_id=OWNER).open_asks
+            assert (inbox.ask_id, inbox.session_id, inbox.kind) == (panel["ask_id"], agent.session_id, panel["kind"])
+            assert (inbox.summary, inbox.proposal.replace_reason) == ("Replace the coordinator?", "compacted")
+            assert inbox.proposal.replaces == agent.session_id
+            return panel
+
+        clock.now.return_value = first + timedelta(hours=5)
+        first_card = await compact("first-compaction")
         assert (await answer(client, store, first_card, "cancel", headers=BEARER)).status_code == 403
         assert (await answer(client, store, first_card, "cancel")).status_code == 200
         assert (await answer(client, store, first_card, "cancel")).status_code == 200
-        check_thresholds(db_uri=store.db_uri, now=now + INTERVAL - timedelta(seconds=1))
+
+        clock.now.return_value = first + timedelta(hours=8)
+        reconcile_stopped_coordinators(db_uri=store.db_uri)
         assert await card(client, store) is None
-        check_thresholds(db_uri=store.db_uri, now=now + INTERVAL)
-        later = await card(client, store)
-        assert later["ask_id"] != first_card["ask_id"]
-        assert (await answer(client, store, later, "cancel")).status_code == 200
-        for index in range(2):
-            append_event(db_uri=store.db_uri, event=ev.Compacted(**scope, source_event_id=f"test-compact-{index}",
-                                                                 data=ev.CompactedData(trigger="manual")))
-        after_compact = await card(client, store)
-        assert after_compact["ask_id"] != later["ask_id"]
-        asks = read_factory_state(db_uri=store.db_uri, owner_user_id=OWNER).open_asks
-        assert [(ask.ask_id, ask.proposal.replaces) for ask in asks] == [(after_compact["ask_id"], agent.session_id)]
+        assert _lifecycle_cards(store) == []
+        next_card = await compact("next-compaction")
+        assert next_card["ask_id"] != first_card["ask_id"]
+        duplicate = await compact("another-compaction-with-card-open")
+        assert duplicate["ask_id"] == next_card["ask_id"]
         assert read_factory_state(db_uri=store.db_uri, owner_user_id="somebody-else").open_asks == []
 
 
@@ -110,14 +131,12 @@ def _lifecycle_cards(store) -> list[tuple[str, str | None]]:
             if ask.kind in ("coordinator_replace", "coordinator_restart")]
 
 
-@pytest.mark.parametrize("reason", ["four_hours", "compacted", "second_start", "proposed"])
+@pytest.mark.parametrize("reason", ["compacted", "second_start", "proposed"])
 async def test_a_replace_card_says_why_it_was_offered_and_keeps_its_first_reason(store, reason):
     async with _client() as client:
         now = datetime.now(UTC)
-        agent = await coordinator(client, store, now - INTERVAL)
-        if reason == "four_hours":
-            check_thresholds(db_uri=store.db_uri, now=now)
-        elif reason == "compacted":
+        agent = await coordinator(client, store, now)
+        if reason == "compacted":
             append_event(db_uri=store.db_uri, event=ev.Compacted(**hook_scope(store=store, agent=agent),
                                                                  data=ev.CompactedData(trigger="auto")))
         elif reason == "second_start":
@@ -127,7 +146,7 @@ async def test_a_replace_card_says_why_it_was_offered_and_keeps_its_first_reason
             propose_replacement(db_uri=store.db_uri, owner=OWNER, project_id=store.project_id, session_id=agent.session_id)
         assert _lifecycle_cards(store) == [("coordinator_replace", reason)]
         # Every later signal finds the open card and leaves its reason as it was.
-        check_thresholds(db_uri=store.db_uri, now=now)
+        reconcile_stopped_coordinators(db_uri=store.db_uri, now=now)
         append_event(db_uri=store.db_uri, event=ev.Compacted(**hook_scope(store=store, agent=agent),
                                                              data=ev.CompactedData(trigger="manual")))
         propose_replacement(db_uri=store.db_uri, owner=OWNER, project_id=store.project_id, session_id=agent.session_id)
@@ -338,22 +357,19 @@ async def test_change_of_conversation_abandons_accepted_replacement(store):
         assert propose_replacement(db_uri=store.db_uri, owner=OWNER, project_id=store.project_id, session_id=agent.session_id) != ask_id
 
 
-async def test_live_coordinator_keeps_its_first_start_clock_after_delete_all_records(store):
+async def test_deleting_records_does_not_offer_to_replace_a_live_coordinator(store):
     async with _client() as client:
-        first = datetime.now(UTC) - timedelta(hours=1)
+        first = datetime.now(UTC)
         agent = await coordinator(client, store, first)
         delete_all_records(db_uri=store.db_uri, user_id=OWNER)
-        # A later SessionStart on the retained launch must keep the original deadline.
         append_event(db_uri=store.db_uri, event=ev.SessionStarted(
             **hook_scope(store=store, agent=agent), data=ev.SessionStartedData(cwd="/work/wt"),
         ))
-        check_thresholds(db_uri=store.db_uri, now=first + INTERVAL - timedelta(seconds=1))
+        reconcile_stopped_coordinators(db_uri=store.db_uri, now=first + timedelta(hours=8))
         assert await card(client, store) is None
-        check_thresholds(db_uri=store.db_uri, now=first + INTERVAL)
-        assert (await card(client, store))["kind"] == "coordinator_replace"
 
 
-async def test_reminder_tick_uses_the_active_coordinator_index_before_a_reminder_is_due(store):
+async def test_restart_check_uses_the_stopped_coordinator_index(store):
     now = datetime.now(UTC)
     async with _client() as client:
         await coordinator(client, store, now)
@@ -366,13 +382,13 @@ async def test_reminder_tick_uses_the_active_coordinator_index_before_a_reminder
 
         event.listen(connection, "before_cursor_execute", capture)
         try:
-            assert list(_due(session, now)) == []
+            assert list(_due_restarts(session)) == []
         finally:
             event.remove(connection, "before_cursor_execute", capture)
         # The idle path reads no event timestamps or per-agent rows after this indexed query.
         [(statement, parameters)] = statements
         plan = connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all()
-        assert any("USING INDEX ix_factory_coordinator_reminders" in step for *_, step in plan), plan
+        assert any("USING INDEX ix_factory_stopped_coordinators" in step for *_, step in plan), plan
 
 
 def test_migration_recovers_first_native_start_or_retained_launch_after_records_deletion(factory_home, empty_factory_database):
@@ -412,7 +428,7 @@ def test_migration_recovers_first_native_start_or_retained_launch_after_records_
 
 async def test_stop_with_note_shows_restart_until_same_session_works(store):
     async with _client() as client:
-        first = datetime.now(UTC) - INTERVAL + timedelta(minutes=10)
+        first = datetime.now(UTC)
         agent = await coordinator(client, store, first)
         write_note(store=store, agent=agent, text="Resume here", coordinator=True)
         await stop_now(client=client, agent=agent)
@@ -425,8 +441,8 @@ async def test_stop_with_note_shows_restart_until_same_session_works(store):
             **hook_scope(store=store, agent=agent), data=ev.TurnStartedData(turn_index=2, opened_by="user"),
         ))
         assert await card(client, store) is None
-        check_thresholds(db_uri=store.db_uri, now=first + INTERVAL)
-        assert (await card(client, store))["kind"] == "coordinator_replace"
+        reconcile_stopped_coordinators(db_uri=store.db_uri, now=first + timedelta(hours=4))
+        assert await card(client, store) is None
 
 
 def _closed(store, ask_id: str) -> tuple[str, str | None, str | None, datetime | None]:
@@ -453,8 +469,7 @@ async def test_leave_it_stopped_closes_the_restart_card_until_the_next_stop(stor
         assert _closed(store, offered["ask_id"]) == closed
         # The periodic check, a later event of the same stop and a stale Start find the same stop, so none offers
         # Restart again.
-        assert list(_due_now(store)) == []
-        check_thresholds(db_uri=store.db_uri)
+        reconcile_stopped_coordinators(db_uri=store.db_uri)
         write_note(store=store, agent=agent, text="A later note", coordinator=True)
         stale = await client.post(FACTORY_COORDINATOR_PATH, headers=START_HEADERS, json=_start(store.project_id))
         assert stale.status_code == 409, stale.text
@@ -526,11 +541,6 @@ async def test_the_read_of_a_coordinator_with_no_row_is_not_left_stopped(store):
         assert await _coordinator_read(client, store) == ("starting", False)
 
 
-def _due_now(store):
-    with read_transaction(db_uri=store.db_uri) as db:
-        return list(_due(db, datetime.now(UTC)))
-
-
 async def test_the_start_box_resumes_a_coordinator_left_stopped(store):
     async with _client() as client:
         agent = await coordinator(client, store, datetime.now(UTC))
@@ -543,11 +553,9 @@ async def test_the_start_box_resumes_a_coordinator_left_stopped(store):
     assert state_of(store=store, session_id=agent.session_id) == "starting"
 
 
-async def test_leave_it_stopped_never_holds_back_the_four_hour_replace(store):
-    """Leave it stopped closes only the Restart card. Once the coordinator runs again past its four hours, the
-    periodic check offers Replace, since only Keep this one on a Replace card holds that offer to the next mark."""
+async def test_compaction_offers_replace_after_a_coordinator_left_stopped_runs_again(store):
     async with _client() as client:
-        agent = await coordinator(client, store, datetime.now(UTC) - INTERVAL)
+        agent = await coordinator(client, store, datetime.now(UTC))
         write_note(store=store, agent=agent, text="Resume here", coordinator=True)
         await stop_now(client=client, agent=agent)
         assert (await answer(client, store, await card(client, store), "cancel")).status_code == 200
@@ -555,8 +563,8 @@ async def test_leave_it_stopped_never_holds_back_the_four_hour_replace(store):
         append_event(db_uri=store.db_uri, event=ev.TurnStarted(
             **scope, data=ev.TurnStartedData(turn_index=2, opened_by="user"),
         ))
-        check_thresholds(db_uri=store.db_uri)
-        assert _lifecycle_cards(store) == [("coordinator_replace", "four_hours")]
+        append_event(db_uri=store.db_uri, event=ev.Compacted(**scope, data=ev.CompactedData(trigger="auto")))
+        assert _lifecycle_cards(store) == [("coordinator_replace", "compacted")]
 
 
 async def test_leave_it_stopped_answers_only_a_stopped_coordinators_card(store):
@@ -630,9 +638,9 @@ async def test_reconcile_a_stopped_coordinator_from_an_older_store(store, monkey
             prior.setattr(coordinator_lifecycle, "observe_event", lambda **_: None)
             await stop_now(client=client, agent=agent)
         assert await card(client, store) is None
-        check_thresholds(db_uri=store.db_uri)
+        reconcile_stopped_coordinators(db_uri=store.db_uri)
         first = await card(client, store)
-        check_thresholds(db_uri=store.db_uri)
+        reconcile_stopped_coordinators(db_uri=store.db_uri)
         assert (first["kind"], first["note"]["markdown"]) == ("coordinator_restart", "Existing note")
         assert (await card(client, store))["ask_id"] == first["ask_id"]
 
