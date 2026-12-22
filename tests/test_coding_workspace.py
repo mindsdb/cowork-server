@@ -271,6 +271,22 @@ def test_failed_snapshot_leaves_no_partial_patch_behind(tmp_path: Path) -> None:
     assert list((tmp_path / "coding" / "snapshots" / "session-snapshot-failure").iterdir()) == []
 
 
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs a folder its owner cannot change")
+def test_failed_scratch_cleanup_keeps_the_modes_it_found(tmp_path: Path) -> None:
+    locked = tmp_path / "scratch" / "locked"
+    locked.mkdir(parents=True)
+    kept = locked / "object"
+    kept.write_text("data", encoding="utf-8")
+    kept.chmod(0o444)
+    locked.chmod(0o500)
+    try:
+        workspace_module._remove_scratch(tmp_path / "scratch")
+
+        assert stat.S_IMODE(kept.stat().st_mode) == 0o644
+    finally:
+        locked.chmod(0o700)
+
+
 def test_apply_preflights_and_saves_recovery_patch(tmp_path: Path) -> None:
     repo = repository(tmp_path)
     manager = WorkspaceManager(tmp_path / "coding")
@@ -1237,3 +1253,27 @@ def test_git_installation_fallback_is_windows_only_and_ignores_relative_location
     monkeypatch.chdir(tmp_path)
     assert workspace_module._git_executable() == "git"
     assert os.environ["PATH"] == "/stale"
+
+
+@pytest.mark.parametrize("collision", [True, False])
+def test_project_branch_failure_preserves_every_checkout(tmp_path: Path, collision: bool) -> None:
+    first = repository(tmp_path)
+    second = tmp_path / "second"
+    git(tmp_path, "clone", str(first), str(second))
+    manager = WorkspaceManager(tmp_path / "coding")
+    original = git(first, "branch", "--show-current")
+    (first / "keep.txt").write_text("local edit\n", encoding="utf-8")
+    if collision:
+        git(second, "branch", "feature")
+    else:
+        # A ref prefix blocks the second switch even after exact-name preflight.
+        git(second, "branch", "feature/other")
+        git(first, "switch", "--detach")
+    with pytest.raises(WorkspaceError):
+        manager.create_branches([str(first), str(second)], "feature")
+    assert git(first, "branch", "--show-current") == (original if collision else "")
+    assert git(first, "branch", "--list", "feature") == ""
+    assert (first / "keep.txt").read_text() == "local edit\n"
+    assert git(second, "branch", "--list", "feature*") == ("feature" if collision else "feature/other")
+    assert len(manager.create_branches([str(first), str(second)], "other")) == 2
+    assert all(git(folder, "branch", "--show-current") == "other" for folder in (first, second))

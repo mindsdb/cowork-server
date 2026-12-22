@@ -12,8 +12,9 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections.abc import Callable, Collection
-from contextlib import ExitStack
+import uuid
+from collections.abc import Callable, Collection, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import IO, TYPE_CHECKING, Protocol
@@ -169,6 +170,37 @@ class ApplyPlan:
             raise ValueError("a Git handoff plan cannot contain local-copy paths")
         if self.kind == WorkspaceKind.local_copy and self.git_patch is not None:
             raise ValueError("a local-copy handoff plan cannot contain a Git patch")
+
+
+@contextmanager
+def _shared_scratch(parent: Path) -> Iterator[Path]:
+    """A scratch folder that keeps its parent's access.
+
+    A sandboxed Git read runs under another Windows account, which cannot
+    open a ``tempfile`` folder. Give such a read an index or object store
+    from here, never from ``tempfile``.
+    """
+    parent.mkdir(parents=True, exist_ok=True)
+    scratch = parent / f"tmp-{uuid.uuid4().hex}"
+    scratch.mkdir()
+    try:
+        yield scratch
+    finally:
+        _remove_scratch(scratch)
+
+
+def _remove_scratch(path: Path) -> None:
+    def retry_writable(function, failed: str, _exc: BaseException) -> None:
+        # Git marks object files read-only, and Windows refuses to delete them.
+        os.chmod(failed, stat.S_IMODE(os.lstat(failed).st_mode) | stat.S_IWUSR)
+        function(failed)
+
+    try:
+        shutil.rmtree(path, onexc=retry_writable)
+    except OSError:
+        # A leftover folder costs disk space only; it must not fail the Git
+        # operation that used it.
+        logger.warning("Could not remove Git scratch folder %s", path, exc_info=True)
 
 
 def _truncate_at_file_boundary(patch: Path, limit: int) -> int:
@@ -655,6 +687,7 @@ class WorkspaceManager:
         self.worktrees_root = root / "workspaces"
         self.legacy_worktrees_root = root / "worktrees"
         self.snapshots_root = root / "snapshots"
+        self.scratch_root = root / "scratch"
         self.git = git or GitRunner()
         if getattr(self.git, "sandbox_home", None) is None:
             self.git.sandbox_home = root / "check-sandbox"
@@ -761,8 +794,8 @@ class WorkspaceManager:
         # write-tree may update the index cache. Take one coherent snapshot and
         # only give Git the copy, leaving the user's staging area byte-identical.
         index = root / self.git.run(root, "rev-parse", "--git-path", "index").stdout.strip()
-        with tempfile.TemporaryDirectory(prefix="cowork-staged-") as temporary:
-            snapshot = Path(temporary) / "index"
+        with _shared_scratch(self.scratch_root) as temporary:
+            snapshot = temporary / "index"
             try:
                 shutil.copyfile(index, snapshot)
             except FileNotFoundError:
@@ -1177,6 +1210,48 @@ class WorkspaceManager:
                 raise WorkspaceError("Enter a valid Git branch name")
             self.git.run(root, "switch", "-c", name)
             return self.git_state(str(root), str(root))
+
+    def create_branches(self, paths: list[str], name: str) -> list[GitState]:
+        """Check the whole project before switching the first repository."""
+        with self._mutation_lock:
+            plan = []
+            for path in paths:
+                root = Path(path)
+                valid = self.git.run(root, "check-ref-format", "--branch", name, check=False)
+                if valid.returncode or valid.stdout.strip() != name:
+                    raise WorkspaceError("Enter a valid Git branch name")
+                ref = f"refs/heads/{name}"
+                if self.git.run(root, "show-ref", "--verify", "--quiet", ref, check=False).returncode == 0:
+                    raise WorkspaceError(f"Branch {name} already exists in {root.name}")
+                previous = self.git.run(root, "branch", "--show-current").stdout.strip()
+                head = self.git.run(root, "rev-parse", "--verify", "HEAD").stdout.strip()
+                plan.append((root, previous, head))
+
+            switched = []
+            try:
+                for root, previous, head in plan:
+                    self.git.run(root, "switch", "-c", name)
+                    switched.append((root, previous, head))
+                return [self.git_state(path, path) for path in paths]
+            except Exception as error:
+                retained = []
+                for root, previous, head in reversed(switched):
+                    # Never force a checkout or remove a branch another process advanced.
+                    try:
+                        current = self.git.run(root, "branch", "--show-current").stdout.strip()
+                        if current != name or self._head_revision(root) != head:
+                            retained.append(str(root))
+                            continue
+                        if previous:
+                            self.git.run(root, "switch", "--no-guess", previous)
+                        else:
+                            self.git.run(root, "switch", "--detach", head)
+                        self.git.run(root, "update-ref", "-d", f"refs/heads/{name}", head)
+                    except WorkspaceError:
+                        retained.append(str(root))
+                if retained:
+                    raise WorkspaceError(f"{error}. Check branch {name} in {', '.join(retained)}") from error
+                raise
 
     def branch_revision(self, repository_root: str | Path, name: str, *, remote: str | None = None) -> str | None:
         """Resolve a validated branch name without allowing ref option injection."""
@@ -1983,8 +2058,8 @@ class WorkspaceManager:
         snapshot_dir = self.snapshots_root / session_id
         snapshot_dir.mkdir(parents=True, exist_ok=True)
         snapshot = snapshot_dir / filename
-        with tempfile.TemporaryDirectory(dir=snapshot_dir) as temporary:
-            private = Path(temporary) / "index"
+        with _shared_scratch(snapshot_dir) as temporary:
+            private = temporary / "index"
             index_path = self.git.run(workspace, "rev-parse", "--path-format=absolute", "--git-path", "index")
             index = Path(index_path.stdout.rstrip("\r\n"))
             if index.is_file():
@@ -2000,7 +2075,7 @@ class WorkspaceManager:
                     workspace, "add", "-N", "--pathspec-from-file=-", "--pathspec-file-nul",
                     input_text=untracked, environment={**environment, "GIT_LITERAL_PATHSPECS": "1"},
                 )
-            patch = Path(temporary) / "snapshot.patch"
+            patch = temporary / "snapshot.patch"
             self.git.run(
                 workspace, "diff", "--no-ext-diff", "--no-textconv", "--binary", f"--output={patch.resolve()}", base_revision,
                 environment=environment,
