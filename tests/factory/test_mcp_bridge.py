@@ -23,6 +23,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 
 from cowork.factory import contract, credentials, hook_listener, mcp_bridge
+from cowork.factory.work_item_branch import FETCH_TIMEOUT_SECONDS
 
 pytestmark = pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="desktop Unix socket")
 
@@ -254,6 +255,58 @@ async def test_question_reconnects_with_the_same_identity_after_a_restart(tmp_pa
         assert len(set(starts)) == 1 and before <= starts[0] <= time.time()
     finally:
         await listener.stop()
+
+
+@pytest.mark.parametrize(("declared", "sent"), [(None, None), ("86400", "86400"), ("", None), ("soon", None), ("9\r\nX: 1", None)])
+async def test_a_question_carries_the_tool_timeout_its_launch_declared(tmp_path, monkeypatch, declared, sent):
+    folder = session_folder(home=tmp_path)
+    app = FastAPI()
+    seen = {}
+
+    @app.post("/mcp")
+    async def mcp(request: Request):
+        data = await request.json()
+        seen[data["params"]["name"]] = request.headers.get(mcp_bridge.TOOL_TIMEOUT_HEADER)
+        return {"jsonrpc": "2.0", "id": data["id"], "result": {}}
+
+    if declared is None:
+        monkeypatch.delenv(mcp_bridge.TOOL_TIMEOUT_ENV, raising=False)
+    else:
+        monkeypatch.setenv(mcp_bridge.TOOL_TIMEOUT_ENV, declared)
+    listener = await hook_listener.serve_hook_app(app, home=tmp_path)
+    try:
+        for tool in ("ask_user", "library_read"):
+            body = json.dumps({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": tool}}).encode()
+            await asyncio.to_thread(exchange, folder=folder, body=body)
+    finally:
+        await listener.stop()
+    assert seen == {"ask_user": sent, "library_read": None}
+
+
+async def test_only_a_question_waits_past_the_reply_limit_of_the_other_tools(tmp_path, monkeypatch):
+    """The harness's tool timeout covers a question that an older ask holds for hours, so the bridge itself ends a
+    call that the sidecar never answers. A tool whose ask the user may allow late gets the time to finish that work."""
+    folder = session_folder(home=tmp_path)
+    monkeypatch.setattr(mcp_bridge, "TOOL_REPLY_SECONDS", 0.2)
+    monkeypatch.setattr(mcp_bridge, "ALLOWED_WORK_SECONDS", 5)
+    app = FastAPI()
+
+    @app.post("/mcp")
+    async def mcp(request: Request):
+        data = await request.json()
+        await asyncio.sleep(0.8)
+        return {"jsonrpc": "2.0", "id": data["id"], "result": {"tool": data["params"]["name"]}}
+
+    listener = await hook_listener.serve_hook_app(app, home=tmp_path)
+    try:
+        bodies = [json.dumps({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": tool}}).encode()
+                  for tool in ("ask_user", "library_read", "pr_create_draft")]
+        replies = await asyncio.gather(*(asyncio.to_thread(exchange, folder=folder, body=body) for body in bodies))
+    finally:
+        await listener.stop()
+    question, read, draft = map(json.loads, replies)
+    assert (question["result"], draft["result"]) == ({"tool": "ask_user"}, {"tool": "pr_create_draft"})
+    assert read["error"]["message"] == "Cowork MCP transport unavailable"
 
 
 # Every held call must forward its cancellation even while all bridge slots are occupied.
@@ -511,6 +564,11 @@ def test_the_bridge_names_the_server_and_the_variable_the_contract_names():
     """The bridge keeps literals so it starts on the standard library alone; they must match the contract."""
     assert mcp_bridge.SERVER_NAME == contract.COWORK_MCP_SERVER
     assert mcp_bridge.SESSION_FOLDER_ENV == contract.SESSION_FOLDER_ENV
+    assert mcp_bridge.TOOL_TIMEOUT_ENV == contract.COWORK_TOOL_TIMEOUT_ENV
+    # A tool that waits on the user returns within its ten minutes, before the bridge stops waiting for it.
+    assert mcp_bridge.TOOL_REPLY_SECONDS == contract.ASK_USER_TIMEOUT_SECONDS
+    # An Allow once in the last second may still fetch a repository, or push a branch, and then finish.
+    assert mcp_bridge.ALLOWED_WORK_SECONDS >= 2 * FETCH_TIMEOUT_SECONDS
     assert mcp_bridge.DRAFT_PR_TOOL == contract.DRAFT_PR_TOOL
     assert mcp_bridge.HELD_WRITE_TOOLS == contract.COWORK_WRITE_TOOLS
     assert mcp_bridge.USAGE == "usage: cowork-mcp hooks | cowork-mcp [SESSION_FOLDER [ENGINE_TOKEN_SHA256]]"

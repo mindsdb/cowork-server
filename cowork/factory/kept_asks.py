@@ -1,16 +1,20 @@
 """Kept cards: an ask that a restart, a quit or the ten-minute limit cut off, copied into the Inbox as a
 ``kept_ask`` card that its agent no longer waits on.
 
-Three points keep a cut-off ask. A quitting exit receipt keeps what it withdraws itself and what the dying process
+Four points keep a cut-off ask. A quitting exit receipt keeps what it withdraws itself and what the dying process
 closed after desktop main hung it up (``keep_quit_closes_in_transaction``). A restore or resume after a crash or a
 quit keeps what the relaunch withdraws and what the previous launch closed after its last turn started, or after
-that turn's own end when the agent's hooks reported one (``keep_relaunch_closes_in_transaction``). The deadline of a tool call that waits on the user keeps what it expires
+that turn's own end when the agent's hooks reported one (``keep_relaunch_closes_in_transaction``). A Codex engine
+agent has no tab to restore, so the end of a turn that a quit or a crash cut keeps the turn's questions
+(``keep_engine_closes_in_transaction``), and Cowork's next start keeps a question still open then
+(``ask_broker.AskBroker.recover``). The deadline of a tool call that waits on the user keeps what it expires
 (``keep_in_transaction`` with cut ``timeout``, from ``ask_broker._apply_deadline``).
 
 A card offers Ask again and Dismiss, and Answer on a question whose answer can't have reached its agent. Dismiss
 goes through the answer route (``ask_broker.AskBroker._reserve``). Ask again and Answer go through a ``kept_ask``
 send record, whose create claims the card (``claim_kept_line``) and whose later moves settle it
-(``settle_kept_record_in_transaction``).
+(``settle_kept_record_in_transaction``). A Codex engine agent has no tab to type into, so its card's Ask again and
+Answer go through the answer route, and Code takes the line (``cowork.factory.engine_kept_line``).
 """
 
 from __future__ import annotations
@@ -33,9 +37,10 @@ from cowork.factory.ask_records import (
     draft_pr_of, linear_kind_of, opened_ahead,
 )
 from cowork.factory.contract import (
-    ASK_PLAN_MAX_CHARS, LINEAR_CREATE_TOOL, LINEAR_UPDATE_TOOL, KeptAction, KeptCut, KeptOnQuit, KeptShows,
+    ASK_PLAN_MAX_CHARS, HOSTED_HARNESSES, LINEAR_CREATE_TOOL, LINEAR_UPDATE_TOOL, KeptAction, KeptCut, KeptOnQuit, KeptShows,
     RelaunchIntent,
 )
+from cowork.factory.events import TurnEnded
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedExit, FactorySendRecordRow
 from cowork.factory.write_path import read_transaction
 from cowork.factory.send_record_contracts import (
@@ -81,9 +86,15 @@ def kept_ask_id(original_ask_id: str) -> str:
 
 def keepable(*, row: AskRow) -> bool:
     """Whether a cut would keep ``row`` as a card, by what it is: a plan, a question or a draft PR or Linear request
-    of a Claude Code or Codex tab agent. Never a Library page's question, a secret ask, a subagent's or a teammate's
-    dialog, the sub-issues' card or an ask of no agent."""
-    if row.session_id is None or row.harness not in ("claude_code", "codex_tab"):
+    of a Claude Code or Codex tab agent, or a Codex engine agent's ``ask_user`` question. Never a Library page's
+    question, a secret ask, a subagent's or a teammate's dialog, the sub-issues' card or an ask of no agent."""
+    if row.session_id is None:
+        return False
+    if row.harness == "codex_engine":
+        # The engine closes its own approvals and questions, and its Chat shows them.
+        if row.kind != "question" or row.source != "mcp":
+            return False
+    elif row.harness not in HOSTED_HARNESSES:
         return False
     if row.secret or row.page_id is not None:
         return False
@@ -275,6 +286,25 @@ def keep_relaunch_closes_in_transaction(
     return _keep_closes(session=session, closes=session.exec(events).all(), cut="restart")
 
 
+def keep_engine_closes_in_transaction(*, session: Session, launch: FactoryEventRow, ended: TurnEnded) -> list[str]:
+    """Keep the questions that closed inside the Codex engine turn that ``ended``, which a quit or a crash cut
+    (``interrupted``), in the caller's write. The engine's process and its MCP bridge die with Cowork, so the
+    question may have closed before this end, as "Agent disconnected" or "Cowork restarted". A user's Stop ends its
+    turn as ``interrupt``, and keeps nothing. The caller leaves out a turn that a quit cut while a Stop was still
+    stopping it."""
+    if ended.data.reason != "interrupted":
+        return []
+    started = session.exec(select(FactoryEventRow).where(
+        FactoryEventRow.session_id == launch.session_id, FactoryEventRow.user_id == launch.user_id,
+        FactoryEventRow.project_id == launch.project_id, FactoryEventRow.seq > launch.seq,
+        FactoryEventRow.source == "engine", FactoryEventRow.kind == "turn.started",
+    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+    if started is None or started.data["turn_index"] != ended.data.turn_index:
+        return []
+    closes = session.exec(_withdrawals(launch=launch).where(FactoryEventRow.seq > started.seq)).all()
+    return _keep_closes(session=session, closes=closes, cut="quit")
+
+
 def supersede_in_transaction(*, session: Session, opened: Ask, user_id: str, project_id: str) -> None:
     """Close the unsent kept cards of ``opened``'s agent that ``opened`` replaces: a new plan closes a kept plan, and
     a new draft PR request closes a kept draft PR request."""
@@ -332,6 +362,17 @@ def _checked_answer(*, questions: list[AskQuestion], line: KeptAnswerLine, max_c
     return [f"Question {index + 1}: {part}" for index, part in zip(sorted(by_index), parts, strict=True)]
 
 
+def sent_line_start(*, row: AskRow) -> str:
+    """How the line of a Sent question card begins, rebuilt from its claim. The card doesn't keep the answer's words, so
+    an answer's line ends here before them."""
+    assert row.sent_at is not None
+    kept = KeptAsk.model_validate(row.kept)
+    time = _line_time(opened_at=kept.original_opened_at, now=row.sent_at.astimezone())
+    if row.decision == "answer":
+        return KEPT_QUESTION_ANSWER_LINE.format(time=time, answer="")
+    return KEPT_QUESTION_ASK_AGAIN_LINE.format(time=time)
+
+
 def kept_line(*, kept: KeptAsk, line: KeptLine, now: datetime) -> str:
     """The line a kept card's click types into its agent. ``now`` is the machine's local time, whose zone and day
     ``{time}`` reads."""
@@ -355,9 +396,10 @@ def kept_line(*, kept: KeptAsk, line: KeptLine, now: datetime) -> str:
 
 def claim_kept_line(*, session: Session, owner: str, project_id: str, ask_id: str, session_id: str, line: KeptLine,
                     at: datetime) -> str | None:
-    """Claim the owner's open kept card ``ask_id`` for a send of ``line`` into the hosted tab of ``session_id``, inside
-    the send record's create transaction, and return the line to type. The card reads Sent until the record's move
-    settles it (``settle_kept_record_in_transaction``). None when the card isn't that agent's open, unsent card, or
+    """Claim the owner's open kept card ``ask_id`` for a send of ``line`` to the agent of ``session_id``, in the
+    caller's write, and return the line. The card reads Sent until a hosted tab's send record settles it
+    (``settle_kept_record_in_transaction``), or Code takes or refuses a Codex engine agent's line
+    (``cowork.factory.engine_kept_line``). None when the card isn't that agent's open, unsent card, or
     doesn't offer ``line``'s decision. Raises ``KeptAnswerInvalid`` for an answer its questions refuse."""
     row = session.exec(select(AskRow).where(
         AskRow.ask_id == ask_id, AskRow.kind == "kept_ask", AskRow.state == "open", col(AskRow.sent_at).is_(None),

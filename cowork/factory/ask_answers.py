@@ -109,8 +109,9 @@ class PlanAnswer(_Body):
 
 
 class KeptDismiss(_Body):
-    """Dismiss on a kept card (``kept_ask``): the only answer the answer route takes for one. Its Ask again and
-    Answer go through a ``kept_ask`` send record (``cowork.factory.kept_asks``)."""
+    """Dismiss on a kept card (``kept_ask``). Its Ask again and Answer go through a ``kept_ask`` send record
+    (``cowork.factory.kept_asks``), or, for a Codex engine agent, through the answer route as
+    ``send_record_contracts.KeptLine`` (``cowork.factory.engine_kept_line``)."""
 
     decision: Literal["dismiss"]
 

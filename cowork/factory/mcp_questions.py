@@ -1,6 +1,7 @@
 """The life of one Factory MCP question, across concurrent socket requests and a sidecar restart."""
 
 import asyncio
+import logging
 import hashlib
 import json
 import time
@@ -14,14 +15,16 @@ from threading import Lock, Timer
 from typing import Literal, NamedTuple, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from sqlmodel import col, select
+from sqlmodel import Session, col, select
 from starlette.responses import JSONResponse
 
 from cowork.capability_tokens import SessionScope
 from cowork.factory.ask_answers import AskError, QuestionAnswer, WindowAnswer, prepare_opening
-from cowork.factory.ask_broker import AGENT_DISCONNECTED, COWORK_RESTARTED, AskHold, HoldLost, get_ask_broker
-from cowork.factory.ask_records import Ask, AskOption, AskQuestion
-from cowork.factory.contract import ASK_USER_TIMEOUT_SECONDS
+from cowork.factory.ask_broker import (
+    AGENT_DISCONNECTED, COWORK_RESTARTED, AskHold, HoldLost, ask_holders, get_ask_broker, hold_ends_at,
+)
+from cowork.factory.ask_records import Ask, AskOption, AskQuestion, ask_row
+from cowork.factory.contract import ASK_USER_TIMEOUT_SECONDS, COWORK_TOOL_TIMEOUT_SECONDS
 from cowork.factory.kept_asks import kept_card_opened
 from cowork.factory.mcp_bridge import CONNECT_SECONDS, MAX_MESSAGE_BYTES
 from cowork.factory.models import AskRow, FactoryEventRow
@@ -31,6 +34,8 @@ from cowork.factory.write_path import read_transaction, writer_lock
 # Allow a lost data response and a retried receipt to settle before forgetting the in-memory answer.
 RECEIPT_TIMEOUT_SECONDS = 2 * CONNECT_SECONDS + 5
 
+
+logger = logging.getLogger(__name__)
 
 #: What a restart retry's ask adds to its call's own ask id (``retry_ask_id``).
 _RETRY_SUFFIX = "-retry"
@@ -81,11 +86,11 @@ class QuestionError(Exception):
     """A public MCP tool refusal."""
 
 
-#: What an ``ask_user`` call whose question waited its ten minutes returns, once the deadline kept the question as a
+#: What an ``ask_user`` call whose question reached its deadline returns, once the deadline kept the question as a
 #: card in the user's Inbox (``cowork.factory.kept_asks``). The user's answer from that card reaches the agent later
 #: as a line Cowork types.
 ASK_USER_TIMEOUT_TEXT = (
-    "no_answer: the user didn't answer within ten minutes. The question stays in the user's Inbox, and the user's"
+    "no_answer: the user didn't answer in time. The question stays in the user's Inbox, and the user's"
     " answer may come later as a message from Cowork. Don't ask the same question again."
 )
 
@@ -131,6 +136,9 @@ class QuestionRequest:
     retry: bool
     started_at: float | None = None
     receipt: str | None = None
+    #: The tool timeout the launch gave its harness, which its bridge declares (``contract.COWORK_TOOL_TIMEOUT_ENV``).
+    #: None for a tab that an older Cowork launched, whose harness gives up at its earlier limit.
+    tool_timeout: int | None = None
 
     def ask_id(self, *, scope: SessionScope, session_id: str) -> str:
         return call_ask_id(prefix="mcp-question", scope=scope, session_id=session_id, client=self.client,
@@ -146,6 +154,12 @@ class QuestionRequest:
                 budget -= max(0, now.timestamp() - self.started_at)
         return now + timedelta(seconds=max(0, budget))
 
+    def waits_held(self, *, scope: SessionScope) -> bool:
+        """Whether the harness waits long enough for the question's ten minutes to start only once no older ask holds
+        it. This process builds each Codex engine's configuration itself, so an engine declares nothing."""
+        return scope.harness == "codex_engine" or (
+            self.tool_timeout is not None and self.tool_timeout >= COWORK_TOOL_TIMEOUT_SECONDS)
+
 
 class Delivered(NamedTuple):
     """The answer a held ``ask_user`` call returns: its text, and whether the user or Auto gave it."""
@@ -157,17 +171,19 @@ class Delivered(NamedTuple):
 @dataclass(frozen=True)
 class QuestionWait:
     ask_id: str
-    expires_at: datetime
     answer: Future[Delivered | None]
     receipt: str
+    #: When the call ends however long an older ask holds the question, or None for a harness that waits only the ten
+    #: minutes (``QuestionRequest.waits_held``).
+    limit: datetime | None
 
 
 class QuestionHold(AskHold):
     """The raw answer lives only in the future that returns this tool result."""
 
-    def __init__(self, *, ask_id: str, request_id: int | str, expires_at: datetime,
+    def __init__(self, *, ask_id: str, request_id: int | str, limit: datetime | None,
                  on_release: Callable[[], None], on_unconfirmed: Callable[[], None]) -> None:
-        self.wait = QuestionWait(ask_id, expires_at, Future(), uuid.uuid4().hex)
+        self.wait = QuestionWait(ask_id, Future(), uuid.uuid4().hex, limit)
         self.request_id = request_id
         self._receipt_timer = Timer(RECEIPT_TIMEOUT_SECONDS, on_unconfirmed)
         self._receipt_timer.daemon = True
@@ -178,7 +194,7 @@ class QuestionHold(AskHold):
         # transport may receive the user's text, even if the first handler is still alive.
         if not self.wait.answer.done():
             self.wait.answer.set_result(None)
-            self.wait = QuestionWait(self.wait.ask_id, self.wait.expires_at, Future(), self.wait.receipt)
+            self.wait = QuestionWait(self.wait.ask_id, Future(), self.wait.receipt, self.wait.limit)
         return self.wait
 
     @staticmethod
@@ -249,6 +265,29 @@ class QuestionCalls:
             else:
                 self._cancelled.add(call_id)
 
+    def _project_engine_asks(self, *, session_id: str) -> None:
+        """Store the approvals Code recorded for the engine so far, since one that opened just before the question
+        holds it."""
+        from cowork.factory.engine_events import drain_engine_events
+
+        try:
+            drain_engine_events(db_uri=self.db_uri, session_id=session_id)
+        except Exception:
+            logger.exception("Could not replay a Codex engine session before its question opened", extra={
+                "event": "operation_failed", "operation": "open_engine_question", "session_id": session_id,
+            })
+
+    def _held(self, *, db: Session, ask: Ask, scope: SessionScope) -> bool:
+        """Whether an older ask of the agent would hold ``ask`` in the Inbox as it opens (``ask_holders``)."""
+        opening = ask_row(ask=ask, user_id=scope.user_id, project_id=scope.project_id, source="mcp")
+        older = db.exec(select(AskRow).where(
+            AskRow.session_id == ask.session_id, AskRow.user_id == scope.user_id,
+            AskRow.project_id == scope.project_id, AskRow.state == "open",
+        ).order_by(AskRow.opened_at, AskRow.opened_seq, AskRow.ask_id)).all()
+        return ask.ask_id in ask_holders(
+            rows=[*older, opening], stopped_waiting=lambda ask_id: self.broker.stopped_waiting(ask_id=ask_id),
+        )
+
     def open(self, *, session_id: str, scope: SessionScope, request: QuestionRequest, args: QuestionInput) -> QuestionWait:
         call_id = request.ask_id(scope=scope, session_id=session_id)
         with writer_lock(db_uri=self.db_uri):
@@ -256,7 +295,10 @@ class QuestionCalls:
                 raise QuestionError("no_answer")
             now = datetime.now(UTC)
             expires_at = request.deadline(now=now, scope=scope)
+            clock_started = False
             ask_id = call_id
+            waits_held = request.waits_held(scope=scope)
+            limit = hold_ends_at(opened_at=now) if waits_held else None
             with read_transaction(db_uri=self.db_uri) as db:
                 original = db.get(AskRow, call_id)
                 if original is not None:
@@ -285,9 +327,18 @@ class QuestionCalls:
                     ask_id = retry_ask_id(call_id=call_id)
                     if restarted is None or db.get(AskRow, ask_id) is not None:
                         raise QuestionError("question_already_closed")
-                    expires_at = original.expires_at
-                    if expires_at is None or expires_at <= now:
+                    if db.exec(select(AskRow.ask_id).where(AskRow.kept_from == call_id)).first() is not None:
+                        # The restart kept the question as a card, which stands in for it.
+                        raise QuestionError("question_already_closed")
+                    if limit is not None:
+                        limit = hold_ends_at(opened_at=original.opened_at)
+                    if original.expires_at is not None:
+                        expires_at, clock_started = original.expires_at, True
+                    elif limit is None:
                         raise QuestionError("no_answer")
+                    else:
+                        # An older ask held the original, so its ten minutes never started.
+                        expires_at = min(now + timedelta(seconds=ASK_USER_TIMEOUT_SECONDS), limit)
                 elif request.retry:
                     raise QuestionError("question_retry_unknown")
 
@@ -300,7 +351,15 @@ class QuestionCalls:
             safe = prepare_opening(ask=ask)
             if "inbox" not in safe.answerable_in or safe.files != ask.files:
                 raise QuestionError("invalid_argument")
-            hold = QuestionHold(ask_id=ask_id, request_id=request.request_id, expires_at=expires_at,
+            if waits_held and not clock_started:
+                if scope.harness == "codex_engine":
+                    self._project_engine_asks(session_id=session_id)
+                with read_transaction(db_uri=self.db_uri) as db:
+                    held = self._held(db=db, ask=safe, scope=scope)
+                if held:
+                    # Its ten minutes start once no older ask holds it (``ask_broker.start_clocks_in_transaction``).
+                    ask = ask.model_copy(update={"expires_at": None})
+            hold = QuestionHold(ask_id=ask_id, request_id=request.request_id, limit=limit,
                                 on_release=lambda: self._live.pop(ask_id, None), on_unconfirmed=lambda: self._unconfirmed(ask_id))
             admitted = self.broker.open(ask=ask, user_id=scope.user_id, project_id=scope.project_id, source="mcp",
                                         launch_seq=scope.launch_seq, hold=hold, tool_name="ask_user")
@@ -317,19 +376,36 @@ class QuestionCalls:
             expired = row is not None and row.state == "expired"
         return expired and kept_card_opened(db_uri=self.db_uri, original_ask_id=ask_id)
 
+    def _next_check(self, *, wait: QuestionWait) -> datetime | None:
+        """When the call checks its question's deadline next: at the stored deadline, or one full ten minutes from
+        now while an older ask holds the question, since a clock that starts in between ends later than that. Never
+        past the call's own limit. None once the question closed or its answer is on the way."""
+        with read_transaction(db_uri=self.db_uri) as db:
+            row = db.get(AskRow, wait.ask_id)
+            if row is None or row.state != "open" or row.sent_at is not None:
+                return None
+            check = row.expires_at or datetime.now(UTC) + timedelta(seconds=ASK_USER_TIMEOUT_SECONDS)
+        return check if wait.limit is None else min(check, wait.limit)
+
+    async def _answer(self, *, wait: QuestionWait) -> Delivered | None:
+        """Wait for the question's answer, and settle its deadline when the time comes. An older ask that closes, or
+        that stops holding the question, moves the deadline while the call waits, so each check reads it again."""
+        result = asyncio.wrap_future(wait.answer)
+        while (check := await asyncio.to_thread(self._next_check, wait=wait)) is not None:
+            remaining = max(0.0, (check - datetime.now(UTC)).total_seconds())
+            try:
+                return await asyncio.wait_for(asyncio.shield(result), timeout=remaining)
+            except TimeoutError:
+                # The writer lock chooses the winner even if the window reserved an answer exactly
+                # when the timer fired. Expiry also runs when nobody has a Factory view open.
+                await asyncio.to_thread(self.broker.settle_deadlines, ask_ids=[wait.ask_id], now=check)
+        return await result
+
     async def ask(self, *, session_id: str, scope: SessionScope, request: QuestionRequest, args: QuestionInput) -> dict:
         if scope.work_item_id is None and scope.flow_agent != "coordinator":
             raise QuestionError("not_your_work_item")
         hold = await asyncio.to_thread(self.open, session_id=session_id, scope=scope, request=request, args=args)
-        result = asyncio.wrap_future(hold.answer)
-        remaining = max(0.0, (hold.expires_at - datetime.now(UTC)).total_seconds())
-        try:
-            answer = await asyncio.wait_for(asyncio.shield(result), timeout=remaining)
-        except TimeoutError:
-            # The writer lock chooses the winner even if the window reserved an answer exactly
-            # when the timer fired. Expiry also runs when nobody has a Factory view open.
-            await asyncio.to_thread(self.broker.settle_deadlines, ask_ids=[hold.ask_id], now=hold.expires_at)
-            answer = await result
+        answer = await self._answer(wait=hold)
         if answer is None:
             # A quit or a restart that kept the question returns plain no_answer: only the deadline's card tells the
             # agent that its question waits in the Inbox.

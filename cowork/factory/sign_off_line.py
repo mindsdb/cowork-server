@@ -43,7 +43,7 @@ no sign-off line is due (``cowork.factory.plan_line``): it clears that plan's cl
 import logging
 import time
 from datetime import UTC, datetime
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 from sqlalchemy import and_, func, or_
 from sqlmodel import Session, col, select
@@ -128,16 +128,21 @@ def claim_typed_line(*, session: Session, owner: str, project_id: str, ask_id: s
     return True
 
 
-def _engine_agent_waits(*, db: Session, session_id: str) -> bool:
-    """Whether a Codex engine agent can't take the line: it ended, or a Stop is stopping or stopped it."""
+def engine_line_block(*, db: Session, session_id: str) -> Literal["ended", "stopped"] | None:
+    """Why a Codex engine agent can't take a line: it ended, or a Stop is stopping or stopped it. None when it can."""
     state = last_launch_state_in_transaction(session=db, session_id=session_id)
     if state is None or not state[1] or state[0].harness != "codex_engine":
-        return True
+        return "ended"
     stored = db.get(FactorySessionRow, session_id)
     if stored is None:
-        return False
+        return None
     projection = SessionProjection.model_validate(stored.projection)
-    return projection.stop_attempt is not None or projection.state == "stopped"
+    return "stopped" if projection.stop_attempt is not None or projection.state == "stopped" else None
+
+
+def _engine_agent_waits(*, db: Session, session_id: str) -> bool:
+    """Whether a Codex engine agent can't take the line (engine_line_block)."""
+    return engine_line_block(db=db, session_id=session_id) is not None
 
 
 def _engine_line(*, db: Session, ask_id: str) -> AskRow | None:
@@ -171,18 +176,18 @@ def _claim_engine_line(*, db_uri: str, ask_id: str, stranded: datetime | None) -
         return GoClaim(ask_id=row.ask_id, used_at=row.go_used_at)
 
 
-def _give_line(*, service: EngineTexts, session_id: str, credentials: EngineCredentials) -> None:
-    """Queue the line behind the agent's running turn, or start a turn on it when none runs, as a Stop's wrap-up text
+def give_engine_line(*, service: EngineTexts, session_id: str, text: str, credentials: EngineCredentials) -> None:
+    """Queue ``text`` behind the agent's running turn, or start a turn on it when none runs, as a Stop's wrap-up text
     goes (``cowork.factory.engine_wrap_up``). Code refuses a new turn while a turn holds the task even when its status
     still reads idle, and takes a queued one then, so the queue goes first."""
     try:
-        service.queue_turn(session_id, SIGN_OFF_LINE)
+        service.queue_turn(session_id, text)
     except NoActiveTurn:
-        service.submit_turn(session_id, SIGN_OFF_LINE, credentials)
+        service.submit_turn(session_id, text, credentials)
 
 
 def send_engine_line(*, db_uri: str, ask_id: str, service: EngineTexts, credentials: EngineCredentials) -> bool:
-    """Send a Codex engine agent its due line: a turn queued behind its running one, or a new turn (_give_line). True
+    """Send a Codex engine agent its due line: a turn queued behind its running one, or a new turn (give_engine_line). True
     when the line went to Code.
 
     An agent that can't take the line (_engine_agent_waits) gets none, and its due line is claimed, so it never goes.
@@ -221,7 +226,7 @@ def send_engine_line(*, db_uri: str, ask_id: str, service: EngineTexts, credenti
         if claim is None:
             return False
         try:
-            _give_line(service=service, session_id=session_id, credentials=credentials)
+            give_engine_line(service=service, session_id=session_id, text=SIGN_OFF_LINE, credentials=credentials)
         except KeyError:
             # The task was deleted through Code's API, which leaves the agent nothing to read, so the claim stays.
             return False
@@ -414,7 +419,7 @@ def _send_engine_continue(*, db_uri: str, owner: str, session_id: str) -> str:
             raise ContinueUnavailable
         claim = _claim_continue_line(db_uri=db_uri, owner=owner, session_id=session_id)
         try:
-            _give_line(service=service, session_id=session_id, credentials=credentials)
+            give_engine_line(service=service, session_id=session_id, text=SIGN_OFF_LINE, credentials=credentials)
         except (KeyError, EngineRecordsDeleted):
             raise EngineRecordsDeleted() from None
         except Exception as error:

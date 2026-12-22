@@ -539,7 +539,7 @@ class Replay:
                   work_item_id=self.work_items[session_id], summary=text,
                   questions=[AskQuestion(text=text, options=[AskOption(label=option) for option in options])],
                   answerable_in=["inbox", "tab"], opened_at=now, expires_at=expires_at, expiry_effect="no_answer")
-        hold = QuestionHold(ask_id=ask_id, request_id=7, expires_at=expires_at, on_release=lambda: None,
+        hold = QuestionHold(ask_id=ask_id, request_id=7, limit=None, on_release=lambda: None,
                             on_unconfirmed=lambda: None)
         admitted = get_ask_broker(db_uri=self.db_uri).open(
             ask=ask, user_id=USER, project_id=self.project, source="mcp", launch_seq=self.launches[session_id],
@@ -790,6 +790,10 @@ class Replay:
         for row in rows:
             if row.handoff is not None:
                 # A hand-off card waits for the person's Start; no engine record opens or closes it.
+                continue
+            original = self.cards.get(row.kept_from)
+            if row.kind == "kept_ask" and original is not None and original.outcome in ("expiry", "interrupted"):
+                # The copy of an MCP question that its time limit or a quit cut off.
                 continue
             key = row.question_id if row.question_id in self.cards else row.ask_id
             card = self.cards.get(key)

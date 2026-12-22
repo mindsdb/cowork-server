@@ -1196,7 +1196,7 @@ MUST_HOLD = (
     "plan_quit_restore", "question_crash_restore", "dialog_quit", "draft_pr_quit", "linear_crash_restore",
     "question_deadline", "draft_pr_deadline", "resume_after_nonzero_exit", "unconfirmed_answer_quit", "two_asks_quit",
     "quit_twice", "draft_pr_call_quit", "draft_pr_call_deadline", "codex_tab_question_quit", "two_agents_quit",
-    "unanswered_retry_quit", "crash_twice", "linear_deadline",
+    "unanswered_retry_quit", "crash_twice", "linear_deadline", "engine_deadline",
 )
 #: The cases whose Inbox must stay as the base left it.
 FREE = tuple(case for case in ALL_CASES if case not in MUST_HOLD)

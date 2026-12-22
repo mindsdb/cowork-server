@@ -15,7 +15,7 @@ from cowork.factory.contract import LINEAR_WRITE_TOOLS
 from cowork.factory.mail_wake import MailWaitAnswer, confirm_wake_receipt, wait_for_idle_mail
 from cowork.factory.mcp_bridge import (
     MAIL_RECEIPT_HEADER, MAX_MESSAGE_BYTES, QUESTION_DELIVERED, QUESTION_DISCONNECTED, QUESTION_RECEIPT_HEADER, QUESTION_RECEIPTS_SUPPORTED,
-    initialize_result,
+    TOOL_TIMEOUT_HEADER, initialize_result,
 )
 from cowork.factory.draft_prs import draft_pr_calls
 from cowork.factory.mcp_questions import QuestionRequest, question_calls
@@ -83,7 +83,11 @@ def parse_question_request(request: Request, request_id: object) -> QuestionRequ
         return None
     if started_at is not None and (not math.isfinite(started_at) or started_at <= 0):
         return None
-    return QuestionRequest(client=client, request_id=request_id, retry=retry is not None, started_at=started_at)
+    declared = request.headers.get(TOOL_TIMEOUT_HEADER, "")
+    # An unreadable declaration reads as none, so the question keeps its ten minutes.
+    tool_timeout = int(declared) if re.fullmatch(r"[0-9]{1,9}", declared) else None
+    return QuestionRequest(client=client, request_id=request_id, retry=retry is not None, started_at=started_at,
+                           tool_timeout=tool_timeout)
 
 
 @router.post(MAIL_WAIT_PATH, response_model_exclude_none=True)

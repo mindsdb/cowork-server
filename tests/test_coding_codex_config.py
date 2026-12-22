@@ -202,7 +202,7 @@ def test_factory_question_timeout_only_applies_to_the_cowork_mcp_entry():
         Path("/workspace"), "http://localhost",
     )
     servers = tomllib.loads("\n".join(launch.config_overrides))["mcp_servers"]
-    assert servers["cowork"]["tool_timeout_sec"] == 600
+    assert servers["cowork"]["tool_timeout_sec"] == 86_400
     direct = tomllib.loads("\n".join(_integration_launch().config_overrides))["mcp_servers"]
     assert "tool_timeout_sec" not in direct["mindshub_code"]
 

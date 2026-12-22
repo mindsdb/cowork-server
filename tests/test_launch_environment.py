@@ -349,6 +349,9 @@ _RAW_READS_ALLOWED: Mapping[_RawRead, str] = {
     _RawRead("cowork/ops/reseal.py", "_legacy_key_left", "COWORK_MASTER_KEY"): (
         "the cowork.ops re-seal command's own process, which never scrubs"
     ),
+    _RawRead("cowork/factory/mcp_bridge.py", "_relay", "COWORK_MCP_TOOL_TIMEOUT"): (
+        "The bridge is its own process, which the agent's harness starts with the cowork MCP entry's environment."
+    ),
     _RawRead("cowork/factory/mcp_bridge.py", "<module>", "COWORK_SESSION_FOLDER"): (
         "the cowork-mcp bridge's own process, which never scrubs: Claude Code starts it with the tab's environment"
     ),
