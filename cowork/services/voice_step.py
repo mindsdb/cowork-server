@@ -541,12 +541,15 @@ def pointed_pick(t: str, context: dict) -> Pick | None:
     if not label or not _POINTS.search(t):
         return None
     if _CREATES.search(t):
-        m = re.search(r"(?i)\b(?:create|make|add|start|crea|haz|añade|agrega)\s+(?P<w>(?:a|an|the|un|una)?\s*(?:new\s+|nuevo\s+|nueva\s+)?"
-                      r"[\w-]+)", t)
+        m = re.search(r"(?i)\b(?:create|make|add|start|crea|haz|añade|agrega) (?P<w>(?:(?:a|an|the|un|una) )?(?:(?:new|nuevo|nueva) )?"
+                      r"[\w-]+)", " ".join(t.split()))
         what = m.group("w").strip() if m else label
         return Pick("confirm", {"action": "create", "what": what, "label": label}, confidence=SURE)
-    if _ACTS.search(t) or re.fullmatch(r"(?i)\W*(?:(?:um+|uh+|and|so|yes|yeah)[,.]?\s+)*(?:this one|that one|this|that|here|"
-                                       r"right here|este|esta|ese|esa|aquí|aqui)\W*", t):
+    words = re.findall(r"[^\W_]+", t.casefold())
+    while words and re.fullmatch(r"um+|uh+|and|so|yes|yeah", words[0]):
+        words = words[1:]  # fillers before "this one"
+    if _ACTS.search(t) or " ".join(words) in ("this one", "that one", "this", "that", "here", "right here", "este", "esta",
+                                              "ese", "esa", "aquí", "aqui"):
         return Pick("click", {"label": label}, confidence=SURE)
     return None
 
