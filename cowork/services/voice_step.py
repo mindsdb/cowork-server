@@ -52,6 +52,7 @@ class Pick:
     by: str = "rule"
     ms: int = 0
     error: str = ""
+    model: str = ""  # the decisions model asked, when one was (its name only)
 
     def as_reply(self) -> dict:
         out: dict[str, Any] = {"macro": self.macro, "params": self.params, "spelled": self.spelled,
@@ -64,6 +65,8 @@ class Pick:
             out["alternatives"] = self.alternatives[:2]
         if self.error:
             out["error"] = self.error
+        if self.model:
+            out["model"] = self.model
         return out
 
 
@@ -2394,11 +2397,35 @@ def _param_schema(spec: str) -> dict:
     return dict(_TYPE.get(s, {"type": "string"}))
 
 
-def model_tools() -> list[dict]:
-    """The contract's macros (and the meta macros) as the decisions model's tools."""
+#: The meta macros the model is always offered: answers, corrections, repeats and the two ways out (ask, anton).
+_MODEL_META = ("ask", "anton", "yes", "no", "correct", "repeat", "undo", "recheck", "stop", "go_on", "scope")
+
+
+def _shortlist(say: str, guess: Pick | None, limit: int) -> list[str]:
+    """At most *limit* contract macros for the model, most likely first: the rules' guess and its alternatives, then
+    the macros whose name, meaning or values share the most words with what was said (the router asks about at most
+    ``tool_router.MAX_TOOLS`` tools; the contract has more)."""
     doc = contract()
+    said = {w for w in re.findall(r"[a-záéíóúñ]+", _fold(say)) if len(w) > 2}
+    first = [m for m in ([guess.macro] if guess else []) + [a.get("macro") for a in (guess.alternatives if guess else [])
+                                                              if isinstance(a, dict)] if m in doc["macros"]]
+    def overlap(name: str) -> int:
+        spec = doc["macros"][name]
+        words = set(re.findall(r"[a-z]+", " ".join([name.replace("_", " "), str(spec.get("means") or ""),
+                                                     json.dumps(spec.get("params") or {})]).casefold()))
+        return len(said & words)
+    rest = sorted((m for m in doc["macros"] if m not in first), key=lambda m: -overlap(m))  # stable: contract order on ties
+    return list(dict.fromkeys(first + rest))[:limit]
+
+
+def model_tools(say: str = "", guess: Pick | None = None) -> list[dict]:
+    """The contract's macros (and the meta macros) as the decisions model's tools: every meta macro the model needs
+    and a shortlist of the step macros, so the list stays within what the router can ask about."""
+    doc = contract()
+    meta = [k for k in _MODEL_META if k in doc.get("meta", {})]
+    names = _shortlist(say, guess, tool_router.MAX_TOOLS - len(meta)) if say or guess else list(doc["macros"])
     tools = []
-    for name, spec in [*doc["macros"].items(), *((k, v) for k, v in doc.get("meta", {}).items())]:
+    for name, spec in [*((k, doc["macros"][k]) for k in names), *((k, doc["meta"][k]) for k in meta)]:
         params = spec.get("params") or {}
         props = {k: _param_schema(v) for k, v in params.items()}
         required = [k for k, v in params.items() if not str(v).split(" (")[0].strip().endswith("?") and k not in (
@@ -2435,7 +2462,7 @@ async def pick(say: str, context: dict | None = None, *, access: tool_router.Acc
              "screen_names": [str(n)[:80] for n in (context.get("screen_names") or [])][:60],
              "rules_guess": ruled.as_reply() if ruled else None}
     try:
-        result = await tool_router.route(target=access.target, model=access.model, tools=model_tools(), state=state,
+        result = await tool_router.route(target=access.target, model=access.model, tools=model_tools(say, ruled), state=state,
                                          threshold=0.0, timeout_seconds=timeout, purpose="voice_step",
                                          instructions=INSTRUCTIONS, none="None of these fits one step.")
     except Exception as exc:  # noqa: BLE001 -- the rules' guess (or an ask) stands when the model can't answer
@@ -2448,7 +2475,7 @@ async def pick(say: str, context: dict | None = None, *, access: tool_router.Acc
         out = ruled or Pick("ask", {"question": "What should I do, step by step?"}, confidence=GUESS, by="model")
     else:
         out = Pick(name, args if isinstance(args, dict) else {}, confidence=float(result.p or LIKELY), by="model",
-                   spelled=spelled_word(say))
+                   spelled=spelled_word(say), model=str(access.model or ""))
         mem = _memory(context)
         if name in ("correct", "yes", "repeat"):
             last = mem.get("offer") if name == "yes" else mem.get("last_macro")
