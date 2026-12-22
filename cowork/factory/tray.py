@@ -193,10 +193,12 @@ _SIDECAR_HOLDS: frozenset[str] = frozenset(get_args(SidecarHold))
 #: main's queue; the report's other reasons return it.
 _HOLD_REASONS: frozenset[str] = frozenset(get_args(TrayHoldReason))
 
-#: Each Agents state's answer. ``working`` holds with ``needs_you`` while an
-#: ask is open, and ``done`` answers ``no_input_state`` while its terminal
-#: still runs. A stopped writer holds its notes until Resume opens a turn,
-#: even when its terminal still shows an idle prompt.
+#: Each Agents state's answer while the writer's screen reads no clear input
+#: box. ``working`` holds with ``needs_you`` while an ask is open, and
+#: ``done`` answers ``no_input_state`` while its terminal still runs. A
+#: stopped writer holds its notes until Resume opens a turn, even when its
+#: terminal still shows an idle prompt. A clear box overrules the holds of
+#: the states outside ``BOX_HELD_STATES`` (``writer_answer``).
 STATE_ANSWERS: dict[SessionState, WriterAnswer] = {
     "starting": "no_input_state",
     "waiting_on_trust": "needs_you",
@@ -213,6 +215,15 @@ STATE_ANSWERS: dict[SessionState, WriterAnswer] = {
     "failed": "stopped",
     "done": "tab_gone",
 }
+
+#: The states that hold a send even while the writer's screen reads a clear
+#: input box: a writer that waits for Resume or has ended, a stop under way,
+#: a usage limit, and the trust, approval and setup waits, which the agent
+#: list alone may open while the box still shows.
+BOX_HELD_STATES: frozenset[SessionState] = frozenset({
+    "stopped", "interrupted", "failed", "done", "stopping", "limit_reached",
+    "waiting_on_trust", "waiting_on_approval", "waiting_on_setup",
+})
 
 #: How long a send may stay in ``sending`` before the tray takes it for lost
 #: (``_return_lost_sends``).
@@ -307,24 +318,38 @@ class _Recipient(NamedTuple):
 
 def writer_answer(
     *, projection: SessionProjection, terminal_running: bool, screen: TrayScreenTurn | None = None,
+    box_clear: bool = False,
 ) -> WriterAnswer:
-    """What the writer's Agents row answers a send. A dialog, as a
-    ``needs_you``, ``waiting_on_trust``, ``waiting_on_approval`` or
-    ``waiting_on_setup`` row or an ask the writer waits on, answers
-    ``needs_you``, and a writer waiting for Resume answers ``stopped``,
-    whatever the row's watch level: the agent list alone opens the trust,
-    approval and setup states, and a sidecar restart
-    keeps the asks it found open.
+    """What the writer's Agents row answers a send, beside its own tab's
+    screen: the turn it reads, ``screen``, and whether its input box reads
+    clear, ``box_clear``.
 
-    A Codex tab's own screen, ``screen``, then decides the turn of a row that
-    reads idle or working. Codex writes its turn's state to its terminal,
-    which desktop main's mirror reads, while its hooks miss some turns: a
-    failed turn fires no Stop, so its row stays working while Codex waits
-    for input, and a tab that ``codex resume`` restored runs no hook before
-    the user's first prompt, so its row reads idle at watch level ``none``
-    with no cause. The screen decides at full watch, and below it while the
-    row's cause is that restore or a sidecar restart. Any other cause means
-    the tab's hooks don't reach the sidecar, so no UserPromptSubmit could
+    The screen decides first. A clear box shows, holds nothing and has
+    nothing over it, so the send types into it whatever the writer's ask
+    state or watch level says: a ``needs_you`` row, an open ask, a
+    ``starting`` or ``waiting_outside`` row, and a row whose hooks don't all
+    reach the sidecar, for any cause. The answer is the screen's turn when
+    it reads one. Otherwise it is ``working`` for a ``working`` row and for
+    a ``needs_you`` row whose turn still runs under the ask (not
+    ``idle_under_ask``), and ``idle`` for the rest. A row in
+    ``BOX_HELD_STATES`` answers as it does without a clear box.
+
+    Without a clear box, a dialog, as a ``needs_you``,
+    ``waiting_on_trust``, ``waiting_on_approval`` or ``waiting_on_setup``
+    row or an ask the writer waits on, answers ``needs_you``, and a writer
+    waiting for Resume answers ``stopped``, whatever the row's watch level:
+    the agent list alone opens the trust, approval and setup states, and a
+    sidecar restart keeps the asks it found open.
+
+    A Codex tab's screen turn then decides the turn of a row that reads idle
+    or working. Codex writes its turn's state to its terminal, which desktop
+    main's mirror reads, while its hooks miss some turns: a failed turn
+    fires no Stop, so its row stays working while Codex waits for input, and
+    a tab that ``codex resume`` restored runs no hook before the user's
+    first prompt, so its row reads idle at watch level ``none`` with no
+    cause. The screen decides at full watch, and below it while the row's
+    cause is that restore or a sidecar restart. Any other cause means the
+    tab's hooks don't reach the sidecar, so no UserPromptSubmit could
     confirm the send, and the row holds it.
 
     Otherwise a row whose hooks don't all reach the sidecar can't be trusted
@@ -334,6 +359,11 @@ def writer_answer(
     watch, such as hooks that never reach the sidecar (``session_state``),
     so its cause names the restart only when the restart alone made the
     state unknown."""
+    if box_clear and projection.state not in BOX_HELD_STATES:
+        if screen is not None:
+            return screen
+        turn_open = projection.state == "needs_you" and not projection.idle_under_ask
+        return "working" if projection.state == "working" or turn_open else "idle"
     answer = STATE_ANSWERS[projection.state]
     if answer == "needs_you" or projection.blocking_asks:
         return "needs_you"
@@ -365,15 +395,17 @@ class QueueOutcome(BaseModel):
 
 
 def queue_outcome(*, answer: WriterAnswer, send_now: bool) -> QueueOutcome:
-    """What the writer's ``answer`` does to a send, the user's Send now when
-    ``send_now``: a tray send's (``send_notes``, ``release_send``) and a
-    text send's from Chat or the coordinator's panel
+    """What the writer's ``answer`` (``writer_answer``) does to a send, the
+    user's Send now when ``send_now``: a tray send's (``send_notes``,
+    ``release_send``) and a text send's from Chat or the coordinator's panel
     (``send_records.write_send_record``) alike. ``idle`` and ``working``
-    type it at that writer state, and so does ``no_input_state`` with Send
-    now, as a working writer's. Cowork never types into a dialog
-    (``needs_you``) or into a writer that waits for Resume (``stopped``), so
-    those hold it, Send now or not, as ``no_input_state`` does without it.
-    ``tab_gone`` returns it."""
+    type it at that writer state, as a writer whose own tab reads a clear
+    input box answers, and so does ``no_input_state`` with Send now, as a
+    working writer's. ``needs_you`` comes only while the screen reads no
+    clear box, or from a trust, approval or setup wait, so Cowork never
+    types into a dialog; neither does it type into a writer that waits for
+    Resume (``stopped``). Those hold it, Send now or not, as
+    ``no_input_state`` does without it. ``tab_gone`` returns it."""
     if answer == "idle":
         return QueueOutcome(delivered="to_type", writer_state="idle")
     if answer == "working" or (send_now and answer == "no_input_state"):
@@ -727,13 +759,16 @@ def _tray_notes(*, session: Session, page: LibraryPageRow, note_ids: Sequence[st
 
 
 def _writer_answer(
-    *, session: Session, launch: FactoryEventRow, active: bool, screen: TrayScreenTurn | None,
+    *, session: Session, launch: FactoryEventRow, active: bool, screen: TrayScreenTurn | None, box_clear: bool,
 ) -> WriterAnswer:
     """The answer of the writer's state, read from its Agents row and its
     hosted tab, which must belong to the writer's newest launch, ``launch``,
-    in that launch's account and Cowork project, and from its screen,
-    ``screen``, as ``writer_answer`` reads it. A tab the user closed still
-    has its running terminal, so it takes the send.
+    in that launch's account and Cowork project, and from its screen's turn
+    and box, ``screen`` and ``box_clear``, as ``writer_answer`` reads them.
+    A tab the user closed still has its running terminal, so it takes the
+    send. An open launch with no such tab or row answers
+    ``no_input_state``, but for a clear box, which takes the send at the
+    screen's turn, or ``idle`` when the screen reads none.
 
     A launch that is no longer open (``active`` False) answers ``tab_gone``,
     unless it waits for Resume: its tab closed on an exit that wasn't a quit
@@ -759,9 +794,12 @@ def _writer_answer(
         )
         return "stopped" if waits_for_resume else "tab_gone"
     if tab is None or projection is None:
+        if box_clear:
+            return screen if screen is not None else "idle"
         return "no_input_state"
     return writer_answer(
         projection=projection, terminal_running=tab.pid is not None and tab.closed_at is None, screen=screen,
+        box_clear=box_clear,
     )
 
 
@@ -769,16 +807,20 @@ def launch_writer_answer(
     *, session: Session, launch: FactoryEventRow, active: bool, screen: TrayScreenRead | None,
 ) -> WriterAnswer:
     """The answer of the state of the writer whose newest launch is
-    ``launch``, open when ``active`` (``_writer_answer``). ``screen`` counts
-    only when it read that writer's own tab. When it reads idle, the answer
-    first ends a drained turn no hook confirmed (``tray_phantoms``). A Codex
-    tab has none: each of its prompts opens a turn under an id of its own or
-    joins the running turn under that turn's index (``codex_hook_adapter``),
-    which ``LaunchTurns`` places as no new turn."""
-    turn = screen.turn if screen is not None and screen.session_id == launch.session_id else None
+    ``launch``, open when ``active`` (``_writer_answer``). ``screen``, its
+    turn and its box, counts only when it read that writer's own tab. When
+    its turn reads idle, the answer first ends a drained turn no hook
+    confirmed (``tray_phantoms``). A Codex tab has none: each of its prompts
+    opens a turn under an id of its own or joins the running turn under that
+    turn's index (``codex_hook_adapter``), which ``LaunchTurns`` places as no
+    new turn."""
+    own = screen if screen is not None and screen.session_id == launch.session_id else None
+    turn = own.turn if own is not None else None
     if turn == "idle":
         end_phantom_turn(session=session, launch=launch)
-    return _writer_answer(session=session, launch=launch, active=active, screen=turn)
+    return _writer_answer(
+        session=session, launch=launch, active=active, screen=turn, box_clear=own is not None and own.box == "clear",
+    )
 
 
 def _recipient(
