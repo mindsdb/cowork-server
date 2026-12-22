@@ -42,6 +42,7 @@ from cowork.handlers.turn_errors import (
 from cowork.coding.reasoning import advertised_levels
 from cowork.schemas.turn_skills import TurnSkillEntry, TurnSkills, turn_skills_wire
 from cowork.services.user_progress import user_progress
+from cowork.preview_policy import preview_policy
 from cowork.services.providers import cached_org_model_catalog, minds_chat_base_url, router_model_ids
 from cowork.db.scoped import TenantScope, scope_for_identity
 from cowork.db.units import run_db
@@ -1963,6 +1964,9 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
               # Absent without one. scratchpad-controller relays it to the
               # pod; a controller or pod that predates it drops it.
               **({"brand": brand} if brand else {}),
+              # The hosts the turn's pages may load from, read by anton's
+              # TurnRequestV1. A controller or pod that predates it drops it.
+              "preview_policy": preview_policy(),
               **({"memory": memory_block} if memory_block else {}),
               **({"memory_off": True} if memory_off else {}),
               # Only the skills the caller sees, and the pod's whole
