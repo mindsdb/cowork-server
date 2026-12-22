@@ -2131,6 +2131,15 @@ class LaunchFailedRequest(BaseModel):
     reason: LaunchFailedReason
     ask_id: str | None = Field(default=None, min_length=1, max_length=ASK_ID_MAX_CHARS)
     expected_opened_seq: int | None = Field(default=None, strict=True, gt=0)
+    #: The Project's extra folder the go check named in its ``extra_folder_unavailable`` refusal, which the reopened
+    #: ask keeps as its ``launch_failure_folder``. Only that reason carries one.
+    folder: str | None = Field(default=None, min_length=1, max_length=EXTRA_FOLDER_MAX_CHARS)
+
+    @model_validator(mode="after")
+    def _folder_only_for_its_refusal(self) -> Self:
+        if self.folder is not None and self.reason != "extra_folder_unavailable":
+            raise ValueError("only an extra_folder_unavailable failure names a folder")
+        return self
 
 
 AskIdText = Annotated[str, StringConstraints(min_length=1, max_length=ASK_ID_MAX_CHARS)]

@@ -22,7 +22,7 @@ from cowork.coding.git_transport import is_valid_branch_name
 from cowork.coding.project_models import RepositoryResource
 from cowork.coding.workspace import WorkspaceError, WorkspaceManager
 from cowork.factory import worktrees as wt
-from cowork.factory.ask_records import Proposal
+from cowork.factory.ask_records import Handoff, Proposal
 from cowork.factory.branch_names import is_factory_branch_key
 from cowork.factory.branch_ownership import branch_generation, record_lifetime
 from cowork.factory.git_worktree_list import checked_out_branches
@@ -402,11 +402,19 @@ def _continues(ask: AskRow) -> str | None:
 
 def _opening(*, session: Session, item: WorkItem, flow_agent: FlowAgent, ask_id: str, opened_seq: int,
              preparing: bool, part_label: str | None, session_id: str | None = None) -> AskRow:
-    """Validate the opening and return its ask."""
+    """Validate the opening and return its ask. A preview also takes an open sign-off whose Sign off opens
+    ``flow_agent``'s ask (``SignOffThen.next_agent``), whose picks menu shows that agent's ports before the click.
+    Only a next-agent ask's go prepares a worktree."""
     ask = session.get(AskRow, ask_id)
     if (ask is None or ask.user_id != item.owner_user_id or ask.project_id != item.project_id or ask.work_item_id != item.id
-            or ask.opened_seq != opened_seq or ask.kind != "next_agent" or not ask.proposal
-            or item.state not in {"draft", "in_progress"}):
+            or ask.opened_seq != opened_seq or item.state not in {"draft", "in_progress"}):
+        raise WorktreeHeld("opening_changed")
+    if ask.kind == "sign_off" and not preparing:
+        then = Handoff.model_validate(ask.handoff).then if ask.handoff is not None else None
+        if ask.state != "open" or part_label is not None or then is None or then.next_agent != flow_agent:
+            raise WorktreeHeld("opening_changed")
+        return ask
+    if ask.kind != "next_agent" or not ask.proposal:
         raise WorktreeHeld("opening_changed")
     proposal = Proposal.model_validate(ask.proposal)
     continues = _continues(ask)

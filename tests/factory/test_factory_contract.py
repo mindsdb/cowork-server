@@ -1134,7 +1134,7 @@ def test_the_launch_bodies():
     assert contract.PluginSkillFile.model_validate({"path": "a.sh", "text": "", "executable": True}).executable is True
     with pytest.raises(ValidationError):
         contract.PluginSkillFile.model_validate({"path": "a.sh", "text": "", "executable": "true"})
-    assert list(contract.LaunchFailedRequest.model_fields) == ["reason", "ask_id", "expected_opened_seq"]
+    assert list(contract.LaunchFailedRequest.model_fields) == ["reason", "ask_id", "expected_opened_seq", "folder"]
     assert list(contract.HostedTabSpawned.model_fields) == [
         "harness_session_id", "pid", "cwd", "worktree", "extra_dirs", "resume_effort", "permission_pick",
         "bypass_available", "claude_config_dir", "cowork_tools", "codex_home", "trust_step", "trust_folders",

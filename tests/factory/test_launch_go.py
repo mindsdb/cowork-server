@@ -786,6 +786,35 @@ async def test_a_failed_launch_reopens_the_go_and_a_retry_answers_yes(store, rea
     assert [(prompt.text, prompt.session_id) for prompt in item.prompts] == [(START_LINE, first), (START_LINE + " again", second)]
 
 
+async def test_an_extra_folder_failure_keeps_its_folder_on_the_reopened_ask_until_the_next_go(store):
+    """Desktop main's own check of the Project's extra folders, just before the spawn, names the folder it found
+    missing. The reopened ask keeps it beside the reason, so its card can name the folder, and the next go clears both.
+    Only that reason carries a folder."""
+    folder = "/Users/someone/work/fixtures"
+    recorded_go(store)
+    first, second = _session(), _session()
+    async with _client() as client:
+        assert (await check(client, session_id=first)).status_code == 200
+        mismatched = await client.post(LAUNCH_FAILED_PATH.format(session_id=first), headers=DESKTOP,
+                                       json={"reason": "spawn_failed", "folder": folder})
+        assert mismatched.status_code == 422
+        failed = await client.post(LAUNCH_FAILED_PATH.format(session_id=first), headers=DESKTOP,
+                                   json={"reason": "extra_folder_unavailable", "folder": folder})
+        assert failed.status_code == 204
+        (card,) = read_factory_state(db_uri=store.db_uri).open_asks
+        assert (card.launch_failure_reason, card.launch_failure_folder) == ("extra_folder_unavailable", folder)
+        reopened, = [event for event in events_after(db_uri=store.db_uri, after=0)
+                     if event.kind == "ask.opened" and event.data.get("launch_failure_reason")]
+        assert reopened.data["launch_failure_folder"] == folder
+        record_go(db_uri=store.db_uri, ask_id=ASK, pick=PICK, start_line=START_LINE, go_by="click")
+        assert (stored_ask(store).launch_failure_reason, stored_ask(store).launch_failure_folder) == (None, None)
+        assert (await check(client, session_id=second)).status_code == 200
+        failed = await client.post(LAUNCH_FAILED_PATH.format(session_id=second), headers=DESKTOP,
+                                   json={"reason": "spawn_failed"})
+        assert failed.status_code == 204
+    assert (stored_ask(store).launch_failure_reason, stored_ask(store).launch_failure_folder) == ("spawn_failed", None)
+
+
 @pytest.mark.parametrize("reason", ["go_check_unanswered", "spawn_failed"])
 async def test_a_failed_launch_keeps_the_go_answered_once_its_item_closed(store, reason):
     """The work item closed while its agent was starting, so no go on it can start again: the failure ends the launch

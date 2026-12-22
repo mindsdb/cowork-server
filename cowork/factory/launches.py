@@ -72,6 +72,7 @@ from cowork.factory.contract import (
     ERROR_SKILL_HEADER,
     ERROR_SKILL_LAYER_HEADER,
     ERROR_SKILL_SOURCE_HEADER,
+    EXTRA_FOLDER_UNAVAILABLE,
     GO_CHECK_BUDGET_SECONDS,
     HOSTED_HARNESSES,
     PLUGIN_SKILLS_MAX,
@@ -828,6 +829,27 @@ def reopen_changed_permission(*, db_uri: str, ask_id: str, opened_seq: int) -> N
     _publish_auto_log(db_uri=db_uri, page_id=auto_log_page_id)
 
 
+def reopen_refused_send_back_go(*, db_uri: str, owner: str | None, ask_id: str, opened_seq: int | None,
+                                folder: str) -> None:
+    """Give a Send back's new attempt that the go check refused for the Project's extra ``folder`` its card again,
+    with the reason and the folder (``Ask.launch_failure_folder``), so the person sees the note they sent back and
+    why the agent didn't start. A Send back records its own go (``Handoff.sent_back`` ``starts``), so no card
+    showed a Start the refusal could answer. The reopened card waits on the person's Start (``sent_back`` ``waits``),
+    and the go check refuses that Start again with no write while the folder is still missing. A go of another
+    opening than ``opened_seq`` names, a go that was used, and a go whose work item is gone or closed stay as they
+    are. Each fact is read again here, in the write."""
+    with write_transaction(db_uri=db_uri) as db:
+        row = db.get(AskRow, ask_id)
+        if (row is None or row.user_id != owner or (opened_seq is not None and row.opened_seq != opened_seq)
+                or row.state != "answered" or row.decision != GO_DECISION or row.go_used_at is not None
+                or row.launch_session_id is not None or row.handoff is None or row.handoff.get("sent_back") != "starts"
+                or go_item_closed(session=db, row=row)):
+            return
+        auto_log_page_id = reopen_launch_ask(session=db, row=row, reason=EXTRA_FOLDER_UNAVAILABLE, folder=folder)
+    notifier_for(db_uri=db_uri).publish()
+    _publish_auto_log(db_uri=db_uri, page_id=auto_log_page_id)
+
+
 def drop_closed_auto_go(*, db_uri: str, ask_id: str, opened_seq: int) -> None:
     """Close the ask of an unused go Auto recorded whose work item closed before the go launched, so no answered
     ask keeps a go that can't launch, and add to the work item's Auto decision log that the agent did not start,
@@ -1304,7 +1326,7 @@ def use_go(*, db_uri: str, request: GoCheckRequest, after_response: AfterRespons
 def fail_launch(
     *, db_uri: str, session_id: str, reason: LaunchFailedReason, ask_id: str | None = None,
     expected_opened_seq: int | None = None, harnesses: Collection[StartHarness] = HOSTED_HARNESSES,
-    abandoned_replacement: bool = False,
+    abandoned_replacement: bool = False, folder: str | None = None,
 ) -> None:
     """Cancel an attempt once, including a check still queued when desktop timed out. The go's ask reopens
     for a fresh click, except the coordinator's, which is withdrawn: its start card opens a fresh one. A go whose
@@ -1313,7 +1335,8 @@ def fail_launch(
     refuses (``relaunch._relaunch_in_transaction``).
 
     ``harnesses`` names the harnesses the caller launches: the launch-failed route's hosted tabs by default,
-    and the Codex engine for ``engine_launch``. A launch of any other harness is not the caller's to end."""
+    and the Codex engine for ``engine_launch``. A launch of any other harness is not the caller's to end.
+    ``folder`` is the extra folder an ``extra_folder_unavailable`` failure names, which the reopened ask keeps."""
     snapshot_owned = False
     with write_transaction(db_uri=db_uri) as db:
         prior = db.get(FactoryLaunchCancellation, session_id)
@@ -1404,7 +1427,7 @@ def fail_launch(
             if proposal is not None and proposal.flow_agent == "coordinator" and go.note_continuation is None:
                 withdraw_in_transaction(session=db, row=go, reason=reason)
             else:
-                auto_log_page_id = reopen_launch_ask(session=db, row=go, reason=reason)
+                auto_log_page_id = reopen_launch_ask(session=db, row=go, reason=reason, folder=folder)
         elif go.launch_session_id == session_id:
             # The go's own launch failed and its ask stays closed, as once its work item moved on. A go Auto
             # recorded still gets the line that says its agent did not start.

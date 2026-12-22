@@ -205,7 +205,8 @@ def _commit(db: Session, *, check: Check, action: Action, group: str | None, whe
                     if (ask and ask.opened_seq == first.opened_seq and ask.state == "withdrawn"
                             and ask.user_id == row.owner_user_id and ask.project_id == row.project_id and ask.work_item_id == row.id
                             and ask.start_request_digest and ask.proposal):
-                        reopen_launch_ask(session=session, row=ask, reason=ask.launch_failure_reason)
+                        reopen_launch_ask(session=session, row=ask, reason=ask.launch_failure_reason,
+                                          folder=ask.launch_failure_folder)
                 row.closed_reason = row.undo_token = row.dropped_from = None
             else:
                 if action == "drop":
