@@ -463,6 +463,69 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
         "open an artifact file with this computer's default app for it, which runs the file outside any "
         "sandbox when it is an app or a script"
     ),
+    # The person's own work, and stopping it: a page in a preview frame that
+    # got the bearer token must not touch either.
+    ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/comment-images", ("POST",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/quick-edits", ("POST",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/quick-edits/{edit_id}/undo", ("POST",)): (
+        CHANGE_THE_PERSONS_WORK
+    ),
+    ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/export", ("POST",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/stats", ("DELETE",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/agent-repairs", ("POST",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/artifacts/{slug}", ("DELETE",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/artifacts/", ("DELETE",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/artifacts/reveal", ("POST",)): (
+        "open the operating system's file manager at a path in the person's projects, over the app"
+    ),
+    ("/api/v1/publish/", ("DELETE",)): STOP_THE_PERSONS_WORK,
+    ("/api/v1/publish/stats", ("DELETE",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/channels/agent", ("PUT",)): (
+        "switch the agent messaging channels run on, which detaches every channel's chats from their "
+        "conversations"
+    ),
+    ("/api/v1/channels/bindings/{binding_id}", ("DELETE",)): STOP_THE_PERSONS_WORK,
+    ("/api/v1/conversations/", ("POST",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/tasks/", ("POST",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/conversations/{conversation_id}", ("PATCH",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/tasks/{conversation_id}", ("PATCH",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/conversations/{conversation_id}/move", ("POST",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/tasks/{conversation_id}/move", ("POST",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/conversations/{conversation_id}", ("DELETE",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/tasks/{conversation_id}", ("DELETE",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/conversations/{conversation_id}/turns/{message_id}", ("DELETE",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/tasks/{conversation_id}/turns/{message_id}", ("DELETE",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/conversations/{conversation_id}/folders/{folder_id}", ("DELETE",)): STOP_THE_PERSONS_WORK,
+    ("/api/v1/tasks/{conversation_id}/folders/{folder_id}", ("DELETE",)): STOP_THE_PERSONS_WORK,
+    ("/api/v1/responses/cancel", ("POST",)): STOP_THE_PERSONS_WORK,
+    ("/api/v1/responses/addon/withdraw", ("POST",)): STOP_THE_PERSONS_WORK,
+    ("/api/v1/comparisons/", ("POST",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/comparisons/{comparison_id}", ("DELETE",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/comparisons/{comparison_id}/verdicts/{turn_index}", ("PUT",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/comparisons/{comparison_id}/sides/{label}/continue", ("POST",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/files/", ("POST",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/files/{file_id}", ("DELETE",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/attachments/{project_name}/{session_id}/upload", ("POST",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/attachments/{attachment_id}", ("DELETE",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/attachments/{project_name}/{session_id}/{attachment_id}", ("DELETE",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/attachments/{project_name}/{session_id}/{attachment_id}/move-to-project", ("POST",)): (
+        CHANGE_THE_PERSONS_WORK
+    ),
+    ("/api/v1/pins/", ("POST",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/pins/{item_id}/visit", ("POST",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/pins/{item_id}", ("DELETE",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/docs/", ("POST",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/docs/{project_ref}/{artifact_id}/images", ("POST",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/projects/{project_id}", ("PATCH",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/projects/{project_id}", ("DELETE",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/projects/{project_name}/files/upload", ("POST",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/projects/{project_name}/files/import/sharepoint", ("POST",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/projects/{project_name}/skill_drafts/{slug}", ("DELETE",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/schedules/{schedule_id}", ("DELETE",)): STOP_THE_PERSONS_WORK,
+    ("/api/v1/schedules/{schedule_id}/pause", ("POST",)): STOP_THE_PERSONS_WORK,
+    ("/api/v1/connectors/connections/{engine}/{name}/picked-files/{file_id}", ("DELETE",)): (
+        STOP_THE_PERSONS_WORK
+    ),
 }
 
 #: (path, methods) -> the caller of a Code mode write route that doesn't ask
@@ -555,27 +618,10 @@ CALLER_WITHOUT_THE_PROOF = (
 WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     # Artifacts.
     ("/api/v1/artifacts/checks/{check_id}", ("POST",)): CHANGES_NOTHING,
-    ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/comment-images", ("POST",)): (
-        CHANGES_THE_PERSONS_OWN_WORK
-    ),
-    ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/quick-edits", ("POST",)): (
-        CHANGES_THE_PERSONS_OWN_WORK
-    ),
-    ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/quick-edits/{edit_id}/undo", ("POST",)): (
-        CHANGES_THE_PERSONS_OWN_WORK
-    ),
-    ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/export", ("POST",)): CHANGES_THE_PERSONS_OWN_WORK,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/stats/tracking", ("PUT",)): CHANGES_A_PREFERENCE,
-    ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/stats", ("DELETE",)): CHANGES_THE_PERSONS_OWN_WORK,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/comments-access", ("POST",)): ORG_TENANCY_ONLY,
     ("/api/v1/artifacts/shared-preview", ("POST",)): ORG_TENANCY_ONLY,
-    ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/agent-repairs", ("POST",)): (
-        CHANGES_THE_PERSONS_OWN_WORK
-    ),
     ("/api/v1/artifacts/drafts/{project_ref}/{artifact_id}/link", ("POST",)): SIGNED_IN_ONLY,
-    ("/api/v1/artifacts/{slug}", ("DELETE",)): CHANGES_THE_PERSONS_OWN_WORK,
-    ("/api/v1/artifacts/reveal", ("POST",)): CHANGES_NOTHING,
-    ("/api/v1/artifacts/", ("DELETE",)): CHANGES_THE_PERSONS_OWN_WORK,
     ("/api/v1/artifacts/live-app-share", ("POST",)): SIGNED_IN_ONLY,
     ("/api/v1/artifacts/live-app-share/{share_id}", ("DELETE",)): SIGNED_IN_ONLY,
     ("/api/v1/artifacts/live-app-duplicate", ("POST",)): SIGNED_IN_ONLY,
@@ -583,9 +629,7 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
         "/api/v1/artifact-comments/{user_dir}/{report_id}/{subpath:path}",
         ("DELETE", "GET", "OPTIONS", "PATCH", "POST"),
     ): CHANGES_THE_PERSONS_OWN_WORK,
-    ("/api/v1/publish/", ("DELETE",)): STOPS_OR_NARROWS,
     ("/api/v1/publish/stats/tracking", ("PUT",)): CHANGES_A_PREFERENCE,
-    ("/api/v1/publish/stats", ("DELETE",)): CHANGES_THE_PERSONS_OWN_WORK,
     ("/api/v1/content-reports/", ("POST",)): ORG_TENANCY_ONLY,
     ("/api/v1/content-reports/artifact", ("POST",)): ORG_TENANCY_ONLY,
     # A member's custom MCP servers on the web: org tenancy only, where auth holds the sign-in.
@@ -607,57 +651,16 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/browse/close", ("POST",)): ORG_TENANCY_ONLY,
     ("/api/v1/browse/decisions", ("POST",)): CALLER_WITHOUT_THE_PROOF,
     # Messaging channels.
-    ("/api/v1/channels/agent", ("PUT",)): CHANGES_A_PREFERENCE,
     ("/api/v1/channels/{channel_type}/reload", ("POST",)): CHANGES_NOTHING,
     ("/api/v1/channels/{channel_type}/test-connection", ("POST",)): CHANGES_NOTHING,
-    ("/api/v1/channels/bindings/{binding_id}", ("DELETE",)): STOPS_OR_NARROWS,
     ("/api/v1/channels/discord/interactions", ("POST",)): CALLER_WITHOUT_THE_PROOF,
     ("/api/v1/channels/slack/events", ("POST",)): CALLER_WITHOUT_THE_PROOF,
     ("/api/v1/channels/telegram/webhook", ("POST",)): CALLER_WITHOUT_THE_PROOF,
     ("/api/v1/channels/whatsapp/webhook", ("GET", "POST")): CALLER_WITHOUT_THE_PROOF,
-    # Chats, their turns, files and attachments.
-    ("/api/v1/conversations/", ("POST",)): CHANGES_THE_PERSONS_OWN_WORK,
-    ("/api/v1/tasks/", ("POST",)): CHANGES_THE_PERSONS_OWN_WORK,
-    ("/api/v1/conversations/{conversation_id}", ("PATCH",)): CHANGES_THE_PERSONS_OWN_WORK,
-    ("/api/v1/tasks/{conversation_id}", ("PATCH",)): CHANGES_THE_PERSONS_OWN_WORK,
-    ("/api/v1/conversations/{conversation_id}/move", ("POST",)): CHANGES_THE_PERSONS_OWN_WORK,
-    ("/api/v1/tasks/{conversation_id}/move", ("POST",)): CHANGES_THE_PERSONS_OWN_WORK,
-    ("/api/v1/conversations/{conversation_id}", ("DELETE",)): CHANGES_THE_PERSONS_OWN_WORK,
-    ("/api/v1/tasks/{conversation_id}", ("DELETE",)): CHANGES_THE_PERSONS_OWN_WORK,
-    ("/api/v1/conversations/{conversation_id}/turns/{message_id}", ("DELETE",)): CHANGES_THE_PERSONS_OWN_WORK,
-    ("/api/v1/tasks/{conversation_id}/turns/{message_id}", ("DELETE",)): CHANGES_THE_PERSONS_OWN_WORK,
-    ("/api/v1/conversations/{conversation_id}/folders/{folder_id}", ("DELETE",)): STOPS_OR_NARROWS,
-    ("/api/v1/tasks/{conversation_id}/folders/{folder_id}", ("DELETE",)): STOPS_OR_NARROWS,
-    ("/api/v1/responses/cancel", ("POST",)): STOPS_OR_NARROWS,
-    ("/api/v1/responses/addon/withdraw", ("POST",)): STOPS_OR_NARROWS,
-    ("/api/v1/comparisons/", ("POST",)): CHANGES_THE_PERSONS_OWN_WORK,
-    ("/api/v1/comparisons/{comparison_id}", ("DELETE",)): CHANGES_THE_PERSONS_OWN_WORK,
-    ("/api/v1/comparisons/{comparison_id}/verdicts/{turn_index}", ("PUT",)): CHANGES_THE_PERSONS_OWN_WORK,
-    ("/api/v1/comparisons/{comparison_id}/sides/{label}/continue", ("POST",)): CHANGES_THE_PERSONS_OWN_WORK,
-    ("/api/v1/files/", ("POST",)): CHANGES_THE_PERSONS_OWN_WORK,
-    ("/api/v1/files/{file_id}", ("DELETE",)): CHANGES_THE_PERSONS_OWN_WORK,
-    ("/api/v1/attachments/{project_name}/{session_id}/upload", ("POST",)): CHANGES_THE_PERSONS_OWN_WORK,
-    ("/api/v1/attachments/{attachment_id}", ("DELETE",)): CHANGES_THE_PERSONS_OWN_WORK,
-    ("/api/v1/attachments/{project_name}/{session_id}/{attachment_id}", ("DELETE",)): CHANGES_THE_PERSONS_OWN_WORK,
-    ("/api/v1/attachments/{project_name}/{session_id}/{attachment_id}/move-to-project", ("POST",)): (
-        CHANGES_THE_PERSONS_OWN_WORK
-    ),
-    ("/api/v1/pins/", ("POST",)): CHANGES_THE_PERSONS_OWN_WORK,
-    ("/api/v1/pins/{item_id}/visit", ("POST",)): CHANGES_THE_PERSONS_OWN_WORK,
-    ("/api/v1/pins/{item_id}", ("DELETE",)): CHANGES_THE_PERSONS_OWN_WORK,
-    # Docs. A new doc gets a fresh folder and isn't shared, so on the desktop
-    # its republish sends nothing. An image is named by its hash and never
-    # replaces a file; it shows in the doc only once an edit, which asks for
-    # the proof, puts it there.
-    ("/api/v1/docs/", ("POST",)): CHANGES_THE_PERSONS_OWN_WORK,
-    ("/api/v1/docs/{project_ref}/{artifact_id}/images", ("POST",)): CHANGES_THE_PERSONS_OWN_WORK,
     # Writes the sent blocks as Markdown and HTML for the person's clipboard;
     # nothing is stored. A POST only because the blocks ride in the body.
     ("/api/v1/docs/{project_ref}/{artifact_id}/clipboard", ("POST",)): CHANGES_NOTHING,
-    # Projects and their files. Upload writes only top-level names that don't
-    # start with a dot, so it can't reach .anton/.
-    ("/api/v1/projects/{project_id}", ("PATCH",)): CHANGES_THE_PERSONS_OWN_WORK,
-    ("/api/v1/projects/{project_id}", ("DELETE",)): CHANGES_THE_PERSONS_OWN_WORK,
+    # Projects and their files.
     # Project sharing (ENG-4943): MindsHub mode only, for a signed-in person.
     ("/api/v1/projects/{project_id}/sharing", ("PUT",)): SIGNED_IN_ONLY,
     ("/api/v1/projects/{project_id}/sharing/notice/dismiss", ("POST",)): SIGNED_IN_ONLY,
@@ -665,19 +668,12 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     # only, and only a private project of their own.
     ("/api/v1/projects/{project_id}/default", ("PUT",)): SIGNED_IN_ONLY,
     ("/api/v1/projects/{project_id}/artifacts/{slug}/remove", ("POST",)): SIGNED_IN_ONLY,
-    ("/api/v1/projects/{project_name}/files/upload", ("POST",)): CHANGES_THE_PERSONS_OWN_WORK,
-    ("/api/v1/projects/{project_name}/files/import/sharepoint", ("POST",)): CHANGES_THE_PERSONS_OWN_WORK,
-    ("/api/v1/projects/{project_name}/skill_drafts/{slug}", ("DELETE",)): CHANGES_THE_PERSONS_OWN_WORK,
     ("/api/v1/projects/preview-mount-file", ("POST",)): CHANGES_NOTHING,
     # Notices: reading the inbox off. Nothing the agent does waits on one.
     ("/api/v1/notices/read-all", ("POST",)): "marks the person's notices read; no gate reads a notice's state",
     ("/api/v1/notices/{notice_id}/read", ("POST",)): "marks one of the person's notices read; no gate reads it",
-    # Schedules: these two only stop work. The rest ask for the proof.
-    ("/api/v1/schedules/{schedule_id}", ("DELETE",)): STOPS_OR_NARROWS,
-    ("/api/v1/schedules/{schedule_id}/pause", ("POST",)): STOPS_OR_NARROWS,
     # Connectors.
     ("/api/v1/connectors/connections/{engine}/{name}/picked-files", ("PATCH",)): RECORDS_A_PROVIDER_GRANT,
-    ("/api/v1/connectors/connections/{engine}/{name}/picked-files/{file_id}", ("DELETE",)): STOPS_OR_NARROWS,
     ("/api/v1/connectors/custom", ("POST",)): ORG_TENANCY_ONLY,
     ("/api/v1/connectors/custom-connections/{connection_id}", ("DELETE",)): ORG_TENANCY_ONLY,
     ("/api/v1/connectors/connections/custom_mcp/check-url", ("POST",)): CHANGES_NOTHING,
@@ -835,8 +831,10 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     Anton's twins of them (its turns, scheduled tasks, skills, memory and
     publishing) and the other writes the criterion covers are the rest. Both
     walkers put each new write route in it unless the route says why not.
-    161: voice's consult outcome, which writes a lesson into memory (ENG-5748)."""
-    assert len(proof_routes) <= 162, (
+    161: voice's consult outcome, which writes a lesson into memory (ENG-5748).
+    212: the person's own work and stopping it, now that a page in a desktop
+    preview frame may hold the bearer token."""
+    assert len(proof_routes) <= 212, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )
