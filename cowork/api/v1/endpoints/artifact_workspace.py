@@ -426,6 +426,7 @@ def _draft_file_response(
     pdf_assets: str | None = None,
     cors: bool = False,
     dest: str = "",
+    refuse_service_files: bool = False,
 ):
     """Check ``rel_path`` against the artifact the lookup found
     (``_draft_file_parts``), then open the draft file there and answer with it.
@@ -450,6 +451,12 @@ def _draft_file_response(
     if name is not None:
         return _pdf_asset_response(name, cors=cors)
     parts = _draft_file_parts(rel_path, artifact.metadata)
+    # The preview listener answers with ACAO *, so a page could read whatever
+    # this serves; artifacts not served as a bundle skip draft_path_refused below.
+    if refuse_service_files and artifact_bundle.served_path_refused(
+        rel_path, (artifact.metadata.primary or "index.html").strip().replace("\\", "/")
+    ):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact file not found")
     bundled = artifact_bundle.serves_as_bundle(artifact.metadata)
     # The path exactly as the framework decoded it (once), before any split:
     # a backslash, an empty or dot segment is refused here, not normalized.
@@ -2328,6 +2335,13 @@ async def artifact_revision_file(
     ever data for the app (which inlines them into a sandboxed preview),
     never a page that runs here.
     """
+    return await revision_file_response(scope, project_ref, artifact_id, revision_id, rel_path)
+
+
+async def revision_file_response(
+    scope: TenantScope, project_ref: str, artifact_id: str, revision_id: str, rel_path: str
+) -> Response:
+    """The body of ``artifact_revision_file``, shared with the preview listener."""
     source, folder, metadata, _capabilities = await _owner_workspace(
         scope, project_ref, artifact_id
     )

@@ -81,7 +81,7 @@ from cowork.schemas.project_files import (
     ProjectUploadResult,
 )
 from cowork.schemas.shared_resources import MutableResourceCapabilities
-from cowork.services import folder_listing
+from cowork.services import artifact_bundle, folder_listing
 from cowork.schemas.sharepoint import (
     SharePointImportedFile,
     SharePointImportResponse,
@@ -2847,7 +2847,14 @@ async def preview_asset(
     return await run_efs(partial(_preview_asset, token=token, rel_path=rel_path, scope=scope), scope=scope)
 
 
-def _preview_asset(*, token: str, rel_path: str, scope: TenantScope):
+def _preview_asset(
+    *,
+    token: str,
+    rel_path: str,
+    scope: TenantScope,
+    only_file: str = "",
+    refuse_service_files_for: str | None = None,
+):
     # An unknown token, an expired one and another member's one all answer the
     # same 404: which of the three it was is itself information about somebody
     # else's files.
@@ -2873,6 +2880,20 @@ def _preview_asset(*, token: str, rel_path: str, scope: TenantScope):
     # all of them. Same 404 as an unknown token: which it was is information.
     if not mount.serves(target):
         raise HTTPException(status_code=404, detail="Asset not found")
+    if only_file and target != (parent / only_file).resolve():
+        raise HTTPException(status_code=404, detail="Asset not found")
+    if refuse_service_files_for is not None:
+        if any(
+            artifact_bundle.served_path_refused(candidate, refuse_service_files_for, anton_names=False)
+            for candidate in (rel_path, target.relative_to(parent).as_posix())
+        ):
+            raise HTTPException(status_code=404, detail="Asset not found")
+        # A cell can hard-link any of the person's files into the project.
+        try:
+            if target.lstat().st_nlink != 1:
+                raise HTTPException(status_code=404, detail="Asset not found")
+        except OSError as exc:
+            raise HTTPException(status_code=404, detail="Asset not found") from exc
     media_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
     return _pinned_stream(
         target,

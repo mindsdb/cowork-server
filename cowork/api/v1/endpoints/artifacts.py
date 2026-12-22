@@ -23,6 +23,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
+from starlette.responses import Response
 from pydantic import BaseModel
 from sqlmodel import Session
 
@@ -60,6 +61,7 @@ from cowork.schemas.live_apps import (
     LiveAppShareResponse,
     SharedLiveAppResponse,
 )
+from cowork.services import artifact_bundle
 from cowork.services.adopted_preview import AdoptedPreview, PreviewSnapshot
 from cowork.services.artifact_identity import canonical_artifact_id
 from cowork.services.artifact_metadata import is_widget
@@ -1395,14 +1397,31 @@ async def preview_asset(token: str, rel_path: str, request: Request, scope: Scop
     parent = preview_mount_for(token, scope=scope)
     if parent is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Preview mount has expired or is unknown")
+    return await preview_asset_response(parent, rel_path, request)
+
+
+async def preview_asset_response(
+    parent: Path, rel_path: str, request: Request, *, refuse_service_files_for: str | None = None
+) -> Response:
+    """A file inside a preview mount's folder; shared by /preview-asset and the
+    desktop preview listener, which also refuses service files there."""
+    if refuse_service_files_for is not None and artifact_bundle.served_path_refused(
+        rel_path, refuse_service_files_for
+    ):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asset not found")
     try:
         target = (parent / rel_path).resolve()
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid asset path") from exc
     try:
-        target.relative_to(parent)
+        resolved_rel = target.relative_to(parent).as_posix()
     except ValueError:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Asset is outside the artifact directory")
+    # A link inside the folder can point at a service file beside it.
+    if refuse_service_files_for is not None and artifact_bundle.served_path_refused(
+        resolved_rel, refuse_service_files_for
+    ):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asset not found")
     if not _is_single_named_file(target):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asset not found")
     media_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
