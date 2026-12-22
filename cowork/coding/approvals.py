@@ -66,6 +66,7 @@ class ApprovalBroker:
         get_command_grants: Callable[[str], list[str]],
         is_read_only: Callable[[str], bool] = lambda _session_id: False,
         on_refuse: Callable[[str, PendingApproval], None] = lambda _session_id, _pending: None,
+        is_stopping: Callable[[str], bool] = lambda _session_id: False,
         *,
         timeout: float = 60 * 60,
     ) -> None:
@@ -75,6 +76,7 @@ class ApprovalBroker:
         self._is_read_only = is_read_only
         self._on_refuse = on_refuse
         self._timeout = timeout
+        self._is_stopping = is_stopping
         self._lock = threading.RLock()
         self._waiters: dict[str, _Waiter] = {}
 
@@ -107,6 +109,12 @@ class ApprovalBroker:
         # Other tasks can publish and settle their approvals independently.
         with waiter.lock:
             with self._lock:
+                if self._is_stopping(session_id):
+                    # Stop marks the task before it clears open cards under this
+                    # lock, so a request seen here either is cleared by Stop or sees
+                    # the mark. A card opened after Stop would hold the engine's
+                    # only reader, and with it the interrupt Stop is waiting on.
+                    return InputRequest.answered(result={"decision": "decline"})
                 if session_id in self._waiters:
                     return InputRequest.answered(result={"decision": "decline"})
                 if rule and rule.matches(self._get_command_grants(session_id)):

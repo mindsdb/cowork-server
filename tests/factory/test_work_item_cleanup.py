@@ -1600,4 +1600,7 @@ def test_the_closes_sandboxed_status_reuses_factorys_sandbox_home_on_windows(mak
     for _ in range(2):
         cleanup._git(repo.checkout, "status", "--porcelain")
 
-    assert homes == [legacy_root() / "check-sandbox"] * 2
+    # On Windows that is the agent's own Codex home (workspace._sandbox_home).
+    from cowork.coding.engines.codex_config import persistent_home
+
+    assert homes == [persistent_home(legacy_root())] * 2

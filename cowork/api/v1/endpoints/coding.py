@@ -387,6 +387,12 @@ def workspace_modes(
     return _call(_service().workspace_mode_options, project_id, computer_id, path)
 
 
+@router.post("/workspace/windows-local", response_model=WorkspaceModeOptions, dependencies=[Depends(require(WindowProof))])
+def setup_windows_local(body: InitializeGitRequest):
+    """Explicit desktop action. Listing modes must never start elevated setup."""
+    return _call(_service().setup_windows_local, body.path, body.project_id)
+
+
 @router.get("/models")
 def models(session: SessionDep, scope: ScopeDep, engine_id: str = Query(default="codex", alias="engineId")):
     settings = _settings(session, scope)

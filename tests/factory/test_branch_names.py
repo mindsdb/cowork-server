@@ -58,15 +58,18 @@ def test_a_linear_ref_that_is_no_ticket_id_falls_back_to_the_short_id():
     assert proposed_name(item=item(sources=[odd]), prefix="jdoe") == "jdoe/wi-3f9a1c2e-fix-the-flaky-login-test"
 
 
-def test_the_slug_stops_at_50_characters_on_a_word_boundary():
+def test_the_slug_stops_at_32_characters_on_a_word_boundary():
+    assert SLUG_MAX_CHARS == 32
     title = "Make the scheduler retry every failed delivery with exponential backoff and jitter"
     slug = title_slug(title, ticket=None)
-    assert slug == "make-the-scheduler-retry-every-failed-delivery"
+    assert slug == "make-the-scheduler-retry-every"
     assert len(slug) <= SLUG_MAX_CHARS
+    assert title_slug("Verify two independent behaviors of the disposable factory-sample", ticket=None) == (
+        "verify-two-independent-behaviors")
     assert title_slug("a" * 70, ticket=None) == "a" * SLUG_MAX_CHARS
     # A cut that lands on a hyphen keeps the whole last word.
-    exact = "abcd-" * 10 + "tail"
-    assert title_slug(exact, ticket=None) == ("abcd-" * 10).rstrip("-")
+    exact = "abc-" * 8 + "tail"
+    assert title_slug(exact, ticket=None) == ("abc-" * 8).rstrip("-")
     assert git_accepts(proposed_name(item=item(title=title), prefix="jdoe"))
 
 

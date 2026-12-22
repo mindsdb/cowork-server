@@ -32,15 +32,20 @@ cell's own fields.
   for a held go or a Retry, and the go check answers.
 - ``shown_mode``: a Start with no pick that sends the mode its pill shows, for each kind, each last pick another
   Start box made in the project (none, Manual, Auto) and each shown mode.
+- ``codex_held_go``: the same click, switch and go check for a Codex tab and for the Codex engine, whose folders the
+  desktop prepares between the click and the switch. The go is as this commit recorded it, or as an older build
+  recorded it with Ask in the Inbox off.
 - ``coordinator_replacement``: the project's coordinator, replaced through its reviewed note. The replacement's go
   copies the go it replaces as this commit recorded it, or as an older build recorded it with Ask in the Inbox off
   or on, and the go check answers.
+- ``codex_coordinator``: the same replacement for a coordinator in a Codex tab, whose older go holds Ask in the Inbox
+  off or on.
 
 Each outcome holds what its group measures: the Start box's status, and a refusal's reason and mode (``start``);
 the go's ``mode``, ``permission_mode`` and ``ask_first`` (``go``), or a Codex go's refusal; the approval's
 ``set_mode`` and whether it adds the writer's worktree rules (``approval``); a restore's ``permission_pick``,
 ``ask_first`` and ``plan_approved`` (``restored``); a go check's status and the reason its card opened again
-(``check``); and the coordinator's go as stored once the check took it (``kept``).
+(``check``); and the coordinator's or the Codex go as stored once the check took it (``kept``).
 
 The harness imports only what the base commit already has, and reads the base's own signatures with ``inspect``
 where they differ (``_coordinator_mode``), so a commit answers each cell with its own code.
@@ -77,7 +82,7 @@ from cowork.factory.work_items import create_work_item, patch_work_item
 from cowork.factory.worktree_edit_rules import NO_EDIT_RULES
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.claude_hook_driver import hook_asks, launch
-from tests.factory.test_codex_tab import PID
+from tests.factory.test_codex_tab import PID, codex_check
 from tests.factory.test_coordinator_replacement import post_review, reviewed_replacement
 from tests.factory.test_handoff_answers import _branch_start, _gate, _start_item
 from tests.factory.test_hosted_tab_relaunch import relaunch, seq_headers
@@ -118,6 +123,10 @@ class OlderGo(BaseModel):
     ask_first: bool
 
 
+#: A Codex go: as this commit recorded it, or as an older build recorded it with Ask in the Inbox off or on.
+CodexGo = Literal["as_recorded", "older_ask_first_off", "older_ask_first_on"]
+#: The harnesses a Codex go names.
+CodexHarness = Literal["codex_tab", "codex_engine"]
 OLDER_GOS: dict[PreviousGo, OlderGo] = {
     "older_ask_first_off": OlderGo(permission_mode=None, ask_first=False),
     "older_ask_first_on": OlderGo(permission_mode="default", ask_first=True),
@@ -278,6 +287,22 @@ class HeldGoCell(_Cell):
         return f"{self.pill}/switch={self.switch}/ask_first={self.ask_first}/{_named(self.model)}"
 
 
+class CodexHeldGoCell(_Cell):
+    """A Start box click with the ``pill`` pick on ``harness``, then ``switch`` before the go check of the ``recorded``
+    go."""
+
+    group: Literal["codex_held_go"] = "codex_held_go"
+    harness: CodexHarness
+    pill: WorkItemMode
+    switch: Switch
+    recorded: Literal["as_recorded", "older_ask_first_off"]
+
+    @computed_field
+    @property
+    def id(self) -> str:
+        return f"{self.harness}/{self.pill}/switch={self.switch}/{self.recorded}"
+
+
 class ShownModeCell(_Cell):
     """A Start with no pick that sends the mode its pill shows, ``shown``, in a project whose last pick, made in
     another Start box, is ``picked``."""
@@ -305,9 +330,21 @@ class CoordinatorCell(_Cell):
         return f"previous={self.previous}"
 
 
+class CodexCoordinatorCell(_Cell):
+    """The replacement of a coordinator in a Codex tab, whose go copies the ``previous`` go."""
+
+    group: Literal["codex_coordinator"] = "codex_coordinator"
+    previous: CodexGo
+
+    @computed_field
+    @property
+    def id(self) -> str:
+        return f"previous={self.previous}"
+
+
 ModeCell = Annotated[
     FirstStartCell | ProjectRunCell | LaterGoCell | PlanGoCell | PlanChainCell | RestoreCell | HeldGoCell
-    | ShownModeCell | CoordinatorCell,
+    | ShownModeCell | CoordinatorCell | CodexHeldGoCell | CodexCoordinatorCell,
     Field(discriminator="group"),
 ]
 
@@ -374,7 +411,8 @@ class ModeOutcome(_Part):
     check: GoCheck | None = None
     approval: Approval | None = None
     restored: Restored | None = None
-    #: The coordinator's go as stored once the go check took it, which its relaunches and the next replacement read.
+    #: A coordinator's or a Codex go as stored once the go check took it, which its relaunches and the next replacement
+    #: read.
     kept: GoStart | None = None
 
 
@@ -448,11 +486,18 @@ def _shown_mode_cells() -> list[ShownModeCell]:
             for kind in ("small_fix", "docs") for picked in PILLS for shown in ("manual", "auto")]
 
 
+def _codex_held_go_cells() -> list[CodexHeldGoCell]:
+    return [CodexHeldGoCell(harness=harness, pill=pill, switch=switch, recorded=recorded)
+            for harness in get_args(CodexHarness) for pill in ("manual", "auto") for switch in get_args(Switch)
+            for recorded in ("as_recorded", "older_ask_first_off")]
+
+
 #: Every cell, in the order ``capture`` writes them.
 CELLS: tuple[ModeCell, ...] = (
     *_first_start_cells(), *_project_run_cells(), *_later_go_cells(), *_plan_go_cells(), *_plan_chain_cells(),
     *_restore_cells(), *_held_go_cells(), *_shown_mode_cells(),
     *(CoordinatorCell(previous=previous) for previous in get_args(PreviousGo)),
+    *_codex_held_go_cells(), *(CodexCoordinatorCell(previous=previous) for previous in get_args(CodexGo)),
 )
 #: Each group's name, in the order of ``CELLS``.
 GROUPS: tuple[str, ...] = tuple(dict.fromkeys(cell.group for cell in CELLS))
@@ -692,6 +737,55 @@ def _launch_go(db_uri: str, session_id: str) -> AskRow:
         return db.exec(select(AskRow).where(AskRow.launch_session_id == session_id)).one()
 
 
+def _stored_go(db_uri: str, ask_id: str) -> GoStart:
+    """The go on ``ask_id`` as the store holds it."""
+    with read_transaction(db_uri=db_uri) as db:
+        go = GoPick.model_validate(db.get(AskRow, ask_id).go_pick)
+    return GoStart(mode=go.mode, permission_mode=go.permission_mode, ask_first=go.ask_first)
+
+
+def _go_check(db_uri: str, ask_id: str, checked) -> GoCheck:
+    """The go check's answer ``checked``, and the reason the go's card opened again with."""
+    with read_transaction(db_uri=db_uri) as db:
+        card = db.get(AskRow, ask_id)
+        reopened = card.launch_failure_reason if card.state == "open" else None
+    return GoCheck(status=checked.status_code,
+                   detail=None if checked.status_code == 200 else checked.json()["detail"], reopened=reopened)
+
+
+async def _codex_held_go(client, db_uri: str, project_id: str, cell: CodexHeldGoCell) -> ModeOutcome:
+    """A Start box click of Start work on a Codex harness, its folders for the engine, the switches on the work item's
+    page, then the go check."""
+    request = {"request_id": str(uuid4()), "project_id": project_id, "work_kind": "feature",
+               "text": "Fix the flaky login test", "memory_level": None, "mode": cell.pill,
+               "pick": {"harness": cell.harness, "model": None, "effort": None, "ultracode": False}}
+    posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)
+    assert posted.status_code == 201, posted.text
+    item_id, ask_id = posted.json()["id"], posted.json()["proposal_ask_id"]
+    if cell.recorded == "older_ask_first_off":
+        with write_transaction(db_uri=db_uri) as db:
+            go = db.get(AskRow, ask_id)
+            go.go_pick = {**go.go_pick, "ask_first": False}
+    session_id = str(uuid4())
+    if cell.harness == "codex_engine":
+        prepared = await client.post("/api/v1/factory/worktrees", headers=WINDOW, json={
+            "work_item_id": item_id, "session_id": session_id, "flow_agent": "start_work", "env": {},
+        })
+        assert prepared.status_code == 200, prepared.text
+    if cell.switch != "none":
+        _switch(db_uri, item_id, _other(cell.pill))
+    if cell.switch == "other_and_back":
+        _switch(db_uri, item_id, cell.pill)
+    checked = await client.post(GO_CHECK_PATH, headers=DESKTOP, json={
+        "ask_id": ask_id, "session_id": session_id, "telemetry": "cowork", "harness_version": None,
+        "harness": cell.harness,
+    })
+    outcome = ModeOutcome(cell=cell, check=_go_check(db_uri, ask_id, checked))
+    if checked.status_code != 200:
+        return outcome
+    return outcome.model_copy(update={"go": _go_start(checked.json()), "kept": _stored_go(db_uri, ask_id)})
+
+
 async def _held_go(client, db_uri: str, project_id: str, cell: HeldGoCell) -> ModeOutcome:
     """A Start box click, the switches on the work item's page, then the go check."""
     request = {"request_id": str(uuid4()), "project_id": project_id, "work_kind": "small_fix",
@@ -705,14 +799,9 @@ async def _held_go(client, db_uri: str, project_id: str, cell: HeldGoCell) -> Mo
     if cell.switch == "other_and_back":
         _switch(db_uri, receipt["id"], cell.pill)
     checked = await check(client, session_id=str(uuid4()), ask_id=receipt["proposal_ask_id"])
-    answer = checked.json()
-    with read_transaction(db_uri=db_uri) as db:
-        card = db.get(AskRow, receipt["proposal_ask_id"])
-        reopened = card.launch_failure_reason if card.state == "open" else None
     return ModeOutcome(
-        cell=cell, go=_go_start(answer) if checked.status_code == 200 else None,
-        check=GoCheck(status=checked.status_code, detail=None if checked.status_code == 200 else answer["detail"],
-                      reopened=reopened),
+        cell=cell, go=_go_start(checked.json()) if checked.status_code == 200 else None,
+        check=_go_check(db_uri, receipt["proposal_ask_id"], checked),
     )
 
 
@@ -735,32 +824,36 @@ async def _shown_mode(client, add_project, cell: ShownModeCell, at: int) -> Mode
     return ModeOutcome(cell=cell, start=StartAnswer(status=201), go=_go_start(launched.json()))
 
 
-async def _coordinator_replacement(client, store: Store, add_project, cell: CoordinatorCell, at: int) -> ModeOutcome:
+async def _coordinator_replacement(
+    client, store: Store, add_project, cell: CoordinatorCell | CodexCoordinatorCell, at: int,
+) -> ModeOutcome:
     """The coordinator of a project of its own, replaced through its reviewed note, then the replacement's go
     check."""
-    project_id = add_project(name=f"coordinator-{at}")
+    codex = isinstance(cell, CodexCoordinatorCell)
+    project_id = add_project(name=f"{cell.group}-{at}")
     project = replace(store, project_id=project_id)
-    body = await reviewed_replacement(client, project)
+    body = await reviewed_replacement(client, project, codex=codex)
     previous = _launch_go(store.db_uri, body["target_session_id"])
     if cell.previous != "as_recorded":
+        # A Codex go never records a permission mode.
+        older = ({"ask_first": cell.previous == "older_ask_first_on"} if codex
+                 else OLDER_GOS[cell.previous].model_dump())
         with write_transaction(db_uri=store.db_uri) as db:
-            db.get(AskRow, previous.ask_id).go_pick = {**previous.go_pick, **OLDER_GOS[cell.previous].model_dump()}
+            db.get(AskRow, previous.ask_id).go_pick = {**previous.go_pick, **older}
     opened = await post_review(client, body)
     assert opened.status_code == 200, opened.text
-    session_id = str(uuid4())
-    checked = await check(client, session_id=session_id, ask_id=opened.json()["ask_id"])
+    ask_id = opened.json()["ask_id"]
+    checked = await (codex_check if codex else check)(client, session_id=str(uuid4()), ask_id=ask_id)
     assert checked.status_code == 200, checked.text
-    stored = GoPick.model_validate(_launch_go(store.db_uri, session_id).go_pick)
-    return ModeOutcome(cell=cell, go=_go_start(checked.json()), kept=GoStart(
-        mode=stored.mode, permission_mode=stored.permission_mode, ask_first=stored.ask_first,
-    ))
+    return ModeOutcome(cell=cell, go=_go_start(checked.json()), kept=_stored_go(store.db_uri, ask_id))
 
 
 async def capture(*, client, home, add_project, store: Store, commit: str,
                   groups: Collection[str] = GROUPS) -> ModeCapture:
     """The outcome of every cell of ``groups`` at the code this process imports, under ``commit``'s name. ``store``'s
     project holds the repository a writer's worktrees come from; each other group makes the projects it needs with
-    ``add_project``."""
+    ``add_project``. The caller stands in for Code mode's task creation, which ``codex_held_go`` reaches on the engine
+    (``launch_routes.engine_task_creator``)."""
     outcomes: list[ModeOutcome] = []
     wanted = [cell for cell in CELLS if cell.group in groups]
     of = {group: [cell for cell in wanted if cell.group == group] for group in GROUPS}
@@ -780,6 +873,11 @@ async def capture(*, client, home, add_project, store: Store, commit: str,
         for at, cell in enumerate(of["shown_mode"]):
             outcomes.append(await _shown_mode(client, add_project, cell, at))
         for at, cell in enumerate(of["coordinator_replacement"]):
+            outcomes.append(await _coordinator_replacement(client, store, add_project, cell, at))
+        codex_held = add_project(name="codex-held")
+        for cell in of["codex_held_go"]:
+            outcomes.append(await _codex_held_go(client, home.db_uri, codex_held, cell))
+        for at, cell in enumerate(of["codex_coordinator"]):
             outcomes.append(await _coordinator_replacement(client, store, add_project, cell, at))
     outcomes += [_later_go(cell) for cell in of["later_go"]]
     outcomes += _plan_gos(of["plan_go"])

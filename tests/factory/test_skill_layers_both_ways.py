@@ -7,7 +7,7 @@ worktree of c65d15d95 from that commit's own code. Each test here runs one scena
 its base row, except the cells ``CHANGES`` lists, each with the head's outcome and the reason it changed.
 For Claude's shipped skills the comparison expects each referenced slug in cowork.requires to acquire the plugin's
 namespace and every other byte to match the package. Codex snapshots keep the bare slugs. Build, Debug and Review also
-load ``work-item-format``, a built-in that shipped after the base commit (``OPENS_PRS``).
+load ``work-item-format``, a built-in that shipped after the base commit (``DRAFT_PR_AGENTS``).
 
 The numbers, over the 64 cells (``test_the_changes_and_their_numbers``):
 
@@ -28,7 +28,7 @@ import pytest
 from pydantic import BaseModel
 
 from cowork.factory.contract import ERROR_SKILL_HEADER, ERROR_SKILL_LAYER_HEADER
-from cowork.factory.work_item_contracts import FlowAgent
+from cowork.factory.draft_prs import DRAFT_PR_AGENTS
 from tests.factory import test_engine_launch
 from tests.factory.skill_layers_both_ways import (
     SCENARIOS,
@@ -172,16 +172,13 @@ def as_the_head_answers(*, outcome: CellOutcome) -> CellOutcome:
     ]})
 
 
-#: The agents whose skills require ``work-item-format``, which ships after the base commit.
-OPENS_PRS: frozenset[FlowAgent] = frozenset({"build", "debug", "review"})
-
-
 def expected(*, cell: str) -> CellOutcome:
     """The head's outcome for ``cell``: its base row with the PR shape's skill for an agent that opens PRs, changed as
     ``CHANGES`` says."""
     row = BASE_ROWS[cell]
     base = as_the_head_answers(outcome=row.outcome)
-    if row.flow_agent in OPENS_PRS and base.skills:
+    # Each agent that opens a PR requires ``work-item-format``, which ships after the base commit.
+    if row.flow_agent in DRAFT_PR_AGENTS and base.skills:
         shape = SkillAnswer(name="work-item-format", text="shipped", files=[])
         base = base.model_copy(update={"skills": [*base.skills, shape]})
     change = CHANGES.get(cell)

@@ -58,11 +58,12 @@ def _new_record() -> str:
 
 
 async def put_line(client, writer: HostedWriter, plan: AskRow, *, text: str = PLAN_APPROVED_LINE,
-                   record_id: str | None = None, turn: str = "idle", send_now: bool = False):
+                   record_id: str | None = None, turn: str = "idle", box: str | None = None, send_now: bool = False):
     """Desktop main's ``queued`` write of the plan's line, its create or a release check, with its screen read."""
     return await client.put(_record_path(record_id or _new_record()), headers=MAIN, json={
         "state": "queued", "session_id": writer.session_id, "box": "plan_delivery", "text": text,
-        "ask_id": plan.ask_id, "screen": {"session_id": writer.session_id, "turn": turn}, "send_now": send_now,
+        "ask_id": plan.ask_id, "screen": {"session_id": writer.session_id, "turn": turn, "box": box},
+        "send_now": send_now,
     })
 
 
@@ -161,16 +162,17 @@ async def test_an_approved_plans_decisions_carry_no_note(api, body, factory_home
         assert "note" not in decisions["plan_review"]
 
 
+@pytest.mark.parametrize("box", [None, "clear"])
 @pytest.mark.parametrize("send_now", [False, True])
-async def test_a_plans_line_never_joins_a_running_turn(api, body, factory_home, parser_checkout, send_now):
+async def test_a_plans_line_never_joins_a_running_turn(api, body, factory_home, parser_checkout, send_now, box):
     """A chat message joins a running turn, as the design says. The approval's line waits for the turn to end, Send
-    now or not."""
+    now or not, and even while the screen reads a clear input box."""
     async with api as client:
         writer = await hosted_codex_writer(client, body, factory_home)
         plan = report_plan(writer)
         assert (await approve_plan(client, plan)).status_code == 200
         record_id = _new_record()
-        held = await put_line(client, writer, plan, record_id=record_id, turn="working", send_now=send_now)
+        held = await put_line(client, writer, plan, record_id=record_id, turn="working", box=box, send_now=send_now)
         assert held.status_code == 200, held.text
         answer = held.json()
         assert (answer["delivered"], answer["record"]["state"], answer["record"]["reason"]) == (

@@ -55,6 +55,7 @@ from typing import get_args
 import pytest
 from pydantic import BaseModel, ConfigDict
 
+from cowork.coding.contracts import PermissionMode
 from cowork.db import session as db_session
 from cowork.factory.ask_answers import invalid_answer
 from cowork.factory.ask_records import Ask, AskKind, Harness, RepositoryAddRequest
@@ -77,6 +78,7 @@ from tests.factory.both_ways_auto import (
     MODES,
     OPTIONS,
     PLAN,
+    PROJECT_MODES,
     QUESTION,
     SPECS,
     START_PATHS,
@@ -172,9 +174,11 @@ CODEX_PLAN_AGENTS: dict[Opener, FlowAgent] = {
     "split_build_plan": "build", "codex_writer_plan": "build", "debug_codex_plan": "debug",
     "review_codex_plan": "review",
 }
-#: The settings that leave a next agent on Claude · MindsHub unwatched, and a Codex · MindsHub writer.
+#: The settings that leave a next agent on Claude · MindsHub unwatched.
 CLAUDE_HOLDS: set[Setting] = {"claude_skips", "claude_dont_ask", "claude_unreadable"}
-ENGINE_HOLDS: set[Setting] = {"engine_skips", "engine_workspace"}
+#: The settings under which the base's Codex · MindsHub writer skipped asks, in its Code Project's own mode, so the
+#: base's Auto left it to the person. The head's writer builds in Ask for approval under each.
+BASE_ENGINE_HOLDS: set[Setting] = {"engine_skips", "engine_workspace"}
 #: The agents that write no code, which the Codex engine always runs read only.
 READ_ONLY: set[FlowAgent] = {"start_work", "answer", "pr_review", "coordinator"}
 #: The effort a hosted Build's process runs at, as its spawn reports it (``test_hosted_tab_relaunch.spawn_body``):
@@ -201,7 +205,8 @@ class Expected(BaseModel):
     decision: str
     option: str | None = None
     line: str
-    #: For a start on the Codex engine, the engine mode the go records.
+    #: For a start on the Codex engine, the engine mode the go records: the one its card showed, the Code Project's
+    #: own for an agent that writes code.
     engine_mode: str | None = None
 
 
@@ -217,8 +222,8 @@ def _label(agent: FlowAgent) -> str:
 
 def _start(cell: AutoCell) -> Expected | None:
     """Start, when the next agent runs on MindsHub on both the picks the ask opened on and the person's own picks,
-    and no setting would leave it unwatched: a hosted Claude setting that skips asks or can't be read, or a Codex ·
-    MindsHub Project mode that skips asks for an agent that writes code. Any Anton agent, a writer or not, starts
+    and no setting would leave it unwatched: a hosted Claude setting that skips asks or can't be read. A Codex ·
+    MindsHub writer builds in Ask for approval whatever its Project's mode. Any Anton agent, a writer or not, starts
     only while Anton's write approval holds every write, since every Anton agent can run a cell that writes."""
     agent = HANDOFF_STARTS[cell.opener]
     if not (_start_runs_on_mindshub(cell.next_path, cell.setting)
@@ -228,15 +233,13 @@ def _start(cell: AutoCell) -> Expected | None:
         return None
     if cell.next_path == "claude_mindshub" and cell.setting in CLAUDE_HOLDS:
         return None
-    if cell.next_path == "codex_engine" and cell.setting in ENGINE_HOLDS and agent not in READ_ONLY:
-        return None
     assert cell.next_path is not None
     picks = [START_LABELS[cell.next_path], "high effort"]
     suggested = (f", as {_label(SUGGESTERS[cell.opener])} suggested"
                  if cell.prefill != cell.next_path and cell.opener in SUGGESTERS else "")
     engine_mode = None
     if cell.next_path == "codex_engine":
-        engine_mode = "read_only" if agent in READ_ONLY else "supervised"
+        engine_mode = "read_only" if agent in READ_ONLY else PROJECT_MODES.get(cell.setting, PermissionMode.supervised)
     return Expected(decision="start", line=f"Started {_label(agent)} on {', '.join(picks)}{suggested}.",
                     engine_mode=engine_mode)
 
@@ -273,10 +276,7 @@ def auto_answers(cell: AutoCell) -> Expected | None:
                 f"Approved {agent}'s plan, for a build at {HOSTED_RUNNING_EFFORT} effort with Ultracode off."))
         return Expected(decision="plan_accepted", line=_plan_line(cell, agent))
     if cell.opener in CODEX_PLANS:
-        # A Codex · MindsHub writer's plan waits when its go runs the task in a mode that skips asks.
         if cell.opener != "split_build_plan" and cell.asker != "codex_engine":
-            return None
-        if cell.asker == "codex_engine" and cell.setting in ENGINE_HOLDS:
             return None
         return Expected(decision="approve_review_edits", line=_plan_line(cell, _label(CODEX_PLAN_AGENTS[cell.opener])))
     if cell.opener == "ask_user_suggested":
@@ -304,7 +304,7 @@ class Reason(BaseModel):
     click: SendResult | None = None
     #: The keys the change adds to the base's go, and their values, where it moves the go: the head's go must be the
     #: base's with exactly these. None lets ``go_pick`` move as ``may_change`` says.
-    go_pick_adds: dict[str, str] | None = None
+    go_pick_adds: dict[str, str | bool] | None = None
 
     def __hash__(self) -> int:
         # Each reason's words are its own, and a click's ``delivered`` dict can't be hashed.
@@ -324,6 +324,14 @@ CODE_SPANS = Reason(may_change={"log"}, why=(
 CODE_SPANS_IN_AUTO_MODE = Reason(may_change={"log", "go_pick"}, go_pick_adds={"permission_mode": "auto"}, why=(
     CODE_SPANS.why + " The work item is in Auto, so Auto's go starts the Claude Code agent with "
     "``--permission-mode auto`` (``first_start.claude_permission``), where the base recorded no permission mode."
+))
+CODEX_ASKS = Reason(may_change={"go_pick"}, go_pick_adds={"ask_first": True}, why=(
+    "Every Codex go records Ask in the Inbox (``go_records.codex_asks_first``). The base's Auto recorded none."
+))
+ENGINE_ASKS_ON_ANY_PROJECT = Reason(may_change=AUTO_SIDE, why=(
+    "A Codex · MindsHub writer builds in Ask for approval on a Full access or Approve for me Project, so Auto starts "
+    "it and approves its plan there. The base's writer ran in the Project's own mode and asked nothing, so the base's "
+    "Auto left both to the person."
 ))
 PLAN_BUILD = Reason(may_change={"log"}, why=(
     "Auto's line for a plan it approved with no restart names the effort the build goes on at, and on Claude Code "
@@ -387,8 +395,8 @@ ARGUMENTS_SHOWN = Reason(may_change={"auto"}, why=(
     "couldn't show these tools' arguments, so only the tab answered, and a click and Auto's send both found no hold."
 ), click=SendResult(status=200, ask=AskAfter(state="open", decision="allow_once", sent=True),
                     delivered={"behavior": "allow"}))
-REASONS = (ANY_ANTON_AGENT, CODE_SPANS, CODE_SPANS_IN_AUTO_MODE, PLAN_BUILD, QUEUED, EDITED_WHILE_WAITING, ASKED_AGAIN,
-           PLAN_AS_SHOWN, AUTO_TAKES_NO_ROWS, ARGUMENTS_SHOWN, PERMISSIONS_ANY_ORDER, DIALOG_HOLDS_NO_QUESTION,
+REASONS = (ANY_ANTON_AGENT, CODE_SPANS, CODE_SPANS_IN_AUTO_MODE, CODEX_ASKS, ENGINE_ASKS_ON_ANY_PROJECT, PLAN_BUILD,
+           QUEUED, EDITED_WHILE_WAITING, ASKED_AGAIN, PLAN_AS_SHOWN, AUTO_TAKES_NO_ROWS, ARGUMENTS_SHOWN, PERMISSIONS_ANY_ORDER, DIALOG_HOLDS_NO_QUESTION,
            DIALOG_HOLDS_NO_PLAN)
 
 
@@ -426,6 +434,12 @@ def why_changed(cell: AutoCell) -> Reason | None:
         return AUTO_TAKES_NO_ROWS
     if _wrong_send(cell):
         return None
+    if cell.setting in BASE_ENGINE_HOLDS and (
+            cell.asker == "codex_engine" and cell.opener in CODEX_PLANS
+            or cell.next_path == "codex_engine" and HANDOFF_STARTS.get(cell.opener) in WRITERS):
+        return ENGINE_ASKS_ON_ANY_PROJECT
+    if expected.decision == "start" and cell.next_path == "codex_engine":
+        return CODEX_ASKS
     if expected.decision == "start" and cell.next_path == "claude_mindshub":
         # The go check refuses Auto's go once the item went back to Manual, so neither side records a go.
         return CODE_SPANS if cell.variant == "manual_before_launch" else CODE_SPANS_IN_AUTO_MODE

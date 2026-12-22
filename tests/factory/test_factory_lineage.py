@@ -1003,7 +1003,6 @@ def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(facto
                             ("factory_mail", "manually_delivered_at", "DATETIME"),
                             ("factory_mail", "original_to_session", "VARCHAR"),
                             ("factory_mail", "prior_wake_session", "VARCHAR"),
-                            ("factory_session_rows", "coordinator_first_started_at", "DATETIME"),
                             ("factory_session_records", "update_page_id", "VARCHAR"),
                             ("factory_session_records", "finished_at", "DATETIME"),
                             ("factory_session_records", "anton_mindshub_used", "BOOLEAN NOT NULL DEFAULT 0"),
@@ -1641,7 +1640,7 @@ def test_the_trust_folders_revision_gives_each_hosted_tab_an_empty_list_and_each
         with engine.begin() as connection:
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
-            before = all_columns(connection)
+            before = all_columns(connection) | {("factory_session_rows", "coordinator_first_started_at")}
             command.downgrade(config, f"{CLAUDE_TRUST_REVISION}@f9385735928f")
             assert all_columns(connection) == before - {
                 ("asks", "go_start_line_without_plugin"), ("asks", "launch_failure_folder"),
@@ -1705,7 +1704,7 @@ def test_the_claude_trust_rollback_drops_its_branch_alone_and_leaves_factory_m0s
             assert all_columns(connection) == {
                 (table, column) for table, column in head_columns if table != "factory_project_claude_trust"
             } - {("factory_hosted_tabs", "trust_folders"), ("asks", "go_start_line_without_plugin"),
-                 ("asks", "launch_failure_folder")}
+                 ("asks", "launch_failure_folder")} | {("factory_session_rows", "coordinator_first_started_at")}
             assert connection.exec_driver_sql("SELECT mode FROM factory_project_modes").fetchall() == [("auto",)]
             assert connection.exec_driver_sql(
                 "SELECT ask_id, repository_add FROM asks",

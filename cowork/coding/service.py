@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 import threading
 import time
@@ -31,6 +32,7 @@ from cowork.coding.contracts import (
     QueuedInstruction,
     PermissionMode,
     QueuedInstruction,
+    RuntimePlatformStatus,
     SessionPage,
     SessionStatus,
     SessionUpdateRequest,
@@ -114,6 +116,9 @@ class CodingService(
         factory_db_uri: str | None = None,
     ) -> None:
         self.root = root
+        if os.name == "nt" and not _org_mode():
+            from cowork.coding.windows_ancestors import recover
+            recover()
         self.root.mkdir(parents=True, exist_ok=True)
         #: The desktop's factory store, resolved once at start; None elsewhere.
         self.factory_db_uri = factory_db_uri
@@ -168,6 +173,9 @@ class CodingService(
             on_refuse=lambda session_id, pending: self._emit(session_id, read_only_refusal(
                 pending, factory_reads_only=self.store.load_session(session_id).factory_reads_only,
             )),
+            # Read without the service lock: the broker calls this under its
+            # own lock, and Stop takes the two in the other order.
+            is_stopping=self._stop_requested,
         )
         self.questions = QuestionBroker(self._question_opened, self._question_closed)
         self.runtimes = RuntimeManager(root, self.registry, self._requests_for_session, factory_db_uri=factory_db_uri)
@@ -379,11 +387,21 @@ class CodingService(
         """
         project = self.projects.get(project_id) if project_id else None
         runs_locally = computer_id in {None, self.control.local_computer.id}
+        setup = ready = False
+        if sys.platform == "win32" and runs_locally and not _org_mode() and (project or path):
+            try:
+                folder = self.session_factory.windows_folder(project, path)
+                ready = self.session_factory.windows_local.configured(folder)
+                setup = not ready
+            except (ValueError, WorkspaceError, OSError):
+                pass
         options = workspace_mode_options(
             project.default_workspace_mode if project else None,
             runs_locally=runs_locally,
-            org_mode=_org_mode(),
+            org_mode=_org_mode(), windows_ready=ready,
         )
+        options.windows_local_setup = setup
+        options.windows_local_ready = ready
         if not runs_locally:
             return options
         if sys.platform == "win32" and not _org_mode():
@@ -414,6 +432,14 @@ class CodingService(
                 options, exc, can_initialize_git=not _org_mode() and self.workspaces.can_initialize_git(path),
             )
         return options
+
+    def setup_windows_local(self, path: str | None, project_id: str | None) -> WorkspaceModeOptions:
+        if sys.platform != "win32" or _org_mode() or bool(path) == bool(project_id):
+            raise ValueError("Choose one folder on this Windows computer.")
+        project = self.projects.get(project_id) if project_id else None
+        folder = self.session_factory.windows_folder(project, path)
+        self.session_factory.windows_local.enable(folder)
+        return self.workspace_mode_options(project_id, None, path)
 
     def initialize_git(self, path: str | None, project_id: str | None = None) -> WorkspaceModeOptions:
         """Make a folder, or a project's folders, ready for a worktree task, then say what they allow."""
@@ -754,15 +780,31 @@ class CodingService(
     def platform_status(self, session_id: str, credentials: EngineCredentials):
         session = self._prepared_session(session_id)
         self._require_task_capability(session, TaskCapability.platform_settings)
+        if session.windows_local_identity:
+            status = self.session_factory.windows_local.status()
+            return RuntimePlatformStatus(platform=sys.platform, windows_sandbox=status)
         return self.runtimes.open(session, credentials).platform_status()
 
     def setup_windows_sandbox(self, session_id: str, credentials: EngineCredentials):
         session = self._prepared_session(session_id)
         self._require_task_capability(session, TaskCapability.platform_settings)
+        if session.windows_local_identity:
+            # A runtime that requires readiness cannot be the way to repair it.
+            if _org_mode() or self._is_remote(session):
+                raise ValueError("Windows Local requires the Windows desktop app.")
+            self.session_factory.windows_local.enable(
+                Path(session.workspace_path), expected_identity=session.windows_local_identity,
+            )
+            return RuntimePlatformStatus(platform=sys.platform, windows_sandbox="ready")
         return self.runtimes.open(session, credentials).setup_windows_sandbox()
 
     def update_session_config(self, session_id: str, updates: SessionUpdateRequest) -> CodingSession:
-        self._require_task_capability(self.get_session(session_id), TaskCapability.task_controls)
+        current = self.get_session(session_id)
+        self._require_task_capability(current, TaskCapability.task_controls)
+        if current.windows_local_identity:
+            from cowork.coding.windows_local import check_controls
+            check_controls(updates.permission_mode or current.permission_mode,
+                           updates.network_access or False, updates.additional_dirs or [])
         with self.runtimes.session_lock(session_id):
             if updates.model_fields_set == {"permission_mode"} and updates.permission_mode is not None:
                 with self._lock:
@@ -790,17 +832,21 @@ class CodingService(
                 if getattr(next_permission, "value", next_permission) == "full_access":
                     values["network_access"] = True
                 self.runtimes.close_locked(session_id)
-                if self.engine_events is not None and self.engine_events.owns(session_id=session_id):
-                    from cowork.factory.engine_event_map import settings_event
+                return self._save_config(session, values, lambda current: self._apply_config_update(current, values))
 
-                    changed = settings_event(task=session, values=values)
-                    if changed is not None:
-                        self.store.append_event(session_id, changed, lambda current: self._apply_config_update(current, values))
-                        return self.store.load_session(session_id)
-                return self.store.update_session(
-                    session_id,
-                    lambda current: self._apply_config_update(current, values),
-                )
+    def _save_config(
+        self, session: CodingSession, values: dict, update: Callable[[CodingSession], None],
+    ) -> CodingSession:
+        """Save a settings change that sets ``values`` on ``session`` in one store update. A Factory agent's change
+        of its model, effort or permission also adds the event its records follow (``settings_event``)."""
+        if self.engine_events is not None and self.engine_events.owns(session_id=session.id):
+            from cowork.factory.engine_event_map import settings_event
+
+            changed = settings_event(task=session, values=values)
+            if changed is not None:
+                self.store.append_event(session.id, changed, update)
+                return self.store.load_session(session.id)
+        return self.store.update_session(session.id, update)
 
     def _set_next_permission(self, session_id: str, permission_mode: PermissionMode) -> CodingSession:
         """Keep a mode chosen during a turn for the next one: Codex fixes a turn's permissions when it starts."""
@@ -914,6 +960,10 @@ class CodingService(
         self._expiry_thread.join(timeout=1)
         if self.engine_events is not None:
             self.engine_events.close()
+
+    def _stop_requested(self, session_id: str) -> bool:
+        running = self._running.get(session_id)
+        return running is not None and running.cancel_requested
 
     def prepare_shutdown(self) -> int:
         """Checkpoint active turns before the desktop terminates the sidecar tree."""

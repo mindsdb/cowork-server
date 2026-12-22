@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from tests.support.coding.service_fakes import CREDS, FakeEngine, repository, service_with, wait_for_run_to_follow, wait_for_status
+from cowork.api.v1.endpoints import coding
 from cowork.coding.contracts import ApprovalDecision, EventType, InputReference, ModeTurnRequest, PermissionMode, SessionCreateRequest, SessionStatus
 from cowork.coding.control_errors import StateConflict
 from cowork.coding.control_models import RunStatus
@@ -98,6 +99,26 @@ def test_approve_plan_is_fenced_and_keeps_execution_permissions(tmp_path):
     assert service.get_session(created.id).task_mode == 'build'
     assert engine.configs[-1].permission_mode == PermissionMode.full_access
     assert engine.configs[-1].task_mode == 'build'
+
+
+def test_a_windows_mode_turn_leaves_the_tasks_permission_alone(tmp_path, monkeypatch):
+    """Only a Factory plan's go passes ``submit_mode_turn`` a permission, so one in a window's request does nothing."""
+    service, engine, created = task(tmp_path)
+    held = {'permission_mode': PermissionMode.full_access, 'network_access': True, 'command_approval_grants': ['npm test']}
+    service.store.update_session(created.id, lambda current: [setattr(current, *item) for item in held.items()])
+    monkeypatch.setattr(coding, '_service', lambda: service)
+    monkeypatch.setattr(coding, '_settings', lambda session, scope: None)
+    monkeypatch.setattr(coding, '_credentials', lambda settings, scope: CREDS)
+    body = ModeTurnRequest.model_validate({
+        'prompt': 'Build the plan', 'task_mode': 'build', 'expected_event_count': service.get_session(created.id).event_count,
+        'permission_mode': 'supervised', 'network_access': False, 'command_approval_grants': [],
+    })
+    coding.submit_mode_turn(created.id, body, session=None, scope=None)
+    wait_for_status(service, created.id, SessionStatus.completed)
+    current = service.get_session(created.id)
+    assert current.task_mode == 'build'
+    assert {name: getattr(current, name) for name in held} == held
+    assert engine.configs[-1].permission_mode == PermissionMode.full_access
 
 
 def test_failed_start_restores_plan_mode(tmp_path, monkeypatch):

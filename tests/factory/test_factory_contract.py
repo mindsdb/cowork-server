@@ -341,7 +341,7 @@ def test_the_tray_literals_and_bodies():
     assert sorted(tray_contracts.TrayThreadReply.model_fields) == [
         "handoff_attempt", "line", "request_id", "revision", "text", "thread_id", "to", "to_explicit", "version",
     ]
-    assert sorted(tray_contracts.TrayScreenRead.model_fields) == ["session_id", "turn"]
+    assert sorted(tray_contracts.TrayScreenRead.model_fields) == ["box", "session_id", "turn"]
     assert sorted(tray_contracts.TrayNoteList.model_fields) == ["coordinator", "notes", "returned", "writer"]
     assert sorted(tray_contracts.TrayWriter.model_fields) == [
         "agent_name", "closed_item_reopen", "harness", "session_id", "state",
@@ -376,13 +376,21 @@ def test_the_tray_literals_and_bodies():
         assert tray_contracts.TraySendRequest.model_validate(request).screen == tray_contracts.TrayScreenRead(
             session_id="s", turn=turn,
         )
+    # A clear box may come under a turn the screen can't tell, as under auto mode's footer.
+    for read in ({"session_id": "s", "box": "clear"}, {"session_id": "s", "turn": None, "box": "clear"}):
+        request = {"page_id": "p", "notes": [note], "screen": read}
+        assert tray_contracts.TraySendRequest.model_validate(request).screen == tray_contracts.TrayScreenRead(
+            session_id="s", turn=None, box="clear",
+        )
+    assert tray_contracts.TrayScreenRead.model_validate({"session_id": "s", "turn": "idle"}).box is None
     for refused in (
         {"session_id": "s", "turn": "busy"}, {"turn": "idle"}, {"session_id": "", "turn": "idle"},
         {"session_id": "s", "turn": "idle", "at": "2026-12-06T09:00:05Z"},
+        {"session_id": "s", "box": "empty"}, {"session_id": "s", "box": "covered"},
     ):
         with pytest.raises(ValidationError):
             tray_contracts.TraySendRequest.model_validate({"page_id": "p", "notes": [note], "screen": refused})
-    # A screen read travels only as a session and its turn.
+    # A screen read travels only as a session, its turn and its box.
     with pytest.raises(ValidationError):
         tray_contracts.TraySendRequest.model_validate({"page_id": "p", "notes": [note], "screen_turn": "idle"})
     prompt = {"at": "2026-12-06T09:00:00.120Z", "digest": "0" * 64, "queued": True, "drained_at": None}
