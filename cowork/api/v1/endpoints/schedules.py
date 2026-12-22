@@ -204,14 +204,14 @@ def _update_schedule(scoped: ScopedSession, *, schedule_id: UUID, changes: dict)
     return _serialize(schedule, scoped)
 
 
-@router.delete("/{schedule_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{schedule_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require(WindowProof))])
 def delete_schedule(schedule_id: UUID, scoped: ScopedSessionDep):
     deleted = ScheduleService(scoped).delete_schedule(schedule_id)
     if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Schedule not found")
 
 
-@router.post("/{schedule_id}/pause", response_model=ScheduleResponse)
+@router.post("/{schedule_id}/pause", response_model=ScheduleResponse, dependencies=[Depends(require(WindowProof))])
 def pause_schedule(schedule_id: UUID, scoped: ScopedSessionDep):
     try:
         return _serialize(ScheduleService(scoped).pause_schedule(schedule_id), scoped)

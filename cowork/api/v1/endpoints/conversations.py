@@ -114,7 +114,12 @@ def _list_conversations(
     )
 
 
-@router.post("/", status_code=status.HTTP_201_CREATED, response_model=ConversationListItem)
+@router.post(
+    "/",
+    status_code=status.HTTP_201_CREATED,
+    response_model=ConversationListItem,
+    dependencies=[Depends(require(WindowProof))],
+)
 async def create_conversation(body: ConversationCreateRequest, scope: TenantScopeDep):
     unit = run_db if body.project_id is not None else run_efs_unit
     return await unit(partial(_create_conversation, body=body), scope=scope)
@@ -158,7 +163,7 @@ def get_conversation(conversation_id: UUID, scoped: ScopedSessionDep):
     )
 
 
-@router.patch("/{conversation_id}", response_model=ConversationListItem)
+@router.patch("/{conversation_id}", response_model=ConversationListItem, dependencies=[Depends(require(WindowProof))])
 async def update_conversation(conversation_id: UUID, body: ConversationUpdateRequest, scope: TenantScopeDep):
     # A project named by name may be the general one, provisioned on first use.
     unit = run_efs_unit if body.project_id is None and body.project else run_db
@@ -191,7 +196,11 @@ def _update_conversation(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
 
 
-@router.post("/{conversation_id}/move", response_model=ConversationListItem)
+@router.post(
+    "/{conversation_id}/move",
+    response_model=ConversationListItem,
+    dependencies=[Depends(require(WindowProof))],
+)
 async def move_conversation(conversation_id: UUID, body: ConversationMoveRequest, scope: TenantScopeDep):
     """Move a task to another project. With `move_objects` (default), the
     artifacts the task created are relocated into the destination project;
@@ -270,7 +279,7 @@ def get_messages(
     return page.model_dump(by_alias=True)
 
 
-@router.delete("/{conversation_id}")
+@router.delete("/{conversation_id}", dependencies=[Depends(require(WindowProof))])
 async def delete_conversation(conversation_id: UUID, scope: TenantScopeDep):
     found = await run_efs_unit(
         lambda session: ConversationService(session).delete_conversation(conversation_id), scope=scope
@@ -280,7 +289,7 @@ async def delete_conversation(conversation_id: UUID, scope: TenantScopeDep):
     return {"ok": True}
 
 
-@router.delete("/{conversation_id}/turns/{message_id}")
+@router.delete("/{conversation_id}/turns/{message_id}", dependencies=[Depends(require(WindowProof))])
 async def delete_conversation_turn(conversation_id: UUID, message_id: UUID, scope: TenantScopeDep):
     """Delete a turn (user+assistant exchange) and everything after it.
 
@@ -366,7 +375,7 @@ def add_conversation_folder(
 @router.delete(
     "/{conversation_id}/folders/{folder_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=_FOLDER_ROUTE_GUARDS,
+    dependencies=[*_FOLDER_ROUTE_GUARDS, Depends(require(WindowProof))],
 )
 def remove_conversation_folder(conversation_id: UUID, folder_id: UUID, scoped: ScopedSessionDep):
     """Detach one working folder from the chat. Nothing on disk changes."""
