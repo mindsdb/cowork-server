@@ -854,42 +854,35 @@ def _repository(tmp_path, add_work_item_project_resources):
     return checkout
 
 
-#: Each row is the Code Project's mode, and whether Auto starts Build, which writes code, on Codex · MindsHub in
-#: it: only in the mode that still sends each of the agent's writes to the Inbox.
-ENGINE_MODES: list[tuple[str, PermissionMode, bool]] = [
-    ("Ask for approval", PermissionMode.supervised, True),
-    ("Approve for me", PermissionMode.workspace, False),
-    ("Full access", PermissionMode.full_access, False),
-]
+#: The Code Project modes that let an agent write. Auto starts Build, which writes code, on Codex · MindsHub in each
+#: of them, since it builds in Ask for approval.
+WRITING_MODES = {
+    "Ask for approval": PermissionMode.supervised,
+    "Approve for me": PermissionMode.workspace,
+    "Full access": PermissionMode.full_access,
+}
 
 
-@pytest.mark.parametrize(("case", "project_mode", "starts"), ENGINE_MODES, ids=[case for case, *_ in ENGINE_MODES])
-async def test_auto_starts_a_writer_on_codex_mindshub_only_while_its_writes_ask(
-    api, body, factory_home, tmp_path, add_work_item_project_resources, case, project_mode, starts,
+@pytest.mark.parametrize("project_mode", WRITING_MODES.values(), ids=WRITING_MODES)
+async def test_auto_starts_a_writer_on_codex_mindshub_whatever_its_projects_mode(
+    api, body, factory_home, tmp_path, add_work_item_project_resources, project_mode,
 ):
-    checkout = _repository(tmp_path, add_work_item_project_resources)
+    _repository(tmp_path, add_work_item_project_resources)
     set_project_mode(factory_home, body["project_id"], project_mode)
     async with api as client:
         item_id, ask_id = await _auto_next_ask(client, body, factory_home, own=OWN_CODEX_ENGINE, kind="feature")
         card = _card(factory_home, ask_id)
         assert (card.proposal.flow_agent, card.proposal.harness) == ("build", "codex_engine")
-        assert card.permission == EnginePermission(engine_mode=project_mode, skips_asks=not starts)
+        assert card.permission == EnginePermission(engine_mode=project_mode, skips_asks=False)
         assert "auto_start_hold" not in card.model_dump()
-        assert (card.auto == AutoAnswer(decision="start")) is starts
+        assert card.auto == AutoAnswer(decision="start")
         pick = {**_opened_on(card), "engine_permission_mode": project_mode.value}
         answered = await _branch_start(client, card, pick=pick, by_auto=True)
-        if starts:
-            assert answered.status_code == 200, answered.text
-            with read_transaction(db_uri=factory_home.db_uri) as db:
-                assert (db.get(AskRow, ask_id).go_by, db.get(AskRow, ask_id).answered_in) == ("auto", "auto")
-            assert _log(factory_home, item_id) == ["Started Build on Codex · MindsHub, high effort, as Plan suggested."]
-        else:
-            assert (answered.status_code, answered.json()) == (409, {"error": "auto_declined"})
-            # A start Auto declines makes no branch and writes no line.
-            assert git(checkout, "branch", "--list", "work-item-fixture") == ""
-            assert _log(factory_home, item_id) == []
-            # The person's own click still starts it.
-            assert (await _branch_start(client, card, pick=pick)).status_code == 200
+        assert answered.status_code == 200, answered.text
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            row = db.get(AskRow, ask_id)
+            assert (row.go_by, row.answered_in, row.go_pick["ask_first"]) == ("auto", "auto", True)
+        assert _log(factory_home, item_id) == ["Started Build on Codex · MindsHub, high effort, as Plan suggested."]
 
 
 @pytest.fixture
@@ -1576,15 +1569,14 @@ async def test_auto_runs_the_tickets_chain_from_start_work_to_reviews_sign_off(
     ]
 
 
-@pytest.mark.parametrize(("case", "project_mode", "starts"), ENGINE_MODES, ids=[case for case, *_ in ENGINE_MODES])
-async def test_a_hand_off_that_suggests_build_on_codex_mindshub_warns_and_waits_in_a_mode_that_skips_asks(
-    api, body, factory_home, tmp_path, add_work_item_project_resources, case, project_mode, starts,
+@pytest.mark.parametrize("project_mode", WRITING_MODES.values(), ids=WRITING_MODES)
+async def test_auto_starts_the_build_on_codex_mindshub_a_hand_off_suggests(
+    api, body, factory_home, tmp_path, add_work_item_project_resources, project_mode,
 ):
     """Start work, on Claude · MindsHub, suggests Build on Codex · MindsHub, off the person's own Claude · MindsHub
-    picks. The next-agent ask opens on the suggestion with the engine's permission setting, whose ``skips_asks`` is
-    the card's warning, in the Code Project's mode. Auto starts Build only in "Ask for approval": under "Approve for
-    me" or "Full access" Build would push with no ask, so the ask waits on the person's Start."""
-    checkout = _repository(tmp_path, add_work_item_project_resources)
+    picks. The next-agent ask opens on the suggestion with the Code Project's mode and no warning, and Auto starts
+    Build in each mode, since Build asks before it pushes in all of them."""
+    _repository(tmp_path, add_work_item_project_resources)
     set_project_mode(factory_home, body["project_id"], project_mode)
     async with api as client:
         item_id, ask_id = await _auto_next_ask(client, body, factory_home, own=OWN_MINDSHUB, kind="feature",
@@ -1593,21 +1585,13 @@ async def test_a_hand_off_that_suggests_build_on_codex_mindshub_warns_and_waits_
         assert (card.proposal.flow_agent, card.proposal.harness, card.proposal.suggested_by) == (
             "build", "codex_engine", "start_work",
         )
-        assert card.permission == EnginePermission(engine_mode=project_mode, skips_asks=not starts)
+        assert card.permission == EnginePermission(engine_mode=project_mode, skips_asks=False)
         assert "auto_start_hold" not in card.model_dump()
-        assert (card.auto == AutoAnswer(decision="start")) is starts
+        assert card.auto == AutoAnswer(decision="start")
         pick = {**_opened_on(card), "engine_permission_mode": project_mode.value}
         answered = await _branch_start(client, card, pick=pick, by_auto=True)
-        if starts:
-            assert answered.status_code == 200, answered.text
-            assert _log(factory_home, item_id) == [
-                "Started Build on Codex · MindsHub, high effort, as Plan suggested.",
-            ]
-            return
-        assert (answered.status_code, answered.json()) == (409, {"error": "auto_declined"})
-        assert git(checkout, "branch", "--list", "work-item-fixture") == ""
-        assert _log(factory_home, item_id) == []
-        assert (await _branch_start(client, card, pick=pick)).status_code == 200
+        assert answered.status_code == 200, answered.text
+        assert _log(factory_home, item_id) == ["Started Build on Codex · MindsHub, high effort, as Plan suggested."]
 
 
 async def test_a_codex_builds_plan_shows_no_rows_and_its_approval_leaves_ultracode_off(
@@ -1648,6 +1632,38 @@ async def test_a_codex_builds_plan_shows_no_rows_and_its_approval_leaves_ultraco
         assert (db.get(AskRow, plan.ask_id).decision, projection.pick.ultracode) == ("approve_review_edits", False)
     assert [event for event in events_after(db_uri=factory_home.db_uri, after=0)
             if event.session_id == build and event.kind == "effort.changed"] == []
+
+
+@pytest.mark.parametrize(("project_mode", "approves"), [
+    *[(mode, True) for mode in WRITING_MODES.values()], (PermissionMode.read_only, False),
+], ids=[*WRITING_MODES, "Read only"])
+async def test_auto_approves_a_codex_mindshub_writers_plan_unless_its_project_is_read_only(
+    api, body, factory_home, tmp_path, add_work_item_project_resources, monkeypatch, project_mode, approves,
+):
+    """The plan's go sets the mode the writer builds in from its Project's mode now, not from the launch's go: Ask for
+    approval, which Auto approves, or Read only, in which it can't build, so that plan waits on the person."""
+    _repository(tmp_path, add_work_item_project_resources)
+    monkeypatch.setattr(launch_routes, "engine_task_creator", lambda *, db_uri: _created_engine_task)
+    monkeypatch.setattr(ask_routes, "reconcile_writer_now", lambda **_: None)
+    set_project_mode(factory_home, body["project_id"], PermissionMode.supervised)
+    async with api as client:
+        item_id, ask_id = await _auto_next_ask(client, body, factory_home, own=OWN_CODEX_ENGINE, kind="feature")
+        card = _card(factory_home, ask_id)
+        pick = {**_opened_on(card), "engine_permission_mode": PermissionMode.supervised.value}
+        assert (await _branch_start(client, card, pick=pick, by_auto=True)).status_code == 200
+        build = str(uuid4())
+        assert (await prepare(client, card, build)).status_code == 200
+        assert (await start_engine(client, card, build)).status_code == 200
+        set_project_mode(factory_home, body["project_id"], project_mode)
+        plan = _card(factory_home, _agent_done(factory_home, build, agent_step="plan", summary="Patch the retry.")
+                     .ask_id)
+        assert plan.auto == (AutoAnswer(decision="approve_review_edits") if approves else None)
+        if approves:
+            assert (await _send_auto(client, plan)).status_code == 200
+    approval = ["Approved Build's plan, for a build at high effort."] if approves else []
+    assert _log(factory_home, item_id) == [
+        *approval, "Started Build on Codex · MindsHub, high effort, as Plan suggested.",
+    ]
 
 
 async def _claude_agent_with_hooks(client, home, *, ask_id: str, opened_seq: int | None = None,

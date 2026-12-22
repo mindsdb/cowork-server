@@ -629,6 +629,42 @@ async def test_start_again_starts_the_agent_with_its_gos_start_line(store, quitt
     assert (row.state, row.name) == ("starting", f"start-work-{short_work_item_id(store.work_item_id)}")
 
 
+async def test_start_again_sets_ask_in_the_inbox_on_an_older_go_and_a_restore_keeps_it(store):
+    """An older build used the go for the trust step with Ask in the Inbox off. No process ran the agent yet, so
+    Start again starts it as a new go does, and the go keeps that for the agent's later restore."""
+    async with _client() as client:
+        session_id, seq = await codex_launched(client, store, trust_step=True)
+        older = CODEX_PICK.model_copy(update={"ask_first": False})
+        with write_transaction(db_uri=store.db_uri) as db:
+            db.get(AskRow, ASK).go_pick = older.model_dump(mode="json")
+        await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=0)
+        again = await relaunch(client=client, session_id=session_id, intent="start_again", seq=seq)
+        assert again.status_code == 200, again.text
+        assert (again.json()["start_line"], again.json()["ask_first"]) == (START_LINE, True)
+        with read_transaction(db_uri=store.db_uri) as db:
+            assert GoPick.model_validate(db.get(AskRow, ASK).go_pick) == older.model_copy(update={"ask_first": True})
+        seq = again.json()["launch_seq"]
+        put = await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=seq_headers(seq=seq),
+                               json=codex_spawn())
+        assert put.status_code == 204, put.text
+        restored = await relaunch(client=client, session_id=session_id, intent="restore", seq=seq)
+    assert restored.status_code == 200, restored.text
+    assert (restored.json()["trust_step"], restored.json()["ask_first"]) == (False, True)
+
+
+async def test_a_restore_of_a_codex_agent_that_ran_keeps_its_older_gos_setting(store):
+    async with _client() as client:
+        session_id, seq = await codex_launched(client, store)
+        older = CODEX_PICK.model_copy(update={"ask_first": False})
+        with write_transaction(db_uri=store.db_uri) as db:
+            db.get(AskRow, ASK).go_pick = older.model_dump(mode="json")
+        restored = await relaunch(client=client, session_id=session_id, intent="restore", seq=seq)
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["ask_first"] is False
+    with read_transaction(db_uri=store.db_uri) as db:
+        assert GoPick.model_validate(db.get(AskRow, ASK).go_pick) == older
+
+
 async def test_start_again_is_refused_after_a_launch_with_no_trust_step(store):
     async with _client() as client:
         session_id, seq = await codex_launched(client, store)
@@ -1315,6 +1351,23 @@ async def test_the_start_box_starts_its_first_agent_in_a_codex_tab(api, body):
     assert (answer["harness"], answer["launch_mode"], answer["effort"], answer["permission_mode"], answer["ask_first"]) == (
         "codex_tab", None, "ultra", None, True,
     )
+
+
+@pytest.mark.parametrize("harness", ["codex_tab", "codex_engine"])
+async def test_an_older_windows_codex_click_reads_back_as_it_was_sent(api, body, factory_home, harness):
+    """An older window starts the agent only when the pick it reads back equals the one it clicked, Ask in the Inbox
+    included, and its click held none. So the pick a window reads leaves out the Ask in the Inbox the go records."""
+    clicked = {**CODEX_START_PICK, "harness": harness}
+    async with api as client:
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, "pick": clicked})
+        assert posted.status_code == 201, posted.text
+        receipt = posted.json()
+        opening = await client.get(f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}/launch-opening", headers=START,
+                                   params={"ask_id": receipt["proposal_ask_id"]})
+    assert opening.status_code == 200, opening.text
+    assert (opening.json()["state"], opening.json()["pick"]) == ("approved", clicked)
+    with read_transaction(db_uri=factory_home.db_uri) as session:
+        assert session.get(AskRow, receipt["proposal_ask_id"]).go_pick["ask_first"] is True
 
 
 async def test_the_coordinator_starts_in_a_codex_tab(api, factory_work_item_project):

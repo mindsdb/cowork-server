@@ -15,7 +15,9 @@ from cowork.factory.branch_worktrees import authority, branch_leases
 from cowork.factory.coordinator_successors import AbandonedReplacement, replacement_reservation
 from cowork.factory.contract import HOSTED_HARNESSES, SESSION_RESUME_CONTINUATION_PATH, SessionIdText
 from cowork.factory.events import SessionLaunchingData
-from cowork.factory.go_records import GoNotRecorded, GoPick, claude_command_line, record_go_in_transaction
+from cowork.factory.go_records import (
+    GoNotRecorded, GoPick, claude_command_line, codex_asks_first, record_go_in_transaction,
+)
 from cowork.factory.handoffs import current_flow_session
 from cowork.factory.launch_routes import LaunchRoute, factory_route
 from cowork.factory.library import LibraryError
@@ -123,7 +125,8 @@ def _open(*, session: Session, db_uri: str, owner: str, session_id: str, body: C
     current = SessionProjection.model_validate(session.get(FactorySessionRow, target.session_id).projection)
     if previous.go_pick.get("flow_agent") != target.flow_agent or previous.go_pick.get("harness") != target.harness:
         raise _changed()
-    pick = GoPick.model_validate({**previous.go_pick, **current.pick.model_dump()})
+    # A Codex go starts with Ask in the Inbox, whatever the go it copies recorded.
+    pick = codex_asks_first(pick=GoPick.model_validate({**previous.go_pick, **current.pick.model_dump()}))
     item = None
     expected_holder = None
     if target.work_item_id:

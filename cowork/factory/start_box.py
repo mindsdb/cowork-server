@@ -519,8 +519,8 @@ def _record_click(
     # The proposal fixes which agent runs and its first prompt: the Start box's
     # or the start card's own text, or the line a coordinator's
     # ``session_propose`` wrote, which its card shows before Start. Only the
-    # model controls and Ask in the Inbox are editable in this window. Without
-    # Ask in the Inbox, its personal login inherits permissions.
+    # model controls are editable in this window. ``go_pick`` sets the agent's
+    # permission, whatever the window sent as Ask in the Inbox.
     # The Start box's first agent runs on Claude Code or Codex in a hosted tab,
     # or as a Codex engine session. The coordinator runs in a hosted tab on the
     # harness its start card picked, and a coordinator's proposals run on

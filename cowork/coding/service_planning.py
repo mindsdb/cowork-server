@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from cowork.coding.contracts import CodingEvent, CodingSession, EventType, ModeTurnRequest, SessionStatus
+from cowork.coding.contracts import (
+    CodingEvent, CodingSession, EventType, ModeTurnRequest, PermissionMode, SessionStatus,
+)
 from cowork.coding.control_errors import StateConflict
 from cowork.coding.engines.base import EngineCredentials
 
@@ -46,11 +48,20 @@ class CodingPlanningOperations:
                 self.runtimes.close_locked(session_id)
                 return self.store.update_session(session_id, lambda current: setattr(current, "task_mode", "plan"))
 
-    def submit_mode_turn(self, session_id: str, request: ModeTurnRequest, credentials: EngineCredentials) -> CodingSession:
+    def submit_mode_turn(
+        self, session_id: str, request: ModeTurnRequest, credentials: EngineCredentials, *,
+        permission_mode: PermissionMode | None = None,
+    ) -> CodingSession:
         """Change mode and start its turn under the same lifecycle reservation.
 
         A failed start restores the previous mode. The event-count precondition
         prevents two windows from approving a superseded plan.
+
+        ``permission_mode`` is the permission a Factory writer's plan go builds
+        in (cowork.factory.engine_plan_go.send_build_turn), never a field of a
+        window's request. It is saved with the task mode and replaces what the
+        task held: a permission picked for its next turn, the commands it was
+        allowed for good, and its network access. A failed start restores them.
         """
         with self.runtimes.session_lock(session_id):
             with self._maintenance_session(session_id, "Wait for this turn to finish before changing mode") as session:
@@ -75,9 +86,18 @@ class CodingPlanningOperations:
                 intent = self._validated_command_intent(target, request.prompt, request.attachments)
                 if intent.runs_immediately or intent.is_compaction:
                     raise ValueError("Send an instruction to change modes; run this command without changing mode")
-                previous = session.task_mode
+                values: dict = {"task_mode": request.task_mode}
+                if permission_mode is not None:
+                    values |= {"permission_mode": permission_mode, "next_permission_mode": None,
+                               "command_approval_grants": [], "network_access": False}
+                previous = {name: getattr(session, name) for name in values}
+
+                def change(current: CodingSession) -> None:
+                    for name, value in values.items():
+                        setattr(current, name, value)
+
                 self.runtimes.close_locked(session_id)
-                self.store.update_session(session_id, lambda current: setattr(current, "task_mode", request.task_mode))
+                changed = self._save_config(session, values, change)
                 try:
                     return self._submit_turn(
                         session_id, request.prompt, credentials, request.attachments,
@@ -85,7 +105,8 @@ class CodingPlanningOperations:
                     )
                 except Exception as exc:
                     def restore(current: CodingSession) -> None:
-                        current.task_mode = previous
+                        for name, value in previous.items():
+                            setattr(current, name, value)
                         # Rejected preflight leaves the previous run unchanged.
                         # Worker-start failures already have a failed run and
                         # retain the normal recovery flow instead.
@@ -93,8 +114,9 @@ class CodingPlanningOperations:
                             current.status = session.status
                             current.last_error = session.last_error
 
+                    self._save_config(changed, previous, restore)
                     self._emit(session_id, CodingEvent(
                         type=EventType.session, title="Could not change task mode",
                         text=str(exc), phase="failed",
-                    ), restore)
+                    ))
                     raise

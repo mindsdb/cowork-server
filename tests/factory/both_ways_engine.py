@@ -3,13 +3,11 @@
 A run sets the Code Project's mode and opens Start work, Build and Review in turn. For each agent it reads the ask
 on /state as the window does, sends the pick that window sends (the shown engine mode when the ask carries one),
 prepares the agent's folders, starts its engine and takes the plan go. It records the setting the ask showed, the
-mode the task runs in, and the approval policy and reviewer Codex runs with after the go, which say whether the
-Inbox still gets asks from the agent.
+mode the task runs in before the plan go and the mode it builds in after it, and the approval policy and reviewer
+Codex runs with after the go, which say whether the Inbox still gets asks from the agent.
 
 test_permission_setting.py runs the module at the head and compares the rows with a fixture the module captured in
-an export of an earlier base. That base took a writer's plan go as a bare mode turn to build, which Code refuses
-before a writer's Plan ask has the go. Either way the build turn runs on the mode and policy the go recorded, which
-is what the rows hold.
+an export of the base.
 """
 
 import asyncio
@@ -51,8 +49,10 @@ class EngineRun(BaseModel):
     project_mode: PermissionMode
     #: The setting the ask showed, or None where the ask carried none.
     shown: ShownPermission | None
-    #: The mode the engine task runs in.
+    #: The mode the engine task runs in before its plan go.
     runs: PermissionMode
+    #: The mode it builds in after the plan go.
+    builds: PermissionMode
     #: Codex's approval policy and reviewer once the plan go starts the build turn.
     approval_policy: str
     approvals_reviewer: str
@@ -122,7 +122,7 @@ async def _after_go(
     assert built.task_mode == "build"
     launch = prepare_launch(built, Path(task.workspace_path), "http://127.0.0.1:9")
     return EngineRun(agent=agent, project_mode=mode, shown=shown, runs=task.permission_mode,
-                     approval_policy=launch.approval_policy, approvals_reviewer=launch.approvals_reviewer)
+                     builds=built.permission_mode, approval_policy=launch.approval_policy, approvals_reviewer=launch.approvals_reviewer)
 
 
 async def _start_engine(client, card, session_id: str) -> None:

@@ -3,9 +3,10 @@
 A writer starts in Code's plan task mode, which keeps its sandbox read-only and
 refuses every escalation (``cowork.coding.engines.codex_config.prepare_launch``).
 It saves its plan page and opens its Plan ask (``cowork.factory.handoffs``), then
-ends its turn. The go on that ask sends Code's mode turn to build, and the task
-then runs in the permission its launch's go recorded
-(``cowork.factory.go_records.engine_task_mode``). The send claims the go it uses
+ends its turn. The go on that ask sends Code's mode turn to build, and sets the
+task to Ask for approval, or to Read only on a Read only Project, whatever the
+work item's Mode and whatever the person picked in Chat while it planned
+(``cowork.factory.go_records.engine_build_mode``). The send claims the go it uses
 in the ask's ``go_used_at``, so each go starts one build turn. A plan the writer
 revises after its go opens a new Plan ask without that mark, so the task moves
 back to plan once no turn runs, or at the latest when its next turn starts, and
@@ -22,12 +23,13 @@ from typing import TYPE_CHECKING, NamedTuple, Protocol
 from pydantic import ValidationError
 from sqlmodel import Session, col, select
 
-from cowork.coding.contracts import CodingSession, ModeTurnRequest, SessionStatus
+from cowork.coding.contracts import CodingSession, ModeTurnRequest, PermissionMode, SessionStatus
 from cowork.coding.control_errors import EngineRecordsDeleted, StateConflict
 from cowork.coding.engines.base import EngineCredentials
 from cowork.factory import session_wrap_up
 from cowork.factory.engine_events import serves_desktop_store
 from cowork.factory.events import SessionLaunchingData
+from cowork.factory.go_records import engine_build_mode
 from cowork.factory.handoffs import WRITER_PLANS
 from cowork.factory.models import AskRow, FactoryEventRow, FactorySessionRow
 from cowork.factory.session_launches import last_launch_state_in_transaction
@@ -68,7 +70,8 @@ class ModeTurns(Protocol):
     def get_session(self, session_id: str) -> CodingSession: ...
 
     def submit_mode_turn(self, session_id: str, request: ModeTurnRequest,
-                         credentials: EngineCredentials) -> CodingSession: ...
+                         credentials: EngineCredentials, *, permission_mode: PermissionMode | None = None,
+                         ) -> CodingSession: ...
 
     def return_to_plan(self, session_id: str) -> CodingSession: ...
 
@@ -247,7 +250,7 @@ def send_build_turn(*, db_uri: str, session_id: str, service: ModeTurns, credent
     (``cowork.coding.turns.TurnExecutor``). A task already building, an ended agent or a deleted task has nothing
     to do, and a go for an agent that Stop's wrap-up is stopping, or stopped, waits for its Resume (_held_by_wrap_up).
     With no MindsHub key the engine can't open, so the go stays due until the desktop pushes its key
-    (send_due_build_turns).
+    (send_due_build_turns). A writer whose Code Project is gone has no permission to build in, so its go stays due.
 
     The send claims the go before it submits (_claim_go), so a go starts one build turn. A person's own move to plan
     after the go stands: the go is used, so neither a turn's end nor the sweep moves the task back to build. A submit
@@ -266,6 +269,9 @@ def send_build_turn(*, db_uri: str, session_id: str, service: ModeTurns, credent
             if _held_by_wrap_up(db=db, session_id=session_id):
                 return False
             mark = newest.go_used_at
+            permission_mode = engine_build_mode(session=db, project_id=newest.project_id, flow_agent=flow_agent)
+        if permission_mode is None:
+            return False
         task = _code_task(service, session_id)
         if task is None or task.task_mode != "plan" or task.status in TURN_RUNNING:
             return False
@@ -280,7 +286,7 @@ def send_build_turn(*, db_uri: str, session_id: str, service: ModeTurns, credent
             # Code refuses the mode turn when the task changed since the read above (its event-count precondition).
             service.submit_mode_turn(session_id, ModeTurnRequest(
                 task_mode="build", prompt=build_line(flow_agent), expected_event_count=task.event_count,
-            ), credentials)
+            ), credentials, permission_mode=permission_mode)
         except Exception:
             clear_claim(db_uri=db_uri, claim=claim)
             raise

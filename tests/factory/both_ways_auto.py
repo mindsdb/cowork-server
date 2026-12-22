@@ -279,10 +279,10 @@ MODES: tuple[Mode, ...] = get_args(Mode)
 CROSSED_MODES: tuple[Mode, ...] = ("manual", "auto", "auto_after")
 #: A setting Auto reads. The hosted Claude family: a default mode that skips asks (``bypassPermissions``,
 #: ``dontAsk``), a file Cowork can't read, and ``disableAutoMode`` set to ``disable``, which Auto allows. The Codex
-#: engine family: a Project mode that skips asks (``full_access``, ``workspace``), and a writer's go with Ask in the
-#: Inbox (``ask_first``) on a Project that skips asks, which Auto allows for a plan. The Anton family: the person's
-#: own Anthropic key saved in Settings, which puts Anton's turns on that key and off MindsHub; and Anton's write
-#: approval on with ``all`` unchecked writes held, the one member Auto starts any Anton agent under, on with
+#: engine family: a Project mode under which an agent skips asks (``full_access``, ``workspace``) unless its go or its
+#: plan's go says otherwise, and a writer's go with Ask in the Inbox (``ask_first``) on such a Project. The Anton
+#: family: the person's own Anthropic key saved in Settings, which puts Anton's turns on that key and off MindsHub;
+#: and Anton's write approval on with ``all`` unchecked writes held, the one member Auto starts any Anton agent under, on with
 #: ``own``, off, and a value Anton can't read. ``none`` leaves Anton's write approval at Anton's own default, off,
 #: since the bench gives Anton's settings no .env file to read. ``anton_own_key`` keeps write approval on with
 #: ``all``, so only the key moves.
