@@ -72,6 +72,8 @@ class Check:
     cleanup_only: bool
     #: The agents at rest (``_at_rest``), which the close ends with the work item and never lists.
     finished: list[SessionProjection] = field(default_factory=list)
+    #: The ids of the ``agents`` that wait on the person; the others work.
+    needs_you: frozenset[str] = frozenset()
 
 
 def _lifecycle_ask(ask: AskRow) -> bool:
@@ -119,11 +121,14 @@ def _at_rest(session: Session, agent: SessionProjection, *, lines: Collection[st
     return queued is None and not open_waits(session=session, session_id=agent.session_id)
 
 
-def _running(session: Session, item_id: str, agent: SessionProjection) -> RunningAgent:
-    waits = agent.group == "needs_you" or open_waits(session=session, session_id=agent.session_id)
+def _needs_you(session: Session, agent: SessionProjection) -> bool:
+    return agent.group == "needs_you" or open_waits(session=session, session_id=agent.session_id)
+
+
+def _running(item_id: str, agent: SessionProjection, *, needs_you: bool) -> RunningAgent:
     return RunningAgent(work_item_id=item_id, session_id=agent.session_id, name=agent.name, harness=agent.harness,
                         launch_seq=agent.launch_seq, stop_capability=lifecycle_stop_capability(agent),
-                        doing="needs_you" if waits else "working")
+                        doing="needs_you" if needs_you else "working")
 
 
 def _todo_check(*, item: WorkItem, action: Action) -> Check:
@@ -148,12 +153,13 @@ def _check(session: Session, *, item: WorkItem, action: Action, inventory: Clean
         agents = _agents(session, item)
         lines = agents_with_line_on_its_way(db=session, owner=item.owner_user_id) if agents else {}
         finished = [agent for agent in agents if _at_rest(session, agent, lines=lines)]
-        return Check(item, _asks(session, item, action), [a for a in agents if a not in finished], inventory, False,
-                     finished)
+        running = [agent for agent in agents if agent not in finished]
+        return Check(item, _asks(session, item, action), running, inventory, False, finished,
+                     frozenset(agent.session_id for agent in running if _needs_you(session, agent)))
     raise InvalidTransition(item.state)
 
 
-def _findings(session: Session, checks: list[Check], action: Action, selection: str) -> tuple[LifecycleResult, str]:
+def _findings(checks: list[Check], action: Action, selection: str) -> tuple[LifecycleResult, str]:
     result = LifecycleResult()
     facts = []
     for check in checks:
@@ -163,7 +169,8 @@ def _findings(session: Session, checks: list[Check], action: Action, selection: 
                                         draft_pr=draft_pr_of(row=a), linear_kind=linear_kind_of(row=a),
                                         question_texts=hook_question_texts(row=a))
                                 for a in asks)
-        result.running_agents.extend(_running(session, item_id, agent) for agent in check.agents)
+        result.running_agents.extend(_running(item_id, agent, needs_you=agent.session_id in check.needs_you)
+                                     for agent in check.agents)
         targets = []
         if check.inventory is not None:
             inventory = check.inventory
@@ -371,7 +378,7 @@ def _receipt(db: Session, rows: list[FactoryWorkItemRow], ids: list[str], action
         for agent in _agents(db, items[row.id]):
             if agent.session_id not in receipt.launches or agent.launch_seq != receipt.launches[agent.session_id]:
                 continue
-            running = _running(db, row.id, agent)
+            running = _running(row.id, agent, needs_you=_needs_you(db, agent))
             original = receipt.stop_capabilities.get(agent.session_id, running.stop_capability)
             accepted = receipt.requested_stops.get(agent.session_id)
             if accepted and accepted.launch_seq == agent.launch_seq:
@@ -535,7 +542,7 @@ def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choic
                     # would run with no inventory. The window reads the item again.
                     return LifecycleResult(kind="stale")
                 checks.append(_check(db, item=_read(session=db, row=row), action=action, inventory=inventories.get(item_id)))
-            result, token = _findings(db, checks, action, request_scope if choice.close_handoff else selection)
+            result, token = _findings(checks, action, request_scope if choice.close_handoff else selection)
             hazards = result.open_asks or result.running_agents or result.uncommitted_files or result.unpushed_branches
             stale = choice.confirm and choice.confirmation_token != token
             prompted = any(c.cleanup_only or (action == "done" and c.item.pending_close == "merge") for c in checks)
