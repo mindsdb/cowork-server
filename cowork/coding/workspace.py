@@ -12,8 +12,9 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections.abc import Callable
-from contextlib import ExitStack
+import uuid
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import IO, TYPE_CHECKING
@@ -167,6 +168,37 @@ class ApplyPlan:
             raise ValueError("a Git handoff plan cannot contain local-copy paths")
         if self.kind == WorkspaceKind.local_copy and self.git_patch is not None:
             raise ValueError("a local-copy handoff plan cannot contain a Git patch")
+
+
+@contextmanager
+def _shared_scratch(parent: Path) -> Iterator[Path]:
+    """A scratch folder that keeps its parent's access.
+
+    A sandboxed Git read runs under another Windows account, which cannot
+    open a ``tempfile`` folder. Give such a read an index or object store
+    from here, never from ``tempfile``.
+    """
+    parent.mkdir(parents=True, exist_ok=True)
+    scratch = parent / f"tmp-{uuid.uuid4().hex}"
+    scratch.mkdir()
+    try:
+        yield scratch
+    finally:
+        _remove_scratch(scratch)
+
+
+def _remove_scratch(path: Path) -> None:
+    def retry_writable(function, failed: str, _exc: BaseException) -> None:
+        # Git marks object files read-only, and Windows refuses to delete them.
+        os.chmod(failed, stat.S_IMODE(os.lstat(failed).st_mode) | stat.S_IWUSR)
+        function(failed)
+
+    try:
+        shutil.rmtree(path, onexc=retry_writable)
+    except OSError:
+        # A leftover folder costs disk space only; it must not fail the Git
+        # operation that used it.
+        logger.warning("Could not remove Git scratch folder %s", path, exc_info=True)
 
 
 def _truncate_at_file_boundary(patch: Path, limit: int) -> int:
@@ -463,6 +495,7 @@ class WorkspaceManager:
         self.worktrees_root = root / "workspaces"
         self.legacy_worktrees_root = root / "worktrees"
         self.snapshots_root = root / "snapshots"
+        self.scratch_root = root / "scratch"
         self.git = git or GitRunner()
         if getattr(self.git, "sandbox_home", None) is None:
             self.git.sandbox_home = root / "check-sandbox"
@@ -569,8 +602,8 @@ class WorkspaceManager:
         # write-tree may update the index cache. Take one coherent snapshot and
         # only give Git the copy, leaving the user's staging area byte-identical.
         index = root / self.git.run(root, "rev-parse", "--git-path", "index").stdout.strip()
-        with tempfile.TemporaryDirectory(prefix="cowork-staged-") as temporary:
-            snapshot = Path(temporary) / "index"
+        with _shared_scratch(self.scratch_root) as temporary:
+            snapshot = temporary / "index"
             try:
                 shutil.copyfile(index, snapshot)
             except FileNotFoundError:
@@ -1776,8 +1809,8 @@ class WorkspaceManager:
         snapshot_dir = self.snapshots_root / session_id
         snapshot_dir.mkdir(parents=True, exist_ok=True)
         snapshot = snapshot_dir / filename
-        with tempfile.TemporaryDirectory(dir=snapshot_dir) as temporary:
-            private = Path(temporary) / "index"
+        with _shared_scratch(snapshot_dir) as temporary:
+            private = temporary / "index"
             index_path = self.git.run(workspace, "rev-parse", "--path-format=absolute", "--git-path", "index")
             index = Path(index_path.stdout.rstrip("\r\n"))
             if index.is_file():
@@ -1793,7 +1826,7 @@ class WorkspaceManager:
                     workspace, "add", "-N", "--pathspec-from-file=-", "--pathspec-file-nul",
                     input_text=untracked, environment={**environment, "GIT_LITERAL_PATHSPECS": "1"},
                 )
-            patch = Path(temporary) / "snapshot.patch"
+            patch = temporary / "snapshot.patch"
             self.git.run(
                 workspace, "diff", "--no-ext-diff", "--no-textconv", "--binary", f"--output={patch.resolve()}", base_revision,
                 environment=environment,
