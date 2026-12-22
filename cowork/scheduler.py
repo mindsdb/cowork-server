@@ -536,9 +536,15 @@ def _create_run(
     session: ScopedSession, *, schedule_id: UUID, is_manual: bool, slot_at: datetime | None,
     trial: bool = False,
 ) -> UUID | None:
+    run_service = ScheduleRunService(session)
+    org_limit = None if is_manual else _org_run_limit()
     # A poll only nominates a slot. Serialize the final check with pause
     # and edit until create_run commits the claim.
     if not is_manual and slot_at is not None:
+        polled = session.get(Schedule, schedule_id)
+        if org_limit is not None and polled is not None and polled.org_id is not None:
+            # Before the schedule's row: Run now locks in this order too.
+            run_service.lock_org_runs(polled.org_id)
         schedule = ScheduleService(session).lock_schedule(schedule_id)
         if schedule is None:
             raise ScheduleGone(f"schedule {schedule_id} was deleted before its run")
@@ -547,9 +553,9 @@ def _create_run(
     # A cron run waits for its organization's place, counted in the insert's
     # transaction so replicas can't overshoot together. Run now is checked by
     # its request instead (org_runs_full), and refused with a reason.
-    return ScheduleRunService(session).create_run(
+    return run_service.create_run(
         schedule_id, is_manual=is_manual, slot_at=slot_at, lease_seconds=_RUN_LEASE_SECONDS,
-        org_limit=None if is_manual else _org_run_limit(), trial=trial,
+        org_limit=org_limit, trial=trial,
     ).id
 
 
