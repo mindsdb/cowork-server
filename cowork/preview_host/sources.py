@@ -9,7 +9,7 @@ from fastapi import HTTPException
 from starlette.requests import Request
 from starlette.responses import Response
 
-from cowork.api.v1.artifact_preview import wants_comment_layer
+from cowork.api.v1.artifact_preview import comment_layer_version
 from cowork.api.v1.artifact_scope import review_artifact_and_read
 from cowork.api.v1.endpoints.artifact_workspace import (
     _draft_file_response,
@@ -41,7 +41,7 @@ async def read_source(cap: Capability, token: str, rel_path: str, request: Reque
                 _draft_file_response,
                 rel_path=rel_path,
                 scope=LOCAL_SCOPE,
-                comments=wants_comment_layer(request),
+                comment_layer=comment_layer_version(request),
                 pdf_assets=f"/_t/{token}/{pdf_viewer.ASSET_PREFIX}",
                 cors=True,
                 dest=request.headers.get("sec-fetch-dest", "").strip().lower(),
