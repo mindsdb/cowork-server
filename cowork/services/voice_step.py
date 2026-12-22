@@ -475,8 +475,25 @@ def pick_rules(say: str, context: dict | None = None) -> Pick | None:
         return None
     if spelled and out.spelled is None:
         out.spelled = spelled
+    for k in ("target", "item", "control", "label", "to") + (("what",) if out.macro == "drag" else ()):
+        v = out.params.get(k)
+        if not isinstance(v, str):
+            continue
+        if k != "to" and _PRONOUN_TARGET.fullmatch(v.strip()):
+            del out.params[k]  # "it" / "the file" is the selection or the last object: the client resolves it, never a label
+        elif _ES_FOLDER.get(re.sub(r"(?i)^(?:la carpeta|carpeta|el|la) ", "", v.strip()).casefold()):
+            out.params[k] = _ES_FOLDER[re.sub(r"(?i)^(?:la carpeta|carpeta|el|la) ", "", v.strip()).casefold()]  # the folder's shown name
+        elif re.match(r"(?i)(?:la )?carpeta \S", v.strip()):
+            out.params[k] = re.sub(r"(?i)^(?:la )?carpeta ", "", v.strip())  # "carpeta Projects" is the folder Projects
+    if out.macro in ("replace_text", "type_text") and not out.params.get("field") and context.get("focused") and \
+            isinstance(context["focused"], str):
+        out.params["field"] = context["focused"][:80]  # "it" is the focused field
     _with_place(out, context)
     return out
+
+
+_PRONOUN_TARGET = re.compile(r"(?i)(?:it|that|this|them|those|these|lo|la|eso|esto|(?:the|this|that|el|la|este|esta|ese|esa) "
+                             r"(?:file|folder|item|one|thing|archivo|carpeta|cosa)|file|folder|archivo|carpeta)")
 
 
 # The place (rule 1): the app named now, else the one discussed last, else the front window; our windows never.
@@ -539,6 +556,8 @@ _TRAIL = re.compile(r"(?i)(?:,| and| y| then)(?: (?:open|abre|go to|go|ve a|ve|s
 def _without_trailing_fragment(text: str) -> str:
     """"ve a Slack y abre" -> "ve a Slack": a verb with nothing after it isn't part of the instruction yet."""
     text = " ".join(text.split())
+    if re.search(r"(?i) (?:and|y) (?:search|busca)$", text) and re.search(r"(?i)\b(?:query|search|búsqueda)\b.* (?:and|y) ", text):
+        return text  # "replace the query with X and search": the search is the submit, not a fragment
     cut = _TRAIL.sub("", text).strip()
     return cut if cut and cut != text else text
 
@@ -552,7 +571,8 @@ _GO_ON = re.compile(r"(?i)^(?:go on|continue|carry on|resume|keep going|go ahead
 _YES = re.compile(r"(?i)^(?:ok(?:ay)?|yes|yeah|yep|yup|sure|please do|do it|go for it|that one|correct|right|exactly|"
                   r"sounds good|perfect|great|fine|alright|all right|yes please|sí|si|vale|claro|dale|correcto|de acuerdo)"
                   r"(?:[,.!]?\s+(?:do it|go ahead|please|that's it|that one|type it|thanks|that's right|that's (?:her|him|them|"
-                  r"the one)|open it|ábrelo|eso))?$")
+                  r"the one)|open it|ábrelo|eso|don'?t save(?: it)?|without saving|discard(?: it| the changes)?|no lo guardes|"
+                  r"sin guardar))?$")
 _NO = re.compile(r"(?i)^(?:no|nope|nah|neither|none|neither of them|none of them|no(?:,)? neither|ninguno|ninguna|no es ninguno|"
                  r"(?:no[,.]?\s+)?ninguno de (?:los|las) dos|(?:no[,.]?\s+)?neither(?: one)?|no[,.]? none of (?:those|them))"
                  r"(?:[,.!]?\s+(?:thanks|thank you|gracias))?$")
@@ -1640,13 +1660,19 @@ def _r_replace(t, low, context, spelled):
     if m:
         v = m.group("v")
         if re.search(r"(?i)\s+and (?:search|hit enter|press enter|submit)$", v):
+            if re.search(r"(?i)query|search", low.split(" with ")[0].split(" to ")[0]):
+                return _p("search", text=spelled or _strip_quotes(re.sub(r"(?i)\s+and \w+(?: enter)?$", "", v)))
             return None  # search rule
         if re.fullmatch(r"(?i)(?:bigger|smaller|larger|full ?screen|dark|light|blue|red|green|bold|italic)", v) and \
                 not low.startswith(("replace", "change it to", "change the")):
             return None
         return _p("replace_text", text=spelled or _strip_quotes(v))
+    m = re.match(r"(?i)^(?:replace|change|cambia) (?:the |el |la )?(?:query|search(?: text| box)?|búsqueda) (?:with|to|for|por) "
+                 r"(?P<b>.+?),? (?:and|y) (?:search|hit enter|press enter|go|busca)$", t)
+    if m:  # a new query that is searched at once: one search, never an append
+        return _p("search", text=spelled or _strip_quotes(m.group("b")))
     m = re.match(r"(?i)^(?:replace|change|cambia) (?P<a>.+?) (?:with|to|for|por) (?P<b>.+)$", t)
-    if m:
+    if m and not re.search(r"(?i) and (?:search|hit enter|press enter|submit|go)$", m.group("b")):
         return _p("replace_text", text=spelled or _strip_quotes(m.group("b")), find=_strip_quotes(m.group("a")),
                   field=_field_of(str(context.get("focused"))) if context.get("focused") else None)
     return None
@@ -1930,7 +1956,8 @@ _FIELD_WORD = re.compile(r"(?i)(?:subject|title|name|email|search|message|body|a
 def _r_drag(t, low, context, spelled):
     if re.search(r"(?i)\b(?:make|drag)\b.*\b(?:sidebar|panel|pane|column|divider)\b.*\b(?:wider|narrower|bigger|smaller)\b", low):
         m = re.search(r"(?i)\b(sidebar|panel|pane|column|divider)\b", low)
-        return _p("drag", what=m.group(1), to="wider" if re.search(r"(?i)wider|bigger", low) else "narrower")
+        wider = bool(re.search(r"(?i)wider|bigger", low))
+        return _p("drag", what=f"{m.group(1)} divider" if m.group(1) != "divider" else "divider", to="right" if wider else "left")
     m = re.match(r"(?i)^(?:drag|move|put|drop|arrastra|mueve)\s+(?:the\s+|this\s+|that\s+|el\s+|la\s+|este\s+|esta\s+)?(?P<w>.+?)\s+"
                  r"(?:to|into|onto|over to|in|al|a la|a|en)\s+(?:the\s+)?(?P<to>.+)$", t)
     if not m:
@@ -2110,6 +2137,9 @@ def _r_destructive(t, low, context, spelled):
     m = re.match(r"(?i)^rename\s+(?:the |this |that )?(?P<x>.+?)\s+(?:to|as)\s+(?P<to>.+)$", t)
     if m:
         return _p("confirm", action="rename", target=_strip_quotes(m.group("x")), to=_strip_quotes(m.group("to")))
+    last = _memory(context).get("last_macro") or {}
+    if last.get("macro") == "widget_change" and re.fullmatch(r"(?i)(?:now )?(?:send(?: it| that)?|submit(?: it)?|envíalo|mándalo)", low):
+        return Pick("submit", {}, place=dict(last.get("place") or {"app": "Cowork"}))  # what was typed in the widget's ask box
     chat = _discussed_app(context).casefold() in _CHAT | {"mail", "outlook", "gmail", "messages"}
     composer = re.search(r"(?i)composer|message|reply", str(context.get("focused") or ""))
     if chat and (re.fullmatch(r"(?i)(?:(?:yes|yeah|ok|okay|sure|sí|si|vale)[,.]?\s+)?(?:send(?: it| that| this| the message| the reply| "
@@ -2117,9 +2147,10 @@ def _r_destructive(t, low, context, spelled):
                  or (composer and re.fullmatch(r"(?i)(?:click|press|hit|tap|pulsa|dale a) (?:the )?(?:send(?: button)?|enter|"
                                                r"return|enviar|intro)", low))):
         offer = str((_memory(context).get("offer") or {}).get("say") or "")
-        if _SAID_YES.search(str(context.get("_say") or low)) or re.search(r"(?i)\bsend\b|\benv[ií]", offer) \
-                or context.get("value") == "":
-            return _p("submit")  # already a yes, or nothing to send
+        if context.get("value") == "":
+            return _p("submit")  # nothing to send: the client says the box is empty
+        if _SAID_YES.search(str(context.get("_say") or low)) or re.search(r"(?i)\bsend\b|\benv[ií]", offer):
+            return _p("submit", confirmed=True)  # the yes is already said: the client's guard lets it through once
         return Pick("confirm", {k: v for k, v in {"action": "send", "text": context.get("value") or None,
                                                   "to": _open_conversation(context)}.items() if v},
                     place={"app": _discussed_app(context)})

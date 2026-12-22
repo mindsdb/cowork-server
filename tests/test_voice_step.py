@@ -297,3 +297,20 @@ def test_whitespace_runs_stay_linear():
         voice_step.pick_rules(text, {"front_app": "Slack"})
         voice_step.spelled_word(text)
     assert time.perf_counter() - started < 0.5
+
+
+def test_full_pipeline_shapes():
+    """What the client's runner needs: the focused field, a said yes, pronoun targets left to the client, one search."""
+    focus = {"front_app": "Slack", "focused": "Search", "value": "budget q3"}
+    assert voice_step.pick_rules("clear it", focus).params == {"field": "Search"}
+    got = voice_step.pick_rules("replace the query with M I N U R A and search", {**focus, "value": "Menorah"})
+    assert (got.macro, got.params) == ("search", {"text": "MINURA"})
+    assert voice_step.pick_rules("change the search to budget and search", focus).macro == "search"
+    chat = {"front_app": "Slack", "focused": "composer", "value": "draft is ready", "memory": {"offer": {"say": "Send it?"}}}
+    assert (voice_step.pick_rules("ok send", chat).params) == {"confirmed": True}
+    assert voice_step.pick_rules("rename it to Q4", {"front_app": "Finder"}).params == {"action": "rename", "to": "Q4"}
+    assert voice_step.pick_rules("right-click the file", {"front_app": "Finder"}).params == {"button": "right"}
+    assert voice_step.pick_rules("arrastra el archivo al escritorio", {"front_app": "Finder"}).params == {"to": "Desktop"}
+    assert voice_step.pick_rules("haz doble clic en la carpeta Projects", {"front_app": "Finder"}).params["label"] == "Projects"
+    widget = {"front_app": "Slack", "memory": {"last_macro": {"macro": "widget_change", "place": {"app": "Cowork"}}}}
+    assert voice_step.pick_rules("now send it", widget).place == {"app": "Cowork"}
