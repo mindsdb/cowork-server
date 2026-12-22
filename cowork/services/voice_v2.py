@@ -2363,6 +2363,25 @@ def widget_title(text: str) -> str:
     return title[:60]
 
 
+_INSIDE_VERB = re.compile(r"(?i)\b(?:hide|show|filter|only show|show only|just show|remove|oculta|muestra|enseña|filtra|quita|"
+                          r"deja solo)\b")
+
+
+def widget_itself(words: str, title: str | None = None) -> bool:
+    """Whether a hide/show/close names the widget window itself ("hide the widget", "close it", "oculta el panel"),
+    not something inside it ("hide the trials in the chart", "show only weekends"). Only the window itself is
+    widget_close or widget_show; anything inside it is its content, a widget_change."""
+    rest = re.sub(r"(?i)\b(?:close|hide|dismiss|get rid of|kill|shut|show|bring back|bring up|pull up|put back|reopen|open|"
+                  r"cierra|oculta|quita|muestra|enseña|ciérralo|ciérrala|ocúltalo|ocúltala|again|otra vez|de nuevo|please|"
+                  r"por favor|porfa|for me|now|ahora|can you|could you|puedes)\b", " ", words.casefold())
+    rest = re.sub(rf"(?i)\b(?:the|this|that|those|these|my|our|it|its|el|la|lo|los|las|este|esta|ese|esa|mi|me|all|every|"
+                  rf"todos|{_WIDGET_NOUN}|windows?|ventanas?|gráficos?|graficos?|paneles?)\b", " ", rest)
+    if title and not re.search(r"(?i)\b(?:in|on|of|from|at|inside|en|de|del|dentro)\b", title):  # "trials in the" is no title
+        for w in title.casefold().split():
+            rest = re.sub(rf"\b{re.escape(w)}\b", " ", rest)
+    return not re.sub(r"[\W_]+", "", rest)
+
+
 def widget_request(say: str) -> dict | None:
     """A request about a widget already on screen (show, open again, close, move, change): ``{op, title?, ...}`` for
     the app's widget tools, or None (making a new one is the agent's)."""
@@ -2371,11 +2390,14 @@ def widget_request(say: str) -> dict | None:
                                                          rf"(?:[\w-]+ ){{0,3}}{_WIDGET_NOUN}\b", words):
         return None
     op = next((name for name, pat in _WIDGET_OPS if pat.search(words)), "")
+    if (_INSIDE_VERB.search(words) or not op) and re.search(r"(?i)\b(?:hide|show|filter|only|remove)\b", words) and \
+            not widget_itself(words, widget_title(words)):
+        op = "change"  # something inside it (a series, rows, a range): its content, never closing or showing the window
     if not op:
         return None
     out: dict = {"op": op}
-    if (title := widget_title(words)):
-        out["title"] = title
+    if (title := widget_title(words)) and not re.search(r"(?i)\b(?:in|on|from|at|inside|en|dentro)\b", title):
+        out["title"] = title  # "the trials in the chart" names no widget
     if op == "close" and re.search(r"(?i)\b(?:all|every|each)\b.{0,20}" + _WIDGET_NOUN, words):
         out["all"] = True
     if op == "move":

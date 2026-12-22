@@ -375,3 +375,21 @@ def test_that_link_is_the_last_link():
     ctx = {"front_app": "Chrome", "memory": {"last_object": {"kind": "link", "name": "Careers"}}}
     assert voice_step.pick_rules("open that link", ctx).params == {"label": "Careers"}
     assert voice_step.pick_rules("open that link", {"front_app": "Chrome"}).params == {"op": "open_link"}
+
+
+@pytest.mark.parametrize("say", ["hide the signups series in the chart", "show only last week on the chart",
+                                 "filter the panel to Europe", "in the widget, hide the trials line",
+                                 "oculta la serie de pruebas en el gráfico"])
+def test_something_inside_a_widget_is_its_content_never_close(say):
+    """The catalog: a request about a widget already on screen is show, open again, close, move or change. Hiding,
+    showing or filtering something inside it changes its content; only the widget itself is closed or shown."""
+    ctx = {"front_app": "Slack", "widgets": ["Daily signups"], "widgets_shown": ["Daily signups"]}
+    got = voice_step.pick_rules(say, ctx)
+    assert got.macro == "widget_change" and got.params["send"] is True
+
+
+@pytest.mark.parametrize(("say", "macro"), [("hide the widget", "widget_close"), ("close the chart", "widget_close"),
+                                            ("oculta el panel", "widget_close"), ("show the widget again", "widget_show")])
+def test_the_widget_itself_is_close_or_show(say, macro):
+    ctx = {"front_app": "Slack", "widgets": ["Daily signups"], "widgets_shown": ["Daily signups"]}
+    assert voice_step.pick_rules(say, ctx).macro == macro

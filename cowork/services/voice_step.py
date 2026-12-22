@@ -799,7 +799,7 @@ def _r_switcher(t, low, context, spelled):
     return None
 
 
-_W_NOUN = r"(?:widgets?|charts?|panels?|graphs?|hud)"
+_W_NOUN = r"(?:widgets?|charts?|panels?|paneles|graphs?|gráficos?|graficos?|hud)"
 
 
 def _widget_ctx(context: dict) -> bool:
@@ -918,6 +918,9 @@ def _r_widget(t, low, context, spelled):
         return out("look", question=kind if kind not in ("other", "read") or not re.search(
             r"(?i)\b(?:for|on|el|del) (?:mon|tue|wed|thu|fri|sat|sun|lunes|martes|miércoles|jueves|viernes|sábado|domingo)", low)
             else "value" if kind == "read" else t)
+    if re.search(r"(?i)\b(?:hide|show|filter|only show|show only|just show|remove|oculta|muestra|enseña|filtra|quita|deja solo)\b", low) \
+            and not voice_v2.widget_itself(low, w):
+        return out("widget_change", title=w, change=t, send=True)  # something inside it (a series, rows, a range): its content
     if re.search(r"(?i)\b(?:close|hide|dismiss|get rid of|cierra|oculta|quita|ciérralo)\b", low):
         return out("widget_close", title=w, all=True if re.search(r"(?i)\ball (?:the |my )?widgets\b|todos los widgets", low) else None)
     if re.search(r"(?i)\b(?:move|put|send|keep|pin|drag|mueve|pon|lleva|muévelo|deja)\b", low) and re.search(
