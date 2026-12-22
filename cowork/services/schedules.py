@@ -877,21 +877,32 @@ class ScheduleRunService:
         one sees the earlier one's run. SQLite needs no lock: it lets one
         writer in at a time, and it only backs a single server.
         """
-        raw = unsafe_unscoped_session(self.session)
-        if lock and raw.get_bind().dialect.name == "postgresql":
-            from cowork.services.shared_resources import advisory_lock_key
-
-            raw.execute(
-                sa.text("SELECT pg_advisory_xact_lock(:key)"),
-                {"key": advisory_lock_key(b"cowork\0schedule_org_runs\0" + org_id.encode())},
-            )
-        return raw.execute(
+        if lock:
+            self.lock_org_runs(org_id)
+        return unsafe_unscoped_session(self.session).execute(
             sa.select(sa.func.count())
             .select_from(ScheduleRun)
             .join(Schedule, Schedule.id == ScheduleRun.schedule_id)
             .where(Schedule.org_id == org_id)
             .where(ScheduleRun.status == RunStatus.running)
         ).scalar_one()
+
+    def lock_org_runs(self, org_id: str) -> None:
+        """Take the organization's run lock (org_runs_in_flight) for the rest
+        of the transaction.
+
+        A transaction that also locks the schedule row takes this lock first:
+        Run now holds it while its insert waits for that row, so the opposite
+        order deadlocks."""
+        raw = unsafe_unscoped_session(self.session)
+        if raw.get_bind().dialect.name != "postgresql":
+            return
+        from cowork.services.shared_resources import advisory_lock_key
+
+        raw.execute(
+            sa.text("SELECT pg_advisory_xact_lock(:key)"),
+            {"key": advisory_lock_key(b"cowork\0schedule_org_runs\0" + org_id.encode())},
+        )
 
     def reap_lapsed_runs(
         self, *, now: datetime, error: str, abandoned: list[AbandonedTurn] | None = None,

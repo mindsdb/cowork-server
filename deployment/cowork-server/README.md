@@ -181,6 +181,8 @@ drops every real request without failing the release.
 
 ## Who can reach the pod
 
+The realtime WebSocket path is the one exception to the identity-header trust described here: see [Realtime WebSocket](#realtime-websocket).
+
 In MindsHub mode the pod trusts the identity headers of whoever reaches it, so who can open a connection to it is the boundary. `templates/network-policy.yaml` draws it in `dev`, `staging`, `prod` and every PR environment.
 
 The policy admits connections on ports 9010 and 9011 from pods in the `infrastructure` namespace labeled `nginx-ingress-controller: "true"`. Two controllers carry that label: the public one, which routes to cowork-server, and the internal (VPN) one, which routes nothing here today. Two more paths reach the pod whatever the policy says. The pod's own node can connect, which is how the kubelet's probes get through. Anything inside the pod's network namespace can connect over loopback, and `kubectl port-forward` lands there too.
@@ -202,6 +204,16 @@ These seven routes hand out or write secrets, and only the desktop app calls the
 Other desktop-only routes that hand out or write secrets declare it too, such as `GET` and `POST /api/v1/settings/raw` and the `/api/v1/runtime-credential` routes. A caller that is not on loopback gets 403 `local requests only`. A caller that is, from inside the pod or through a port-forward, gets 403 `not available in org deployments`.
 
 To prove the policy after a rollout, run the forged-header curl from a pod in another namespace and expect a timeout. A port-forward can't observe the policy, for the reason in the `networkPolicy` block of `values.yaml`.
+
+## Realtime WebSocket
+
+`deployment.websocketEnabled` switches the realtime WebSocket on. When it is `"true"`, the chart sets `COWORK_WS_ENABLED` in the pod and renders `templates/ingress-websocket.yaml`, a third Ingress that routes only `/api/v1/ws` to the pod. The base `values.yaml` turns it on. `values-prod.yaml` keeps it `"false"` until the path is verified on staging.
+
+That Ingress has no `auth-url`, because a browser cannot send `Authorization` on a WebSocket handshake. The single-use ticket in the query string is the credential, and the pod checks it before anything else. The identity headers on this path are never read, and the client controls them.
+
+Invariant: no HTTP route may exist at `/api/v1/ws`. Every method on that path reaches the pod unauthenticated, so `tests/test_realtime_route.py::test_no_http_route_answers_on_the_socket_path` must stay green.
+
+Rollback: set `websocketEnabled: "false"` in the environment's values file and roll out. The Ingress disappears and the pod stops accepting sockets.
 
 ## Request size limits
 

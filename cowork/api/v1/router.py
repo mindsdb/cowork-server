@@ -80,6 +80,7 @@ from cowork.api.v1.endpoints.compat.stubs import (
     scratchpad_router,
 )
 
+from cowork.realtime.router import ticket_router as realtime_ticket_router
 from cowork.services.project_access import bind_project_viewer
 
 # Create the v1 API router. Every route binds who its caller is for project
@@ -167,6 +168,7 @@ api_router.include_router(org_branding.router, prefix="/org-branding", tags=["or
 api_router.include_router(styles.router, prefix="/styles", tags=["styles"])
 # Online images an artifact uses, for the app's preview (ENG-5493).
 api_router.include_router(asset_images.router, prefix="/assets/image", tags=["assets"])
+api_router.include_router(realtime_ticket_router, prefix="/ws", tags=["realtime"])
 
 # ── Compat routes (SHIM:client-compat — delete this section) ────────
 api_router.include_router(integrations_router, prefix="/integrations", tags=["compat"])

@@ -407,7 +407,7 @@ def test_the_shim_carries_no_document_tags():
 def test_the_comment_layer_lands_after_the_shim_on_a_page_without_a_closing_body():
     from cowork.services.preview_html import prepare_preview_html
 
-    out = prepare_preview_html("<html><head></head><body><p>text</p>", comments=True)
+    out = prepare_preview_html("<html><head></head><body><p>text</p>", comment_layer=1)
     assert out.index("</script>") < out.index("anton-comments")
 
 

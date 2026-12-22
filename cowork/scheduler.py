@@ -535,13 +535,27 @@ def _classify(evidence: _TurnEvidence) -> _AttemptEnd:
 def _create_run(
     session: ScopedSession, *, schedule_id: UUID, is_manual: bool, slot_at: datetime | None,
     trial: bool = False,
-) -> UUID:
+) -> UUID | None:
+    run_service = ScheduleRunService(session)
+    org_limit = None if is_manual else _org_run_limit()
+    # A poll only nominates a slot. Serialize the final check with pause
+    # and edit until create_run commits the claim.
+    if not is_manual and slot_at is not None:
+        polled = session.get(Schedule, schedule_id)
+        if org_limit is not None and polled is not None and polled.org_id is not None:
+            # Before the schedule's row: Run now locks in this order too.
+            run_service.lock_org_runs(polled.org_id)
+        schedule = ScheduleService(session).lock_schedule(schedule_id)
+        if schedule is None:
+            raise ScheduleGone(f"schedule {schedule_id} was deleted before its run")
+        if not schedule.enabled or ensure_utc(schedule.next_run_at) != ensure_utc(slot_at):
+            return None
     # A cron run waits for its organization's place, counted in the insert's
     # transaction so replicas can't overshoot together. Run now is checked by
     # its request instead (org_runs_full), and refused with a reason.
-    return ScheduleRunService(session).create_run(
+    return run_service.create_run(
         schedule_id, is_manual=is_manual, slot_at=slot_at, lease_seconds=_RUN_LEASE_SECONDS,
-        org_limit=None if is_manual else _org_run_limit(), trial=trial,
+        org_limit=org_limit, trial=trial,
     ).id
 
 
@@ -706,6 +720,11 @@ async def _discard_unstarted_conversation(
     return True
 
 
+def _matches_slot(run: ScheduleRun, schedule: Schedule) -> bool:
+    # Direct executions without a polled slot keep their existing behavior.
+    return run.slot_at is None or ensure_utc(run.slot_at) == ensure_utc(schedule.next_run_at)
+
+
 def _record_turn_outcome(
     session: ScopedSession, *, schedule_id: UUID, end: _AttemptEnd, is_manual: bool, conversation_id: UUID,
     shutdown_interrupted: bool = False,
@@ -715,10 +734,13 @@ def _record_turn_outcome(
 ) -> _RunOutcome:
     schedule_service = ScheduleService(session)
     run_service = ScheduleRunService(session)
-    if run_service.lock_running_run(run_id) is None:
+    run = run_service.lock_running_run(run_id)
+    if run is None:
         raise _LeaseLost()
     # Read again: the schedule may have changed while the turn ran.
-    schedule = schedule_service.get_schedule(schedule_id)
+    schedule = schedule_service.lock_schedule(schedule_id)
+    if schedule is None:
+        raise _LeaseLost()
     outcome = _RunOutcome()
     if end.outcome == AttemptOutcome.cancelled:
         outcome = _RunOutcome(status=RunStatus.cancelled)
@@ -737,10 +759,9 @@ def _record_turn_outcome(
         _apply_success_write_back(schedule, run_service, conversation_id, session)
 
     def settle(schedule: Schedule) -> None:
-        # Always consume the cron slot: the schedule stays due otherwise and
-        # the loop would immediately restart the run the user killed. A
-        # one-off's cron run uses up its time.
-        if not is_manual:
+        # Consume the claimed slot even on cancellation, but never advance
+        # a replacement occurrence that the user saved during the turn.
+        if not is_manual and _matches_slot(run, schedule):
             _advance_next_run_at(schedule, session)
             if (
                 outcome.status == RunStatus.failed
@@ -801,15 +822,18 @@ def _record_schedule_error(
     slot up without extending the failure streak. ``teams_owed``: its owner
     is told in Teams, when the schedule asks."""
     service = ScheduleRunService(session)
-    if service.lock_running_run(run_id) is None:
+    run = service.lock_running_run(run_id)
+    if run is None:
         raise _LeaseLost()
-    schedule = ScheduleService(session).get_schedule(schedule_id)
+    schedule = ScheduleService(session).lock_schedule(schedule_id)
+    if schedule is None:
+        raise _LeaseLost()
     schedule.last_error = error
     session.add(schedule)
     # A run that disabled its schedule has already stopped the re-fire. So has
     # a pause during the run; the run then gives its slot back
     # (execute_schedule), so a resumed schedule can claim the slot it left due.
-    consumed = consume_slot and schedule.enabled
+    consumed = consume_slot and schedule.enabled and _matches_slot(run, schedule)
     if consumed:
         _advance_next_run_at(schedule, session)
         # Only a cron run consumes its slot, so this is a cron slot settling
@@ -917,6 +941,8 @@ async def _execute_schedule(
             ),
             scope=SYSTEM_SCOPE,
         )
+        if run_id is None:
+            return  # Paused or retimed since the poll.
     except PoolTimeoutError:
         # Nothing was written, so nothing is left at `running`: a cron slot
         # stays due and the next poll starts it.
