@@ -1613,9 +1613,8 @@ def test_the_trust_folders_revision_gives_each_hosted_tab_an_empty_list_and_each
     factory_home,
 ):
     """A tab registered before the revision names no folder its Claude Code process asks to trust. Rolling back the
-    revision above it drops the go's start line without Cowork's skills, ``asks.go_start_line_without_plugin``, and the
-    launch failure folder above the join, ``asks.launch_failure_folder``, and nothing else, and rolling back the revision itself then drops ``factory_hosted_tabs.trust_folders`` and nothing
-    else."""
+    later revisions drops the ask columns for the skill step, plugin-free start line and launch failure folder.
+    Rolling back the trust-folders revision itself then drops only ``factory_hosted_tabs.trust_folders``."""
     from sqlalchemy import inspect
 
     def all_columns(connection) -> set[tuple[str, str]]:
@@ -1643,11 +1642,11 @@ def test_the_trust_folders_revision_gives_each_hosted_tab_an_empty_list_and_each
             before = all_columns(connection) | {("factory_session_rows", "coordinator_first_started_at")}
             command.downgrade(config, f"{CLAUDE_TRUST_REVISION}@f9385735928f")
             assert all_columns(connection) == before - {
-                ("asks", "go_start_line_without_plugin"), ("asks", "launch_failure_folder"),
+                ("asks", "go_start_line_without_plugin"), ("asks", "launch_failure_folder"), ("asks", "skill_step_id"),
             }
             command.downgrade(config, "f9385735928f@-1")
             assert all_columns(connection) == before - {
-                ("asks", "go_start_line_without_plugin"), ("asks", "launch_failure_folder"),
+                ("asks", "go_start_line_without_plugin"), ("asks", "launch_failure_folder"), ("asks", "skill_step_id"),
                 ("factory_hosted_tabs", "trust_folders"),
             }
     finally:
@@ -1658,7 +1657,8 @@ def test_the_claude_trust_rollback_drops_its_branch_alone_and_leaves_factory_m0s
     factory_home, factory_work_item_project,
 ):
     """FACTORY.md's rollback of Claude Code folder trust (``CLAUDE_TRUST_ROLLBACK``) steps down the branch that holds
-    ``1904052ee95b`` to ``2692017a9f83``: the launch failure folder ``b452265957dc`` with
+    ``1904052ee95b`` to ``2692017a9f83``: the skill-stop revision removes ``asks.skill_step_id``, followed by
+    the launch failure folder ``b452265957dc`` with
     ``asks.launch_failure_folder``, the join ``e6a6db0fb956``, then ``1904052ee95b`` with
     ``asks.go_start_line_without_plugin``,
     ``f9385735928f`` with ``factory_hosted_tabs.trust_folders``, and ``c41d7e2a9b6f`` with
@@ -1704,7 +1704,9 @@ def test_the_claude_trust_rollback_drops_its_branch_alone_and_leaves_factory_m0s
             assert all_columns(connection) == {
                 (table, column) for table, column in head_columns if table != "factory_project_claude_trust"
             } - {("factory_hosted_tabs", "trust_folders"), ("asks", "go_start_line_without_plugin"),
-                 ("asks", "launch_failure_folder")} | {("factory_session_rows", "coordinator_first_started_at")}
+                 ("asks", "launch_failure_folder"), ("asks", "skill_step_id")} | {
+                     ("factory_session_rows", "coordinator_first_started_at"),
+                 }
             assert connection.exec_driver_sql("SELECT mode FROM factory_project_modes").fetchall() == [("auto",)]
             assert connection.exec_driver_sql(
                 "SELECT ask_id, repository_add FROM asks",

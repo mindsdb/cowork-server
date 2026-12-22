@@ -143,11 +143,10 @@ HANDOFF_STARTS: dict[Opener, FlowAgent] = {
 #: go shows on its Sent row alone (``snapshot.read_factory_state``). No cell opens one, so neither column holds an
 #: outcome for it, and ``test_auto_never_answers_a_reopen_go`` holds Auto's bar for it at the head.
 INBOX_LESS_KINDS = {"writer_reopen"}
-#: The kinds Auto never answers and no cell opens, since the base commit the capture measures has neither kind: a kept
-#: card waits on the user's Ask again, Answer or Dismiss, and a running agent's ask to add a repository to its work item
-#: waits on the user's Allow once or Deny (``auto_mode.auto_offer`` offers nothing for either).
-#: ``test_auto_never_answers_a_kept_card`` holds Auto's bar for the kept card.
-AUTO_LESS_KINDS = {"kept_ask", "repository_add"}
+#: These human-only asks postdate the base capture. A kept card waits for the user to ask again, answer or dismiss.
+#: Adding a repository and continuing a skill stop also require the user. test_auto_never_answers_a_kept_card
+#: and test_user_answer_releases_only_the_reported_skill_stop exercise the head-only asks.
+AUTO_LESS_KINDS = {"kept_ask", "repository_add", "skill_stop"}
 #: The lines Auto wrote while the opener set its ask up: Auto's own Sign off of Build.
 SETUP_LOG: dict[Opener, list[str]] = {"auto_sign_off_opens_review": ["Signed off Build's work."]}
 

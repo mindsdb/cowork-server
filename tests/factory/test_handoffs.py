@@ -111,7 +111,9 @@ async def test_progress_sign_off_answer_and_current_session(caller, factory_work
     join_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id, session_id="other-build")
     assert await mcp.library_call(client, peer, "step_done", agent_step="code") == "wrong_agent"
     assert await mcp.library_call(client, peer, "step_done", summary="another Build", next="review") == "wrong_agent"
-    assert await mcp.library_call(client, token, "step_done", agent_step="verify") == "invalid_argument"
+    assert await mcp.library_call(client, token, "step_done", agent_step="verify") == (
+        "invalid_argument: Available steps: plan, code, sign_off."
+    )
     assert await mcp.library_call(client, token, "step_done", agent_step="code") == {"agent_step": "code"}
     changed = events_after(db_uri=scope.db_uri, after=0)[-1]
     assert changed.kind == "work_item.changed" and changed.data["agent_step"] == {"old": None, "new": "code"}
@@ -514,7 +516,9 @@ async def test_draft_requires_a_person_and_sign_off_opens_one_successor(caller, 
     for step in ("draft", "ticket_draft", "sign_off"):
         assert await mcp.library_call(client, token, "step_done", agent_step=step) == {"agent_step": step}
     if kind == "general":
-        assert await mcp.library_call(client, token, "step_done", agent_step="create_ticket") == "invalid_argument"
+        assert await mcp.library_call(client, token, "step_done", agent_step="create_ticket") == (
+            "invalid_argument: Available steps: draft, ticket_draft, sign_off."
+        )
     async with api as web:
         assert (await web.post(path, headers=start_box.START)).status_code == 409
         assert "sign_off_required:" in await mcp.library_call(client, token, "step_done", **finish)

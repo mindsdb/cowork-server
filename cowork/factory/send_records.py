@@ -356,7 +356,7 @@ def write_send_record(
             if write.box == "sign_off_delivery":
                 assert write.ask_id is not None
                 if not claim_typed_line(session=session, owner=owner_user_id, project_id=launch.project_id,
-                                        ask_id=write.ask_id, session_id=write.session_id):
+                                        ask_id=write.ask_id, session_id=write.session_id, text=write.text):
                     raise SendRecordError(code="send_record_closed")
             if write.box == "plan_delivery":
                 assert write.ask_id is not None and write.text is not None
