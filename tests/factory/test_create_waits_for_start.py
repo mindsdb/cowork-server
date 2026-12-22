@@ -157,6 +157,47 @@ async def test_no_agent_starts_before_the_users_start_and_that_start_works(
     assert (item.state, item.session_ids) == ("in_progress", [session_id])
 
 
+def _propose_beside(home, body: dict, item_id: str, flow_agent: str = "pr_review", work_kind: str | None = None) -> str:
+    return propose_agent(
+        db_uri=home.db_uri, owner=OWNER, project_id=body["project_id"], proposed_by_session_id=COORDINATOR,
+        proposed_by_name="coord-alpha",
+        proposal=AgentProposal(flow_agent=flow_agent, work_item_id=item_id, work_kind=work_kind, start_line="Work on it."),
+    )
+
+
+def _next_agent_asks(home, item_id: str) -> list[str]:
+    return [ask.ask_id for ask in read_factory_state(db_uri=home.db_uri).open_asks
+            if ask.work_item_id == item_id and ask.kind == "next_agent"]
+
+
+def _set_ask_state(home, ask_id: str, state: str) -> None:
+    with write_transaction(db_uri=home.db_uri) as session:
+        session.get(AskRow, ask_id).state = state
+
+
+@pytest.mark.parametrize("source", ["box", "coordinator"])
+@pytest.mark.parametrize(("flow_agent", "work_kind"), [("start_work", None), ("start_work", "small_fix"), ("pr_review", "pr_review"),
+                                                       ("build", None)])
+async def test_a_proposal_on_a_draft_whose_card_waits_opens_no_second_card(api, body, factory_home, source, flow_agent, work_kind):
+    _launch_coordinator(factory_home.db_uri, body["project_id"])
+    async with api as client:
+        if source == "box":
+            posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, "work_kind": None, "coordinator_prepares": True})
+            assert posted.status_code == 201, posted.text
+            item_id = posted.json()["id"]
+        else:
+            item_id = add_coordinator_work_item(
+                db_uri=factory_home.db_uri, owner=OWNER, project_id=body["project_id"], session_id=COORDINATOR, title="Fix the export",
+                description="The export drops its last row.", source=None,
+            ).id
+        (own,) = _next_agent_asks(factory_home, item_id)
+        assert _propose_beside(factory_home, body, item_id, flow_agent, work_kind) == own
+        assert _next_agent_asks(factory_home, item_id) == [own]
+        # Its allowed twin: once no card waits, the proposal opens its own.
+        _set_ask_state(factory_home, own, "withdrawn")
+        assert _propose_beside(factory_home, body, item_id, flow_agent, work_kind) != own
+
+
 @pytest.mark.parametrize("starts", ["proposal", "own-card"])
 async def test_the_coordinators_proposal_that_starts_a_draft_withdraws_the_drafts_own_card(
     api, body, factory_home, starts,
@@ -167,12 +208,10 @@ async def test_the_coordinators_proposal_that_starts_a_draft_withdraws_the_draft
                                    json={**body, "work_kind": "pr_review", "coordinator_prepares": True})
         assert posted.status_code == 201, posted.text
         own = posted.json()["proposal_ask_id"]
-        proposed = propose_agent(
-            db_uri=factory_home.db_uri, owner=OWNER, project_id=body["project_id"], proposed_by_session_id=COORDINATOR,
-            proposed_by_name="coord-alpha", proposal=AgentProposal(
-                flow_agent="pr_review", work_item_id=posted.json()["id"], start_line="Review the change."),
-        )
-        # Both cards wait until an agent starts.
+        # A store an earlier build wrote can hold both cards, which wait until an agent starts.
+        _set_ask_state(factory_home, own, "withdrawn")
+        proposed = _propose_beside(factory_home, body, posted.json()["id"])
+        _set_ask_state(factory_home, own, "open")
         assert [_ask(factory_home, ask_id).state for ask_id in (own, proposed)] == ["open", "open"]
         if starts == "own-card":
             await _start_the_card(client, factory_home, {"proposal_ask_id": own}, PICK)

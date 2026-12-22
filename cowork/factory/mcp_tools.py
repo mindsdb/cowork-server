@@ -1331,6 +1331,9 @@ SESSION_PROPOSE = Tool(
     description=(
         "Propose an agent on a Draft or In progress work item in the project you coordinate. The user sees a"
         " card and decides whether to start it, and you keep working meanwhile. Opening the card starts nothing."
+        " A work item from work_item_create or the user's Create already has its first agent's card. Until the user"
+        " starts it, this call returns that card's proposal_ask_id and opens nothing: suggest its picks with"
+        " work_item_suggest."
         " While your proposal of the same agent on the same work item is open, a second call returns its"
         " proposal_ask_id and opens nothing. To propose replacing yourself, set flow_agent to coordinator and"
         " replaces to your own name or session ID. Omit work_item_id, start_line, and the work-item settings."

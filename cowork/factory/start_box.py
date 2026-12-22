@@ -998,8 +998,10 @@ def propose_agent(
     The ask names no session, so the coordinator keeps working while it waits.
     The proposal stores the coordinator's session id and its launch name,
     which the card shows as the proposer.
-    While this coordinator's proposal of the same agent on the same work item
-    is open, it returns that proposal's ask id and opens nothing.
+    While the work item's own first agent's card waits for the user's Start,
+    it returns that card's ask id and opens nothing, so the work item has one
+    Start. While this coordinator's proposal of the same agent on the same
+    work item is open, it returns that proposal's ask id and opens nothing.
     Raises ``WorkItemNotFound`` for a work item outside the project, and
     ``ProposalRefused`` for a work item that is neither a Draft nor In
     progress, a to-do, or a ``work_kind`` other than the work item's own.
@@ -1028,6 +1030,9 @@ def propose_agent(
         if proposal.work_kind == PR_FIX and item.work_kind != PR_FIX:
             # Only the Start box makes Fix my PR, after it checks the PR.
             raise ProposalRefused("Fix my PR starts from the Start box")
+        own = first_start_row(session=session, owner=owner, work_item_id=item.id)
+        if own is not None and own.state == "open":
+            return own.ask_id
         already = open_proposal_from(
             session=session, owner=owner, project_id=project_id, work_item_id=item.id,
             proposed_by_session_id=proposed_by_session_id, flow_agent=proposal.flow_agent,
