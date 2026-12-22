@@ -15,6 +15,7 @@ from cowork.common.settings.user_settings import (
     UserSettings,
     get_user_settings,
 )
+from cowork.realtime.availability import websocket_available
 
 router = APIRouter()
 
@@ -190,10 +191,14 @@ def health() -> dict:
         # GET /computer/status, `computer: true` on /responses and voice
         # mode "computer" (ENG-5748); listed only with an anton that has
         # the computer tool.
+        # websocket: the realtime WebSocket at /api/v1/ws and its ticket
+        # route; off with COWORK_WS_ENABLED=false or a launch without the
+        # hand-off.
         "capabilities": [
             "coding", "pending-credential-clear", "health-proof",
             app_secret.STDIN_WATCH_CAPABILITY, app_secret.CONNECTOR_SECRETS_CAPABILITY,
             *(["computer_control"] if _computer_tool_available() else []),
+            *(["websocket"] if websocket_available() else []),
         ],
         "anton_available": True,
         "mode": "anton",
