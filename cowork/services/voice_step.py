@@ -1251,9 +1251,11 @@ def _r_browse(t, low, context, spelled):
     if re.fullmatch(r"(?i)(?:refresh|reload)(?: (?:the|this) (?:page|site|tab))?(?: page)?|recarga(?: la página)?", low):
         return _p("browse", op="refresh")
     if re.fullmatch(r"(?i)open (?:that|the|this) link(?: in (?:a )?new tab)?|follow (?:that|the) link", low):
+        last = _memory(context).get("last_object")
+        name = str(last.get("name") or "") if isinstance(last, dict) and str(last.get("kind") or "") == "link" else ""
         if "new tab" in low:
-            return _p("click", label="link", new_tab=True)
-        return _p("browse", op="open_link")
+            return _p("click", label=name or "link", new_tab=True)
+        return _p("click", label=name) if name else _p("browse", op="open_link")  # the link talked about last, by its text
     if re.fullmatch(r"(?i)(?:go )?back(?: a page| one page)?|previous page|atrás", low) and browser:
         return _p("browse", op="back")
     return None

@@ -369,3 +369,9 @@ def test_bare_search_filters_telegraphic_and_widget_labels():
 
 def test_step_macros_6_look_target():
     assert voice_step.pick_rules("what's the last message say", {"front_app": "Slack"}).params == {"question": "read", "target": "last_message"}
+
+
+def test_that_link_is_the_last_link():
+    ctx = {"front_app": "Chrome", "memory": {"last_object": {"kind": "link", "name": "Careers"}}}
+    assert voice_step.pick_rules("open that link", ctx).params == {"label": "Careers"}
+    assert voice_step.pick_rules("open that link", {"front_app": "Chrome"}).params == {"op": "open_link"}
