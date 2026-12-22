@@ -1207,6 +1207,38 @@ def test_successful_turn_commands_report_completion_but_operations_stay_silent(t
     assert result.data == {"command": "cancel", "commandId": claimed["cancel"].id}
 
 
+def test_a_remote_turn_that_failed_shows_as_failed_and_keeps_its_queue(tmp_path: Path) -> None:
+    service = service_with(tmp_path, FakeEngine())
+    created, remote = remote_task(tmp_path, service)
+    run, lease_id = service.control.acquire_lease(remote.id)
+    runtime_event(service, run, lease_id, 1, "status", {"status": "ready"})
+    runtime_event(service, run, lease_id, 2, "status", {"status": "running"})
+    service.queue_turn(created.id, "Run this after the current work")
+
+    runtime_event(service, run, lease_id, 3, "turn_completed", {
+        "status": "completed", "outcome": "failed", "error": "Model refused the request",
+    })
+
+    session = service.get_session(created.id)
+    assert session.status == SessionStatus.failed
+    assert session.last_error == "Model refused the request"
+    assert len(session.queued_instructions) == 1
+    last = service.store.events_after(created.id)[-1]
+    assert (last.title, last.phase, last.text) == ("Coding agent failed", "failed", "Model refused the request")
+
+
+def test_a_remote_turn_from_an_older_worker_still_completes(tmp_path: Path) -> None:
+    service = service_with(tmp_path, FakeEngine())
+    created, remote = remote_task(tmp_path, service)
+    run, lease_id = service.control.acquire_lease(remote.id)
+    runtime_event(service, run, lease_id, 1, "status", {"status": "ready"})
+    runtime_event(service, run, lease_id, 2, "status", {"status": "running"})
+
+    runtime_event(service, run, lease_id, 3, "turn_completed", {"status": "completed"})
+
+    assert service.get_session(created.id).status == SessionStatus.completed
+
+
 def test_failed_queued_start_is_reported_without_requeuing_the_instruction(tmp_path: Path) -> None:
     service = service_with(tmp_path, FakeEngine())
     created, remote = remote_task(tmp_path, service)
