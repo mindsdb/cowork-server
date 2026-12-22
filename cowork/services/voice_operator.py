@@ -308,10 +308,10 @@ TOOL_NAMES = frozenset(t["function"]["name"] for t in TOOLS)
 DESKTOP_TOOLS: list[dict[str, Any]] = [
     _tool(
         "open_app",
-        "Open an installed app on the person's computer by its name, e.g. Zoom, Slack, Calendar. Also for "
-        "\"bring up my terminal\", \"go to my browser\" (name \"browser\": the one they use): its window they "
-        "used last comes to the front, from any desktop, and stays there for what they say next. Answer in a few "
-        "words (\"Terminal's up.\"), never by reading it.",
+        "Open an installed app on the person's computer by the name they said (<app name>). Also for "
+        "\"bring up my <app>\", \"go to my browser\" (name \"browser\": the one they use): its window they "
+        "used last comes to the front, from any desktop, and stays there for what they say next. Never an app they "
+        "didn't name or ask for. Answer in a few words (\"<App>'s up.\"), never by reading it.",
         {"name": {"type": "string"}},
         ["name"],
     ),
@@ -360,7 +360,7 @@ DESKTOP_TOOLS.append(_tool(
             "properties": {
                 "app": {"type": "string", "description": (
                     "Only the name of the app to read from first, a word or two as the person said it "
-                    "(\"Terminal\", \"Notes\", \"Slack\"): never the rest of the request."
+                    "(\"<app name>\"): never the rest of the request."
                 )},
                 "what": {"type": "string", "description": "What to read there, in a few words (\"the name and email\")."},
             },
@@ -1917,13 +1917,14 @@ async def run_round(
                 # The same checks as the LLM's calls: declared arguments only, a
                 # widget's.
                 answer = _turn({"content": "", "tool_calls": decided.tool_calls}, offered, widgets)
-                answer = named_goals(said_inputs(answer, messages))
+                answer = said_address_goals(named_goals(said_inputs(answer, messages)), voice_screen.last_question(messages))
                 if enforce:
                     answer = enforce_tiers(answer, messages, installed)
                 answer = with_produces(answer)
                 if app_task is not None and any(c["name"] in _APP_TOOLS for c in answer["tool_calls"]):
                     app = await app_task
                     answer = _with_app(answer, app, installed, opening=True)
+                answer = grounded_apps(answer, request[0] if request else "", installed)
                 if answer["tool_calls"]:
                     remember_decided(answer)
                     return finish("ok", answer, DECISION_ROUTE)
@@ -1972,7 +1973,8 @@ async def run_round(
             right_now=right_now.strip(), **({"hidden": hidden} if hidden else {}),
         )
         message = await _ask(bearer, body)
-        answer = _with_app(named_goals(_turn(message, offered, widgets)), app, installed)
+        answer = _with_app(said_address_goals(named_goals(_turn(message, offered, widgets)), voice_screen.last_question(messages)),
+                           app, installed)
         if enforce:
             answer = enforce_tiers(answer, messages, installed)
         answer = with_produces(after_widget_tool(answer, messages))
@@ -2012,10 +2014,10 @@ def _with_app(
     A decided call (*opening*) gets the one short line before it ("Let me
     open Clock."), and a call into an app that isn't installed, when none
     fits, is dropped, for the LLM to say so."""
-    if app is None or not installed:
+    if not installed:
         return answer
     calls = voice_apps.with_app(answer["tool_calls"], app, installed)
-    if app.none_fits:
+    if app is not None and app.none_fits:
         known = {n.lower() for n in installed}
         calls = [
             c for c in calls
@@ -2026,6 +2028,20 @@ def _with_app(
     if opening and not content:
         content = voice_apps.opening_line(calls, app)
     return {**answer, "content": content, "tool_calls": calls}
+
+
+def grounded_apps(answer: dict[str, Any], request: str, installed: list[str]) -> dict[str, Any]:
+    """A decided round's open_app calls into an installed app nothing said points at are dropped, with their line
+    (``voice_apps.grounded``): "go to Chrome" never opens another app. Without calls left, the LLM answers."""
+    calls = answer.get("tool_calls") or []
+    kept = [c for c in calls if c.get("name") != "open_app" or not installed
+            or (name := str((c.get("arguments") or {}).get("name") or "")).casefold() not in {n.casefold() for n in installed}
+            or voice_apps.grounded(name, request, installed)]
+    if len(kept) == len(calls):
+        return answer
+    logger.info("voice operator: a decided app nothing said points at was dropped",
+                extra={"event": "voice_operator_ungrounded_app", "dropped": len(calls) - len(kept)})
+    return {**answer, "content": "" if not kept else answer.get("content", ""), "tool_calls": kept}
 
 
 def _folded(text: str) -> str:
@@ -2090,6 +2106,29 @@ def named_goals(answer: dict[str, Any]) -> dict[str, Any]:
             goal = named_goal(args["goal"], args.get("inputs"), str(args.get("app") or ""))
             if goal != args["goal"]:
                 call = {**call, "arguments": {**args, "goal": goal[:voice_tools.MAX_OBJECTIVE_CHARS]}}
+        calls.append(call)
+    return {**answer, "tool_calls": calls}
+
+
+def said_address_goals(answer: dict[str, Any], request: str) -> dict[str, Any]:
+    """*answer* with each operate_computer goal's one web address the one the person meant: the last said when it
+    corrects the one before ("a dot com? b dot com"), and Gmail's said names as mail.google.com."""
+    from cowork.services import voice_step
+
+    meant = voice_step.meant_address(request)
+    calls = []
+    for call in answer.get("tool_calls") or []:
+        args = call.get("arguments") or {}
+        goal = args.get("goal")
+        if call.get("name") == OPERATE_COMPUTER and isinstance(goal, str):
+            t = voice_step._spoken_url(goal)
+            found = list(voice_step._URL.finditer(t))
+            if len(found) == 1:
+                address = voice_step.site_address(found[0].group(0).replace(" dot ", "."))
+                fixed = meant if meant and address in voice_step.said_addresses(request) else address
+                if fixed != found[0].group(0):
+                    goal = t[:found[0].start()] + fixed + t[found[0].end():]
+                    call = {**call, "arguments": {**args, "goal": goal[:voice_tools.MAX_OBJECTIVE_CHARS]}}
         calls.append(call)
     return {**answer, "tool_calls": calls}
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from datetime import datetime, timezone
 
 import httpx
@@ -986,10 +987,10 @@ def _tool_names(request: httpx.Request) -> list[str]:
 def test_the_desktop_tools_as_the_model_sees_them():
     by_name = {t["function"]["name"]: t["function"] for t in operator.DESKTOP_TOOLS}
     assert by_name["open_app"]["description"] == (
-        "Open an installed app on the person's computer by its name, e.g. Zoom, Slack, Calendar. Also for "
-        "\"bring up my terminal\", \"go to my browser\" (name \"browser\": the one they use): its window they "
-        "used last comes to the front, from any desktop, and stays there for what they say next. Answer in a few "
-        "words (\"Terminal's up.\"), never by reading it."
+        "Open an installed app on the person's computer by the name they said (<app name>). Also for "
+        "\"bring up my <app>\", \"go to my browser\" (name \"browser\": the one they use): its window they "
+        "used last comes to the front, from any desktop, and stays there for what they say next. Never an app they "
+        "didn't name or ask for. Answer in a few words (\"<App>'s up.\"), never by reading it."
     )
     assert by_name["open_app"]["parameters"]["properties"] == {"name": {"type": "string"}}
     assert by_name["open_app"]["parameters"]["required"] == ["name"]
@@ -2334,3 +2335,28 @@ async def test_the_operator_never_says_it_cant_click_while_it_can(inference, dec
     body = (await _operate({"messages": [{"role": "user", "content": "where is the standup?"}], "snapshot": HOME,
                             "capabilities": ["look_at_screen"], "screen": SCREEN})).json()
     assert body["content"] == "The Acme Standup event is at 11:30."
+
+
+def test_a_decided_open_app_nothing_said_points_at_is_dropped():
+    desk = ["Google Chrome", "Terminal", "TextEdit"]
+    decided = {"content": "Let me open Terminal.", "tool_calls": [{"id": "d", "name": "open_app", "arguments": {"name": "Terminal"}}]}
+    assert operator.grounded_apps(decided, "Hey, can you go to Chrome", desk)["tool_calls"] == []
+    ok = {"content": "", "tool_calls": [{"id": "d", "name": "open_app", "arguments": {"name": "Google Chrome"}}]}
+    assert operator.grounded_apps(ok, "Hey, can you go to Chrome", desk) == ok
+    browser = {"content": "", "tool_calls": [{"id": "d", "name": "open_app", "arguments": {"name": "browser"}}]}
+    assert operator.grounded_apps(browser, "go to my browser", desk) == browser
+    # No example app in the tools' words for the decisions model to echo.
+    for tool in operator.DESKTOP_TOOLS:
+        assert not re.search(r"\b(?:Terminal|TextEdit)\b", json.dumps(tool)), tool["function"]["name"]
+
+
+def test_the_last_said_address_corrects_the_goal():
+    said = "There, can you open a new tab, and go to mail dot calendar dot com? Mail dot gmail dot com"
+    answer = {"content": "", "tool_calls": [{"name": "operate_computer", "arguments": {
+        "goal": "Open a new tab and go to mail.calendar.com", "app": "Google Chrome"}}]}
+    assert operator.said_address_goals(answer, said)["tool_calls"][0]["arguments"]["goal"] == "Open a new tab and go to mail.google.com"
+    # One address, or two said as two steps, stays as said.
+    assert operator.said_address_goals(answer, "go to mail dot calendar dot com") == answer
+    two = "open example dot com and then acme dot org"
+    first = {"content": "", "tool_calls": [{"name": "operate_computer", "arguments": {"goal": "Open example.com"}}]}
+    assert operator.said_address_goals(first, two) == first

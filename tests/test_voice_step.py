@@ -654,3 +654,10 @@ async def test_the_question_without_a_step_says_what_is_missing(say, ctx, questi
     assert voice_step.specific_question(say, ctx) == question
     got = await voice_step.pick("Menorah", {})
     assert got.macro == "ask" and got.params["question"] != "What should I do, step by step?"
+
+
+def test_a_corrected_address_is_the_last_one_said():
+    got = voice_step.pick_rules("go to mail dot calendar dot com? Mail dot gmail dot com", {"front_app": "Google Chrome"})
+    assert (got.macro, got.params) == ("browse", {"op": "url", "url": "mail.google.com"})
+    assert voice_step.meant_address("open gmail dot com") == "mail.google.com"
+    assert voice_step.meant_address("open example dot com and then acme dot org") == "example.com"

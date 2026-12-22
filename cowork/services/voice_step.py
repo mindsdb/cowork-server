@@ -1333,11 +1333,34 @@ def _spoken_url(t: str) -> str:
     return re.sub(r"(?i)\s+(?:slash|barra)\s+", "/", t)
 
 
+def site_address(url: str) -> str:
+    """An address as the browser opens it: lowercased, without its scheme, Gmail's said names as its own address."""
+    u = re.sub(r"(?i)^https?://", "", url.strip().rstrip(".,;:!?")).lower()
+    return "mail.google.com" if re.fullmatch(r"(?:www\.|mail\.)?gmail\.com", u) else u
+
+
+def said_addresses(text: str) -> list[str]:
+    """The web addresses said, in order ("mail dot gmail dot com" -> mail.google.com)."""
+    t = _spoken_url(" ".join(str(text or "").split()))
+    return [site_address(m.group(1) or m.group(2).replace(" dot ", ".")) for m in _URL.finditer(t)]
+
+
+def meant_address(text: str) -> str:
+    """The address meant: the last one said when it corrects the one before it ("go to a dot com? b dot com", with
+    no "and" or "then" between them), else the first; "" when none was said."""
+    t = _spoken_url(" ".join(str(text or "").split()))
+    found = list(_URL.finditer(t))
+    if not found:
+        return ""
+    if len(found) >= 2 and not re.search(r"(?i)\b(?:and|then|after|also|y|luego)\b", t[found[-2].end():found[-1].start()]):
+        return site_address(found[-1].group(1) or found[-1].group(2).replace(" dot ", "."))
+    return site_address(found[0].group(1) or found[0].group(2).replace(" dot ", "."))
+
+
 def _r_browse(t, low, context, spelled):
+    url = meant_address(t)
     t = _spoken_url(t)
-    m = _URL.search(t)
-    if m and re.search(r"(?i)\b(?:go|open|visit|navigate|load|take me|browse|pull up|bring up|ve|abre)\b|^\S+$", low):
-        url = (m.group(1) or m.group(2).replace(" dot ", ".")).lower()
+    if url and re.search(r"(?i)\b(?:go|open|visit|navigate|load|take me|browse|pull up|bring up|ve|abre)\b|^\S+$", low):
         return _p("browse", op="url", url=url)
     browser = _discussed_app(context).casefold() in _BROWSERS
     if re.fullmatch(r"(?i)(?:go )?forward(?: a page)?|next page", low):
