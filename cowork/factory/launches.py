@@ -1304,7 +1304,7 @@ def use_go(*, db_uri: str, request: GoCheckRequest, after_response: AfterRespons
 def fail_launch(
     *, db_uri: str, session_id: str, reason: LaunchFailedReason, ask_id: str | None = None,
     expected_opened_seq: int | None = None, harnesses: Collection[StartHarness] = HOSTED_HARNESSES,
-    abandoned_replacement: bool = False,
+    abandoned_replacement: bool = False, folder: str | None = None,
 ) -> None:
     """Cancel an attempt once, including a check still queued when desktop timed out. The go's ask reopens
     for a fresh click, except the coordinator's, which is withdrawn: its start card opens a fresh one. A go whose
@@ -1313,7 +1313,8 @@ def fail_launch(
     refuses (``relaunch._relaunch_in_transaction``).
 
     ``harnesses`` names the harnesses the caller launches: the launch-failed route's hosted tabs by default,
-    and the Codex engine for ``engine_launch``. A launch of any other harness is not the caller's to end."""
+    and the Codex engine for ``engine_launch``. A launch of any other harness is not the caller's to end.
+    ``folder`` is the extra folder an ``extra_folder_unavailable`` failure names, which the reopened ask keeps."""
     snapshot_owned = False
     with write_transaction(db_uri=db_uri) as db:
         prior = db.get(FactoryLaunchCancellation, session_id)
@@ -1404,7 +1405,7 @@ def fail_launch(
             if proposal is not None and proposal.flow_agent == "coordinator" and go.note_continuation is None:
                 withdraw_in_transaction(session=db, row=go, reason=reason)
             else:
-                auto_log_page_id = reopen_launch_ask(session=db, row=go, reason=reason)
+                auto_log_page_id = reopen_launch_ask(session=db, row=go, reason=reason, folder=folder)
         elif go.launch_session_id == session_id:
             # The go's own launch failed and its ask stays closed, as once its work item moved on. A go Auto
             # recorded still gets the line that says its agent did not start.

@@ -10,7 +10,7 @@ import pytest
 from cowork.factory import ask_routes
 from cowork.factory.ask_records import Handoff, NextStagePick, SignOffThen
 from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH
-from cowork.factory.handoffs import SIGN_OFF_THEN_CHANGED
+from cowork.factory.handoffs import SIGN_OFF_THEN_CHANGED, sign_off_buttons
 from cowork.factory.models import AskRow
 from cowork.factory.project_connections import ProjectConnectionsPatch, update_connections
 from cowork.factory.snapshot import read_factory_state
@@ -53,9 +53,8 @@ def _then(row) -> SignOffThen | None:
 
 
 def _where(row) -> SignOffThen | None:
-    """``then`` without its ``next_pick``: where each answer leads, which the cells name."""
-    then = _then(row)
-    return then and then.model_copy(update={"next_pick": None})
+    """``then`` without its previews of the next start: where each answer leads, which the cells name."""
+    return sign_off_buttons(_then(row))
 
 
 def _open_picks(db_uri: str, item_id: str) -> list[NextStagePick]:
@@ -86,6 +85,7 @@ async def test_a_sign_offs_then_names_what_its_sign_off_opens(
     # The pill opens on the pick the opened ask proposes, and only a Sign off that opens an agent has one.
     shown = _then(sign_off).next_pick
     assert (shown is not None) is (then.next_agent is not None)
+    assert (_then(sign_off).next_start_line_heads is not None) is (then.next_agent is not None)
     async with api as client:
         answered = await _answer(client, sign_off, "sign_off")
     assert answered.status_code == 200, answered.text
@@ -150,6 +150,8 @@ def test_a_then_leads_one_way_on():
         SignOffThen(send_back_to="build")
     with pytest.raises(ValueError, match="only a Sign off that opens a next agent"):
         SignOffThen(goes_on="draft_pr", next_pick=NextStagePick(harness="claude_code"))
+    with pytest.raises(ValueError, match="only a Sign off that opens a next agent has a start line"):
+        SignOffThen(goes_on="draft_pr", next_start_line_heads={"claude_code": "Build on work item 1."})
 
 
 def _row(db_uri: str, ask_id: str) -> AskRow:
@@ -175,7 +177,7 @@ async def test_a_sign_off_the_window_opened_takes_its_then_from_the_report_that_
         filled = _sign_off_ask(factory_home, item_id, first, work_kind="feature", recommended_model=SONNET)
         assert filled.ask_id == opened.ask_id
         then = filled.handoff.then
-        assert then.model_copy(update={"next_pick": None}) == SignOffThen(next_agent="build", send_back_to="start_work")
+        assert sign_off_buttons(then) == SignOffThen(next_agent="build", send_back_to="start_work")
         assert then.next_pick.model == SONNET
         signed = await _answer(client, filled, "sign_off")
         assert signed.status_code == 200, signed.text

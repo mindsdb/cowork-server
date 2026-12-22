@@ -271,7 +271,7 @@ def launch_failed(session_id: SessionIdText, body: LaunchFailedRequest, db_uri: 
     """End the open launch a go check made for the session, and reopen the ask for a new go."""
     try:
         fail_launch(db_uri=db_uri, session_id=session_id, reason=body.reason, ask_id=body.ask_id,
-                    expected_opened_seq=body.expected_opened_seq,
+                    expected_opened_seq=body.expected_opened_seq, folder=body.folder,
                     harnesses=(*HOSTED_HARNESSES, "anton") if body.reason == "go_check_unanswered" else HOSTED_HARNESSES)
     except LaunchNotFound:
         raise HTTPException(status_code=404, detail="launch_not_found") from None

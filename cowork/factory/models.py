@@ -473,6 +473,7 @@ class AskRow(FactoryModel, table=True):
 
 
     launch_failure_reason: str | None = None
+    launch_failure_folder: str | None = None
 
 
 class FactoryRuleTurn(FactoryModel, table=True):

@@ -276,7 +276,9 @@ def finish_in_transaction(*, session: Session, row: AskRow, state: TerminalState
     at = at or datetime.now(UTC)
     row.state = state
     row.closed_at = at
-    if row.kind == "next_agent" and (state != "answered" or row.decision != "start"):
+    if row.kind == "sign_off" or (row.kind == "next_agent" and (state != "answered" or row.decision != "start")):
+        # A sign-off's picks menu previews the ports of the agent its Sign off opens (``branch_worktrees._opening``).
+        # They go with the sign-off, so the next agent's ask takes the same free numbers when it opens.
         close_port_previews(session=session, ask_id=row.ask_id, opened_seq=row.opened_seq)
     scope = _scope(row=row)
     receipt = {"ask_id": row.ask_id, "opened_seq": row.opened_seq or None}
@@ -600,7 +602,7 @@ def open_proposal_from(
 
 
 def reopen_launch_ask(
-    *, session: Session, row: AskRow, reason: str | None, proposal: Proposal | None = None,
+    *, session: Session, row: AskRow, reason: str | None, proposal: Proposal | None = None, folder: str | None = None,
 ) -> str | None:
     """Publish the actionable card again. A retry requires a new Start click, a Send back's new attempt's included
     (``Handoff.sent_back``). A hand-off's go that a
@@ -611,7 +613,10 @@ def reopen_launch_ask(
     A go Auto recorded wrote "Started" into its work item's Auto decision log, so the same write adds the line
     that says the agent did not start, and why (``auto_mode.log_auto_not_started_in_transaction``). Answers that
     log's page id for the caller to publish once its write commits, or None. A caller that publishes none leaves
-    the page to publish at its next read."""
+    the page to publish at its next read.
+
+    ``folder`` is the Project's extra folder that stopped the go, with ``reason`` ``extra_folder_unavailable``
+    (``Ask.launch_failure_folder``). Every other reopen clears it with the reason it replaces."""
     auto_log_page_id = None
     if row.go_by == "auto":
         from cowork.factory.auto_mode import log_auto_not_started_in_transaction
@@ -648,6 +653,7 @@ def reopen_launch_ask(
     row.go_start_line_without_plugin = row.go_proposal_ask_id = None
     row.memory_level = None
     row.launch_failure_reason = reason
+    row.launch_failure_folder = folder
     if row.handoff is not None and row.handoff.get("sent_back") == "starts":
         # A Send back's go held for the opening it made, so the reopened card waits on the person's Start. A new
         # value, since SQLAlchemy does not see a change made inside a JSON column's value.

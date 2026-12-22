@@ -329,6 +329,11 @@ class SignOffThen(BaseModel):
     send_back_to: FlowAgent | None = None
     #: Set with ``next_agent``, and only with it (``handoffs.sign_off_then``).
     next_pick: NextStagePick | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The start line the ask a Sign off opens would propose, on each harness its picks can land on: the sidecar's
+    #: opening words for ``next_agent``, as that ask's ``Proposal.start_line_heads`` holds them. A Sign off carries no
+    #: note, so the ask's start line is the head for the harness it opens on. The window's picks menu shows the head
+    #: for the harness its pill shows. Set with ``next_agent``, and only with it (``handoffs.sign_off_then``).
+    next_start_line_heads: dict[StartHarness, str] | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def _one_way_on(self) -> Self:
@@ -336,6 +341,8 @@ class SignOffThen(BaseModel):
             raise ValueError("a Sign off opens a next agent or lets the agent's own work go on: exactly one of the two")
         if self.next_pick is not None and self.next_agent is None:
             raise ValueError("only a Sign off that opens a next agent has picks for it")
+        if self.next_start_line_heads is not None and self.next_agent is None:
+            raise ValueError("only a Sign off that opens a next agent has a start line for it")
         return self
 
 
@@ -365,6 +372,9 @@ class Handoff(BaseModel):
     #: ``HandoffStart.by_send_back``. ``waits`` when the ask waits on the person's Start: the attempt's picks can't
     #: start again, or the ask opened again after its go (``ask_broker.reopen_launch_ask``).
     sent_back: SentBack | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: When the person's Send back opened this ask, set with ``sent_back``. The ask's ``opened_at`` moves at each
+    #: reopen (``ask_broker.reopen_launch_ask``), so the window reads the Send back's time from here.
+    sent_back_at: AwareDatetime | None = Field(default=None, exclude_if=lambda value: value is None)
     #: Set on a sign-off ask when it opens, and again when the agent's report fills one the window opened or its answer
     #: finds it changed: what its Sign off and its Send back lead to (``SignOffThen``). None while the work item has no
     #: kind, and where the agent's own work would go on with no line from Cowork (``handoffs.sign_off_then``).
@@ -659,6 +669,7 @@ class AskOpenedData(AskOpening):
     tool_name: str | None = None
     tool_use_id: str | None = None
     launch_failure_reason: str | None = None
+    launch_failure_folder: str | None = None
 
 
 #: Why an ask went back to its Terminal: ``still_asks`` while Claude Code
@@ -760,6 +771,9 @@ class Ask(AskOpening):
     waited_seconds: float | None = Field(default=None, ge=0)
     refused_at: AwareDatetime | None = None
     launch_failure_reason: str | None = None
+    #: The Project's extra folder that stopped the last go, with ``launch_failure_reason`` ``extra_folder_unavailable``
+    #: (``LaunchFailedRequest.folder``). None with every other reason, and when desktop main couldn't name it.
+    launch_failure_folder: str | None = None
     #: Read from the row's private hook mark (``terminal_reason``), never stored as its own column.
     terminal_reason: TerminalReason | None = None
 
