@@ -10,7 +10,9 @@ shell snapshots. Only those task paths are excepted inside a private home.
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Iterable
+from itertools import batched
 from pathlib import Path
 
 from cowork.common.paths import cowork_home
@@ -48,7 +50,7 @@ def private_roots() -> list[Path]:
 def private_filesystem(roots: Iterable[Path], granted: Iterable[Path], protected: Iterable[Path]) -> dict[str, str]:
     """Keep private trees read-only at traversal points and deny every ungranted child.
 
-    Codex 0.147 denies metadata as well as contents. Tools need metadata for
+    Codex denies metadata as well as contents. Tools need metadata for
     ancestors of their workspace, so denying an ancestor itself breaks Git and uv.
     Compile exceptions from trusted task paths, independently of what exists on disk.
     """
@@ -74,17 +76,48 @@ def private_filesystem(roots: Iterable[Path], granted: Iterable[Path], protected
                     break
                 children.setdefault(child.parent, set()).add(child.name)
         if not children:
-            rules[str(root)] = "none"
+            rules.update(_deny_tree(root))
             continue
         rules[str(root)] = "read"
         for folder, names in children.items():
             rules.update(deny_other_children(folder, names))
-    rules.update({str(path): "none" for path in private})
+    for path in private:
+        rules.update(_deny_tree(path))
     return rules
 
 
+def _deny_tree(path: Path) -> dict[str, str]:
+    """Deny a path and everything under it, even to a command approved for more access.
+
+    An approved request can name a file under a denied folder, and Codex lets
+    the more specific path win. Codex 0.154 enforces glob denies for both reads and writes.
+    """
+    return {str(path): "none", str(path / "**"): "none"}
+
+
 def deny_other_children(folder: Path, names: set[str]) -> dict[str, str]:
-    return {str(folder / pattern): "none" for pattern in _other_child_patterns(names)}
+    patterns = _other_child_patterns(names)
+    if len(names) > 2 and all(re.fullmatch(r"[0-9a-f]{24}", name) for name in names):
+        patterns = _cache_patterns(patterns)
+    return {str(folder / pattern): "none" for pattern in patterns}
+
+
+def _cache_patterns(patterns: Iterable[str]) -> Iterable[str]:
+    """Keep large repository caches within macOS's command argument limit.
+
+    Codex 0.154 emits ancestor rules for every glob. Batch the many hash
+    prefix mismatches, leaving the recursive suffix outside the alternatives.
+    Keep exact names and length checks separate.
+    """
+    mismatches = []
+    for pattern in patterns:
+        if pattern.endswith("]**"):
+            mismatches.append(pattern[:-2])
+        else:
+            yield pattern
+    for group in batched(sorted(mismatches), 12):
+        prefix = "{" + ",".join(group) + "}" if len(group) > 1 else group[0]
+        yield prefix + "**"
 
 
 def _class_chars(chars: set[str]) -> str:
