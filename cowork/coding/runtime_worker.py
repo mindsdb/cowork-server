@@ -36,6 +36,7 @@ from cowork.coding.engines.base import (
 )
 from cowork.coding.engines.registry import CodingEngineRegistry, engine_registry
 from cowork.coding.project_workspaces import PreparedProjectWorkspace, ProjectWorkspaceManager
+from cowork.coding.questions import unavailable_answers
 from cowork.coding.remote_integration_mcp import (
     RemoteIntegrationConfig,
     write_remote_integration_config,
@@ -57,6 +58,13 @@ _COMMAND_ROUTER_JOIN_SECONDS = 30.0
 _NO_ACTIVE_TURN = "There is no active turn"
 _UNSUPPORTED_COMMAND = "The selected computer does not support that command"
 logger = logging.getLogger(__name__)
+
+
+# A cloud task has no one to answer the agent's questions yet.
+CLOUD_QUESTION_ANSWER = (
+    "Nobody can answer questions in a cloud task. Continue with your best judgment, "
+    "and say in your reply what you assumed."
+)
 
 
 class CodeOnlyRuntime:
@@ -637,7 +645,7 @@ class CodeOnlyRuntime:
         # Structured questions currently belong to local task control. Never
         # misrepresent an unsupported question as a remote security approval.
         if method == "item/tool/requestUserInput":
-            return {"answers": {}}
+            return unavailable_answers(params, CLOUD_QUESTION_ANSWER)
         if method == MCP_ELICITATION_METHOD and not is_mcp_tool_approval(params):
             return engine_reply(method, "decline")
         if lease.execution.permission_mode == PermissionMode.read_only:
