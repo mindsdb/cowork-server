@@ -38,6 +38,7 @@ def test_the_start_trusts_the_system_root_store_before_it_reads_anything(monkeyp
     import ssl
 
     import truststore
+    from anton.config.settings import AntonSettings
 
     seen: list[type] = []
 
@@ -45,11 +46,15 @@ def test_the_start_trusts_the_system_root_store_before_it_reads_anything(monkeyp
         seen.append(ssl.SSLContext)
         return SimpleNamespace(port=27966, host="127.0.0.1")
 
+    monkeypatch.setattr(cli, "get_export_pdf_settings", lambda: seen.append(ssl.SSLContext))
+    monkeypatch.setattr(cli, "find_dotenv", lambda: "")
+    for settings_class in (cli.AppSettings, AntonSettings):
+        monkeypatch.setitem(settings_class.model_config, "env_file", ())
     monkeypatch.setattr(cli, "get_app_settings", settings)
 
     cli.main()
 
-    assert seen == [truststore.SSLContext]
+    assert seen == [truststore.SSLContext, truststore.SSLContext]
     assert isinstance(ssl.create_default_context(), truststore.SSLContext)
 
 
