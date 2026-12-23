@@ -38,8 +38,9 @@ _ATTEMPTS = 5
 _PREFERRED_PORT_SECONDS = 1.0
 _PREFERRED_PORT_POLL_SECONDS = 0.1
 # An app's event stream never ends by itself, and the server's own shutdown
-# steps, which save interrupted turns, wait for this listener.
-_GRACEFUL_SHUTDOWN_SECONDS = 0
+# steps, which save interrupted turns, wait for this listener. Not zero: uvicorn
+# then reports a timeout as an error on every stop, open responses or not.
+_GRACEFUL_SHUTDOWN_SECONDS = 0.1
 _current: PreviewListener | None = None
 
 

@@ -23,6 +23,7 @@ from cowork.api.v1.endpoints import artifacts as artifacts_ep
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.draft_host.listener import _DraftServer
 from cowork.preview_host import listener as L
+from cowork.preview_host.capability import CapabilityKeys
 from cowork.services import artifacts, preview_proxy
 
 METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"]
@@ -55,6 +56,10 @@ async def _moved(request: Request) -> Response:
     return RedirectResponse(to, status_code=307)
 
 
+async def _back(request: Request) -> Response:
+    return RedirectResponse(request.headers["referer"], status_code=303)
+
+
 async def _stream(request: Request) -> Response:
     async def body():
         yield b"data: first\n\n"
@@ -72,6 +77,7 @@ BACKEND = Starlette(routes=[
     Route("/api/echo", _echo, methods=METHODS),
     Route("/api/login", _login, methods=["POST"]),
     Route("/api/moved/{to}", _moved),
+    Route("/api/back", _back, methods=["POST"]),
     Route("/api/stream", _stream),
 ])
 
@@ -165,7 +171,27 @@ async def test_the_backend_sees_neither_credentials_nor_the_capability(app, list
         )
     headers = answer.json()["headers"]
     assert "authorization" not in headers
-    assert headers["referer"] == f"http://{urlsplit(link).netloc}/?v=1"
+    assert headers["referer"] == f"http://127.0.0.1:{app.port}/?v=1"
+
+
+async def test_a_redirect_back_to_the_referer_returns_to_the_page(app, listener):
+    link = app.payload["previewUrl"]
+    async with _frame(app, listener) as (frame, prefix):
+        answer = await frame.post(f"{prefix}/api/back", headers={"Referer": f"{link}form?step=2"})
+    assert answer.status_code == 303
+    assert answer.headers["location"] == f"{prefix}/form?step=2"
+
+
+async def test_a_sandboxed_frame_in_the_page_may_send_json(app, listener):
+    async with _frame(app, listener) as (frame, prefix):
+        preflight = await frame.options(f"{prefix}/api/echo", headers={
+            "Origin": "null",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+        })
+    assert preflight.status_code == 204
+    assert preflight.headers["access-control-allow-origin"] == "*"
+    assert preflight.headers["access-control-allow-headers"] == "content-type"
 
 
 async def test_an_app_keeps_its_origin_and_cookies(app, listener):
@@ -195,8 +221,9 @@ async def test_a_redirect_to_the_backends_own_address_stays_under_the_prefix(app
 async def test_an_event_stream_arrives_at_once_and_does_not_hold_the_stop(app, listener):
     async with _frame(app, listener) as (frame, prefix):
         async with frame.stream("GET", f"{prefix}/api/stream") as stream:
-            first = await asyncio.wait_for(anext(stream.aiter_text()), 2)
-            assert first == "data: first\n\n"
+            # Kept in a variable: a dropped iterator closes the stream before the stop.
+            chunks = stream.aiter_text()
+            assert await asyncio.wait_for(anext(chunks), 2) == "data: first\n\n"
             started = time.monotonic()
             await L.stop_preview_listener(listener)
             assert time.monotonic() - started < 1
@@ -210,6 +237,18 @@ async def test_another_apps_host_does_not_open_this_app(app, listener, tmp_path,
             answer = await frame.get(f"{prefix}/", headers={"Host": theirs.netloc})
     assert answer.status_code == 404
     assert answer.headers["content-security-policy"] == "sandbox"
+
+
+async def test_an_app_keeps_its_host_after_a_server_restart(app, listener):
+    # A restarted server has a new key and no mounts.
+    artifacts._PREVIEW_MOUNTS.pop(app.payload["token"])
+    listener.keys = CapabilityKeys()
+    again = await artifacts.mount_preview(app.page, scope=LOCAL_SCOPE)
+    artifacts_ep._add_preview_url(again, app.page, snapshot=None)
+    artifacts._PREVIEW_MOUNTS.pop(again["token"])
+    before, after = (urlsplit(payload["previewUrl"]) for payload in (app.payload, again))
+    assert after.netloc == before.netloc
+    assert after.path != before.path
 
 
 async def test_a_file_source_takes_no_write(listener):

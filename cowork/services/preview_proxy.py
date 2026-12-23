@@ -135,9 +135,9 @@ def _with_headers(response: Response, headers: list[tuple[str, str]]) -> Respons
 
 
 def _through_proxy(location: str, backend_port: int, prefix: str) -> str:
-    """A redirect to the backend's own address, moved under ``prefix``: FastAPI
-    builds one from the Host it was sent, and following it would leave the
-    proxy for another origin. Any other target stays as it is."""
+    """A redirect to the backend's own address, moved under ``prefix``: a
+    backend builds one from the Host or the Referer it was sent, and following
+    it would leave the proxy for another origin. Any other target stays as it is."""
     try:
         target = urlsplit(location)
         own = target.scheme == "http" and target.hostname in ("127.0.0.1", "localhost") and target.port == backend_port
@@ -154,9 +154,11 @@ def _build_upstream_headers(req: Request, backend_port: int, prefix: str) -> lis
         lk = k.lower()
         if lk in _HOP_HEADERS or lk in _UPSTREAM_BLOCKED_REQUEST_HEADERS:
             continue
-        if lk == "referer":
-            # The prefix opens the app, so it must not end up in the backend's logs.
-            v = v.replace(prefix, "", 1)
+        if lk == "referer" and prefix in v:
+            # The prefix opens the app, so it must not end up in the backend's
+            # logs. The page gets the backend's own address, which a redirect
+            # back to it brings through `_through_proxy`.
+            v = f"http://127.0.0.1:{backend_port}{v.split(prefix, 1)[1] or '/'}"
         out.append((k, v))
     out.append(("host", f"127.0.0.1:{backend_port}"))
     return out
