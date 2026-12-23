@@ -14,9 +14,11 @@ from pydantic import ValidationError
 from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import CapabilityRecord, SessionScope
-from cowork.coding.contracts import PermissionMode
+from cowork.coding.contracts import CodingSession, PermissionMode
 from cowork.coding.project_models import RepositoryResource
+from cowork.coding.store import CodingStore
 from cowork.common.encryption import UnopenableSettingError
+from cowork.common.paths import desktop_coding_root
 from cowork.common.settings import runtime_credential
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE
@@ -854,8 +856,8 @@ def _repository(tmp_path, add_work_item_project_resources):
     return checkout
 
 
-#: The Code Project modes that let an agent write. Auto starts Build, which writes code, on Codex · MindsHub in each
-#: of them, since it builds in Ask for approval.
+#: The Code Project modes that let an agent write. Build, which writes code, builds in Ask for approval on Codex ·
+#: MindsHub in each of them.
 WRITING_MODES = {
     "Ask for approval": PermissionMode.supervised,
     "Approve for me": PermissionMode.workspace,
@@ -863,7 +865,7 @@ WRITING_MODES = {
 }
 
 
-@pytest.mark.parametrize("project_mode", WRITING_MODES.values(), ids=WRITING_MODES)
+@pytest.mark.parametrize("project_mode", list(PermissionMode), ids=lambda mode: mode.value)
 async def test_auto_starts_a_writer_on_codex_mindshub_whatever_its_projects_mode(
     api, body, factory_home, tmp_path, add_work_item_project_resources, project_mode,
 ):
@@ -1664,6 +1666,67 @@ async def test_auto_approves_a_codex_mindshub_writers_plan_unless_its_project_is
     assert _log(factory_home, item_id) == [
         *approval, "Started Build on Codex · MindsHub, high effort, as Plan suggested.",
     ]
+
+
+@pytest.mark.parametrize(("permission_mode", "next_mode", "picked", "approves"), [
+    ("supervised", None, True, True), ("full_access", None, True, False), ("workspace", None, True, False),
+    ("read_only", None, True, False), ("supervised", "full_access", True, False),
+    ("full_access", "supervised", True, True), ("read_only", None, False, True),
+], ids=["ask_for_approval", "full_access", "approve_for_me", "read_only", "full_access_next", "ask_for_approval_next",
+        "no_pick"])
+async def test_auto_leaves_a_codex_mindshub_writers_plan_to_the_person_who_picked_another_mode(
+    api, body, factory_home, tmp_path, add_work_item_project_resources, monkeypatch, permission_mode, next_mode, picked,
+    approves,
+):
+    """The build keeps the permission the person picked in the agent's Chat, so Auto approves its plan only when that
+    is Ask for approval. A pick made while the plan's turn runs counts before the turn ends."""
+    _repository(tmp_path, add_work_item_project_resources)
+    monkeypatch.setattr(launch_routes, "engine_task_creator", lambda *, db_uri: _created_engine_task)
+    monkeypatch.setattr(ask_routes, "reconcile_writer_now", lambda **_: None)
+    async with api as client:
+        _, ask_id = await _auto_next_ask(client, body, factory_home, own=OWN_CODEX_ENGINE, kind="feature")
+        card = _card(factory_home, ask_id)
+        pick = {**_opened_on(card), "engine_permission_mode": card.permission.engine_mode.value}
+        assert (await _branch_start(client, card, pick=pick, by_auto=True)).status_code == 200
+        build = str(uuid4())
+        assert (await prepare(client, card, build)).status_code == 200
+        assert (await start_engine(client, card, build)).status_code == 200
+        CodingStore(desktop_coding_root()).save_session(CodingSession(
+            id=build, title="Build", engine_id="codex", engine_adapter_version="1", model="gpt", source_path="/parser", workspace_path="/parser",
+            workspace_kind="direct_folder", factory_owned=True, task_mode="plan", permission_mode=permission_mode,
+            next_permission_mode=next_mode, permission_picked=picked,
+        ))
+        plan = _card(factory_home, _agent_done(factory_home, build, agent_step="plan", summary="Patch the retry.")
+                     .ask_id)
+        assert plan.auto == (AutoAnswer(decision="approve_review_edits") if approves else None)
+        if approves:
+            assert (await _send_auto(client, plan)).status_code == 200
+
+
+async def test_auto_leaves_a_codex_mindshub_writers_plan_to_the_person_when_its_task_cannot_be_read(
+    api, body, factory_home, tmp_path, add_work_item_project_resources, monkeypatch,
+):
+    """The person's pick is in the agent's Code task, so an unreadable one leaves the plan to them, and its card still
+    shows."""
+    _repository(tmp_path, add_work_item_project_resources)
+    monkeypatch.setattr(launch_routes, "engine_task_creator", lambda *, db_uri: _created_engine_task)
+    async with api as client:
+        _, ask_id = await _auto_next_ask(client, body, factory_home, own=OWN_CODEX_ENGINE, kind="feature")
+        card = _card(factory_home, ask_id)
+        pick = {**_opened_on(card), "engine_permission_mode": card.permission.engine_mode.value}
+        assert (await _branch_start(client, card, pick=pick, by_auto=True)).status_code == 200
+        build = str(uuid4())
+        assert (await prepare(client, card, build)).status_code == 200
+        assert (await start_engine(client, card, build)).status_code == 200
+    store = CodingStore(desktop_coding_root())
+    store.save_session(CodingSession(
+        id=build, title="Build", engine_id="codex", engine_adapter_version="1", model="gpt", source_path="/parser",
+        workspace_path="/parser", workspace_kind="direct_folder", factory_owned=True, task_mode="plan",
+    ))
+    saved, = store.root.rglob(f"{build}/session.json")
+    saved.write_text("{not json")
+    plan = _card(factory_home, _agent_done(factory_home, build, agent_step="plan", summary="Patch the retry.").ask_id)
+    assert plan.auto is None
 
 
 async def _claude_agent_with_hooks(client, home, *, ask_id: str, opened_seq: int | None = None,

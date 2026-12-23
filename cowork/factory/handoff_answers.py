@@ -272,8 +272,8 @@ def _require_auto_start(
 def _require_send_back_start(*, row: AskRow, proposal: Proposal, answer: HandoffStart, routed: AskRow | None) -> None:
     """Refuse a Start marked ``by_send_back`` unless the person's Send back is still the go of ``row``
     (``Handoff.sent_back`` ``starts``), and the Start is the ask as it opened: its own pick and line, and never a
-    coordinator proposal's card. The pick may add the Inbox's ask-first and the Codex engine's permission mode, as a
-    click's Start on that card does. A click's Start passes. Raises ``AskError`` 409 ``go_changed``."""
+    coordinator proposal's card. The pick may add the Codex engine's Project mode, as a click's Start on that card
+    does, and an older window's ask-first. A click's Start passes. Raises ``AskError`` 409 ``go_changed``."""
     if not answer.by_send_back:
         return
     handoff = Handoff.model_validate(row.handoff)

@@ -9,6 +9,7 @@ from typing import NamedTuple
 from weakref import WeakValueDictionary
 
 from pydantic import ValidationError
+from sqlalchemy.engine import make_url
 from sqlmodel import Session, col, select
 
 from cowork.coding.contracts import CodingEvent, CodingSession
@@ -20,6 +21,7 @@ from cowork.factory.ask_broker import AskHold, get_ask_broker, withdraw_for_sess
 from cowork.factory.engine_capture import EngineAskData, ask_data, is_ask_opening, is_confirmed_steer
 from cowork.factory.engine_event_map import ConfirmedSteer, project_engine_event
 from cowork.factory.event_stream import append_in_transaction
+from cowork.factory.kept_asks import keep_engine_closes_in_transaction
 from cowork.factory.models import EngineAdapterCursor, EngineAdapterWindow, FactoryEventRow, FactorySessionRecordRow
 from cowork.factory.prompt_origins import apply_engine_input
 from cowork.factory.notifier import notifier_for
@@ -49,7 +51,20 @@ def serves_desktop_store(*, db_uri: str) -> bool:
     """Whether this process may run the desktop's Code service for ``db_uri``: the store is the app's own database,
     and the deployment neither runs org tenancy nor trusts identity headers
     (``cowork.db.scoped.tenant_scope_required``)."""
-    return not tenant_scope_required() and db_uri == get_app_settings().database.uri
+    # An engine's own URL escapes what a path may hold, such as a Windows drive's colon or an accented letter.
+    return not tenant_scope_required() and make_url(db_uri) == make_url(get_app_settings().database.uri)
+
+
+def desktop_code_store(*, db: Session) -> CodingStore | None:
+    """The desktop's Code store, for a read inside a Factory transaction on ``db``: Code's service may not have
+    started yet, as at a close before the first Code request after a restart, and starting it, or waiting on its start,
+    needs the Factory writer. None for a store this process doesn't serve, and before Code saved its first task."""
+    if not serves_desktop_store(db_uri=str(db.get_bind().url)):
+        return None
+    from cowork.common.paths import desktop_coding_root
+
+    root = desktop_coding_root()
+    return CodingStore(root) if (root / "sessions").is_dir() else None
 
 
 def recover_on_start(*, db_uri: str) -> None:
@@ -102,15 +117,9 @@ def _windows(*, db: Session, session_id: str):
 def _high_water(*, db: Session, session_id: str, adapter: "EngineEventAdapter | None") -> int:
     if adapter is not None:
         return adapter.store.last_event_sequence(session_id=session_id)
-    # A close can precede the first Code request after a restart. Avoid starting
-    # the CodingService (which itself needs the Factory writer) inside this transaction.
-    settings = get_app_settings()
-    if str(db.get_bind().url) == settings.database.uri and not tenant_scope_required():
-        from cowork.common.paths import desktop_coding_root
-
-        root = desktop_coding_root()
-        if (root / "sessions").is_dir():
-            return CodingStore(root).last_event_sequence(session_id=session_id)
+    store = desktop_code_store(db=db)
+    if store is not None:
+        return store.last_event_sequence(session_id=session_id)
     cursor = db.get(EngineAdapterCursor, session_id)
     return cursor.last_seq if cursor else 0
 
@@ -368,6 +377,8 @@ class EngineEventAdapter:
                         if writes.opened is not None and writes.hold is not None:
                             holds.append((writes.opened, writes.hold))
                         released.extend(writes.closed)
+                # The user's Stop was still stopping the turn, whose end clears the mark.
+                stopping = cursor.cancel_requested
                 try:
                     if is_confirmed_steer(raw):
                         receipt = ConfirmedSteer.model_validate(raw.data)
@@ -408,6 +419,8 @@ class EngineEventAdapter:
                                                      project_id=owner.project_id, work_item_id=owner.work_item_id)
                         if event.kind in {"turn.ended", "failed"}:
                             released.extend(withdraw_for_session_event(session=db, event=event))
+                        if event.kind == "turn.ended" and not stopping:
+                            keep_engine_closes_in_transaction(session=db, launch=owner, ended=event)
                 if "factory_tray_instruction" in raw.data:
                     from cowork.factory.tray_native import read_engine_receipt
 

@@ -1693,8 +1693,8 @@ async def _ask_user(caller: Caller, args: QuestionInput) -> dict:
 ASK_USER = Tool(
     name="ask_user",
     description=(
-        "Ask the user one question and wait for the first answer. After ten minutes without an answer, the call"
-        " returns no_answer. When the result says the question stays in the user's Inbox, don't ask it again: the"
+        "Ask the user one question and wait for the first answer. The user has ten minutes, which start once the user"
+        " has answered your older requests, and then the call returns no_answer. When the result says the question stays in the user's Inbox, don't ask it again: the"
         " user's answer may come later as a message from Cowork."
     ),
     input_model=QuestionInput, allowed_agents=_EVERY_AGENT, annotations=_MAIL_WRITE, handler=_ask_user,

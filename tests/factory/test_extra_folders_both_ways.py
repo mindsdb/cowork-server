@@ -31,7 +31,7 @@ import pytest
 from cowork.coding.contracts import PermissionMode, effective_permission_mode
 from cowork.coding.engines.base import TASK_MODEL_HEADER
 from cowork.coding.engines.codex_config import toml_string
-from cowork.factory.contract import FACTORY_PROJECT_EXTRA_FOLDERS_PATH
+from cowork.factory.contract import COWORK_TOOL_TIMEOUT_SECONDS, FACTORY_PROJECT_EXTRA_FOLDERS_PATH
 from cowork.factory.draft_prs import DRAFT_PR_AGENTS
 from cowork.factory.launch_frame import FINDINGS_FIRST_AGENTS
 from cowork.factory.launch_memory import extra_folders_instruction
@@ -116,6 +116,15 @@ def _with_draft_pr_hand_off(launch: EngineLaunch) -> EngineLaunch:
 WIRE_API_OVERRIDE = 'model_providers.mindshub.wire_api="responses"'
 
 
+def _with_question_wait(launch: EngineLaunch) -> EngineLaunch:
+    """``launch`` with the head's tool timeout for Cowork's own MCP server, which covers a held question."""
+    base, head = (f"mcp_servers.cowork.tool_timeout_sec={seconds}" for seconds in (600, COWORK_TOOL_TIMEOUT_SECONDS))
+    assert launch.config_overrides.count(base) == 1
+    return launch.model_copy(update={
+        "config_overrides": [head if entry == base else entry for entry in launch.config_overrides],
+    })
+
+
 def _with_task_model_header(launch: EngineLaunch) -> EngineLaunch:
     """``launch`` with the header that names the task's model to MindsHub, after the provider's wire API entry, as
     the head's Codex config writes it."""
@@ -155,15 +164,15 @@ def _without_deny_trees(table: dict[str, str]) -> dict[str, str]:
 
 def _base(mode: PermissionMode) -> EngineLaunches:
     """The base launches with the note's append, repository facts, the draft PR hand-off, Review's findings
-    instructions and the task model header. The base's writers ran in their Project's own mode, and the head's run in
-    Ask for approval on an Approve for me or Full access Project, so there they launch as the base's did on an Ask for
-    approval Project."""
+    instructions, the task model header, the plan tool, the per-command approvals and the wait of a held question. The
+    base's writers ran in their Project's own mode, and the head's run in Ask for approval on an Approve for me or Full
+    access Project, so there they launch as the base's did on an Ask for approval Project."""
     launched_as = PermissionMode.read_only if mode == PermissionMode.read_only else PermissionMode.supervised
     run, = (run for run in BASE.runs if run.project_mode == launched_as)
     return run.model_copy(update={"launches": [
-        _with_plan_tool_and_command_approvals(_with_task_model_header(
+        _with_question_wait(_with_plan_tool_and_command_approvals(_with_task_model_header(
             _with_review_findings(_with_draft_pr_hand_off(_with_repository_facts(_with_head_note_append(launch)))),
-        ))
+        )))
         for launch in run.launches
     ]})
 

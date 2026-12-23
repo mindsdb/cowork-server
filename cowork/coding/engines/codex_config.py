@@ -17,7 +17,7 @@ from cowork.common.launch_environment import launch_value
 from cowork.common.private_stores import private_stores
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.engine_branch_use import grant_factory_branch_writes
-from cowork.factory.contract import ASK_USER_TIMEOUT_SECONDS
+from cowork.factory.contract import COWORK_TOOL_TIMEOUT_SECONDS
 
 #: The variable the Codex app-server reads its inference credential from
 #: (``model_providers.mindshub.env_key``). On the desktop it holds the
@@ -612,7 +612,7 @@ def prepare_launch(
             "mcp_servers.cowork.enabled=true",
             "mcp_servers.cowork.required=true",
             "mcp_servers.cowork.startup_timeout_sec=30",
-            f"mcp_servers.cowork.tool_timeout_sec={ASK_USER_TIMEOUT_SECONDS}",
+            f"mcp_servers.cowork.tool_timeout_sec={COWORK_TOOL_TIMEOUT_SECONDS}",
             f"mcp_servers.cowork.default_tools_approval_mode={toml_string(FACTORY_MCP_TOOLS_APPROVAL)}",
         ])
     for server in servers:

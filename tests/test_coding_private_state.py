@@ -180,6 +180,30 @@ def _codex_denies(filesystem: dict[str, str], path: Path) -> bool:
     return any(access == "none" and any(_glob_names(key, name) for name in names) for key, access in filesystem.items())
 
 
+def test_large_cache_rules_preserve_exact_ids_and_their_descendants(tmp_path: Path) -> None:
+    # The aa and bb prefixes share continuation b; their column-wise combination ab needs c.
+    prefix = "a" * 21
+    names = {f"{i:024x}" for i in range(24)} | {prefix + ending for ending in ("aab", "bbb", "abc")}
+    patterns = []
+    for key, access in deny_other_children(tmp_path, names).items():
+        assert access == "none"
+        pattern = Path(key).relative_to(tmp_path).as_posix()
+        before, brace, rest = pattern.partition("{")
+        if brace:
+            alternatives, after = rest.split("}")
+            patterns.extend(before + part + after for part in alternatives.split(","))
+        else:
+            patterns.append(pattern)
+
+    candidates = names | {prefix + "".join(ending) for ending in product("abc", repeat=3)}
+    candidates.update({prefix[:1], prefix + "ab", prefix + "abcd", prefix + "ab-"})
+    for name in sorted(candidates):
+        denied = False
+        for path in (name, name + "/.git", name + "/.git/marker"):
+            denied = denied or any(_glob_names(pattern, path) for pattern in patterns)
+            assert denied == (name not in names), path
+
+
 @pytest.mark.parametrize("mode", [PermissionMode.read_only, PermissionMode.supervised, PermissionMode.workspace])
 def test_a_factory_agent_reads_its_projects_images_folder_and_nothing_else_in_the_library(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: PermissionMode,
@@ -342,7 +366,10 @@ def test_full_access_keeps_the_built_in_policy_on_mac(tmp_path: Path, monkeypatc
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="The profile is applied on macOS only")
-@pytest.mark.parametrize(("mode", "resources"), [(PermissionMode.workspace, MAX_PROJECT_RESOURCES), (PermissionMode.read_only, 2)])
+@pytest.mark.parametrize(("mode", "resources"), [
+    # Intermediate cache sets can generate longer regexes than the largest project.
+    (PermissionMode.workspace, 32), (PermissionMode.workspace, MAX_PROJECT_RESOURCES), (PermissionMode.read_only, 2),
+])
 @pytest.mark.parametrize("connected_worker", [False, True], ids=["desktop", "worker"])
 def test_codex_refuses_private_reads_and_keeps_the_workspace_working(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: PermissionMode, resources: int, connected_worker: bool,
