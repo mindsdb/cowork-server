@@ -58,7 +58,7 @@ class Models:
         self.decided = self.planned = 0
         self.prompts: list[str] = []
 
-        async def fake_decide(access, prompt, timeout):
+        async def fake_decide(access, prompt, timeout, tools=None, fill=None):
             self.decided += 1
             self.prompts.append(prompt)
             got = self.decide.pop(0)
@@ -88,6 +88,17 @@ async def _next(models, goal, state, history=(), corrections=(), access=ACCESS, 
 
 def _ran(step, ok=True, verified=True, changed=True, line="", by="decisions"):
     return {"step": step, "by": by, "result": {"ok": ok, "verified": verified, "changed": changed, "line": line}}
+
+
+def test_the_decisions_model_gets_every_id_as_a_choice():
+    # 11:08: a free-string target_id can't be asked of a choices-only decisions model, so it only ever said done.
+    tools = voice_loop.decision_tools(SLACK, "open the acmehub daily stats channel")
+    compiled = tool_router.compile_tools(tools, model="jev-1.13.0")
+    assert {a.kind for a in compiled.tools["click"].args if a.name == "target_id"} == {"choice"}
+    click = next(t for t in tools if t["function"]["name"] == "click")["function"]["parameters"]["properties"]["target_id"]
+    assert click["enum"][0] == "r1" and "off" not in click["enum"]
+    scroll = next(t for t in tools if t["function"]["name"] == "scroll")["function"]["parameters"]["properties"]["scroll_area_id"]
+    assert set(scroll["enum"]) == {"sb", "mn"}
 
 
 async def test_a_step_names_one_element_of_the_state_filled_from_its_id(monkeypatch):
@@ -265,5 +276,5 @@ async def test_the_next_route_only_with_the_loop_on_and_on_the_desktop(loop_env)
     loop_env.desktop, loop_env.usable = True, False
     assert (await _post({"goal": "open acmehub"})).status_code == 403
     loop_env.usable = True
-    assert (await _post({"goal": "x", "state": {"blob": "x" * 170_000}})).status_code == 422
+    assert (await _post({"goal": "x", "state": {"blob": "x" * 250_000}})).status_code == 422
     assert (await _post({"goal": ""})).status_code == 422

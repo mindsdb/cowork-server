@@ -335,12 +335,40 @@ def _done_unverified(step: dict, history: list[dict]) -> bool:
     return not result.get("ok", False) or result.get("verified") is False
 
 
-async def _decide(access: tool_router.Access, prompt: str, timeout: float) -> tuple[str, dict, str]:
+def decision_tools(state: dict, goal: str) -> list[dict]:
+    """TOOLS as the decisions model can answer them: every id a choice over the state's elements (the most relevant
+    ``tool_router.MAX_CHOICES``: in a dialog, focused, sharing the goal's words), since it answers choices only; a
+    tool with no element to name is left out. Typed words stay free text, for the router's fill."""
+    from cowork.services.voice_computer import _words
+
+    said = _words(goal)
+    els = [e for e in _elements(state).values() if e.get("enabled") is not False]
+    els.sort(key=lambda e: -(100 * bool(e.get("dialog")) + 40 * bool(e.get("focused")) +
+                             30 * len(_words(f"{e.get('label') or ''} {e.get('value') or ''}") & said) +
+                             5 * ("statictext" not in str(e.get("role") or "").casefold())))
+    pick = lambda es: {str(e["id"]): f"{e.get('role') or ''} '{str(e.get('label') or '')[:60]}'" for e in es[:tool_router.MAX_CHOICES]}  # noqa: E731
+    ids = pick(els)
+    areas = pick([e for e in els if isinstance(e.get("scroll"), dict) or "scroll" in str(e.get("role") or "").casefold()])
+    out = []
+    for t in TOOLS:
+        props = dict(t["function"]["parameters"]["properties"])
+        for k, choices in (("target_id", ids), ("to_id", ids), ("scroll_area_id", areas)):
+            if k in props:
+                props[k] = {"type": "string", "enum": list(choices), "x-enum-descriptions": choices,
+                            "description": props[k]["description"]}
+        if any("enum" in p and not p["enum"] for p in props.values()):
+            continue
+        out.append({**t, "function": {**t["function"], "parameters": {**t["function"]["parameters"], "properties": props}}})
+    return out
+
+
+async def _decide(access: tool_router.Access, prompt: str, timeout: float, *, tools: list[dict] | None = None,
+                  fill: Any = None) -> tuple[str, dict, str]:
     from cowork.services import voice_v2
 
-    result = await tool_router.route(target=access.target, model=access.model, tools=TOOLS, state=prompt, threshold=0.0,
-                                     timeout_seconds=timeout, purpose="voice_loop", instructions=SYSTEM,
-                                     none="None of these is the next step.")
+    result = await tool_router.route(target=access.target, model=access.model, tools=tools or TOOLS, state=prompt,
+                                     threshold=0.0, timeout_seconds=timeout, purpose="voice_loop", instructions=SYSTEM,
+                                     none="None of these is the next step.", fill=fill)
     name, args = voice_v2._call(result)
     return name, args, str(result.model or access.model or "")
 
@@ -375,9 +403,15 @@ async def next_step(*, goal: str, corrections: list[str], state: dict, history: 
     step: dict | None = None
     if not why and access is not None and access.target is not None:
         try:
-            name, args, out.model = await _decide(access, prompt, decide_timeout)
+            fill = None
+            if planning is not None:
+                from cowork.services.voice_computer import planning_filler
+
+                fill = planning_filler(planning, prompt)
+            name, args, out.model = await _decide(access, prompt, decide_timeout, tools=decision_tools(state, goal), fill=fill)
             step, bad = checked(name, args, state, goal) if name else (None, "no_pick")
-            why = bad or ("done_unverified" if step and _done_unverified(step, history) else "")
+            why = bad or ("done_unverified" if step and _done_unverified(step, history) else "") or (
+                "done_before_any_step" if step and step["action"] == "done" and not history else "")
             out.by = "decisions"
         except Exception as exc:  # noqa: BLE001 -- the planning model answers when the decisions call can't
             why = f"decisions_failed: {type(exc).__name__}"

@@ -39,7 +39,7 @@ from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.units import FilesystemBusy, run_efs
 from cowork.harnesses.memory.policy import memory_reads_off
 from cowork.principal import caller_bearer, hub_credential_for, mindshub_credential
-from cowork.services import computer_platform, tool_router, voice, voice_apps, voice_consult, voice_loop, voice_memory, voice_operator, voice_screen, voice_step, voice_tools, voice_v2
+from cowork.services import computer_platform, tool_router, voice, voice_apps, voice_computer, voice_consult, voice_loop, voice_memory, voice_operator, voice_screen, voice_step, voice_tools, voice_v2
 from cowork.services.memory import build_turn_memory
 from cowork.services.mindshub_zdr import ZdrState, zdr_state
 
@@ -793,30 +793,28 @@ async def voice_step_pick(
 
 
 class VoiceNextRequest(BaseModel):
-    """One turn of the voice loop (step-loop.1): the goal in the person's words, what they said during the run, the
-    window's state and the steps so far."""
+    """One turn of the voice loop: the goal in the person's words, what they said during the run, and the steps so
+    far, over the client's world map (``map``, computer-map.1: the answer is one computer-api.1 call) or, until the
+    client moves to it, the window's state (``state``, step-loop.1)."""
 
     goal: str = Field(min_length=1, max_length=voice_loop.MAX_GOAL)
     corrections: list[Annotated[str, Field(max_length=500)]] = Field(default_factory=list, max_length=voice_loop.MAX_CORRECTIONS)
     run_id: str = Field(default="", max_length=100)
     state: dict = Field(default_factory=dict)
+    map: dict | None = None
     history: list[dict] = Field(default_factory=list, max_length=voice_loop.MAX_HISTORY)
 
-    @field_validator("state", "history")
+    @field_validator("state", "map", "history")
     @classmethod
     def _bounded(cls, value: Any) -> Any:
-        if len(json.dumps(value, default=str)) > 160_000:
-            raise ValueError("state and history are at most 160 KB each")
+        if len(json.dumps(value, default=str)) > 240_000:
+            raise ValueError("state, map and history are at most 240 KB each")
         return value
 
 
-@router.post("/next", dependencies=[Depends(require(AuthenticatedInOrgMode))])
-async def voice_next_step(
-    body: VoiceNextRequest, request: Request, response: Response, scope: TenantScope = Depends(get_tenant_scope),
-) -> dict:
-    """The voice loop's one next step (``voice_loop.next_step``): the person's decisions model, and their planning
-    model in the same call when the run stops making progress. ``{contract, step, by, model, escalated, reason, ms}``.
-    404 with ``voice_loop`` off or off the desktop; 403 under ZDR or with computer control off, as /voice/step."""
+async def _loop_gate(request: Request, scope: TenantScope) -> None:
+    """The voice loop's routes: 404 with ``voice_loop`` off or off the desktop; 403 under ZDR or with computer control
+    off, as /voice/step."""
     from cowork.services import computer
 
     if not get_app_settings().voice_loop or not computer.on_desktop():
@@ -825,23 +823,115 @@ async def voice_next_step(
         raise _refuse_under_zdr(zdr)
     if not await _computer_usable(scope, zdr):
         raise HTTPException(status_code=403, detail={"code": "computer_unavailable", "message": "Computer control is off."})
+
+
+class _Planning:
+    """The person's planning LLM, opened once on first use within one request and closed after it."""
+
+    def __init__(self, scope: TenantScope) -> None:
+        self.scope, self.backend, self.opened = scope, None, False
+
+    async def __call__(self) -> Any:
+        if not self.opened:
+            self.opened = True
+            self.backend = await _planning_backend(self.scope)
+        return self.backend.llm if self.backend is not None else None
+
+    async def close(self) -> None:
+        if self.backend is not None:
+            await self.backend.close()
+
+
+@router.post("/next", dependencies=[Depends(require(AuthenticatedInOrgMode))])
+async def voice_next_step(
+    body: VoiceNextRequest, request: Request, response: Response, scope: TenantScope = Depends(get_tenant_scope),
+) -> dict:
+    """The voice loop's one next call: over a map, one computer-api.1 call (``voice_computer.next_call``,
+    ``{contract, call, by, model, escalated, reason, ms}``); over a state, one step-loop.1 step
+    (``voice_loop.next_step``, ``{contract, step, ...}``). The person's decisions model, and their planning model in
+    the same call when the run stops making progress. Gated as ``_loop_gate``."""
+    await _loop_gate(request, scope)
     access = await tool_router.access_for(scope, bearer=mindshub_credential(request), org_bearer=caller_bearer(request))
-    backends: list[Any] = []
-
-    async def planning() -> Any:
-        backend = await _planning_backend(scope)
-        if backend is None:
-            return None
-        backends.append(backend)
-        return backend.llm
-
+    planning = _Planning(scope)
     try:
-        done = await voice_loop.next_step(goal=body.goal, corrections=body.corrections, state=body.state,
-                                          history=body.history, access=access, planning=planning)
+        if body.map is not None:
+            done: Any = await voice_computer.next_call(goal=body.goal, corrections=body.corrections, map_=body.map,
+                                                       history=body.history, access=access, planning=planning)
+        else:
+            done = await voice_loop.next_step(goal=body.goal, corrections=body.corrections, state=body.state,
+                                              history=body.history, access=access, planning=planning)
     finally:
-        for backend in backends:
-            await backend.close()
+        await planning.close()
     response.headers["X-Voice-Loop-Ms"] = str(done.ms)
+    return done.as_response()
+
+
+class VoiceResolveRequest(BaseModel):
+    """A command and the client's world map (computer-map.1, L0 and L1 when it has it)."""
+
+    command: str = Field(min_length=1, max_length=voice_computer.MAX_GOAL)
+    map: dict = Field(default_factory=dict)
+
+    @field_validator("map")
+    @classmethod
+    def _bounded(cls, value: dict) -> dict:
+        if len(json.dumps(value, default=str)) > 240_000:
+            raise ValueError("map is at most 240 KB")
+        return value
+
+
+@router.post("/resolve", dependencies=[Depends(require(AuthenticatedInOrgMode))])
+async def voice_resolve(
+    body: VoiceResolveRequest, request: Request, scope: TenantScope = Depends(get_tenant_scope),
+) -> dict:
+    """What a command brings up (desktop, app, window, tab, pane, section) and the GO-TO calls to get there
+    (``voice_computer.resolve``): the map's names first, one choice from the person's decisions model when they
+    don't settle it. ``{contract, target, calls, by, alternatives, model, ms}``. Gated as ``_loop_gate``."""
+    await _loop_gate(request, scope)
+    target, _ = voice_computer.resolve_rules(body.command, voice_computer.Map.of(body.map))
+    access = None
+    if target is None:
+        access = await tool_router.access_for(scope, bearer=mindshub_credential(request), org_bearer=caller_bearer(request))
+    return (await voice_computer.resolve(body.command, body.map, access=access)).as_response()
+
+
+class VoiceVisionRequest(BaseModel):
+    """A window region's screenshot (a data URL, ``image_size`` its pixels), where it is on screen (``region``, screen
+    points), the request, and the elements already labelled there."""
+
+    request: str = Field(min_length=1, max_length=2_000)
+    window: str = Field(default="", max_length=40)
+    region: list[float] = Field(min_length=4, max_length=4)
+    image: str = Field(min_length=1, max_length=8_000_000)
+    image_size: list[float] = Field(min_length=2, max_length=2)
+    elements: list[dict] = Field(default_factory=list, max_length=voice_computer.MAX_ELEMENTS)
+
+    @field_validator("region", "image_size")
+    @classmethod
+    def _positive(cls, value: list[float]) -> list[float]:
+        if any(v <= 0 for v in value[-2:]):
+            raise ValueError("sizes are positive")
+        return value
+
+
+@router.post("/vision", dependencies=[Depends(require(AuthenticatedInOrgMode))])
+async def voice_vision(
+    body: VoiceVisionRequest, request: Request, response: Response, scope: TenantScope = Depends(get_tenant_scope),
+) -> dict:
+    """Labels for what the accessibility tree misses in a window region, from the person's planning model reading
+    its screenshot (``voice_computer.vision``): ``{contract, merge: {window, elements[source: vision]}, model, ms}``,
+    or ``merge: null`` with ``reason``. Gated as ``_loop_gate``, as every model call is under ZDR."""
+    await _loop_gate(request, scope)
+    planning = _Planning(scope)
+    try:
+        llm = await planning()
+        if llm is None:
+            return voice_computer.Seen(window=body.window, reason="no_planning_model").as_response()
+        done = await voice_computer.vision(request=body.request, window=body.window, region=body.region, image=body.image,
+                                           image_size=body.image_size, elements=body.elements, llm=llm)
+    finally:
+        await planning.close()
+    response.headers["X-Voice-Vision-Ms"] = str(done.ms)
     return done.as_response()
 
 

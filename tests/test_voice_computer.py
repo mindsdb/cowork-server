@@ -1,0 +1,394 @@
+"""Voice computer control over the world map (computer-map.1) and tool API (computer-api.1): the loop's decider, the
+resolver and the vision fallback (voice_computer). Made-up names; the scenarios replay the owner's calls' shapes."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from cowork.server import create_app
+from cowork.services import tool_router, voice_computer as vc
+
+FIXTURES = Path(__file__).resolve().parents[1] / "evals/voice_agent/datasets/v2"
+API_SHA = "4b583336919af5e723318bfad120153cfecbcd9e154b43a39e7746ef07799108"
+MAP_SHA = "c51cb17fc8533ff4a3103d44ac7a98637a53821ac74aae6cf06023863bbf74ae"
+JEV = "jev-1.13.0"
+ACCESS = tool_router.Access(target=object(), model=JEV)  # type: ignore[arg-type]
+
+
+def test_the_contracts_are_the_ones_the_client_vendors_and_the_api_table_matches():
+    api_path, map_path = FIXTURES / "fixtures/computer_api.json", FIXTURES / "fixtures/computer_map.json"
+    assert hashlib.sha256(api_path.read_bytes()).hexdigest() == API_SHA
+    assert hashlib.sha256(map_path.read_bytes()).hexdigest() == MAP_SHA
+    api = json.loads(api_path.read_text())
+    assert api["version"] == vc.CONTRACT and json.loads(map_path.read_text())["version"] == vc.MAP_CONTRACT
+    assert {name: tuple(spec["args"]) for name, spec in api["tools"].items()} == vc.API
+
+
+def _row(ref, label, area="S1", **more):
+    return {"ref": ref, "role": "row", "label": label, "in": area, "actions": ["press"], "enabled": True, **more}
+
+
+def slack(title="all-eng_product - Brightline - Slack", elements=(), dialogs=()):
+    return {"version": "computer-map.1", "today": "2026-12-23",
+            "displays": [{"id": "D1", "desktops": [{"id": "S0", "index": 1, "current": True}]}],
+            "apps": [{"ref": "A1", "name": "Slack", "running": True, "front": True,
+                      "windows": [{"ref": "W1", "title": title, "focused": True, "desktop": "S0"}]},
+                     {"ref": "A2", "name": "Terminal", "running": True, "windows": [{"ref": "W2", "title": "pebble-backend"}]}],
+            "installed": ["Notes"], "focus": {"app": "A1", "window": "W1"},
+            "window": {"ref": "W1", "structure": [
+                {"ref": "S1", "kind": "sidebar", "label": "Channels", "name": "sidebar",
+                 "scroll": {"first": "all-eng_product", "last": "random", "can_up": False, "can_down": True}},
+                {"ref": "S2", "kind": "scroll_area", "label": "Messages", "name": "main",
+                 "scroll": {"first": "Today", "last": "standup notes", "can_up": True, "can_down": False}},
+                *dialogs],
+                "menus": [{"ref": "M1", "path": ["File", "New Message"], "enabled": True}],
+                "elements": [
+                    _row("E1", "all-eng_product", selected=True), _row("E2", "acmehub_daily_stats"), _row("E3", "random"),
+                    {"ref": "E4", "role": "textfield", "label": "Search Brightline", "value": "", "actions": ["press"],
+                     "settable": ["value"], "enabled": True},
+                    {"ref": "E5", "role": "textarea", "label": "Message #all-eng_product", "value": "", "settable": ["value"],
+                     "enabled": True},
+                    {"ref": "E6", "role": "button", "label": "Send now", "actions": ["press"], "enabled": True},
+                    {"ref": "E7", "role": "divider", "label": "Today", "in": "S2", "date": "2026-12-23"},
+                    {"ref": "E8", "role": "button", "label": "Archive", "actions": ["press"], "enabled": False},
+                    *elements]}}
+
+
+TERMINAL = {"version": "computer-map.1", "apps": [{"ref": "A2", "name": "Terminal", "front": True, "running": True,
+                                                   "windows": [{"ref": "W2", "title": "pebble-backend — claude", "focused": True}]}],
+            "focus": {"app": "A2", "window": "W2"},
+            "window": {"ref": "W2", "structure": [], "elements": [
+                {"ref": "E1", "role": "textarea", "label": "shell", "value": "ship it", "focused": True, "settable": ["value"]}]}}
+
+
+def test_every_ref_the_decisions_model_picks_is_a_choice_and_only_words_are_left_to_the_llm():
+    # 11:08: Jev never picked a step. Its free-string target id couldn't be asked, so only done and fail were whole.
+    big = slack(elements=[_row(f"E{100 + i}", f"channel-{i}") for i in range(190)])
+    big["window"]["menus"] = [{"ref": f"M{i}", "path": ["Edit", f"Item {i}"], "enabled": True} for i in range(300)]
+    m = vc.Map.of(big)
+    tools = vc.fit(vc.build_tools(m, "open the acmehub_daily_stats channel", [], [], choices=vc.DECIDE_CHOICES), JEV)
+    compiled = tool_router.compile_tools(tools.tools, model=JEV)
+    free = {(name, a.name) for name, plan in compiled.tools.items() for a in plan.args if a.required and a.kind not in ("choice", "noul")}
+    assert free <= {("type", "text"), ("replace", "text"), ("ask", "question"), ("set_value", "value"), ("browser_go", "url")}
+    names = [t["function"]["name"] for t in tools.tools]
+    assert {"press", "click", "scroll", "type", "done", "go_app", "go_window"} <= set(names) and len(names) <= tool_router.MAX_TOOLS
+    press = next(t for t in tools.tools if t["function"]["name"] == "press")["function"]["parameters"]["properties"]["element"]
+    assert press["enum"][0] == "E2" and "E8" not in press["enum"] and len(press["enum"]) <= tool_router.MAX_CHOICES
+
+
+class Models:
+    def __init__(self, monkeypatch, decide=(), plan=()):
+        self.decide, self.plan = list(decide), list(plan)
+        self.decided = self.planned = 0
+        self.states: list[str] = []
+        self.offered: list[list[str]] = []
+
+        async def fake_decide(access, tools, state, fill, timeout):
+            self.decided += 1
+            self.states.append(state)
+            self.offered.append([t["function"]["name"] for t in tools])
+            got = self.decide.pop(0)
+            if isinstance(got, Exception):
+                raise got
+            return got[0], got[1], JEV, (got[2] if len(got) > 2 else 0.9)
+
+        async def fake_plan(llm, tools, state, timeout, system=vc.SYSTEM):
+            self.planned += 1
+            self.states.append(state)
+            got = self.plan.pop(0)
+            if isinstance(got, Exception):
+                raise got
+            return got[0], got[1], "planner-y"
+
+        monkeypatch.setattr(vc, "_decide", fake_decide)
+        monkeypatch.setattr(vc, "_plan", fake_plan)
+
+    async def planning(self):
+        return SimpleNamespace()
+
+
+async def _next(models, goal, map_, history=(), corrections=(), access=ACCESS, planning=True):
+    return await vc.next_call(goal=goal, corrections=list(corrections), map_=map_, history=list(history), access=access,
+                              planning=models.planning if planning else None)
+
+
+def _ran(call, ok=True, verified=True, changed=True, changes=None, by="decisions", line=""):
+    return {"call": call, "by": by, "result": {"ok": ok, "verified": verified, "changed": changed, "changes": changes or {}, "line": line}}
+
+
+async def test_the_decisions_model_presses_a_sidebar_row_by_its_ref(monkeypatch):
+    models = Models(monkeypatch, decide=[("press", {"element": "E2"})])
+    got = await _next(models, "open the acmehub_daily_stats channel", slack())
+    assert (got.by, got.model, got.escalated) == ("decisions", JEV, False)
+    assert got.call == {"tool": "press", "args": {"element": "E2"}} and got.as_response()["contract"] == "computer-api.1"
+    state = json.loads(models.states[0])
+    assert state["goal"] == "open the acmehub_daily_stats channel" and "map" not in state  # the refs are in its choices
+
+
+async def test_no_pick_an_unsure_pick_or_an_unknown_ref_goes_to_the_planning_model_in_the_same_call(monkeypatch):
+    models = Models(monkeypatch, decide=[("", {}), ("press", {"element": "E2"}, 0.2), ("press", {"element": "E999"})],
+                    plan=[("press", {"element": "E2", "expect": "the channel header shows"})] * 3)
+    for reason in ("no_pick", "unsure", "unknown_element"):
+        got = await _next(models, "open acmehub_daily_stats", slack())
+        assert (got.by, got.model, got.escalated, got.reason) == ("planning", "planner-y", True, reason)
+        assert got.call == {"tool": "press", "args": {"element": "E2"}, "expect": "the channel header shows"}
+    assert "map" in json.loads(models.states[-1])  # the planning model reads the whole map
+
+
+async def test_a_highlighted_row_is_not_an_open_channel(monkeypatch):
+    # 11:08 run 1: the row press was verified (it highlighted), the title stayed all-eng_product, and Jev said done.
+    pressed = _ran({"tool": "press", "args": {"element": "E2"}}, changes={"selected": {"ref": "E2", "label": "acmehub_daily_stats"}})
+    after = slack(elements=[])
+    after["window"]["elements"][1]["selected"] = True
+    models = Models(monkeypatch, decide=[("done", {"evidence": "title"}), ("done", {"evidence": "selected:E2"})],
+                    plan=[("press", {"element": "E2"}), ("press", {"element": "E2"})])
+    got = await _next(models, "open the acmehub_daily_stats channel", after, [pressed])
+    assert got.reason == "evidence_unchanged" and got.by == "planning"
+    got = await _next(models, "open the acmehub_daily_stats channel", after, [pressed])
+    assert got.reason == "selection_is_not_open" and got.by == "planning"
+    # Once the title moved to the channel, Jev's done stands.
+    opened = slack(title="acmehub_daily_stats - Brightline - Slack")
+    moved = _ran({"tool": "press", "args": {"element": "E2"}},
+                 changes={"title": ["all-eng_product - Brightline - Slack", "acmehub_daily_stats - Brightline - Slack"]})
+    models.decide.append(("done", {"evidence": "title"}))
+    got = await _next(models, "open the acmehub_daily_stats channel", opened, [pressed, moved])
+    assert got.by == "decisions" and got.call == {"tool": "done", "args": {"evidence": "title"}}
+    models.decide.append(("done", {"evidence": "title"}))
+    models.plan.append(("done", {"evidence": "title", "say": "It's open."}))
+    got = await _next(models, "open the acmehub_daily_stats channel", opened)
+    assert got.reason == "done_before_any_call" and got.call["args"] == {"evidence": "title", "say": "It's open."}
+
+
+async def test_scroll_is_one_call_on_the_named_list_and_a_week_ago_reads_the_dividers(monkeypatch):
+    # 11:08: "scroll up on the chat" went key, click, scroll, then "I'm not sure"; "go to a week ago" went unused.
+    models = Models(monkeypatch, decide=[("scroll", {"area": "S2", "direction": "up", "amount": "page"})] * 2)
+    got = await _next(models, "scroll up on the chat", slack())
+    assert got.call == {"tool": "scroll", "args": {"area": "S2", "direction": "up", "amount": "page"}}
+    up = _ran(got.call, changes={"scroll": {"area": "S2", "first": "Yesterday", "last": "Today"}})
+    got = await _next(models, "scroll up on the chat", slack(), [up], corrections=["go to a week ago"])
+    state = json.loads(models.states[-1])
+    assert state["corrections"] == ["go to a week ago"] and state["today"] == "2026-12-23" and state["dividers"] == ["Today"]
+    week = slack(elements=[{"ref": "E9", "role": "divider", "label": "Tuesday, December 16th", "in": "S2", "date": "2026-12-16"}])
+    models.decide.append(("done", {"evidence": "shows:E9"}))
+    got = await _next(models, "scroll up on the chat", week, [up, up], corrections=["go to a week ago"])
+    assert got.by == "decisions" and got.call["args"]["evidence"] == "shows:E9"
+
+
+async def test_words_to_type_are_the_llms_and_never_the_goal(monkeypatch):
+    goal = "type acmehub into the search"
+    models = Models(monkeypatch, decide=[("type", {"element": "E4", "text": "type acmehub into the search"})],
+                    plan=[("type", {"element": "E4", "text": "acmehub"})])
+    got = await _next(models, goal, slack())
+    assert got.reason == "text_is_instruction" and got.call["args"] == {"element": "E4", "text": "acmehub"}
+
+
+async def test_the_router_fills_the_words_with_the_planning_llm(monkeypatch):
+    seen = {}
+
+    async def route(**kwargs):
+        typed = next(t for t in kwargs["tools"] if t["function"]["name"] == "type")
+        filled = await kwargs["fill"](typed, kwargs["state"])
+        seen["filled"] = filled
+        args = {"element": "E4", **(filled or {})}
+        return tool_router.RouterResult(tool_calls=[{"function": {"name": "type", "arguments": json.dumps(args)}}],
+                                        model=JEV, ms=1, fast_path=False, p=0.9)
+
+    async def plan(llm, tools, state, timeout, system=vc.SYSTEM):
+        seen["fill_tools"] = [t["function"]["name"] for t in tools]
+        seen["fill_sees_map"] = "map" in json.loads(state)
+        return "type", {"element": "E4", "text": "acmehub"}, "planner-y"
+
+    monkeypatch.setattr(tool_router, "route", route)
+    monkeypatch.setattr(vc, "_plan", plan)
+
+    async def planning():
+        return SimpleNamespace()
+
+    got = await vc.next_call(goal="search for acmehub", corrections=[], map_=slack(), history=[], access=ACCESS, planning=planning)
+    assert got.by == "decisions" and got.call == {"tool": "type", "args": {"element": "E4", "text": "acmehub"}}
+    assert seen == {"fill_tools": ["type"], "fill_sees_map": True, "filled": {"element": "E4", "text": "acmehub"}}
+
+
+async def test_return_in_a_terminal_or_a_filled_composer_and_a_send_button_are_asked_first(monkeypatch):
+    models = Models(monkeypatch, decide=[("key", {"keys": "return"})] * 2 + [("press", {"element": "E6"})])
+    got = await _next(models, "run it", TERMINAL)
+    assert got.by == "guard" and got.reason == "terminal_return"
+    assert got.call["tool"] == "ask" and got.call["args"]["question"] == 'Send "ship it" to the terminal?'
+    assert got.call["args"]["confirm"] == {"tool": "key", "args": {"keys": "return"}}
+    composing = slack()
+    composing["window"]["elements"][4].update(value="running 5 min late", focused=True)
+    got = await _next(models, "tell them I'm late", composing)
+    assert got.reason == "send" and got.call["args"]["question"] == 'Send "running 5 min late"?'
+    got = await _next(models, "tell them I'm late", composing)
+    assert got.reason == "send" and got.call["args"]["question"] == 'Send now "running 5 min late"?'
+    yes = {"call": got.call, "result": {"ok": True, "answer": "yes, send it"}}
+    got = await _next(models, "tell them I'm late", composing, [yes])
+    assert (got.by, got.call) == ("confirmed", {"tool": "press", "args": {"element": "E6"}}) and models.decided == 3
+
+
+async def test_the_same_failure_twice_or_a_planning_run_not_landing_skips_the_decider(monkeypatch):
+    miss = _ran({"tool": "click", "args": {"element": "E2", "how": "click"}}, verified=False, changed=False)
+    models = Models(monkeypatch, plan=[("press", {"element": "E2"}), ("menu_select", {"menu": "M1"})])
+    got = await _next(models, "open acmehub_daily_stats", slack(), [miss, miss])
+    assert (got.reason, got.by, models.decided) == ("same_failure", "planning", 0)
+    got = await _next(models, "open acmehub_daily_stats", slack(), [_ran(got.call, verified=False, by="planning")])
+    assert got.reason == "planning_run" and got.call == {"tool": "menu.select", "args": {"menu": "M1"}}
+
+
+async def test_no_model_answers_with_an_ask(monkeypatch):
+    models = Models(monkeypatch, decide=[RuntimeError("down")], plan=[RuntimeError("down")])
+    got = await _next(models, "open acmehub", slack())
+    assert got.by == "guard" and got.call["tool"] == "ask"
+    assert got.reason == "decisions_failed: RuntimeError; planning_failed: RuntimeError"
+    got = await _next(models, "open acmehub", slack(), access=tool_router.Access(error="no_model"), planning=False)
+    assert got.reason == "no_decisions_model; no_planning_model"
+
+
+@pytest.mark.parametrize(("name", "args", "call"), [
+    ("go_app", {"op": "open", "app": "Notes"}, {"tool": "app.open", "args": {"app": "Notes"}}),
+    ("go_window", {"op": "tile_left", "window": "W2"}, {"tool": "window.tile", "args": {"window": "W2", "side": "left"}}),
+    ("go_window", {"op": "minimize", "window": "W1"}, {"tool": "window.minimize", "args": {"window": "W1"}}),
+    ("pane_focus", {"pane": "S1"}, {"tool": "pane.focus", "args": {"pane": "S1"}}),
+    ("click", {"element": "E3", "how": "right"}, {"tool": "click", "args": {"element": "E3", "how": "right"}}),
+    ("replace", {"element": "E4", "text": "acme\n"}, {"tool": "replace", "args": {"element": "E4", "text": "acme"}}),
+    ("edit", {"op": "select_all"}, {"tool": "select_all", "args": {}}),
+    ("key", {"keys": "cmd+k"}, {"tool": "key", "args": {"keys": "cmd+k"}}),
+    ("fail", {"why": "no such channel"}, {"tool": "fail", "args": {"why": "no such channel"}}),
+])
+def test_each_decider_tool_is_a_computer_api_call(name, args, call):
+    m = vc.Map.of(slack())
+    tools = vc.build_tools(m, "g", [], [], choices=vc.PLAN_CHOICES)
+    got, why = vc.as_call(name, args, m, tools)
+    assert why == "" and got == call and got["tool"] in vc.API
+
+
+def test_a_dialog_is_dismissed_by_its_button_and_its_elements_come_first():
+    m = vc.Map.of(slack(dialogs=[{"ref": "S9", "kind": "dialog", "label": "Leave channel?"}],
+                        elements=[{"ref": "E50", "role": "button", "label": "Cancel", "in": "S9", "actions": ["press"]}]))
+    tools = vc.build_tools(m, "never mind", [], [], choices=vc.DECIDE_CHOICES)
+    press = next(t for t in tools.tools if t["function"]["name"] == "press")["function"]["parameters"]["properties"]["element"]
+    assert press["enum"][0] == "E50"
+    assert vc.as_call("dialog_dismiss", {"choice": "E50"}, m, tools)[0] == {"tool": "dialog.dismiss", "args": {"dialog": "S9", "button": "E50"}}
+    assert vc.as_call("dialog_dismiss", {"choice": "dialog:S9"}, m, tools)[0] == {"tool": "dialog.dismiss", "args": {"dialog": "S9"}}
+
+
+RESOLVER = json.loads((FIXTURES / "resolver.json").read_text())
+
+
+@pytest.mark.parametrize("case", RESOLVER["cases"], ids=[c["id"] for c in RESOLVER["cases"]])
+def test_the_resolver_eval(case):
+    m = vc.Map.of(RESOLVER["maps"][case["map"]])
+    target, alternatives = vc.resolve_rules(case["command"], m)
+    expect = case["expect"]
+    if expect.get("ask"):
+        assert target is None and len(alternatives) >= 2
+    elif expect.get("none"):
+        assert target is None and not alternatives
+    else:
+        assert target is not None and {k: target.get(k) for k in expect if k != "calls"} == {k: v for k, v in expect.items() if k != "calls"}
+        if "calls" in expect:
+            assert [c["tool"] for c in vc._calls_to(target, m)] == expect["calls"]
+
+
+async def test_the_resolver_asks_the_decisions_model_only_when_the_names_dont_settle_it(monkeypatch):
+    asked = {}
+
+    async def route(**kwargs):
+        asked["choices"] = kwargs["tools"][0]["function"]["parameters"]["properties"]["which"]["x-enum-descriptions"]
+        return tool_router.RouterResult(tool_calls=[{"function": {"name": "bring_up", "arguments": json.dumps({"which": "1"})}}],
+                                        model=JEV, ms=1, fast_path=False, p=0.8)
+
+    monkeypatch.setattr(tool_router, "route", route)
+    desk = RESOLVER["maps"]["desk"]
+    got = await vc.resolve("open the spreadsheet", desk, access=ACCESS)
+    assert asked["choices"] == {"0": "Numbers: 'budget_2026'", "1": "Numbers: 'headcount_plan'"}
+    assert (got.by, got.target, got.model) == ("decisions", {"app": "Numbers", "window": "W8"}, JEV)
+    assert [c["tool"] for c in got.calls] == ["window.focus"]
+    got = await vc.resolve("go to Slack", desk, access=None)
+    assert got.by == "rule" and got.calls == []
+    got = await vc.resolve("open the spreadsheet", desk, access=None)
+    assert got.by == "none" and len(got.alternatives) == 2
+
+
+async def test_vision_labels_what_the_tree_misses_in_screen_points():
+    class LLM:
+        planning_model = "planner-v"
+
+        async def plan(self, **kwargs):
+            self.kwargs = kwargs
+            call = SimpleNamespace(name="label_elements", input={"items": [
+                {"role": "button", "label": "Attach file", "box": [100, 50, 40, 40]},
+                {"role": "chart", "label": "weekly signups, rising", "box": [0, 200, 800, 300]},
+                {"role": "button", "label": "", "box": [1, 1, 1, 1]}]})
+            return SimpleNamespace(tool_calls=[call], model="planner-v")
+
+    llm = LLM()
+    got = await vc.vision(request="attach the report", window="W1", region=[500, 300, 400, 300], image="data:image/png;base64,AAAA",
+                          image_size=[800, 600], elements=[{"ref": "E6", "label": "Send now", "role": "button", "frame": [600, 320, 20, 20]}],
+                          llm=llm)
+    assert got.as_response()["merge"] == {"window": "W1", "elements": [
+        {"ref": "V1", "role": "button", "label": "Attach file", "frame": [550, 325, 20, 20], "source": "vision"},
+        {"ref": "V2", "role": "chart", "label": "weekly signups, rising", "frame": [500, 400, 400, 150], "source": "vision"}]}
+    sent = json.loads(llm.kwargs["messages"][0]["content"][-1]["text"])
+    assert sent["listed"] == [{"label": "Send now", "role": "button", "box": [200, 40, 40, 40]}]
+    bad = await vc.vision(request="x", window="W1", region=[0, 0, 10, 10], image="not-an-image", image_size=[10, 10], elements=[], llm=llm)
+    assert bad.as_response()["merge"] is None and bad.reason == "bad_image"
+
+
+@pytest.fixture
+def loop_env(monkeypatch):
+    from cowork.api.v1.endpoints import voice as voice_ep
+    from cowork.services import computer
+    from cowork.services.mindshub_zdr import ZdrState
+
+    state = SimpleNamespace(on=True, desktop=True, usable=True, asked=0)
+
+    async def zdr(request, scope):
+        return ZdrState.OFF
+
+    async def usable(scope, z):
+        return state.usable
+
+    async def access_for(scope, **kwargs):
+        state.asked += 1
+        return tool_router.Access(error="no_model")
+
+    async def no_planning(scope):
+        return None
+
+    monkeypatch.setattr(voice_ep, "_zdr_state", zdr)
+    monkeypatch.setattr(voice_ep, "_computer_usable", usable)
+    monkeypatch.setattr(voice_ep, "_planning_backend", no_planning)
+    monkeypatch.setattr(voice_ep, "get_app_settings", lambda: SimpleNamespace(voice_loop=state.on, voice_v2_enabled=True))
+    monkeypatch.setattr(computer, "on_desktop", lambda: state.desktop)
+    monkeypatch.setattr(tool_router, "access_for", access_for)
+    return state
+
+
+async def _post(path: str, body: dict) -> httpx.Response:
+    transport = httpx.ASGITransport(app=create_app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        return await client.post(f"/api/v1/voice/{path}", headers={"X-MindsHub-Authorization": "Bearer t"}, json=body)
+
+
+async def test_the_routes_serve_the_map_only_with_the_loop_on(loop_env):
+    got = await _post("next", {"contract": "computer-api.1", "goal": "open acmehub", "map": slack()})
+    assert got.status_code == 200 and got.json()["contract"] == "computer-api.1" and got.json()["call"]["tool"] == "ask"
+    got = await _post("next", {"goal": "open acmehub", "state": {"front_app": "Slack"}})
+    assert got.json()["contract"] == "step-loop.1"  # until the client moves to the map
+    asked = loop_env.asked
+    got = await _post("resolve", {"command": "go to Slack", "map": RESOLVER["maps"]["desk"]})
+    assert got.status_code == 200 and got.json()["by"] == "rule" and loop_env.asked == asked  # a named target asks no model
+    got = await _post("vision", {"request": "x", "region": [0, 0, 10, 10], "image": "data:image/png;base64,AA", "image_size": [10, 10]})
+    assert got.status_code == 200 and got.json()["merge"] is None and got.json()["reason"] == "no_planning_model"
+    loop_env.on = False
+    for path, body in (("next", {"goal": "x", "map": {}}), ("resolve", {"command": "x"})):
+        assert (await _post(path, body)).status_code == 404
+    loop_env.on, loop_env.usable = True, False
+    assert (await _post("resolve", {"command": "x"})).status_code == 403
