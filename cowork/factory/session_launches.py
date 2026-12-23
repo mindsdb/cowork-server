@@ -15,7 +15,7 @@ from sqlmodel.sql.expression import SelectOfScalar
 from cowork.capability_tokens import SessionScope
 from cowork.factory.contract import LaunchMode
 from cowork.factory.coordinator_successors import visible_coordinator
-from cowork.factory.events import USER_END_REASONS, Harness, SessionLaunchingData
+from cowork.factory.events import NOT_BACK_REASON, USER_END_REASONS, Harness, SessionLaunchingData
 from cowork.factory.library_listing import listed
 from cowork.factory.models import (
     FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow, LibraryPageRow,
@@ -123,9 +123,7 @@ def reached_harness(*, session: Session, launch: FactoryEventRow, projection: Se
     """Whether this launch's process reached its harness, so that its exit code alone says whether it failed.
     ``projection`` is the agent's stored row (``stored_projection``), which the caller already read.
 
-    A start or turn event after the launch shows it did, and so does any
-    event a hook stored, since only the harness runs hooks, and a records
-    delete that removed them and seeded the session's record. A Codex tab
+    The launch's own signals show it ran (``_signaled``). A Codex tab
     whose own ``[otel]`` table keeps Cowork's telemetry out
     (``user_exporter``) may run with no hook and no telemetry, so its exit
     code decides. Any other process that ends before its first event, as at
@@ -135,6 +133,17 @@ def reached_harness(*, session: Session, launch: FactoryEventRow, projection: Se
     keeps them, and a Claude Code launch's owed start line reads it too
     (``owes_start_line``).
     """
+    if launch.harness == "codex_tab" and SessionLaunchingData.model_validate(launch.data).telemetry == "user_exporter":
+        return True
+    return _signaled(session=session, launch=launch, projection=projection)
+
+
+def _signaled(*, session: Session, launch: FactoryEventRow, projection: SessionProjection | None) -> bool:
+    """Whether this launch has evidence of activity, even after a records delete.
+
+    A Codex tab can open an MCP ask with no hook or telemetry. The broker checks the launch when it admits the
+    opening (``ask_broker._current_opening``). Settling an older ask and opening a sidecar card prove nothing.
+    """
     # A row still in a start state never reached the harness, so the delete removed no start there, and neither
     # did a Stopped row that its resume keeps Stopped until the new process's first start
     # (``awaiting_relaunch_start``).
@@ -142,26 +151,27 @@ def reached_harness(*, session: Session, launch: FactoryEventRow, projection: Se
                 and not (projection.state == "stopped" and projection.awaiting_relaunch_start))
     if reseeded:
         return True
-    if launch.harness == "codex_tab" and SessionLaunchingData.model_validate(launch.data).telemetry == "user_exporter":
-        return True
-    return _signaled(session=session, launch=launch)
-
-
-def _signaled(*, session: Session, launch: FactoryEventRow) -> bool:
-    """Whether a start or turn event, or any event a hook stored, came after ``launch``."""
     return session.exec(after_launch(launch=launch).where(or_(
         col(FactoryEventRow.kind).in_(("session.started", "conversation.started", "turn.started", "turn.ended")),
         FactoryEventRow.source == "hook",
+        and_(FactoryEventRow.harness == "codex_tab", FactoryEventRow.source == "mcp",
+             FactoryEventRow.kind == "ask.opened"),
     )).limit(1)).first() is not None
 
 
-def never_came_back(*, session: Session, launch: FactoryEventRow, exit_code: int | None) -> bool:
+def _returns_codex_tab(launch: FactoryEventRow) -> bool:
+    return launch.harness == "codex_tab" and launch.data.get("relaunch") in (*_BRINGS_BACK, "reopen")
+
+
+def never_came_back(
+    *, session: Session, launch: FactoryEventRow, exit_code: int | None, projection: SessionProjection | None,
+) -> bool:
     """Whether the process that ``launch`` opened to bring a Codex tab's agent back exited with an error before the
     agent came back, as when Codex refuses the resume's arguments or no longer has the conversation. ``exit_code`` is
-    None for a process that never started. No start or turn event and no hook came after the launch, whatever the
-    tab's telemetry. The agent ran nothing, so its sign-off stays open and Resume tries again."""
-    return (launch.harness == "codex_tab" and launch.data.get("relaunch") in (*_BRINGS_BACK, "reopen")
-            and exit_code != 0 and not _signaled(session=session, launch=launch))
+    None for a process that never started. A user's own exporter can explain missing telemetry but cannot prove
+    the agent ran. Without a signal the sign-off stays open and Resume tries again."""
+    return (_returns_codex_tab(launch) and exit_code != 0
+            and not _signaled(session=session, launch=launch, projection=projection))
 
 
 #: The launch intents whose process gets the go's start line as its launch prompt: the go's own launch and Start again.
@@ -236,14 +246,22 @@ def owes_start_line(
 def started_no_agent(*, session: Session, launch: FactoryEventRow, tab: FactoryHostedTab | None) -> bool:
     """Whether no agent ran in the hosted launch ``launch``, with ``tab`` the session's hosted-tab row: the launch
     still owes the agent its go's start line (``owes_start_line``), or desktop main ran Codex's trust step in place
-    of the process the launch asked for (``trust_step_in_place``). Unless End agent ended the launch
-    (``ended_by_user_in_transaction``), the user's Start again or Resume of the session starts or resumes the
-    agent, so a run again of it would start a second agent beside it."""
+    of the process the launch asked for (``trust_step_in_place``), or the launcher recorded a refused return.
+    Unless the user chose End agent (``ended_by_user_in_transaction``), Start again or Resume still starts the
+    agent, so Run again would start a second agent beside it."""
     # Only a Claude Code launch reads the agent's stored row.
     projection = (stored_projection(session=session, session_id=launch.session_id)
                   if launch.harness == "claude_code" else None)
-    return (owes_start_line(session=session, launch=launch, tab=tab, projection=projection)
-            or trust_step_in_place(launch=launch, tab=tab))
+    if owes_start_line(session=session, launch=launch, tab=tab, projection=projection) or trust_step_in_place(
+        launch=launch, tab=tab,
+    ):
+        return True
+    # Sign off can arrive after the exit, while the Plan still needs to create the ticket. Only the launcher
+    # can report a refused return on this launch. A hook can supply any end reason.
+    return _returns_codex_tab(launch) and session.exec(after_launch(launch=launch).where(
+        FactoryEventRow.kind == "session.ended", FactoryEventRow.source == "launcher",
+        col(FactoryEventRow.data)["reason"].as_string() == NOT_BACK_REASON,
+    ).limit(1)).first() is not None
 
 
 def _may_owe(row: SessionRow) -> bool:

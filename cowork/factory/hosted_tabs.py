@@ -417,7 +417,7 @@ def _project_exit(*, db: Session, launch: FactoryEventRow, receipt: FactoryHoste
         trust_step = runs_the_trust_step(launch=launch, tab=tab)
         # A Stop that ended the process asked for this exit.
         not_back = (not trust_step and last_end is None and not (stopped and registered_on(launch=launch, tab=tab))
-                    and never_came_back(session=db, launch=launch, exit_code=receipt.exit_code))
+                    and never_came_back(session=db, launch=launch, exit_code=receipt.exit_code, projection=row))
         # The trust step's exit, whatever its code, leaves the agent Stopped for Start again.
         failed = receipt.exit_code != 0 or (
             last_end is None and hook_end is None and not reached_harness(session=db, launch=launch, projection=row)

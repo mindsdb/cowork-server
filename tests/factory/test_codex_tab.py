@@ -652,15 +652,18 @@ async def test_start_again_sets_ask_in_the_inbox_on_an_older_go_and_a_restore_ke
     assert (restored.json()["trust_step"], restored.json()["ask_first"]) == (False, True)
 
 
-async def test_a_restore_of_a_codex_agent_that_ran_keeps_its_older_gos_setting(store):
+@pytest.mark.parametrize("intent", ["restore", "resume"])
+async def test_a_codex_return_asks_first_without_rewriting_an_older_go(store, intent):
     async with _client() as client:
         session_id, seq = await codex_launched(client, store)
         older = CODEX_PICK.model_copy(update={"ask_first": False})
         with write_transaction(db_uri=store.db_uri) as db:
             db.get(AskRow, ASK).go_pick = older.model_dump(mode="json")
-        restored = await relaunch(client=client, session_id=session_id, intent="restore", seq=seq)
+        if intent == "resume":
+            await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=1)
+        restored = await relaunch(client=client, session_id=session_id, intent=intent, seq=seq)
     assert restored.status_code == 200, restored.text
-    assert restored.json()["ask_first"] is False
+    assert (restored.json()["ask_first"], restored.json()["plan_approved"]) == (True, False)
     with read_transaction(db_uri=store.db_uri) as db:
         assert GoPick.model_validate(db.get(AskRow, ASK).go_pick) == older
 
