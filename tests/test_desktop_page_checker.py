@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import importlib.util
 import json
 import logging
 import subprocess
@@ -15,16 +16,21 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-page_checker = pytest.importorskip("anton.core.artifacts.page_checker")
+from anton.core.artifacts import render_check
+from anton.core.backends.seatbelt import SeatbeltSandbox
 
-from anton.core.artifacts import render_check  # noqa: E402
-from anton.core.artifacts.page_checker import PageCheckRequest  # noqa: E402
-from anton.core.backends.seatbelt import SeatbeltSandbox  # noqa: E402
+from cowork.common.settings.app_settings import get_app_settings
+from cowork.page_checker import BROWSER_ENV_VAR, page_checker_kwargs
 
-from cowork.common.settings.app_settings import get_app_settings  # noqa: E402
-from cowork.page_checker import BROWSER_ENV_VAR, page_checker_kwargs  # noqa: E402
-from cowork.services import desktop_page_checker  # noqa: E402
-from cowork.services.desktop_page_checker import DesktopPageChecker  # noqa: E402
+# Per test, not importorskip: a run of only the service tests fails when a whole file skips.
+_HAS_CHECKERS = importlib.util.find_spec("anton.core.artifacts.page_checker") is not None
+pytestmark = pytest.mark.skipif(not _HAS_CHECKERS, reason="the installed anton takes no page checker")
+
+if _HAS_CHECKERS:
+    from anton.core.artifacts.page_checker import PageCheckRequest
+
+    from cowork.services import desktop_page_checker
+    from cowork.services.desktop_page_checker import DesktopPageChecker
 
 HOSTS = ("cdn.example.test", "data.example.test")
 

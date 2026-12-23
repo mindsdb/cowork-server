@@ -30,9 +30,3 @@
     fact about the deployment's speed, not a defect. It also skips in every CI
     run: it needs two pods reached directly, and CI has no path to a pod, so
     it runs only by hand.
-
-- test: tests/test_desktop_page_checker.py
-  reason: >-
-    It tests a checker built on anton's PageChecker interface, which the locked
-    anton does not have yet. Remove this entry when the lock moves to one that
-    does.
