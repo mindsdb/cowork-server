@@ -39,10 +39,12 @@ from tests.factory import postgres_databases
 REPO = Path(__file__).resolve().parents[2]
 
 
-def test_the_baseline_file_matches_the_models():
+@pytest.mark.parametrize("seed", ["1", "2", "3"])
+def test_the_baseline_file_matches_the_models(seed):
+    """In every process: a set's order changes with the hash seed, and the file must not."""
     result = subprocess.run(
         [sys.executable, "scripts/generate_factory_postgres_baseline.py", "--check"],
-        cwd=REPO, capture_output=True, text=True, check=False,
+        cwd=REPO, capture_output=True, text=True, check=False, env={**os.environ, "PYTHONHASHSEED": seed},
     )
 
     assert result.returncode == 0, result.stderr

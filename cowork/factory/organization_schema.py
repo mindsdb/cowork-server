@@ -67,6 +67,7 @@ def organization_metadata(metadata: sa.MetaData) -> sa.MetaData:
         _keep_each_index_on_its_dialect(source=table, copy=copy)
         if table.name not in SHARED_TABLES:
             _key_by_organization(table=copy, autoincrement=table.autoincrement_column)
+        _write_constraints_in_one_order(copy)
     return derived
 
 
@@ -91,6 +92,24 @@ def _keep_each_index_on_its_dialect(*, source: sa.Table, copy: sa.Table) -> None
         index._ddl_if = conditions[_statement(index)]
 
 
+def _write_constraints_in_one_order(table: sa.Table) -> None:
+    """A table's constraints are a set, whose order changes from one process to the next, and ``CREATE TABLE`` writes
+    them in the order they were made. The baseline's revision id is a hash of that text."""
+    for place, constraint in enumerate(sorted(table.constraints, key=_constraint_key)):
+        constraint._creation_order = place
+
+
+def _constraint_key(constraint: sa.Constraint) -> tuple[str, list[str], str, list[str], str]:
+    """What tells two constraints of one table apart: a unique key and a foreign key can hold the same columns."""
+    return (
+        type(constraint).__name__,
+        [column.name for column in constraint.columns],
+        str(constraint.name or ""),
+        [key.target_fullname for key in getattr(constraint, "elements", ())],
+        str(getattr(constraint, "sqltext", "")),
+    )
+
+
 def _statement(index: sa.Index) -> str:
     return str(CreateIndex(index).compile(dialect=postgresql.dialect()))
 
@@ -104,8 +123,7 @@ def _key_by_organization(*, table: sa.Table, autoincrement: sa.Column | None) ->
     if autoincrement is not None:
         # A key of two columns counts up only where a column says so itself.
         table.c[autoincrement.name].autoincrement = True
-    # A set's order changes from one process to the next, and the constraints are written in the order they're made.
-    for constraint in sorted(table.constraints, key=lambda each: [column.name for column in each.columns]):
+    for constraint in list(table.constraints):
         if isinstance(constraint, sa.PrimaryKeyConstraint):
             table.append_constraint(sa.PrimaryKeyConstraint(organization, *keyed_by, name=constraint.name))
         elif isinstance(constraint, sa.UniqueConstraint):
