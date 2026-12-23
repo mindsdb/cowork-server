@@ -1340,9 +1340,6 @@ def _r_system(t, low, context, spelled):
     return None
 
 
-_SCROLL = re.compile(
-    r"(?i)^(?:scroll|page|go|move|swipe|baja|sube|desplaza)(?:\s+(?:it|the page|the window|the list|the view))?\s*"
-    r"(?P<dir>up|down|left|right|back up|abajo|arriba)?\b(?P<rest>.*)$")
 
 
 _SHEETS = {"ledger", "excel", "numbers", "google sheets", "sheets"}
@@ -2915,7 +2912,6 @@ _CELL = r"(?P<cell>[a-z]{1,2}\s?\d{1,4})"
 _KEYS_FORMAT = {"bold": "cmd+b", "negrita": "cmd+b", "italic": "cmd+i", "italicize": "cmd+i", "italics": "cmd+i",
                 "cursiva": "cmd+i", "underline": "cmd+u", "subrayado": "cmd+u", "subraya": "cmd+u"}
 _RISKY_COMMAND = re.compile(r"(?i)^(?:rm|mv|sudo|git push|git reset|npm install|pip install|brew install|chmod|chown|dd)\b")
-_TRAVEL_FIELD = {"from": "From", "de": "From", "desde": "From", "to": "To", "a": "To", "hacia": "To"}
 
 
 def _cell(word: str) -> str:

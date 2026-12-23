@@ -678,7 +678,7 @@ async def step_consult(
     logger.info(
         "voice step consult: %s in %d ms", (out.pick or {}).get("macro") or "can't", out.ms,
         extra={"event": "voice_step_consult", "tried": tried_macro, "pick": (out.pick or {}).get("macro"),
-               "label": str(((out.pick or {}).get("params") or {}).get("label") or "")[:STEP_NAME_CHARS] or None,
+               "label_chars": len(str(((out.pick or {}).get("params") or {}).get("label") or "")),
                "reason": out.reason if out.reason in _STEP_REASONS else "model_cant", "model": out.model, "ms": out.ms, "error": out.error},
     )
     return out
