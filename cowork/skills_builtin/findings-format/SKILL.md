@@ -1,43 +1,34 @@
 ---
 name: findings-format
-description: Use for Cowork Factory findings. Plan submits its ticket draft for sign-off. Other agents save their findings as a Library page with library_write, kind findings. Sets the page's sections, the user's open questions under Needs your word, and answers to the user's notes under Replies to your notes.
+description: Record stage findings and decisions on the work item's shared Library page. Use when reporting findings, asking the user's open questions or replying to notes.
 metadata:
-  version: "7"
+  version: "8"
   cowork.builtin: "findings-format"
 ---
 
-# Save your findings
+# Record findings on the work item
 
-Plan's report is its ticket draft, which its sign-off shows. Plan writes a findings page only for its replies to the user's notes.
+Each work item has one findings document. Plan, Build, Review and any other stage contribute to the same Library page with `library_write`, kind `findings`. Sync shares edits with the linked Linear ticket when enabled. Without a ticket the page stays local.
 
-Every other agent writes its report to the Library with `library_write` before ending the turn that answers its start line. Use kind `findings` and a short, specific title. Cowork records the writer, work item, and project from your session.
+Plan submits the full ticket draft for sign-off. Cowork records the signed plan and adds the change log entry for each completed hand-off. Every stage saves its findings and the reasons for its decisions before hand-off. Keep ticket drafts, requested artifacts and resume cards where their steps require. When updating a different page, link it from your findings.
 
 ## The page
 
-Cowork shows the title above the page, so start the Markdown with the first section: no heading or text before it. Every findings page has these level-2 sections, in this order, and no other.
-
-1. `## What I found`: the answer first, then the observations behind it, pointing to the evidence.
-2. `## Where it stands`: what is confirmed and what is still uncertain.
-3. `## What I recommend`: the next action.
-4. `## Needs your word`: only for questions only the user can answer.
-5. `## Replies to your notes`: only once you have answered the user's notes.
-6. `## How I checked`: the checks you actually ran.
-
-Inside a section, use level-3 headings or lower if needed.
+Cowork maintains `## Signed plan` and `## Change log`. Record decisions and reasons under `## Decisions`. Under `## Findings`, add a stage heading such as `### Build` with results, evidence, uncertainties and recommendations. Label checks by stage under `## How I checked`. Keep earlier contributions and user edits.
 
 ## Saving and updating
 
-On the first write, send the title, kind, and Markdown, and keep the returned page ID. If the report answers a specific user request, put it in `asked` to show with the report; later saves without `asked` keep it. If your start line asks you to update a Library page, update it instead of writing a new one. To update a page, read it with `library_read`, edit its Markdown, and pass `library_write` its page ID, the `version` you read as `base_version`, and a one-line `summary` of at most 200 characters on what changed, such as `Add the cause`, for the page's Versions panel. A longer summary refuses the whole save with `invalid_argument`.
+Read `findings_page_id` from `work_item_get`. If present, read the page with `library_read` immediately before saving. If absent or `not_found`, send the item's title, kind `findings`, and Markdown to `library_write`. Keep the returned ID. Include a specific request in `asked`; later saves can omit it.
 
-If a save returns `concurrent_with`, the version Cowork kept may hold an answer the user gave meanwhile that your save left out, or an outside edit to the page's file. Your save is already the head: tell the user which version you saved and which concurrent one Cowork kept. Cowork writes a lost answer back under its item, so reread the page before your next save. Wait until you can read the kept version before you try to reconcile, and finish with a link of the form `[title](library:<page_id>)`.
+Edit the full Markdown. Pass the existing `page_id`, the `version` you read as `base_version`, title, kind and a one-line `summary` of at most 200 characters. On `base_version_required` or `base_version_stale`, reread and reapply only your contribution. Link the user to `[title](library:<page_id>)`.
 
-If a save returns `page_file_too_large` (the file is over the size limit), `page_file_unreadable` (can't be read) or `page_file_not_text` (isn't valid UTF-8 text), Cowork couldn't read the page's file or keep it as a version, so nothing was saved. Tell the user which it is, and save again after they fix it.
+With `concurrent_with`, the version Cowork kept may hold an answer or outside file edit your save omitted. Your save is the head. Tell the user both versions. Cowork restores lost answers under their questions. Reread before saving and read the retained version before reconciling.
 
-If a save returns `page_file_link`, tell the user that the page or a folder on its path is a link; Cowork kept the stored version. Ask them to restore a regular file at the page's original path, through real folders, before you retry.
+A `page_file_too_large`, `page_file_unreadable` or `page_file_not_text` error leaves the page unsaved. Report the size, read or UTF-8 error and retry after the user fixes it. On `page_file_link`, Cowork kept the stored version. Ask the user to restore a regular file at the original path through real folders before retrying.
 
 ## Needs your word
 
-Put a question here only when the user alone can answer it: a choice, a priority, or a fact only they know. Answer everything else yourself. A sign-off or approval your own steps ask for never goes here, even when its ask isn't available; report it as those steps say. Whether to merge is such a sign-off, and when your steps ask to approve a plan or a fix plan, which fix to make belongs in that plan. Work outside your work item, such as a follow-up work item, never goes here either: recommend it under `## What I recommend`. A question you need answered before your next step goes through `ask_user`. This section holds the ones the work can go on without, and never repeats an `ask_user` question. Cowork makes each open question an Inbox ask and writes the user's answer under it. With no such question, write no section.
+Put a question here only when the user alone can answer it: a choice, a priority, or a fact only they know. Answer everything else yourself. A sign-off or approval your own steps ask for never goes here, even when its ask isn't available; report it as those steps say. Whether to merge is such a sign-off, and when your steps ask to approve a plan or a fix plan, which fix to make belongs in that plan. Work outside your work item, such as a follow-up work item, never goes here either: recommend it in your stage's findings. A question you need answered before your next step goes through `ask_user`. This section holds the ones the work can go on without, and never repeats an `ask_user` question. Cowork makes each open question an Inbox ask and writes the user's answer under it. If the work item has no questions, omit this section. Keep questions and answers that earlier stages added.
 
 Write it like this:
 
@@ -86,7 +77,7 @@ Keep the keys across versions:
 
 The user can send you notes on passages they highlight on your page. The message opens with the send's ID, such as `snd_1`, gives each note as "Passage <n>" with the quoted passage, the note and a `library:<page_id>#L<line>` link, and ends with the thread address, `Thread: library:<page_id>#<send_id>`. A long send has you read the notes with `tray_read` instead, and still ends with it.
 
-After you answer the notes, append your answer to your own findings page under `## Replies to your notes`, adding that section right before `## How I checked` if it's missing. Put your newest replies last, and leave every other section as it was. Write one block per passage:
+After you answer the notes, append your answer to the work item's findings page under `## Replies to your notes`, adding that section right before `## How I checked` if it's missing. Put your newest replies last, and leave every other section as it was. Write one block per passage:
 
 ```markdown
 ## Replies to your notes
@@ -104,4 +95,4 @@ Build: Yes. Staging's session store restarts nightly, so the header comes back e
 - Link the send's thread with the address on the message's `Thread:` line.
 - Quote the passage's text with `>` at the start of each line.
 - Put the user's note after `You:` and your answer after the agent name your start line opens with, such as `Plan:`, `Build:` or `Review:`, even for a Debug or General work item.
-- Write the replies only on your own findings page; if you have none, create it with `library_write`, kind `findings`. Never write them on a page another agent wrote.
+- If the notes came from a different Library page, keep their thread address in the shared findings document so the user can follow the reply to the original passage.

@@ -198,21 +198,25 @@ def test_committed_changes_and_reads_succeed_while_publication_waits_for_a_write
         assert [(record.event, record.page_id, record.reason) for record in _library_warnings(caplog=caplog)] == [
             ("factory_library_publish_pending", saved.page_id, "SQLITE_BUSY"),
             ("factory_library_publish_pending", item.notes_page_id, "SQLITE_BUSY"),
+            ("factory_library_publish_pending", item.findings_page_id, "SQLITE_BUSY"),
         ]
         assert saved.version == 2
         assert _detail(home=factory_home, page_id=saved.page_id).body_markdown == "second"
-        assert list_pages(db_uri=store["db_uri"], owner_user_id=OWNER)[0].head_version == 2
+        listed = list_pages(db_uri=store["db_uri"], owner_user_id=OWNER)
+        assert {p.page_id: p.head_version for p in listed} == {saved.page_id: 2, item.findings_page_id: 1}
         assert file.read_bytes() == b"first"
         assert dict(factory_home.rows(sql="SELECT page_id,pending_version FROM library_pages")) == {
-            saved.page_id: 2, item.notes_page_id: 1,
+            saved.page_id: 2, item.notes_page_id: 1, item.findings_page_id: 1,
         }
 
     assert _detail(home=factory_home, page_id=saved.page_id).version == 2
     note = _detail(home=factory_home, page_id=item.notes_page_id)
     assert _file(home=factory_home, page=note).read_text() == "Full description"
+    findings = _detail(home=factory_home, page_id=item.findings_page_id)
+    assert _file(home=factory_home, page=findings).read_text() == findings.body_markdown
     assert file.read_bytes() == b"second"
     assert factory_home.rows(sql="SELECT COUNT(pending_version) FROM library_pages") == [(0,)]
-    assert factory_home.rows(sql="SELECT COUNT(*) FROM page_versions") == [(3,)]
+    assert factory_home.rows(sql="SELECT COUNT(*) FROM page_versions") == [(4,)]
     assert factory_home.rows(sql="SELECT COUNT(*) FROM factory_work_items") == [(1,)]
 
 
@@ -835,21 +839,47 @@ def test_migration_backfills_the_note_in_the_database_and_recovers_its_file(fact
     assert factory_home.rows(sql="SELECT count(*) FROM factory_events") == [(0,)]
 
 
-def test_replaying_a_restored_store_reuses_its_published_note(factory_home, empty_factory_database):
+def test_replaying_an_old_store_on_another_day_reuses_its_published_note_and_findings(
+    factory_home, empty_factory_database, monkeypatch,
+):
     _seed_old_store(db_uri=factory_home.db_uri, title="Café")
     with closing(sqlite3.connect(":memory:")) as backup:
         with closing(factory_home.connect()) as database:
             database.backup(backup)
         start.after_public_migrations(db_uri=factory_home.db_uri)
-        original = factory_home.rows(sql="SELECT page_id, path FROM library_pages")
+        original = factory_home.rows(sql="SELECT kind, page_id, path FROM library_pages ORDER BY kind")
+        (previous_item,), = factory_home.rows(sql="SELECT id FROM factory_work_items")
         with closing(factory_home.connect()) as database:
             backup.backup(database)
+
+    class NextYear(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2030, 1, 1, tzinfo=tz)
+
+    monkeypatch.setattr(work_items, "datetime", NextYear)
     start.after_public_migrations(db_uri=factory_home.db_uri)
-    assert factory_home.rows(sql="SELECT page_id, path FROM library_pages") == original
-    (page_id, relative_path), = original
-    assert factory_home.rows(sql="SELECT notes_page_id FROM factory_work_items") == [(page_id,)]
+    assert factory_home.rows(sql="SELECT kind, page_id, path FROM library_pages ORDER BY kind") == original
+    (findings_kind, findings_page_id, findings_path), (note_kind, page_id, relative_path) = original
+    assert (findings_kind, note_kind) == ("findings", "note")
+    (work_item_id,), = factory_home.rows(sql="SELECT id FROM factory_work_items")
+    assert work_item_id != previous_item
+    restored = work_items.get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=work_item_id)
+    assert (restored.notes_page_id, restored.findings_page_id) == (page_id, findings_page_id)
+    detail = get_page(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=findings_page_id)
+    assert detail.is_findings_document and detail.work_item_id == work_item_id
+    assert Path(findings_path).name.startswith("2026-11-15-")
+    scope = {"db_uri": factory_home.db_uri, "owner_user_id": OWNER, "work_item_id": work_item_id}
+    work_items.join_work_item(**scope, session_id="builder")
+    saved = write_page(**scope, project_id=PROJECT, session_id="builder", flow_agent="build", harness="claude_code",
+                       kind="findings", title="First report", markdown="Reproduced after restore.")
+    assert saved.page_id == findings_page_id
+    read = library.get_agent_page(**scope, project_id=PROJECT, session_id="builder", coordinator=False, page_id=findings_page_id)
+    assert read.is_findings_document and "Reproduced after restore." in read.body_markdown
+    with pytest.raises(LibraryError, match="not_found"):
+        library.get_agent_page(**scope, project_id=PROJECT, session_id="unrelated", coordinator=False, page_id=findings_page_id)
     folder = factory_home.home / "library" / PROJECT
-    assert list(folder.rglob("*.md")) == [folder / relative_path]
+    assert set(folder.rglob("*.md")) == {folder / relative_path, folder / findings_path}
     assert (folder / relative_path).read_bytes() == "Café\n\nhttps://example.test/path".encode()
 
 

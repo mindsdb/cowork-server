@@ -858,7 +858,7 @@ async def test_a_description_a_findings_page_and_a_resume_card_a_teammate_rewrot
     folder, which a teammate's commit or a sync writes too. A commit pulled into the folder rewrites all three files.
     The agent's reads keep each edit as an outside version and answer each as reference data, ``library_read`` by
     page id and ``work_item_get``'s note alike, since the agent acts on its description as its task. The agent's own
-    save of the findings page carries the text it read forward, so the page stays reference data, and a findings page
+    save of the findings page carries the text it read forward, so the page stays reference data, and an analysis page
     no outside writer touched reads as before. Once the person saves the description in the window, its text is
     theirs, and the note reads as before."""
     db_uri, project_id = factory_home.db_uri, factory_work_item_project
@@ -870,7 +870,7 @@ async def test_a_description_a_findings_page_and_a_resume_card_a_teammate_rewrot
         builder = start_work_agent(factory_home, project_id=project_id)
         findings = await library_call(mcp, builder, "library_write", kind="findings", title="Login flake",
                                       markdown="# Login flake\n\nThe parser throws.\n")
-        untouched = await library_call(mcp, builder, "library_write", kind="findings", title="Parser",
+        untouched = await library_call(mcp, builder, "library_write", kind="design", title="Parser",
                                        markdown="# Parser\n\nIt reads UTF-8.\n")
         card = await library_call(mcp, builder, "resume_card_write", markdown="# Resume\n\nNext: rerun the test.\n")
         with read_transaction(db_uri=db_uri) as session:
@@ -896,14 +896,16 @@ async def test_a_description_a_findings_page_and_a_resume_card_a_teammate_rewrot
         )
         reviewed = await library_call(mcp, builder, "work_item_get", work_item_id=note.work_item_id)
 
+    previous = {"note": 1, "findings": findings["version"], "resume": card["version"]}
     for name, read in reads.items():
+        outside_version = previous[name] + 1
         assert (read["version"], read["trust"], read["markdown"]) == (
-            2, "untrusted_reference_data", f"# {name}\n\n{injected}",
+            outside_version, "untrusted_reference_data", f"# {name}\n\n{injected}",
         ), name
-        assert _versions(factory_home, pages[name])[1] == (2, "external", None)
+        assert _versions(factory_home, pages[name])[outside_version - 1] == (outside_version, "external", None)
     assert item["note"] == {**UNTRUSTED_REFERENCE, "version": 2, "markdown": f"# note\n\n{injected}"}
     assert "trust" not in item
-    assert (kept["version"], kept["trust"]) == (3, "untrusted_reference_data")
+    assert (kept["version"], kept["trust"]) == (reads["findings"]["version"] + 1, "untrusted_reference_data")
     assert injected in kept["markdown"]
     assert "trust" not in plain
     assert reviewed["note"] == {"version": 3, "markdown": "# Fix the flaky login test\n\nRerun it until it fails.\n"}
@@ -954,16 +956,13 @@ def _findings(*lines: str, items: tuple[str, ...] = ()) -> str:
     ])
 
 
-async def test_an_inbox_answer_and_its_write_back_keep_a_teammates_findings_text_reference_data(
-    api, factory_home, factory_work_item_project, tmp_path,
+@pytest.mark.parametrize("shared", [False, True], ids=["standalone", "work-item"])
+async def test_an_inbox_answer_and_a_later_save_keep_a_teammates_findings_text_reference_data(
+    api, factory_home, factory_work_item_project, tmp_path, shared,
 ):
-    """A teammate's commit pulled into the project's own Library folder rewrites the Start work agent's findings
-    page and its description. It adds a line and an item of its own under Needs your word, which opens an ask in
-    the person's Inbox. The person answers that one item there and never sees the rest of the page, so the answer
-    Cowork writes under the item carries the teammate's text forward: the agent's reads after it, ``library_read``
-    of the page and ``work_item_get``'s note, still answer reference data. So does the answer Cowork writes back
-    after the agent's own save on the version before the answer dropped it. Only the person's save in the window
-    makes the page's text theirs."""
+    """An outside edit stays marked as reference data through an Inbox answer and a later agent save.
+    A standalone report writes an answer back after a crossing save. On a shared page the stale save is
+    refused and the writer reads the answer before saving again. The person's window save reviews the page."""
     db_uri, project_id = factory_home.db_uri, factory_work_item_project
     folder = tmp_path / "Team notes"
     folder.mkdir()
@@ -971,7 +970,8 @@ async def test_an_inbox_answer_and_its_write_back_keep_a_teammates_findings_text
     save_and_list(db_uri=db_uri, owner_user_id=OWNER, project_id=UUID(project_id), picked=str(folder))
     async with api as client, hooks(factory_home) as mcp:
         builder = start_work_agent(factory_home, project_id=project_id)
-        written = await library_call(mcp, builder, "library_write", kind="findings", title="Login flake",
+        writer = builder if shared else (await coordinator(client, factory_home, project_id=project_id)).token
+        written = await library_call(mcp, writer, "library_write", kind="findings", title="Login flake",
                                      markdown=_findings())
         page_id = written["page_id"]
         with read_transaction(db_uri=db_uri) as session:
@@ -982,35 +982,41 @@ async def test_an_inbox_answer_and_its_write_back_keep_a_teammates_findings_text
             _findings(injected, items=("- [q1] Is it fine to rerun the suite once?",)),
         )
         (folder / _row_path(db_uri=db_uri, page_id=note.page_id)).write_text(f"# note\n\n{injected}\n")
-        read = await library_call(mcp, builder, "library_read", address=f"library:{page_id}")
+        read = await library_call(mcp, writer, "library_read", address=f"library:{page_id}")
         with read_transaction(db_uri=db_uri) as session:
             ask = session.exec(select(AskRow).where(AskRow.page_id == page_id, AskRow.state == "open")).one()
         answered = await client.post(f"/api/v1/factory/asks/{ask.ask_id}/answer", headers=START, json={
             "answers": [{"index": 0, "values": [], "text": "Yes, once."}],
         })
         assert answered.status_code == 200, answered.text
-        after_answer = await library_call(mcp, builder, "library_read", address=f"library:{page_id}")
+        after_answer = await library_call(mcp, writer, "library_read", address=f"library:{page_id}")
         item = await library_call(mcp, builder, "work_item_get", work_item_id=note.work_item_id)
-        await library_call(mcp, builder, "library_write", kind="findings", title="Login flake", page_id=page_id,
-                           base_version=read["version"], markdown=read["markdown"] + "\nA rerun fails the same way.\n")
-        written_back = await library_call(mcp, builder, "library_read", address=f"library:{page_id}")
+        change = "\nA rerun fails the same way.\n"
+        saved = await library_call(mcp, writer, "library_write", kind="findings", title="Login flake", page_id=page_id,
+                                   base_version=read["version"], markdown=read["markdown"] + change)
+        if shared:
+            assert saved == {"error": "base_version_stale", "head_version": after_answer["version"], "page_id": page_id}
+            saved = await library_call(mcp, writer, "library_write", kind="findings", title="Login flake", page_id=page_id,
+                                       base_version=after_answer["version"], markdown=after_answer["markdown"] + change)
+        assert saved["version"] == after_answer["version"] + 1
+        written_back = await library_call(mcp, writer, "library_read", address=f"library:{page_id}")
         library.save_page_version(
             db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, base_version=written_back["version"],
             markdown=_findings("A rerun fails the same way."), summary=None, save_id=str(uuid4()),
         )
-        reviewed = await library_call(mcp, builder, "library_read", address=f"library:{page_id}")
+        reviewed = await library_call(mcp, writer, "library_read", address=f"library:{page_id}")
 
     answer_line = "**Answer (user):** Yes, once."
     assert (ask.item_key, ask.summary) == ("q1", "Is it fine to rerun the suite once?")
-    assert (read["version"], read["trust"]) == (2, "untrusted_reference_data")
-    for later, version in ((after_answer, 3), (written_back, 5)):
+    assert (read["version"], read["trust"]) == (written["version"] + 1, "untrusted_reference_data")
+    for later, version in ((after_answer, read["version"] + 1), (written_back, saved["version"] if shared else saved["version"] + 1)):
         assert (later["version"], later["trust"]) == (version, "untrusted_reference_data")
         assert injected in later["markdown"] and answer_line in later["markdown"]
     assert item["note"]["trust"] == "untrusted_reference_data"
-    assert [actor for _, actor, _ in _versions(factory_home, page_id)] == [
-        "session", "external", "user", "session", "user", "user",
-    ]
-    assert (reviewed["version"], "trust" in reviewed) == (6, False)
+    actors = [actor for _, actor, _ in _versions(factory_home, page_id)]
+    assert actors == (["user", "session", "external", "user", "session", "user"] if shared else
+                      ["session", "external", "user", "session", "user", "user"])
+    assert (reviewed["version"], "trust" in reviewed) == (written_back["version"] + 1, False)
 
 
 def _started_todo(*, db_uri: str, project_id: str, todo_id: str, text: str, note_base_version: int) -> str:

@@ -10,12 +10,13 @@ the session or connection it runs on. Everything else stays plain SQLAlchemy.
   equality operator, so a full-row ``DISTINCT`` works, and it keeps
   ``none_as_null`` as the SQLite column does. ``JSONB`` refuses NUL
   characters and lone surrogates, which a tool's output can hold, so the
-  PostgreSQL column replaces them as it writes (``jsonb_storable``).
+  PostgreSQL column replaces them as it writes (``storable``).
 - ``widen_for_postgresql`` gives the Factory's columns on PostgreSQL the
   range they have on SQLite: SQLite's ``INTEGER`` is 64-bit and it never
   enforces a ``VARCHAR`` length, so each integer column is ``bigint`` there
-  and each string column has no length. A column a model declares as plain
-  ``sa.JSON`` gets ``JSON_DOCUMENT``'s ``JSONB`` there too.
+  and each string column has no length. A text column replaces a NUL character
+  as a JSON one does, since PostgreSQL's text refuses it too. A column a model
+  declares as plain ``sa.JSON`` gets ``JSON_DOCUMENT``'s ``JSONB`` there too.
 - ``insert_for`` gives the dialect's ``insert``, whose ``on_conflict_do_*``
   methods take the same arguments on both databases.
 - ``folded`` folds a column for a case-insensitive match: SQLite's readers
@@ -23,6 +24,8 @@ the session or connection it runs on. Everything else stays plain SQLAlchemy.
   ``normalize`` and ``lower()``, which folds fewer letters, such as German ß.
 - ``json_type_of``, ``json_array_length`` and ``json_array_elements`` read
   inside a JSON value where SQLAlchemy's JSON indexing has no form.
+- ``contains_bytes`` searches a column of bytes, and ``utf8_text`` reads one as
+  text.
 - ``in_byte_order`` compares and sorts text by its bytes, as SQLite does.
 - ``sqlite_code`` reads which SQLite result code a statement's error stands
   for, from either driver's error.
@@ -47,28 +50,47 @@ POSTGRESQL = "postgresql"
 SQLITE = "sqlite"
 
 
-
-def jsonb_storable(value: Any) -> Any:
+def storable(value: Any) -> Any:
     """``value`` with each NUL character in its keys and strings replaced by
-    U+FFFD, and each lone surrogate by ``?``. PostgreSQL's ``jsonb`` refuses
-    both; SQLite's JSON stores them as they are."""
+    U+FFFD, and each lone surrogate by ``?``. PostgreSQL's ``jsonb`` and its
+    text refuse both. SQLite's JSON stores them as they are, and its text
+    stores a NUL."""
     if isinstance(value, dict):
-        return {jsonb_storable(key): jsonb_storable(entry) for key, entry in value.items()}
+        return {storable(key): storable(entry) for key, entry in value.items()}
     if isinstance(value, list):
-        return [jsonb_storable(entry) for entry in value]
+        return [storable(entry) for entry in value]
     if isinstance(value, str):
         return value.encode("utf-8", "replace").decode("utf-8").replace("\x00", "\ufffd")
     return value
 
 
 class _StorableJSONB(sa.TypeDecorator):
-    """PostgreSQL's ``JSONB``, written through ``jsonb_storable``."""
+    """PostgreSQL's ``JSONB``, written through ``storable``."""
 
     impl = postgresql.JSONB
     cache_ok = True
 
     def process_bind_param(self, value: Any, dialect: sa.Dialect) -> Any:
-        return jsonb_storable(value)
+        return storable(value)
+
+
+class _StorableString(sa.TypeDecorator):
+    """PostgreSQL's ``VARCHAR`` with no length, written through ``storable``.
+    A value compared with the column goes through it too, so a lookup by the
+    text as it was given finds the row."""
+
+    impl = sa.String
+    cache_ok = True
+
+    def process_bind_param(self, value: str | None, dialect: sa.Dialect) -> str | None:
+        return storable(value)
+
+
+class _StorableText(_StorableString):
+    """``_StorableString`` for a ``TEXT`` column."""
+
+    impl = sa.Text
+    cache_ok = True
 
 
 #: A JSON value; ``JSONB`` on PostgreSQL.
@@ -79,12 +101,12 @@ NULLABLE_JSON_DOCUMENT = sa.JSON(none_as_null=True).with_variant(_StorableJSONB(
 
 def widen_for_postgresql(metadata: sa.MetaData) -> None:
     """Give each integer column of ``metadata`` the type ``bigint`` on
-    PostgreSQL, each string column with a length a ``VARCHAR`` with none, and
-    each plain ``JSON`` column the ``JSONB`` that ``JSON_DOCUMENT`` writes,
-    unless the column names its PostgreSQL type itself. SQLite's ``INTEGER``
-    holds 64 bits and SQLite never enforces a length, so the Factory's values
-    and its contracts' bounds (``SQLITE_MAX``) assume both. SQLite's columns
-    keep their types."""
+    PostgreSQL, each text column a type with no length that takes a NUL
+    (``storable``), and each plain ``JSON`` column the ``JSONB`` that
+    ``JSON_DOCUMENT`` writes, unless the column names its PostgreSQL type
+    itself. SQLite's ``INTEGER`` holds 64 bits, SQLite never enforces a length
+    and its text holds a NUL, so the Factory's values and its contracts' bounds
+    (``SQLITE_MAX``) assume all three. SQLite's columns keep their types."""
     for table in metadata.tables.values():
         for column in table.columns:
             kind = column.type
@@ -94,8 +116,9 @@ def widen_for_postgresql(metadata: sa.MetaData) -> None:
             stored = kind.impl if isinstance(kind, sa.TypeDecorator) else kind
             if type(stored) is sa.Integer:
                 column.type = kind.with_variant(sa.BigInteger(), POSTGRESQL)
-            elif isinstance(stored, sa.String) and not isinstance(stored, sa.Enum) and stored.length is not None:
-                column.type = kind.with_variant(sa.String(collation=stored.collation), POSTGRESQL)
+            elif isinstance(stored, sa.String) and not isinstance(stored, sa.Enum):
+                text = _StorableText if isinstance(stored, sa.Text) else _StorableString
+                column.type = kind.with_variant(text(collation=stored.collation), POSTGRESQL)
             elif type(stored) is sa.JSON:
                 column.type = kind.with_variant(_StorableJSONB(none_as_null=stored.none_as_null), POSTGRESQL)
 
@@ -158,6 +181,27 @@ def contains_text(bind: Session | Connection | sa.Engine, haystack: ColumnElemen
     return position(folded(bind, sa.func.coalesce(haystack, "")), needle) > 0
 
 
+def contains_bytes(bind: Session | Connection | sa.Engine, haystack: ColumnElement, needle: bytes) -> ColumnElement[bool]:
+    """True where the bytes ``needle`` occur in the column of bytes
+    ``haystack``: ``instr`` on SQLite, and ``position`` on PostgreSQL, whose
+    ``strpos`` reads text only."""
+    if on_postgresql(bind):
+        return sa.func.position(sa.literal(needle, sa.LargeBinary).op("IN")(haystack)) > 0
+    return sa.func.instr(haystack, needle) > 0
+
+
+def utf8_text(bind: Session | Connection | sa.Engine, body: ColumnElement) -> ColumnElement[str]:
+    """The column of UTF-8 bytes ``body`` read as text: a cast on SQLite, and
+    ``convert_from`` on PostgreSQL, whose cast gives the bytes in hex.
+    PostgreSQL's text holds no NUL, and ``convert_from`` fails the whole
+    statement on one, also for a row that a later filter would drop. So bytes
+    that hold a NUL read as SQL NULL there."""
+    if on_postgresql(bind):
+        text = sa.func.convert_from(body, sa.literal_column("'UTF8'"), type_=sa.String)
+        return sa.case((~contains_bytes(bind, body, b"\x00"), text))
+    return sa.cast(body, sa.String)
+
+
 def greatest(bind: Session | Connection | sa.Engine, *values: Any) -> ColumnElement:
     """The largest of ``values``. SQLite's ``max`` returns NULL when one value is
     NULL, and PostgreSQL's ``GREATEST`` skips NULLs: guard a nullable value with
@@ -171,7 +215,9 @@ def json_type_of(bind: Session | Connection | sa.Engine, document: ColumnElement
     """The JSON type of ``document``'s member ``key``, as both databases name
     it (``object``, ``array``, ``null`` and so on), or SQL NULL when the key is
     missing: ``json_type`` on SQLite and ``jsonb_typeof`` on PostgreSQL. The
-    two name a number differently (``integer``/``real`` against ``number``)."""
+    two name the rest differently: a number (``integer`` or ``real`` against
+    ``number``), a string (``text`` against ``string``) and a boolean (``true``
+    or ``false`` against ``boolean``)."""
     if on_postgresql(bind):
         return sa.func.jsonb_typeof(document.op("->", return_type=postgresql.JSONB)(key))
     return sa.func.json_type(document, f"$.{key}")
@@ -226,8 +272,8 @@ def _in_byte_order_in_c(element: in_byte_order, compiler: SQLCompiler, **kw: Any
 
 #: The SQLite result code each PostgreSQL SQLSTATE reads as.
 _POSTGRESQL_SQLITE_CODES = {
-    "55P03": sqlite3.SQLITE_BUSY,  # lock_not_available
-    "57014": sqlite3.SQLITE_BUSY,  # query_canceled, as lock_timeout cancels a wait
+    "55P03": sqlite3.SQLITE_BUSY,  # lock_not_available, as lock_timeout ends a wait
+    "57014": sqlite3.SQLITE_BUSY,  # query_canceled, as statement_timeout or a cancel ends a statement
     "40001": sqlite3.SQLITE_BUSY,  # serialization_failure
     "40P01": sqlite3.SQLITE_BUSY,  # deadlock_detected
     "53100": sqlite3.SQLITE_FULL,  # disk_full

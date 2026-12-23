@@ -3,10 +3,10 @@
 A writer starts in Code's plan task mode, which keeps its sandbox read-only and
 refuses every escalation (``cowork.coding.engines.codex_config.prepare_launch``).
 It saves its plan page and opens its Plan ask (``cowork.factory.handoffs``), then
-ends its turn. The go on that ask sends Code's mode turn to build, and sets the
-task to Ask for approval, or to Read only on a Read only Project, whatever the
-work item's Mode and whatever the person picked in Chat while it planned
-(``cowork.factory.go_records.engine_build_mode``). The send claims the go it uses
+ends its turn. The go on that ask sends Code's mode turn to build. The build runs
+in the permission the person picked in the agent's Chat, or with no pick in Ask
+for approval, or in Read only on a Read only Project, whatever the work item's
+Mode (``cowork.factory.go_records.engine_build_mode``). The send claims the go it uses
 in the ask's ``go_used_at``, so each go starts one build turn. A plan the writer
 revises after its go opens a new Plan ask without that mark, so the task moves
 back to plan once no turn runs, or at the latest when its next turn starts, and
@@ -27,7 +27,7 @@ from cowork.coding.contracts import CodingSession, ModeTurnRequest, PermissionMo
 from cowork.coding.control_errors import EngineRecordsDeleted, StateConflict
 from cowork.coding.engines.base import EngineCredentials
 from cowork.factory import session_wrap_up
-from cowork.factory.engine_events import serves_desktop_store
+from cowork.factory.engine_events import desktop_code_store, serves_desktop_store
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.go_records import engine_build_mode
 from cowork.factory.handoffs import WRITER_PLANS
@@ -132,6 +132,20 @@ def _holds_the_build(ask: AskRow) -> bool:
     return ask.decision != _GO or ask.go_used_at is None
 
 
+def build_turn_due(*, db: Session, session_id: str) -> bool:
+    """Whether an open writer's approved plan still waits for its build turn, read in the caller's transaction: no
+    send used its go yet, as while no MindsHub key is in (send_build_turn), or a send claimed it and no turn started
+    since, as when the process ended in between (claim_stranded). A go that a Stop holds waits for its Resume."""
+    newest = _newest_plan_ask(db=db, session_id=session_id)
+    if (newest is None or newest.harness != "codex_engine" or newest.decision != _GO
+            or _open_writer(db=db, session_id=session_id) is None or _held_by_wrap_up(db=db, session_id=session_id)):
+        return False
+    return newest.go_used_at is None or db.exec(select(FactoryEventRow.seq).where(
+        FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "turn.started",
+        col(FactoryEventRow.at) >= newest.go_used_at,
+    ).limit(1)).first() is None
+
+
 def plan_holds_build(*, db_uri: str, session_id: str) -> bool:
     """Whether an open writer's newest Plan ask keeps its task from building (_holds_the_build), in one read. False for
     a task with no launch, an ended agent, an agent that writes no code, and a writer that never opened a Plan ask.
@@ -193,7 +207,7 @@ def _claim_go(*, db_uri: str, session_id: str, stranded: datetime | None = None)
 
     The claim comes before the turn starts, so the turn can't end before the mark exists, and the turn-start hold
     reads the go as used (plan_holds_build). With ``stranded``, the claim replaces that mark, which a process that
-    ended mid-send left (claim_stranded).
+    ended mid-send left (_build_unsent).
     """
     with write_transaction(db_uri=db_uri) as db:
         newest = _newest_plan_ask(db=db, session_id=session_id)
@@ -232,13 +246,34 @@ def hold_revised_plan(*, db_uri: str, session_id: str, service: ModeTurns) -> bo
 
 
 def claim_stranded(*, mark: datetime, task: CodingSession) -> bool:
-    """Whether a claim outlived the send that made it, on a task that runs no turn. A go's send writes build to the
-    task before it starts the build turn (send_build_turn), and a Sign off line's send queues or starts its turn
-    (``cowork.factory.sign_off_line.send_engine_line``), and each clears its claim when its turn doesn't start. So a
-    claim that nothing changed the task after comes from a process that ended in between, such as an app quit right
-    after the click. Every change but Code's own bookkeeping moves the task's ``updated_at``
+    """Whether a Sign off line's claim outlived the send that made it, on a task that runs no turn. The send queues or
+    starts the line's turn (``cowork.factory.sign_off_line.send_engine_line``), and clears its claim when it does
+    neither. So a claim that nothing changed the task after comes from a process that ended in between, such as an app
+    quit right after the click. A plan go's claim has a rule of its own (_build_unsent). Every change but Code's own bookkeeping moves the task's ``updated_at``
     (``cowork.coding.store``'s ``touch_updated_at``)."""
     return task.updated_at < mark
+
+
+def _build_unsent(*, mark: datetime, task: CodingSession) -> bool:
+    """Whether the go claimed at ``mark`` started no turn, on a task that runs none. Its send clears the claim when the
+    build turn doesn't start (send_build_turn), so such a claim comes from a process that ended in between, before or
+    after it moved the task to build. A permission the person picks since then leaves the go unsent. A task whose last
+    turn an older build ran holds no turn start, so any change to it since the claim counts as one."""
+    return (task.turn_started_at or task.updated_at) < mark
+
+
+def plan_builds_in(*, session: Session, ask: AskRow, flow_agent: FlowAgent) -> PermissionMode | None:
+    """The permission the writer builds in once the plan ``ask`` holds is approved, as send_build_turn sets it: the
+    person's pick in its Chat, one made while its turn still runs included, else engine_build_mode. None when the
+    Project no longer exists. Raises OSError or ValueError when the task can't be read."""
+    builds_in = engine_build_mode(session=session, project_id=ask.project_id, flow_agent=flow_agent)
+    store = desktop_code_store(db=session)
+    if builds_in is None or store is None or ask.session_id is None:
+        return builds_in
+    try:
+        return store.load_session(ask.session_id).picked_permission_mode or builds_in
+    except FileNotFoundError:
+        return builds_in
 
 
 def send_build_turn(*, db_uri: str, session_id: str, service: ModeTurns, credentials: EngineCredentials) -> bool:
@@ -247,16 +282,19 @@ def send_build_turn(*, db_uri: str, session_id: str, service: ModeTurns, credent
 
     Only a Codex writer's Plan ask takes a go (``cowork.factory.handoff_answers``), so the go names the writer. A
     task that still runs a turn waits: Code calls this again when that turn ends
-    (``cowork.coding.turns.TurnExecutor``). A task already building, an ended agent or a deleted task has nothing
-    to do, and a go for an agent that Stop's wrap-up is stopping, or stopped, waits for its Resume (_held_by_wrap_up).
-    With no MindsHub key the engine can't open, so the go stays due until the desktop pushes its key
-    (send_due_build_turns). A writer whose Code Project is gone has no permission to build in, so its go stays due.
+    (``cowork.coding.turns.TurnExecutor``). A task already building, unless its build turn never started
+    (_build_unsent), an ended agent or a deleted task has nothing to do, and a go for an agent that Stop's wrap-up is
+    stopping, or stopped, waits for its Resume (_held_by_wrap_up). With no MindsHub key the engine can't open, so the
+    go stays due until the desktop pushes its key (send_due_build_turns). A writer whose Code Project is gone has no
+    permission to build in, so its go stays due. Code's mode turn puts the person's own pick, if any, in place of the
+    permission this passes.
 
     The send claims the go before it submits (_claim_go), so a go starts one build turn. A person's own move to plan
     after the go stands: the go is used, so neither a turn's end nor the sweep moves the task back to build. A submit
     that raises, such as one a Stop's reservation refuses, clears the claim, so the go stays due for the next sender.
-    A process that ends between the claim and the mode write leaves its claim on a task still in plan, and the next
-    send claims that go again (claim_stranded). The send holds the writer's sender lock (sender_lock) from its
+    A process that ends between the claim and the mode write leaves its claim on a task still in plan, and one that
+    ends between the mode write and the turn leaves a task in build with no turn. The next send claims either go again
+    (_build_unsent). The send holds the writer's sender lock (sender_lock) from its
     first read to its clear, so a Stop's reconcile that comes while a turn end's refused send still holds its claim
     waits for the clear, and then reads the go as due.
     """
@@ -273,9 +311,10 @@ def send_build_turn(*, db_uri: str, session_id: str, service: ModeTurns, credent
         if permission_mode is None:
             return False
         task = _code_task(service, session_id)
-        if task is None or task.task_mode != "plan" or task.status in TURN_RUNNING:
+        if task is None or task.status in TURN_RUNNING:
             return False
-        if mark is not None and not claim_stranded(mark=mark, task=task):
+        sent = task.task_mode == "build" if mark is None else not _build_unsent(mark=mark, task=task)
+        if sent:
             return False
         if not credentials.minds_api_key:
             return False

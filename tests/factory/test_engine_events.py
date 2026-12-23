@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import create_engine
 from sqlmodel import select
 
 from cowork.coding import store as coding_store
@@ -883,3 +884,14 @@ async def test_factory_chat_followup_and_quit_track_the_running_engine(api, body
     assert row_state() == "interrupted"
     assert [r.data["reason"] for r in events_after(db_uri=uri, after=0)
             if r.session_id == session_id and r.kind == "turn.ended"] == ["stop", "interrupted"]
+
+
+@pytest.mark.parametrize("folder", [r"C:\Users\jo\.cowork", "/Users/josé/.cowork", "/Users/jo (work)/.cowork"])
+def test_the_desktops_store_is_known_by_the_url_its_engine_shows(monkeypatch, folder):
+    """An engine's URL escapes characters the setting holds as they are, such as a Windows drive's colon."""
+    uri = f"sqlite:///{folder}/cowork.db"
+    monkeypatch.setattr(get_app_settings().database, "uri", uri)
+    shown = str(create_engine(uri).url)
+    assert shown != uri
+    assert engine_events.serves_desktop_store(db_uri=shown)
+    assert not engine_events.serves_desktop_store(db_uri="sqlite:////tmp/other/cowork.db")

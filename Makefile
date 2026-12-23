@@ -39,8 +39,10 @@ test/integration-production-read-only: ## Run only the production GET-only smoke
 test/services: ## Run the tests that need a local Redis or PostgreSQL (COWORK_TEST_REDIS_URL, COWORK_TEST_POSTGRES_URI)
 	$(PYTEST) -v -rs tests/ -m "redis_service or postgres_service"
 
+# CI's shards each pass their part of the selection (scripts/factory_postgres_shard.py).
+FACTORY_POSTGRES_FILES ?= $(shell grep -v '^\#' tests/factory/postgres_selection.txt)
 test/factory-postgres: ## Run the Factory tests tests/factory/postgres_selection.txt names on PostgreSQL (COWORK_TEST_POSTGRES_URI)
-	COWORK_FACTORY_TEST_DATABASE=postgres $(PYTEST) -n $(PYTEST_WORKERS) -rs $(shell grep -v '^\#' tests/factory/postgres_selection.txt)
+	COWORK_FACTORY_TEST_DATABASE=postgres $(PYTEST) -n $(PYTEST_WORKERS) -rs $(FACTORY_POSTGRES_FILES)
 
 test/unit/coverage: ## Run unit tests with coverage
 	$(PYTEST) -n $(PYTEST_WORKERS) --cov=cowork $(TESTS)

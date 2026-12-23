@@ -19,18 +19,18 @@ The baseline's statements come from two places:
   that no entry here covers.
 
 The SQLite FTS5 word index and its trigger have no PostgreSQL form here, and
-search on PostgreSQL scans ``library_page_texts``
+search on PostgreSQL scans ``page_blobs``
 (``cowork.factory.library_text_index``).
 
-Until cowork-server's org mode first runs this lineage in staging, the
+Until dev, staging or production first runs this lineage, the
 baseline is written again when the models change, with
 ``scripts/generate_factory_postgres_baseline.py``, and a test fails when the
 file and the models disagree. Its revision id is a hash of its statements, so
 a database that ran an earlier baseline, such as a pull request's own
 environment, names a revision this build doesn't ship and is refused at once
-instead of running on a stale schema. Once staging runs it, the baseline is
-frozen, and each SQLite revision gets a PostgreSQL revision of its own
-(FACTORY.md).
+instead of running on a stale schema. Once one of them runs it, the baseline
+is frozen (``FROZEN_BASELINE``), and each SQLite revision gets a PostgreSQL
+revision of its own (FACTORY.md).
 
 Org mode's ``db-migrate`` init container runs this lineage after cowork's own,
 in the same transaction and under the same advisory lock
@@ -51,6 +51,12 @@ from alembic.script import ScriptDirectory
 
 FACTORY_POSTGRES_SCRIPT_LOCATION = Path(__file__).resolve().parent / "alembic_pg"
 FACTORY_VERSION_TABLE = "alembic_version_factory"
+#: The revision id of the baseline that dev, staging or production runs, and
+#: None until one of them does. The pull request that first rolls this lineage
+#: out to one of them sets it. A baseline written again after that has another
+#: id, which ``db-migrate`` refuses on those databases, cowork's own migrations
+#: included, so the generator writes none while this is set.
+FROZEN_BASELINE: str | None = None
 #: The PostgreSQL the baseline is compiled for: 16, which has no virtual generated
 #: columns, as CI's service job runs it (postgres:16.13).
 POSTGRESQL_VERSION = (16, 13)

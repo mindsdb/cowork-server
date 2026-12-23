@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
+from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 
 from cowork.factory import library, library_folder, library_text_index, lineage
@@ -368,6 +369,22 @@ def test_a_control_character_in_q_reads_as_white_space_in_both_searches(factory_
 
     for q in ("foo\x00bar", "\x00foo", "foo\x1fbar\x7f"):
         assert _listed(db_uri=db_uri, q=q) == [page] == _found(client=folder_api, q=q), q
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_a_nul_in_one_persons_page_breaks_no_ones_search(factory_home, write_report, folder_api):
+    """PostgreSQL's text holds no NUL, and it fails a whole statement on one body it can't read as text. Once
+    ANALYZE has counted the tables, its plan reads every body before it drops the other owners' pages."""
+    db_uri = factory_home.db_uri
+    page = write_report("Quarterly notes", "The foo -> the bar", owner=OWNER).page_id
+    write_report("Split notes", "The foo\x00 -> the bar", owner="someone-else")
+    if not _on_sqlite(home=factory_home):
+        with write_transaction(db_uri=db_uri) as session:
+            session.execute(text("ANALYZE"))
+
+    for q in ("foo", "->"):
+        assert _listed(db_uri=db_uri, q=q) == [page] == _found(client=folder_api, q=q), q
+    assert len(_listed(db_uri=db_uri, q="split", owner="someone-else")) == 1
 
 
 @pytest.mark.usefixtures("handoff_held")

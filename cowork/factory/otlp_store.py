@@ -126,7 +126,7 @@ def last_received_managed_settings(
     )
     if whole_only:
         query = query.where(sa.not_(col(ClaudeManagedSettings.settings_truncated)))
-    candidates = session.exec(query.order_by(col(ClaudeManagedSettings.receipt_order).desc()).limit(2)).all()
+    candidates = session.exec(query.order_by(col(ClaudeManagedSettings.receipt_order).desc().nulls_last()).limit(2)).all()
     # A single legacy snapshot is unambiguous. Claude timestamps cannot order two legacy launches.
     if candidates and (candidates[0].receipt_order is not None or len(candidates) == 1):
         return candidates[0]

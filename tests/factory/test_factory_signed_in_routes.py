@@ -390,6 +390,14 @@ INPUTS: dict[Call, Inputs] = {
         "pick": _PICK, "memory_level": None,
     }),
     Call("/api/v1/factory/work-items/{work_item_id}", "PATCH"): Inputs(json={}),
+    Call("/api/v1/factory/work-items/{work_item_id}/findings-sync", "PUT"): Inputs(json={"enabled": False}),
+    Call("/api/v1/factory/work-items/{work_item_id}/findings-sync/resolve", "POST"): Inputs(json={
+        "action": "discard", "conflict_version": 1, "common_version": 2,
+        "destination": {key: "shown" for key in (
+            "owner_user_id", "work_item_id", "project_id", "page_id", "workspace_id", "viewer_id", "issue_id",
+            "connection", "team", "ticket", "ticket_url",
+        )},
+    }),
     # A branch request takes the owner only when it carries an approval or a resume.
     Call("/api/v1/factory/work-items/{work_item_id}/branch", "POST"): Inputs(json={
         "flow_agent": "build", "environment": {}, "ask_id": "ask-1", "resume_opened_seq": 1,

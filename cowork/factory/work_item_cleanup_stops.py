@@ -5,8 +5,6 @@ from datetime import datetime
 from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel
-from sqlalchemy import func
-from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
 
 from cowork.coding.control_errors import StateConflict

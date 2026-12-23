@@ -1078,12 +1078,12 @@ def test_a_deleted_agents_open_ask_and_library_page_still_name_it(store, factory
             (version.actor_name, version.actor_flow_agent) for version in versions
         ]
 
-    assert names() == (["build"], ["build"], [("build", "build")])
+    assert names() == (["build"], ["build"], [("build", "build"), (None, None)])
 
     delete_agent_records(db_uri=store.db_uri, user_id=OWNER, session_id="build")
 
     assert "session.launching" not in _event_kinds(store=store, session_id="build")
-    assert names() == (["build"], ["build"], [("build", "build")])
+    assert names() == (["build"], ["build"], [("build", "build"), (None, None)])
 
 
 def test_a_deleted_coordinators_suggestion_stays_with_its_work_item(store, factory_work_item_project):

@@ -39,10 +39,10 @@ class EnginePermission(BaseModel):
 
     #: The Code Project's own mode for a writer, which the window sends back as the go's ``engine_permission_mode``;
     #: ``read_only`` for an agent that writes no code. A writer builds in Ask for approval, or read only when this is
-    #: ``read_only`` (``go_records.engine_build_mode``).
+    #: ``read_only`` (``go_records.engine_build_mode``), unless the person picks another mode in its Chat.
     engine_mode: PermissionMode
-    #: Whether the Inbox would get no permission asks from the agent. Always False, since a writer builds in Ask for
-    #: approval whatever its Project's mode. An older window warns on it, and refuses an ask without it.
+    #: Whether the Inbox would get no permission asks from the agent. Always False, since a writer starts on its way
+    #: to Ask for approval whatever its Project's mode. An older window warns on it, and refuses an ask without it.
     skips_asks: bool
 
 

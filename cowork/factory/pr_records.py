@@ -12,7 +12,6 @@ from typing import NamedTuple
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.sql.elements import ColumnElement
-from sqlalchemy.sql.selectable import TableValuedAlias
 from sqlmodel import Session, col, select
 
 from cowork.coding.project_models import CodeProject, RepositoryResource

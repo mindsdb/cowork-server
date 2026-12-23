@@ -2,7 +2,7 @@
 name: work-item-format
 description: The team's shape for a ticket and a PR. Fixed sections in a fixed order, acceptance criteria with a negative case, and what a ticket or a PR never carries.
 metadata:
-  version: "1"
+  version: "2"
   cowork.builtin: "work-item-format"
 ---
 
@@ -53,11 +53,11 @@ For a new issue, draft the full text in the ticket shape above. When the request
 
 | Request | Outcome |
 | --- | --- |
-| Draft only | Plan submits the full draft through Sign-off and revises that draft on Send back. Other roles, including Debug, show it on their findings page. Hand back the draft with no tracker write. |
+| Draft only | Plan submits the full draft through Sign-off and revises that draft on Send back. Other roles, including Debug, show it under their stage on the work item's shared findings page. Hand back the draft with no tracker write. |
 | File or update | Show the target and relations. For a new Plan issue, wait for the separate Create the ticket decision. Use the connector's approval for each applicable write. Report each returned issue link, relations set and writes still pending. |
 
 Plan's signed-off draft becomes the work-item description. Keep that as the single ticket draft. Save a separately requested design or plan in the Library.
 
 ## Filing and moving a ticket
 
-File a ticket, or move its status, with the Linear tools you have through the user's Linear connector, each write after that tool's ask (Allow once), and write the ticket in the shape above. When you have no Linear write tool, hand back the signed-off draft from Plan or the findings page from another role for the user to file. Never say a ticket was filed or moved unless the tool returned it.
+File a ticket, or move its status, with the Linear tools you have through the user's Linear connector, each write after that tool's ask (Allow once), and write the ticket in the shape above. When you have no Linear write tool, hand back the signed-off draft from Plan or the work item's findings page with the other role's draft for the user to file. Never say a ticket was filed or moved unless the tool returned it.

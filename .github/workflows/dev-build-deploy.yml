@@ -198,7 +198,8 @@ jobs:
           --group 'unit-tests / export-tests-desktop (macos-latest)'
           --runner 'unit-tests / export-tests-desktop (macos-latest)=macos-latest'
           --group 'service-tests / service-tests'
-          --group 'service-tests / factory-postgres'
+          --group 'service-tests / factory-postgres-1' --group 'service-tests / factory-postgres-2'
+          --group 'service-tests / factory-postgres-3' --group 'service-tests / factory-postgres'
 
   run-unit-tests:
     needs: [ordinary-evidence, promotion-evidence]

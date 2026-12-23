@@ -12,6 +12,7 @@ each other. The baseline file matching the models runs without PostgreSQL.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -24,6 +25,7 @@ from cowork.db.hosted_migrate import migrate
 from cowork.factory import measurement_rollup_tables  # noqa: F401  (adds its tables to the metadata)
 from cowork.factory.models import FACTORY_METADATA
 from cowork.factory.postgres_lineage import FACTORY_VERSION_TABLE, PROJECT_CASCADE_TABLES
+from scripts import generate_factory_postgres_baseline as generator
 from tests.factory import postgres_databases
 
 REPO = Path(__file__).resolve().parents[2]
@@ -36,6 +38,42 @@ def test_the_baseline_file_matches_the_models():
     )
 
     assert result.returncode == 0, result.stderr
+
+
+def _shipped_baseline() -> Path:
+    (path,) = (path for path in generator.VERSIONS.glob("*_postgres_baseline.py"))
+    return path
+
+
+@pytest.fixture
+def frozen_baseline(monkeypatch, tmp_path) -> Path:
+    """The baseline's file, copied to a folder of its own and frozen at its revision."""
+    path = _shipped_baseline()
+    copy = tmp_path / path.name
+    copy.write_bytes(path.read_bytes())
+    monkeypatch.setattr(generator, "VERSIONS", tmp_path)
+    monkeypatch.setattr(generator, "FROZEN_BASELINE", path.name.partition("_")[0])
+    return copy
+
+
+def test_a_frozen_baseline_is_never_written_again(frozen_baseline, monkeypatch, capsys):
+    before = frozen_baseline.read_bytes()
+    monkeypatch.setattr(sys, "argv", ["generate"])
+
+    assert generator.main() == 1
+    assert "Write a PostgreSQL revision for this change" in capsys.readouterr().err
+    assert [(path, path.read_bytes()) for path in frozen_baseline.parent.glob("*.py")] == [(frozen_baseline, before)]
+
+
+def test_the_check_of_a_frozen_baseline_reads_its_file_and_not_the_models(frozen_baseline, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["generate", "--check"])
+    monkeypatch.setattr(generator, "baseline_statements", lambda: ["CREATE TABLE a_later_model (id INTEGER)"])
+    assert generator.main() == 0
+
+    changed = frozen_baseline.read_text(encoding="utf-8").replace("CREATE TABLE asks", "CREATE TABLE asked", 1)
+    frozen_baseline.write_text(changed, encoding="utf-8")
+    assert generator.main() == 1
+    assert f"restore {frozen_baseline.name}" in capsys.readouterr().err
 
 
 @pytest.fixture(scope="module")
@@ -149,6 +187,10 @@ def test_two_pods_at_once_take_turns_and_record_one_revision(server_uri, tmp_pat
 
     assert [pod.returncode for pod in pods] == [0, 0], outputs
     assert versions == 1
+    # The pod that went first logs each revision it applied, and both log what the database holds.
+    baseline = _shipped_baseline().name.partition("_")[0]
+    assert sorted(f"-> {baseline}" in output for output in outputs) == [False, True], outputs
+    assert all(re.search(rf"newest revisions: cowork \w+, factory {baseline}$", output, re.M) for output in outputs), outputs
 
 
 def _insert_ask(connection: sa.Connection, *, ask_id: str, opened_seq: int) -> None:

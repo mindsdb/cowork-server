@@ -12,6 +12,7 @@ from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.ask_records import NONBLOCKING_ASK_KINDS, AskKind, Harness
 from cowork.factory.contract import LaunchMode
+from cowork.factory.findings_document import findings_page_id, latest_contributors
 from cowork.factory.library import page_writer_name, project_labels
 from cowork.factory.library_contracts import PageKind
 from cowork.factory.library_listing import listed
@@ -210,16 +211,29 @@ def _pages(*, session: Session, owner: str, q: str) -> list[PageHit]:
         first_version.actor["kind"].as_string() == "user", first_version.actor["id"].as_string() == owner,
     ).exists()
     query = select(
-        page.c.page_id.label("id"), page.c.project_id, page.c.title, page.c.kind, page.c.writer_flow_agent.label("writer"),
+        page.c.page_id.label("id"), page.c.project_id, page.c.work_item_id, page.c.title, page.c.kind,
+        page.c.writer_flow_agent.label("writer"),
         page_writer_name().label("writer_name"), ((page.c.kind == "source") & user_authored).label("writer_is_user"),
-        _items.title.label("work_item_title"),
+        _items.title.label("work_item_title"), _items.line_key, _items.notes_page_id,
     ).select_from(page.outerjoin(FactoryWorkItemRow.__table__, _item_link(
         owner=owner, project=page.c.project_id, item_id=page.c.work_item_id,
     ))).where(
         page.c.owner_user_id == owner, listed(), page.c.kind.not_in(("note", "resume")),
         page_text_matches(session=session, q=q),
     ).order_by(page.c.updated_at.desc(), page.c.page_id).limit(_GROUP_LIMIT)
-    return [PageHit.model_validate(row) for row in session.execute(query).mappings()]
+    rows = session.execute(query).mappings().all()
+    contributors = latest_contributors(session=session, page_ids=[
+        row["id"] for row in rows if row["kind"] == "findings" and row["work_item_id"]
+        and row["id"] == findings_page_id(row["work_item_id"], line_key=row["line_key"], notes_page_id=row["notes_page_id"])
+    ])
+    hits = []
+    for row in rows:
+        hit = PageHit.model_validate(row)
+        if contributor := contributors.get(hit.id):
+            _, projection, _ = contributor
+            hit.writer, hit.writer_name = projection.get("flow_agent"), projection.get("name")
+        hits.append(hit)
+    return hits
 
 
 def _messages(*, session: Session, owner: str, needle: str) -> list[MessageHit]:

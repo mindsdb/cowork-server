@@ -1656,6 +1656,17 @@ class PageBlobRow(FactoryModel, table=True):
     body: bytes = Field(sa_type=sa.LargeBinary)
 
 
+class FactoryFindingsHandoff(FactoryModel, table=True):
+    """An accepted plan or hand-off already written to a findings document."""
+
+    __tablename__ = "factory_findings_handoffs"
+
+    page_id: str = Field(foreign_key="library_pages.page_id", ondelete="CASCADE", primary_key=True)
+    handoff_id: str = Field(primary_key=True)
+    #: For a signed plan, the version holding the exact block the sidecar inserted.
+    signed_plan_version: int | None = None
+
+
 class PageVersionRow(FactoryModel, table=True):
     __tablename__ = "page_versions"
     __table_args__ = (
@@ -2273,6 +2284,30 @@ class FactoryHookTimingRow(FactoryModel, table=True):
     #: the session's earlier hooks and the store's lock, and before any wait for
     #: a person. A Codex SessionStart's time also holds the build of its memory.
     handling_ms: float
+
+
+class FindingsSyncRow(FactoryModel, table=True):
+    """The person's consent and the last common version for this page and Linear issue.
+
+    Keep the reserved remote id when sync stops, so connecting the same issue again
+    can use its document, including after a create whose response never arrived.
+    """
+
+    __tablename__ = "factory_findings_sync"
+
+    page_id: str = Field(primary_key=True, foreign_key="library_pages.page_id", ondelete="CASCADE")
+    issue_id: str = Field(primary_key=True)
+    document_id: str
+    destination: dict = Field(sa_type=sa.JSON)
+    enabled: bool = False
+    common_version: int | None = None
+    remote_digest: str | None = None
+    last_synced_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    pending_version: int | None = None
+    conflict_base_version: int | None = None
+    conflict_version: int | None = None
+    document_url: str | None = None
+    last_error: str | None = None
 
 
 # Give each integer and string column SQLite's range on PostgreSQL. The rollup

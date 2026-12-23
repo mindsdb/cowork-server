@@ -144,10 +144,24 @@ def reached_harness(*, session: Session, launch: FactoryEventRow, projection: Se
         return True
     if launch.harness == "codex_tab" and SessionLaunchingData.model_validate(launch.data).telemetry == "user_exporter":
         return True
+    return _signaled(session=session, launch=launch)
+
+
+def _signaled(*, session: Session, launch: FactoryEventRow) -> bool:
+    """Whether a start or turn event, or any event a hook stored, came after ``launch``."""
     return session.exec(after_launch(launch=launch).where(or_(
         col(FactoryEventRow.kind).in_(("session.started", "conversation.started", "turn.started", "turn.ended")),
         FactoryEventRow.source == "hook",
     )).limit(1)).first() is not None
+
+
+def never_came_back(*, session: Session, launch: FactoryEventRow, exit_code: int | None) -> bool:
+    """Whether the process that ``launch`` opened to bring a Codex tab's agent back exited with an error before the
+    agent came back, as when Codex refuses the resume's arguments or no longer has the conversation. ``exit_code`` is
+    None for a process that never started. No start or turn event and no hook came after the launch, whatever the
+    tab's telemetry. The agent ran nothing, so its sign-off stays open and Resume tries again."""
+    return (launch.harness == "codex_tab" and launch.data.get("relaunch") in (*_BRINGS_BACK, "reopen")
+            and exit_code != 0 and not _signaled(session=session, launch=launch))
 
 
 #: The launch intents whose process gets the go's start line as its launch prompt: the go's own launch and Start again.

@@ -443,6 +443,7 @@ def _downgrade(*, db_uri, revision):
         engine.dispose()
 
 
+@pytest.mark.sqlite_only  # It runs the SQLite lineage.
 def test_removing_returned_tray_note_preserves_the_conversations_opening(page, factory_home, library_api):
     ready_writer(db_uri=factory_home.db_uri)
     note = add_note(client=library_api, page_id=page, note="Opening question")
@@ -491,6 +492,7 @@ def test_resolving_recalled_delivery_closes_it_to_subsequent_terminal_prompts(pa
     assert _list(client=library_api, page=page) == [closed]
 
 
+@pytest.mark.sqlite_only  # It runs the SQLite lineage.
 def test_removed_thread_reply_stays_out_of_notes_across_downgrade_and_upgrade(page, factory_home, library_api):
     ready_writer(db_uri=factory_home.db_uri, state="needs_you")
     ordinary = add_note(client=library_api, page_id=page, note="ordinary")

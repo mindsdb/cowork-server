@@ -110,6 +110,7 @@ from cowork.factory.events import (
 )
 from cowork.factory.mail import USER_RECIPIENT
 from cowork.factory.measurement_contracts import EventSource
+from cowork.factory.findings_document import shared_findings
 from cowork.factory.models import (
     FactoryEventRow,
     LibraryPageRow,
@@ -305,6 +306,16 @@ def _writer_sends(
         LibraryTraySendRow.session_id == session_id, LibraryTraySendRow.owner_user_id == user_id,
         LibraryTraySendRow.project_id == project_id, matching,
     ).order_by(col(LibraryTraySendRow.created_at), col(LibraryTraySendRow.send_id))).all()
+
+
+def notes_on_their_way(*, session: Session, owner: str, session_id: str) -> bool:
+    """Whether Library notes the user sent the writer will still start or join a turn of its own: a send in its queue,
+    on its way to it, or typed with no prompt that read it yet. A stalled send waits for the user's Retry
+    (``TRAY_RETRY_STATES``), and a ``proposed`` one for the go that reopens an ended writer."""
+    return session.exec(select(LibraryTraySendRow.send_id).where(
+        LibraryTraySendRow.session_id == session_id, LibraryTraySendRow.owner_user_id == owner,
+        col(LibraryTraySendRow.state).in_(("sending", "queued", *_TYPED_STATES)),
+    ).limit(1)).first() is not None
 
 
 def _recipient_sends(*, session: Session, event: FactoryEvent, states: Sequence[str]) -> Sequence[LibraryTraySendRow]:
@@ -1441,10 +1452,11 @@ def answer_sends_with_version(
     which is always one of the send's own page."""
     with _join(session=session, join="version"):
         sends = _page_sends(session=session, page=page, matching=LibraryTraySendRow.session_id == session_id)
+        shared = shared_findings(page, session=session)
         elsewhere = [
             send for send in _writer_read_sends(session=session, page=page, session_id=session_id)
             if f"library:{send.page_id}#{send.send_id}" in markdown
-        ] if page.kind == "findings" and page.writer_session_id == session_id else []
+        ] if page.kind == "findings" and (shared or page.writer_session_id == session_id) else []
         turns = _writer_turns(session=session, session_id=session_id) if sends or elsewhere else None
         for send in [*sends, *elsewhere]:
             assert send.reading_turn_index is not None

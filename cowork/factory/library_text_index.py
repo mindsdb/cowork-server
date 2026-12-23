@@ -40,11 +40,11 @@ from itertools import groupby
 from typing import TYPE_CHECKING, NamedTuple
 
 import sqlalchemy as sa
-from sqlalchemy import ColumnElement, and_, func, or_
+from sqlalchemy import ColumnElement, and_, or_
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, col, delete, select
 
-from cowork.factory.dialect import contains_text, is_postgresql_uri, on_postgresql
+from cowork.factory.dialect import contains_text, is_postgresql_uri, on_postgresql, utf8_text
 from cowork.factory.models import (
     LIBRARY_TEXT_INDEX_TABLE,
     LibraryPageRow,
@@ -210,13 +210,10 @@ def contains(*, session: Session, field: ColumnElement, needle: str) -> ColumnEl
 
 def _head_text_holds(*, session: Session, needles: Sequence[str]) -> ColumnElement[bool]:
     """Whether the ``library_pages`` row's head version holds each of ``needles``, folded the same way, anywhere
-    (``contains``); a page with no version holds nothing. SQLite reads the stored bytes as text by a cast.
-    PostgreSQL decodes them from UTF-8, since its cast of a ``bytea`` gives the bytes in hex."""
+    (``contains``); a page with no version holds nothing, and on PostgreSQL neither does a text with a NUL in it
+    (``dialect.utf8_text``)."""
     page = LibraryPageRow.__table__.c
-    if on_postgresql(session):
-        body = func.convert_from(PageBlobRow.body, sa.literal_column("'UTF8'"), type_=sa.String)
-    else:
-        body = sa.cast(PageBlobRow.body, sa.String)
+    body = utf8_text(session, col(PageBlobRow.body))
     return sa.exists().where(
         col(PageVersionRow.page_id) == page.page_id, col(PageVersionRow.version) == page.head_version,
         col(PageBlobRow.sha256) == col(PageVersionRow.sha256),
@@ -240,7 +237,7 @@ def page_text_matches(*, session: Session, q: str) -> ColumnElement[bool]:
     holds each of ``q``'s runs of token characters, the words the index would keep, folded (``folded_needle``),
     anywhere. It folds no diacritics and matches inside a word, as the index does not. A ``q`` with none
     matches as on SQLite. A page with no version matches by its title alone, since PostgreSQL keeps no words of a
-    file."""
+    file, and so does a page whose text holds a NUL."""
     page = LibraryPageRow.__table__.c
     needle = folded_needle(session=session, text=q.strip())
     has_token = any(_is_token_character(character) for character in _query_text(q=q))

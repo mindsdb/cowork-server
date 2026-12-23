@@ -7,7 +7,7 @@ from collections import defaultdict
 from contextlib import closing
 from itertools import batched
 
-from sqlalchemy import func, or_
+from sqlalchemy import or_
 from sqlmodel import col, select
 
 from cowork.coding.integrations import DeveloperIntegrationService

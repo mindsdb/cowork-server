@@ -3,9 +3,10 @@ name: Service Tests
 # The tests that need a real Redis or PostgreSQL: two replicas reading one
 # Redis, the Redis clients through a failover, and the migration and
 # launch-lock contracts on PostgreSQL, which is what every hosted environment
-# runs. A second job runs a selection of the Factory's tests on PostgreSQL. The unit job has neither, so these skip there; here they run, and a
-# missing service fails the job instead of skipping (COWORK_REQUIRE_SERVICES,
-# tests/integration/prereq.py).
+# runs. The factory-postgres shards run a selection of the Factory's tests on
+# PostgreSQL. The unit job has neither service, so these skip there; here they
+# run, and a missing service fails the job instead of skipping
+# (COWORK_REQUIRE_SERVICES, tests/integration/prereq.py).
 #
 # The failover tests (tests/integration/test_redis_failover.py) change the
 # job's Redis while they run: REPLICAOF makes it a read-only replica, and they
@@ -101,15 +102,21 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  factory-postgres:
+  factory-postgres-shards:
     # The Factory's tests that tests/factory/postgres_selection.txt names, on
     # PostgreSQL, as org mode keeps the Factory's records: each test's database
     # is a copy of one cowork.db.hosted_migrate built (FACTORY.md, "The
     # Factory's records on PostgreSQL"). The desktop's SQLite store keeps the
     # whole Factory suite in the unit job.
+    # One job ran out of 45 minutes on the whole selection, so three share it
+    # (scripts/factory_postgres_shard.py).
+    name: factory-postgres-${{ matrix.number }}
+    strategy:
+      fail-fast: false
+      matrix:
+        number: [1, 2, 3]
     runs-on: ubuntu-latest
-    # Its 120 files took 34 minutes on 4 workers in CI.
-    timeout-minutes: 45
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:16.13-alpine@sha256:4e6e670bb069649261c9c18031f0aded7bb249a5b6664ddec29c013a89310d50
@@ -146,11 +153,24 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked --group dev
 
-      - name: Run the Factory's tests on PostgreSQL
+      # Each test makes a database and drops it, and nothing outlives the job.
+      - name: Turn off disk syncs on the throwaway server
         run: >-
-          make test/factory-postgres MAKEOVERRIDES=
+          psql "$COWORK_TEST_POSTGRES_URI" -v ON_ERROR_STOP=1
+          -c "ALTER SYSTEM SET fsync = off" -c "ALTER SYSTEM SET full_page_writes = off"
+          -c "SELECT pg_reload_conf()"
+
+      - name: Run the Factory's tests on PostgreSQL
+        env:
+          SHARD_NUMBER: ${{ matrix.number }}
+          SHARDS: ${{ strategy.job-total }}
+        # Each on one line: make runs a line break in PYTEST as a second command.
+        run: >-
+          files="$(uv run --locked python -m scripts.factory_postgres_shard
+          --number "$SHARD_NUMBER" --shards "$SHARDS")" &&
+          make test/factory-postgres MAKEOVERRIDES= FACTORY_POSTGRES_FILES="$files"
           PYTEST="uv run --locked python -m pytest -p scripts.pytest_inventory
-          --test-cohort=factory-postgres --test-inventory='$TEST_REPORT_DIR/inventory.json'
+          --test-cohort=factory-postgres-$SHARD_NUMBER --test-inventory='$TEST_REPORT_DIR/inventory.json'
           --junitxml='$TEST_REPORT_DIR/junit.xml'"
 
       - name: Check and summarize test evidence
@@ -163,9 +183,22 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: test-inventory-factory-postgres-${{ github.run_id }}-${{ github.run_attempt }}
+          name: test-inventory-factory-postgres-${{ matrix.number }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ env.TEST_REPORT_DIR }}/inventory.json
             ${{ env.TEST_REPORT_DIR }}/junit.xml
           if-no-files-found: error
           retention-days: 14
+
+  factory-postgres:
+    # The shards' one result, by the name a label run looks for
+    # (--pr-fresh-group in dev-build-deploy.yml).
+    needs: factory-postgres-shards
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every shard
+        env:
+          SHARDS_RESULT: ${{ needs.factory-postgres-shards.result }}
+        run: test "$SHARDS_RESULT" = success

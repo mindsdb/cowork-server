@@ -43,8 +43,8 @@ from cowork.coding.redaction import (
 from cowork.factory.contract import SESSION_EVENT_KINDS
 from cowork.factory.environment import factory_desktop_owner
 from cowork.factory.events import (
-    ENVELOPE_FIELDS, FactoryEvent, MailSent, Stopped, ToolUsed, TurnEnded, TurnStarted, UsageRequest,
-    WorkItemChanged, WorkItemCreated,
+    ENVELOPE_FIELDS, NOT_BACK_REASON, PROCESS_EXIT_REASON, FactoryEvent, MailSent, Stopped, ToolUsed, TurnEnded,
+    TurnStarted, UsageRequest, WorkItemChanged, WorkItemCreated,
 )
 from cowork.factory.inbox_new import mark_new
 from cowork.factory.input_contracts import MAX_INPUT_SPANS
@@ -360,7 +360,7 @@ def _stored_duplicate(*, session: Session, event: FactoryEvent) -> FactoryEventR
             FactoryEventRow.project_id == event.project_id, FactoryEventRow.source == "launcher",
             col(FactoryEventRow.kind).in_(("session.ended", "session.launching")),
         ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
-        if last is not None and last.kind == "session.ended" and last.data.get("reason") == "process_exit":
+        if last is not None and last.kind == "session.ended" and last.data.get("reason") in {PROCESS_EXIT_REASON, NOT_BACK_REASON}:
             return last
     if event.source_event_id is None or event.session_id is None:
         return None

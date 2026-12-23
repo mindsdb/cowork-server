@@ -205,6 +205,11 @@ def writer_lock(*, db_uri: str) -> Iterator[None]:
         yield
 
 
+def publish_library_page_after_commit(*, session: Session, page_id: str) -> None:
+    """A composite Factory write changed this page. Publish its current head once the writer commits."""
+    session.info.setdefault("library_pages_to_publish", set()).add(page_id)
+
+
 @contextmanager
 def write_transaction(*, db_uri: str) -> Iterator[Session]:
     """A session for one write transaction on ``db_uri``.
@@ -224,6 +229,12 @@ def write_transaction(*, db_uri: str) -> Iterator[Session]:
         with Session(engines.writer, expire_on_commit=False) as session:
             with session.begin():
                 yield session
+            pages = session.info.pop("library_pages_to_publish", ())
+    if pages:
+        from cowork.factory.library import publish_pending_page
+
+        for page_id in pages:
+            publish_pending_page(db_uri=db_uri, page_id=page_id)
 
 
 class ScrubFailed(Exception):

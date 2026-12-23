@@ -13,7 +13,8 @@ model its Build or Debug agent launched on (the person's pick), ``harness
 default``, or the served model with the most spend or tokens, and its served
 and other models are the names the harness or the proxy reported.
 
-A day is the sidecar's local calendar day, and on PostgreSQL the UTC day. Each read is set-based, never one
+A day is the server's local calendar day on both databases: ``read_usage_summary``
+sets PostgreSQL's ``TimeZone`` to it. Each read is set-based, never one
 per session or per day: SQL groups the records by session and local day, and
 one read of the telemetry states takes every day's agents at once, so a day's
 count of agents with telemetry off reads the same states Factory health shows.
@@ -472,11 +473,10 @@ def _rule_cards(*, session: Session, user_id: str) -> dict[date, RuleCardDay]:
         day = day if isinstance(day, date) else date.fromisoformat(day)
         return anton[day] if learned_by_anton else cards[day]
 
+    item = json_array_elements(session, col(ask.rules))
     if on_postgresql(session):
-        item = json_array_elements(session, col(ask.rules))
         learned = sa.func.coalesce(item.c.value["learned_by_anton"].as_boolean(), sa.false())
     else:
-        item = json_array_elements(session, col(ask.rules))
         learned = sa.func.coalesce(sa.func.json_extract(item.c.value, "$.learned_by_anton"), 0) == 1
     opened = _local_date(col(ask.opened_at))
     for day, harness, is_anton, items in session.execute(

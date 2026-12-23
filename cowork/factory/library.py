@@ -44,7 +44,6 @@ from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import Harness, ReportWritten, ReportWrittenData, ResumeCardWritten, ResumeCardWrittenData
 from cowork.factory.library_contracts import (
     ANALYSIS_KINDS,
-    AUTO_LOG_INTRO,
     AUTO_LOG_VALUE_MAX_CHARS,
     DELETABLE_KINDS,
     LOG_ENTRY_MAX_CHARS,
@@ -68,6 +67,7 @@ from cowork.factory.library_contracts import (
     summary_line,
 )
 from cowork.factory.findings_asks import sync_page_asks_in_transaction, withdraw_page_asks_in_transaction
+from cowork.factory.findings_document import contributed_lines, findings_page_id, item_findings_id, latest_contributors, shared_findings
 from cowork.factory.findings_section import read_needs_your_word, unclosed_block_end, with_answer
 from cowork.factory.library_listing import folder_tree_page, listed
 from cowork.factory.library_text_index import drop_page_text, kick_text_index, page_text_matches, replace_page_text
@@ -77,6 +77,7 @@ from cowork.factory.measurement_contracts import EventSource
 from cowork.factory.models import (
     AskRow,
     FactoryEventRow,
+    FactoryFindingsHandoff,
     FactoryProjectLibraryFolder,
     FactorySessionRecordRow,
     FactorySessionRow,
@@ -110,8 +111,8 @@ from cowork.factory.watched_files import (
     read_named_file,
     read_named_file_snapshot,
 )
-from cowork.factory.work_item_contracts import FlowAgent
-from cowork.factory.write_path import read_transaction, startup_sessions, write_transaction
+from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, WorkItem
+from cowork.factory.write_path import publish_library_page_after_commit, read_transaction, startup_sessions, write_transaction
 from cowork.models.project import Project
 from cowork.services.artifact_files import MAX_PATH_PARTS
 from cowork.services.comment_images import IMAGE_ID
@@ -172,7 +173,7 @@ def _original_request(*, asked: str | None) -> str | None:
 def _new_page(
     *, owner_user_id: str, project_id: str, work_item_id: str | None, title: str, kind: str, at: datetime,
     writer_session_id: str | None = None, writer_flow_agent: FlowAgent | None = None, path: str | None = None,
-    file_origin: PageFileOrigin = "cowork", names: NameFolding = NameFolding(),
+    file_origin: PageFileOrigin = "cowork", names: NameFolding = NameFolding(), page_id: str | None = None,
 ) -> LibraryPageRow:
     """A new page row, not yet added. Its path is ``path``, else the one
     ``initial_path`` makes from the title, the day and the new page id, and
@@ -181,7 +182,7 @@ def _new_page(
     itself, so a page Cowork names needs no folder's rule."""
     if not is_child_name(project_id):
         raise LibraryError("invalid_argument")
-    page_id = f"pg_{uuid4().hex}"
+    page_id = page_id or f"pg_{uuid4().hex}"
     if path is None:
         path = initial_path(title=title, kind=kind, day=at.date(), page_id=page_id)
     return LibraryPageRow(
@@ -246,6 +247,22 @@ def stored_file_stamp(*, page: LibraryPageRow) -> FileStamp | None:
     )
 
 
+def _append_version_to_history(
+    *, session: Session, page: LibraryPageRow, body: bytes, actor: PageActor, base_version: int | None,
+    at: datetime, restored_from: int | None = None, summary: str | None = None, save_id: str | None = None,
+) -> int:
+    """Allocate the next immutable version. The caller installs the visible head in the same transaction."""
+    digest = save_body_blob(session=session, body=body)
+    page.head_version += 1
+    # Make the parent keys visible before inserting the version's two foreign keys.
+    session.flush()
+    session.add(PageVersionRow(
+        page_id=page.page_id, version=page.head_version, sha256=digest, actor=actor.model_dump(),
+        base_version=base_version, created_at=at, restored_from=restored_from, summary=summary, save_id=save_id,
+    ))
+    return page.head_version
+
+
 def _save_version(
     *, session: Session, page: LibraryPageRow, body: bytes, actor: PageActor,
     base_version: int | None, at: datetime, restored_from: int | None = None, summary: str | None = None,
@@ -269,24 +286,19 @@ def _save_version(
     The new head's text replaces the page's words in the word index
     (``replace_page_text``).
     """
-    digest = save_body_blob(session=session, body=body)
-    page.head_version += 1
     page.updated_at = at
-    page.pending_version = page.head_version
     if actor.kind == "session" and restored_from is None and not keep_read:
         page.read_at = None
     store_file_stamp(session=session, page=page, stamp=None)
-    # Make the parent keys visible before inserting the version's two foreign keys.
-    session.flush()
-    session.add(PageVersionRow(
-        page_id=page.page_id, version=page.head_version, sha256=digest, actor=actor.model_dump(),
-        base_version=base_version, created_at=at, restored_from=restored_from, summary=summary, save_id=save_id,
-    ))
-    version = page.head_version
+    version = _append_version_to_history(session=session, page=page, body=body, actor=actor,
+                                         base_version=base_version, at=at, restored_from=restored_from,
+                                         summary=summary, save_id=save_id)
+    page.pending_version = version
     markdown = _markdown(body=body)
     replace_page_text(session=session, page_id=page.page_id, text=markdown)
     synced = sync_page_asks_in_transaction(
         session=session, page=page, markdown=markdown, crossing_base=base_version if writer_save else None,
+        contributor=actor.id if actor.kind == "session" else None,
     )
     if not synced.crossed:
         return SavedVersion(version=version, moved=synced.moved)
@@ -2088,15 +2100,170 @@ def append_to_work_item_note(
     return NoteAppended(page_id=page.page_id, version=saved.version)
 
 
-def _auto_log_page(*, session: Session, owner_user_id: str, work_item_id: str) -> LibraryPageRow | None:
-    """The work item's Auto decision log: its one Findings page whose first version Auto wrote."""
-    return session.exec(select(LibraryPageRow).join(PageVersionRow, and_(
-        col(PageVersionRow.page_id) == LibraryPageRow.page_id, col(PageVersionRow.version) == 1,
-        col(PageVersionRow.actor)["kind"].as_string() == "auto",
-    )).where(
-        LibraryPageRow.owner_user_id == owner_user_id, LibraryPageRow.work_item_id == work_item_id,
-        LibraryPageRow.kind == "findings",
-    ).order_by(col(LibraryPageRow.created_at), LibraryPageRow.page_id)).first()
+def _findings_heading(title: str) -> str:
+    return f"# {inline_text(one_line_summary(text=title) or 'Findings')}"
+
+
+def ensure_findings_page(
+    *, session: Session, item: WorkItem | FactoryWorkItemRow, at: datetime,
+) -> LibraryPageRow:
+    """Create the work item's stable Library copy inside the caller's write.
+
+    Older reports stay at their original paths and page IDs with their versions,
+    questions and threads. The shared document links to each listed earlier report.
+    """
+    if isinstance(item, FactoryWorkItemRow):
+        page_id = findings_page_id(item.id, line_key=item.line_key, notes_page_id=item.notes_page_id)
+    else:
+        page_id = item_findings_id(session=session, work_item_id=item.id)
+    page = session.get(LibraryPageRow, page_id)
+    if page is not None:
+        if (page.owner_user_id, page.project_id, page.work_item_id, page.kind) != (
+            item.owner_user_id, item.project_id, item.id, "findings",
+        ):
+            raise LibraryError("not_your_page")
+        return page
+    title = f"Findings · {item.title}"
+    page = _new_page(
+        owner_user_id=item.owner_user_id, project_id=item.project_id, work_item_id=item.id,
+        page_id=page_id, title=title, kind="findings", at=at,
+        path=initial_path(title=title, kind="findings", day=item.created_at.date(), page_id=page_id),
+    )
+    markdown = f"{_findings_heading(title)}\n\n## Signed plan\n\n## Decisions\n\n## Findings\n\n## Change log\n"
+    earlier = session.exec(select(LibraryPageRow).where(
+        LibraryPageRow.owner_user_id == item.owner_user_id, LibraryPageRow.project_id == item.project_id,
+        LibraryPageRow.work_item_id == item.id, col(LibraryPageRow.kind).in_(("findings", "security", "architecture")),
+        listed(),
+    ).order_by(LibraryPageRow.created_at, LibraryPageRow.page_id)).all()
+    if earlier:
+        markdown += "\n## Earlier findings\n\n" + "".join(
+            f"- [{inline_text(one_line_summary(text=old.title) or 'Findings')}](library:{old.page_id})\n"
+            for old in earlier
+        )
+    _save_version(
+        session=session, page=page, body=_body_bytes(markdown=markdown),
+        actor=PageActor(kind="user", id=item.owner_user_id), base_version=None, at=at,
+        summary="Created the work item's findings document",
+    )
+    return page
+
+
+def _with_findings_section(*, body: str, heading: str) -> str:
+    """Supply a section removed in an edit, without interpreting a fenced example as that section."""
+    from cowork.factory.library_folder import heading_line
+
+    if heading_line(lines=body.splitlines(), heading=heading) is not None:
+        return body
+    end = unclosed_block_end(body)
+    if end is not None:
+        body += "\n" + end
+    return body + _line_ends_before_an_append(head=body) + heading + "\n"
+
+
+def _insert_findings_text(*, body: str, heading: str, text: str) -> str:
+    """Insert an entry under its heading, keeping the rest of the page byte for byte."""
+    from cowork.factory.library_folder import heading_line
+
+    body = _with_findings_section(body=body, heading=heading)
+    lines = body.splitlines(keepends=True)
+    anchor = heading_line(lines=[line.rstrip("\r\n") for line in lines], heading=heading)
+    assert anchor is not None
+    newline = "\r\n" if "\r\n" in body else "\n"
+    lines[anchor] = lines[anchor].rstrip("\r\n") + newline * 2 + text + newline * 2
+    return "".join(lines)
+
+
+def _signed_block(body: str) -> tuple[int, int] | None:
+    """The opening blockquote under Signed plan, with the surrounding text left untouched."""
+    from cowork.factory.library_folder import heading_line
+
+    lines = body.splitlines(keepends=True)
+    heading = heading_line(lines=[line.rstrip("\r\n") for line in lines], heading="## Signed plan")
+    if heading is None:
+        return None
+    start = heading + 1
+    while start < len(lines) and not lines[start].strip():
+        start += 1
+    end = start
+    while end < len(lines) and lines[end].startswith("> "):
+        end += 1
+    if end == start:
+        return None
+    offset = sum(map(len, lines[:start]))
+    return offset, offset + len("".join(lines[start:end]).rstrip("\r\n"))
+
+
+def _with_signed_plan(*, session: Session, page: LibraryPageRow, body: str, quoted: str) -> str:
+    """Replace our previous signed block only if the person left its text intact."""
+    current = _signed_block(body)
+    prior = session.exec(select(FactoryFindingsHandoff.signed_plan_version).where(
+        FactoryFindingsHandoff.page_id == page.page_id,
+        col(FactoryFindingsHandoff.signed_plan_version).is_not(None),
+    ).order_by(col(FactoryFindingsHandoff.signed_plan_version).desc()).limit(1)).first()
+    if current is not None and prior is not None:
+        previous = _version_body(session=session, page_id=page.page_id, version=prior)
+        earlier = _markdown(body=previous) if previous is not None else ""
+        original = _signed_block(earlier)
+        start, end = current
+        if original and body[start:end].splitlines() == earlier[original[0]:original[1]].splitlines():
+            return body[:start] + quoted + body[end:]
+        quoted += "\n\n**Earlier plan notes**"
+    return _insert_findings_text(body=body, heading="## Signed plan", text=quoted)
+
+
+def _findings_receipt(*, session: Session, page: LibraryPageRow, key: str) -> bool:
+    return session.get(FactoryFindingsHandoff, (page.page_id, key)) is not None
+
+
+def save_findings_plan(
+    *, session: Session, item: WorkItem | FactoryWorkItemRow, signed_plan: str, session_id: str,
+    at: datetime, sign_off_id: str,
+) -> str:
+    """Store the accepted text on sign-off, even if no successor or Linear ticket exists yet."""
+    page = ensure_findings_page(session=session, item=item, at=at)
+    if _findings_receipt(session=session, page=page, key=sign_off_id):
+        return page.page_id
+    _keep_outside_edit_before_save(session=session, page=page, at=at)
+    body = _markdown(body=_head_body(session=session, page=page))
+    # Quote the complete signed text. Its headings and checklists stay inside the ticket draft.
+    quoted = "\n".join("> " + line for line in signed_plan.splitlines())
+    body = _with_signed_plan(session=session, page=page, body=body, quoted=quoted)
+    saved = _save_version(
+        session=session, page=page, body=_body_bytes(markdown=body),
+        actor=PageActor(kind="session", id=session_id), base_version=page.head_version,
+        at=at, summary="Plan signed off",
+    )
+    session.add(FactoryFindingsHandoff(page_id=page.page_id, handoff_id=sign_off_id, signed_plan_version=saved.version))
+    publish_library_page_after_commit(session=session, page_id=page.page_id)
+    return page.page_id
+
+
+def append_findings_handoff(
+    *, session: Session, item: WorkItem | FactoryWorkItemRow, stage: FlowAgent, handoff_id: str,
+    summary: str, signed_plan: str | None, session_id: str, at: datetime,
+) -> str:
+    """Save the accepted hand-off once, even after edits or a retry following a restart."""
+    page = ensure_findings_page(session=session, item=item, at=at)
+    if _findings_receipt(session=session, page=page, key=handoff_id):
+        return page.page_id
+    if signed_plan:
+        save_findings_plan(session=session, item=item, signed_plan=signed_plan, session_id=session_id,
+                           at=at, sign_off_id=f"plan:{handoff_id}")
+    _keep_outside_edit_before_save(session=session, page=page, at=at)
+    body = _markdown(body=_head_body(session=session, page=page))
+    label = FLOW_AGENT_LABELS[stage]
+    entry = f"{label}: {summary_line(markdown=summary, title='Hand-off completed')}"
+    body = _with_log_entry(
+        body=_with_findings_section(body=body, heading="## Change log"), entry=inline_text(entry),
+        stamp=at.astimezone().strftime("%Y-%m-%d %H:%M"), under="## Change log",
+    )
+    _save_version(
+        session=session, page=page, body=_body_bytes(markdown=body), actor=PageActor(kind="session", id=session_id),
+        base_version=page.head_version, at=at, summary=f"{label} hand-off",
+    )
+    session.add(FactoryFindingsHandoff(page_id=page.page_id, handoff_id=handoff_id))
+    publish_library_page_after_commit(session=session, page_id=page.page_id)
+    return page.page_id
 
 
 def _code_span(*, value: str) -> str:
@@ -2123,58 +2290,36 @@ def auto_log_value(*, text: str, markdown: bool) -> str:
     return _code_span(value=value) if markdown else value
 
 
-def _auto_log_heading(*, title: str) -> str:
-    """The first line of an Auto decision log named ``title``: the title as one line of text."""
-    return f"# {inline_text(one_line_summary(text=title) or '')}"
-
-
 def append_auto_decision(
-    *, session: Session, owner_user_id: str, project_id: str, work_item_id: str, title: str, line: str, summary: str,
-    at: datetime,
+    *, session: Session, item: WorkItem, line: str, summary: str, at: datetime,
 ) -> str:
-    """Add one dated line to the work item's Auto decision log, newest first, in the caller's write, and answer
-    the page's id. The first decision makes the page: a Findings page with no writer, named ``title``, which
-    never holds a "Needs your word" section. A later line under another ``title``, after the work item was
-    renamed, renames the page, and its heading too while the heading is the one the log wrote. Each line is one
-    version by Auto, whose summary is ``summary``, the line as text, stamped with ``at`` in the local time the
-    project's Log dates its entries in. The page waits behind its pending marker until the caller publishes it
-    once the write commits (``publish_pending_page``).
-
-    ``line`` is Markdown: the caller passes each thing an agent or the user wrote through ``auto_log_value``.
-    The line and the title each go onto the page as one line, and the entries go under ``AUTO_LOG_INTRO``, a
-    line only this function writes (``_with_log_entry``). So no text in a line or in the title can start a
-    section of the page or move where the next entry goes.
-
-    A log in the Trash stays the work item's log and takes the line, so taking it out shows every decision."""
-    page = _auto_log_page(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id)
-    if page is None:
-        page = _new_page(owner_user_id=owner_user_id, project_id=project_id, work_item_id=work_item_id,
-                         title=title, kind="findings", at=at)
-        base, head = None, f"{_auto_log_heading(title=title)}\n\n{AUTO_LOG_INTRO}\n"
-    else:
-        _keep_outside_edit_before_save(session=session, page=page, at=at)
-        base, head = page.head_version, _markdown(body=_head_body(session=session, page=page))
-        if page.title != title:
-            # The work item was renamed since the log's last line. A heading someone edited stays as they wrote it.
-            heading, newline, rest = head.partition("\n")
-            if heading == _auto_log_heading(title=page.title):
-                head = _auto_log_heading(title=title) + newline + rest
-            page.title = title
+    """Add Auto's dated decision under Decisions in the same document as the stages."""
+    page = ensure_findings_page(session=session, item=item, at=at)
+    _keep_outside_edit_before_save(session=session, page=page, at=at)
+    body = _markdown(body=_head_body(session=session, page=page))
+    current_title = f"Findings · {item.title}"
+    if page.title != current_title:
+        first, newline, rest = body.partition("\n")
+        if first.rstrip("\r") == _findings_heading(page.title):
+            body = _findings_heading(current_title) + ("\r" if first.endswith("\r") else "") + newline + rest
+        page.title = current_title
     markdown = _with_log_entry(
-        body=head, entry=" ".join(line.split()), stamp=at.astimezone().strftime("%Y-%m-%d %H:%M"), under=AUTO_LOG_INTRO,
+        body=_with_findings_section(body=body, heading="## Decisions"), entry=" ".join(line.split()),
+        stamp=at.astimezone().strftime("%Y-%m-%d %H:%M"), under="## Decisions",
     )
     _save_version(session=session, page=page, body=_body_bytes(markdown=markdown), actor=PageActor(kind="auto", id=None),
-                  base_version=base, at=at, summary=" ".join(summary.split()))
+                  base_version=page.head_version, at=at, summary=" ".join(summary.split()))
     return page.page_id
 
 
 def publish_auto_log(*, db_uri: str, owner_user_id: str, work_item_id: str) -> None:
-    """Publish the work item's Auto decision log, once the write that added its newest line has committed."""
+    """Publish the shared document after Auto's transaction commits."""
     with read_transaction(db_uri=db_uri) as session:
-        page = _auto_log_page(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id)
-        page_id = page.page_id if page is not None and page.pending_version is not None else None
-    if page_id is not None:
-        publish_pending_page(db_uri=db_uri, page_id=page_id)
+        page = session.get(LibraryPageRow, item_findings_id(session=session, work_item_id=work_item_id))
+        if page is None or page.owner_user_id != owner_user_id or page.pending_version is None:
+            return
+        page_id = page.page_id
+    publish_pending_page(db_uri=db_uri, page_id=page_id)
 
 
 def answer_page_question_in_transaction(*, session: Session, ask: AskRow, settle: Callable[[], None]) -> None:
@@ -2210,10 +2355,10 @@ def answer_page_question_in_transaction(*, session: Session, ask: AskRow, settle
         summary=f"Answer to {ask.item_key}",
     ).version
     session.add(ask)
-    if page.writer_session_id is not None:
+    if ask.session_id is not None:
         # Cowork's own words, filled only with Cowork's own fields: the page ID and the item's key.
         write_notice_in_transaction(
-            session=session, user_id=page.owner_user_id, project_id=page.project_id, to_session=page.writer_session_id,
+            session=session, user_id=page.owner_user_id, project_id=page.project_id, to_session=ask.session_id,
             subject=f"The user answered {ask.item_key} on your page {page.page_id}",
             body=(f"The user answered {ask.item_key} in the Needs your word section of your Library page "
                   f"[{page.page_id}](library:{page.page_id}). Read the page with library_read to see the answer "
@@ -2389,6 +2534,37 @@ def _write_project_page(
     return result
 
 
+def _has_contributed(*, session: Session, page: LibraryPageRow, session_id: str) -> bool:
+    """Only a stage's own library_write counts here. A sidecar-recorded sign-off is not its first report."""
+    return session.exec(select(FactoryEventRow.seq).where(
+        FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "report.written",
+        FactoryEventRow.user_id == page.owner_user_id, FactoryEventRow.project_id == page.project_id,
+        col(FactoryEventRow.data)["page_id"].as_string() == page.page_id,
+    ).limit(1)).first() is not None
+
+
+def _member_findings(
+    *, session: Session, owner: str, project: str, work_item_id: str | None, session_id: str,
+    kind: str, page_id: str | None, at: datetime,
+) -> LibraryPageRow | None:
+    """A member's work-item report always resolves to the same page, regardless of its proposed title."""
+    if work_item_id is None or kind != "findings":
+        return None
+    item = session.get(FactoryWorkItemRow, work_item_id)
+    if item is None or page_id not in (None, findings_page_id(
+        item.id, line_key=item.line_key, notes_page_id=item.notes_page_id,
+    )):
+        return None
+    if (item.owner_user_id, item.project_id) != (owner, project) or session.exec(select(FactoryWorkItemMember.id).where(
+        FactoryWorkItemMember.work_item_id == work_item_id, FactoryWorkItemMember.session_id == session_id,
+    )).first() is None:
+        raise LibraryError("not_your_page")
+    page = ensure_findings_page(session=session, item=item, at=at)
+    if page.trashed_at is not None:
+        raise LibraryError("not_found")
+    return page
+
+
 def write_page(
     *, db_uri: str, owner_user_id: str, project_id: str, session_id: str, flow_agent: FlowAgent, harness: Harness,
     work_item_id: str | None, kind: str, title: str, markdown: str, page_id: str | None = None,
@@ -2421,12 +2597,17 @@ def write_page(
         raise LibraryError("not_your_page")
     body = _body_bytes(markdown=markdown)
     with write_transaction(db_uri=db_uri) as session:
+        at = datetime.now(UTC)
+        shared = _member_findings(session=session, owner=owner_user_id, project=project_id, work_item_id=work_item_id,
+                                  session_id=session_id, kind=kind, page_id=page_id, at=at)
         own_pages = select(LibraryPageRow).where(
             LibraryPageRow.owner_user_id == owner_user_id, LibraryPageRow.project_id == project_id,
             LibraryPageRow.writer_session_id == session_id,
         )
         query = own_pages.where(listed())
-        if page_id is None:
+        if shared is not None:
+            page = shared
+        elif page_id is None:
             # While the user keeps the agent's page archived, a write by
             # title starts a new page. A Restore can then list two pages with
             # one title, and the newer one takes the write.
@@ -2447,7 +2628,6 @@ def write_page(
                 # attempt on another writer's page.
                 raise LibraryError("not_found")
             asked = None
-        at = datetime.now(UTC)
         concurrent_with = None
         concurrent_actor = None
         if page is None:
@@ -2467,14 +2647,32 @@ def write_page(
         else:
             if page.kind in (*PROJECT_NOTE_KINDS, "resume"):
                 raise LibraryError("not_your_page")
+            _keep_outside_edit_before_save(session=session, page=page, at=at)
+            if (shared is not None and base_version is None and page_id is None
+                    and not _has_contributed(session=session, page=shared, session_id=session_id)):
+                # A legacy writer's first report contains only its own contribution.
+                # Append it without replacing the template or links from adoption.
+                head = _markdown(body=_head_body(session=session, page=page))
+                contribution = _appended_text(markdown=markdown)
+                markdown = _insert_findings_text(
+                    body=head, heading="## Findings", text=f"### {FLOW_AGENT_LABELS[flow_agent]}\n\n{contribution}",
+                )
+                body = _body_bytes(markdown=markdown)
+                base_version = page.head_version
             if base_version is None:
                 raise LibraryError("base_version_required", head_version=page.head_version, page_id=page.page_id)
             if not 1 <= base_version <= page.head_version:
                 raise LibraryError("invalid_argument")
-            _keep_outside_edit_before_save(session=session, page=page, at=at)
             if base_version < page.head_version:
+                if shared is not None or shared_findings(page, session=session):
+                    raise LibraryError("base_version_stale", head_version=page.head_version, page_id=page.page_id)
                 concurrent_with = page.head_version
                 concurrent_actor = _head_actor(session=session, page=page).kind
+        contribution_summary = None
+        if shared is not None:
+            contribution_summary = summary_line(
+                markdown=contributed_lines(previous=_head_body(session=session, page=shared), body=body), title=title,
+            )
         if asked is not None:
             page.asked = asked
         saved = _save_version(
@@ -2487,7 +2685,7 @@ def write_page(
         # own work item in the Inbox, where the work happens, not the page's.
         actor_name = None
         report_work_item_id = page.work_item_id
-        if updater:
+        if updater or shared is not None:
             actor_name = session.exec(_launch_name(
                 user_id=owner_user_id, project_id=project_id, session_id=session_id, before=at,
             )).first()
@@ -2496,7 +2694,7 @@ def write_page(
             user_id=owner_user_id, project_id=project_id, session_id=session_id, harness=harness,
             work_item_id=report_work_item_id, source="mcp", data=ReportWrittenData(
                 page_id=page.page_id, report_kind=page.kind, version=version, concurrent_with=concurrent_with,
-                concurrent_actor=concurrent_actor, actor_name=actor_name,
+                concurrent_actor=concurrent_actor, actor_name=actor_name, contribution_summary=contribution_summary,
             ),
         ))
         answer_sends_with_version(
@@ -2618,10 +2816,15 @@ def _list_items(
     projects = project_labels(session=session, project_ids={page.project_id for page in pages})
     item_ids = {page.work_item_id for page in pages if page.work_item_id is not None}
     items = {}
+    canonical_ids = set()
     if item_ids:
-        query = select(FactoryWorkItemRow.id, FactoryWorkItemRow.title, FactoryWorkItemRow.project_id)
+        query = select(FactoryWorkItemRow.id, FactoryWorkItemRow.title, FactoryWorkItemRow.project_id,
+                       FactoryWorkItemRow.line_key, FactoryWorkItemRow.notes_page_id)
         work_items = session.exec(query.where(FactoryWorkItemRow.owner_user_id == owner_user_id, col(FactoryWorkItemRow.id).in_(item_ids)))
-        items = {(project_id, work_item_id): title for work_item_id, title, project_id in work_items}
+        for work_item_id, title, project_id, line_key, note_id in work_items:
+            items[project_id, work_item_id] = title
+            canonical_ids.add(findings_page_id(work_item_id, line_key=line_key, notes_page_id=note_id))
+    contributors = latest_contributors(session=session, page_ids=[p.page_id for p in pages if p.page_id in canonical_ids])
     results = []
     for page, writer_name, answered_at in rows:
         title = items.get((page.project_id, page.work_item_id))
@@ -2629,6 +2832,10 @@ def _list_items(
         if include_note_body and page.kind == "note":
             extra["body_markdown"] = _markdown(body=_head_body(session=session, page=page))
         summary = LibraryPage.model_validate(page)
+        if contributor := contributors.get(page.page_id):
+            summary.writer_session_id, projection, answered_at = contributor
+            summary.writer_flow_agent = projection.get("flow_agent")
+            writer_name = projection.get("name")
         summary.asked = _original_request(asked=summary.asked)
         results.append(PageListItem(
             **summary.model_dump(), work_item_title=title,
@@ -2716,7 +2923,18 @@ def list_pages(
         if not include_reminded:
             query = query.where(or_(col(LibraryPageRow.remind_later).is_(None), col(LibraryPageRow.trashed_at).is_not(None)))
         if writer_session_id is not None:
-            query = query.where(LibraryPageRow.writer_session_id == writer_session_id)
+            wrote = LibraryPageRow.writer_session_id == writer_session_id
+            member_item = session.exec(select(FactoryWorkItemMember.work_item_id).where(
+                FactoryWorkItemMember.session_id == writer_session_id,
+            )).first()
+            if member_item is not None:
+                version = select(PageVersionRow.version).where(
+                    PageVersionRow.page_id == LibraryPageRow.page_id,
+                    col(PageVersionRow.actor)["kind"].as_string() == "session",
+                    col(PageVersionRow.actor)["id"].as_string() == writer_session_id,
+                ).exists()
+                wrote = or_(wrote, and_(LibraryPageRow.page_id == item_findings_id(session=session, work_item_id=member_item), version))
+            query = query.where(wrote)
         if work_item_id is None:
             query = query.where(LibraryPageRow.kind != "note")
         else:
@@ -2818,6 +3036,14 @@ def get_agent_page(
         LibraryPageRow.kind == "source",
         and_(col(LibraryPageRow.kind).in_(SHARED_PAGE_KINDS), shared_context_enabled(project_id=project_id)),
     ]
+    if work_item_id is not None:
+        with read_transaction(db_uri=db_uri) as session:
+            canonical_id = item_findings_id(session=session, work_item_id=work_item_id)
+        member = select(FactoryWorkItemMember.id).where(
+            FactoryWorkItemMember.work_item_id == work_item_id, FactoryWorkItemMember.session_id == session_id,
+        ).exists()
+        readable_pages.append(and_(LibraryPageRow.page_id == canonical_id, LibraryPageRow.work_item_id == work_item_id,
+                                   LibraryPageRow.kind == "findings", member))
     if coordinator:
         with read_transaction(db_uri=db_uri) as session:
             current = is_current_coordinator(
@@ -2914,13 +3140,17 @@ def _outside_edit_in_own_folder_in_transaction(*, session: Session, page: Librar
     except ValueError:
         # Only a Project's id, a UUID, names a folder row.
         return False
-    if folder is None:
-        return False
+    # A Linear edit comes from outside the user even when its copy lives inside the private store.
     outside_edit = and_(
-        col(PageVersionRow.actor)["kind"].as_string() == "external", col(PageVersionRow.created_at) > folder.saved_at,
+        col(PageVersionRow.actor)["kind"].as_string() == "external",
+        col(PageVersionRow.actor)["provider"].as_string() == "linear",
     )
-    if made_by_a_listing(page=page):
-        outside_edit = or_(outside_edit, PageVersionRow.version == 1)
+    if folder is not None:
+        outside_edit = or_(outside_edit, and_(
+            col(PageVersionRow.actor)["kind"].as_string() == "external", col(PageVersionRow.created_at) > folder.saved_at,
+        ))
+        if made_by_a_listing(page=page):
+            outside_edit = or_(outside_edit, PageVersionRow.version == 1)
     newest = session.exec(select(PageVersionRow.version, PageVersionRow.save_id).where(
         PageVersionRow.page_id == page.page_id, PageVersionRow.version <= version,
         or_(col(PageVersionRow.save_id).is_not(None), outside_edit),
@@ -3029,7 +3259,8 @@ def _read_page(*, db_uri: str, page_id: str, query: Select) -> PageDetail:
                 LibrarySourceRequestRow.owner_user_id == page.owner_user_id,
             )).one_or_none()
         return PageDetail(
-            attachment=attachment, **item.model_dump(exclude={"body_markdown", "file_missing", "file_link"}),
+            **item.model_dump(exclude={"body_markdown", "file_missing", "file_link"}),
+            attachment=attachment, is_findings_document=shared_findings(page, session=session),
             version=page.head_version, body_markdown=_markdown(body=_head_body(session=session, page=page)),
             file_state=file_state, file_missing=file_state == "missing", file_link=file_state == "link",
         )

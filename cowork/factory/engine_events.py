@@ -9,6 +9,7 @@ from typing import NamedTuple
 from weakref import WeakValueDictionary
 
 from pydantic import ValidationError
+from sqlalchemy.engine import make_url
 from sqlmodel import Session, col, select
 
 from cowork.coding.contracts import CodingEvent, CodingSession
@@ -51,7 +52,20 @@ def serves_desktop_store(*, db_uri: str) -> bool:
     """Whether this process may run the desktop's Code service for ``db_uri``: the store is the app's own database,
     and the deployment neither runs org tenancy nor trusts identity headers
     (``cowork.db.scoped.tenant_scope_required``)."""
-    return not tenant_scope_required() and db_uri == get_app_settings().database.uri
+    # An engine's own URL escapes what a path may hold, such as a Windows drive's colon or an accented letter.
+    return not tenant_scope_required() and make_url(db_uri) == make_url(get_app_settings().database.uri)
+
+
+def desktop_code_store(*, db: Session) -> CodingStore | None:
+    """The desktop's Code store, for a read inside a Factory transaction on ``db``: Code's service may not have
+    started yet, as at a close before the first Code request after a restart, and starting it, or waiting on its start,
+    needs the Factory writer. None for a store this process doesn't serve, and before Code saved its first task."""
+    if not serves_desktop_store(db_uri=bound_db_uri(db)):
+        return None
+    from cowork.common.paths import desktop_coding_root
+
+    root = desktop_coding_root()
+    return CodingStore(root) if (root / "sessions").is_dir() else None
 
 
 def recover_on_start(*, db_uri: str) -> None:
@@ -104,15 +118,9 @@ def _windows(*, db: Session, session_id: str):
 def _high_water(*, db: Session, session_id: str, adapter: "EngineEventAdapter | None") -> int:
     if adapter is not None:
         return adapter.store.last_event_sequence(session_id=session_id)
-    # A close can precede the first Code request after a restart. Avoid starting
-    # the CodingService (which itself needs the Factory writer) inside this transaction.
-    settings = get_app_settings()
-    if bound_db_uri(db) == settings.database.uri and not tenant_scope_required():
-        from cowork.common.paths import desktop_coding_root
-
-        root = desktop_coding_root()
-        if (root / "sessions").is_dir():
-            return CodingStore(root).last_event_sequence(session_id=session_id)
+    store = desktop_code_store(db=db)
+    if store is not None:
+        return store.last_event_sequence(session_id=session_id)
     cursor = db.get(EngineAdapterCursor, session_id)
     return cursor.last_seq if cursor else 0
 

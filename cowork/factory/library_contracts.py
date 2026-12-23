@@ -51,9 +51,6 @@ LOG_HEADING = "# Log"
 #: The longest Log entry, in characters: an entry is one line on a close, a drop, a reopen, a hand-off or a
 #: decision, and each later version of the Log keeps a copy of it.
 LOG_ENTRY_MAX_CHARS = 1000
-#: The line of a work item's Auto decision log that its entries go right under, newest first
-#: (``library.append_auto_decision``).
-AUTO_LOG_INTRO = "Each line is one answer Auto gave for you on this work item."
 #: The most code points of one thing an agent or the user wrote, such as a question, in a line of that log.
 AUTO_LOG_VALUE_MAX_CHARS = 200
 #: Where a project page's first body names the project's label.
@@ -318,6 +315,8 @@ PageActorKind = Literal["session", "user", "external", "auto"]
 class PageActor(BaseModel):
     kind: PageActorKind
     id: str | None
+    #: A remote provider whose text was imported, independently of where the local file lives.
+    provider: Literal["linear"] | None = Field(default=None, exclude_if=lambda value: value is None)
     #: Display name of the suspected session at the time an outside edit was found.
     name: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
@@ -540,6 +539,7 @@ PageFileState = Literal["ok", "missing", "link", "unreadable", "not_text", "too_
 
 
 class PageDetail(PageListItem):
+    is_findings_document: bool = False
     attachment: LibraryAttachment | None = None
     version: int
     body_markdown: str

@@ -38,6 +38,7 @@ from tests.factory.conftest import FactoryHome, LineageCopy
 # These tests run the lineages from a first start.
 pytestmark = pytest.mark.usefixtures("empty_factory_database")
 
+FINDINGS_TABLES = {"factory_findings_sync", "factory_findings_handoffs"}
 HARNESS_MEASUREMENT_TABLES = {
     "factory_anton_gateway_dispatches", "factory_codex_observations", "factory_codex_telemetry_gaps",
 }
@@ -1277,7 +1278,7 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
             command.downgrade(config, "63ab4ed912fc")
             assert lineage.factory_heads(connection=connection) == ("63ab4ed912fc",)
             assert set(inspect(connection).get_table_names()) == (
-                head_tables - HARNESS_MEASUREMENT_TABLES - THREAD_TABLES - TEXT_INDEX_TABLES - MESSAGE_SESSION_TABLES - {"factory_send_records", "factory_memory_folders", "factory_lifecycle_operations",
+                head_tables - FINDINGS_TABLES - HARNESS_MEASUREMENT_TABLES - THREAD_TABLES - TEXT_INDEX_TABLES - MESSAGE_SESSION_TABLES - {"factory_send_records", "factory_memory_folders", "factory_lifecycle_operations",
                                "factory_memory_sources", "factory_project_library_folders", "library_unlisted_files",
                                "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
                                "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings",
@@ -1648,7 +1649,7 @@ def test_the_trust_folders_revision_gives_each_hosted_tab_an_empty_list_and_each
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
             before = {
-                (table, column) for table, column in all_columns(connection) if table not in MESSAGE_SESSION_TABLES
+                (table, column) for table, column in all_columns(connection) if table not in MESSAGE_SESSION_TABLES | FINDINGS_TABLES
             } - MESSAGE_SESSION_MAIL_COLUMNS | {("factory_session_rows", "coordinator_first_started_at")}
             command.downgrade(config, f"{CLAUDE_TRUST_REVISION}@f9385735928f")
             assert all_columns(connection) == before - {
@@ -1715,7 +1716,7 @@ def test_the_claude_trust_rollback_drops_its_branch_alone_and_leaves_factory_m0s
             assert "factory_project_claude_trust" not in inspect(connection).get_table_names()
             assert all_columns(connection) == {
                 (table, column) for table, column in head_columns
-                if table not in {"factory_project_claude_trust", *MESSAGE_SESSION_TABLES}
+                if table not in {"factory_project_claude_trust", *MESSAGE_SESSION_TABLES, *FINDINGS_TABLES}
             } - MESSAGE_SESSION_MAIL_COLUMNS - {
                 ("factory_hosted_tabs", "trust_folders"), ("asks", "go_start_line_without_plugin"),
                 ("asks", "launch_failure_folder"), ("asks", "skill_step_id"), ("factory_events", "turn_index"),
@@ -1753,19 +1754,24 @@ def test_the_message_sessions_rollback_drops_its_tables_and_columns_alone_and_ke
         with engine.begin() as connection:
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
-            command.downgrade(config, MESSAGE_SESSIONS_PARENT)
+            rollback = f"{MESSAGE_SESSIONS_REVISION}@{MESSAGE_SESSIONS_PARENT}"
+            head_columns = all_columns(connection)
+            command.downgrade(config, rollback)
             before = all_columns(connection)
+            # The turn index's revision sits above this one, so its column goes and comes back with it.
+            dropped = MESSAGE_SESSION_MAIL_COLUMNS | {("factory_events", "turn_index")}
+            assert before == {col for col in head_columns if col[0] not in MESSAGE_SESSION_TABLES} - dropped
             connection.exec_driver_sql(
                 "INSERT INTO factory_mail (id, user_id, project_id, to_session, kind, chain_id, subject, body,"
                 " created_at) VALUES ('mail_1', 'owner', 'project', 'writer', 'notice', 'c', 's', 'b',"
                 " CURRENT_TIMESTAMP)",
             )
-            command.upgrade(config, MESSAGE_SESSIONS_REVISION)
+            command.upgrade(config, "heads")
             assert connection.exec_driver_sql("SELECT id, peer_msg_id, delivery FROM factory_mail").fetchall() == [
                 ("mail_1", None, None),
             ]
             assert {(table, column) for table, column in all_columns(connection) - before
-                    if table not in MESSAGE_SESSION_TABLES} == MESSAGE_SESSION_MAIL_COLUMNS
+                    if table not in MESSAGE_SESSION_TABLES} == dropped
             connection.exec_driver_sql(
                 "INSERT INTO factory_project_message_sessions (project_id, names) VALUES (?, '[\"lead-*\"]')",
                 (UUID(factory_work_item_project).hex,),
@@ -1777,7 +1783,8 @@ def test_the_message_sessions_rollback_drops_its_tables_and_columns_alone_and_ke
                     " VALUES (?, 'owner', 'project', json_object('line_code', ?, 'name', 'Build'))", (line, line),
                 )
 
-            command.downgrade(config, MESSAGE_SESSIONS_PARENT)
+            command.downgrade(config, rollback)
+            assert lineage.factory_heads(connection=connection) == _heads_without(MESSAGE_SESSIONS_REVISION)
             assert all_columns(connection) == before
             assert connection.exec_driver_sql(
                 "SELECT session_id, json_extract(projection, '$.line_code'), json_extract(projection, '$.name')"
@@ -1827,7 +1834,7 @@ def test_legacy_restore_migration_preserves_existing_hook_and_exit_receipts(fact
 
 def test_factory_tables_stay_out_of_the_apps_metadata():
     assert set(FACTORY_METADATA.tables) == {
-        *HARNESS_MEASUREMENT_TABLES,
+        *HARNESS_MEASUREMENT_TABLES, *FINDINGS_TABLES,
         "factory_prompt_submissions", "factory_rule_turns", "factory_change_turns", "factory_dropped_rules",
         "factory_memory_slot_versions", "factory_memory_rule_quotes", "factory_memory_folders", "factory_memory_sources",
         "factory_kind_of_work_picks", "factory_kind_of_work_seeds", "factory_user_default_picks",
@@ -2363,7 +2370,7 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
             command.downgrade(config, "3f6c2a9d8e14@-1")
 
             assert lineage.factory_heads(connection=connection) == ("825d18dd80a9",)
-            assert set(inspect(connection).get_table_names()) == head_tables - HARNESS_MEASUREMENT_TABLES - THREAD_TABLES - TEXT_INDEX_TABLES - {
+            assert set(inspect(connection).get_table_names()) == head_tables - FINDINGS_TABLES - HARNESS_MEASUREMENT_TABLES - THREAD_TABLES - TEXT_INDEX_TABLES - {
                 "factory_claude_usage_periods",
                 "factory_mindshub_reads", "factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
                 "factory_memory_sources", "factory_inbox_read_state", "factory_change_turns", "factory_plan_estimates", "factory_work_item_comments",
@@ -2422,7 +2429,7 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
             assert lineage.factory_heads(connection=connection) == ("91ce472d89ce",)
             assert "cost_line" not in rollup_columns(connection)
             assert set(inspect(connection).get_table_names()) == (
-                head_tables - HARNESS_MEASUREMENT_TABLES - THREAD_TABLES - TEXT_INDEX_TABLES - {"factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
+                head_tables - FINDINGS_TABLES - HARNESS_MEASUREMENT_TABLES - THREAD_TABLES - TEXT_INDEX_TABLES - {"factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
                                "factory_memory_sources", "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
                                "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings",
                                "factory_coordinator_suggestions", "factory_linear_writes"} - tray_tables
@@ -2677,7 +2684,7 @@ def test_the_project_modes_rollback_drops_only_the_kept_picks_and_leaves_the_sib
 
             assert lineage.factory_heads(connection=connection) == PROJECT_MODES_ROLLBACK_HEADS
             assert set(inspect(connection).get_table_names()) == (
-                head_tables - {"factory_project_modes"} - MESSAGE_SESSION_TABLES
+                head_tables - {"factory_project_modes"} - MESSAGE_SESSION_TABLES - FINDINGS_TABLES
             )
             assert "repository_add" in columns(connection, "asks")
             assert {"repositories", "repositories_from"} <= columns(connection, "factory_coordinator_suggestions")

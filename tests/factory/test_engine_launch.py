@@ -146,7 +146,7 @@ def test_each_engine_agent_starts_in_the_mode_its_work_needs():
         for mode in PermissionMode:
             for ask_first in (False, True):
                 pick = GoPick(flow_agent=agent, harness="codex_engine", mode="manual", engine_permission_mode=mode, ask_first=ask_first)
-                assert engine_task_mode(pick=pick) == PermissionMode.read_only
+                assert engine_task_mode(pick=pick, project_mode=mode) == PermissionMode.read_only
 
 
 async def _prepare(*, client, receipt, session_id, flow_agent="start_work"):
