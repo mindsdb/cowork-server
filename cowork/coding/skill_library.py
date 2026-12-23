@@ -7,6 +7,7 @@ import re
 import shutil
 import stat
 import uuid
+from collections.abc import Iterable, Sequence
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
@@ -203,6 +204,12 @@ class _SwitchedOnItem(NamedTuple):
     spec: GuidanceItemSpec
 
 
+def _instruction_bytes(specs: Iterable[GuidanceItemSpec]) -> int:
+    """The bytes agents load from the instruction files among ``specs``. A file over its own limit isn't loaded, so it
+    takes no room from the others."""
+    return sum(spec.size for spec in specs if spec.kind == "instructions" and spec.size <= TEAM_FILE_MAX_BYTES)
+
+
 class SkillLibraryService:
     """Organisation catalogue of versioned, Git-backed agent guidance."""
 
@@ -336,6 +343,9 @@ class SkillLibraryService:
             self.git.run(
                 self.caches,
                 "clone",
+                # Files on disk keep the bytes git holds, which agents load, whatever line endings the user's git makes.
+                "--config",
+                "core.autocrlf=false",
                 "--single-branch",
                 "--branch",
                 normalized_branch,
@@ -388,6 +398,7 @@ class SkillLibraryService:
         if not available:
             return self.refresh(source.id)
         previous = source.applied_revision
+        previous_specs = discover_guidance_items(cache)
         self.git.run(cache, "switch", "--detach", available)
         try:
             specs = discover_guidance_items(cache)
@@ -401,6 +412,7 @@ class SkillLibraryService:
                         saved=project.skill_sources,
                         candidate_source_id=source.id,
                         candidate_specs=specs,
+                        previous_specs=previous_specs,
                     )
             source = self.store.update(source.id, lambda current: self._record_apply(current, available))
         except Exception as exc:
@@ -662,11 +674,13 @@ class SkillLibraryService:
         saved: list[ProjectSkillSource],
         candidate_source_id: str | None = None,
         candidate_specs: list[GuidanceItemSpec] | None = None,
+        previous_specs: Sequence[GuidanceItemSpec] = (),
     ) -> None:
         """Keep project skill selections resolvable across sources and updates. Only the paths ``bindings`` switches
         on beyond the project's ``saved`` ones are checked as text agents load (``_check_team_files``), so a file
         that was already on never refuses an unrelated save. An update passes its source as ``candidate_source_id``,
-        and every path of that source is checked, since the update can change any of them."""
+        and every path of that source is checked, since the update can change any of them. ``previous_specs`` are
+        that source's items before the update."""
         names: dict[str, str] = {}
         saved_paths = {
             (binding.source_id, path)
@@ -702,15 +716,22 @@ class SkillLibraryService:
                         f"{project.name} already includes a team skill named {spec.name!r} from {existing}"
                     )
                 names[slug] = source.name
-        self._check_team_files(project.name, kept=kept, turned_on=turned_on)
+        updated = {path for binding in bindings if binding.source_id == candidate_source_id
+                   for path in binding.enabled_paths}
+        self._check_team_files(
+            project.name, kept=kept, turned_on=turned_on,
+            replaced_bytes=_instruction_bytes(spec for spec in previous_specs if spec.path in updated),
+        )
 
     @classmethod
     def _check_team_files(
-        cls, project_name: str, *, kept: list[_SwitchedOnItem], turned_on: list[_SwitchedOnItem],
+        cls, project_name: str, *, kept: list[_SwitchedOnItem], turned_on: list[_SwitchedOnItem], replaced_bytes: int,
     ) -> None:
         """Refuse a ``turned_on`` standard or instruction file that agents couldn't load whole, or that adds a second
-        standard of one kind, beside the ``kept`` items the project already had on. It runs inside the project
-        store's write, so it reads files and never starts Git."""
+        standard of one kind, beside the ``kept`` items the project already had on. Instruction files that are over
+        their limit together refuse only a change that takes them there: ``turned_on`` must hold more than the
+        ``replaced_bytes`` it had before, and the ``kept`` files alone must fit. It runs inside the project store's
+        write, so it reads files and never starts Git."""
         standards = {item.spec.standard: item.source.name for item in kept if item.spec.standard is not None}
         for item in turned_on:
             spec = item.spec
@@ -741,12 +762,10 @@ class SkillLibraryService:
                 )
             standards[spec.standard] = item.source.name
         added = [item for item in turned_on if item.spec.kind == "instructions"]
-        # Agents don't load a kept file over its own limit, so it takes no room from the others.
-        total = sum(
-            item.spec.size for item in [*kept, *added]
-            if item.spec.kind == "instructions" and item.spec.size <= TEAM_FILE_MAX_BYTES
-        )
-        if added and total > TEAM_INSTRUCTIONS_MAX_BYTES:
+        kept_bytes = _instruction_bytes(item.spec for item in kept)
+        added_bytes = _instruction_bytes(item.spec for item in added)
+        total = kept_bytes + added_bytes
+        if added_bytes > replaced_bytes and kept_bytes <= TEAM_INSTRUCTIONS_MAX_BYTES < total:
             largest = max(added, key=lambda item: item.spec.size)
             raise WorkspaceError(
                 f"{project_name} can’t use {largest.spec.path} from {largest.source.name}: its instruction files "

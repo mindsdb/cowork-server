@@ -22,7 +22,7 @@ from sqlmodel import Session
 from cowork.coding.guidance_items import _INSTRUCTION_FILES, TEAM_STANDARD_FILES
 from cowork.coding.project_store import CodeProjectStore
 from cowork.coding.skill_layers import EXHAUSTED_ERRNOS, TeamLayerSource
-from cowork.coding.skill_library import OBJECT_ID, SkillLibraryService
+from cowork.coding.skill_library import OBJECT_ID, TEAM_INSTRUCTIONS_MAX_BYTES, SkillLibraryService
 from cowork.coding.skill_models import ProjectSkillSource, TeamSkillSource
 from cowork.coding.workspace import BLOB_BATCH, GitRunner, WorkspaceError
 from cowork.common.paths import desktop_coding_root
@@ -42,7 +42,7 @@ TEAM_READ_SECONDS = 5
 #: The source's name in a ``MissingTeamFile`` when the catalog that holds the names can't be read.
 UNNAMED_SOURCE = "a team source"
 
-MissingReason = Literal["too_large", "not_utf8", "unreadable"]
+MissingReason = Literal["too_large", "over_total", "not_utf8", "link", "unreadable"]
 
 
 class TeamSourcesUnreadable(Exception):
@@ -168,16 +168,25 @@ def read_team_guidance(*, bindings: Sequence[ProjectSkillSource]) -> TeamGuidanc
     It never raises for a source or a file, since a file that can't be delivered stops no agent: the file goes in
     ``missing`` with a warning, and the agent's text names it (``standards.with_standards``). A source whose record
     or clone is gone is left out with a warning, as its skills are, and a path the revision doesn't hold is left
-    out, as is an empty file. When two sources give one standard, the first one keeps it."""
+    out, as is an empty file. When two sources give one standard, the first one keeps it. An instruction file that
+    would take them all over ``TEAM_INSTRUCTIONS_MAX_BYTES`` together is missing, and a smaller one after it still
+    goes in."""
     guided = [(binding.source_id, paths) for binding in bindings if (paths := _guided_paths(binding.enabled_paths))]
     if not guided:
         return NO_TEAM_GUIDANCE
     standards: dict[StandardSlot, TeamFile] = {}
     instructions: list[TeamFile] = []
     missing: list[MissingTeamFile] = []
+    room = TEAM_INSTRUCTIONS_MAX_BYTES
     deadline = time.monotonic() + TEAM_READ_SECONDS
     for source_id, paths in guided:
         for file in _source_files(source_id=source_id, paths=paths, deadline=deadline):
+            if isinstance(file, TeamFile) and file.path not in TEAM_STANDARD_FILES:
+                size = len(file.text.encode())
+                if size > room:
+                    file = _missing(source_name=file.source_name, path=file.path, reason="over_total")
+                else:
+                    room -= size
             if isinstance(file, MissingTeamFile):
                 logger.warning(
                     "A team file switched on for the Project can't be delivered, so the agent's text names it",
@@ -246,8 +255,8 @@ def _read_files(
     *, git: GitRunner, source: TeamSkillSource, cache: Path, paths: Sequence[str], deadline: float,
 ) -> list[TeamFile | MissingTeamFile]:
     """``paths`` at ``source``'s applied revision, read by one ``git cat-file --batch``. For each path git answers
-    the folder that holds it, whose entry gives the file's mode, and then the file. The answers go to a temporary
-    file, which keeps their bytes exact and a large file out of memory."""
+    each folder down to it, whose entries give the modes, and then the file. The answers go to a temporary file,
+    which keeps their bytes exact and a large file out of memory."""
     revision = source.applied_revision
     if not OBJECT_ID.fullmatch(revision):
         raise ValueError("The team source's applied revision isn't a commit id")
@@ -258,28 +267,44 @@ def _read_files(
     ]
     requests = [f"{revision}:"]
     for path in asked:
-        requests += [f"{revision}:{_folder(path)}", f"{revision}:{path}"]
+        names = path.split("/")
+        requests += [f"{revision}:{'/'.join(names[:depth])}" for depth in range(1, len(names) + 1)]
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise WorkspaceError("The time to read the team's sources ran out")
     with tempfile.TemporaryFile() as answers:
         git.run(
             cache, "--no-replace-objects", *BLOB_BATCH, input_text="\n".join(requests) + "\n", stdout=answers,
             environment={"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"}, unset=REPOSITORY_VARIABLES,
-            timeout=max(1, math.ceil(deadline - time.monotonic())),
+            timeout=math.ceil(remaining),
         )
         answers.seek(0)
-        if _next_object(answers) is None:
+        root = _next_object(answers)
+        if root is None:
             raise ValueError("The team source's clone doesn't hold its applied revision")
         for path in asked:
-            folder, blob = _next_object(answers), _next_object(answers)
-            mode = _entry_mode(folder=folder, name=PurePosixPath(path).name, id_bytes=len(revision) // 2)
-            if mode is None:
-                continue
-            files.append(_team_file(source=source, path=path, mode=mode, blob=blob))
+            found = [_next_object(answers) for _ in path.split("/")]
+            file = _file_at(source=source, path=path, root=root, found=found)
+            if file is not None:
+                files.append(file)
     return files
 
 
-def _folder(path: str) -> str:
-    """The folder that holds ``path``, as git names it: empty for the repository's top level."""
-    return path.rpartition("/")[0]
+def _file_at(
+    *, source: TeamSkillSource, path: str, root: _GitObject, found: Sequence[_GitObject | None],
+) -> TeamFile | MissingTeamFile | None:
+    """The file at ``path``, from git's answers for each folder down to it and for itself. None when the revision
+    holds no such path. A folder the revision holds and the clone lacks makes the file unreadable."""
+    folder: _GitObject | None = root
+    mode = b""
+    for name, answer in zip(path.split("/"), found, strict=True):
+        if folder is None:
+            return _missing(source_name=source.name, path=path, reason="unreadable")
+        entry_mode = _entry_mode(folder=folder, name=name, id_bytes=len(source.applied_revision) // 2)
+        if entry_mode is None:
+            return None
+        folder, mode = answer, entry_mode
+    return _team_file(source=source, path=path, mode=mode, blob=folder)
 
 
 def _next_object(answers: IO[bytes]) -> _GitObject | None:
@@ -296,10 +321,10 @@ def _next_object(answers: IO[bytes]) -> _GitObject | None:
     return _GitObject(kind=kind, size=size, body=body)
 
 
-def _entry_mode(*, folder: _GitObject | None, name: str, id_bytes: int) -> bytes | None:
+def _entry_mode(*, folder: _GitObject, name: str, id_bytes: int) -> bytes | None:
     """The mode of ``name`` in a git tree, whose entries are each a mode, a space, a name, a NUL and a binary object
     id. None when ``folder`` is no tree or holds no such entry."""
-    if folder is None or folder.kind != b"tree" or folder.body is None:
+    if folder.kind != b"tree" or folder.body is None:
         return None
     wanted, tree, start = os.fsencode(name), folder.body, 0
     while start < len(tree):
@@ -314,8 +339,11 @@ def _entry_mode(*, folder: _GitObject | None, name: str, id_bytes: int) -> bytes
 def _team_file(
     *, source: TeamSkillSource, path: str, mode: bytes, blob: _GitObject | None,
 ) -> TeamFile | MissingTeamFile:
-    """One file's text, or why agents can't get it. A link, a submodule or a folder in the file's place counts as
-    unreadable, as does a file whose object the clone lacks."""
+    """One file's text, or why agents can't get it. A submodule or a folder in the file's place counts as unreadable,
+    as does a file whose object the clone lacks. A link is only listed where git checks links out as files, as on
+    Windows."""
+    if mode == b"120000":
+        return _missing(source_name=source.name, path=path, reason="link")
     if not mode.startswith(b"100") or blob is None:
         return _missing(source_name=source.name, path=path, reason="unreadable")
     if blob.body is None:

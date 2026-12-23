@@ -12,6 +12,7 @@ from typing import TextIO
 
 from anton.core.tools.skill_format import parse_skill_text
 
+from cowork.coding.skill_models import SOURCE_ITEMS_MAX
 from cowork.harnesses.memory.registry import StandardSlot
 from cowork.models.skill import is_factory_skill
 
@@ -42,7 +43,7 @@ class GuidanceItemSpec:
     size: int = 0
 
 
-def discover_guidance_items(cache: Path, *, limit: int = 250) -> list[GuidanceItemSpec]:
+def discover_guidance_items(cache: Path, *, limit: int = SOURCE_ITEMS_MAX) -> list[GuidanceItemSpec]:
     """Discover portable agent guidance without following repository symlinks. The team's standards come first and
     don't count toward ``limit``, so a source with many skills still lists them and they push no skill out."""
     items = _team_standards(cache)

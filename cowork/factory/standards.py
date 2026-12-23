@@ -40,6 +40,7 @@ from sqlalchemy import func
 from sqlmodel import Session, col, select
 
 from cowork.coding.engines.codex_config import contains_private_storage, inside_private_storage, within
+from cowork.coding.skill_library import TEAM_INSTRUCTIONS_MAX_BYTES
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.factory.contract import EXTRA_FOLDER_MAX_CHARS, STANDARD_MAX_BYTES
 from cowork.factory.library_folder import overlaps_a_folder
@@ -91,7 +92,9 @@ TEAM_BEFORE_MEMORY_PRECEDENCE = (
 #: What a ``Missing:`` line says of a team file the agent can't get.
 _MISSING_BECAUSE: dict[MissingReason, str] = {
     "too_large": f"is over {STANDARD_MAX_BYTES:,} bytes",
+    "over_total": f"would take the team's instruction files over {TEAM_INSTRUCTIONS_MAX_BYTES:,} bytes together",
     "not_utf8": "isn't UTF-8 text",
+    "link": "is a link, and agents load only the file it points to",
     "unreadable": "couldn't be read",
 }
 #: The line breaks JSON leaves as they are, which a model may still read as new lines.

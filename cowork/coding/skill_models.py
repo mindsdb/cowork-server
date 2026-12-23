@@ -15,9 +15,15 @@ SKILL_LIBRARY_FOLDER = "skill-library"
 SNAPSHOTS_FOLDER = "snapshots"
 
 
+#: The most skills, instruction files and workflows one source lists.
+SOURCE_ITEMS_MAX = 250
+#: The most paths one source has on: everything it lists, its standards included.
+SOURCE_PATHS_MAX = SOURCE_ITEMS_MAX + len(StandardSlot)
+
+
 class ProjectSkillSource(BaseModel):
     source_id: str = Field(min_length=1, max_length=120)
-    enabled_paths: list[str] = Field(default_factory=list, max_length=250)
+    enabled_paths: list[str] = Field(default_factory=list, max_length=SOURCE_PATHS_MAX)
 
 
 class TeamSkillSource(BaseModel):
@@ -147,12 +153,12 @@ class SkillSourceCreateRequest(BaseModel):
 
 
 class SkillSourceItemsRequest(BaseModel):
-    enabled_paths: list[str] = Field(default_factory=list, max_length=250)
+    enabled_paths: list[str] = Field(default_factory=list, max_length=SOURCE_PATHS_MAX)
 
 
 class SkillProjectAssignment(BaseModel):
     project_id: str = Field(min_length=1, max_length=120)
-    enabled_paths: list[str] = Field(default_factory=list, max_length=250)
+    enabled_paths: list[str] = Field(default_factory=list, max_length=SOURCE_PATHS_MAX)
 
 
 class SkillSourceAssignmentsRequest(BaseModel):

@@ -13,7 +13,9 @@ from cowork.coding.control_errors import StateConflict
 from cowork.coding.guidance_items import TEAM_STANDARD_FILES, discover_guidance_items
 from cowork.coding.project_models import CodeProject, ProjectCreateRequest, ProjectFolder, ProjectUpdateRequest
 from cowork.coding.service import CodingService
-from cowork.coding.skill_models import ProjectSkillSource, SkillProjectAssignment, TeamSkillSource
+from cowork.coding.skill_models import (
+    ProjectSkillSource, SkillProjectAssignment, SkillSourceItemsRequest, TeamSkillSource,
+)
 from cowork.coding.workspace import GitRunner, WorkspaceError
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.harnesses.memory.registry import StandardSlot
@@ -698,6 +700,11 @@ def test_a_source_past_the_item_limit_still_lists_its_standards(tmp_path: Path) 
     ]
     # The standards take no skill's place.
     assert [item.kind for item in items[3:]] == ["skill"] * 250
+    # A project can have everything the source lists on.
+    paths = [item.path for item in items]
+    assert ProjectSkillSource(source_id="source", enabled_paths=paths).enabled_paths == paths
+    assert SkillSourceItemsRequest(enabled_paths=paths).enabled_paths == paths
+    assert SkillProjectAssignment(project_id="project", enabled_paths=paths).enabled_paths == paths
 
 
 @pytest.mark.parametrize("path", [
@@ -860,6 +867,55 @@ def test_an_old_oversize_file_refuses_no_other_change(tmp_path: Path) -> None:
 
     enabled = {item.source_id: item.enabled_paths for item in service.projects.get(project.id).skill_sources}
     assert enabled == {old: ["AGENTS.md", "docs/AGENTS.md"], other: ["AGENTS.md", CODING_STANDARD]}
+
+
+def test_old_files_over_the_limit_together_refuse_no_other_change(tmp_path: Path) -> None:
+    old_repo = repository(tmp_path, "engineering")
+    commit_files(old_repo, {"AGENTS.md": b"x" * 70_000, "docs/AGENTS.md": b"x" * 70_000})
+    other_repo = repository(tmp_path, "platform")
+    commit_files(other_repo, {"AGENTS.md": b"Run the checks.\n", "docs/AGENTS.md": b"Short.\n"})
+    service = service_with(tmp_path, FakeEngine())
+    project = add_product(service, tmp_path)
+    old, other = add_source(service, old_repo, "Engineering"), add_source(service, other_repo, "Platform")
+    save_unchecked(service, project.id, {old: ["AGENTS.md", "docs/AGENTS.md"], other: ["AGENTS.md"]})
+
+    service.skill_library.set_project_items(project.id, other, ["AGENTS.md", "docs/AGENTS.md"])
+    # An update that leaves the old files' bytes alone applies, in either source.
+    for repo, source_id in ((other_repo, other), (old_repo, old)):
+        commit_files(repo, {"skills/notes/SKILL.md": b"Take notes.\n"})
+        service.skill_library.refresh(source_id)
+        assert service.skill_library.apply_update(source_id).update_available is False
+
+
+def test_an_update_that_grows_the_instruction_files_past_the_limit_is_refused(tmp_path: Path) -> None:
+    repo = repository(tmp_path, "engineering")
+    commit_files(repo, {"AGENTS.md": b"x" * 70_000, "docs/AGENTS.md": b"x" * 70_000})
+    service = service_with(tmp_path, FakeEngine())
+    project = add_product(service, tmp_path)
+    source_id = add_source(service, repo, "Engineering")
+    save_unchecked(service, project.id, {source_id: ["AGENTS.md", "docs/AGENTS.md"]})
+    commit_files(repo, {"docs/AGENTS.md": b"x" * 70_001})
+    service.skill_library.refresh(source_id)
+
+    with pytest.raises(WorkspaceError, match="can’t use docs/AGENTS.md from Engineering: its instruction files would "):
+        service.skill_library.apply_update(source_id)
+
+
+def test_a_sources_files_keep_the_bytes_git_holds(tmp_path: Path, monkeypatch) -> None:
+    config = tmp_path / "gitconfig"
+    config.write_text("[core]\n\tautocrlf = true\n", encoding="utf-8")
+    repo = repository(tmp_path, "engineering")
+    text = b"x" * 9 + b"\n"
+    commit_files(repo, {CODING_STANDARD: text * 9_600})
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    service = service_with(tmp_path, FakeEngine())
+    project = add_product(service, tmp_path)
+    source_id = add_source(service, repo, "Engineering")
+
+    service.skill_library.set_project_items(project.id, source_id, [CODING_STANDARD])
+
+    _, cache = service.skill_library.cache_for(source_id)
+    assert (cache / CODING_STANDARD).stat().st_size == 96_000
 
 
 @EVERY_SAVE

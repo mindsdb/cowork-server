@@ -196,15 +196,55 @@ def test_a_file_agents_cant_load_is_missing_and_the_others_still_arrive(add_sour
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="git on Windows checks a link out as a file")
-def test_a_link_in_a_files_place_is_unreadable(add_source):
+def test_a_link_in_a_files_place_is_missing_as_a_link(add_source):
     source = add_source()
     (source.repo / AGENTS_PATH).unlink()
     (source.repo / AGENTS_PATH).symlink_to(CODING_PATH)
     source.apply({"README.md": b"A link.\n"})
+    assert _read(source, AGENTS_PATH) == TeamGuidance(missing=(_missing(AGENTS_PATH, "link"),))
+
+
+def test_instruction_files_past_their_limit_together_are_missing_and_a_smaller_one_still_arrives(add_source, caplog):
+    first, second = add_source({AGENTS_PATH: b"x" * 70_000}), add_source({
+        AGENTS_PATH: b"y" * 50_001, "docs/AGENTS.md": b"z" * 50_000}, name="Other team")
+    with caplog.at_level(logging.WARNING, logger=team_guidance.__name__):
+        guidance = read_team_guidance(bindings=(
+            ProjectSkillSource(source_id=first.source_id, enabled_paths=[AGENTS_PATH]),
+            ProjectSkillSource(source_id=second.source_id, enabled_paths=[AGENTS_PATH, "docs/AGENTS.md"]),
+        ))
+    assert [(file.source_name, file.path) for file in guidance.instructions] == [
+        ("Team standards", AGENTS_PATH), ("Other team", "docs/AGENTS.md"),
+    ]
+    assert guidance.missing == (_missing(AGENTS_PATH, "over_total", source_name="Other team"),)
+    assert _events(caplog) == ["factory_team_file_missing"]
+
+
+def test_a_folder_the_clone_lost_makes_its_file_unreadable(add_source):
+    source = add_source({"docs/team/AGENTS.md": b"Docs."})
+    clone = _clone(source)
+    lost = git(clone, "rev-parse", "HEAD:docs/team")
+    git(clone, "repack", "-adf")
+    for pack in (clone / ".git/objects/pack").glob("*.pack"):
+        pack.rename(clone / pack.name)
+        with (clone / pack.name).open("rb") as packed:
+            subprocess.run(["git", "unpack-objects", "-q"], cwd=clone, stdin=packed, check=True)
+    lost_file = clone / ".git/objects" / lost[:2] / lost[2:]
+    lost_file.unlink()
+    assert _read(source, "docs/team/AGENTS.md", "docs/other/AGENTS.md", AGENTS_PATH) == TeamGuidance(
+        instructions=_read(source, AGENTS_PATH).instructions, missing=(_missing("docs/team/AGENTS.md", "unreadable"),),
+    )
+
+
+def test_a_source_read_after_the_time_ran_out_starts_no_git(add_source, monkeypatch):
+    source = add_source()
+    monkeypatch.setattr(team_guidance, "TEAM_READ_SECONDS", 0)
+    monkeypatch.setattr(GitRunner, "run", lambda *args, **kwargs: pytest.fail("The reader started git"))
     assert _read(source, AGENTS_PATH) == TeamGuidance(missing=(_missing(AGENTS_PATH, "unreadable"),))
 
 
-@pytest.mark.parametrize("path", ["docs/AGENTS.md", "standards/AGENTS.md", "README.md/AGENTS.md"])
+@pytest.mark.parametrize("path", [
+    "docs/AGENTS.md", "docs/team/AGENTS.md", "standards/AGENTS.md", "standards/team/AGENTS.md", "README.md/AGENTS.md",
+])
 def test_a_path_the_revision_lacks_and_an_empty_file_are_left_out(add_source, path):
     source = add_source({CODING_PATH: b" \n"})
     assert _read(source, path, CODING_PATH) == NO_TEAM_GUIDANCE
@@ -328,6 +368,13 @@ def test_each_missing_file_the_agent_would_have_got_has_a_line():
     assert text("build") == f"{head}{coding}\n{writing}\n\n{instructions}"
     # The coordinator takes no Coding standards, so nothing of its own is missing there.
     assert text("coordinator") == f"{head}{writing}\n\n{instructions}"
+    for reason, because in (
+        ("over_total", "would take the team's instruction files over 120,000 bytes together"),
+        ("link", "is a link, and agents load only the file it points to"),
+    ):
+        line = f'Missing: "AGENTS.md" from Team standards {because}. {tell}'
+        assert line in with_standards(memory_md="", standards={}, flow_agent="answer",
+                                      team=TeamGuidance(missing=(_missing(AGENTS_PATH, reason),)))
     assert coding not in text("build", {CODING: "Own."}) and writing in text("build", {CODING: "Own."})
 
 
