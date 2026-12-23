@@ -676,6 +676,22 @@ _ROW_ARTICLES = frozenset("the a an my our this that el la los las un una mi".sp
 _ROW_ORDS = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5, "last": -1, "latest": 1, "newest": 1, "top": 1}
 
 
+#: A window or tab title's tail: " – Google Slides", " - Gmail" (an app or site after a dash).
+_TITLE_TAIL = re.compile(r"\s[\u2013\u2014-]\s[A-Z][\w.]{0,30}(?: [A-Z][\w.]{0,30}){0,3}$")
+
+
+def _window_title(name: str, context: dict) -> bool:
+    """A window's or browser tab's title ("Launch review – Google Slides"): never a mail row or list item."""
+    titles = {str(w.get("title") or "") for w in context.get("windows") or [] if isinstance(w, dict)}
+    return name in titles or name == str(context.get("front_window") or "") or bool(_TITLE_TAIL.search(name))
+
+
+def _row_part(name: str, said: list[str]) -> str:
+    """The part of a row ("Minura Testperson, Launch checklist") that holds the words said: its subject."""
+    parts = [p.strip() for p in name.split(",") if p.strip()]
+    return next((p for p in parts if set(said) <= set(name_tokens(p))), name) if len(parts) > 1 else name
+
+
 def _about_row(out: Pick, context: dict) -> Pick:
     """ "open the first email about Brex": a click on the shown row that holds the word said (sender, subject or
     label, by ``name_tokens``), the nth of them when an ordinal was said; with no shown row holding it, a question
@@ -702,8 +718,9 @@ def _about_row(out: Pick, context: dict) -> Pick:
     said = [w for w in name_tokens(" ".join(words[by + 1:])) if w not in _ROW_ARTICLES]  # "about the invoice": invoice
     if not said:
         return out
-    held = [n for n in _name_pool(context) if set(said) <= set(name_tokens(n)) and not same_name(" ".join(said), n)]
-    held = held or [n for n in _name_pool(context) if set(said) <= set(name_tokens(n))]
+    rows = [_row_part(n, said) for n in _name_pool(context) if not _window_title(n, context) and set(said) <= set(name_tokens(n))]
+    rows = list(dict.fromkeys(r for r in rows if r))
+    held = [n for n in rows if not same_name(" ".join(said), n)] or rows
     nth = _ROW_ORDS.get(head[0], 1) if len(head) == 2 else 1
     if held:
         pick = held[nth - 1] if 0 < nth <= len(held) else held[-1]

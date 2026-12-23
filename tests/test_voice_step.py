@@ -993,3 +993,15 @@ def test_live_apps_pass_rules():
     assert voice_step.pick_rules("put the sum of the column there", sheet).macro == "ask"  # no cell known: never typed as words
     search = {"front_app": "Google Chrome", "front_window": "acme pricing - Google Search", "memory": {}}
     assert voice_step.pick_rules("go back to the results", search).params.get("op") == "back"
+
+
+def test_an_email_about_a_word_is_a_mail_row_never_a_tab_or_window_title():
+    names = ["Inbox", "Launch review \u2013 Google Slides", "Minura Testperson, Launch checklist", "Launch checklist",
+             "Billing Example, Invoice INV-0042"]
+    ctx = {"front_app": "Google Chrome", "front_window": "Inbox (3) \u2013 person@example.com \u2013 Gmail",
+           "screen_names": names, "memory": {}}
+    assert voice_step.pick_rules("open the first email about the launch", ctx).params == {"label": "Launch checklist"}
+    assert voice_step.pick_rules("open the email about the invoice", ctx).params == {"label": "Invoice INV-0042"}
+    # Only a tab holds the word: a question, never the tab.
+    only_tab = {**ctx, "screen_names": ["Inbox", "Launch review \u2013 Google Slides"]}
+    assert voice_step.pick_rules("open the first email about the launch", only_tab).macro == "ask"
