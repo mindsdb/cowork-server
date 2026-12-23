@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -697,6 +698,7 @@ class SimpleModels:
         self.picks, self.plans = list(picks), list(plans)
         self.offered: list[list[str]] = []
         self.planned: list[tuple[list[str], dict, str]] = []
+        self.images: list[list[dict]] = []
 
         async def fake_decide(access, tools, state, fill, timeout):
             self.offered.append([t["function"]["name"] for t in tools])
@@ -708,8 +710,9 @@ class SimpleModels:
             assert got in tools[0]["function"]["parameters"]["properties"][arg]["enum"]
             return name, {arg: got}, JEV, 0.9
 
-        async def fake_plan(llm, tools, state, timeout, system=vc.SYSTEM):
+        async def fake_plan(llm, tools, state, timeout, system=vc.SYSTEM, images=None):
             self.planned.append(([t["function"]["name"] for t in tools], json.loads(state), system))
+            self.images.append(images or [])
             return (*self.plans.pop(0), "planner-y")
 
         monkeypatch.setattr(vc, "_decide", fake_decide)
@@ -719,9 +722,9 @@ class SimpleModels:
         return SimpleNamespace()
 
 
-async def _simple(models, goal, map_, history=(), access=ACCESS):
+async def _simple(models, goal, map_, history=(), access=ACCESS, screen=None):
     return await vc.next_call(goal=goal, corrections=[], map_=map_, history=list(history), access=access,
-                              planning=models.planning, decider="simple")
+                              planning=models.planning, decider="simple", screen=screen)
 
 
 async def test_the_simple_decider_brings_up_a_window_or_an_app_by_the_decisions_models_pick(monkeypatch):
@@ -751,8 +754,11 @@ async def test_the_simple_decider_acts_in_the_window_by_one_planning_call_with_t
     # The guards stand: a send is asked first; a done needs evidence that changed.
     got = await _simple(models, "send it", slack())
     assert (got.by, got.reason, got.call["tool"]) == ("guard", "send", "ask")
+    models.plans.append(("press", {"element": "E2"}))
     got = await _simple(models, "open acmehub_daily_stats", slack(), ran)
-    assert got.call["tool"] == "ask" and got.reason == "evidence_unchanged"
+    assert got.call == {"tool": "press", "args": {"element": "E2"}} and got.reason == "evidence_unchanged"
+    names, state, _ = models.planned[-1]
+    assert "done" not in names and state["note"].startswith("Your done was refused (evidence_unchanged)")
 
 
 async def test_the_simple_decider_routes_by_the_planning_model_without_a_decisions_model(monkeypatch):
@@ -776,3 +782,60 @@ async def test_the_route_takes_the_simple_decider_only_when_asked(loop_env, monk
     for other in ({}, {"decider": "fancy"}):
         got = await _post("next", {"goal": "open acmehub", "map": slack(), **other})
         assert got.status_code == 200 and "branch" not in got.json() and seen == ["simple"]
+
+
+async def test_the_simple_decider_sends_the_windows_screenshot_to_the_planning_model_only(monkeypatch, caplog):
+    shot = {"jpeg_b64": "QUJD" * 10, "w": 800, "h": 600, "window_ref": "W1"}
+    models = SimpleModels(monkeypatch, picks=["in_window"] * 3, plans=[("press", {"element": "E2"})] * 3)
+    with caplog.at_level(logging.DEBUG):
+        got = await _simple(models, "open acmehub_daily_stats", slack(), screen=shot)
+    assert got.call == {"tool": "press", "args": {"element": "E2"}}
+    assert models.images[0] == [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": shot["jpeg_b64"]}}]
+    assert models.planned[0][1]["screenshot"] == {"w": 800, "h": 600, "window_ref": "W1"}
+    assert "refs, roles and positions" in vc.SIMPLE_SYSTEM and shot["jpeg_b64"] not in caplog.text
+    # Another window's screenshot, or one that isn't base64, is left out.
+    await _simple(models, "open acmehub_daily_stats", slack(), screen={**shot, "window_ref": "W2"})
+    await _simple(models, "open acmehub_daily_stats", slack(), screen={**shot, "jpeg_b64": "not base64!"})
+    assert models.images[1:] == [[], []] and "screenshot" not in models.planned[1][1]
+
+
+async def test_an_answered_ask_is_not_asked_again_and_the_prompt_prefers_pressing(monkeypatch):
+    # The smoke test: menu.select to open a channel, then "I can't see that it's done yet" eight times.
+    q = "Should I keep going?"
+    answered = {"call": {"tool": "ask", "args": {"question": q}}, "by": "planning", "result": {"ok": True, "answer": "yeah"}}
+    models = SimpleModels(monkeypatch, picks=["in_window"] * 2, plans=[
+        ("ask", {"question": q}), ("scroll", {"area": "S1", "direction": "down", "amount": "page"}),
+        ("ask", {"question": q}), ("done", {"evidence": "title"})])
+    got = await _simple(models, "open the random channel", slack(), [answered])
+    assert got.call["tool"] == "scroll" and got.reason == "asked_again"
+    assert models.planned[1][1]["note"] == 'The person already answered that: "yeah". Keep going with the next step.'
+    # Nothing left but a refused done after the answered ask: the run fails, it doesn't ask again.
+    models.plans.append(("ask", {"question": q}))
+    got = await _simple(models, "open the random channel", slack(), [answered])
+    assert got.call["tool"] in ("fail", "ask") and got.call.get("args", {}).get("question") != q
+    for words in ("press that element", "scroll the list", "Never ask again", '"yeah"'):
+        assert words in vc.SIMPLE_SYSTEM
+
+
+def test_a_title_change_that_is_only_a_count_is_no_evidence():
+    assert vc.stable_title("Inbox (3) - user@example.com - Gmail") == "Inbox - user@example.com - Gmail"
+    assert vc.stable_title("Slack | 2 new items | acme-example") == "Slack - acme-example"
+    assert vc.stable_title("(12) Acme Chat") == vc.stable_title("Acme Chat") == "Acme Chat"
+    m = vc.Map.of(slack())
+    badge = [_ran({"tool": "press", "args": {"element": "E2"}}, changes={"title": ["Inbox (3) - Gmail", "Inbox (4) - Gmail"]})]
+    moved = [_ran({"tool": "press", "args": {"element": "E2"}}, changes={"title": ["Inbox (3) - Gmail", "Pricing - Gmail"]})]
+    assert not vc.evidence_moved("title", badge, m) and vc.evidence_moved("title", moved, m)
+
+
+def test_each_round_goes_to_the_round_log_by_ref_and_role_only(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOG_DIR", str(tmp_path))
+    m = vc.Map.of(slack())
+    out = vc.Next(call={"tool": "type", "args": {"element": "E4", "text": "secret words"}}, by="planning", branch="in_window",
+                  ms=42, reason="evidence_unchanged")
+    out.target = vc._target(out.call, m)
+    vc.record_round(out, "simple")
+    row = json.loads((tmp_path / vc.ROUND_LOG).read_text().strip())
+    assert {k: row[k] for k in ("decider", "branch", "tool", "by", "ms", "reason", "ref", "role")} == {
+        "decider": "simple", "branch": "in_window", "tool": "type", "by": "planning", "ms": 42,
+        "reason": "evidence_unchanged", "ref": "E4", "role": "textfield"}
+    assert "secret" not in (tmp_path / vc.ROUND_LOG).read_text()

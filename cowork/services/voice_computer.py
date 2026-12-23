@@ -29,9 +29,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from cowork.services import tool_router
@@ -403,6 +405,24 @@ def facts(m: Map, history: list[dict] = ()) -> list[tuple[str, str]]:
     return out[:DECIDE_CHOICES]
 
 
+#: The parts of a window title that change on their own: unread counts and "N new items" badges.
+_VOLATILE_TITLE = re.compile(r"(?i)\(\d+\+?\)|\[\d+\+?\]|\b\d+\+? (?:new|unread)(?: (?:items?|messages?|notifications?|"
+                             r"mentions?|emails?))?\b|^\W*\d+\+?\W+(?=\w)|[•●]")
+
+
+def stable_title(title: Any) -> str:
+    """*title* without its volatile parts ("Inbox (3) - Gmail" -> "Inbox - Gmail"): a window's identity."""
+    text = _VOLATILE_TITLE.sub(" ", str(title or ""))
+    return " ".join(re.sub(r"(?:\s*[-–—|·:]\s*){2,}", " - ", text).split()).strip(" -–—|·:")
+
+
+def _title_moved(change: Any) -> bool:
+    """Whether a title change is a real one, not only a count or badge (a change of [before, after], or any)."""
+    if isinstance(change, list) and len(change) == 2:
+        return stable_title(change[0]).casefold() != stable_title(change[1]).casefold()
+    return bool(change)
+
+
 def _changes(history: list[dict]) -> list[dict]:
     return [c for h in history if isinstance(c := ((h.get("result") or {}).get("changes")), dict)]
 
@@ -430,7 +450,7 @@ def evidence_moved(fact: str, history: list[dict], m: Map, goal: str = "") -> bo
         said = _target_words(goal)
         return bool(said) and any(_target_words(_s(c.get("first"), 80)) & said for c in _contents(history))
     for c in _changes(history):
-        if kind == "title" and c.get("title"):
+        if kind == "title" and c.get("title") and _title_moved(c["title"]):
             return True
         if kind == "front_app" and c.get("front_app"):
             return True
@@ -1034,6 +1054,7 @@ class Next:
     ms: int = 0
     p: float | None = None
     branch: str = ""  # the simple decider's: bring_up or in_window
+    target: dict = field(default_factory=dict)  # the call's target ref and its role, for the round log
 
     def as_response(self) -> dict:
         return {"contract": CONTRACT, "call": self.call, "by": self.by, "model": self.model, "escalated": self.escalated,
@@ -1074,10 +1095,12 @@ async def _decide(access: tool_router.Access, tools: list[dict], state: str, fil
     return name, args, str(result.model or access.model or ""), result.p
 
 
-async def _plan(llm: Any, tools: list[dict], state: str, timeout: float, system: str = SYSTEM) -> tuple[str, dict, str]:
+async def _plan(llm: Any, tools: list[dict], state: str, timeout: float, system: str = SYSTEM,
+                images: list[dict] | None = None) -> tuple[str, dict, str]:
     from cowork.services.voice_consult import anton_tools
 
-    answer = await asyncio.wait_for(llm.plan(system=system, messages=[{"role": "user", "content": [{"type": "text", "text": state}]}],
+    content = [*(images or []), {"type": "text", "text": state}]
+    answer = await asyncio.wait_for(llm.plan(system=system, messages=[{"role": "user", "content": content}],
                                              tools=anton_tools(tools), max_tokens=MAX_TOKENS), timeout)
     calls = answer.tool_calls or []
     model = str(getattr(answer, "model", "") or getattr(llm, "planning_model", "") or "")
@@ -1106,13 +1129,13 @@ def planning_filler(planning: Callable[[], Awaitable[Any]], full_state: str) -> 
 async def next_call(*, goal: str, corrections: list[str], map_: dict, history: list[dict],
                     access: tool_router.Access | None, planning: Callable[[], Awaitable[Any]] | None = None,
                     decide_timeout: float = DECIDE_TIMEOUT_S, plan_timeout: float = PLAN_TIMEOUT_S,
-                    decider: str = "default") -> Next:
+                    decider: str = "default", screen: dict | None = None) -> Next:
     """The one next computer-api.1 call toward *goal*. *planning* returns the person's planning LLM (or None), asked
     for words the decisions model can't write and on the help path; it should cache what it opens. *decider*
     "simple" is the two-branch decider (simple_call)."""
     if decider == "simple":
         return await simple_call(goal=goal, corrections=corrections, map_=map_, history=history, access=access,
-                                 planning=planning, decide_timeout=decide_timeout, plan_timeout=plan_timeout)
+                                 planning=planning, decide_timeout=decide_timeout, plan_timeout=plan_timeout, screen=screen)
     started = time.monotonic()
     history = [h for h in history if isinstance(h, dict)][-MAX_HISTORY:]
     out = Next()
@@ -1177,7 +1200,7 @@ async def next_call(*, goal: str, corrections: list[str], map_: dict, history: l
     call, guard = guarded(call, m, history)
     if guard:
         out.by, out.reason = "guard", (f"{out.reason}; {guard}" if out.reason else guard)
-    out.call = call
+    out.call, out.target = call, _target(call, m)
     return _done(out, started, goal)
 
 
@@ -1193,8 +1216,16 @@ IN_WINDOW = ("tab_select", "menu_select", "pane_focus", "section_open", "scroll"
              "done", "ask")
 SIMPLE_SYSTEM = """You drive a person's computer one tool call at a time, inside the window in front, toward their goal.
 You get the goal, what they said since, every call so far with its verified result, and the window's map (its
-structure, menus and elements by ref). Call exactly one tool: the next step. Call done only when a result shows the
-goal is met, naming that evidence; ask when you need the person. Never type the person's instruction as text."""
+structure, menus and elements by ref); there may be a screenshot of the window too. Element refs, roles and positions
+come from the map only: the screenshot shows what the person sees, to tell which element is which.
+Call exactly one tool: the next step.
+- To open, go to or pick something the person named (a channel, a row, a tab, a button), press that element. Prefer it
+  to menus and keys.
+- When it isn't in the map or the screenshot, scroll the list or area it would be in to reveal it, then press it.
+- Call done only when a result shows the goal is met, naming that evidence.
+- Ask only when you need the person. Never ask again what they already answered: an answer like "yes", "yeah", "go on"
+  means keep going with the next step.
+- Never type the person's instruction as text."""
 
 
 def _route_tool(m: Map) -> dict:
@@ -1238,20 +1269,67 @@ async def _pick(tool: dict, state: str, access: tool_router.Access | None, llm: 
     return (str(args.get(arg) or "") if name == name_ else ""), model, None
 
 
-def _simple_state(goal: str, corrections: list[str], m: Map, history: list[dict]) -> str:
-    """The in-window request: the objective, corrections, every call with its result, and the front window's map."""
+def _simple_state(goal: str, corrections: list[str], m: Map, history: list[dict], *, seen: dict | None = None,
+                  note: str = "") -> str:
+    """The in-window request: the objective, corrections, every call with its result, and the front window's map;
+    the screenshot's size when one is sent, and why a call was refused when one was."""
     body = json.loads(prompt(goal, corrections, m, history, full=False))
     for k in ("dialogs", "areas", "dividers"):
         body.pop(k, None)
     body["window"] = m.raw.get("window") or {}
+    if seen:
+        body["screenshot"] = seen
+    if note:
+        body["note"] = note
     return json.dumps(body, ensure_ascii=False, default=str)
+
+
+#: The most screenshot the client may send: about 1.5 MB of base64.
+MAX_SCREEN_B64 = 2_000_000
+
+
+def screen_blocks(screen: dict | None, m: Map) -> tuple[list[dict], dict]:
+    """The front window's screenshot as the planning model's image block, with its size: only a JPEG of the window
+    the map is of (an older window's is left out). It goes to the person's planning model only, never to a log."""
+    if not isinstance(screen, dict):
+        return [], {}
+    data, ref = screen.get("jpeg_b64"), str(screen.get("window_ref") or "")
+    if not isinstance(data, str) or not data or len(data) > MAX_SCREEN_B64 or not re.fullmatch(r"[A-Za-z0-9+/=]+", data):
+        return [], {}
+    window = str((m.raw.get("window") or {}).get("ref") or "")
+    if ref and window and ref != window:
+        return [], {}
+    size = {k: screen[k] for k in ("w", "h") if isinstance(screen.get(k), (int, float)) and screen[k] > 0}
+    return [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": data}}], \
+        {**size, "window_ref": window or ref}
+
+
+def _answered(call: dict, history: list[dict]) -> str:
+    """The person's answer to this same question earlier in the run ("" when it wasn't asked and answered)."""
+    q = _s((call.get("args") or {}).get("question"), 300).casefold()
+    for h in reversed(history):
+        c, r = h.get("call") or {}, h.get("result") or {}
+        if c.get("tool") == "ask" and _s((c.get("args") or {}).get("question"), 300).casefold() == q and _s(r.get("answer")):
+            return _s(r.get("answer"), 120)
+    return ""
+
+
+def _target(call: dict, m: Map) -> dict:
+    """The call's target, by ref and role only (no words): what the round log keeps."""
+    args = call.get("args") or {}
+    ref = next((str(args[k]) for k in ("element", "window", "tab", "menu", "pane", "section", "area", "button", "dialog")
+                if isinstance(args.get(k), str) and args.get(k)), "")
+    item = m.by_ref.get(ref) or {}
+    return {"ref": ref, "role": _role(item) or m.kind(ref)} if ref else {}
 
 
 async def simple_call(*, goal: str, corrections: list[str], map_: dict, history: list[dict],
                       access: tool_router.Access | None, planning: Callable[[], Awaitable[Any]] | None = None,
-                      decide_timeout: float = DECIDE_TIMEOUT_S, plan_timeout: float = PLAN_TIMEOUT_S) -> Next:
+                      decide_timeout: float = DECIDE_TIMEOUT_S, plan_timeout: float = PLAN_TIMEOUT_S,
+                      screen: dict | None = None) -> Next:
     """The simple decider's next computer-api.1 call: route, then bring up (a pick) or act in the window (one tool
-    call by the planning model)."""
+    call by the planning model, with the window's screenshot when the client sent one). A refused done, or an ask
+    the person already answered, is planned once more without it."""
     started = time.monotonic()
     history = [h for h in history if isinstance(h, dict)][-MAX_HISTORY:]
     out = Next()
@@ -1283,22 +1361,32 @@ async def simple_call(*, goal: str, corrections: list[str], map_: dict, history:
             if planner is None:
                 out.reason = "no_planning_model"
             else:
-                tools = build_tools(m, goal, corrections, history, choices=PLAN_CHOICES)
-                tools = Tools(tools=[t for t in tools.tools if t["function"]["name"] in IN_WINDOW], facts=tools.facts, goal=goal)
-                name, args, out.model = await _plan(planner, planning_tools(tools.tools), _simple_state(goal, corrections, m, history),
-                                                    plan_timeout, system=SIMPLE_SYSTEM)
-                out.by = "planning"
-                call, bad = as_call(name, args, m, tools) if name else (None, "no_pick")
-                if call is not None and _instruction_echo(call, goal):
-                    call, bad = None, "text_is_instruction"
-                if call is not None and call["tool"] == "done":
-                    fact = str(call["args"].get("evidence") or "")
-                    bad = "done_before_any_call" if not history else "evidence_unchanged" \
-                        if not evidence_moved(fact, history, m, goal) else evidence_fits(fact, tools.facts.get(fact, ""), goal, m)
-                    if bad:
-                        call = {"tool": "ask", "args": {"question": "I can't see that it's done yet. Should I keep going?"},
-                                "why": "done needs evidence that changed"}
-                out.reason = bad
+                built = build_tools(m, goal, corrections, history, choices=PLAN_CHOICES)
+                images, seen = screen_blocks(screen, m)
+                note = ""
+                for drop in ((), ("done",), ("done", "ask")):
+                    tools = Tools(tools=[t for t in built.tools if t["function"]["name"] in IN_WINDOW and
+                                         t["function"]["name"] not in drop], facts=built.facts, goal=goal)
+                    name, args, out.model = await _plan(planner, planning_tools(tools.tools),
+                                                        _simple_state(goal, corrections, m, history, seen=seen, note=note),
+                                                        plan_timeout, system=SIMPLE_SYSTEM, images=images)
+                    out.by = "planning"
+                    call, bad = as_call(name, args, m, tools) if name else (None, "no_pick")
+                    if call is not None and _instruction_echo(call, goal):
+                        call, bad = None, "text_is_instruction"
+                    if call is not None and call["tool"] == "done":
+                        fact = str(call["args"].get("evidence") or "")
+                        bad = "done_before_any_call" if not history else "evidence_unchanged" \
+                            if not evidence_moved(fact, history, m, goal) else evidence_fits(fact, built.facts.get(fact, ""), goal, m)
+                        note = f"Your done was refused ({bad}): no result shows the goal is met yet. Take the next step."
+                    elif call is not None and call["tool"] == "ask" and (answer := _answered(call, history)):
+                        bad = "asked_again"
+                        note = f'The person already answered that: "{answer}". Keep going with the next step.'
+                    out.reason = f"{out.reason}; {bad}" if out.reason and bad else (bad or out.reason)
+                    if not bad or bad in ("no_pick", "text_is_instruction") or drop == ("done", "ask"):
+                        break
+                if bad and call is not None and call["tool"] in ("done", "ask"):
+                    call = {"tool": "fail", "args": {}, "why": "no step left that shows the goal met"}
     except Exception as exc:  # noqa: BLE001 -- an ask stands when no model can answer
         out.reason, call = f"simple_failed: {type(exc).__name__}", None
     if call is None:
@@ -1307,8 +1395,36 @@ async def simple_call(*, goal: str, corrections: list[str], map_: dict, history:
     call, guard = guarded(call, m, history)
     if guard:
         out.by, out.reason = "guard", (f"{out.reason}; {guard}" if out.reason else guard)
-    out.call = call
+    out.call, out.target = call, _target(call, m)
     return _done(out, started, goal)
+
+
+#: The round log beside the server's: one JSON line per round, no words and no images, rotated at this size.
+ROUND_LOG = "voice-computer.jsonl"
+ROUND_LOG_MAX_BYTES = 5_000_000
+
+
+def round_log_path() -> Path:
+    from cowork.common.paths import cowork_home
+
+    configured = Path(os.getenv("LOG_DIR") or "")
+    return (configured if configured.is_absolute() else cowork_home() / "logs") / ROUND_LOG
+
+
+def record_round(out: Next, decider: str) -> None:
+    """Append the round to the round log: branch, tool, by, ms, reason and the target's ref and role. Blocking:
+    run it off the event loop. A log that can't be written is skipped."""
+    row = {"ts": round(time.time(), 3), "decider": decider, "branch": out.branch, "tool": out.call.get("tool"), "by": out.by,
+           "model": out.model, "p": out.p, "escalated": out.escalated, "ms": out.ms, "reason": out.reason[:160], **out.target}
+    try:
+        path = round_log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() and path.stat().st_size > ROUND_LOG_MAX_BYTES:
+            path.replace(path.with_suffix(".jsonl.1"))
+        with path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except OSError:
+        logger.warning("voice computer: the round log couldn't be written", extra={"event": "voice_computer_round_log_failed"})
 
 
 def _done(out: Next, started: float, goal: str) -> Next:

@@ -806,6 +806,16 @@ class VoiceNextRequest(BaseModel):
     # The computer-api.1 decider: "simple" routes, then brings up or acts in the window (voice_computer.simple_call);
     # absent or anything else is the default decider.
     decider: str = Field(default="", max_length=20)
+    # The simple decider's front-window screenshot: {jpeg_b64, w, h, window_ref}. It goes to the person's planning
+    # model only, and is never logged or kept.
+    screen: dict | None = None
+
+    @field_validator("screen")
+    @classmethod
+    def _screen_bounded(cls, value: Any) -> Any:
+        if value is not None and len(str(value.get("jpeg_b64") or "")) > voice_computer.MAX_SCREEN_B64:
+            raise ValueError("screen.jpeg_b64 is at most 2,000,000 characters")
+        return value
 
     @field_validator("state", "map", "history")
     @classmethod
@@ -866,7 +876,9 @@ async def voice_next_step(
                 raise HTTPException(status_code=409, detail={"code": "map_resend", "message": "Send the whole map."}) from None
             done: Any = await voice_computer.next_call(goal=body.goal, corrections=body.corrections, map_=map_,
                                                        history=body.history, access=access, planning=planning,
-                                                       decider="simple" if body.decider == "simple" else "default")
+                                                       decider="simple" if body.decider == "simple" else "default",
+                                                       screen=body.screen if body.decider == "simple" else None)
+            await asyncio.to_thread(voice_computer.record_round, done, "simple" if body.decider == "simple" else "default")
         else:
             done = await voice_loop.next_step(goal=body.goal, corrections=body.corrections, state=body.state,
                                               history=body.history, access=access, planning=planning)
