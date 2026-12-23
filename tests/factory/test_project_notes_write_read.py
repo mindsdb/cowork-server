@@ -368,10 +368,10 @@ async def test_only_the_project_coordinator_saves_its_context_state_and_log(
             assert await library_call(mcp, coord.token, "library_write", **attempt) == "not_your_page", attempt
         assert as_they_stand(factory_home, pages) == before
 
-        # Each agent's own analysis pages save as before.
-        report = await library_call(mcp, builder, "library_write", kind="findings", title="Report", markdown="one\n")
+        # The builder saves successive versions of its own analysis page.
+        report = await library_call(mcp, builder, "library_write", kind="design", title="Report", markdown="one\n")
         assert report == {"page_id": report["page_id"], "version": 1, "concurrent_with": None}
-        again = await library_call(mcp, builder, "library_write", kind="findings", title="Report", markdown="two\n",
+        again = await library_call(mcp, builder, "library_write", kind="design", title="Report", markdown="two\n",
                                    base_version=1)
         assert again == {**report, "version": 2}
         updated = await library_call(mcp, updater, "library_write", kind="findings", title="Survey", markdown="Two.\n",

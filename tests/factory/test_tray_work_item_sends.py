@@ -36,10 +36,10 @@ from tests.factory.tray_setup import (
 
 
 def _page(*, db_uri: str, work_item_id: str | None, title: str) -> str:
-    """A findings page the writer saved for ``work_item_id``."""
+    """A design page the writer saved for ``work_item_id``."""
     return library.write_page(
         db_uri=db_uri, owner_user_id=OWNER, project_id=PROJECT, session_id=WRITER, flow_agent="build",
-        harness="claude_code", work_item_id=work_item_id, kind="findings", title=title, markdown=FIRST,
+        harness="claude_code", work_item_id=work_item_id, kind="design", title=title, markdown=FIRST,
     ).page_id
 
 
@@ -66,7 +66,7 @@ def _carried(note: dict) -> dict:
 
 @pytest.fixture
 def item(*, factory_home, factory_work_item_project, library_api, handoff_held) -> dict[str, str]:
-    """The owner's work item with two findings pages, a page of the owner's
+    """The owner's work item with two design pages, a page of the owner's
     other work item, and the writer of all three, launched and idle."""
     run_factory_migrations(db_uri=factory_home.db_uri)
     db_uri = factory_home.db_uri

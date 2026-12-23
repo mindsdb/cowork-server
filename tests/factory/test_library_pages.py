@@ -196,21 +196,25 @@ def test_committed_changes_and_reads_succeed_while_publication_waits_for_a_write
         assert [(record.event, record.page_id, record.reason) for record in _library_warnings(caplog=caplog)] == [
             ("factory_library_publish_pending", saved.page_id, "SQLITE_BUSY"),
             ("factory_library_publish_pending", item.notes_page_id, "SQLITE_BUSY"),
+            ("factory_library_publish_pending", item.findings_page_id, "SQLITE_BUSY"),
         ]
         assert saved.version == 2
         assert _detail(home=factory_home, page_id=saved.page_id).body_markdown == "second"
-        assert list_pages(db_uri=store["db_uri"], owner_user_id=OWNER)[0].head_version == 2
+        listed = list_pages(db_uri=store["db_uri"], owner_user_id=OWNER)
+        assert {p.page_id: p.head_version for p in listed} == {saved.page_id: 2, item.findings_page_id: 1}
         assert file.read_bytes() == b"first"
         assert dict(factory_home.rows(sql="SELECT page_id,pending_version FROM library_pages")) == {
-            saved.page_id: 2, item.notes_page_id: 1,
+            saved.page_id: 2, item.notes_page_id: 1, item.findings_page_id: 1,
         }
 
     assert _detail(home=factory_home, page_id=saved.page_id).version == 2
     note = _detail(home=factory_home, page_id=item.notes_page_id)
     assert _file(home=factory_home, page=note).read_text() == "Full description"
+    findings = _detail(home=factory_home, page_id=item.findings_page_id)
+    assert _file(home=factory_home, page=findings).read_text() == findings.body_markdown
     assert file.read_bytes() == b"second"
     assert factory_home.rows(sql="SELECT COUNT(pending_version) FROM library_pages") == [(0,)]
-    assert factory_home.rows(sql="SELECT COUNT(*) FROM page_versions") == [(3,)]
+    assert factory_home.rows(sql="SELECT COUNT(*) FROM page_versions") == [(4,)]
     assert factory_home.rows(sql="SELECT COUNT(*) FROM factory_work_items") == [(1,)]
 
 
