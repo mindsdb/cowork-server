@@ -18,8 +18,8 @@ from cowork.factory.contract import (
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.kept_asks import keep_quit_closes_in_transaction, keep_withdrawn_in_transaction
 from cowork.factory.events import (
-    TRUST_STEP_REASON, AdapterDegraded, AdapterDegradedData, Failed, FailedData, Interrupted, InterruptedData, ReasonData,
-    SessionEnded, SessionLaunchingData, SessionStarted,
+    NOT_BACK_REASON, PROCESS_EXIT_REASON, TRUST_STEP_REASON, AdapterDegraded, AdapterDegradedData, Failed, FailedData,
+    Interrupted, InterruptedData, ReasonData, SessionEnded, SessionLaunchingData, SessionStarted,
 )
 from cowork.factory.models import (
     AskRow, FactoryClaudeHookState, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation,
@@ -27,8 +27,8 @@ from cowork.factory.models import (
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import (
-    after_launch, ended_by_user_in_transaction, launch_for_sequence, reached_harness, runs_the_trust_step,
-    session_boundary, stored_projection, trust_step_in_place,
+    after_launch, ended_by_user_in_transaction, launch_for_sequence, never_came_back, reached_harness, registered_on,
+    runs_the_trust_step, session_boundary, stored_projection, trust_step_in_place,
 )
 from cowork.factory.session_rows import finish_managed_hook_gap
 from cowork.factory.session_state import SessionProjection
@@ -408,20 +408,23 @@ def _project_exit(*, db: Session, launch: FactoryEventRow, receipt: FactoryHoste
         return_unwritten_sends_at_quit(session=db, launch=launch, at=receipt.at)
         interrupted = Interrupted(**scope, data=InterruptedData(exit_code=receipt.exit_code))
         append_in_transaction(session=db, event=interrupted)
-        # A quit of Codex's trust step keeps a submitted sign-off, since that process ran no agent.
-        withdrawn = withdraw_for_session_event(session=db, event=interrupted,
-                                               ran_no_agent=runs_the_trust_step(launch=launch, tab=tab))
+        # The next start brings the agent back, and Sign off needs no process, so a submitted sign-off stays open.
+        withdrawn = withdraw_for_session_event(session=db, event=interrupted, keeps_sign_off=True)
         # What the quit itself withdraws stays in the Inbox as kept cards too.
         keep_withdrawn_in_transaction(session=db, ask_ids=withdrawn, cut="quit", reason=AGENT_INTERRUPTED)
         return withdrawn
     else:
+        trust_step = runs_the_trust_step(launch=launch, tab=tab)
+        # A Stop that ended the process asked for this exit.
+        not_back = (not trust_step and last_end is None and not (stopped and registered_on(launch=launch, tab=tab))
+                    and never_came_back(session=db, launch=launch, exit_code=receipt.exit_code))
         # The trust step's exit, whatever its code, leaves the agent Stopped for Start again.
         failed = receipt.exit_code != 0 or (
             last_end is None and hook_end is None and not reached_harness(session=db, launch=launch, projection=row)
         )
-        if failed and not runs_the_trust_step(launch=launch, tab=tab):
+        if failed and not trust_step and not not_back:
             append_in_transaction(session=db, event=Failed(**scope, data=FailedData(
-                reason="process_exit", exit_code=receipt.exit_code,
+                reason=PROCESS_EXIT_REASON, exit_code=receipt.exit_code,
             )))
         if last_end is not None and not stopped:
             return []
@@ -430,9 +433,10 @@ def _project_exit(*, db: Session, launch: FactoryEventRow, receipt: FactoryHoste
         if hook_end is not None and not stopped:
             event = hook_end
         else:
-            event = SessionEnded(**scope, data=ReasonData(reason="process_exit"))
+            event = SessionEnded(**scope, data=ReasonData(reason=NOT_BACK_REASON if not_back else PROCESS_EXIT_REASON))
     append_in_transaction(session=db, event=event)
-    return withdraw_for_session_event(session=db, event=event, ran_no_agent=runs_the_trust_step(launch=launch, tab=tab))
+    # Neither process ran the agent, which still waits at its sign-off.
+    return withdraw_for_session_event(session=db, event=event, keeps_sign_off=trust_step or not_back)
 
 
 def record_exit(*, db_uri: str, session_id: str, exited: HostedTabExit, expected_seq: int | None = None,
