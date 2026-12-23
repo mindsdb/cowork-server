@@ -42,6 +42,7 @@ from cowork.common.paths import (
 )
 from cowork.factory.lineage import CheckoutUnreadable, checkout_head
 from cowork.factory.watched_files import is_link
+from cowork.factory.stage_steps import StageStep
 from cowork.factory.starter_skills import FACTORY_BUILTIN_ORIGIN, FACTORY_PLUGIN_SKILL_PREFIX, FACTORY_SKILL_SLUGS
 from cowork.managed import ManagedSkills, readonly_skill_dirs
 from cowork.models.skill import Skill
@@ -75,7 +76,7 @@ REPLACED_TEAM = f"{REPLACED_FOLDER}/team.md"
 #: path the team's ``SKILL.md`` names, such as ``references/lint.md``, is at ``replaced/team/references/lint.md``.
 REPLACED_TEAM_FOLDER = f"{REPLACED_FOLDER}/team"
 #: The metadata keys a winner that leaves one out takes from the next layer below that has it.
-CASCADED_KEYS = ("cowork.agents", "cowork.requires")
+CASCADED_KEYS = ("cowork.agents", "cowork.requires", "cowork.steps")
 #: Flat metadata keys an adapted skill's ``SKILL.md`` carries (``cowork.services.skill_adaptation``).
 ADAPTED_FROM = "cowork.adapted_from"
 ADAPTED_FORM = "cowork.adapted_form"
@@ -207,6 +208,7 @@ class SkillBundle(BaseModel):
     schema_version: Literal[1, 2] = 1
     skills: list[BundledSkill]
     agent_skill: PluginSkillName | None = None
+    stage_steps: list[StageStep] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class SkillUnavailable(Exception):

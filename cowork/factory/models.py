@@ -375,6 +375,7 @@ class AskRow(FactoryModel, table=True):
     )
 
     ask_id: str = Field(primary_key=True)
+    skill_step_id: str | None = None
     # Private hook correlation. The public Ask contains only the redacted grant.
     hook_match: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     opened_seq: int = 0
