@@ -333,11 +333,36 @@ def _compact(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", _fold(text))
 
 
+#: What a sidebar row adds after a place's name ("acme_daily (Channel)", "Dana Example (DM)"): not part of the name.
+_DESCRIPTOR = re.compile(r"(?i)\s*\((?:private |public )?(?:channel|dm|direct message|group dm|group)[^()]{0,40}\)\s*$")
+
+
+def name_key(text: str) -> str:
+    """The one form every name match compares (picker, name lookup, the consult's checks, place checks): case and
+    accents folded, a leading # or @ and a row's "(Channel)" dropped, and _ - . / · and spaces all one separator,
+    joined: "Acme Hub Daily Stats" = "acmehub_daily_stats" = "AcmeHub-Daily-Stats" = "acme.hub.daily.stats"."""
+    return "".join(name_tokens(text))
+
+
+def name_tokens(text: str) -> list[str]:
+    """The name's words under ``name_key``'s rule: ["acmehub", "daily", "stats"] for "#AcmeHub_Daily-Stats"."""
+    bare = _DESCRIPTOR.sub("", " ".join(str(text or "").split())).lstrip("#@ ")
+    return [w for w in re.split(r"[\s_\-./·]+", _fold(bare)) if w and re.search(r"[^\W_]", w)]
+
+
+def same_name(said: str, shown: str) -> bool:
+    """Whether a name said and a name shown are the same place by ``name_key`` (joined, so split or camel-joined
+    words match either way)."""
+    key = name_key(said)
+    return bool(key) and key == name_key(shown)
+
+
 def _name_pool(context: dict, kind: str = "") -> list[str]:
     raw = [*(context.get("screen_names") or []), *(_memory(context).get("confirmed_names") or []),
            *(_memory(context).get("candidates") or [])]
     names, seen = [], set()
     for n in raw:
+        n = _DESCRIPTOR.sub("", n) if isinstance(n, str) else n  # "acme_daily (Channel)" is the row of acme_daily
         if not isinstance(n, str) or not n.strip() or len(n) > 120 or n in seen:
             continue
         seen.add(n)
@@ -370,7 +395,7 @@ def resolve_name(heard: str, context: dict, spelled: str | None = None, kind: st
     if not names or not heard:
         return heard, []
     want = _compact(heard)
-    exact = [n for n in names if _compact(n) == want]
+    exact = [n for n in names if same_name(heard, n)]
     if exact:
         return exact[0], []
     words = [w for w in re.split(r"[\s,]+", _fold(heard)) if w]
@@ -916,6 +941,11 @@ def _instruction(t: str, context: dict, spelled: str | None) -> Pick | None:
         out = rule(t, low, context, spelled)
         if out is not None:
             return out
+    parts = [p for p in re.split(r"(?<=[.!?])\s+|\s*(?<=\w)-\s+", t) if p.strip(" .,!?-")]
+    if len(parts) > 1:  # "Can you- yeah, thank you. Can you open the channel X": the last thing said is the step
+        last = _norm(parts[-1])
+        if last and last != t:
+            return _instruction(last, context, spelled)
     return None
 
 
@@ -1623,7 +1653,8 @@ def _r_open_named(t, low, context, spelled):
     if not m or _is_app(m.group("x"), context) or _URL.search(m.group("x")) or re.match(r"(?i)^(?:find|show)\b", t):
         return None
     titles = {str(w.get("title")) for w in (context.get("windows") or []) if isinstance(w, dict)}
-    context = {**context, "screen_names": [n for n in (context.get("screen_names") or []) if n not in titles]}
+    context = {**context, "_shown": list(context.get("screen_names") or []),
+               "screen_names": [n for n in (context.get("screen_names") or []) if n not in titles]}
     x = m.group("x").strip()
     if re.fullmatch(r"(?i)(?:the )?(?:very )?(?:top|bottom|end|start|beginning|middle)(?: of (?:the |this )?(?:page|list|"
                     r"document|doc|file|thread|chat|conversation|sheet))?|(?:arriba|abajo)(?: del todo)?|(?:el )?(?:principio|"
@@ -1633,7 +1664,7 @@ def _r_open_named(t, low, context, spelled):
         x = spelled
     # A person or channel name, never a line of page text ("Welcome to the Acme docs."): short, no sentence end.
     names = [n for n in _name_pool(context) if len(n.split()) <= 4 and not re.search(r"[.!?:]$", n.strip())]
-    context = {**context, "screen_names": [n for n in context["screen_names"] if n in names]}
+    context = {**context, "screen_names": [n for n in context["screen_names"] if isinstance(n, str) and _DESCRIPTOR.sub("", n) in names]}
     if not names:
         return None
     name, cands = resolve_name(x, context, spelled)
@@ -1641,7 +1672,9 @@ def _r_open_named(t, low, context, spelled):
         return None
     if app_kind(context) and _discussed_app(context).casefold() not in _CHAT:
         return _p("click", LIKELY, label=name)  # a row, tab or button of the app in front, never a chat
-    kind = "channel" if name.startswith("#") or (" " not in name and "_" in name) else "dm"
+    kind = "channel" if name.startswith("#") or (" " not in name and re.search(r"[_.\-]", name)) or any(
+        isinstance(n, str) and re.search(r"(?i)\((?:private |public )?channel", n) and same_name(name, n)
+        for n in context.get("_shown") or []) else "dm"
     return Pick("open_place", {"name": name.lstrip("#") if kind == "channel" else name, "kind": kind},
                 place=_named_app_place(t, context), confidence=LIKELY)
 

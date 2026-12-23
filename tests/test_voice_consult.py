@@ -434,7 +434,9 @@ async def test_a_risky_recovery_still_asks_or_never_runs(step_mode, llm):
 
 async def test_the_same_step_again_is_cant(step_mode, llm):
     llm.llm = FakeLLM(calls=[_call("open_place", name="ACMEHUB-payments")])  # the screen's name, as tried
-    got = (await _consult(_step_body(instruction="i-same", tried={"macro": "open_place", "params": {"name": "acmehub-payments"}}))).json()
+    hidden = {**SLACK, "screen_names": ["general", "Send"]}  # not shown: a visible item would be clicked instead
+    got = (await _consult(_step_body(instruction="i-same", context=hidden,
+                                     tried={"macro": "open_place", "params": {"name": "acmehub-payments"}}))).json()
     assert got["pick"] is None and got["reason"] == "same_step"
 
 
@@ -551,3 +553,15 @@ async def test_a_recovery_to_a_place_never_closes_the_switcher_and_says_what_its
     assert got["pick"] is None and got["reason"] == "dismisses"
     said = json.loads(llm.llm.seen[0][1]["messages"][0]["content"][0]["text"]) and llm.llm.seen[0][1]["system"]
     assert "never close, cancel or dismiss" in said
+
+
+@pytest.mark.parametrize("shown", ["acmehub_daily_stats", "AcmeHub-Daily-Stats", "acme.hub.daily.stats", "#AcmeHubDailyStats",
+                                   "acmehub_daily_stats (Channel)"])
+async def test_a_recovery_to_a_place_clicks_the_visible_item_by_the_shared_name_rule(step_mode, llm, shown):
+    context = {"front_app": "Slack", "front_window": "inbound-inquiries (Channel) - Acme - Slack",
+               "screen_names": ["inbound-inquiries", "acmehub_payments", shown], "memory": {"last_place": {"app": "Slack"}}}
+    llm.llm = FakeLLM(calls=[_call("click", label="inbound-inquiries")])
+    got = (await _consult(_step_body(say="Can you open the channel Acme Hub Daily Stats", context=context,
+                                     tried={"macro": "open_place", "params": {"name": "Acme Hub Daily Stats", "kind": "channel"}},
+                                     instruction=f"i-shown-{shown}"))).json()
+    assert got["pick"]["params"] == {"label": shown.lstrip("#")}

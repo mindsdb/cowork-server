@@ -869,3 +869,15 @@ async def test_a_pointed_pick_never_asks_the_decisions_model():
 
     got = await voice_step.pick("this one", SIDEBAR, access=Never())
     assert got.by == "rule" and got.params == {"label": "Add channels"} and not got.model
+
+
+@pytest.mark.parametrize("shown", ["acmehub_daily_stats", "AcmeHub-Daily-Stats", "acme.hub.daily.stats", "#acmehub_daily_stats",
+                                   "acmehub_daily_stats (Channel)", "AcmeHubDailyStats"])
+def test_one_name_rule_matches_underscores_hyphens_dots_and_joined_words(shown):
+    for said in ("Acme Hub Daily Stats", "acmehub daily stats", "AcmeHub_Daily_Stats", "ácme hub daily stats"):
+        assert voice_step.same_name(said, shown), (said, shown)
+    assert not voice_step.same_name("Acme Hub Daily", shown) and not voice_step.same_name("", shown)
+    context = {"front_app": "Slack", "front_window": "inbound-inquiries (Channel) - Acme - Slack", "apps": ["Slack"],
+               "screen_names": ["inbound-inquiries", "acmehub_payments", shown]}
+    got = voice_step.pick_rules("Can you- Yeah, thank you. Can you open the channel Acme Hub Daily Stats", context)
+    assert got.macro == "open_place" and voice_step.same_name(got.params["name"], shown) and "(" not in got.params["name"]

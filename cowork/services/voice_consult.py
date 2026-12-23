@@ -336,7 +336,8 @@ _STEP_REASONS = frozenset({"", "not_stuck", "already_consulted", "outside_contra
 #: The steps that go to a place by name, and a control that closes the dialog or switcher a place is found in.
 _GOING = frozenset({"open_place", "name_lookup"})
 _DISMISS = re.compile(r"(?i)^\s*(?:close|cancel|dismiss|x|×|✕|done|back|not now|escape|esc)\b")
-_PLACE_SAID = re.compile(r"(?i)\b(?:open|go to|switch to|take me to|jump to|find|abre|ve a)\s+(?:the |my |el |la )?(?P<n>.+?)"
+_PLACE_SAID = re.compile(r"(?i)\b(?:open|go to|switch to|take me to|jump to|find|abre|ve a)\s+(?:the |my |el |la )?"
+                         r"(?:(?:channel|canal|dm|conversation)\s+(?:called |named |llamado )?)?(?P<n>.+?)"
                          r"(?:\s+(?:channel|conversation|dm|canal|chat))?\s*[.!?]?$")
 _MAIL_OR_CHAT = frozenset({"slack", "microsoft teams", "teams", "discord", "mail", "outlook", "gmail", "messages"})
 
@@ -510,6 +511,15 @@ def visible_click(pick: dict, context: dict, tried: dict) -> dict:
             **({"place": pick["place"]} if pick.get("place") else {})}
 
 
+def _same_params(a: dict, b: dict) -> bool:
+    """The same step's params: names equal by ``voice_step.same_name``, everything else as is."""
+    from cowork.services import voice_step
+
+    return a.keys() == b.keys() and all(
+        voice_step.same_name(str(v), str(b[k])) if isinstance(v, str) and isinstance(b[k], str) else v == b[k]
+        for k, v in a.items())
+
+
 def place_wanted(say: str, tried: dict) -> str:
     """The place a stuck step was going to: the tried step's name, else the name said after "open"/"go to"."""
     params = tried.get("params") or {}
@@ -529,12 +539,12 @@ def going_step(pick: dict, say: str, tried: dict, context: dict) -> tuple[dict |
         return pick, None
     labels = [*(context.get("screen_names") or []),
               *(e.get("label") for e in context.get("elements") or [] if isinstance(e, dict))]
-    want = voice_step._compact(name)
-    shown = sorted({n.lstrip("#") for n in labels if isinstance(n, str) and want and voice_step._compact(n) == want}, key=len)
+    # The visible item that is the name (voice_step.same_name: joined, split, hyphenated, underscored or dotted).
+    shown = sorted({n.lstrip("#") for n in labels if isinstance(n, str) and voice_step.same_name(name, n)}, key=len)
     label = str(pick["params"].get("label") or "") if pick["macro"] == "click" else ""
     dismisses = (label and _DISMISS.match(label)) or (pick["macro"] == "press_keys" and
                                                      str(pick["params"].get("combo") or "").casefold() in ("escape", "esc"))
-    if shown and (dismisses or (label and voice_step._compact(label) != want)):
+    if shown and (dismisses or pick["macro"] != "click" or not voice_step.same_name(name, label)):
         pick = {"macro": "click", "params": {"label": shown[0][:STEP_NAME_CHARS]}, **({"place": pick["place"]} if pick.get("place") else {})}
     elif dismisses:
         return None, None  # closing the switcher is never a way to the place
@@ -648,7 +658,7 @@ async def step_consult(
                     picked = {**picked, "params": {"compose": said, **({"field": field} if field else {})}}
                 if picked is None:
                     out.reason = out.reason or "outside_contract"
-                elif picked["macro"] == tried_macro and picked["params"] == (tried.get("params") or {}):
+                elif picked["macro"] == tried_macro and _same_params(picked["params"], tried.get("params") or {}):
                     out.reason = "same_step"
                 else:
                     safe, why = risk_of(picked, context)
@@ -662,6 +672,7 @@ async def step_consult(
     logger.info(
         "voice step consult: %s in %d ms", (out.pick or {}).get("macro") or "can't", out.ms,
         extra={"event": "voice_step_consult", "tried": tried_macro, "pick": (out.pick or {}).get("macro"),
+               "label": str(((out.pick or {}).get("params") or {}).get("label") or "")[:STEP_NAME_CHARS] or None,
                "reason": out.reason if out.reason in _STEP_REASONS else "model_cant", "model": out.model, "ms": out.ms, "error": out.error},
     )
     return out

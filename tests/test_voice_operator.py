@@ -2429,3 +2429,35 @@ def test_heard_lines_are_user_messages_the_denial_retry_reads():
              operator.OperatorMessage(role="user", name="heard", content="No, you're not")]
     got = operator.denied_retry(heard, ["Slack"], frozenset({operator.OPERATE_COMPUTER}))
     assert got["tool_calls"][0]["arguments"]["goal"] == "In Slack, find the channel acme hub daily stats"
+
+
+
+async def test_a_look_for_a_place_still_owed_opens_it(monkeypatch, inference, decisions_model, mac, no_server_work):
+    from cowork.services import voice_screen
+
+    asked = []
+
+    async def answer_from_frame(scope, question, frame, right_now):
+        asked.append(question)
+        return voice_screen.VisionAnswer(
+            spoken="Yes, I see it: acmehub_daily_stats is in your sidebar, four below inbound-inquiries.", model="vision")
+
+    monkeypatch.setattr(voice_screen, "answer_from_frame", answer_from_frame)
+    looked = _looked_for("It's right there, close to inbound inquiries. It's called Acme Hub Daily Stats", app="Slack")
+    looked["messages"][:0] = [
+        {"role": "user", "content": "Can you open the channel Acme Hub Daily Stats"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "o1", "type": "function", "function": {
+            "name": "operate_computer", "arguments": json.dumps({"goal": "Open the Acme Hub Daily Stats channel", "app": "Slack"})}}]},
+        {"role": "tool", "tool_call_id": "o1", "content": "It shows inbound-inquiries, not acmehub_daily_stats."},
+        {"role": "assistant", "content": "It's still showing inbound-inquiries."},
+    ]
+    body = (await _operate(looked)).json()
+    [call] = body["tool_calls"]
+    assert call["name"] == "operate_computer" and call["arguments"] == {"goal": "Open acmehub_daily_stats", "app": "Slack"}
+    assert "Open the Acme Hub Daily Stats channel" in asked[0]
+
+
+def test_the_name_a_look_read_is_the_owed_places_by_the_shared_rule():
+    assert operator.seen_name("I see acme.hub.daily.stats in the sidebar.", "Open the Acme Hub Daily Stats channel") == \
+        "acme.hub.daily.stats"
+    assert operator.seen_name("I see #general in the sidebar.", "Open the Acme Hub Daily Stats channel") == ""

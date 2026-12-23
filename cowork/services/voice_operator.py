@@ -570,8 +570,48 @@ def enforce_tiers(answer: dict[str, Any], messages: list[OperatorMessage], apps:
     return {"content": "", "tool_calls": [call]}
 
 
-_ACT_ASKED = re.compile(r"(?i)\b(?P<verb>click|tap|press|open|join|select|pick|choose|create|add|make|start|abre|haz clic|"
-                        r"pulsa|únete|unete|crea|añade|agrega)\b")
+_ACT_ASKED = re.compile(r"(?i)\b(?P<verb>click|tap|press|open|join|select|pick|choose|create|add|make|start|go to|switch to|"
+                        r"take me to|abre|haz clic|pulsa|únete|unete|crea|añade|agrega|ve a)\b")
+#: A computer task's result that says it didn't get there ("It shows X, not Y", "Nothing in Slack starts like …").
+_NOT_DONE = re.compile(r"(?i)\b(?:not|couldn'?t|can'?t|didn'?t|nothing|still|spell|no (?:such|match))\b")
+
+
+def pending_goal(messages: list[Any]) -> str:
+    """The last computer task's goal when its result says it didn't get there (the person's request still owed), else
+    ""."""
+    results = {str(getattr(m, "tool_call_id", "") or ""): str(m.content or "") for m in messages if getattr(m, "role", "") == "tool"}
+    for m in reversed(messages):
+        for c in getattr(m, "tool_calls", None) or []:
+            if c.function.name != OPERATE_COMPUTER:
+                continue
+            try:
+                goal = str((json.loads(c.function.arguments or "{}") or {}).get("goal") or "")
+            except (TypeError, ValueError):
+                return ""
+            return goal if _NOT_DONE.search(results.get(str(c.id or ""), "")) else ""
+    return ""
+
+
+def _goal_name(goal: str) -> str:
+    m = re.search(r"(?i)\b(?:open|go to|switch to|take me to|join|click|abre|ve a)\s+(?:the |my |el |la )?(?:(?:channel|canal|dm|"
+                  r"conversation)\s+(?:called |named )?)?(?P<n>.+?)(?:\s+(?:channel|conversation|dm|canal|chat))?(?:\s+(?:in|on|en)\s+.*)?"
+                  r"\s*[.!?]?$", " ".join(goal.split()))
+    return m.group("n").strip() if m else ""
+
+
+def seen_name(spoken: str, goal: str) -> str:
+    """The name a look answer read that is the goal's place ("acmehub_daily_stats is in your sidebar" for "Open the
+    Acme Hub Daily Stats channel"), by ``voice_step.same_name``; "" when it names none."""
+    from cowork.services import voice_step
+
+    name = _goal_name(goal)
+    if not name:
+        return ""
+    for w in re.findall(r"[#@]?[^\s,;:!?\"“”()]+", spoken or ""):
+        w = w.rstrip(".")
+        if voice_step.same_name(name, w):
+            return w
+    return ""
 #: A look answer's promise to act ("Sure, I'll open Add channels, just under …"): what it would click.
 _PROMISE = re.compile(r"(?i)\b(?:I(?:'ll| will|'m going to| am going to)|let me)\s+(?:go ahead and\s+)?(?:open|click(?: on)?|tap|"
                       r"press|select|choose|pick)\s+(?:the\s+)?[\"“']?(?P<x>[^,.;!?\"”]{1,80}?)[\"”']?(?=\s+(?:for you|now|then|"
@@ -595,7 +635,7 @@ def looked_target_call(messages: list[Any], target: str, offered: frozenset[str]
     promised to open), operate_computer with that exact label, in the app looked at; None when they asked something
     else or there is no label."""
     request = _person_request(messages)
-    asked = _ACT_ASKED.search(request)
+    asked = _ACT_ASKED.search(request) or _ACT_ASKED.search(pending_goal(messages))  # or the task still owed
     if not target or not asked or OPERATE_COMPUTER not in offered:
         return None
     verb = {"open": "Open", "abre": "Open", "join": "Join", "únete": "Join", "unete": "Join"}.get(asked.group("verb").casefold(), "Click")
@@ -1926,10 +1966,13 @@ async def run_round(
     if screen is not None and frame and (look_id := voice_screen.is_look_result(messages)):
         # The picture goes to the person's own vision model (their agent
         # model, from their providers), never into the history.
-        seen = await voice_screen.answer_from_frame(
-            screen.scope, voice_screen.last_question(messages), frame, screen.right_now(),
-        )
-        if not seen.error and (act := looked_target_call(messages, seen.target or promised_target(seen.spoken), offered)):
+        owed = pending_goal(messages)
+        question = voice_screen.last_question(messages)
+        if owed and not _ACT_ASKED.search(_person_request(messages)):
+            question = f"{question} (They asked: {owed[:voice_tools.MAX_OBJECTIVE_CHARS]})"  # what the look is for
+        seen = await voice_screen.answer_from_frame(screen.scope, question, frame, screen.right_now())
+        target = seen.target or promised_target(seen.spoken) or seen_name(seen.spoken, owed)
+        if not seen.error and (act := looked_target_call(messages, target, offered)):
             # A look that found what they asked to click or open: the step runs with the label seen, never a "can't".
             if memory is not None:
                 memory.remember(voice_memory.Action(look_id, LOOK_AT_SCREEN, {}, f"Saw {seen.target}."))
