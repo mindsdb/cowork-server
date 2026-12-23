@@ -591,6 +591,67 @@ def test_a_mail_delivery_whose_prompt_lands_before_its_written_write_never_reads
         assert db.exec(select(FactoryEventRow).where(FactoryEventRow.kind == "send_record.changed")).all() == []
 
 
+def _opener(*, store, prompt_id: str) -> str:
+    with read_transaction(db_uri=store.db_uri) as session:
+        started = session.exec(select(FactoryEventRow).where(
+            FactoryEventRow.kind == "turn.started", FactoryEventRow.prompt_id == prompt_id,
+        )).one()
+    return started.data["opened_by"]
+
+
+#: What a user copies from the Chat: another session's message with its wrapper, or Claude Code's notice about one.
+_PEER = '<cross-session-message from="uds:/tmp/a.sock" from-name="probe">\nhi there\n</cross-session-message>'
+_NOTICE = "[Cross-session delivery notice] Your message was denied (recipient: uds:/tmp/a.sock; msg_id: m1)."
+
+
+@pytest.mark.parametrize("written", [True, False], ids=["written", "hook-first"])
+@pytest.mark.parametrize("text", [_PEER, _PEER + "\n\nWhat does this want?", _NOTICE])
+@pytest.mark.parametrize("box", ["chat_view", "dock"])
+def test_a_text_send_that_reads_as_another_sessions_message_opens_the_users_turn(
+    *, store, library_api, box, text, written,
+):
+    capability = _typed_writer(store=store)
+    assert _put(client=library_api, body=_queued(text=text, box=box)).json()["delivered"] == "to_type"
+    entered = datetime.now(UTC)
+    if written:
+        _put(client=library_api, body=_written(entered_at=entered, box=box))
+    for index, prompt_id in enumerate(("p-1", "p-2")):
+        hook(capability=capability, kind="UserPromptSubmit", prompt=text, prompt_id=prompt_id,
+             received_at=entered + timedelta(seconds=1 + 2 * index))
+        hook(capability=capability, kind="Stop", last_assistant_message="Done.", prompt_id=prompt_id,
+             received_at=entered + timedelta(seconds=2 + 2 * index))
+    assert _opener(store=store, prompt_id="p-1") == "user"
+    assert _spans(store=store, prompt_id="p-1") == [("typed", 0, len(text))]
+    # One send is one prompt, so the same text again is the other session's.
+    assert _opener(store=store, prompt_id="p-2") == "peer_message"
+
+
+@pytest.mark.parametrize("sent", [
+    None, "hi there", "</cross-session-message>", _PEER.replace("hi there", "Hi there"), _PEER + " ok?",
+], ids=["no-send", "other-words", "its-last-words", "one-letter-apart", "words-after-it"])
+def test_another_sessions_message_is_never_the_users_text_send(*, store, library_api, sent):
+    capability = _typed_writer(store=store)
+    entered = datetime.now(UTC)
+    if sent is not None:
+        _put(client=library_api, body=_queued(text=sent))
+        _put(client=library_api, body=_written(entered_at=entered))
+    hook(capability=capability, kind="UserPromptSubmit", prompt=_PEER, prompt_id="p-1",
+         received_at=entered + timedelta(seconds=1))
+    assert _opener(store=store, prompt_id="p-1") == "peer_message"
+
+
+def test_a_text_send_to_an_earlier_launch_never_makes_another_sessions_message_the_users(*, store, library_api):
+    capability = _typed_writer(store=store)
+    entered = datetime.now(UTC)
+    _put(client=library_api, body=_queued(text=_PEER))
+    _put(client=library_api, body=_written(entered_at=entered))
+    with write_transaction(db_uri=store.db_uri) as session:
+        session.exec(select(FactorySendRecordRow)).one().launch_seq -= 1
+    hook(capability=capability, kind="UserPromptSubmit", prompt=_PEER, prompt_id="p-1",
+         received_at=entered + timedelta(seconds=1))
+    assert _opener(store=store, prompt_id="p-1") == "peer_message"
+
+
 def test_a_held_queued_record_marks_no_prompt(*, store, library_api):
     """A record the writer's state holds typed nothing, so a prompt with its words is the user's own."""
     capability = _typed_writer(store=store)

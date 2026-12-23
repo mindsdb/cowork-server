@@ -216,7 +216,7 @@ def test_private_tool_name_never_reaches_pending_events_or_rollups(factory_home,
 def test_managed_settings_store_only_the_selected_flags_and_plugin():
     settings = {
         "disableSideloadFlags": False, "allowManagedHooksOnly": True, "disableAllHooks": True,
-        "allowManagedModsOnly": False, "allowManagedPermissionRulesOnly": True,
+        "allowManagedModsOnly": False, "allowManagedPermissionRulesOnly": True, "strictPluginOnlyCustomization": True,
         "enabledPlugins": {"cowork-factory@inline": False, "never-store-this": True},
         "env": {"never-store-this": "never-store-this"}, "hooks": {"never-store-this": True},
     }
@@ -227,11 +227,46 @@ def test_managed_settings_store_only_the_selected_flags_and_plugin():
     observed, = decode_logs(payload={"resourceLogs": [_group(record)]})
     assert observed.attributes == {
         "disableSideloadFlags": False, "allowManagedHooksOnly": True, "disableAllHooks": True,
-        "allowManagedModsOnly": False, "allowManagedPermissionRulesOnly": True, "cowork-factory@inline": False,
+        "allowManagedModsOnly": False, "allowManagedPermissionRulesOnly": True, "strictPluginOnlyCustomization": True,
+        "cowork-factory@inline": False,
     }
     assert observed.prompt_id is None
     assert observed.settings_sequence == 1
     assert "never-store-this" not in observed.model_dump_json()
+
+
+def _nested(depth: int) -> list:
+    value = []
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+@pytest.mark.parametrize(("value", "kept"), [
+    *((value, value) for value in (True, False, "true", "false", "", 0, 1.5, [], ["skills", "hooks"], {})),
+    # No rule reads what an object or a nested list holds, so none of that text is stored.
+    ({"hooks": "never-store-this"}, {}), (["hooks", ["never-store-this"], {"never-store-this": 1}, 2, None], ["hooks"]),
+    (_nested(300), []), ({"deep": _nested(300)}, {}),
+])
+def test_the_two_hook_locks_keep_what_the_lock_rule_reads_of_any_value(value, kept):
+    """Claude Code reads some values that aren't Booleans as the lock turned on, so the report keeps them."""
+    tool = _record("tool_result", tool_name="Bash", success=True)
+    for name in ("allowManagedHooksOnly", "strictPluginOnlyCustomization"):
+        settings = _record("managed_settings_resolved", **{
+            "managed_settings.settings": json.dumps({name: value, "disableAllHooks": "true"}), "event.sequence": 1,
+        })
+        observed, sibling = decode_logs(payload={"resourceLogs": [_group(settings, tool)]})
+        # A Boolean switch of another type stays unknown, as Claude Code drops it.
+        assert observed.attributes == {name: kept}
+        assert type(observed.attributes[name]) is type(kept)
+        assert sibling.kind == "tool_result"
+
+
+def test_an_absent_or_null_hook_lock_stays_absent():
+    observed, = decode_logs(payload={"resourceLogs": [_group(_record("managed_settings_resolved", **{
+        "managed_settings.settings": json.dumps({"allowManagedHooksOnly": None}), "event.sequence": 1,
+    }))]})
+    assert observed.attributes == {}
 
 
 def test_invalid_records_preserve_valid_siblings_and_never_use_log_bodies():

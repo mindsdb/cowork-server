@@ -723,7 +723,9 @@ def _relaunch_in_transaction(
                 session=session, owner_user_id=launch.user_id, project_id=launch.project_id, project_label=label,
                 at=datetime.now(UTC),
             )
-    locked, plugin_enabled = skill_switches(session=session, user_id=launch.user_id)
+    locked, plugin_enabled, hooks_locked = skill_switches(
+        session=session, user_id=launch.user_id, launch_mode=launch_mode,
+    )
     files = []
     next_offset = None
     role = AGENT_SKILLS[started.flow_agent]
@@ -801,7 +803,8 @@ def _relaunch_in_transaction(
         read_folders=read_folders,
         plugin_skills=files, plugin_skills_next=next_offset,
         tab_open=tab.tab_open, ports=session_ports(session=session, session_id=session_id),
-        sideload_locked=locked, factory_plugin_enabled=plugin_enabled if not codex else None,
+        sideload_locked=locked, hooks_locked=hooks_locked and not codex,
+        factory_plugin_enabled=plugin_enabled if not codex else None,
     )
     if codex:
         conversation = None if start_line is not None else tab.harness_session_id

@@ -12,6 +12,7 @@ from cowork.factory.ask_records import Ask, Handoff, ProposedPart
 from cowork.factory.engine_plan_go import build_line
 from cowork.factory.handoffs import StepDoneInput, step_done
 from cowork.factory.models import AskRow, FactorySessionRow
+from cowork.factory.otlp_store import LaunchSwitches
 from cowork.factory.session_launches import active_launch_in_transaction, launch_scope
 from cowork.factory.stage_steps import StageStep, resolve_steps
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -107,7 +108,9 @@ async def test_only_a_part_of_an_approved_split_drops_the_steps_its_skill_declar
 
 async def test_claude_code_with_factorys_plugin_off_keeps_the_steps_its_skill_declares(store, monkeypatch):
     """The agent can't load the skill, and its stops still hold the stage, so its memory names them."""
-    monkeypatch.setattr(launches, "skill_switches", lambda **_: (False, False))
+    monkeypatch.setattr(launches, "skill_switches", lambda **_: LaunchSwitches(
+        sideload_locked=False, factory_plugin_enabled=False, hooks_locked=False,
+    ))
     _your_start_work(metadata=DESIGN)
     recorded_go(store)
     session_id = str(uuid4())
@@ -120,7 +123,9 @@ async def test_claude_code_with_factorys_plugin_off_keeps_the_steps_its_skill_de
 
 
 async def test_a_continued_agent_with_the_plugin_off_keeps_the_steps_its_stage_started_with(store, monkeypatch):
-    monkeypatch.setattr(launches, "skill_switches", lambda **_: (False, False))
+    monkeypatch.setattr(launches, "skill_switches", lambda **_: LaunchSwitches(
+        sideload_locked=False, factory_plugin_enabled=False, hooks_locked=False,
+    ))
     path = _your_start_work(metadata=DESIGN) / "SKILL.md"
     async with _client() as client:
         old = await launched(client=client, store=store)

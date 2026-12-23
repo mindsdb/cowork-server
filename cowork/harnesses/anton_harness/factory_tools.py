@@ -28,6 +28,7 @@ from anton.core.tools.tool_defs import ToolDef
 from anton.core.utils.scratchpad import ask_approval_card
 
 from cowork.coding.integrations import credential_field, github_host
+from cowork.common.unshown_text import UNSHOWN_CATEGORIES
 from cowork.services.connectors.app_held import MCP_METHOD, secure_keys_naming
 from cowork.services.connectors.custom_mcp import CUSTOM_MCP_ENGINE
 from cowork.services.connectors.identity import connection_label
@@ -267,10 +268,6 @@ DECISIVE_FIELDS = (
 MAX_SHOWN_CHARS = 200
 #: The most files a card lists.
 MAX_SHOWN_FILES = 20
-#: Characters that would hide or reshape a value on the card: controls and
-#: line breaks, invisible formatting such as a direction override, and lone
-#: surrogates.
-_UNSHOWN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 
 @dataclass(frozen=True)
@@ -291,7 +288,7 @@ class _Unshowable:
 
 def _hides_text(value: str) -> bool:
     """Whether ``value`` holds a character that would hide or reshape text on the card."""
-    return any(unicodedata.category(character) in _UNSHOWN_CATEGORIES for character in value)
+    return any(unicodedata.category(character) in UNSHOWN_CATEGORIES for character in value)
 
 
 def _shown(*, field: str, value: Any) -> str | _Unshowable:

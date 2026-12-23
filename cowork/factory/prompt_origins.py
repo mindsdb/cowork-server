@@ -113,6 +113,14 @@ def typed_in_window(*, db: Session, launch_seq: int, native_turn: str, prompt: s
     return receipt is not None and _receipt_proves(receipt=receipt, native_turn=native_turn, prompt=prompt, at=at)
 
 
+def move_receipt_past_turn(*, db: Session, launch_seq: int, conversation: str, turn_index: int) -> None:
+    """Bind the window's receipt of the prompt that was to open ``turn_index`` to the turn after it, once another
+    session's message opened ``turn_index`` first."""
+    receipt = db.get(FactoryPromptSubmission, (launch_seq, "next"))
+    if receipt is not None and receipt.native_turn == f"{conversation}:{turn_index}":
+        receipt.native_turn = f"{conversation}:{turn_index + 1}"
+
+
 def consume_terminal_spans(*, db: Session, launch_seq: int, event: TurnStarted) -> list[PromptSpan]:
     receipt = db.get(FactoryPromptSubmission, (launch_seq, "next"))
     if receipt is None:

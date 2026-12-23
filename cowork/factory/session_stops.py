@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict
@@ -66,6 +67,17 @@ class StopAttempt(BaseModel):
     #: A Stop's wrap-up whose text didn't go within ``session_wrap_up.WRAP_UP_LIMIT``: what kept it, which the row's
     #: line names until the text goes or the wait starts over.
     overdue: WrapUpCause | None = None
+    #: A Stop's wrap-up: the newest turn that another Claude Code session's message opened while desktop main held the
+    #: grant. It carried none of the text, so a ``typed_not_sent`` receipt waits for a turn after it.
+    message_turn: int | None = None
+    #: A Stop now that ``limit.resumed`` released before any prompt followed the limit: Claude Code's own continuation
+    #: prompt, which its hook reports as the user's, opens the next turn, and the key goes to that turn.
+    awaits_continuation: bool = False
+    #: A Stop now whose key a usage limit held: when that key was last released (``_released``).
+    released_at: AwareDatetime | None = None
+    #: A Stop now that ``awaits_continuation``, already granted to desktop main when a prompt opened the next turn: that
+    #: turn, which the key goes to once desktop main says that it sent none.
+    next_turn: int | None = None
 
 
 _PENDING = {"pending_ask", "pending_tool", "pending_limit"}
@@ -74,6 +86,8 @@ _PREVIOUS_PHASE = {
     "claimed": "ready", "authorized": "claimed", "dispatched": "authorized", "force_offered": "dispatched",
     "force_claimed": "force_offered", "force_authorized": "force_claimed", "forced": "force_authorized",
 }
+#: How long a key that a usage limit held goes back to ``ready`` after desktop main sent none (``_not_sent``).
+_STALE_READING_LIMIT = timedelta(minutes=1)
 _GAP_LINES = {"no_row": "stop_no_row", "dialog": "stop_dialog", "unconfirmed": "stop_unconfirmed"}
 #: The decisions that let the asking agent's tool run, so a Stop now that waited on the ask waits for that tool too.
 #: A Linear card names what it approved as its decision, and its write to Linear is still under way.
@@ -124,6 +138,46 @@ def forget_stop(row: SessionProjection, attempt: StopAttempt, *, line: str | Non
     })
 
 
+def stop_in_doubt(*, row: SessionProjection) -> bool:
+    """Whether the row's Stop now waited on a usage limit when a prompt opened the turn that runs.
+
+    Claude Code goes on after a limit with a prompt of its own, which its hook reports as the user's. Its
+    ``limit.resumed`` then releases the stop's key. A turn that ends without one was the user's own, which took the
+    stop back. Until one of them tells, the row reads Working and takes a new Stop or Stop now."""
+    attempt = row.stop_attempt
+    return attempt is not None and attempt.phase == "pending_limit" and row.state == "working"
+
+
+def _stop_now_phase(*, row: SessionProjection) -> StopPhase:
+    """The phase of a Stop now on ``row``: its key waits while the agent waits on an ask or a usage limit."""
+    waits: dict[str, StopPhase] = {"needs_you": "pending_ask", "limit_reached": "pending_limit"}
+    return waits.get(row.state, "ready")
+
+
+def _released(*, row: SessionProjection, attempt: StopAttempt, event: FactoryEventRow) -> SessionProjection:
+    """Release the key of a Stop now that a usage limit held, as far as the row lets it go."""
+    attempt = attempt.model_copy(update={"released_at": event.at})
+    return _phase(row=row, attempt=attempt, phase=_stop_now_phase(row=row), event=event)
+
+
+def _not_sent(*, row: SessionProjection, attempt: StopAttempt, event: FactoryEventRow) -> SessionProjection | None:
+    """The row with a key that a usage limit held back in its wait, after desktop main says that it sent none; None when
+    the stop ends there. The reading behind that receipt can be from before the turn the key is for, so the next claim
+    reads again, for ``_STALE_READING_LIMIT`` after the release. A limit or an ask that came since holds the key."""
+    if attempt.released_at is None or row.state not in {"working", "limit_reached", "needs_you"}:
+        return None
+    if attempt.id in row.past_stops:
+        if attempt.next_turn is None or attempt.next_turn != row.turn_index or row.stop_attempt is not None:
+            return None
+        row = forget_stop(row, attempt)
+        attempt = attempt.model_copy(update={"turn_index": attempt.next_turn, "next_turn": None})
+    phase = _stop_now_phase(row=row)
+    if phase == "ready" and event.at - attempt.released_at >= _STALE_READING_LIMIT:
+        return None
+    attempt = attempt.model_copy(update={"confirmation_seq": None, "held_end_seq": None})
+    return _phase(row=row, attempt=attempt, phase=phase, event=event)
+
+
 def _request(*, row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
     how = event.data.get("how")
     if event.source not in {"window", "sidecar"} or how not in {"now", "wrap_up"}:
@@ -134,6 +188,8 @@ def _request(*, row: SessionProjection, event: FactoryEventRow) -> SessionProjec
     if row.stop_attempt is not None and row.stop_attempt.how == "wrap_up" and how == "now" and row.stop_attempt.id != attempt_id:
         # Stop now during a Stop's wrap-up replaces it.
         row = session_wrap_up.replace_for_stop_now(row=row, at=event.at)
+    if row.stop_attempt is not None and row.stop_attempt.id != attempt_id and stop_in_doubt(row=row):
+        row = forget_stop(row, row.stop_attempt)
     if row.stop_attempt is not None:
         if (event.data.get("interrupt_pending") is True and row.stop_attempt.id == attempt_id
                 and row.stop_attempt.phase in {"pending_ask", "pending_tool"}):
@@ -149,7 +205,7 @@ def _request(*, row: SessionProjection, event: FactoryEventRow) -> SessionProjec
             harness_session_id=row.harness_session_id, requested_at=event.at, deferred=True,
         )
         return session_wrap_up.request(row=row, event=event, attempt=attempt)
-    phase: StopPhase = {"needs_you": "pending_ask", "limit_reached": "pending_limit"}.get(row.state, "ready")
+    phase = _stop_now_phase(row=row)
     attempt = StopAttempt(
         id=attempt_id, phase=phase, turn_index=row.stop_turn_index, harness_session_id=row.harness_session_id,
         requested_at=event.at, deferred=phase in _PENDING,
@@ -209,7 +265,9 @@ def _feedback(*, row: SessionProjection, event: FactoryEventRow, attempt: StopAt
     if outcome == "unconfirmed" and row.harness == "codex_tab":
         line = "stop_codex_unconfirmed"
     if attempt.phase in {"claimed", "authorized"}:
-        return forget_stop(row, attempt, line=line)
+        # Desktop main reports a gap in these phases only when it wrote no key.
+        waiting = _not_sent(row=row, attempt=attempt, event=event)
+        return waiting if waiting is not None else forget_stop(row, attempt, line=line)
     if attempt.phase in _DELIVERED:
         if attempt.held_end_seq is not None and not (attempt.phase == "force_authorized" and attempt.confirmation_seq):
             return forget_stop(row, attempt)
@@ -260,6 +318,9 @@ def confirmation(*, current: SessionProjection, reduced: SessionProjection, even
     if event.at < (attempt.sent_at or attempt.requested_at) or not _same_conversation(attempt, event):
         return None
     if (current.harness_session_id and event.harness_session_id and event.harness_session_id != current.harness_session_id):
+        return None
+    if attempt.id not in current.past_stops and stop_in_doubt(row=current):
+        # ``apply_stop`` settles it: the end of the user's own turn takes the stop back.
         return None
     watched_idle = event.kind == "stop.updated" and event.data.get("outcome") == "idle_observed"
     if watched_idle and attempt.phase in {"force_claimed", "force_authorized"}:
@@ -322,16 +383,37 @@ def apply_stop(*, current: SessionProjection, reduced: SessionProjection, event:
         return reduced
     if reduced.state in {"done", "interrupted", "failed"}:
         return forget_stop(reduced, attempt)
+    if stop_in_doubt(row=current):
+        if event.kind == "limit.resumed" and event.source == "hook" and reduced.state == "working":
+            return _released(row=reduced, attempt=attempt, event=event)
+        if reduced.state == "limit_reached":
+            return _phase(row=reduced, attempt=attempt, phase="pending_limit", event=event)
+        if reduced.state == "working" and reduced.turn_index == current.turn_index:
+            return reduced
+        # The turn ended, or an ask or another prompt came, and no limit.resumed did, so the user took the stop back.
+        return forget_stop(reduced, attempt)
     if event.kind == "turn.started" and reduced.turn_index != current.turn_index:
-        if attempt.phase == "pending_limit":
-            # The user's own prompt may start work, but only limit.resumed releases the pending key.
-            return _phase(row=reduced, attempt=attempt.model_copy(update={"turn_index": reduced.turn_index}),
-                          phase="pending_limit", event=event)
+        by_user = event.data.get("opened_by") == "user"
+        moved = attempt.model_copy(update={"turn_index": reduced.turn_index})
+        if attempt.phase == "pending_limit" and by_user and current.harness == "claude_code" and reduced.state == "working":
+            # Either the user's own prompt or Claude Code's continuation after the limit (``stop_in_doubt``).
+            return reduced.model_copy(update={"stop_attempt": moved, "stop_pending": None})
+        if attempt.phase == "pending_limit" and not by_user:
+            # The user asked for this stop and sent nothing since, so a turn that another session's message starts gets
+            # the waiting key. A turn that leaves the usage limit in place leaves the key waiting.
+            return _released(row=reduced, attempt=moved, event=event)
+        if attempt.awaits_continuation and attempt.phase in {"ready", "claimed"}:
+            # The continuation prompt opens the turn that the key is for. A claim made before it named the turn that
+            # the limit ended, so its receipts are stale and the next claim names this turn.
+            moved = moved.model_copy(update={"awaits_continuation": not by_user})
+            return _released(row=reduced, attempt=moved, event=event)
         if attempt.phase in {"authorized", "force_authorized"} or (
             current.harness in STREAM_SOURCES and attempt.phase in _DELIVERED
         ):
             if attempt.confirmation_seq is None and _queued_prompt(current, attempt, event):
                 attempt = attempt.model_copy(update={"confirmation_seq": event.seq})
+            if attempt.awaits_continuation:
+                attempt = attempt.model_copy(update={"next_turn": reduced.turn_index, "awaits_continuation": not by_user})
             return forget_stop(reduced, attempt).model_copy(update={"past_stops": {**reduced.past_stops, attempt.id: attempt}})
         if attempt.phase in _DELIVERED and _queued_prompt(current, attempt, event):
             return reduced
@@ -390,10 +472,12 @@ def apply_stop(*, current: SessionProjection, reduced: SessionProjection, event:
             event.kind == "model_request.observed" and current.state == "limit_reached"
         )
         if attempt.phase == "pending_limit" and limit_passed and event.source == "hook" and reduced.state == "working":
-            return _phase(row=reduced, attempt=attempt, phase="ready", event=event)
+            released = attempt.model_copy(update={"awaits_continuation": event.kind == "limit.resumed"})
+            return _released(row=reduced, attempt=released, event=event)
         if reduced.state in {"needs_you", "limit_reached"} and reduced.state != current.state:
             phase = "pending_ask" if reduced.state == "needs_you" else "pending_limit"
-            return _phase(row=reduced, attempt=attempt.model_copy(update={"deferred": True}), phase=phase, event=event)
+            held = attempt.model_copy(update={"deferred": True, "awaits_continuation": False})
+            return _phase(row=reduced, attempt=held, phase=phase, event=event)
         if not attempt.deferred and event.kind == "turn.ended" and reduced.state in {"idle", "waiting_outside", "stopped"}:
             return forget_stop(reduced, attempt)
     if reduced.state == current.state and reduced.line_code != current.line_code:

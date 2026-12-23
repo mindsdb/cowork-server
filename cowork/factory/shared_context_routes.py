@@ -21,7 +21,8 @@ router = APIRouter(dependencies=[Depends(require_single_user)])
 
 
 @contextmanager
-def _project_errors() -> Iterator[None]:
+def project_errors() -> Iterator[None]:
+    """Answer 404 ``project_not_found`` when the block finds no Project of the route's ID."""
     try:
         yield
     except ProjectNotFoundError:
@@ -30,7 +31,7 @@ def _project_errors() -> Iterator[None]:
 
 @router.get(factory_route(FACTORY_PROJECT_SHARED_CONTEXT_PATH), response_model=SharedContext)
 def read_project_shared_context(*, project_id: UUID, _owner: Annotated[str, Depends(library_owner)]) -> SharedContext:
-    with _project_errors():
+    with project_errors():
         return get_shared_context(db_uri=get_app_settings().database.uri, project_id=project_id)
 
 
@@ -43,5 +44,5 @@ def save_project_shared_context(
 ) -> SharedContext:
     # Opens the project's pages and each agent's note and findings to every agent in the project, so no agent may
     # turn it on for itself.
-    with _project_errors():
+    with project_errors():
         return save_shared_context(db_uri=get_app_settings().database.uri, project_id=project_id, write=body)

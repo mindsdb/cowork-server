@@ -88,8 +88,9 @@ INACTIVE_SESSION_STATES = frozenset({"stopped", "failed", "interrupted", "done"}
 #: The states in which the agent is inside a turn: running it, stopping it, or
 #: waiting mid-turn on an ask or a usage limit.
 _TURN_STATES = frozenset({"working", "stopping", "needs_you", "limit_reached"})
-#: The openers whose turn puts a stopped, failed or interrupted agent back to work. Claude Code runs a message from
-#: another Claude Code session at an idle agent as it runs the user's prompt.
+#: The openers whose turn puts a stopped, failed or interrupted agent, or one at its usage limit, back to work. Claude
+#: Code runs a message from another Claude Code session at an idle agent as it runs the user's prompt. A limit that
+#: still holds refuses that turn's request, and its ``limit.reached`` puts the row back.
 _REVIVING_OPENERS = frozenset({"user", "resume", "peer_message"})
 _ENGINE_TASK_END_LINES: dict[str, LineCode] = {"archived": "archived", "deleted": "task_deleted", "task_deleted": "task_deleted"}
 #: The ask kinds that hold their agent until answered, so the Agents row shows it needs you. The sub-issues' card,
@@ -240,7 +241,7 @@ class SessionRow(BaseModel):
     action_code: ActionCode | None = None
     stop_pending: StopHow | None = None
     #: The user deleted this agent's records (``cowork.factory.records_delete``).
-    #: Its next launch, or a turn the user opens, clears it.
+    #: Its next launch, or a turn that the user or another Claude Code session's message opens, clears it.
     records_deleted: bool = False
     #: The summary line of the agent's newest findings page
     #: (``library_contracts.summary_line``), read with the row and never stored
@@ -818,10 +819,7 @@ def _turn(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
             row = row.model_copy(update={"blocking_asks": remaining})
             if remaining:
                 return _transition(row, "needs_you", "needs_you", event.at)
-        if row.state in {"failed", "stopped", "interrupted"} and opened_by not in _REVIVING_OPENERS:
-            return row
-        # Another session's message can't end a usage limit.
-        if row.state == "limit_reached" and opened_by not in {"user", "resume"}:
+        if row.state in {"failed", "stopped", "interrupted", "limit_reached"} and opened_by not in _REVIVING_OPENERS:
             return row
         return _transition(row, "working", "working", event.at)
     if row.harness in STREAM_SOURCES and row.blocking_asks and row.turn_index is not None and index != row.turn_index:

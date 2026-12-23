@@ -67,6 +67,9 @@ def _turns(home):
     ({"disableAllHooks": True}, "all_hooks_off"),
     ({"allowManagedHooksOnly": True}, "managed_hooks_only"),
     ({"disableAllHooks": True, "allowManagedHooksOnly": True}, "all_hooks_off"),
+    # The launch answer's hooks lock counts these too (otlp_observations.hook_lock_cause).
+    ({"allowManagedHooksOnly": "true"}, "managed_hooks_only"),
+    ({"strictPluginOnlyCustomization": ["hooks"]}, "managed_hooks_only"),
 ])
 async def test_hookless_agent_follows_the_list_and_its_telemetry_still_prices_the_turn(sidecar, factory_home, switches, reason):
     async with sidecar() as server:
