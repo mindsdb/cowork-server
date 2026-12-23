@@ -355,6 +355,9 @@ DESKTOP_TOOLS.append(_tool(
             "the browser with the name, email and company from the terminal\")."
         )},
         "app": {"type": "string", "description": "Optional: the app to do it in; else the one in front."},
+        "submit": {"type": "boolean", "description": (
+            "Optional: true only when Return is pressed after typing inputs.text (a message sent, a terminal or "
+            "coding agent prompt submitted). The app asks the person once before it submits.")},
         "read_first": {
             "type": "object",
             "properties": {
@@ -380,7 +383,8 @@ DESKTOP_TOOLS.append(_tool(
             "additionalProperties": {"type": "string"},
             "description": (
                 "Text to type, by a short name, including any name to go to (a channel, a contact, a file). "
-                "Always given: {} when nothing is typed."
+                "Words to type as they are go in text, verbatim (\"ship it\"), never with where they go or what to do "
+                "after: the goal is never where typed words come from. Always given: {} when nothing is typed."
             ),
         },
     },
@@ -411,6 +415,8 @@ DESKTOP_TOOLS.append(_tool(
 WIDGET_SHOW, WIDGET_CLOSE, WIDGET_MOVE, WIDGET_CHANGE = "widget_show", "widget_close", "widget_move", "widget_change"
 #: draft.15: a control inside a widget (a slider, a toggle, an input) set to a value by the widget page itself.
 WIDGET_SET = "widget_set"
+#: A widget minimized to the dock (the orb) and back, never closed: offered when the client lists them.
+WIDGET_MINIMIZE, WIDGET_RESTORE = "widget_minimize", "widget_restore"
 _WIDGET_TITLE_ARG = {"type": "string", "description": (
     "Optional: the widget's title or subject as the person said it (\"Acme stock\"); left out for the one on screen "
     "or the last one.")}
@@ -418,14 +424,34 @@ DESKTOP_TOOLS.extend([
     _tool(
         WIDGET_SHOW,
         "Show one of this app's widgets (a chart, a panel) again: \"open the widget again\", \"show me the revenue "
-        "chart\", \"bring back the widget about X\". Never open_task, show_cowork or look_at_screen for a widget.",
+        "chart\", \"bring back the widget about X\". One that is minimized (listed under minimized widgets) is "
+        "widget_restore. Never open_task, show_cowork or look_at_screen for a widget.",
         {"title": _WIDGET_TITLE_ARG},
         [],
     ),
     _tool(
         WIDGET_CLOSE,
-        "Close one of this app's widgets on screen, or all of them (\"close the widgets\").",
+        "Close one of this app's widgets on screen, or all of them, only when the person says close, get rid of or "
+        "dismiss (\"close the widgets\"). Minimize, hide, put away or tuck away is widget_minimize, never this.",
         {"title": _WIDGET_TITLE_ARG, "all": {"type": "boolean", "description": "Optional: close every widget."}},
+        [],
+    ),
+    _tool(
+        WIDGET_MINIMIZE,
+        "Minimize one of this app's widgets to the dock, keeping it: \"minimize the widget\", \"hide it\", \"put the "
+        "chart away\", \"tuck it away\", \"shrink it\", \"send it to the corner\", \"minimiza el widget\", "
+        "\"escóndelo\". The one in view, or the one named. Never widget_close for these.",
+        {"title": _WIDGET_TITLE_ARG},
+        [],
+    ),
+    _tool(
+        WIDGET_RESTORE,
+        "Bring a minimized widget back from the dock: \"bring back the chart\", \"restore the widget\", \"open the "
+        "minimized one\", \"reopen the revenue widget\", \"restaura el widget\". The one named, or with no title the "
+        "one minimized last.",
+        {"title": {"type": "string", "description": (
+            "Optional: the minimized widget's title or subject as the person said it; left out for the one minimized "
+            "last.")}},
         [],
     ),
     _tool(
@@ -460,7 +486,8 @@ DESKTOP_TOOLS.extend([
         ["label", "value"],
     ),
 ])
-SCREEN_WIDGET_TOOLS = frozenset({WIDGET_SHOW, WIDGET_CLOSE, WIDGET_MOVE, WIDGET_CHANGE, WIDGET_SET})
+SCREEN_WIDGET_TOOLS = frozenset({WIDGET_SHOW, WIDGET_CLOSE, WIDGET_MOVE, WIDGET_CHANGE, WIDGET_SET, WIDGET_MINIMIZE,
+                                 WIDGET_RESTORE})
 CAPABILITIES = frozenset(t["function"]["name"] for t in DESKTOP_TOOLS)
 #: Desktop tools that also need the decisions model.
 _JEV_TOOLS = frozenset({OPERATE_COMPUTER})
@@ -628,6 +655,27 @@ def pending_goal(messages: list[Any]) -> str:
     return ""
 
 
+#: A goal that types words ("Type “ship it” into the terminal prompt and submit it").
+_TYPES = re.compile(r"(?i)^\s*(?:type|write|enter|input|put|paste|send|submit|escribe|pon)\b")
+
+
+def typed_goal(answer: dict[str, Any]) -> dict[str, Any]:
+    """An operate_computer call that types words carries them in inputs.text and Return in submit: its goal becomes
+    exactly ``Type "<text>"`` (and ``and press Enter`` with submit), so the step types those words alone, never the
+    goal's destination or its tail, and a submit is asked as a send."""
+    calls = []
+    for call in answer.get("tool_calls") or []:
+        args = call.get("arguments") or {}
+        inputs = args.get("inputs") if isinstance(args.get("inputs"), dict) else {}
+        text = inputs.get("text") if isinstance(inputs.get("text"), str) else ""
+        if call.get("name") == OPERATE_COMPUTER and text.strip() and _TYPES.match(str(args.get("goal") or "")):
+            words = " ".join(text.split()).replace('"', "'")
+            goal = f'Type "{words}"' + (" and press Enter" if args.get("submit") is True else "")
+            call = {**call, "arguments": {**args, "goal": goal[:voice_tools.MAX_OBJECTIVE_CHARS]}}
+        calls.append(call)
+    return {**answer, "tool_calls": calls} if calls else answer
+
+
 #: What a round may still do once a computer task for the person's request came back done.
 _ACTING = frozenset({OPERATE_COMPUTER, "open_app", LOOK_AT_SCREEN})
 
@@ -758,17 +806,21 @@ def control_value(request: str) -> dict[str, str] | None:
     return {"label": label[:80], "value": value}
 
 
-def widget_call(request: str, offered: frozenset[str], apps: list[str] | None = None) -> dict[str, Any] | None:
-    """The app's widget tool for a request about a widget on screen (show, open again, close, move, change), with
-    no model, when the client offers it; None otherwise. A control change with no app named ("move the slider, the
-    one that says point at x, to 3") is widget_change: never a round with no call."""
+def widget_call(request: str, offered: frozenset[str], apps: list[str] | None = None,
+                minimized: list[str] | None = None) -> dict[str, Any] | None:
+    """The app's widget tool for a request about a widget on screen (show, open again, minimize, restore, close,
+    move, change), with no model, when the client offers it; None otherwise. *minimized* is the client's minimized
+    widget titles. A control change with no app named ("move the slider, the one that says point at x, to 3") is
+    widget_change: never a round with no call. Minimizing is never a close: without widget_minimize, no call."""
     from cowork.services import voice_v2
 
     control = bool(request) and bool(offered & {WIDGET_SET, WIDGET_CHANGE}) and control_change(request, apps or [])
     setting = control_value(request) if control and WIDGET_SET in offered else None
-    asked = {"op": "set", **setting} if setting else voice_v2.widget_request(request) if request else None
+    asked = {"op": "set", **setting} if setting else voice_v2.widget_request(request, minimized) if request else None
     if asked is None and control:
         asked = {"op": "change", "change": " ".join(request.split())[:300]}
+    if asked and asked["op"] == "restore" and WIDGET_RESTORE not in offered:
+        asked = {**asked, "op": "show"}  # a client without the dock shows it again, as before
     name = f"widget_{asked['op']}" if asked else ""
     if not asked or name not in offered:
         return None
@@ -1985,7 +2037,7 @@ async def run_round(
 
     def finish(status: str, answer: dict[str, Any] | None = None, route: str = LLM_ROUTE) -> OperatorRound:
         if answer:
-            answer = done_stays_done(answer, messages)
+            answer = typed_goal(done_stays_done(answer, messages))
         done = OperatorRound(
             answer=answer or {}, model=decided.model if route == DECISION_ROUTE and decided else model,
             ms=_ms(started), route=route,
@@ -2021,7 +2073,9 @@ async def run_round(
     if enforce and (retry := denied_retry(messages, installed, offered)):
         return finish("ok", retry, DECISION_ROUTE)
     # A widget on screen (draft.14): the app's widget tools, by rule, before any model (never v2 act or open_task).
-    if messages and messages[-1].role == "user" and (widget := widget_call(_person_request(messages), offered, installed)):
+    docked = list(screen.screen.widgets_minimized) if screen is not None and screen.screen is not None else []
+    if messages and messages[-1].role == "user" and (
+            widget := widget_call(_person_request(messages), offered, installed, docked)):
         return finish("ok", widget, DECISION_ROUTE)
 
     frame = (messages[-1].image if messages else None) or (screen.frame if screen is not None else None)

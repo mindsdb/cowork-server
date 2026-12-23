@@ -53,6 +53,9 @@ MAX_RUNNING_CHARS = 60
 #: The client adds one "Minimized" entry (the windows on no desktop) after them (ENG-5836).
 MAX_DESKTOPS = 11
 MAX_DESKTOP_WINDOWS = 10
+#: The app's widgets minimized to the dock (titles, newest last), at most, and each title's length.
+MAX_MINIMIZED_WIDGETS = 12
+MAX_WIDGET_TITLE_CHARS = 80
 #: The most of a window title the block keeps.
 MAX_TITLE_CHARS = 120
 MAX_LABEL_CHARS = 120
@@ -270,6 +273,8 @@ class ScreenContext(FrontWindow):
     tabs: list[BrowserTab] = Field(default_factory=list)
     #: Every desktop with its windows, when there is more than one (ENG-5822).
     desktops: list[Desktop] = Field(default_factory=list)
+    #: The app's widgets minimized to the dock, titles only, newest last: "bring back the chart" restores one.
+    widgets_minimized: list[str] = Field(default_factory=list)
 
     @model_validator(mode="before")
     @classmethod
@@ -306,6 +311,13 @@ class ScreenContext(FrontWindow):
             if name and name.lower() not in {n.lower() for n in names}:
                 names.append(name)
         return names[:MAX_RUNNING]
+
+    @field_validator("widgets_minimized", mode="before")
+    @classmethod
+    def _cap_minimized(cls, value: Any) -> Any:
+        titles = [" ".join(t.split())[:MAX_WIDGET_TITLE_CHARS] for t in _entries(value, MAX_MINIMIZED_WIDGETS * 4, strings=True)
+                  if isinstance(t, str) and t.strip()]
+        return list(dict.fromkeys(titles))[-MAX_MINIMIZED_WIDGETS:]
 
     @field_validator("visible", mode="before")
     @classmethod
@@ -427,6 +439,9 @@ def computer_screen_block(screen: ScreenContext | None) -> str:
             parts.append(f"{label}: {shown}" if shown else f"{label}: nothing open")
         lines.append("Desktops (operate_computer switches to one, reads a window on one, or checks them all; "
                      "\"Minimized\" lists minimized windows, on no desktop): " + "; ".join(parts))
+    if screen.widgets_minimized:
+        lines.append("Minimized widgets (in the dock, newest last; widget_restore brings one back): " +
+                     ", ".join(_quoted(t, MAX_WIDGET_TITLE_CHARS) for t in screen.widgets_minimized))
     tabs = [t for t in screen.tabs if _line(t.title)][:MAX_TABS]
     if tabs:
         browsers = ", ".join(dict.fromkeys(_name(t.app) for t in tabs if _line(t.app)))

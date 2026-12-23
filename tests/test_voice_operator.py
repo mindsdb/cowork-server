@@ -1012,7 +1012,7 @@ def test_the_desktop_tools_as_the_model_sees_them():
     }
     assert [t["function"]["name"] for t in operator.DESKTOP_TOOLS] == [
         "open_app", "call_contact", "show_cowork", "operate_computer", "look_at_screen",
-        "widget_show", "widget_close", "widget_move", "widget_change", "widget_set",
+        "widget_show", "widget_close", "widget_minimize", "widget_restore", "widget_move", "widget_change", "widget_set",
     ]
     assert set(by_name["look_at_screen"]["parameters"]["properties"]) == {"display", "app"}
     assert by_name["look_at_screen"]["parameters"]["required"] == []
@@ -2539,3 +2539,73 @@ def test_a_look_never_opens_a_row_that_doesnt_hold_the_word_said():
     call = operator.looked_target_call(asked, "Welcome to Northwind - your card is on the way", offered)
     assert call["tool_calls"][0]["arguments"]["goal"] == "Open Welcome to Northwind - your card is on the way"
     assert operator.looked_target_call(_history(("user", "open the newsletter")), "Weekly digest", offered) is not None
+
+
+_DOCK_CAPS = frozenset({"widget_show", "widget_close", "widget_minimize", "widget_restore", "widget_move", "widget_change"})
+
+
+@pytest.mark.parametrize(("say", "tool"), [
+    ("yeah minimize the widget", "widget_minimize"), ("hide the chart", "widget_minimize"),
+    ("put the widget away", "widget_minimize"), ("shrink the Acme revenue chart", "widget_minimize"),
+    ("dock the widget", "widget_minimize"), ("send the widget to the corner", "widget_minimize"),
+    ("minimiza el widget", "widget_minimize"), ("esconde el gráfico", "widget_minimize"), ("oculta el panel", "widget_minimize"),
+    ("close the widget", "widget_close"), ("get rid of the chart", "widget_close"), ("dismiss the widget", "widget_close"),
+    ("cierra el widget", "widget_close"),
+    ("bring back the chart", "widget_restore"), ("restore the widget", "widget_restore"),
+    ("open the minimized widget", "widget_restore"), ("restaura el widget", "widget_restore"),
+    ("trae de vuelta el gráfico", "widget_restore"),
+])
+def test_minimize_close_and_restore_wording_by_rule(say, tool):
+    got = operator.widget_call(say, _DOCK_CAPS, [], ["Northwind signups", "Acme revenue by month"])
+    assert got["tool_calls"][0]["name"] == tool, say
+
+
+def test_a_restore_matches_the_minimized_title_by_the_shared_name_rule():
+    docked = ["Northwind signups", "Acme revenue by month"]
+    call = operator.widget_call("bring back the Acme revenue chart", _DOCK_CAPS, [], docked)["tool_calls"][0]
+    assert call["arguments"] == {"title": "Acme revenue by month"}
+    call = operator.widget_call("reopen the northwind-signups widget", _DOCK_CAPS, [], docked)["tool_calls"][0]
+    assert (call["name"], call["arguments"]) == ("widget_restore", {"title": "Northwind signups"})
+    # No title: the one minimized last. Nothing minimized: showing it again, as before.
+    assert operator.widget_call("restore the widget", _DOCK_CAPS, [], docked)["tool_calls"][0]["arguments"] == {
+        "title": "Acme revenue by month"}
+    assert operator.widget_call("bring back the chart", _DOCK_CAPS, [], [])["tool_calls"][0]["name"] == "widget_show"
+
+
+def test_a_client_without_the_dock_never_gets_a_close_for_minimize():
+    old = frozenset({"widget_show", "widget_close", "widget_move", "widget_change"})
+    assert operator.widget_call("minimize the widget", old) is None
+    assert operator.widget_call("hide the widget", old) is None
+    assert operator.widget_call("restore the widget", old, [], ["Acme revenue by month"])["tool_calls"][0]["name"] == "widget_show"
+    by_name = {t["function"]["name"]: t["function"] for t in operator.DESKTOP_TOOLS}
+    assert "never this" in by_name["widget_close"]["description"]
+    assert "Never widget_close" in by_name["widget_minimize"]["description"]
+
+
+def test_the_voice_sees_the_minimized_widgets():
+    from cowork.services import voice_screen
+
+    screen = voice_screen.ScreenContext.model_validate({"app": "Slack", "widgets_minimized": [
+        "Northwind signups", "Acme revenue by month", "Acme revenue by month", 7]})
+    assert screen.widgets_minimized == ["Northwind signups", "Acme revenue by month"]
+    block = voice_screen.computer_screen_block(screen)
+    assert 'Minimized widgets (in the dock, newest last; widget_restore brings one back): "Northwind signups", ' \
+        '"Acme revenue by month"' in block
+
+
+def test_a_typing_goal_comes_from_inputs_text_never_the_goal():
+    llm = {"content": "", "tool_calls": [{"id": "m0", "name": operator.OPERATE_COMPUTER, "arguments": {
+        "goal": "Type \u201cship it\u201d into the currently open terminal prompt and submit it.", "app": "Terminal",
+        "inputs": {"text": "ship it"}, "submit": True}}]}
+    [call] = operator.typed_goal(llm)["tool_calls"]
+    assert call["arguments"]["goal"] == 'Type "ship it" and press Enter'
+    assert call["arguments"]["inputs"] == {"text": "ship it"} and call["arguments"]["app"] == "Terminal"
+    no_submit = {**llm["tool_calls"][0], "arguments": {**llm["tool_calls"][0]["arguments"], "submit": False}}
+    assert operator.typed_goal({"tool_calls": [no_submit]})["tool_calls"][0]["arguments"]["goal"] == 'Type "ship it"'
+    # Not a typing goal, or no text: as it was.
+    other = {"tool_calls": [{"id": "m1", "name": operator.OPERATE_COMPUTER, "arguments": {
+        "goal": "Go to the Acme channel", "inputs": {"channel": "Acme"}}}]}
+    assert operator.typed_goal(other) == other
+    by_name = {t["function"]["name"]: t["function"] for t in operator.TOOLS + operator.DESKTOP_TOOLS}
+    assert "submit" in by_name["operate_computer"]["parameters"]["properties"]
+    assert "never where typed words come from" in by_name["operate_computer"]["parameters"]["properties"]["inputs"]["description"]

@@ -46,4 +46,4 @@
 {"id": "tf_46", "kind": "widget_control", "title": "a control in a named app stays the computer's", "say": "move the volume slider in Form Lab to 40", "apps": ["Form Lab", "Chrome"], "want": null}
 {"id": "tf_47", "kind": "widget", "title": "something inside a widget is its content, never closing it", "say": "hide the signups series in the chart", "want": {"op": "change", "change": "hide the signups series in the chart"}}
 {"id": "tf_48", "kind": "widget", "title": "something inside a widget is its content, never closing it", "say": "show only last week on the chart", "want": {"op": "change"}}
-{"id": "tf_49", "kind": "widget", "title": "the widget itself is still closed", "say": "hide the widget", "want": {"op": "close"}}
+{"id": "tf_49", "kind": "widget", "title": "hiding the widget itself minimizes it, never closes it", "say": "hide the widget", "want": {"op": "minimize"}}

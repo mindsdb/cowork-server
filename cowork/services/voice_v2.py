@@ -2353,17 +2353,43 @@ def tier_parts(say: str, given: dict, apps: list[str] | None = None) -> list[dic
 
 # ── widgets on screen (draft.14): the app shows, closes, moves and changes its own widgets ──
 
-_WIDGET_NOUN = r"(?:widgets?|charts?|panels?|graphs?|infographics?|dashboards?|hud)"
-#: A widget already on screen: "the/that/this/my … widget", "it" after a widget verb.
-_WIDGET_ON_SCREEN = re.compile(rf"(?i)\b(?:the|that|this|those|these|my|our)\b(?: [\w&'.-]+){{0,6}}? {_WIDGET_NOUN}\b")
+_WIDGET_NOUN = r"(?:widgets?|charts?|panels?|graphs?|infographics?|dashboards?|hud|gr[aá]ficos?|gr[aá]ficas?|paneles)"
+#: A widget already on screen: "the/that/this/my … widget" ("el/la/este/mi … widget"), "it" after a widget verb.
+_WIDGET_ON_SCREEN = re.compile(rf"(?i)\b(?:the|that|this|those|these|my|our|el|la|los|las|este|esta|ese|esa|mi|mis)\b"
+                               rf"(?: [\w&'.-]+){{0,6}}? {_WIDGET_NOUN}\b")
+#: Minimize (to the dock) and restore from it come before close and show: hiding a widget never closes it.
+WIDGET_MINIMIZE_WORDS = re.compile(r"(?i)\b(?:minimi[sz]e|hide|put (?:it |that |this |the [\w ]{1,40}?)?away|tuck|shrink|dock|"
+                              r"send (?:it|that|this|the [\w ]{1,40}?) to the corner|minimiza\w*|esconde\w*|oculta\w*)\b")
+WIDGET_RESTORE_WORDS = re.compile(r"(?i)\b(?:restore|un-?minimi[sz]e|unhide|restaura\w*|recupera\w*|"
+                             r"(?:open|show|bring back|reopen) (?:the |my )?minimi[sz]ed)\b")
 _WIDGET_OPS = (
-    ("close", re.compile(r"(?i)\b(?:close|hide|dismiss|get rid of|kill|shut)\b")),
+    ("minimize", WIDGET_MINIMIZE_WORDS),
+    ("restore", WIDGET_RESTORE_WORDS),
+    ("close", re.compile(r"(?i)\b(?:close|dismiss|get rid of|kill|shut|cierra\w*|quita\w*)\b")),
     ("move", re.compile(r"(?i)\b(?:move|put|send|drag|pin|place)\b.{0,60}\b(?:desktops?|here|monitor|all|every|"
                         r"side|corner|left|right|top|bottom)\b")),
     ("change", re.compile(r"(?i)\b(?:change|update|edit|add|remove the|make (?:it|the|that|this)|turn (?:it|the|that|this)|"
                           r"recolou?r|colou?r|sort|rename|resize|bigger|smaller|switch (?:it|the) to)\b")),
-    ("show", re.compile(r"(?i)\b(?:show|open|reopen|bring (?:back|up)|pull up|put back|see|display|where(?:'s| is))\b")),
+    ("show", re.compile(r"(?i)\b(?:show|open|reopen|bring (?:back|up)|pull up|put back|see|display|where(?:'s| is)|"
+                        r"muestra\w*|abre|ábrelo|trae\w*|vuelve a (?:abrir|mostrar))\b")),
 )
+
+
+def minimized_title(title: str, minimized: list[str] | None) -> str | None:
+    """The minimized widget a title names, by the shared name rule (its words all in the title shown, or the same
+    name), the newest such; with no title, the newest minimized one; None when none is minimized or none matches."""
+    from cowork.services import voice_step
+
+    shown = [str(t) for t in (minimized or []) if isinstance(t, str) and t.strip()]
+    if not shown:
+        return None
+    if not title:
+        return shown[-1]
+    said = set(voice_step.name_tokens(title))
+    for t in reversed(shown):
+        if voice_step.same_name(title, t) or (said and said <= set(voice_step.name_tokens(t))):
+            return t
+    return None
 #: A short title from "the Acme stock widget", "the widget about this performance".
 _WIDGET_TITLE = re.compile(rf"(?i)\b(?:the|that|this|my|our) ((?:[\w&'.-]+ ){{1,5}}?){_WIDGET_NOUN}\b"
                            rf"|\b{_WIDGET_NOUN} (?:about|for|of|on|with|showing) ((?:the |this |that |my )?[\w&'.-]+(?: [\w&'.-]+){{0,4}})")
@@ -2377,7 +2403,7 @@ def widget_title(text: str) -> str:
     if not m:
         return ""
     title = (m.group(1) or m.group(2) or "").strip()
-    title = re.sub(r"(?i)^(?:same|new|old|other|last|latest|whole)\b ?", "", title).strip()
+    title = re.sub(r"(?i)^(?:same|new|old|other|last|latest|whole|minimi[sz]ed|docked|hidden)\b ?", "", title).strip()
     title = re.sub(r"(?i) (?:again|back|please|now|too)$", "", title).strip()
     return title[:60]
 
@@ -2390,7 +2416,8 @@ def widget_itself(words: str, title: str | None = None) -> bool:
     """Whether a hide/show/close names the widget window itself ("hide the widget", "close it", "oculta el panel"),
     not something inside it ("hide the trials in the chart", "show only weekends"). Only the window itself is
     widget_close or widget_show; anything inside it is its content, a widget_change."""
-    rest = re.sub(r"(?i)\b(?:close|hide|dismiss|get rid of|kill|shut|show|bring back|bring up|pull up|put back|reopen|open|"
+    rest = re.sub(r"(?i)\b(?:close|hide|minimi[sz]e|restore|dismiss|get rid of|kill|shut|show|bring back|bring up|pull up|"
+                  r"put back|reopen|open|minimiza|escóndelo|escóndela|esconde|restaura|"
                   r"cierra|oculta|quita|muestra|enseña|ciérralo|ciérrala|ocúltalo|ocúltala|again|otra vez|de nuevo|please|"
                   r"por favor|porfa|for me|now|ahora|can you|could you|puedes)\b", " ", words.casefold())
     rest = re.sub(rf"(?i)\b(?:the|this|that|those|these|my|our|it|its|el|la|lo|los|las|este|esta|ese|esa|mi|me|all|every|"
@@ -2401,9 +2428,10 @@ def widget_itself(words: str, title: str | None = None) -> bool:
     return not re.sub(r"[\W_]+", "", rest)
 
 
-def widget_request(say: str) -> dict | None:
-    """A request about a widget already on screen (show, open again, close, move, change): ``{op, title?, ...}`` for
-    the app's widget tools, or None (making a new one is the agent's)."""
+def widget_request(say: str, minimized: list[str] | None = None) -> dict | None:
+    """A request about a widget already on screen (show, open again, minimize to the dock, restore from it, close,
+    move, change): ``{op, title?, ...}`` for the app's widget tools, or None (making a new one is the agent's).
+    *minimized* (the client's minimized widget titles, newest last): "bring back the chart" restores one of them."""
     words = " ".join(str(say or "")[:MAX_SAY].split())
     if not _WIDGET_ON_SCREEN.search(words) or re.search(rf"(?i)\b(?:make|create|build|generate|give) (?:me )?(?:a|an|some|another) "
                                                          rf"(?:[\w-]+ ){{0,3}}{_WIDGET_NOUN}\b", words):
@@ -2417,6 +2445,11 @@ def widget_request(say: str) -> dict | None:
     out: dict = {"op": op}
     if (title := widget_title(words)) and not re.search(r"(?i)\b(?:in|on|from|at|inside|en|dentro)\b", title):
         out["title"] = title  # "the trials in the chart" names no widget
+    if op == "show" and minimized and (docked := minimized_title(out.get("title", ""), minimized)):
+        op = out["op"] = "restore"  # "bring back the chart": the minimized one
+        out["title"] = docked
+    elif op == "restore" and (docked := minimized_title(out.get("title", ""), minimized)):
+        out["title"] = docked
     if op == "close" and re.search(r"(?i)\b(?:all|every|each)\b.{0,20}" + _WIDGET_NOUN, words):
         out["all"] = True
     if op == "move":

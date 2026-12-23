@@ -15,7 +15,7 @@ import pytest
 from cowork.server import create_app
 from cowork.services import tool_router, voice_step
 
-CONTRACT_SHA = "262e184d0cb82bb6d2688f1a705883cc2d3aeba49e417f94c3627070dda8ff92"
+CONTRACT_SHA = "10a7ca55bb6cd3f2d2b69c4cc6ebc4c48d97803adf6b8a4b49eccf34610313c3"
 NAMES = ["Minura Example", "Dana Example", "acme-daily-stats", "general"]
 SLACK = {"front_app": "Slack", "screen_names": NAMES, "memory": {"last_place": {"app": "Slack"}}}
 
@@ -453,8 +453,8 @@ def test_something_inside_a_widget_is_its_content_never_close(say):
     assert got.macro == "widget_change" and got.params["send"] is True
 
 
-@pytest.mark.parametrize(("say", "macro"), [("hide the widget", "widget_close"), ("close the chart", "widget_close"),
-                                            ("oculta el panel", "widget_close"), ("show the widget again", "widget_show")])
+@pytest.mark.parametrize(("say", "macro"), [("hide the widget", "widget_minimize"), ("close the chart", "widget_close"),
+                                            ("oculta el panel", "widget_minimize"), ("show the widget again", "widget_show")])
 def test_the_widget_itself_is_close_or_show(say, macro):
     ctx = {"front_app": "Slack", "widgets": ["Daily signups"], "widgets_shown": ["Daily signups"]}
     assert voice_step.pick_rules(say, ctx).macro == macro
@@ -906,3 +906,46 @@ def test_the_first_email_about_a_name_is_a_shown_row_that_holds_it():
     got = voice_step.pick_rules("open the first email about Northwind", {**ctx, "screen_names": rows[:3]})
     assert got.macro == "ask" and "about Northwind" in got.params["question"]
     assert voice_step.pick_rules("open the first unread email", ctx).params.get("label") != "Northwind"
+
+
+@pytest.mark.parametrize(("say", "macro", "title"), [
+    ("minimize the widget", "widget_minimize", None), ("put the chart away", "widget_minimize", None),
+    ("tuck the widget away", "widget_minimize", None), ("send the widget to the corner", "widget_minimize", None),
+    ("minimiza el widget", "widget_minimize", None), ("esconde el gráfico", "widget_minimize", None),
+    ("close the widget", "widget_close", None), ("get rid of the chart", "widget_close", None),
+    ("cierra el widget", "widget_close", None),
+    ("bring back the chart", "widget_restore", "Acme revenue by month"),
+    ("restore the Northwind signups widget", "widget_restore", "Northwind signups"),
+    ("restaura el widget", "widget_restore", "Acme revenue by month"),
+])
+def test_minimize_is_never_close_and_restore_brings_back_the_docked_one(say, macro, title):
+    ctx = {"front_app": "Slack", "widgets": ["Daily signups", "Northwind signups", "Acme revenue by month"],
+           "widgets_shown": ["Daily signups"], "widgets_minimized": ["Northwind signups", "Acme revenue by month"]}
+    got = voice_step.pick_rules(say, ctx)
+    assert got.macro == macro, say
+    if title:
+        assert got.params.get("title") == title
+
+
+@pytest.mark.parametrize(("say", "text", "submit"), [
+    ("Type \u201cship it\u201d into the currently open terminal prompt and submit it.", "ship it", True),
+    ("type 'hello there' in the search box", "hello there", False),
+    ("type hello there into the chat input", "hello there", False),
+    ("type the build passed and press enter", "the build passed", True),
+    ("type I am in the office", "I am in the office", False),
+])
+def test_dictation_types_the_quoted_words_alone_never_the_destination_or_the_tail(say, text, submit):
+    got = voice_step.pick_rules(say, {"front_app": "Google Chrome", "memory": {}})
+    assert got.macro == "type_text" and got.params["text"] == text, say
+    assert bool(got.params.get("submit")) is submit
+    assert voice_step.typed_payload("\u201cship it\u201d into the terminal and press enter") == ("ship it", True)
+
+
+def test_words_submitted_in_a_terminal_are_a_send_asked_once_with_the_words():
+    term = {"front_app": "Terminal", "front_window": "acme-api \u2014 claude", "memory": {}}
+    got = voice_step.pick_rules("Type \u201cship it\u201d into the currently open terminal prompt and submit it.", term)
+    assert (got.macro, got.params) == ("confirm", {"action": "send", "text": "ship it", "app": "Terminal"})
+    assert voice_step.pick_rules('Type "ship it" and press Enter', term).macro == "confirm"
+    # A command said as one runs as before (a risky one asked); typing without Return is typing.
+    assert voice_step.pick_rules("run ls", term).params == {"text": "ls", "submit": True}
+    assert voice_step.pick_rules('type "ship it"', term).macro == "type_text"

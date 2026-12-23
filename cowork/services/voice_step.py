@@ -1,6 +1,6 @@
 """Step-by-step voice (ENG-5770): one spoken instruction -> exactly one named macro and its params.
 
-The contract is ``evals/voice_agent/datasets/v2/fixtures/step_macros.json`` (step-macros.11), shared with the desktop
+The contract is ``evals/voice_agent/datasets/v2/fixtures/step_macros.json`` (step-macros.12), shared with the desktop
 client, which runs the macro (bring the place up, act visibly, check, say what the check saw). The server only
 picks: the rules first (``pick_rules``), and one call to the person's decisions model when the rules are unsure
 (``pick``). Nothing here plans several steps: a request that is more than one step is ``anton``.
@@ -652,6 +652,23 @@ def pick_rules(say: str, context: dict | None = None) -> Pick | None:
     return out
 
 
+_TERMINALS = frozenset({"terminal", "iterm", "iterm2", "warp", "ghostty", "alacritty", "kitty", "wezterm", "hyper"})
+
+
+def terminal_send(out: Pick, context: dict) -> Pick:
+    """Words dictated with Return in a terminal ("type “ship it” and submit it") are a send (to the shell or the
+    program running there, such as a coding agent): asked once with the words shown (confirm send, its text and app),
+    as a message send is; the client types and submits on yes. A command said as one ("run ls") runs as before, a
+    risky one asked."""
+    if out.macro != "type_text" or not out.params.get("submit") or not out.params.get("text"):
+        return out
+    app = str(out.place.get("app") or _discussed_app(context) or context.get("front_app") or "")
+    if app.casefold() not in _TERMINALS and app_kind(context) != "terminal" and str(out.params.get("field") or "").casefold() != "terminal":
+        return out
+    return Pick("confirm", {"action": "send", "text": str(out.params["text"])[:300], **({"app": app} if app else {})},
+                place=out.place, confidence=SURE, spelled=out.spelled)
+
+
 _ROW_KINDS = frozenset("email emails mail mails message messages thread threads row rows one ones item items file files "
                        "doc docs document documents event events result results invoice invoices".split())
 _ROW_BY = frozenset("about from called named titled regarding re".split())
@@ -1078,7 +1095,7 @@ def _widget_front(context: dict) -> bool:
     """The person is working in our widget: the last step showed or changed it (not closed it). Being key alone is not
     enough: a floating widget stays key while the person talks about the app they just used."""
     last = str((_memory(context).get("last_macro") or {}).get("macro") or "")
-    return last.startswith("widget_") and last != "widget_close"
+    return last.startswith("widget_") and last not in ("widget_close", "widget_minimize")
 
 
 def widget_named(text: str, context: dict) -> str | None:
@@ -1095,6 +1112,11 @@ def widget_named(text: str, context: dict) -> str | None:
         if len(titles) == 1:
             return titles[0]
     return heard or None
+
+
+def _heard_widget(text: str) -> str:
+    """The widget's words as said ("the revenue chart": "revenue"), "" for a bare "the widget" or "it"."""
+    return voice_v2.widget_title(text)
 
 
 _W_DESKTOP = re.compile(r"(?i)\b(?:desktop|escritorio|space)\s+(?:number\s+|número\s+)?(\d|one|two|three|four|five|six|uno|dos|tres|"
@@ -1159,7 +1181,12 @@ def _r_widget(t, low, context, spelled):
     if re.search(r"(?i)\b(?:hide|show|filter|only show|show only|just show|remove|oculta|muestra|enseña|filtra|quita|deja solo)\b", low) \
             and not voice_v2.widget_itself(low, w):
         return out("widget_change", title=w, change=t, send=True)  # something inside it (a series, rows, a range): its content
-    if re.search(r"(?i)\b(?:close|hide|dismiss|get rid of|cierra|oculta|quita|ciérralo)\b", low):
+    docked = [str(d) for d in (context.get("widgets_minimized") or []) if isinstance(d, str)]
+    if voice_v2.WIDGET_MINIMIZE_WORDS.search(low):
+        return out("widget_minimize", title=w)  # to the dock, kept: hiding a widget never closes it
+    if voice_v2.WIDGET_RESTORE_WORDS.search(low):
+        return out("widget_restore", title=voice_v2.minimized_title(_heard_widget(t), docked) or _heard_widget(t))
+    if re.search(r"(?i)\b(?:close|dismiss|get rid of|cierra|quita|ciérralo|ciérrala)\b", low):
         return out("widget_close", title=w, all=True if re.search(r"(?i)\ball (?:the |my )?widgets\b|todos los widgets", low) else None)
     if re.search(r"(?i)\b(?:move|put|send|keep|pin|drag|mueve|pon|lleva|muévelo|deja)\b", low) and re.search(
             r"(?i)\b(?:desktops?|escritorios?|here|aquí|spaces?)\b", low):
@@ -1172,6 +1199,8 @@ def _r_widget(t, low, context, spelled):
         return out("widget_move", title=w, to="here")
     if re.search(r"(?i)\b(?:show|open|reopen|bring (?:it |the widget |that widget )?(?:back|up)|bring back|put back|display|"
                  r"see|muestra|abre|enséñame|vuelve a (?:abrir|mostrar)|trae)\b", low):
+        if docked and (back := voice_v2.minimized_title(_heard_widget(t), docked)):
+            return out("widget_restore", title=back)  # "bring back the chart": the one in the dock
         return out("widget_show", title=w)
     if re.search(r"(?i)\b(?:change|update|edit|add|make|turn|recolou?r|colou?r|sort|rename|cambia|añade|pon)\b", low) and named:
         return out("widget_change", title=w, change=t)
@@ -2137,6 +2166,13 @@ def _r_type(t, low, context, spelled):
     x = re.sub(r"(?i)^(?:(?:uh+|um+|er+|eh+|like|este|eh)[,.]?\s+)+", "", m.group("x").strip())
     if low.startswith("enter") and re.fullmatch(r"(?i)(?:key|the key)?", x):
         return None
+    x, submit = typed_payload(x)
+    if submit:
+        got = _r_type(f"type {x}", f"type {x}".casefold(), context, spelled)
+        if got is not None and got.macro == "type_text":
+            got.params["submit"] = True  # "… and press enter": Return after the words, never typed
+            got = terminal_send(got, context)
+        return got
     if re.fullmatch(r"(?i)(?:it|that|this|it in|that in|it there|it here|the name|the word|what i (?:said|spelled))(?: (?:in|there|here))?", x):
         return Pick("type_text", {"text": spelled or _value_of(context)} if (spelled or _value_of(context)) else {})
     field_ = None
@@ -2160,6 +2196,50 @@ def _r_type(t, low, context, spelled):
     if field_ and field_.casefold() == "password":
         return _p("ask", question="I never type passwords. Please type it yourself.")
     return _p("type_text", text=_strip_quotes(x), field=field_)
+
+
+_QUOTES = {"\"": "\"", "'": "'", "\u201c": "\u201d", "\u2018": "\u2019", "`": "`"}
+#: A tail that asks for Return after the words ("… and submit it", "… y dale enter"): a submit, never typed.
+_SUBMIT_TAILS = ("and submit it", "and submit", "then submit it", "then submit", "submit it", "and press enter",
+                 "and press return", "and hit enter", "and hit return", "then press enter", "then hit enter", "press enter",
+                 "and send it", "and send", "and run it", "y envíalo", "y presiona enter", "y dale enter", "y dale a enter")
+#: Where typing goes, said after the words ("into the currently open terminal prompt"): a place, never typed.
+_DESTINATION = frozenset("terminal prompt shell console command claude input chat window tab".split())
+_DEST_FILLER = frozenset("the my a currently current open opened active focused front running empty".split())
+
+
+def typed_payload(text: str) -> tuple[str, bool]:
+    """The words to type from a dictation ("type “ship it” into the terminal prompt and submit it"): a quoted
+    payload alone when there is one, else the words before a destination like "into the terminal"; and whether a
+    submit tail ("and submit it", "and press enter") asked for Return after them."""
+    x = " ".join(str(text or "").split())
+    submit = False
+    while True:
+        bare = x.rstrip(" .!,;")
+        low = bare.casefold()
+        tail = next((t for t in _SUBMIT_TAILS if low.endswith(" " + t) or low == t), "")
+        if not tail:
+            break
+        x, submit = bare[:len(bare) - len(tail)].rstrip(" ,"), True
+    if x[:1] in _QUOTES and (end := x.find(_QUOTES[x[0]], 1)) > 1:
+        rest = x[end + 1:].strip()
+        submit = submit or any(t in rest.casefold() for t in ("submit", "press enter", "hit enter", "press return"))
+        # A field after the quote ("in the search box") stays for the field rule; anything else is never typed.
+        field = re.match(r"(?i)^(?:in|into|on)\s+(?:the\s+)?[\w ]{1,25}?\s(?:field|box)$", rest) if rest else None
+        return x[:end + 1] + (f" {rest}" if field else "") if field else x[1:end].strip(), submit
+    return _before_destination(x), submit
+
+
+def _before_destination(x: str) -> str:
+    """The words before a destination like "into the currently open terminal prompt", or all of them."""
+    words = x.split()
+    for i, w in enumerate(words[1:], start=1):
+        if w.casefold() not in ("into", "in", "on", "at", "to", "en"):
+            continue
+        after = [v for v in (v.casefold().strip(".,") for v in words[i + 1:]) if v not in _DEST_FILLER]
+        if after and after[0] in _DESTINATION:
+            return " ".join(words[:i])
+    return x
 
 
 #: Words that rewrite the draft in the field rather than add to it ("make it sound friendlier", "rephrase it").
