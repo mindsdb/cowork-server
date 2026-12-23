@@ -8,6 +8,7 @@ from typing import NamedTuple
 import pytest
 from tests.support.coding.service_fakes import CREDS, FakeEngine, service_with, wait_for_status
 
+from cowork.coding import check_sandbox
 from cowork.coding.contracts import SessionCreateRequest, SessionStatus
 from cowork.coding.control_errors import StateConflict
 from cowork.coding.guidance_items import TEAM_STANDARD_FILES, discover_guidance_items
@@ -921,6 +922,20 @@ def test_an_old_file_agents_cant_load_refuses_an_update_only_once_it_changes(tmp
     service.skill_library.refresh(source_id)
     with pytest.raises(WorkspaceError, match="Product can’t use AGENTS.md from Engineering"):
         service.skill_library.apply_update(source_id)
+
+
+def test_an_update_applies_without_a_sandbox_when_git_has_a_filter(tmp_path: Path, monkeypatch) -> None:
+    """Git for Windows sets one for LFS, and a sandbox that can't start there would refuse every update."""
+    repo = repository(tmp_path, "engineering")
+    commit_files(repo, {"AGENTS.md": b"Rules.\n"})
+    service = service_with(tmp_path, FakeEngine())
+    source_id = add_source(service, repo, "Engineering")
+    commit_files(repo, {"skills/notes/SKILL.md": b"Take notes.\n"})
+    service.skill_library.refresh(source_id)
+    _source, clone = service.skill_library.cache_for(source_id)
+    git(clone, "config", "filter.lfs.process", "git-lfs filter-process")
+    monkeypatch.setattr(check_sandbox, "refuse_excluded_folder", lambda *_: pytest.fail("The update started a sandbox"))
+    assert service.skill_library.apply_update(source_id).update_available is False
 
 
 def test_an_update_that_grows_the_instruction_files_past_the_limit_is_refused(tmp_path: Path) -> None:

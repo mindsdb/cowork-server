@@ -669,9 +669,10 @@ class SkillLibraryService:
         return sum(bool(self._binding(project, source_id)) for project in self.projects.list())
 
     def _changed_paths(self, cache: Path, before: str, after: str) -> frozenset[str]:
-        """The files whose bytes or mode differ between two revisions of a source's clone."""
+        """The files whose bytes or mode differ between two revisions of a source's clone. ``diff-tree`` reads only
+        git objects, so unlike ``diff`` it needs no sandbox for the filters git may have."""
         listed = self.git.run(
-            cache, "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", "--end-of-options", before, after,
+            cache, "diff-tree", "-r", "--no-renames", "--name-only", "-z", "--end-of-options", before, after,
         ).stdout
         return frozenset(filter(None, listed.split("\0")))
 
