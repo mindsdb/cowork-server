@@ -94,6 +94,13 @@ class NotADraftTodo(ValueError):
     """Start makes a work item of a to-do only while it is a Draft."""
 
 
+class NoRepositoryLeft(ValueError):
+    """Every repository of the work item left its Project, which has others the user can select."""
+
+    def __init__(self) -> None:
+        super().__init__("The project no longer has this work item's repositories. Select one to start an agent on it.")
+
+
 class WorkItemClosed(ValueError):
     """The work item is done, dropped or combined, so it takes no reminder."""
 
@@ -446,9 +453,10 @@ Apply = Callable[[Session, FactoryWorkItemRow], None]
 
 
 def _changed(
-    *, session: Session, owner_user_id: str, work_item_id: str, apply: Apply,
+    *, session: Session, owner_user_id: str, work_item_id: str, apply: Apply, reopens_card: bool = True,
 ) -> tuple[WorkItem, WorkItemChanged | None]:
-    """Apply one change to the locked record, and the event that describes it, or None when nothing changed."""
+    """Apply one change to the locked record, and the event that describes it, or None when nothing changed.
+    ``reopens_card`` is False for the change a Start click itself makes, whose go stands on the card it answered."""
     row = _owned_row(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id)
     before = _read(session=session, row=row)
     apply(session, row)
@@ -464,8 +472,9 @@ def _changed(
         if after.state == "draft":
             # A Draft's first start opens again on the new kind, or on Start work when the kind was cleared.
             reopen_for_kind(session=session, item=after)
-    elif before.repositories != after.repositories and after.state == "draft":
-        # A Draft's first start opens again on the new repositories, so its card names the folders Plan gets.
+    elif reopens_card and before.repositories != after.repositories and after.state in ("draft", "in_progress"):
+        # The first start opens again on the new repositories, so its card names the folders the first agent gets. A
+        # work item whose first launch failed is In progress, and one whose first agent started has no such card left.
         reopen_for_kind(session=session, item=after, reason="repositories_changed")
     if before.state != after.state and after.state in CLOSED_WORK_ITEM_STATES:
         # The work is finished, so mark each MindsHub-served member's total due.
@@ -486,9 +495,13 @@ def _change(*, db_uri: str, owner_user_id: str, work_item_id: str, apply: Apply)
     ))
 
 
-def _change_in_transaction(*, session: Session, owner_user_id: str, work_item_id: str, apply: Apply) -> WorkItem:
+def _change_in_transaction(
+    *, session: Session, owner_user_id: str, work_item_id: str, apply: Apply, reopens_card: bool = True,
+) -> WorkItem:
     """Apply one change and append its event in the caller's write. The caller notifies after its commit."""
-    record, event = _changed(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=apply)
+    record, event = _changed(
+        session=session, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=apply, reopens_card=reopens_card,
+    )
     if event is not None:
         append_in_transaction(session=session, event=event)
     return record
@@ -627,6 +640,31 @@ def _patch(*, patch: WorkItemPatch) -> Apply:
             reopen_handoffs_for_kind(session=session, item=item)
 
     return apply
+
+
+def leave_out_departed_repositories_in_transaction(*, session: Session, item: WorkItem) -> WorkItem:
+    """Take the repositories the Project no longer holds off ``item``, in the write of the Start click that answers
+    its first agent's card, so the agent starts on the rest. The card stays the one the click answered, and the caller
+    puts the new list on it. Raises ``NoRepositoryLeft`` when none is left while the Project has one to pick."""
+    try:
+        resources = project_repository_resources(session=session, project_id=item.project_id)
+    except WorkItemProjectNotFound:
+        return item
+    departed = [repo.resource_id for repo in item.repositories if repo.resource_id not in resources]
+    if not departed:
+        return item
+    if len(departed) == len(item.repositories) and branchable_repositories(session=session, project_id=item.project_id):
+        raise NoRepositoryLeft
+
+    def apply(db: Session, row: FactoryWorkItemRow) -> None:
+        db.exec(delete(FactoryWorkItemRepositoryRow).where(
+            FactoryWorkItemRepositoryRow.work_item_id == row.id,
+            col(FactoryWorkItemRepositoryRow.resource_id).in_(departed),
+        ))
+
+    return _change_in_transaction(
+        session=session, owner_user_id=item.owner_user_id, work_item_id=item.id, apply=apply, reopens_card=False,
+    )
 
 
 def _unused_openings(*, session: Session, row: FactoryWorkItemRow) -> list[AskRow]:
