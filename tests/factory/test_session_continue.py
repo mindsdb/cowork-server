@@ -30,7 +30,7 @@ from cowork.factory.contract import (
 )
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event
-from cowork.factory.events import TurnStarted, TurnStartedData
+from cowork.factory.events import TurnOpener, TurnStarted, TurnStartedData
 from cowork.factory.handoffs import StepDoneInput, step_done
 from cowork.factory.measurement_contracts import FindingCounts
 from cowork.factory.models import AskRow, FactorySendRecordRow
@@ -83,12 +83,12 @@ class _Agent:
                             harness=self.harness, flow_agent=self.flow_agent,
                             launch_mode=launch.data.get("launch_mode"), launch_seq=launch.seq)
 
-    def turn_starts(self, *, index: int = 1) -> None:
+    def turn_starts(self, *, index: int = 1, opened_by: TurnOpener = "user") -> None:
         """A turn of the agent starts, as its harness reports one: a hook of a hosted tab, or Code's engine."""
         append_event(db_uri=self.db_uri, event=TurnStarted(
             user_id=OWNER, project_id=self.project_id, session_id=self.session_id, work_item_id=self.item_id,
             harness=self.harness, source="engine" if self.harness == "codex_engine" else "hook",
-            data=TurnStartedData(turn_index=index, opened_by="user"),
+            data=TurnStartedData(turn_index=index, opened_by=opened_by),
         ))
 
     def hands_off(self, *, next_agent: FlowAgent | None) -> None:
@@ -297,6 +297,17 @@ async def test_a_turn_a_chat_message_started_after_the_answer_keeps_continue(
         due = {"due": True, "ask_id": agent.sign_off.ask_id, "line": "sign_off"}
         not_due = {"due": False, "ask_id": None, "line": None}
         assert await _due(client, agent) == (due if due_after_its_turn else not_due)
+        agent.turn_starts(index=2)
+        assert await _due(client, agent) == {"due": False, "ask_id": None, "line": None}
+
+
+async def test_a_turn_another_claude_code_session_opened_keeps_continue(
+    api, factory_home, factory_work_item_project, monkeypatch,
+):
+    async with api as client:
+        agent = await _plant(client, factory_home, factory_work_item_project, monkeypatch)
+        agent.turn_starts(index=1, opened_by="peer_message")
+        assert await _due(client, agent) == {"due": True, "ask_id": agent.sign_off.ask_id, "line": "sign_off"}
         agent.turn_starts(index=2)
         assert await _due(client, agent) == {"due": False, "ask_id": None, "line": None}
 
