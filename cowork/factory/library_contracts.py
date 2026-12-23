@@ -539,6 +539,7 @@ PageFileState = Literal["ok", "missing", "link", "unreadable", "not_text", "too_
 
 
 class PageDetail(PageListItem):
+    is_findings_document: bool = False
     attachment: LibraryAttachment | None = None
     version: int
     body_markdown: str

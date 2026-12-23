@@ -184,7 +184,8 @@ def _read_many[R: WorkItem](
             **row.model_dump(exclude={"first_session_id", "first_launch_id", "line_key",
                                      "cleanup_consent", "dropped_from", "undo_token", "merge_check_due", "lifecycle_receipt", "last_merge_prs"}),
             "dropped_from": _dropped_from(row),
-            "findings_page_id": findings_page_id(row.id) if row.item_type == "work_item" else None,
+            "findings_page_id": (findings_page_id(row.id, line_key=row.line_key, notes_page_id=row.notes_page_id)
+                                 if row.item_type == "work_item" else None),
             **rollups.get(row.id, {}),
             "session_ids": session_ids[row.id],
             "repositories": [
@@ -365,12 +366,12 @@ def adopt_existing_findings(*, db_uri: str) -> None:
     """Give older work items their shared page before pending Library files are published at startup."""
     with startup_sessions(db_uri=db_uri) as (reader, writer):
         with reader.begin():
-            item_ids = reader.exec(select(FactoryWorkItemRow.id).where(
-                FactoryWorkItemRow.item_type == "work_item",
-            )).all()
+            items = reader.exec(select(
+                FactoryWorkItemRow.id, FactoryWorkItemRow.line_key, FactoryWorkItemRow.notes_page_id,
+            ).where(FactoryWorkItemRow.item_type == "work_item")).all()
             existing = set(reader.exec(select(LibraryPageRow.page_id).where(LibraryPageRow.kind == "findings")))
-        for item_id in item_ids:
-            if findings_page_id(item_id) in existing:
+        for item_id, line_key, note_id in items:
+            if findings_page_id(item_id, line_key=line_key, notes_page_id=note_id) in existing:
                 continue
             with writer.begin():
                 row = writer.get(FactoryWorkItemRow, item_id)

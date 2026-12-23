@@ -66,7 +66,7 @@ from cowork.factory.library_contracts import (
     summary_line,
 )
 from cowork.factory.findings_asks import sync_page_asks_in_transaction, withdraw_page_asks_in_transaction
-from cowork.factory.findings_document import contributed_lines, findings_page_id, latest_contributors, shared_findings
+from cowork.factory.findings_document import contributed_lines, findings_page_id, item_findings_id, latest_contributors, shared_findings
 from cowork.factory.findings_section import read_needs_your_word, unclosed_block_end, with_answer
 from cowork.factory.library_listing import folder_tree_page, listed
 from cowork.factory.library_text_index import drop_page_text, kick_text_index, page_text_matches, replace_page_text
@@ -2102,7 +2102,10 @@ def ensure_findings_page(
     Older reports stay at their original paths and page IDs with their versions,
     questions and threads. The shared document links to each listed earlier report.
     """
-    page_id = findings_page_id(item.id)
+    if isinstance(item, FactoryWorkItemRow):
+        page_id = findings_page_id(item.id, line_key=item.line_key, notes_page_id=item.notes_page_id)
+    else:
+        page_id = item.findings_page_id or item_findings_id(session=session, work_item_id=item.id)
     page = session.get(LibraryPageRow, page_id)
     if page is not None:
         if (page.owner_user_id, page.project_id, page.work_item_id, page.kind) != (
@@ -2114,6 +2117,7 @@ def ensure_findings_page(
     page = _new_page(
         owner_user_id=item.owner_user_id, project_id=item.project_id, work_item_id=item.id,
         page_id=page_id, title=title, kind="findings", at=at,
+        path=initial_path(title=title, kind="findings", day=item.created_at.date(), page_id=page_id),
     )
     markdown = f"{_findings_heading(title)}\n\n## Signed plan\n\n## Decisions\n\n## Findings\n\n## Change log\n"
     earlier = session.exec(select(LibraryPageRow).where(
@@ -2301,7 +2305,7 @@ def append_auto_decision(
 def publish_auto_log(*, db_uri: str, owner_user_id: str, work_item_id: str) -> None:
     """Publish the shared document after Auto's transaction commits."""
     with read_transaction(db_uri=db_uri) as session:
-        page = session.get(LibraryPageRow, findings_page_id(work_item_id))
+        page = session.get(LibraryPageRow, item_findings_id(session=session, work_item_id=work_item_id))
         if page is None or page.owner_user_id != owner_user_id or page.pending_version is None:
             return
         page_id = page.page_id
@@ -2534,10 +2538,12 @@ def _member_findings(
     kind: str, page_id: str | None, at: datetime,
 ) -> LibraryPageRow | None:
     """A member's work-item report always resolves to the same page, regardless of its proposed title."""
-    if work_item_id is None or kind != "findings" or page_id not in (None, findings_page_id(work_item_id)):
+    if work_item_id is None or kind != "findings":
         return None
     item = session.get(FactoryWorkItemRow, work_item_id)
-    if item is None:
+    if item is None or page_id not in (None, findings_page_id(
+        item.id, line_key=item.line_key, notes_page_id=item.notes_page_id,
+    )):
         return None
     if (item.owner_user_id, item.project_id) != (owner, project) or session.exec(select(FactoryWorkItemMember.id).where(
         FactoryWorkItemMember.work_item_id == work_item_id, FactoryWorkItemMember.session_id == session_id,
@@ -2648,7 +2654,7 @@ def write_page(
             if not 1 <= base_version <= page.head_version:
                 raise LibraryError("invalid_argument")
             if base_version < page.head_version:
-                if shared is not None or (page.work_item_id is not None and page.page_id == findings_page_id(page.work_item_id)):
+                if shared is not None or shared_findings(page, session=session):
                     raise LibraryError("base_version_stale", head_version=page.head_version, page_id=page.page_id)
                 concurrent_with = page.head_version
                 concurrent_actor = _head_actor(session=session, page=page).kind
@@ -2800,11 +2806,15 @@ def _list_items(
     projects = project_labels(session=session, project_ids={page.project_id for page in pages})
     item_ids = {page.work_item_id for page in pages if page.work_item_id is not None}
     items = {}
+    canonical_ids = set()
     if item_ids:
-        query = select(FactoryWorkItemRow.id, FactoryWorkItemRow.title, FactoryWorkItemRow.project_id)
+        query = select(FactoryWorkItemRow.id, FactoryWorkItemRow.title, FactoryWorkItemRow.project_id,
+                       FactoryWorkItemRow.line_key, FactoryWorkItemRow.notes_page_id)
         work_items = session.exec(query.where(FactoryWorkItemRow.owner_user_id == owner_user_id, col(FactoryWorkItemRow.id).in_(item_ids)))
-        items = {(project_id, work_item_id): title for work_item_id, title, project_id in work_items}
-    contributors = latest_contributors(session=session, page_ids=[page.page_id for page in pages if shared_findings(page)])
+        for work_item_id, title, project_id, line_key, note_id in work_items:
+            items[project_id, work_item_id] = title
+            canonical_ids.add(findings_page_id(work_item_id, line_key=line_key, notes_page_id=note_id))
+    contributors = latest_contributors(session=session, page_ids=[p.page_id for p in pages if p.page_id in canonical_ids])
     results = []
     for page, writer_name, answered_at in rows:
         title = items.get((page.project_id, page.work_item_id))
@@ -2913,7 +2923,7 @@ def list_pages(
                     col(PageVersionRow.actor)["kind"].as_string() == "session",
                     col(PageVersionRow.actor)["id"].as_string() == writer_session_id,
                 ).exists()
-                wrote = or_(wrote, and_(LibraryPageRow.page_id == findings_page_id(member_item), version))
+                wrote = or_(wrote, and_(LibraryPageRow.page_id == item_findings_id(session=session, work_item_id=member_item), version))
             query = query.where(wrote)
         if work_item_id is None:
             query = query.where(LibraryPageRow.kind != "note")
@@ -3016,11 +3026,14 @@ def get_agent_page(
         LibraryPageRow.kind == "source",
         and_(col(LibraryPageRow.kind).in_(SHARED_PAGE_KINDS), shared_context_enabled(project_id=project_id)),
     ]
-    if work_item_id is not None and page_id == findings_page_id(work_item_id):
+    if work_item_id is not None:
+        with read_transaction(db_uri=db_uri) as session:
+            canonical_id = item_findings_id(session=session, work_item_id=work_item_id)
         member = select(FactoryWorkItemMember.id).where(
             FactoryWorkItemMember.work_item_id == work_item_id, FactoryWorkItemMember.session_id == session_id,
         ).exists()
-        readable_pages.append(and_(LibraryPageRow.work_item_id == work_item_id, LibraryPageRow.kind == "findings", member))
+        readable_pages.append(and_(LibraryPageRow.page_id == canonical_id, LibraryPageRow.work_item_id == work_item_id,
+                                   LibraryPageRow.kind == "findings", member))
     if coordinator:
         with read_transaction(db_uri=db_uri) as session:
             current = is_current_coordinator(
@@ -3236,7 +3249,8 @@ def _read_page(*, db_uri: str, page_id: str, query: Select) -> PageDetail:
                 LibrarySourceRequestRow.owner_user_id == page.owner_user_id,
             )).one_or_none()
         return PageDetail(
-            attachment=attachment, **item.model_dump(exclude={"body_markdown", "file_missing", "file_link"}),
+            **item.model_dump(exclude={"body_markdown", "file_missing", "file_link"}),
+            attachment=attachment, is_findings_document=shared_findings(page, session=session),
             version=page.head_version, body_markdown=_markdown(body=_head_body(session=session, page=page)),
             file_state=file_state, file_missing=file_state == "missing", file_link=file_state == "link",
         )

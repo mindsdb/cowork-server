@@ -1996,7 +1996,7 @@ def retry_send(
                         reopened = True
                 recipient = _recipient(
                     session=session, page=page, to=to, screen=retry.screen,
-                    selected_session_id=send.session_id if not to_coordinator and (to == "coordinator" or shared_findings(page)) else None,
+                    selected_session_id=send.session_id if not to_coordinator and (to == "coordinator" or shared_findings(page, session=session)) else None,
                 )
                 if to_coordinator and recipient.session_id == send.session_id:
                     raise TrayError(code="request_conflict")

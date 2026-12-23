@@ -15,7 +15,6 @@ from sqlmodel import Session, col, select
 from cowork.coding.project_models import CodeProject
 from cowork.factory import library
 from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES
-from cowork.factory.findings_document import findings_page_id
 from cowork.factory.library_contracts import PageActor
 from cowork.factory.linear_contracts import LinearRefusal
 from cowork.factory.linear_documents import DocumentBody, DocumentIdentity, DocumentProvider
@@ -60,7 +59,9 @@ class Scope:
 
 def _scope(db: Session, owner: str, item_id: str) -> Scope:
     item = get_work_item_in_transaction(session=db, owner_user_id=owner, work_item_id=item_id)
-    page = library.owned_page(session=db, owner_user_id=owner, page_id=findings_page_id(item.id))
+    if item.findings_page_id is None:
+        raise WorkItemNotFound
+    page = library.owned_page(session=db, owner_user_id=owner, page_id=item.findings_page_id)
     if page.work_item_id != item.id or page.project_id != item.project_id or page.kind != "findings":
         raise WorkItemNotFound
     source = next((link for link in item.sources if link.provider == "linear"), None)

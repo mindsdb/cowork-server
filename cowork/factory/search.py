@@ -204,7 +204,7 @@ def _pages(*, session: Session, owner: str, q: str) -> list[PageHit]:
         page.c.page_id.label("id"), page.c.project_id, page.c.work_item_id, page.c.title, page.c.kind,
         page.c.writer_flow_agent.label("writer"),
         page_writer_name().label("writer_name"), ((page.c.kind == "source") & user_authored).label("writer_is_user"),
-        _items.title.label("work_item_title"),
+        _items.title.label("work_item_title"), _items.line_key, _items.notes_page_id,
     ).select_from(page.outerjoin(FactoryWorkItemRow.__table__, _item_link(
         owner=owner, project=page.c.project_id, item_id=page.c.work_item_id,
     ))).where(
@@ -213,7 +213,7 @@ def _pages(*, session: Session, owner: str, q: str) -> list[PageHit]:
     rows = session.execute(query).mappings().all()
     contributors = latest_contributors(session=session, page_ids=[
         row["id"] for row in rows if row["kind"] == "findings" and row["work_item_id"]
-        and row["id"] == findings_page_id(row["work_item_id"])
+        and row["id"] == findings_page_id(row["work_item_id"], line_key=row["line_key"], notes_page_id=row["notes_page_id"])
     ])
     hits = []
     for row in rows:

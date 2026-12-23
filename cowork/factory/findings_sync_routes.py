@@ -10,12 +10,11 @@ from pydantic import BaseModel, ConfigDict, PositiveInt
 from cowork.api.v1.permissions import WindowProof, require
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory import findings_sync
-from cowork.factory.findings_document import findings_page_id
 from cowork.factory.findings_sync import SyncState, SyncTarget
 from cowork.factory.library import LibraryError
 from cowork.factory.linear_contracts import LinearRefusal
 from cowork.factory.start_routes import start_owner
-from cowork.factory.work_items import WorkItemNotFound
+from cowork.factory.work_items import WorkItemNotFound, get_work_item
 
 router = APIRouter(prefix="/work-items/{work_item_id}/findings-sync", dependencies=[Depends(require(WindowProof))])
 
@@ -65,7 +64,10 @@ def allow_sync(work_item_id: str, request: Request, body: Consent) -> SyncState:
 def retry_sync(work_item_id: str, request: Request) -> SyncState:
     db_uri, owner = get_app_settings().database.uri, start_owner(request=request)
     with _errors():
-        findings_sync.reconcile_page(db_uri=db_uri, owner_user_id=owner, page_id=findings_page_id(work_item_id))
+        item = get_work_item(db_uri=db_uri, owner_user_id=owner, work_item_id=work_item_id)
+        if item.findings_page_id is None:
+            raise WorkItemNotFound
+        findings_sync.reconcile_page(db_uri=db_uri, owner_user_id=owner, page_id=item.findings_page_id)
         return findings_sync.status(db_uri=db_uri, owner_user_id=owner, work_item_id=work_item_id)
 
 

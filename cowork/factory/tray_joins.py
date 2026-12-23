@@ -110,7 +110,7 @@ from cowork.factory.events import (
 )
 from cowork.factory.mail import USER_RECIPIENT
 from cowork.factory.measurement_contracts import EventSource
-from cowork.factory.findings_document import findings_page_id
+from cowork.factory.findings_document import shared_findings
 from cowork.factory.models import (
     FactoryEventRow,
     LibraryPageRow,
@@ -1442,11 +1442,11 @@ def answer_sends_with_version(
     which is always one of the send's own page."""
     with _join(session=session, join="version"):
         sends = _page_sends(session=session, page=page, matching=LibraryTraySendRow.session_id == session_id)
-        shared_findings = page.work_item_id is not None and page.page_id == findings_page_id(page.work_item_id)
+        shared = shared_findings(page, session=session)
         elsewhere = [
             send for send in _writer_read_sends(session=session, page=page, session_id=session_id)
             if f"library:{send.page_id}#{send.send_id}" in markdown
-        ] if page.kind == "findings" and (shared_findings or page.writer_session_id == session_id) else []
+        ] if page.kind == "findings" and (shared or page.writer_session_id == session_id) else []
         turns = _writer_turns(session=session, session_id=session_id) if sends or elsewhere else None
         for send in [*sends, *elsewhere]:
             assert send.reading_turn_index is not None

@@ -342,7 +342,7 @@ def _agent_pages(*, session: Session, scope: SessionScope, rows: Sequence[Sessio
             col(LibraryPageRow.page_id).in_(set(findings.values())), LibraryPageRow.owner_user_id == scope.user_id,
             LibraryPageRow.project_id == scope.project_id,
         )).all()
-        shared = {page.page_id: page.work_item_id for page in candidates if shared_findings(page)}
+        shared = {page.page_id: page.work_item_id for page in candidates if shared_findings(page, session=session)}
         if shared:
             members = dict(session.exec(select(FactoryWorkItemMember.session_id, FactoryWorkItemMember.work_item_id).where(
                 col(FactoryWorkItemMember.session_id).in_([*findings, session_id]),
@@ -386,7 +386,7 @@ def _contribution(*, scope: SessionScope, read: _ReadPage, writer: str) -> _Read
 def _agent_findings(*, scope: SessionScope, agent: _AgentPages) -> AgentFindings:
     def page(page_id: str | None) -> SharedPage | None:
         read = _read(scope=scope, page_id=page_id) if page_id is not None else None
-        if read is not None and shared_findings(read.page):
+        if read is not None and read.page.is_findings_document:
             read = _contribution(scope=scope, read=read, writer=agent.row.session_id)
         return _shared_page(read=read, marker=_peer_marker(scope=scope, read=read)) if read is not None else None
 
