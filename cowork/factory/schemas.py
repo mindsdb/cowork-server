@@ -257,6 +257,9 @@ class SnapshotSessionRow(SessionRow):
     #: part's agent carries it from its launch, before the work item's ``parts`` name its session. cowork nests
     #: such an agent under Build in the Agents list.
     part_label: str | None = None
+    #: Text of Cowork's still starts the Idle agent's next turn (``agent_rest.texts_on_their_way``), as a close counts
+    #: it, so the window reads the agent Working. False on an agent that isn't Idle.
+    text_on_its_way: bool = False
 
 
 class SessionCost(BaseModel):

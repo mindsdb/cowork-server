@@ -7,6 +7,7 @@ import pytest
 from cowork.coding.project_models import RepositoryResource
 from cowork.factory.ask_broker import settle_in_transaction
 from cowork.factory.contract import SESSION_END_PATH
+from cowork.factory.handoffs import GateRequest, open_manual_gate
 from cowork.factory.models import AskRow
 from cowork.factory.write_path import write_transaction
 from tests.factory import test_factory_mcp as mcp
@@ -64,6 +65,20 @@ async def test_each_stage_with_a_sign_off_is_done_once_signed(caller, factory_wo
 
 async def test_a_stage_with_no_sign_off_is_done_by_its_closing_note(caller, factory_work_item_project):
     item, scope, answer, token, client = running(caller, factory_work_item_project, role="answer", kind="general")
+    assert _done(scope.db_uri, item.id) is None
+    await mcp.library_call(client, token, "step_done", summary="The job retries five times.", next=None)
+    assert _done(scope.db_uri, item.id) == answer
+
+
+async def test_a_closing_note_the_agent_never_wrote_leaves_the_stage_undone(caller, factory_work_item_project):
+    """The person asked for the note from the window, then dismissed the request before the agent wrote one."""
+    item, scope, answer, token, client = running(caller, factory_work_item_project, role="answer", kind="general")
+    asked = open_manual_gate(db_uri=scope.db_uri, owner=scope.user_id, work_item_id=item.id, request=GateRequest())
+    assert _done(scope.db_uri, item.id) is None
+    with write_transaction(db_uri=scope.db_uri) as db:
+        row = db.get(AskRow, asked.ask_id)
+        assert (row.handoff["kind"], row.summary) == ("final", "")
+        settle_in_transaction(session=db, row=row, decision="not_now", source="window", answered_in="inbox")
     assert _done(scope.db_uri, item.id) is None
     await mcp.library_call(client, token, "step_done", summary="The job retries five times.", next=None)
     assert _done(scope.db_uri, item.id) == answer
