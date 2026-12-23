@@ -6,7 +6,8 @@ converter: ``RenderServicePdf`` posts a ``RenderPdfRequest`` to
 proxy from the environment and follows no redirect, so the document goes to
 the configured service and nowhere else. Ignoring the environment also skips
 ``SSL_CERT_FILE`` and ``SSL_CERT_DIR``: an https render service is checked
-against certifi's public certificate authorities only.
+against certifi's public certificate authorities, and on a ``cowork-server``
+start the operating system's root store too (``cowork.cli.main``).
 
 One deadline, ``ExportPdfSettings.timeout_seconds`` (60 s), covers the whole
 call, the retry and reading the PDF included. Any proxy in front of the

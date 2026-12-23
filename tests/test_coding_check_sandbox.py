@@ -84,6 +84,27 @@ def test_check_environment_keeps_proxies_only_without_credentials() -> None:
     assert environment["NODE_EXTRA_CA_CERTS"] == "/etc/corp-ca.pem"
 
 
+def test_packaged_checks_and_hooks_keep_the_system_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    selectors = {
+        "UV_TLS_CA_STORE": "system", "UV_SYSTEM_CERTS": "1", "UV_NATIVE_TLS": "1", "NODE_USE_SYSTEM_CA": "1",
+    }
+    parent = {
+        **selectors,
+        "HTTPS_PROXY": "http://proxy.corp:3128",
+        "HTTP_PROXY": "http://person:secret@proxy.corp:3128",
+        "UV_INDEX_URL": "https://person:secret@packages.test",
+    }
+    environment = check_environment(parent)
+    online = CheckPolicy.for_task(PermissionMode.workspace, network_access=True)
+    assert sandbox_environment(environment, online) == {**selectors, "HTTPS_PROXY": parent["HTTPS_PROXY"]}
+    assert check_environment(parent, variables={"UV_TLS_CA_STORE": "bundled"})["UV_TLS_CA_STORE"] == "bundled"
+
+    # Preserve the Windows offline rule even when the parent has a proxy.
+    monkeypatch.setattr(sys, "platform", "win32")
+    offline = CheckPolicy.for_task(PermissionMode.workspace, network_access=False)
+    assert sandbox_environment(environment, offline) == selectors
+
+
 @pytest.mark.skipif(os.name == "nt", reason="the hook under test is a POSIX shell script")
 def test_host_git_runs_no_repository_hook_while_staging_or_reading_status(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
