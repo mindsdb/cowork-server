@@ -136,6 +136,7 @@ def _agent(home, *, config='[windows]\nsandbox = "elevated"\n', full_access=Fals
     session._full_access = full_access
     session._turn_events = lambda _: iter(events)
     session._client = SimpleNamespace(start_goal_operation=lambda *_: ("state", "turn"))
+    session._skill_policy = SimpleNamespace(refresh=lambda _client: None)
     session._session_id = "thread"
     session._goal_states = {}
     return session
