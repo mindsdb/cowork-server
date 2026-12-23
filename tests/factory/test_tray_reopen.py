@@ -37,7 +37,7 @@ from cowork.factory.codex_hook_adapter import store_hook
 from cowork.factory.codex_hook_inputs import CODEX_HOOK_INPUT
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.hooks import ReceivedHook
-from cowork.factory.library import write_page
+from cowork.factory.library import get_page, write_page
 from cowork.factory.models import AskRow, FactoryHostedTab, FactorySessionRow, LibraryTraySendRow
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.tray_reopen import REOPEN_WITHDRAW_REASON, reopen_go_recorded, reopen_pending
@@ -78,7 +78,11 @@ async def ended_writer(*, client: httpx.AsyncClient, store: Store) -> tuple[Agen
 
 
 async def add_note(*, client: httpx.AsyncClient, page_id: str) -> dict:
-    added = await client.post(FACTORY_TRAY_NOTES_PATH, json=note_body(page_id=page_id), headers=TRAY)
+    page = await client.get(f"/api/v1/factory/library/pages/{page_id}", headers=TRAY)
+    assert page.status_code == 200, page.text
+    body = note_body(page_id=page_id, version=page.json()["version"])
+    body["anchor"]["block_line"] = page.json()["body_markdown"].splitlines().index(body["anchor"]["quote"]) + 1
+    added = await client.post(FACTORY_TRAY_NOTES_PATH, json=body, headers=TRAY)
     assert added.status_code == 201, added.text
     return added.json()
 
@@ -86,7 +90,8 @@ async def add_note(*, client: httpx.AsyncClient, page_id: str) -> dict:
 async def send_notes(*, client: httpx.AsyncClient, page_id: str, notes: list[dict]) -> httpx.Response:
     return await client.post(FACTORY_TRAY_SEND_PATH, headers=TRAY, json={
         "page_id": page_id, "to": "writer",
-        "notes": [{"note_id": note["note_id"], "resolved_version": 1, "line": 3, "number": number}
+        "notes": [{"note_id": note["note_id"], "resolved_version": note["anchor"]["version"],
+                   "line": note["anchor"]["block_line"], "number": number}
                   for number, note in enumerate(notes, start=1)],
     })
 
@@ -143,14 +148,19 @@ def record_go(*, store: Store, ask_id: str) -> None:
         db.add(ask)
 
 
-@pytest.mark.parametrize("quitting,cleanup_delayed", [(False, False), (True, True)],
-                         ids=["closed-tab", "quit-receipt-and-late-cleanup"])
+@pytest.mark.parametrize("at_rest,quitting,cleanup_delayed", [
+    (False, False, False), (False, True, True), (True, False, False),
+], ids=["closed-tab", "quit-receipt-and-late-cleanup", "at-rest"])
 async def test_closed_claude_writer_answers_on_its_passage(
-    store, monkeypatch, quitting, cleanup_delayed,
+    store, monkeypatch, at_rest, quitting, cleanup_delayed,
 ):
+    """The close lists a writer that a wakeup will start again, and the user stops it. It lists no writer at rest, and
+    ends that one itself after the toast. Either writer reopens for the note."""
     from cowork.coding.skill_layers import pinned_manifest
     from cowork.factory import work_item_lifecycle as lifecycle
     from cowork.factory.launches import hosted_skill_runtime
+    from cowork.factory.lifecycle_receipt import read_receipt, stored_receipt
+    from cowork.factory.models import FactoryWorkItemRow
     from cowork.factory.work_item_cleanup import CleanupResult
     from cowork.factory.work_item_close_ends import CLOSE_UNDO_GRACE
     from cowork.factory.work_items import get_work_item
@@ -163,20 +173,36 @@ async def test_closed_claude_writer_answers_on_its_passage(
             flow_agent="start_work", harness="claude_code", work_item_id=store.work_item_id, kind="findings",
             title="Clock test", markdown=FIRST, base_version=None,
         )
+        if not at_rest:
+            with write_transaction(db_uri=store.db_uri) as db:
+                row = db.get(FactorySessionRow, agent.session_id)
+                row.projection = {**row.projection, "pending_wakeups": 1}
         url = f"{FACTORY_WORK_ITEMS_PATH}/{store.work_item_id}/done"
         checked = await client.post(url, headers=START_HEADERS, json={})
-        assert checked.status_code == 200 and checked.json()["needs_confirm"]
+        assert checked.status_code == 200 and checked.json()["needs_confirm"] is not at_rest
         with monkeypatch.context() as patch:
             if cleanup_delayed:
                 patch.setattr(lifecycle, "apply_item", lambda *, confirmed, **_: CleanupResult(status="held", remaining=confirmed))
-            closed = await client.post(url, headers=START_HEADERS, json={
+            closed = checked if at_rest else await client.post(url, headers=START_HEADERS, json={
                 "confirm": True, "confirmation_token": checked.json()["confirmation_token"],
             })
             assert closed.status_code == 200 and closed.json()["closed"]
             sweep_after_the_toast(store.db_uri, owner=OWNER)
         selected = {"session_id": agent.session_id, "close_work_item_id": store.work_item_id}
-        stopped = await client.post(STOP_NOW_PATH, headers=seq_headers(seq=agent.launch_seq), json=selected)
-        assert stopped.status_code == 200 and _row(store=store, session_id=agent.session_id).projection["state"] == "stopped"
+        if at_rest:
+            with write_transaction(db_uri=store.db_uri) as db:
+                item_row = db.get(FactoryWorkItemRow, store.work_item_id)
+                receipt = read_receipt(stored=item_row.lifecycle_receipt)
+                receipt.closed_at -= CLOSE_UNDO_GRACE
+                item_row.lifecycle_receipt = stored_receipt(receipt=receipt)
+            ended = await client.post(SESSION_END_PATH.format(session_id=agent.session_id), headers=DESKTOP, json={
+                "close": {"work_item_id": store.work_item_id, "launch_seq": agent.launch_seq},
+            })
+            assert ended.status_code == 204, ended.text
+        else:
+            stopped = await client.post(STOP_NOW_PATH, headers=seq_headers(seq=agent.launch_seq), json=selected)
+            assert stopped.status_code == 200, stopped.text
+        assert _row(store=store, session_id=agent.session_id).projection["state"] == ("done" if at_rest else "stopped")
         await exited(client=client, agent=agent, quitting=quitting)
 
         snapshot = hosted_skill_runtime().snapshots / agent.session_id
@@ -796,7 +822,7 @@ async def test_a_codex_tab_reopen_takes_the_notes_as_its_prompt_and_its_first_pr
         await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=None)
         if oversize:
             notes = [(await client.post(FACTORY_TRAY_NOTES_PATH, headers=TRAY, json=note_body(
-                page_id=page.page_id, note="字" * 4000,
+                page_id=page.page_id, note="字" * 4000, version=page.version,
             ))).json() for _ in range(100)]
         else:
             notes = [await add_note(client=client, page_id=page.page_id)]
@@ -1023,7 +1049,7 @@ async def test_hosted_reopen_checks_the_passages_before_spending_the_go(store, m
                 flow_agent="start_work", harness="claude_code", work_item_id=store.work_item_id, kind="findings",
                 title="Clock test", markdown=FIRST.replace("The clock drifts.", "A new line.\n\nThe clock drifts."
                                                           if case == "moved" else "The clock stopped."),
-                page_id=page_id, base_version=1,
+                page_id=page_id, base_version=notes[0]["anchor"]["version"],
             )
 
         if case == "during_take_back":
@@ -1037,7 +1063,7 @@ async def test_hosted_reopen_checks_the_passages_before_spending_the_go(store, m
         else:
             advance()
         ids = [note["note_id"] for note in notes]
-        found = [{"note_id": key, "resolved_version": 2, "line": 5} for key in ids] if case == "moved" else []
+        found = [{"note_id": key, "resolved_version": notes[0]["anchor"]["version"] + 1, "line": 5} for key in ids] if case == "moved" else []
         result = await client.post(HOSTED_TAB_REOPEN_PATH.format(session_id=agent.session_id),
                                    headers=seq_headers(seq=agent.launch_seq), json={
                                        "send_id": answer["send_id"], "harness_version": HARNESS_VERSION,
@@ -1161,7 +1187,9 @@ async def test_a_stale_composer_fallback_cannot_return_notes_without_an_unused_a
         write_page(db_uri=store.db_uri, owner_user_id=OWNER, project_id=store.project_id,
                    session_id=agent.session_id, flow_agent="start_work", harness="claude_code",
                    work_item_id=store.work_item_id, kind="findings", title="Clock test",
-                   markdown="The clock stopped.", page_id=page_id, base_version=1)
+                   markdown="The clock stopped.", page_id=page_id, base_version=get_page(
+                       db_uri=store.db_uri, owner_user_id=OWNER, page_id=page_id,
+                   ).version)
         response = await client.post(FACTORY_TRAY_REOPEN_PATH.format(send_id=answer["send_id"]), headers=TRAY,
                                      json={"attempt_id": "ra_" + "d" * 32})
         assert response.status_code == 409

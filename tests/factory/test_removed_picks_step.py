@@ -17,14 +17,16 @@ async def test_the_picks_step_is_refused_with_the_agents_first_step(
     """Each agent's first step is the one its skill numbers first, and Review's on a Debug work item is Verify."""
     _, scope, _, token, client = running(caller, factory_work_item_project, role=role, kind=kind)
     refused = await library_call(client, token, "step_done", agent_step="picks")
-    assert refused == (
+    assert refused.startswith(
         "invalid_argument: Cowork has no picks step. Go on to your next step and report it with"
         f' step_done(agent_step="{first_step}").'
     )
     assert asks(scope) == []
 
 
-async def test_another_step_the_agent_cant_take_is_refused_with_no_hint(caller, factory_work_item_project):
+async def test_another_step_the_agent_cant_take_names_the_available_steps(caller, factory_work_item_project):
     _, scope, _, token, client = running(caller, factory_work_item_project, role="build", kind="feature")
-    assert await library_call(client, token, "step_done", agent_step="draft") == "invalid_argument"
+    assert await library_call(client, token, "step_done", agent_step="draft") == (
+        "invalid_argument: Available steps: plan, code, sign_off."
+    )
     assert asks(scope) == []

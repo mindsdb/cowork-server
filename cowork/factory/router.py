@@ -72,6 +72,7 @@ from cowork.factory.library_folder_routes import router as library_folder_router
 from cowork.factory.library_preferences import router as library_preferences_router
 from cowork.factory.library_routes import router as library_router
 from cowork.factory.library_thread_routes import router as library_thread_router
+from cowork.factory.message_sessions_routes import router as message_sessions_router
 from cowork.factory.mail_history import MailHistory, read_history
 from cowork.factory.measurement_contracts import SQLITE_MAX
 from cowork.factory.notifier_cursor import router as notifier_cursor_router
@@ -93,6 +94,7 @@ from cowork.factory.project_extra_folders import (
     refusal_headers,
     save_extra_folders,
 )
+from cowork.factory.findings_sync_routes import router as findings_sync_router
 from cowork.factory.lifecycle_routes import router as lifecycle_router
 from cowork.factory.next_agent_routes import router as next_agent_router
 from cowork.factory.prompt_origins import router as prompt_router
@@ -138,6 +140,7 @@ router = APIRouter(dependencies=[Depends(require(LoopbackDesktopOnly))])
 router.include_router(ask_router)
 router.include_router(start_router)
 router.include_router(lifecycle_router)
+router.include_router(findings_sync_router)
 router.include_router(todo_router)
 router.include_router(inbox_router)
 router.include_router(kind_of_work_router)
@@ -148,6 +151,7 @@ router.include_router(library_thread_router)
 router.include_router(library_preferences_router)
 router.include_router(library_folder_router)
 router.include_router(shared_context_router)
+router.include_router(message_sessions_router)
 router.include_router(agents_preferences_router)
 router.include_router(notifier_cursor_router)
 router.include_router(note_continuation_router)

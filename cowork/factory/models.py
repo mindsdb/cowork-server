@@ -147,6 +147,34 @@ class FactoryProjectSharedContext(FactoryModel, table=True):
     enabled: bool
 
 
+class FactoryProjectMessageSessions(FactoryModel, table=True):
+    """The Claude Code sessions on this computer that the Project's Claude Code agents may message. A Project with no
+    row lists none (``cowork.factory.message_sessions``)."""
+
+    __tablename__ = "factory_project_message_sessions"
+
+    project_id: UUID = Field(primary_key=True)
+    #: The names as Save stored them, in the user's order. One ``MESSAGE_SESSION_WILDCARD`` in a name stands for any text.
+    names: list[str] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
+
+
+class FactorySessionSendDecision(FactoryModel, table=True):
+    """A SendMessage call to a listed Claude Code session that the send gate allowed
+    (``cowork.factory.send_gate``). The hook after the call carries only the recipient as the agent wrote it, which can be
+    a socket's address, so the message's record takes the session's name from here."""
+
+    __tablename__ = "factory_session_send_decisions"
+
+    #: The sending agent's session.
+    session_id: str = Field(primary_key=True, max_length=255)
+    #: Claude Code's id of the call.
+    tool_use_id: str = Field(primary_key=True, max_length=255)
+    #: The session's name when the gate read it, cut to the column.
+    target_name: str = Field(max_length=255)
+    #: The path of the session's socket. The desktop's hook can rewrite the call's recipient to its ``uds:`` address.
+    target_socket: str = Field(max_length=255)
+
+
 class FactoryProjectMode(FactoryModel, table=True):
     """The Mode the Start box's Mode pill last picked in the Project, which the Project's next work item starts in
     (``cowork.factory.project_modes``). A Project with no row never had a pick."""
@@ -375,6 +403,7 @@ class AskRow(FactoryModel, table=True):
     )
 
     ask_id: str = Field(primary_key=True)
+    skill_step_id: str | None = None
     # Private hook correlation. The public Ask contains only the redacted grant.
     hook_match: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     opened_seq: int = 0
@@ -1608,6 +1637,17 @@ class PageBlobRow(FactoryModel, table=True):
     body: bytes = Field(sa_type=sa.LargeBinary)
 
 
+class FactoryFindingsHandoff(FactoryModel, table=True):
+    """An accepted plan or hand-off already written to a findings document."""
+
+    __tablename__ = "factory_findings_handoffs"
+
+    page_id: str = Field(foreign_key="library_pages.page_id", ondelete="CASCADE", primary_key=True)
+    handoff_id: str = Field(primary_key=True)
+    #: For a signed plan, the version holding the exact block the sidecar inserted.
+    signed_plan_version: int | None = None
+
+
 class PageVersionRow(FactoryModel, table=True):
     __tablename__ = "page_versions"
     __table_args__ = (
@@ -2115,8 +2155,12 @@ class MeasurementToolObservation(FactoryModel, table=True):
 
 
 #: ``mail`` is an agent's message, ``notice`` one of Cowork's own status lines,
-#: and ``peer_message`` a Claude Code peer message the Cowork mod held.
+#: and ``peer_message`` a message between an agent and a Claude Code session
+#: Cowork doesn't host: one the Cowork mod held, or one the agent sent.
 MailKind = Literal["mail", "notice", "peer_message"]
+#: What Claude Code last said of a message to a session Cowork doesn't host: sent, held for that session's user, or
+#: not delivered.
+MailDelivery = Literal["sent", "held", "not_delivered"]
 
 # Use the same literal predicate in the desktop history query so SQLite can
 # use these partial indexes even with bound session and cursor values.
@@ -2148,7 +2192,8 @@ class MailMessage(FactoryModel, table=True):
     #: The sending agent's session; None for a notice, and for a held peer
     #: message from a Claude Code session Cowork doesn't host.
     from_session: str | None = Field(default=None, max_length=255)
-    #: A session ID, or ``user`` for a message to the user.
+    #: A session ID, ``user`` for a message to the user, or ``claude_session:`` and the name of a Claude Code session
+    #: Cowork doesn't host (``mail.outside_recipient``).
     to_session: str = Field(max_length=255)
     #: Immutable first recipient once an unread peer message follows a coordinator replacement.
     original_to_session: str | None = Field(default=None, max_length=255)
@@ -2167,6 +2212,10 @@ class MailMessage(FactoryModel, table=True):
     manually_delivered_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
     read_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
     done_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: Claude Code's own id of a message to a session Cowork doesn't host, which its delivery notices name.
+    peer_msg_id: str | None = Field(default=None, max_length=255)
+    #: Whether that session got the message; None for every message Cowork delivers itself.
+    delivery: MailDelivery | None = Field(default=None, sa_type=sa.String(16))  # type: ignore[call-overload]
 
 
 # Register the normalized rollup dimensions on the same isolated Factory metadata.
@@ -2216,3 +2265,27 @@ class FactoryHookTimingRow(FactoryModel, table=True):
     #: the session's earlier hooks and the store's lock, and before any wait for
     #: a person. A Codex SessionStart's time also holds the build of its memory.
     handling_ms: float
+
+
+class FindingsSyncRow(FactoryModel, table=True):
+    """The person's consent and the last common version for this page and Linear issue.
+
+    Keep the reserved remote id when sync stops, so connecting the same issue again
+    can use its document, including after a create whose response never arrived.
+    """
+
+    __tablename__ = "factory_findings_sync"
+
+    page_id: str = Field(primary_key=True, foreign_key="library_pages.page_id", ondelete="CASCADE")
+    issue_id: str = Field(primary_key=True)
+    document_id: str
+    destination: dict = Field(sa_type=sa.JSON)
+    enabled: bool = False
+    common_version: int | None = None
+    remote_digest: str | None = None
+    last_synced_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    pending_version: int | None = None
+    conflict_base_version: int | None = None
+    conflict_version: int | None = None
+    document_url: str | None = None
+    last_error: str | None = None

@@ -2,18 +2,19 @@
 the work item's page."""
 
 from contextlib import nullcontext
+from datetime import UTC, datetime
 from typing import Annotated, Literal, NamedTuple, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, TypeAdapter, ValidationError, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 from sqlmodel import Session, col, select
 
-from cowork.factory import handoffs, worktrees
+from cowork.factory import handoffs, skill_stops, worktrees
 from cowork.factory.ask_answers import AskError
 from cowork.factory.auto_mode import (
     AUTO_DECLINED, log_auto_answer_in_transaction, require_auto_answer, require_auto_start,
 )
-from cowork.factory.ask_broker import settle_in_transaction, withdraw_in_transaction
+from cowork.factory.ask_broker import get_ask_broker, settle_in_transaction, withdraw_in_transaction
 from cowork.factory.ask_records import CODEX_HARNESSES, Ask, AutoAnswer, Handoff, Proposal, ask_from_row, proposal_of
 from cowork.factory.contract import ASK_ID_MAX_CHARS, AskNoteText, NextAgentRefusalCode
 from cowork.factory.events import MemoryLevel
@@ -46,6 +47,13 @@ from cowork.factory.write_path import read_transaction, write_transaction
 HandoffDecision = Literal["start", "not_now", "sign_off", "send_back", "rerun", "stop_here"]
 
 
+class SkillStopAnswer(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    decision: Literal["continue_step"]
+    opened_seq: int = Field(gt=0)
+
+
 class FactoryPlanAnswer(BaseModel):
     """Approve the plan, and any parts, displayed on this Factory Plan ask's opening, or, on a Codex tab writer's
     plan, Keep planning with the person's note (``send_back``)."""
@@ -68,7 +76,7 @@ class FactoryPlanAnswer(BaseModel):
         return self
 
 
-HANDOFF_DECISIONS = (*get_args(HandoffDecision), "approve_review_edits")
+HANDOFF_DECISIONS = (*get_args(HandoffDecision), "approve_review_edits", "continue_step")
 #: The answers to a proposal no hand-off opened: the Start box's Start, and a coordinator's proposal's Start or Not now.
 _PROPOSAL_ANSWER: TypeAdapter[FactoryProposalStart | FactoryProposalNotNow] = TypeAdapter(FactoryProposalAnswer)
 
@@ -264,8 +272,8 @@ def _require_auto_start(
 def _require_send_back_start(*, row: AskRow, proposal: Proposal, answer: HandoffStart, routed: AskRow | None) -> None:
     """Refuse a Start marked ``by_send_back`` unless the person's Send back is still the go of ``row``
     (``Handoff.sent_back`` ``starts``), and the Start is the ask as it opened: its own pick and line, and never a
-    coordinator proposal's card. The pick may add the Inbox's ask-first and the Codex engine's permission mode, as a
-    click's Start on that card does. A click's Start passes. Raises ``AskError`` 409 ``go_changed``."""
+    coordinator proposal's card. The pick may add the Codex engine's Project mode, as a click's Start on that card
+    does, and an older window's ask-first. A click's Start passes. Raises ``AskError`` 409 ``go_changed``."""
     if not answer.by_send_back:
         return
     handoff = Handoff.model_validate(row.handoff)
@@ -302,6 +310,11 @@ def _record_start(
     except AutoGoNeedsClick:
         # Auto's own answer gets the reason Auto's gate names, as when the gate refuses it.
         raise AskError(status_code=409, body={"reason": AUTO_DECLINED if auto is not None else "go_changed"}) from None
+    if row.handoff and row.session_id:
+        handoff = Handoff.model_validate(row.handoff)
+        if handoff.kind == "next" and handoff.redo_of is None and not row.summary:
+            handoffs.record_document_handoff(session=session, item=item, stage=handoff.flow_agent,
+                                             session_id=row.session_id, summary="Handed off to the next stage.")
     if auto is not None:
         log_auto_answer_in_transaction(session=session, row=row, answer=auto)
     if routed is not None:
@@ -567,6 +580,13 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
         # A sign-off takes one answer, so a draft enters the description once. Stop here adds it as Sign off does, so
         # the closed work item's page keeps Plan's plan. A Send back adds nothing.
         note_page_id = _add_signed_draft(session=session, row=row, item=item)
+        from cowork.factory.library import save_findings_plan
+
+        save_findings_plan(session=session, item=item, signed_plan=row.summary, session_id=row.session_id,
+                           at=datetime.now(UTC), sign_off_id=f"plan:{row.ask_id}")
+    if handoff.kind == "sign_off" and choice.decision == "stop_here":
+        handoffs.record_document_handoff(session=session, item=item, stage=handoff.flow_agent,
+                                         session_id=row.session_id, summary="Signed off and stopped here.")
     opened = None
     if handoff.linear_ticket_due and _ended_before_sign_off(session=session, session_id=row.session_id):
         # Nothing runs that could create the ticket, so the card offers the Plan's run again, which goes on with
@@ -596,10 +616,30 @@ def _answerable_handoff(*, row: AskRow, handoff: Handoff) -> bool:
             and "inbox" in row.answerable_in and row.source in ("sidecar", "window"))
 
 
+def _continue_skill_step(*, db_uri: str, session: Session, owner: str, row: AskRow, body: object) -> Ask:
+    choice = SkillStopAnswer.model_validate(body)
+    if choice.opened_seq != row.opened_seq:
+        raise AskError(status_code=409, body={"reason": "ask_reopened"})
+    if row.source != "sidecar" or row.answerable_in != ["inbox"] or not row.work_item_id or not row.session_id:
+        raise _invalid_answer()
+    if row.state == "answered" and row.decision == "continue_step" and row.answered_in == "inbox":
+        return ask_from_row(row=row)
+    if row.state != "open":
+        raise AskError(status_code=409, body={"reason": "ask_closed"})
+    item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=row.work_item_id)
+    if (row.project_id != item.project_id or item.state != "in_progress" or item.agent_step != row.skill_step_id
+            or handoffs.current_flow_session(session=session, item=item) != row.session_id
+            or not skill_stops.running(db=session, session_id=row.session_id)):
+        raise AskError(status_code=409, body={"reason": "go_changed"})
+    get_ask_broker(db_uri=db_uri).require_oldest(session=session, row=row)
+    _settle(session=session, row=row, decision="continue_step", auto=None)
+    return ask_from_row(row=row)
+
+
 def answer_gate(*, db_uri: str, owner: str, ask_id: str, body: object) -> Ask:
     with read_transaction(db_uri=db_uri) as reader:
         subject = reader.get(AskRow, ask_id)
-        work_item_id = subject.work_item_id if subject and subject.user_id == owner and subject.handoff else None
+        work_item_id = subject.work_item_id if subject and subject.user_id == owner else None
     note_page_id = None
     reopened = False
     try:
@@ -607,7 +647,9 @@ def answer_gate(*, db_uri: str, owner: str, ask_id: str, body: object) -> Ask:
             row = session.get(AskRow, ask_id)
             if row is None or row.user_id != owner:
                 raise AskError(status_code=404, body={"detail": "ask_not_found"})
-            if row.handoff is None:
+            if row.kind == "skill_stop":
+                ask = _continue_skill_step(db_uri=db_uri, session=session, owner=owner, row=row, body=body)
+            elif row.handoff is None:
                 ask = answer_first_proposal(
                     session=session, db_uri=db_uri, row=row, answer=_PROPOSAL_ANSWER.validate_python(body),
                 )

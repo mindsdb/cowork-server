@@ -21,6 +21,7 @@ from cowork.factory.models import FactoryEventRow, FactoryProjectLibraryFolder
 from cowork.factory.repository_memory import RepositoryTier, repository_facts_line, work_item_repository_tiers
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.shared_context import shared_context_instruction
+from cowork.factory.stage_steps import stage_steps_instruction
 from cowork.factory.standards import launch_standards, with_standards
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
@@ -87,10 +88,11 @@ def _engine_frame(*, session: Session, launch: FactoryEventRow, flow_agent: Flow
         return ""
     role = bundle.agent_skill if bundle else None
     available = bundle is None or role is None or any(node.name == role for node in bundle.skills)
-    return factory_frame(
+    frame = factory_frame(
         item=item, flow_agent=flow_agent, harness="codex_engine", skill_slug=role, skill_available=available,
         part_label=launch_part_label(session=session, session_id=launch.session_id),
     )
+    return with_frame(frame, stage_steps_instruction(SessionLaunchingData.model_validate(launch.data).stage_steps))
 
 
 def engine_memory_instructions(

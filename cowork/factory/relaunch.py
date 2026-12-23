@@ -613,12 +613,13 @@ def _relaunch_in_transaction(
             raise RelaunchRefused(status_code=409, detail="not_startable_again")
         start_line = go.go_start_line
         start_line_without_plugin = None if codex else go.go_start_line_without_plugin
-        if codex and go_pick is not None:
-            # No process ran this agent yet, so it starts as a new go does, though an older build recorded its go
-            # with Ask in the Inbox off. The go keeps it, and each later restore reads it there.
-            go_pick = codex_asks_first(pick=go_pick)
-            go.go_pick = go_pick.model_dump(mode="json")
-            ask_first = go_pick.ask_first
+    if codex and request.intent in ("start_again", "reopen") and go is not None and go_pick is not None:
+        # No process ran an agent that starts again, and the person reopens an ended one, so either starts as a new go
+        # does, though an older build recorded its go with Ask in the Inbox off. The go keeps it, and each later
+        # restore reads it there.
+        go_pick = codex_asks_first(pick=go_pick)
+        go.go_pick = go_pick.model_dump(mode="json")
+        ask_first = go_pick.ask_first
     # A Codex tab's restore, Resume or reopen of the trust step, or of a Start again no process registered on,
     # opens the trust step again, and Start again leaves it. A reopen with a tray send's notes is refused there
     # instead: the trust step runs in place of ``codex resume``, so the notes would reach no conversation. Claude Code
@@ -677,7 +678,7 @@ def _relaunch_in_transaction(
             # An agent started to update a Library page keeps that page, as a run again of it does.
             launch=launch_pick, started_by=started.started_by, update_page_id=started.update_page_id,
             harness_version=request.harness_version,
-            attempt=started.attempt, redo_of=started.redo_of, continues=started.continues,
+            attempt=started.attempt, redo_of=started.redo_of, continues=started.continues, stage_steps=started.stage_steps,
             telemetry=request.telemetry, relaunch=request.intent, trust_step=trust_step, reopen_send_id=reopen_send_id,
             first_run_setup=request.first_run_setup and not codex,
             replaces=started.replaces if go is not None and go.go_used_at is None else None,
@@ -761,7 +762,7 @@ def _relaunch_in_transaction(
                 raise RelaunchRefused(status_code=error.status_code, detail=error.detail, headers=error.headers) from error
     answer_memory, memory_without_plugin = hosted_prompt_memory(
         session=session, project_id=launch.project_id, memory=memory_md, harness=launch.harness, item=item, flow_agent=started.flow_agent,
-        role=role, role_available=role_available, locked=locked,
+        role=role, role_available=role_available, locked=locked, stage_steps=started.stage_steps,
         part_label=launch_part_label(session=session, session_id=session_id) if not codex else None,
     )
     claude_trust = ClaudeTrust() if codex else launch_claude_trust(session=session, project_id=launch.project_id)

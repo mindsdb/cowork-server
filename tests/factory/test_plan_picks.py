@@ -697,6 +697,28 @@ async def test_the_start_again_after_a_held_approval_goes_on_to_code_once(store,
         assert "held_plan_go" not in second.json()
 
 
+async def test_another_sessions_message_in_the_restarted_process_leaves_the_held_go_for_the_next_start(store, tmp_path):
+    async with _client() as client:
+        writer = await launched_writer(client, store, tmp_path)
+        writer.plan(at(3))
+        assert (await answer(client, newest_ask(writer).ask_id, HELD)).status_code == 200
+        writer.reported(sent=newest_ask(writer).sent_at)
+        await exited(client=client, agent=writer.agent, quitting=True)
+        response = await relaunch(client=client, session_id=writer.agent.session_id, intent="restore",
+                                  seq=writer.agent.launch_seq, harness_version=VERSION)
+        again = in_launch(writer, response.json()["launch_seq"])
+        await spawned(client=client, agent=again.agent, seq=again.agent.launch_seq, permission_pick=None)
+        resumed = again.next_plan_at()
+        again.hook(resumed, "SessionStart", source="resume")
+        again.hook(resumed + SETTLES_IN, "UserPromptSubmit", prompt_id="p2", permission_mode="plan",
+                   prompt='<cross-session-message from="uds:/tmp/cc-socks/5426.sock">\nhi\n</cross-session-message>')
+        with read_transaction(db_uri=store.db_uri) as db:
+            assert writer.agent.session_id in held_approvals_in_transaction(session=db, session_ids=[writer.agent.session_id])
+        again.hook(resumed + 2 * SETTLES_IN, "UserPromptSubmit", prompt="Go on", prompt_id="p3", permission_mode="plan")
+        with read_transaction(db_uri=store.db_uri) as db:
+            assert held_approvals_in_transaction(session=db, session_ids=[writer.agent.session_id]) == {}
+
+
 async def test_an_approval_held_for_an_agent_with_no_build_step_carries_no_go(store, tmp_path):
     """An approval held before only a writer's plan could take one, as a store kept from then holds it. The Plan
     agent has no build step to go on to, so its start again carries no go."""

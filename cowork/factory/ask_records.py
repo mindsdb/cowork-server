@@ -53,7 +53,7 @@ def harness_offers(*, harness: Harness, effort: str | None) -> bool:
 
 
 AskKind = Literal[
-    "permission", "question", "plan_review", "next_agent", "sign_off", "reaches_people",
+    "permission", "question", "plan_review", "next_agent", "sign_off", "skill_stop", "reaches_people",
     "rule_proposal", "work_item_change", "memory_change", "session_close",
     "coordinator_replace", "coordinator_restart", "writer_reopen", "kept_ask", "repository_add",
 ]
@@ -609,6 +609,7 @@ class AskOpening(BaseModel):
 
     ask_id: str = Field(min_length=1)
     kind: AskKind
+    skill_step_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     session_id: str | None = None
     work_item_id: str | None = None
     harness: Harness | None = None
@@ -835,7 +836,7 @@ class OpenAsk(Ask):
     queue_blocked: bool
     #: The ``ask_id`` of the older open ask of the same agent that holds this one in the Inbox, its holder
     #: (``ask_broker.ask_holders``), or None when nothing holds it. The same snapshot lists the holder. The answer
-    #: route refuses an answer to a held ask with ``older_ask_open`` (``AskBroker._require_oldest``), but a
+    #: route refuses an answer to a held ask with ``older_ask_open`` (``AskBroker.require_oldest``), but a
     #: next-agent card, whose agent keeps working, takes its answer. Mirrored in cowork's
     #: src/renderer/cowork/factory/asks/types.ts.
     queue_blocked_by: str | None = None
@@ -847,9 +848,9 @@ class OpenAsk(Ask):
     withdrawal_reason: EngineWithdrawal | None = Field(default=None, exclude_if=lambda value: value is None)
     # A next-agent ask with a work item carries both of these, whatever its proposal's harness, since its card
     # lets the user switch harness; ``cowork.factory.snapshot`` says when either is None.
-    #: The agent's setting on the Codex engine, from its Code Project's mode as the snapshot reads it. Its
-    #: ``skips_asks`` holds for a Codex engine run only, so Auto keys on the harness that will run, not on
-    #: this field being present. None for every other ask, and when the Project can't be read.
+    #: The agent's setting on the Codex engine, from its Code Project's mode as the snapshot reads it. It holds for a
+    #: Codex engine run only, so Auto keys on the harness that will run, not on this field being present. None for
+    #: every other ask, and when the Project can't be read.
     permission: EnginePermission | None = None
     #: The folder the agent would work in first on Claude Code, for the desktop to read the Claude settings
     #: there. None for every other ask, and when the sidecar can't name the folder: preparing it would refuse,

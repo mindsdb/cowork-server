@@ -72,10 +72,10 @@ import sqlalchemy as sa
 from sqlmodel import Session, col, select
 
 from cowork.factory.ask_broker import (
-    awaits_draft_pr_call, finish_in_transaction, get_ask_broker, prompt_gone_in_transaction, record_opening_in_transaction,
-    return_to_tab_in_transaction,
+    awaits_draft_pr_call, finish_in_transaction, get_ask_broker, open_waits, prompt_gone_in_transaction,
+    record_opening_in_transaction, return_to_tab_in_transaction,
 )
-from cowork.factory.ask_records import Ask, AskKind, HookMatch, opened_ahead
+from cowork.factory.ask_records import Ask, AskKind, HookMatch
 from cowork.factory.claude_hook_watch import open_window, policy_at
 from cowork.factory.claude_trust import named_wait_folders, wait_folders
 from cowork.factory.contract import (
@@ -96,7 +96,7 @@ from cowork.factory.models import (
 from cowork.factory.notifier import notifier_for
 from cowork.factory.permission_choices import ALLOWS
 from cowork.factory.session_launches import last_launch_state_in_transaction
-from cowork.factory.session_state import WAITING_ASK_KINDS, SessionProjection
+from cowork.factory.session_state import SessionProjection
 from cowork.factory.tray_phantoms import end_phantom_turn
 from cowork.factory.write_path import write_transaction, writer_lock
 
@@ -264,16 +264,6 @@ def _turn_open(*, db: Session, launch: FactoryEventRow, turn_index: int) -> bool
     assert launch.session_id is not None
     started = recorded_boundary(db, launch.session_id, turn_index, "turn.started", after_seq=launch.seq)
     return started is not None and recorded_stop(db, launch.session_id, turn_index) is None
-
-
-def _open_waits(*, db: Session, session_id: str) -> list[AskRow]:
-    """The session's open asks that hold the agent, oldest first. The sub-issues' card holds nothing, so a dialog on
-    the agent's screen while it is open still gets its own card."""
-    rows = db.exec(select(AskRow).where(
-        AskRow.session_id == session_id, AskRow.state == "open", col(AskRow.kind).in_(WAITING_ASK_KINDS),
-        col(AskRow.page_id).is_(None),
-    ).order_by(AskRow.opened_at, AskRow.opened_seq, AskRow.ask_id)).all()
-    return [row for row in rows if not opened_ahead(kind=row.kind, source=row.source)]
 
 
 def _reported(wait: AskRow) -> bool:
@@ -656,7 +646,7 @@ class _Step:
         switched = row.status == "waiting" and previous is not None and previous.status == "waiting" and (
             previous.waiting_for != waiting_for
         )
-        waits = _open_waits(db=self.db, session_id=self.session_id)
+        waits = open_waits(session=self.db, session_id=self.session_id)
         if row.status != "waiting" or switched:
             self._moved_on(waits=waits, idle=row.status == "idle")
             waits = [wait for wait in waits if wait.state == "open"]

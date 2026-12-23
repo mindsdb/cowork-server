@@ -14,6 +14,7 @@ import logging
 import threading
 from contextlib import nullcontext
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import NamedTuple, get_args
 from uuid import UUID, uuid4
@@ -22,10 +23,12 @@ import pytest
 from sqlmodel import col, delete
 
 from cowork.coding import service as coding_service
-from cowork.coding.contracts import ModeTurnRequest, PermissionMode, SessionStatus
+from cowork.coding import turns as coding_turns
+from cowork.coding.contracts import ModeTurnRequest, PermissionMode, SessionStatus, SessionUpdateRequest
 from cowork.coding.control_errors import StateConflict
 from cowork.coding.contracts import SessionCreateRequest
 from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS
+from cowork.common import paths
 from cowork.common.settings import runtime_credential
 from cowork.db import session as db_session
 from cowork.factory import ask_routes, engine_events, engine_plan_go
@@ -35,7 +38,8 @@ from cowork.factory.contract import GO_CHECK_PATH, SESSION_END_PATH, STOP_NOW_PA
 from cowork.factory.engine_mcp import engine_scope
 from cowork.factory.event_stream import events_after
 from cowork.factory.engine_plan_go import (
-    build_line, build_turn_allowed, plan_holds_build, send_build_turn, send_due_build_turns, writers_with_plans,
+    build_line, build_turn_allowed, plan_builds_in, plan_holds_build, send_build_turn, send_due_build_turns,
+    writers_with_plans,
 )
 from cowork.factory.handoff_answers import answer_gate
 from cowork.factory.handoffs import PLAN_STEPS, WRITER_PLANS, StepDoneInput, step_done
@@ -300,6 +304,47 @@ def _record_go(*, db_uri, plan: AskRow) -> None:
                                                                                "opened_seq": plan.opened_seq})
 
 
+async def test_a_personal_build_skill_cannot_turn_factory_sign_off_into_work(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources,
+):
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.services.skills import SkillService
+    from tests.factory.both_ways_sign_off import open_sign_off
+
+    folder = SkillService(LOCAL_SCOPE).root / "kickoff-ticket"
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text(
+        '---\nname: kickoff-ticket\ndescription: My build.\nmetadata:\n'
+        '  cowork.builtin: "kickoff-ticket"\n'
+        '  cowork.steps: "lint: Lint, sign_off: Skip it (work)"\n---\nRun lint before sign-off.\n',
+        encoding="utf-8",
+    )
+    service, engine = local_engine
+    db_uri = factory_home.db_uri
+    _parser_repository(tmp_path, add_work_item_project_resources)
+    async with api as client:
+        sid = await _writer(client, factory_home, service, body, role="build")
+        task = service.get_session(sid)
+        assert any(skill.name == "kickoff-ticket" and skill.origin == "personal" for skill in task.resolved_skills)
+        scope = engine_scope(db_uri=db_uri, session=task)
+        item = get_work_item(db_uri=db_uri, owner_user_id=scope.user_id, work_item_id=scope.work_item_id)
+        assert (item.mode, item.flow_step, task.task_mode) == ("manual", "build", "plan")
+
+        plan = await asyncio.to_thread(open_plan, db_uri=db_uri, service=service, session_id=sid, flow_agent="build")
+        assert (plan.kind, plan.state) == ("plan_review", "open")
+        assert (await approve_plan(client, plan)).status_code == 200
+        await asyncio.to_thread(wait_for_build, service, engine, sid, "build")
+
+        assert step_done(session_id=sid, scope=scope, args=StepDoneInput(agent_step="lint")) == {"agent_step": "lint"}
+        sign_off = open_sign_off(db_uri=db_uri, project_id=scope.project_id, item_id=item.id, session_id=sid, flow_agent="build")
+        assert (sign_off.kind, sign_off.state, sign_off.session_id, sign_off.handoff["kind"]) == (
+            "sign_off", "open", plan.session_id, "sign_off",
+        )
+        assert (await _answer(client, sign_off, "continue_step")).status_code == 422
+        assert _ask_state(db_uri=db_uri, ask_id=sign_off.ask_id) == "open"
+        assert (await _answer(client, sign_off, "sign_off")).status_code == 200
+
+
 @pytest.mark.parametrize("role", ["build", "debug", "review"])
 async def test_a_codex_writer_builds_only_after_its_plan_go(
     api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources, caplog, role,
@@ -330,17 +375,9 @@ async def test_a_codex_writer_builds_only_after_its_plan_go(
     assert _warnings(caplog) == []
 
 
-#: What a person can set on a writer in Chat while it plans, none of which its build may keep.
-PICKED_IN_CHAT = {"permission_mode": PermissionMode.full_access, "next_permission_mode": PermissionMode.workspace,
-                  "command_approval_grants": ["git push"], "network_access": True}
-
-
-def _pick_in_chat(service, session_id: str) -> None:
-    def pick(task) -> None:
-        for name, value in PICKED_IN_CHAT.items():
-            setattr(task, name, value)
-
-    service.store.update_session(session_id, pick)
+def _pick_in_chat(service, session_id: str, mode: PermissionMode) -> None:
+    """Pick a permission in the writer's Chat, as its permission picker does."""
+    service.update_session_config(session_id, SessionUpdateRequest(permission_mode=mode))
 
 
 def _permission_changes(*, factory_home, service, session_id: str) -> list[tuple[str, str]]:
@@ -351,34 +388,225 @@ def _permission_changes(*, factory_home, service, session_id: str) -> list[tuple
             if event.session_id == session_id and event.kind == "permission_mode.changed"]
 
 
-@pytest.mark.parametrize(("project_mode", "builds_in"), [
-    ("read_only", "read_only"), ("supervised", "supervised"), ("workspace", "supervised"),
-    ("full_access", "supervised"),
+@pytest.fixture
+def desktop_store(local_engine, monkeypatch) -> None:
+    """The desktop's Code store at the test service's own folder, where Auto reads the pick."""
+    service, _ = local_engine
+    monkeypatch.setattr(paths, "desktop_coding_root", lambda: service.store.root)
+
+
+def _builds_in(*, factory_home, plan: AskRow) -> PermissionMode | None:
+    """The mode Auto reads for the build that ``plan``'s approval starts. A test takes ``desktop_store`` for it."""
+    with read_transaction(db_uri=factory_home.db_uri) as db:
+        return plan_builds_in(session=db, ask=db.get(AskRow, plan.ask_id), flow_agent="build")
+
+
+@pytest.mark.parametrize(("project_mode", "starts_in", "then", "builds_in"), [
+    ("read_only", "read_only", None, "read_only"), ("supervised", "supervised", None, "supervised"),
+    ("workspace", "supervised", None, "supervised"), ("full_access", "supervised", None, "supervised"),
+    ("supervised", "supervised", "read_only", "read_only"),
 ])
-async def test_the_plans_go_sets_the_permission_its_writer_builds_in(
-    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources, project_mode, builds_in,
+async def test_the_plans_go_sets_the_permission_of_a_writer_whose_person_picked_none(
+    api, body, local_engine, desktop_store, factory_home, tmp_path, add_work_item_project_resources, project_mode, starts_in, then,
+    builds_in,
 ):
-    """The launch's pick names no Project mode, as Fix my PR's from the Start box names none, so the go reads the
-    Project's mode itself: Read only stays Read only, and any other mode builds in Ask for approval. The build keeps
-    nothing the person set in Chat while the writer planned, and the permission change reaches the agent's records."""
+    """The launch's pick names no Project mode, as Fix my PR's from the Start box names none, so the launch and the go
+    each read the Project's mode: Read only stays Read only, and any other mode builds in Ask for approval. The Chat
+    shows that mode from the start. A Project the person changes ``then``, while the writer plans, sets the build's
+    mode, and the build keeps no command the task was allowed for good."""
     service, engine = local_engine
     _parser_repository(tmp_path, add_work_item_project_resources)
     _project_mode(factory_home, body["project_id"], project_mode)
     async with api as client:
         session_id = await _writer(client, factory_home, service, body, role="build")
-        await asyncio.to_thread(_pick_in_chat, service, session_id)
+        assert service.get_session(session_id).permission_mode == starts_in
+        if then:
+            _project_mode(factory_home, body["project_id"], then)
+        service.store.update_session(session_id, lambda task: setattr(task, "command_approval_grants", ["git push"]))
         plan = await asyncio.to_thread(open_plan, db_uri=factory_home.db_uri, service=service, session_id=session_id,
                                        flow_agent="build")
+        assert _builds_in(factory_home=factory_home, plan=plan) == builds_in
         assert (await approve_plan(client, plan)).status_code == 200
         built = await asyncio.to_thread(wait_for_build, service, engine, session_id, "build")
     opened = engine.configs[-1]
     assert (opened.task_mode, opened.permission_mode, opened.network_access) == ("build", builds_in, False)
-    assert (built.permission_mode, built.next_permission_mode, built.command_approval_grants, built.network_access) == (
-        builds_in, None, [], False,
-    )
+    assert (built.permission_mode, built.next_permission_mode, built.command_approval_grants) == (builds_in, None, [])
     changes = await asyncio.to_thread(_permission_changes, factory_home=factory_home, service=service,
                                       session_id=session_id)
-    assert changes == [("full_access", builds_in)]
+    assert changes == ([] if starts_in == builds_in else [(starts_in, builds_in)])
+
+
+@pytest.mark.parametrize(("project_mode", "starts_in", "picked", "network"), [
+    ("supervised", "supervised", PermissionMode.full_access, True),
+    ("supervised", "supervised", PermissionMode.workspace, False),
+    ("full_access", "supervised", PermissionMode.read_only, False),
+    ("read_only", "read_only", PermissionMode.supervised, False),
+    ("read_only", "read_only", PermissionMode.full_access, True),
+])
+async def test_the_plans_go_keeps_the_permission_picked_in_chat(
+    api, body, local_engine, desktop_store, factory_home, tmp_path, add_work_item_project_resources, project_mode, starts_in, picked,
+    network,
+):
+    """The person can pick a permission at any time, and the build runs in it, on a Read only Project too. The plan
+    stays read-only with its network off after the pick, and only Full access turns the build's network on."""
+    service, engine = local_engine
+    _parser_repository(tmp_path, add_work_item_project_resources)
+    _project_mode(factory_home, body["project_id"], project_mode)
+    async with api as client:
+        session_id = await _writer(client, factory_home, service, body, role="build")
+        await asyncio.to_thread(_pick_in_chat, service, session_id, picked)
+        await asyncio.to_thread(service.submit_turn, session_id, "Name the tests too", CREDS)
+        await asyncio.to_thread(until, lambda: len(engine.prompts) > 1)
+        await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed, timeout=20)
+        planned = engine.configs[-1]
+        assert (planned.task_mode, planned.permission_mode, planned.network_access) == ("plan", picked, False)
+        await asyncio.to_thread(service.submit_turn, session_id, "/status", CREDS)
+        await asyncio.to_thread(until, lambda: "Network: off" in service.events(session_id).items[-1].text)
+        plan = await asyncio.to_thread(open_plan, db_uri=factory_home.db_uri, service=service, session_id=session_id,
+                                       flow_agent="build")
+        assert _builds_in(factory_home=factory_home, plan=plan) == picked
+        assert (await approve_plan(client, plan)).status_code == 200
+        built = await asyncio.to_thread(wait_for_build, service, engine, session_id, "build")
+    opened = engine.configs[-1]
+    assert (opened.task_mode, opened.permission_mode, opened.network_access) == ("build", picked, network)
+    assert (built.permission_mode, built.next_permission_mode) == (picked, None)
+    changes = await asyncio.to_thread(_permission_changes, factory_home=factory_home, service=service,
+                                      session_id=session_id)
+    assert changes == [(starts_in, picked)]
+
+
+async def test_leaving_full_access_turns_a_writers_network_off(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources,
+):
+    """A task keeps ``network_access`` from its time in Full access, as one an older build stored does, and its
+    sandbox gets no network from it."""
+    service, engine = local_engine
+    _parser_repository(tmp_path, add_work_item_project_resources)
+    async with api as client:
+        session_id = await _writer(client, factory_home, service, body, role="build")
+        await asyncio.to_thread(_pick_in_chat, service, session_id, PermissionMode.full_access)
+        plan = await asyncio.to_thread(open_plan, db_uri=factory_home.db_uri, service=service, session_id=session_id,
+                                       flow_agent="build")
+        assert (await approve_plan(client, plan)).status_code == 200
+        await asyncio.to_thread(wait_for_build, service, engine, session_id, "build")
+        assert engine.configs[-1].network_access is True
+        await asyncio.to_thread(_pick_in_chat, service, session_id, PermissionMode.supervised)
+        sent = len(engine.prompts)
+        await asyncio.to_thread(service.submit_turn, session_id, "Rename the flag", CREDS)
+        await asyncio.to_thread(until, lambda: len(engine.prompts) > sent)
+        await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed, timeout=20)
+    asked = engine.configs[-1]
+    assert (asked.task_mode, asked.permission_mode, asked.network_access) == ("build", "supervised", False)
+
+
+async def test_the_plans_go_keeps_a_permission_picked_while_the_plan_turn_runs(
+    api, body, local_engine, desktop_store, factory_home, tmp_path, add_work_item_project_resources,
+):
+    """A pick made during a turn starts with the next turn. The go given in that same turn builds in it, and Auto
+    reads it before the turn ends."""
+    service, engine = local_engine
+    _parser_repository(tmp_path, add_work_item_project_resources)
+    async with api as client:
+        session_id, plan = await _running_plan_turn(client, factory_home, service, engine, body)
+        await asyncio.to_thread(_pick_in_chat, service, session_id, PermissionMode.workspace)
+        waiting = service.get_session(session_id)
+        assert (waiting.permission_mode, waiting.next_permission_mode) == ("supervised", "workspace")
+        assert _builds_in(factory_home=factory_home, plan=plan) == PermissionMode.workspace
+        assert (await approve_plan(client, plan)).status_code == 200
+        engine.release_events.set()
+        built = await asyncio.to_thread(wait_for_build, service, engine, session_id, "build")
+    assert (engine.configs[-1].task_mode, engine.configs[-1].permission_mode) == ("build", "workspace")
+    assert (built.permission_mode, built.next_permission_mode) == ("workspace", None)
+    changes = await asyncio.to_thread(_permission_changes, factory_home=factory_home, service=service,
+                                      session_id=session_id)
+    assert changes == [("supervised", "workspace")]
+
+
+async def test_a_permission_picked_as_the_plan_turn_ends_keeps_the_build_and_the_pick(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources, monkeypatch, caplog,
+):
+    """The person approves the plan while its turn runs, and picks a permission after that turn's end read the task to
+    send the build. Code refuses that send, since the task changed, and the second try builds in the pick."""
+    service, engine = local_engine
+    _parser_repository(tmp_path, add_work_item_project_resources)
+    caplog.set_level(logging.WARNING)
+    submit, tries = service.submit_mode_turn, []
+
+    def picked_first(session_id, *args, **fields):
+        tries.append(session_id)
+        if len(tries) == 1:
+            _pick_in_chat(service, session_id, PermissionMode.workspace)
+        return submit(session_id, *args, **fields)
+
+    async with api as client:
+        session_id, plan = await _running_plan_turn(client, factory_home, service, engine, body)
+        assert (await approve_plan(client, plan)).status_code == 200
+        monkeypatch.setattr(service, "submit_mode_turn", picked_first)
+        engine.release_events.set()
+        await asyncio.to_thread(wait_for_build, service, engine, session_id, "build")
+    assert (len(tries), engine.prompts.count(build_line("build"))) == (2, 1)
+    assert (engine.configs[-1].task_mode, engine.configs[-1].permission_mode) == ("build", "workspace")
+    assert _warnings(caplog) == []
+
+
+async def test_a_revised_plans_go_keeps_the_permission_picked_before_the_first_build(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources,
+):
+    """One pick, made while the writer first plans, holds for the first build and for the build of a revised plan."""
+    service, engine = local_engine
+    _parser_repository(tmp_path, add_work_item_project_resources)
+    async with api as client:
+        session_id = await _writer(client, factory_home, service, body, role="build")
+        await asyncio.to_thread(_pick_in_chat, service, session_id, PermissionMode.workspace)
+        for count, summary in ((1, PLAN), (2, PLAN + " with two retries")):
+            plan = await asyncio.to_thread(open_plan, db_uri=factory_home.db_uri, service=service,
+                                           session_id=session_id, flow_agent="build", summary=summary)
+            assert (await approve_plan(client, plan)).status_code == 200
+            await asyncio.to_thread(_build_lines_sent, service, engine, session_id, count)
+            assert (engine.configs[-1].task_mode, engine.configs[-1].permission_mode) == ("build", "workspace")
+
+
+async def test_a_revised_plans_go_keeps_the_permission_picked_during_the_revision(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources,
+):
+    """The person picks Full access while the writer revises its plan. The records follow the pick when the build that
+    takes it starts, and a go on the revised plan keeps it."""
+    service, engine = local_engine
+    _parser_repository(tmp_path, add_work_item_project_resources)
+    async with api as client:
+        session_id, revised = await _revising_turn(client, factory_home, service, engine, body)
+        await asyncio.to_thread(_pick_in_chat, service, session_id, PermissionMode.full_access)
+        engine.release_events.set()
+        await asyncio.to_thread(until, lambda: service.get_session(session_id).task_mode == "plan")
+        assert (await approve_plan(client, revised)).status_code == 200
+        await asyncio.to_thread(_build_lines_sent, service, engine, session_id, 2)
+    opened = engine.configs[-1]
+    assert (opened.task_mode, opened.permission_mode, opened.network_access) == ("build", "full_access", True)
+    changes = await asyncio.to_thread(_permission_changes, factory_home=factory_home, service=service,
+                                      session_id=session_id)
+    assert changes == [("supervised", "full_access")]
+
+
+async def test_a_permission_picked_during_a_turn_reaches_the_records_as_the_next_turn_starts(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources,
+):
+    service, engine = local_engine
+    _parser_repository(tmp_path, add_work_item_project_resources)
+    async with api as client:
+        session_id, _ = await _running_plan_turn(client, factory_home, service, engine, body)
+        await asyncio.to_thread(_pick_in_chat, service, session_id, PermissionMode.workspace)
+        changes = await asyncio.to_thread(_permission_changes, factory_home=factory_home, service=service,
+                                          session_id=session_id)
+        assert changes == []
+        engine.release_events.set()
+        await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed, timeout=20)
+        await asyncio.to_thread(service.submit_turn, session_id, "Name the tests too", CREDS)
+        await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed, timeout=20)
+    changes = await asyncio.to_thread(_permission_changes, factory_home=factory_home, service=service,
+                                      session_id=session_id)
+    assert changes == [("supervised", "workspace")]
+    row, = [row for row in read_factory_state(db_uri=factory_home.db_uri).sessions if row.session_id == session_id]
+    assert row.permission_mode == "workspace"
 
 
 async def test_a_build_turn_that_fails_to_start_restores_what_the_task_held(
@@ -390,7 +618,14 @@ async def test_a_build_turn_that_fails_to_start_restores_what_the_task_held(
     _parser_repository(tmp_path, add_work_item_project_resources)
     async with api as client:
         session_id = await _writer(client, factory_home, service, body, role="build")
-    await asyncio.to_thread(_pick_in_chat, service, session_id)
+    held = {"permission_mode": PermissionMode.supervised, "next_permission_mode": PermissionMode.full_access,
+            "permission_picked": True, "command_approval_grants": ["git push"]}
+
+    def hold(task) -> None:
+        for name, value in held.items():
+            setattr(task, name, value)
+
+    service.store.update_session(session_id, hold)
     plan = await asyncio.to_thread(open_plan, db_uri=factory_home.db_uri, service=service, session_id=session_id,
                                    flow_agent="build")
     await asyncio.to_thread(_record_go, db_uri=factory_home.db_uri, plan=plan)
@@ -405,15 +640,16 @@ async def test_a_build_turn_that_fails_to_start_restores_what_the_task_held(
         await asyncio.to_thread(send_build_turn, db_uri=factory_home.db_uri, session_id=session_id, service=service,
                                 credentials=CREDS)
     during, = submitted
-    assert (during.task_mode, during.permission_mode, during.next_permission_mode, during.command_approval_grants,
-            during.network_access) == ("build", "supervised", None, [], False)
+    assert (during.task_mode, during.permission_mode, during.next_permission_mode, during.command_approval_grants) == (
+        "build", "full_access", None, [],
+    )
     restored = await asyncio.to_thread(service.get_session, session_id)
     assert restored.task_mode == "plan"
-    assert {name: getattr(restored, name) for name in PICKED_IN_CHAT} == PICKED_IN_CHAT
+    assert {name: getattr(restored, name) for name in held} == held
     assert _go_used_at(db_uri=factory_home.db_uri, ask_id=plan.ask_id) is None
     changes = await asyncio.to_thread(_permission_changes, factory_home=factory_home, service=service,
                                       session_id=session_id)
-    assert changes == [("full_access", "supervised"), ("supervised", "full_access")]
+    assert changes == [("supervised", "full_access"), ("full_access", "supervised")]
 
 
 async def test_a_go_on_a_project_that_is_gone_starts_no_build_turn(
@@ -941,12 +1177,13 @@ async def test_the_sweep_sends_a_go_its_process_recorded_but_never_sent(
     assert send_build_turn(db_uri=factory_home.db_uri, session_id=session_id, service=service, credentials=CREDS) is False
 
 
+@pytest.mark.parametrize(("picked", "builds_in"), [(None, "supervised"), (PermissionMode.workspace, "workspace")])
 async def test_the_sweep_sends_a_go_whose_claim_outlived_its_process(
-    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources,
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources, picked, builds_in,
 ):
     """A process claimed the go and ended before its mode turn wrote build, as when the person quits right after the
-    go. The task stayed in plan and nothing changed it since the claim, so the sweep claims the go again and sends
-    the build line."""
+    go. The task stayed in plan and started no turn since the claim, so the sweep claims the go again and sends the
+    build line, in the permission the person ``picked`` in between, if any."""
     service, engine = local_engine
     _parser_repository(tmp_path, add_work_item_project_resources)
     async with api as client:
@@ -956,11 +1193,57 @@ async def test_the_sweep_sends_a_go_whose_claim_outlived_its_process(
     await asyncio.to_thread(_record_go, db_uri=factory_home.db_uri, plan=plan)
     stranded = engine_plan_go._claim_go(db_uri=factory_home.db_uri, session_id=session_id)
     assert stranded is not None
+    if picked:
+        await asyncio.to_thread(_pick_in_chat, service, session_id, picked)
     sent = len(engine.prompts)
     await asyncio.to_thread(send_due_build_turns, db_uri=factory_home.db_uri)
     await asyncio.to_thread(wait_for_build, service, engine, session_id, "build")
     assert engine.prompts[sent:] == [build_line("build")]
+    assert engine.configs[-1].permission_mode == builds_in
     assert _go_used_at(db_uri=factory_home.db_uri, ask_id=plan.ask_id) not in (None, stranded.used_at)
+
+
+async def test_the_sweep_sends_a_go_whose_process_ended_before_the_build_turn_started(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources, monkeypatch,
+):
+    """A process claimed the go, moved the task to build with the person's pick, and ended before the turn started.
+    The sweep sends the build line once. A build that ran gets no second line, whatever the person sends next and
+    after the computer's clock goes back."""
+    service, engine = local_engine
+    _parser_repository(tmp_path, add_work_item_project_resources)
+    async with api as client:
+        session_id = await _writer(client, factory_home, service, body, role="build")
+    await asyncio.to_thread(_pick_in_chat, service, session_id, PermissionMode.workspace)
+    plan = await asyncio.to_thread(open_plan, db_uri=factory_home.db_uri, service=service, session_id=session_id,
+                                   flow_agent="build")
+    await asyncio.to_thread(_record_go, db_uri=factory_home.db_uri, plan=plan)
+
+    class ProcessEnded(BaseException):
+        """Stands in for the app's process ending, which runs no handler."""
+
+    def end(*_args, **_fields):
+        raise ProcessEnded
+
+    with monkeypatch.context() as ending:
+        ending.setattr(service, "_submit_turn", end)
+        with pytest.raises(ProcessEnded):
+            await asyncio.to_thread(send_build_turn, db_uri=factory_home.db_uri, session_id=session_id,
+                                    service=service, credentials=CREDS)
+    stranded = _go_used_at(db_uri=factory_home.db_uri, ask_id=plan.ask_id)
+    assert (service.get_session(session_id).task_mode, stranded is None) == ("build", False)
+    sent = len(engine.prompts)
+    await asyncio.to_thread(send_due_build_turns, db_uri=factory_home.db_uri)
+    await asyncio.to_thread(wait_for_build, service, engine, session_id, "build")
+    assert engine.prompts[sent:] == [build_line("build")]
+    assert engine.configs[-1].permission_mode == PermissionMode.workspace
+    assert _go_used_at(db_uri=factory_home.db_uri, ask_id=plan.ask_id) not in (None, stranded)
+    await asyncio.to_thread(send_due_build_turns, db_uri=factory_home.db_uri)
+    monkeypatch.setattr(coding_turns, "utc_now", lambda: datetime.now(UTC) - timedelta(hours=1))
+    await asyncio.to_thread(service.submit_turn, session_id, "Rename the flag", CREDS)
+    await asyncio.to_thread(until, lambda: engine.prompts[-1] == "Rename the flag")
+    await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed, timeout=20)
+    await asyncio.to_thread(send_due_build_turns, db_uri=factory_home.db_uri)
+    assert engine.prompts[sent:] == [build_line("build"), "Rename the flag"]
 
 
 async def test_a_go_for_a_writer_factory_stopped_waits_for_its_resume(

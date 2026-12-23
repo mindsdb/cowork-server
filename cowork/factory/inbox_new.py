@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 #: The ask kinds whose opening marks New and brings a reminded work item back.
 #: Rule cards, outside-edit cards, change cards and close cards stay quiet.
 NEW_ASK_KINDS: frozenset[AskKind] = frozenset({
-    "permission", "question", "plan_review", "next_agent", "sign_off", "reaches_people",
+    "permission", "question", "plan_review", "next_agent", "sign_off", "skill_stop", "reaches_people",
 })
 
 #: The event kinds the rule reads; each one's transition decides whether it marks.
@@ -50,7 +50,7 @@ INBOX_NEW_KINDS = frozenset({
 NewLineCode = Literal[
     "ask.permission.command", "ask.permission.file_write", "ask.permission.network", "ask.permission.tool",
     "ask.question", "ask.plan_review", "ask.next_agent", "ask.next_agent_final", "ask.next_agent_ended",
-    "ask.next_agent_sent_back", "ask.sign_off", "ask.reaches_people", "ask.draft_pr",
+    "ask.next_agent_sent_back", "ask.sign_off", "ask.skill_stop", "ask.reaches_people", "ask.draft_pr",
     "ask.linear_ticket", "ask.linear_sub_issues", "ask.linear_update",
     "trust_pending", "setup_pending", "waiting", "report.findings", "report.plan", "report.answer",
     "pr.opened", "pr.merged", "pr.closed", "ci.failing", "ci.passing_again", "part.done", "part.failed",
@@ -287,7 +287,7 @@ def new_line(*, session: Session, row: FactoryEventRow, work_item_id: str) -> Ne
         case "report.written" if data.get("report_kind") in ("findings", "plan", "answer"):
             from cowork.factory.library import page_summary_line
 
-            summary = page_summary_line(session=session, page_id=data["page_id"])
+            summary = data.get("contribution_summary") or page_summary_line(session=session, page_id=data["page_id"])
             return NewLine(code=f"report.{data['report_kind']}", params=NewLineParams(agent=agent, summary=summary))  # type: ignore[arg-type]
         case "limit.resume_needed":
             return NewLine(code="resume_needed", params=NewLineParams(agent=agent))

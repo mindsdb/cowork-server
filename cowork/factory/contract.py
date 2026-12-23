@@ -39,8 +39,22 @@ from cowork.coding.project_models import MAX_PROJECT_RESOURCES
 from cowork.factory.repository_import_contract import REPOSITORY_IMPORT_ADD_PATH, REPOSITORY_IMPORT_PREVIEW_PATH
 from cowork.factory.work_item_contracts import WRITERS, FlowAgent, WorkItemMode
 
-# The Factory MCP question hold and the Codex engine's cowork tool timeout.
+#: How long an agent's tool call waits for the user's answer once nothing else holds its ask: an ``ask_user``
+#: question's ten minutes, and the ten minutes that a draft PR, Linear or repository request shares with its own work.
 ASK_USER_TIMEOUT_SECONDS = 600
+#: The tool timeout each launch gives its harness for Cowork's MCP server, so a question that an older ask holds can
+#: wait past its own ten minutes (``mcp_questions``). Every other Cowork tool still ends within
+#: ``mcp_bridge.TOOL_REPLY_SECONDS``. Mirrored in cowork's src/shared/factory-contract.ts.
+COWORK_TOOL_TIMEOUT_SECONDS = 86_400
+#: The variable of the ``cowork`` server's own environment in which a hosted tab's launch declares that tool timeout,
+#: in seconds. ``mcp_bridge`` keeps its own literal, and a test pins it to this one. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+COWORK_TOOL_TIMEOUT_ENV = "COWORK_MCP_TOOL_TIMEOUT"
+
+#: Why the answer route refuses to give a Codex engine agent a kept card's line with 409, which leaves the card open:
+#: the user stopped the agent, another agent has its worktree, its queue is full, or Code didn't take the line.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+KeptLineRefusal = Literal["agent_stopped", "folder_moved", "queue_full", "line_not_sent"]
 
 #: The reason ``AskBroker.answer`` gives with a 409 when the agent no longer
 #: waits on the Inbox's answer: its own view settled the ask first
@@ -122,7 +136,7 @@ SendRecordReason = Literal[
 ]
 
 #: What cut a kept card's original ask off: a crash or a relaunch (``restart``), a quit's exit receipt
-#: (``quit``), or the ten-minute limit of a tool call that waits on the user (``timeout``). Mirrored in
+#: or, for a Codex engine agent, the end of Cowork (``quit``), or the ten-minute limit of a tool call that waits on the user (``timeout``). Mirrored in
 #: cowork's src/shared/factory-contract.ts (KEPT_CUTS).
 KeptCut = Literal["restart", "quit", "timeout"]
 #: What a kept card offers. Mirrored as KEPT_ACTIONS.
@@ -472,6 +486,77 @@ FACTORY_PROJECT_LIBRARY_FOLDER_PLAN_PATH = FACTORY_PROJECT_LIBRARY_FOLDER_PATH +
 #: PATCH needs the window's proof and ``FACTORY_SIGNED_IN_HEADER``.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 FACTORY_PROJECT_SHARED_CONTEXT_PATH = "/api/v1/factory/projects/{project_id}/shared-context"
+
+#: The Claude Code sessions on this computer that a project's Claude Code
+#: agents may message: GET reads the list and PUT replaces it. The PUT needs
+#: the window's proof and ``FACTORY_SIGNED_IN_HEADER``.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+FACTORY_PROJECT_MESSAGE_SESSIONS_PATH = "/api/v1/factory/projects/{project_id}/message-sessions"
+
+#: The most session names one project lists.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+MESSAGE_SESSIONS_MAX = 16
+
+#: The longest session name a project lists, in Unicode code points after its
+#: NFC form is trimmed.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+MESSAGE_SESSION_NAME_MAX_CHARS = 100
+
+#: The character that stands for any text in a listed name, the empty text
+#: included. A name holds at most one.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+MESSAGE_SESSION_WILDCARD = "*"
+
+#: The fewest characters a name with a wildcard holds beside it, spaces not
+#: counted, so one name can't open nearly every session.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+MESSAGE_SESSION_WILDCARD_MIN_CHARS = 3
+
+
+class MessageSessionRefusalCode(StrEnum):
+    """Why Save refused a session name.
+    Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    #: The first name past ``MESSAGE_SESSIONS_MAX``, repeats not counted.
+    too_many = "too_many"
+    #: Nothing is left of the name once it is trimmed.
+    empty = "empty"
+    too_long = "too_long"
+    #: A control character, a line break inside the name, or an invisible format character.
+    invalid_characters = "invalid_characters"
+    #: More than one wildcard, or fewer than ``MESSAGE_SESSION_WILDCARD_MIN_CHARS`` characters beside it.
+    wildcard_too_wide = "wildcard_too_wide"
+
+
+class MessageSessionRefusalDetail(BaseModel):
+    """The 422 ``detail`` of a Save that refused a session name. Save changed
+    nothing. Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    code: MessageSessionRefusalCode
+    #: The name as the user sent it, with ``?`` for a lone surrogate.
+    name: str
+
+
+class MessageSessions(BaseModel):
+    """The session names a project lists, in the user's order. Mirrored in
+    cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    project_id: str
+    names: list[str]
+
+
+class MessageSessionsWrite(BaseModel):
+    """Save's body, which replaces the project's whole list.
+    Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+
+    names: list[str]
+
 
 #: Maximum Unicode code points in the title sent by the window.
 LIBRARY_MAX_TITLE_CHARS = 512
@@ -1000,7 +1085,7 @@ ContinueDelivery = Literal["window", "sent"]
 
 #: Which line Continue carries: a Sign off's (``SIGN_OFF_LINE``), or the approval or Keep planning of a Codex tab
 #: writer's plan (``send_record_contracts.PLAN_LINES``). Mirrored in cowork's src/shared/factory-contract.ts.
-ContinueLine = Literal["sign_off", "plan_approved", "keep_planning"]
+ContinueLine = Literal["sign_off", "skill_stop", "plan_approved", "keep_planning"]
 
 
 class SessionContinue(BaseModel):
@@ -2879,6 +2964,7 @@ FACTORY_SIGNED_IN_ROUTES: tuple[FactorySignedInRoute, ...] = (
     FactorySignedInRoute(method="PATCH", path=FACTORY_PROJECT_LIBRARY_FOLDER_PATH),
     FactorySignedInRoute(method="POST", path=FACTORY_PROJECT_LIBRARY_FOLDER_LISTING_PATH),
     FactorySignedInRoute(method="POST", path=FACTORY_PROJECT_LIBRARY_FOLDER_PLAN_PATH),
+    FactorySignedInRoute(method="PUT", path=FACTORY_PROJECT_MESSAGE_SESSIONS_PATH),
     FactorySignedInRoute(method="POST", path=REPOSITORY_IMPORT_ADD_PATH),
     FactorySignedInRoute(method="POST", path=REPOSITORY_IMPORT_PREVIEW_PATH),
     FactorySignedInRoute(method="PATCH", path=FACTORY_PROJECT_SHARED_CONTEXT_PATH),
@@ -2912,6 +2998,10 @@ FACTORY_SIGNED_IN_ROUTES: tuple[FactorySignedInRoute, ...] = (
     FactorySignedInRoute(method="POST", path="/api/v1/factory/work-items/{work_item_id}/comments"),
     FactorySignedInRoute(method="POST", path="/api/v1/factory/work-items/{work_item_id}/done"),
     FactorySignedInRoute(method="POST", path="/api/v1/factory/work-items/{work_item_id}/drop"),
+    FactorySignedInRoute(method="GET", path="/api/v1/factory/work-items/{work_item_id}/findings-sync"),
+    FactorySignedInRoute(method="PUT", path="/api/v1/factory/work-items/{work_item_id}/findings-sync"),
+    FactorySignedInRoute(method="POST", path="/api/v1/factory/work-items/{work_item_id}/findings-sync/resolve"),
+    FactorySignedInRoute(method="POST", path="/api/v1/factory/work-items/{work_item_id}/findings-sync/retry"),
     FactorySignedInRoute(method="GET", path="/api/v1/factory/work-items/{work_item_id}/first-start"),
     FactorySignedInRoute(method="POST", path="/api/v1/factory/work-items/{work_item_id}/gate"),
     FactorySignedInRoute(method="GET", path="/api/v1/factory/work-items/{work_item_id}/launch-opening"),

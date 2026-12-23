@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from functools import partial
+
 from cowork.coding.contracts import (
     CodingEvent, CodingSession, EventType, ModeTurnRequest, PermissionMode, SessionStatus,
 )
@@ -18,12 +20,21 @@ class CodingPlanningOperations:
         hold_revised_plan(db_uri=self.factory_db_uri, session_id=session_id, service=self)
 
     def _send_factory_build(self, session_id: str, credentials: EngineCredentials) -> None:
-        """Start a Factory writer's build turn once its plan has the go (cowork.factory.engine_plan_go.send_build_turn)."""
+        """Start a Factory writer's build turn once its plan has the go (cowork.factory.engine_plan_go.send_build_turn).
+
+        A turn's end calls it, and nothing calls it again until the next turn ends, so a permission the person picks
+        just as the turn ends, which makes Code refuse the send, gets a second try that reads the pick.
+        """
         if self.factory_db_uri is None:
             return
         from cowork.factory.engine_plan_go import send_build_turn
 
-        send_build_turn(db_uri=self.factory_db_uri, session_id=session_id, service=self, credentials=credentials)
+        send = partial(send_build_turn, db_uri=self.factory_db_uri, session_id=session_id, service=self,
+                       credentials=credentials)
+        try:
+            send()
+        except StateConflict:
+            send()
 
     def return_to_plan(self, session_id: str) -> CodingSession:
         """Move an idle task back to plan task mode without starting a turn.
@@ -58,10 +69,12 @@ class CodingPlanningOperations:
         prevents two windows from approving a superseded plan.
 
         ``permission_mode`` is the permission a Factory writer's plan go builds
-        in (cowork.factory.engine_plan_go.send_build_turn), never a field of a
-        window's request. It is saved with the task mode and replaces what the
-        task held: a permission picked for its next turn, the commands it was
-        allowed for good, and its network access. A failed start restores them.
+        in when the person picked none for the task
+        (cowork.factory.engine_plan_go.send_build_turn), never a field of a
+        window's request. A pick, one made while the last turn ran included,
+        takes its place. The build's permission is saved with the task mode, and
+        the commands the task was allowed for good end there. A failed start
+        restores what the task held.
         """
         with self.runtimes.session_lock(session_id):
             with self._maintenance_session(session_id, "Wait for this turn to finish before changing mode") as session:
@@ -88,8 +101,8 @@ class CodingPlanningOperations:
                     raise ValueError("Send an instruction to change modes; run this command without changing mode")
                 values: dict = {"task_mode": request.task_mode}
                 if permission_mode is not None:
-                    values |= {"permission_mode": permission_mode, "next_permission_mode": None,
-                               "command_approval_grants": [], "network_access": False}
+                    values |= {"permission_mode": session.picked_permission_mode or permission_mode,
+                               "next_permission_mode": None, "command_approval_grants": []}
                 previous = {name: getattr(session, name) for name in values}
 
                 def change(current: CodingSession) -> None:

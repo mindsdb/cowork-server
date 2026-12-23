@@ -53,7 +53,7 @@ from cowork.coding.redaction import redact_text, sanitize
 from cowork.coding.service_questions import LocalEngineRequests
 from cowork.common.settings import runtime_credential
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.factory.contract import ASK_USER_TIMEOUT_SECONDS
+from cowork.factory.contract import COWORK_TOOL_TIMEOUT_SECONDS
 
 logger = logging.getLogger(__name__)
 ADAPTER_VERSION = "1"
@@ -763,7 +763,7 @@ class CodexEngineSession:
         expected = {
             "command": bridge.command, "args": list(bridge.args), "enabled": True,
             "environment_id": "local", "required": True, "startup_timeout_sec": 30,
-            "tool_timeout_sec": ASK_USER_TIMEOUT_SECONDS,
+            "tool_timeout_sec": COWORK_TOOL_TIMEOUT_SECONDS,
             "default_tools_approval_mode": codex_config.FACTORY_MCP_TOOLS_APPROVAL,
         }
         features = config.get("features", {})

@@ -2,8 +2,10 @@
 
 Each message is one ``MailMessage`` row (``cowork.factory.models``). An agent
 sends ``mail``; Cowork writes ``notice`` rows through ``write_notice``, which no
-tool reaches; a held Claude Code peer message is a ``peer_message``. The log is
-append-only: reading and finishing a message set ``read_at`` and ``done_at``.
+tool reaches; a ``peer_message`` is a held Claude Code peer message, or one an
+agent sent to a Claude Code session Cowork doesn't host (``peer_sends``). The
+log is append-only: reading and finishing a message set ``read_at`` and
+``done_at``.
 
 A message is another agent's words, never the user's and never a go, so
 ``read_mail`` and ``wait_for_mail`` mark every message an agent wrote with
@@ -39,6 +41,8 @@ from cowork.common.reference_data import PEER_SESSION_MESSAGE
 from cowork.factory.coordinator_successors import successor_id
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import MailRead, MailReadData, MailSent, MailSentData
+from cowork.factory.measurement_boundaries import turn_opener
+from cowork.factory.message_sessions import names_a_listed_session, project_message_sessions
 from cowork.factory.models import FactoryEventRow, MailKind, MailMessage
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import (
@@ -54,6 +58,12 @@ from cowork.factory.write_path import read_transaction, write_transaction
 
 #: The recipient name for a message to the user, which the coordinator's panel shows.
 USER_RECIPIENT = "user"
+#: Marks the recipient of a message to a Claude Code session Cowork doesn't host. That session's name follows it.
+OUTSIDE_RECIPIENT_PREFIX = "claude_session:"
+_RECIPIENT_MAX_CHARS = 255
+
+MAIL_SUBJECT_MAX_CHARS = 200
+MAIL_BODY_MAX_CHARS = 32 * 1024
 
 SEND_BURST = 30
 SEND_INTERVAL_SECONDS = 2.0
@@ -131,8 +141,30 @@ def list_agents(*, scope: SessionScope) -> list[OpenAgent]:
     return open_agents(db_uri=scope.db_uri, user_id=scope.user_id, project_id=scope.project_id)
 
 
-def _unknown_session(*, scope: SessionScope) -> MailError:
-    return MailError("unknown_session", names=[agent.name for agent in list_agents(scope=scope)])
+def _unknown_session(*, scope: SessionScope, **details: object) -> MailError:
+    return MailError("unknown_session", names=[agent.name for agent in list_agents(scope=scope)], **details)
+
+
+def _listed_session_refusal(*, scope: SessionScope) -> MailError:
+    """The refusal of a name that is no agent's and that the Project's list of Claude Code sessions covers."""
+    if scope.harness == "claude_code":
+        action = "Use SendMessage to message that session."
+    else:
+        action = "Only a Claude Code agent can message that session. Mail one of this project's agents instead."
+    return _unknown_session(scope=scope, message=(
+        "That name is on this project's list of Claude Code sessions, and mail_send reaches only Cowork agents. "
+        + action
+    ))
+
+
+def outside_recipient(*, name: str) -> str:
+    """The ``to_session`` of a message to the Claude Code session ``name``, which Cowork doesn't host."""
+    return f"{OUTSIDE_RECIPIENT_PREFIX}{name}"[:_RECIPIENT_MAX_CHARS]
+
+
+def outside_recipient_name(*, to_session: str) -> str | None:
+    """The name of the session ``outside_recipient`` made ``to_session`` from, or None for any other recipient."""
+    return to_session.removeprefix(OUTSIDE_RECIPIENT_PREFIX) if to_session.startswith(OUTSIDE_RECIPIENT_PREFIX) else None
 
 
 def _current_recipient(*, session: Session, owner: str, project_id: str, session_id: str) -> str:
@@ -170,6 +202,8 @@ def _recipient_named(*, session: Session, scope: SessionScope, to: str) -> str:
         return _open_recipient(session=session, scope=scope, session_id=current)
     if another_users_launch_named(session=session, user_id=scope.user_id, name=to):
         raise MailError("cross_user_refused")
+    if names_a_listed_session(names=project_message_sessions(session=session, project_id=scope.project_id), name=to):
+        raise _listed_session_refusal(scope=scope)
     raise _unknown_session(scope=scope)
 
 
@@ -269,6 +303,8 @@ def _sending_chain(*, session: Session, scope: SessionScope, session_id: str) ->
         FactoryEventRow.session_id == session_id, FactoryEventRow.user_id == scope.user_id,
         FactoryEventRow.kind == "turn.started", FactoryEventRow.seq > (scope.launch_seq or 0),
     ).order_by(col(FactoryEventRow.at).desc(), col(FactoryEventRow.seq).desc()).limit(1)).first()
+    if turn is not None:
+        turn = turn_opener(session, turn, after_seq=scope.launch_seq or 0)
     if turn is not None and turn.data.get("opened_by") == "mail":
         inbox = (
             MailMessage.user_id == scope.user_id, MailMessage.project_id == scope.project_id,

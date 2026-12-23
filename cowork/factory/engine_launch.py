@@ -19,6 +19,7 @@ from cowork.coding.workspace import WorkspaceError
 from cowork.factory.branch_worktrees import WorktreeHeld, release_in_transaction
 from cowork.factory.contract import GoCheckAnswer, GoCheckRequest
 from cowork.factory.go_records import GoPick, engine_go_holds, engine_task_mode
+from cowork.factory.permission_setting import project_permission_mode
 from cowork.factory.launches import (
     GoRefused, PermissionChanged, TeamSourcesUnreadable, approved_launch, check_skill_warnings, checked_skill_graph, dependency_layers, fail_launch,
     reinstall_mcp_shim_if_missing, skill_refusal_headers, use_go_in_transaction,
@@ -81,7 +82,7 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
         with write_transaction(db_uri=db_uri) as session:
             issued = use_go_in_transaction(
                 session=session, request=request.model_copy(update={"harness_version": harness_version}), memory_md="",
-                extra_folders=[], library_folders=[], engine_start_line=start_line,
+                extra_folders=[], library_folders=[], engine_start_line=start_line, engine_stage_steps=graph.stage_steps,
             )
             if isinstance(issued, GoCheckAnswer):
                 if bundle_digest is None:
@@ -140,7 +141,9 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
             body = SessionCreateRequest(
                 project_id=item.project_id, prompt=start_line, engine_id="codex", model=pick.model,
                 task_mode=codex_task_mode(pick.flow_agent), workspace_mode=WorkspaceMode.in_place,
-                permission_mode=engine_task_mode(pick=pick),
+                permission_mode=engine_task_mode(
+                    pick=pick, project_mode=project_permission_mode(session=session, project_id=item.project_id),
+                ),
                 reasoning_effort=pick.effort,
                 # Code turns web search on for new tasks; a Factory agent starts with its network off
                 # (session_factory._network_access), so its search stays off too.
@@ -170,8 +173,8 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
             # and reopen the ask before the caller receives a retryable refusal.
             start_failed()
             # Code mode checks the Project's mode again before the go binds. A
-            # mode changed since the read above refuses the go, as the go check
-            # does, so the card opens again on the current mode.
+            # Project turned to or from Read only since the read above refuses
+            # the go, as the go check does, so the card opens again on it.
             if not bound and not _go_still_holds(db_uri=db_uri, row=row, pick=pick):
                 raise PermissionChanged(row.opened_seq) from None
             logger.warning("Failed to start Factory engine task %s (%s)", session_id, type(error).__name__)

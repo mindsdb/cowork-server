@@ -40,7 +40,8 @@ import cowork
 from cowork import app_secret
 from cowork.factory.contract import (
     FACTORY_ASSERTION_REQUIRED, FACTORY_COORDINATOR_LIFECYCLE_PATH, FACTORY_COORDINATOR_PATH, FACTORY_MODEL_MENU_PATH,
-    FACTORY_PROJECT_CLAUDE_TRUST_PATH, FACTORY_PROJECT_EXTRA_FOLDERS_PATH, FACTORY_SIGNED_IN_HEADER, FACTORY_SIGNED_IN_ROUTES,
+    FACTORY_PROJECT_CLAUDE_TRUST_PATH, FACTORY_PROJECT_EXTRA_FOLDERS_PATH, FACTORY_PROJECT_MESSAGE_SESSIONS_PATH,
+    FACTORY_SIGNED_IN_HEADER, FACTORY_SIGNED_IN_ROUTES,
     FACTORY_TRAY_ANTON_RESPONSE_PATH, FACTORY_WORK_ITEMS_PATH, SIGNED_IN_ACCOUNT_REQUIRED, FactorySignedInRoute,
 )
 from cowork.factory.repository_import_contract import REPOSITORY_IMPORT_ADD_PATH, REPOSITORY_IMPORT_PREVIEW_PATH
@@ -370,6 +371,7 @@ INPUTS: dict[Call, Inputs] = {
     Call(FACTORY_MODEL_MENU_PATH, "PUT"): Inputs(json=MENU),
     Call("/api/v1/factory/projects/{project_id}/connections", "PATCH"): Inputs(json={}),
     Call(FACTORY_PROJECT_EXTRA_FOLDERS_PATH, "PUT"): Inputs(json={"folders": []}),
+    Call(FACTORY_PROJECT_MESSAGE_SESSIONS_PATH, "PUT"): Inputs(json={"names": []}),
     Call(FACTORY_PROJECT_CLAUDE_TRUST_PATH, "PUT"): Inputs(json={
         "answers": [{"kind": "repository", "target": "repo-1", "trusted": True}],
     }),
@@ -388,6 +390,14 @@ INPUTS: dict[Call, Inputs] = {
         "pick": _PICK, "memory_level": None,
     }),
     Call("/api/v1/factory/work-items/{work_item_id}", "PATCH"): Inputs(json={}),
+    Call("/api/v1/factory/work-items/{work_item_id}/findings-sync", "PUT"): Inputs(json={"enabled": False}),
+    Call("/api/v1/factory/work-items/{work_item_id}/findings-sync/resolve", "POST"): Inputs(json={
+        "action": "discard", "conflict_version": 1, "common_version": 2,
+        "destination": {key: "shown" for key in (
+            "owner_user_id", "work_item_id", "project_id", "page_id", "workspace_id", "viewer_id", "issue_id",
+            "connection", "team", "ticket", "ticket_url",
+        )},
+    }),
     # A branch request takes the owner only when it carries an approval or a resume.
     Call("/api/v1/factory/work-items/{work_item_id}/branch", "POST"): Inputs(json={
         "flow_agent": "build", "environment": {}, "ask_id": "ask-1", "resume_opened_seq": 1,

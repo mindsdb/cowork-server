@@ -45,7 +45,8 @@ def _result(request_id: int | str, result: CallToolResult, headers: dict[str, st
     return JSONResponse({"jsonrpc": "2.0", "id": request_id, "result": result.model_dump()}, headers=headers)
 
 
-async def _refuse_wrong_agent(request: Request, capability: CapabilityRecord) -> None:
+async def refuse_wrong_agent(request: Request, capability: CapabilityRecord) -> None:
+    """Record that an agent of another harness called this private route, as one ``security.denied`` event."""
     scope = capability.scope
     assert scope is not None
     await asyncio.to_thread(
@@ -89,7 +90,7 @@ async def receive_permission_call(request: Request) -> Response:
     if message.params.get("name") != HOOKS_PERMISSION_TOOL["name"]:
         return rpc_error(message.id, -32602, "Unknown tool")
     if scope.harness != "codex_tab":
-        await _refuse_wrong_agent(request, capability)
+        await refuse_wrong_agent(request, capability)
         return _result(message.id, CallToolResult(content=[TextContent(text=WRONG_AGENT)], isError=True))
     original = parse_question_request(request, message.id)
     try:

@@ -16,7 +16,7 @@ Keep both parts, and run the login test 50 times before review.
 - [q1] Should part a wait for the session store fix?
 - [q2] Is 100 runs on CI too slow for every PR?
 
-Each of these waits on you in the Inbox, and your answer is written back here.
+Each of these needs you in the Inbox, and your answer is written back here.
 
 ## How I checked
 

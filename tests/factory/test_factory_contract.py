@@ -635,7 +635,7 @@ def test_the_session_continue_route_and_bodies():
     )
     assert EngineRecordsDeleted.code == "records_deleted"
     assert get_args(contract.ContinueDelivery) == ("window", "sent")
-    assert get_args(contract.ContinueLine) == ("sign_off", "plan_approved", "keep_planning")
+    assert get_args(contract.ContinueLine) == ("sign_off", "skill_stop", "plan_approved", "keep_planning")
     assert list(contract.SessionContinue.model_fields) == ["due", "ask_id", "line"]
     assert list(contract.SessionContinueSent.model_fields) == ["delivery", "ask_id", "line"]
     routes = {

@@ -38,6 +38,7 @@ from cowork.factory.events import (
 from cowork.factory.models import FactoryEventRow
 from cowork.factory.pr_attribution import KeptBranchOwner
 from cowork.factory.session_stops import StopAttempt, apply_stop
+from cowork.factory.stage_steps import StageStep
 from cowork.factory.work_item_contracts import FlowAgent
 
 _PERMISSION_MODE = re.compile(r"[A-Za-z][A-Za-z_-]{0,39}")
@@ -61,6 +62,8 @@ LineCode = Literal[
     "starting", "waiting_on_trust", "waiting_on_setup", "waiting_on_approval", "working", "needs_you",
     "waiting_outside", "stopping_now", "stop_no_row", "stop_dialog", "stop_force_offered", "stop_unconfirmed",
     "stop_pending_ask", "stop_pending_limit", "stopped_then_sent", "stop_codex_unconfirmed",
+    # The agent stopped, and then took a message from another Claude Code session.
+    "stopped_then_peer_message",
     "background_tasks", "recurring_crons", "wait_ended", "limit_reached", "idle", "stopped", "interrupted",
     "failed", "failed_exit", "trust_not_accepted", "managed_settings_rejected", "done", "task_deleted", "archived",
     "chat_deleted", "turn_cut", "model_request_failed", "ended_by_user", "interrupted_step", "transcript_missing",
@@ -84,11 +87,14 @@ INACTIVE_SESSION_STATES = frozenset({"stopped", "failed", "interrupted", "done"}
 #: The states in which the agent is inside a turn: running it, stopping it, or
 #: waiting mid-turn on an ask or a usage limit.
 _TURN_STATES = frozenset({"working", "stopping", "needs_you", "limit_reached"})
+#: The openers whose turn puts a stopped, failed or interrupted agent back to work. Claude Code runs a message from
+#: another Claude Code session at an idle agent as it runs the user's prompt.
+_REVIVING_OPENERS = frozenset({"user", "resume", "peer_message"})
 _ENGINE_TASK_END_LINES: dict[str, LineCode] = {"archived": "archived", "deleted": "task_deleted", "task_deleted": "task_deleted"}
 #: The ask kinds that hold their agent until answered, so the Agents row shows it needs you. The sub-issues' card,
 #: which opens before Build waits on it, holds nothing (``ask_records.opened_ahead``) until a part's hook or call waits
 #: on it, which its ``ask.returned`` says (``linear_writes._part_ask``).
-WAITING_ASK_KINDS = frozenset({"permission", "question", "plan_review", "sign_off", "reaches_people", "repository_add"})
+WAITING_ASK_KINDS = frozenset({"permission", "question", "plan_review", "sign_off", "skill_stop", "reaches_people", "repository_add"})
 #: A harness's permission mode name, such as ``acceptEdits`` or ``read_only``.
 #: Anything else, a redacted or cut value included, leaves the row's mode as it was.
 _PERMISSION_MODE = re.compile(PERMISSION_MODE_PATTERN)
@@ -176,6 +182,7 @@ class SessionRow(BaseModel):
     name: str
     harness: AgentHarness
     flow_agent: FlowAgent
+    stage_steps: list[StageStep] | None = Field(default=None, exclude_if=lambda value: value is None)
     pick: HarnessPick
     harness_session_id: str | None = None
     conversation_count: int = 0
@@ -423,7 +430,7 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
         return previous
     # The optional nested launch/metrics snapshot may be truncated in old
     # events. The launcher's stable identity and picks precede that payload.
-    fields = ("name", "flow_agent", "mode", "launch_mode", "model", "effort", "ultracode", "relaunch", "reopen_send_id", "trust_step")
+    fields = ("name", "flow_agent", "stage_steps", "mode", "launch_mode", "model", "effort", "ultracode", "relaunch", "reopen_send_id", "trust_step")
     launch_fields = {key: event.data[key] for key in fields if key in event.data}
     if isinstance(launch_fields.get("name"), str) and not launch_fields["name"].strip():
         launch_fields["name"] = event.session_id
@@ -465,7 +472,7 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
     return SessionProjection(
         session_id=event.session_id, project_id=event.project_id, work_item_id=event.work_item_id,
         name=previous.name if previous is not None and launch.relaunch is None else launch.name,
-        flow_agent=launch.flow_agent,
+        flow_agent=launch.flow_agent, stage_steps=launch.stage_steps,
         harness=event.harness, pick=pick, state="stopped" if stopped else "starting",
         state_since=previous.state_since if stopped else event.at, last_signal_at=event.at,
         line_code=previous.line_code if stopped else "starting", action_code="resume" if stopped else None,
@@ -759,10 +766,14 @@ def _turn(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
     if event.kind == "turn.started":
         if row.state == "stopped" and row.turn_index is not None and index <= row.turn_index:
             return row
+        opened_by = data.get("opened_by")
+        if opened_by == "peer_message" and index == row.turn_index and row.state not in {"idle", "waiting_outside"}:
+            # The message joined the turn that runs, whose own opener and holds stay.
+            return row
         engine_id = None
         if row.harness in STREAM_SOURCES:
             engine_id = (row.engine_turn_id if row.turn_index == index else None) or data.get("engine_turn_id")
-        if data.get("opened_by") != "mail":
+        if opened_by != "mail":
             row = row.model_copy(update={"woken_by": None, "woken_by_fallback": None, "woken_by_others": 0,
                                          "mail_wake_offers": []})
         if not row.awaiting_relaunch_start:
@@ -778,7 +789,10 @@ def _turn(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
             row = row.model_copy(update={"blocking_asks": remaining})
             if remaining:
                 return _transition(row, "needs_you", "needs_you", event.at)
-        if row.state in {"failed", "stopped", "interrupted", "limit_reached"} and data.get("opened_by") not in {"user", "resume"}:
+        if row.state in {"failed", "stopped", "interrupted"} and opened_by not in _REVIVING_OPENERS:
+            return row
+        # Another session's message can't end a usage limit.
+        if row.state == "limit_reached" and opened_by not in {"user", "resume"}:
             return row
         return _transition(row, "working", "working", event.at)
     if row.harness in STREAM_SOURCES and row.blocking_asks and row.turn_index is not None and index != row.turn_index:
@@ -878,12 +892,12 @@ def reduce_session(current: SessionProjection | None, event: FactoryEventRow) ->
             and row.harness_session_id != event.harness_session_id):
         return row
     reduced = _reduce_signal(row=row, event=event, claude=claude, harness_source=harness_source, fallback=fallback)
-    # The user's turn ends the offer to continue a cut step. So does any turn of a restored agent at its prompt,
-    # since the conversation then moved past the cut step.
+    # The user's turn ends the offer to continue a cut step, and so does another session's message. So does any turn
+    # of a restored agent at its prompt, since the conversation then moved past the cut step.
     if (row.interrupted_step_at is not None and kind == "turn.started" and reduced.state == "working"
-            and source == harness_source and (data.get("opened_by") in {"user", "resume"} or row.awaits_continue)):
+            and source == harness_source and (data.get("opened_by") in _REVIVING_OPENERS or row.awaits_continue)):
         reduced = reduced.model_copy(update={"interrupted_step_at": None})
-    if reduced.records_deleted and kind == "turn.started" and data.get("opened_by") in {"user", "resume"}:
+    if reduced.records_deleted and kind == "turn.started" and data.get("opened_by") in _REVIVING_OPENERS:
         reduced = reduced.model_copy(update={"records_deleted": False})
     if (claude and row.state == "stopped" and reduced.state == "working" and row.last_stop_sent_at
             and source == "hook" and kind == "turn.started" and data.get("opened_by") == "user"

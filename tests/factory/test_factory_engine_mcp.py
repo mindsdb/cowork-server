@@ -109,7 +109,7 @@ def test_factory_engine_and_direct_project_task(store, work_item_id, flow_agent)
         assert servers["cowork"] == {
             "command": sys.executable if sys.platform == "win32" else str(store.home / "bin" / "cowork-mcp"),
             "args": [*prefix, str(folder), hashlib.sha256(token.encode()).hexdigest()],
-            "enabled": True, "required": True, "startup_timeout_sec": 30, "tool_timeout_sec": 600,
+            "enabled": True, "required": True, "startup_timeout_sec": 30, "tool_timeout_sec": 86_400,
             "default_tools_approval_mode": "approve",
         }
         if sys.platform == "win32":

@@ -12,11 +12,12 @@ from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.ask_records import NONBLOCKING_ASK_KINDS, AskKind, Harness
 from cowork.factory.contract import LaunchMode
+from cowork.factory.findings_document import findings_page_id, latest_contributors
 from cowork.factory.library import page_writer_name, project_labels
 from cowork.factory.library_contracts import PageKind
 from cowork.factory.library_listing import listed
 from cowork.factory.library_text_index import contains, page_text_matches
-from cowork.factory.mail import USER_RECIPIENT
+from cowork.factory.mail import OUTSIDE_RECIPIENT_PREFIX, USER_RECIPIENT
 from cowork.factory.measurement_contracts import Effort
 from cowork.factory.models import (
     AskRow, FactorySessionRow, FactoryWorkItemMember, FactoryWorkItemRow, LibraryPageRow, MailMessage, PageVersionRow,
@@ -200,15 +201,28 @@ def _pages(*, session: Session, owner: str, q: str) -> list[PageHit]:
         first_version.actor["kind"].as_string() == "user", first_version.actor["id"].as_string() == owner,
     ).exists()
     query = select(
-        page.c.page_id.label("id"), page.c.project_id, page.c.title, page.c.kind, page.c.writer_flow_agent.label("writer"),
+        page.c.page_id.label("id"), page.c.project_id, page.c.work_item_id, page.c.title, page.c.kind,
+        page.c.writer_flow_agent.label("writer"),
         page_writer_name().label("writer_name"), ((page.c.kind == "source") & user_authored).label("writer_is_user"),
-        _items.title.label("work_item_title"),
+        _items.title.label("work_item_title"), _items.line_key, _items.notes_page_id,
     ).select_from(page.outerjoin(FactoryWorkItemRow.__table__, _item_link(
         owner=owner, project=page.c.project_id, item_id=page.c.work_item_id,
     ))).where(
         page.c.owner_user_id == owner, listed(), page.c.kind.not_in(("note", "resume")), page_text_matches(q=q),
     ).order_by(page.c.updated_at.desc(), page.c.page_id).limit(_GROUP_LIMIT)
-    return [PageHit.model_validate(row) for row in session.execute(query).mappings()]
+    rows = session.execute(query).mappings().all()
+    contributors = latest_contributors(session=session, page_ids=[
+        row["id"] for row in rows if row["kind"] == "findings" and row["work_item_id"]
+        and row["id"] == findings_page_id(row["work_item_id"], line_key=row["line_key"], notes_page_id=row["notes_page_id"])
+    ])
+    hits = []
+    for row in rows:
+        hit = PageHit.model_validate(row)
+        if contributor := contributors.get(hit.id):
+            _, projection, _ = contributor
+            hit.writer, hit.writer_name = projection.get("flow_agent"), projection.get("name")
+        hits.append(hit)
+    return hits
 
 
 def _messages(*, session: Session, owner: str, needle: str) -> list[MessageHit]:
@@ -216,11 +230,14 @@ def _messages(*, session: Session, owner: str, needle: str) -> list[MessageHit]:
     sender = _sessions.alias("sender")
     recipient = _sessions.alias("recipient")
     # Only messages with an agent destination in the sender's own account and project
-    # can open in Factory. Notices and external peer messages have no sending agent.
+    # can open in Factory. Notices and messages from a Claude Code session Cowork doesn't host have no sending agent.
+    # A message to such a session has one, and its recipient column holds that session's name.
     query = select(
         mail.c.id, mail.c.project_id, mail.c.subject.label("title"), mail.c.created_at, sender.c.session_id.label("sender_id"),
         sender.c.projection["name"].as_string().label("sender_name"),
         case((mail.c.to_session == USER_RECIPIENT, USER_RECIPIENT),
+             (mail.c.to_session.startswith(OUTSIDE_RECIPIENT_PREFIX, autoescape=True),
+              func.substr(mail.c.to_session, len(OUTSIDE_RECIPIENT_PREFIX) + 1)),
              else_=recipient.c.projection["name"].as_string()).label("recipient_name"),
         _items.title.label("work_item_title"),
     ).select_from(mail.join(sender, and_(

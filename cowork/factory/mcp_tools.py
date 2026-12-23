@@ -65,6 +65,8 @@ from cowork.factory.library_contracts import (
 )
 from cowork.factory.linear_contracts import LinearCreateInput, LinearRefusal, LinearUpdateInput
 from cowork.factory.mail import (
+    MAIL_BODY_MAX_CHARS,
+    MAIL_SUBJECT_MAX_CHARS,
     MAX_WAIT_SECONDS,
     UNREAD_LIMIT,
     USER_RECIPIENT,
@@ -301,7 +303,7 @@ class LibraryWriteInput(ToolInput):
     ))
     page_id: str | None = Field(default=None, min_length=1)
     base_version: int | None = Field(default=None, ge=1, description=(
-        "The version you read before editing. A log entry needs none. A context or state save on an older version "
+        "The version you read before editing. A log entry needs none. A shared findings, context or state save on an older version "
         "is refused with base_version_stale: read the page again, apply your change to what it holds now, and save "
         "with its new version."
     ))
@@ -482,10 +484,6 @@ class SessionCloseInput(ToolInput):
 class SearchWorkInput(ToolInput):
     query: str = Field(max_length=256, description="Search the Project's GitHub repositories and Linear team.")
     limit: int = Field(default=10, ge=1, le=50)
-
-
-MAIL_SUBJECT_MAX_CHARS = 200
-MAIL_BODY_MAX_CHARS = 32 * 1024
 
 
 class MailSendInput(ToolInput):
@@ -884,7 +882,7 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
         **decisions,
         **item.model_dump(mode="json", include={
             "id", "item_type", "title", "state", "flow_step", "agent_step", "work_kind", "mode",
-            "sources", "branch", "parts", "combined_from",
+            "sources", "branch", "parts", "combined_from", "findings_page_id",
         }),
         "repositories": [
             repo.model_dump(include={"resource_id", "repo", "base_branch"}) for repo in item.repositories
@@ -1422,7 +1420,8 @@ def _step_done(caller: Caller, args: StepDoneInput) -> dict:
 STEP_DONE = Tool(
     name="step_done", input_model=StepDoneInput,
     description=(
-        "Report progress with agent_step alone. For Sign-off, send agent_step='sign_off' and summary, "
+        "Report a work step with agent_step alone. For a declared stop, send its agent_step and summary only, "
+        "then end your turn. Read skill_stop with work_item_get for the person's answer. For Sign-off, send agent_step='sign_off' and summary, "
         "without next. The Plan agent submits the full draft this way and ends its turn. Keep the draft within "
         f"{START_DRAFT_MAX_CHARS:,} characters and leave credential-shaped name: value or name=value text out of it: "
         "Cowork opens only a draft it can show in full. When the person signs off, Cowork adds the draft to the work "
@@ -1498,7 +1497,7 @@ SESSION_FINDINGS = Tool(
 LIBRARY_WRITE = Tool(
     name="library_write",
     description=(
-        "Create a report or save a new version of your existing page with its base_version. The coordinator also"
+        "Save work-item findings to the findings_page_id from work_item_get with the base_version you read. Create a report or save a new version of your existing page with its base_version. The coordinator also"
         " saves its project's Context and State with kind context or state and the base_version it read, and adds"
         " one Log entry per call with kind log. The README is the user's page."
     ),
@@ -1694,8 +1693,8 @@ async def _ask_user(caller: Caller, args: QuestionInput) -> dict:
 ASK_USER = Tool(
     name="ask_user",
     description=(
-        "Ask the user one question and wait for the first answer. After ten minutes without an answer, the call"
-        " returns no_answer. When the result says the question stays in the user's Inbox, don't ask it again: the"
+        "Ask the user one question and wait for the first answer. The user has ten minutes, which start once the user"
+        " has answered your older requests, and then the call returns no_answer. When the result says the question stays in the user's Inbox, don't ask it again: the"
         " user's answer may come later as a message from Cowork."
     ),
     input_model=QuestionInput, allowed_agents=_EVERY_AGENT, annotations=_MAIL_WRITE, handler=_ask_user,

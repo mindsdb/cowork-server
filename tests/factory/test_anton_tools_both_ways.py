@@ -2,7 +2,8 @@
 below, which the same module captured in an export of ``BASE_COMMIT``, the factory-m0 commit the bridge merged onto,
 where no Anton chat lists a Cowork tool.
 
-At the head, against the base:
+At the head, against the base, allowing for the work item's shared findings title and initial template version
+and using a separate plan for the page moved to the Trash:
 - Each Claude Code agent lists the same tools, adds the same line and gets the same answer and ``tools/call`` result
   for every call. The tools' descriptions and schemas, and the composer turn's prompt, are left out: other tickets
   change that text, and an Anton chat is held to its twin's in the same run below.
@@ -115,6 +116,18 @@ def _behavior(chat_run: ChatRun) -> ChatRun:
     return chat_run.model_copy(update={"definitions": [], "listing": None})
 
 
+def _shared_answer(previous: Answer) -> Answer:
+    """The same work-item save or read after the initial shared document became version 1."""
+    data = json.loads(previous.text)
+    data["version"] += 1
+    if "title" in data:
+        data["title"] = "Findings · My work"
+    text = json.dumps(data)
+    result = json.loads(previous.result)
+    result["content"][0]["text"] = text
+    return Answer(text=text, is_error=previous.is_error, result=json.dumps(result))
+
+
 def _as_any_chat(text: str, chat: str) -> str:
     """The text with the chat's own pages and session written alike for every chat."""
     return text.replace(f":{chat}>", ":<chat>>")
@@ -144,6 +157,11 @@ def test_the_fixture_holds_a_run_at_the_base_commit_where_no_anton_chat_lists_a_
 def test_each_claude_code_agent_lists_and_reads_what_it_did_at_the_base(run, chat):
     base = _chat(BASE, chat)
     expected = base.model_copy(update={"tools": sorted([*base.tools, *ADDED_AFTER_BASE.get(chat, ())])})
+    if chat in ("claude_code", "claude_code_updater"):
+        calls = base.calls.copy()
+        for call in ("write_new", "write_own_update", "read_own", "read_own_line", "read_own_heading"):
+            calls[call] = _shared_answer(base.calls[call])
+        expected = expected.model_copy(update={"calls": calls})
     assert _behavior(_chat(run, chat)) == _behavior(expected)
 
 
@@ -166,13 +184,25 @@ def test_each_claude_code_agent_lists_the_registrys_own_definitions(run):
 
 
 def test_no_anton_chat_changes_a_page_or_a_denial_a_claude_code_agent_left(run):
-    def without_anton(matrix: MatrixRun) -> tuple[list[PageState], list]:
+    def without_anton(matrix: MatrixRun) -> dict[str, PageState]:
         # The project's README, Context, State and Log pages come from the Anton coordinator's first save of one.
-        return ([page for page in matrix.pages if ":anton" not in page.page and page.kind not in PROJECT_NOTE_KINDS],
-                [denial for denial in matrix.denials if not (denial.session or "").startswith("<session:anton")])
+        return {page.page: page for page in matrix.pages if ":anton" not in page.page and page.kind not in PROJECT_NOTE_KINDS}
 
-    assert without_anton(run) == without_anton(BASE)
-    assert run.claude_code_page_after == BASE.claude_code_page_after
+    expected = without_anton(BASE)
+    for chat in ("claude_code", "claude_code_updater"):
+        key = f"<findings:{chat}>"
+        expected[key] = expected[key].model_copy(update={"writer": None, "title": "Findings · My work", "head_version": 3})
+        trashed = f"<trashed:{chat}>"
+        expected[trashed] = expected[trashed].model_copy(update={"kind": "plan"})
+    # These two items had no writer, so their findings still hold the initial version.
+    for chat, item_title in (("claude_code_ended", "My work"), ("unjoined", "Nobody's work")):
+        key = f"<findings:{chat}>"
+        title = f"Findings · {item_title}"
+        expected[key] = PageState(page=key, kind="findings", title=title, writer=None, head_version=1, trashed=False,
+                                  markdown=f"# {title}\n\n## Signed plan\n\n## Decisions\n\n## Findings\n\n## Change log\n")
+    assert without_anton(run) == expected
+    assert [denial for denial in run.denials if not (denial.session or "").startswith("<session:anton")] == BASE.denials
+    assert run.claude_code_page_after == _shared_answer(BASE.claude_code_page_after)
     assert not run.claude_code_page_after.is_error
 
 
@@ -249,7 +279,7 @@ def test_a_second_anton_agent_cannot_overwrite_the_first_ones_page(run):
     first, = [page for page in run.pages if page.page == "<findings:anton_agent>"]
 
     assert _chat(run, "anton_second").calls["write_peer_page"] == Answer(text="not_your_page", is_error=True)
-    assert (first.head_version, first.markdown, first.writer) == (2, "# Findings\n\nTwo.", "<session:anton_agent>")
+    assert (first.head_version, first.markdown, first.writer) == (3, "# Findings\n\nTwo.", None)
 
 
 def test_an_anton_agent_whose_launch_ended_answers_as_its_twin(run):
