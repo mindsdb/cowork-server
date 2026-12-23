@@ -1073,7 +1073,7 @@ def test_a_deleted_agents_open_ask_and_library_page_still_name_it(store, factory
         with read_transaction(db_uri=store.db_uri) as session:
             asks = [name for _, name in session.exec(snapshot._asks_with_agent_name().where(AskRow.ask_id == "rule-open"))]
         pages = list_pages(db_uri=store.db_uri, owner_user_id=OWNER, project_id=item.project_id)
-        versions = list_page_versions(db_uri=store.db_uri, owner_user_id=OWNER, page_id=pages[0].page_id)
+        versions = list_page_versions(db_uri=store.db_uri, owner_user_id=OWNER, page_id=pages[0].page_id).versions
         return asks, [page.writer_name for page in pages], [
             (version.actor_name, version.actor_flow_agent) for version in versions
         ]

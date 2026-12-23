@@ -13,7 +13,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal, NamedTuple
@@ -60,6 +60,8 @@ from cowork.factory.library_contracts import (
     PageListItem,
     PageVersion,
     PageVersionDetail,
+    PageVersionList,
+    PageVersionRun,
     PageWriteResult,
     created_page_id,
     description_markdown,
@@ -132,6 +134,8 @@ ANSWER_WRITTEN_BACK_SUMMARY = "Answer written back"
 #: an agent from.
 STARTED_FROM_SHOWN_SUMMARY = "Started from this text"
 RESUMED_FROM_SHOWN_SUMMARY = "Resumed from this card"
+#: The longest wait between two of the user's saves that still puts them in one run (``_version_runs``).
+VERSION_RUN_GAP = timedelta(minutes=10)
 
 
 class SavedVersion(NamedTuple):
@@ -3399,9 +3403,40 @@ def owned_page(*, session: Session, owner_user_id: str, page_id: str, in_trash: 
     return page
 
 
-def list_page_versions(*, db_uri: str, owner_user_id: str, page_id: str) -> list[PageVersion]:
+def _version_runs(*, rows: Sequence[PageVersionRow]) -> list[PageVersionRun]:
+    """The runs of the user's saves among a page's versions, ``rows`` and the
+    answer both newest first. A page that saves itself makes a version at
+    each pause, so the window shows a run as one entry.
+
+    A version joins a run when it holds only text the user saved: it is by
+    the user, with a ``save_id``, and it is neither a restore nor a version
+    whose summary says what else it did, such as "Started from this text". An
+    Inbox answer written back has no ``save_id``. Every other version ends
+    the run before it. So does a wait over ``VERSION_RUN_GAP`` since the save
+    before, however long the run is. A single save is a run of one.
+    """
+    runs: list[PageVersionRun] = []
+    latest: PageVersionRow | None = None
+    for row in reversed(rows):
+        if (row.actor["kind"] != "user" or row.save_id is None or row.base_version is None
+                or row.restored_from is not None or row.summary is not None):
+            latest = None
+            continue
+        if latest is not None and row.created_at - latest.created_at <= VERSION_RUN_GAP:
+            runs[-1].last_version = row.version
+        else:
+            runs.append(PageVersionRun(
+                first_version=row.version, last_version=row.version, base_version=row.base_version,
+            ))
+        latest = row
+    runs.reverse()
+    return runs
+
+
+def list_page_versions(*, db_uri: str, owner_user_id: str, page_id: str) -> PageVersionList:
     """Every stored version of a page, newest first and without their bodies,
-    each session's version with the name of the agent that saved it.
+    each session's version with the name of the agent that saved it, and the
+    runs of the user's saves among them (``_version_runs``).
 
     The page's file is checked first, as an open checks it, so an edit made
     outside Cowork since the page opened is listed as its own version.
@@ -3416,10 +3451,13 @@ def list_page_versions(*, db_uri: str, owner_user_id: str, page_id: str) -> list
             select(PageVersionRow, actor_name.label("actor_name"), flow_agent.label("actor_flow_agent"))
             .where(PageVersionRow.page_id == page_id).order_by(col(PageVersionRow.version).desc())
         ).all()
-        return [
-            PageVersion.model_validate({**row.model_dump(), "actor_name": name, "actor_flow_agent": agent})
-            for row, name, agent in rows
-        ]
+        return PageVersionList(
+            versions=[
+                PageVersion.model_validate({**row.model_dump(), "actor_name": name, "actor_flow_agent": agent})
+                for row, name, agent in rows
+            ],
+            runs=_version_runs(rows=[row for row, _, _ in rows]),
+        )
 
 
 def _save_as_user(
