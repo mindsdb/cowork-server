@@ -1181,7 +1181,7 @@ def _r_widget(t, low, context, spelled):
     if re.search(r"(?i)\b(?:hide|show|filter|only show|show only|just show|remove|oculta|muestra|enseña|filtra|quita|deja solo)\b", low) \
             and not voice_v2.widget_itself(low, w):
         return out("widget_change", title=w, change=t, send=True)  # something inside it (a series, rows, a range): its content
-    docked = [str(d) for d in (context.get("widgets_minimized") or []) if isinstance(d, str)]
+    docked = list(context.get("widgets_minimized") or [])[:20]  # [{title, status}] or titles (voice_v2.minimized_title)
     if voice_v2.WIDGET_MINIMIZE_WORDS.search(low):
         return out("widget_minimize", title=w)  # to the dock, kept: hiding a widget never closes it
     if voice_v2.WIDGET_RESTORE_WORDS.search(low):

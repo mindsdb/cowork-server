@@ -2558,6 +2558,8 @@ _DOCK_CAPS = frozenset({"widget_show", "widget_close", "widget_minimize", "widge
 def test_minimize_close_and_restore_wording_by_rule(say, tool):
     got = operator.widget_call(say, _DOCK_CAPS, [], ["Northwind signups", "Acme revenue by month"])
     assert got["tool_calls"][0]["name"] == tool, say
+    docked = [{"title": "Northwind signups", "status": "ready"}, {"title": "Acme revenue by month", "status": "updating"}]
+    assert operator.widget_call(say, _DOCK_CAPS, [], docked)["tool_calls"][0]["name"] == tool, say
 
 
 def test_a_restore_matches_the_minimized_title_by_the_shared_name_rule():
@@ -2586,7 +2588,8 @@ def test_the_voice_sees_the_minimized_widgets():
     from cowork.services import voice_screen
 
     screen = voice_screen.ScreenContext.model_validate({"app": "Slack", "widgets_minimized": [
-        "Northwind signups", "Acme revenue by month", "Acme revenue by month", 7]})
+        {"title": "Northwind signups", "status": "ready"}, {"title": "Acme revenue by month", "status": "compiling"},
+        "Acme revenue by month", 7, {"status": "ready"}]})
     assert screen.widgets_minimized == ["Northwind signups", "Acme revenue by month"]
     block = voice_screen.computer_screen_block(screen)
     assert 'Minimized widgets (in the dock, newest last; widget_restore brings one back): "Northwind signups", ' \

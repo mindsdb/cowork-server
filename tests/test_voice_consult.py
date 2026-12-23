@@ -565,3 +565,15 @@ async def test_a_recovery_to_a_place_clicks_the_visible_item_by_the_shared_name_
                                      tried={"macro": "open_place", "params": {"name": "Acme Hub Daily Stats", "kind": "channel"}},
                                      instruction=f"i-shown-{shown}"))).json()
     assert got["pick"]["params"] == {"label": shown.lstrip("#")}
+
+
+async def test_typing_is_never_tried_twice_and_a_terminal_submit_asks(step_mode, llm):
+    terminal = {"front_app": "Terminal", "front_window": "acme-api - claude", "screen_names": []}
+    llm.llm = FakeLLM(calls=[_call("type_text", text="ship it", field="prompt")])
+    got = (await _consult(_step_body(say='Type "ship it"', context=terminal, instruction="i-retype",
+                                     tried={"macro": "type_text", "params": {"text": "ship it"}}))).json()
+    assert got["pick"] is None and got["reason"] == "retype"
+    llm.llm = FakeLLM(calls=[_call("type_text", text="ship it", submit=True)])
+    got = (await _consult(_step_body(say="get the release out", context=terminal, instruction="i-term",
+                                     tried={"macro": "click", "params": {"label": "prompt"}}))).json()
+    assert got["pick"] == {"macro": "confirm", "params": {"action": "send", "text": "ship it", "app": "Terminal"}}, got

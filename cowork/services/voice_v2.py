@@ -2375,12 +2375,13 @@ _WIDGET_OPS = (
 )
 
 
-def minimized_title(title: str, minimized: list[str] | None) -> str | None:
+def minimized_title(title: str, minimized: list[Any] | None) -> str | None:
     """The minimized widget a title names, by the shared name rule (its words all in the title shown, or the same
     name), the newest such; with no title, the newest minimized one; None when none is minimized or none matches."""
     from cowork.services import voice_step
 
-    shown = [str(t) for t in (minimized or []) if isinstance(t, str) and t.strip()]
+    shown = [t.get("title") if isinstance(t, dict) else t for t in (minimized or [])]  # [{title, status}] or titles
+    shown = [str(t) for t in shown if isinstance(t, str) and t.strip()]
     if not shown:
         return None
     if not title:
@@ -2428,7 +2429,7 @@ def widget_itself(words: str, title: str | None = None) -> bool:
     return not re.sub(r"[\W_]+", "", rest)
 
 
-def widget_request(say: str, minimized: list[str] | None = None) -> dict | None:
+def widget_request(say: str, minimized: list[Any] | None = None) -> dict | None:
     """A request about a widget already on screen (show, open again, minimize to the dock, restore from it, close,
     move, change): ``{op, title?, ...}`` for the app's widget tools, or None (making a new one is the agent's).
     *minimized* (the client's minimized widget titles, newest last): "bring back the chart" restores one of them."""

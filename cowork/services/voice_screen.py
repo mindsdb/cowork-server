@@ -315,8 +315,9 @@ class ScreenContext(FrontWindow):
     @field_validator("widgets_minimized", mode="before")
     @classmethod
     def _cap_minimized(cls, value: Any) -> Any:
-        titles = [" ".join(t.split())[:MAX_WIDGET_TITLE_CHARS] for t in _entries(value, MAX_MINIMIZED_WIDGETS * 4, strings=True)
-                  if isinstance(t, str) and t.strip()]
+        # The client's [{title, status}] (or plain titles): the titles, for the voice to name and match.
+        raw = [t.get("title") if isinstance(t, dict) else t for t in _entries(value, MAX_MINIMIZED_WIDGETS * 4, strings=True)]
+        titles = [" ".join(t.split())[:MAX_WIDGET_TITLE_CHARS] for t in raw if isinstance(t, str) and t.strip()]
         return list(dict.fromkeys(titles))[-MAX_MINIMIZED_WIDGETS:]
 
     @field_validator("visible", mode="before")

@@ -332,7 +332,7 @@ _STEP_DELETE = re.compile(r"(?i)^(?:delete|trash|remove|discard|move to trash|em
 _SEND_KEYS = frozenset({"cmd+return", "cmd+enter", "ctrl+return", "ctrl+enter"})
 #: The reasons a step consult gives in its own words (any other reason is the model's, never logged).
 _STEP_REASONS = frozenset({"", "not_stuck", "already_consulted", "outside_contract", "no_step", "same_step", "risky",
-                           "secure_field", "dismisses"})
+                           "secure_field", "dismisses", "retype"})
 #: The steps that go to a place by name, and a control that closes the dialog or switcher a place is found in.
 _GOING = frozenset({"open_place", "name_lookup"})
 _DISMISS = re.compile(r"(?i)^\s*(?:close|cancel|dismiss|x|×|✕|done|back|not now|escape|esc)\b")
@@ -564,6 +564,10 @@ def risk_of(pick: dict, context: dict) -> tuple[dict | None, str]:
         return None, "secure_field"
     if macro == "type_text" and params.get("submit") and voice_step._RISKY_COMMAND.match(str(params.get("text") or "")):
         return None, "risky"
+    if macro == "type_text" and params.get("submit") and params.get("text"):
+        sent = voice_step.terminal_send(voice_step.Pick(macro, dict(params)), context)
+        if sent.macro == "confirm":
+            return {"macro": "confirm", "params": sent.params}, ""  # Return in a terminal is a send, asked first
     if label and _STEP_RISKY.search(label):
         return None, "risky"
     if (macro == "submit" and chat) or (macro == "press_keys" and chat and str(params.get("combo") or "").casefold() in _SEND_KEYS) \
@@ -663,6 +667,8 @@ async def step_consult(
                 else:
                     safe, why = risk_of(picked, context)
                     out.pick, out.reason = safe, why
+                    if not why and picked["macro"] in ("type_text", "replace_text") and tried_macro in ("type_text", "replace_text"):
+                        out.pick, out.reason = None, "retype"  # the words may be there already: never typed twice
     out.ms = int((time.monotonic() - started) * 1000)
     if out.id:
         _kept[out.id] = (_owner(scope), say, str(context.get("front_app") or ""), [],

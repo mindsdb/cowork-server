@@ -15,7 +15,7 @@ import pytest
 from cowork.server import create_app
 from cowork.services import tool_router, voice_step
 
-CONTRACT_SHA = "10a7ca55bb6cd3f2d2b69c4cc6ebc4c48d97803adf6b8a4b49eccf34610313c3"
+CONTRACT_SHA = "ce0b8883c5ef6c439c6befe2dff5828f7d9b24068b6d4e89b9b3980bb0c67189"
 NAMES = ["Minura Example", "Dana Example", "acme-daily-stats", "general"]
 SLACK = {"front_app": "Slack", "screen_names": NAMES, "memory": {"last_place": {"app": "Slack"}}}
 
@@ -920,7 +920,8 @@ def test_the_first_email_about_a_name_is_a_shown_row_that_holds_it():
 ])
 def test_minimize_is_never_close_and_restore_brings_back_the_docked_one(say, macro, title):
     ctx = {"front_app": "Slack", "widgets": ["Daily signups", "Northwind signups", "Acme revenue by month"],
-           "widgets_shown": ["Daily signups"], "widgets_minimized": ["Northwind signups", "Acme revenue by month"]}
+           "widgets_shown": ["Daily signups"], "widgets_minimized": [{"title": "Northwind signups", "status": "ready"},
+                                                                     {"title": "Acme revenue by month", "status": "ready"}]}
     got = voice_step.pick_rules(say, ctx)
     assert got.macro == macro, say
     if title:
