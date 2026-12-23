@@ -131,10 +131,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     # (launch_switches.LAUNCH_ONLY_NAMES): the PDF export settings, the
     # MindsHub auth base and the desktop's auth origin, ENV and the namespace,
     # the publish host and its TLS check, the proxy and CA settings, the TLS
-    # key log and the OpenSSL config. Drop each one the file added, in any
-    # spelling. load_dotenv never overwrote a started value, so whatever reads
-    # them from here on, the copy the scrub below captures included, sees the
-    # launch environment's.
+    # key log, the OpenSSL config and the page check's browser and app. Drop
+    # each one the file added, in any spelling. load_dotenv never overwrote a started
+    # value, so whatever reads them from here on, the copy the scrub below
+    # captures included, sees the launch environment's.
     #
     # Only the launch environment names org tenancy for the auth-base filter
     # (app_settings.dotenv_may_set_auth_base), which reads the environment

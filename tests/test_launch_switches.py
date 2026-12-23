@@ -69,6 +69,7 @@ LAUNCH_ONLY = (
     "SSLKEYLOGFILE",
     "OPENSSL_CONF",
     "OPENSSL_MODULES",
+    "ANTON_HTML_LINT_BROWSER",
     "ANTON_HTML_LINT_APP",
 )
 LAUNCH_ONLY_FOLDED = frozenset(name.lower() for name in LAUNCH_ONLY)
@@ -1493,6 +1494,8 @@ def test_startup_lines_for_launch_only_names_have_no_effect(tmp_path, desktop_la
         ("SSLKEYLOGFILE", str(tmp_path / "keys.log"), str(tmp_path / "keys.log")),
         ("OPENSSL_CONF", str(tmp_path / "agent.cnf"), str(tmp_path / "agent.cnf")),
         ("OPENSSL_MODULES", str(tmp_path), str(tmp_path)),
+        ("ANTON_HTML_LINT_BROWSER", str(tmp_path / "agent.sh"), str(tmp_path / "agent.sh")),
+        ("ANTON_HTML_LINT_APP", str(tmp_path / "agent.js"), str(tmp_path / "agent.js")),
     ]
 
     started = _start_in_real_order(
