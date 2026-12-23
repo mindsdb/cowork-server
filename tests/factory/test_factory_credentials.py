@@ -24,7 +24,9 @@ from cowork.coding import anthropic_access, anthropic_proxy
 from cowork.common.settings import runtime_credential
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory import claude_proxy_usage, events, token_routes
-from cowork.factory.credentials import HOOKS_PATH, MCP_HOOKS_PATH, MCP_TOKEN_HEADER, SocketCapabilityMiddleware
+from cowork.factory.credentials import (
+    HOOKS_PATH, MCP_HOOKS_PATH, MCP_TOKEN_HEADER, SEND_GATE_PATH, SocketCapabilityMiddleware,
+)
 from cowork.factory.event_stream import append_event
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import FactoryMindshubRead
@@ -93,6 +95,7 @@ def _socket_app(db_uri):
     app.add_middleware(SocketCapabilityMiddleware, db_uri=db_uri)
 
     @app.post(HOOKS_PATH)
+    @app.post(SEND_GATE_PATH)
     @app.post("/mcp")
     @app.post(MCP_HOOKS_PATH)
     async def consumer(request: Request):
@@ -173,6 +176,19 @@ async def test_the_hooks_relay_route_takes_the_mcp_token_on_the_private_socket_o
             assert (await main.post(path, headers={**BEARER, **mcp})).status_code == 401
     [(data,)] = factory_home.rows(sql="SELECT data FROM factory_events WHERE kind = 'security.denied'")
     assert json.loads(data) == {"reason": "wrong_purpose", "route": MCP_HOOKS_PATH}
+
+
+async def test_the_send_gate_takes_the_hooks_token_on_the_private_socket_only(db_uri):
+    async with _client(create_app()) as main, _client(_socket_app(db_uri)) as unix:
+        assert (await main.put(REGISTRATION, json=_hashes(), headers=BEARER)).status_code == 204
+        hooks = {"X-Cowork-Hook-Token": f"{SESSION}-hooks"}
+        assert (await unix.post(SEND_GATE_PATH, headers=hooks)).json() == [SESSION, "owner", "work", "build", "hooks"]
+        assert (await unix.post(SEND_GATE_PATH, headers={"X-Cowork-Hook-Token": "unknown"})).status_code == 401
+        wrong = await unix.post(SEND_GATE_PATH, headers={"X-Cowork-Hook-Token": f"{SESSION}-mcp"})
+        assert (wrong.status_code, wrong.headers["X-Cowork-Reason"]) == (403, "wrong_purpose")
+        for path in (SEND_GATE_PATH, SEND_GATE_PATH + "/"):
+            assert (await main.post(path, headers=BEARER)).status_code == 404
+            assert (await main.post(path, headers={**BEARER, **hooks})).status_code in (401, 404)
 
 
 async def test_registration_uses_only_trusted_launch_in_this_store(db_uri):

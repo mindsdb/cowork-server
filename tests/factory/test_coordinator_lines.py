@@ -303,23 +303,26 @@ def test_the_start_line_keeps_its_rules_and_says_what_each_typed_line_asks():
         "read it with work_item_get, add what you know about it to its description with work_item_note_append, and "
         "store your suggestion with work_item_suggest, with the repositories its work needs from work_item_get's "
         "project_repositories: read its linked ticket, its Start text and the project's Context, pick the fewest "
-        "repositories the work changes, and say which you read in repositories_from."
+        "repositories the work changes, and say which you read in repositories_from. Give as the reason one plain "
+        "sentence on what the work changes, since its card shows it as what Plan will do."
     ) in line
     assert (
         'When the user types "Suggest a kind of work, a model and a depth for to-do <short id>", the user just added '
-        "that to-do: read it with work_item_get and store your suggestion with work_item_suggest."
+        "that to-do: read it with work_item_get and store your suggestion with work_item_suggest, with its repositories "
+        "and its reason as for a work item."
     ) in line
-    # On either typed line the coordinator first suggests for every open to-do that has none, then answers the line,
-    # so a resumed coordinator, which keeps this line in its conversation, catches up on the to-dos added while it was
-    # down. The sentence comes after the two lines it applies to, and the first-turn sweep follows it as before.
+    # On either typed line the coordinator first suggests for every other unstarted work item and open to-do that has
+    # none, then answers the line, so a resumed coordinator, which keeps this line in its conversation, catches up on
+    # the ones added while it was down. The sentence comes after the two lines it applies to, and the first-turn sweep follows it as before.
     either_line = (
-        "On either line, first store a suggestion with work_item_suggest for every open to-do of this project that "
-        "has none, then answer the line, so a to-do added while you were stopped or not running gets one."
+        "On either line, first store a suggestion with work_item_suggest for every other unstarted work item and open "
+        "to-do of this project that has none, then answer the line, so one added while you were stopped or not running "
+        "gets one."
     )
     first_turn = (
-        "In this first turn, store a suggestion with work_item_suggest for every open to-do of this project that has "
-        "none: work_item_list with state draft and limit 200 lists each to-do with item_type todo, and suggested false for one "
-        "with no suggestion."
+        "In this first turn, store a suggestion with work_item_suggest for every unstarted work item and open to-do of "
+        "this project that has none: work_item_list with state draft and limit 200 lists both, with suggested false "
+        "for one with no suggestion."
     )
     assert line.count(either_line) == 1
     assert line.index('When the user types "Suggest a kind of work') < line.index(either_line) < line.index(first_turn)

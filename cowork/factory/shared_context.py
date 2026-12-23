@@ -59,7 +59,7 @@ class SharedContextWrite(BaseModel):
     enabled: bool
 
 
-def _project_key(*, project_id: str) -> UUID | None:
+def project_key(*, project_id: str) -> UUID | None:
     """The key of the Project's row, or None for an id that names no Project, since only a Project's id is a UUID."""
     try:
         return UUID(project_id)
@@ -71,7 +71,7 @@ def shared_context_enabled(*, project_id: str) -> ColumnElement[bool]:
     """Whether Shared context is on for the Project, as a filter, so a query that depends on the setting reads it in
     its own statement. On unless the Project saved it off, and off for an id that isn't a UUID, which names no
     Project."""
-    key = _project_key(project_id=project_id)
+    key = project_key(project_id=project_id)
     if key is None:
         return false()
     return not_(select(FactoryProjectSharedContext.project_id).where(
@@ -82,7 +82,7 @@ def shared_context_enabled(*, project_id: str) -> ColumnElement[bool]:
 def shared_context_is_on(*, session: Session, project_id: str) -> bool:
     """Whether Shared context is on for the Project. On for a Project with no row, which never saved the setting,
     and off for an id that isn't a UUID, which names no Project."""
-    key = _project_key(project_id=project_id)
+    key = project_key(project_id=project_id)
     if key is None:
         return False
     row = session.get(FactoryProjectSharedContext, key)

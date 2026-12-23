@@ -2,9 +2,10 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query
 from sqlmodel import Session
 
+from cowork.api.v1.permissions import WindowProof, require
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.library_contracts import LibraryPreferences
 from cowork.factory.library_routes import library_owner
@@ -32,7 +33,7 @@ def read_library_preferences(*, project_id: ProjectId) -> LibraryPreferences:
         return _saved(session=session, owner=owner, project_id=project_id)
 
 
-@router.patch("")
+@router.patch("", dependencies=[Depends(require(WindowProof))])
 def save_library_preferences(*, project_id: ProjectId, patch: LibraryPreferences) -> LibraryPreferences:
     owner = library_owner()
     with write_transaction(db_uri=get_app_settings().database.uri) as session:

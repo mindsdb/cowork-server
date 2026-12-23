@@ -1,4 +1,4 @@
-"""The picks the user made in the Start box, kept on Plan's card while the project's coordinator prepares the work:
+"""The picks the user made in the Start box, kept on the first agent's card while it waits for the user's Start:
 the card opens on them, a change of kind and a failed launch keep them, and a pick the user left alone follows the
 kind's row."""
 
@@ -53,7 +53,7 @@ def _codex_row(home, project_id: str, kind: str = "docs", **fields) -> None:
 
 async def _prepared(client, body: dict, *, kind: str | None = None, pick: dict, own: dict | None,
                     opening_harness: str = "claude_code") -> dict:
-    """A Start the coordinator prepares, on the opening the box read and the picks it showed."""
+    """A Create, whose card waits for the user's Start, on the opening the box read and the picks it showed."""
     opening = await _opening(client, body["project_id"], kind, harness=opening_harness)
     posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={
         **body, "work_kind": kind, "opening": opening, "pick": pick, "coordinator_prepares": True,
@@ -213,15 +213,12 @@ async def test_a_failed_launch_reopens_the_card_on_the_picks_its_start_sent(api,
     assert reopened.proposal.own_picks.model_dump() == MODEL
 
 
-async def test_pr_review_starts_at_once_and_stores_no_own_picks(api, body, factory_home):
-    """PR review's go is the box's own click, so no card waits to open on the user's picks."""
-    _launch_coordinator(factory_home.db_uri, body["project_id"])
+async def test_pr_reviews_waiting_card_keeps_the_users_own_picks(api, body, factory_home):
     async with api as client:
         receipt = await _prepared(client, body, kind="pr_review", pick=CODEX, own=HARNESS, opening_harness="codex_tab")
-    with read_transaction(db_uri=factory_home.db_uri) as session:
-        row = session.get(AskRow, receipt["proposal_ask_id"])
-        assert (row.state, row.go_pick["harness"]) == ("answered", "codex_tab")
-        assert "own_picks" not in row.proposal
+    card = _card(factory_home, receipt)
+    assert (card.proposal.flow_agent, card.proposal.harness) == ("pr_review", "codex_tab")
+    assert card.proposal.own_picks.model_dump() == HARNESS
 
 
 async def test_own_picks_go_only_with_a_start_the_coordinator_prepares(api, body, factory_home):

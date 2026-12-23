@@ -12,6 +12,7 @@ from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import SessionScope
 from cowork.coding.redaction import MAX_REDACTION_INPUT_CHARS, REDACTED, redact_text
+from cowork.factory import skill_stops
 from cowork.factory.ask_answers import prepare_opening
 from cowork.factory.ask_broker import (
     finish_in_transaction, pending_start_draft, record_opening_in_transaction, reopen_launch_ask,
@@ -25,7 +26,7 @@ from cowork.factory.contract import (
     ModelId, StartHarness,
 )
 from cowork.factory.events import END_AGENT_REASON, EventSource, HarnessPick, LaunchPick, SessionEnded
-from cowork.factory.findings_document import findings_page_id
+from cowork.factory.findings_document import item_findings_id
 from cowork.factory.findings_section import page_lines
 from cowork.factory.first_start import PICK_KIND_INSTRUCTION, first_start_row, kind_words, update_page_instruction
 from cowork.factory.kind_of_work import EngineStartEfforts, resolve_start_prefill, startable_pick
@@ -46,6 +47,7 @@ from cowork.factory.session_launches import (
     active_launch_in_transaction, last_launch_state_in_transaction, session_boundary, started_no_agent,
 )
 from cowork.factory.session_state import SessionProjection
+from cowork.factory.stage_steps import CUSTOMIZABLE_STAGES, DEFAULT_STEP_IDS
 from cowork.factory.starter_skills import approval_instruction, review_facts_instruction, skills_instruction
 from cowork.factory.suggested_picks import SuggestionRefused, runs_on_mindshub, suggested_pick
 from cowork.factory.work_item_contracts import (
@@ -178,12 +180,7 @@ KIND_REQUIRED_HINT = (
 #: Each work-item agent's step ids. Review's ``verify`` and Start work's ``create_ticket`` depend on the kind of
 #: work, so callers check a step with ``step_allowed``.
 AGENT_STEPS: dict[FlowAgent, frozenset[str]] = {
-    "start_work": frozenset({"draft", "ticket_draft", "sign_off", "create_ticket"}),
-    "build": frozenset({"plan", "code", "sign_off"}),
-    "review": frozenset({"fix_plan", "push_fixes", "sign_off", "ask_for_reviews"}),
-    "debug": frozenset({"reproduce", "find_cause", "plan_fix", "fix", "sign_off"}),
-    "pr_review": frozenset({"read_ask", "review", "reconcile", "draft_comments", "sign_off", "post"}),
-    "answer": frozenset({"answer"}),
+    agent: frozenset(ids) for agent, ids in DEFAULT_STEP_IDS.items()
 }
 
 #: The last step of each agent that can end its kind's flow. Its closing note moves the work item's step there
@@ -216,12 +213,6 @@ def step_allowed(*, work_kind: WorkKind | None, flow_agent: FlowAgent, step: str
     if flow_agent == "start_work" and work_kind == "general" and step == "create_ticket":
         return False
     return step in AGENT_STEPS.get(flow_agent, frozenset())
-
-
-def _valid_step(*, item: WorkItem, step: str) -> bool:
-    if item.flow_step not in flow_agents(item.work_kind):
-        return False
-    return step_allowed(work_kind=item.work_kind, flow_agent=item.flow_step, step=step)
 
 
 #: Each work-item agent's first step, as its skill numbers it. Review's is ``verify`` where it takes that step
@@ -334,6 +325,25 @@ def counts_as_sign_off(*, session: Session, item: WorkItem, signed: AskRow | Non
     return signed.decision == "sign_off" or (
         signed.decision == "stop_here" and not stop_in_force(session=session, item=item, signed=signed)
     )
+
+
+def done_stage_session(*, session: Session, item: WorkItem) -> str | None:
+    """The agent whose stage of ``item``, the one the work item is at, the person has accepted, or None while the
+    stage isn't done. Its newest sign-off is answered Sign off or Stop here, or a Plan that runs again goes on with a
+    signed draft (``approved_start_draft``), or its newest hand-off is a closing note, which ends a stage with no
+    sign-off, such as Answer's. What the agent does afterwards, such as opening its draft PR, doesn't undo it."""
+    subject = current_flow_session(session=session, item=item)
+    if subject is None:
+        return None
+    signed = latest_sign_off(session=session, item=item, subject_session_id=subject)
+    if signed is not None and signed.state == "answered" and signed.decision in ("sign_off", "stop_here"):
+        return subject
+    if item.flow_step == "start_work" and approved_start_draft(session=session, item=item, subject_session_id=subject):
+        return subject
+    newest = session.exec(_subject_asks(item=item, subject_session_id=subject).limit(1)).first()
+    # A closing note the person asked for from the window stays open until the agent writes it.
+    closed = newest is not None and newest.state != "open" and Handoff.model_validate(newest.handoff).kind == "final"
+    return subject if closed else None
 
 
 def takes_linear_ticket(*, session: Session, item: WorkItem) -> bool:
@@ -520,16 +530,17 @@ def _report_written(*, session: Session, item: WorkItem, subject_session_id: str
         LibraryPageRow.work_item_id == item.id, LibraryPageRow.writer_session_id == subject_session_id,
     ).limit(1)).first() is not None:
         return True
+    canonical_id = item_findings_id(session=session, work_item_id=item.id)
     if session.exec(select(FactoryEventRow.seq).where(
         FactoryEventRow.user_id == item.owner_user_id, FactoryEventRow.project_id == item.project_id,
         FactoryEventRow.work_item_id == item.id, FactoryEventRow.session_id == subject_session_id,
         FactoryEventRow.kind == "report.written", FactoryEventRow.source == "mcp",
-        col(FactoryEventRow.data)["page_id"].as_string() == findings_page_id(item.id),
+        col(FactoryEventRow.data)["page_id"].as_string() == canonical_id,
     ).limit(1)).first() is not None:
         return True
     page_id = update_page_of(session=session, owner_user_id=item.owner_user_id, project_id=item.project_id,
                              session_id=subject_session_id)
-    if page_id is None or page_id == findings_page_id(item.id):
+    if page_id is None or page_id == canonical_id:
         return False
     return session.exec(select(PageVersionRow.version).where(
         PageVersionRow.page_id == page_id,
@@ -768,6 +779,14 @@ def _open(
         item.owner_user_id, item.project_id, item.id, item.flow_step,
     ):
         raise HandoffError("wrong_agent")
+    if kind in ("sign_off", "next", "final") and redo_of is None:
+        preceding = skill_stops.owed(
+            db=session, item=item, session_id=subject_session_id,
+            steps=skill_stops.stage_steps(db=session, item=item, session_id=subject_session_id),
+            before="sign_off" if kind == "sign_off" else None,
+        )
+        if preceding:
+            raise HandoffError("gate_open", hint=f"Wait for the person to answer {preceding.id}.")
     if kind == "next" and redo_of is None:
         # Every forward hand-off opens here: the agent's own ``step_done``, the page's Start and an ended card's Start.
         _refuse_after_stop_here(session=session, item=item, subject_session_id=subject_session_id)
@@ -1292,8 +1311,34 @@ def _submit(
     new Next, Final or Sign-off ask, or that fills the one the user opened from the window. ``launch_name`` is the
     name of the agent's current launch."""
     existing = outstanding_handoff(session=session, item=item, subject_session_id=session_id)
-    if args.agent_step is not None and not _valid_step(item=item, step=args.agent_step):
-        raise HandoffError("invalid_argument", hint=_step_hint(item=item, step=args.agent_step))
+    if args.agent_step is not None and item.flow_step not in flow_agents(item.work_kind):
+        raise HandoffError("invalid_argument")
+    steps = skill_stops.stage_steps(db=session, item=item, session_id=session_id)
+    reported = next((step for step in steps if step.id == args.agent_step), None)
+    if args.agent_step is not None and reported is None:
+        hint = _step_hint(item=item, step=args.agent_step)
+        if item.flow_step in CUSTOMIZABLE_STAGES:
+            available = "Available steps: " + ", ".join(step.id for step in steps) + "."
+            hint = f"{hint} {available}" if hint else available
+        raise HandoffError("invalid_argument", hint=hint)
+    if any(step.label is not None for step in steps) and not skill_stops.running(db=session, session_id=session_id):
+        raise HandoffError("wrong_agent")
+    if any(step.label is not None and step.kind == "stop" for step in steps):
+        waiting = session.exec(skill_stops.rows(db=session, item=item, session_id=session_id).where(
+            AskRow.state == "open",
+        ).limit(1)).first()
+        if waiting is not None and waiting.skill_step_id != args.agent_step:
+            raise HandoffError("gate_open", hint=f"Wait for the person to answer {waiting.skill_step_id}.")
+        missed = skill_stops.owed(db=session, item=item, session_id=session_id, steps=steps, before=args.agent_step)
+        if missed:
+            raise HandoffError("gate_open", hint=f'Report {missed.id} with a summary and wait for the person.')
+        if reported is not None and reported.label is not None and reported.kind == "stop":
+            if not args.summary or args.model_fields_set != {"agent_step", "summary"}:
+                raise HandoffError("invalid_argument", hint="Report a skill stop with its step id and summary only.")
+            if existing is not None:
+                raise HandoffError("gate_open")
+            return skill_stops.submit(db=session, item=item, session_id=session_id, harness=scope.harness,
+                                      step=reported, summary=args.summary)
     suggested = args.suggested
     if suggested is not None and "next" not in args.model_fields_set and args.agent_step != "sign_off":
         raise HandoffError("invalid_argument", hint=(
@@ -1569,6 +1614,10 @@ def read_gate_decisions(*, db_uri: str, item: WorkItem, session_id: str) -> dict
     with read_transaction(db_uri=db_uri) as db:
         asks = _subject_asks(item=item, subject_session_id=session_id)
         result = {}
+        stop = db.exec(skill_stops.rows(db=db, item=item, session_id=session_id).limit(1)).first()
+        if stop is not None:
+            result["skill_stop"] = {"gate_ask_id": stop.ask_id, "opened_seq": stop.opened_seq, "step": stop.skill_step_id,
+                                    "state": stop.state, "decision": stop.decision}
         for kind in ("sign_off", "plan_review"):
             row = db.exec(asks.where(AskRow.kind == kind).limit(1)).first()
             if row is None and kind == "sign_off":
@@ -1663,6 +1712,9 @@ def open_ended_card(*, session: Session, item: WorkItem, subject_session_id: str
         signed = approved_start_draft(session=session, item=item, subject_session_id=subject_session_id)
         if signed is None or linear_ticket_pending(session=session, item=item, signed=signed):
             next_agent = None
+    if next_agent and skill_stops.owed(db=session, item=item, session_id=subject_session_id, before=None,
+                                      steps=skill_stops.stage_steps(db=session, item=item, session_id=subject_session_id)):
+        next_agent = None
     return _open(session=session, item=item, subject_session_id=subject_session_id, kind="ended", next_agent=next_agent,
                  summary=f"{FLOW_AGENT_LABELS[item.flow_step]} ended without a hand-off.")
 
@@ -1734,7 +1786,9 @@ def agent_ended(*, session: Session, event: SessionEnded, row: FactoryEventRow) 
         # a second one beside it. End agent rules Start again out, so it opens the ended card, whose Run again
         # runs the step again on any harness.
         return
-    if users_end and _hands_off_in_chat(item=item, harness=event.harness):
+    owed = skill_stops.owed(db=session, item=item, session_id=event.session_id,
+                          steps=skill_stops.stage_steps(db=session, item=item, session_id=event.session_id), before=None)
+    if users_end and not owed and _hands_off_in_chat(item=item, harness=event.harness):
         close_chat_handoff(session=session, item=item, subject_session_id=event.session_id)
         return
     asks = _subject_asks(item=item, subject_session_id=event.session_id)

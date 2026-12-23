@@ -51,7 +51,9 @@ class DocumentProvider(LinearProvider):
         )["documents"]["nodes"]
         if not nodes:
             return None
-        doc = nodes[0]
+        return self._document(nodes[0], issue_id=issue_id, document_id=document_id)
+
+    def _document(self, doc: dict, *, issue_id: str, document_id: str) -> DocumentBody:
         if (doc["id"] != document_id or (doc[self.container_kind] or {}).get("id") != issue_id
                 or doc["trashed"] or doc["archivedAt"]):
             raise LinearRefusal("document_unavailable")
@@ -60,23 +62,31 @@ class DocumentProvider(LinearProvider):
             raise LinearRefusal("document_unavailable")
         return DocumentBody(content=doc["content"] or "", url=doc["url"])
 
+    def _acknowledgement(self, payload: dict, *, issue_id: str, document_id: str) -> DocumentBody:
+        doc = payload.get("document")
+        if not isinstance(doc, dict) or not isinstance(doc.get("content"), str):
+            raise LinearRefusal("write_unconfirmed")
+        return self._document(doc, issue_id=issue_id, document_id=document_id)
+
     @_refuses_unexpected_replies
-    def create_document(self, *, document_id: str, issue_id: str, title: str, body: str) -> None:
-        self._mutate(
+    def create_document(self, *, document_id: str, issue_id: str, title: str, body: str) -> DocumentBody:
+        result = self._mutate(
             """mutation FactoryFindingsCreate($input: DocumentCreateInput!) {
-                 documentCreate(input: $input) { success }
+                 documentCreate(input: $input) { success document { id content url archivedAt trashed issue { id } project { id } } }
                }""",
             "documentCreate", input={"id": document_id, f"{self.container_kind}Id": issue_id, "title": title, "content": body},
         )
+        return self._acknowledgement(result, issue_id=issue_id, document_id=document_id)
 
     @_refuses_unexpected_replies
-    def update_document(self, *, document_id: str, body: str) -> None:
+    def update_document(self, *, document_id: str, issue_id: str, body: str) -> DocumentBody:
         # Linear ignores an empty content string on update. Keep that edit for retry rather than reporting a save.
         if not body:
             raise LinearRefusal("empty_document")
-        self._mutate(
+        result = self._mutate(
             """mutation FactoryFindingsUpdate($id: String!, $input: DocumentUpdateInput!) {
-                 documentUpdate(id: $id, input: $input) { success }
+                 documentUpdate(id: $id, input: $input) { success document { id content url archivedAt trashed issue { id } project { id } } }
                }""",
             "documentUpdate", id=document_id, input={"content": body},
         )
+        return self._acknowledgement(result, issue_id=issue_id, document_id=document_id)

@@ -72,6 +72,7 @@ from cowork.factory.library_folder_routes import router as library_folder_router
 from cowork.factory.library_preferences import router as library_preferences_router
 from cowork.factory.library_routes import router as library_router
 from cowork.factory.library_thread_routes import router as library_thread_router
+from cowork.factory.message_sessions_routes import router as message_sessions_router
 from cowork.factory.mail_history import MailHistory, read_history
 from cowork.factory.measurement_contracts import SQLITE_MAX
 from cowork.factory.notifier_cursor import router as notifier_cursor_router
@@ -152,6 +153,7 @@ router.include_router(library_thread_router)
 router.include_router(library_preferences_router)
 router.include_router(library_folder_router)
 router.include_router(shared_context_router)
+router.include_router(message_sessions_router)
 router.include_router(agents_preferences_router)
 router.include_router(notifier_cursor_router)
 router.include_router(note_continuation_router)

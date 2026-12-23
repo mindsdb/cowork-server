@@ -1282,7 +1282,9 @@ def test_the_sdk_drops_a_turn_nobody_registered_once_it_completes() -> None:
         router.route_notification(notification)
     router.register_turn("compact-turn")
 
-    assert router._turn_notifications["compact-turn"].empty()
+    # The consumer registered after the turn finished has no event left to read.
+    subscription = router._turn_notifications["compact-turn"]
+    assert subscription._cursor == subscription._state.next_event
 
 
 def test_a_compaction_codex_never_starts_releases_the_thread_route(monkeypatch) -> None:

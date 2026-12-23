@@ -80,6 +80,7 @@ from cowork.factory.models import (
     FactoryRuleTurn,
     FactorySessionRecordRow,
     FactorySessionRow,
+    FactorySessionSendDecision,
 )
 from cowork.factory.price_catalog import SNAPSHOT_DATE, load_snapshot
 from cowork.factory.price_store import import_prices
@@ -274,9 +275,13 @@ def test_a_row_delete_removes_the_agents_records_and_keeps_what_belongs_to_other
             repo="acme/server", number=7, branch="build", linked_by="branch", state="open", ci="none",
         ),
     ))
+    with write_transaction(db_uri=store.db_uri) as session:
+        session.add_all([FactorySessionSendDecision(session_id=sender, tool_use_id="call-1", target_name="infra-lead", target_socket="/s")
+                         for sender in ("start", "build")])
     _end_agent(store=store, turn=build)
     _settle(store=store)
     planning_before = _session_rows(store=store, session_id="start")
+    assert planning_before["factory_session_send_decisions"] == 1
     assert _count(store=store, table="factory_request_records", session_id="build") == 1
     assert _row(store=store, session_id="build").state == "done"
 
@@ -1054,12 +1059,12 @@ def test_a_deleted_agents_open_ask_and_library_page_still_name_it(store, factory
             (version.actor_name, version.actor_flow_agent) for version in versions
         ]
 
-    assert names() == (["build"], ["build"], [("build", "build")])
+    assert names() == (["build"], ["build"], [("build", "build"), (None, None)])
 
     delete_agent_records(db_uri=store.db_uri, user_id=OWNER, session_id="build")
 
     assert "session.launching" not in _event_kinds(store=store, session_id="build")
-    assert names() == (["build"], ["build"], [("build", "build")])
+    assert names() == (["build"], ["build"], [("build", "build"), (None, None)])
 
 
 def test_a_deleted_coordinators_suggestion_stays_with_its_work_item(store, factory_work_item_project):

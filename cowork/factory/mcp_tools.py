@@ -65,6 +65,8 @@ from cowork.factory.library_contracts import (
 )
 from cowork.factory.linear_contracts import LinearCreateInput, LinearRefusal, LinearUpdateInput
 from cowork.factory.mail import (
+    MAIL_BODY_MAX_CHARS,
+    MAIL_SUBJECT_MAX_CHARS,
     MAX_WAIT_SECONDS,
     UNREAD_LIMIT,
     USER_RECIPIENT,
@@ -210,8 +212,9 @@ class WorkItemListResult(ToolResult):
 
 class SessionProposeResult(ToolResult):
     proposal_ask_id: str
-    #: The proposal is open: the user hasn't answered it yet.
-    state: Literal["open"] = "open"
+    #: ``open``: this call opened the card, or a replacement's. ``already_open``: the card waited before this call,
+    #: and the start line and the picks this call sent are not on it. The user has answered neither yet.
+    state: Literal["open", "already_open"]
 
 
 class WorkItemProposeResult(ToolResult):
@@ -360,11 +363,14 @@ class WorkItemSuggestInput(ToolInput):
     ))
     reason: str = Field(
         min_length=1, max_length=SUGGESTION_REASON_MAX_CHARS,
-        description="One sentence on why. Line breaks become spaces.",
+        description=(
+            "One plain sentence on what the work changes. The card shows it as what Plan will do. Line breaks become"
+            " spaces."
+        ),
     )
     repositories: list[Annotated[str, Field(min_length=1, max_length=200)]] | None = Field(
         default=None, min_length=1, max_length=24, description=(
-            "Only for a work item: the repositories its work needs, each named as work_item_get's"
+            "The repositories the work needs, for a work item or a to-do, each named as work_item_get's"
             " project_repositories lists it, by name or owner/name. Plan and each later agent get folders only there."
         ),
     )
@@ -478,10 +484,6 @@ class SessionCloseInput(ToolInput):
 class SearchWorkInput(ToolInput):
     query: str = Field(max_length=256, description="Search the Project's GitHub repositories and Linear team.")
     limit: int = Field(default=10, ge=1, le=50)
-
-
-MAIL_SUBJECT_MAX_CHARS = 200
-MAIL_BODY_MAX_CHARS = 32 * 1024
 
 
 class MailSendInput(ToolInput):
@@ -667,7 +669,7 @@ def _work_item_list(caller: Caller, args: WorkItemListInput) -> WorkItemListResu
 def _session_propose(caller: Caller, args: SessionProposeInput) -> SessionProposeResult:
     scope = caller.scope
     try:
-        ask_id = propose_agent(
+        proposed = propose_agent(
             db_uri=scope.db_uri, owner=scope.user_id, project_id=scope.project_id,
             proposed_by_session_id=caller.session_id, proposed_by_name=_caller_name(caller), proposal=args,
         )
@@ -675,7 +677,9 @@ def _session_propose(caller: Caller, args: SessionProposeInput) -> SessionPropos
         raise ToolRefusal("not_your_work_item") from None
     except ProposalRefused:
         raise ToolRefusal("invalid_argument") from None
-    return SessionProposeResult(proposal_ask_id=ask_id)
+    return SessionProposeResult(
+        proposal_ask_id=proposed.ask_id, state="already_open" if proposed.already_open else "open",
+    )
 
 
 def _work_item_propose(caller: Caller, args: ChangeProposalInput) -> WorkItemProposeResult:
@@ -1328,8 +1332,12 @@ SESSION_PROPOSE = Tool(
     description=(
         "Propose an agent on a Draft or In progress work item in the project you coordinate. The user sees a"
         " card and decides whether to start it, and you keep working meanwhile. Opening the card starts nothing."
-        " While your proposal of the same agent on the same work item is open, a second call returns its"
-        " proposal_ask_id and opens nothing. To propose replacing yourself, set flow_agent to coordinator and"
+        " A work item from work_item_create or the user's Create already has its first agent's card, and until the"
+        " user starts it this call opens nothing: suggest its picks with work_item_suggest, and put what the agent"
+        " should know in the description with work_item_note_append."
+        " While your proposal of the same agent on the same work item is open, a second call opens nothing either."
+        " Both answer the waiting card's proposal_ask_id with state already_open, and the card takes neither the"
+        " start line nor the picks you sent, so never tell the user it has them. To propose replacing yourself, set flow_agent to coordinator and"
         " replaces to your own name or session ID. Omit work_item_id, start_line, and the work-item settings."
         " The user reviews the successor's start line and settings in the coordinator panel."
     ),
@@ -1412,7 +1420,8 @@ def _step_done(caller: Caller, args: StepDoneInput) -> dict:
 STEP_DONE = Tool(
     name="step_done", input_model=StepDoneInput,
     description=(
-        "Report progress with agent_step alone. For Sign-off, send agent_step='sign_off' and summary, "
+        "Report a work step with agent_step alone. For a declared stop, send its agent_step and summary only, "
+        "then end your turn. Read skill_stop with work_item_get for the person's answer. For Sign-off, send agent_step='sign_off' and summary, "
         "without next. The Plan agent submits the full draft this way and ends its turn. Keep the draft within "
         f"{START_DRAFT_MAX_CHARS:,} characters and leave credential-shaped name: value or name=value text out of it: "
         "Cowork opens only a draft it can show in full. When the person signs off, Cowork adds the draft to the work "
@@ -1533,18 +1542,19 @@ WORK_ITEM_SUGGEST = Tool(
     name="work_item_suggest",
     description=(
         "Store your suggestion for a work item or a to-do in the project you coordinate: a kind of work, a model from"
-        " the default harness's model menu and a depth, with one sentence on why. The kind's row already sets Plan's"
-        " model, effort and Ultracode, for the kind the user picked or else the kind you suggest, and"
-        " work_item_get's kind_rows lists each kind's row, and its model_menu each model you can suggest. Leave out"
-        " each pick that equals that row: work_kind when the item has a kind, model when the row's model fits, and"
-        " depth when the row's effort and Ultracode fit. Send only the reason when every pick fits. Pick"
+        " the default harness's model menu and a depth, with one plain sentence on what the work changes as the reason,"
+        " which the card shows as what Plan will do. The kind's row already sets Plan's model, effort and Ultracode,"
+        " for the kind the user picked or else the kind you suggest, and work_item_get's kind_rows lists each kind's"
+        " row, and its model_menu each model you can suggest. Leave out each pick that equals that row: work_kind when"
+        " the item has a kind, model when the row's model fits, and depth when the row's effort and Ultracode fit."
+        " Send only the reason when every pick fits. Pick"
         " thorough for a change across several modules, a security change, or work you can't size, and"
-        " lean otherwise. For a work item, also pick the repositories its work needs from the ticket, the Start text"
+        " lean otherwise. Also pick the repositories the work needs from the ticket, the Start text"
         " and the project's Context, with repositories_from naming which: Plan and each later agent get folders only"
         " in them, so pick the fewest the work needs, and an agent can ask to add one later. A newer call replaces"
-        " your older suggestion. Your repositories become the work item's at once while the user hasn't changed its"
-        " list, and the Start card lists them. Storing changes nothing else: no kind, pick or mode changes, no agent"
-        " starts and no ask opens, and only the user's Start applies the rest."
+        " your older suggestion. Your repositories become the work item's or the to-do's at once while the user hasn't"
+        " changed its list or started it, and its card lists them. Storing changes nothing else: no kind, pick or mode"
+        " changes, no agent starts and no ask opens, and only the user's Start applies the rest."
     ),
     input_model=WorkItemSuggestInput,
     allowed_agents=frozenset({"coordinator"}),

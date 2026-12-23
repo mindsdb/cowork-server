@@ -23,7 +23,7 @@ from cowork.coding.redaction import sanitize
 from cowork.factory.ask_broker import record_opening_in_transaction, withdraw_in_transaction
 from cowork.factory.ask_records import Ask, AskQuestion
 from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES, AnswerHistoryWithdrawal
-from cowork.factory.findings_document import findings_page_id
+from cowork.factory.findings_document import shared_findings
 from cowork.factory.findings_section import NeedsYourWordItem, answer_line, read_needs_your_word
 from cowork.factory.models import AskRow, LibraryPageRow
 
@@ -144,7 +144,7 @@ def sync_page_asks_in_transaction(
                 continue
         if open_asks < MAX_OPEN_ASKS:
             writer = page.writer_session_id
-            if page.work_item_id and page.page_id == findings_page_id(page.work_item_id):
+            if shared_findings(page, session=session):
                 # Keep the originating session through another contributor's save or a restore.
                 writer = previous.session_id if previous is not None else contributor
             _open_ask(session=session, page=page, item=item, at=at, writer=writer)

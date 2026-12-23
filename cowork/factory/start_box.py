@@ -1,8 +1,8 @@
 """Record the window's Start clicks on sidecar proposals, and open those proposals.
 
-The Start box creates a work item and opens its first agent's proposal in one write. While the project's coordinator
-prepares the new work (``FactoryStartRequest.coordinator_prepares``), the proposal waits for the user's Start on its
-card; otherwise the same write records the click as the go. The coordinator's start card opens and starts the
+Create makes a work item and opens its first agent's proposal in one write, and the proposal waits for the user's
+Start on its card (``FactoryStartRequest.coordinator_prepares``). A request that leaves that field out, as an older
+window's Start does, records its click as the go in the same write. The coordinator's start card opens and starts the
 project's coordinator the same way. A coordinator's ``session_propose`` opens a proposal the user answers with Start or
 Not now on its card.
 """
@@ -30,7 +30,7 @@ from cowork.factory.contract import (
     FIRST_AGENTS,
     HOSTED_HARNESSES,
     LIBRARY_MAX_BODY_BYTES,
-    NO_COORDINATOR,
+    REPOSITORY_NOT_CLONED,
     START_MODE_CHANGED,
     ClaudeStartEffort,
     CodexEffort,
@@ -43,7 +43,7 @@ from cowork.factory.coordinator_suggestions import suggested_recommendation
 from cowork.factory.events import MemoryLevel
 from cowork.factory.first_start import (
     FactoryFirstStart, FactoryLaunchOpening, FactoryStartPick, displayed_pick, first_agent, first_proposal,
-    first_start_row, is_original_opening,
+    first_start_row, first_start_waits, is_original_opening,
 )
 from cowork.factory.go_records import (
     GoAskClosed, GoPick, GoPickInvalid, claude_command_line, record_go_in_transaction, valid_start_line,
@@ -67,7 +67,9 @@ from cowork.factory.work_item_contracts import (
     CLOSED_WORK_ITEM_STATES, FLOW_AGENT_LABELS, PR_FIX, FlowAgent, Origin, RepositorySelection, SourceLink, WorkItem,
     WorkItemCreate, WorkItemMode, WorkItemPatch, WorkKind,
 )
-from cowork.factory.work_item_repositories import check_coordinator_repositories
+from cowork.factory.work_item_repositories import (
+    CLONE_REPOSITORY, check_coordinator_repositories, uncloned_repositories,
+)
 from cowork.factory.work_items import (
     NotADraftTodo,
     WorkItemNotFound,
@@ -137,38 +139,30 @@ class FactoryStartRequest(BaseModel):
     #: The mode the Start box's Mode pill picked, which the project keeps for its next work items
     #: (``project_modes.remember_mode``). None starts the work item in the mode ``kind_of_work.starting_mode``
     #: reads: the project's last pick, else its kind's row's, else the person's mode for new work items. Only the
-    #: window sends it: the route takes the window proof, so an agent's call can't turn Auto on.
+    #: window sends it: the route takes the window proof, so an agent's call can't turn Auto on. A to-do that waits
+    #: on its card starts in its own mode instead (``_unpicked_mode``).
     mode: WorkItemMode | None = Field(default=None, exclude_if=lambda value: value is None)
     #: The mode the Mode pill showed, sent when the person picked none. When the work item would start in another
-    #: mode (``kind_of_work.starting_mode``), as after a pick in another Start box of the project, the Start
+    #: mode (``_unpicked_mode``), as after a pick in another Start box of the project, the Start
     #: answers 409 ``START_MODE_CHANGED`` with that mode and writes nothing, so the box shows it before a Start.
     #: A request that sends ``mode`` starts in ``mode`` and ignores this, and the project keeps only ``mode``.
     #: Left out when None, so a retry from an older window still hashes to its stored digest.
     shown_mode: WorkItemMode | None = Field(default=None, exclude_if=lambda value: value is None)
-    #: True while the project's coordinator takes the prepare line the window types after this Start: the Start then
-    #: creates the Draft and opens Plan's card with no go, and the user's Start on that card starts it.
-    #: False records the click as the go and starts the agent at once. The window decides it from the coordinator's
-    #: state; the sidecar refuses true for a project with no coordinator session at all (``NO_COORDINATOR``), and
-    #: reads it as false where the first agent isn't Plan (``waits_for_the_coordinator``). Left out at its
-    #: default, so a retry from an older window still hashes to its stored digest.
+    #: True creates the work item with its first agent's card open and no go, for every kind of work and whether or
+    #: not the project has a coordinator: no agent starts until the user's Start on that card. False records the
+    #: click as the go and starts the agent at once, as an older window's Start asks. Left out at its default, so a
+    #: retry from an older window still hashes to its stored digest.
     coordinator_prepares: StrictBool = Field(default=False, exclude_if=lambda value: not value)
-    #: Which of ``pick``'s picks the user made in the box, where Plan's card waits for the user's Start: the card
-    #: opens on them and keeps them over the coordinator's suggestion. None where the user made none. Only a Start
-    #: with ``coordinator_prepares`` sends it, since any other Start launches ``pick`` itself.
+    #: Which of ``pick``'s picks the user made in the box: the waiting card opens on them and keeps them over the
+    #: coordinator's suggestion. None where the user made none. Only a request with ``coordinator_prepares`` sends
+    #: it, since any other Start launches ``pick`` itself.
     own_picks: StartOwnPicks | None = Field(default=None, exclude_if=lambda value: value is None)
-
-    @property
-    def waits_for_the_coordinator(self) -> bool:
-        """Whether this Start leaves its first agent's card waiting for the user's Start while the coordinator
-        prepares the work item. Only Plan's card waits: PR review's and Fix my PR's Review start on the box's
-        click, as their Start always records it as the go, whatever the window sends."""
-        return self.coordinator_prepares and first_agent(self.work_kind) == "start_work"
 
     @field_validator("opening")
     @classmethod
     def _launchable_opening(cls, value: StartPrefill | None) -> StartPrefill | None:
         # The opening's mode is the one the prefill reported for the work item. The work item's own mode comes
-        # from ``starting_mode`` in the Start's write, or from the request's ``mode``, never from the opening.
+        # from ``_unpicked_mode`` in the Start's write, or from the request's ``mode``, never from the opening.
         if value is not None:
             pick = value.prefill
             if (pick.harness not in get_args(StartHarness)
@@ -193,7 +187,7 @@ class FactoryStartRequest(BaseModel):
     @model_validator(mode="after")
     def _own_picks_wait_on_a_card(self) -> Self:
         if self.own_picks is not None and not self.coordinator_prepares:
-            raise ValueError("own_picks goes with a Start the coordinator prepares")
+            raise ValueError("own_picks goes with coordinator_prepares, whose card waits for the user's Start")
         return self
 
 
@@ -326,6 +320,16 @@ class AgentProposal(BaseModel):
         return self
 
 
+class ProposedAgent(BaseModel):
+    """The card a coordinator's proposal has now. ``already_open`` says it waited before the proposal, which changed
+    nothing on it."""
+
+    model_config = ConfigDict(frozen=True)
+
+    ask_id: str
+    already_open: bool = False
+
+
 class ProposalRefused(ValueError):
     """The work item or current coordinator cannot take this proposal: a work item that is neither a Draft nor In
     progress, a to-do, or a kind of work other than the item's own, or a replacement the current coordinator can't
@@ -446,7 +450,7 @@ def _open_start(
     carries none or the card waits on picks the user made, and keep that opening and the Library page it may update on
     the row."""
     opening = request.opening
-    own_picks = request.own_picks if request.waits_for_the_coordinator else None
+    own_picks = request.own_picks
     proposal_pick = request.pick if opening is None or own_picks is not None else displayed_pick(
         opening.prefill.model_dump())
     own_effort = OwnEffort(effort=request.pick.effort, ultracode=request.pick.ultracode) if (
@@ -558,14 +562,15 @@ def _record_click(
         raise AskError(status_code=409, body={"reason": "team_sources_unreadable"}) from error
     start_line = proposal.start_line
     item = _proposal_item(session=session, row=row)
+    if item is not None:
+        _check_clones(session=session, item=item)
     if not coordinator and not by_coordinator and item is not None:
-        if pick.harness != proposal.harness:
-            # The Start box's line names its first agent's skills for the harness the box showed, and the box never
-            # lets the user edit it, so a click on another harness records the line for that harness.
-            start_line = first_proposal(
-                item=item, pick=pick, images=note_image_files(session=session, page_id=item.notes_page_id),
-                update_page_id=row.update_page_id,
-            ).start_line
+        # The user never edits this line, and the description can change while the card waits. So the go's line names
+        # the images the description links now, and the first agent's skills for the harness the click picked.
+        start_line = first_proposal(
+            item=item, pick=pick, images=note_image_files(session=session, page_id=item.notes_page_id),
+            update_page_id=row.update_page_id,
+        ).start_line
         _record_suggestion(session=session, db_uri=db_uri, row=row, proposal=proposal, item=item)
     try:
         # A coordinator runs on no work item, so its start has no mode to keep.
@@ -579,6 +584,16 @@ def _record_click(
     except GoPickInvalid:
         # A stored start line Start can't record, such as a blank one.
         raise AskError(status_code=422, body={"detail": "invalid_start_proposal"}) from None
+
+
+def _check_clones(*, session: Session, item: WorkItem) -> None:
+    """Refuse a Start while a repository the work item holds has no checkout on this computer, since the agent's
+    worktrees come from it. A repository of the project that the work item doesn't hold refuses nothing."""
+    uncloned = uncloned_repositories(session=session, project_id=item.project_id, repositories=item.repositories)
+    if uncloned:
+        raise AskError(status_code=422, body={
+            "detail": CLONE_REPOSITORY, "reason": REPOSITORY_NOT_CLONED, "repositories": uncloned,
+        })
 
 
 def _record_suggestion(*, session: Session, db_uri: str, row: AskRow, proposal: Proposal, item: WorkItem) -> None:
@@ -600,11 +615,27 @@ def _record_suggestion(*, session: Session, db_uri: str, row: AskRow, proposal: 
     }).model_dump(mode="json")
 
 
+def _unpicked_mode(*, session: Session, owner: str, request: FactoryStartRequest) -> WorkItemMode:
+    """The mode the request's work item starts in when the request picks none: ``kind_of_work.starting_mode``, which
+    the Start box's pill shows, or the to-do's own mode where the to-do's card waits for the user's Start, since its
+    page shows that one. Raises ``AskError`` 404 ``work_item_not_found`` for a to-do that is gone."""
+    if request.work_item_id is None or not request.coordinator_prepares:
+        return starting_mode(
+            session=session, owner=owner, project_id=str(request.project_id), work_kind=request.work_kind,
+        )
+    try:
+        return get_work_item_in_transaction(
+            session=session, owner_user_id=owner, work_item_id=request.work_item_id,
+        ).mode
+    except WorkItemNotFound:
+        raise AskError(status_code=404, body={"detail": "work_item_not_found"}) from None
+
+
 def _start_todo(
     *, session: Session, owner: str, request: FactoryStartRequest, draft: WorkItemCreate, pr: PrFixTarget | None,
     mode: WorkItemMode,
 ) -> WorkItem:
-    """Make the request's Draft to-do the work item a new Start would create, keeping the to-do's title, and save
+    """Make the request's Draft to-do a work item in place, keeping its title and its repositories, and save
     the Start's text as the note's new version by the user, on the note version the Start box read, when the person
     changed it, or record their word on the text the box showed when it holds an outside edit
     (``save_note_text_in_transaction``).
@@ -615,8 +646,7 @@ def _start_todo(
     try:
         item = start_todo_in_transaction(
             session=session, owner_user_id=owner, work_item_id=request.work_item_id,
-            project_id=str(request.project_id), item=draft, require_checkout=True, branch=pr.head if pr else None,
-            mode=mode,
+            project_id=str(request.project_id), item=draft, branch=pr.head if pr else None, mode=mode,
         )
     except WorkItemNotFound:
         raise AskError(status_code=404, body={"detail": "work_item_not_found"}) from None
@@ -659,19 +689,12 @@ def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) ->
             if request.work_kind == PR_FIX and pr is None:
                 # A replay found a row that has gone again: check the PR as a first click does.
                 raise AskError(status_code=409, body={"reason": "start_request_conflict"})
-            if request.waits_for_the_coordinator and project_coordinator_launch(
-                session=session, owner=owner, project_id=str(request.project_id),
-            ) is None:
-                # No coordinator could prepare the work, so its card would wait on a line nobody reads.
-                raise AskError(status_code=409, body={"reason": NO_COORDINATOR})
             check_update_page(
                 session=session, owner_user_id=owner, project_id=str(request.project_id),
                 page_id=request.update_page_id, text=request.text,
             )
             draft = _draft(text=request.text, kind=request.work_kind, pr=pr)
-            mode = starting_mode(
-                session=session, owner=owner, project_id=str(request.project_id), work_kind=request.work_kind,
-            )
+            mode = _unpicked_mode(session=session, owner=owner, request=request)
             if request.mode is None and request.shown_mode is not None and request.shown_mode != mode:
                 # The pill read the project's mode before a pick in another Start box landed, so this Start would
                 # make a work item in a mode the person never saw.
@@ -679,7 +702,7 @@ def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) ->
             if request.work_item_id is None:
                 item = create_work_item_in_transaction(
                     session=session, owner_user_id=owner, project_id=str(request.project_id), item=draft,
-                    require_checkout=True, branch=pr.head if pr else None, mode=mode,
+                    branch=pr.head if pr else None, mode=mode,
                 )
             else:
                 item = _start_todo(session=session, owner=owner, request=request, draft=draft, pr=pr, mode=mode)
@@ -692,7 +715,7 @@ def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) ->
                 # The project's next work item starts in this pick.
                 remember_mode(session=session, project_id=request.project_id, mode=request.mode)
             row, proposal = _open_start(session=session, item=item, ask_id=ask_id, request=request, digest=digest)
-            if not request.waits_for_the_coordinator:
+            if not request.coordinator_prepares:
                 _record_click(
                     session=session, db_uri=db_uri, row=row, proposal=proposal, pick=request.pick,
                     memory_level=request.memory_level,
@@ -705,7 +728,7 @@ def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) ->
         # its card waits for the user's Start. A replay answers that same seq, whatever the card's Start, a kind change
         # or a failed launch reopened, answered or stored after it.
         last_seq = session.exec(select(func.min(FactoryEventRow.seq)).where(
-            FactoryEventRow.kind == ("ask.opened" if request.waits_for_the_coordinator else "ask.answered"),
+            FactoryEventRow.kind == ("ask.opened" if request.coordinator_prepares else "ask.answered"),
             col(FactoryEventRow.data)["ask_id"].as_string() == ask_id,
         )).one() or row.opened_seq
     notifier_for(db_uri=db_uri).publish()
@@ -726,8 +749,8 @@ def add_coordinator_work_item(
     *, db_uri: str, owner: str, project_id: str, session_id: str, title: str, description: str,
     source: SourceLink | None,
 ) -> WorkItem:
-    """Add the work item the person asked the coordinator ``session_id`` for, as a Start the coordinator prepares
-    makes one (``start_work_item`` with ``coordinator_prepares``): a Draft in ``project_id`` with the project's
+    """Add the work item the person asked the coordinator ``session_id`` for, as Create makes one
+    (``start_work_item`` with ``coordinator_prepares``): a Draft in ``project_id`` with the project's
     repositories, the mode a new work item starts in, no kind of work, ``description`` as its note and ``source`` as
     its one source, and Plan's card open with no go, on the picks a Start box opens on for no kind. The user's Start
     on the card starts Plan, so no agent starts here. Its origin names the coordinator's session and marks it
@@ -751,10 +774,10 @@ def add_coordinator_work_item(
         item = create_work_item_in_transaction(
             session=session, owner_user_id=owner, project_id=project_id,
             item=WorkItemCreate(title=title, text=description, sources=[source] if source is not None else []),
-            require_checkout=True, mode=mode, origin=Origin(session_id=session_id, added_by="coordinator"),
+            mode=mode, origin=Origin(session_id=session_id, added_by="coordinator"),
         )
         opening = resolve_start_prefill(session=session, owner=owner, project_id=project_id, work_kind=None, mode=mode)
-        # The request a window's Start box sends for the same work, so Plan's card is the card that Start opens.
+        # The request a window's Create sends for the same work, so Plan's card is the card that Create opens.
         request = FactoryStartRequest(
             request_id=request_id, project_id=UUID(project_id), text=description, work_kind=None,
             pick=displayed_pick(opening.prefill.model_dump()), memory_level=None, opening=opening,
@@ -983,14 +1006,17 @@ def start_coordinator(
 def propose_agent(
     *, db_uri: str, owner: str, project_id: str, proposed_by_session_id: str, proposed_by_name: str,
     proposal: AgentProposal,
-) -> str:
-    """Open a next-agent proposal on a work item, or the current coordinator's replacement card, and return its ask id.
+) -> ProposedAgent:
+    """Open a next-agent proposal on a work item, or the current coordinator's replacement card, and answer the card.
 
     The ask names no session, so the coordinator keeps working while it waits.
     The proposal stores the coordinator's session id and its launch name,
     which the card shows as the proposer.
-    While this coordinator's proposal of the same agent on the same work item
-    is open, it returns that proposal's ask id and opens nothing.
+    While the work item's own first agent's card can still start it, because it
+    waits for the user's Start or no launch has used that Start yet, or this
+    coordinator's proposal of the same agent on the same work item is open, it
+    answers that card as ``already_open`` and opens nothing, so the work item
+    has one Start.
     Raises ``WorkItemNotFound`` for a work item outside the project, and
     ``ProposalRefused`` for a work item that is neither a Draft nor In
     progress, a to-do, or a ``work_kind`` other than the work item's own.
@@ -1001,7 +1027,9 @@ def propose_agent(
         if proposal.replaces not in (proposed_by_session_id, proposed_by_name):
             raise ProposalRefused("a coordinator may replace only itself")
         try:
-            return propose_replacement(db_uri=db_uri, owner=owner, project_id=project_id, session_id=proposed_by_session_id)
+            return ProposedAgent(ask_id=propose_replacement(
+                db_uri=db_uri, owner=owner, project_id=project_id, session_id=proposed_by_session_id,
+            ))
         except CoordinatorChanged as exc:
             raise ProposalRefused("the coordinator changed") from exc
     assert proposal.work_item_id is not None
@@ -1019,12 +1047,16 @@ def propose_agent(
         if proposal.work_kind == PR_FIX and item.work_kind != PR_FIX:
             # Only the Start box makes Fix my PR, after it checks the PR.
             raise ProposalRefused("Fix my PR starts from the Start box")
+        own = first_start_row(session=session, owner=owner, work_item_id=item.id)
+        if own is not None and first_start_waits(row=own) and first_agent_may_start(
+                session=session, ask_id=own.ask_id, item=item):
+            return ProposedAgent(ask_id=own.ask_id, already_open=True)
         already = open_proposal_from(
             session=session, owner=owner, project_id=project_id, work_item_id=item.id,
             proposed_by_session_id=proposed_by_session_id, flow_agent=proposal.flow_agent,
         )
         if already is not None:
-            return already
+            return ProposedAgent(ask_id=already, already_open=True)
         # The card starts Claude Code only and follows no kind's row, so it opens on Claude Code's defaults with
         # no kind of work: the user's default pick, or else the recommendation.
         opening = resolve_start_prefill(
@@ -1041,7 +1073,7 @@ def propose_agent(
         row = _open_proposal(session=session, ask_id=ask_id, owner=owner, project_id=project_id, proposal=opened)
         row.start_opening = opening.model_dump(mode="json")
     notifier_for(db_uri=db_uri).publish()
-    return ask_id
+    return ProposedAgent(ask_id=ask_id)
 
 
 def get_launch_opening(*, db_uri: str, owner: str, work_item_id: str, ask_id: str | None) -> FactoryLaunchOpening:

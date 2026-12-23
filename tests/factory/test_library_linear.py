@@ -59,15 +59,17 @@ class Provider:
         if self.drop_create:
             self.drop_create = False
             raise LinearRefusal("unavailable")
+        return self.read_document(document_id=document_id, issue_id=issue_id)
 
     def read_document(self, *, document_id, issue_id):
         if document_id in self.documents:
             return DocumentBody(content=self.documents[document_id], url=f"https://linear.app/example/document/{document_id}")
         return None
 
-    def update_document(self, *, document_id, body):
+    def update_document(self, *, document_id, issue_id, body):
         self.documents[document_id] = body
         self.updates.append(body)
+        return self.read_document(document_id=document_id, issue_id=issue_id)
 
 
 @pytest.fixture

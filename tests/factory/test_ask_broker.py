@@ -383,7 +383,7 @@ def test_the_snapshot_names_the_holder_the_answer_route_refuses_by(broker, monke
         with read_transaction(db_uri=broker.db_uri) as db:
             row = db.get(AskRow, ask_id)
             try:
-                broker._require_oldest(session=db, row=row)
+                broker.require_oldest(session=db, row=row)
             except AskError as refused:
                 assert (refused.status_code, refused.body) == (409, {"reason": "older_ask_open"})
                 assert holder is not None, ask_id

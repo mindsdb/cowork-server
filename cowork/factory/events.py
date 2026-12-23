@@ -43,6 +43,7 @@ from cowork.factory.contract import ClaudeTrustWaitFolder, RelaunchIntent, StopH
 from cowork.factory.library_contracts import PageActorKind, PageId
 from cowork.factory.measurement_contracts import Effort, EventSource, RequestRecord, TurnOpener
 from cowork.factory.send_record_contracts import SendBox, SendRecordReason, SendRecordState
+from cowork.factory.stage_steps import StageStep
 from cowork.factory.tray_contracts import TrayReason, TraySendState
 from cowork.factory.work_item_contracts import (
     FlowAgent, PullRequestCI, PullRequestLink, PullRequestState, WorkItem, WorkItemMode, WorkKind,
@@ -147,6 +148,7 @@ class LaunchPick(EventData):
 class SessionLaunchingData(EventData):
     name: str
     flow_agent: FlowAgent
+    stage_steps: list[StageStep] | None = Field(default=None, exclude_if=lambda value: value is None)
     #: Claude Code only: "Claude · your sign-in" or "Claude · MindsHub".
     launch_mode: LaunchMode | None = None
     model: str | None = None
@@ -417,6 +419,9 @@ class ToolUsedData(EventData):
     #: no error, as for test, [, grep, diff and git diff: it reports the call
     #: as a success whose response carries ``returnCodeInterpretation``.
     nonzero_exit: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: The name Claude Code gave the teammate a Claude Code Agent call started. It can differ from the name in
+    #: ``input``: a second ``helper`` becomes ``helper-2``.
+    agent_name: str | None = Field(default=None, exclude_if=lambda value: value is None)
     #: An Anton ``ask_user`` call the person answered by typing: the typed
     #: answer's length in characters. The answer's text is never stored.
     answer_chars: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
@@ -873,8 +878,11 @@ class StoppedData(EventData):
     turn_index: int | None = Field(default=None, ge=0)
     #: A Stop's wrap-up turn called ``resume_card_write`` before it ended.
     wrote_note: bool = False
-    #: A user's held prompt began a new turn as the key stopped the previous one.
+    #: A prompt Claude Code held, the user's or another session's message, began a new turn as the key stopped the
+    #: previous one.
     next_prompt: bool = False
+    #: That prompt was a message from another Claude Code session.
+    next_peer_message: bool = False
     #: A late confirmation closes the recorded turn while a newer one is running.
     preserve_current_turn: bool = False
 

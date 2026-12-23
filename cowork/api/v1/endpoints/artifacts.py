@@ -23,6 +23,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
+from starlette.responses import Response
 from pydantic import BaseModel
 from sqlmodel import Session
 
@@ -36,11 +37,12 @@ from cowork.db.scoped import (
 )
 from cowork.db.session import get_session
 from cowork.principal import Principal, get_principal
+from cowork.preview_host.listener import preview_url
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, DesktopOnly, OpenByDesign, WindowProof, require
 from cowork.api.v1.artifact_preview import (
     artifact_response_headers,
     html_preview_response,
-    wants_comment_layer,
+    comment_layer_version,
     wants_html_preview,
 )
 from cowork.api.v1.artifact_scope import (
@@ -60,6 +62,7 @@ from cowork.schemas.live_apps import (
     LiveAppShareResponse,
     SharedLiveAppResponse,
 )
+from cowork.services import artifact_bundle
 from cowork.services.adopted_preview import AdoptedPreview, PreviewSnapshot
 from cowork.services.artifact_identity import canonical_artifact_id
 from cowork.services.artifact_metadata import is_widget
@@ -993,7 +996,7 @@ async def list_artifacts(
 # list_artifacts above.
 @router.delete(
     "/{slug}", status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require(AuthenticatedInOrgMode))],
+    dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))],
 )
 async def delete_artifact_by_slug(
     slug: str,
@@ -1348,6 +1351,26 @@ def _adopted_preview_file(path: str, plan: RootsPlan) -> AdoptedPreview | None:
     return None
 
 
+def _add_preview_url(payload: dict, artifact: Path, *, snapshot) -> None:
+    """``previewUrl`` on a static mount, while the preview listener runs.
+
+    A page directly in `.anton/artifacts/` mounts the folder of every artifact
+    in its project, so its link reads that one file. A snapshot copies one
+    artifact's folder only."""
+    if payload.get("kind") != "static":
+        return
+    parent = artifact.parent
+    one_file = (
+        snapshot is None
+        and parent.name.casefold() == "artifacts"
+        and parent.parent.name.casefold() == ".anton"
+    )
+    entry = payload["entry"]
+    url = preview_url("asset", {"token": payload["token"], "file": entry if one_file else "", "page": entry}, (entry,))
+    if url:
+        payload["previewUrl"] = url
+
+
 @router.post("/preview-mount", dependencies=[Depends(require(DesktopOnly)), Depends(require(WindowProof))])
 async def preview_mount_endpoint(req: _PathBody, request: Request, scope: ScopeDep):
     snapshot = None
@@ -1387,6 +1410,7 @@ async def preview_mount_endpoint(req: _PathBody, request: Request, scope: ScopeD
             f"{request.url.scheme}://{request.url.netloc}"
             f"/api/v1/artifacts/proxy/{token}/"
         )
+    _add_preview_url(payload, artifact, snapshot=snapshot)
     return payload
 
 
@@ -1395,14 +1419,31 @@ async def preview_asset(token: str, rel_path: str, request: Request, scope: Scop
     parent = preview_mount_for(token, scope=scope)
     if parent is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Preview mount has expired or is unknown")
+    return await preview_asset_response(parent, rel_path, request)
+
+
+async def preview_asset_response(
+    parent: Path, rel_path: str, request: Request, *, refuse_service_files_for: str | None = None
+) -> Response:
+    """A file inside a preview mount's folder; shared by /preview-asset and the
+    desktop preview listener, which also refuses service files there."""
+    if refuse_service_files_for is not None and artifact_bundle.served_path_refused(
+        rel_path, refuse_service_files_for
+    ):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asset not found")
     try:
         target = (parent / rel_path).resolve()
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid asset path") from exc
     try:
-        target.relative_to(parent)
+        resolved_rel = target.relative_to(parent).as_posix()
     except ValueError:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Asset is outside the artifact directory")
+    # A link inside the folder can point at a service file beside it.
+    if refuse_service_files_for is not None and artifact_bundle.served_path_refused(
+        resolved_rel, refuse_service_files_for
+    ):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asset not found")
     if not _is_single_named_file(target):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asset not found")
     media_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
@@ -1410,7 +1451,7 @@ async def preview_asset(token: str, rel_path: str, request: Request, scope: Scop
         # Offload the (potentially large) synchronous read so it doesn't stall
         # the event loop / other in-flight SSE streams — this endpoint is async.
         resp = await run_in_threadpool(
-            html_preview_response, target, comments=wants_comment_layer(request)
+            html_preview_response, target, comment_layer=comment_layer_version(request)
         )
         if resp is not None:
             return resp
@@ -1444,7 +1485,7 @@ def serve_artifact_file(
     # This endpoint is a sync `def`, so FastAPI already runs it in a threadpool
     # — the blocking read here doesn't touch the event loop.
     if wants_html_preview(media_type, request):
-        resp = html_preview_response(target, comments=wants_comment_layer(request))
+        resp = html_preview_response(target, comment_layer=comment_layer_version(request))
         if resp is not None:
             return resp
     return FileResponse(target, media_type=media_type, headers=artifact_response_headers(media_type))
@@ -1514,7 +1555,7 @@ def _resolve_reveal_path(path: str, session: ScopedSession) -> Path:
     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Path is not in a known project or artifact directory")
 
 
-@router.post("/reveal", dependencies=[Depends(require(DesktopOnly))])
+@router.post("/reveal", dependencies=[Depends(require(DesktopOnly)), Depends(require(WindowProof))])
 async def reveal_artifact(req: _PathBody, session: ScopedSessionDep):
     if session.scope.personal:
         # Same refusal as /open, before the path resolves: the server's file
@@ -1561,7 +1602,11 @@ async def proxy(token: str, rel_path: str, request: Request, scope: ScopeDep):
     return await proxy_artifact_request(token, rel_path, request, scope=scope)
 
 
-@router.delete("/", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require(DesktopOnly))])
+@router.delete(
+    "/",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require(DesktopOnly)), Depends(require(WindowProof))],
+)
 def delete_artifact_endpoint(scope: ScopeDep, path: str = Query(...)):
     try:
         from cowork.services.publish import (

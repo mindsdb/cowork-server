@@ -54,8 +54,8 @@ def test_project_document_uses_its_selected_container(monkeypatch, provider):
               "trashed": False, "archivedAt": None}
     writes = []
     monkeypatch.setattr(api, "_query", lambda *a, **kw: {"documents": {"nodes": [remote]}})
-    monkeypatch.setattr(api, "_mutate", lambda *a, **kw: writes.append(kw["input"]))
-    api.create_document(document_id=document_id, issue_id=project_id, title="Page", body="hello")
+    monkeypatch.setattr(api, "_mutate", lambda *a, **kw: writes.append(kw["input"]) or {"document": remote})
+    assert api.create_document(document_id=document_id, issue_id=project_id, title="Page", body="hello").content == "hello"
     assert writes == [{"id": document_id, "projectId": project_id, "title": "Page", "content": "hello"}]
     assert api.read_document(document_id=document_id, issue_id=project_id).content == "hello"
     remote["project"] = None

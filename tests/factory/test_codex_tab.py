@@ -1421,7 +1421,7 @@ async def test_a_coordinators_proposed_agent_stays_on_claude_code(api, factory_h
         db_uri=factory_home.db_uri, owner=OWNER, project_id=factory_work_item_project, proposed_by_session_id="coord",
         proposed_by_name="coord-alpha",
         proposal=AgentProposal(flow_agent="start_work", work_item_id=item.id, start_line="Work on the login test."),
-    )
+    ).ask_id
     async with api as client:
         (card,) = read_factory_state(db_uri=factory_home.db_uri).open_asks
         refused = await client.post(f"/api/v1/factory/asks/{ask_id}/answer", headers=START, json={

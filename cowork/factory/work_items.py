@@ -38,6 +38,7 @@ from cowork.factory.work_item_contracts import (
     FlowAgent,
     ItemType,
     Origin,
+    RepositorySelection,
     SavedPrompt,
     SourceLink,
     WorkItem,
@@ -51,7 +52,8 @@ from cowork.factory.work_item_contracts import (
     canonical_work_item_id,
 )
 from cowork.factory.work_item_repositories import (
-    WorkItemProjectNotFound, project_repository_resources, resolve_work_item_repositories, tier_key,
+    WorkItemProjectNotFound, branchable_repositories, project_repository_resources, resolve_work_item_repositories,
+    tier_key,
 )
 from cowork.factory.write_path import read_transaction, startup_sessions, write_transaction
 
@@ -182,7 +184,8 @@ def _read_many[R: WorkItem](
             **row.model_dump(exclude={"first_session_id", "first_launch_id", "line_key",
                                      "cleanup_consent", "dropped_from", "undo_token", "merge_check_due", "lifecycle_receipt", "last_merge_prs"}),
             "dropped_from": _dropped_from(row),
-            "findings_page_id": findings_page_id(row.id) if row.item_type == "work_item" else None,
+            "findings_page_id": (findings_page_id(row.id, line_key=row.line_key, notes_page_id=row.notes_page_id)
+                                 if row.item_type == "work_item" else None),
             **rollups.get(row.id, {}),
             "session_ids": session_ids[row.id],
             "repositories": [
@@ -261,18 +264,18 @@ def _add_repositories(
 
 
 def create_work_item_in_transaction(
-    *, session: Session, owner_user_id: str, project_id: str, item: WorkItemCreate, require_checkout: bool = False,
-    branch: str | None = None, item_type: ItemType = "work_item", flow_step: FlowAgent | None = "start_work",
-    origin: Origin | None = None, mode: WorkItemMode = "manual",
+    *, session: Session, owner_user_id: str, project_id: str, item: WorkItemCreate, branch: str | None = None,
+    item_type: ItemType = "work_item", flow_step: FlowAgent | None = "start_work", origin: Origin | None = None,
+    mode: WorkItemMode = "manual",
 ) -> WorkItem:
     """``branch`` names an existing branch the work item takes at its first writer's start, as Fix my PR's PR head.
     A Fix my PR item needs it, and its kind is fixed from the start. A to-do is a Draft with no flow step, which
-    keeps where it came from in ``origin``. ``mode`` is the mode the work item starts in
-    (``kind_of_work.starting_mode``); a to-do takes its mode when its Start makes it a work item."""
+    keeps where it came from in ``origin``. ``mode`` is the mode the work item or the to-do starts in
+    (``kind_of_work.starting_mode``)."""
     if (item.work_kind == PR_FIX) != (branch is not None):
         raise PrFixNeedsStart
     repositories = resolve_work_item_repositories(
-        session=session, project_id=project_id, selection=item.repositories, require_checkout=require_checkout,
+        session=session, project_id=project_id, selection=item.repositories,
     )
     # The Project resolver accepts UUID spellings the renderer can normalize.
     # Store its canonical id, as the launch scope does.
@@ -302,13 +305,15 @@ def create_work_item_in_transaction(
 
 def start_todo_in_transaction(
     *, session: Session, owner_user_id: str, work_item_id: str, project_id: str, item: WorkItemCreate,
-    require_checkout: bool = False, branch: str | None = None, mode: WorkItemMode = "manual",
+    branch: str | None = None, mode: WorkItemMode = "manual",
 ) -> WorkItem:
-    """Make the owner's Draft to-do in ``project_id`` the work item ``item`` describes, in place: the kind of work,
-    the repositories, the branch and the mode a new work item takes, and Start work as its flow step. The to-do keeps
-    its title, note and comments, since ``item``'s title is the Start text's, and its sources come before the new
-    ones. Raises ``WorkItemNotFound`` for an item another owner has or one in another Project, and
-    ``NotADraftTodo``."""
+    """Make the owner's Draft to-do in ``project_id`` the work item ``item`` describes, in place: its kind of work,
+    ``branch`` and ``mode``, and Start work as its flow step. The to-do keeps its title, note and comments, since
+    ``item``'s title is the Start text's, and its sources come before the new ones. Where ``item`` names no
+    repositories, it also keeps its own that a work item can still take (``branchable_repositories``), on their base
+    branches. With none of those left, as for a to-do captured before the Project had a repository, it takes the
+    Project's, as a new work item does. Raises ``WorkItemNotFound`` for an item another owner has or one in another
+    Project, and ``NotADraftTodo``."""
     if (item.work_kind == PR_FIX) != (branch is not None):
         raise PrFixNeedsStart
 
@@ -317,9 +322,14 @@ def start_todo_in_transaction(
             raise WorkItemNotFound
         if row.item_type != "todo" or row.state != "draft":
             raise NotADraftTodo
-        repositories = resolve_work_item_repositories(
-            session=db, project_id=project_id, selection=item.repositories, require_checkout=require_checkout,
-        )
+        selection = item.repositories
+        if selection is None:
+            takeable = {resource.id for resource in branchable_repositories(session=db, project_id=project_id)}
+            selection = [
+                RepositorySelection(resource_id=repo.resource_id, base_branch=repo.base_branch)
+                for repo in _read(session=db, row=row).repositories if repo.resource_id in takeable
+            ] or None
+        repositories = resolve_work_item_repositories(session=db, project_id=project_id, selection=selection)
         sources = {(source["provider"], source["ref"].casefold()): source for source in row.sources}
         for source in item.sources:
             sources.setdefault((source.provider, source.ref.casefold()), source.model_dump(mode="json"))
@@ -356,12 +366,12 @@ def adopt_existing_findings(*, db_uri: str) -> None:
     """Give older work items their shared page before pending Library files are published at startup."""
     with startup_sessions(db_uri=db_uri) as (reader, writer):
         with reader.begin():
-            item_ids = reader.exec(select(FactoryWorkItemRow.id).where(
-                FactoryWorkItemRow.item_type == "work_item",
-            )).all()
+            items = reader.exec(select(
+                FactoryWorkItemRow.id, FactoryWorkItemRow.line_key, FactoryWorkItemRow.notes_page_id,
+            ).where(FactoryWorkItemRow.item_type == "work_item")).all()
             existing = set(reader.exec(select(LibraryPageRow.page_id).where(LibraryPageRow.kind == "findings")))
-        for item_id in item_ids:
-            if findings_page_id(item_id) in existing:
+        for item_id, line_key, note_id in items:
+            if findings_page_id(item_id, line_key=line_key, notes_page_id=note_id) in existing:
                 continue
             with writer.begin():
                 row = writer.get(FactoryWorkItemRow, item_id)

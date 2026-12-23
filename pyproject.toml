@@ -167,7 +167,7 @@ dependencies = [
     "httpx[http2]>=0.27",
     # Structured app-server integration with a pinned, bundled Codex runtime;
     # users do not need to install a separate CLI.
-    "openai-codex==0.147.0",
+    "openai-codex==0.154.0",
     "pydantic>=2.12.5",
     # Floor for GHSA-c8vh-cgw2-cfmc (NestedSecretsSettingsSource followed
     # symlinked directories inside secrets_dir out to their target and
@@ -200,6 +200,8 @@ dependencies = [
     "sqlmodel>=0.0.38",
     "tzlocal>=5.0",
     "uvicorn>=0.47.0",
+    # uvicorn's WebSocket implementation; without it an upgrade is answered as plain HTTP.
+    "websockets>=15.0",
     # Document libraries, for export and for agent code cells. Pins are exact
     # so that a new upstream release can't change what export or an agent
     # cell does without review. They match the reviewed runtime export,

@@ -9,19 +9,30 @@ from sqlalchemy import and_, func, tuple_
 from sqlmodel import Session, col, select
 
 from cowork.factory.library_contracts import Anchor, LibraryPage
-from cowork.factory.models import FactoryEventRow, FactorySessionRow, FactoryWorkItemMember, LibraryPageRow, PageBlobRow, PageVersionRow
+from cowork.factory.models import FactoryEventRow, FactorySessionRow, FactoryWorkItemMember, FactoryWorkItemRow, LibraryPageRow, PageBlobRow, PageVersionRow
 
 # Work items have immutable, globally unique IDs. The same document can be located
 # before its first write, and linking the item to a Linear issue never changes it.
 _FINDINGS_NAMESPACE = UUID("39c1f185-d919-44db-abff-fb34602afbf1")
 
 
-def findings_page_id(work_item_id: str) -> str:
-    return f"pg_{uuid5(_FINDINGS_NAMESPACE, work_item_id).hex}"
+def findings_page_id(work_item_id: str, *, line_key: str | None = None, notes_page_id: str | None = None) -> str:
+    # Replaying the integer-key migration assigns a fresh work item UUID. Its line_key marks those
+    # rows and its note already has a stable page ID across replay of the same backup.
+    identity = notes_page_id if line_key is not None and notes_page_id is not None else work_item_id
+    return f"pg_{uuid5(_FINDINGS_NAMESPACE, identity).hex}"
 
 
-def shared_findings(page: LibraryPageRow | LibraryPage) -> bool:
-    return page.work_item_id is not None and page.kind == "findings" and page.page_id == findings_page_id(page.work_item_id)
+def item_findings_id(*, session: Session, work_item_id: str) -> str:
+    row = session.get(FactoryWorkItemRow, work_item_id)
+    if row is None:
+        return findings_page_id(work_item_id)
+    return findings_page_id(row.id, line_key=row.line_key, notes_page_id=row.notes_page_id)
+
+
+def shared_findings(page: LibraryPageRow | LibraryPage, *, session: Session) -> bool:
+    return (page.work_item_id is not None and page.kind == "findings"
+            and page.page_id == item_findings_id(session=session, work_item_id=page.work_item_id))
 
 
 def latest_contributors(*, session: Session, page_ids: Sequence[str]) -> dict[str, tuple[str, dict, datetime]]:
@@ -87,7 +98,7 @@ def passage_writer(*, session: Session, page: LibraryPageRow, anchor: Anchor) ->
 
 
 def findings_writer(*, session: Session, page: LibraryPageRow, anchors: Sequence[Anchor] = ()) -> str | None:
-    if not shared_findings(page):
+    if not shared_findings(page, session=session):
         return page.writer_session_id
     if anchors:
         unique = {(a.version, a.quote, a.end_quote, a.prefix, a.suffix): a for a in anchors}

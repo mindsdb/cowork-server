@@ -3,6 +3,7 @@
 import pytest
 from fastapi.testclient import TestClient
 
+from cowork import app_secret
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.lineage import run_factory_migrations
@@ -10,7 +11,7 @@ from cowork.factory.work_item_contracts import WorkItemCreate, new_work_item_id,
 from cowork.factory.work_items import create_work_item
 from cowork.factory.write_path import dispose_engines
 from cowork.server import create_app
-from tests._launch_handoff import TOKEN
+from tests._launch_handoff import PROOF, TOKEN
 
 URL = "/api/v1/factory/library/preferences"
 DEFAULTS = {"unread_only": False, "kind_tab": "all", "work_item_id": None}
@@ -27,7 +28,8 @@ def client(factory_home, monkeypatch, handoff_held):
     def start() -> TestClient:
         return TestClient(
             create_app(), base_url="http://127.0.0.1", client=("127.0.0.1", 12345),
-            headers={"Authorization": f"Bearer {TOKEN}"},
+            # The window's requests: a PATCH also needs the window proof.
+            headers={"Authorization": f"Bearer {TOKEN}", app_secret.WINDOW_PROOF_HEADER: PROOF},
         )
 
     return start

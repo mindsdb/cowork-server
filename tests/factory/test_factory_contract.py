@@ -341,7 +341,7 @@ def test_the_tray_literals_and_bodies():
     assert sorted(tray_contracts.TrayThreadReply.model_fields) == [
         "handoff_attempt", "line", "request_id", "revision", "text", "thread_id", "to", "to_explicit", "version",
     ]
-    assert sorted(tray_contracts.TrayScreenRead.model_fields) == ["session_id", "turn"]
+    assert sorted(tray_contracts.TrayScreenRead.model_fields) == ["box", "session_id", "turn"]
     assert sorted(tray_contracts.TrayNoteList.model_fields) == ["coordinator", "notes", "returned", "writer"]
     assert sorted(tray_contracts.TrayWriter.model_fields) == [
         "agent_name", "closed_item_reopen", "harness", "session_id", "state",
@@ -376,13 +376,21 @@ def test_the_tray_literals_and_bodies():
         assert tray_contracts.TraySendRequest.model_validate(request).screen == tray_contracts.TrayScreenRead(
             session_id="s", turn=turn,
         )
+    # A clear box may come under a turn the screen can't tell, as under auto mode's footer.
+    for read in ({"session_id": "s", "box": "clear"}, {"session_id": "s", "turn": None, "box": "clear"}):
+        request = {"page_id": "p", "notes": [note], "screen": read}
+        assert tray_contracts.TraySendRequest.model_validate(request).screen == tray_contracts.TrayScreenRead(
+            session_id="s", turn=None, box="clear",
+        )
+    assert tray_contracts.TrayScreenRead.model_validate({"session_id": "s", "turn": "idle"}).box is None
     for refused in (
         {"session_id": "s", "turn": "busy"}, {"turn": "idle"}, {"session_id": "", "turn": "idle"},
         {"session_id": "s", "turn": "idle", "at": "2026-12-06T09:00:05Z"},
+        {"session_id": "s", "box": "empty"}, {"session_id": "s", "box": "covered"},
     ):
         with pytest.raises(ValidationError):
             tray_contracts.TraySendRequest.model_validate({"page_id": "p", "notes": [note], "screen": refused})
-    # A screen read travels only as a session and its turn.
+    # A screen read travels only as a session, its turn and its box.
     with pytest.raises(ValidationError):
         tray_contracts.TraySendRequest.model_validate({"page_id": "p", "notes": [note], "screen_turn": "idle"})
     prompt = {"at": "2026-12-06T09:00:00.120Z", "digest": "0" * 64, "queued": True, "drained_at": None}
@@ -627,7 +635,7 @@ def test_the_session_continue_route_and_bodies():
     )
     assert EngineRecordsDeleted.code == "records_deleted"
     assert get_args(contract.ContinueDelivery) == ("window", "sent")
-    assert get_args(contract.ContinueLine) == ("sign_off", "plan_approved", "keep_planning")
+    assert get_args(contract.ContinueLine) == ("sign_off", "skill_stop", "plan_approved", "keep_planning")
     assert list(contract.SessionContinue.model_fields) == ["due", "ask_id", "line"]
     assert list(contract.SessionContinueSent.model_fields) == ["delivery", "ask_id", "line"]
     routes = {
@@ -1769,7 +1777,7 @@ def test_the_linear_write_values_the_window_reads():
 
 
 def test_the_coordinator_prepares_new_work_values():
-    """The names the window mirrors for the coordinator's preparation of new work: Start's field and its refusal,
+    """The names the window mirrors for the coordinator's preparation of new work: Start's field and the refusals,
     the model menu's route and body, the suggestion's shape, the user's own picks and the API markers."""
     from cowork.factory.ask_records import Proposal, StartOwnPicks
     from cowork.factory.coordinator_suggestions import CoordinatorSuggestion
@@ -1801,6 +1809,15 @@ def test_the_coordinator_prepares_new_work_values():
         "to-dos carry suggestion, Start takes coordinator_prepares, and the send queue takes the coordinator_prepare "
         "and coordinator_suggest lines.\n"
     )
+    assert "create-waits-for-start" in factory_api_markers()
+    assert (FACTORY_API_MARKERS_DIR / "create-waits-for-start.md").read_text(encoding="utf-8") == (
+        "A Start with coordinator_prepares creates the work item with its first agent's card open and no go, for every "
+        "kind of work and with or without a coordinator, and any Start answers 422 repository_not_cloned while a "
+        "repository its work item holds has no clone. A to-do's Start keeps the to-do's repositories, one with "
+        "coordinator_prepares starts in the to-do's own mode, and work_item_suggest's repositories become a to-do's "
+        "too.\n"
+    )
+    assert contract.REPOSITORY_NOT_CLONED == "repository_not_cloned"
     assert "start-own-picks" in factory_api_markers()
     assert "coordinator-creates-work-item" in factory_api_markers()
     assert list(Origin.model_fields) == ["page_id", "session_id", "url", "line", "added_by"]
