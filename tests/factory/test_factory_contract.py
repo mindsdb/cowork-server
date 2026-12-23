@@ -1293,6 +1293,25 @@ def test_a_launch_request_says_whether_claude_codes_first_run_setup_is_unfinishe
             model.model_validate({**body, "first_run_setup": refused})
 
 
+def test_only_a_resume_says_that_its_prompt_follows():
+    body = {"intent": "resume", "harness_version": None, "telemetry": "cowork"}
+    # A desktop that doesn't send the field resumes as before; a value that isn't a boolean is refused.
+    assert contract.RelaunchRequest.model_validate(body).prompt_follows is False
+    assert contract.RelaunchRequest.model_validate({**body, "prompt_follows": True}).prompt_follows is True
+    refused = [{**body, "prompt_follows": value} for value in ("true", 1, None)]
+    refused += [{**body, "intent": intent, "prompt_follows": True} for intent in ("restore", "reopen", "start_again")]
+    for wrong in refused:
+        with pytest.raises(ValidationError):
+            contract.RelaunchRequest.model_validate(wrong)
+
+
+def test_a_launch_stores_that_a_prompt_follows_only_when_one_does():
+    stored = {"name": "Build", "flow_agent": "build", "mode": "manual", "relaunch": "resume"}
+    assert "prompt_follows" not in SessionLaunchingData.model_validate(stored).model_dump(mode="json")
+    followed = SessionLaunchingData.model_validate({**stored, "prompt_follows": True})
+    assert followed.model_dump(mode="json")["prompt_follows"] is True
+
+
 def test_a_launch_stores_first_run_setup_only_when_it_is_true():
     # A launch stored before the field, or by any launch without the setup, keeps the keys it always had.
     stored = {"name": "Build", "flow_agent": "build", "mode": "manual"}
@@ -1313,7 +1332,7 @@ def test_the_relaunch_bodies():
     assert list(contract.RestorableTabs.model_fields) == ["tabs"]
     assert list(contract.RelaunchRequest.model_fields) == [
         "intent", "skill_paging", "launch_mode", "harness_version", "telemetry", "shell_effort_override",
-        "first_run_setup",
+        "first_run_setup", "prompt_follows",
     ]
     # Only Claude needs a billing path and the project owning its config.
     fields = sorted([

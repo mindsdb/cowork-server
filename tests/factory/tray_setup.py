@@ -55,6 +55,7 @@ def write(
 def launch(
     *, db_uri: str, session_id: str = WRITER, harness: str = "claude_code", owner: str = OWNER,
     project: str = PROJECT, at: datetime | None = None, trust_step: bool = False, relaunch: str | None = None,
+    prompt_follows: bool = False,
 ) -> int:
     """Launch the writer, at ``at`` or now, into Codex's trust step with ``trust_step``; the launch's seq."""
     return append_event(db_uri=db_uri, event=events.SessionLaunching(
@@ -62,6 +63,7 @@ def launch(
         source="launcher", at=at, data=events.SessionLaunchingData(
             name=WRITER_NAME, mode="manual", flow_agent="build",
             launch_mode="own_login" if harness == "claude_code" else None, trust_step=trust_step, relaunch=relaunch,
+            prompt_follows=prompt_follows,
         ),
     )).row.seq
 

@@ -995,21 +995,69 @@ def test_a_launch_whose_relaunch_names_no_intent_leaves_the_row_as_it_was():
 
 
 @pytest.mark.parametrize(("relaunch", "state", "restoring", "started"), [
-    # Must hold: the user's Resume takes the agent out of Stopped, and it waits at its prompt.
-    ("resume", "starting", True, "idle"),
-    # Must stay free: a later launch that isn't a Resume keeps a Stopped agent Stopped.
-    ("reopen", "stopped", False, "stopped"),
-])
-def test_only_a_resume_takes_a_relaunched_agent_out_of_stopped(relaunch, state, restoring, started):
+    # A Resume that types nothing takes the agent out of Stopped, and it waits at its prompt.
+    ({"relaunch": "resume"}, "starting", True, "idle"),
+    # A Resume whose prompt follows keeps the agent Stopped until that prompt's turn.
+    ({"relaunch": "resume", "prompt_follows": True}, "stopped", False, "stopped"),
+    # A later launch that isn't a Resume keeps a Stopped agent Stopped.
+    ({"relaunch": "reopen"}, "stopped", False, "stopped"),
+], ids=["resume", "resume-then-prompt", "reopen"])
+def test_only_a_resume_that_types_nothing_takes_a_relaunched_agent_out_of_stopped(relaunch, state, restoring, started):
     agent = Agent()
     agent.working()
     agent.apply("turn.ended", turn_index=1, reason="stop", background_tasks={"count": 2})
     agent.apply("stop.requested", "window", attempt_id="one", how="now")
     assert agent.apply("stopped", "window", attempt_id="one", how="now").state == "stopped"
     start = agent.apply("session.launching", "launcher", name="Build", flow_agent="build", mode="manual",
-                        launch_mode="own_login", relaunch=relaunch)
+                        launch_mode="own_login", **relaunch)
     assert (start.state, start.restoring) == (state, restoring)
     assert agent.apply("session.started").state == started
+    assert agent.apply("turn.started", turn_index=2, opened_by="user").state == "working"
+
+
+def _stopped_then_resumed(**launch) -> Agent:
+    agent = Agent()
+    agent.working()
+    agent.apply("turn.ended", turn_index=1, reason="stop")
+    agent.apply("stop.requested", "window", attempt_id="one", how="now")
+    assert agent.apply("stopped", "window", attempt_id="one", how="now").state == "stopped"
+    agent.apply("session.launching", "launcher", name="Build", flow_agent="build", mode="manual",
+                launch_mode="own_login", relaunch="resume", **launch)
+    return agent
+
+
+@pytest.mark.parametrize("launch", [{}, {"prompt_follows": True}], ids=["no-prompt", "prompt-follows"])
+@pytest.mark.parametrize(("ended", "data"), [
+    ("failed", {"reason": "process_exit", "exit_code": 1}), ("session.ended", {"reason": "model_refused"}),
+])
+def test_a_resume_whose_process_ends_before_its_first_hook_failed_to_start(launch, ended, data):
+    """The Terminal shows why the process didn't start, so the row offers it, whichever Resume launched it."""
+    row = _stopped_then_resumed(**launch).apply(ended, "launcher", **data)
+    assert (row.state, row.action_code) == ("failed", "open_terminal")
+
+
+def test_a_confirmed_resume_whose_process_fails_after_its_first_hook_offers_resume():
+    agent = _stopped_then_resumed(prompt_follows=True)
+    agent.apply("session.started")
+    row = agent.apply("failed", "launcher", reason="process_exit", exit_code=1)
+    assert (row.state, row.action_code) == ("failed", "resume")
+
+
+def test_a_confirmed_resume_of_an_interrupted_agent_keeps_offering_continue_until_its_prompt():
+    """An Interrupted row that no restore relaunched names no cut step. Its confirmed Resume takes the time it was
+    interrupted, so the row still offers Continue after the new process's first start."""
+    agent = Agent()
+    agent.working()
+    cut = agent.apply("interrupted", "launcher")
+    assert (cut.state, cut.interrupted_step_at) == ("interrupted", None)
+    agent.apply("session.launching", "launcher", name="Build", flow_agent="build", mode="manual",
+                launch_mode="own_login", relaunch="resume", prompt_follows=True)
+    row = agent.apply("session.started")
+    assert (row.state, row.line_code, row.action_code, row.interrupted_step_at) == (
+        "idle", "interrupted_step", "resume", cut.state_since,
+    )
+    assert row.awaits_continue
+    assert agent.apply("turn.started", turn_index=2, opened_by="user").interrupted_step_at is None
 
 
 @pytest.mark.parametrize(("terminal", "state"), [

@@ -683,6 +683,7 @@ def _relaunch_in_transaction(
             attempt=started.attempt, redo_of=started.redo_of, continues=started.continues, stage_steps=started.stage_steps,
             telemetry=request.telemetry, relaunch=request.intent, trust_step=trust_step, reopen_send_id=reopen_send_id,
             first_run_setup=request.first_run_setup and not codex,
+            prompt_follows=request.prompt_follows and not codex,
             replaces=started.replaces if go is not None and go.go_used_at is None else None,
         ),
     )
