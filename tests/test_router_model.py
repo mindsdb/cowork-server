@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -169,6 +170,10 @@ def _run_listing() -> providers.MindsModelListing:
 def test_a_slow_router_fetch_barely_delays_the_listing(monkeypatch, caplog):
     cancelled: list = []
     _slow_router_client(monkeypatch, cancelled)
+    # Model an instant chat response. A busy worker can otherwise inflate the
+    # grace period by the time it took to schedule the fake requests.
+    # Only the provider sees this clock. asyncio still enforces real deadlines.
+    monkeypatch.setattr(providers, "time", SimpleNamespace(monotonic=lambda: 0.0))
     monkeypatch.setattr(providers, "_ROUTER_MODELS_GRACE_S", 0.05)
 
     with caplog.at_level("WARNING", logger=providers.logger.name):
