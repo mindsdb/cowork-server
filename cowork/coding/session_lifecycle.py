@@ -117,6 +117,13 @@ class SessionLifecycleOperations:
                 return self._fork_reserved(parent, credentials)
 
     def _fork_reserved(self, parent: CodingSession, credentials: EngineCredentials) -> CodingSession:
+        # Standalone folder copies predate worktree-only isolation. A fork would
+        # duplicate the whole folder and its baseline, including ignored files.
+        if parent.workspace_kind == WorkspaceKind.local_copy and not parent.project_id:
+            raise StateConflict(
+                "Fork isn't available for a legacy folder copy. "
+                "Apply your changes and start a new task in the original folder."
+            )
         new_id = str(uuid.uuid4())
         project = self.execution_project(parent)
         parent_task = self.control.store.get_task(parent.task_id) if parent.task_id else None

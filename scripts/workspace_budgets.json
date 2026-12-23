@@ -1,0 +1,29 @@
+{
+  "darwin": {
+    "max_operation_ms": 2000,
+    "disk_bytes": {
+      "git": 16777216,
+      "non_git": 16777216,
+      "folder_of_repos": 16777216,
+      "legacy": 67108864
+    }
+  },
+  "linux": {
+    "max_operation_ms": 3000,
+    "disk_bytes": {
+      "git": 16777216,
+      "non_git": 16777216,
+      "folder_of_repos": 16777216,
+      "legacy": 335544320
+    }
+  },
+  "win32": {
+    "max_operation_ms": 15000,
+    "disk_bytes": {
+      "git": 67108864,
+      "non_git": 16777216,
+      "folder_of_repos": 16777216,
+      "legacy": 268435456
+    }
+  }
+}
