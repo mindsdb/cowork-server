@@ -486,10 +486,21 @@ def _response_target(rows: list[AskRow], payload: Notification) -> AskRow | None
     return forms[0] if len(forms) == 1 else None
 
 
-def _placeholder(rows: list[AskRow], payload: PermissionRequest | Elicitation) -> AskRow | None:
+def _placeholder(rows: list[AskRow], payload: PermissionRequest | Elicitation, screen: ScreenSeen | None) -> AskRow | None:
+    """The card Claude Code's reminder opened for the hook's dialog, which the hook's ask takes over. A reminder card
+    the tab's screen shows to be another dialog (``_screen_rules_out``) stays as it is."""
     origins = _ELICITATION_NOTICES if isinstance(payload, Elicitation) else {"permission_prompt"}
-    candidates = [row for row in rows if row.hook_match["origin"] in origins and _dialog_match(row, payload)]
+    candidates = [row for row in rows if row.hook_match["origin"] in origins and _dialog_match(row, payload)
+                  and not _screen_rules_out(card=row, payload=payload, screen=screen)]
     return candidates[0] if len(candidates) == 1 else None
+
+
+def _screen_rules_out(*, card: AskRow, payload: PermissionRequest | Elicitation, screen: ScreenSeen | None) -> bool:
+    """Whether the newest reading a poll took of the tab's screen once ``card`` opened names a tool the hook's dialog
+    clearly can't be (``AskDialog.ruled_out``), so the card stands for another dialog than the hook's, as for the
+    writer's dialog that a subagent's request waits behind. Only a reading taken once the card opened speaks for it
+    (``ScreenSeen.since``)."""
+    return screen is not None and _hook_dialog(payload).ruled_out(screen.since(card.opened_at))
 
 
 def _agent_list_card(
@@ -505,9 +516,14 @@ def _agent_list_card(
     before then showed an earlier wait that no hook reported, such as a sandbox network prompt, and Claude Code has
     moved on from it. That card closes as answered in the Terminal, and the hook opens its own ask, whose transcript
     match and wait count from its own opening. A notification reminds the user of a dialog about 6 s after it
-    opens, so the list's card for that dialog can come first."""
+    opens, so the list's card for that dialog can come first. A card the tab's screen shows to be another dialog
+    (``_screen_rules_out``) stays open for that dialog, and the hook opens its own ask."""
     card = open_agent_list_ask_in_transaction(db=db, session_id=session_id)
-    if card is None or not isinstance(payload, (PermissionRequest, Elicitation)) or card.opened_at > began:
+    if card is None or not isinstance(payload, (PermissionRequest, Elicitation)):
+        return card
+    if _screen_rules_out(card=card, payload=payload, screen=screen):
+        return None
+    if card.opened_at > began:
         return card
     if screen is not None and screen.shows(_hook_dialog(payload), since=card.opened_at):
         return card
@@ -1088,10 +1104,10 @@ def _observe_hook(
             if not dialog_answers:
                 # Older or unbound hooks defer to the tab. A native allow only lets the call reach its tool.
                 return
-            placeholder = _placeholder(rows, payload) or _agent_list_card(
+            screen = screen_seen(db_uri=scope.db_uri, session_id=session_id, launch_seq=scope.launch_seq)
+            placeholder = _placeholder(rows, payload, screen) or _agent_list_card(
                 db=db, session_id=session_id, payload=payload, began=hook.relay_started_at() or hook.received_at,
-                changes=changes,
-                screen=screen_seen(db_uri=scope.db_uri, session_id=session_id, launch_seq=scope.launch_seq),
+                changes=changes, screen=screen,
             )
             if placeholder is not None:
                 finish_in_transaction(session=db, row=placeholder, state="withdrawn", source="sidecar",
@@ -1137,12 +1153,12 @@ def _observe_hook(
         else:
             origins = {"permission_prompt", "PermissionRequest"}
         began = hook.relay_started_at() or hook.received_at
-        # It comes only while a dialog shows, so after an Inbox allow it says the allow's prompt still shows, when
-        # nothing else can.
-        if _remind_sent_allow(rows=rows, payload=payload, began=began, at=hook.received_at):
+        holds_answers = hooks_hold_answers(launch.data.get("harness_version"))
+        # It comes only while a dialog shows, so after an Inbox allow that another hook can hold it says the allow's
+        # prompt still shows, when nothing else can. A release that applies the allow at once shows a new dialog.
+        if holds_answers and _remind_sent_allow(rows=rows, payload=payload, began=began, at=hook.received_at):
             return
         screen = screen_seen(db_uri=scope.db_uri, session_id=session_id, launch_seq=scope.launch_seq)
-        holds_answers = hooks_hold_answers(launch.data.get("harness_version"))
         matching = [row for row in rows if row.hook_match["origin"] in origins and _dialog_match(row, payload)
                     and _reminds_of(row=row, payload=payload, began=began, screen=screen, holds_answers=holds_answers)]
         if not matching and origin == "permission_prompt" and payload.agent_id is None:
@@ -1182,11 +1198,11 @@ def _observe_hook(
     if kind == "plan_review" and payload.agent_id is None:
         estimate_text = plan_estimate_text(session=db, session_id=session_id, scope=scope)
         changes.closed += _close_earlier_plans(db=db, rows=rows, at=began)
-    placeholder = _placeholder(rows, payload) if isinstance(payload, (PermissionRequest, Elicitation)) else None
+    screen = screen_seen(db_uri=scope.db_uri, session_id=session_id, launch_seq=scope.launch_seq)
+    placeholder = _placeholder(rows, payload, screen) if isinstance(payload, (PermissionRequest, Elicitation)) else None
     if placeholder is None:
         placeholder = _agent_list_card(
-            db=db, session_id=session_id, payload=payload, began=began, changes=changes,
-            screen=screen_seen(db_uri=scope.db_uri, session_id=session_id, launch_seq=scope.launch_seq),
+            db=db, session_id=session_id, payload=payload, began=began, changes=changes, screen=screen,
         )
     ask = Ask(
         ask_id=placeholder.ask_id if placeholder else str(uuid4()), kind=kind, summary=summary, grant=grant, session_id=session_id,
