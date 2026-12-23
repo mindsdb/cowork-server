@@ -62,17 +62,24 @@ def test_peak_and_residual_are_measured_against_original_baseline():
 
 @pytest.mark.parametrize("platform", ["darwin", "linux", "win32"])
 @pytest.mark.parametrize("shape", bench.SHAPES)
-def test_only_legacy_can_retain_a_dependency_copy(platform, shape):
+def test_disk_limits_keep_legacy_storage_separate(platform, shape):
     path = Path(bench.__file__).with_name("workspace_budgets.json")
     budgets = json.loads(path.read_text(encoding="utf-8"))[platform]
     report = {
-        "baseline": 24 * 1024**2,
+        "baseline": (96 if platform == "win32" else 24) * 1024**2,
         "cycles": [{"task_count": 1, "operations": [], "settled": 0}],
         "errors": [],
     }
     bench.summarize(report, bench.scenario_limits(budgets, shape))
     metrics = [error.split()[0] for error in report["errors"]]
     assert metrics == ([] if shape == "legacy" else ["peak_bytes", "residual_bytes"])
+
+
+def test_ignored_dependencies_fail_even_with_flat_disk_usage(tmp_path):
+    report = {"errors": []}
+    (tmp_path / "node_modules").mkdir()
+    bench.check_worktree(tmp_path, "restore", report)
+    assert report["errors"] == ["restore included ignored dependencies in the worktree"]
 
 
 def test_cleanup_timeout_is_fatal_and_recorded(tmp_path, monkeypatch):

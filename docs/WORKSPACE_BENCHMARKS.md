@@ -33,7 +33,9 @@ The initial budgets use [three passing trials on each hosted image](https://gith
 | ubuntu-latest | 220.20 | 220.20 | 699–702 | 320 | 3,000 |
 | windows-latest | 146.61–170.19 | 146.61–170.19 | 4,610–4,861 | 256 | 15,000 |
 
-The three current workspace types each have a 16 MiB disk limit. Their observed peaks were 7.88 MiB on macOS, 0.43 MiB on Linux and 1.69 MiB on Windows. This leaves room for unrelated writes while catching a full 24 MiB dependency copy. Each scenario records its own limits in the report.
+Current workspaces have a 16 MiB disk limit except for Windows Git worktrees. Their initial peaks were 7.88 MiB on macOS, 0.43 MiB on Linux and 1.69 MiB on Windows. A [later Windows run](https://github.com/mindsdb/cowork-server/actions/runs/51216266173) reached 30.47 MiB during the third restore and archive. The volume readings cannot identify which process wrote those bytes. Windows Git worktrees have a 64 MiB limit to allow for that variation. Each scenario records its own limits in the report.
+
+On every platform, the Git scenario checks for ignored `node_modules` directly after creation, fork and restore. A copy fails even when the volume readings stay flat.
 
 The legacy scenario intentionally keeps three seeds with their baselines and histories. The legacy limits allow 56–100 MiB above observed maxima for unrelated writes and runner variation, including the 24 MiB spread on Windows. The timing limits allow roughly three to four times the observed maximum for cold starts. Preparation has a separate 120-second safety timeout. Time spent preparing still counts against the operation limit. A duplicate workspace and baseline always fails even if it fits inside those allowances.
 

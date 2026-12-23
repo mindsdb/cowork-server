@@ -112,6 +112,11 @@ def settle(service, report, cycle):
             raise TimeoutError("cleanup did not drain")
 
 
+def check_worktree(path: Path, operation: str, report: dict):
+    if (path / "node_modules").exists():
+        report["errors"].append(f"{operation} included ignored dependencies in the worktree")
+
+
 def run_cycle(service, folder, report, cycle):
     from cowork.coding.contracts import SessionCreateRequest, SessionStatus, WorkspaceKind, WorkspaceMode
     from cowork.coding.control_errors import StateConflict
@@ -152,6 +157,8 @@ def run_cycle(service, folder, report, cycle):
             raise RuntimeError("worktree request did not create a worktree")
         if shape == "legacy" and parent.workspace_kind != WorkspaceKind.local_copy:
             raise RuntimeError("legacy fixture did not create a folder copy")
+    if shape == "git":
+        check_worktree(Path(parent.workspace_path), "create", report)
     tasks = [parent]
     cycle["task_count"] = 1
     edit = f"cycle {cycle['number']}".encode()
@@ -168,6 +175,8 @@ def run_cycle(service, folder, report, cycle):
             tasks.append(child)
             row["kind"] = child.workspace_kind.value
 
+    if shape == "git" and len(tasks) == 2:
+        check_worktree(Path(tasks[1].workspace_path), "fork", report)
     cycle["task_count"] = len(tasks)
     for task in tasks:
         with operation("archive") as row:
@@ -182,6 +191,7 @@ def run_cycle(service, folder, report, cycle):
             service.ensure_workspace(parent.id)
             if (Path(parent.workspace_path) / "edit.txt").read_bytes() != edit:
                 raise RuntimeError("restore lost edit")
+        check_worktree(Path(parent.workspace_path), "restore", report)
         with operation("rearchive"):
             if not service.set_archived(parent.id, True).workspace_released_at:
                 report["errors"].append("restored worktree was not released")
@@ -189,7 +199,7 @@ def run_cycle(service, folder, report, cycle):
 
 
 def scenario_limits(budgets: dict, shape: str) -> dict:
-    disk = budgets["legacy_disk_bytes" if shape == "legacy" else "disk_bytes"]
+    disk = budgets["disk_bytes"][shape]
     return {"max_peak_bytes": disk, "max_residual_bytes": disk, "max_operation_ms": budgets["max_operation_ms"]}
 
 
