@@ -94,6 +94,7 @@ from cowork.coding.project_models import (
     ProjectUpdateRequest,
     PublishRequest,
     PullRequestActionRequest,
+    ApplyReviewRequest,
     ReviewFileActionRequest,
     SourceActionRequest,
     SourceContextRequest,
@@ -329,6 +330,18 @@ def workspace_modes(
 ):
     """Which workspace modes the composer may offer for a new task, optionally for one folder."""
     return _call(_service().workspace_mode_options, project_id, computer_id, path)
+
+
+@router.post("/workspace/windows-local", response_model=WorkspaceModeOptions, dependencies=[Depends(require(WindowProof))])
+def setup_windows_local(body: InitializeGitRequest):
+    """Explicit desktop action. Listing modes must never start elevated setup."""
+    return _call(_service().setup_windows_local, body.path, body.project_id)
+
+
+@router.post("/workspace/windows-sandbox", response_model=WorkspaceModeOptions, dependencies=[Depends(require(WindowProof))])
+def setup_windows_worktrees(body: InitializeGitRequest):
+    """Show Windows' administrator prompt once, because the person asked for it."""
+    return _call(_service().setup_windows_worktrees, body.path, body.project_id)
 
 
 @router.get("/models")
@@ -927,6 +940,7 @@ def run_next_queued(
         session_id,
         _credentials(_settings(session, scope), scope),
         instruction_id=body.instruction_id if body is not None else None,
+        user_requested=body.user_requested if body is not None else False,
     )
 
 
@@ -1204,6 +1218,7 @@ def review_file(session_id: str, body: ReviewFileActionRequest):
             body.folder_id,
             body.path,
             body.action,
+            body.review_version,
         )
     }
 
@@ -1231,8 +1246,8 @@ def set_git_identity(body: GitIdentityRequest):
 
 
 @router.post("/sessions/{session_id}/apply", dependencies=[Depends(require(WindowProof))])
-def apply_to_source(session_id: str):
-    return _call(_service().apply_to_source, session_id)
+def apply_to_source(session_id: str, body: ApplyReviewRequest | None = None):
+    return _call(_service().apply_to_source, session_id, body.review_versions if body else None)
 
 
 @router.post("/sessions/{session_id}/validate", dependencies=[Depends(require(WindowProof))])

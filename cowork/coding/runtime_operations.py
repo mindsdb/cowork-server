@@ -134,25 +134,24 @@ class RuntimeWorkspaceOperations:
             raise WorkspaceError("Choose a file from this task")
         if workspace.workspace_kind != WorkspaceKind.git_worktree:
             raise WorkspaceError("Review actions require a Git task workspace")
-        self.manager.review_file_action(workspace, str(payload.get("path") or ""), str(payload.get("action") or ""))
+        version = payload.get("review_version")
+        self.manager.review_file_action(
+            workspace, str(payload.get("path") or ""), str(payload.get("action") or ""),
+            str(version) if version is not None else None,
+        )
         return self._diff({})
 
     def _branch(self, payload: dict[str, object]) -> dict[str, object]:
         name = str(payload.get("name") or "").strip()
         if not name:
             raise WorkspaceError("A branch name is required")
-        states = []
-        for workspace in self.prepared.workspaces:
-            if workspace.workspace_kind != WorkspaceKind.git_worktree:
-                continue
-            state = self.manager.workspaces.create_branch(workspace.workspace_path, name)
-            states.append(state.model_copy(update={
-                "folder_id": workspace.folder_id,
-                "folder_name": workspace.folder_name,
-            }))
+        folders = [item for item in self.prepared.workspaces if item.workspace_kind == WorkspaceKind.git_worktree]
+        states = self.manager.workspaces.create_branches([item.workspace_path for item in folders], name)
         if not states:
             raise WorkspaceError("This task does not contain a Git repository")
-        return states[0].model_dump(mode="json")
+        return states[0].model_copy(update={
+            "folder_id": folders[0].folder_id, "folder_name": folders[0].folder_name,
+        }).model_dump(mode="json")
 
     def _commit(self, payload: dict[str, object]) -> dict[str, object]:
         message = str(payload.get("message") or "").strip()

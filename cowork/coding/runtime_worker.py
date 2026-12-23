@@ -18,7 +18,15 @@ from cowork.coding.context import classify_engine_failure, goal_status_text
 from cowork.coding.approvals import (
     MCP_ELICITATION_METHOD, ApprovalBroker, engine_reply, is_mcp_tool_approval, read_only_refusal,
 )
-from cowork.coding.contracts import PERMISSION_LABELS, ApprovalDecision, CodingEvent, EventType, PermissionMode
+from cowork.coding.turns import terminal_status
+from cowork.coding.contracts import (
+    PERMISSION_LABELS,
+    ApprovalDecision,
+    CodingEvent,
+    EventType,
+    PermissionMode,
+    SessionStatus,
+)
 from cowork.coding.control_models import RuntimeCommand
 from cowork.coding.engines.base import (
     EngineCredentials,
@@ -28,6 +36,7 @@ from cowork.coding.engines.base import (
 )
 from cowork.coding.engines.registry import CodingEngineRegistry, engine_registry
 from cowork.coding.project_workspaces import PreparedProjectWorkspace, ProjectWorkspaceManager
+from cowork.coding.questions import unavailable_answers
 from cowork.coding.remote_integration_mcp import (
     RemoteIntegrationConfig,
     write_remote_integration_config,
@@ -49,6 +58,13 @@ _COMMAND_ROUTER_JOIN_SECONDS = 30.0
 _NO_ACTIVE_TURN = "There is no active turn"
 _UNSUPPORTED_COMMAND = "The selected computer does not support that command"
 logger = logging.getLogger(__name__)
+
+
+# A cloud task has no one to answer the agent's questions yet.
+CLOUD_QUESTION_ANSWER = (
+    "Nobody can answer questions in a cloud task. Continue with your best judgment, "
+    "and say in your reply what you assumed."
+)
 
 
 class CodeOnlyRuntime:
@@ -389,15 +405,32 @@ class CodeOnlyRuntime:
             daemon=True,
         )
         command_thread.start()
+        reported = "completed"
+        error_text = ""
+        terminal_text = ""
         try:
             for event in session.events(turn_id):
+                # The engine ends a turn with a session event naming its status,
+                # as a local task reads it.
+                if event.type == EventType.session and event.data.get("status"):
+                    reported = str(event.data["status"])
+                    terminal_text = event.text
+                elif event.type == EventType.error and event.text:
+                    error_text = event.text
                 self.client.event(lease, "event", {"event": event.model_dump(mode="json")})
         finally:
             stop.set()
             command_thread.join(timeout=_COMMAND_ROUTER_JOIN_SECONDS)
-        self.client.event(lease, "turn_completed", {
+        outcome = terminal_status(reported, cancelled.is_set())
+        completion: dict[str, str] = {
+            # A server older than this worker reads only status and accepts
+            # no value but these two, so the real outcome travels beside it.
             "status": "cancelled" if cancelled.is_set() else "completed",
-        })
+            "outcome": outcome.value,
+        }
+        if outcome == SessionStatus.failed:
+            completion["error"] = (error_text or terminal_text)[:4_000]
+        self.client.event(lease, "turn_completed", completion)
 
     def _start_turn(
         self,
@@ -620,7 +653,7 @@ class CodeOnlyRuntime:
         # Structured questions currently belong to local task control. Never
         # misrepresent an unsupported question as a remote security approval.
         if method == "item/tool/requestUserInput":
-            return {"answers": {}}
+            return unavailable_answers(params, CLOUD_QUESTION_ANSWER)
         if method == MCP_ELICITATION_METHOD and not is_mcp_tool_approval(params):
             return engine_reply(method, "decline")
         if lease.execution.permission_mode == PermissionMode.read_only:

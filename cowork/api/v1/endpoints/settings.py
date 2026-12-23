@@ -1387,6 +1387,14 @@ async def recommended_models(
         **({"mindsCatalog": minds_catalog} if minds_catalog else {}),
         "gate": gate,
         "routing": routing,
+        # The model each role runs on now, which differs from the saved pick while that model is unavailable.
+        "resolvedModels": {
+            "planning": gate_settings.resolved_planning_model,
+            "coding": gate_settings.resolved_coding_model,
+            "router": gate_settings.resolved_router_model,
+        },
+        # Whether the caller may change organization settings, so the UI shows them read-only otherwise.
+        "canManageOrg": not scope.org_mode or can_manage_org(principal),
     }
 
 

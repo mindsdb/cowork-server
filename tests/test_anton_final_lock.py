@@ -1,4 +1,4 @@
-"""Pick the final anton that replaces a locked release candidate."""
+"""Pick the anton staging locks, and check the release PR locks anton's final."""
 
 import importlib.util
 from pathlib import Path
@@ -33,43 +33,37 @@ def test_versions_sort_in_pep440_order(lower, higher):
     assert lock.sort_key(lower) < lock.sort_key(higher)
 
 
-def test_a_newer_final_replaces_the_locked_candidate():
+def test_the_newest_candidate_replaces_the_lock():
     releases = {
-        "2.26.11.9.1": FILE,
         "2.26.11.13.1rc3": FILE,
         "2.26.11.15.1": FILE,
         "2.26.11.16.1rc1": FILE,
+        "2.26.11.16.1rc2": FILE,
     }
-    assert lock.replacement("2.26.11.13.1rc3", releases) == "2.26.11.15.1"
+    assert lock.candidate_replacement("2.26.11.13.1rc3", releases) == "2.26.11.16.1rc2"
+    # A locked final moves to a candidate that sorts above it.
+    assert lock.candidate_replacement("2.26.11.15.1", releases) == "2.26.11.16.1rc2"
 
 
-def test_the_final_of_the_same_release_counts():
-    assert lock.replacement("2.26.11.13.1rc3", {"2.26.11.13.1": FILE}) == "2.26.11.13.1"
-
-
-@pytest.mark.parametrize("candidate, final", [
-    ("1.0.0rc1", "1.0"), ("1!1.0rc1", "1!1.0"), ("1.0.dev1", "1.0"),
+@pytest.mark.parametrize("locked, releases", [
+    # A mid-week hotfix final sorts above the lock, but outside the freeze only candidates count.
+    ("2.26.11.16.1rc1", {"2.26.11.16.1rc1": FILE, "2.26.11.17.1": FILE}),
+    # Already the newest, or every candidate sorts below the lock.
+    ("2.26.11.16.1rc1", {"2.26.11.16.1rc1": FILE, "2.26.11.15.1rc9": FILE}),
+    ("2.26.11.17.1", {"2.26.11.16.1rc1": FILE, "2.26.11.17.1": FILE}),
+    # A dev build, a yanked candidate and a tag with no file never count.
+    ("1.0rc1", {"1.1.dev1": FILE, "1.1rc1": [{"yanked": True}], "1.2rc1": []}),
 ])
-def test_pep440_final_replaces_candidate(candidate, final):
-    assert lock.replacement(candidate, {final: FILE}) == final
+def test_no_candidate_replaces_the_lock(locked, releases):
+    assert lock.candidate_replacement(locked, releases) is None
 
 
-def test_post_release_ordering_selects_newest_final():
-    assert lock.replacement("1.0rc1", {"1.0.post2": FILE, "1.0.post1": FILE}) == "1.0.post2"
-
-
-def test_no_replacement_while_only_older_finals_exist():
-    releases = {"2.26.11.9.1": FILE, "2.26.11.13.1rc3": FILE, "2.26.11.16.1rc1": FILE}
-    assert lock.replacement("2.26.11.13.1rc3", releases) is None
-
-
-def test_a_locked_final_is_left_alone():
-    assert lock.replacement("2.26.11.15.1", {"2.26.11.16.1": FILE}) is None
-
-
-@pytest.mark.parametrize("files", [[], [{"yanked": True}]])
-def test_a_final_with_nothing_installable_is_skipped(files):
-    assert lock.replacement("2.26.11.13.1rc3", {"2.26.11.15.1": files}) is None
+@pytest.mark.parametrize("version, candidate", [
+    ("1.0rc1", True), ("1.0a1", True), ("1.0b2", True), ("1.0", False), ("1.0.dev1", False),
+    ("1.0rc1.dev1", False), ("1.0.post1", False), ("not-a-version", False),
+])
+def test_what_counts_as_a_candidate(version, candidate):
+    assert lock.is_candidate(version) is candidate
 
 
 def test_the_locked_version_is_read_from_the_export():
@@ -225,9 +219,9 @@ def test_the_newest_final_needs_an_installable_file():
     ("2.26.11.29.1", True, "2.26.12.7.1"),     # an older final
     ("2.26.12.7.1", True, None),               # already the newest final
     ("2.26.12.7.2rc1", True, None),            # uploaded after it
-    # Outside the freeze: only a final that sorts above a candidate.
-    ("2.26.12.7.1rc1", False, "2.26.12.7.1"),
-    ("2.26.11.29.1", False, None),
+    # Outside the freeze: PyPI's newest candidate when it sorts above the lock, never a final.
+    ("2.26.12.7.1rc1", False, "2.26.12.7.2rc1"),
+    ("2.26.11.29.1", False, "2.26.12.7.2rc1"),
     ("2.26.12.7.2rc1", False, None),
 ])
 def test_the_freeze_relocks_by_upload_order(locked, frozen, expected):
@@ -252,15 +246,15 @@ def test_the_freeze_comes_from_the_workflow(monkeypatch, value, frozen):
     assert lock.is_frozen() is frozen
 
 
-def test_a_locked_final_reads_pypi_only_while_frozen():
+def test_only_the_freeze_waits_for_an_announced_final(monkeypatch):
+    monkeypatch.setenv("ANNOUNCED_VERSION", "2.26.12.7.1")
     calls = []
     def listing(announced):
         calls.append(announced)
         return PYPI
-    assert lock.select("2.26.11.29.1", frozen=False, listing=listing) is None
-    assert calls == []
+    assert lock.select("2.26.11.29.1", frozen=False, listing=listing) == "2.26.12.7.2rc1"
     assert lock.select("2.26.11.29.1", frozen=True, listing=listing) == "2.26.12.7.1"
-    assert calls == [None]
+    assert calls == [None, "2.26.12.7.1"]
 
 
 @pytest.mark.parametrize("locked, allowed, releases, ok, says", [
@@ -307,3 +301,36 @@ def test_check_release_reads_the_lock_and_writes_the_summary(tmp_path, monkeypat
     assert lock.check_release() == code
     assert f"anton-agent=={locked}" in summary.read_text()
     assert "2.26.12.7.1" in summary.read_text()
+
+
+def test_a_pypi_blip_is_retried(monkeypatch):
+    import io
+    import json as _json
+    import urllib.error
+    answers = [urllib.error.URLError("reset"), io.BytesIO(_json.dumps({"files": []}).encode())]
+    class Response:
+        def __init__(self, body):
+            self.body = body
+        def __enter__(self):
+            return self.body
+        def __exit__(self, *exc):
+            return False
+    def urlopen(request, timeout):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return Response(answer)
+    monkeypatch.setattr(lock.urllib.request, "urlopen", urlopen)
+    sleeps = []
+    assert lock.fetch_releases(sleep=sleeps.append) == {}
+    assert sleeps == [10]
+
+
+def test_without_the_freeze_from_the_workflow_only_a_final_replaces_a_candidate(monkeypatch):
+    # main's copy of the workflow before it read the freeze passes no FROZEN.
+    monkeypatch.delenv("FROZEN", raising=False)
+    assert lock.freeze_state() is None
+    assert lock.choose("2.26.12.7.1rc1", PYPI, frozen=None) == "2.26.12.7.1"
+    assert lock.choose("2.26.12.7.2rc1", PYPI, frozen=None) is None
+    monkeypatch.setenv("FROZEN", "false")
+    assert lock.freeze_state() is False

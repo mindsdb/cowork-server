@@ -11,6 +11,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from fastapi.testclient import TestClient
 
 from cowork.server import app
@@ -105,6 +106,12 @@ def test_serve_injects_only_with_flag():
             r = client.get(f"/api/v1/artifacts/serve/proj/index.html?{ACTIVATION_PARAM}=1")
             assert r.status_code == 200
             assert "anton-comments" in r.text
+            assert "var V2 = 1 === 2;" in r.text
+
+            # Version 2 of the layer on request.
+            r_v2 = client.get(f"/api/v1/artifacts/serve/proj/index.html?{ACTIVATION_PARAM}=2")
+            assert r_v2.status_code == 200
+            assert "var V2 = 2 === 2;" in r_v2.text
 
             # Same document without the flag → untouched.
             r2 = client.get("/api/v1/artifacts/serve/proj/index.html")
@@ -151,10 +158,10 @@ def test_serve_html_gets_sandbox_csp():
 # ── Images in comments (ENG-4410) ────────────────────────────────────────────
 
 
-def _rendered_layer_js() -> str:
+def _rendered_layer_js(version: int = 1) -> str:
     import re
 
-    html = inject_layer(_HTML)
+    html = inject_layer(_HTML, version)
     return next(s for s in re.findall(r"<script>(.*?)</script>", html, re.S) if "antonCommentsLayer" in s)
 
 
@@ -197,11 +204,12 @@ def _node():
     return node
 
 
-def test_rendered_layer_js_parses(tmp_path):
+@pytest.mark.parametrize("version", [1, 2])
+def test_rendered_layer_js_parses(tmp_path, version):
     import subprocess
 
     script = tmp_path / "layer.js"
-    script.write_text(_rendered_layer_js())
+    script.write_text(_rendered_layer_js(version))
     subprocess.run([_node(), "--check", str(script)], check=True)
 
 
@@ -283,3 +291,62 @@ def test_keys_typed_in_a_comment_card_stay_in_the_card():
         "pop.addEventListener(type, function(e){ if (e.key !== 'Escape') e.stopPropagation(); });",
     ]:
         assert token in LAYER_JS, token
+
+
+from cowork.services.comments_layer import (  # noqa: E402
+    LAYER_JS_V1,
+    LAYER_JS_V2,
+    layer_version,
+)
+
+
+def test_layer_js_stays_the_v1_layer():
+    assert LAYER_JS == LAYER_JS_V1
+    assert "var V2 = 1 === 2;" in LAYER_JS_V1
+
+
+def test_v2_layer_reports_picks_and_pin_clicks_instead_of_writing():
+    assert "var V2 = 2 === 2;" in LAYER_JS_V2
+    for token in (
+        "send({type:'pick', selector: cssPath(el), label: labelOf(el)})",
+        "send({type:'open', id: c.id})",
+        "d.type === 'draft'",
+        "(c.reply_count | 0) + 1",
+        "send({type:'ready', version: 2})",
+        "if (!V2) return;",
+        "!mk.querySelector('.act-active')",
+    ):
+        assert token in LAYER_JS_V2, token
+    assert "__LAYER_VERSION__" not in LAYER_JS_V2
+    assert "__LAYER_VERSION__" not in LAYER_JS_V1
+
+
+def test_v2_draft_pin_moves_and_hides_with_the_other_pins():
+    # Inside the pins' container it hides with them, and the page observer
+    # skips the style writes that move it; in the body they would loop.
+    for token in (
+        "mk.appendChild(draftGhost);",
+        "draftTarget.isConnected ? draftTarget.getBoundingClientRect() : null",
+        "draftGhost.style.display = shown ? '' : 'none';",
+        "draftTarget = document.querySelector(draftSelector) || draftTarget;",
+        "if (!mk.isConnected) document.body.appendChild(mk);",
+        "if (t === mk || (t.closest && t.closest('#act-mk,",
+    ):
+        assert token in LAYER_JS_V2, token
+    assert "document.body.appendChild(draftGhost)" not in LAYER_JS_V2
+
+
+def test_inject_layer_picks_the_version():
+    html = "<html><body><p>x</p></body></html>"
+    assert "var V2 = 1 === 2;" in inject_layer(html)
+    assert "var V2 = 2 === 2;" in inject_layer(html, 2)
+    assert "var V2 = 1 === 2;" in inject_layer(html, 7)
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [({}, None), ({ACTIVATION_PARAM: "2"}, 2), ({ACTIVATION_PARAM: " 2 "}, 2),
+     ({ACTIVATION_PARAM: "1"}, 1), ({ACTIVATION_PARAM: ""}, 1), ({ACTIVATION_PARAM: "yes"}, 1)],
+)
+def test_layer_version_from_the_query(query, expected):
+    assert layer_version(query) == expected
