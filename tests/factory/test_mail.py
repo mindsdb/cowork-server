@@ -193,7 +193,8 @@ async def test_an_agent_cannot_mail_itself(mailroom):
 
 
 @pytest.mark.parametrize(("harness", "advice"), [
-    ("claude_code", "Use SendMessage to message that session."),
+    ("claude_code", "If you mean a Claude Code session outside Cowork, use SendMessage. Otherwise, use one of the "
+                    "names in this answer."),
     ("codex_tab", "Only a Claude Code agent can message that session. Mail one of this project's agents instead."),
 ])
 async def test_mail_to_a_listed_claude_code_session_says_who_can_message_it(

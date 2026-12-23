@@ -25,7 +25,7 @@ from cowork.factory.hooks import ReceivedHook
 from cowork.factory.hosted_tabs import record_exit, record_spawned
 from cowork.factory.models import FactoryEventRow, FactorySessionRow
 from cowork.factory.records import launch_pick
-from cowork.factory.session_state import BlockingAsk, SessionProjection
+from cowork.factory.session_state import BlockingAsk, LineArguments, SessionProjection
 from cowork.factory.token_routes import _session_scope
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests._launch_handoff import PROOF, SECRET
@@ -54,36 +54,44 @@ def write(
 
 def launch(
     *, db_uri: str, session_id: str = WRITER, harness: str = "claude_code", owner: str = OWNER,
-    project: str = PROJECT, at: datetime | None = None,
+    project: str = PROJECT, at: datetime | None = None, trust_step: bool = False, relaunch: str | None = None,
 ) -> int:
-    """Launch the writer, at ``at`` or now; the launch's seq."""
+    """Launch the writer, at ``at`` or now, into Codex's trust step with ``trust_step``; the launch's seq."""
     return append_event(db_uri=db_uri, event=events.SessionLaunching(
         user_id=owner, project_id=project, work_item_id="wi_12", session_id=session_id, harness=harness,
         source="launcher", at=at, data=events.SessionLaunchingData(
             name=WRITER_NAME, mode="manual", flow_agent="build",
-            launch_mode="own_login" if harness == "claude_code" else None,
+            launch_mode="own_login" if harness == "claude_code" else None, trust_step=trust_step, relaunch=relaunch,
         ),
     )).row.seq
 
 
-def spawn(*, db_uri: str, session_id: str = WRITER, expected_seq: int | None = None) -> None:
+def spawn(
+    *, db_uri: str, session_id: str = WRITER, expected_seq: int | None = None, trust_step: bool = False,
+) -> None:
     """The writer's tab spawned for its launch; a relaunch names its launch's seq, as desktop main does."""
     record_spawned(db_uri=db_uri, session_id=session_id, expected_seq=expected_seq, spawned=HostedTabSpawned(
         harness_session_id=str(uuid4()), pid=4242, cwd="/work", worktree=None, extra_dirs=[], resume_effort=None,
-        permission_pick=None, cowork_tools="flags",
+        permission_pick=None, cowork_tools="flags", trust_step=trust_step,
     ))
 
 
 def set_state(
     *, db_uri: str, state: str, watch_level: str = "full", blocking: bool = False, session_id: str = WRITER,
+    watch_cause: str | None = None, until: datetime | None = None,
 ) -> None:
-    """Put the writer's Agents row in ``state``, as its events would."""
+    """Put the writer's Agents row in ``state``, as its events would. ``watch_cause`` says why its watch is below
+    full, and the row keeps the cause it has without it. A restart comes after the tab's hooks reached the sidecar.
+    ``until`` is a usage limit's reset time."""
     with write_transaction(db_uri=db_uri) as session:
         row = session.get(FactorySessionRow, session_id)
         projection = SessionProjection.model_validate(row.projection)
         asks = {1: BlockingAsk(ask_id="ask-1", from_agent_list=False)} if blocking else {}
         row.projection = projection.model_copy(
-            update={"state": state, "watch_level": watch_level, "blocking_asks": asks},
+            update={"state": state, "watch_level": watch_level, "blocking_asks": asks,
+                    "watch_cause": watch_cause or projection.watch_cause,
+                    "hook_before_restart": watch_cause == "sidecar_restarted" or projection.hook_before_restart,
+                    "line_args": LineArguments(until=until) if until is not None else projection.line_args},
         ).model_dump(mode="json")
         session.add(row)
 
@@ -134,6 +142,28 @@ def hook(
         payload=HOOK_INPUT.validate_python({"session_id": "conversation", "hook_event_name": kind, **fields}),
         received_clock=None if answered_after is None else perf_counter() - answered_after,
     ), permissions=_permissions(db_uri=capability.scope.db_uri))
+
+
+#: Each way the hooks of a Claude Code tab don't reach the sidecar, on a row the agent list still tells of.
+UNCONFIRMABLE_CAUSES = ("no_hooks", "trust_declined", "all_hooks_off")
+
+
+def lose_hooks(*, db_uri: str, cause: str, state: str = "idle") -> None:
+    """Put the writer in ``state`` on a row whose hooks can't confirm a prompt, for ``cause``."""
+    set_state(db_uri=db_uri, state=state, watch_level="agent_list", watch_cause=cause)
+
+
+def list_turn(*, db_uri: str, turn_index: int) -> None:
+    """A turn the agent list alone reports, from its start to its end, as for a writer whose hooks don't reach the
+    sidecar."""
+    scope = {"user_id": OWNER, "project_id": PROJECT, "session_id": WRITER, "harness": "claude_code",
+             "work_item_id": "wi_12", "source": "agent_view"}
+    append_event(db_uri=db_uri, event=events.TurnStarted(
+        **scope, data=events.TurnStartedData(turn_index=turn_index, opened_by="user"),
+    ))
+    append_event(db_uri=db_uri, event=events.TurnEnded(
+        **scope, data=events.TurnEndedData(turn_index=turn_index, reason="unknown"),
+    ))
 
 
 def exit_writer(*, db_uri: str, seq: int, exit_code: int | None) -> None:
@@ -209,9 +239,9 @@ def release(
     return client.post(FACTORY_TRAY_RELEASE_PATH.replace("{send_id}", send_id), json=body, headers=headers)
 
 
-def written(*, entered_at: datetime | None = None) -> dict:
+def written(*, entered_at: datetime | None = None, **fields) -> dict:
     """Desktop main's ``written`` report, with Cowork's Enter at ``entered_at`` or now."""
-    return {"result": "written", "entered_at": (entered_at or datetime.now(UTC)).isoformat()}
+    return {"result": "written", "entered_at": (entered_at or datetime.now(UTC)).isoformat(), **fields}
 
 
 def tray_notes(*, client, page_id: str) -> list[str]:

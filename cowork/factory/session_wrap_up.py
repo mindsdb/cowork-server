@@ -20,12 +20,14 @@ The attempt's phases (``session_stops.StopPhase``):
   "Wrap-up not finished" with what kept it and keeps Stop now, and the claims go on. The limit never stops the
   agent: Cowork can't tell that an agent it couldn't reach is idle.
 - ``typed_not_sent``: the typing stopped after it wrote, before Enter, so the text may sit in the agent's box. It
-  never types again: the row asks the user to press Enter or use Stop now, and the next turn is the wrap-up's.
+  never types again: the row asks the user to press Enter or use Stop now. The next turn is the wrap-up's, unless
+  another Claude Code session's message opened it: the text still sits in the box then, so the wrap-up waits on. Nor
+  is a turn that such a message opened while the text was being typed.
 - ``wrap_up_running``: the turn the text opened runs.
 - ``wrap_up_done``: that turn ended. ``session_rows`` appends the ``stopped`` event that moves the row to Stopped.
 
-Once the text went in, the end of the first turn after the one the wrap-up waited for ends the wrap-up, whoever
-opened it: Claude Code's agent list reports a turn's start as the user's.
+Once the text went in with its Enter, the end of the first turn after the one the wrap-up waited for ends the wrap-up,
+whoever opened it: Claude Code's agent list reports a turn's start as the user's.
 
 A Code mode engine agent has no terminal: the sidecar queues the text into its engine at the click
 (``cowork.factory.engine_wrap_up``), so its attempt starts ``ready`` and the engine runs the text as its next turn.
@@ -277,8 +279,10 @@ def feedback(*, row: SessionProjection, event: FactoryEventRow, attempt: StopAtt
         return show(row=row, attempt=_phase(attempt=attempt, phase=outcome, at=event.at, **changes), at=event.at)
     if outcome == "typed_not_sent" and attempt.phase == "authorized":
         # Some of the text may sit in the agent's box without Enter, so it never types again. The turn the user's
-        # Enter opens, with or without words of their own, is the wrap-up's.
-        typed = _phase(attempt=attempt, phase="typed_not_sent", at=event.at, sent_at=event.at)
+        # Enter opens, with or without words of their own, is the wrap-up's. It comes after a turn that another
+        # session's message opened during the typing.
+        after = attempt.turn_index if attempt.message_turn is None else max(attempt.message_turn, attempt.turn_index or 0)
+        typed = _phase(attempt=attempt, phase="typed_not_sent", at=event.at, sent_at=event.at, turn_index=after)
         return show(row=row, attempt=typed, at=event.at)
     if outcome in _GAPS and attempt.phase in {"ready", "claimed", "authorized"}:
         # Desktop main typed nothing: the agent's box held the user's text or was busy, its terminal was gone or
@@ -332,6 +336,10 @@ def follow(*, current: SessionProjection, reduced: SessionProjection, event: Fac
             running = _phase(attempt=attempt, phase="wrap_up_running", at=at, turn_index=index,
                              sent_at=attempt.sent_at or at, turn_open=True)
             return show(row=reduced, attempt=running, at=at)
+        if attempt.phase == "typed_not_sent" and event.data.get("opened_by") == "peer_message":
+            # Another session's message sent none of the text, which still sits in the box. Only a turn after this one
+            # is the wrap-up's, so this turn's end leaves it waiting.
+            return show(row=reduced, attempt=attempt.model_copy(update={"turn_index": index, "turn_open": True}), at=at)
         if attempt.phase == "typed_not_sent":
             # The user sent the typed text, with or without words of their own.
             running = _phase(attempt=attempt, phase="wrap_up_running", at=at, turn_index=index, turn_open=True)
@@ -341,8 +349,11 @@ def follow(*, current: SessionProjection, reduced: SessionProjection, event: Fac
             # waits for this turn's end, and the command then names this turn.
             waiting = _phase(attempt=attempt, phase="awaiting_turn_end", at=at, turn_index=index, turn_open=True)
             return show(row=reduced, attempt=waiting, at=at)
-        # A turn that starts while desktop main holds the grant, or after the text went in.
-        return show(row=reduced, attempt=attempt.model_copy(update={"turn_open": True}), at=at)
+        # A turn that starts while desktop main holds the grant, or after the text went in. ``turn_index`` keeps the
+        # turn the wrap-up waited for, so a receipt that typed nothing sees that a turn started since (``feedback``).
+        message_turn = index if event.data.get("opened_by") == "peer_message" else attempt.message_turn
+        opened = attempt.model_copy(update={"turn_open": True, "message_turn": message_turn})
+        return show(row=reduced, attempt=opened, at=at)
     # An answer that leaves the row with no turn running, as a sign-off's answer after its turn ended does, counts
     # as the end of the turn the ask held.
     left_ask = (event.kind in _ASK_SETTLEMENTS and current.state == "needs_you"

@@ -2189,6 +2189,10 @@ class GoCheckAnswer(BaseModel):
     #: ``--plugin-dir`` and ``--mcp-config``
     #: (``cowork.factory.otlp_store.sideload_locked``).
     sideload_locked: bool
+    #: True when those same settings keep Claude Code from running the hooks a launch passes
+    #: (``cowork.factory.otlp_store.LaunchSwitches.hooks_locked``), the send gate among them, so desktop main
+    #: denies the tools that gate checks instead. Always False on Codex.
+    hooks_locked: bool
     #: A Claude start with no delivered skills uses these alternatives. Each omitted field keeps
     #: its ordinary value, including the full start line when the user wrote the opening.
     start_line_without_plugin: str | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -2361,11 +2365,15 @@ class HostedTabExit(BaseModel):
     #: machine's clock just before the hang-up. Only with ``quitting``; None from an older desktop, whose receipt
     #: then keeps only what it withdraws itself.
     hung_up_at: AwareDatetime | None = None
+    #: Whether desktop main ended the process to relaunch the agent at once, as for Start again or a plan's go, or
+    #: closed a relaunch that started none and can be tried again. The sends in its queue then wait for the process
+    #: that follows. Only with ``quitting``.
+    relaunching: bool = False
 
     @model_validator(mode="after")
-    def _hung_up_only_when_quitting(self) -> Self:
-        if self.hung_up_at is not None and not self.quitting:
-            raise ValueError("hung_up_at comes only with quitting")
+    def _only_when_quitting(self) -> Self:
+        if (self.hung_up_at is not None or self.relaunching) and not self.quitting:
+            raise ValueError("hung_up_at and relaunching come only with quitting")
         return self
 
 
@@ -2595,6 +2603,8 @@ class RelaunchAnswerFields(BaseModel):
     ports: dict[str, int] = Field(default_factory=dict)
     #: As ``GoCheckAnswer.sideload_locked``, read when the relaunch writes.
     sideload_locked: bool
+    #: As ``GoCheckAnswer.hooks_locked``, read when the relaunch writes.
+    hooks_locked: bool
     #: Claude's instructions when desktop cannot deliver the plugin or its worktree copy.
     #: When omitted, memory_md already applies to this launch.
     memory_without_plugin: str | None = Field(default=None, exclude_if=lambda value: value is None)

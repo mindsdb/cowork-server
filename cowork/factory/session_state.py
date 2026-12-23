@@ -88,8 +88,9 @@ INACTIVE_SESSION_STATES = frozenset({"stopped", "failed", "interrupted", "done"}
 #: The states in which the agent is inside a turn: running it, stopping it, or
 #: waiting mid-turn on an ask or a usage limit.
 _TURN_STATES = frozenset({"working", "stopping", "needs_you", "limit_reached"})
-#: The openers whose turn puts a stopped, failed or interrupted agent back to work. Claude Code runs a message from
-#: another Claude Code session at an idle agent as it runs the user's prompt.
+#: The openers whose turn puts a stopped, failed or interrupted agent, or one at its usage limit, back to work. Claude
+#: Code runs a message from another Claude Code session at an idle agent as it runs the user's prompt. A limit that
+#: still holds refuses that turn's request, and its ``limit.reached`` puts the row back.
 _REVIVING_OPENERS = frozenset({"user", "resume", "peer_message"})
 _ENGINE_TASK_END_LINES: dict[str, LineCode] = {"archived": "archived", "deleted": "task_deleted", "task_deleted": "task_deleted"}
 #: The ask kinds that hold their agent until answered, so the Agents row shows it needs you. The sub-issues' card,
@@ -240,7 +241,7 @@ class SessionRow(BaseModel):
     action_code: ActionCode | None = None
     stop_pending: StopHow | None = None
     #: The user deleted this agent's records (``cowork.factory.records_delete``).
-    #: Its next launch, or a turn the user opens, clears it.
+    #: Its next launch, or a turn that the user or another Claude Code session's message opens, clears it.
     records_deleted: bool = False
     #: The summary line of the agent's newest findings page
     #: (``library_contracts.summary_line``), read with the row and never stored
@@ -307,6 +308,8 @@ class SessionProjection(SessionRow):
     restoring_limit: LineArguments | None = None
     #: A first hook establishes full coverage; agent-list polling is the fallback.
     seen_hook: bool = False
+    #: Whether a hook of this launch reached a sidecar before the restart that cleared ``seen_hook``.
+    hook_before_restart: bool = False
     #: The start of a confirmed managed hook gap, kept across sidecar restarts until observation resumes.
     managed_hook_gap_since: AwareDatetime | None = None
     #: A delayed poll can refine historical turns but cannot undo a newer coverage decision.
@@ -376,6 +379,22 @@ class SessionProjection(SessionRow):
         """The row is in a start state: its launch starting, or Claude Code on its trust or approval prompt.
         Its launch hasn't reached the harness yet, since the first sign that it did moves the row on."""
         return self.state in STARTING_SESSION_STATES
+
+    @property
+    def hooks_can_confirm(self) -> bool:
+        """Whether a hook of the tab can confirm a prompt: at full watch, and below it while no cause is known or
+        a sidecar restart is the only one, since the tab's next hook then reaches the sidecar. Any other cause
+        means the tab's hooks don't reach the sidecar, so no UserPromptSubmit ever names a message typed there."""
+        return self.watch_level == "full" or self.watch_cause in (None, "sidecar_restarted")
+
+    @property
+    def hooks_reach_sidecar(self) -> bool:
+        """Whether the tab's hooks are known to reach the sidecar: one of this launch's did, or did before a sidecar
+        restart (``hook_before_restart``). A Claude Code row below full watch with no cause has seen no hook of its
+        launch, as in the seconds before the sidecar names why, and a restart in those seconds shows none either.
+        Claude Code runs SessionStart before its first turn, so a turn that runs there says the tab's hooks don't
+        run."""
+        return self.watch_level == "full" or (self.watch_cause == "sidecar_restarted" and self.hook_before_restart)
 
     @property
     def engine_thread_deleted(self) -> bool:
@@ -639,6 +658,7 @@ def _degraded(row: SessionProjection, event: FactoryEventRow) -> SessionProjecti
     elif cause in MANAGED_HOOK_CAUSES and event.data.get("gap"):
         gap_since = datetime.fromisoformat(event.data["gap"][0])
     row = row.model_copy(update={"watch_level": level, "watch_cause": cause, "seen_hook": False,
+                                 "hook_before_restart": row.seen_hook or row.hook_before_restart,
                                  "managed_hook_gap_since": gap_since,
                                  "watch_checked_at": event.at if event.source == "agent_view" else row.watch_checked_at})
     if event.source == "agent_view" and row.state in STARTING_SESSION_STATES:
@@ -799,10 +819,7 @@ def _turn(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
             row = row.model_copy(update={"blocking_asks": remaining})
             if remaining:
                 return _transition(row, "needs_you", "needs_you", event.at)
-        if row.state in {"failed", "stopped", "interrupted"} and opened_by not in _REVIVING_OPENERS:
-            return row
-        # Another session's message can't end a usage limit.
-        if row.state == "limit_reached" and opened_by not in {"user", "resume"}:
+        if row.state in {"failed", "stopped", "interrupted", "limit_reached"} and opened_by not in _REVIVING_OPENERS:
             return row
         return _transition(row, "working", "working", event.at)
     if row.harness in STREAM_SOURCES and row.blocking_asks and row.turn_index is not None and index != row.turn_index:
@@ -969,6 +986,7 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
             return _activity(row, event)
         return _activity(row.model_copy(update={
             "watch_level": "none", "watch_cause": "sidecar_restarted", "seen_hook": False,
+            "hook_before_restart": row.seen_hook or row.hook_before_restart,
         }), event)
     if (codex_tab and kind == "session.trust_pending" and source == "sidecar"
             and row.state == "starting" and row.watch_level == "none"):

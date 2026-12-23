@@ -216,13 +216,18 @@ class SendRecordWrite(BaseModel):
     reason: SendRecordReason | None = None
     #: The writer's screen just before the write; only with ``queued``.
     screen: TrayScreenRead | None = None
-    #: With ``queued``, the user's Send now asks for a send-now answer; with
-    #: ``written``, it counts one ``redirect`` on the record's first move to
+    #: With ``queued``, the user's Send now or Send anyway asks for a
+    #: send-now answer; with ``written``, a Send now counts one ``redirect`` on the record's first move to
     #: ``written``, whatever the writer's turn. Refused with any other state.
     send_now: bool = False
     #: When desktop main pressed Cowork's Enter on the text: required with
     #: ``written``, and refused otherwise.
     entered_at: AwareDatetime | None = None
+    #: ``working`` when desktop main typed the text into a turn that its
+    #: agent list or its screen read runs, while the sidecar's answer said
+    #: idle: the record keeps it as the state it was typed at. Left out
+    #: otherwise. Allowed only with ``written``.
+    writer_state: Literal["working"] | None = None
     #: The user's Retry or Ask again, only with ``queued``. Desktop main's
     #: release check writes ``queued`` again each second for an item still in
     #: its queue, so without it a ``queued`` write on a record in
@@ -270,6 +275,8 @@ class SendRecordWrite(BaseModel):
             raise ValueError("a screen read comes only with a queued write")
         if self.send_now and self.state not in ("queued", "written"):
             raise ValueError("send_now comes only with a queued or written write")
+        if self.writer_state is not None and self.state != "written":
+            raise ValueError("a writer state comes only with a written write")
         if self.retry and self.state != "queued":
             raise ValueError("retry comes only with a queued write")
         if (self.state == "written") != (self.entered_at is not None):

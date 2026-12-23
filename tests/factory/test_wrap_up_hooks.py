@@ -1,5 +1,6 @@
-"""The wrap-up turn on the production hook socket: a prompt of Stop's fixed text opens a turn with ``opened_by``
-"wrap_up" only while desktop main holds or used the grant to type it."""
+"""Stops on the production hook socket. A prompt of Stop's fixed text opens a turn with ``opened_by`` "wrap_up" only
+while desktop main holds or used the grant to type it, and a Stop now that waits on a usage limit gets its key when
+Claude Code goes on after the limit by itself."""
 
 import sys
 from uuid import uuid4
@@ -9,12 +10,16 @@ import pytest
 from cowork.factory import events
 from cowork.factory.contract import WRAP_UP_TEXT
 from cowork.factory.event_stream import append_event
-from cowork.factory.stop_commands import request_stops
+from cowork.factory.stop_commands import StopRequest, request_stops
 from cowork.factory.tray_message import prompt_digest
 from tests.factory.test_claude_hook_integration import launch, payload, post, register, rows
 from tests.factory.test_factory_hooks_transport import sidecar  # noqa: F401  (fixture)
 
 pytestmark = pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="Unix desktop socket")
+
+#: The prompt Claude Code 2.1.355 sends itself when a usage limit resets.
+CONTINUATION = ("Your claude.ai usage limit has reset. Continue the task you were working on when the limit was reached; "
+                "do not repeat work that is already complete.")
 
 
 def _stop_event(home, session_id, data) -> None:
@@ -70,3 +75,23 @@ async def test_a_wrap_up_command_says_a_tab_dialog_came_since_the_prompt_and_lis
     command, = request_stops(db_uri=factory_home.db_uri, owner="owner", ready_only=True).commands
     assert (command.how, command.asked_since_prompt) == ("wrap_up", True)
     assert [prompt.digest for prompt in command.recent_prompts] == [prompt_digest(text="Run the wait")]
+
+
+@pytest.mark.parametrize("order", ["prompt first", "notice first"])
+async def test_a_stop_now_at_a_usage_limit_gets_its_key_when_claude_code_goes_on_by_itself(sidecar, factory_home, order):
+    session_id = str(uuid4())
+    launch(home=factory_home, session_id=session_id, mode="own_login")
+    prompt = payload("UserPromptSubmit", prompt=CONTINUATION, prompt_id="p-2")
+    notice = payload("Notification", notification_type="quota_auto_resume_fired", message="Usage limit reset")
+    async with sidecar() as server:
+        await register(server=server, session_id=session_id)
+        await post(server=server, hook=payload("SessionStart", source="startup"))
+        await post(server=server, hook=payload("UserPromptSubmit", prompt="Run the wait", prompt_id="p-1"))
+        await post(server=server, hook=payload("StopFailure", error="rate_limit", prompt_id="p-1"))
+        stop = StopRequest(session_id=session_id)
+        assert request_stops(db_uri=factory_home.db_uri, owner="owner", request=stop).commands == []
+        for hook in (prompt, notice) if order == "prompt first" else (notice, prompt):
+            await post(server=server, hook=hook)
+    assert _openers(factory_home, session_id) == ["user", "user"]
+    command, = request_stops(db_uri=factory_home.db_uri, owner="owner", ready_only=True).commands
+    assert (command.how, command.turn_index) == ("now", 2)

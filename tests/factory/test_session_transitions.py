@@ -575,7 +575,7 @@ def test_a_restored_codex_tab_whose_quit_cut_its_step_reads_idle_and_its_idle_sc
     assert (row.state, row.line_code, row.action_code, row.blocking_asks, row.awaits_continue) == (
         "idle", "interrupted_step", "resume", {}, True,
     )
-    assert writer_answer(projection=row, terminal_running=True, screen="idle") == "idle"
+    assert writer_answer(projection=row, terminal_running=True, screen="idle", now=datetime.now(UTC)) == "idle"
     row = agent.apply("turn.started", harness_id=THREAD, turn_index=2, opened_by="user")
     assert (row.state, row.interrupted_step_at, row.awaits_continue) == ("working", None, False)
 
@@ -1309,7 +1309,13 @@ def test_limit_defers_and_stale_feedback_cannot_claim_or_force_the_next_turn():
     assert row.stop_attempt.phase == "ready"
     assert agent.apply("stop.updated", "window", attempt_id="wrong", outcome="claimed") is row
     assert agent.apply("stop.updated", "window", attempt_id="one", outcome="claimed").stop_attempt.phase == "claimed"
-    assert agent.apply("turn.started", "hook", turn_index=3, opened_by="user").stop_attempt is None
+    # Claude Code's own continuation prompt follows its notice. The key goes to that turn, by a claim of its own.
+    row = agent.apply("turn.started", "hook", turn_index=3, opened_by="user")
+    assert (row.stop_attempt.phase, row.stop_attempt.turn_index) == ("ready", 3)
+    for outcome in ("authorized", "dispatched", "unconfirmed"):
+        assert agent.apply("stop.updated", "window", attempt_id="one", outcome=outcome) is row
+    assert agent.apply("stop.updated", "window", attempt_id="one", outcome="claimed").stop_attempt.phase == "claimed"
+    assert agent.apply("turn.started", "hook", turn_index=4, opened_by="user").stop_attempt is None
     assert agent.apply("stop.updated", "window", attempt_id="one", outcome="dispatched").stop_attempt is None
 
 
@@ -1386,16 +1392,219 @@ def test_a_delayed_prompt_is_distinct_from_one_entered_after_the_stop_confirmati
     assert agent.apply("turn.started", turn_index=2, opened_by="user").line_code == "working"
 
 
-def test_pending_limit_requires_resume_even_when_the_user_starts_another_turn():
+def _stopped_at_a_limit():
+    """An agent at its usage limit whose Stop now waits for the limit to pass."""
     agent = Agent()
     agent.apply("turn.started", turn_index=1, opened_by="user")
     agent.apply("limit.reached")
-    agent.apply("stop.requested", "window", attempt_id="a", how="now")
+    row = agent.apply("stop.requested", "window", attempt_id="a", how="now")
+    assert (row.state, row.stop_attempt.phase) == ("limit_reached", "pending_limit")
+    return agent
+
+
+def _prompted_after_a_limit():
+    """That agent in the turn of a prompt its hook reports as the user's: their own, or Claude Code's continuation."""
+    agent = _stopped_at_a_limit()
     row = agent.apply("turn.started", turn_index=2, opened_by="user")
-    assert (row.state, row.turn_index, row.stop_attempt.phase) == ("working", 2, "pending_limit")
+    # The row offers its stops again, as any working agent's does.
+    assert (row.state, row.line_code, row.action_code, row.stop_pending) == ("working", "working", None, None)
+    # Nothing hands out the old stop's key for the user's own turn.
     assert agent.apply("stop.updated", "window", attempt_id="a", outcome="claimed") is row
+    assert agent.apply("tool.used", tool_name="Bash", success=True).line_code == "working"
+    return agent
+
+
+@pytest.mark.parametrize(("how", "state", "phase"), [("now", "working", "ready"), ("wrap_up", "stopping", "awaiting_turn_end")])
+def test_a_new_stop_after_the_users_own_prompt_replaces_one_that_waited_on_a_usage_limit(how, state, phase):
+    agent = _prompted_after_a_limit()
+    row = agent.apply("stop.requested", "window", attempt_id="b", how=how)
+    assert (row.state, row.stop_attempt.id, row.stop_attempt.how, row.stop_attempt.phase, row.stop_attempt.turn_index) == (
+        state, "b", how, phase, 2)
+
+
+@pytest.mark.parametrize(("event", "data", "state"), [
+    ("turn.ended", {"turn_index": 2, "reason": "stop"}, "idle"),
+    ("turn.ended", {"turn_index": 2, "reason": "stop", "background_tasks": {"count": 1}}, "waiting_outside"),
+    ("turn.started", {"turn_index": 3, "opened_by": "user"}, "working"),
+    ("ask.opened", {"kind": "permission", "ask_id": "q"}, "needs_you"),
+], ids=["ended", "left work outside", "next prompt", "ask"])
+def test_the_users_own_turn_takes_back_a_stop_now_that_waited_on_a_usage_limit(event, data, state):
+    agent = _prompted_after_a_limit()
+    row = agent.apply(event, **data)
+    assert (row.state, row.stop_attempt, row.stop_pending) == (state, None, None)
+    assert agent.apply("limit.resumed").stop_attempt is None
+
+
+def test_an_allowed_tool_before_the_limit_leaves_the_users_own_turn_to_end_as_any_other():
+    """The stop is taken back there, so nothing confirms it: a ``stopped`` event would match no attempt."""
+    agent = Agent()
+    agent.apply("turn.started", turn_index=1, opened_by="user")
+    ask(agent, tool_name="Bash")
+    agent.apply("stop.requested", "window", attempt_id="a", how="now")
+    agent.apply("ask.answered", ask_id="a", decision="allow_once")
+    agent.apply("limit.reached")
+    current = agent.apply("turn.started", turn_index=2, opened_by="user")
+    assert (current.stop_attempt.allowed_tool, current.stop_attempt.phase) == (True, "pending_limit")
+    reduced = agent.apply("turn.ended", turn_index=2, reason="stop")
+    assert (reduced.state, reduced.stop_attempt) == ("idle", None)
+    ended = FactoryEventRow(
+        seq=agent.seq, event_id="end", at=reduced.last_signal_at, received_at=reduced.last_signal_at, schema_version=1,
+        user_id="user", project_id="project", session_id="session", work_item_id="work", harness="claude_code",
+        kind="turn.ended", source="hook", data={"turn_index": 2, "reason": "stop"},
+    )
+    assert confirmation(current=current, reduced=reduced, event=ended, attempt=current.stop_attempt) is None
+
+
+def test_a_usage_limit_that_still_holds_keeps_the_stop_now_that_waits_on_it():
+    agent = _prompted_after_a_limit()
+    row = agent.apply("limit.reached")
+    assert (row.state, row.line_code, row.stop_attempt.phase, row.stop_pending) == (
+        "limit_reached", "stop_pending_limit", "pending_limit", "now")
     row = agent.apply("limit.resumed")
-    assert (row.stop_attempt.phase, row.stop_attempt.turn_index) == ("ready", 2)
+    assert (row.line_code, row.stop_attempt.phase, row.stop_attempt.turn_index) == ("stopping_now", "ready", 2)
+
+
+@pytest.mark.parametrize("order", ["prompt first", "notice first", "notice and a claim first"])
+def test_claude_codes_own_continuation_after_a_usage_limit_gets_the_waiting_key(order):
+    if order == "prompt first":
+        agent = _prompted_after_a_limit()
+        row = agent.apply("limit.resumed")
+    else:
+        agent = _stopped_at_a_limit()
+        assert agent.apply("limit.resumed").stop_attempt.phase == "ready"
+        if order != "notice first":
+            agent.apply("stop.updated", "window", attempt_id="a", outcome="claimed")
+        row = agent.apply("turn.started", turn_index=2, opened_by="user")
+    assert (row.state, row.line_code, row.stop_attempt.phase, row.stop_attempt.turn_index) == (
+        "working", "stopping_now", "ready", 2)
+    goes_on = agent.row
+    for outcome in ("claimed", "authorized", "dispatched"):
+        agent.apply("stop.updated", "window", attempt_id="a", outcome=outcome)
+    row = agent.apply("stopped", "window", attempt_id="a", how="now", turn_index=2)
+    assert (row.state, row.stop_attempt) == ("stopped", None)
+    # The user's own prompt after the continuation still takes the stop back.
+    agent.row = goes_on
+    assert agent.apply("turn.started", turn_index=3, opened_by="user").stop_attempt is None
+
+
+def test_another_sessions_message_before_the_continuation_keeps_the_key_for_both_turns():
+    agent = _stopped_at_a_limit()
+    agent.apply("limit.resumed")
+    for turn_index, opened_by in ((2, "peer_message"), (3, "user")):
+        row = agent.apply("turn.started", turn_index=turn_index, opened_by=opened_by)
+        assert (row.stop_attempt.phase, row.stop_attempt.turn_index) == ("ready", turn_index)
+
+
+@pytest.mark.parametrize("released", ["limit.resumed", "peer_message", "continuation"])
+@pytest.mark.parametrize("outcome", ["unconfirmed", "no_row", "dialog"])
+def test_a_key_released_by_the_end_of_a_limit_survives_a_receipt_from_an_older_reading(released, outcome):
+    """Desktop main's reading of the agent list can be from before the turn, so the next poll claims the key again."""
+    agent = _stopped_at_a_limit()
+    if released == "peer_message":
+        agent.apply("turn.started", turn_index=2, opened_by="peer_message")
+    else:
+        agent.apply("limit.resumed")
+        if released == "continuation":
+            agent.apply("turn.started", turn_index=2, opened_by="user")
+    for _ in range(2):
+        assert agent.apply("stop.updated", "window", attempt_id="a", outcome="claimed").stop_attempt.phase == "claimed"
+        row = agent.apply("stop.updated", "window", attempt_id="a", outcome=outcome)
+        assert (row.state, row.line_code, row.stop_attempt.phase) == ("working", "stopping_now", "ready")
+    # A key that desktop main still can't send a minute after its release is given up, as any other Stop now is.
+    agent.apply("stop.updated", "window", attempt_id="a", outcome="claimed")
+    late = agent.row.stop_attempt.released_at + timedelta(minutes=1)
+    row = agent.apply("stop.updated", "window", attempt_id="a", outcome=outcome, at=late)
+    assert (row.state, row.stop_attempt) == ("working", None)
+
+
+def _granted(agent):
+    for outcome in ("claimed", "authorized"):
+        row = agent.apply("stop.updated", "window", attempt_id="a", outcome=outcome)
+    assert row.stop_attempt.phase == "authorized"
+
+
+@pytest.mark.parametrize("outcome", ["unconfirmed", "no_row", "dialog"])
+def test_a_limit_that_shows_again_under_the_grant_keeps_the_key_waiting_when_none_went(outcome):
+    agent = _stopped_at_a_limit()
+    agent.apply("turn.started", turn_index=2, opened_by="peer_message")
+    _granted(agent)
+    agent.apply("limit.reached")
+    row = agent.apply("stop.updated", "window", attempt_id="a", outcome=outcome)
+    assert (row.state, row.line_code, row.stop_attempt.phase) == ("limit_reached", "stop_pending_limit", "pending_limit")
+    row = agent.apply("limit.resumed")
+    assert (row.state, row.stop_attempt.phase, row.stop_attempt.turn_index) == ("working", "ready", 2)
+
+
+def test_a_key_granted_before_claude_codes_continuation_goes_to_that_turn_when_none_went():
+    agent = _stopped_at_a_limit()
+    agent.apply("limit.resumed")
+    _granted(agent)
+    row = agent.apply("turn.started", turn_index=2, opened_by="user")
+    assert (row.stop_attempt, list(row.past_stops)) == (None, ["a"])
+    row = agent.apply("stop.updated", "window", attempt_id="a", outcome="unconfirmed")
+    assert (row.line_code, row.stop_attempt.phase, row.stop_attempt.turn_index, row.past_stops) == ("stopping_now", "ready", 2, {})
+    # The user's next prompt takes the stop back, as after any key that never went.
+    assert agent.apply("turn.started", turn_index=3, opened_by="user").stop_attempt is None
+
+
+@pytest.mark.parametrize("since", ["the user's prompt", "a new Stop now", "the turn's end", "a minute"])
+def test_a_key_granted_before_the_continuation_is_given_up_when_something_came_since(since):
+    agent = _stopped_at_a_limit()
+    agent.apply("limit.resumed")
+    _granted(agent)
+    agent.apply("turn.started", turn_index=2, opened_by="user")
+    late = {}
+    if since == "the user's prompt":
+        agent.apply("turn.started", turn_index=3, opened_by="user")
+    elif since == "a new Stop now":
+        agent.apply("stop.requested", "window", attempt_id="b", how="now")
+    elif since == "the turn's end":
+        agent.apply("turn.ended", turn_index=2, reason="stop")
+    else:
+        late = {"at": agent.row.past_stops["a"].released_at + timedelta(minutes=1)}
+    row = agent.apply("stop.updated", "window", attempt_id="a", outcome="unconfirmed", **late)
+    assert row.stop_by_id("a") is None
+
+
+def test_a_limit_that_shows_again_after_the_notice_leaves_no_continuation_to_wait_for():
+    agent = _stopped_at_a_limit()
+    agent.apply("limit.resumed")
+    assert agent.apply("limit.reached").stop_attempt.phase == "pending_limit"
+    assert agent.apply("turn.started", turn_index=2, opened_by="peer_message").stop_attempt.phase == "ready"
+    assert agent.apply("turn.started", turn_index=3, opened_by="user").stop_attempt is None
+
+
+def test_another_sessions_message_at_a_limit_leaves_the_stop_now_waiting_on_an_open_ask():
+    agent = Agent()
+    agent.working()
+    ask(agent, tool_name="Bash")
+    agent.row = agent.row.model_copy(update={"state": "limit_reached", "line_code": "limit_reached"})
+    agent.apply("stop.requested", "window", attempt_id="a", how="now")
+    row = agent.apply("turn.started", turn_index=2, opened_by="peer_message")
+    assert (row.state, row.line_code, row.stop_attempt.phase) == ("needs_you", "stop_pending_ask", "pending_ask")
+    assert agent.apply("ask.answered", ask_id="a", decision="deny").stop_attempt.phase == "ready"
+
+
+def test_a_codex_tabs_prompt_takes_back_a_stop_now_that_waits_on_its_usage_limit():
+    """Codex sends no prompt of its own after a limit, so the prompt is the user's."""
+    agent = Agent("codex_tab", mode=None)
+    agent.working(harness_id="thread")
+    agent.apply("turn.started", harness_id="thread", turn_index=1, opened_by="user")
+    agent.apply("limit.reached", harness_id="thread")
+    agent.apply("stop.requested", "window", attempt_id="a", how="now")
+    row = agent.apply("turn.started", harness_id="thread", turn_index=2, opened_by="user")
+    assert (row.state, row.line_code, row.stop_attempt, row.stop_pending) == ("working", "working", None, None)
+
+
+@pytest.mark.parametrize("opened_by", [None, "task_notification"])
+def test_a_stop_now_at_a_usage_limit_waits_for_the_limit_when_nothing_ended_it(opened_by):
+    agent = _stopped_at_a_limit()
+    if opened_by is not None:
+        row = agent.apply("turn.started", turn_index=2, opened_by=opened_by)
+        assert (row.state, row.line_code, row.stop_attempt.phase) == ("limit_reached", "stop_pending_limit", "pending_limit")
+    row = agent.apply("limit.resumed")
+    assert (row.state, row.stop_attempt.phase) == ("working", "ready")
+    assert row.stop_attempt.turn_index == (1 if opened_by is None else 2)
 
 
 def test_tool_stop_waits_for_the_allowed_tool_after_its_approval():
@@ -1525,11 +1734,44 @@ def _stop_dispatched(agent):
     return row
 
 
-def test_another_sessions_message_leaves_a_usage_limit():
+def test_another_sessions_message_ends_a_usage_limit_until_the_limit_shows_again():
+    agent = Agent()
+    agent.apply("turn.started", turn_index=1, opened_by="user")
+    agent.apply("limit.reached", resets_at=(START + timedelta(hours=1)).isoformat())
+    assert agent.apply("turn.started", turn_index=2, opened_by="task_notification").state == "limit_reached"
+    row = agent.apply("turn.started", turn_index=3, opened_by="peer_message")
+    assert (row.state, row.line_code, row.line_args.until) == ("working", "working", None)
+    assert agent.apply("tool.used", tool_name="Bash", success=True).state == "working"
+    assert agent.apply("turn.ended", turn_index=3, reason="stop").state == "idle"
+    # A limit that still holds refuses the message's turn.
+    assert agent.apply("turn.started", turn_index=4, opened_by="peer_message").state == "working"
+    row = agent.apply("limit.reached")
+    assert (row.state, row.line_code) == ("limit_reached", "limit_reached")
+
+
+def test_another_sessions_message_releases_a_stop_now_that_waits_on_a_usage_limit():
+    agent = _stopped_at_a_limit()
+    row = agent.apply("turn.started", turn_index=2, opened_by="peer_message")
+    assert (row.state, row.line_code, row.stop_attempt.phase, row.stop_attempt.turn_index, row.stop_pending) == (
+        "working", "stopping_now", "ready", 2, None)
+    # The limit still holds, so the key waits again.
+    row = agent.apply("limit.reached")
+    assert (row.state, row.line_code, row.stop_attempt.phase) == ("limit_reached", "stop_pending_limit", "pending_limit")
+    assert agent.apply("turn.started", turn_index=3, opened_by="peer_message").stop_attempt.phase == "ready"
+    for outcome in ("claimed", "authorized", "dispatched"):
+        row = agent.apply("stop.updated", "window", attempt_id="a", outcome=outcome)
+    assert (row.stop_attempt.phase, row.stop_attempt.turn_index) == ("dispatched", 3)
+    row = agent.apply("stopped", "window", attempt_id="a", how="now", turn_index=3)
+    assert (row.state, row.stop_attempt) == ("stopped", None)
+
+
+def test_a_stop_now_during_the_turn_another_sessions_message_started_after_a_limit_is_ready_at_once():
     agent = Agent()
     agent.apply("turn.started", turn_index=1, opened_by="user")
     agent.apply("limit.reached")
-    assert agent.apply("turn.started", turn_index=2, opened_by="peer_message").state == "limit_reached"
+    agent.apply("turn.started", turn_index=2, opened_by="peer_message")
+    row = agent.apply("stop.requested", "window", attempt_id="a", how="now")
+    assert (row.line_code, row.stop_attempt.phase, row.stop_attempt.turn_index) == ("stopping_now", "ready", 2)
 
 
 def test_another_sessions_message_after_a_stop_never_reads_as_the_users_next_message():
@@ -1585,10 +1827,11 @@ def test_a_message_that_joins_a_running_turn_leaves_its_state_its_stop_and_who_w
         stopping.state, stopping.line_code, stopping.stop_attempt, "Review")
 
 
-def test_a_message_that_carries_an_ended_turns_index_puts_an_idle_agent_to_work():
+@pytest.mark.parametrize(("background", "state"), [({}, "idle"), ({"background_tasks": {"count": 1}}, "waiting_outside")])
+def test_a_message_that_carries_an_ended_turns_index_puts_an_idle_agent_to_work(background, state):
     agent = Agent()
     agent.working()
     agent.apply("turn.started", turn_index=1, opened_by="user")
-    agent.apply("turn.ended", turn_index=1, reason="stop")
+    assert agent.apply("turn.ended", turn_index=1, reason="stop", **background).state == state
     assert agent.apply("turn.started", turn_index=1, opened_by="peer_message").state == "working"
     assert agent.apply("turn.ended", turn_index=1, reason="stop").state == "idle"

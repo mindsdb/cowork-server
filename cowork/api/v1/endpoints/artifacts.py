@@ -37,6 +37,7 @@ from cowork.db.scoped import (
 )
 from cowork.db.session import get_session
 from cowork.principal import Principal, get_principal
+from cowork.preview_host.capability import app_label
 from cowork.preview_host.listener import preview_url
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, DesktopOnly, OpenByDesign, WindowProof, require
 from cowork.api.v1.artifact_preview import (
@@ -1352,12 +1353,16 @@ def _adopted_preview_file(path: str, plan: RootsPlan) -> AdoptedPreview | None:
 
 
 def _add_preview_url(payload: dict, artifact: Path, *, snapshot) -> None:
-    """``previewUrl`` on a static mount, while the preview listener runs.
+    """``previewUrl``, while the preview listener runs: a fullstack app's own
+    host, or a static mount's page.
 
     A page directly in `.anton/artifacts/` mounts the folder of every artifact
     in its project, so its link reads that one file. A snapshot copies one
     artifact's folder only."""
-    if payload.get("kind") != "static":
+    if payload.get("kind") == "proxy":
+        ref = {"token": payload["token"], "label": app_label(payload["artifactDir"])}
+        if url := preview_url("app", ref, ()):
+            payload["previewUrl"] = url
         return
     parent = artifact.parent
     one_file = (

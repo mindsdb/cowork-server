@@ -3177,7 +3177,10 @@ def test_the_users_stop_returns_a_send_when_coworks_stop_was_stored_before_its_i
     answer = _read_at_a_fresh_prompt(factory_home=factory_home, library_api=library_api, page_id=page_id,
                                      capability=capability, at=start)
     set_state(db_uri=factory_home.db_uri, state="working")
-    key = start + timedelta(seconds=3)
+    # The Stop's request time is the server's clock, and an observation dated
+    # before it is stale. The key sits far enough past ``start`` for a slow
+    # runner to post the Stop before it.
+    key = start + timedelta(seconds=30)
     if order == "report_first":
         _take_back(library_api=library_api, send_id=answer["send_id"], at=key)
     _stop_now(library_api=library_api, at=key + timedelta(milliseconds=50))
@@ -3467,11 +3470,13 @@ def test_the_kept_replay_of_a_launch_reads_the_turns_a_fresh_replay_reads(*, fac
         lambda: hook(capability=capability, kind="UserPromptSubmit", prompt="Stop after lint.", prompt_id="p-drained",
                      received_at=start + timedelta(seconds=9)),
         lambda: set_state(db_uri=factory_home.db_uri, state="working"),
-        lambda: _stop_now(library_api=library_api, at=start + timedelta(seconds=10)),
+        # The Stop's observations must not predate its request on the server's clock, which a slow runner
+        # reaches well after ``start``.
+        lambda: _stop_now(library_api=library_api, at=start + timedelta(seconds=30)),
         lambda: hook(capability=capability, kind="Interrupt", prompt_id="p-drained", reason="stop", source="user",
-                     via="terminal", received_at=start + timedelta(seconds=11)),
+                     via="terminal", received_at=start + timedelta(seconds=31)),
         lambda: hook(capability=capability, kind="UserPromptSubmit", prompt="Next.", prompt_id="p-2",
-                     received_at=start + timedelta(seconds=20)),
+                     received_at=start + timedelta(seconds=40)),
     ]
     kept = 0
     for step in steps:

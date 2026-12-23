@@ -93,6 +93,7 @@ from sqlmodel import Session, col, select
 
 from cowork.coding.redaction import redact_text
 from cowork.factory.claude_hook_mapping import HookObservation
+from cowork.factory.claude_hook_watch import policy_at
 from cowork.factory.contract import TRAY_QUEUED_CHECK_SECONDS, TRAY_SUBMIT_CHECK_SECONDS
 from cowork.factory.event_stream import append_in_transaction, bounded_data
 from cowork.factory.events import (
@@ -112,12 +113,15 @@ from cowork.factory.mail import USER_RECIPIENT
 from cowork.factory.measurement_contracts import EventSource
 from cowork.factory.findings_document import shared_findings
 from cowork.factory.models import (
+    FactoryClaudeHookState,
     FactoryEventRow,
+    FactorySessionRow,
     LibraryPageRow,
     LibraryTraySendNoteRow,
     LibraryTraySendRow,
     PageVersionRow,
 )
+from cowork.factory.session_state import SessionProjection
 from cowork.factory.tray_contracts import (
     TRAY_OPEN_STATES,
     TRAY_REOPENABLE_KEPT,
@@ -198,6 +202,15 @@ class WriterSend(Protocol):
     session_id: str
 
 
+class TypedSend(CheckedSend, WriterSend, Protocol):
+    """A tray send or a text send's record that Cowork typed into its writer's tab, in the turn ``writer_state``
+    names."""
+
+    harness: str
+    writer_state: str | None
+    reading_turn_index: int | None
+
+
 class _EditInput(BaseModel):
     """The file an Edit, Write or MultiEdit step's input names."""
 
@@ -271,6 +284,94 @@ def submit_check(*, send: CheckedSend, since: datetime) -> None:
     ``since``: Cowork's Enter, the latest ``written`` report, or the end of
     the writer's turn the send was typed under (``tray_checks``)."""
     send.check_due_at = since + SUBMIT_CHECK
+
+
+def hooks_can_confirm(*, session: Session, send: WriterSend) -> bool:
+    """Whether a hook of the send's hosted writer can confirm the prompt that
+    holds its message (``SessionProjection.hooks_can_confirm``). A writer
+    with no Agents row has no cause against it. A Claude Code row learns that
+    its hooks went off only from a later turn no hook opened, so a hook
+    policy of the launch that names a cause (``ClaudeHookPolicy``) counts
+    from its report until a hook arrives after it."""
+    row = session.get(FactorySessionRow, send.session_id)
+    if row is not None and not SessionProjection.model_validate(row.projection).hooks_can_confirm:
+        return False
+    launch = launch_of(session=session, session_id=send.session_id, seq=UNSTORED_SEQ)
+    policy = policy_at(session=session, launch=launch, at=datetime.now(UTC)) if launch is not None else None
+    if policy is None or policy.cause is None:
+        return True
+    state = session.get(FactoryClaudeHookState, send.session_id)
+    heard = state.last_accepted_at if state is not None and state.launch_seq == policy.launch_seq else None
+    return heard is not None and heard >= policy.at
+
+
+def prompt_check(*, session: Session, send: TypedSend, since: datetime) -> None:
+    """Set the check of a message Cowork typed into a hosted tab
+    (``submit_check``), or none while no hook of the tab can confirm its
+    prompt (``hooks_can_confirm``), since the check would call a message the
+    agent read unsent. The message then stays as it was typed until the
+    writer's launch ends, when it needs attention (``beyond_confirming``)."""
+    if hooks_can_confirm(session=session, send=send):
+        submit_check(send=send, since=since)
+    else:
+        send.check_due_at = None
+
+
+def turn_end_check(*, session: Session, send: TypedSend, at: datetime) -> None:
+    """Start the check of a message typed at the next step of the turn that
+    ended at ``at`` (``prompt_check``). A message typed while the tab's
+    hooks reported no turn that ran gets none: the turn that ended isn't the
+    one it was typed under."""
+    if _typed_under_turn(session=session, send=send, end=at):
+        prompt_check(session=session, send=send, since=at)
+
+
+def _typed_under_turn(*, session: Session, send: TypedSend, end: datetime) -> bool:
+    """Whether a turn that the hooks of the writer's newest launch reported,
+    and that began before desktop main reported the message typed, had no
+    end before ``end`` (``LaunchTurns.ran_to``). A turn that ended earlier
+    started the message's check then, which may have been dropped since."""
+    launch = launch_of(session=session, session_id=send.session_id, seq=UNSTORED_SEQ)
+    return launch is not None and LaunchTurns(session=session, launch=launch).ran_to(
+        place=Place(at=send.updated_at, seq=UNSTORED_SEQ), end=end,
+    )
+
+
+def hook_turn_ran(*, session: Session, send: TypedSend, at: datetime) -> bool:
+    """Whether a turn that the hooks of the writer's newest launch reported
+    ran at ``at``, by the agent list too (``LaunchTurns.runs_unlisted_at``).
+    Its end then starts the check of a message typed under it
+    (``turn_end_check``)."""
+    launch = launch_of(session=session, session_id=send.session_id, seq=UNSTORED_SEQ)
+    return launch is not None and LaunchTurns(session=session, launch=launch).runs_unlisted_at(
+        place=Place(at=at, seq=UNSTORED_SEQ),
+    )
+
+
+def _went_with_its_turn(*, session: Session, send: TypedSend, before: int) -> bool:
+    """Whether a turn that the hooks of the writer's newest launch stored
+    before ``before`` reported, and that began before desktop main reported
+    the message typed, never ended: Claude Code's or Codex's queue still held
+    the message."""
+    launch = launch_of(session=session, session_id=send.session_id, seq=before)
+    return launch is not None and LaunchTurns(session=session, launch=launch).never_ended_from(
+        place=Place(at=send.updated_at, seq=UNSTORED_SEQ),
+    )
+
+
+def beyond_confirming(*, session: Session, send: TypedSend, before: int = UNSTORED_SEQ) -> bool:
+    """Whether Cowork typed and entered ``send``, a tray send or a text
+    send's record that waits for its prompt, where no hook could report that
+    prompt, so a missing prompt says nothing of whether the writer read it:
+    it has no submit check (``prompt_check``), and one typed into a working
+    writer no hook-reported turn that still runs, whose end would start that
+    check (``turn_end_check``). A turn that ended with no check left says
+    the tab's hooks stopped. ``before`` as in ``_went_with_its_turn``."""
+    if send.harness in STREAM_SOURCES or send.check_due_at is not None or send.reading_turn_index is not None:
+        return False
+    if send.state not in (*_TYPED_STATES, "written"):
+        return False
+    return send.writer_state != "working" or not _went_with_its_turn(session=session, send=send, before=before)
 
 
 def queue_check(*, send: CheckedSend, now: datetime) -> None:
@@ -1107,7 +1208,8 @@ def _settle_ended_reads(*, session: Session, end: FactoryEvent, row: FactoryEven
 def _move_checks(*, session: Session, end: FactoryEvent, at: datetime) -> None:
     """At the writer's turn end at ``at``: a ``next_step`` send no prompt
     holds, typed before the end under the turn it ended, gets its submit
-    check, due ``TRAY_SUBMIT_CHECK_SECONDS`` after the end; and the check
+    check, due ``TRAY_SUBMIT_CHECK_SECONDS`` after the end, when the
+    writer's hooks can confirm it (``turn_end_check``); and the check
     of each ``queued`` send that has one counts from the end when that is
     later than its queuing (``queue_check``)."""
     sends = _writer_sends(
@@ -1128,7 +1230,7 @@ def _move_checks(*, session: Session, end: FactoryEvent, at: datetime) -> None:
                 if isinstance(end, TurnEnded) and end.source == STREAM_SOURCES[send.harness]:
                     send.check_due_at = at + QUEUED_CHECK
             else:
-                submit_check(send=send, since=at)
+                turn_end_check(session=session, send=send, at=at)
         else:
             assert send.check_due_at is not None
             send.check_due_at = max(send.check_due_at, at + QUEUED_CHECK)
@@ -1241,7 +1343,9 @@ def return_undrainable_sends(*, session: Session, end: FactoryEvent, row: Factor
     ``not_delivered`` each ``typed`` or ``next_step`` send that no prompt
     can read anymore: one no prompt holds, and one whose queued prompt
     hadn't drained when the launch ended, since Claude Code's queue went
-    with its process. A ``next_step`` send whose prompt drained in that
+    with its process. One typed where no hook could report its prompt moves
+    to ``needs_attention`` as a ``read`` one does below, since the writer may
+    have read it (``beyond_confirming``). A ``next_step`` send whose prompt drained in that
     launch, which a failed drain join left behind, is read at that drain
     instead, the launch a newer one replaced included. A ``read`` send no
     turn end settled moves to ``needs_attention``: ``writer_interrupted`` at
@@ -1263,16 +1367,18 @@ def return_undrainable_sends(*, session: Session, end: FactoryEvent, row: Factor
     )
 
 
-def return_sends_at_quit(*, session: Session, launch: FactoryEventRow, at: datetime) -> None:
+def return_sends_at_quit(*, session: Session, launch: FactoryEventRow, at: datetime, keep_queued: bool = False) -> None:
     """At a quit of Cowork that stores no end of the writer's launch, as
     when the writer is idle, settle the writer's queued and sending sends
     (``return_unwritten_sends_at_quit``), return the sends no prompt can
     read anymore, as ``return_undrainable_sends`` does, since Claude Code's
-    input and queue go with its process, and move a ``read`` send, and a
-    ``proposed`` send whose go reopened the writer, to ``needs_attention``
-    with ``writer_interrupted``."""
+    input and queue go with its process, and move a ``read`` send, a
+    ``proposed`` send whose go reopened the writer, and a typed send no hook
+    could confirm (``beyond_confirming``) to ``needs_attention`` with
+    ``writer_interrupted``. ``keep_queued`` as in
+    ``return_unwritten_sends_at_quit``."""
     assert launch.session_id is not None
-    return_unwritten_sends_at_quit(session=session, launch=launch, at=at)
+    return_unwritten_sends_at_quit(session=session, launch=launch, at=at, keep_queued=keep_queued)
     _return_undrainable(
         session=session, session_id=launch.session_id, user_id=launch.user_id, project_id=launch.project_id,
         before=UNSTORED_SEQ, at=at, attention="writer_interrupted",
@@ -1280,7 +1386,9 @@ def return_sends_at_quit(*, session: Session, launch: FactoryEventRow, at: datet
     )
 
 
-def return_unwritten_sends_at_quit(*, session: Session, launch: FactoryEventRow, at: datetime) -> None:
+def return_unwritten_sends_at_quit(
+    *, session: Session, launch: FactoryEventRow, at: datetime, keep_queued: bool = False,
+) -> None:
     """At any quit of Cowork, settle each of the writer's sends that has no
     ``written`` report. A ``queued`` one moves to ``needs_attention`` with
     ``writer_ended``: its notes stay out of the tray, and the user's Retry
@@ -1294,7 +1402,13 @@ def return_unwritten_sends_at_quit(*, session: Session, launch: FactoryEventRow,
     sending clock to return it as lost. Every quit runs it: one that stores
     no end of the launch (``return_sends_at_quit``), one that stores the
     writer's ``interrupted``, and one at a Stopped writer, which stores
-    nothing."""
+    nothing. With ``keep_queued``, a ``queued`` send stays: at the stop of
+    Codex's trust step (``session_launches.runs_the_trust_step``), which
+    desktop main stops the same way for its Start or Resume, and at the end
+    of a process that desktop main relaunches
+    (``contract.HostedTabExit.relaunching``). Its queue then types the send
+    into the agent that starts. After a real quit of the trust step, that
+    read at the next start returns it."""
     assert launch.session_id is not None
     with _join(session=session, join="quit"):
         sends = _writer_sends(
@@ -1304,6 +1418,8 @@ def return_unwritten_sends_at_quit(*, session: Session, launch: FactoryEventRow,
                 and_(LibraryTraySendRow.state == "sending", col(LibraryTraySendRow.reading_turn_index).is_(None)),
             ),
         )
+        if keep_queued:
+            sends = [send for send in sends if send.state != "queued"]
         for send in sends:
             if send.state == "queued":
                 attend(send=send, reason="writer_ended", at=at)
@@ -1391,6 +1507,11 @@ def _return_undrainable(
                     attend(send=send, reason=attention, at=at)
                     session.add(send)
                     changes.append(send_changed(session=session, send=send, source="sidecar"))
+                continue
+            if reading is None and beyond_confirming(session=session, send=send, before=before):
+                attend(send=send, reason=attention, at=at)
+                session.add(send)
+                changes.append(send_changed(session=session, send=send, source="sidecar"))
                 continue
             return_send(send=send, reason="not_delivered", at=at)
             session.add(send)

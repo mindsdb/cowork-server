@@ -1,12 +1,14 @@
 """Read the launch that currently owns a Factory session's identity."""
 
 import logging
+import re
 from collections.abc import Collection
 from itertools import batched
+from pathlib import PurePath
 from typing import NamedTuple, cast
 
 from pydantic import ValidationError
-from sqlalchemy import and_, func, or_, true, tuple_
+from sqlalchemy import and_, case, func, or_, true, tuple_
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
@@ -18,7 +20,8 @@ from cowork.factory.coordinator_successors import visible_coordinator
 from cowork.factory.events import NOT_BACK_REASON, USER_END_REASONS, Harness, SessionLaunchingData
 from cowork.factory.library_listing import listed
 from cowork.factory.models import (
-    FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow, LibraryPageRow,
+    FactoryClaudeHookState, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation,
+    FactorySessionRow, LibraryPageRow,
 )
 from cowork.factory.session_state import STARTING_SESSION_STATES, SessionProjection, SessionRow
 from cowork.factory.work_item_contracts import FlowAgent
@@ -413,23 +416,57 @@ def open_hosted_launches_in_transaction(
     ).order_by(col(FactoryEventRow.seq))).all())
 
 
-def hosting_launch_in_transaction(*, session: Session, harness_session_id: str) -> FactoryEventRow | None:
-    """The open Claude Code launch whose tab holds the conversation ``harness_session_id``, in any account and project
-    of the store, or None for a conversation no agent of Cowork's runs. A first launch's conversation has the
-    agent's own session ID, so that ID counts too until a process registers on the launch (``registered_on``) with
-    its conversation."""
+#: The file name of a Claude Code session's socket, which names the session's process.
+_SESSION_SOCKET = re.compile(r"([1-9][0-9]{0,9})\.sock")
+
+
+def _socket_pid(*, socket: str) -> int | None:
+    """The process ID in the socket path ``socket``, or None for a file name of another form."""
+    named = _SESSION_SOCKET.fullmatch(PurePath(socket).name)
+    return int(named[1]) if named is not None else None
+
+
+def hosting_launch_in_transaction(
+    *, session: Session, harness_session_id: str, name: str, socket: str,
+) -> FactoryEventRow | None:
+    """The open Claude Code launch, in any account and project of the store, that runs the Claude Code session ``name``
+    with the conversation ``harness_session_id`` and the socket path ``socket``, or None for a session no agent of
+    Cowork's runs. Any of these finds the launch:
+
+    - Its tab holds the conversation.
+    - Its tab holds the process ID that names the socket. When the SessionStart hook of a new conversation is lost, the
+      tab keeps the earlier one, and the process is still the same.
+    - Its hooks reported the conversation, which they can do before the process registers (``registered_on``).
+    - It has the session's name, which desktop main passes to Claude Code, and it holds neither a registered process
+      nor an exit record. Until the first hook, the store holds no other sign of the process. A stop before the
+      spawn, as by a quit, leaves the launch open with an exit record, and no process runs on it.
+
+    A tab's process ID counts only on the launch it registered on, so the ID of a process that ended with no exit
+    record, as in a crash, stops counting at the agent's next launch."""
     # An alias, so the closed-tab check in ``_launch_is_active`` keeps its own FROM.
     tab = aliased(FactoryHostedTab)
-    return session.exec(select(FactoryEventRow).outerjoin(tab, tab.tab_id == FactoryEventRow.session_id).where(
+    hooks = aliased(FactoryClaudeHookState)
+    known = [tab.harness_session_id == harness_session_id, hooks.harness_session_id == harness_session_id]
+    pid = _socket_pid(socket=socket)
+    if pid is not None:
+        known.append(and_(tab.pid == pid, tab.launch_seq == FactoryEventRow.seq))
+    runs_it = or_(*known)
+    exited = select(FactoryHostedExit.session_id).where(
+        FactoryHostedExit.session_id == FactoryEventRow.session_id, FactoryHostedExit.launch_seq == FactoryEventRow.seq,
+    ).exists()
+    starts_it = and_(
+        col(FactoryEventRow.data)["name"].as_string() == name,
+        col(tab.launch_seq).is_distinct_from(FactoryEventRow.seq), ~exited,
+    )
+    launches = select(FactoryEventRow).outerjoin(tab, tab.tab_id == FactoryEventRow.session_id).outerjoin(
+        hooks, and_(hooks.session_id == FactoryEventRow.session_id, hooks.launch_seq == FactoryEventRow.seq),
+    ).where(
         FactoryEventRow.source == "launcher", FactoryEventRow.kind == "session.launching",
-        FactoryEventRow.harness == "claude_code",
-        or_(
-            tab.harness_session_id == harness_session_id,
-            and_(FactoryEventRow.session_id == harness_session_id,
-                 or_(col(tab.harness_session_id).is_(None),
-                     col(tab.launch_seq).is_distinct_from(FactoryEventRow.seq))),
-        ),
-        _launch_is_active(),
+        FactoryEventRow.harness == "claude_code", or_(runs_it, starts_it), _launch_is_active(),
+    )
+    # The user can give an agent's session the name of another agent that is starting, so the sure match comes first.
+    return session.exec(launches.order_by(
+        case((runs_it, 0), else_=1), col(FactoryEventRow.seq).desc(),
     ).limit(1)).first()
 
 

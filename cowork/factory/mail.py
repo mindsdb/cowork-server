@@ -148,7 +148,11 @@ def _unknown_session(*, scope: SessionScope, **details: object) -> MailError:
 def _listed_session_refusal(*, scope: SessionScope) -> MailError:
     """The refusal of a name that is no agent's and that the Project's list of Claude Code sessions covers."""
     if scope.harness == "claude_code":
-        action = "Use SendMessage to message that session."
+        # A wildcard can also cover the name of an agent that ended, or a mistyped one.
+        action = (
+            "If you mean a Claude Code session outside Cowork, use SendMessage. Otherwise, use one of the names in "
+            "this answer."
+        )
     else:
         action = "Only a Claude Code agent can message that session. Mail one of this project's agents instead."
     return _unknown_session(scope=scope, message=(

@@ -26,6 +26,7 @@ from cowork.factory.hosted_tabs import record_exit
 from cowork.factory.library_contracts import Anchor
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import (
+    AskRow,
     FactoryEventRow,
     FactoryHostedTab,
     FactorySessionRow,
@@ -614,6 +615,109 @@ def test_an_exit_resume_can_continue_keeps_the_queued_send(*, factory_home, libr
     ))
     assert _stored(factory_home=factory_home, send_id=send_id).state == "queued"
     assert tray_notes(client=library_api, page_id=page) == []
+
+
+@pytest.mark.parametrize("opened_by", ["the launch", "desktop main in its place"])
+@pytest.mark.parametrize("stopped_by", ["start", "the user"])
+def test_a_codex_trust_steps_stop_keeps_the_queued_send_for_the_agent_its_start_runs(
+    *, factory_home, library_api, page, opened_by, stopped_by,
+):
+    """Desktop main stops the trust step for its Start as it does at a quit, and the user may quit Codex there."""
+    db_uri = factory_home.db_uri
+    seq = launch(db_uri=db_uri, harness="codex_tab", trust_step=opened_by == "the launch")
+    spawn(db_uri=db_uri, expected_seq=seq, trust_step=True)
+    send_id = _queued(factory_home=factory_home, library_api=library_api, page_id=page, state="waiting_on_trust")["send_id"]
+    assert release(client=library_api, send_id=send_id).json()["reason"] == "needs_you"
+    record_exit(db_uri=db_uri, session_id=WRITER, exited=HostedTabExit(
+        quitting=stopped_by == "start", pid=4242, exit_code=None if stopped_by == "start" else 0,
+    ))
+    assert _stored(factory_home=factory_home, send_id=send_id).state == "queued"
+    if stopped_by == "the user":
+        assert release(client=library_api, send_id=send_id).json()["reason"] == "stopped"
+    seq = launch(db_uri=db_uri, harness="codex_tab", relaunch="start_again")
+    spawn(db_uri=db_uri, expected_seq=seq)
+    set_state(db_uri=db_uri, state="idle")
+    assert release(client=library_api, send_id=send_id, screen_turn="idle", screen_box="clear").json()["delivered"] == "to_type"
+    assert tray_notes(client=library_api, page_id=page) == []
+
+
+@pytest.mark.parametrize("row", ["stopped", "plan_review"])
+def test_a_trust_steps_stop_keeps_the_queued_send_of_a_stopped_agent_and_of_one_with_an_open_plan(
+    *, factory_home, library_api, page, row,
+):
+    db_uri = factory_home.db_uri
+    seq = launch(db_uri=db_uri, harness="codex_tab")
+    spawn(db_uri=db_uri, expected_seq=seq)
+    send_id = _queued(factory_home=factory_home, library_api=library_api, page_id=page, state="needs_you")["send_id"]
+    seq = launch(db_uri=db_uri, harness="codex_tab", relaunch="restore", trust_step=True)
+    spawn(db_uri=db_uri, expected_seq=seq, trust_step=True)
+    if row == "stopped":
+        set_state(db_uri=db_uri, state="stopped")
+        with write_transaction(db_uri=db_uri) as session:
+            tab = session.get(FactoryHostedTab, WRITER)
+            tab.state = "stopped"
+            session.add(tab)
+    else:
+        with write_transaction(db_uri=db_uri) as session:
+            session.add(AskRow(
+                ask_id="ask-1", kind="plan_review", harness="codex_tab", source="hook", session_id=WRITER,
+                user_id=OWNER, project_id=PROJECT, summary="Plan", plan="Write the tests.",
+                questions=[], parts=[], changes=[], files=[], answerable_in=["inbox"],
+                rules=[], secret=False, messages_unchecked=False, state="open", opened_at=datetime.now(UTC),
+            ))
+    record_exit(db_uri=db_uri, session_id=WRITER, expected_seq=seq, exited=HostedTabExit(quitting=True, pid=4242))
+    assert _stored(factory_home=factory_home, send_id=send_id).state == "queued"
+
+
+@pytest.mark.parametrize("relaunching", [True, False])
+@pytest.mark.parametrize("state", ["waiting_on_trust", "needs_you", "stopped"])
+def test_the_end_of_a_process_for_a_relaunch_keeps_the_queued_send_and_a_quit_does_not(
+    *, factory_home, library_api, page, writer, state, relaunching,
+):
+    """Start again at Claude Code's trust prompt and a plan's go both end the process and start another at once."""
+    db_uri = factory_home.db_uri
+    send_id = _queued(factory_home=factory_home, library_api=library_api, page_id=page, state=state)["send_id"]
+    record_exit(db_uri=db_uri, session_id=WRITER, exited=HostedTabExit(quitting=True, relaunching=relaunching, pid=4242))
+    stored = _stored(factory_home=factory_home, send_id=send_id)
+    if not relaunching:
+        assert (stored.state, stored.reason) == ("needs_attention", "writer_ended")
+        return
+    assert stored.state == "queued"
+    seq = launch(db_uri=db_uri, relaunch="start_again")
+    spawn(db_uri=db_uri, expected_seq=seq)
+    set_state(db_uri=db_uri, state="idle")
+    assert release(client=library_api, send_id=send_id, screen_turn="idle", screen_box="clear").json()["delivered"] == "to_type"
+    assert tray_notes(client=library_api, page_id=page) == []
+
+
+@pytest.mark.parametrize("registered", [True, False])
+def test_a_send_waits_for_the_resume_of_a_codex_agent_whose_relaunch_failed(*, factory_home, library_api, page, registered):
+    """Whether a process registered on the relaunch or none did, its row offers Resume."""
+    db_uri = factory_home.db_uri
+    ready_writer(db_uri=db_uri, harness="codex_tab")
+    record_exit(db_uri=db_uri, session_id=WRITER, exited=HostedTabExit(quitting=True, pid=4242))
+    seq = launch(db_uri=db_uri, harness="codex_tab", relaunch="restore")
+    if registered:
+        spawn(db_uri=db_uri, expected_seq=seq)
+    record_exit(db_uri=db_uri, session_id=WRITER, expected_seq=seq, exited=HostedTabExit(
+        quitting=False, pid=4242 if registered else None, exit_code=1 if registered else None,
+    ))
+    answer = send(client=library_api, page_id=page, notes=[add_note(client=library_api, page_id=page)]).json()
+    assert (answer["delivered"], answer["reason"]) == ("queued", "stopped")
+
+
+@pytest.mark.parametrize("relaunching", [True, False])
+def test_a_relaunch_that_started_no_process_keeps_the_queued_send_while_it_can_be_tried_again(
+    *, factory_home, library_api, page, writer, relaunching,
+):
+    """Desktop main closes the launch the sidecar opened for it, with a second receipt."""
+    db_uri = factory_home.db_uri
+    send_id = _queued(factory_home=factory_home, library_api=library_api, page_id=page, state="needs_you")["send_id"]
+    record_exit(db_uri=db_uri, session_id=WRITER, exited=HostedTabExit(quitting=True, relaunching=True, pid=4242))
+    seq = launch(db_uri=db_uri, relaunch="resume")
+    record_exit(db_uri=db_uri, session_id=WRITER, expected_seq=seq, exited=HostedTabExit(quitting=True, relaunching=relaunching))
+    stored = _stored(factory_home=factory_home, send_id=send_id)
+    assert (stored.state, stored.reason) == (("queued", "needs_you") if relaunching else ("needs_attention", "writer_ended"))
 
 
 def _redirects(*, factory_home) -> list[tuple[str, str]]:
