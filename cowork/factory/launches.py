@@ -832,7 +832,7 @@ def _work_item_mode_changed(*, row: AskRow, pick: GoPick, item: WorkItem | None)
 
 def reopen_changed_permission(*, db_uri: str, ask_id: str, opened_seq: int) -> None:
     """Give an unused go that no longer stands a fresh card, so the user's next click binds what the card shows
-    then: a go whose Code Project's permission mode changed, a Claude Code or Codex go whose work item's Mode
+    then: a go whose Code Project turned to or from Read only, a Claude Code or Codex go whose work item's Mode
     changed since the click (``_work_item_mode_changed``), a go Auto recorded for a work item that went back to
     Manual, and a go Auto recorded whose agent would not run on MindsHub or would not ask before it writes. A go whose
     work item is gone or closed (``go_item_closed``) gets no card, as in ``fail_launch``, since no go on that work item

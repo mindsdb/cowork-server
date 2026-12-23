@@ -807,6 +807,11 @@ class CodingService(
                 raise ValueError("Web search is unavailable for Windows Local tasks.")
             check_controls(updates.permission_mode or current.permission_mode,
                            updates.network_access or False, updates.additional_dirs or [])
+        if current.factory_reads_only and updates.permission_mode not in {None, PermissionMode.read_only}:
+            # Factory starts an agent that writes no code in Read only. In
+            # build task mode, nothing else keeps it from writing in a
+            # project folder it works in place.
+            raise ValueError("A Factory agent that writes no code stays Read only")
         with self.runtimes.session_lock(session_id):
             if updates.model_fields_set == {"permission_mode"} and updates.permission_mode is not None:
                 with self._lock:
@@ -819,19 +824,15 @@ class CodingService(
             ) as session:
                 if self.runtimes.terminal_is_running(session_id):
                     raise RuntimeError("Stop the task terminal before changing task controls")
-                if session.factory_reads_only and updates.permission_mode not in {None, PermissionMode.read_only}:
-                    # Factory starts an agent that writes no code in Read only. In
-                    # build task mode, nothing else keeps it from writing in a
-                    # project folder it works in place.
-                    raise ValueError("A Factory agent that writes no code stays Read only")
                 values = updates.model_dump(exclude_none=True)
                 # None is a real effort (the model's own default), so an explicit null clears it.
                 if "reasoning_effort" in updates.model_fields_set and updates.reasoning_effort is None:
                     values["reasoning_effort"] = None
                 if "additional_dirs" in values:
                     values["additional_dirs"] = validate_directories(values["additional_dirs"])
-                next_permission = values.get("permission_mode", session.permission_mode)
-                if getattr(next_permission, "value", next_permission) == "full_access":
+                if updates.permission_mode is not None:
+                    values["permission_picked"] = True
+                if (updates.permission_mode or session.permission_mode) == PermissionMode.full_access:
                     values["network_access"] = True
                 self.runtimes.close_locked(session_id)
                 return self._save_config(session, values, lambda current: self._apply_config_update(current, values))
@@ -841,14 +842,20 @@ class CodingService(
     ) -> CodingSession:
         """Save a settings change that sets ``values`` on ``session`` in one store update. A Factory agent's change
         of its model, effort or permission also adds the event its records follow (``settings_event``)."""
-        if self.engine_events is not None and self.engine_events.owns(session_id=session.id):
-            from cowork.factory.engine_event_map import settings_event
-
-            changed = settings_event(task=session, values=values)
-            if changed is not None:
-                self.store.append_event(session.id, changed, update)
-                return self.store.load_session(session.id)
+        changed = self._settings_event(session, values)
+        if changed is not None:
+            self.store.append_event(session.id, changed, update)
+            return self.store.load_session(session.id)
         return self.store.update_session(session.id, update)
+
+    def _settings_event(self, session: CodingSession, values: dict) -> CodingEvent | None:
+        """The event a Factory agent's records follow when ``values`` change its model, effort or permission. None for
+        any other task, and for a change of none of the three."""
+        if self.engine_events is None or not self.engine_events.owns(session_id=session.id):
+            return None
+        from cowork.factory.engine_event_map import settings_event
+
+        return settings_event(task=session, values=values)
 
     def _set_next_permission(self, session_id: str, permission_mode: PermissionMode) -> CodingSession:
         """Keep a mode chosen during a turn for the next one: Codex fixes a turn's permissions when it starts."""
@@ -858,6 +865,7 @@ class CodingService(
 
         def choose(current: CodingSession) -> None:
             current.next_permission_mode = None if permission_mode == current.permission_mode else permission_mode
+            current.permission_picked = True
 
         return self.store.update_session(session_id, choose)
 

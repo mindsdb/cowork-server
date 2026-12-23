@@ -772,6 +772,25 @@ async def test_a_reopen_after_a_hosted_plans_go_resumes_read_only(api, body, fac
         assert (await relaunched(client, writer))["plan_approved"] is False
 
 
+async def test_a_reopen_sets_ask_in_the_inbox_on_an_older_go_and_a_restore_keeps_it(
+    api, body, factory_home, parser_checkout,
+):
+    """An older build recorded the go with Ask in the Inbox off. The person reopens the ended agent from the tray, so
+    it starts as a new go does, and the go keeps that for the agent's later restore (``relaunched`` reads it)."""
+    async with api as client:
+        writer = await hosted_codex_writer(client, body, factory_home)
+        with write_transaction(db_uri=writer.db_uri) as db:
+            go = db.exec(select(AskRow).where(AskRow.launch_session_id == writer.session_id)).one()
+            go.go_pick = {name: value for name, value in go.go_pick.items() if name != "ask_first"}
+            db.add(go)
+            ask_id = go.ask_id
+        await codex_exits(client, writer.session_id, writer.seq)
+        await relaunched(client, writer, intent="reopen")
+        with read_transaction(db_uri=writer.db_uri) as db:
+            assert db.get(AskRow, ask_id).go_pick["ask_first"] is True
+        await relaunched(client, writer)
+
+
 async def test_a_hosted_plans_go_covers_only_the_conversation_that_reported_it(api, body, factory_home, parser_checkout):
     async with api as client:
         writer = await hosted_codex_writer(client, body, factory_home)

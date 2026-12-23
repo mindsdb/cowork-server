@@ -449,6 +449,11 @@ class CodingTurnOperations:
             # Mode changes must finish preflight before allocating a new run.
             if continue_completed:
                 self._continue_completed_task(session)
+            if session.next_permission_mode is not None:
+                # This turn takes the mode picked during the last one (mark_running), as a pick on an idle task does.
+                changed = self._settings_event(session, {"permission_mode": session.next_permission_mode})
+                if changed is not None:
+                    self.store.append_event(session_id, changed)
             self._emit(
                 session_id,
                 CodingEvent(
