@@ -256,6 +256,12 @@ CLOSE_END_REASON = "work_item_closed"
 #: and a work item's close. Each ends the launch for good, as End agent does.
 #: Only End agent's is a click on the agent itself, which Records counts.
 USER_END_REASONS = frozenset({END_AGENT_REASON, CLOSE_END_REASON})
+#: The ``session.ended`` reason of a hosted process that exited.
+PROCESS_EXIT_REASON = "process_exit"
+#: The ``session.ended`` reason of a Codex tab's relaunch whose process exited
+#: with an error before the agent came back
+#: (``session_launches.never_came_back``), stored with source ``launcher``.
+NOT_BACK_REASON = "not_back"
 #: The ``session.ended`` reason the Anton adapter stores, with source
 #: ``anton_stream``, when an Anton agent's chat was deleted
 #: (``cowork.factory.anton_event_map.chat_deleted``).
@@ -603,6 +609,8 @@ class ReportWrittenData(EventData):
     #: writer, an agent started to update the page; left out for the writer's
     #: own saves.
     actor_name: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The submitting stage's own change in the shared findings document.
+    contribution_summary: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class TraySendChangedData(EventData):

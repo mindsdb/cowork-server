@@ -24,6 +24,7 @@ from cowork.factory.events import (
     END_AGENT_REASON, ReasonData, SessionEnded, SessionLaunching, SessionLaunchingData, SessionTrustPending,
 )
 from cowork.factory.go_records import GoPick, record_go
+from cowork.factory.findings_document import findings_page_id
 from cowork.factory.library import trash_page, write_page
 from cowork.factory.library_contracts import SourcePageCreate, SourceText
 from cowork.factory.library_intake import create_source_page
@@ -94,9 +95,7 @@ def test_four_groups_match_only_their_fields_across_the_signed_in_accounts_proje
     _launch(db_uri=uri, owner="other", project=project, item=foreign.id, session_id="agent-b", name="Private login flake")
     _launch(db_uri=uri, owner="owner", project=other_project, item=None, session_id="agent-c", name="Another agent")
     page = write_report("Login flake: a shared fixture", "zebra", project=other_project, work_item_id=None)
-    write_report("Login flake from the other owner", owner="other", project=project, work_item_id=foreign.id)
-    trash = write_report("Login flake in the Trash", project=project, work_item_id=item.id)
-    trash_page(db_uri=uri, owner_user_id="owner", page_id=trash.page_id)
+    trash_page(db_uri=uri, owner_user_id="owner", page_id=findings_page_id(item.id))
 
     with write_transaction(db_uri=uri) as db:
         _change_item(db=db, item=item, state="in_progress", flow_step="review", agent_step="fix_plan")
@@ -167,7 +166,7 @@ def test_each_group_matches_a_title_in_nfd_by_a_query_in_nfc_and_the_other_way_r
 
     for q in ("résumé ガイド", nfd.upper()):
         assert [(hit["type"], hit["id"]) for hit in _search(client=library_api, q=q)] == [
-            ("work_item", item.id), ("agent", "agent-a"), ("message", "mail-a"),
+            ("work_item", item.id), ("agent", "agent-a"), ("page", findings_page_id(item.id)), ("message", "mail-a"),
         ], q
 
 
@@ -184,7 +183,8 @@ def test_running_uses_own_agents_and_search_filters_before_its_limit(
     assert _search(client=library_api, q="Restore tests")[0]["running"] is False
     _launch(db_uri=uri, owner="owner", project=project, item=None, session_id="joined", name="Build agent")
     join_work_item(db_uri=uri, owner_user_id="owner", work_item_id=item.id, session_id="joined")
-    work, agent = _search(client=library_api, q="Restore tests")
+    work, agent, findings = _search(client=library_api, q="Restore tests")
+    assert findings["id"] == findings_page_id(item.id)
     assert work["running"] is True and not work["needs_you"]
     assert (agent["id"], agent["work_item_title"]) == ("joined", item.title)
     with write_transaction(db_uri=uri) as db:
@@ -210,7 +210,7 @@ def test_an_exact_id_precedes_newer_title_matches(factory_home, factory_work_ite
     for index in range(26):
         _create(factory_home, factory_work_item_project, f"Follow up {original.id} in project {index}")
     for query in (short_work_item_id(original.id), original.id):
-        hits = _search(client=library_api, q=query)
+        hits = [hit for hit in _search(client=library_api, q=query) if hit["type"] == "work_item"]
         assert len(hits) == 25
         assert hits[0]["id"] == original.id
         assert all(original.id in hit["title"] for hit in hits[1:])
@@ -250,7 +250,8 @@ def test_items_with_one_updated_at_fall_back_to_the_newest_created(
     with write_transaction(db_uri=factory_home.db_uri) as db:
         for index, item in enumerate(items):
             _change_item(db=db, item=item, updated_at=tied, created_at=tied + timedelta(minutes=index))
-    assert [hit["id"] for hit in _search(client=library_api, q="Tied result")] == [item.id for item in reversed(items)]
+    hits = _search(client=library_api, q="Tied result")
+    assert [hit["id"] for hit in hits if hit["type"] == "work_item"] == [item.id for item in reversed(items)]
 
 
 @pytest.mark.usefixtures("handoff_held")
@@ -264,7 +265,7 @@ def test_work_item_needs_you_matches_the_inbox_ask_kinds(factory_home, factory_w
                Ask(ask_id=kind, kind=kind, work_item_id=item.id, summary=kind, answerable_in=["inbox"]))
         with write_transaction(db_uri=uri) as db:
             db.add(ask_row(ask=ask, user_id="owner", project_id=project, source="sidecar"))
-    hits = _search(client=library_api, q="Ask category")
+    hits = [hit for hit in _search(client=library_api, q="Ask category") if hit["type"] == "work_item"]
     assert {hit["title"].removeprefix("Ask category "): hit["needs_you"] for hit in hits} == {
         kind: kind in SEARCH_BLOCKING_ASK_KINDS for kind in get_args(AskKind)
     }
@@ -359,7 +360,7 @@ def test_pages_identify_the_writer_at_creation_and_the_project_of_a_personal_sou
     for agent in ("Build A", "Build B"):
         _launch(db_uri=uri, owner="owner", project=project, item=item.id, session_id=agent, name=agent)
         write_page(db_uri=uri, owner_user_id="owner", project_id=project, work_item_id=item.id, session_id=agent,
-                   flow_agent="build", harness="claude_code", kind="findings", title="Same report", markdown="Findings")
+                   flow_agent="build", harness="claude_code", kind="plan", title="Same report", markdown="Findings")
     _launch(db_uri=uri, owner="owner", project=project, item=item.id, session_id="Build A", name="Newer launch")
     found = _search(client=library_api, q="Same report")
     assert {(hit["writer"], hit["writer_name"], hit["writer_is_user"]) for hit in found} == {
@@ -447,7 +448,8 @@ def test_old_work_items_and_hidden_descriptions(factory_home, factory_work_item_
             _change_item(db=db, item=item, state=state, item_type=item_type, snoozed_until=snoozed)
         expected[item.id] = (state, item_type, snoozed)
     hits = _search(client=library_api, q="Record:")
-    assert all(hit["type"] == "work_item" for hit in hits)
+    assert {hit["id"] for hit in hits if hit["type"] == "page"} == {findings_page_id(key) for key in expected}
+    hits = [hit for hit in hits if hit["type"] == "work_item"]
     assert {hit["id"]: (hit["state"], hit["item_type"],
             datetime.fromisoformat(hit["snoozed_until"]) if hit["snoozed_until"] else None) for hit in hits} == expected
     assert _search(client=library_api, q="hidden description phrase") == []

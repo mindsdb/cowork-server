@@ -31,6 +31,7 @@ from cowork.factory.anton_bridge import (
     agent_tools,
 )
 from cowork.factory.event_stream import append_event
+from cowork.factory.findings_document import findings_page_id
 from cowork.factory.library import trash_page
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.mcp_tools import Tool, ToolInput
@@ -243,10 +244,9 @@ def test_every_tool_the_prompt_line_names_exists(store, factory_work_item_projec
 
 
 def _pages(store) -> list[tuple]:
-    """Each Library page an agent wrote: its id, owner, project, work item and writer, with the version at its head.
-    A work item's note has no writer, so it isn't listed."""
+    """Each analysis page and its head, including the shared work-item findings."""
     with read_transaction(db_uri=store.db_uri) as db:
-        rows = db.exec(select(LibraryPageRow).where(col(LibraryPageRow.writer_session_id).is_not(None))
+        rows = db.exec(select(LibraryPageRow).where(LibraryPageRow.kind != "note")
                        .order_by(col(LibraryPageRow.created_at))).all()
         return [
             (row.page_id, row.owner_user_id, row.project_id, row.work_item_id, row.writer_session_id, row.head_version)
@@ -265,16 +265,17 @@ def _reports(store) -> list[tuple]:
         ]
 
 
-def test_an_agent_writes_and_updates_its_own_page_and_reads_it(store, factory_work_item_project):
+def test_an_agent_updates_its_work_items_findings_and_reads_them(store, factory_work_item_project):
     session_id = launch_anton(store=store, project=factory_work_item_project)
     item_id = agent_scope(db_uri=store.db_uri, session_id=session_id).work_item_id
     tools = _tools(store, session_id)
 
     written = _call(tools, "library_write", _findings())
     page = json.loads(written.content)
-    # The page is the agent's, under its project and work item, and its save is the agent's report.
-    assert _pages(store) == [(page["page_id"], USER, factory_work_item_project, item_id, session_id, 1)]
-    assert _reports(store) == [(session_id, "anton", factory_work_item_project, item_id, page["page_id"], 1)]
+    # The work item owns the page. Each report records the session that contributed its version.
+    assert page["page_id"] == findings_page_id(item_id)
+    assert _pages(store) == [(page["page_id"], USER, factory_work_item_project, item_id, None, 2)]
+    assert _reports(store) == [(session_id, "anton", factory_work_item_project, item_id, page["page_id"], 2)]
     updated = _call(tools, "library_write", _findings(markdown="# Retry limits\n\nFour jobs retry.",
                                                       page_id=page["page_id"], base_version=page["version"]))
     read = _call(tools, "library_read", {"address": page["page_id"]})
@@ -282,9 +283,9 @@ def test_an_agent_writes_and_updates_its_own_page_and_reads_it(store, factory_wo
     assert written.ok and updated.ok and read.ok
     assert json.loads(updated.content)["version"] == page["version"] + 1
     assert "Four jobs retry." in read.content
-    assert _pages(store) == [(page["page_id"], USER, factory_work_item_project, item_id, session_id, 2)]
+    assert _pages(store) == [(page["page_id"], USER, factory_work_item_project, item_id, None, 3)]
     assert _reports(store) == [(session_id, "anton", factory_work_item_project, item_id, page["page_id"], version)
-                               for version in (1, 2)]
+                               for version in (2, 3)]
 
 
 def test_an_agent_cannot_name_another_session_or_an_unknown_field(store, factory_work_item_project):
@@ -372,7 +373,7 @@ def test_an_agents_row_names_the_page_it_saved_last(store, factory_work_item_pro
     assert _row(store, session_id, owner=None).latest_page is None
     # A page moved to the Trash no longer counts, and the one saved before it shows again.
     trash_page(db_uri=store.db_uri, owner_user_id=USER, page_id=second["page_id"])
-    assert _row(store, session_id).latest_page == LatestPage(page_id=first["page_id"], title="Retry limits")
+    assert _row(store, session_id).latest_page == LatestPage(page_id=first["page_id"], title="Findings · My work")
 
 
 def test_a_resume_card_is_not_the_page_an_agent_wrote(store, factory_work_item_project):
@@ -390,7 +391,7 @@ def test_each_agents_row_names_its_own_page(store, factory_work_item_project):
     second_id = launch_anton(store=store, project=factory_work_item_project)
     page = json.loads(_call(_tools(store, first_id), "library_write", _findings()).content)
 
-    assert _row(store, first_id).latest_page == LatestPage(page_id=page["page_id"], title="Retry limits")
+    assert _row(store, first_id).latest_page == LatestPage(page_id=page["page_id"], title="Findings · My work")
     assert _row(store, second_id).latest_page is None
 
 

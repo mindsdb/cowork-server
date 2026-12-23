@@ -25,7 +25,8 @@ from cowork.factory.contract import (
     DRAFT_PR_TOOL, FINAL_HANDOFF_WITHDRAWAL, LINEAR_CREATE_TOOL, START_DRAFT_MAX_CHARS, ClaudeStartEffort, CodexEffort, LaunchFailedReason,
     ModelId, StartHarness,
 )
-from cowork.factory.events import END_AGENT_REASON, EventSource, HarnessPick, LaunchPick, SessionEnded
+from cowork.factory.events import END_AGENT_REASON, NOT_BACK_REASON, EventSource, HarnessPick, LaunchPick, SessionEnded
+from cowork.factory.findings_document import item_findings_id
 from cowork.factory.findings_section import page_lines
 from cowork.factory.first_start import PICK_KIND_INSTRUCTION, first_start_row, kind_words, update_page_instruction
 from cowork.factory.kind_of_work import EngineStartEfforts, resolve_start_prefill, startable_pick
@@ -545,9 +546,19 @@ def _report_written(*, session: Session, item: WorkItem, subject_session_id: str
         LibraryPageRow.work_item_id == item.id, LibraryPageRow.writer_session_id == subject_session_id,
     ).limit(1)).first() is not None:
         return True
+    canonical_id = item_findings_id(session=session, work_item_id=item.id)
+    if session.exec(select(FactoryEventRow.seq).where(
+        FactoryEventRow.user_id == item.owner_user_id, FactoryEventRow.project_id == item.project_id,
+        FactoryEventRow.work_item_id == item.id, FactoryEventRow.session_id == subject_session_id,
+        FactoryEventRow.kind == "report.written", FactoryEventRow.source == "mcp",
+        col(FactoryEventRow.data)["page_id"].as_string() == canonical_id,
+    ).limit(1)).first() is not None:
+        return True
     page_id = update_page_of(session=session, owner_user_id=item.owner_user_id, project_id=item.project_id,
                              session_id=subject_session_id)
-    return page_id is not None and session.exec(select(PageVersionRow.version).where(
+    if page_id is None or page_id == canonical_id:
+        return False
+    return session.exec(select(PageVersionRow.version).where(
         PageVersionRow.page_id == page_id,
         col(PageVersionRow.actor)["kind"].as_string() == "session",
         col(PageVersionRow.actor)["id"].as_string() == subject_session_id,
@@ -752,6 +763,16 @@ def reopen_handoffs_for_kind(*, session: Session, item: WorkItem) -> None:
         ))
 
 
+def record_document_handoff(*, session: Session, item: WorkItem, session_id: str, stage: FlowAgent, summary: str) -> None:
+    """One entry per completed stage run, whether the agent or the window opens its successor."""
+    from cowork.factory.library import append_findings_handoff
+
+    append_findings_handoff(
+        session=session, item=item, session_id=session_id, stage=stage, handoff_id=f"handoff:{session_id}",
+        summary=summary, signed_plan=None, at=datetime.now(UTC),
+    )
+
+
 def _open(
     *, session: Session, item: WorkItem, subject_session_id: str, kind: Literal["next", "ended", "final", "sign_off"],
     next_agent: FlowAgent | None, summary: str, source: EventSource = "sidecar", redo_of: str | None = None,
@@ -819,6 +840,9 @@ def _open(
         ),
     )
     assert opened is not None
+    if kind == "next" and redo_of is None and summary:
+        record_document_handoff(session=session, item=item, stage=item.flow_step, session_id=subject_session_id,
+                                summary=opened.summary)
     if note and (not opened.proposal or opened.proposal.start_line != proposal.start_line):
         raise HandoffError("invalid_argument")
     if opening is not None:
@@ -1192,6 +1216,9 @@ def finish_final_handoff(*, session: Session, item: WorkItem, row: AskRow) -> Wo
     answered Sign off, so a Review that skipped its Ask for reviews report no longer reads Sign-off."""
     finish_in_transaction(session=session, row=row, state="withdrawn", reason=FINAL_HANDOFF_WITHDRAWAL, source="sidecar")
     handoff = Handoff.model_validate(row.handoff)
+    assert row.session_id is not None
+    record_document_handoff(session=session, item=item, stage=handoff.flow_agent, session_id=row.session_id,
+                            summary=row.summary)
     last = LAST_STEPS.get(handoff.flow_agent)
     if last is None or item.agent_step == last or item.flow_step != handoff.flow_agent:
         return item
@@ -1446,6 +1473,9 @@ def _submit(
                     suggested=handoff.suggested,
                 )})
             existing.handoff = handoff.model_dump(mode="json")
+            if kind == "next" and handoff.redo_of is None:
+                record_document_handoff(session=session, item=item, stage=handoff.flow_agent, session_id=session_id,
+                                        summary=existing.summary)
             _notify_handoff(session=session, item=item, launch_name=launch_name, kind=kind, next_agent=target)
             if kind == "final":
                 finish_final_handoff(session=session, item=item, row=existing)
@@ -1729,6 +1759,8 @@ def close_chat_handoff(*, session: Session, item: WorkItem, subject_session_id: 
                    summary=f"{FLOW_AGENT_LABELS[item.flow_step]} handed off in its chat.")
     row = session.get(AskRow, opened.ask_id)
     assert row is not None
+    record_document_handoff(session=session, item=item, stage=item.flow_step, session_id=subject_session_id,
+                            summary=row.summary)
     finish_in_transaction(session=session, row=row, state="withdrawn", reason=FINAL_HANDOFF_WITHDRAWAL, source="sidecar")
     if item.agent_step != LAST_STEPS[item.flow_step]:
         report_agent_step(session=session, item=item, agent_step=LAST_STEPS[item.flow_step])
@@ -1762,6 +1794,9 @@ def agent_ended(*, session: Session, event: SessionEnded, row: FactoryEventRow) 
     if not subject or subject[0].harness != event.harness or subject[0].data["flow_agent"] != item.flow_step:
         return
     users_end = event.source == "launcher" and event.data.reason == END_AGENT_REASON
+    if event.source == "launcher" and event.data.reason == NOT_BACK_REASON:
+        # The agent never came back from its relaunch, so it still waits at its sign-off, and Resume tries again.
+        return
     launch, tab = subject[0], session.get(FactoryHostedTab, event.session_id)
     if not users_end and started_no_agent(session=session, launch=launch, tab=tab):
         # No agent ran in this launch: Codex's trust step sends no start line, a Start again that no process

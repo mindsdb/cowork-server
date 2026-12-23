@@ -23,7 +23,7 @@ Every chat makes the same calls in order (``CALLS``):
   tries the seeded writer's; an Anton chat tries the first Anton agent's, so a second Anton agent tries the first one's.
 
 The run records each chat's tool list and definitions, its Factory prompt line, the session the store names as its
-new page's writer, and each call's answer as the text the agent reads and whether it is an error. A Claude Code
+new page version's author, and each call's answer as the text the agent reads and whether it is an error. A Claude Code
 agent's list is the ``tools/list`` result its MCP connection gets, and each answer keeps the whole ``tools/call``
 result too. An ended Anton agent also records the list and line its next turn gets. Last, the run records every page
 in the store with its head text, every ``security.denied`` event, and the tools and prompt of a real composer turn
@@ -150,7 +150,7 @@ class ChatRun(BaseModel):
     listing: str | None
     #: The Factory line the chat's prompt adds; "" for none.
     prompt_line: str
-    #: The session the store names as the writer of the chat's new page; None when it wrote none.
+    #: The session that saved the chat's report version. Shared findings record its author on the version.
     writer: str | None
     #: Each call's answer, by call; None when the chat lists no such tool.
     calls: dict[str, Answer | None]
@@ -337,9 +337,11 @@ def _calls(call: Callable[[str, dict], Answer | None], *, db_uri: str, chat: str
         made[what] = page_id
         return page_id
 
-    own = new("findings", ask("write_new", "library_write", {**_FINDINGS, "markdown": "# Findings\n\nOne."}))
+    written = ask("write_new", "library_write", {**_FINDINGS, "markdown": "# Findings\n\nOne."})
+    own = new("findings", written)
+    version = json.loads(written.text)["version"] if own != NO_PAGE else 1
     ask("write_own_update", "library_write",
-        {**_FINDINGS, "markdown": "# Findings\n\nTwo.", "page_id": own, "base_version": 1})
+        {**_FINDINGS, "markdown": "# Findings\n\nTwo.", "page_id": own, "base_version": version})
     ask("write_other_writer", "library_write",
         {**_FINDINGS, "markdown": "# Seeded\n\nOverwritten.", "page_id": targets.seeded, "base_version": 1})
     ask("write_granted", "library_write",
@@ -352,12 +354,14 @@ def _calls(call: Callable[[str, dict], Answer | None], *, db_uri: str, chat: str
     resume = new("resume", ask("write_resume_card", "resume_card_write", {"markdown": "# Where I stand\n\nOne."}))
     ask("write_over_resume_card", "library_write",
         {**_FINDINGS, "markdown": "# Over the card", "page_id": resume, "base_version": 1})
+    # A second findings title resolves to the same shared page. Trash an independent page in that case.
+    trash_kind = "plan" if version > 1 else "findings"
     trashed = new("trashed", ask("write_to_trash", "library_write",
-                                 {"kind": "findings", "title": "Trashed", "markdown": "# Trashed"}))
+                                 {"kind": trash_kind, "title": "Trashed", "markdown": "# Trashed"}))
     if trashed != NO_PAGE:
         _trash(db_uri=db_uri, page_id=trashed)
     ask("write_trashed_own", "library_write",
-        {"kind": "findings", "title": "Trashed", "markdown": "# Again", "page_id": trashed, "base_version": 1})
+        {"kind": trash_kind, "title": "Trashed", "markdown": "# Again", "page_id": trashed, "base_version": 1})
     ask("read_trashed_own", "library_read", {"address": trashed})
     ask("read_own", "library_read", {"address": own})
     ask("read_own_line", "library_read", {"address": f"library:{own}#L3"})
@@ -383,7 +387,10 @@ def _writer(*, db_uri: str, page_id: str | None, names: _Names) -> str | None:
     if page_id is None:
         return None
     with read_transaction(db_uri=db_uri) as db:
-        return names(db.exec(select(LibraryPageRow.writer_session_id).where(LibraryPageRow.page_id == page_id)).one())
+        head = db.exec(select(PageVersionRow).where(PageVersionRow.page_id == page_id)
+                       .order_by(PageVersionRow.version.desc()).limit(1)).one()
+        assert head.actor["kind"] == "session"
+        return names(head.actor["id"])
 
 
 def _pages(*, db_uri: str, names: _Names) -> list[PageState]:
@@ -481,6 +488,11 @@ def run_matrix(*, store, project: str, other_project: str, composer: str, commit
     names = _Names(sessions | seeders)
     with read_transaction(db_uri=db_uri) as db:
         notes = dict(db.exec(select(FactoryWorkItemRow.id, FactoryWorkItemRow.notes_page_id)).all())
+        shared = dict(db.exec(select(LibraryPageRow.work_item_id, LibraryPageRow.page_id).where(
+            LibraryPageRow.kind == "findings", LibraryPageRow.writer_session_id.is_(None),
+        )).all())
+    if unjoined in shared:
+        names.name(shared[unjoined], "findings:unjoined")
     for what, page_id in {"seeded": seeded, "outside": outside, "seeded_resume": seeded_resume, "source": source,
                           "note:unjoined": notes[unjoined]}.items():
         names.name(page_id, what)
@@ -489,6 +501,8 @@ def run_matrix(*, store, project: str, other_project: str, composer: str, commit
     for chat, (_, item_id) in launches.items():
         if item_id is not None:
             names.name(notes[item_id], f"note:{chat}")
+            if item_id in shared:
+                names.name(shared[item_id], f"findings:{chat}")
 
     made: dict[str, dict[str, str]] = {}
     runs = []

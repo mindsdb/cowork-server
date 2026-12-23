@@ -254,7 +254,9 @@ async def test_the_append_function_takes_only_the_work_items_own_note(
     assert refused.value.code == "not_found"
     assert versions(factory_home, item.notes_page_id) == [(1, None, "user", scope.user_id)]
     assert versions(factory_home, other.notes_page_id) == [(1, None, "user", scope.user_id)]
-    assert versions(factory_home, findings["page_id"]) == [(1, None, "session", "writer")]
+    assert versions(factory_home, findings["page_id"]) == [
+        (1, None, "user", scope.user_id), (2, 1, "session", "writer"),
+    ]
     assert factory_home.rows(sql="SELECT count(*) FROM factory_events WHERE kind = 'report.written'") == [(1,)]
 
 
@@ -367,6 +369,7 @@ async def test_a_note_past_the_size_limit_is_refused_and_nothing_changes(
     writer = member(scope, "writer")
     file = mcp._page_file(factory_home, item.notes_page_id)
     file.write_text("The person's own edit", encoding="utf-8")
+    existing_blobs = factory_home.rows(sql="SELECT sha256 FROM page_blobs ORDER BY sha256")
     room = LIBRARY_MAX_BODY_BYTES - len("The person's own edit\n\n".encode())
 
     assert await mcp.library_call(client, writer, TOOL, work_item_id=item.id, markdown="x" * (room + 1)) == "invalid_argument"
@@ -374,7 +377,7 @@ async def test_a_note_past_the_size_limit_is_refused_and_nothing_changes(
     assert versions(factory_home, item.notes_page_id) == [(1, None, "user", scope.user_id)]
     assert file.read_text(encoding="utf-8") == "The person's own edit"
     assert note_reports(factory_home, item.notes_page_id) == []
-    assert factory_home.rows(sql="SELECT count(*) FROM page_blobs") == [(1,)]
+    assert factory_home.rows(sql="SELECT sha256 FROM page_blobs ORDER BY sha256") == existing_blobs
 
     assert await mcp.library_call(client, writer, TOOL, work_item_id=item.id, markdown="x" * room) == {"version": 3}
     assert len(file.read_bytes()) == LIBRARY_MAX_BODY_BYTES
@@ -422,7 +425,9 @@ async def test_library_write_still_refuses_a_work_items_note(caller, factory_hom
         assert (over, new) == ("not_your_page", "not_your_page")
     assert versions(factory_home, item.notes_page_id) == [(1, None, "user", scope.user_id)]
     assert note_text(factory_home, item.notes_page_id) == ORIGINAL
-    assert factory_home.rows(sql="SELECT kind, count(*) FROM library_pages GROUP BY kind") == [("note", 1)]
+    assert factory_home.rows(sql="SELECT kind, count(*) FROM library_pages GROUP BY kind ORDER BY kind") == [
+        ("findings", 1), ("note", 1),
+    ]
 
 
 def test_two_sessions_appending_at_once_both_land_every_line(caller, factory_home, factory_work_item_project):
