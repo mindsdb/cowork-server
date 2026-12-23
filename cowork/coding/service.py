@@ -12,7 +12,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from cowork.coding import windows_setup
-from cowork.coding.approvals import ApprovalBroker, read_only_refusal
+from cowork.coding.approvals import SITE_METHOD, ApprovalBroker, read_only_refusal
 from cowork.coding.questions import QuestionBroker
 from cowork.coding.service_questions import CodingQuestionOperations
 from cowork.coding.service_planning import CodingPlanningOperations
@@ -258,6 +258,7 @@ class CodingService(
             self.get_session,
             self._emit,
             self.run_next_queued,
+            self.approvals.cancel_session,
         )
         sessions_by_run: dict[str, CodingSession] = {}
         for session in self.store.list_sessions():
@@ -925,6 +926,12 @@ class CodingService(
         return self.turns.interrupt(active_sessions)
 
     def _approval_opened(self, session_id: str, pending: PendingApproval) -> None:
+        with self._lock:
+            if pending.method == SITE_METHOD and session_id not in self._running:
+                raise RuntimeError("This task has no turn for the site to belong to")
+            self._show_approval(session_id, pending)
+
+    def _show_approval(self, session_id: str, pending: PendingApproval) -> None:
         self._emit(
             session_id,
             CodingEvent(

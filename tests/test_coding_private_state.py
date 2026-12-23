@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import socket
 import subprocess
 import sys
 import threading
@@ -14,6 +15,7 @@ from shlex import quote
 
 import pytest
 
+from cowork.coding import site_gateway
 from cowork.coding.approvals import ApprovalBroker
 from cowork.coding.contracts import GrantedPath, PermissionMode
 from cowork.coding.engines import codex_config
@@ -46,7 +48,7 @@ def _home(tmp_path: Path) -> Path:
 
 def _launch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: PermissionMode, *, resources=2,
-    endpoint="http://127.0.0.1:1/api/v1/coding/inference", **config,
+    endpoint="http://127.0.0.1:1/api/v1/coding/inference", site_gateway=False, **config,
 ):
     home = _home(tmp_path)
     desktop_home = tmp_path / "desktop" if config.get("worker_storage_root") else home
@@ -78,6 +80,7 @@ def _launch(
         workspace,
         endpoint,
         platform="darwin",
+        site_gateway=site_gateway,
     )
     return home, workspace, launch
 
@@ -289,11 +292,31 @@ class _StandInHandler(BaseHTTPRequestHandler):
             self.wfile.write(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode())
 
 
+def _run_turn(tmp_path, workspace, launch, approve, environment=None) -> None:
+    from openai_codex.client import CodexClient, CodexConfig
+
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    client = CodexClient(
+        config=CodexConfig(
+            cwd=str(workspace),
+            env={"CODEX_HOME": str(codex_home), "MINDSHUB_CODEX_API_KEY": "x", **(environment or {})},
+            config_overrides=launch.config_overrides, client_name="test", client_title="test",
+        ),
+        approval_handler=approve,
+    )
+    client.start()
+    try:
+        client.initialize()
+        thread = client.thread_start(launch.thread_params).thread
+        client.wait_for_turn_completed(client.turn_start(thread.id, "go").turn.id)
+    finally:
+        client.close()
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="The profile is applied on macOS only")
 @pytest.mark.parametrize("grant", ["none", "network", "private_read", "private_write"])
 def test_an_approved_command_gets_what_its_card_grants_and_never_a_private_file(tmp_path, monkeypatch, grant):
-    from openai_codex.client import CodexClient, CodexConfig
-
     vault = tmp_path / "vault"
     (vault / "nested").mkdir(parents=True)
     secret = vault / "nested" / "secret"
@@ -321,22 +344,7 @@ def test_an_approved_command_gets_what_its_card_grants_and_never_a_private_file(
             **({"sandbox_permissions": "with_additional_permissions", "additional_permissions": permissions,
                 "justification": "Run it?"} if permissions else {}),
         }
-        codex_home = tmp_path / "codex-home"
-        codex_home.mkdir()
-        client = CodexClient(
-            config=CodexConfig(
-                cwd=str(workspace), env={"CODEX_HOME": str(codex_home), "MINDSHUB_CODEX_API_KEY": "x"},
-                config_overrides=launch.config_overrides, client_name="test", client_title="test",
-            ),
-            approval_handler=approve,
-        )
-        client.start()
-        try:
-            client.initialize()
-            thread = client.thread_start(launch.thread_params).thread
-            client.wait_for_turn_completed(client.turn_start(thread.id, "go").turn.id)
-        finally:
-            client.close()
+        _run_turn(tmp_path, workspace, launch, approve)
     finally:
         model.shutdown()
         model.server_close()
@@ -356,3 +364,47 @@ def test_an_approved_command_gets_what_its_card_grants_and_never_a_private_file(
         assert card.grant.network is (grant == "network")
         access = {"private_read": "read", "private_write": "write"}.get(grant)
         assert card.grant.paths == ([GrantedPath(path=str(secret), access=access)] if access else [])
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="The profile is applied on macOS only")
+@pytest.mark.parametrize(("target", "answer", "reached", "asks"), [
+    ("http://github.com", "decline", True, []),
+    ("http://example.net", "accept", True, ["example.net"]),
+    ("http://example.net", "decline", False, ["example.net"]),
+    ("--noproxy '*' http://github.com", "accept", False, []),
+    ("--noproxy '*' http://93.184.216.34", "accept", False, []),
+    ("local", "decline", True, []),
+], ids=["listed", "allowed", "denied", "bypass", "bypass_address", "localhost"])
+def test_a_command_reaches_only_the_sites_the_gateway_opens(tmp_path, monkeypatch, target, answer, reached, asks):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    secret = vault / "secret"
+    secret.write_text("private\n")
+    monkeypatch.setenv("COWORK_VAULT_DIR", str(vault))
+    asked = []
+
+    def approve(_method, params):
+        asked.append(params.get("site"))
+        return {"decision": answer}
+
+    model = _StandInModel()
+    monkeypatch.setattr(site_gateway, "_public_addresses", lambda *_: [(socket.AF_INET, model.server_address)])
+    threading.Thread(target=model.serve_forever, daemon=True).start()
+    gateway = site_gateway.SiteGateway(approve)
+    gateway.start_turn()
+    try:
+        _, workspace, launch = _launch(
+            tmp_path, monkeypatch, PermissionMode.supervised, endpoint=model.url, site_gateway=True,
+        )
+        url = model.url if target == "local" else target
+        model.arguments = {"cmd": f"curl -sS -m 10 {url}/; cat {quote(str(secret))}", "yield_time_ms": 30_000}
+        _run_turn(tmp_path, workspace, launch, approve, gateway.environment)
+    finally:
+        gateway.close()
+        model.shutdown()
+        model.server_close()
+
+    assert model.output is not None
+    assert ("reached" in model.output) is reached, model.output
+    assert asked == asks
+    assert "operation not permitted" in model.output.lower() and secret.read_text() == "private\n"

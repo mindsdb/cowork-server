@@ -43,6 +43,7 @@ from cowork.coding.engines.base import (
 )
 from cowork.coding.engines.codex_extensions import add_extension_response
 from cowork.coding.engines.codex_models import model_catalog
+from cowork.coding.site_gateway import SiteGateway, terminal_environment
 from cowork.coding.processes import (
     TERMINAL_ENV_MARKER,
     executable_name,
@@ -187,6 +188,8 @@ class CodexEngine:
 
 
 class CodexEngineSession:
+    _gateway: SiteGateway | None = None
+
     def __init__(
         self,
         *,
@@ -225,18 +228,30 @@ class CodexEngineSession:
         self._windows_local = config.windows_local
         self._full_access = config.permission_mode == PermissionMode.full_access
         endpoint = config.inference_base_url or codex_config.local_inference_base_url(get_app_settings().port)
-        launch = codex_config.prepare_launch(config, workspace, endpoint)
+        self._resources = contextlib.ExitStack()
+        gateway = SiteGateway(approval_handler) if codex_config.uses_site_gateway(config) else None
+        self._gateway = gateway
+        if gateway is not None:
+            self._resources.callback(gateway.close)
+        try:
+            launch = codex_config.prepare_launch(config, workspace, endpoint, site_gateway=gateway is not None)
+        except Exception:
+            self._resources.close()
+            raise
         client_config = CodexConfig(
             cwd=str(workspace),
             # Codex talks only to Cowork's loopback inference proxy, with the
             # session's own credential (RuntimeManager.open_locked mints it).
             # The real credential stays in the server process, outside agent
             # commands.
-            env=codex_config.client_environment(
-                codex_home,
-                config.environment,
-                inference_api_key=config.inference_api_key,
-            ),
+            env={
+                **codex_config.client_environment(
+                    codex_home,
+                    config.environment,
+                    inference_api_key=config.inference_api_key,
+                ),
+                **(gateway.environment if gateway is not None else {}),
+            },
             config_overrides=launch.config_overrides,
             client_name="mindshub_cowork",
             client_title="MindsHub Cowork",
@@ -273,9 +288,8 @@ class CodexEngineSession:
         # a turn-completion reap recognises terminal tabs by it.
         self._terminal_commands: set[tuple[str, ...]] = set()
         self._goal_states: dict[str, Any] = {}
-        self._catalog_resources = contextlib.ExitStack()
         try:
-            catalog_path = self._catalog_resources.enter_context(model_catalog(
+            catalog_path = self._resources.enter_context(model_catalog(
                 endpoint,
                 config.inference_api_key,
                 client_config.client_version,
@@ -307,7 +321,7 @@ class CodexEngineSession:
             try:
                 self._client.close()
             finally:
-                self._catalog_resources.close()
+                self._resources.close()
             raise
         self._session_id = response.thread.id
         self._notification_thread = threading.Thread(
@@ -332,6 +346,7 @@ class CodexEngineSession:
     ) -> str:
         self._require_windows_sandbox()
         before = {root: turn_files.untracked(root) for root in self._turn_roots}
+        self._start_gateway_turn()
         response = self._client.turn_start(
             self._session_id,
             codex_config.turn_input(prompt, attachments),
@@ -382,8 +397,13 @@ class CodexEngineSession:
             windows_setup.note_output(home, str(event.data.get("aggregatedOutput") or event.text))
         windows_setup.require(home)
 
+    def _start_gateway_turn(self) -> None:
+        if self._gateway is not None:
+            self._gateway.start_turn()
+
     def start_goal(self, objective: str) -> str:
         self._require_windows_sandbox()
+        self._start_gateway_turn()
         state, turn_id = self._client.start_goal_operation(self._session_id, objective)
         self._goal_states[turn_id] = state
         return turn_id
@@ -841,7 +861,7 @@ class CodexEngineSession:
             try:
                 self._client.close()
             finally:
-                self._catalog_resources.close()
+                self._resources.close()
 
     def _cancel_watchdog(self, watch: _CancelWatch) -> None:
         if not self._settled(watch.acknowledged, _CANCEL_WATCHDOG_TIMEOUT_SECONDS):
@@ -893,6 +913,7 @@ class CodexEngineSession:
                     "command": command,
                     "cwd": str(self._terminal_workspace),
                     "env": {
+                        **(terminal_environment() if self._gateway is not None else {}),
                         **codex_config.interactive_shell_environment(command, self._terminal_workspace),
                         # Marks the shell (and everything started in it) as the
                         # user's, so finishing a turn never reaps a terminal tab
