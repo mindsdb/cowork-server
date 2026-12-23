@@ -192,7 +192,7 @@ async def test_auto_leaves_a_codex_mindshub_question_that_a_restart_kept_to_the_
         assert await task == "no_answer"
         kept, = await wait_for_open(scope)
         assert (kept.kind, kept.kept_from) == ("kept_ask", ask.ask_id)
-        assert _card(scope, kept.ask_id).auto is None
+        assert _offer(scope, kept.ask_id) is None
 
 
 async def test_the_window_sends_autos_answer_and_the_route_checks_it(
