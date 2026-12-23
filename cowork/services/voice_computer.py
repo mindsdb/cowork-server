@@ -83,7 +83,21 @@ API: dict[str, tuple[str, ...]] = {
     "done": ("evidence", "say"), "ask": ("question", "options", "confirm"), "fail": ("why",),
 }
 
-_TERMINALS = frozenset({"terminal", "iterm", "iterm2", "warp", "ghostty", "alacritty", "kitty", "wezterm", "hyper"})
+_TERMINALS = frozenset({"terminal", "iterm", "iterm2", "warp", "ghostty", "alacritty", "kitty", "wezterm", "hyper",
+                        "windows terminal", "powershell", "command prompt"})
+_CHATS = frozenset({"slack", "messages", "microsoft teams", "teams", "discord", "whatsapp", "telegram", "signal", "mail",
+                    "microsoft outlook", "outlook"})
+# The same apps in a browser tab, by the window's title (the --via-api live run sent Return in a web terminal and a
+# web chat unasked: the front app was the browser). As the client's computer-api.1 guard.
+_TERMINAL_TITLE = re.compile(r"(?i)(?:^|[\s—–-])(?:zsh|bash|fish|pwsh|powershell|cmd)(?:[\s—–-]|$)|\bterminal\b|\bshell\b")
+_CHAT_TITLE = re.compile(r"(?i)\b(?:slack|teams|discord|whatsapp|telegram|signal|messenger|gmail|outlook|mail|chat|inbox)\b")
+# Where Return only searches or moves on, and controls where it presses the control.
+_SEARCHY = re.compile(r"(?i)^(?:search|find)\b|\b(?:search|find)$")
+_ADDRESS = re.compile(r"(?i)^(?:address(?: and search)? bar|location|url|address)$")
+_CELLISH = re.compile(r"(?i)^(?:name box|[a-z]{1,3}\d{1,7})$")
+_ONE_LINE = frozenset({"textfield", "searchfield", "combobox"})
+_CONTROLS = frozenset({"button", "checkbox", "radiobutton", "popupbutton", "popup", "menuitem", "link", "tab", "row",
+                       "disclosure", "slider", "incrementor"})
 _BROWSERS = frozenset({"safari", "google chrome", "chrome", "arc", "firefox", "microsoft edge", "brave browser", "opera",
                        "chromium", "vivaldi", "orion", "dia"})
 _SENDS = re.compile(r"(?i)^\W*(?:send|post|submit|reply(?: all)?|publish|share|send now|enviar|env[ií]a|publicar)\b")
@@ -98,7 +112,6 @@ _RECIPIENTS = re.compile(r"(?i)^\W*(?:to|cc|bcc|para)\b|\b(?:recipients?|destina
 _INVITES = re.compile(r"(?i)\b(?:send (?:an? |the )?(?:invit|updates?)|invitations?|notify (?:the )?guests|email guests|"
                       r"enviar (?:las )?invitaci|notificar a los invitados)")
 _NOT_A_GUEST = re.compile(r"(?i)^\W*(?:add|remove|delete|invite|search|find|a[nñ]adir|agregar|quitar|eliminar|buscar)\b")
-_COMPOSER = re.compile(r"(?i)\b(?:message|reply|compose|comment|chat|prompt|write)\b")
 _TEXT_ROLES = frozenset({"textfield", "textarea", "searchfield", "combobox", "text field", "text area", "search field"})
 _TOGGLE_ROLES = frozenset({"checkbox", "switch", "toggle", "radio", "radiobutton"})
 _CHOOSE_ROLES = frozenset({"popup", "popupbutton", "combobox", "menubutton", "list", "segmented"})
@@ -790,20 +803,58 @@ def _sends_invites(call: dict, m: Map) -> dict | None:
             "why": f"saving it sends {what}" + (f" to {len(names)} people" if names else "")}
 
 
+def _only_moves_on(f: dict, m: Map) -> bool:
+    """Return there only searches or moves on: a search field, the address bar, a spreadsheet cell or its name box,
+    or a single-line field in a form that sends to no one (no send or delete button, no recipients)."""
+    role, label = _role(f), _s(f.get("label"))
+    if role in ("searchfield", "searchbox", "search field") or _SEARCHY.search(label) or _ADDRESS.match(label):
+        return True
+    if role == "cell" or _CELLISH.match(label):
+        return True
+    if role not in ("textfield", "text field"):
+        return False
+    risky = any(_role(e) == "button" and (_SENDS.match(_s(e.get("label"))) or _DELETES.match(_s(e.get("label"))))
+                for e in m.elements)
+    return not risky and not recipients(m)[0]
+
+
+def _return_asks(call: dict, m: Map, history: list[dict]) -> tuple[dict, str] | None:
+    """Return asks by default: in a terminal or a chat (by the app, or by the page's title in a browser), and
+    anywhere else unless the focus is plainly a field where it only moves on, an empty one-line field or a control."""
+    focused = next((e for e in m.elements if e.get("focused")), None)
+    value = _s((focused or {}).get("value"), 200)
+    app, title = m.front_app, _s(m.title, 60)
+
+    def where(by_app: bool) -> str:
+        return app if by_app or not title else title
+
+    def ask(q: str, why: str, reason: str) -> tuple[dict, str]:
+        return {"tool": "ask", "args": {"question": q, "confirm": call}, "why": why}, reason
+
+    if m.terminal() or _TERMINAL_TITLE.search(m.title):
+        text = value or _typed_before(history)
+        q = f'Run "{text}" in {where(m.terminal())}?' if text else f"Run that in {where(m.terminal())}?"
+        return ask(q, "Return in a terminal runs it", "terminal_return")
+    chat = app.casefold() in _CHATS
+    if value and (chat or _CHAT_TITLE.search(m.title)):
+        return ask(f'Send "{value}" in {where(chat)}?', "Return in a chat sends it", "send")
+    with_text = f' with "{value}"' if value else ""
+    generic = f"Press Return{with_text} in {where(False)}? It may send or run it."
+    if focused is None:
+        return ask(generic, "Return where the focus can't be read", "return") \
+            if any(s.get("kind") == "web_area" for s in m.structure) else None
+    role = _role(focused)
+    if _only_moves_on(focused, m) or (role in _ONE_LINE and not value) or role in _CONTROLS:
+        return None
+    return ask(generic, "Return there may send or run it", "return")
+
+
 def guarded(call: dict, m: Map, history: list[dict]) -> tuple[dict, str]:
     """A send, delete or pay, or Return in a terminal or a composer that holds words, as ``ask`` with them."""
     tool, args = call.get("tool"), call.get("args") or {}
     if tool == "key" and args.get("keys") in _RETURN:
-        focused = next((e for e in m.elements if e.get("focused")), {})
-        text = _s(focused.get("value"), 200) or _typed_before(history)
-        composer = _role(focused) in _TEXT_ROLES and _s(focused.get("value")) and (
-            _role(focused) == "textarea" or _COMPOSER.search(str(focused.get("label") or "")))
-        if m.terminal():
-            q = f'Send "{text}" to the terminal?' if text else "Press Return in the terminal?"
-            return {"tool": "ask", "args": {"question": q, "confirm": call}, "why": "Return in a terminal runs it"}, "terminal_return"
-        if composer:
-            return {"tool": "ask", "args": {"question": f'Send "{text}"?', "confirm": call},
-                    "why": "Return in a composer sends it"}, "send"
+        if asked := _return_asks(call, m, history):
+            return asked
     if invite := _sends_invites(call, m):
         return invite, "send_invites"
     if tool in ("press", "click") and (args.get("how") in (None, "click", "double")) or tool == "dialog.dismiss" and args.get("button"):

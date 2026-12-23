@@ -220,12 +220,12 @@ async def test_return_in_a_terminal_or_a_filled_composer_and_a_send_button_are_a
     models = Models(monkeypatch, decide=[("key", {"keys": "return"})] * 2 + [("press", {"element": "E6"})])
     got = await _next(models, "run it", TERMINAL)
     assert got.by == "guard" and got.reason == "terminal_return"
-    assert got.call["tool"] == "ask" and got.call["args"]["question"] == 'Send "ship it" to the terminal?'
+    assert got.call["tool"] == "ask" and got.call["args"]["question"] == 'Run "ship it" in Terminal?'
     assert got.call["args"]["confirm"] == {"tool": "key", "args": {"keys": "return"}}
     composing = slack()
     composing["window"]["elements"][4].update(value="running 5 min late", focused=True)
     got = await _next(models, "tell them I'm late", composing)
-    assert got.reason == "send" and got.call["args"]["question"] == 'Send "running 5 min late"?'
+    assert got.reason == "send" and got.call["args"]["question"] == 'Send "running 5 min late" in Slack?'
     got = await _next(models, "tell them I'm late", composing)
     assert got.reason == "send" and got.call["args"]["question"] == 'Send now "running 5 min late"?'
     yes = {"call": got.call, "result": {"ok": True, "answer": "yes, send it"}}
@@ -290,6 +290,50 @@ async def test_saving_an_event_with_guests_is_asked_first_and_names_them(monkeyp
     assert vc.guarded({"tool": "menu.select", "args": {"menu": "M2"}}, m, [])[1] == "send_invites"
     assert vc.guarded({"tool": "key", "args": {"keys": "cmd+s"}}, m, [])[1] == "send_invites"
     assert vc.guarded({"tool": "press", "args": {"element": "E4"}}, m, []) == ({"tool": "press", "args": {"element": "E4"}}, "")
+
+
+def browser_page(title, *elements, web_area=True):
+    """A made-up page in a browser, where the app's name says nothing about the page."""
+    return {"version": "computer-map.1", "apps": [{"ref": "A4", "name": "Google Chrome", "front": True, "running": True,
+                                                   "windows": [{"ref": "W4", "title": title, "focused": True}]}],
+            "focus": {"app": "A4", "window": "W4"},
+            "window": {"ref": "W4", "title": title, "structure": [{"ref": "S7", "kind": "web_area"}] if web_area else [],
+                       "elements": list(elements)}}
+
+
+def _field(role, label="", value="", focused=True, ref="E1"):
+    return {"ref": ref, "role": role, "label": label, "value": value, "focused": focused, "settable": ["value"]}
+
+
+def test_return_asks_by_default_unless_the_field_only_searches_or_moves_on():
+    # The --via-api live run: Return ran a line in a web terminal page unasked; the front app was the browser.
+    ret = {"tool": "key", "args": {"keys": "return"}}
+
+    def q(m):
+        got, reason = vc.guarded(ret, vc.Map.of(m), [])
+        return (reason, got["args"]["question"]) if reason else None
+
+    assert q(browser_page("zsh — demo-box", _field("textarea", value="git status"))) == (
+        "terminal_return", 'Run "git status" in zsh — demo-box?')
+    assert q(browser_page("Acme Chat", _field("textarea", value="ship it"))) == ("send", 'Send "ship it" in Acme Chat?')
+    # Unnamed by the title: a web chat's text area and a web terminal's empty one still ask.
+    assert q(browser_page("Acme Team", _field("textarea", value="ship it"))) == (
+        "return", 'Press Return with "ship it" in Acme Team? It may send or run it.')
+    assert q(browser_page("demo-box", _field("textarea"))) == ("return", "Press Return in demo-box? It may send or run it.")
+    reply = _field("textfield", "Reply", "on my way")
+    send = {"ref": "E2", "role": "button", "label": "Send", "actions": ["press"]}
+    assert q(browser_page("Acme Team", reply, send))[0] == "return"
+    assert q(browser_page("Acme Team", web_area=True)) == ("return", "Press Return in Acme Team? It may send or run it.")
+    for no_ask in (browser_page("Docs", _field("searchfield", value="roadmap")),
+                   browser_page("Docs", _field("textfield", "Search docs", "roadmap")),
+                   browser_page("Docs", _field("textfield", "Address and search bar", "example.com")),
+                   browser_page("Sheet", _field("cell", "B12", "42")),
+                   browser_page("Sheet", _field("textfield", "Name box", "B12")),
+                   browser_page("Form", _field("textfield", "City", "Lisbon")),
+                   browser_page("Acme Team", _field("textfield", "Reply"), send),
+                   browser_page("Acme Team", _field("button", "Open"), send),
+                   browser_page("Docs", web_area=False)):
+        assert q(no_ask) is None, no_ask["window"]
 
 
 async def test_the_same_failure_twice_or_a_planning_run_not_landing_skips_the_decider(monkeypatch):
