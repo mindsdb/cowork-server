@@ -94,7 +94,7 @@ async def test_the_coordinators_pick_becomes_the_work_items_repositories_and_the
     # One name as Project settings lists it, one as owner/name, in another case; the pick keeps the coordinator's order.
     stored = await call(client, token, "work_item_suggest", work_item_id=item.id, reason=REASON,
                         repositories=["mindsdb/Cowork-Server", "anton"], repositories_from="ticket")
-    assert stored == {"stored": True}
+    assert stored == {"stored": True, "repositories": "applied"}
     picked = [repositories["cowork-server"], repositories["anton"]]
     assert _ids(scope, item.id) == picked
     assert _stored_pick(scope, item.id) == (picked, "ticket")
@@ -115,7 +115,7 @@ async def test_a_pick_never_overrides_the_persons_own_list(coordinator, reposito
     ))
     stored = await call(client, token, "work_item_suggest", work_item_id=item.id, reason=REASON,
                         repositories=["cowork-server"], repositories_from="context")
-    assert stored == {"stored": True}
+    assert stored == {"stored": True, "repositories": "user_changed"}
     # The suggestion keeps the pick, so the Start card can count it, and the person's list stays.
     assert _ids(scope, item.id) == [repositories["cowork"]]
     assert _stored_pick(scope, item.id) == ([repositories["cowork-server"]], "context")
@@ -134,6 +134,24 @@ async def test_a_bad_pick_is_refused_whole(coordinator, repositories):
     with read_transaction(db_uri=scope.db_uri) as session:
         assert session.exec(select(FactoryCoordinatorSuggestionRow)).all() == []
     assert _ids(scope, item.id) == list(repositories.values())
+
+
+async def test_a_pick_the_project_cannot_supply_is_refused_with_its_reason(
+    coordinator, repositories, add_work_item_project_resources, tmp_path,
+):
+    """A repository with no default branch can't be a work item's, which the tool says, as work_item_create does."""
+    scope, token, client = coordinator
+    item = _work_item(scope)
+    await call(client, token, "work_item_suggest", work_item_id=item.id, reason=REASON,
+               repositories=["cowork"], repositories_from="ticket")
+    add_work_item_project_resources(RepositoryResource(
+        id="repo-new", name="new", source_url="https://github.com/mindsdb/new", local_path=str(tmp_path / "new"),
+    ))
+    refused = await mcp.library_call(client, token, "work_item_suggest", work_item_id=item.id, reason=REASON,
+                                     repositories=["new"], repositories_from="ticket")
+    assert refused == "repository_unavailable: Repository new (repo-new) is missing its default branch"
+    assert _stored_pick(scope, item.id) == ([repositories["cowork"]], "ticket")
+    assert _ids(scope, item.id) == [repositories["cowork"]]
 
 
 def _captured(scope):
@@ -172,9 +190,8 @@ def _click_start(scope, ask_id: str) -> None:
 
 
 @pytest.mark.parametrize("launched", [False, True], ids=["go-not-used", "go-used"])
-async def test_a_pick_between_the_users_start_and_its_launch_is_not_applied(coordinator, repositories, launched):
-    """The agent starts on the repositories its card showed. Once its launch used the go, a pick applies as it does
-    to any work item whose folders aren't made yet."""
+async def test_a_pick_after_the_users_start_is_not_applied(coordinator, repositories, launched):
+    """The agents work in the repositories the card showed when the user clicked Start, before and after its launch."""
     scope, token, client = coordinator
     receipt = _create(scope)
     _click_start(scope, receipt.proposal_ask_id)
@@ -183,10 +200,10 @@ async def test_a_pick_between_the_users_start_and_its_launch_is_not_applied(coor
             session.get(AskRow, receipt.proposal_ask_id).go_used_at = datetime.now(UTC)
     stored = await call(client, token, "work_item_suggest", work_item_id=receipt.id, reason=REASON,
                         repositories=["cowork-server"], repositories_from="ticket")
-    assert stored == {"stored": True}
+    assert stored == {"stored": True, "repositories": "started"}
     # The suggestion names only a pick its card can show, so the window never reads one the agent didn't start on.
-    assert _stored_pick(scope, receipt.id) == (([repositories["cowork-server"]], "ticket") if launched else (None, None))
-    assert _ids(scope, receipt.id) == ([repositories["cowork-server"]] if launched else list(repositories.values()))
+    assert _stored_pick(scope, receipt.id) == (None, None)
+    assert _ids(scope, receipt.id) == list(repositories.values())
     with read_transaction(db_uri=scope.db_uri) as session:
         row = session.get(AskRow, receipt.proposal_ask_id)
         assert (row.state, row.go_recorded_at is not None) == ("answered", True)
@@ -199,14 +216,14 @@ async def test_a_pick_applies_again_once_a_failed_launch_reopened_the_card(coord
     scope, token, client = coordinator
     receipt = _create(scope)
 
-    async def pick(name: str) -> None:
+    async def pick(name: str, outcome: str = "applied") -> None:
         stored = await call(client, token, "work_item_suggest", work_item_id=receipt.id, reason=REASON,
                             repositories=[name], repositories_from="ticket")
-        assert stored == {"stored": True}
+        assert stored == {"stored": True, "repositories": outcome}
 
     await pick("cowork-server")
     _click_start(scope, receipt.proposal_ask_id)
-    await pick("cowork")
+    await pick("cowork", "started")
     assert _ids(scope, receipt.id) == [repositories["cowork-server"]]
     assert _stored_pick(scope, receipt.id) == ([repositories["cowork-server"]], "ticket")
     fail_launch(db_uri=scope.db_uri, session_id=str(uuid4()), reason="go_check_unanswered",
@@ -217,7 +234,7 @@ async def test_a_pick_applies_again_once_a_failed_launch_reopened_the_card(coord
         patch_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=receipt.id, patch=WorkItemPatch(
             repositories=[RepositorySelection(resource_id=repositories["anton"])],
         ))
-    await pick("cowork")
+    await pick("cowork", "user_changed" if person_changed else "applied")
     assert _ids(scope, receipt.id) == [repositories["anton" if person_changed else "cowork"]]
 
 
@@ -284,7 +301,7 @@ async def test_a_pick_waits_once_the_branch_exists(coordinator, repositories):
     _branch_made(scope, item.id)
     stored = await call(client, token, "work_item_suggest", work_item_id=item.id, reason=REASON,
                         repositories=["cowork"], repositories_from="ticket")
-    assert stored == {"stored": True}
+    assert stored == {"stored": True, "repositories": "fixed"}
     assert _ids(scope, item.id) == list(repositories.values())
 
 
