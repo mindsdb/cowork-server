@@ -8,6 +8,7 @@ through answers 418.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from uuid import UUID, uuid4
@@ -16,6 +17,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+from cowork.api.v1.endpoints.guards import LOCAL_REQUESTS_ONLY
 from cowork.api.v1.permissions import AuthenticatedInOrgMode
 from cowork.api.v1.route_walker import checked_routes, declared_permissions
 from cowork.common.settings.app_settings import AppSettings, get_app_settings
@@ -24,6 +26,8 @@ from cowork.factory import cloud
 from cowork.factory.caller import caller_scope
 from cowork.factory.cloud import CLOUD_ROUTES, FactoryCaller
 from cowork.factory.environment import factory_owner_user_id
+from cowork.factory.models import FACTORY_METADATA
+from cowork.factory.organization_schema import SHARED_TABLES
 from cowork.server import create_app
 from tests.test_window_proof_matrix import REACHED, _stop_before_the_endpoint
 
@@ -132,12 +136,17 @@ def test_a_caller_with_no_identity_is_told_only_that(org_mode, enforce):
 
 
 def test_the_capability_says_what_the_gate_does(org_mode):
+    asked = []
+    org_mode.setattr(cloud, "unfenced_tables", lambda *, db_uri: asked.append(db_uri) or [])
     client, _ = _app()
+    client.get(CAPABILITIES, headers=_headers(SERVED))
     served = client.get(CAPABILITIES, headers=_headers(SERVED))
 
     assert (served.status_code, served.json()) == (200, {"factory_cloud": True})
     assert served.headers["cache-control"] == "no-store"
     assert client.get(CAPABILITIES, headers=_headers(UNSERVED)).json() == {"factory_cloud": False}
+    # A database that holds the fence is asked once, not on every request.
+    assert len(asked) == 1
 
 
 def test_a_database_that_does_not_hold_the_fence_closes_the_factory_and_says_so_once(org_mode, caplog):
@@ -155,6 +164,13 @@ def test_a_database_that_does_not_hold_the_fence_closes_the_factory_and_says_so_
     # The fence is asked about again, so the Factory opens once an operator puts it right.
     org_mode.setattr(cloud, "unfenced_tables", lambda *, db_uri: [])
     assert client.get(CAPABILITIES, headers=_headers(SERVED)).json() == {"factory_cloud": True}
+
+
+def test_a_sqlite_file_holds_no_fence(tmp_path):
+    """It has no policies, so org mode on one keeps the Factory closed."""
+    unfenced = cloud.unfenced_tables(db_uri=f"sqlite:///{tmp_path / 'cowork.db'}")
+
+    assert set(unfenced) == set(FACTORY_METADATA.tables) - SHARED_TABLES
 
 
 def test_a_database_that_cannot_answer_is_no_answer(org_mode):
@@ -184,11 +200,12 @@ def test_the_desktop_keeps_its_own_check(monkeypatch):
     for route in routes:
         _stop_before_the_endpoint(route)
     here = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
-    elsewhere = TestClient(app, base_url="http://cowork.example", client=("203.0.113.7", 50000))
+    elsewhere = TestClient(app, base_url="http://127.0.0.1", client=("203.0.113.7", 50000))
     calls = [("GET", "/api/v1/factory/state"), ("DELETE", "/api/v1/factory/work-items/{work_item_id}")]
 
     assert {status for status, _ in _answers(here, calls, _headers(SERVED)).values()} == {REACHED}
-    assert {status for status, _ in _answers(elsewhere, calls, _headers(SERVED)).values()} == {403}
+    refused = {(status, json.loads(body)["detail"]) for status, body in _answers(elsewhere, calls, _headers(SERVED)).values()}
+    assert refused == {(403, LOCAL_REQUESTS_ONLY)}
     assert here.get(CAPABILITIES).json() == {"factory_cloud": False}
     get_app_settings.cache_clear()
 
