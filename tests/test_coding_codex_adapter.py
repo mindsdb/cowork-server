@@ -1307,23 +1307,24 @@ def test_a_compaction_streams_the_turn_codex_starts_for_it() -> None:
     assert engine_session._compaction_states == {}
 
 
-def test_a_compaction_asks_again_about_a_site_the_last_turn_answered() -> None:
+@pytest.mark.parametrize(("decision", "allowed"), [("accept", True), ("decline", False)])
+def test_a_compaction_asks_again_about_a_site_the_last_turn_answered(decision, allowed) -> None:
     from cowork.coding.site_gateway import SiteGateway
 
     asked: list[str] = []
 
-    def allow(_method, params):
+    def answer(_method, params):
         asked.append(params["site"])
-        return {"decision": "accept"}
+        return {"decision": decision}
 
     engine_session = _cancellable_session(_RoutedCompactionClient(sent_before_answer=_compaction_turn("compact-turn")))
-    engine_session._gateway = gateway = SiteGateway(allow)
+    engine_session._gateway = gateway = SiteGateway(answer)
     try:
         gateway.start_turn()
-        assert gateway.allows("example.net", 443) and gateway.allows("example.net", 443)
+        assert [gateway.allows("example.net", 443) for _ in range(2)] == [allowed] * 2
         assert asked == ["example.net"]
         engine_session.start_compaction()
-        assert gateway.allows("example.net", 443)
+        assert gateway.allows("example.net", 443) is allowed
         assert asked == ["example.net", "example.net"]
     finally:
         gateway.close()
