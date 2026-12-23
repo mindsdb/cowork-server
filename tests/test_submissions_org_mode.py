@@ -579,10 +579,7 @@ def test_an_org_token_form_for_a_built_in_is_refused_before_it_is_staged(
         )
 
     assert res.status_code == 403
-    assert res.json()["detail"] == (
-        "This sign-in method is not available in the hosted app. "
-        "Use the connector's sign-in option instead."
-    )
+    assert res.json()["detail"] == "This sign-in method is not available in the hosted app yet."
     assert PASSWORD not in res.text and PASSWORD not in caplog.text
     assert recorded == []
 

@@ -67,10 +67,7 @@ _NO_CUSTOM_IN_ORG = (
     "Custom connectors cannot be connected in an organization yet. "
     "Use a connector from Connect Apps and Data."
 )
-_NO_TOKEN_FORM_IN_ORG = (
-    "This sign-in method is not available in the hosted app. "
-    "Use the connector's sign-in option instead."
-)
+_NO_TOKEN_FORM_IN_ORG = "This sign-in method is not available in the hosted app yet."
 
 
 def _resolve_fields(spec, method_id: str | None) -> list:
