@@ -83,8 +83,8 @@ def _line_due(*, db: Session, row: AskRow) -> bool:
     its agent exists, its tab hasn't moved to another conversation, and nothing moved its agent on after the answer
     (moved_on_since)."""
     newest = db.exec(select(AskRow.ask_id).where(
-        AskRow.user_id == row.user_id, AskRow.session_id == row.session_id, AskRow.kind == "plan_review",
-        AskRow.source == "sidecar",
+        AskRow.user_id == row.user_id, AskRow.session_id == row.session_id,
+        col(AskRow.kind).in_(("plan_review", "skill_stop")), AskRow.source == "sidecar",
     ).order_by(col(AskRow.opened_seq).desc(), col(AskRow.opened_at).desc()).limit(1)).first()
     if newest != row.ask_id:
         return False

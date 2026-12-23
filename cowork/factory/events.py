@@ -43,6 +43,7 @@ from cowork.factory.contract import ClaudeTrustWaitFolder, RelaunchIntent, StopH
 from cowork.factory.library_contracts import PageActorKind, PageId
 from cowork.factory.measurement_contracts import Effort, EventSource, RequestRecord, TurnOpener
 from cowork.factory.send_record_contracts import SendBox, SendRecordReason, SendRecordState
+from cowork.factory.stage_steps import StageStep
 from cowork.factory.tray_contracts import TrayReason, TraySendState
 from cowork.factory.work_item_contracts import (
     FlowAgent, PullRequestCI, PullRequestLink, PullRequestState, WorkItem, WorkItemMode, WorkKind,
@@ -147,6 +148,7 @@ class LaunchPick(EventData):
 class SessionLaunchingData(EventData):
     name: str
     flow_agent: FlowAgent
+    stage_steps: list[StageStep] | None = Field(default=None, exclude_if=lambda value: value is None)
     #: Claude Code only: "Claude · your sign-in" or "Claude · MindsHub".
     launch_mode: LaunchMode | None = None
     model: str | None = None

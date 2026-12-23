@@ -193,7 +193,7 @@ async def test_anton_go_and_resumed_turn_use_the_approved_roles_original_helpers
     root = SkillService(LOCAL_SCOPE).root
     for name, metadata in {
         "small-fix": '  cowork.builtin: "small-fix"\n  cowork.agents: "start-work: custom-start"\n',
-        "custom-start": '  cowork.requires: "helper"\n',
+        "custom-start": '  cowork.requires: "helper"\n  cowork.steps: "design: Design (stop)"\n',
         "helper": '  cowork.requires: "nested-helper"\n',
         "nested-helper": '  cowork.requires: ""\n',
     }.items():
@@ -210,6 +210,7 @@ async def test_anton_go_and_resumed_turn_use_the_approved_roles_original_helpers
         seen.append(turn)
         with anton_turn_workspace(**turn_context) as workspace:
             assert {"small-fix", "custom-start", "helper", "nested-helper"} <= dict(workspace.pinned_skills).keys()
+            assert "design (skill stop)" in turn.input
             assert "Your job skill is custom-start." in turn.input
 
     monkeypatch.setattr(launch_routes, "start_anton_turn", send)

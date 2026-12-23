@@ -28,8 +28,8 @@ def _old_store(store, ask_id):
         with engine.begin() as db:
             config = factory_alembic_config()
             config.attributes["connection"] = db
-            command.downgrade(config, "c31b48d256a9")  # newer revisions first, so the relative step starts here
-            command.downgrade(config, "c31b48d256a9@-1")
+            # Pin the timer revision's parent so the next upgrade replays retirement even after newer revisions land.
+            command.downgrade(config, "c31b48d256a9@b452265957dc")
             db.exec_driver_sql("""
                 UPDATE factory_events SET data = json_set(data, '$.proposal.replace_reason', 'four_hours')
                 WHERE seq = (SELECT opened_seq FROM asks WHERE ask_id = ?)

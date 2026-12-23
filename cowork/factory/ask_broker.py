@@ -311,7 +311,8 @@ def finish_in_transaction(*, session: Session, row: AskRow, state: TerminalState
                 waited_seconds=row.waited_seconds, answer_chars=row.answer_chars, pick=pick, memory_level=row.memory_level,
                 work_kind=row.proposal["work_kind"] if opening else None, approved=approved,
                 # The mark the answer just stored on the hand-off, so the event carries its cause.
-                continue_line=bool((row.handoff or {}).get("continue_line")),
+                continue_line=(bool((row.handoff or {}).get("continue_line"))
+                               or (row.kind == "skill_stop" and row.decision == "continue_step" and row.harness != "anton")),
                 linear_ticket_due=bool((row.handoff or {}).get("linear_ticket_due")), **(opening or {}),
             ),
         )
@@ -495,7 +496,7 @@ def ask_holders(*, rows: Iterable[AskRow], stopped_waiting: Callable[[str], bool
     dialog it belongs to. Only an engine's hold stops waiting while its ask is open (``AskHold.waiting``), so a
     twin's hold never does.
 
-    ``AskBroker._require_oldest`` refuses an answer to a held ask with ``older_ask_open``, and the snapshot names
+    ``AskBroker.require_oldest`` refuses an answer to a held ask with ``older_ask_open``, and the snapshot names
     each holder in ``queue_blocked_by``, so the two never disagree about which ask holds which.
     """
     heads: dict[tuple[str, str, str], str] = {}
@@ -783,6 +784,8 @@ def withdraw_for_session_event(*, session: Session, event: FactoryEvent, ran_no_
     ):
         if opened_ahead(kind=row.kind, source=row.source) and not ends_agent:
             continue
+        if row.kind == "skill_stop" and not explicit_end and (event.kind == "session.launching" or ran_no_agent):
+            continue
         if row.kind == "kept_ask" and not closes_kept_cards:
             continue
         if withdrawable(row=row) and (explicit_end or not kept(row=row)):
@@ -856,6 +859,10 @@ def record_opening_in_transaction(
         raise ValueError("A new ask must be open and unanswered")
     if ask.page_id is not None and (ask.kind != "question" or source != "sidecar" or not ask.item_key or ask.secret):
         raise ValueError("A Library question has a sidecar-owned page and item key")
+    if ask.kind == "skill_stop" and (source != "sidecar" or not ask.skill_step_id or not ask.work_item_id):
+        raise ValueError("A skill stop belongs to a sidecar stage step")
+    if ask.kind != "skill_stop" and ask.skill_step_id is not None:
+        raise ValueError("Only a skill stop carries a step id")
     ask = prepare_opening(ask=ask, tool_name=tool_name)
     if ask.kind == "permission" and "inbox" in ask.answerable_in and not (tool_name and tool_name.strip()):
         raise ValueError("A window-answerable permission identifies its tool")
@@ -870,7 +877,7 @@ def record_opening_in_transaction(
         source in ("window", "sidecar") and ask.handoff is not None
         or source == "sidecar" and (_from_page(row=ask) or ask.kind in {
             "next_agent", "rule_proposal", "work_item_change", "coordinator_replace", "coordinator_restart",
-            "writer_reopen", "kept_ask",
+            "writer_reopen", "kept_ask", "skill_stop",
         })
     )
     if ask.session_id is not None and not sidecar_owned and not _current_opening(
@@ -969,7 +976,7 @@ class AskBroker:
         for session_id in sessions:
             drain_engine_events(db_uri=self.db_uri, session_id=session_id)
 
-    def _require_oldest(self, *, session: Session, row: AskRow) -> None:
+    def require_oldest(self, *, session: Session, row: AskRow) -> None:
         """Refuse an answer to an ask that an older ask of the same agent holds (``ask_holders``). Only an ask that
         holds its agent's later asks itself (``queues_inbox_answers``) and a Claude Code permission dialog behind its
         twin are refused: a next-agent card behind an older ask takes its answer, since its agent keeps working."""
@@ -1057,11 +1064,11 @@ class AskBroker:
         if row.linear_write is not None:
             from cowork.factory.linear_writes import answer_linear
 
-            self._require_oldest(session=session, row=row)
+            self.require_oldest(session=session, row=row)
             answer_linear(db=session, row=row, body=body)
             return _Reservation(ask_from_row(row=row))
         validated = validate_answer(row=row, body=body)
-        self._require_oldest(session=session, row=row)
+        self.require_oldest(session=session, row=row)
         sidecar_settles = _from_page(row=row)
         hold = self._holds.get(ask_id)
         # A draft PR ask whose hook no longer holds it keeps the window's answer for the
@@ -1354,7 +1361,7 @@ class AskBroker:
             with write_transaction(db_uri=self.db_uri) as db:
                 rows = db.exec(select(AskRow).where(AskRow.state == "open")).all()
                 for row in rows:
-                    if (_from_page(row=row) or row.handoff is not None
+                    if (row.kind == "skill_stop" or _from_page(row=row) or row.handoff is not None
                             or opened_ahead(kind=row.kind, source=row.source)):
                         continue
                     if claude_dialog(row=row):

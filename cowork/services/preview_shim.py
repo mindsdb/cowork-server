@@ -47,7 +47,7 @@ if SHIM_MARKUP.count(_PDF_ASSETS_TOKEN) != 1:
     raise ValueError("preview_shim.js must carry the PDF assets placeholder exactly once")
 
 
-def _js_string(value: str) -> str:
+def js_string(value: str) -> str:
     """value as a JS string literal that cannot end the script element."""
     return json.dumps(value).replace("<", chr(92) + "u003c")
 
@@ -72,7 +72,7 @@ def inject_shim(html: str, *, pdf_assets: str | None = None) -> str:
     somewhere before the document ends; this function has to land before the
     page's own scripts run, which the first-match risk is accepted for.
     """
-    markup = SHIM_MARKUP.replace(_PDF_ASSETS_TOKEN, _js_string(pdf_assets or ""), 1)
+    markup = SHIM_MARKUP.replace(_PDF_ASSETS_TOKEN, js_string(pdf_assets or ""), 1)
     for pattern in (_HEAD_OPEN_RE, _HTML_OPEN_RE, _DOCTYPE_RE):
         match = pattern.search(html)
         if match:

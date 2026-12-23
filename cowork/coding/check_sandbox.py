@@ -280,7 +280,7 @@ def run_windows_read(
     if before is not False or not is_runner_directory_error(result):
         return result
 
-    # Codex 0.147.0 grants read access in the background. The runner still
+    # Codex grants read access in the background. The runner still
     # checks effective access, including any restrictions on the account.
     wait_until = min(deadline, time.monotonic() + 30)
     while time.monotonic() < wait_until:

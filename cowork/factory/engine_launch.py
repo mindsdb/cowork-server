@@ -81,7 +81,7 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
         with write_transaction(db_uri=db_uri) as session:
             issued = use_go_in_transaction(
                 session=session, request=request.model_copy(update={"harness_version": harness_version}), memory_md="",
-                extra_folders=[], library_folders=[], engine_start_line=start_line,
+                extra_folders=[], library_folders=[], engine_start_line=start_line, engine_stage_steps=graph.stage_steps,
             )
             if isinstance(issued, GoCheckAnswer):
                 if bundle_digest is None:
@@ -142,6 +142,9 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
                 task_mode=codex_task_mode(pick.flow_agent), workspace_mode=WorkspaceMode.in_place,
                 permission_mode=engine_task_mode(pick=pick),
                 reasoning_effort=pick.effort,
+                # Code turns web search on for new tasks; a Factory agent starts with its network off
+                # (session_factory._network_access), so its search stays off too.
+                web_search=False,
             )
         try:
             create_task(
