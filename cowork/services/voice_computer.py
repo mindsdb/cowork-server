@@ -122,6 +122,8 @@ _DELETES = _guard_words("deletes", "spends")
 # Reply opens the reply box; it sends only a draft that has words (a whole-label match: "Reply and send" still asks).
 _OPENS_REPLY = re.compile(r"(?i)\W*(?:reply(?: all)?|responder(?: a todos)?)\W*")
 _DRAFT_FIELD = re.compile(r"(?i)message|reply|body|compose|chat|write")
+_SUGGESTION = re.compile(r"(?i)\bsuggest(?:ion|ed)s?\b|\bsugerencia")
+_SUGGESTION_ROLES = frozenset({"option", "menuitem", "listitem", "menu item", "list item"})
 _COPY_LINK = re.compile(r"(?i)\bcopy\b.*\b(?:link|url|(?:page|web|site) address)\b|\bcopia\b.*\b(?:enlace|link|url)\b")
 _RETURN = frozenset({"return", "enter", "cmd+return", "cmd+enter", "ctrl+return", "ctrl+enter"})
 # Save/Done/Update/Create on an event or form that has guests or recipients sends them invites or the form.
@@ -313,10 +315,18 @@ def _ranked(m: Map, items: list[dict], said: set[str], history_refs: set[str]) -
         i, e = i_e
         s = 0.0
         if m.in_dialog(e):
-            s += 100
+            s += 10_000
         if e.get("focused"):
             s += 40
-        s += 30 * len(_words(f"{e.get('label') or ''} {e.get('value') or ''}") & said)
+        shared = _words(f"{e.get('label') or ''} {e.get('value') or ''}") & said
+        if shared:
+            # By the words: an exact control, a control holding them (the shorter first), exact text, text holding
+            # them; a sender's name in a row's text never comes before the row ("open the email from kenzie").
+            label = _words(str(e.get("label") or ""))
+            exact = bool(label) and label <= said
+            control = _role(e) not in _READ_ROLES
+            s += 1000 * ((4 if exact else 3) if control else (2 if exact else 1)) + 30 * len(shared)
+            s -= min(len(str(e.get("label") or "")), 200) / 10 if control and not exact else 0
         if str(e.get("ref")) in history_refs:
             s += 10
         if _role(e) not in _READ_ROLES:
@@ -700,6 +710,9 @@ def as_call(name: str, args: dict, m: Map, tools: Tools) -> tuple[dict | None, s
         call = {"tool": f"browser.{a['op']}", "args": {}}
     elif name == "browser_go":
         call = {"tool": "browser.go", "args": {"url": _s(a["url"], 500)}}
+    elif name in ("press", "click") and _SUGGESTION.search(tools.goal) and \
+            _role(m.by_ref.get(a["element"]) or {}) not in _SUGGESTION_ROLES:
+        return None, "not_a_suggestion"  # a field's suggestion is an item of its list, never a page row or button
     elif name == "click":
         call = {"tool": "click", "args": {"element": a["element"], "how": a.get("how") or "click"}}
     elif name in ("press", "clear", "toggle", "select"):
@@ -708,7 +721,11 @@ def as_call(name: str, args: dict, m: Map, tools: Tools) -> tuple[dict | None, s
         text = str(args.get("text") or "")[:MAX_TEXT].rstrip("\n")
         if not text.strip():
             return None, "no_text"
-        call = {"tool": name, "args": {"element": a["element"], "text": text}}
+        e = m.by_ref.get(a["element"]) or {}
+        one_line = _role(e) in ("textfield", "searchfield", "combobox", "text field", "search field")
+        # Replace only a one-line field's text; in a text area or a document, type at the caret, never over it.
+        tool = "replace" if name == "replace" and one_line and _s(e.get("value")) else "type"
+        call = {"tool": tool, "args": {"element": a["element"], "text": text}}
     elif name == "choose":
         ref, _, option = a["option"].partition("::")
         call = {"tool": "choose", "args": {"element": ref, "option": option}}
@@ -1086,6 +1103,9 @@ async def next_call(*, goal: str, corrections: list[str], map_: dict, history: l
         out.call, out.by = yes, "confirmed"
         return _done(out, started, goal)
     m = Map.of(map_)
+    if place := place_first(goal, m, history):
+        out.call, out.by, out.reason = place, "place", "place_app"
+        return _done(out, started, goal)
     full = prompt(goal, corrections, m, history, full=True)
     why = stuck(history)
     call: dict | None = None
@@ -1214,6 +1234,24 @@ _GENERIC = frozenset({"open", "go", "goto", "switch", "bring", "show", "take", "
                       "folder", "tab", "page", "file", "doc", "document", "one", "that", "this", "there", "hey", "now",
                       "abre", "abrir", "ve", "ir", "muestra", "pon", "la", "el", "los", "las", "mi", "en", "de", "por",
                       "favor", "ventana", "carpeta", "aplicación", "pestaña", "y", "a", "pull", "thing", "stuff", "find", "jump"})
+
+
+def place_first(goal: str, m: Map, history: list[dict]) -> dict | None:
+    """The app named as the place ("open X in Slack") to the front before anything else: its window focused, or the
+    app opened. A browser named as the place is only where the page lives: the page in front stays."""
+    said = re.search(r"(?i)\b(?:in|on|en)\s+(?:the\s+)?(?P<app>[^\W\d][\w .-]{0,40}?)(?:\s+app)?[.!?]*$", goal.strip())
+    app = _listed_app(said.group("app"), m) if said else ""
+    if not app or app.casefold() in _BROWSERS or app.casefold() == m.front_app.casefold():
+        return None
+    if any(str(((h.get("call") or {}).get("args") or {}).get("app") or "") == app or
+           str(((h.get("call") or {}).get("args") or {}).get("window") or "") in {str(w["ref"]) for w in m.windows if w["app"] == app}
+           for h in history):
+        return None  # already brought up once this run: the decider goes on from what's in front
+    win = next((w for w in m.windows if w["app"] == app and not w.get("minimized")), None) or \
+        next((w for w in m.windows if w["app"] == app), None)
+    if win:
+        return {"tool": "window.focus", "args": {"window": str(win["ref"])}, "why": f"{app} is where it's done"}
+    return {"tool": "app.open", "args": {"app": app}, "why": f"{app} is where it's done"}
 
 
 def _listed_app(name: str, m: Map) -> str:

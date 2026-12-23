@@ -399,6 +399,60 @@ async def test_copy_the_link_is_copy_link_even_when_the_model_says_copy(monkeypa
     assert got.call == {"tool": "copy", "args": {"element": "E2"}}
 
 
+def test_a_control_holding_the_words_comes_before_text_that_reads_them():
+    # APP-GMAIL-02: "open the email from kenzie" pressed the sender's text, not the row.
+    inbox = slack(elements=[{"ref": "E30", "role": "statictext", "label": "Kenzie Example", "in": "S2"},
+                            _row("E31", "Kenzie Example, Lunch on Friday?", area="S2"),
+                            _row("E32", "Kenzie", area="S2")])
+    m = vc.Map.of(inbox)
+    order = [str(e["ref"]) for e in vc._ranked(m, m.elements, vc._words("open the email from kenzie example"), set())]
+    assert order.index("E32") < order.index("E31") < order.index("E30")
+    order = [str(e["ref"]) for e in vc._ranked(m, m.elements, vc._words("open the email from kenzie"), set())]
+    assert order[:3] == ["E32", "E31", "E30"]
+
+
+async def test_a_suggestion_is_only_an_item_of_a_suggestion_list(monkeypatch):
+    # APP-GMAIL-04: "the first suggestion" pressed an inbox row that starts with the same name.
+    page = slack(elements=[_row("E30", "Minura Testperson, Launch checklist", area="S2"),
+                           {"ref": "E31", "role": "option", "label": "Minura Testperson <minura@example.com>",
+                            "actions": ["press"], "enabled": True}])
+    models = Models(monkeypatch, decide=[("press", {"element": "E30"}), ("press", {"element": "E31"})],
+                    plan=[("ask", {"question": "I don't see a suggestion. Which one?"})])
+    got = await _next(models, "pick the first suggestion", page)
+    assert got.by == "planning" and "not_a_suggestion" in got.reason and got.call["tool"] == "ask"
+    got = await _next(models, "pick the first suggestion", page)
+    assert got.call == {"tool": "press", "args": {"element": "E31"}}
+
+
+async def test_the_app_named_as_the_place_comes_to_the_front_first(monkeypatch):
+    # APP-SLACK-01: "open acmehub in slack" acted on the app in front.
+    models = Models(monkeypatch, decide=[("press", {"element": "E2"})])
+    got = await _next(models, "open acmehub_daily_stats in slack", TERMINAL | {"apps": [*TERMINAL["apps"], *slack()["apps"][:1]]})
+    assert (got.by, got.reason, got.call["tool"], got.call["args"]) == ("place", "place_app", "window.focus", {"window": "W1"})
+    assert models.decided == 0
+    # Once it's in front, or once brought up this run, the decider goes on; a browser named as the place stays put.
+    got = await _next(models, "open acmehub_daily_stats in slack", slack())
+    assert got.by == "decisions"
+    chrome = {"version": "computer-map.1", "apps": [{"ref": "A5", "name": "Google Chrome", "running": True,
+                                                     "windows": [{"ref": "W5", "title": "Docs"}]}, *slack()["apps"][:1]],
+              "focus": {"app": "A1", "window": "W1"}, "window": slack()["window"]}
+    assert vc.place_first("open the pricing page in chrome", vc.Map.of(chrome), []) is None
+    assert vc.place_first("open the notes in notes", vc.Map.of(slack()), []) == {
+        "tool": "app.open", "args": {"app": "Notes"}, "why": "Notes is where it's done"}
+    assert vc.place_first("open it in slack", vc.Map.of(TERMINAL | {"apps": [*TERMINAL["apps"], *slack()["apps"][:1]]}),
+                          [_ran({"tool": "window.focus", "args": {"window": "W1"}})]) is None
+
+
+def test_replace_writes_over_only_a_one_line_field_that_holds_text():
+    # DOCS-01: a replace in a document would have wiped it.
+    page = slack(elements=[{"ref": "E30", "role": "textarea", "label": "Document", "value": "Q1 plan", "settable": ["value"]},
+                           {"ref": "E31", "role": "textfield", "label": "Title", "value": "Draft", "settable": ["value"]}])
+    m = vc.Map.of(page)
+    tools = vc.build_tools(m, "write the title", [], [], choices=vc.PLAN_CHOICES)
+    assert vc.as_call("replace", {"element": "E30", "text": "Q2"}, m, tools)[0] == {"tool": "type", "args": {"element": "E30", "text": "Q2"}}
+    assert vc.as_call("replace", {"element": "E31", "text": "Final"}, m, tools)[0]["tool"] == "replace"
+
+
 async def test_the_same_failure_twice_or_a_planning_run_not_landing_skips_the_decider(monkeypatch):
     miss = _ran({"tool": "click", "args": {"element": "E2", "how": "click"}}, verified=False, changed=False)
     models = Models(monkeypatch, plan=[("press", {"element": "E2"}), ("menu_select", {"menu": "M1"})])
@@ -423,7 +477,7 @@ async def test_no_model_answers_with_an_ask(monkeypatch):
     ("go_window", {"op": "minimize", "window": "W1"}, {"tool": "window.minimize", "args": {"window": "W1"}}),
     ("pane_focus", {"pane": "S1"}, {"tool": "pane.focus", "args": {"pane": "S1"}}),
     ("click", {"element": "E3", "how": "right"}, {"tool": "click", "args": {"element": "E3", "how": "right"}}),
-    ("replace", {"element": "E4", "text": "acme\n"}, {"tool": "replace", "args": {"element": "E4", "text": "acme"}}),
+    ("replace", {"element": "E4", "text": "acme\n"}, {"tool": "type", "args": {"element": "E4", "text": "acme"}}),  # empty
     ("edit", {"op": "select_all"}, {"tool": "select_all", "args": {}}),
     ("key", {"keys": "cmd+k"}, {"tool": "key", "args": {"keys": "cmd+k"}}),
     ("fail", {"why": "no such channel"}, {"tool": "fail", "args": {"why": "no such channel"}}),
