@@ -2,7 +2,7 @@
 name: kickoff-ticket
 description: Plan, implement and verify an approved Factory work item on its branch, then hand the result to Review.
 metadata:
-  version: "16"
+  version: "17"
   cowork.builtin: "kickoff-ticket"
   cowork.requires: "cowork-review, findings-format, work-item-format"
 ---
@@ -29,6 +29,6 @@ Approving a split starts its child agents in their worktrees; track them on the 
 
 Once every part is done or explicitly dropped, merge every completed part into the work item's branch with `git merge --no-ff` in every repository that part changed. If you cannot resolve a conflict, call `ask_user` with the conflicting files and wait for the answer. Finish the merge in each affected repository before calling `part_set` with state `merged` for that part.
 
-Run checks on the combined result in each repository. Even if parts passed separately, a failing combined check blocks the sign-off, draft PR requests and hand-off to Review. Fix the failure on the work item's branch or call `ask_user` with the repository and failing command. Repeat the checks; proceed only when they pass in every repository. Check unsplit commits too. Use the shared review skill. Record Build's findings, checks and decision reasons on the shared findings page.
+Run checks on the combined result in each repository. Even if parts passed separately, a failing combined check blocks the sign-off, draft PR requests and hand-off to Review. Fix the failure on the work item's branch or call `ask_user` with the repository and failing command. Repeat the checks; proceed only when they pass in every repository. Check unsplit commits too. Load and use `cowork-review`. Record Build's findings, checks and decision reasons on the shared findings page.
 
 When a draft PR request is due after the sign-off, request one draft PR per changed repository through `pr_create_draft` with `head` set to the work item's branch, `base`, `merge_after`, and a `title` and `body` in `work-item-format`'s PR shape with no diff narration, and wait for Allow once on each. Keep already-open PRs if a later call fails. If the call is refused because the GitHub connection is missing or can't write, tell the user what the refusal names. Run no `git push` or `gh` except the commands a refusal names in that repository. After a deny or no answer, push nothing. If the tool is missing, run no `git push` or `gh`, and say in the summary that no draft PR opened.

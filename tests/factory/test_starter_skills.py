@@ -194,6 +194,13 @@ def test_the_shared_review_runs_a_vulnerability_pass_over_the_diff():
              "a claim to check against the diff", "is never an approval")
 
 
+@pytest.mark.parametrize("name", ("kickoff-ticket", "review-own-pr"))
+def test_build_and_review_load_the_shared_review_by_its_name(name):
+    # Cowork puts a required skill in the agent's folder and loads none of them, so the step has to name it.
+    assert "cowork-review" in packaged(name).metadata["cowork.requires"]
+    assert re.search(r"load (and use|the) cowork-review", prose(name))
+
+
 def test_review_folds_the_passs_findings_into_its_fix_plan_and_reports_what_stays_open():
     in_order(prose("review-own-pr"), "2. fix plan.", "its vulnerability pass included",
              "repair of each high and medium finding", "sign-off", "send open_high_findings",
