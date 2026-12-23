@@ -45,6 +45,9 @@ _PLATFORM_ENVIRONMENT = {
     # Proxy URLs pass only without credentials, see _PROXY_VARIABLES.
     "NO_PROXY",
     "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "CURL_CA_BUNDLE",
+    # The packaged desktop drops inherited CA paths. Pass its system-store
+    # choices to checks and hooks, including the options older uv versions use.
+    "UV_TLS_CA_STORE", "UV_SYSTEM_CERTS", "UV_NATIVE_TLS", "NODE_USE_SYSTEM_CA",
 }
 _PROXY_VARIABLES = {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"}
 # The Windows offline sandbox derives its firewall exceptions from these
