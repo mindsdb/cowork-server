@@ -53,12 +53,13 @@
  "window": {
   "ref": "W7",
   "title": "string",
+  "url": "optional: the browser page's address",
   "truncated": "bool: elements or menus were cut to the limits",
   "source": "optional",
   "structure": [
    {
     "ref": "S2",
-    "kind": "window|sidebar|pane|tab_group|tab|section|list|scroll_area|dialog|toolbar|menu_bar|web_area",
+    "kind": "window|sidebar|pane|tab_group|tab|section|list|scroll_area|dialog|toolbar|menu_bar|web_area|notification",
     "label": "string",
     "name": "optional: sidebar|main|detail",
     "parent": "optional ref",
@@ -94,6 +95,7 @@
     "role": "button|textfield|textarea|row|link|checkbox|switch|popup|slider|tab|menuitem|statictext|divider|image|...",
     "label": "string",
     "value": "string",
+    "url": "optional on links: http(s) or mailto, at most 2000 characters",
     "frame": "[x,y,w,h] or null",
     "enabled": "bool",
     "focused": "bool",
