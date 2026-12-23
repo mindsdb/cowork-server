@@ -308,7 +308,7 @@ class RuntimeManager:
                         reasoning_effort=session.reasoning_effort,
                         service_tier=None if session.service_tier == "standard" else session.service_tier,
                         personality=session.personality,
-                        network_access=session.network_access,
+                        network_access=session.effective_network_access,
                         web_search=web_search,
                         additional_dirs=(*session.additional_dirs, *extra_folders),
                         extra_folders=extra_folders,

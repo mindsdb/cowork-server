@@ -19,6 +19,12 @@ from pathlib import Path
 from cowork.common.paths import cowork_data_by_prefix, cowork_data_locations, cowork_home, shared_cowork_home
 
 
+# Preserve the original deny patterns for projects at or below the former repository limit.
+_LEGACY_PROJECT_SIZE = 24
+# Leave room for the absolute path and anchors in each macOS sandbox regex.
+_CACHE_ALTERNATIVES_BUDGET = 512
+
+
 def private_roots(*, platform: str | None = None) -> list[Path]:
     """Every folder that holds Cowork's private state, present or not.
 
@@ -91,13 +97,31 @@ def _deny_tree(path: Path) -> dict[str, str]:
 
 
 def deny_other_children(folder: Path, names: set[str]) -> dict[str, str]:
-    patterns = _other_child_patterns(names)
-    if len(names) > 2 and all(re.fullmatch(r"[0-9a-f]{24}", name) for name in names):
-        patterns = _cache_patterns(patterns)
+    cache_keys = len(names) > 2 and all(re.fullmatch(r"[0-9a-f]{24}", name) for name in names)
+    large_cache = cache_keys and len(names) > _LEGACY_PROJECT_SIZE
+    patterns = _other_child_patterns(names, large_cache=large_cache)
+    if cache_keys:
+        patterns = _cache_patterns(patterns, large_cache=large_cache)
     return {str(folder / pattern): "none" for pattern in patterns}
 
 
-def _cache_patterns(patterns: Iterable[str]) -> Iterable[str]:
+def _bounded_cache_batches(stems: Iterable[str]) -> Iterable[list[str]]:
+    batch = []
+    size = 0
+    for stem in stems:
+        # Codex expands a single-character wildcard into a non-separator character class.
+        width = len(stem) + 3 * stem.count("?")
+        if batch and size + width > _CACHE_ALTERNATIVES_BUDGET:
+            yield batch
+            batch = []
+            size = 0
+        batch.append(stem)
+        size += width + 1  # Include the comma before the next alternative.
+    if batch:
+        yield batch
+
+
+def _cache_patterns(patterns: Iterable[str], *, large_cache: bool = False) -> Iterable[str]:
     """Keep large repository caches within macOS's command argument limit.
 
     Codex 0.154 emits ancestor rules for every glob. Batch the many hash
@@ -110,7 +134,9 @@ def _cache_patterns(patterns: Iterable[str]) -> Iterable[str]:
             mismatches.append(pattern[:-2])
         else:
             yield pattern
-    for group in batched(sorted(mismatches), 12):
+    stems = sorted(mismatches)
+    groups = _bounded_cache_batches(stems) if large_cache else batched(stems, 12)
+    for group in groups:
         prefix = "{" + ",".join(group) + "}" if len(group) > 1 else group[0]
         yield prefix + "**"
 
@@ -127,7 +153,7 @@ def _column_pattern(columns: list[set[str]]) -> str:
     )
 
 
-def _other_child_patterns(names: set[str]) -> Iterable[str]:
+def _other_child_patterns(names: set[str], *, large_cache: bool = False) -> Iterable[str]:
     """Compile 'all children except these names' to Codex's macOS deny globs.
 
     A sibling name is either a proper prefix of an allowed name or differs
@@ -143,6 +169,10 @@ def _other_child_patterns(names: set[str]) -> Iterable[str]:
         prefixes.setdefault(name, set())
     lengths = {len(name) for name in names}
     for length in range(1, max(lengths)):
+        if large_cache:
+            # Every cache key has the same width, so every shorter child is private.
+            yield "?" * length
+            continue
         shorter = [
             prefix for prefix in prefixes
             if len(prefix) == length and prefix not in names and prefix not in {".", ".."}
@@ -160,28 +190,35 @@ def _other_child_patterns(names: set[str]) -> Iterable[str]:
     for prefix, next_chars in prefixes.items():
         excluded = _class_chars(next_chars) + ("/" if prefix in names else "")
         tail = f"[!{excluded}]**" if next_chars else "?**"
-        if len(names) <= 24:
+        if len(names) <= _LEGACY_PROJECT_SIZE:
             # Keep the recorded rules for the previously supported project sizes.
             yield prefix + tail
         else:
             by_length.setdefault(len(prefix), {}).setdefault(tail, []).append(prefix)
-    for groups in by_length.values():
+    for length, groups in by_length.items():
         for tail, group in groups.items():
+            if large_cache and tail == "?**":
+                # Every overlength child is also private. The extra '?' requires a non-separator.
+                yield "?" * (length + 1) + "**"
+                continue
             if len(group) == 1:
                 yield group[0] + tail
                 continue
             columns = [set(column) for column in zip(*group)]
-            # The column pattern can also match combinations outside the group.
-            # An unknown prefix is already denied at its first mismatch. A
-            # known prefix with a different continuation must keep its own rule.
-            if any(
-                all(char in column for char, column in zip(other, columns))
-                for other_tail, others in groups.items() if other_tail != tail
-                for other in others
-            ):
+            competing = [
+                prefix for other_tail, other_group in groups.items() if other_tail != tail for prefix in other_group
+            ]
+            # An unknown prefix is already denied at its first mismatch. Once all selected prefixes with
+            # different continuations are ruled out, '?' can stand for each remaining character.
+            used = 0
+            while used < length and (competing or not large_cache):
+                competing = [prefix for prefix in competing if prefix[used] in columns[used]]
+                used += 1
+            stem = _column_pattern(columns[:used]) + "?" * (length - used)
+            if competing:
                 yield from (prefix + tail for prefix in group)
             else:
-                yield _column_pattern(columns) + tail
+                yield stem + tail
 
 
 def _real(path: Path) -> Path:

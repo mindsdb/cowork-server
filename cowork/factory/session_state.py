@@ -24,6 +24,7 @@ from cowork.factory.contract import (
 from cowork.factory.events import (
     CHAT_DELETED_REASON,
     ENGINE_INTERRUPTION_REASONS,
+    NOT_BACK_REASON,
     PERMISSION_MODE_PATTERN,
     STREAM_SOURCES,
     TRUST_STEP_REASON,
@@ -65,7 +66,7 @@ LineCode = Literal[
     # The agent stopped, and then took a message from another Claude Code session.
     "stopped_then_peer_message",
     "background_tasks", "recurring_crons", "wait_ended", "limit_reached", "idle", "stopped", "interrupted",
-    "failed", "failed_exit", "trust_not_accepted", "managed_settings_rejected", "done", "task_deleted", "archived",
+    "failed", "failed_exit", "not_back", "trust_not_accepted", "managed_settings_rejected", "done", "task_deleted", "archived",
     "chat_deleted", "turn_cut", "model_request_failed", "ended_by_user", "interrupted_step", "transcript_missing",
     # A Stop's wrap-up: the agent writes its resume card, then stops (cowork.factory.session_wrap_up). Mirrored in
     # LINE_CODES in cowork's src/renderer/cowork/factory/inbox/inboxModel.ts, and each one that starts with "stop"
@@ -1042,6 +1043,8 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
             return row
         if reason in {"clear", "resume", "fork"}:
             return row
+        if source == "launcher" and reason == NOT_BACK_REASON:
+            return _transition(row.model_copy(update={"blocking_asks": {}}), "stopped", "not_back", event.at, action="resume")
         if row.trust_step and source == "launcher" and reason == "process_exit":
             return _transition(row.model_copy(update={"blocking_asks": {}}), "stopped", "stopped", event.at, action="resume")
         if row.state in STARTING_SESSION_STATES and source == "launcher" and reason in _LAUNCH_FAILURE_REASONS:

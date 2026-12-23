@@ -23,6 +23,7 @@ from cowork.coding.redaction import sanitize
 from cowork.factory.ask_broker import record_opening_in_transaction, withdraw_in_transaction
 from cowork.factory.ask_records import Ask, AskQuestion
 from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES, AnswerHistoryWithdrawal
+from cowork.factory.findings_document import shared_findings
 from cowork.factory.findings_section import NeedsYourWordItem, answer_line, read_needs_your_word
 from cowork.factory.models import AskRow, LibraryPageRow
 
@@ -61,12 +62,12 @@ def _page_asks(*, session: Session, page: LibraryPageRow) -> list[AskRow]:
     ).all())
 
 
-def _open_ask(*, session: Session, page: LibraryPageRow, item: NeedsYourWordItem, at: datetime) -> None:
+def _open_ask(*, session: Session, page: LibraryPageRow, item: NeedsYourWordItem, at: datetime, writer: str | None) -> None:
     # Bound and redact the question as the opening's display would, so the
     # display matches it and the ask stays answerable in the Inbox.
     text = sanitize(item.text)
     ask = Ask(
-        ask_id=f"pq_{uuid4().hex}", kind="question", session_id=page.writer_session_id,
+        ask_id=f"pq_{uuid4().hex}", kind="question", session_id=writer,
         work_item_id=page.work_item_id, harness=None, summary=text,
         questions=[AskQuestion(text=text)], answerable_in=["inbox"], opened_at=at,
         page_id=page.page_id, line=item.line, item_key=item.key,
@@ -84,7 +85,7 @@ def _crossed(*, latest: AskRow | None, crossing_base: int | None) -> bool:
 
 
 def sync_page_asks_in_transaction(
-    *, session: Session, page: LibraryPageRow, markdown: str, crossing_base: int | None,
+    *, session: Session, page: LibraryPageRow, markdown: str, crossing_base: int | None, contributor: str | None = None,
 ) -> PageAskSync:
     """Bring a findings page's asks in line with ``markdown``, its new head, in the caller's write.
 
@@ -142,7 +143,11 @@ def sync_page_asks_in_transaction(
                 crossed.append(CrossedAnswer(item=item, ask=previous))
                 continue
         if open_asks < MAX_OPEN_ASKS:
-            _open_ask(session=session, page=page, item=item, at=at)
+            writer = page.writer_session_id
+            if shared_findings(page, session=session):
+                # Keep the originating session through another contributor's save or a restore.
+                writer = previous.session_id if previous is not None else contributor
+            _open_ask(session=session, page=page, item=item, at=at, writer=writer)
             open_asks += 1
     page.open_asks = open_asks
     session.add(page)

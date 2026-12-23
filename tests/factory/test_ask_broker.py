@@ -24,6 +24,7 @@ from cowork.factory.events import (
     TurnEnded, TurnEndedData, TurnStarted, TurnStartedData,
 )
 from cowork.factory.hook_inputs import tool_key
+from cowork.factory.kept_asks import kept_ask_id
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.linear_contracts import (
     LinearBinding, LinearCard, LinearCreateInput, LinearPart, LinearPartsCard, LinearTextChange, LinearUpdateCard,
@@ -902,7 +903,7 @@ def test_the_factory_clock_expires_an_mcp_question_but_never_an_engine_question(
     assert broker.answer(ask_id="engine", body={"answers": [{"index": 0, "values": ["fast"]}]}).sent_at is not None
     assert [answer.answers[0].values for answer in engine.deliveries] == [["fast"]] and engine.releases == 0
     assert [(event.kind, event.data["ask_id"]) for event in _events(broker=broker)] == [
-        ("ask.opened", "engine"), ("ask.opened", "mcp"), ("ask.expired", "mcp"),
+        ("ask.opened", "engine"), ("ask.opened", "mcp"), ("ask.expired", "mcp"), ("ask.opened", kept_ask_id("mcp")),
     ]
 
 
@@ -1162,7 +1163,7 @@ def test_a_process_that_ran_no_agent_leaves_the_sub_issues_card_until_the_user_e
 
     def withdrawn_by(reason):
         with write_transaction(db_uri=broker.db_uri) as db:
-            return broker_module.withdraw_for_session_event(session=db, ran_no_agent=True, event=SessionEnded(
+            return broker_module.withdraw_for_session_event(session=db, keeps_sign_off=True, event=SessionEnded(
                 **SCOPE, session_id="start", harness="codex_tab", source="launcher", data=ReasonData(reason=reason)))
 
     assert withdrawn_by("process_exit") == []

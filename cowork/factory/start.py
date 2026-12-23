@@ -440,6 +440,9 @@ def after_public_migrations(*, db_uri: str) -> None:
     settle_stream_epoch(db_uri=db_uri)
     recover_unassigned_runs(db_uri=db_uri)
     recover_source_attachments(db_uri=db_uri)
+    from cowork.factory.work_items import adopt_existing_findings
+
+    adopt_existing_findings(db_uri=db_uri)
     recover_pending_pages(db_uri=db_uri)
     remove_leftover_files_at_start(db_uri=db_uri)
     recover_pending_rule_slots(db_uri=db_uri)

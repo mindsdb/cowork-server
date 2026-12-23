@@ -13,9 +13,11 @@ from cowork.db.session import get_engine
 from cowork.factory import anton_ticket_line, events, launch_routes
 from cowork.factory.anton_ticket_line import send_anton_ticket_lines
 from cowork.factory.contract import GO_CHECK_PATH
-from cowork.factory.models import AskRow, FactoryProjectLinearTeam, FactoryWorkItemRow
+from cowork.factory.lifecycle_contracts import Confirmation
+from cowork.factory.models import AskRow, FactoryProjectLinearTeam, FactorySessionRow, FactoryWorkItemRow
 from cowork.factory.send_record_contracts import SKILL_STEP_LINE
 from cowork.factory.work_item_contracts import SourceLink
+from cowork.factory.work_item_lifecycle import transition
 from cowork.factory.work_items import add_linear_source_in_transaction, get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.handlers.responses import ResponsesHandler
@@ -307,3 +309,23 @@ async def test_a_stops_line_whose_delivery_fails_stays_due_and_its_log_names_an_
         "Could not deliver the line of its answered ask to an Anton agent",
     ]
     assert _stored(uri, card.ask_id).go_used_at is None
+
+
+@pytest.mark.parametrize("delivered", [False, True], ids=["line due", "line sent"])
+async def test_a_close_lists_an_idle_plan_until_its_ticket_line_went(
+    api, app_store, body, starts, factory_home, session_id, sent, monkeypatch, delivered,
+):
+    uri = factory_home.db_uri
+    async with api as client:
+        gate = await _drafted(client, db_uri=uri, body=body, starts=starts, session_id=session_id)
+        with monkeypatch.context() as held:
+            held.setattr(anton_ticket_line, "_send", AsyncMock())
+            assert (await _answer(client, gate, "sign_off")).status_code == 200
+    if delivered:
+        await send_anton_ticket_lines(db_uri=uri, owner=OWNER)
+    with write_transaction(db_uri=uri) as db:
+        row = db.get(FactorySessionRow, session_id)
+        row.projection = {**row.projection, "state": "idle", "blocking_asks": {}}
+    result = transition(db_uri=uri, owner=OWNER, ids=[gate.work_item_id], action="done", choice=Confirmation())
+    assert [(agent.session_id, agent.doing) for agent in result.running_agents] == (
+        [] if delivered else [(session_id, "working")])

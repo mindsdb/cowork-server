@@ -21,7 +21,8 @@ The numbers, over 33 cases on 3 harnesses, 99 cells:
   - not_github: push_failed with "does not match this Code Project's GitHub connection" becomes out_of_scope, which
     says that Cowork opens draft PRs only on GitHub and frees no push.
 
-  27 more keep the base's code and reason and change only the line after it, the own-git line below.
+  36 more keep the base's code and reason and change only the line after it, the own-git line below. A Codex engine
+  cell's line no longer says that neither command would ask the user.
 
 - Asks saved: the base asked 15 times in deleted_connection, needs_reconnect, not_github, push_permission_false and
   repository_read_signed_out, once per cell, for a push that could never run. The head asks 2 times, both in a Claude

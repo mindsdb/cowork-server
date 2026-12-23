@@ -11,7 +11,10 @@ from cowork import capability_tokens
 from tests.support.coding.service_fakes import CREDS, FakeEngine, repository, service_with, wait_for_status, wait_for_turn_thread
 from cowork.coding.approvals import MCP_ELICITATION_METHOD, PERMISSIONS_METHOD, ApprovalBroker, engine_reply
 from cowork.coding.control_errors import StateConflict
-from cowork.coding.contracts import ApprovalDecision, CodingEvent, EventType, PermissionMode, SessionCreateRequest, SessionStatus, SessionUpdateRequest
+from cowork.coding.contracts import (
+    ApprovalDecision, CodingEvent, CodingSession, EventType, PermissionMode, SessionCreateRequest, SessionStatus,
+    SessionUpdateRequest,
+)
 from cowork.coding.project_models import ProjectCreateRequest, ProjectFolder
 from cowork.coding.store import CodingStore
 from test_coding_command_approvals import METHOD, request
@@ -658,13 +661,36 @@ def factory_task(tmp_path, *, reads_only: bool):
     return service, engine, task
 
 
-def test_a_factory_agent_that_writes_no_code_stays_read_only(tmp_path):
+def test_a_factory_agent_that_writes_no_code_stays_read_only(tmp_path, monkeypatch):
     service, _engine, task = factory_task(tmp_path, reads_only=True)
     for mode in (PermissionMode.supervised, PermissionMode.workspace, PermissionMode.full_access):
         with pytest.raises(ValueError, match="stays Read only"):
             service.update_session_config(task.id, SessionUpdateRequest(permission_mode=mode))
-    assert service.get_session(task.id).permission_mode == PermissionMode.read_only
+        # A pick made while a turn runs waits for the next turn, so it is refused as well.
+        with monkeypatch.context() as running:
+            running.setitem(service._running, task.id, object())
+            with pytest.raises(ValueError, match="stays Read only"):
+                service.update_session_config(task.id, SessionUpdateRequest(permission_mode=mode))
+    unchanged = service.get_session(task.id)
+    assert (unchanged.permission_mode, unchanged.next_permission_mode) == (PermissionMode.read_only, None)
     assert service.update_session_config(task.id, SessionUpdateRequest(model="another-model")).model == "another-model"
+
+
+@pytest.mark.parametrize(("factory_owned", "task_mode", "permission_mode", "stored", "reaches"), [
+    (True, "plan", PermissionMode.full_access, True, False), (True, "build", PermissionMode.full_access, False, True),
+    (True, "build", PermissionMode.supervised, True, False), (False, "plan", PermissionMode.full_access, True, True),
+    (False, "build", PermissionMode.supervised, True, True), (False, "build", PermissionMode.supervised, False, False),
+])
+def test_a_factory_agents_sandbox_reaches_the_network_only_in_a_full_access_build(
+    factory_owned, task_mode, permission_mode, stored, reaches,
+):
+    """An ordinary task follows its network setting. A Factory agent's setting counts for nothing."""
+    task = CodingSession(
+        id="build", title="Build", engine_id="codex", engine_adapter_version="1", model="gpt", source_path="/parser",
+        workspace_path="/parser", workspace_kind="direct_folder", factory_owned=factory_owned, task_mode=task_mode,
+        permission_mode=permission_mode, network_access=stored,
+    )
+    assert task.effective_network_access is reaches
 
 
 def test_a_factory_writer_switched_to_read_only_can_switch_back(tmp_path):

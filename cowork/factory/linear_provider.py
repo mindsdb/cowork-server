@@ -173,11 +173,14 @@ class LinearProvider:
     def __exit__(self, *exc_info: object) -> None:
         self.integrations.close()
 
+    def _graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
+        return self.integrations.project_linear_graphql(
+            project=self.project, connection_name=self.connection, query=query, variables=variables,
+        )
+
     def _query(self, query: str, **variables: Any) -> dict[str, Any]:
         try:
-            return self.integrations.project_linear_graphql(
-                project=self.project, connection_name=self.connection, query=query, variables=variables,
-            )
+            return self._graphql(query, variables)
         except ProjectSourceOutOfScope:
             raise LinearRefusal("out_of_scope") from None
         except DeveloperConnectionUnusable:

@@ -738,6 +738,8 @@ def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) ->
     # A crash after commit can leave the note pending. Replays finish publication too.
     assert item.notes_page_id is not None
     publish_pending_page(db_uri=db_uri, page_id=item.notes_page_id)
+    if item.findings_page_id is not None:
+        publish_pending_page(db_uri=db_uri, page_id=item.findings_page_id)
     return FactoryStartReceipt(id=item.id, proposal_ask_id=ask_id, last_seq=last_seq)
 
 
@@ -791,6 +793,8 @@ def add_coordinator_work_item(
     notifier_for(db_uri=db_uri).publish()
     assert item.notes_page_id is not None
     publish_pending_page(db_uri=db_uri, page_id=item.notes_page_id)
+    if item.findings_page_id is not None:
+        publish_pending_page(db_uri=db_uri, page_id=item.findings_page_id)
     return item
 
 

@@ -12,7 +12,7 @@ merge check's, holds nothing for one. After the toast, an agent is due:
 - once it is Stopped, Interrupted or Failed, when it was so at the close, or when the close asked it to stop;
 - once it stops, or ``CLOSE_NOTE_WAIT`` after the close without its note, when the close asked it to stop or it
   was already stopping;
-- while it sits Idle, when it was at rest at the close (``work_item_lifecycle._at_rest``);
+- while it sits Idle, when it was at rest at the close (``agent_rest.agent_hold``);
 - at once, when it couldn't stop at the close, such as an agent still starting or at Codex's trust prompt;
 - once the user stops it, when the user kept it running.
 

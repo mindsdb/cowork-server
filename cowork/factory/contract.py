@@ -39,8 +39,22 @@ from cowork.coding.project_models import MAX_PROJECT_RESOURCES
 from cowork.factory.repository_import_contract import REPOSITORY_IMPORT_ADD_PATH, REPOSITORY_IMPORT_PREVIEW_PATH
 from cowork.factory.work_item_contracts import WRITERS, FlowAgent, WorkItemMode
 
-# The Factory MCP question hold and the Codex engine's cowork tool timeout.
+#: How long an agent's tool call waits for the user's answer once nothing else holds its ask: an ``ask_user``
+#: question's ten minutes, and the ten minutes that a draft PR, Linear or repository request shares with its own work.
 ASK_USER_TIMEOUT_SECONDS = 600
+#: The tool timeout each launch gives its harness for Cowork's MCP server, so a question that an older ask holds can
+#: wait past its own ten minutes (``mcp_questions``). Every other Cowork tool still ends within
+#: ``mcp_bridge.TOOL_REPLY_SECONDS``. Mirrored in cowork's src/shared/factory-contract.ts.
+COWORK_TOOL_TIMEOUT_SECONDS = 86_400
+#: The variable of the ``cowork`` server's own environment in which a hosted tab's launch declares that tool timeout,
+#: in seconds. ``mcp_bridge`` keeps its own literal, and a test pins it to this one. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+COWORK_TOOL_TIMEOUT_ENV = "COWORK_MCP_TOOL_TIMEOUT"
+
+#: Why the answer route refuses to give a Codex engine agent a kept card's line with 409, which leaves the card open:
+#: the user stopped the agent, another agent has its worktree, its queue is full, or Code didn't take the line.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+KeptLineRefusal = Literal["agent_stopped", "folder_moved", "queue_full", "line_not_sent"]
 
 #: The reason ``AskBroker.answer`` gives with a 409 when the agent no longer
 #: waits on the Inbox's answer: its own view settled the ask first
@@ -122,7 +136,7 @@ SendRecordReason = Literal[
 ]
 
 #: What cut a kept card's original ask off: a crash or a relaunch (``restart``), a quit's exit receipt
-#: (``quit``), or the ten-minute limit of a tool call that waits on the user (``timeout``). Mirrored in
+#: or, for a Codex engine agent, the end of Cowork (``quit``), or the ten-minute limit of a tool call that waits on the user (``timeout``). Mirrored in
 #: cowork's src/shared/factory-contract.ts (KEPT_CUTS).
 KeptCut = Literal["restart", "quit", "timeout"]
 #: What a kept card offers. Mirrored as KEPT_ACTIONS.
@@ -2963,6 +2977,10 @@ FACTORY_SIGNED_IN_ROUTES: tuple[FactorySignedInRoute, ...] = (
     FactorySignedInRoute(method="POST", path="/api/v1/factory/work-items/{work_item_id}/comments"),
     FactorySignedInRoute(method="POST", path="/api/v1/factory/work-items/{work_item_id}/done"),
     FactorySignedInRoute(method="POST", path="/api/v1/factory/work-items/{work_item_id}/drop"),
+    FactorySignedInRoute(method="GET", path="/api/v1/factory/work-items/{work_item_id}/findings-sync"),
+    FactorySignedInRoute(method="PUT", path="/api/v1/factory/work-items/{work_item_id}/findings-sync"),
+    FactorySignedInRoute(method="POST", path="/api/v1/factory/work-items/{work_item_id}/findings-sync/resolve"),
+    FactorySignedInRoute(method="POST", path="/api/v1/factory/work-items/{work_item_id}/findings-sync/retry"),
     FactorySignedInRoute(method="GET", path="/api/v1/factory/work-items/{work_item_id}/first-start"),
     FactorySignedInRoute(method="POST", path="/api/v1/factory/work-items/{work_item_id}/gate"),
     FactorySignedInRoute(method="GET", path="/api/v1/factory/work-items/{work_item_id}/launch-opening"),

@@ -45,9 +45,8 @@ THREAD_ADDRESS = f"library:{PAGE_ID}#{SEND_ID}"
 #: The sentence that closes every message, after the thread address.
 DISCUSS_REQUEST = "Read each passage at its line and answer the notes."
 REPLY_SENTENCE = (
-    'Reply under "Replies to your notes" on your own findings page, never on another writer\'s page, citing each'
-    " passage by its number and this thread address; if you have no findings page, create it with library_write,"
-    " kind findings."
+    'Reply under "Replies to your notes" on the work item\'s shared findings page. '
+    "Outside a work item, use your own findings page. Cite each passage by its number and this thread address."
 )
 FILE_NAME = "2026-12-05-clock-test-pg_0123.md"
 #: The vectors cowork's src/shared/claude-submit-text.ts tests too.

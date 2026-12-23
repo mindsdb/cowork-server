@@ -304,7 +304,7 @@ def new_line(*, session: Session, row: FactoryEventRow, work_item_id: str) -> Ne
         case "report.written" if data.get("report_kind") in ("findings", "plan", "answer"):
             from cowork.factory.library import page_summary_line
 
-            summary = page_summary_line(session=session, page_id=data["page_id"])
+            summary = data.get("contribution_summary") or page_summary_line(session=session, page_id=data["page_id"])
             return NewLine(code=f"report.{data['report_kind']}", params=NewLineParams(agent=agent, summary=summary))  # type: ignore[arg-type]
         case "limit.resume_needed":
             return NewLine(code="resume_needed", params=NewLineParams(agent=agent))

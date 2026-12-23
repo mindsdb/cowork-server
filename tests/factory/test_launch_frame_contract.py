@@ -161,7 +161,7 @@ def test_a_frame_names_only_tools_the_sidecar_serves(kind, agent, harness):
     if agent == "start_work":
         # Start work's draft enters the description only at the person's Sign off, so its frame sends nothing there.
         assert NOTE_APPEND not in frame and "a few lines of what changed" not in frame
-        assert "Your ticket draft is your report. Submit it only for sign-off, without a separate findings page." in frame
+        assert "Submit the ticket draft for sign-off. Save Plan's findings on the work item's shared findings page." in frame
         return
     # Every other agent's frame names the tool once, in one sentence that bounds the append: a few lines of what
     # changed, once, before the agent's sign-off, or before Answer's hand-off.

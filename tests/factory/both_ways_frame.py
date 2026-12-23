@@ -85,7 +85,7 @@ def with_head_note_append(text: str, *, agent: str) -> str:
 PLAN_HAND_OFF_WORDS = (
     "The summary carries the draft and what remains. Never start the next agent yourself.",
     ("The summary carries the ticket draft only. Never start the next agent yourself.\n"
-     "Your ticket draft is your report. Submit it only for sign-off, without a separate findings page."),
+     "Submit the ticket draft for sign-off. Save Plan's findings on the work item's shared findings page."),
 )
 
 
