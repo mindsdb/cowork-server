@@ -32,7 +32,14 @@ NO_IPV6_ERRNOS = frozenset(
     if code is not None
 )
 _ATTEMPTS = 5
-_GRACEFUL_SHUTDOWN_SECONDS = 2
+# How long to wait for the preferred port, which a server that just stopped may
+# still hold. The port is part of every preview's origin, so another one hides
+# what a fullstack app stored in the browser.
+_PREFERRED_PORT_SECONDS = 1.0
+_PREFERRED_PORT_POLL_SECONDS = 0.1
+# An app's event stream never ends by itself, and the server's own shutdown
+# steps, which save interrupted turns, wait for this listener.
+_GRACEFUL_SHUTDOWN_SECONDS = 0
 _current: PreviewListener | None = None
 
 
@@ -56,27 +63,39 @@ def _bind_one(family: int, host: str, port: int) -> socket.socket:
         raise
 
 
+def _bind_loopbacks(port: int) -> list[socket.socket]:
+    v4 = _bind_one(socket.AF_INET, "127.0.0.1", port)
+    try:
+        return [v4, _bind_one(socket.AF_INET6, "::1", v4.getsockname()[1])]
+    except OSError as exc:
+        if exc.errno in NO_IPV6_ERRNOS or getattr(exc, "winerror", None) in NO_IPV6_ERRNOS:
+            return [v4]
+        # Taken, by whatever error the OS names it (WSAEACCES on Windows).
+        v4.close()
+        raise
+
+
 def bind_preview_sockets(preferred: int, attempts: int = _ATTEMPTS) -> list[socket.socket]:
     port = preferred
     last: OSError | None = None
     for _ in range(attempts):
         try:
-            v4 = _bind_one(socket.AF_INET, "127.0.0.1", port)
+            return _bind_loopbacks(port)
         except OSError as exc:
             last, port = exc, 0
-            continue
-        bound = v4.getsockname()[1]
-        try:
-            v6 = _bind_one(socket.AF_INET6, "::1", bound)
-        except OSError as exc:
-            if exc.errno in NO_IPV6_ERRNOS or getattr(exc, "winerror", None) in NO_IPV6_ERRNOS:
-                return [v4]
-            # Taken, by whatever error the OS names it (WSAEACCES on Windows).
-            v4.close()
-            last, port = exc, 0
-            continue
-        return [v4, v6]
     raise last or OSError("no port for the preview listener")
+
+
+async def _bind_waiting_for(preferred: int) -> list[socket.socket]:
+    """``bind_preview_sockets``, after giving the preferred port time to free up."""
+    clock = asyncio.get_running_loop().time
+    deadline = clock() + _PREFERRED_PORT_SECONDS
+    while preferred and clock() < deadline:
+        try:
+            return _bind_loopbacks(preferred)
+        except OSError:
+            await asyncio.sleep(_PREFERRED_PORT_POLL_SECONDS)
+    return bind_preview_sockets(preferred)
 
 
 def preview_listener_wanted() -> bool:
@@ -138,7 +157,7 @@ async def start_preview_listener() -> PreviewListener | None:
 
 
 async def _start() -> PreviewListener:
-    sockets = bind_preview_sockets(get_app_settings().preview_port)
+    sockets = await _bind_waiting_for(get_app_settings().preview_port)
     task: asyncio.Task | None = None
     try:
         from cowork.preview_host import app as preview_app

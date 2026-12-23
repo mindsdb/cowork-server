@@ -5,14 +5,16 @@ desktop version (which ran a second uvicorn on a loopback port), this
 implementation hooks straight into the main FastAPI app as a route:
 the proxy URL is `<server-base>/api/v1/artifacts/proxy/{token}/...`.
 That works behind a reverse proxy because no extra port is involved.
+The desktop preview listener (cowork/preview_host) calls it too, under a
+prefix of its own on a host per app.
 
 Each request looks up the artifact dir by token, re-reads `port` from
 `metadata.json` on every call (so a backend restart on a fresh port is
 picked up automatically), and streams the upstream response back. CORS
 headers are injected on every response — artifact backends aren't
-required to know about CORS, and the framed page may be cross-origin to the
-backend it calls, so without these headers every fetch from artifact JS would
-be blocked browser-side. (The frame is NOT at an opaque origin: this branch is
+required to know about CORS, and a sandboxed frame inside the app's page is at
+an opaque origin, so without these headers its fetches would be blocked
+browser-side. (The app's own frame is NOT at an opaque origin: this branch is
 the one preview path that gets `allow-same-origin` — see ArtifactViewerBody.jsx
 in the cowork repo.)
 """
@@ -21,6 +23,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
 import httpx
 from starlette.requests import Request
@@ -131,36 +134,54 @@ def _with_headers(response: Response, headers: list[tuple[str, str]]) -> Respons
     return response
 
 
-def _build_upstream_headers(req: Request, backend_port: int) -> list[tuple[str, str]]:
+def _through_proxy(location: str, backend_port: int, prefix: str) -> str:
+    """A redirect to the backend's own address, moved under ``prefix``: FastAPI
+    builds one from the Host it was sent, and following it would leave the
+    proxy for another origin. Any other target stays as it is."""
+    try:
+        target = urlsplit(location)
+        own = target.scheme == "http" and target.hostname in ("127.0.0.1", "localhost") and target.port == backend_port
+    except ValueError:
+        return location
+    if not own:
+        return location
+    return target._replace(scheme="", netloc="", path=f"{prefix}{target.path or '/'}").geturl()
+
+
+def _build_upstream_headers(req: Request, backend_port: int, prefix: str) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
     for k, v in req.headers.items():
         lk = k.lower()
         if lk in _HOP_HEADERS or lk in _UPSTREAM_BLOCKED_REQUEST_HEADERS:
             continue
+        if lk == "referer":
+            # The prefix opens the app, so it must not end up in the backend's logs.
+            v = v.replace(prefix, "", 1)
         out.append((k, v))
     out.append(("host", f"127.0.0.1:{backend_port}"))
     return out
 
 
 async def proxy_artifact_request(
-    token: str, rel_path: str, request: Request, *, scope: TenantScope | None
+    token: str, rel_path: str, request: Request, *, scope: TenantScope | None, prefix: str | None = None
 ) -> Response:
     """Forward an iframe request to the artifact's backend.
 
     `rel_path` is the path *after* `/proxy/{token}/`, e.g. an empty
     string for the index page, or `static/foo.js` for a relative asset
     the artifact's HTML loaded. It's joined onto the backend's root.
+    `prefix` is the path the app is served under, this route's by default.
 
     The token resolves only inside ``scope``'s own artifacts roots
-    (`preview_mount_for`), as on `/preview-asset`: a token is a stable
-    hash of the artifact's path, so presenting another person's must not
-    forward a request to their live backend, which runs with their
+    (`preview_mount_for`), as on `/preview-asset`: presenting another
+    person's token must not forward a request to their live backend, which runs with their
     connection secrets. For the same reason, where projects are
     partitioned the port must still be the caller's own live backend's
     (`backend_port_is_the_callers`); otherwise the answer is 503 and the
     client mounts the preview again.
     """
     cors = _cors_headers(request)
+    prefix = prefix or f"/api/v1/artifacts/proxy/{token}"
 
     # Org mode has no artifact backends, and this forwarder is the only place
     # every proxied request passes: the /proxy/{token}/{rel_path} route needs
@@ -221,7 +242,7 @@ async def proxy_artifact_request(
     url = f"http://127.0.0.1:{backend_port}{upstream_path}"
     if request.url.query:
         url = f"{url}?{request.url.query}"
-    upstream_headers = _build_upstream_headers(request, backend_port)
+    upstream_headers = _build_upstream_headers(request, backend_port, prefix)
 
     upstream_req = client.build_request(
         request.method,
@@ -240,9 +261,8 @@ async def proxy_artifact_request(
 
     # For the root HTML response, patch the `api-base` meta tag so that
     # absolute-path fetch calls (e.g. fetch('/api/top-cpu')) from the
-    # artifact JS are routed through this proxy route, not to the cowork
-    # server root.  The proxy lives at /api/v1/artifacts/proxy/{token}/…,
-    # so a bare /api/… path misses it entirely and hits a 404.
+    # artifact JS stay under the app's prefix: a bare /api/… path misses the
+    # proxy entirely and hits a 404.
     content_type = upstream.headers.get("content-type", "")
     if (
         upstream_path == "/"
@@ -251,11 +271,10 @@ async def proxy_artifact_request(
     ):
         raw = await upstream.aread()
         await upstream.aclose()
-        proxy_prefix = f"/api/v1/artifacts/proxy/{token}"
         # Replace the conventional empty api-base value that Anton generates.
         patched = raw.replace(
             b'name="api-base" content=""',
-            f'name="api-base" content="{proxy_prefix}"'.encode(),
+            f'name="api-base" content="{prefix}"'.encode(),
         )
         # Inject the preview shim, and the on-artifact comment marker layer when
         # the renderer opts in (same activation flag as the static serve path).
@@ -283,7 +302,10 @@ async def proxy_artifact_request(
         resp_headers.extend(cors.items())
         return _with_headers(Response(content=patched, status_code=upstream.status_code), resp_headers)
 
-    resp_headers = _strip_hop_headers(upstream.headers, drop_cors=True)
+    resp_headers = [
+        (k, _through_proxy(v, backend_port, prefix) if k.lower() == "location" else v)
+        for k, v in _strip_hop_headers(upstream.headers, drop_cors=True)
+    ]
     resp_headers.extend(cors.items())
 
     async def body_iter():

@@ -126,3 +126,16 @@ async def test_the_frame_gets_none_of_the_backends_origin_wide_headers(answering
     assert response.headers["x-backend-header"] == "kept"
     # Cookie sessions of a fullstack app keep working, each cookie in its own header.
     assert response.headers.getlist("set-cookie") == COOKIES
+
+
+async def test_a_redirect_to_the_backends_own_address_stays_on_the_api_ports_route(monkeypatch, backend):
+    def answer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(307, headers={"Location": "http://127.0.0.1:4242/api/items/?a=1"})
+
+    monkeypatch.setattr(
+        preview_proxy, "get_proxy_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(answer))
+    )
+
+    response = await preview_proxy.proxy_artifact_request(TOKEN, "api/items", _request(headers={}), scope=LOCAL_SCOPE)
+
+    assert response.headers["location"] == f"/api/v1/artifacts/proxy/{TOKEN}/api/items/?a=1"
