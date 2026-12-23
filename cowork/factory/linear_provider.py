@@ -178,7 +178,7 @@ class LinearProvider:
             project=self.project, connection_name=self.connection, query=query, variables=variables,
         )
 
-    def _query(self, query: str, **variables: Any) -> dict[str, Any]:
+    def _query(self, query: str, /, **variables: Any) -> dict[str, Any]:
         try:
             return self._graphql(query, variables)
         except ProjectSourceOutOfScope:
@@ -233,7 +233,7 @@ class LinearProvider:
                     return issue
         raise LinearRefusal("out_of_scope")
 
-    def _mutate(self, query: str, name: str, **variables: Any) -> dict[str, Any]:
+    def _mutate(self, query: str, name: str, /, **variables: Any) -> dict[str, Any]:
         answer = self._query(query, **variables).get(name)
         if not isinstance(answer, dict) or answer.get("success") is not True:
             raise LinearRefusal("linear_failed: Linear did not confirm the write")
