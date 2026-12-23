@@ -40,7 +40,6 @@ from urllib.parse import quote
 
 from sqlmodel import Session, col, select
 
-from cowork.coding.project_store import CodeProjectStore
 from cowork.coding.skill_layers import (
     BUNDLE_FILE,
     EXHAUSTED_ERRNOS,
@@ -48,7 +47,6 @@ from cowork.coding.skill_layers import (
     SkillBundle,
     SkillLayers,
     SkillUnavailable,
-    TeamLayerSource,
     bundle_plugin_skills,
     log_skill_unavailable,
     pinned_manifest,
@@ -56,7 +54,6 @@ from cowork.coding.skill_layers import (
 )
 from cowork.coding.skill_library import SkillLibraryService
 from cowork.coding.skill_runtime import FactorySkillGraph, SkillRuntimeResolver, remove_skill_snapshot, resolve_factory_graph
-from cowork.coding.workspace import WorkspaceError
 from cowork.common.paths import cowork_home, desktop_coding_root
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, tenant_scope_required
 from cowork.factory.ask_broker import finish_in_transaction, get_ask_broker, reopen_launch_ask, withdraw_in_transaction
@@ -140,6 +137,10 @@ from cowork.factory.start_box import (
 )
 from cowork.factory.stage_steps import StageStep, stage_steps_instruction
 from cowork.factory.starter_skills import AGENT_SKILLS, launch_skills_instruction
+from cowork.factory.team_guidance import (
+    NO_TEAM_GUIDANCE, TeamGuidance, TeamSourcesUnreadable, desktop_skill_library, read_team_guidance, team_bindings,
+    team_layer_sources,
+)
 from cowork.factory.work_item_contracts import FlowAgent, WorkItem, WorkKind, makes_branch, short_work_item_id
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound, local_project_in_transaction
 from cowork.factory.work_items import (
@@ -153,7 +154,6 @@ from cowork.factory.work_items import (
 from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
 from cowork.managed import managed_folder
 from cowork.models.project import Project
-from cowork.services.project_repositories import ProjectRepositoryService
 from cowork.services.skill_user_settings import off_for_me
 from cowork.services.skills import SkillService
 
@@ -177,12 +177,6 @@ class GoRefused(Exception):
         super().__init__(detail)
 
 
-class TeamSourcesUnreadable(Exception):
-    """The catalog of team Git skill sources that Code's Skills Library keeps can't be read, so the team layer of a
-    Project that switches a source on can't be resolved. A go or a relaunch refuses with
-    ``team_sources_unreadable`` rather than leave the layer out, which would read as a Project with no team skill."""
-
-
 def skill_refusal_headers(*, error: SkillUnavailable) -> dict[str, str]:
     """The headers of a 409 ``skill_unavailable`` that name the refused skill, its layer and, for a team skill, its
     source, each percent-encoded as ``project_extra_folders.refusal_headers`` encodes a folder, because a header
@@ -203,7 +197,8 @@ def launch_memory(*, db_uri: str, ask_id: str) -> str:
     ``lessons.md``, then a line naming the work item's repositories and their
     fact counts. Empty when none holds text or the ask is unknown, and global
     only when the ask's project has no row here. The go check adds the user's
-    standards once it knows the agent (``use_go_in_transaction``)."""
+    standards and the team's files (``go_team_guidance``) once it knows the
+    agent (``use_go_in_transaction``)."""
     with read_transaction(db_uri=db_uri) as db:
         row = db.get(AskRow, ask_id)
         if row is None:
@@ -213,6 +208,15 @@ def launch_memory(*, db_uri: str, ask_id: str) -> str:
             session=db, owner_user_id=row.user_id, project_id=row.project_id, work_item_id=row.work_item_id,
         )
     return FactoryLaunchMemory().compose(project_path=project_path, repositories=tiers)
+
+
+def go_team_guidance(*, db_uri: str, ask_id: str) -> TeamGuidance:
+    """The team's standards and instruction files that ``ask_id``'s project switches on, read before the go's write,
+    since the read starts git. None of them for an unknown ask, whose go the go check refuses."""
+    with read_transaction(db_uri=db_uri) as db:
+        row = db.get(AskRow, ask_id)
+        bindings = team_bindings(session=db, project_id=row.project_id) if row is not None else ()
+    return read_team_guidance(bindings=bindings)
 
 
 def go_memory_folder(*, db_uri: str, ask_id: str, library_folders: Sequence[Path]) -> str | None:
@@ -301,57 +305,6 @@ def with_project(
     )
 
 
-def desktop_skill_library() -> SkillLibraryService:
-    """Code's Skills Library in the desktop Code store, which holds the team's Git skill sources and the skill
-    snapshots. It is built on the store's folder rather than taken from ``get_coding_service``, which would start
-    Code mode's runtimes."""
-    root = desktop_coding_root()
-    return SkillLibraryService(root, CodeProjectStore(root))
-
-
-def team_layer_sources(
-    *, session: Session, project: Project, library: SkillLibraryService | None = None,
-) -> tuple[TeamLayerSource, ...]:
-    """The team's Git skill sources switched on for ``project`` in the desktop Code store, each with the revision
-    its record applied, read through ``library``, or through a new ``desktop_skill_library`` when it is None. A
-    read of many Projects passes one library for all of them. The clone's working tree holds whatever its HEAD
-    names, which Apply moves before it records the revision, so the team layer reads a source only while the two
-    agree (``skill_layers``). A source whose record or clone is gone is left out with a warning, so its skills fall
-    to the built-in until the user reconnects it. A catalog that can't be read or parsed, such as a truncated
-    ``sources.json`` or one a newer build wrote, raises ``TeamSourcesUnreadable``, logged as
-    ``factory_team_sources_unreadable``, since leaving every source out would answer no team skills for
-    could-not-read. The server's own exhaustion stays its error."""
-    bindings = ProjectRepositoryService(ScopedSession(session, LOCAL_SCOPE)).code_project_for(project).skill_sources
-    if not bindings:
-        return ()
-    library = library or desktop_skill_library()
-    sources: list[TeamLayerSource] = []
-    for binding in bindings:
-        try:
-            source, cache = library.cache_for(binding.source_id)
-        except (KeyError, WorkspaceError) as error:
-            logger.warning(
-                "A team skill source switched on for the Project is unavailable, so its skills stay out of the bundle",
-                extra={"event": "factory_team_source_unavailable", "project_id": str(project.id),
-                       "source_id": binding.source_id, "error_class": type(error).__name__},
-            )
-            continue
-        except (OSError, ValueError) as error:
-            if isinstance(error, OSError) and error.errno in EXHAUSTED_ERRNOS:
-                raise
-            logger.warning(
-                "The catalog of team skill sources can't be read, so the Project's team skills can't be resolved",
-                extra={"event": "factory_team_sources_unreadable", "project_id": str(project.id),
-                       "error_class": type(error).__name__},
-            )
-            raise TeamSourcesUnreadable("The catalog of team skill sources can't be read") from error
-        sources.append(TeamLayerSource(
-            source_id=source.id, name=source.name, applied_revision=source.applied_revision, cache=cache,
-            enabled_paths=frozenset(binding.enabled_paths),
-        ))
-    return tuple(sources)
-
-
 def hosted_skill_runtime() -> SkillRuntimeResolver:
     """The resolver over the desktop Code store's skill snapshots (``desktop_skill_library``), where an engine
     agent's bundle goes too."""
@@ -404,18 +357,21 @@ def _hosted_start_lines(
 def hosted_prompt_memory(
     *, session: Session, project_id: str, memory: str, harness: Harness, item: WorkItem | None, flow_agent: FlowAgent,
     part_label: str | None, role: str | None, role_available: bool, locked: bool,
+    team: TeamGuidance = NO_TEAM_GUIDANCE,
     stage_steps: list[StageStep] | None = None,
 ) -> tuple[str, str | None]:
     """The launch frame, the line that says the project shares its pages when it does, the Claude Code sessions a
-    Claude Code agent may message when the project lists any, and the shared memory, plus Claude's alternative if
-    desktop omits the selected skill."""
+    Claude Code agent may message when the project lists any, and the shared memory with the user's standards and
+    ``team``'s files, plus Claude's alternative if desktop omits the selected skill."""
     # Only Claude Code has SendMessage.
     sessions = project_message_sessions(session=session, project_id=project_id) if harness == "claude_code" else []
     memory = with_frame(
         stage_steps_instruction(stage_steps),
         shared_context_instruction(session=session, project_id=project_id, flow_agent=flow_agent),
         message_sessions_instruction(names=sessions),
-        with_standards(memory_md=memory, standards=launch_standards(session=session), flow_agent=flow_agent),
+        with_standards(
+            memory_md=memory, standards=launch_standards(session=session), flow_agent=flow_agent, team=team,
+        ),
     )
     frame = partial(factory_frame, item=item, flow_agent=flow_agent, harness=harness, part_label=part_label,
                     skill_slug=role, namespace_skill=not locked, messages_sessions=bool(sessions))
@@ -1027,6 +983,7 @@ def go_write_in_transaction(
     library_folders: list[str], auto_memory_directory: str | None = None, released_asks: list[str] | None = None,
     engine_stage_steps: list[StageStep] | None = None,
     engine_start_line: str | None = None, rollback: ExitStack | None = None, read_folders: Sequence[str] = (),
+    team: TeamGuidance = NO_TEAM_GUIDANCE,
 ) -> GoWrite:
     """The go check's write, for a hosted tab's go and a Codex engine session's alike. A first agent's refused
     go returns its code with its write made here, and the caller raises it once that write commits.
@@ -1040,7 +997,8 @@ def go_write_in_transaction(
     (``standards.desktop_library_folders``); a Codex engine session's caller and an Anton agent's pass none.
     ``read_folders`` are the folders a hosted tab reads and never writes (``go_read_folders``), read before the write
     too; a Codex engine session and an Anton agent grant theirs where their runtime opens, so their callers pass
-    none."""
+    none. ``team`` is what the project's team sources give a hosted tab (``go_team_guidance``), read before the write
+    as well; the other two harnesses read theirs where their runtime opens."""
     row, pick, work_item = approved_launch(session=session, request=request)
     if pick.flow_agent == "coordinator":
         # A coordinator, a replacement included, starts as Manual starts an agent.
@@ -1243,6 +1201,7 @@ def go_write_in_transaction(
         answer_memory, memory_without_plugin = hosted_prompt_memory(
             session=session, project_id=row.project_id, memory=memory_md, harness=pick.harness, item=work_item, flow_agent=pick.flow_agent,
             role=role, role_available=role_available, locked=locked, part_label=proposal.part_label if proposal else None,
+            team=team,
             stage_steps=stage_steps,
         )
     return GoWrite(answer=GoCheckAnswer(
@@ -1309,13 +1268,14 @@ def use_go(*, db_uri: str, request: GoCheckRequest, after_response: AfterRespons
     (``go_changed``), closes the go's ask and leaves a coordinator proposer its
     notice.
 
-    Prepare the shim, the memory, Claude Code's memory folder, the
-    Project's extra folders, its Library ``images/`` (``go_read_folders``)
-    and every saved Library folder of this build's stores first, outside the writer lock, since the folders' checks read the
-    disk and the Library folders come from every store. One read of the other
-    stores' Library folders serves the memory folder's check, the extra
-    folders' check and the answer. A listed folder that
-    fails its check raises ``ExtraFolderUnavailable`` before any write, and
+    Prepare the shim, the memory, the team's files (``go_team_guidance``),
+    Claude Code's memory folder, the Project's extra folders, its Library
+    ``images/`` (``go_read_folders``) and every saved Library folder of this
+    build's stores first, outside the writer lock, since the folders' checks
+    read the disk, the team's files come from git and the Library folders come
+    from every store. One read of the other stores' Library folders serves the
+    memory folder's check, the extra folders' check and the answer. A listed
+    folder that fails its check raises ``ExtraFolderUnavailable`` before any write, and
     a memory folder Cowork now refuses answers None. Reading the approved
     bundle inside the transaction keeps a failed plugin read from consuming
     the go.
@@ -1328,6 +1288,7 @@ def use_go(*, db_uri: str, request: GoCheckRequest, after_response: AfterRespons
     except OSError:
         raise GoRefused(status_code=409, detail="mcp_shim_unavailable") from None
     memory_md = launch_memory(db_uri=db_uri, ask_id=request.ask_id)
+    team = go_team_guidance(db_uri=db_uri, ask_id=request.ask_id)
     # One read of the other stores' Library folders serves the memory folder's check, the extra folders' check and the
     # answer, so each other store is opened once and all three use one list.
     others = other_stores_library_folders(db_uri=db_uri)
@@ -1350,7 +1311,7 @@ def use_go(*, db_uri: str, request: GoCheckRequest, after_response: AfterRespons
                     session=db, request=request, memory_md=memory_md, extra_folders=extra_folders,
                     library_folders=[str(folder) for folder in library_folders],
                     auto_memory_directory=auto_memory_directory, released_asks=released_asks, rollback=rollback,
-                    read_folders=read_folders,
+                    read_folders=read_folders, team=team,
                 )
                 if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:
                     raise GoRefused(status_code=503, detail="go_check_late")

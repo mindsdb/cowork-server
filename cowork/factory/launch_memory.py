@@ -1,6 +1,5 @@
 """Read Factory launch memory from the owning Cowork project."""
 
-import json
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -10,7 +9,7 @@ from sqlmodel import Session
 
 from cowork.coding.contracts import CodingSession
 from cowork.coding.skill_layers import pinned_manifest, read_bundle
-from cowork.coding.skill_models import SKILL_LIBRARY_FOLDER, SNAPSHOTS_FOLDER
+from cowork.coding.skill_models import SKILL_LIBRARY_FOLDER, SNAPSHOTS_FOLDER, ProjectSkillSource
 from cowork.common.paths import desktop_coding_root
 from cowork.factory.contract import SESSION_ID_PATTERN
 from cowork.common.settings.user_settings import get_user_settings
@@ -22,7 +21,8 @@ from cowork.factory.repository_memory import RepositoryTier, repository_facts_li
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.shared_context import shared_context_instruction
 from cowork.factory.stage_steps import stage_steps_instruction
-from cowork.factory.standards import launch_standards, with_standards
+from cowork.factory.standards import launch_standards, quoted_path, with_standards
+from cowork.factory.team_guidance import read_team_guidance, team_bindings
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
 from cowork.factory.write_path import read_transaction
@@ -101,15 +101,17 @@ def engine_memory_instructions(
 ) -> str:
     """Read the frame, the tiers, the work item's repositories and the standards once when opening an authenticated
     Factory engine runtime. The frame comes first, then the line that says the project shares its pages when it does,
-    the session's own instructions, the memory with its repository facts line and the standards the session's flow
-    agent takes, the Project's extra folders and the proposal instruction. A session no Factory launch started takes
-    no frame, no sharing line, no repositories and no standards. The session's newest launch is read and validated
-    once, for all of them."""
+    the session's own instructions, the memory with its repository facts line, the standards the session's flow
+    agent takes and the team's files the Project switches on, the Project's extra folders and the proposal
+    instruction. A session no Factory launch started takes no frame, no sharing line, no repositories, no standards
+    and no team files. The session's newest launch is read and validated once, for all of them. The team's files are
+    read from git, so only after the transaction closes, and the copy an older task saved of them is left out."""
     frame = ""
     shared = ""
     flow_agent: FlowAgent | None = None
     standards: dict[StandardSlot, str] = {}
     tiers: list[RepositoryTier] = []
+    bindings: tuple[ProjectSkillSource, ...] = ()
     with read_transaction(db_uri=db_uri) as session:
         state = last_launch_state_in_transaction(session=session, session_id=session_id)
         if state is not None:
@@ -121,6 +123,7 @@ def engine_memory_instructions(
                 session=session, project_id=launch.project_id, flow_agent=flow_agent,
             )
             standards = launch_standards(session=session)
+            bindings = team_bindings(session=session, project_id=launch.project_id)
             tiers = work_item_repository_tiers(
                 session=session, owner_user_id=launch.user_id, project_id=launch.project_id,
                 work_item_id=launch.work_item_id,
@@ -129,13 +132,24 @@ def engine_memory_instructions(
         library_folder = _own_library_folder(session=session, project_id=project_id)
     memory = FactoryLaunchMemory().compose(project_path=path, repositories=tiers)
     if flow_agent is not None:
-        memory = with_standards(memory_md=memory, standards=standards, flow_agent=flow_agent)
+        memory = with_standards(
+            memory_md=memory, standards=standards, flow_agent=flow_agent, team=read_team_guidance(bindings=bindings),
+        )
+        instructions = _without_saved_guidance(instructions=instructions, task=task)
     folders = extra_folders_instruction(folders=extra_folders, library_folder=library_folder)
     return with_frame(frame, shared, instructions, memory, folders, MEMORY_PROPOSAL_INSTRUCTION)
 
 
-#: The line breaks JSON leaves as they are, which a model may still read as new lines.
-_UNESCAPED_BREAKS = str.maketrans({"\x85": "\\u0085", "\u2028": "\\u2028", "\u2029": "\\u2029"})
+def _without_saved_guidance(*, instructions: str | None, task: CodingSession | None) -> str | None:
+    """``instructions`` without the team's instruction files that a Factory task made before its launch text carried
+    them saved in its own, since the agent now gets them at the applied revision. A failed setup command can add a
+    note after them, so only the exact block goes and the text on both sides of it stays."""
+    # The task saved its instructions stripped, so the block may have lost the white space at its end.
+    saved = task.skill_instructions.strip() if task is not None else ""
+    if not saved or not instructions or saved not in instructions:
+        return instructions
+    before, _, after = instructions.partition(saved)
+    return "\n\n".join(part for part in (before.rstrip(), after.lstrip()) if part)
 
 
 def _own_library_folder(*, session: Session, project_id: str | None) -> str | None:
@@ -149,11 +163,6 @@ def _own_library_folder(*, session: Session, project_id: str | None) -> str | No
     return row.folder if row is not None else None
 
 
-def _quoted(folder: str) -> str:
-    """``folder`` JSON-quoted, with every line break escaped, so a path can't add a line of its own."""
-    return json.dumps(folder, ensure_ascii=False).translate(_UNESCAPED_BREAKS)
-
-
 def extra_folders_instruction(*, folders: Sequence[str], library_folder: str | None = None) -> str:
     """The paragraphs that name an engine agent's extra folders, or "" for none. The Project's own Library folder,
     which a launch grants beside them (``project_extra_folders.launch_extra_folders``), gets a paragraph of its own
@@ -163,7 +172,7 @@ def extra_folders_instruction(*, folders: Sequence[str], library_folder: str | N
     extra = [folder for folder in folders if folder != granted]
     paragraphs = []
     if extra:
-        listed = "\n".join(f"- {_quoted(folder)}" for folder in extra)
+        listed = "\n".join(f"- {quoted_path(folder)}" for folder in extra)
         paragraphs.append(
             "The Project lists these extra folders outside your working folders. You can read them, and change files "
             f"in them when your task may write:\n{listed}"
@@ -172,6 +181,6 @@ def extra_folders_instruction(*, folders: Sequence[str], library_folder: str | N
         paragraphs.append(
             "The Project keeps its Library in this folder. You can read its files, and change them when your task "
             "may write. Cowork keeps each change to a page's file as a new version of the page. Write a new page "
-            f"with `library_write`, not as a new file:\n- {_quoted(granted)}"
+            f"with `library_write`, not as a new file:\n- {quoted_path(granted)}"
         )
     return "\n\n".join(paragraphs)

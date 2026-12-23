@@ -47,9 +47,12 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.shared_context import shared_context_instruction
-from cowork.factory.standards import STANDARDS_BEFORE_MEMORY_PRECEDENCE, launch_standards, with_standards
+from cowork.factory.standards import (
+    STANDARDS_BEFORE_MEMORY_PRECEDENCE, TEAM_BEFORE_MEMORY_PRECEDENCE, launch_standards, with_standards,
+)
 from cowork.factory.start_box import go_item_closed
 from cowork.factory.starter_skills import launch_skills_instruction
+from cowork.factory.team_guidance import read_team_guidance, team_bindings
 from cowork.factory.work_item_contracts import WRITERS, FlowAgent, WorkItem
 from cowork.factory.work_items import get_work_item_in_transaction, restore_failed_handoff
 from cowork.factory.worktree_ports import AntonPortNameUnsupported, session_ports, validate_anton_ports
@@ -191,9 +194,10 @@ class AntonTurnWorkspace:
     folders: tuple[Path, ...]
     ports: dict[str, int]
     flow_agent: FlowAgent | None = None
-    #: The user's standards that ``flow_agent`` takes, under their heading (``with_standards``), or "" for none. The
-    #: harness puts them in the turn's system prompt, as a Codex engine agent gets them in its instructions. Anton
-    #: reads the user's memory itself, so the standards come without ``FactoryLaunchMemory``'s copy of it.
+    #: The user's standards that ``flow_agent`` takes and the team's files the project switches on, under their
+    #: headings (``with_standards``), or "" for none. The harness puts them in the turn's system prompt, as a Codex
+    #: engine agent gets them in its instructions. Anton reads the user's memory itself, so the standards come without
+    #: ``FactoryLaunchMemory``'s copy of it.
     standards: str = ""
     pinned_skills: tuple[tuple[str, Path], ...] | None = None
     #: The folders the agent reads and never writes: its project's Library ``images/``
@@ -358,13 +362,19 @@ def anton_turn_workspace(*, db_uri: str | None, conversation_id: str, project_id
                                        opening=None, resumed=True)
                 workspace = replace(
                     workspace, pinned_skills=verified_anton_skills(conversation_id, launch.skill_bundle_digest),
-                    standards=with_standards(memory_md="", standards=launch_standards(session=db),
-                                             flow_agent=record.flow_agent, precedence=STANDARDS_BEFORE_MEMORY_PRECEDENCE),
                 )
+                flow_agent = record.flow_agent
+                standards = launch_standards(session=db)
+                bindings = team_bindings(session=db, project_id=project_id)
         except ReaderMoved as error:
             raise AntonWorkspaceUnavailable(CHECKOUT_MOVED) from error
         except (StateConflict, WorktreeHeld, WorktreeRefused, WorkspaceError, OSError) as error:
             raise AntonWorkspaceUnavailable("This Factory agent no longer holds its working folders.") from error
+        # Read once the transaction has closed, since the team's files come from git.
+        workspace = replace(workspace, standards=with_standards(
+            memory_md="", standards=standards, flow_agent=flow_agent, precedence=STANDARDS_BEFORE_MEMORY_PRECEDENCE,
+            team=read_team_guidance(bindings=bindings), team_precedence=TEAM_BEFORE_MEMORY_PRECEDENCE,
+        ))
         images = agent_images_folder(db_uri=db_uri, project_id=project_id)
         if images is not None:
             workspace = replace(workspace, read_folders=(images,))

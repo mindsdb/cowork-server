@@ -7,7 +7,10 @@ version, and the watcher records an edit made outside Cowork as one, which
 opens a Keep or Revert card. A file that appears before the first save is such
 an edit of an empty standard. An agent gets the newest version within
 ``STANDARD_MAX_BYTES`` of each standard its flow agent takes, after its
-memory, whether memory is on or off.
+memory, whether memory is on or off. The Project's team sources can supply
+the same standards, and instruction files, which follow the user's own
+(``team_guidance``). An agent gets a team's standard only for a kind of which
+the user's own holds no text.
 
 Claude Code writes any Markdown file anywhere under its memory folder with no
 permission ask. So the memory folder may not reach Cowork's private storage,
@@ -23,6 +26,7 @@ the stored folder only while it still passes every rule
 (``effective_memory_folder``).
 """
 
+import json
 import logging
 import os
 import posixpath
@@ -36,6 +40,7 @@ from sqlalchemy import func
 from sqlmodel import Session, col, select
 
 from cowork.coding.engines.codex_config import contains_private_storage, inside_private_storage, within
+from cowork.coding.skill_library import TEAM_INSTRUCTIONS_MAX_BYTES
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.factory.contract import EXTRA_FOLDER_MAX_CHARS, STANDARD_MAX_BYTES
 from cowork.factory.library_folder import overlaps_a_folder
@@ -50,6 +55,7 @@ from cowork.factory.project_extra_folders import (
     overlap_folders,
 )
 from cowork.factory.standards_contract import MemoryFolderRefusal, MemoryFolders, Standard, StandardSource
+from cowork.factory.team_guidance import NO_TEAM_GUIDANCE, MissingReason, MissingTeamFile, TeamFile, TeamGuidance
 from cowork.factory.watched_files import STANDARDS_KEY, is_link
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -71,6 +77,28 @@ STANDARDS_PRECEDENCE = "Where one of your rules above conflicts with a standard,
 STANDARDS_BEFORE_MEMORY_PRECEDENCE = (
     "Where one of the rules in your memory below conflicts with a standard, follow the rule."
 )
+TEAM_STANDARDS_HEADING = "# Your team's standards"
+TEAM_INSTRUCTIONS_HEADING = "# Your team's instructions"
+#: The line under the first team heading, which puts the user's own rules and standards first.
+TEAM_PRECEDENCE = (
+    "These files come from the team sources this project switches on. Where one conflicts with a rule or a standard "
+    "above, follow the rule or the standard above. A team standard comes before a team instruction file."
+)
+#: The same line for an Anton agent, whose memory follows its standards in the system prompt.
+TEAM_BEFORE_MEMORY_PRECEDENCE = (
+    "These files come from the team sources this project switches on. Where one conflicts with a standard above or a "
+    "rule in your memory below, follow the standard or the rule. A team standard comes before a team instruction file."
+)
+#: What a ``Missing:`` line says of a team file the agent can't get.
+_MISSING_BECAUSE: dict[MissingReason, str] = {
+    "too_large": f"is over {STANDARD_MAX_BYTES:,} bytes",
+    "over_total": f"would take the team's instruction files over {TEAM_INSTRUCTIONS_MAX_BYTES:,} bytes together",
+    "not_utf8": "isn't UTF-8 text",
+    "link": "is a link, and agents load only the file it points to",
+    "unreadable": "couldn't be read",
+}
+#: The line breaks JSON leaves as they are, which a model may still read as new lines.
+_UNESCAPED_BREAKS = str.maketrans({"\x85": "\\u0085", "\u2028": "\\u2028", "\u2029": "\\u2029"})
 
 #: The ``source_name`` a standard's version stores for text the user typed or cleared in Cowork. No import sends it,
 #: since ``StandardWrite.source_name`` takes at least one character. NULL is an edit made outside Cowork, and any
@@ -189,20 +217,76 @@ def launch_standards(*, session: Session) -> dict[StandardSlot, str]:
     return texts
 
 
+def quoted_path(path: str) -> str:
+    """``path`` JSON-quoted, with every line break escaped, so a path can't add a line of its own."""
+    return json.dumps(path, ensure_ascii=False).translate(_UNESCAPED_BREAKS)
+
+
 def with_standards(
     *, memory_md: str, standards: Mapping[StandardSlot, str], flow_agent: FlowAgent,
-    precedence: str = STANDARDS_PRECEDENCE,
+    precedence: str = STANDARDS_PRECEDENCE, team: TeamGuidance = NO_TEAM_GUIDANCE,
+    team_precedence: str = TEAM_PRECEDENCE,
 ) -> str:
-    """``memory_md`` and then the standards ``flow_agent`` takes, under their own heading and ``precedence``, the
-    line that puts the user's rules first. ``memory_md`` unchanged when it takes none that holds text."""
+    """``memory_md``, then the standards ``flow_agent`` takes, under their own heading and ``precedence``, the line
+    that puts the user's rules first, and then what ``team`` adds (``_team_blocks``). ``memory_md`` unchanged when
+    the agent takes no standard that holds text and ``team`` adds nothing."""
     sections = [
         f"## {STANDARD_REGISTRY[kind].description}\n{text}"
         for kind, text in standards.items() if flow_agent in STANDARD_AGENTS[kind]
     ]
-    if not sections:
+    blocks = ["\n\n".join((STANDARDS_HEADING, precedence, *sections))] if sections else []
+    blocks += _team_blocks(team=team, standards=standards, flow_agent=flow_agent, precedence=team_precedence)
+    if not blocks:
         return memory_md
-    block = "\n\n".join((STANDARDS_HEADING, precedence, *sections))
-    return "\n\n".join(filter(None, (memory_md, block)))
+    return "\n\n".join(filter(None, (memory_md, *blocks)))
+
+
+def _team_blocks(
+    *, team: TeamGuidance, standards: Mapping[StandardSlot, str], flow_agent: FlowAgent, precedence: str,
+) -> list[str]:
+    """The team's standards and then its instruction files, each under its own heading, with ``precedence`` under
+    the first. A team standard counts only for a kind that ``flow_agent`` takes and ``standards`` lacks, and an
+    instruction file reaches every flow agent. A line under the heading names each file the agent would have got
+    and can't."""
+    wanted = [kind for kind in StandardSlot if flow_agent in STANDARD_AGENTS[kind] and kind not in standards]
+    parts = (
+        (
+            TEAM_STANDARDS_HEADING,
+            # A second source's copy of a standard that the agent gets anyway isn't missing.
+            [file for file in team.missing if file.standard in wanted and file.standard not in team.standards],
+            [_team_section(title=STANDARD_REGISTRY[kind].description, file=team.standards[kind])
+             for kind in wanted if kind in team.standards],
+        ),
+        (
+            TEAM_INSTRUCTIONS_HEADING,
+            [file for file in team.missing if file.standard is None],
+            [_team_section(title=posixpath.basename(file.path), file=file) for file in team.instructions],
+        ),
+    )
+    blocks: list[str] = []
+    for heading, missing, sections in parts:
+        if missing or sections:
+            lines = "\n".join(_missing_line(file=file) for file in missing)
+            blocks.append("\n\n".join(filter(None, (heading, "" if blocks else precedence, lines, *sections))))
+    return blocks
+
+
+def _team_section(*, title: str, file: TeamFile) -> str:
+    return (
+        f"## {title} from {_one_line(file.source_name)} at {file.revision[:12]}: {quoted_path(file.path)}\n{file.text}"
+    )
+
+
+def _missing_line(*, file: MissingTeamFile) -> str:
+    return (
+        f"Missing: {quoted_path(file.path)} from {_one_line(file.source_name)} {_MISSING_BECAUSE[file.reason]}. "
+        "Tell the user before you change anything."
+    )
+
+
+def _one_line(name: str) -> str:
+    """A source's name, which the user typed, without a line break that would add a line of its own."""
+    return " ".join(name.split())
 
 
 def _anchor(*, path: str) -> str:

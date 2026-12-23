@@ -6,6 +6,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, model_validator
 
 from cowork.coding.contracts import ResolvedSkill, utc_now
+from cowork.harnesses.memory.registry import StandardSlot
 
 #: The skill library's folder under a Code store's root (``SkillLibraryService.root``), which holds the sources'
 #: catalog (``SkillSourceStore``), their clones and the session snapshots.
@@ -14,9 +15,15 @@ SKILL_LIBRARY_FOLDER = "skill-library"
 SNAPSHOTS_FOLDER = "snapshots"
 
 
+#: The most skills, instruction files and workflows one source lists.
+SOURCE_ITEMS_MAX = 250
+#: The most paths one source has on: everything it lists, its standards included.
+SOURCE_PATHS_MAX = SOURCE_ITEMS_MAX + len(StandardSlot)
+
+
 class ProjectSkillSource(BaseModel):
     source_id: str = Field(min_length=1, max_length=120)
-    enabled_paths: list[str] = Field(default_factory=list, max_length=250)
+    enabled_paths: list[str] = Field(default_factory=list, max_length=SOURCE_PATHS_MAX)
 
 
 class TeamSkillSource(BaseModel):
@@ -35,7 +42,9 @@ class TeamSkillSource(BaseModel):
 
 class SkillLibraryItem(BaseModel):
     id: str
-    kind: Literal["skill", "instructions", "workflow"]
+    kind: Literal["skill", "instructions", "workflow", "standard"]
+    #: Which standard a team source's file is; None for every kind but ``standard``.
+    standard: StandardSlot | None = None
     name: str
     description: str = ""
     origin: Literal["team", "personal", "built_in"]
@@ -144,12 +153,12 @@ class SkillSourceCreateRequest(BaseModel):
 
 
 class SkillSourceItemsRequest(BaseModel):
-    enabled_paths: list[str] = Field(default_factory=list, max_length=250)
+    enabled_paths: list[str] = Field(default_factory=list, max_length=SOURCE_PATHS_MAX)
 
 
 class SkillProjectAssignment(BaseModel):
     project_id: str = Field(min_length=1, max_length=120)
-    enabled_paths: list[str] = Field(default_factory=list, max_length=250)
+    enabled_paths: list[str] = Field(default_factory=list, max_length=SOURCE_PATHS_MAX)
 
 
 class SkillSourceAssignmentsRequest(BaseModel):

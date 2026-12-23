@@ -3,7 +3,6 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
-import logging
 import os
 import re
 import shutil
@@ -52,7 +51,6 @@ from cowork.coding.skill_layers import (
 )
 from cowork.coding.skill_library import SkillLibraryService
 from cowork.coding.skill_models import SKILL_LIBRARY_FOLDER, SNAPSHOTS_FOLDER, SkillResolution
-from cowork.coding.workspace import WorkspaceError
 from cowork.common.paths import (
     O_NOFOLLOW, O_NONBLOCK, PinnedDir, dir_atomic_write, dir_lstat, dir_open, dir_rename, dir_rmdir,
     dir_scandir, dir_unlink, direct_child_name, is_child_name, open_pinned_child, pinned_dir, retry_while_file_is_held,
@@ -66,8 +64,6 @@ from cowork.factory.work_item_contracts import FlowAgent, WorkKind
 from cowork.models.skill import is_factory_skill
 from cowork.services.skill_adaptation import adapted_team_copy, team_copy_store
 from cowork.services.skills import BUILTIN_RUNTIME_SIDECAR, BUILTIN_SKILLS_DIR, BUILTIN_SKILL_SLUGS, CodeSkillService
-
-logger = logging.getLogger(__name__)
 
 #: The 8 MB limit per skill: one skill's copy in a snapshot holds at most this many bytes. A Factory winner and the
 #: team's skill it replaced count toward their own limits.
@@ -554,7 +550,9 @@ class SkillRuntimeResolver:
         factory_graph: FactorySkillGraph | None = None,
     ) -> SkillResolution:
         """Write the session's snapshot and answer what it holds. Each of ``factory_skill_names`` resolves through
-        ``factory_layers`` (``cowork.coding.skill_layers``), and the snapshot then also holds the bundle's list."""
+        ``factory_layers`` (``cowork.coding.skill_layers``), and the snapshot then also holds the bundle's list. A
+        Factory task takes nothing from the project's sources here: its layers hold the team's skills, and its launch
+        text carries the team's standards and instruction files."""
         if factory_graph is not None:
             if factory_graph.preview.refusal is not None:
                 raise FactorySkillGraphError(factory_graph.preview.refusal)
@@ -598,33 +596,17 @@ class SkillRuntimeResolver:
                 with pinned_dir(staging, nofollow_base=True) as staged:
                     dir_atomic_write(staged, BUNDLE_FILE, content=content)
 
-            if project:
+            if project and not factory:
                 # The person's copy of a team skill (skill_adaptation.adapt_team_skill) is the one the task receives,
                 # in the team skill's place, as the copy wins over the team's skill in Factory's layers. Code mode's
                 # Skills Library lists it the same way (SkillLibraryService.catalog), through adapted_team_copy.
-                team_copies = team_copy_store() if project.skill_sources and not factory else None
+                team_copies = team_copy_store() if project.skill_sources else None
                 for binding in project.skill_sources:
-                    try:
-                        source, cache = self.library.cache_for(binding.source_id)
-                    except (KeyError, WorkspaceError) as error:
-                        if not factory:
-                            raise
-                        # A Factory task's layers leave out a source whose record or clone is gone
-                        # (``launches.team_layer_sources``), so its names fall to the next layer, and its other
-                        # items stay out of the task with it.
-                        logger.warning(
-                            "A team skill source switched on for the Project is unavailable, so it stays out",
-                            extra={"event": "factory_team_source_unavailable", "source_id": binding.source_id,
-                                   "error_class": type(error).__name__},
-                        )
-                        continue
+                    source, cache = self.library.cache_for(binding.source_id)
                     selected = set(binding.enabled_paths)
                     for spec in discover_guidance_items(cache):
-                        if spec.path not in selected:
-                            continue
-                        if factory and spec.kind == "workflow":
-                            # Factory's Project settings lists no GitHub workflow, so a path a Code task switched
-                            # on stays out of a Factory agent's instructions.
+                        # Only a Factory agent gets a team's standards, in its launch text.
+                        if spec.path not in selected or spec.kind == "standard":
                             continue
                         source_file = cache / spec.path
                         content = ""
@@ -632,7 +614,7 @@ class SkillRuntimeResolver:
                         if spec.kind == "skill":
                             # A team's skill can have the same name as a Factory skill.
                             # Only its declared built-in origin makes it a Factory copy.
-                            if factory or is_factory_guidance(cache, spec.path):
+                            if is_factory_guidance(cache, spec.path):
                                 continue
                             adapted = adapted_team_copy(
                                 store=team_copies, source_id=source.id, name=spec.name, project_name=project.name,

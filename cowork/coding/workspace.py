@@ -244,6 +244,9 @@ _NO_FILTER_SUBCOMMANDS = {("worktree", "list")}
 _ELSEWHERE_OPTIONS = ("-C", "--git-dir", "--work-tree")
 # This exact listing reads names only. Other ls-files modes can inspect content.
 UNTRACKED_PATHS = ("ls-files", "--others", "--exclude-standard", "-z")
+# This exact batch prints objects as Git stores them. Other cat-file modes,
+# such as ``--filters``, can run a filter.
+BLOB_BATCH = ("cat-file", "--batch")
 _FILTER_KEY = re.compile(r"^filter\..+\.(clean|smudge|process)$")
 
 
@@ -489,12 +492,18 @@ class GitRunner:
         check: bool = True,
         input_text: str | None = None,
         stdin: IO[bytes] | None = None,
+        stdout: IO[bytes] | None = None,
         environment: dict[str, str] | None = None,
         timeout: int = 120,
         unset: Collection[str] = (),
         started: Callable[[subprocess.Popen[str]], None] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         """Run Git in ``cwd`` and return what it printed.
+
+        ``stdout``, when given, is an open file that receives Git's output as
+        the exact bytes Git wrote, and the result then holds no output. The
+        returned text replaces bytes that aren't UTF-8, so a caller that must
+        tell such a file apart reads it from here.
 
         ``started``, when given, receives Git's process as soon as it starts,
         so another thread can kill it. That run starts Git with the same
@@ -524,7 +533,7 @@ class GitRunner:
                 line.command
                 and line.command[0] not in _NO_FILTER_COMMANDS
                 and line.command[:2] not in _NO_FILTER_SUBCOMMANDS
-                and tuple(line.command) != UNTRACKED_PATHS
+                and tuple(line.command) not in {UNTRACKED_PATHS, BLOB_BATCH}
             ):
                 drivers, active_filters = self._filter_settings(working_directory, reads)
             sandboxed_read = line.command[:1] in {("status",), ("diff",)} and bool(
@@ -537,7 +546,7 @@ class GitRunner:
                 drivers = ()
             argv = [_git_executable(), *_platform_config_args(), *_host_safety_args(line.command), *drivers, *args]
             with ExitStack() as resources:
-                output = subprocess.PIPE
+                output = subprocess.PIPE if stdout is None else stdout
                 if sandboxed_read:
                     # A filter or a submodule can run project code. Outside a
                     # task operation, Git reads get no writes or network.
