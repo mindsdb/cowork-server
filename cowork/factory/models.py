@@ -2287,7 +2287,7 @@ class FactoryHookTimingRow(FactoryModel, table=True):
 
 
 class FindingsSyncRow(FactoryModel, table=True):
-    """The person's consent and the last common version for this page and Linear issue.
+    """The person's consent and the last common version for a page and its Linear document.
 
     Keep the reserved remote id when sync stops, so connecting the same issue again
     can use its document, including after a create whose response never arrived.
@@ -2296,6 +2296,7 @@ class FindingsSyncRow(FactoryModel, table=True):
     __tablename__ = "factory_findings_sync"
 
     page_id: str = Field(primary_key=True, foreign_key="library_pages.page_id", ondelete="CASCADE")
+    # The selected container UUID, an issue or a project. Existing issue bindings retain their key.
     issue_id: str = Field(primary_key=True)
     document_id: str
     destination: dict = Field(sa_type=sa.JSON)
@@ -2308,6 +2309,14 @@ class FindingsSyncRow(FactoryModel, table=True):
     conflict_version: int | None = None
     document_url: str | None = None
     last_error: str | None = None
+    # What the person approved for an ordinary page's first transfer, an ``ApprovedUpload``.
+    first_upload: dict | None = Field(default=None, sa_type=sa.JSON)
+    # The Linear address of each image file sent, by the digest of its bytes and its Library path.
+    image_receipts: dict[str, str] | None = Field(default=None, sa_type=sa.JSON)
+    # The digest of each image file Linear shows, by Library path, or null for one it shows by name alone.
+    sent_images: dict[str, str | None] | None = Field(default=None, sa_type=sa.JSON)
+    # The image ``last_error`` names.
+    error_image: str | None = None
 
 
 # Give each integer and string column SQLite's range on PostgreSQL. The rollup

@@ -462,6 +462,8 @@ class Anchor(BaseModel):
 
 
 class PageListItem(LibraryPage):
+    # The work item owns the upload destination of its shared findings document.
+    is_findings_document: bool = False
     writer_name: str | None
     answered_at: AwareDatetime | None = None
     work_item_title: str | None
@@ -539,7 +541,6 @@ PageFileState = Literal["ok", "missing", "link", "unreadable", "not_text", "too_
 
 
 class PageDetail(PageListItem):
-    is_findings_document: bool = False
     attachment: LibraryAttachment | None = None
     version: int
     body_markdown: str

@@ -2828,7 +2828,7 @@ def _list_items(
     results = []
     for page, writer_name, answered_at in rows:
         title = items.get((page.project_id, page.work_item_id))
-        extra = {}
+        extra = {"is_findings_document": True} if page.page_id in canonical_ids else {}
         if include_note_body and page.kind == "note":
             extra["body_markdown"] = _markdown(body=_head_body(session=session, page=page))
         summary = LibraryPage.model_validate(page)
@@ -3260,7 +3260,7 @@ def _read_page(*, db_uri: str, page_id: str, query: Select) -> PageDetail:
             )).one_or_none()
         return PageDetail(
             **item.model_dump(exclude={"body_markdown", "file_missing", "file_link"}),
-            attachment=attachment, is_findings_document=shared_findings(page, session=session),
+            attachment=attachment,
             version=page.head_version, body_markdown=_markdown(body=_head_body(session=session, page=page)),
             file_state=file_state, file_missing=file_state == "missing", file_link=file_state == "link",
         )

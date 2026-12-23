@@ -211,6 +211,7 @@ dependencies = [
     # Export: Markdown rendering, the fetch-free HTML inliner (lxml parses,
     # tinycss2 rewrites CSS) and the Word writer.
     "markdown==3.11.2",
+    "markdown-it-py==4.2.0",
     # A doc's page and PDF highlight code blocks (cowork/docs/highlight.py).
     "pygments==2.20.0",
     "python-docx==1.2.0",
