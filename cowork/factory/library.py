@@ -2105,7 +2105,7 @@ def ensure_findings_page(
     if isinstance(item, FactoryWorkItemRow):
         page_id = findings_page_id(item.id, line_key=item.line_key, notes_page_id=item.notes_page_id)
     else:
-        page_id = item.findings_page_id or item_findings_id(session=session, work_item_id=item.id)
+        page_id = item_findings_id(session=session, work_item_id=item.id)
     page = session.get(LibraryPageRow, page_id)
     if page is not None:
         if (page.owner_user_id, page.project_id, page.work_item_id, page.kind) != (

@@ -25,6 +25,7 @@ from cowork.factory.contract import (
     ModelId, StartHarness,
 )
 from cowork.factory.events import END_AGENT_REASON, EventSource, HarnessPick, LaunchPick, SessionEnded
+from cowork.factory.findings_document import item_findings_id
 from cowork.factory.findings_section import page_lines
 from cowork.factory.first_start import PICK_KIND_INSTRUCTION, first_start_row, kind_words, update_page_instruction
 from cowork.factory.kind_of_work import EngineStartEfforts, resolve_start_prefill, startable_pick
@@ -519,16 +520,17 @@ def _report_written(*, session: Session, item: WorkItem, subject_session_id: str
         LibraryPageRow.work_item_id == item.id, LibraryPageRow.writer_session_id == subject_session_id,
     ).limit(1)).first() is not None:
         return True
+    canonical_id = item_findings_id(session=session, work_item_id=item.id)
     if session.exec(select(FactoryEventRow.seq).where(
         FactoryEventRow.user_id == item.owner_user_id, FactoryEventRow.project_id == item.project_id,
         FactoryEventRow.work_item_id == item.id, FactoryEventRow.session_id == subject_session_id,
         FactoryEventRow.kind == "report.written", FactoryEventRow.source == "mcp",
-        col(FactoryEventRow.data)["page_id"].as_string() == item.findings_page_id,
+        col(FactoryEventRow.data)["page_id"].as_string() == canonical_id,
     ).limit(1)).first() is not None:
         return True
     page_id = update_page_of(session=session, owner_user_id=item.owner_user_id, project_id=item.project_id,
                              session_id=subject_session_id)
-    if page_id is None or page_id == item.findings_page_id:
+    if page_id is None or page_id == canonical_id:
         return False
     return session.exec(select(PageVersionRow.version).where(
         PageVersionRow.page_id == page_id,
