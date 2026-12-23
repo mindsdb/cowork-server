@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from difflib import SequenceMatcher
 from hashlib import sha256
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from typing import NamedTuple
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from markdown_it import MarkdownIt
 from sqlalchemy import func
@@ -256,6 +257,17 @@ def sync_error_code(error: Exception) -> str:
     return str(error).partition(":")[0]
 
 
+def _legacy_document_id(target: SyncTarget) -> UUID:
+    return uuid5(NAMESPACE_URL, f"https://linear.app/{target.workspace_id}/"
+                 f"issue/{target.issue_id}/factory-findings/{target.page_id}")
+
+
+def _findings_document_id(target: SyncTarget) -> str:
+    # Linear requires v4 on create. Keep the same 122 bits for this workspace, issue and page
+    # so re-adopting a deleted local page can find its document even after the grant is gone.
+    return str(UUID(int=_legacy_document_id(target).int, version=4))
+
+
 def set_consent(*, db_uri: str, owner_user_id: str, work_item_id: str, enabled: bool,
                 shown: SyncTarget | None) -> SyncState:
     with linear_write_lock(work_item_id=work_item_id, target="findings"):
@@ -284,12 +296,8 @@ def set_consent(*, db_uri: str, owner_user_id: str, work_item_id: str, enabled: 
                     db.add(previous)
                 row = db.get(FindingsSyncRow, (target.page_id, target.issue_id))
                 if row is None:
-                    # Re-adopting a local page after an explicit deletion must rediscover its
-                    # original issue document, even if the old local grant no longer exists.
-                    document_id = uuid5(NAMESPACE_URL, f"https://linear.app/{target.workspace_id}/"
-                                        f"issue/{target.issue_id}/factory-findings/{target.page_id}")
                     row = FindingsSyncRow(page_id=target.page_id, issue_id=target.issue_id,
-                                          document_id=str(document_id), destination=target.model_dump())
+                                          document_id=_findings_document_id(target), destination=target.model_dump())
                 row.destination = target.model_dump()
                 row.enabled = enabled
                 row.last_error = None
@@ -671,6 +679,45 @@ def _push_for_images(db_uri: str, target: PageSyncTarget) -> Push | None:
     return Push(body, title, version)
 
 
+class _DocumentRead(NamedTuple):
+    document_id: str
+    body: DocumentBody | None
+
+
+def _missing_findings_document(db_uri: str, target: SyncTarget, provider: DocumentProvider, *,
+                               reserved: str, pending: int | None) -> _DocumentRead:
+    """Check both generations of the same page before changing an unconfirmed reservation."""
+    legacy = str(_legacy_document_id(target))
+    current = _findings_document_id(target)
+    if reserved == legacy:
+        selected = current
+        remote = provider.read_document(issue_id=target.issue_id, document_id=current)
+        if pending is not None:
+            # A lost create can become visible during the lookup. Prefer its original ID.
+            original = provider.read_document(issue_id=target.issue_id, document_id=legacy)
+            if original is not None:
+                return _DocumentRead(legacy, original)
+    elif reserved == current and pending is None:
+        # A re-adopted page has lost its local grant but may already have a Linear document.
+        selected = legacy
+        remote = provider.read_document(issue_id=target.issue_id, document_id=legacy)
+        if remote is None:
+            return _DocumentRead(current, None)
+    else:
+        # Never rotate a pending v4 ID or an ID we didn't generate.
+        return _DocumentRead(reserved, None)
+
+    with write_transaction(db_uri=db_uri) as db:
+        _, row = granted(db, target)
+        if (row.document_id, row.pending_version, row.common_version) != (reserved, pending, None):
+            raise LinearRefusal("document_unavailable")
+        row.document_id = selected
+        # A sent version belongs to its ID. It cannot confirm a write to the new one.
+        row.pending_version = None
+        db.add(row)
+    return _DocumentRead(selected, remote)
+
+
 def run_sync(db_uri: str, target: Target, provider: DocumentProvider, *,
              stopping: Callable[[], bool] = lambda: False) -> bool:
     """Bring both copies in step. True when a replaced image still has to go, since a teammate edited meanwhile."""
@@ -679,6 +726,8 @@ def run_sync(db_uri: str, target: Target, provider: DocumentProvider, *,
         with read_transaction(db_uri=db_uri) as db:
             scope, row = granted(db, target)
             doc_id = row.document_id
+            unconfirmed = row.common_version is None
+            pending_version = row.pending_version
             before = scope.page.head_version
             pending_update = None
             if isinstance(target, SyncTarget) and row.common_version is not None and row.pending_version is not None:
@@ -705,6 +754,8 @@ def run_sync(db_uri: str, target: Target, provider: DocumentProvider, *,
             return remote
 
         remote = read()
+        if remote is None and unconfirmed and isinstance(target, SyncTarget):
+            doc_id, remote = _missing_findings_document(db_uri, target, provider, reserved=doc_id, pending=pending_version)
         push = compare(remote)
         images_only = push is None and isinstance(target, PageSyncTarget)
         if images_only:

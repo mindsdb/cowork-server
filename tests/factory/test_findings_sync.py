@@ -3,7 +3,7 @@
 import asyncio
 import json
 from dataclasses import dataclass
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import httpx
 import pytest
@@ -16,7 +16,7 @@ from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER
 from cowork.factory import findings_sync_worker as workers
 from cowork.factory.findings_document import findings_page_id
 from cowork.factory.linear_contracts import LinearRefusal
-from cowork.factory.models import FactoryProjectLinearTeam, FactoryWorkItemRow
+from cowork.factory.models import FactoryProjectLinearTeam, FactoryWorkItemRow, FindingsSyncRow
 from cowork.factory.work_item_contracts import SourceLink, WorkItemCreate
 from cowork.factory.work_items import create_work_item, join_work_item
 from cowork.factory.write_path import write_transaction
@@ -31,6 +31,11 @@ class DocumentService(LinearService):
         self.documents = {}
         self.viewer = "reader"
         self.creates = 0
+        self.create_ids = []
+        self.read_ids = []
+        self.null_nodes_for = None
+        self.hide_id = None
+        self.hide_once = None
         self.writes = 0
         self.drop_reply = False
         self.hide_reserved = False
@@ -47,11 +52,19 @@ class DocumentService(LinearService):
         if op == "FactoryDocumentViewer":
             data = {"viewer": {"id": self.viewer, "organization": {"id": "workspace"}}}
         elif op == "FactoryFindingsDocument":
-            row = self.documents.get(fields["filter"]["id"]["eq"])
-            data = {"documents": {"nodes": [row] if row and not self.hide_reserved else []}}
+            document_id = fields["filter"]["id"]["eq"]
+            self.read_ids.append(document_id)
+            row = self.documents.get(document_id)
+            hidden = self.hide_reserved or document_id in (self.hide_id, self.hide_once)
+            if document_id == self.hide_once:
+                self.hide_once = None
+            nodes = [row] if row and not hidden else []
+            data = {"documents": {"nodes": None if document_id == self.null_nodes_for else nodes}}
         elif op == "FactoryFindingsCreate":
             inp = fields["input"]
-            if self.hide_reserved and inp["id"] in self.documents:
+            self.create_ids.append(inp["id"])
+            hidden = self.hide_reserved or inp["id"] == self.hide_id
+            if UUID(inp["id"]).version != 4 or (hidden and inp["id"] in self.documents):
                 return httpx.Response(200, json={"data": {"documentCreate": {"success": False}}})
             assert inp["id"] not in self.documents
             assert inp["issueId"] in self.issues
@@ -129,6 +142,149 @@ def world(factory_home, factory_work_item_project, monkeypatch):
                                 SourceLink(provider="linear", ref=issue["identifier"], url=issue["url"]),
                             ]))
     return World(factory_home.db_uri, item.id, service)
+
+
+def _legacy_id(target: sync.SyncTarget) -> str:
+    return str(uuid5(NAMESPACE_URL, f"https://linear.app/{target.workspace_id}/"
+                     f"issue/{target.issue_id}/factory-findings/{target.page_id}"))
+
+
+def _unconfirmed_v5(*, world: World, landed: bool = False) -> str:
+    """An older client's first publish failed or lost its response before restart."""
+    target = sync.status(**world.target).destination
+    original = _legacy_id(target)
+    page = world.read()
+    with write_transaction(db_uri=world.db_uri) as db:
+        db.add(FindingsSyncRow(page_id=world.page, issue_id=target.issue_id, document_id=original, enabled=True,
+                               destination=target.model_dump(), pending_version=page.version, last_error="linear_failed"))
+    if landed:
+        world.service.documents[original] = {
+            "id": original, "issue": {"id": target.issue_id}, "url": "https://linear.app/example/doc/findings",
+            "trashed": False, "archivedAt": None, "content": page.body_markdown,
+        }
+    return original
+
+
+def _readopt(*, world: World) -> None:
+    # Deleting and re-adopting the same local page loses its sync grant.
+    target = sync.status(**world.target).destination
+    with write_transaction(db_uri=world.db_uri) as db:
+        db.delete(db.get(FindingsSyncRow, (world.page, target.issue_id)))
+    assert sync.status(**world.target).state == "needs_consent"
+    assert world.allow().state == "synced"
+
+
+def test_findings_creates_one_v4_document_and_readopts_it(world):
+    assert world.allow().state == "synced"
+    document_id, = world.service.documents
+    _readopt(world=world)
+    assert world.service.create_ids == [document_id]
+    assert world.service.documents[document_id]["content"] == world.read().body_markdown
+
+
+@pytest.mark.parametrize("reapprove", [False, True], ids=["restart", "re-consent"])
+def test_failed_v5_publish_recovers_with_one_v4_document(world, reapprove):
+    _unconfirmed_v5(world=world)
+    if reapprove:
+        assert sync.set_consent(**world.target, enabled=False, shown=None).state == "stopped"
+        world.reconcile()
+        assert not world.service.create_ids
+        world.allow()
+    else:
+        assert workers.due_pages(db_uri=world.db_uri, owner="owner", recover=True) == {world.page: "linear_failed"}
+        world.reconcile()
+    assert sync.status(**world.target).state == "synced"
+    document_id, = world.service.documents
+    assert UUID(document_id).version == 4
+    world.reconcile()
+    assert world.service.create_ids == [document_id]
+    assert world.service.documents[document_id]["content"] == world.read().body_markdown
+
+
+@pytest.mark.parametrize("delayed", [False, True])
+def test_existing_v5_is_readopted_and_never_replaced_when_it_goes_missing(world, delayed):
+    original = _unconfirmed_v5(world=world, landed=True)
+    if delayed:
+        world.service.hide_once = original
+    world.service.documents[original]["content"] = "A teammate edited the original."
+    world.reconcile()
+    assert sync.status(**world.target).state == "synced"
+    assert world.read().body_markdown == "A teammate edited the original."
+    _readopt(world=world)
+    world.service.read_ids.clear()
+    world.service.hide_reserved = True
+    world.reconcile()
+    missing = sync.status(**world.target)
+    assert (missing.state, missing.error) == ("unavailable", "document_unavailable")
+    assert world.service.read_ids == [original]
+    assert not world.service.create_ids
+    assert world.service.writes == 0
+
+
+@pytest.mark.parametrize("failed_lookup", ["legacy", "current"])
+def test_null_document_nodes_do_not_release_an_unconfirmed_v5_reservation(world, failed_lookup):
+    original = _unconfirmed_v5(world=world)
+    pending = world.read().version
+    world.service.null_nodes_for = original if failed_lookup == "legacy" else str(UUID(original, version=4))
+    world.reconcile()
+    state = sync.status(**world.target)
+    assert state.state == "unavailable"
+    assert not world.service.create_ids
+    with write_transaction(db_uri=world.db_uri) as db:
+        row = db.get(FindingsSyncRow, (world.page, state.destination.issue_id))
+        assert (row.document_id, row.pending_version) == (original, pending)
+
+
+def test_a_changed_reservation_during_recovery_blocks_the_write(world, monkeypatch):
+    original = _unconfirmed_v5(world=world)
+    changed = str(uuid4())
+    read = sync.DocumentProvider.read_document
+
+    def replace_during_read(provider, *, issue_id, document_id):
+        if document_id == original:
+            with write_transaction(db_uri=world.db_uri) as db:
+                db.get(FindingsSyncRow, (world.page, issue_id)).document_id = changed
+        return read(provider, issue_id=issue_id, document_id=document_id)
+
+    monkeypatch.setattr(sync.DocumentProvider, "read_document", replace_during_read)
+    world.reconcile()
+    state = sync.status(**world.target)
+    assert state.state == "unavailable"
+    assert not world.service.create_ids
+    with write_transaction(db_uri=world.db_uri) as db:
+        assert db.get(FindingsSyncRow, (world.page, state.destination.issue_id)).document_id == changed
+
+
+def test_retry_keeps_the_v4_reservation_when_a_lost_create_is_hidden(world):
+    world.service.drop_reply = True
+    target = world.allow().destination
+    document_id, = world.service.documents
+    legacy_id = _legacy_id(target)
+    world.service.documents[legacy_id] = dict(world.service.documents[document_id], id=legacy_id, content="Older document")
+    world.service.hide_id = document_id
+    world.allow()
+    assert world.service.create_ids == [document_id, document_id]
+    world.service.hide_id = None
+    world.reconcile()
+    assert sync.status(**world.target).state == "synced"
+    assert world.read().body_markdown != "Older document"
+
+
+def test_recovery_does_not_confirm_the_old_pending_version_against_a_different_document(world):
+    original = _unconfirmed_v5(world=world)
+    current = str(UUID(original, version=4))
+    target = sync.status(**world.target).destination
+    world.service.documents[current] = {
+        "id": current, "issue": {"id": target.issue_id}, "url": "https://linear.app/example/doc/findings",
+        "trashed": False, "archivedAt": None, "content": "Existing remote text.",
+    }
+    local = world.read().version
+    world.reconcile()
+    state = sync.status(**world.target)
+    assert (state.state, state.conflict_version) == ("conflict", local)
+    assert world.read().body_markdown == "Existing remote text."
+    assert not world.service.create_ids
+    assert world.service.writes == 0
 
 
 def test_stage_save_keeps_plan_and_log_edits_from_linear_and_the_library(world, factory_work_item_project):

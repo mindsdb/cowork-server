@@ -2,6 +2,8 @@
 
 Factory lets Plan draft a Linear ticket and lets the user edit the title and description before publishing it. Sign off saves the local draft. Create the ticket sends the approved text to the Project's Linear team and unlocks the next agent. An assigned agent can propose a change to a linked issue, and its card shows only the status, passage or relations that would change before the user approves it. One card for a split's sub-issues opens once a split writes its parts, which no released path does yet. When the Project's Linear setup is missing or incomplete, reads and writes tell the user what to do: connect or reconnect Linear in Connect Apps and Data, then select the account and set the team key in Project settings, under Connections. [Factory Linear writes](FACTORY.md#linear-writes)
 
+Each work item keeps [one findings page](FACTORY.md#work-item-findings) across Plan, Build, and Review. When you enable sync, Factory reserves a stable UUID in Linear’s required v4 format before creating the document. Retries reuse that ID. For an older reservation, Factory checks for an existing document before switching IDs.
+
 In the desktop Factory, the private mail wait wakes an eligible idle Claude Code agent once per announcement. The sidecar checks the agent's state, permission class, and message chain before recording a mail-opened turn. Viewing an agent's message history leaves its unread mail available to the agent.
 
 FastAPI backend for [MindsHub Cowork](https://github.com/mindsdb/cowork). Manages projects, conversations, files, scheduling, memory, and agent orchestration with a SQLite-backed data layer.
