@@ -1043,6 +1043,72 @@ def test_a_confirmed_resume_whose_process_fails_after_its_first_hook_offers_resu
     assert (row.state, row.action_code) == ("failed", "resume")
 
 
+@pytest.mark.parametrize("sign_of_life", [
+    ("turn.started", "agent_view", {"turn_index": 2, "opened_by": "user"}),
+    ("adapter.degraded", "agent_view", {"reason": "no_hooks", "watch_level": "agent_list"}),
+], ids=["turn", "agent-list"])
+def test_a_confirmed_resume_that_ran_with_no_hook_offers_resume_when_its_process_fails(sign_of_life):
+    agent = _stopped_then_resumed(prompt_follows=True)
+    kind, source, data = sign_of_life
+    agent.apply(kind, source, **data)
+    row = agent.apply("failed", "launcher", reason="process_exit", exit_code=1)
+    assert (row.state, row.action_code) == ("failed", "resume")
+
+
+START_PROMPTS = [
+    ("workspace_trust", "waiting_on_trust"), ("first_run_setup", "waiting_on_setup"),
+    ("server_managed_settings", "waiting_on_approval"),
+]
+
+
+@pytest.mark.parametrize(("prompt", "state"), START_PROMPTS)
+def test_a_confirmed_resume_shows_its_start_prompt_and_goes_back_to_its_stop_once_answered(prompt, state):
+    agent = _stopped_then_resumed(prompt_follows=True)
+    stop = agent.row
+    row = agent.apply("session.trust_pending", "agent_view", prompt=prompt)
+    assert (row.state, row.group, row.action_code) == (state, "needs_you", "open_terminal")
+    row = agent.apply("session.started")
+    assert (row.state, row.line_code, row.action_code, row.state_since, row.held_stop) == (
+        "stopped", stop.line_code, "resume", stop.state_since, None,
+    )
+    assert agent.apply("turn.started", turn_index=2, opened_by="user").state == "working"
+
+
+@pytest.mark.parametrize(("prompt", "state"), START_PROMPTS)
+def test_a_confirmed_resume_whose_start_prompt_was_declined_says_so(prompt, state):
+    agent = _stopped_then_resumed(prompt_follows=True)
+    agent.apply("session.trust_pending", "agent_view", prompt=prompt)
+    row = agent.apply("failed", "launcher", reason="process_exit", exit_code=1)
+    line = "managed_settings_rejected" if state == "waiting_on_approval" else "trust_not_accepted"
+    assert (row.state, row.line_code, row.action_code, row.held_stop) == ("failed", line, "open_terminal", None)
+
+
+def test_a_confirmed_resume_past_its_start_prompt_with_no_hooks_goes_back_to_its_stop():
+    agent = _stopped_then_resumed(prompt_follows=True)
+    stop = agent.row
+    agent.apply("session.trust_pending", "agent_view", prompt="workspace_trust")
+    row = agent.apply("adapter.degraded", "agent_view", reason="no_hooks", watch_level="agent_list")
+    assert (row.state, row.action_code, row.state_since) == ("stopped", "resume", stop.state_since)
+
+
+def test_a_restore_after_a_crash_at_a_resumes_start_prompt_keeps_the_agent_stopped():
+    agent = _stopped_then_resumed(prompt_follows=True)
+    stop = agent.row
+    agent.apply("session.trust_pending", "agent_view", prompt="workspace_trust")
+    agent.apply("session.launching", "launcher", name="Build", flow_agent="build", mode="manual",
+                launch_mode="own_login", relaunch="restore")
+    row = agent.apply("session.started")
+    assert (row.state, row.line_code, row.action_code, row.state_since) == (
+        "stopped", stop.line_code, "resume", stop.state_since,
+    )
+
+
+def test_a_start_prompt_event_leaves_a_stopped_agent_no_resume_started():
+    agent = _stopped_then_resumed(prompt_follows=True)
+    agent.apply("session.started")
+    assert agent.apply("session.trust_pending", "agent_view", prompt="workspace_trust").state == "stopped"
+
+
 def test_a_confirmed_resume_of_an_interrupted_agent_keeps_offering_continue_until_its_prompt():
     """An Interrupted row that no restore relaunched names no cut step. Its confirmed Resume takes the time it was
     interrupted, so the row still offers Continue after the new process's first start."""
@@ -1052,6 +1118,8 @@ def test_a_confirmed_resume_of_an_interrupted_agent_keeps_offering_continue_unti
     assert (cut.state, cut.interrupted_step_at) == ("interrupted", None)
     agent.apply("session.launching", "launcher", name="Build", flow_agent="build", mode="manual",
                 launch_mode="own_login", relaunch="resume", prompt_follows=True)
+    # The Resume button is drawn from this row, and it holds the open Resume box while the process starts.
+    assert (agent.row.state, agent.row.line_code, agent.row.action_code) == ("starting", "interrupted_step", "resume")
     row = agent.apply("session.started")
     assert (row.state, row.line_code, row.action_code, row.interrupted_step_at) == (
         "idle", "interrupted_step", "resume", cut.state_since,

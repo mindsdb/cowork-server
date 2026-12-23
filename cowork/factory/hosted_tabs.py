@@ -386,6 +386,12 @@ def _project_exit(
             # Desktop main types and reports nothing more after a quit, so its queued and sending sends come back.
             return_unwritten_sends_at_quit(session=db, launch=launch, at=receipt.at, keep_queued=keep_queued)
             return []
+        if row is not None and row.held_stop is not None:
+            # The quit came at the start prompt of a confirmed Resume. The row goes back to its stop, so no restore
+            # starts the agent and Resume is offered again.
+            return_unwritten_sends_at_quit(session=db, launch=launch, at=receipt.at, keep_queued=keep_queued)
+            append_in_transaction(session=db, event=Interrupted(**scope, data=InterruptedData(exit_code=receipt.exit_code)))
+            return []
         # What the dying process closed after desktop main hung it up stays in the Inbox as kept cards.
         keep_quit_closes_in_transaction(session=db, launch=launch, receipt=receipt)
         # A delayed Stop for a superseded prompt does not close the newest

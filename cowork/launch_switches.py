@@ -14,7 +14,7 @@ logs a warning for each, and ``GET /api/v1/security/events``
 
 The server takes other names from its launch environment alone
 (``LAUNCH_ONLY_NAMES``), because each one picks where the account's MindsHub
-credential goes, or who can read its calls. Agent code can write the ``.env``
+credential goes, who can read its calls, or a program the server runs. Agent code can write the ``.env``
 file ``cowork.cli.main`` loads at startup, so the start drops each such name
 that file added, and on local tenancy no settings ``.env`` file sets the auth
 base (``cowork.common.settings.app_settings.without_auth_base_lines``).
@@ -64,6 +64,7 @@ from cowork.common.settings.app_settings import (
     AppSettings,
     dotenv_may_set_auth_base,
 )
+from cowork.page_checker import APP_ENV_VAR, BROWSER_ENV_VAR
 
 __all__ = [
     "LAUNCH_ONLY_FOLDED_NAMES",
@@ -104,8 +105,9 @@ _SWITCHES_BY_FOLDED_NAME = {switch.lower(): switch for switch in SECURITY_SWITCH
 # desktop that carries the scrub
 # (SCRUBBED_LAUNCH_ENV, src/main/launch-guard.ts in the cowork repository)
 # drops each name below that it inherited, apart from the PDF export
-# settings, COWORK_MINDS_AUTH_ORIGIN, which it sets itself, and the proxy
-# names, so the server gets the build's own.
+# settings, COWORK_MINDS_AUTH_ORIGIN and the page check's browser and app,
+# which it sets itself, and the proxy names, so the server gets the build's
+# own.
 LAUNCH_ONLY_NAMES = (
     # PDF export: the render service gets the artifact's content.
     EXPORT_PDF_ENGINE_VAR,
@@ -142,6 +144,11 @@ LAUNCH_ONLY_NAMES = (
     # connection to Postgres, after the startup load.
     "OPENSSL_CONF",
     "OPENSSL_MODULES",
+    # The program a page check runs, outside the agent's sandbox.
+    BROWSER_ENV_VAR,
+    # The first argument of the desktop app's browser when it checks a page,
+    # so a name of the agent's would be a script or a switch.
+    APP_ENV_VAR,
 )
 LAUNCH_ONLY_FOLDED_NAMES = frozenset(name.lower() for name in LAUNCH_ONLY_NAMES)
 _LAUNCH_ONLY_BY_FOLDED_NAME = {name.lower(): name for name in LAUNCH_ONLY_NAMES}

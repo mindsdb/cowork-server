@@ -17,7 +17,9 @@ from cowork.factory.auto_mode import (
 )
 from cowork.factory.ask_broker import get_ask_broker, settle_in_transaction, withdraw_in_transaction
 from cowork.factory.ask_records import CODEX_HARNESSES, Ask, AutoAnswer, Handoff, Proposal, ask_from_row, proposal_of
-from cowork.factory.contract import ASK_ID_MAX_CHARS, AskNoteText, NextAgentRefusalCode
+from cowork.factory.contract import (
+    ASK_ID_MAX_CHARS, FINDINGS_WRITE_REFUSAL_DETAIL, FINDINGS_WRITE_REFUSAL_STATUS, AskNoteText, NextAgentRefusalCode,
+)
 from cowork.factory.events import MemoryLevel
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.go_records import (
@@ -664,7 +666,14 @@ def answer_gate(*, db_uri: str, owner: str, ask_id: str, body: object) -> Ask:
                 item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=row.work_item_id)
                 if row.project_id != item.project_id:
                     raise WorkItemNotFound(item.id)
-                decided = _decide(session=session, row=row, handoff=handoff, item=item, body=body)
+                try:
+                    decided = _decide(session=session, row=row, handoff=handoff, item=item, body=body)
+                except LibraryError as error:
+                    # Description refusals are translated by _add_signed_draft. The signed
+                    # plan and the hand-off log share a different file. Roll back both writes.
+                    raise AskError(status_code=FINDINGS_WRITE_REFUSAL_STATUS, body={
+                        "detail": FINDINGS_WRITE_REFUSAL_DETAIL, "reason": error.code,
+                    }) from None
                 ask, note_page_id, reopened = decided.settled, decided.note_page_id, decided.reopened
     except CodexStartLineShell:
         raise _codex_start_line_shell() from None
