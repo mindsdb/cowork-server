@@ -80,6 +80,8 @@ class WorkspaceModeOptions(BaseModel):
     worktree_unavailable_folder: str | None = None
     # The folder isn't a Git repository and could be made one here.
     can_initialize_git: bool = False
+    windows_local_setup: bool = False
+    windows_local_ready: bool = False
 
 
 class InitializeGitRequest(BaseModel):
@@ -602,6 +604,7 @@ class CodingSession(BaseModel):
     # ``None`` identifies tasks created before the mode was recorded; they
     # were all isolated, so treat them as ``worktree``.
     workspace_mode: WorkspaceMode | None = None
+    windows_local_identity: tuple[int, int] | None = None
     workspaces: list[TaskWorkspace] = Field(default_factory=list)
     repository_root: str | None = None
     base_revision: str | None = None
@@ -762,7 +765,8 @@ class SessionCreateRequest(BaseModel):
     service_tier: ServiceTier = "standard"
     personality: Personality = "pragmatic"
     network_access: bool = False
-    web_search: bool = False
+    # On for new tasks. A stored task without the field predates the default and stays off.
+    web_search: bool = True
     additional_dirs: list[str] = Field(default_factory=list, max_length=16)
     attachments: list[InputReference] = Field(default_factory=list, max_length=20)
     # ``None`` lets the server choose from the project and the computer.

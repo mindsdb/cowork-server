@@ -1,6 +1,7 @@
 """Copy the selected repositories from the Project in the desktop's active store."""
 
 import re
+from collections.abc import Sequence
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
@@ -17,6 +18,12 @@ from cowork.factory.write_path import read_transaction
 from cowork.models.project import Project
 from cowork.services.project_repositories import ProjectRepositoryService
 from cowork.services.projects import ProjectNotFoundError, ProjectService
+
+
+#: What a Start and the coordinator's start say while a repository they need has no checkout on this computer. The
+#: Start box compares a refusal's text with it (``startRefusal`` in cowork's
+#: src/renderer/cowork/factory/start/startRequest.ts).
+CLONE_REPOSITORY = "Clone this repository to start an agent on it."
 
 
 class WorkItemProjectNotFound(LookupError):
@@ -136,15 +143,6 @@ def project_repository_resources(*, session: Session, project_id: str) -> dict[s
     }
 
 
-def _project_repositories(
-    *, session: Session, project_id: str, require_checkout: bool,
-) -> dict[str, RepositoryResource]:
-    resources = project_repository_resources(session=session, project_id=project_id)
-    if require_checkout and any(not resource.local_path for resource in resources.values()):
-        raise WorkItemRepositoryError("Clone this repository to start an agent on it.")
-    return resources
-
-
 def check_coordinator_repositories(*, session: Session, project_id: str) -> None:
     """Refuse a Project whose repositories the coordinator's worktrees can't come from: one with no checkout on
     this computer, or with a missing or invalid default branch. A checkout with no remote is a plain folder the
@@ -152,15 +150,34 @@ def check_coordinator_repositories(*, session: Session, project_id: str) -> None
 
     Raises ``WorkItemProjectNotFound``, or ``WorkItemRepositoryError`` with the Start box's text.
     """
-    for resource in _project_repositories(session=session, project_id=project_id, require_checkout=True).values():
+    resources = project_repository_resources(session=session, project_id=project_id).values()
+    if any(not resource.local_path for resource in resources):
+        raise WorkItemRepositoryError(CLONE_REPOSITORY)
+    for resource in resources:
         if not runs_as_folder(resource=resource):
             _default_branch(resource)
 
 
+def uncloned_repositories(
+    *, session: Session, project_id: str, repositories: Sequence[WorkItemRepository],
+) -> list[str]:
+    """The names of the Project's repositories among a work item's ``repositories`` that have no checkout on this
+    computer, in the work item's order. Leaves out one the Project no longer holds, which the launch refuses by name
+    (``worktrees.prepare_worktrees``)."""
+    try:
+        resources = project_repository_resources(session=session, project_id=project_id)
+    except WorkItemProjectNotFound:
+        return []
+    held = (resources.get(repository.resource_id) for repository in repositories)
+    return [resource.name for resource in held if resource is not None and not resource.local_path]
+
+
 def resolve_work_item_repositories(
-    *, session: Session, project_id: str, selection: list[RepositorySelection] | None, require_checkout: bool = False,
+    *, session: Session, project_id: str, selection: list[RepositorySelection] | None,
 ) -> list[WorkItemRepository]:
-    resources = _project_repositories(session=session, project_id=project_id, require_checkout=require_checkout)
+    """The work item's records of the selected repositories, or of every repository Factory can branch in for no
+    selection. A repository needs no checkout here: a Start checks for one (``uncloned_repositories``)."""
+    resources = project_repository_resources(session=session, project_id=project_id)
     if selection is None:
         # A new item takes every repository Factory can branch in. A checkout
         # with no remote stays a plain folder of the Project instead.

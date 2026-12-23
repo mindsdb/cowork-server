@@ -233,7 +233,7 @@ class CoordinatorSuggestion(WorkItemFields):
     model: str | None
     #: None where its effort and Ultracode equal the kind's row's.
     depth: Depth | None
-    #: One sentence on why.
+    #: One plain sentence on what the work changes, which the card shows as what Plan will do.
     reason: str
     #: The coordinator's name, as Agents shows it, such as ``coord-auth``.
     coordinator_name: str

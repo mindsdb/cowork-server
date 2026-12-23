@@ -19,7 +19,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, 
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from cowork.api.body_limits import UploadFormRoute
-from cowork.api.v1.permissions import AuthenticatedInOrgMode, OpenByDesign, require
+from cowork.api.v1.permissions import AuthenticatedInOrgMode, OpenByDesign, WindowProof, require
 from cowork.common.logger import log_context
 from cowork.db.scoped import MissingTenantScopeError, ScopedSession, ScopedSessionDep, TenantScopeDep
 from cowork.db.units import FilesystemBusy, run_db, run_efs_unit
@@ -112,7 +112,7 @@ async def _delete_saved_attachments(saved: list[dict], *, scope) -> None:
             logger.exception("Could not remove attachment %s of a refused upload", file_id)
 
 
-@attachments_router.post("/{project_name}/{session_id}/upload")
+@attachments_router.post("/{project_name}/{session_id}/upload", dependencies=[Depends(require(WindowProof))])
 async def upload_attachment(
     project_name: str,
     session_id: str,
@@ -160,14 +160,14 @@ async def upload_attachment(
     return results
 
 
-@attachments_router.delete("/{attachment_id}")
+@attachments_router.delete("/{attachment_id}", dependencies=[Depends(require(WindowProof))])
 async def delete_attachment(attachment_id: UUID, scope: TenantScopeDep):
     from cowork.services.files import FileService
     await run_efs_unit(lambda session: FileService(session).delete_file(attachment_id), scope=scope)
     return {"ok": True}
 
 
-@attachments_router.delete("/{project_name}/{session_id}/{attachment_id}")
+@attachments_router.delete("/{project_name}/{session_id}/{attachment_id}", dependencies=[Depends(require(WindowProof))])
 async def delete_attachment_scoped(
     project_name: str,
     session_id: str,
@@ -234,7 +234,8 @@ def _unique_project_target(project_dir: Path, filename: str) -> Path:
 
 
 @attachments_router.post(
-    "/{project_name}/{session_id}/{attachment_id}/move-to-project", response_model=AttachmentMoveResponse
+    "/{project_name}/{session_id}/{attachment_id}/move-to-project", response_model=AttachmentMoveResponse,
+    dependencies=[Depends(require(WindowProof))],
 )
 async def move_attachment_to_project(
     project_name: str,

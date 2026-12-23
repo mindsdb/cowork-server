@@ -142,6 +142,9 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
                 task_mode=codex_task_mode(pick.flow_agent), workspace_mode=WorkspaceMode.in_place,
                 permission_mode=engine_task_mode(pick=pick),
                 reasoning_effort=pick.effort,
+                # Code turns web search on for new tasks; a Factory agent starts with its network off
+                # (session_factory._network_access), so its search stays off too.
+                web_search=False,
             )
         try:
             create_task(
