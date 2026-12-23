@@ -1,7 +1,7 @@
 import pytest
 
 from cowork.draft_host.token import DraftTokenError, issue_draft_token, verify_draft_token
-from cowork.preview_host.capability import Capability, CapabilityError, CapabilityKeys
+from cowork.preview_host.capability import Capability, CapabilityError, CapabilityKeys, app_label
 
 DRAFT = {"proj": "local", "art": "a" * 32}
 ASSET = {"token": "t", "file": "", "page": "index.html"}
@@ -66,3 +66,19 @@ def test_a_long_non_ascii_name_still_verifies():
     _, token = keys.issue("project_asset", ref)
     assert token.isascii()
     assert keys.verify(token).ref == ref
+
+
+def test_an_apps_label_outlives_the_key_and_differs_per_folder():
+    ref = {"token": "t", "label": app_label("/p/.anton/artifacts/one")}
+    first, token = CapabilityKeys(b"k" * 32).issue("app", ref)
+    after_restart, _ = CapabilityKeys(b"x" * 32).issue("app", ref)
+    assert first == after_restart == ref["label"]
+    assert first != app_label("/p/.anton/artifacts/two")
+    assert len(first) == 26 and first.isalnum() and first == first.lower()
+    assert CapabilityKeys(b"k" * 32).verify(token) == Capability(label=first, source="app", ref=ref)
+
+
+@pytest.mark.parametrize("label", ["", "a", "A" * 26, "a" * 25 + ".", "a" * 27])
+def test_an_app_label_that_is_no_label_is_refused(label):
+    with pytest.raises(CapabilityError):
+        CapabilityKeys(b"k" * 32).issue("app", {"token": "t", "label": label})
