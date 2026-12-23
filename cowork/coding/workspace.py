@@ -659,6 +659,10 @@ class GitRunner:
             raise GitUnavailableError("Git is not installed or is not available on PATH") from exc
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise WorkspaceError(f"Git could not run: {exc}") from exc
+        if sandboxed_read:
+            from cowork.coding import windows_setup
+
+            windows_setup.note_output(home, result.stderr)
         if sandboxed_read and (unread := check_sandbox.unread_git_settings(result.stderr)) is not None:
             raise unread
         if check and result.returncode != 0:

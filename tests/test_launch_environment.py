@@ -334,6 +334,9 @@ _RAW_READS_ALLOWED: Mapping[_RawRead, str] = {
         "hands it to work_item_branch's Git, which drops every COWORK_* and MINDSHUB_* name: an agent's "
         "repository_add carries no environment of desktop main's, and the base's fetch needs the SSH agent"
     ),
+    _RawRead("cowork/coding/windows_setup.py", "run", _WHOLE_ENVIRONMENT): (
+        "hands it to check_sandbox.check_environment, which keeps only platform and proxy names"
+    ),
     _RawRead("cowork/coding/runtime_worker.py", "main", "COWORK_RUNTIME_SERVER"): (
         "the cowork-code-runtime command's own process, which never scrubs"
     ),
