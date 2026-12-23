@@ -282,6 +282,15 @@ def test_desktop_spawn_with_the_launch_hand_off(tmp_path):
         assert payload["app_secret_protocol"] == 2
         assert "stdin-watch" in payload["capabilities"]
 
+        # A desktop launch with the hand-off also runs the preview listener on
+        # its own port; an unknown path there is a 404 under the strict CSP.
+        preview_port = payload["preview_port"]
+        assert isinstance(preview_port, int) and preview_port != port
+        with httpx.Client(trust_env=False, timeout=5.0) as client:
+            nothing = client.get(f"http://127.0.0.1:{preview_port}/nothing", headers={"Sec-Fetch-Site": "none"})
+        assert nothing.status_code == 404
+        assert nothing.headers["content-security-policy"] == "sandbox"
+
         # The proof names the process that answered, which is the one the
         # desktop spawned, so the desktop can require that it alone listens.
         challenge = secrets.token_hex(32)

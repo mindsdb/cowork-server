@@ -516,6 +516,11 @@ def prepare_launch(
             permission, config.additional_dirs, config.network_access, private_rules, managed_writes,
             extra_folders=config.extra_folders,
         )
+        if permission != PermissionMode.read_only:
+            # Codex keeps an approved command in the sandbox when a profile
+            # denies reads, so approving it alone grants nothing. This lets the
+            # agent ask for the network or a path for one command, inside it.
+            profile.append("features.exec_permission_approvals=true")
         resolved_policy = None
     overrides = [
         'model_provider="mindshub"',
@@ -530,6 +535,9 @@ def prepare_launch(
         f"approval_policy={toml_string(resolved_approval)}",
         *(profile or [f"sandbox_mode={toml_string(resolved_sandbox)}"]),
         f"web_search={toml_string('live' if config.web_search else 'disabled')}",
+        # Codex leaves its plan tool off by default, and the task's step list
+        # comes from it.
+        "tools.update_plan.enabled=true",
         # Nothing leaves outside the MindsHub proxy: no analytics, feedback or telemetry.
         "analytics.enabled=false",
         "feedback.enabled=false",
@@ -538,7 +546,7 @@ def prepare_launch(
         'otel.metrics_exporter="none"',
         # The app-server reads the inference credential from its own
         # environment, and every command it starts (the agent's shell calls
-        # and the terminals) inherits that environment. Codex 0.147 applies no
+        # and the terminals) inherits that environment. Codex applies no
         # default exclusion of *KEY* names, so the policy blanks this one key.
         # A single `set` key merges with a project's own policy, where an
         # `exclude` list would replace the project's list and clash with its

@@ -60,7 +60,7 @@ class LifecycleReceipt(BaseModel):
     selection: str | None = None
     confirmation_token: str | None = None
     operation_id: str | None = None
-    #: The first agent's start proposal that a Drop withdrew.
+    #: The first agent's start proposal that a Drop withdrew: the work item's own, or the coordinator's that started it.
     first_start: FirstStart | None = None
     #: The worktree folders the close checked. None when the receipt names no list, which limits nothing.
     folders: list[ReceiptFolder] | None = None

@@ -4,7 +4,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile, status
 
 from cowork.api.body_limits import UploadFormRoute
-from cowork.api.v1.permissions import AuthenticatedInOrgMode, require
+from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, require
 from cowork.api.v1.efs_file_response import EfsFileResponse
 from cowork.db.scoped import ScopedSessionDep, TenantScopeDep
 from cowork.db.units import run_db, run_efs_unit
@@ -21,7 +21,12 @@ from cowork.services.upload_types import UnsupportedFileType
 router = APIRouter(route_class=UploadFormRoute, dependencies=[Depends(require(AuthenticatedInOrgMode))])
 
 
-@router.post("/", status_code=status.HTTP_201_CREATED, response_model=FileResponse)
+@router.post(
+    "/",
+    status_code=status.HTTP_201_CREATED,
+    response_model=FileResponse,
+    dependencies=[Depends(require(WindowProof))],
+)
 async def upload_file(
     file: UploadFile,
     purpose: Annotated[str, Form()],
@@ -59,7 +64,7 @@ def retrieve_file(file_id: UUID, scoped: ScopedSessionDep):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
 
 
-@router.delete("/{file_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{file_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require(WindowProof))])
 async def delete_file(file_id: UUID, scope: TenantScopeDep):
     # The row and the stored bytes go together, on the file store's threads.
     found = await run_efs_unit(lambda session: FileService(session).delete_file(file_id), scope=scope)

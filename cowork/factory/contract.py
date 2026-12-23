@@ -850,10 +850,14 @@ FIRST_AGENTS: frozenset[FlowAgent] = frozenset(get_args(FirstAgent))
 #: still offers Resume. Mirrored in cowork's src/shared/factory-contract.ts.
 COORDINATOR_RUNNING = "coordinator_running"
 
-#: The 409 ``reason`` of a Start whose ``coordinator_prepares`` asks for no go on a project that has no
-#: coordinator session at all (``coordinator.project_coordinator_launch``), so no coordinator could prepare the work.
-#: Nothing is created.
+#: A 409 ``reason`` that cowork's src/shared/factory-contract.ts mirrors for a Start with ``coordinator_prepares`` on a
+#: project with no coordinator. No Start answers it: one with no coordinator creates its work item all the same.
 NO_COORDINATOR = "no_coordinator"
+
+#: The 422 ``reason`` of a Start click while a repository its work item holds has no checkout on this computer
+#: (``work_item_repositories.uncloned_repositories``). The body's ``repositories`` names each one, and its ``detail``
+#: is ``work_item_repositories.CLONE_REPOSITORY``. No go is recorded.
+REPOSITORY_NOT_CLONED = "repository_not_cloned"
 
 #: The 409 ``reason`` of a Start that sends no Mode pick and names the Mode its pill showed
 #: (``start_box.FactoryStartRequest.shown_mode``), when its work item would start in another Mode. The body's

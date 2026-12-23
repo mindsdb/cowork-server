@@ -28,7 +28,7 @@ from pathlib import Path
 
 import pytest
 
-from cowork.coding.contracts import PermissionMode
+from cowork.coding.contracts import PermissionMode, effective_permission_mode
 from cowork.coding.engines.base import TASK_MODEL_HEADER
 from cowork.coding.engines.codex_config import toml_string
 from cowork.factory.contract import COWORK_TOOL_TIMEOUT_SECONDS, FACTORY_PROJECT_EXTRA_FOLDERS_PATH
@@ -135,17 +135,44 @@ def _with_task_model_header(launch: EngineLaunch) -> EngineLaunch:
     return launch.model_copy(update={"config_overrides": overrides})
 
 
+#: The plan tool's entry, which the head's Codex config writes after the web search entry.
+UPDATE_PLAN_OVERRIDE = "tools.update_plan.enabled=true"
+#: The entry that lets a task that can ask approve one command's network or path, after the profile's entries.
+EXEC_APPROVALS_OVERRIDE = "features.exec_permission_approvals=true"
+
+
+def _with_plan_tool_and_command_approvals(launch: EngineLaunch) -> EngineLaunch:
+    """``launch`` with the plan tool on after the web search entry, and per-command approvals after the entries of
+    a profile that writes, as the head's Codex config writes them."""
+    overrides = list(launch.config_overrides)
+    web_search = next(index for index, entry in enumerate(overrides) if entry.startswith("web_search="))
+    overrides.insert(web_search + 1, UPDATE_PLAN_OVERRIDE)
+    granted = effective_permission_mode(launch.permission_mode, launch.task_mode, writes_allowed=True)
+    if launch.filesystem is not None and granted != PermissionMode.read_only:
+        overrides.insert(web_search, EXEC_APPROVALS_OVERRIDE)
+    return launch.model_copy(update={"config_overrides": overrides})
+
+
+def _without_deny_trees(table: dict[str, str]) -> dict[str, str]:
+    """``table`` without the rules the head adds to deny everything under a path the table denies, so that a command
+    approved for more access still cannot reach inside it."""
+    return {
+        path: access for path, access in table.items()
+        if not (path.endswith("/**") and access == "none" and table.get(path.removesuffix("/**")) == "none")
+    }
+
+
 def _base(mode: PermissionMode) -> EngineLaunches:
     """The base launches with the note's append, repository facts, the draft PR hand-off, Review's findings
-    instructions, the task model header and the wait of a held question. The base's writers ran in their Project's own mode, and the head's run in
-    Ask for approval on an Approve for me or Full access Project, so there they launch as the base's did on an Ask for
-    approval Project."""
+    instructions, the task model header, the plan tool, the per-command approvals and the wait of a held question. The
+    base's writers ran in their Project's own mode, and the head's run in Ask for approval on an Approve for me or Full
+    access Project, so there they launch as the base's did on an Ask for approval Project."""
     launched_as = PermissionMode.read_only if mode == PermissionMode.read_only else PermissionMode.supervised
     run, = (run for run in BASE.runs if run.project_mode == launched_as)
     return run.model_copy(update={"launches": [
-        _with_question_wait(_with_task_model_header(
+        _with_question_wait(_with_plan_tool_and_command_approvals(_with_task_model_header(
             _with_review_findings(_with_draft_pr_hand_off(_with_repository_facts(_with_head_note_append(launch)))),
-        ))
+        )))
         for launch in run.launches
     ]})
 
@@ -231,8 +258,13 @@ async def test_no_extra_folders_launch_as_the_base(
                       add_resources=add_work_item_project_resources, monkeypatch=monkeypatch, mode=mode, folders=False)
     assert [launch.extra_folders for launch in head.launches] == [[]] * len(head.launches)
     # The base's configs have no extra folders field, which the capture records as None.
-    assert [launch.model_copy(update={"extra_folders": None}) for launch in head.launches] == _base(mode).launches
-    assert head.filesystems == {name: BASE.filesystems[name] for name in head.filesystems}
+    base = _base(mode)
+    assert [launch.model_copy(update={"extra_folders": None, "filesystem": None}) for launch in head.launches] == [
+        launch.model_copy(update={"filesystem": None}) for launch in base.launches
+    ]
+    assert [launch.filesystem and _without_deny_trees(head.filesystems[launch.filesystem]) for launch in head.launches] == [
+        launch.filesystem and BASE.filesystems[launch.filesystem] for launch in base.launches
+    ]
 
 
 @pytest.mark.parametrize("mode", list(PermissionMode), ids=lambda mode: mode.value)
@@ -247,4 +279,4 @@ async def test_two_extra_folders_add_only_the_folders(
         assert launch.model_copy(update={"filesystem": None}) == _with_folders(before)
         assert (launch.filesystem is None) is (before.filesystem is None)
         if before.filesystem is not None:
-            assert head.filesystems[launch.filesystem] == _table_with_folders(BASE.filesystems[before.filesystem])
+            assert _without_deny_trees(head.filesystems[launch.filesystem]) == _table_with_folders(BASE.filesystems[before.filesystem])
