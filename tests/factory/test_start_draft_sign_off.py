@@ -297,6 +297,29 @@ async def test_a_description_that_cannot_take_the_draft_refuses_the_sign_off_and
     assert note_text(factory_home, item.notes_page_id) == f"The person's own words\n\n{draft_of(9_000)}"
 
 
+@pytest.mark.parametrize(("spoil", "reason"), [
+    (_not_text, "page_file_not_text"), (_no_room_for_the_draft, "invalid_argument"),
+])
+async def test_unwritable_findings_roll_back_the_description_and_allow_retry(
+    caller, api, factory_home, factory_work_item_project, spoil, reason,
+):
+    item, scope, _, token, client = running(caller, factory_work_item_project)
+    await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=draft_of(9_000))
+    gate, = asks(scope)
+    file = mcp._page_file(factory_home, item.findings_page_id)
+    original = file.read_bytes()
+    spoil(file)
+    async with api as web:
+        refused = await answer(web, gate, "sign_off")
+        assert (refused.status_code, refused.json()) == (409, {"detail": "findings", "reason": reason})
+        same, = asks(scope)
+        assert same.ask_id == gate.ask_id and same.state == "open"
+        assert len(versions(factory_home, item.notes_page_id)) == 1
+        file.write_bytes(original)
+        assert (await answer(web, gate, "sign_off")).status_code == 200
+    assert len(versions(factory_home, item.notes_page_id)) == 2
+
+
 def _store_path(scope, item, path):
     """Store ``path`` as the description page's path."""
     with write_transaction(db_uri=scope.db_uri) as db:

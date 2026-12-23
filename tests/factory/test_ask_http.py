@@ -97,7 +97,8 @@ async def test_refusal_keeps_target_open_and_attributes_only_authenticated_calle
 async def test_wrong_kind_lost_hold_and_unheld_question(sidecar, factory_home):
     broker = get_ask_broker(db_uri=factory_home.db_uri)
     open_permission(db_uri=factory_home.db_uri)
-    store_findings_page(db_uri=factory_home.db_uri, page_id="report", owner="owner", project="project")
+    store_findings_page(db_uri=factory_home.db_uri, page_id="report", owner="owner", project="project",
+                        question="Which suite?")
     broker.open(ask=Ask(ask_id="page", summary="Choose a suite", kind="question",
                         questions=[AskQuestion(text="Which suite?")], answerable_in=["inbox"],
                         page_id="report", item_key="q1", line=3),
@@ -185,7 +186,8 @@ async def test_encoded_ids_share_the_window_route_and_audit_the_correct_ask(side
     broker = get_ask_broker(db_uri=factory_home.db_uri)
     target = "report/✓?section#2"
     segment = "~" + base64.urlsafe_b64encode(target.encode()).decode().rstrip("=")
-    store_findings_page(db_uri=factory_home.db_uri, page_id="page", owner="owner", project="project", keys=("q1", "q2"))
+    store_findings_page(db_uri=factory_home.db_uri, page_id="page", owner="owner", project="project", keys=("q1", "q2"),
+                        question="Which suite?")
     for ask_id, key in ((target, "q1"), (segment, "q2")):
         broker.open(ask=Ask(ask_id=ask_id, kind="question", summary="Which suite?", answerable_in=["inbox"],
                             questions=[AskQuestion(text="Which suite?")], page_id="page", item_key=key),

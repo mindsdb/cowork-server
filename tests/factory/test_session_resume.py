@@ -511,6 +511,41 @@ async def test_a_quit_during_a_confirmed_resume_leaves_resume_on_offer_until_its
         assert retried.status_code == 200, retried.text
 
 
+def waits_at_trust(*, store, agent, work_item_id=None) -> None:
+    append_event(db_uri=store.db_uri, event=ev.SessionTrustPending(
+        **{**hook_scope(store=store, agent=agent, work_item_id=work_item_id), "source": "agent_view"},
+    ))
+
+
+async def test_a_quit_at_a_resumes_trust_prompt_leaves_the_agent_stopped_with_resume(store):
+    async with _client() as client:
+        agent = await launched(client=client, store=store)
+        write_note(store=store, agent=agent, text="Review the new tests")
+        back, confirmed = await resumed_after_a_restart(client=client, store=store, agent=agent, hooks_ready=False)
+        await spawned(client=client, agent=back, pid=4343)
+        waits_at_trust(store=store, agent=back, work_item_id=store.work_item_id)
+        assert state_of(store=store, session_id=agent.session_id) == "waiting_on_trust"
+        await exited(client=client, agent=back, quitting=True, pid=4343)
+        assert state_of(store=store, session_id=agent.session_id) == "stopped"
+        assert (await client.get(HOSTED_TABS_RESTORABLE_PATH, headers=DESKTOP)).json()["tabs"] == []
+        again = await preview(client=client, session_id=agent.session_id)
+        assert again.status_code == 200, again.text
+        assert reviewed(again.json()["agent"]) == reviewed(confirmed["agent"])
+
+
+async def test_an_answered_trust_prompt_reads_the_target_the_user_reviewed(store):
+    async with _client() as client:
+        agent = await launched(client=client, store=store)
+        write_note(store=store, agent=agent, text="Review the new tests")
+        back, confirmed = await resumed_after_a_restart(client=client, store=store, agent=agent, hooks_ready=False)
+        await spawned(client=client, agent=back, pid=4343)
+        waits_at_trust(store=store, agent=back, work_item_id=store.work_item_id)
+        started(store=store, agent=back, work_item_id=store.work_item_id)
+        read = await preview(client=client, session_id=agent.session_id)
+        assert read.status_code == 200, read.text
+        assert reviewed(read.json()["agent"]) == reviewed(confirmed["agent"])
+
+
 async def test_a_worker_resumed_with_its_stopped_coordinator_still_names_it_once_the_coordinator_is_back(store):
     """The user confirms one preview for the worker and its Stopped coordinator. Desktop main starts the coordinator
     first and reads that same preview again before it types there, so the preview still names the coordinator."""
