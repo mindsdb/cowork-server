@@ -13,6 +13,7 @@ from cowork.factory.models import FactoryEventRow
 from cowork.factory.session_state import (
     _GROUPS, _LAUNCH_FAILURE_REASONS, SessionProjection, SessionState, reduce_session,
 )
+from cowork.factory.session_stops import confirmation
 
 
 START = datetime(2026, 12, 1, tzinfo=UTC)
@@ -79,7 +80,7 @@ def test_stop_uses_signal_fields_only(event, state, line):
     assert agent.apply("session.launching", "launcher", name="new", mode="manual", flow_agent="build").state == "starting"
 
 
-BLOCKING_KINDS = {"permission", "question", "plan_review", "sign_off", "reaches_people", "repository_add"}
+BLOCKING_KINDS = {"permission", "question", "plan_review", "sign_off", "skill_stop", "reaches_people", "repository_add"}
 NONBLOCKING_KINDS = {
     "next_agent", "rule_proposal", "work_item_change", "memory_change", "session_close",
     "coordinator_replace", "coordinator_restart", "writer_reopen", "kept_ask",
@@ -96,7 +97,10 @@ def test_every_ask_kind_and_session_state_has_a_classification():
 def test_blocking_asks_wait_until_answered(ask_kind):
     agent = Agent()
     agent.working()
-    row = ask(agent, ask_kind, "mcp")
+    if ask_kind == "skill_stop":
+        row = ask(agent, ask_kind, "sidecar", skill_step_id="design", answerable_in=["inbox"])
+    else:
+        row = ask(agent, ask_kind, "mcp")
     assert (row.state, row.group) == ("needs_you", "needs_you")
     assert agent.apply("turn.ended", reason="stop", turn_index=0).state == "needs_you"
     assert agent.apply("turn.started", opened_by="user", turn_index=1).state == "needs_you"
@@ -1495,3 +1499,96 @@ def test_a_restored_cut_step_reads_idle_after_each_restore_until_the_users_turn(
     assert (continued.state, continued.interrupted_step_at) == ("working", None)
     row = agent.apply("turn.ended", harness_id="h1", turn_index=2, reason="stop")
     assert (row.state, row.line_code, row.action_code, row.awaits_continue) == ("idle", "idle", None, False)
+
+
+@pytest.mark.parametrize("ending", [
+    ("failed", "hook", {"reason": "overloaded"}), ("interrupted", "launcher", {"exit_code": 137}),
+    ("stopped", "window", {"attempt_id": "one", "how": "now", "turn_index": 1}),
+])
+def test_another_sessions_message_puts_an_agent_that_stopped_back_to_work(ending):
+    agent = Agent()
+    agent.apply("turn.started", turn_index=1, opened_by="user")
+    kind, source, data = ending
+    if kind == "stopped":
+        _stop_dispatched(agent)
+    before = agent.apply(kind, source, **data).state
+    assert before in {"failed", "interrupted", "stopped"}
+    assert agent.apply("turn.started", turn_index=2, opened_by="task_notification").state == before
+    row = agent.apply("turn.started", turn_index=3, opened_by="peer_message")
+    assert (row.state, row.line_code) == ("working", "working")
+
+
+def _stop_dispatched(agent):
+    agent.apply("stop.requested", "window", attempt_id="one", how="now")
+    for outcome in ("claimed", "authorized", "dispatched"):
+        row = agent.apply("stop.updated", "window", attempt_id="one", outcome=outcome)
+    return row
+
+
+def test_another_sessions_message_leaves_a_usage_limit():
+    agent = Agent()
+    agent.apply("turn.started", turn_index=1, opened_by="user")
+    agent.apply("limit.reached")
+    assert agent.apply("turn.started", turn_index=2, opened_by="peer_message").state == "limit_reached"
+
+
+def test_another_sessions_message_after_a_stop_never_reads_as_the_users_next_message():
+    agent = Agent()
+    agent.apply("turn.started", turn_index=1, opened_by="user")
+    attempt = _stop_dispatched(agent).stop_attempt
+    started = FactoryEventRow(
+        seq=99, event_id="99", at=START + timedelta(seconds=99), received_at=START, schema_version=1, user_id="user",
+        project_id="project", session_id="session", harness="claude_code", kind="turn.started", source="hook",
+        data={"turn_index": 2, "opened_by": "peer_message"},
+    )
+    confirmed = confirmation(current=agent.row, reduced=reduce_session(agent.row, started), event=started, attempt=attempt)
+    assert (confirmed.data.next_prompt, confirmed.data.next_peer_message, confirmed.data.turn_index) == (True, True, 1)
+    # A message that joined the turn the stop is for shows no end of that turn.
+    joined = started.model_copy(update={"data": {"turn_index": 1, "opened_by": "peer_message"}})
+    assert confirmation(current=agent.row, reduced=agent.row, event=joined, attempt=attempt) is None
+    agent.apply("turn.started", turn_index=2, opened_by="peer_message")
+    row = agent.apply("stopped", "window", **confirmed.data.model_dump())
+    assert (row.state, row.line_code) == ("working", "stopped_then_peer_message")
+
+
+def test_another_sessions_message_entered_before_the_stop_confirmation_is_not_the_users():
+    agent = Agent()
+    agent.apply("turn.started", turn_index=1, opened_by="user")
+    sent = _stop_dispatched(agent).stop_attempt.sent_at
+    agent.apply("stopped", "window", attempt_id="one", how="now", turn_index=1)
+    row = agent.apply("turn.started", at=sent, turn_index=2, opened_by="peer_message")
+    assert (row.state, row.line_code) == ("working", "working")
+
+
+def test_another_sessions_message_ends_the_offer_to_continue_and_the_records_deleted_mark():
+    agent = Agent()
+    agent.working()
+    agent.apply("turn.started", turn_index=1, opened_by="user")
+    agent.row = agent.row.model_copy(update={"interrupted_step_at": START, "records_deleted": True, "state": "idle"})
+    assert agent.apply("turn.started", turn_index=2, opened_by="task_notification").records_deleted
+    row = agent.apply("turn.started", turn_index=3, opened_by="peer_message")
+    assert (row.interrupted_step_at, row.records_deleted) == (None, False)
+
+
+def test_a_message_that_joins_a_running_turn_leaves_its_state_its_stop_and_who_woke_it():
+    agent = Agent()
+    agent.working()
+    agent.apply("turn.started", turn_index=1, opened_by="user")
+    agent.row = agent.row.model_copy(update={"woken_by": "Review"})
+    ask(agent, "question")
+    waiting = agent.apply("turn.started", turn_index=1, opened_by="peer_message")
+    assert (waiting.state, waiting.woken_by) == ("needs_you", "Review")
+    agent.apply("ask.answered", ask_id="a")
+    stopping = _stop_dispatched(agent)
+    row = agent.apply("turn.started", turn_index=1, opened_by="peer_message")
+    assert (row.state, row.line_code, row.stop_attempt, row.woken_by) == (
+        stopping.state, stopping.line_code, stopping.stop_attempt, "Review")
+
+
+def test_a_message_that_carries_an_ended_turns_index_puts_an_idle_agent_to_work():
+    agent = Agent()
+    agent.working()
+    agent.apply("turn.started", turn_index=1, opened_by="user")
+    agent.apply("turn.ended", turn_index=1, reason="stop")
+    assert agent.apply("turn.started", turn_index=1, opened_by="peer_message").state == "working"
+    assert agent.apply("turn.ended", turn_index=1, reason="stop").state == "idle"

@@ -24,6 +24,7 @@ from cowork.factory.events import (
     TurnEnded, TurnEndedData, TurnStarted, TurnStartedData,
 )
 from cowork.factory.hook_inputs import tool_key
+from cowork.factory.kept_asks import kept_ask_id
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.linear_contracts import (
     LinearBinding, LinearCard, LinearCreateInput, LinearPart, LinearPartsCard, LinearTextChange, LinearUpdateCard,
@@ -383,7 +384,7 @@ def test_the_snapshot_names_the_holder_the_answer_route_refuses_by(broker, monke
         with read_transaction(db_uri=broker.db_uri) as db:
             row = db.get(AskRow, ask_id)
             try:
-                broker._require_oldest(session=db, row=row)
+                broker.require_oldest(session=db, row=row)
             except AskError as refused:
                 assert (refused.status_code, refused.body) == (409, {"reason": "older_ask_open"})
                 assert holder is not None, ask_id
@@ -902,7 +903,7 @@ def test_the_factory_clock_expires_an_mcp_question_but_never_an_engine_question(
     assert broker.answer(ask_id="engine", body={"answers": [{"index": 0, "values": ["fast"]}]}).sent_at is not None
     assert [answer.answers[0].values for answer in engine.deliveries] == [["fast"]] and engine.releases == 0
     assert [(event.kind, event.data["ask_id"]) for event in _events(broker=broker)] == [
-        ("ask.opened", "engine"), ("ask.opened", "mcp"), ("ask.expired", "mcp"),
+        ("ask.opened", "engine"), ("ask.opened", "mcp"), ("ask.expired", "mcp"), ("ask.opened", kept_ask_id("mcp")),
     ]
 
 

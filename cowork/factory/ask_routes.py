@@ -25,11 +25,12 @@ from cowork.factory.ask_hunks import QuestionHunks, read_question_hunks
 from cowork.factory.ask_ids import decode_ask_id
 from cowork.factory.change_decisions import ChangeAnswer, ChangeChoice
 from cowork.factory.contract import ASK_MORE_TIME_PATH, FACTORY_ANSWERS_PATH
+from cowork.factory.engine_kept_line import send_engine_kept_line, sends_kept_line
 from cowork.factory.engine_plan_go import reconcile_writer_now
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.handoff_answers import (
-    HANDOFF_DECISIONS, CoordinatorProposalLink, FactoryPlanAnswer, HandoffAnswer, HandoffStart, answer_gate,
+    HANDOFF_DECISIONS, CoordinatorProposalLink, FactoryPlanAnswer, HandoffAnswer, HandoffStart, SkillStopAnswer, answer_gate,
 )
 from cowork.factory.launch_routes import factory_route
 from cowork.factory.memory_change_asks import MemoryChangeAnswer, MemoryChangeDiff, read_diff
@@ -37,6 +38,7 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.plan_picks import approval_restarts
 from cowork.factory.rule_decisions import RuleAnswer, RuleChoice, RuleSource, source, undo
 from cowork.factory.schemas import AnswerHistory, AnswerHistoryQuery
+from cowork.factory.send_record_contracts import KeptAnswerLine, KeptAskAgain
 from cowork.factory.sign_off_line import continues, send_engine_sign_off_line_now
 from cowork.factory.snapshot import read_answer_history
 from cowork.factory.start_box import FactoryProposalNotNow, FactoryProposalStart
@@ -132,14 +134,18 @@ def _answer_schema() -> dict:
     changes = ChangeAnswer.model_json_schema()
     changes.pop("$defs")
     changes["properties"]["items"]["items"] = ChangeChoice.model_json_schema()
+    kept_answer = KeptAnswerLine.model_json_schema()
+    kept_answer.pop("$defs")
+    kept_answer["properties"]["answers"]["items"] = AnswerItem.model_json_schema()
     retry = {"type": "object", "properties": {"retry": {"const": True, "type": "boolean"}},
              "required": ["retry"], "additionalProperties": False}
     return {"anyOf": [
         PermissionAnswer.model_json_schema(), question, ReachesPeopleAnswer.model_json_schema(),
         LinearTicketAnswer.model_json_schema(),
         PlanAnswer.model_json_schema(), HandoffAnswer.model_json_schema(),
-        FactoryPlanAnswer.model_json_schema(), first, FactoryProposalNotNow.model_json_schema(), handoff_start,
+        FactoryPlanAnswer.model_json_schema(), SkillStopAnswer.model_json_schema(), first, FactoryProposalNotNow.model_json_schema(), handoff_start,
         rules, retry, MemoryChangeAnswer.model_json_schema(), changes, KeptDismiss.model_json_schema(),
+        KeptAskAgain.model_json_schema(), kept_answer,
     ]}
 
 
@@ -190,6 +196,10 @@ def _answer_schema() -> dict:
                         "value": {"decision": "not_now", "opened_seq": 12, "memory_level": "warning"}},
             "work_item_change": {"summary": "Apply the first row of a change card and leave the second",
                                  "value": {"items": [{"index": 0, "apply": True}, {"index": 1, "apply": False}]}},
+            "kept_answer": {"summary": "Answer the kept question of a Codex engine agent",
+                            "value": {"decision": "answer", "answers": [{"index": 0, "values": ["Continue"]}]}},
+            "kept_ask_again": {"summary": "Have a Codex engine agent ask its kept question again",
+                               "value": {"decision": "ask_again"}},
             "kept_dismiss": {"summary": "Dismiss a kept card", "value": {"decision": "dismiss"}},
         }},
     }}},
@@ -215,6 +225,10 @@ async def answer_ask(
             ask = await asyncio.to_thread(record_reopen_go, db_uri=db_uri, owner=start_owner(request=request),
                                           ask_id=target, body=body)
             return AnswerReceipt(ask_id=ask.ask_id, state=ask.state, sent_at=ask.sent_at, continue_line=False)
+        if await asyncio.to_thread(sends_kept_line, db_uri=db_uri, ask_id=target, body=body):
+            ask = await asyncio.to_thread(send_engine_kept_line, db_uri=db_uri, owner=start_owner(request=request),
+                                          ask_id=target, body=body)
+            return AnswerReceipt(ask_id=ask.ask_id, state=ask.state, sent_at=ask.sent_at)
         # ``send_back`` also names a Claude Code agent's Keep planning, which the ask of its own plan takes through
         # the broker. Every other hand-off decision, and ``send_back`` on any other ask, reaches the hand-off gate,
         # which refuses it on a Claude Code agent's own dialog.
@@ -229,7 +243,7 @@ async def answer_ask(
             continue_line = await asyncio.to_thread(continues, db_uri=db_uri, ask_id=ask.ask_id)
             if continue_line and ask.harness == "codex_engine":
                 background.add_task(send_engine_sign_off_line_now, db_uri=db_uri, ask_id=ask.ask_id)
-            if ask.harness == "anton" and ask.handoff and ask.handoff.linear_ticket_due:
+            if ask.harness == "anton" and (ask.kind == "skill_stop" or ask.handoff and ask.handoff.linear_ticket_due):
                 background.add_task(send_anton_ticket_lines, db_uri=db_uri, owner=owner, ask_id=ask.ask_id,
                                     agent_warmup=request_agent_warmup(request=request))
         else:

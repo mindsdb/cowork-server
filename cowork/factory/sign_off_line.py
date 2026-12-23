@@ -43,7 +43,7 @@ no sign-off line is due (``cowork.factory.plan_line``): it clears that plan's cl
 import logging
 import time
 from datetime import UTC, datetime
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 from sqlalchemy import and_, func, or_
 from sqlmodel import Session, col, select
@@ -66,7 +66,7 @@ from cowork.factory.engine_wrap_up import EngineTexts
 from cowork.factory.event_stream import UnknownSession
 from cowork.factory.models import AskRow, FactoryEventRow, FactorySendRecordRow, FactorySessionRow
 from cowork.factory.plan_line import carries_line, due_plan_line, moved_on_since, plan_line_asks
-from cowork.factory.send_record_contracts import SIGN_OFF_LINE
+from cowork.factory.send_record_contracts import SIGN_OFF_LINE, SKILL_STEP_LINE
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.tray_joins import SUBMIT_CHECK
@@ -84,8 +84,11 @@ def _line_asks():
     """The conditions that pick a Sign off whose agent's own work goes on after it: an answered sign-off the person
     signed off, whose hand-off ``handoff_answers._decide`` marked ``continue_line``. The answer's receipt, both claims,
     the sweep and Continue read them."""
-    return (AskRow.kind == "sign_off", AskRow.state == "answered", AskRow.decision == "sign_off",
-            col(AskRow.session_id).is_not(None), col(AskRow.handoff)["continue_line"].as_boolean().is_(True))
+    return (AskRow.state == "answered", col(AskRow.session_id).is_not(None), or_(
+        and_(AskRow.kind == "sign_off", AskRow.decision == "sign_off", col(AskRow.handoff)["continue_line"].as_boolean().is_(True)),
+        and_(AskRow.kind == "skill_stop", AskRow.decision == "continue_step", AskRow.answered_in == "inbox",
+             AskRow.source == "sidecar", col(AskRow.skill_step_id).is_not(None), col(AskRow.harness).in_(LINE_HARNESSES)),
+    ))
 
 
 def _engine_line_asks():
@@ -98,8 +101,10 @@ def continues(*, db_uri: str, ask_id: str) -> bool:
     Codex tab writer's plan (``cowork.factory.plan_line``), so a line carries it to the agent, read after the answer
     committed."""
     with read_transaction(db_uri=db_uri) as db:
-        return (db.exec(select(AskRow.ask_id).where(AskRow.ask_id == ask_id, *_line_asks())).first() is not None
-                or carries_line(db=db, ask_id=ask_id))
+        row = db.exec(select(AskRow).where(AskRow.ask_id == ask_id, *_line_asks())).first()
+        if row is not None:
+            return row.kind != "skill_stop" or skill_line_due(db=db, row=row)
+        return carries_line(db=db, ask_id=ask_id)
 
 
 #: The boxes of desktop main's send queue that carry a line Continue carries again.
@@ -108,12 +113,19 @@ _LINE_BOXES = ("sign_off_delivery", "plan_delivery")
 
 def _line_of(row: AskRow) -> ContinueLine:
     """Which line the answered ask ``row`` carries: a Sign off's, or the approval or Keep planning of a plan."""
+    if row.kind == "skill_stop":
+        return "skill_stop"
     if row.kind != "plan_review":
         return "sign_off"
     return "plan_approved" if row.decision == "approve_review_edits" else "keep_planning"
 
 
-def claim_typed_line(*, session: Session, owner: str, project_id: str, ask_id: str, session_id: str) -> bool:
+def _text(row: AskRow) -> str:
+    return SKILL_STEP_LINE if row.kind == "skill_stop" else SIGN_OFF_LINE
+
+
+def claim_typed_line(*, session: Session, owner: str, project_id: str, ask_id: str, session_id: str,
+                     text: str | None = SIGN_OFF_LINE) -> bool:
     """Claim the line of the owner's answered sign-off ``ask_id`` for a send into the hosted tab of ``session_id``,
     inside the send record's write transaction. False when the ask is not that agent's due sign-off, or another send
     already claimed it."""
@@ -121,27 +133,65 @@ def claim_typed_line(*, session: Session, owner: str, project_id: str, ask_id: s
         AskRow.ask_id == ask_id, AskRow.user_id == owner, AskRow.project_id == project_id,
         AskRow.session_id == session_id, col(AskRow.go_used_at).is_(None), *_line_asks(),
     )).first()
-    if row is None:
+    if row is None or text != _text(row):
+        return False
+    if row.kind == "skill_stop" and not skill_line_due(db=session, row=row):
         return False
     row.go_used_at = datetime.now(UTC)
     session.add(row)
     return True
 
 
-def _engine_agent_waits(*, db: Session, session_id: str) -> bool:
-    """Whether a Codex engine agent can't take the line: it ended, or a Stop is stopping or stopped it."""
+def engine_line_block(*, db: Session, session_id: str) -> Literal["ended", "stopped"] | None:
+    """Why a Codex engine agent can't take a line: it ended, or a Stop is stopping or stopped it. None when it can."""
     state = last_launch_state_in_transaction(session=db, session_id=session_id)
     if state is None or not state[1] or state[0].harness != "codex_engine":
-        return True
+        return "ended"
     stored = db.get(FactorySessionRow, session_id)
     if stored is None:
-        return False
+        return None
     projection = SessionProjection.model_validate(stored.projection)
-    return projection.stop_attempt is not None or projection.state == "stopped"
+    return "stopped" if projection.stop_attempt is not None or projection.state == "stopped" else None
+
+
+def _engine_agent_waits(*, db: Session, session_id: str) -> bool:
+    """Whether a Codex engine agent can't take the line (engine_line_block)."""
+    return engine_line_block(db=db, session_id=session_id) is not None
+
+
+def skill_line_due(*, db: Session, row: AskRow) -> bool:
+    from cowork.factory.skill_stops import running
+    from cowork.factory.handoffs import current_flow_session
+    from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
+    from cowork.factory.plan_line import answered_seq
+
+    if not row.session_id or not row.work_item_id or not running(db=db, session_id=row.session_id):
+        return False
+    try:
+        item = get_work_item_in_transaction(session=db, owner_user_id=row.user_id, work_item_id=row.work_item_id)
+    except WorkItemNotFound:
+        return False
+    if (item.state != "in_progress" or item.agent_step != row.skill_step_id or item.project_id != row.project_id
+            or current_flow_session(session=db, item=item) != row.session_id):
+        return False
+    latest = db.exec(select(AskRow.ask_id).where(
+        AskRow.session_id == row.session_id, AskRow.user_id == row.user_id,
+        col(AskRow.kind).in_(("plan_review", "skill_stop", "sign_off")), AskRow.opened_seq > row.opened_seq,
+    ).limit(1)).first()
+    if latest is not None:
+        return False
+    seq = answered_seq(db=db, row=row)
+    if seq is None or moved_on_since(db=db, row=row, seq=seq):
+        return False
+    return db.exec(select(FactoryEventRow.seq).where(
+        FactoryEventRow.session_id == row.session_id, FactoryEventRow.seq > seq,
+        col(FactoryEventRow.kind).in_(("stop.requested", "stopped", "session.ended")),
+    ).limit(1)).first() is None
 
 
 def _engine_line(*, db: Session, ask_id: str) -> AskRow | None:
-    return db.exec(select(AskRow).where(AskRow.ask_id == ask_id, *_engine_line_asks())).first()
+    row = db.exec(select(AskRow).where(AskRow.ask_id == ask_id, *_engine_line_asks())).first()
+    return row if row is None or row.kind != "skill_stop" or skill_line_due(db=db, row=row) else None
 
 
 def _consume_lines(*, db_uri: str, ask_ids: list[str]) -> None:
@@ -171,18 +221,18 @@ def _claim_engine_line(*, db_uri: str, ask_id: str, stranded: datetime | None) -
         return GoClaim(ask_id=row.ask_id, used_at=row.go_used_at)
 
 
-def _give_line(*, service: EngineTexts, session_id: str, credentials: EngineCredentials) -> None:
-    """Queue the line behind the agent's running turn, or start a turn on it when none runs, as a Stop's wrap-up text
+def give_engine_line(*, service: EngineTexts, session_id: str, text: str, credentials: EngineCredentials) -> None:
+    """Queue ``text`` behind the agent's running turn, or start a turn on it when none runs, as a Stop's wrap-up text
     goes (``cowork.factory.engine_wrap_up``). Code refuses a new turn while a turn holds the task even when its status
     still reads idle, and takes a queued one then, so the queue goes first."""
     try:
-        service.queue_turn(session_id, SIGN_OFF_LINE)
+        service.queue_turn(session_id, text)
     except NoActiveTurn:
-        service.submit_turn(session_id, SIGN_OFF_LINE, credentials)
+        service.submit_turn(session_id, text, credentials)
 
 
 def send_engine_line(*, db_uri: str, ask_id: str, service: EngineTexts, credentials: EngineCredentials) -> bool:
-    """Send a Codex engine agent its due line: a turn queued behind its running one, or a new turn (_give_line). True
+    """Send a Codex engine agent its due line: a turn queued behind its running one, or a new turn (give_engine_line). True
     when the line went to Code.
 
     An agent that can't take the line (_engine_agent_waits) gets none, and its due line is claimed, so it never goes.
@@ -203,6 +253,7 @@ def send_engine_line(*, db_uri: str, ask_id: str, service: EngineTexts, credenti
             if row is None:
                 return False
             mark = row.go_used_at
+            text = _text(row)
             waits = _engine_agent_waits(db=db, session_id=session_id)
         if waits:
             _consume_lines(db_uri=db_uri, ask_ids=[ask_id])
@@ -221,7 +272,7 @@ def send_engine_line(*, db_uri: str, ask_id: str, service: EngineTexts, credenti
         if claim is None:
             return False
         try:
-            _give_line(service=service, session_id=session_id, credentials=credentials)
+            give_engine_line(service=service, session_id=session_id, credentials=credentials, text=text)
         except KeyError:
             # The task was deleted through Code's API, which leaves the agent nothing to read, so the claim stays.
             return False
@@ -315,6 +366,7 @@ class _ContinueClaim(NamedTuple):
     ask_id: str
     used_at: datetime
     earlier: datetime | None
+    line: ContinueLine
 
 
 def _due_line(*, db: Session, owner: str, session_id: str) -> AskRow | None:
@@ -332,11 +384,13 @@ def _due_line(*, db: Session, owner: str, session_id: str) -> AskRow | None:
     if agent is None or agent.user_id != owner:
         raise UnknownSession(session_id)
     newest = select(AskRow.ask_id).where(
-        AskRow.user_id == owner, AskRow.session_id == session_id, AskRow.kind == "sign_off",
+        AskRow.user_id == owner, AskRow.session_id == session_id, col(AskRow.kind).in_(("sign_off", "skill_stop")),
     ).order_by(col(AskRow.opened_seq).desc(), col(AskRow.opened_at).desc()).limit(1).scalar_subquery()
     row = db.exec(select(AskRow).where(AskRow.ask_id == newest, *_line_asks())).first()
     if row is None or row.harness not in LINE_HARNESSES:
         return due_plan_line(db=db, owner=owner, session_id=session_id)
+    if row.kind == "skill_stop":
+        return row if skill_line_due(db=db, row=row) else due_plan_line(db=db, owner=owner, session_id=session_id)
     answered = db.exec(select(func.max(FactoryEventRow.seq)).where(
         FactoryEventRow.user_id == owner, FactoryEventRow.session_id == session_id,
         FactoryEventRow.kind == "ask.answered", col(FactoryEventRow.data)["ask_id"].as_string() == row.ask_id,
@@ -369,7 +423,7 @@ def _claim_continue_line(*, db_uri: str, owner: str, session_id: str) -> _Contin
         earlier = row.go_used_at
         row.go_used_at = datetime.now(UTC)
         db.add(row)
-        return _ContinueClaim(ask_id=row.ask_id, used_at=row.go_used_at, earlier=earlier)
+        return _ContinueClaim(ask_id=row.ask_id, used_at=row.go_used_at, earlier=earlier, line=_line_of(row))
 
 
 def _restore_mark(*, db_uri: str, claim: _ContinueClaim) -> None:
@@ -382,7 +436,7 @@ def _restore_mark(*, db_uri: str, claim: _ContinueClaim) -> None:
             db.add(ask)
 
 
-def _send_engine_continue(*, db_uri: str, owner: str, session_id: str) -> str:
+def _send_engine_continue(*, db_uri: str, owner: str, session_id: str) -> SessionContinueSent:
     """Give a Codex engine agent Continue's line as a Code turn, with the desktop's own Code service and credentials,
     and return the sign-off's ask id.
 
@@ -414,14 +468,15 @@ def _send_engine_continue(*, db_uri: str, owner: str, session_id: str) -> str:
             raise ContinueUnavailable
         claim = _claim_continue_line(db_uri=db_uri, owner=owner, session_id=session_id)
         try:
-            _give_line(service=service, session_id=session_id, credentials=credentials)
+            give_engine_line(service=service, session_id=session_id, credentials=credentials,
+                       text=SKILL_STEP_LINE if claim.line == "skill_stop" else SIGN_OFF_LINE)
         except (KeyError, EngineRecordsDeleted):
             raise EngineRecordsDeleted() from None
         except Exception as error:
             _restore_mark(db_uri=db_uri, claim=claim)
             _log_line_failure(ask_id=claim.ask_id, error=error)
             raise ContinueUnavailable from error
-        return claim.ask_id
+        return SessionContinueSent(delivery="sent", ask_id=claim.ask_id, line=claim.line)
 
 
 def _hosted_line_on_its_way(*, db: Session, session_id: str, answered_at: datetime | None) -> bool:
@@ -447,9 +502,9 @@ def _hosted_line_on_its_way(*, db: Session, session_id: str, answered_at: dateti
     ).limit(1)).first() is not None
 
 
-def lines_on_their_way(*, db: Session, owner: str) -> set[str]:
-    """The work items of ``owner``'s agents whose due line (_due_line) is on its way to them now, read in the
-    caller's transaction: the Sign off was answered, or its line claimed, under ``SUBMIT_CHECK`` ago, or a hosted
+def agents_with_line_on_its_way(*, db: Session, owner: str) -> dict[str, str]:
+    """``owner``'s agents whose due line (_due_line) is on its way to them now, each session with its work item, read
+    in the caller's transaction: the Sign off was answered, or its line claimed, under ``SUBMIT_CHECK`` ago, or a hosted
     tab's line waits in desktop main's queue or was typed that recently (_hosted_line_on_its_way). The agent's next
     turn ends the wait, and a line that never arrives stops counting once those times pass, when Continue carries it.
     """
@@ -462,7 +517,7 @@ def lines_on_their_way(*, db: Session, owner: str) -> set[str]:
     lately = or_(col(AskRow.answered_at) >= recent, col(AskRow.go_used_at) >= recent, col(AskRow.session_id).in_(held))
     candidates = {*db.exec(select(AskRow.session_id).where(AskRow.user_id == owner, *_line_asks(), lately)).all(),
                   *db.exec(select(AskRow.session_id).where(AskRow.user_id == owner, *plan_line_asks(), lately)).all()}
-    items: set[str] = set()
+    agents: dict[str, str] = {}
     for session_id in candidates:
         assert session_id is not None
         try:
@@ -473,8 +528,13 @@ def lines_on_their_way(*, db: Session, owner: str) -> set[str]:
             continue
         claimed_lately = any(at is not None and at >= recent for at in (row.answered_at, row.go_used_at))
         if claimed_lately or _hosted_line_on_its_way(db=db, session_id=session_id, answered_at=row.answered_at):
-            items.add(row.work_item_id)
-    return items
+            agents[session_id] = row.work_item_id
+    return agents
+
+
+def lines_on_their_way(*, db: Session, owner: str) -> set[str]:
+    """The work items of ``owner``'s agents whose line is on its way to them now (``agents_with_line_on_its_way``)."""
+    return set(agents_with_line_on_its_way(db=db, owner=owner).values())
 
 
 def send_continue_line(*, db_uri: str, owner: str, session_id: str) -> SessionContinueSent:
@@ -495,10 +555,7 @@ def send_continue_line(*, db_uri: str, owner: str, session_id: str) -> SessionCo
             raise ContinueNotDue
         engine = row.harness == "codex_engine"
     if engine:
-        return SessionContinueSent(
-            delivery="sent", ask_id=_send_engine_continue(db_uri=db_uri, owner=owner, session_id=session_id),
-            line="sign_off",
-        )
+        return _send_engine_continue(db_uri=db_uri, owner=owner, session_id=session_id)
     with write_transaction(db_uri=db_uri) as db:
         row = _due_line(db=db, owner=owner, session_id=session_id)
         if row is None:

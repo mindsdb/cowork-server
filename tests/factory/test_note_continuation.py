@@ -36,8 +36,13 @@ async def public_status(client, session_id):
 
 
 async def test_missing_transcript_uses_reviewed_note_once_and_preserves_lineage(store):
+    from tests.factory.test_launch_go import _your_start_work
+
+    folder = _your_start_work(metadata='  cowork.steps: "design: Design (stop)"\n')
     async with _client() as client:
         old = await launched(client=client, store=store)
+        path = folder / "SKILL.md"
+        path.write_text(path.read_text().replace("design: Design (stop)", "risks: Risks"))
         # A prior redo already advanced the attempt counter in this stored launch.
         with write_transaction(db_uri=store.db_uri) as session:
             launch = session.get(FactoryEventRow, old.launch_seq)
@@ -59,6 +64,8 @@ async def test_missing_transcript_uses_reviewed_note_once_and_preserves_lineage(
         fresh = str(uuid4())
         go = await check(client, session_id=fresh, ask_id=opening["ask_id"], expected_opened_seq=opening["opened_seq"])
         assert go.status_code == 200, go.text
+        assert "design (skill stop)" in go.json()["memory_md"]
+        assert "risks" not in go.json()["memory_md"]
         assert go.json()["start_line"] == "Reviewed start line"
         assert (await check(client, session_id=str(uuid4()), ask_id=opening["ask_id"])).status_code == 409
         events = events_after(db_uri=store.db_uri, after=0)

@@ -91,6 +91,13 @@ CLAUDE_TRUST_ROLLBACK = f"{CLAUDE_TRUST_REVISION}@2692017a9f83"
 #: Claude Code folder trust starts on.
 CLAUDE_TRUST_ROLLBACK_HEADS = ("0cf4dd3ce92c",)
 THREAD_TABLES = {"library_threads", "library_thread_replies"}
+#: The revision of a Project's list of Claude Code sessions, the allowed sends to them and each mail's delivery, on
+#: the coordinator's first start ``c31b48d256a9``. It sits above every branch, so each rollback of a branch first
+#: drops what it added.
+MESSAGE_SESSIONS_REVISION = "a94e0c6d17b3"
+MESSAGE_SESSIONS_PARENT = "c31b48d256a9"
+MESSAGE_SESSION_TABLES = {"factory_project_message_sessions", "factory_session_send_decisions"}
+MESSAGE_SESSION_MAIL_COLUMNS = {("factory_mail", "peer_msg_id"), ("factory_mail", "delivery")}
 #: The word index's tables, which its revision makes: the companion table, and the FTS5 table with the shadow
 #: tables a contentless index keeps.
 TEXT_INDEX_TABLES = {"library_page_texts", *LIBRARY_TEXT_INDEX_TABLES} - {f"{LIBRARY_TEXT_INDEX_TABLE}_content"}
@@ -1263,13 +1270,13 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
                 column["name"] for column in inspect(connection).get_columns("factory_send_records")
             }
             # The UUID, standards', lifecycle's, repository facts', send checks', change turns', Library folder's,
-            # Shared context's and project modes' revisions sit above the send records', so the same downgrade drops their tables and columns and brings
+            # Shared context's, project modes' and message sessions' revisions sit above the send records', so the same downgrade drops their tables and columns and brings
             # back the work
             # item counters.
             command.downgrade(config, "63ab4ed912fc")
             assert lineage.factory_heads(connection=connection) == ("63ab4ed912fc",)
             assert set(inspect(connection).get_table_names()) == (
-                head_tables - HARNESS_MEASUREMENT_TABLES - THREAD_TABLES - TEXT_INDEX_TABLES - {"factory_send_records", "factory_memory_folders", "factory_lifecycle_operations",
+                head_tables - HARNESS_MEASUREMENT_TABLES - THREAD_TABLES - TEXT_INDEX_TABLES - MESSAGE_SESSION_TABLES - {"factory_send_records", "factory_memory_folders", "factory_lifecycle_operations",
                                "factory_memory_sources", "factory_project_library_folders", "library_unlisted_files",
                                "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
                                "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings",
@@ -1613,9 +1620,8 @@ def test_the_trust_folders_revision_gives_each_hosted_tab_an_empty_list_and_each
     factory_home,
 ):
     """A tab registered before the revision names no folder its Claude Code process asks to trust. Rolling back the
-    revision above it drops the go's start line without Cowork's skills, ``asks.go_start_line_without_plugin``, and the
-    launch failure folder above the join, ``asks.launch_failure_folder``, and nothing else, and rolling back the revision itself then drops ``factory_hosted_tabs.trust_folders`` and nothing
-    else."""
+    later revisions drops the ask columns for the skill step, plugin-free start line and launch failure folder.
+    Rolling back the trust-folders revision itself then drops only ``factory_hosted_tabs.trust_folders``."""
     from sqlalchemy import inspect
 
     def all_columns(connection) -> set[tuple[str, str]]:
@@ -1640,14 +1646,16 @@ def test_the_trust_folders_revision_gives_each_hosted_tab_an_empty_list_and_each
         with engine.begin() as connection:
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
-            before = all_columns(connection) | {("factory_session_rows", "coordinator_first_started_at")}
+            before = {
+                (table, column) for table, column in all_columns(connection) if table not in MESSAGE_SESSION_TABLES
+            } - MESSAGE_SESSION_MAIL_COLUMNS | {("factory_session_rows", "coordinator_first_started_at")}
             command.downgrade(config, f"{CLAUDE_TRUST_REVISION}@f9385735928f")
             assert all_columns(connection) == before - {
-                ("asks", "go_start_line_without_plugin"), ("asks", "launch_failure_folder"),
+                ("asks", "go_start_line_without_plugin"), ("asks", "launch_failure_folder"), ("asks", "skill_step_id"),
             }
             command.downgrade(config, "f9385735928f@-1")
             assert all_columns(connection) == before - {
-                ("asks", "go_start_line_without_plugin"), ("asks", "launch_failure_folder"),
+                ("asks", "go_start_line_without_plugin"), ("asks", "launch_failure_folder"), ("asks", "skill_step_id"),
                 ("factory_hosted_tabs", "trust_folders"),
             }
     finally:
@@ -1658,7 +1666,9 @@ def test_the_claude_trust_rollback_drops_its_branch_alone_and_leaves_factory_m0s
     factory_home, factory_work_item_project,
 ):
     """FACTORY.md's rollback of Claude Code folder trust (``CLAUDE_TRUST_ROLLBACK``) steps down the branch that holds
-    ``1904052ee95b`` to ``2692017a9f83``: the launch failure folder ``b452265957dc`` with
+    ``1904052ee95b`` to ``2692017a9f83``: the join of the skill stops and the message sessions, the skill stops'
+    ``4c0e7b82935d`` with ``asks.skill_step_id``, the message sessions' ``a94e0c6d17b3`` with its two tables and its two
+    ``factory_mail`` columns, the launch failure folder ``b452265957dc`` with
     ``asks.launch_failure_folder``, the join ``e6a6db0fb956``, then ``1904052ee95b`` with
     ``asks.go_start_line_without_plugin``,
     ``f9385735928f`` with ``factory_hosted_tabs.trust_folders``, and ``c41d7e2a9b6f`` with
@@ -1702,9 +1712,12 @@ def test_the_claude_trust_rollback_drops_its_branch_alone_and_leaves_factory_m0s
             assert lineage.factory_heads(connection=connection) == CLAUDE_TRUST_ROLLBACK_HEADS
             assert "factory_project_claude_trust" not in inspect(connection).get_table_names()
             assert all_columns(connection) == {
-                (table, column) for table, column in head_columns if table != "factory_project_claude_trust"
-            } - {("factory_hosted_tabs", "trust_folders"), ("asks", "go_start_line_without_plugin"),
-                 ("asks", "launch_failure_folder")} | {("factory_session_rows", "coordinator_first_started_at")}
+                (table, column) for table, column in head_columns
+                if table not in {"factory_project_claude_trust", *MESSAGE_SESSION_TABLES}
+            } - MESSAGE_SESSION_MAIL_COLUMNS - {
+                ("factory_hosted_tabs", "trust_folders"), ("asks", "go_start_line_without_plugin"),
+                ("asks", "launch_failure_folder"), ("asks", "skill_step_id"),
+            } | {("factory_session_rows", "coordinator_first_started_at")}
             assert connection.exec_driver_sql("SELECT mode FROM factory_project_modes").fetchall() == [("auto",)]
             assert connection.exec_driver_sql(
                 "SELECT ask_id, repository_add FROM asks",
@@ -1715,6 +1728,64 @@ def test_the_claude_trust_rollback_drops_its_branch_alone_and_leaves_factory_m0s
             assert lineage.factory_heads(connection=connection) == _factory_heads()
             assert all_columns(connection) == head_columns
             assert connection.exec_driver_sql("SELECT COUNT(*) FROM factory_project_claude_trust").scalar() == 0
+    finally:
+        engine.dispose()
+
+
+def test_the_message_sessions_rollback_drops_its_tables_and_columns_alone_and_keeps_every_message(
+    factory_home, factory_work_item_project,
+):
+    """A message stored before the revision (``MESSAGE_SESSIONS_REVISION``) reads with no delivery. FACTORY.md's
+    rollback drops the revision's two tables and two ``factory_mail`` columns, and keeps every message."""
+    from uuid import UUID
+
+    from sqlalchemy import inspect
+
+    def all_columns(connection) -> set[tuple[str, str]]:
+        schema = inspect(connection)
+        return {(table, column["name"]) for table in schema.get_table_names() for column in schema.get_columns(table)}
+
+    lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    try:
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, MESSAGE_SESSIONS_PARENT)
+            before = all_columns(connection)
+            connection.exec_driver_sql(
+                "INSERT INTO factory_mail (id, user_id, project_id, to_session, kind, chain_id, subject, body,"
+                " created_at) VALUES ('mail_1', 'owner', 'project', 'writer', 'notice', 'c', 's', 'b',"
+                " CURRENT_TIMESTAMP)",
+            )
+            command.upgrade(config, MESSAGE_SESSIONS_REVISION)
+            assert connection.exec_driver_sql("SELECT id, peer_msg_id, delivery FROM factory_mail").fetchall() == [
+                ("mail_1", None, None),
+            ]
+            assert {(table, column) for table, column in all_columns(connection) - before
+                    if table not in MESSAGE_SESSION_TABLES} == MESSAGE_SESSION_MAIL_COLUMNS
+            connection.exec_driver_sql(
+                "INSERT INTO factory_project_message_sessions (project_id, names) VALUES (?, '[\"lead-*\"]')",
+                (UUID(factory_work_item_project).hex,),
+            )
+            # The older build knows no line for an agent that stopped and then took another session's message.
+            for line in ("stopped_then_peer_message", "idle"):
+                connection.exec_driver_sql(
+                    "INSERT INTO factory_session_rows (session_id, user_id, project_id, projection)"
+                    " VALUES (?, 'owner', 'project', json_object('line_code', ?, 'name', 'Build'))", (line, line),
+                )
+
+            command.downgrade(config, MESSAGE_SESSIONS_PARENT)
+            assert all_columns(connection) == before
+            assert connection.exec_driver_sql(
+                "SELECT session_id, json_extract(projection, '$.line_code'), json_extract(projection, '$.name')"
+                " FROM factory_session_rows ORDER BY session_id",
+            ).fetchall() == [("idle", "idle", "Build"), ("stopped_then_peer_message", "working", "Build")]
+            connection.exec_driver_sql("DELETE FROM factory_session_rows")
+            assert connection.exec_driver_sql("SELECT id FROM factory_mail").fetchall() == [("mail_1",)]
+        lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+        with engine.connect() as connection:
+            assert connection.exec_driver_sql("SELECT COUNT(*) FROM factory_project_message_sessions").scalar() == 0
     finally:
         engine.dispose()
 
@@ -1765,7 +1836,7 @@ def test_factory_tables_stay_out_of_the_apps_metadata():
         "factory_coordinator_suggestions", "factory_pull_requests", "asks",
         "factory_project_linear_teams", "factory_linear_writes",
         "factory_project_worktree_folders", "factory_project_extra_folders", "factory_project_shared_contexts",
-        "factory_project_modes", "factory_project_claude_trust",
+        "factory_project_modes", "factory_project_claude_trust", *MESSAGE_SESSION_TABLES,
         "factory_session_records", "factory_conversation_records", "factory_intervention_records",
         "library_pages", "page_versions", "page_blobs", "library_page_texts", "library_source_requests", "library_action_receipts", "library_action_keys", "factory_worktrees",
         *THREAD_TABLES,
@@ -2258,7 +2329,8 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
     ``b4e7d2a91c06``, the Library folder's ``bd938e5909bb``, Shared context's ``e7c4b1a95d32`` and the project
     modes' ``7d3d4991bc6c`` come after ``3f6c2a9d8e14`` in the chain, so the first downgrade also drops the tray's
     three tables, ``factory_project_extra_folders``, ``factory_send_records``, the Library folder's two,
-    ``factory_project_shared_contexts`` and ``factory_project_modes``. The work item UUID revision ``38b1a02451e9``,
+    ``factory_project_shared_contexts``, ``factory_project_modes`` and the message sessions' two
+    (``MESSAGE_SESSION_TABLES``). The work item UUID revision ``38b1a02451e9``,
     the standards' revision ``3c7a9e1d5b20`` and the repository facts' revision ``9137e8a10e7d`` come
     after ``3f6c2a9d8e14`` too, so the downgrade brings back ``factory_work_item_counters`` and drops
     ``factory_memory_folders`` and ``factory_memory_sources``. The next upgrade creates each dropped table
@@ -2272,6 +2344,7 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
         "library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_project_extra_folders",
         "factory_send_records", "factory_project_library_folders", "library_unlisted_files",
         "factory_project_shared_contexts", "factory_project_modes", "factory_project_claude_trust",
+        *MESSAGE_SESSION_TABLES,
     }
     engine = migration_engine(db_uri=factory_home.db_uri)
     try:
@@ -2313,7 +2386,8 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
     folder's ``bd938e5909bb``, Shared context's ``e7c4b1a95d32`` and the project modes' ``7d3d4991bc6c`` sit
     above the cost lines, so the same downgrade drops the tray's three tables, ``factory_project_extra_folders``,
     ``factory_send_records``, the repository facts' table, the Library folder's two,
-    ``factory_project_shared_contexts`` and ``factory_project_modes``, the standards' revision's downgrade drops ``factory_memory_folders``, and the work item
+    ``factory_project_shared_contexts``, ``factory_project_modes`` and the message sessions' two
+    (``MESSAGE_SESSION_TABLES``), the standards' revision's downgrade drops ``factory_memory_folders``, and the work item
     UUID revision's downgrade brings back ``factory_work_item_counters``. The next upgrade adds the column,
     creates each dropped table again with no row and drops the counters again."""
     from alembic import command
@@ -2325,6 +2399,7 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
         "library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_project_extra_folders",
         "factory_send_records", "factory_project_library_folders", "library_unlisted_files",
         "factory_project_shared_contexts", "factory_project_modes", "factory_project_claude_trust",
+        *MESSAGE_SESSION_TABLES,
     }
     engine = migration_engine(db_uri=factory_home.db_uri)
 
@@ -2561,7 +2636,7 @@ def test_the_project_modes_rollback_drops_only_the_kept_picks_and_leaves_the_sib
     factory_home, factory_work_item_project,
 ):
     """FACTORY.md's rollback of the Start box's kept Mode picks (``PROJECT_MODES_ROLLBACK``) steps down the branch
-    that holds ``7d3d4991bc6c``: the joins ``e6a6db0fb956`` and ``0cf4dd3ce92c``, then ``7d3d4991bc6c`` with
+    that holds ``7d3d4991bc6c``: the message sessions' ``a94e0c6d17b3`` with its two tables, the joins ``e6a6db0fb956`` and ``0cf4dd3ce92c``, then ``7d3d4991bc6c`` with
     ``factory_project_modes`` and
     every project's pick. It leaves the siblings' join ``d4b45f5b380d`` as the head (``PROJECT_MODES_ROLLBACK_HEADS``)
     with every other table, column and row: the work item repository picks' ``asks.repository_add`` and the
@@ -2599,7 +2674,9 @@ def test_the_project_modes_rollback_drops_only_the_kept_picks_and_leaves_the_sib
             command.downgrade(config, PROJECT_MODES_ROLLBACK)
 
             assert lineage.factory_heads(connection=connection) == PROJECT_MODES_ROLLBACK_HEADS
-            assert set(inspect(connection).get_table_names()) == head_tables - {"factory_project_modes"}
+            assert set(inspect(connection).get_table_names()) == (
+                head_tables - {"factory_project_modes"} - MESSAGE_SESSION_TABLES
+            )
             assert "repository_add" in columns(connection, "asks")
             assert {"repositories", "repositories_from"} <= columns(connection, "factory_coordinator_suggestions")
             assert connection.exec_driver_sql(
