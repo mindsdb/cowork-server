@@ -132,6 +132,20 @@ def _holds_the_build(ask: AskRow) -> bool:
     return ask.decision != _GO or ask.go_used_at is None
 
 
+def build_turn_due(*, db: Session, session_id: str) -> bool:
+    """Whether an open writer's approved plan still waits for its build turn, read in the caller's transaction: no
+    send used its go yet, as while no MindsHub key is in (send_build_turn), or a send claimed it and no turn started
+    since, as when the process ended in between (claim_stranded). A go that a Stop holds waits for its Resume."""
+    newest = _newest_plan_ask(db=db, session_id=session_id)
+    if (newest is None or newest.harness != "codex_engine" or newest.decision != _GO
+            or _open_writer(db=db, session_id=session_id) is None or _held_by_wrap_up(db=db, session_id=session_id)):
+        return False
+    return newest.go_used_at is None or db.exec(select(FactoryEventRow.seq).where(
+        FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "turn.started",
+        col(FactoryEventRow.at) >= newest.go_used_at,
+    ).limit(1)).first() is None
+
+
 def plan_holds_build(*, db_uri: str, session_id: str) -> bool:
     """Whether an open writer's newest Plan ask keeps its task from building (_holds_the_build), in one read. False for
     a task with no launch, an ended agent, an agent that writes no code, and a writer that never opened a Plan ask.

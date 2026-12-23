@@ -6,7 +6,7 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Collection, Sequence
+from collections.abc import Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -20,17 +20,18 @@ from cowork.coding.skill_runtime import remove_skill_snapshot
 from cowork.common.paths import desktop_coding_root
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import tenant_scope_required
+from cowork.factory.agent_rest import agent_hold
 from cowork.factory.ask_answers import hook_question_texts
-from cowork.factory.ask_broker import get_ask_broker, open_waits, reopen_launch_ask, withdraw_in_transaction
+from cowork.factory.ask_broker import get_ask_broker, reopen_launch_ask, withdraw_in_transaction
 from cowork.factory.ask_records import draft_pr_of, linear_kind_of
 from cowork.factory.branch_worktrees import branch_operation_lock
 from cowork.factory.contract import SESSION_ID_PATTERN, SessionCloseEnd
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.first_start import first_start_row
-from cowork.factory.handoffs import starts_on_their_way, wrote_closing_note
+from cowork.factory.handoffs import read_stage_sign_off, starts_on_their_way, wrote_closing_note
 from cowork.factory.inbox_new import read_waiting_line
 from cowork.factory.lifecycle_contracts import (
-    Action, BulkChange, Confirmation, LifecycleResult, LocalBranch, LocalFile, OpenAsk, RunningAgent, Unavailable,
+    Action, AgentDoing, BulkChange, Confirmation, LifecycleResult, LocalBranch, LocalFile, OpenAsk, RunningAgent, Unavailable,
 )
 from cowork.factory.lifecycle_receipt import (
     CleanupReceipt, FirstStart, LifecycleReceipt, ReceiptFolder, read_receipt, stored_receipt,
@@ -40,11 +41,10 @@ from cowork.factory.mail import notify_coordinator_in_transaction
 from cowork.factory.measurement_rollups import ensure_work_item_rollup, set_work_item_outcome
 from cowork.factory.models import (
     AskRow, FactoryBranchWorktree, FactoryEventRow, FactoryLaunchCancellation, FactoryLifecycleOperation,
-    FactorySendRecordRow, FactorySessionRecordRow, FactorySessionRow, FactoryWorkItemRow,
+    FactorySessionRecordRow, FactorySessionRow, FactoryWorkItemRow,
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_state import INACTIVE_SESSION_STATES, SessionProjection
-from cowork.factory.sign_off_line import agents_with_line_on_its_way
 from cowork.factory.stop_commands import lifecycle_stop_capability
 from cowork.factory.work_item_cleanup import CleanupInventory, apply_item, inspect_items, restore_item
 from cowork.factory.work_item_close_ends import close_ends, processless_ends, undo_toast_ends
@@ -72,10 +72,10 @@ class Check:
     agents: list[SessionProjection]
     inventory: CleanupInventory | None
     cleanup_only: bool
-    #: The agents at rest (``_at_rest``), which the close ends with the work item and never lists.
+    #: The agents at rest (``agent_rest.agent_hold``), which the close ends with the work item and never lists.
     finished: list[SessionProjection] = field(default_factory=list)
-    #: The ids of the ``agents`` that wait on the person; the others work.
-    needs_you: frozenset[str] = frozenset()
+    #: What holds each of the ``agents``, by session id.
+    holds: dict[str, AgentDoing] = field(default_factory=dict)
 
 
 def _lifecycle_ask(ask: AskRow) -> bool:
@@ -107,30 +107,10 @@ def _agents(session: Session, item: WorkItem) -> list[SessionProjection]:
             if agent.work_item_id in (None, item.id) and agent.state not in INACTIVE_SESSION_STATES]
 
 
-def _at_rest(session: Session, agent: SessionProjection, *, lines: Collection[str]) -> bool:
-    """Whether the agent neither works nor waits on the person, so a close ends it without listing it. It sits Idle,
-    and nothing starts its next turn: no wakeup, background task or cron of its own, no turn a records delete hid
-    (``deleted_turn_index``), no Stop under way, no text in desktop main's queue for its launch, and no line on its
-    way to it (``lines``, from ``agents_with_line_on_its_way``). No ask of its own holds it either: a relaunch leaves
-    a submitted sign-off open under an Idle row (``ask_broker.submitted_sign_off``)."""
-    if (agent.state != "idle" or agent.pending_wakeups or agent.background_tasks or agent.recurring_crons
-            or agent.deleted_turn_index is not None or agent.stop_attempt is not None or agent.session_id in lines):
-        return False
-    queued = session.exec(select(FactorySendRecordRow.record_id).where(
-        FactorySendRecordRow.session_id == agent.session_id, FactorySendRecordRow.state == "queued",
-        FactorySendRecordRow.launch_seq == agent.launch_seq,
-    ).limit(1)).first()
-    return queued is None and not open_waits(session=session, session_id=agent.session_id)
-
-
-def _needs_you(session: Session, agent: SessionProjection) -> bool:
-    return agent.group == "needs_you" or open_waits(session=session, session_id=agent.session_id)
-
-
-def _running(item_id: str, agent: SessionProjection, *, needs_you: bool) -> RunningAgent:
+def _running(item_id: str, agent: SessionProjection, *, doing: AgentDoing) -> RunningAgent:
     return RunningAgent(work_item_id=item_id, session_id=agent.session_id, name=agent.name, harness=agent.harness,
                         launch_seq=agent.launch_seq, stop_capability=lifecycle_stop_capability(agent),
-                        doing="needs_you" if needs_you else "working")
+                        doing=doing)
 
 
 def _todo_check(*, item: WorkItem, action: Action) -> Check:
@@ -153,11 +133,10 @@ def _check(session: Session, *, item: WorkItem, action: Action, inventory: Clean
         return Check(item, [], [], inventory, True)
     if (action == "done" and item.state == "in_progress") or (action == "drop" and item.state in {"draft", "in_progress"}):
         agents = _agents(session, item)
-        lines = agents_with_line_on_its_way(db=session, owner=item.owner_user_id) if agents else {}
-        finished = [agent for agent in agents if _at_rest(session, agent, lines=lines)]
-        running = [agent for agent in agents if agent not in finished]
-        return Check(item, _asks(session, item, action), running, inventory, False, finished,
-                     frozenset(agent.session_id for agent in running if _needs_you(session, agent)))
+        holds = {agent.session_id: hold for agent in agents
+                 if (hold := agent_hold(session=session, owner=item.owner_user_id, agent=agent)) is not None}
+        return Check(item, _asks(session, item, action), [agent for agent in agents if agent.session_id in holds], inventory,
+                     False, [agent for agent in agents if agent.session_id not in holds], holds)
     raise InvalidTransition(item.state)
 
 
@@ -171,7 +150,7 @@ def _findings(checks: list[Check], action: Action, selection: str) -> tuple[Life
                                         draft_pr=draft_pr_of(row=a), linear_kind=linear_kind_of(row=a),
                                         question_texts=hook_question_texts(row=a))
                                 for a in asks)
-        result.running_agents.extend(_running(item_id, agent, needs_you=agent.session_id in check.needs_you)
+        result.running_agents.extend(_running(item_id, agent, doing=check.holds[agent.session_id])
                                      for agent in check.agents)
         targets = []
         if check.inventory is not None:
@@ -416,7 +395,7 @@ def _receipt(db: Session, rows: list[FactoryWorkItemRow], ids: list[str], action
         for agent in _agents(db, items[row.id]):
             if agent.session_id not in receipt.launches or agent.launch_seq != receipt.launches[agent.session_id]:
                 continue
-            running = _running(row.id, agent, needs_you=_needs_you(db, agent))
+            running = _running(row.id, agent, doing=agent_hold(session=db, owner=row.owner_user_id, agent=agent) or "working")
             original = receipt.stop_capabilities.get(agent.session_id, running.stop_capability)
             accepted = receipt.requested_stops.get(agent.session_id)
             if accepted and accepted.launch_seq == agent.launch_seq:
@@ -435,7 +414,8 @@ def _pending_matches(db: Session, rows: list[FactoryWorkItemRow], choice: Confir
 
         item = _read(session=db, row=rows[0])
         starts = starts_on_their_way(session=db, owner_user_id=item.owner_user_id)
-        _, current = handoff_choices(session=db, item=item, start_pending=item.id in starts)
+        _, current = handoff_choices(
+            session=db, item=item, start_pending=item.id in starts, stage=read_stage_sign_off(session=db, item=item))
         return current == choice.close_handoff
     pending = choice.pending
     if pending is None:
@@ -486,7 +466,7 @@ def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choic
     A close stores the user's cleanup consent and answers; the folders go later, in ``follow_pending_cleanup``. The
     check before a close reads every selected item's checkouts together (``inspect_items``).
 
-    An agent at rest (``_at_rest``) isn't listed as running, and the close ends it with the work item
+    An agent at rest (``agent_rest.agent_hold``) isn't listed as running, and the close ends it with the work item
     (``work_item_close_ends``). ``offers_undo`` False stores no Undo token, for a close that no window offers an Undo
     for, as a merge check's close does, so its folders and agents wait for no toast."""
     if choice.close_handoff is not None and (

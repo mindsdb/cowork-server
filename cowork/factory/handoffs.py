@@ -25,7 +25,7 @@ from cowork.factory.contract import (
     DRAFT_PR_TOOL, FINAL_HANDOFF_WITHDRAWAL, LINEAR_CREATE_TOOL, START_DRAFT_MAX_CHARS, ClaudeStartEffort, CodexEffort, LaunchFailedReason,
     ModelId, StartHarness,
 )
-from cowork.factory.events import END_AGENT_REASON, EventSource, HarnessPick, LaunchPick, SessionEnded
+from cowork.factory.events import END_AGENT_REASON, NOT_BACK_REASON, EventSource, HarnessPick, LaunchPick, SessionEnded
 from cowork.factory.findings_document import item_findings_id
 from cowork.factory.findings_section import page_lines
 from cowork.factory.first_start import PICK_KIND_INSTRUCTION, first_start_row, kind_words, update_page_instruction
@@ -327,22 +327,38 @@ def counts_as_sign_off(*, session: Session, item: WorkItem, signed: AskRow | Non
     )
 
 
-def done_stage_session(*, session: Session, item: WorkItem) -> str | None:
+class StageSignOff(NamedTuple):
+    """The agent that runs the stage a work item is at (``current_flow_session``), and its newest sign-off."""
+
+    subject: str
+    signed: AskRow | None
+
+
+def read_stage_sign_off(*, session: Session, item: WorkItem) -> StageSignOff | None:
+    """The stage's agent and sign-off, or None while no agent runs a stage of ``item``. The snapshot reads it once
+    for each work item, for ``done_stage_session`` and ``snapshot.handoff_choices``."""
+    subject = current_flow_session(session=session, item=item)
+    if subject is None:
+        return None
+    return StageSignOff(subject, latest_sign_off(session=session, item=item, subject_session_id=subject))
+
+
+def done_stage_session(*, session: Session, item: WorkItem, stage: StageSignOff | None) -> str | None:
     """The agent whose stage of ``item``, the one the work item is at, the person has accepted, or None while the
     stage isn't done. Its newest sign-off is answered Sign off or Stop here, or a Plan that runs again goes on with a
     signed draft (``approved_start_draft``), or its newest hand-off is a closing note, which ends a stage with no
     sign-off, such as Answer's. What the agent does afterwards, such as opening its draft PR, doesn't undo it."""
-    subject = current_flow_session(session=session, item=item)
-    if subject is None:
+    if stage is None:
         return None
-    signed = latest_sign_off(session=session, item=item, subject_session_id=subject)
+    subject, signed = stage
     if signed is not None and signed.state == "answered" and signed.decision in ("sign_off", "stop_here"):
         return subject
     if item.flow_step == "start_work" and approved_start_draft(session=session, item=item, subject_session_id=subject):
         return subject
     newest = session.exec(_subject_asks(item=item, subject_session_id=subject).limit(1)).first()
-    # A closing note the person asked for from the window stays open until the agent writes it.
-    closed = newest is not None and newest.state != "open" and Handoff.model_validate(newest.handoff).kind == "final"
+    # A closing note the person asked for from the window stays open, with no summary, until the agent writes it.
+    closed = (newest is not None and newest.state != "open" and newest.summary != ""
+              and Handoff.model_validate(newest.handoff).kind == "final")
     return subject if closed else None
 
 
@@ -1778,6 +1794,9 @@ def agent_ended(*, session: Session, event: SessionEnded, row: FactoryEventRow) 
     if not subject or subject[0].harness != event.harness or subject[0].data["flow_agent"] != item.flow_step:
         return
     users_end = event.source == "launcher" and event.data.reason == END_AGENT_REASON
+    if event.source == "launcher" and event.data.reason == NOT_BACK_REASON:
+        # The agent never came back from its relaunch, so it still waits at its sign-off, and Resume tries again.
+        return
     launch, tab = subject[0], session.get(FactoryHostedTab, event.session_id)
     if not users_end and started_no_agent(session=session, launch=launch, tab=tab):
         # No agent ran in this launch: Codex's trust step sends no start line, a Start again that no process

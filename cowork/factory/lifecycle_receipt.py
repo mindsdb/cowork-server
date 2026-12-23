@@ -66,7 +66,7 @@ class LifecycleReceipt(BaseModel):
     folders: list[ReceiptFolder] | None = None
     #: The launch of each agent that ran at the close.
     launches: dict[str, int | None] = Field(default_factory=dict)
-    #: The launch of each agent at rest at the close, which it ends without listing it (``work_item_lifecycle._at_rest``).
+    #: The launch of each agent at rest at the close, which it ends without listing it (``agent_rest.agent_hold``).
     finished: dict[str, int | None] = Field(default_factory=dict)
     #: The Stop that the close offered each running agent (``lifecycle_contracts.StopCapability``), or None when it
     #: could offer none. It reads as a string, so a receipt that names a Stop no launch offers now still reads, and

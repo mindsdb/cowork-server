@@ -64,6 +64,7 @@ from cowork.factory.engine_plan_go import (
 )
 from cowork.factory.engine_wrap_up import EngineTexts
 from cowork.factory.event_stream import UnknownSession
+from cowork.factory.lifecycle_contracts import AgentDoing
 from cowork.factory.models import AskRow, FactoryEventRow, FactorySendRecordRow, FactorySessionRow
 from cowork.factory.plan_line import carries_line, due_plan_line, moved_on_since, plan_line_asks
 from cowork.factory.send_record_contracts import SIGN_OFF_LINE, SKILL_STEP_LINE
@@ -524,12 +525,28 @@ def agents_with_line_on_its_way(*, db: Session, owner: str) -> dict[str, str]:
             row = _due_line(db=db, owner=owner, session_id=session_id)
         except UnknownSession:
             continue
-        if row is None or row.work_item_id is None:
-            continue
-        claimed_lately = any(at is not None and at >= recent for at in (row.answered_at, row.go_used_at))
-        if claimed_lately or _hosted_line_on_its_way(db=db, session_id=session_id, answered_at=row.answered_at):
+        if row is not None and row.work_item_id is not None and _on_its_way(db=db, session_id=session_id, row=row):
             agents[session_id] = row.work_item_id
     return agents
+
+
+def _on_its_way(*, db: Session, session_id: str, row: AskRow) -> bool:
+    """Whether the due line of ``row`` is on its way to the agent now (``agents_with_line_on_its_way``)."""
+    recent = datetime.now(UTC) - SUBMIT_CHECK
+    return any(at is not None and at >= recent for at in (row.answered_at, row.go_used_at)) or _hosted_line_on_its_way(
+        db=db, session_id=session_id, answered_at=row.answered_at)
+
+
+def line_hold(*, db: Session, owner: str, session_id: str) -> AgentDoing | None:
+    """What a due line (_due_line) makes of ``owner``'s Idle agent, read in the caller's transaction: ``working`` while
+    the line is on its way, ``needs_you`` once only Continue is sure to carry it, and None with no line due."""
+    try:
+        row = _due_line(db=db, owner=owner, session_id=session_id)
+    except UnknownSession:
+        return None
+    if row is None:
+        return None
+    return "working" if _on_its_way(db=db, session_id=session_id, row=row) else "needs_you"
 
 
 def lines_on_their_way(*, db: Session, owner: str) -> set[str]:

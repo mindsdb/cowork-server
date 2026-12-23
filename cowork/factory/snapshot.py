@@ -36,6 +36,7 @@ from cowork.factory.ask_answers import hook_plan
 from cowork.factory.auto_mode import auto_offer
 from cowork.factory.codex_health import missing_telemetry
 from cowork.factory.plan_picks import held_approvals_in_transaction, launch_restart, plan_picks, suggests_picks
+from cowork.factory.agent_rest import texts_on_their_way
 from cowork.factory.ask_broker import (
     COWORK_RESTARTED, TerminalState, ask_holders, clock_waits, deadline_action, event_session_id, get_ask_broker,
 )
@@ -50,8 +51,8 @@ from cowork.factory.launch_frame import launch_part_labels
 from cowork.factory.library_contracts import ANALYSIS_KINDS
 from cowork.factory.event_stream import read_stream_position
 from cowork.factory.handoffs import (
-    STOP_HERE_AGENTS, approved_start_draft, close_after_sign_off, counts_as_sign_off, current_flow_session,
-    done_stage_session, latest_sign_off, linear_ticket_pending, starts_on_their_way, stop_in_force, takes_linear_ticket,
+    STOP_HERE_AGENTS, StageSignOff, approved_start_draft, close_after_sign_off, counts_as_sign_off, done_stage_session,
+    linear_ticket_pending, read_stage_sign_off, starts_on_their_way, stop_in_force, takes_linear_ticket,
 )
 from cowork.factory.inbox_new import marked_seqs, read_unread
 from cowork.factory.kind_of_work import personal_kind_behind_override
@@ -659,17 +660,16 @@ def _changed_seqs(*, session: Session, owner_user_id: str, work_item_id: str | N
 
 
 def handoff_choices(
-    *, session: Session, item: WorkItem, start_pending: bool,
+    *, session: Session, item: WorkItem, start_pending: bool, stage: StageSignOff | None,
 ) -> tuple[StartSignOff | None, CloseHandoff | None]:
     """Read the current Plan's sign-off and the forward hand-off the person may close. The Done route reads
     these same choices again in its closing transaction, after any concurrent Start or new sign-off."""
     if (item.item_type != "work_item" or item.state != "in_progress"
             or item.flow_step not in STOP_HERE_AGENTS):
         return None, None
-    subject = current_flow_session(session=session, item=item)
-    if subject is None:
+    if stage is None:
         return None, None
-    latest = latest_sign_off(session=session, item=item, subject_session_id=subject)
+    subject, latest = stage
     if latest is not None and stop_in_force(session=session, item=item, signed=latest):
         # The person's Stop here opened no next agent, so its close is offered at once. While it holds, a Plan
         # stopped here has no Sign off that Build's Start counts (``approved_start_draft``), so no
@@ -728,7 +728,8 @@ def _work_items(
     under_way = handoffs_under_way(session=session, owner_user_id=owner_user_id, starts=starts)
     result = []
     for item in items:
-        plan, close = handoff_choices(session=session, item=item, start_pending=item.id in starts)
+        stage = read_stage_sign_off(session=session, item=item)
+        plan, close = handoff_choices(session=session, item=item, start_pending=item.id in starts, stage=stage)
         result.append(SnapshotWorkItem(
             **item.model_dump(exclude={"repositories"}), repositories=item.repositories,
             changed_seq=changed.get(item.id, 0), suggestion=suggestions.get(item.id),
@@ -736,7 +737,7 @@ def _work_items(
             takes_linear_ticket=(item.state == "in_progress" and item.flow_step == "start_work"
                                  and takes_linear_ticket(session=session, item=item)),
             start_sign_off=plan, close_handoff=close, handoff_under_way=item.id in under_way,
-            done_stage_session=done_stage_session(session=session, item=item),
+            done_stage_session=done_stage_session(session=session, item=item, stage=stage),
         ))
     return result
 
@@ -786,6 +787,7 @@ def _read_snapshot(
         missing = missing_telemetry(
             session=session, now=now, launches={row.session_id: row.launch_seq for row in rows if row.harness == "codex_tab"},
         )
+        texts = texts_on_their_way(session=session, agents=[row for row in rows if row.state == "idle"])
         costs = read_session_costs(session=session, rows=rows, owner_user_id=owner_user_id, now=now)
         return FactoryState(
             as_of_seq=position.last_seq, epoch=position.epoch, included=sorted(set(include)),
@@ -799,7 +801,7 @@ def _read_snapshot(
                                    latest_page=pages.get(row.session_id), codex_telemetry_missing=row.session_id in missing,
                                    plan_restart=launch_restart(session=session, held=held_gos.get(row.session_id),
                                                                launch_seq=row.launch_seq),
-                                   part_label=part_labels.get(row.session_id))
+                                   part_label=part_labels.get(row.session_id), text_on_its_way=row.session_id in texts)
                 for row in rows
             ],
             work_items=_work_items(session=session, owner_user_id=owner_user_id, include=include),
