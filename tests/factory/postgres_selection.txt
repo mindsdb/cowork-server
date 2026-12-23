@@ -3,8 +3,10 @@
 # is a comment. These files cover the records, the measurements, the Library,
 # the hooks and the routes. Each test in them passes on PostgreSQL or carries
 # the sqlite_only marker. Add a file once it passes with
-# COWORK_FACTORY_TEST_DATABASE=postgres. Once the Factory drops its SQLite
-# forms, the job runs every Factory test and this list goes.
+# COWORK_FACTORY_TEST_DATABASE=postgres. The job runs on Linux and fails on any
+# skip that tests/skip_allowlist.yaml doesn't name, so a test that needs macOS
+# or Windows gets an entry there. Once the Factory drops its SQLite forms, the
+# job runs every Factory test and this list goes.
 tests/factory/test_agent_costs.py
 tests/factory/test_answer_end_closes.py
 tests/factory/test_anton_chat_visibility.py
