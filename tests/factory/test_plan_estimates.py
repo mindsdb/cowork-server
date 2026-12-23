@@ -109,7 +109,7 @@ async def test_debug_started_by_hand_can_estimate_after_join(caller, factory_wor
         engine = db.get_bind()
     with _trace_writer(engine) as statements:
         assert await mcp.library_call(client, token, "estimate_set", **SECOND) == {"stored": True}
-    assert all("DELETE FROM factory_measurement_slices" not in sql for sql, _ in statements)
+    assert statements and all("DELETE FROM factory_measurement_slices" not in sql for sql, _ in statements)
     assert await mcp.library_call(client, token, "estimate_set", **SECOND) == {"stored": True}
     with read_transaction(db_uri=scope.db_uri) as db:
         item = get_work_item_rollup(session=db, work_item_id=scope.work_item_id)

@@ -141,6 +141,9 @@ def test_poll_contacts_no_provider_for_another_owner_or_store(pr_work, monkeypat
         get_app_settings.cache_clear()
     poll_prs_once(db_uri=db_uri)
     assert not w.calls
+    # The check reads the item as the desktop does; org mode refuses a read with no caller.
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
+    get_app_settings.cache_clear()
     assert w.links() == {}
     assert not (tmp_path / "another.db").exists()
 
