@@ -17,7 +17,7 @@ from cowork.server import create_app
 from cowork.services import tool_router, voice_computer as vc
 
 FIXTURES = Path(__file__).resolve().parents[1] / "evals/voice_agent/datasets/v2"
-API_SHA = "52164389210868e1cc7dbf0b21300a7de51522e39f71c94c17dc733da3a672ad"
+API_SHA = "5a984515d751c7eaf46bb89577fe34701252d16f5f1a33ef312e128a041b2ae9"
 MAP_SHA = "92d53b5df11f23757ef9bd87ac6a8ca02452602616fe0eb7784b27d763f1bd80"
 JEV = "jev-1.13.0"
 ACCESS = tool_router.Access(target=object(), model=JEV)  # type: ignore[arg-type]
@@ -741,13 +741,13 @@ async def test_the_simple_decider_brings_up_a_window_or_an_app_by_the_decisions_
 
 
 async def test_the_simple_decider_acts_in_the_window_by_one_planning_call_with_the_whole_context(monkeypatch):
-    models = SimpleModels(monkeypatch, picks=["in_window"] * 3, plans=[
+    models = SimpleModels(monkeypatch, picks=["act"] * 3, plans=[
         ("press", {"element": "E2"}), ("press", {"element": "E6"}), ("done", {"evidence": "title"})])
     ran = [_ran({"tool": "press", "args": {"element": "E1"}}, changed=False)]
     got = await _simple(models, "open acmehub_daily_stats", slack(), ran)
-    assert (got.branch, got.by, got.model, got.call) == ("in_window", "planning", "planner-y", {"tool": "press", "args": {"element": "E2"}})
+    assert (got.branch, got.by, got.model, got.call) == ("act", "planning", "planner-y", {"tool": "press", "args": {"element": "E2"}})
     names, state, system = models.planned[0]
-    assert set(names) <= set(vc.IN_WINDOW) and {"press", "type", "scroll", "menu_select", "done", "ask"} <= set(names)
+    assert set(names) <= {*vc.IN_WINDOW, "note", "answer"} and {"press", "type", "scroll", "menu_select", "done", "ask"} <= set(names)
     assert not {"go_app", "go_window", "go_desktop", "system"} & set(names) and system == vc.SIMPLE_SYSTEM
     assert state["goal"] == "open acmehub_daily_stats" and state["history"][0]["result"]["changed"] is False
     assert state["window"]["elements"][1]["ref"] == "E2" and "apps" not in state
@@ -762,10 +762,10 @@ async def test_the_simple_decider_acts_in_the_window_by_one_planning_call_with_t
 
 
 async def test_the_simple_decider_routes_by_the_planning_model_without_a_decisions_model(monkeypatch):
-    models = SimpleModels(monkeypatch, plans=[("route", {"where": "in_window"}), ("scroll", {"area": "S2", "direction": "up",
+    models = SimpleModels(monkeypatch, plans=[("route", {"where": "act"}), ("scroll", {"area": "S2", "direction": "up",
                                                                                              "amount": "page"})])
     got = await _simple(models, "scroll up", slack(), access=tool_router.Access(error="no_model"))
-    assert got.branch == "in_window" and got.call == {"tool": "scroll", "args": {"area": "S2", "direction": "up", "amount": "page"}}
+    assert got.branch == "act" and got.call == {"tool": "scroll", "args": {"area": "S2", "direction": "up", "amount": "page"}}
     assert [p[0] for p in models.planned][0] == ["route"]
 
 
@@ -786,7 +786,7 @@ async def test_the_route_takes_the_simple_decider_only_when_asked(loop_env, monk
 
 async def test_the_simple_decider_sends_the_windows_screenshot_to_the_planning_model_only(monkeypatch, caplog):
     shot = {"jpeg_b64": "QUJD" * 10, "w": 800, "h": 600, "window_ref": "W1"}
-    models = SimpleModels(monkeypatch, picks=["in_window"] * 3, plans=[("press", {"element": "E2"})] * 3)
+    models = SimpleModels(monkeypatch, picks=["act"] * 3, plans=[("press", {"element": "E2"})] * 3)
     with caplog.at_level(logging.DEBUG):
         got = await _simple(models, "open acmehub_daily_stats", slack(), screen=shot)
     assert got.call == {"tool": "press", "args": {"element": "E2"}}
@@ -803,7 +803,7 @@ async def test_an_answered_ask_is_not_asked_again_and_the_prompt_prefers_pressin
     # The smoke test: menu.select to open a channel, then "I can't see that it's done yet" eight times.
     q = "Should I keep going?"
     answered = {"call": {"tool": "ask", "args": {"question": q}}, "by": "planning", "result": {"ok": True, "answer": "yeah"}}
-    models = SimpleModels(monkeypatch, picks=["in_window"] * 2, plans=[
+    models = SimpleModels(monkeypatch, picks=["act"] * 2, plans=[
         ("ask", {"question": q}), ("scroll", {"area": "S1", "direction": "down", "amount": "page"}),
         ("ask", {"question": q}), ("done", {"evidence": "title"})])
     got = await _simple(models, "open the random channel", slack(), [answered])
@@ -840,3 +840,72 @@ def test_each_round_goes_to_the_round_log_by_ref_and_role_only(tmp_path, monkeyp
         "decider": "simple", "branch": "in_window", "tool": "type", "by": "planning", "ms": 42,
         "reason": "evidence_unchanged", "ref": "E4", "role": "textfield"}
     assert "secret" not in (tmp_path / vc.ROUND_LOG).read_text()
+
+
+READ_ITEMS = [{"divider": "Yesterday"}, {"author": "statsbot", "time": "9:00", "text": "Daily stats: 1,204 signups, revenue $8,310"},
+              {"divider": "Today"}, {"author": "statsbot", "time": "9:00", "text": "Daily stats: 1,388 signups, revenue $9,020"}]
+
+
+async def test_a_question_about_the_screen_is_read_then_answered_from_the_items(monkeypatch, caplog, tmp_path):
+    # Smoke test 2: "tell me about today's performance compared to yesterday" pressed pageup 12 times and kept nothing.
+    goal = "tell me about today's performance compared to yesterday"
+    read = {"ref": "S2", "direction": "up", "until": {"divider": "Yesterday"}}
+    models = SimpleModels(monkeypatch, picks=["read", "read"], plans=[
+        ("read", read), ("answer", {"text": "Today 1,388 signups and $9,020 revenue, up from 1,204 and $8,310 yesterday."})])
+    got = await _simple(models, goal, slack())
+    assert (got.branch, got.by) == ("read", "planning")
+    assert got.call == {"tool": "read", "args": {**read, "max_items": 60, "max_ms": 8000}}
+    names, state, system = models.planned[0]
+    assert {"read", "answer", "ask", "scroll"} <= set(names) and not {"press", "type", "note"} & set(names)
+    assert system == vc.READ_SYSTEM and "items_read" not in state
+    done_read = {"call": got.call, "by": "planning", "result": {"ok": True, "verified": True, "items": READ_ITEMS,
+                                                                "dividers": ["Today", "Yesterday"], "reached": "divider"}}
+    with caplog.at_level(logging.DEBUG):
+        got = await _simple(models, goal, slack(), [done_read])
+    assert got.call["tool"] == "answer" and got.items_read == 4 and got.reason == ""
+    assert models.planned[1][1]["items_read"][3]["text"].startswith("Daily stats: 1,388")
+    monkeypatch.setattr(vc, "round_log_path", lambda: tmp_path / vc.ROUND_LOG)
+    vc.record_round(got, "simple")
+    logged = (tmp_path / vc.ROUND_LOG).read_text() + caplog.text
+    assert json.loads((tmp_path / vc.ROUND_LOG).read_text())["items_read"] == 4
+    assert "1,388" not in logged and "statsbot" not in logged and "signups" not in logged
+
+
+async def test_an_answer_stands_only_on_what_was_read(monkeypatch):
+    goal = "how many signups today"
+    m = vc.Map.of(slack())
+    assert vc.grounded("1,388 signups today", [], [], m, screen=False) == "nothing_read"
+    assert vc.grounded("2,000 signups today", READ_ITEMS, [], m, screen=False) == "not_grounded"
+    assert vc.grounded("1,388 signups today", READ_ITEMS, [], m, screen=False) == ""
+    assert vc.grounded("acmehub_daily_stats is there", [], [], m, screen=True) == ""  # acting: what the map shows
+    # Answering before reading is refused and planned again without answer; nothing left fails rather than guessing.
+    models = SimpleModels(monkeypatch, picks=["read"], plans=[
+        ("answer", {"text": "About 1,400 signups."}), ("read", {"ref": "S2", "direction": "here"})])
+    got = await _simple(models, goal, slack())
+    assert got.call == {"tool": "read", "args": {"ref": "S2", "direction": "here", "max_items": 60, "max_ms": 8000}}
+    assert got.reason == "nothing_read" and "answer" not in models.planned[1][0]
+    assert models.planned[1][1]["note"].startswith("Your answer was refused (nothing_read)")
+
+
+async def test_the_act_branch_keeps_notes_and_can_answer(monkeypatch):
+    models = SimpleModels(monkeypatch, picks=["act", "act"], plans=[
+        ("note", {"text": "acmehub_daily_stats posts the report"}), ("answer", {"text": "The report is in acmehub_daily_stats."})])
+    got = await _simple(models, "find where the report is posted and tell me", slack())
+    assert got.call == {"tool": "note", "args": {"text": "acmehub_daily_stats posts the report"}}
+    assert {"note", "answer", "press"} <= set(models.planned[0][0]) and "read" not in models.planned[0][0]
+    noted = {"call": got.call, "by": "planning", "result": {"ok": True}}
+    got = await _simple(models, "find where the report is posted and tell me", slack(), [noted])
+    assert got.call["tool"] == "answer" and models.planned[1][1]["notes"] == ["acmehub_daily_stats posts the report"]
+    assert "stays until it's met or answered" in vc.SIMPLE_SYSTEM and "stays until it's answered" in vc.READ_SYSTEM
+
+
+def test_a_reads_until_and_sizes_are_clamped():
+    m = vc.Map.of(slack())
+    tools = vc.Tools(tools=vc._simple_extras(m, "read"), facts={}, goal="")
+    call = lambda args: vc.as_call("read", args, m, tools)[0]  # noqa: E731
+    assert call({"ref": "S2", "direction": "up", "until": {"count": 900}, "max_items": 999, "max_ms": 99_999})["args"] == {
+        "ref": "S2", "direction": "up", "until": {"count": 200}, "max_items": 200, "max_ms": 20_000}
+    assert call({"ref": "S2", "direction": "down"})["args"]["until"] == {"edge": True}
+    assert "until" not in call({"ref": "S2", "direction": "here"})["args"]
+    route = vc._route_tool(m)["function"]["parameters"]["properties"]["where"]["enum"]
+    assert route == ["bring_up", "act", "read"]

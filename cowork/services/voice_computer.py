@@ -82,6 +82,7 @@ API: dict[str, tuple[str, ...]] = {
     "system.volume": ("level", "step", "mute"), "system.do_not_disturb": ("on",), "system.screenshot": ("to", "window"),
     "notification.dismiss": ("notification", "all"),
     "done": ("evidence", "say"), "ask": ("question", "options", "confirm"), "fail": ("why",),
+    "read": ("ref", "direction", "until", "max_items", "max_ms"), "answer": ("text",), "note": ("text",),
 }
 
 _TERMINALS = frozenset({"terminal", "iterm", "iterm2", "warp", "ghostty", "alacritty", "kitty", "wezterm", "hyper",
@@ -794,6 +795,26 @@ def as_call(name: str, args: dict, m: Map, tools: Tools) -> tuple[dict | None, s
         call = {"tool": "key", "args": {"keys": keys}}
     elif name == "done":
         call = {"tool": "done", "args": {"evidence": a["evidence"]}}
+    elif name == "read":
+        direction, until = a["direction"], args.get("until") if isinstance(args.get("until"), dict) else {}
+        if isinstance(until.get("divider"), str) and _s(until["divider"], 80):
+            until = {"divider": _s(until["divider"], 80)}
+        elif isinstance(until.get("count"), int) and not isinstance(until["count"], bool) and until["count"] > 0:
+            until = {"count": min(until["count"], READ_MAX_ITEMS_CAP)}
+        elif until.get("edge") is True or direction != "here":
+            until = {"edge": True}
+        else:
+            until = {}
+        number = lambda k, default, cap: max(1, min(int(v), cap)) if isinstance(v := args.get(k), (int, float)) \
+            and not isinstance(v, bool) else default  # noqa: E731
+        call = {"tool": "read", "args": {"ref": a["ref"], "direction": direction, **({"until": until} if until else {}),
+                                         "max_items": number("max_items", READ_MAX_ITEMS, READ_MAX_ITEMS_CAP),
+                                         "max_ms": number("max_ms", READ_MAX_MS, READ_MAX_MS_CAP)}}
+    elif name in ("answer", "note"):
+        text = " ".join(str(args.get("text") or "").split())[:1500 if name == "answer" else 500]
+        if not text:
+            return None, "no_text"
+        call = {"tool": name, "args": {"text": text}}
     elif name == "ask":
         options = [_s(o, 80) for o in (args.get("options") or [])[:6] if isinstance(o, str) and _s(o, 80)] \
             if isinstance(args.get("options"), list) else []
@@ -1052,7 +1073,8 @@ class Next:
     reason: str = ""
     ms: int = 0
     p: float | None = None
-    branch: str = ""  # the simple decider's: bring_up or in_window
+    branch: str = ""  # the simple decider's: bring_up, act or read
+    items_read: int = 0  # how many items the run's reads collected (a count only: items are never logged)
     target: dict = field(default_factory=dict)  # the call's target ref and its role, for the round log
 
     def as_response(self) -> dict:
@@ -1214,14 +1236,17 @@ IN_WINDOW = ("tab_select", "menu_select", "pane_focus", "section_open", "scroll"
              "press", "click", "type", "replace", "clear", "choose", "toggle", "set_value", "select", "edit", "drag", "key",
              "done", "ask")
 SIMPLE_SYSTEM = """You drive a person's computer one tool call at a time, inside the window in front, toward their goal.
-You get the goal, what they said since, every call so far with its verified result, and the window's map (its
-structure, menus and elements by ref); there may be a screenshot of the window too. Element refs, roles and positions
+You get the goal (the person's objective: it stays until it's met or answered; what they said since only refines
+it), every call so far with its verified result, your notes, and the window's map (its structure, menus and elements by
+ref); there may be a screenshot of the window too. Element refs, roles and positions
 come from the map only: the screenshot shows what the person sees, to tell which element is which.
 Call exactly one tool: the next step.
 - To open, go to or pick something the person named (a channel, a row, a tab, a button), press that element. Prefer it
   to menus and keys.
 - When it isn't in the map or the screenshot, scroll the list or area it would be in to reveal it, then press it.
 - Call done only when a result shows the goal is met, naming that evidence.
+- To keep a fact you found for later steps, call note. When the goal asks for something to tell the person, call answer
+  with it, from what you read or noted only.
 - Ask only when you need the person. Never ask again what they already answered: an answer like "yes", "yeah", "go on"
   means keep going with the next step.
 - Never type the person's instruction as text."""
@@ -1232,7 +1257,9 @@ def _route_tool(m: Map) -> dict:
     return {"type": "function", "function": {"name": "route", "description": "Where the next step happens.", "parameters": {
         "type": "object", "properties": {"where": _enum([
             ("bring_up", "bring up another app or window (open it, or switch to it)"),
-            ("in_window", f"act in the window in front ({front})")], "Where the next step is.")}, "required": ["where"]}}}
+            ("act", f"do something in the window in front ({front}): open, press, type, go to"),
+            ("read", "read what's on screen to answer a question about it (what does it say, tell me, compare, "
+                     "summarise, how many)")], "Where the next step is.")}, "required": ["where"]}}}
 
 
 def _bring_up_tool(m: Map, goal: str) -> dict:
@@ -1269,7 +1296,7 @@ async def _pick(tool: dict, state: str, access: tool_router.Access | None, llm: 
 
 
 def _simple_state(goal: str, corrections: list[str], m: Map, history: list[dict], *, seen: dict | None = None,
-                  note: str = "") -> str:
+                  note: str = "", items: list[dict] | None = None, notes: list[str] | None = None) -> str:
     """The in-window request: the objective, corrections, every call with its result, and the front window's map;
     the screenshot's size when one is sent, and why a call was refused when one was."""
     body = json.loads(prompt(goal, corrections, m, history, full=False))
@@ -1278,6 +1305,10 @@ def _simple_state(goal: str, corrections: list[str], m: Map, history: list[dict]
     body["window"] = m.raw.get("window") or {}
     if seen:
         body["screenshot"] = seen
+    if items:
+        body["items_read"] = items
+    if notes:
+        body["notes"] = notes
     if note:
         body["note"] = note
     return json.dumps(body, ensure_ascii=False, default=str)
@@ -1322,6 +1353,122 @@ def _target(call: dict, m: Map) -> dict:
     return {"ref": ref, "role": _role(item) or m.kind(ref)} if ref else {}
 
 
+#: A read's defaults and caps (the client clamps the same).
+READ_MAX_ITEMS, READ_MAX_ITEMS_CAP, READ_MAX_MS, READ_MAX_MS_CAP = 60, 200, 8_000, 20_000
+#: The read branch's tools besides read, answer and ask: GO-TO, in case it must get to the list first.
+READ_GO_TO = ("tab_select", "menu_select", "pane_focus", "section_open", "scroll", "browser_go")
+READ_SYSTEM = """You answer a person's question about what's in a window on their computer, one tool call at a time.
+You get the goal (the person's objective: it stays until it's answered; what they said since only refines it), the
+calls so far with their results, the items read so far, the window's map, and maybe a screenshot. Element and area refs
+come from the map only.
+- To collect what's in a list (messages, posts, rows), call read once: the area, which way, and until what (a divider
+  such as a day, a count, or the edge). It scrolls and collects the items for you; never scroll a page at a time to read.
+- If the list isn't in front yet, go to it first (a tab, a section, a pane).
+- When the items read hold what the question needs, call answer with the answer, short and spoken, from those items
+  only. Never answer from items you haven't read.
+- Ask only when you need the person; never ask again what they already answered."""
+#: The most items the planning model reads back, newest calls first.
+MAX_ITEMS_IN_STATE = 300
+
+
+def _read_items(history: list[dict]) -> list[dict]:
+    """The items the run's reads collected, in read order: {author, time, text, divider}."""
+    out: list[dict] = []
+    for h in history:
+        if (h.get("call") or {}).get("tool") == "read" and isinstance(items := (h.get("result") or {}).get("items"), list):
+            out += [{k: _s(i.get(k), 500 if k == "text" else 80) for k in ("author", "time", "text", "divider") if i.get(k)}
+                    for i in items if isinstance(i, dict)]
+    return out[-MAX_ITEMS_IN_STATE:]
+
+
+def _notes(history: list[dict]) -> list[str]:
+    return [_s((h.get("call") or {}).get("args", {}).get("text"), 500) for h in history
+            if (h.get("call") or {}).get("tool") == "note"][-30:]
+
+
+def _numbers(text: str) -> set[str]:
+    return {n.rstrip(".,").replace(",", "") for n in re.findall(r"\d[\d.,:%]*", text)}
+
+
+def grounded(text: str, items: list[dict], notes: list[str], m: Map, *, screen: bool) -> str:
+    """Why *text* can't stand as the answer ("" when it can): it must come from what was read (and noted, or shown
+    in the map when acting): every number in it there, and some of its words."""
+    source = " ".join([*(f"{i.get('author', '')} {i.get('time', '')} {i.get('text', '')} {i.get('divider', '')}" for i in items),
+                       *notes, *((f"{e.get('label') or ''} {e.get('value') or ''}" for e in m.elements) if screen else ())])
+    if not source.strip():
+        return "nothing_read"
+    have = _numbers(source)
+    if any(n not in have for n in _numbers(text)):
+        return "not_grounded"
+    return "" if _target_words(text) & _target_words(source) else "not_grounded"
+
+
+def _simple_extras(m: Map, branch: str) -> list[dict]:
+    """read (the read branch's), answer and note: the simple decider's tools beyond the map's."""
+    def tool(name: str, about: str, props: dict, required: list[str]) -> dict:
+        return {"type": "function", "function": {"name": name, "description": about, "parameters": {
+            "type": "object", "properties": props, "required": required}}}
+    out = [tool("answer", "Answer the person, spoken: from what was read or noted only. Ends the run.",
+                {"text": _text("The answer, short and spoken.")}, ["text"])]
+    if branch == "read":
+        areas = [(str(x["ref"]), f"{m.where(x['ref'])} ({x.get('kind')})") for x in m.structure
+                 if x.get("kind") in ("list", "pane", "scroll_area", "web_area", "sidebar")]
+        if areas:
+            out.append(tool("read", "Collect the items of a list by scrolling it, until a divider, a count or its edge.", {
+                "ref": _enum(areas, "The list or area to read."),
+                "direction": _enum([("up", "up: older"), ("down", "down: newer"), ("here", "only what's visible, no scroll")],
+                                   "Which way to read."),
+                "until": {"type": "object", "description": "With up or down: until one of a divider (as 'Yesterday'), a "
+                          "count, or the edge.",
+                          "properties": {"divider": {"type": "string"}, "count": {"type": "integer"}, "edge": {"type": "boolean"}}},
+                "max_items": {"type": "integer", "description": f"Optional: at most this many items (default {READ_MAX_ITEMS})."}},
+                ["ref", "direction"]))
+    else:
+        out.append(tool("note", "Keep a fact for later steps (what you found), without acting.", {"text": _text("The fact.")},
+                        ["text"]))
+    return out
+
+
+async def _plan_round(branch: str, planner: Any, goal: str, corrections: list[str], m: Map, history: list[dict],
+                      screen: dict | None, timeout: float) -> tuple[dict | None, str, str]:
+    """One act or read round by the planning model: (call, model, reason). A refused done or answer, or an ask the
+    person already answered, is planned once more without it, with a note why; nothing left fails the run."""
+    built = build_tools(m, goal, corrections, history, choices=PLAN_CHOICES)
+    names = (*READ_GO_TO, "ask") if branch == "read" else IN_WINDOW
+    base = [t for t in built.tools if t["function"]["name"] in names] + _simple_extras(m, branch)
+    images, seen = screen_blocks(screen, m)
+    items, notes = _read_items(history), _notes(history)
+    dropped: set[str] = set()
+    note, reason, model, call = "", "", "", None
+    for _ in range(3):
+        tools = Tools(tools=[t for t in base if t["function"]["name"] not in dropped], facts=built.facts, goal=goal)
+        state = _simple_state(goal, corrections, m, history, seen=seen, note=note, items=items, notes=notes)
+        name, args, model = await _plan(planner, planning_tools(tools.tools), state, timeout,
+                                        system=READ_SYSTEM if branch == "read" else SIMPLE_SYSTEM, images=images)
+        call, bad = as_call(name, args, m, tools) if name else (None, "no_pick")
+        if call is not None and _instruction_echo(call, goal):
+            call, bad = None, "text_is_instruction"
+        if call is not None and call["tool"] == "done":
+            fact = str(call["args"].get("evidence") or "")
+            bad = "done_before_any_call" if not history else "evidence_unchanged" \
+                if not evidence_moved(fact, history, m, goal) else evidence_fits(fact, built.facts.get(fact, ""), goal, m)
+            note = f"Your done was refused ({bad}): no result shows the goal is met yet. Take the next step."
+        elif call is not None and call["tool"] == "answer":
+            bad = grounded(call["args"]["text"], items, notes, m, screen=branch != "read")
+            note = (f"Your answer was refused ({bad}): answer only from the items read" +
+                    (" (none yet: read first)." if not items else ", every number and name as they say it."))
+        elif call is not None and call["tool"] == "ask" and (answer := _answered(call, history)):
+            bad = "asked_again"
+            note = f'The person already answered that: "{answer}". Keep going with the next step.'
+        reason = f"{reason}; {bad}" if reason and bad else (bad or reason)
+        if not bad or bad in ("no_pick", "text_is_instruction"):
+            break
+        dropped.add(call["tool"] if call is not None else "")
+    if bad and call is not None and call["tool"] in ("done", "ask", "answer"):
+        call = {"tool": "fail", "args": {}, "why": "no step left that meets the goal"}
+    return call, model, reason
+
+
 async def simple_call(*, goal: str, corrections: list[str], map_: dict, history: list[dict],
                       access: tool_router.Access | None, planning: Callable[[], Awaitable[Any]] | None = None,
                       decide_timeout: float = DECIDE_TIMEOUT_S, plan_timeout: float = PLAN_TIMEOUT_S,
@@ -1344,7 +1491,7 @@ async def simple_call(*, goal: str, corrections: list[str], map_: dict, history:
     try:
         short = prompt(goal, corrections, m, history, full=False)
         where, out.model, out.p = await _pick(_route_tool(m), short, access, llm, decide_timeout, plan_timeout)
-        out.branch = where if where in ("bring_up", "in_window") else "in_window"
+        out.branch = {"in_window": "act"}.get(where, where) if where in ("bring_up", "act", "read", "in_window") else "act"
         if out.branch == "bring_up":
             out.by = "decisions"
             target, out.model, out.p = await _pick(_bring_up_tool(m, goal), short, access, llm, decide_timeout, plan_timeout)
@@ -1360,32 +1507,10 @@ async def simple_call(*, goal: str, corrections: list[str], map_: dict, history:
             if planner is None:
                 out.reason = "no_planning_model"
             else:
-                built = build_tools(m, goal, corrections, history, choices=PLAN_CHOICES)
-                images, seen = screen_blocks(screen, m)
-                note = ""
-                for drop in ((), ("done",), ("done", "ask")):
-                    tools = Tools(tools=[t for t in built.tools if t["function"]["name"] in IN_WINDOW and
-                                         t["function"]["name"] not in drop], facts=built.facts, goal=goal)
-                    name, args, out.model = await _plan(planner, planning_tools(tools.tools),
-                                                        _simple_state(goal, corrections, m, history, seen=seen, note=note),
-                                                        plan_timeout, system=SIMPLE_SYSTEM, images=images)
-                    out.by = "planning"
-                    call, bad = as_call(name, args, m, tools) if name else (None, "no_pick")
-                    if call is not None and _instruction_echo(call, goal):
-                        call, bad = None, "text_is_instruction"
-                    if call is not None and call["tool"] == "done":
-                        fact = str(call["args"].get("evidence") or "")
-                        bad = "done_before_any_call" if not history else "evidence_unchanged" \
-                            if not evidence_moved(fact, history, m, goal) else evidence_fits(fact, built.facts.get(fact, ""), goal, m)
-                        note = f"Your done was refused ({bad}): no result shows the goal is met yet. Take the next step."
-                    elif call is not None and call["tool"] == "ask" and (answer := _answered(call, history)):
-                        bad = "asked_again"
-                        note = f'The person already answered that: "{answer}". Keep going with the next step.'
-                    out.reason = f"{out.reason}; {bad}" if out.reason and bad else (bad or out.reason)
-                    if not bad or bad in ("no_pick", "text_is_instruction") or drop == ("done", "ask"):
-                        break
-                if bad and call is not None and call["tool"] in ("done", "ask"):
-                    call = {"tool": "fail", "args": {}, "why": "no step left that shows the goal met"}
+                call, out.model, out.reason = await _plan_round(out.branch, planner, goal, corrections, m, history, screen,
+                                                                plan_timeout)
+                out.by = "planning"
+                out.items_read = len(_read_items(history))
     except Exception as exc:  # noqa: BLE001 -- an ask stands when no model can answer
         out.reason, call = f"simple_failed: {type(exc).__name__}", None
     if call is None:
@@ -1414,7 +1539,8 @@ def record_round(out: Next, decider: str) -> None:
     """Append the round to the round log: branch, tool, by, ms, reason and the target's ref and role. Blocking:
     run it off the event loop. A log that can't be written is skipped."""
     row = {"ts": round(time.time(), 3), "decider": decider, "branch": out.branch, "tool": out.call.get("tool"), "by": out.by,
-           "model": out.model, "p": out.p, "escalated": out.escalated, "ms": out.ms, "reason": out.reason[:160], **out.target}
+           "model": out.model, "p": out.p, "escalated": out.escalated, "ms": out.ms, "reason": out.reason[:160],
+           "items_read": out.items_read, **out.target}
     try:
         path = round_log_path()
         path.parent.mkdir(parents=True, exist_ok=True)
