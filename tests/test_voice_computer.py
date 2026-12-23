@@ -16,7 +16,7 @@ from cowork.server import create_app
 from cowork.services import tool_router, voice_computer as vc
 
 FIXTURES = Path(__file__).resolve().parents[1] / "evals/voice_agent/datasets/v2"
-API_SHA = "7e2c49f4fe311d76162683e9236310dc9d9813726a87a0a7bae45ef202e3c35e"
+API_SHA = "52164389210868e1cc7dbf0b21300a7de51522e39f71c94c17dc733da3a672ad"
 MAP_SHA = "92d53b5df11f23757ef9bd87ac6a8ca02452602616fe0eb7784b27d763f1bd80"
 JEV = "jev-1.13.0"
 ACCESS = tool_router.Access(target=object(), model=JEV)  # type: ignore[arg-type]
@@ -29,6 +29,17 @@ def test_the_contracts_are_the_ones_the_client_vendors_and_the_api_table_matches
     api = json.loads(api_path.read_text())
     assert api["version"] == vc.CONTRACT and json.loads(map_path.read_text())["version"] == vc.MAP_CONTRACT
     assert {name: tuple(spec["args"]) for name, spec in api["tools"].items()} == vc.API
+    assert {kind: tuple(words) for kind, words in api["guard_words"].items()} == vc.GUARD_WORDS
+
+
+def test_a_guard_word_leads_the_label_as_a_whole_word():
+    risky = ("Publish", "Share with team", "Pay now", "Book", "Archive", "Leave channel", "Don't Save", "Delete 3 files",
+             "Send", "  Reply all", "Envía", "Move  to trash")
+    for label in risky:
+        assert vc._SENDS.match(label) or vc._DELETES.match(label), label
+    for label in ("Booking details", "Shared drives", "Postal code", "Payroll", "Sender", "Okay", "Updates"):
+        assert not (vc._SENDS.match(label) or vc._DELETES.match(label) or vc._COMMITS.match(label)), label
+    assert vc._COMMITS.match("Save") and vc._COMMITS.match("OK") and vc._COMMITS.match("Guardar cambios")
 
 
 def _row(ref, label, area="S1", **more):

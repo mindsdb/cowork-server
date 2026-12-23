@@ -100,12 +100,28 @@ _CONTROLS = frozenset({"button", "checkbox", "radiobutton", "popupbutton", "popu
                        "disclosure", "slider", "incrementor"})
 _BROWSERS = frozenset({"safari", "google chrome", "chrome", "arc", "firefox", "microsoft edge", "brave browser", "opera",
                        "chromium", "vivaldi", "orion", "dia"})
-_SENDS = re.compile(r"(?i)^\W*(?:send|post|submit|reply(?: all)?|publish|share|send now|enviar|env[ií]a|publicar)\b")
-_DELETES = re.compile(r"(?i)^\W*(?:delete|remove|trash|move to trash|discard|erase|empty trash|eliminar|borrar|"
-                      r"pay|buy|book|purchase|place order|confirm (?:purchase|payment|booking))\b")
+# The guard words both sides check a label against (computer_api.json "guard_words", the client's GUARD_WORDS): a
+# prefix of the label, word-bounded, longest first.
+GUARD_WORDS = {
+    "sends": ("send", "send now", "post", "submit", "reply", "reply all", "publish", "share", "enviar", "envía", "envia",
+              "publicar"),
+    "deletes": ("delete", "remove", "trash", "move to trash", "empty trash", "discard", "erase", "don't save", "dont save",
+                "leave", "leave channel", "archive", "eliminar", "borrar"),
+    "spends": ("pay", "buy", "book", "purchase", "place order", "confirm purchase", "confirm payment", "confirm booking"),
+    "commits": ("save", "done", "update", "create", "ok", "guardar", "listo", "hecho", "actualizar", "crear", "aceptar"),
+}
+
+
+def _guard_words(*kinds: str) -> re.Pattern[str]:
+    alts = sorted({w for k in kinds for w in GUARD_WORDS[k]}, key=lambda w: (-len(w), w))
+    return re.compile(r"(?i)^[\W_]*(?:" + "|".join(r"\s+".join(map(re.escape, w.split())) for w in alts) + r")(?![^\W_])")
+
+
+_SENDS = _guard_words("sends")
+_DELETES = _guard_words("deletes", "spends")
 _RETURN = frozenset({"return", "enter", "cmd+return", "cmd+enter", "ctrl+return", "ctrl+enter"})
 # Save/Done/Update/Create on an event or form that has guests or recipients sends them invites or the form.
-_COMMITS = re.compile(r"(?i)^\W*(?:save|done|update|create|ok|guardar|listo|hecho|actualizar|crear|aceptar)\b")
+_COMMITS = _guard_words("commits")
 # "Add guests" and "Guests" both name the field; a bare "to" only leads one.
 _GUESTS = re.compile(r"(?i)\b(?:guests?|attendees?|invitees?|participants?|invitados?|asistentes|participantes)\b")
 _RECIPIENTS = re.compile(r"(?i)^\W*(?:to|cc|bcc|para)\b|\b(?:recipients?|destinatarios)\b")
