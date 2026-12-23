@@ -309,6 +309,10 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/projects/{project_id}/shared-context", ("PATCH",)): (
         "open the Project's pages and each agent's note and findings to every agent in the Project"
     ),
+    ("/api/v1/factory/work-items/{work_item_id}/findings-sync", ("GET",)): "read the person's linked Linear destination and sync status",
+    ("/api/v1/factory/work-items/{work_item_id}/findings-sync", ("PUT",)): "authorize or disable ongoing publication of the person's findings to Linear",
+    ("/api/v1/factory/work-items/{work_item_id}/findings-sync/retry", ("POST",)): "retry a publication using the person's Linear connection",
+    ("/api/v1/factory/work-items/{work_item_id}/findings-sync/resolve", ("POST",)): "publish or discard the person's retained local edit",
     ("/api/v1/factory/work-items/{work_item_id}/first-start", ("GET",)): "read the signed-in window’s current first-agent approval and session",
     ("/api/v1/factory/work-items/{work_item_id}/launch-opening", ("GET",)): "read the window's approved launch and exact start line",
     ("/api/v1/search/factory", ("GET",)): "search the signed-in user’s work and agent correspondence across projects",

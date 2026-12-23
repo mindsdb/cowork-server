@@ -8,29 +8,23 @@ metadata:
 
 # Record findings on the work item
 
-Each work item has one findings document. Plan, Build, Review and any other stage contribute to the same Library page with `library_write`, kind `findings`. When sync is enabled, edits are shared with the document on the linked Linear ticket. Without a ticket, the Library holds the record.
+Each work item has one findings document. Plan, Build, Review and any other stage contribute to the same Library page with `library_write`, kind `findings`. Sync shares edits with the linked Linear ticket when enabled. Without a ticket the page stays local.
 
-Plan submits the full ticket draft for sign-off. Cowork records the signed plan and adds the change log entry for each completed hand-off. Every stage saves its own findings and the reasons for its decisions before hand-off. Keep the ticket draft, a requested design or plan artifact, and the resume card in the places their steps require. When assigned to update a different Library page, revise that page and link it from your stage's findings.
+Plan submits the full ticket draft for sign-off. Cowork records the signed plan and adds the change log entry for each completed hand-off. Every stage saves its findings and the reasons for its decisions before hand-off. Keep ticket drafts, requested artifacts and resume cards where their steps require. When updating a different page, link it from your findings.
 
 ## The page
 
-Preserve the headings and entries already on the page. Keep the signed plan under `## Signed plan`, decisions with their reasons under `## Decisions`, and Cowork's hand-off entries under `## Change log`. Leave the signed plan and hand-off entries to Cowork.
-
-Under `## Findings`, use a level-3 heading for the stage, such as `### Build`. Record the result, what supports it, what remains uncertain, and what you recommend. Add the checks you ran under `## How I checked`, labeled by stage. Keep earlier contributions when a stage resumes or a new stage starts.
-
-Use one `## Needs your word` section for the whole work item. When you answer a passage, append it under `## Replies to your notes` on this page.
+Cowork maintains `## Signed plan` and `## Change log`. Record decisions and reasons under `## Decisions`. Under `## Findings`, add a stage heading such as `### Build` with results, evidence, uncertainties and recommendations. Label checks by stage under `## How I checked`. Keep earlier contributions and user edits.
 
 ## Saving and updating
 
-Read `findings_page_id` from `work_item_get`. When it is present, read the page with `library_read` immediately before saving. On the first write, if the page ID is absent or the reserved ID returns `not_found`, send the work item's title, kind `findings`, and your Markdown to `library_write`. Keep the returned page ID. If your report answers a specific request, include it in `asked`. Later saves without `asked` keep it.
+Read `findings_page_id` from `work_item_get`. If present, read the page with `library_read` immediately before saving. If absent or `not_found`, send the item's title, kind `findings`, and Markdown to `library_write`. Keep the returned ID. Include a specific request in `asked`; later saves can omit it.
 
-For an existing page, edit the complete Markdown, preserving the signed plan, change log, other stages' text, and the user's edits. Pass `library_write` the existing `page_id`, the `version` you read as `base_version`, the title, kind `findings`, and a one-line `summary` of at most 200 characters. On `base_version_required` or `base_version_stale`, read the current page and reapply only your contribution. Give the user the link `[title](library:<page_id>)`.
+Edit the full Markdown. Pass the existing `page_id`, the `version` you read as `base_version`, title, kind and a one-line `summary` of at most 200 characters. On `base_version_required` or `base_version_stale`, reread and reapply only your contribution. Link the user to `[title](library:<page_id>)`.
 
-If a save returns `concurrent_with`, the version Cowork kept may hold an answer the user gave meanwhile that your save left out, or an outside edit to the page's file. Your save is already the head: tell the user which version you saved and which concurrent one Cowork kept. Cowork writes a lost answer back under its item, so reread the page before your next save. Wait until you can read the kept version before you try to reconcile, and finish with a link of the form `[title](library:<page_id>)`.
+With `concurrent_with`, the version Cowork kept may hold an answer or outside file edit your save omitted. Your save is the head. Tell the user both versions. Cowork restores lost answers under their questions. Reread before saving and read the retained version before reconciling.
 
-If a save returns `page_file_too_large` (the file is over the size limit), `page_file_unreadable` (can't be read) or `page_file_not_text` (isn't valid UTF-8 text), Cowork couldn't read the page's file or keep it as a version, so nothing was saved. Tell the user which it is, and save again after they fix it.
-
-If a save returns `page_file_link`, tell the user that the page or a folder on its path is a link; Cowork kept the stored version. Ask them to restore a regular file at the page's original path, through real folders, before you retry.
+A `page_file_too_large`, `page_file_unreadable` or `page_file_not_text` error leaves the page unsaved. Report the size, read or UTF-8 error and retry after the user fixes it. On `page_file_link`, Cowork kept the stored version. Ask the user to restore a regular file at the original path through real folders before retrying.
 
 ## Needs your word
 
