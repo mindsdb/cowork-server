@@ -1752,14 +1752,17 @@ def test_the_message_sessions_rollback_drops_its_tables_and_columns_alone_and_ke
         with engine.begin() as connection:
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
-            command.downgrade(config, MESSAGE_SESSIONS_PARENT)
+            rollback = f"{MESSAGE_SESSIONS_REVISION}@{MESSAGE_SESSIONS_PARENT}"
+            head_columns = all_columns(connection)
+            command.downgrade(config, rollback)
             before = all_columns(connection)
+            assert before == {col for col in head_columns if col[0] not in MESSAGE_SESSION_TABLES} - MESSAGE_SESSION_MAIL_COLUMNS
             connection.exec_driver_sql(
                 "INSERT INTO factory_mail (id, user_id, project_id, to_session, kind, chain_id, subject, body,"
                 " created_at) VALUES ('mail_1', 'owner', 'project', 'writer', 'notice', 'c', 's', 'b',"
                 " CURRENT_TIMESTAMP)",
             )
-            command.upgrade(config, MESSAGE_SESSIONS_REVISION)
+            command.upgrade(config, "heads")
             assert connection.exec_driver_sql("SELECT id, peer_msg_id, delivery FROM factory_mail").fetchall() == [
                 ("mail_1", None, None),
             ]
@@ -1776,7 +1779,8 @@ def test_the_message_sessions_rollback_drops_its_tables_and_columns_alone_and_ke
                     " VALUES (?, 'owner', 'project', json_object('line_code', ?, 'name', 'Build'))", (line, line),
                 )
 
-            command.downgrade(config, MESSAGE_SESSIONS_PARENT)
+            command.downgrade(config, rollback)
+            assert lineage.factory_heads(connection=connection) == _heads_without(MESSAGE_SESSIONS_REVISION)
             assert all_columns(connection) == before
             assert connection.exec_driver_sql(
                 "SELECT session_id, json_extract(projection, '$.line_code'), json_extract(projection, '$.name')"
