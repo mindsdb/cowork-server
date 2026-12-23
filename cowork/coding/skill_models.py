@@ -6,6 +6,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, model_validator
 
 from cowork.coding.contracts import ResolvedSkill, utc_now
+from cowork.harnesses.memory.registry import StandardSlot
 
 #: The skill library's folder under a Code store's root (``SkillLibraryService.root``), which holds the sources'
 #: catalog (``SkillSourceStore``), their clones and the session snapshots.
@@ -35,7 +36,9 @@ class TeamSkillSource(BaseModel):
 
 class SkillLibraryItem(BaseModel):
     id: str
-    kind: Literal["skill", "instructions", "workflow"]
+    kind: Literal["skill", "instructions", "workflow", "standard"]
+    #: Which standard a team source's file is; None for every kind but ``standard``.
+    standard: StandardSlot | None = None
     name: str
     description: str = ""
     origin: Literal["team", "personal", "built_in"]

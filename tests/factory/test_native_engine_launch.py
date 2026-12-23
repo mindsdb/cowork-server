@@ -210,10 +210,11 @@ async def test_native_factory_start_scoped_bridge_and_resume(
         task = await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed, timeout=90)
         assert task.factory_owned and task.workspace_path == str(workspace)
         [root] = task.skill_roots
-        assert "Use the project engineering standard." in task.developer_instructions
-        # A GitHub workflow switched on for the Project stays out of a Factory agent's instructions.
+        # The task keeps no team file: each open of the runtime reads the instruction files again, and a GitHub
+        # workflow stays out of a Factory agent altogether.
+        assert "Use the project engineering standard." not in task.developer_instructions
         assert "Run the team's required check" not in task.developer_instructions
-        assert {item.source_path for item in task.resolved_skills if item.origin == "team"} == {"AGENTS.md"}
+        assert [item for item in task.resolved_skills if item.origin == "team"] == []
 
         async def assert_snapshot_skills(runtime):
             response = await asyncio.to_thread(

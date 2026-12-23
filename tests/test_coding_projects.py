@@ -891,6 +891,30 @@ def test_playbook_discovery_never_follows_file_symlinks_outside_the_cache(tmp_pa
     assert "must never enter agent guidance" not in guidance
 
 
+def test_playbook_leaves_a_repositorys_standards_out(tmp_path: Path) -> None:
+    source = repository(tmp_path, "playbook-source")
+    (source / "AGENTS.md").write_text("Keep tests green.\n", encoding="utf-8")
+    (source / "standards").mkdir()
+    (source / "standards" / "coding-standards.md").write_text("Prefer direct code.\n", encoding="utf-8")
+    git(source, "add", ".")
+    git(source, "commit", "-m", "guidance")
+    root = tmp_path / "coding"
+    store = CodeProjectStore(root)
+    store.create(CodeProject(
+        id="playbook-project",
+        name="Playbook project",
+        folders=[ProjectFolder(id="source", name="Source", path=str(source))],
+    ))
+    playbooks = PlaybookService(root, store)
+
+    status = playbooks.configure("playbook-project", str(source), git(source, "branch", "--show-current"))
+    guidance, summary = playbooks.guidance("playbook-project")
+
+    assert [(item.kind, item.path) for item in status.items] == [("instructions", "AGENTS.md")]
+    assert "Prefer direct code." not in guidance
+    assert summary == "Playbook project playbook · 1 active item"
+
+
 def test_playbook_rejects_an_invalid_branch_before_cloning(tmp_path: Path) -> None:
     folder = tmp_path / "product"
     folder.mkdir()
