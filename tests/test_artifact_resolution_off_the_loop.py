@@ -40,6 +40,7 @@ from starlette.types import ASGIApp
 import cowork.db.session as db_session
 from cowork.api.v1 import artifact_scope
 from cowork.api.v1.endpoints import artifact_workspace
+from cowork.coding.service import close_cached_coding_service
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db import units
 from cowork.db.scoped import LOCAL_SCOPE, TenantScope
@@ -1102,8 +1103,16 @@ async def _answered_within(*, request, seconds: float) -> httpx.Response | None:
     return task.result() if done else None
 
 
+@pytest.fixture
+def no_code_service():
+    """Close the Code service an earlier test left running. Its expiry thread
+    reads the file store every few seconds, outside the requests' slots, so a
+    test that counts blocked threads would count that one too."""
+    close_cached_coding_service()
+
+
 async def test_with_every_file_store_call_stuck_the_projects_list_answers(
-    org_project_review, granted_product_permissions, monkeypatch
+    org_project_review, granted_product_permissions, no_code_service, monkeypatch
 ):
     """Enough members' reviews to take every file store slot, each stuck in
     its lookup. Liveness and a member's projects list answer within budget,

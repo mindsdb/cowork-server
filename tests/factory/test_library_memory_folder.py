@@ -549,6 +549,7 @@ def other_store(factory_home, migrated_factory_database, monkeypatch):
     return make
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("store", OTHER_STORES)
 def test_a_save_refuses_a_folder_over_a_memory_folder_another_store_on_this_desktop_keeps(
     folder_api, factory_home, factory_work_item_project, other_store, user, store,
@@ -571,6 +572,7 @@ def test_a_save_refuses_a_folder_over_a_memory_folder_another_store_on_this_desk
     assert _listed(db_uri=db, project_id=project) == set()
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("store", OTHER_STORES)
 def test_a_save_refuses_a_folder_over_the_config_folder_a_tab_another_store_launched_ran_with(
     folder_api, factory_home, factory_work_item_project, other_store, user, store,
@@ -589,6 +591,7 @@ def test_a_save_refuses_a_folder_over_the_config_folder_a_tab_another_store_laun
     assert _save(folder_api, project_id=factory_work_item_project, folder=beside).status_code == 200
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("store", OTHER_STORES)
 def test_a_memory_folder_another_store_on_this_desktop_picks_over_a_library_folder_here_is_refused(
     folder_api, factory_home, factory_work_item_project, other_store, user, store,
@@ -605,6 +608,7 @@ def test_a_memory_folder_another_store_on_this_desktop_picks_over_a_library_fold
     assert memory_folders(db_uri=there, owner=OWNER, project_id=None) == MemoryFolders(**NO_MEMORY_FOLDER)
 
 
+@pytest.mark.sqlite_only
 def test_a_memory_folder_here_over_a_library_folder_another_store_keeps_is_refused(
     folder_api, factory_home, other_store, user,
 ):
@@ -619,6 +623,7 @@ def test_a_memory_folder_here_over_a_library_folder_another_store_keeps_is_refus
     assert _memory(folder_api) == NO_MEMORY_FOLDER
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("store", [
     pytest.param(".", id="the-shared-homes-own-store"),
     pytest.param("orgs/work", id="its-organizations-store"),
@@ -656,6 +661,7 @@ def test_a_quarantine_bucket_no_process_serves_again_refuses_nothing(
     assert _remember(folder_api, team / "claude-memory").status_code == 200
 
 
+@pytest.mark.sqlite_only
 def test_a_store_whose_database_cant_be_read_is_left_out_with_a_warning(
     folder_api, factory_home, factory_work_item_project, user, caplog,
 ):
@@ -683,6 +689,7 @@ def test_a_store_whose_database_cant_be_read_is_left_out_with_a_warning(
     assert unread == {("factory_other_store_unread", "orgs/broken")}
 
 
+@pytest.mark.sqlite_only
 def test_a_memory_folder_another_store_kept_over_a_library_folder_here_is_ignored_at_its_launch(
     folder_api, factory_home, factory_work_item_project, other_store, user, caplog,
 ):

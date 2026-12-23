@@ -49,6 +49,7 @@ from cowork.factory.connector_reads import (
     FactoryConnectorRefusal, GitHubConnectionMissing, ProjectGitHubScope, ProjectRepository, project_github_repository,
 )
 from cowork.factory.contract import COWORK_MCP_SERVER, DRAFT_PR_TOOL, EngineWithdrawal
+from cowork.factory.dialect import json_seq
 from cowork.factory.draft_pr_access import (
     Lack, OwnGit, ask_rules_dropped, connection_gone_reason, connection_host_reason, connection_twice_reason,
     git_summary, missing_reason, not_github_reason, own_git_line, pr_missing, push_missing,
@@ -739,7 +740,7 @@ class DraftPrCalls:
         rows = db.exec(select(AskRow).where(
             AskRow.session_id == session_id, AskRow.user_id == scope.user_id, AskRow.project_id == scope.project_id,
             AskRow.work_item_id == scope.work_item_id, AskRow.state == "open", AskRow.source == "hook",
-            AskRow.kind == "reaches_people", col(AskRow.hook_match)["launch"].as_integer() == scope.launch_seq,
+            AskRow.kind == "reaches_people", json_seq(col(AskRow.hook_match)["launch"]) == scope.launch_seq,
         ).order_by(col(AskRow.opened_seq).desc())).all()
         requested = _requested(draft=draft)
         return [row for row in rows

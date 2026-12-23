@@ -402,7 +402,7 @@ def _model_picked_since_turn(
     ended = aliased(FactoryEventRow)
     replied = select(ended.seq).where(
         ended.session_id == session_id, ended.kind == "turn.ended", ended.seq > started.seq,
-        col(ended.data)["turn_index"].as_integer() == col(started.data)["turn_index"].as_integer(),
+        ended.turn_index == started.turn_index,
         col(ended.data)["reason"].as_string() == "stop",
     ).exists()
     turn_since = session.exec(select(started.seq).where(
@@ -593,11 +593,14 @@ def _relaunch_in_transaction(
         if codex or request.intent == "start_again" or tab.launch_mode != "mindshub":
             raise RelaunchRefused(status_code=409, detail="relaunch_unsupported")
         launch_mode = request.launch_mode
-    # The go that launched the session: its start line starts the agent again, and its pick's Ask in the Inbox
-    # keeps a Codex tab's flags and a Claude Code tab's settings. A Claude Code agent's start line rides Start again,
+    # A Claude Code tab keeps the go's Ask in the Inbox setting. Its start line rides Start again,
     # and a restore or Resume whose chain's start line no process ran (``unrun_go``).
     go = launch_go(session=session, session_id=session_id)
-    ask_first = go_asked_first(go=go)
+    # On a Codex restore, omitting the sandbox lets the stored conversation
+    # keep folders the user removed. Use the current settings even for a
+    # missing or older go. Only this conversation's approved plan can
+    # restore write access (hosted_plan_approved below).
+    ask_first = codex or go_asked_first(go=go)
     go_pick = recorded_pick(go=go)
     # No process since the go or the newest Start again reached Claude Code, which runs the start line it got as its
     # launch prompt only once its folder-trust prompt clears, so a restore or Resume sends the go's line again. That
@@ -616,11 +619,9 @@ def _relaunch_in_transaction(
         start_line_without_plugin = None if codex else go.go_start_line_without_plugin
     if codex and request.intent in ("start_again", "reopen") and go is not None and go_pick is not None:
         # No process ran an agent that starts again, and the person reopens an ended one, so either starts as a new go
-        # does, though an older build recorded its go with Ask in the Inbox off. The go keeps it, and each later
-        # restore reads it there.
+        # does. Update the go for clients that still read its original Ask in the Inbox setting.
         go_pick = codex_asks_first(pick=go_pick)
         go.go_pick = go_pick.model_dump(mode="json")
-        ask_first = go_pick.ask_first
     # A Codex tab's restore, Resume or reopen of the trust step, or of a Start again no process registered on,
     # opens the trust step again, and Start again leaves it. A reopen with a tray send's notes is refused there
     # instead: the trust step runs in place of ``codex resume``, so the notes would reach no conversation. Claude Code

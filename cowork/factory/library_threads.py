@@ -194,8 +194,8 @@ def _conversations(
             group.entries.append(ThreadEntry(author="user", text=row.comment, created_at=row.created_at, send_id=None))
         groups[row.thread_id] = group
 
-    # SQLite orders the unlinked roots first (NULL), then each thread's replies in click order.
-    pairs = session.exec(deliveries.order_by(col(LibraryThreadReplyRow.revision))).all()
+    # The unlinked roots come first (NULL), then each thread's replies in click order.
+    pairs = session.exec(deliveries.order_by(col(LibraryThreadReplyRow.revision).nulls_first())).all()
     carried = tray._carried_by_send(session=session, send_ids=[send.send_id for send, _ in pairs])
     for send, reply in pairs:
         notes = carried[send.send_id]

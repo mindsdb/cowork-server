@@ -6,7 +6,6 @@ Each refusal is checked on the store: a refused relaunch records no launch.
 """
 
 import errno
-import json
 import logging
 import os
 import shutil
@@ -1016,7 +1015,7 @@ async def test_an_agent_started_to_update_a_page_comes_back_with_its_page_grant(
             markdown="The sync job retries four times.\n", page_id=page_id, base_version=1,
         )
     assert saved == {"page_id": page_id, "version": 2, "concurrent_with": None}
-    assert [(version, json.loads(actor)) for version, _, actor in kept_versions(factory_home, page_id)] == [
+    assert [(version, factory_home.stored_json(actor)) for version, _, actor in kept_versions(factory_home, page_id)] == [
         (1, {"kind": "session", "id": "writer"}), (2, {"kind": "session", "id": session_id}),
     ]
 

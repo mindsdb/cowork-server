@@ -1,6 +1,6 @@
-"""Read the "Needs your word" section of a findings page.
+"""Read the sections of a findings page.
 
-This is the only parser of the section. It follows the rule the built-in
+The "Needs your word" parser follows the rule the built-in
 findings skill states (``cowork/skills_builtin/findings-format/SKILL.md``,
 "Cowork reads the section by this rule"), and its tests run over the skill's
 sample pages in ``tests/factory/fixtures/findings_pages``.
@@ -12,6 +12,7 @@ unclosed fences or comments reads in linear time.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 SECTION_HEADING = "## Needs your word"
@@ -76,20 +77,12 @@ def unclosed_block_end(markdown: str) -> str | None:
     return _COMMENT_CLOSE if in_comment else None
 
 
-def read_needs_your_word(markdown: str) -> list[NeedsYourWordItem]:
-    """The section's items in page order, each open or answered.
-
-    A key the page repeats counts once, at its first item.
-    """
-    items: list[NeedsYourWordItem] = []
-    keys: set[str] = set()
+def _visible_lines(*, lines: list[str], start: int = 0) -> Iterator[tuple[int, str]]:
+    """Yield line indexes and text outside fenced examples and HTML comments."""
     fence: str | None = None
     in_comment = False
-    in_section = False
-    seen_section = False
-    # The item an answer line below it would close, until the next item or the section's end.
-    current: int | None = None
-    for number, line in enumerate(page_lines(markdown), start=1):
+    for index in range(start, len(lines)):
+        line = lines[index]
         if fence is not None:
             if _closes(line, fence):
                 fence = None
@@ -107,6 +100,50 @@ def read_needs_your_word(markdown: str) -> list[NeedsYourWordItem]:
             # A comment that closes on its own line hides only that line.
             in_comment = line.find(_COMMENT_CLOSE, comment.end()) < 0
             continue
+        yield index, line
+
+
+def section_headings(*, lines: list[str]) -> Iterator[tuple[int, str]]:
+    """Use the same section boundaries for agent saves, signed plans and hand-offs."""
+    from cowork.factory.library_folder import front_matter_end
+
+    for index, line in _visible_lines(lines=lines, start=front_matter_end(lines=lines)):
+        if _LEVEL_1_OR_2_HEADING.match(line):
+            # A closing run of hashes separated by whitespace is optional in an ATX heading.
+            heading = line.strip()
+            without_hashes = heading.rstrip("#")
+            if without_hashes.endswith((" ", "\t")):
+                heading = without_hashes.rstrip()
+            yield index, " ".join(heading.split(maxsplit=1))
+
+
+def sections(*, markdown: str) -> Iterator[tuple[str, str]]:
+    """Yield the preamble and each level-one or level-two section with its original line endings."""
+    # The captured line breaks occupy the odd indexes, so a line starts at twice its index.
+    parts = _LINE_BREAK.split(markdown)
+    lines = parts[::2]
+    heading = ""
+    start = 0
+    for index, name in section_headings(lines=lines):
+        yield heading, "".join(parts[start:2 * index])
+        start = 2 * index
+        heading = name
+    yield heading, "".join(parts[start:])
+
+
+def read_needs_your_word(markdown: str) -> list[NeedsYourWordItem]:
+    """The section's items in page order, each open or answered.
+
+    A key the page repeats counts once, at its first item.
+    """
+    items: list[NeedsYourWordItem] = []
+    keys: set[str] = set()
+    in_section = False
+    seen_section = False
+    # The item an answer line below it would close, until the next item or the section's end.
+    current: int | None = None
+    for index, line in _visible_lines(lines=page_lines(markdown)):
+        number = index + 1
         if in_section:
             if _LEVEL_1_OR_2_HEADING.match(line):
                 # Only the first section counts, so the read ends here.

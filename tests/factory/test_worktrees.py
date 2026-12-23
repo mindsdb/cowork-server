@@ -25,6 +25,7 @@ from uuid import UUID
 
 import anyio
 import pytest
+import sqlalchemy as sa
 from alembic import command
 from fastapi.testclient import TestClient
 from sqlmodel import Session, SQLModel
@@ -208,10 +209,7 @@ def api(factory_home, factory_work_item_project, add_work_item_project_resources
         @staticmethod
         def move_project(path: Path) -> None:
             """Point the Project's own folder at ``path``."""
-            connection = factory_home.connect()
-            connection.execute("UPDATE projects SET path = ?", (str(path),))
-            connection.commit()
-            connection.close()
+            factory_home.execute(sql="UPDATE projects SET path = ?", parameters=(str(path),))
 
         @staticmethod
         def point_checkout(name: str, path: Path, *, commands: list[ProjectCommand] | None = None) -> None:
@@ -1068,6 +1066,7 @@ def roll_back_coordinator_worktrees(factory_home) -> None:
         engine.dispose()
 
 
+@pytest.mark.sqlite_only
 def test_branch_revision_preserves_legacy_reader_and_guards_live_branch_folder(api, factory_home):
     api.repository("server")
     item = api.work_item()
@@ -1105,6 +1104,7 @@ def test_branch_revision_preserves_legacy_reader_and_guards_live_branch_folder(a
         engine.dispose()
 
 
+@pytest.mark.sqlite_only
 def test_the_coordinator_revision_downgrades_to_work_item_rows_alone_and_upgrades_again(api, factory_home):
     repo = api.repository("server")
     item = api.prepare(api.work_item()).json()["worktrees"][0]
@@ -1151,6 +1151,7 @@ def test_the_coordinator_revision_downgrades_to_work_item_rows_alone_and_upgrade
         connection.close()
 
 
+@pytest.mark.sqlite_only
 def test_a_coordinators_project_folder_lets_the_revision_downgrade(api, factory_home):
     """Cowork never removes the Project's own folder, so a coordinator's row for it holds no downgrade."""
     folder = api.home.parent / "outside" / "alpha"
@@ -1524,10 +1525,7 @@ def test_restoring_a_commit_git_no_longer_has_is_refused_with_gits_error(api, fa
     api.repository("server")
     entry = api.prepare(api.work_item()).json()["worktrees"][0]
     api.delete(entry["worktree_id"])
-    connection = factory_home.connect()
-    connection.execute("UPDATE factory_worktrees SET \"commit\" = ?", ("0" * 40,))
-    connection.commit()
-    connection.close()
+    factory_home.execute(sql="UPDATE factory_worktrees SET \"commit\" = ?", parameters=("0" * 40,))
 
     response = api.restore()
 
@@ -1542,10 +1540,9 @@ def test_restore_refuses_a_record_cowork_did_not_make(api, factory_home, tmp_pat
     entry = api.prepare(api.work_item()).json()["worktrees"][0]
     api.delete(entry["worktree_id"])
     elsewhere = tmp_path / "elsewhere"
-    connection = factory_home.connect()
-    connection.execute(f"UPDATE factory_worktrees SET \"{column}\" = ?", (str(elsewhere) if column == "path" else "HEAD",))
-    connection.commit()
-    connection.close()
+    factory_home.execute(
+        sql=f"UPDATE factory_worktrees SET \"{column}\" = ?", parameters=(str(elsewhere) if column == "path" else "HEAD",),
+    )
 
     response = api.restore()
 
@@ -1560,10 +1557,7 @@ def test_a_restore_that_fails_on_the_second_repository_keeps_nothing_and_the_ret
     item = api.work_item(RepositorySelection(resource_id="server"), RepositorySelection(resource_id="desktop"))
     entries = api.prepare(item).json()["worktrees"]
     assert api.release().json()["removed"] == [entry["worktree_id"] for entry in entries]
-    connection = factory_home.connect()
-    connection.execute("UPDATE factory_worktrees SET \"commit\" = ? WHERE resource_id = 'desktop'", ("0" * 40,))
-    connection.commit()
-    connection.close()
+    factory_home.execute(sql="UPDATE factory_worktrees SET \"commit\" = ? WHERE resource_id = 'desktop'", parameters=("0" * 40,))
 
     refused = api.restore()
 
@@ -1572,10 +1566,9 @@ def test_a_restore_that_fails_on_the_second_repository_keeps_nothing_and_the_ret
     assert [removed is not None for (removed,) in factory_home.rows(
         sql="SELECT removed_at FROM factory_worktrees ORDER BY position",
     )] == [True, True]
-    connection = factory_home.connect()
-    connection.execute("UPDATE factory_worktrees SET \"commit\" = ? WHERE resource_id = 'desktop'", (entries[1]["commit"],))
-    connection.commit()
-    connection.close()
+    factory_home.execute(
+        sql="UPDATE factory_worktrees SET \"commit\" = ? WHERE resource_id = 'desktop'", parameters=(entries[1]["commit"],),
+    )
 
     restored = api.restore().json()
 
@@ -1888,10 +1881,7 @@ def test_restore_moves_a_link_at_a_worktrees_path_aside_without_what_it_points_a
     if not prepared:
         # As after a sidecar stopped during setup, so a restore that took the
         # link for the worktree would copy into it and run setup there.
-        connection = factory_home.connect()
-        connection.execute("UPDATE factory_worktrees SET prepared_at = NULL")
-        connection.commit()
-        connection.close()
+        factory_home.execute(sql="UPDATE factory_worktrees SET prepared_at = NULL")
 
     restored = api.restore()
 
@@ -1915,10 +1905,7 @@ def test_restore_refuses_a_link_above_a_worktrees_path_and_writes_nothing_throug
     session.symlink_to(elsewhere)
     (elsewhere / "server" / ".env.local").unlink()
     (elsewhere / "server" / "setup-env.txt").unlink()
-    connection = factory_home.connect()
-    connection.execute("UPDATE factory_worktrees SET prepared_at = NULL")
-    connection.commit()
-    connection.close()
+    factory_home.execute(sql="UPDATE factory_worktrees SET prepared_at = NULL")
 
     with pytest.raises(OSError):
         worktrees_module.restore_worktrees(
@@ -2068,10 +2055,16 @@ def test_another_owners_worktree_answers_404(api, monkeypatch):
 def test_the_worktree_table_keeps_one_index_beside_its_unique_keys(factory_home):
     run_factory_migrations(db_uri=factory_home.db_uri)
 
-    indexes = factory_home.rows(sql="SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'factory_worktrees'")
+    # SQLAlchemy's inspector reads either database's catalog. It leaves out SQLite's
+    # automatic indexes, and it marks PostgreSQL's indexes that back a unique key.
+    inspector = sa.inspect(db_session.get_engine(factory_home.db_uri))
+    indexes = inspector.get_indexes("factory_worktrees")
+    unique_keys = inspector.get_unique_constraints("factory_worktrees")
 
-    assert sorted(name for name, sql in indexes if sql is not None) == ["ix_factory_worktrees_work_item_id"]
-    assert len([name for name, sql in indexes if sql is None]) == 2, "UNIQUE (session_id, position) and UNIQUE (public_id)"
+    assert sorted(index["name"] for index in indexes if not index.get("duplicates_constraint")) == [
+        "ix_factory_worktrees_work_item_id",
+    ]
+    assert sorted(key["column_names"] for key in unique_keys) == [["public_id"], ["session_id", "position"]]
 
 
 @pytest.mark.parametrize("method, path", [

@@ -393,7 +393,7 @@ def _project_exit(*, db: Session, launch: FactoryEventRow, receipt: FactoryHoste
             FactoryEventRow.seq > opener.seq, col(FactoryEventRow.data)["historical"].as_boolean().is_not(True),
             col(FactoryEventRow.kind).in_(("failed", "interrupted"))
             | ((FactoryEventRow.kind == "turn.ended")
-               & (col(FactoryEventRow.data)["turn_index"].as_integer() >= opener.data["turn_index"])),
+               & (col(FactoryEventRow.turn_index) >= opener.data["turn_index"])),
         ).limit(1)).first() is None
         # The agent may still run a turn whose opener a records delete removed.
         open_turn = open_turn or (row is not None and row.in_a_deleted_turn(launch_seq=launch.seq))
@@ -417,7 +417,7 @@ def _project_exit(*, db: Session, launch: FactoryEventRow, receipt: FactoryHoste
         trust_step = runs_the_trust_step(launch=launch, tab=tab)
         # A Stop that ended the process asked for this exit.
         not_back = (not trust_step and last_end is None and not (stopped and registered_on(launch=launch, tab=tab))
-                    and never_came_back(session=db, launch=launch, exit_code=receipt.exit_code))
+                    and never_came_back(session=db, launch=launch, exit_code=receipt.exit_code, projection=row))
         # The trust step's exit, whatever its code, leaves the agent Stopped for Start again.
         failed = receipt.exit_code != 0 or (
             last_end is None and hook_end is None and not reached_harness(session=db, launch=launch, projection=row)

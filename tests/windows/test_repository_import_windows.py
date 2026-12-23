@@ -10,6 +10,7 @@ from cowork.factory.repository_import import RepositoryImportRefused, add_reposi
 from cowork.factory.repository_import_contract import RepositoryImportSelection
 from tests.factory.conftest import (
     factory_database_template as factory_database_template,
+    factory_db_uri as factory_db_uri,
     factory_home as factory_home,
     factory_work_item_project as factory_work_item_project,
     migrated_factory_database as migrated_factory_database,

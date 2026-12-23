@@ -179,6 +179,8 @@ def test_start_build_review_and_debug_verify_feed_the_router_group(store, factor
     with read_transaction(db_uri=store.db_uri) as session:
         assert get_work_item_rollup(session=session, work_item_id=debug_item.id).findings is None
 
+    # The -> and ->> operators read the launch on both SQLite and PostgreSQL. ultracode is a JSON boolean, and ->> reads
+    # it as 0 on SQLite but as 'false' on PostgreSQL, so the query compares the JSON value itself with false.
     group, = store.rows(sql="""
         SELECT COUNT(*), SUM(r.usd_priced), SUM(r.unpriced_requests), SUM(r.working_hours),
                COUNT(DISTINCT CASE WHEN w.outcome = 'merged' THEN w.work_item_id END)
@@ -186,11 +188,11 @@ def test_start_build_review_and_debug_verify_feed_the_router_group(store, factor
           JOIN factory_run_rollups r ON r.session_id = s.session_id
           LEFT JOIN factory_work_item_rollups w ON w.work_item_id = s.work_item_id
          WHERE s.work_kind = 'small_fix' AND s.flow_agent = 'build'
-           AND json_extract(s.launch, '$.launched.harness') = 'claude_code'
-           AND json_extract(s.launch, '$.launched.launch_mode') = 'mindshub'
-           AND json_extract(s.launch, '$.launched.model') IS NULL
-           AND json_extract(s.launch, '$.launched.effort') = 'high'
-           AND json_extract(s.launch, '$.launched.ultracode') = 0
+           AND (s.launch -> 'launched') ->> 'harness' = 'claude_code'
+           AND (s.launch -> 'launched') ->> 'launch_mode' = 'mindshub'
+           AND (s.launch -> 'launched') ->> 'model' IS NULL
+           AND (s.launch -> 'launched') ->> 'effort' = 'high'
+           AND (s.launch -> 'launched') -> 'ultracode' = 'false'
     """)
     assert group == (1, 2_100, 0, pytest.approx(20 / 3_600), 0)
 
@@ -287,17 +289,34 @@ def test_failed_settlement_rolls_back_then_replay_counts_each_genuine_attempt_on
     record_request(db_uri=store.db_uri, request=first, now=_at(1))
     _end(store=store, turn=turn)
     with write_transaction(db_uri=store.db_uri) as session:
-        session.connection().exec_driver_sql("""
-            CREATE TRIGGER fail_settlement BEFORE INSERT ON factory_request_records
-            BEGIN SELECT RAISE(ABORT, 'fixture settlement failure'); END
-        """)
+        if store.database is not None:
+            session.connection().exec_driver_sql("""
+                CREATE TRIGGER fail_settlement BEFORE INSERT ON factory_request_records
+                BEGIN SELECT RAISE(ABORT, 'fixture settlement failure'); END
+            """)
+        else:
+            # PostgreSQL's trigger runs a function. The integrity_constraint_violation code makes the driver raise
+            # IntegrityError, as SQLite's RAISE(ABORT) does.
+            session.connection().exec_driver_sql("""
+                CREATE FUNCTION fail_settlement() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION 'fixture settlement failure' USING ERRCODE = 'integrity_constraint_violation'; END
+                $$
+            """)
+            session.connection().exec_driver_sql("""
+                CREATE TRIGGER fail_settlement BEFORE INSERT ON factory_request_records
+                FOR EACH ROW EXECUTE FUNCTION fail_settlement()
+            """)
     with pytest.raises(IntegrityError, match="fixture settlement failure"):
         flush_due_requests(db_uri=store.db_uri, now=_at(50))
     assert store.rows(sql="SELECT COUNT(*) FROM factory_events WHERE kind = 'usage.request'") == [(0,)]
     assert store.rows(sql="SELECT COUNT(*) FROM factory_request_records") == [(0,)]
     assert read_session_record(db_uri=store.db_uri, session_id="retry").usd_list == 0
     with write_transaction(db_uri=store.db_uri) as session:
-        session.connection().exec_driver_sql("DROP TRIGGER fail_settlement")
+        if store.database is not None:
+            session.connection().exec_driver_sql("DROP TRIGGER fail_settlement")
+        else:
+            session.connection().exec_driver_sql("DROP TRIGGER fail_settlement ON factory_request_records")
+            session.connection().exec_driver_sql("DROP FUNCTION fail_settlement()")
 
     dispose_engines()
     flush_due_requests(db_uri=store.db_uri, now=_at(51))

@@ -15,6 +15,7 @@ from cowork.common.claude_identifiers import identifier, model_identifier
 from cowork.factory import codex_hook_inputs as hooks
 from cowork.factory.codex_health import TELEMETRY_INTERVAL, observe_hook, observe_match
 from cowork.factory.codex_hook_adapter import accept_conversation_start, tab_launch
+from cowork.factory.dialect import on_postgresql
 from cowork.factory.measurement_contracts import RequestInput, Tokens
 from cowork.factory.measurement_rollups import record_vendor_turn_cost
 from cowork.factory.measurement_timing import open_compaction_clock
@@ -37,7 +38,7 @@ def _digest(value: str) -> str:
 def _turn(session: Session, launch: FactoryEventRow, thread: str, native_turn: str | None) -> int | None:
     if not native_turn:
         return None
-    return session.exec(select(col(FactoryEventRow.data)["turn_index"].as_integer()).where(
+    return session.exec(select(FactoryEventRow.turn_index).where(
         FactoryEventRow.session_id == launch.session_id, FactoryEventRow.seq > launch.seq,
         FactoryEventRow.harness_session_id == thread, FactoryEventRow.kind == "turn.started",
         FactoryEventRow.prompt_id == native_turn,
@@ -64,8 +65,11 @@ def _counterpart(session: Session, observation: FactoryCodexObservation, source:
         query = query.where(or_(col(row.match_from).is_(None), row.match_from <= observation.at))
     elif observation.match_from is not None:
         query = query.where(row.at >= observation.match_from)
-    return session.exec(query.order_by(row.at, col(row.payload)["observation"]["stamp"].as_string(),
-                                       sa.literal_column("rowid")).limit(1)).first()
+    # SQLite breaks the last tie by insertion order. PostgreSQL has no rowid, and the
+    # key's observation id is the one column left that tells two candidates apart.
+    last = col(row.observation_id) if on_postgresql(session) else sa.literal_column("rowid")
+    return session.exec(query.order_by(row.at, col(row.payload)["observation"]["stamp"].as_string(), last)
+                        .limit(1)).first()
 
 
 def _effort(session: Session, row: FactoryCodexObservation, completion: CodexObservation, main: str | None):

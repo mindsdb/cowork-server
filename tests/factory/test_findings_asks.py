@@ -64,7 +64,7 @@ def head_markdown(factory_home, page_id: str) -> str:
 
 def version_actors(factory_home, page_id: str) -> list[tuple[int, str, int | None]]:
     return factory_home.rows(
-        sql="SELECT version, json_extract(actor, '$.kind'), base_version FROM page_versions WHERE page_id = ? ORDER BY version",
+        sql="SELECT version, actor ->> 'kind', base_version FROM page_versions WHERE page_id = ? ORDER BY version",
         parameters=(page_id,),
     )
 
@@ -130,7 +130,7 @@ def test_a_dropped_key_withdraws_and_a_moved_item_keeps_its_ask_at_the_new_line(
     assert kept.line == before["q1"].line + 10
     assert head_markdown(factory_home, written.page_id).split("\n")[kept.line - 1] == "- [q1] Question 1?"
     withdrawn, = [event for event in factory_home.rows(
-        sql="SELECT json_extract(data, '$.reason') FROM factory_events WHERE kind = 'ask.withdrawn'",
+        sql="SELECT data ->> 'reason' FROM factory_events WHERE kind = 'ask.withdrawn'",
     )]
     assert withdrawn == (DROPPED_REASON,)
     assert stored_page(factory_home, written.page_id).open_asks == 2
@@ -142,7 +142,7 @@ def test_an_answer_line_written_outside_the_inbox_withdraws_the_ask_and_records_
     write_report(markdown=page(*questions(3), "  **Answer (user):** Written by the agent."), page_id=written.page_id, base_version=1)
     row, = [row for row in asks(factory_home, written.page_id) if row.ask_id == q3.ask_id]
     assert (row.state, row.answer_text, row.answer_version) == ("withdrawn", None, None)
-    assert factory_home.rows(sql="SELECT json_extract(data, '$.reason') FROM factory_events WHERE kind = 'ask.withdrawn'") == [
+    assert factory_home.rows(sql="SELECT data ->> 'reason' FROM factory_events WHERE kind = 'ask.withdrawn'") == [
         (ANSWERED_ON_PAGE_REASON,),
     ]
     assert factory_home.rows(sql="SELECT count(*) FROM factory_mail") == [(0,)]
@@ -233,6 +233,31 @@ def test_an_editor_save_that_crossed_the_inbox_answer_gets_the_answer_written_ba
     assert list(open_by_key(factory_home, written.page_id)) == ["q2"]
 
 
+def test_an_answer_written_back_splits_the_users_run_and_stays_out_of_both(
+    factory_home, write_report, library_api, handoff_held,
+):
+    written = write_report(markdown=page(*questions(2)))
+    q1 = open_by_key(factory_home, written.page_id)["q1"]
+    assert answer(library_api, q1.ask_id, "Both together.").status_code == 200
+
+    def save(*, base_version, markdown):
+        saved = library_api.post(f"{PAGES}/{written.page_id}/versions", headers=WINDOW, json={
+            "base_version": base_version, "body_markdown": markdown, "save_id": str(uuid.uuid4()),
+        })
+        assert saved.status_code == 201
+        return saved.json()["version"]
+
+    # Version 3 drops the answer, so the sidecar writes it back as version 4, and version 5 keeps it.
+    assert save(base_version=1, markdown=page(*questions(2), above=1)) == 3
+    assert save(base_version=4, markdown=head_markdown(factory_home, written.page_id) + "\nMore.\n") == 5
+    listed = library_api.get(f"{PAGES}/{written.page_id}/versions").json()
+    assert [version["version"] for version in listed["versions"]] == [5, 4, 3, 2, 1]
+    assert listed["runs"] == [
+        {"first_version": 5, "last_version": 5, "base_version": 4},
+        {"first_version": 3, "last_version": 3, "base_version": 1},
+    ]
+
+
 def test_a_later_version_that_drops_an_answer_line_opens_a_new_ask(factory_home, write_report, library_api, handoff_held):
     written = write_report(markdown=page(*questions(2)))
     q1 = open_by_key(factory_home, written.page_id)["q1"]
@@ -250,7 +275,7 @@ def test_delete_withdraws_the_pages_asks_and_restore_opens_them_again(factory_ho
     assert open_by_key(factory_home, written.page_id) == {}
     assert stored_page(factory_home, written.page_id).open_asks == 0
     assert {reason for (reason,) in factory_home.rows(
-        sql="SELECT json_extract(data, '$.reason') FROM factory_events WHERE kind = 'ask.withdrawn'",
+        sql="SELECT data ->> 'reason' FROM factory_events WHERE kind = 'ask.withdrawn'",
     )} == {TRASHED_REASON}
     assert library_api.post(f"{PAGES}/{written.page_id}/restore", headers=WINDOW).status_code == 204
     after = open_by_key(factory_home, written.page_id)

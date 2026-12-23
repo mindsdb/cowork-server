@@ -56,7 +56,7 @@ def _ended_restored(*, db: Session, session_id: str, launch_seq: int, turn_index
         FactoryEventRow.session_id == session_id, FactoryEventRow.seq > launch_seq,
         FactoryEventRow.kind == "turn.ended", FactoryEventRow.source == "sidecar",
         data["restored"].as_boolean().is_(True), data["historical"].as_boolean().is_not(True),
-        data["turn_index"].as_integer() == turn_index,
+        col(FactoryEventRow.turn_index) == turn_index,
     ).limit(1)).first() is not None
 
 
@@ -172,7 +172,7 @@ def _own_turn(*, db: Session, state: FactoryClaudeHookState) -> int:
     The agent list's turns raise ``state.turn_index`` (``_receipt``), so a
     prompt takes the index after them, but they open no turn of the writer's
     hooks (``tray_turns``)."""
-    newest = db.exec(select(func.max(col(FactoryEventRow.data)["turn_index"].as_integer())).where(
+    newest = db.exec(select(func.max(col(FactoryEventRow.turn_index))).where(
         FactoryEventRow.session_id == state.session_id, FactoryEventRow.seq > state.launch_seq,
         FactoryEventRow.kind == "turn.started", _writer_opener(),
     )).one()
@@ -191,7 +191,7 @@ def _historic(*, db: Session, state: FactoryClaudeHookState, turn_index: int, se
 
 def _openers(*, hook: ReceivedHook, state: FactoryClaudeHookState):
     """Each turn that the writer's own prompts opened in the hook's conversation, with the stream order of its newest."""
-    index = col(FactoryEventRow.data)["turn_index"].as_integer()
+    index = col(FactoryEventRow.turn_index)
     return select(index, func.max(FactoryEventRow.seq)).where(
         FactoryEventRow.session_id == state.session_id, FactoryEventRow.harness_session_id == hook.payload.session_id,
         FactoryEventRow.seq > state.launch_seq, col(FactoryEventRow.kind).in_(("turn.started", "mail.wake_observed")),
@@ -202,7 +202,7 @@ def _openers(*, hook: ReceivedHook, state: FactoryClaudeHookState):
 def _carrying_turn(*, db: Session, hook: ReceivedHook, state: FactoryClaudeHookState) -> tuple[int, int] | None:
     """The newest turn whose prompt carried the hook's prompt ID, with its newest opener's stream order."""
     return db.exec(_openers(hook=hook, state=state).where(FactoryEventRow.prompt_id == hook.payload.prompt_id).order_by(
-        col(FactoryEventRow.data)["turn_index"].as_integer().desc(),
+        col(FactoryEventRow.turn_index).desc(),
     ).limit(1)).first()
 
 
@@ -219,7 +219,7 @@ def _prompt_turn(*, db: Session, hook: ReceivedHook, state: FactoryClaudeHookSta
         return turn_index, _historic(db=db, state=state, turn_index=turn_index, seq=seq)
     # Older harnesses omit prompt_id on the opener. Preserve their existing attribution.
     known = db.exec(_openers(hook=hook, state=state).where(
-        col(FactoryEventRow.data)["turn_index"].as_integer() == state.turn_index, col(FactoryEventRow.prompt_id).is_not(None),
+        col(FactoryEventRow.turn_index) == state.turn_index, col(FactoryEventRow.prompt_id).is_not(None),
     )).first()
     return (state.turn_index, False) if known is None else (None, True)
 
@@ -243,7 +243,7 @@ def _joined_turn(
     if drained is not None:
         return drained
     unidentified = db.exec(_openers(hook=hook, state=state).where(
-        col(FactoryEventRow.data)["turn_index"].as_integer() == state.turn_index,
+        col(FactoryEventRow.turn_index) == state.turn_index,
     ).having(func.count(col(FactoryEventRow.prompt_id)) == 0)).first()
     if unidentified is None or _turn_end_recorded(db=db, session_id=state.session_id, turn_index=state.turn_index):
         return None
@@ -271,7 +271,7 @@ def _turn_end_recorded(*, db: Session, session_id: str, turn_index: int) -> bool
     """Whether the writer's own hooks or Cowork's Stop ended ``turn_index``.
     The agent list's ``turn.ended`` ends no turn of the writer's hooks (``tray_turns``)."""
     return db.exec(select(FactoryEventRow.seq).where(
-        FactoryEventRow.session_id == session_id, col(FactoryEventRow.data)["turn_index"].as_integer() == turn_index,
+        FactoryEventRow.session_id == session_id, col(FactoryEventRow.turn_index) == turn_index,
         or_(and_(FactoryEventRow.kind == "turn.ended", FactoryEventRow.source == "hook"), FactoryEventRow.kind == "stopped"),
     ).limit(1)).first() is not None
 
@@ -281,7 +281,7 @@ def _opener_seq(*, db: Session, state: FactoryClaudeHookState, turn_index: int) 
     return db.exec(select(func.max(FactoryEventRow.seq)).where(
         FactoryEventRow.session_id == state.session_id, FactoryEventRow.seq > state.launch_seq,
         FactoryEventRow.kind == "turn.started", _writer_opener(),
-        col(FactoryEventRow.data)["turn_index"].as_integer() == turn_index,
+        col(FactoryEventRow.turn_index) == turn_index,
     )).one() or state.launch_seq
 
 

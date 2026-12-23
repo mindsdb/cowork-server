@@ -83,9 +83,11 @@ def _client(root: Path, *, timeout: int = _SETUP_SECONDS):
 
 def _setup(root: Path) -> None:
     from openai_codex.generated.v2_all import WindowsSandboxSetupStartResponse
+    from cowork.coding import windows_setup
+    from cowork.coding.engines.codex_config import persistent_home
     from cowork.coding.engines.codex_events import payload_dict
 
-    with _client(root) as (client, cwd):
+    with windows_setup.recorded(persistent_home(local_home(root)), persistent_home(root)), _client(root) as (client, cwd):
         if ready(client):
             return
         response = client.request(

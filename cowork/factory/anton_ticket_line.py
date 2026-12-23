@@ -26,11 +26,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID
 
+import sqlalchemy as sa
 from sqlalchemy import and_, func, or_
+from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
 
 from cowork.agent_warmup import wait_for_agent_runtime
 from cowork.factory.anton_events import read_anton_launch
+from cowork.factory.dialect import on_postgresql
 from cowork.factory.engine_events import serves_desktop_store
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.handoffs import approved_start_draft, current_flow_session, linear_ticket_pending
@@ -149,6 +152,14 @@ def _recipient(*, db_uri: str, owner: str, ask_id: str) -> _Delivery | None:
                          model=agent.pick.model, effort=agent.pick.effort)
 
 
+def _json_text(*, db: Session, document: ColumnElement) -> ColumnElement:
+    """The JSON ``document`` read as text: a string's own characters, and any other value's JSON. SQLite reads it
+    with ``json_extract`` at ``$``, and PostgreSQL with ``#>>`` at the empty path."""
+    if on_postgresql(db):
+        return document.op("#>>", return_type=sa.String)(sa.literal_column("'{}'::text[]"))
+    return func.json_extract(document, "$")
+
+
 def _ticket_line_due(*, db: Session, row: AskRow, item: WorkItem) -> bool:
     """Whether the signed draft ``row`` is the one whose Linear ticket ``item``'s Plan still has to preview."""
     if (row.session_id is None or item.state != "in_progress" or item.flow_step != "start_work"
@@ -184,7 +195,7 @@ def _settle_saved(*, db_uri: str, owner: str, ask_id: str, delivery: _Delivery) 
         # ResponsesHandler preserves the exact string as the user message's JSON content.
         saved = db.exec(select(Message.id).where(
             Message.conversation_id == UUID(delivery.session_id), Message.role == Role.user,
-            func.json_extract(col(Message.content), "$") == delivery.line,
+            _json_text(db=db, document=col(Message.content)) == delivery.line,
         ).limit(1)).first()
         if saved is None:
             return False

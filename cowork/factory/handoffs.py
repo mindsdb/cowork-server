@@ -25,7 +25,7 @@ from cowork.factory.contract import (
     DRAFT_PR_TOOL, FINAL_HANDOFF_WITHDRAWAL, LINEAR_CREATE_TOOL, START_DRAFT_MAX_CHARS, ClaudeStartEffort, CodexEffort, LaunchFailedReason,
     ModelId, StartHarness,
 )
-from cowork.factory.events import END_AGENT_REASON, NOT_BACK_REASON, EventSource, HarnessPick, LaunchPick, SessionEnded
+from cowork.factory.events import END_AGENT_REASON, EventSource, HarnessPick, LaunchPick, SessionEnded
 from cowork.factory.findings_document import item_findings_id
 from cowork.factory.findings_section import page_lines
 from cowork.factory.first_start import PICK_KIND_INSTRUCTION, first_start_row, kind_words, update_page_instruction
@@ -1803,16 +1803,10 @@ def agent_ended(*, session: Session, event: SessionEnded, row: FactoryEventRow) 
     if not subject or subject[0].harness != event.harness or subject[0].data["flow_agent"] != item.flow_step:
         return
     users_end = event.source == "launcher" and event.data.reason == END_AGENT_REASON
-    if event.source == "launcher" and event.data.reason == NOT_BACK_REASON:
-        # The agent never came back from its relaunch, so it still waits at its sign-off, and Resume tries again.
-        return
     launch, tab = subject[0], session.get(FactoryHostedTab, event.session_id)
     if not users_end and started_no_agent(session=session, launch=launch, tab=tab):
-        # No agent ran in this launch: Codex's trust step sends no start line, a Start again that no process
-        # registered on started nothing, and the trust step desktop main opened in place of a resume resumed
-        # nothing. The user's Start again starts or resumes this agent, and an ended card's Run again would start
-        # a second one beside it. End agent rules Start again out, so it opens the ended card, whose Run again
-        # runs the step again on any harness.
+        # The user's Start again or Resume still starts this agent after a trust step or a refused relaunch.
+        # An ended card's Run again would start a second one beside it. End agent rules that recovery out.
         return
     owed = skill_stops.owed(db=session, item=item, session_id=event.session_id,
                           steps=skill_stops.stage_steps(db=session, item=item, session_id=event.session_id), before=None)

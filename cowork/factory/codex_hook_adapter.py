@@ -24,6 +24,7 @@ from cowork.factory.claude_hook_mapping import HookEnvelope, HookObservation, to
 from cowork.factory.claude_permission_asks import id_digest
 from cowork.factory.codex_rollout import reset_time
 from cowork.factory.contract import WRAP_UP_TEXT
+from cowork.factory.dialect import json_seq
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.handoffs import withdraw_hosted_plan_on_conversation_change
 from cowork.factory.measurement_boundaries import last_turn_index
@@ -169,7 +170,7 @@ def _started_turn(*, db: Session, state: FactoryClaudeHookState, turn_id: str | 
     """The index of the launch's turn whose prompt carried Codex's ``turn_id``; None when no prompt did."""
     if not turn_id:
         return None
-    return db.exec(select(col(FactoryEventRow.data)["turn_index"].as_integer()).where(
+    return db.exec(select(FactoryEventRow.turn_index).where(
         FactoryEventRow.session_id == state.session_id, FactoryEventRow.seq > state.launch_seq,
         FactoryEventRow.kind == "turn.started", FactoryEventRow.prompt_id == turn_id,
     ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
@@ -466,7 +467,7 @@ def _unreported_runs(*, db: Session, launch: FactoryEventRow, began: datetime) -
     return list(db.exec(select(AskRow).where(
         AskRow.user_id == launch.user_id, AskRow.project_id == launch.project_id,
         AskRow.session_id == launch.session_id, AskRow.harness == "codex_tab", AskRow.state == "answered_in_tab",
-        mark["launch"].as_integer() == launch.seq, mark["run_unreported"].as_boolean().is_(True),
+        json_seq(mark["launch"]) == launch.seq, mark["run_unreported"].as_boolean().is_(True),
         AskRow.opened_at < began,
     )).all())
 

@@ -35,7 +35,8 @@ def hook(store, cap, tool_id, second, *, success=True, tool_name="Read"):
 
 def assert_counts(store, *, calls, failures):
     for table in ("factory_run_rollups", "factory_turn_rollups"):
-        assert store.rows(sql=f"SELECT json_extract(tool_calls,'$.Read'),tool_failures FROM {table}") == [(calls, failures)]
+        # ->> reads a key on both databases, and PostgreSQL answers it as text, so it is cast back to a count.
+        assert store.rows(sql=f"SELECT CAST(tool_calls->>'Read' AS INTEGER),tool_failures FROM {table}") == [(calls, failures)]
 
 
 @pytest.mark.parametrize("reports_first", [True, False])
@@ -71,6 +72,7 @@ def test_exact_tool_identity_takes_precedence_over_anonymous_pairing(tab, keyed_
     assert_counts(store, calls=3, failures=1)
 
 
+@pytest.mark.sqlite_only
 def test_receipts_and_legacy_counts_survive_downgrade_upgrade_and_replay(tab):
     store, cap = tab
     boundary(store, cap, 0, 0, open_turn=True, prompt="one")
@@ -104,6 +106,7 @@ def test_receipts_and_legacy_counts_survive_downgrade_upgrade_and_replay(tab):
     assert store.rows(sql="SELECT source_event_id FROM factory_events WHERE source='otel' AND kind='tool.used'") == [(None,), (None,)]
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("hook_first", [True, False])
 def test_unknown_tool_names_match_the_native_other_bucket_and_round_trip(tab, hook_first):
     store, cap = tab
@@ -133,6 +136,7 @@ def test_unknown_tool_names_match_the_native_other_bucket_and_round_trip(tab, ho
         engine.dispose()
 
 
+@pytest.mark.sqlite_only
 def test_upgrade_restores_anonymous_only_tools_on_a_still_open_turn(tab):
     store, cap = tab
     boundary(store, cap, 0, 0, open_turn=True, prompt="one")

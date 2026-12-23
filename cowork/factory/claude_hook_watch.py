@@ -2,9 +2,9 @@
 
 from datetime import datetime
 
-from sqlalchemy.dialects.sqlite import insert
 from sqlmodel import Session, col, select
 
+from cowork.factory.dialect import insert_for
 from cowork.factory.models import ClaudeHookPolicy, ClaudeHookWindow, FactoryEventRow
 from cowork.factory.otlp_observations import Observation
 
@@ -17,7 +17,7 @@ def remember_policy(*, session: Session, launch: FactoryEventRow, observation: O
             cause = "all_hooks_off"
         elif settings.get("allowManagedHooksOnly") is True:
             cause = "managed_hooks_only"
-    stmt = insert(ClaudeHookPolicy).values(
+    stmt = insert_for(session, ClaudeHookPolicy).values(
         session_id=launch.session_id, launch_seq=launch.seq, at=observation.at,
         event_sequence=observation.settings_sequence if observation.settings_sequence is not None else -1, cause=cause,
     )

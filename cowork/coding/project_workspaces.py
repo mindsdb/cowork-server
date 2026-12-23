@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from cowork.coding import windows_setup
 from cowork.coding.check_sandbox import (
     CheckPolicy,
     check_environment,
@@ -202,6 +203,8 @@ class ProjectCommandRunner:
                 shell=False,
                 timeout=600,
             )
+            if policy is not None and policy.sandboxed:
+                windows_setup.note_output(policy.sandbox_home, completed.stderr)
             output = "\n".join(part.strip() for part in (completed.stdout, completed.stderr) if part.strip())
             return CommandResult(
                 command_id=command.id,

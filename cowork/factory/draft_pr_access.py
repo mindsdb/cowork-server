@@ -29,8 +29,9 @@ from cowork.factory.otlp_observations import MANAGED_RULES_ONLY
 #: exporter, and the push is freed there. In a Codex tab, the user's own switch to "Approve for me", or a model that
 #: defaults to it, lets Codex's reviewer agent answer a push that nobody answers in the Inbox within 30 seconds
 #: (``CODEX_PERMISSION_HOLD_SECONDS``), and under the approval policy ``never`` Codex refuses each command with no ask.
-#: The Codex engine pushes with no ask once the person picks Full access or Approve for me for it in Chat, and Anton
-#: always does.
+#: The Codex engine pushes with no ask once the person picks Full access or Approve for me for it in Chat, and on a Mac
+#: its commands reach github.com with no ask in any mode that writes (``cowork.coding.site_gateway``). Anton always
+#: pushes with no ask.
 ASKS_BEFORE_PUSH: frozenset[Harness] = frozenset({"claude_code", "codex_tab"})
 
 #: GitHub's refusal of a third-party app or a token that the organization hasn't let in.

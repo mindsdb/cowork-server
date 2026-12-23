@@ -13,6 +13,7 @@ from cowork.factory import library, library_folder
 from cowork.factory.library import folder_page_location
 from tests.factory.conftest import (
     factory_database_template as factory_database_template,
+    factory_db_uri as factory_db_uri,
     factory_home as factory_home,
     factory_work_item_project as factory_work_item_project,
     migrated_factory_database as migrated_factory_database,

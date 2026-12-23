@@ -1,7 +1,5 @@
 """resume_card_write saves the caller's own resume card, one Library page per session, a new version each call."""
 
-import json
-
 from cowork.factory import library
 from tests.factory import test_factory_mcp
 from tests.factory.test_factory_mcp import _actors, _page_file, agent_token, denials, library_call
@@ -28,7 +26,7 @@ async def test_the_first_call_stores_version_1_of_a_resume_page_the_caller_write
     assert factory_home.rows(sql=PAGE, parameters=(page_id,)) == [
         ("resume", library.RESUME_CARD_TITLE, "caller", scope.flow_agent, scope.work_item_id, 1),
     ]
-    assert [(version, json.loads(actor)) for version, actor in factory_home.rows(
+    assert [(version, factory_home.stored_json(actor)) for version, actor in factory_home.rows(
         sql="SELECT version, actor FROM page_versions WHERE page_id = ?", parameters=(page_id,),
     )] == [(1, {"kind": "session", "id": "caller"})]
     assert _page_file(factory_home, page_id).read_bytes() == b"## Where I stand\n\nTests pass.\n"
@@ -102,7 +100,7 @@ async def test_each_call_appends_one_resume_card_event_and_no_report_event(mcp_c
         FROM factory_events WHERE kind = 'resume_card.written' ORDER BY seq
         """)
     envelope = (scope.user_id, scope.project_id, "caller", scope.work_item_id, scope.harness, "mcp")
-    assert [(*row[:-1], json.loads(row[-1])) for row in written] == [
+    assert [(*row[:-1], factory_home.stored_json(row[-1])) for row in written] == [
         (*envelope, {"page_id": first["page_id"], "version": 1}),
         (*envelope, {"page_id": second["page_id"], "version": 2}),
     ]

@@ -25,6 +25,7 @@ from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import SessionScope
 from cowork.common.reference_data import PEER_SESSION_MESSAGE, UNTRUSTED_REFERENCE
+from cowork.factory.dialect import in_byte_order
 from cowork.factory.findings_document import contributed_lines, shared_findings
 from cowork.factory.library import (
     LibraryError, get_agent_page, get_page, is_current_coordinator, outside_edit_in_own_folder, project_page_ids,
@@ -289,9 +290,11 @@ def _listed_pages(*, session: Session, scope: SessionScope, limit: int | None) -
     """The first ``limit`` pages of ``_listed_for``, or all of them for None, in the list's order: the README and then
     the source pages, the top of the folder first."""
     depth = func.length(LibraryPageRow.path) - func.length(func.replace(LibraryPageRow.path, "/", ""))
+    # SQLite orders text by its bytes. PostgreSQL's default collation doesn't, so its keys sort under "C".
+    path_key = in_byte_order(LibraryPageRow.path_key)
     rows = session.exec(
         select(LibraryPageRow.title, LibraryPageRow.path, LibraryPageRow.page_id).where(*_listed_for(scope=scope))
-        .order_by(LibraryPageRow.kind != "readme", depth, LibraryPageRow.path_key).limit(limit)
+        .order_by(LibraryPageRow.kind != "readme", depth, path_key).limit(limit)
     ).all()
     return [ListedPage(title=title, path=path, page_id=page_id) for title, path, page_id in rows]
 

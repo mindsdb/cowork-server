@@ -7,12 +7,12 @@ from datetime import UTC, datetime
 from itertools import batched, groupby
 
 import sqlalchemy as sa
-from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import aliased
 from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import CapabilityRecord, SessionScope
 from cowork.factory.claude_proxy_usage import observed_models
+from cowork.factory.dialect import bound_db_uri, insert_for, on_postgresql
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.measurement_contracts import SQLITE_MAX
 from cowork.factory.measurement_queue import next_due
@@ -39,7 +39,7 @@ def _turn(session: Session, session_id: str, launch_seq: int, observation: Obser
         FactoryEventRow,
         sa.and_(
             MeasurementClock.session_id == FactoryEventRow.session_id,
-            MeasurementClock.turn_index == col(FactoryEventRow.data)["turn_index"].as_integer(),
+            MeasurementClock.turn_index == FactoryEventRow.turn_index,
         ),
     ).where(
         MeasurementClock.session_id == session_id, col(FactoryEventRow.seq).between(launch_seq + 1, through_seq),
@@ -60,7 +60,7 @@ def _turn(session: Session, session_id: str, launch_seq: int, observation: Obser
     known_mail_prompt = sa.exists(select(receipt.seq).where(
         receipt.session_id == session_id, receipt.seq.between(launch_seq + 1, through_seq), receipt.kind == "mail.wake_observed",
         receipt.source == "hook", col(receipt.prompt_id).is_not(None),
-        col(receipt.data)["turn_index"].as_integer() == MeasurementClock.turn_index,
+        receipt.turn_index == MeasurementClock.turn_index,
     ).correlate(MeasurementClock))
     eligible = sa.or_(FactoryEventRow.source == "agent_view", sa.and_(mail_opener, ~known_mail_prompt),
                       sa.and_(FactoryEventRow.source == "hook", col(FactoryEventRow.prompt_id).is_(None)))
@@ -126,7 +126,7 @@ def last_received_managed_settings(
     )
     if whole_only:
         query = query.where(sa.not_(col(ClaudeManagedSettings.settings_truncated)))
-    candidates = session.exec(query.order_by(col(ClaudeManagedSettings.receipt_order).desc()).limit(2)).all()
+    candidates = session.exec(query.order_by(col(ClaudeManagedSettings.receipt_order).desc().nulls_last()).limit(2)).all()
     # A single legacy snapshot is unambiguous. Claude timestamps cannot order two legacy launches.
     if candidates and (candidates[0].receipt_order is not None or len(candidates) == 1):
         return candidates[0]
@@ -152,7 +152,7 @@ def skill_switches(*, session: Session, user_id: str) -> tuple[bool, bool | None
 def _managed(*, session: Session, session_id: str, launch_seq: int, observation: Observation) -> None:
     # The SQLite write transaction serializes arrivals, even when two Claude clocks disagree.
     next_receipt = select(sa.func.coalesce(sa.func.max(ClaudeManagedSettings.receipt_order), 0) + 1).scalar_subquery()
-    statement = insert(ClaudeManagedSettings).values(
+    statement = insert_for(session, ClaudeManagedSettings).values(
         session_id=session_id, launch_seq=launch_seq, at=observation.at, settings=observation.attributes,
         event_sequence=observation.settings_sequence, settings_truncated=observation.settings_truncated,
         receipt_order=next_receipt,
@@ -229,16 +229,19 @@ def ingest_logs(*, capability: CapabilityRecord, observations: list[Observation]
         if staged:
             if scope.launch_mode == "mindshub":
                 _snapshot_proxy_models(session=session, db_uri=scope.db_uri, session_id=capability.session_id, staged=staged)
-            statement = insert(table).values(replay_at=now, expires_at=expires_at)
+            statement = insert_for(session, table).values(replay_at=now, expires_at=expires_at)
+            # One row per digest: PostgreSQL refuses an upsert batch that names one key twice, and on
+            # SQLite the repeat changes nothing.
+            unique = list({item["digest"]: item for item in staged}.values())
             session.execute(statement.on_conflict_do_update(
                 index_elements=[table.c.session_id, table.c.launch_seq, table.c.digest],
                 set_={"replay_at": now}, where=sa.or_(table.c.replay_at.is_(None), table.c.replay_at > now),
-            ), staged)
+            ), unique)
         else:
             for observation in reports:
                 if not _write_if_matched(session, capability, observation, now):
                     values = _pending_values(capability.session_id, scope.launch_seq, observation)
-                    session.execute(insert(table).values(**values, expires_at=expires_at).on_conflict_do_nothing())
+                    session.execute(insert_for(session, table).values(**values, expires_at=expires_at).on_conflict_do_nothing())
         new_event = stream.last_seq != before_seq
         after_deadline = min_deadline(next_due(session=session), next_observation_deadline(session))
     if changed and not new_event:
@@ -284,7 +287,7 @@ def _identify_pending_requests(session: Session, row: FactoryEventRow) -> None:
     if latest is None:
         return
     # A new launch or another conversation may reuse the CLI's agent id.
-    turns = select(col(FactoryEventRow.data)["turn_index"].as_integer()).where(
+    turns = select(FactoryEventRow.turn_index).where(
         FactoryEventRow.session_id == row.session_id, FactoryEventRow.kind == "turn.started",
         FactoryEventRow.seq > latest[0].seq,
     )
@@ -301,7 +304,16 @@ def _identify_pending_requests(session: Session, row: FactoryEventRow) -> None:
         pending.c.session_id == row.session_id, pending.c.source == "otel", pending.c.turn_index.in_(turns),
         pending.c.payload["agent_id"].as_string() == agent_id, pending.c.payload["agent_type"].as_string() == "custom",
         pending.c.payload["harness_session_id"].as_string().is_not_distinct_from(row.harness_session_id),
-    ).values(payload=sa.func.json_set(pending.c.payload, "$.agent_type", agent_type), due_at=schedule))
+    ).values(payload=_with_agent_type(session, pending.c.payload, agent_type), due_at=schedule))
+
+
+def _with_agent_type(session: Session, payload: sa.ColumnElement, agent_type: str) -> sa.ColumnElement:
+    """``payload`` with its ``agent_type`` key set to ``agent_type``: ``json_set`` on
+    SQLite, and on PostgreSQL a merge of a one-key ``jsonb`` object, which adds
+    or replaces that key the same way."""
+    if on_postgresql(session):
+        return payload.op("||")(sa.func.jsonb_build_object("agent_type", agent_type))
+    return sa.func.json_set(payload, "$.agent_type", agent_type)
 
 
 def reconcile_turn(*, session: Session, row: FactoryEventRow) -> None:
@@ -386,7 +398,7 @@ def _drain_launch(session: Session, session_id: str, pending: Iterable[PendingCl
         return
     data = SessionLaunchingData.model_validate(launch.data)
     scope = SessionScope(
-        db_uri=str(session.get_bind().engine.url), user_id=launch.user_id, project_id=launch.project_id,
+        db_uri=bound_db_uri(session), user_id=launch.user_id, project_id=launch.project_id,
         work_item_id=launch.work_item_id, harness="claude_code", flow_agent=data.flow_agent,
         launch_mode=data.launch_mode, launch_seq=launch.seq,
     )
@@ -418,8 +430,10 @@ def drain_due_observations(session: Session, now: datetime) -> sa.Select | None:
     """Process one batch and identify sessions still waiting to reconcile their time claims."""
     pending = PendingClaudeObservation
     ready = sa.or_(col(pending.replay_at) <= now, col(pending.expires_at) <= now)
+    # SQLite sorts a NULL replay_at first. PostgreSQL sorts it last unless told.
+    replay_at = col(pending.replay_at).nulls_first() if on_postgresql(session) else pending.replay_at
     rows = session.exec(select(pending).where(ready).order_by(
-        pending.replay_at, pending.at, pending.digest,
+        replay_at, pending.at, pending.digest,
     ).limit(BATCH_SIZE)).all()
     if not rows:
         return None

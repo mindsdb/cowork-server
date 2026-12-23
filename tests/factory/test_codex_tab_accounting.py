@@ -78,7 +78,13 @@ def test_unknown_turn_preserves_mixed_spend_and_identity_after_relaunch(tab):
     assert store.rows(sql="SELECT turn_index, usd_list, unpriced_reason FROM factory_request_records ORDER BY began_at") == [
         (None, 1, None), (None, None, "tier_unknown"), (None, None, "fast_tier"),
     ]
-    assert store.rows(sql="SELECT price_source, price_source_url, price_effective_from FROM factory_request_records WHERE request_id='late'") == [
+    # price_effective_from is a DATE: PostgreSQL returns a date and SQLite its text, and str() reads both as ISO text.
+    assert [
+        (source, url, str(effective_from))
+        for source, url, effective_from in store.rows(
+            sql="SELECT price_source, price_source_url, price_effective_from FROM factory_request_records WHERE request_id='late'",
+        )
+    ] == [
         ("provider_page", "https://example.com/model-price", "2026-12-01"),
     ]
     assert store.rows(sql="SELECT COUNT(*) FROM factory_turn_rollups") == [(0,)]
@@ -123,6 +129,7 @@ def test_foreground_turn_keeps_its_conversation_with_an_older_isolated_request(t
                           "ORDER BY began_at") == [("old", isolated, None, 1), ("current", active, 0, 1)]
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize(("vendor", "before_close", "late_gap", "passed"), [
     (2, True, False, True), (1, False, False, False), (None, False, False, None), (1, False, True, None),
 ])

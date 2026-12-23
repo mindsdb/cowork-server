@@ -197,16 +197,20 @@ def test_private_tool_name_never_reaches_pending_events_or_rollups(factory_home,
     record = _record("tool_result", tool_name=private, success=True, tool_use_id="call1", **{"prompt.id": "one"})
     observations = decode_logs(payload={"resourceLogs": [_group(record)]})
     ingest_logs(capability=tab, observations=observations)
+    # Each JSON column is decoded the same way on either database, and the
+    # private name is looked for in its JSON text.
     [(pending,)] = factory_home.rows(sql="SELECT observation FROM factory_pending_claude_observations")
-    assert private not in pending
-    assert json.loads(pending)["attributes"]["tool_name"] == "other"
+    pending = factory_home.stored_json(pending)
+    assert private not in json.dumps(pending)
+    assert pending["attributes"]["tool_name"] == "other"
 
     boundary(factory_home, tab, 1, 1, open_turn=True, prompt="one")
     [(event,)] = factory_home.rows(sql="SELECT data FROM factory_events WHERE kind='tool.used' AND source='otel'")
-    assert private not in event
-    assert json.loads(event)["tool_name"] == "other"
+    event = factory_home.stored_json(event)
+    assert private not in json.dumps(event)
+    assert event["tool_name"] == "other"
     [(counts,)] = factory_home.rows(sql="SELECT tool_calls FROM factory_turn_rollups")
-    assert json.loads(counts) == {"other": 1}
+    assert factory_home.stored_json(counts) == {"other": 1}
 
 
 def test_managed_settings_store_only_the_selected_flags_and_plugin():

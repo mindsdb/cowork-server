@@ -114,6 +114,7 @@ def test_closed_turn_clock_is_counted_once_with_or_without_requests(factory_home
     assert read_session_record(db_uri=store.db_uri, session_id="tab").working_seconds == 29
 
 
+@pytest.mark.sqlite_only
 def test_migration_preserves_interventions_from_sessions_that_already_ended(
     factory_home, factory_work_item_project
 ):
@@ -194,6 +195,28 @@ def test_unjoined_launch_does_not_acquire_the_work_items_measurements(factory_ho
         assert get_run_rollup(session=session, session_id="tab").usd_priced == 5
 
 
+def _model_list_rewrites(session, request: RequestRecord) -> list[int]:
+    """Add the request and return the row count of each statement that set the session's model list.
+
+    A listener on the session's connection reads each UPDATE's row count, so the check runs the same on SQLite and on
+    PostgreSQL: a statement that matched no row rewrote nothing.
+    """
+    counts = []
+
+    def count(_connection, cursor, statement, _parameters, _context, _many):
+        head = statement.lstrip().partition(" WHERE ")[0]
+        if head.upper().startswith("UPDATE FACTORY_SESSION_RECORDS") and "models" in head:
+            counts.append(cursor.rowcount)
+
+    connection = session.connection()
+    sa.event.listen(connection, "after_cursor_execute", count)
+    try:
+        add_request(session=session, request=request)
+    finally:
+        sa.event.remove(connection, "after_cursor_execute", count)
+    return counts
+
+
 def test_repeated_model_does_not_rewrite_history_and_an_earlier_call_reorders_it(factory_home, factory_work_item_project):
     run_factory_migrations(db_uri=factory_home.db_uri)
     _launch(store=factory_home, project=factory_work_item_project, session_id="tab", work_item_id=None)
@@ -201,14 +224,12 @@ def test_repeated_model_does_not_rewrite_history_and_an_earlier_call_reorders_it
         add_request(session=session, request=_child("one", "a", 0, 1))
         later = _child("two", "a", 5, 1).model_copy(update={"model": "second"})
         add_request(session=session, request=later)
-        session.execute(sa.text("""
-            CREATE TEMP TRIGGER unchanged_models BEFORE UPDATE OF models ON factory_session_records
-            BEGIN SELECT RAISE(ABORT, 'unnecessary model list rewrite'); END
-        """))
-        add_request(session=session, request=later.model_copy(update={"request_id": "three"}))
-        session.execute(sa.text("DROP TRIGGER unchanged_models"))
+        assert not any(_model_list_rewrites(session, later.model_copy(update={"request_id": "three"}))), (
+            "unnecessary model list rewrite"
+        )
         earlier = later.model_copy(update={"request_id": "four", "began_at": START - timedelta(seconds=5)})
-        add_request(session=session, request=earlier)
+        # The earlier call reorders the list, so it rewrites the row, which shows the listener sees the real write.
+        assert any(_model_list_rewrites(session, earlier))
     record = read_session_record(db_uri=factory_home.db_uri, session_id="tab")
     assert [pair.model for pair in record.models] == ["second", "fixture-model"]
 
@@ -240,6 +261,7 @@ def test_unattributed_work_is_visible_while_open_and_shrinks_on_late_attribution
         assert (rollup.unattributed_working_seconds, rollup.slices[0].working_seconds) == (0, 10)
 
 
+@pytest.mark.sqlite_only
 def test_upgrade_detaches_invalid_run_and_keeps_valid_item_measurements(factory_home, factory_work_item_project):
     from alembic import command
     from cowork.factory.connection_rules import migration_engine

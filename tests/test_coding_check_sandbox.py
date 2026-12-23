@@ -471,6 +471,7 @@ def test_a_sandboxed_command_names_git_by_its_full_path_on_windows(
 
     executable = str((tmp_path / "AppData/Local/Programs/Git/cmd/git.exe").resolve())
     monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(check_sandbox.windows_setup, "required", lambda _: False)
     monkeypatch.setattr(shutil, "which", lambda name: executable if name == "git.exe" else None)
 
     def command(argv: list[str]) -> list[str]:
@@ -1208,6 +1209,7 @@ def test_windows_filtered_git_reads_reuse_the_cowork_sandbox_home(tmp_path: Path
     repo = repository(tmp_path / "repo")
     git(repo, "config", "filter.normalize.clean", "cat")
     pretend_windows(monkeypatch)
+    monkeypatch.setattr(check_sandbox.windows_setup, "required", lambda _: False)
     manager = WorkspaceManager(tmp_path / "coding")
     # Windows shutil.which needs _winapi, which this host lacks.
     monkeypatch.setattr(shutil, "which", lambda _name: "git")
@@ -1249,6 +1251,7 @@ def test_windows_filtered_git_reads_name_the_account_to_the_sandbox(tmp_path: Pa
     git(repo, "config", "filter.normalize.clean", "cat")
     manager = WorkspaceManager(tmp_path / "coding")
     pretend_windows(monkeypatch)
+    monkeypatch.setattr(check_sandbox.windows_setup, "required", lambda _: False)
     # Windows shutil.which needs _winapi, which this host lacks.
     monkeypatch.setattr(shutil, "which", lambda _name: "git")
     monkeypatch.setattr(check_sandbox, "sandbox_codex", lambda: Path("codex"))

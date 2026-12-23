@@ -46,6 +46,7 @@ from cowork.common.paths import (
 )
 from cowork.db.migration_backup import failure_reason
 from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES
+from cowork.factory.dialect import bound_db_uri
 from cowork.factory.library import (
     LibraryFolder,
     LibraryRoots,
@@ -1279,7 +1280,7 @@ def _remove_store_copy(*, session: Session, page: LibraryPageRow) -> None:
     has no such file, and a stored path the store's Library folder can't
     hold, as a path at depth, names none."""
     try:
-        location = _store_page_location(store=store_library_folder(db_uri=str(session.get_bind().url)), page=page)
+        location = _store_page_location(store=store_library_folder(db_uri=bound_db_uri(session)), page=page)
     except PageLocationError:
         return
     _remove_page_file(location=location, page_id=page.page_id, keep_file=False, stored=frozenset())
@@ -1501,4 +1502,4 @@ def _delete_rows(*, session: Session, page: LibraryPageRow, digests: frozenset[s
     session.exec(delete(PageBlobRow).where(
         col(PageBlobRow.sha256).in_(digests), col(PageBlobRow.sha256).not_in(page_refs.union_all(memory_refs)),
     ))
-    kick_text_index(db_uri=str(session.get_bind().url), optimize=True)
+    kick_text_index(db_uri=bound_db_uri(session), optimize=True)

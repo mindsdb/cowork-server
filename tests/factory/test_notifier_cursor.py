@@ -62,6 +62,7 @@ async def test_cursor_survives_restart_and_out_of_order_retries(store):
         assert snapshot["as_of_seq"] == second["last_notified_seq"]
 
 
+@pytest.mark.sqlite_only
 async def test_stale_writes_leave_the_cursor_intact_and_a_new_epoch_can_start_lower(store):
     epoch = stream_position(db_uri=store.db_uri).epoch
     cursor = {"epoch": epoch, "last_notified_seq": _append(store=store)}

@@ -344,6 +344,30 @@ class PageVersion(BaseModel):
     actor_flow_agent: FlowAgent | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
+class PageVersionRun(BaseModel):
+    """Versions in a row that the user saved while they typed, which the
+    window shows as one entry. ``_version_runs`` in ``library.py`` says which
+    versions join one."""
+
+    #: The run's first version, which stays the same while the run grows.
+    first_version: int
+    #: The run's latest version, which the entry names.
+    last_version: int
+    #: The version the run's first save started from. The run's diff compares
+    #: it with ``last_version``, so it shows what the user typed, and no
+    #: change by someone who saved just before the run.
+    base_version: int
+
+
+class PageVersionList(BaseModel):
+    """A page's versions and the runs among them, both newest first.
+    ``versions`` holds every version, those inside a run included, since
+    Merge walks each version's ``base_version``."""
+
+    versions: list[PageVersion]
+    runs: list[PageVersionRun]
+
+
 #: The most code points in the one-line summary a session gives a version.
 PAGE_SUMMARY_MAX_CHARS = 200
 

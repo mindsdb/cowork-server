@@ -491,7 +491,7 @@ def _open_sessions(*, session: Session, user_id: str, now: datetime) -> list[Ses
         return []
     hooked = (
         sa.select(col(event.session_id).label("session_id"),
-                  sa.func.json_extract(col(event.data), "$.turn_index").label("turn_index"))
+                  col(event.turn_index).label("turn_index"))
         .where(col(event.session_id).in_(open_ids), event.source == "hook")
         .distinct()
         .subquery()

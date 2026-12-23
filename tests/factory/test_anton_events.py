@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
+import sqlalchemy as sa
 from anton.core.interaction import elicit as anton_elicit
 from anton.core.interaction.elicit import ApprovalRequest, AskAnswer, AskOption, AskRequest, validate_request
 from anton.core.llm.provider import (
@@ -232,12 +233,23 @@ def agent_row(*, store, project, session_id, user=USER) -> SessionRow:
         return read_session_row_in_transaction(session=reader, user_id=user, project_id=project, session_id=session_id)
 
 
+def all_rows(*, store) -> dict[str, list[tuple]]:
+    """Every row of every table of the store. A SQLite store is read from its
+    file, every table in sqlite_master included; a PostgreSQL store, which has
+    no file, is read through its engine, every table SQLAlchemy finds included."""
+    if store.database is not None:
+        with closing(sqlite3.connect(store.database)) as connection:
+            tables = [name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+            return {table: connection.execute(f'SELECT * FROM "{table}"').fetchall() for table in tables}
+    with read_transaction(db_uri=store.db_uri) as reader:
+        connection = reader.connection()
+        return {table: [tuple(row) for row in connection.execute(sa.text(f'SELECT * FROM "{table}"'))]
+                for table in sa.inspect(connection).get_table_names()}
+
+
 def tables_holding(*, store, text) -> list[str]:
     """Each table of the store with a row that holds ``text`` anywhere."""
-    with closing(sqlite3.connect(store.database)) as connection:
-        tables = [name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
-        return [table for table in tables
-                if any(text in repr(row) for row in connection.execute(f'SELECT * FROM "{table}"'))]
+    return [table for table, rows in all_rows(store=store).items() if any(text in repr(row) for row in rows)]
 
 
 async def test_composer_chats_scheduled_runs_and_other_harnesses_get_nothing(store, adapter, factory_work_item_project):
@@ -1712,9 +1724,7 @@ async def test_the_turn_after_a_delete_all_mid_turn_counts_on_from_the_row(store
 
 def store_rows(*, store) -> dict[str, list[tuple]]:
     """Every row of every table of the store, to show that a step wrote nothing to it."""
-    with closing(sqlite3.connect(store.database)) as connection:
-        tables = [name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
-        return {table: connection.execute(f'SELECT * FROM "{table}"').fetchall() for table in tables}
+    return all_rows(store=store)
 
 
 async def registry_turn(*, adapter, tmp_path, conversation_id, frames, picked="anton", interactive=True,

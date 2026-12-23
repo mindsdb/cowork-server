@@ -732,9 +732,13 @@ async def test_a_hosted_writers_restore_takes_the_write_setting_only_after_its_p
         assert (card.state, withdrawal_reasons(writer, card)) == ("withdrawn", ["Superseded by a newer request"])
         assert (await approve_plan(client, current)).status_code == 200
         assert approved_plan_seq(writer) == current.opened_seq
+        # An older go must neither grant write access by itself nor erase the current plan's approval.
+        with write_transaction(db_uri=writer.db_uri) as db:
+            go = db.exec(select(AskRow).where(AskRow.launch_session_id == writer.session_id)).one()
+            go.go_pick = {**go.go_pick, "ask_first": False}
         await codex_exits(client, writer.session_id, writer.seq, exit_code=1)
         answer = await relaunched(client, writer, intent="resume")
-        assert (answer["harness_session_id"], answer["plan_approved"]) == (CODEX_CONVERSATION, True)
+        assert (answer["harness_session_id"], answer["ask_first"], answer["plan_approved"]) == (CODEX_CONVERSATION, True, True)
         assert (await relaunched(client, writer))["plan_approved"] is True
 
 

@@ -12,13 +12,13 @@ from typing import Literal, NamedTuple, Self
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import func
 from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import SessionScope
 from cowork.factory.ask_answers import prepare_opening
 from cowork.factory.ask_records import Ask, AskOpenedData, WorkItemChange, WorkItemChangeAction
 from cowork.factory.contract import WORK_ITEM_CHANGES_PER_CARD
+from cowork.factory.dialect import json_array_length
 from cowork.factory.events import AskOpened, EventSource
 from cowork.factory.models import AskRow, FactoryChangeTurn, FactoryEventRow, FactorySessionRow, FactoryWorkItemRow
 from cowork.factory.notifier import notifier_for
@@ -238,7 +238,7 @@ def open_completed_change_cards(*, session: Session, end: FactoryEventRow) -> bo
     which answers the coordinator-panel sends that end settles (``send_records.settle_records_at_turn_end``)."""
     # Most ends are other agents' and hold no draft, so look for one before reading the launch.
     if end.session_id is None or session.exec(select(FactoryChangeTurn.turn_seq).where(
-        FactoryChangeTurn.session_id == end.session_id, func.json_array_length(FactoryChangeTurn.changes) > 0,
+        FactoryChangeTurn.session_id == end.session_id, json_array_length(session, FactoryChangeTurn.changes) > 0,
     ).limit(1)).first() is None:
         return False
     completed = completed_turns(session=session, end=end, native_source=TURN_SOURCES.get(end.harness or ""))
@@ -248,7 +248,7 @@ def open_completed_change_cards(*, session: Session, end: FactoryEventRow) -> bo
     if completed.turn is None:
         # The coordinator ended, which completes every turn of its launch.
         drafts = list(session.exec(select(FactoryChangeTurn).where(
-            FactoryChangeTurn.launch_seq == launch.seq, func.json_array_length(FactoryChangeTurn.changes) > 0,
+            FactoryChangeTurn.launch_seq == launch.seq, json_array_length(session, FactoryChangeTurn.changes) > 0,
         ).order_by(col(FactoryChangeTurn.turn_seq))).all())
     else:
         draft = session.get(FactoryChangeTurn, completed.turn.seq)

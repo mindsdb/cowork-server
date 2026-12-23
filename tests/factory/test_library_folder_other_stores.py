@@ -68,6 +68,7 @@ def _save_extra_folders(*, db_uri: str, project_id: str, folders: list[Path]) ->
 # --- Another store's projects ------------------------------------------------
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("works_in", ["its-own-folder", "a-folder-it-lists", "a-checkout-with-no-remote"])
 @pytest.mark.parametrize("picked", ["the-folder-that-holds-it", "the-folder-itself", "a-folder-inside-it"])
 def test_a_save_refuses_a_folder_where_another_stores_agents_work_in_place_and_names_that_project(
@@ -95,6 +96,7 @@ def test_a_save_refuses_a_folder_where_another_stores_agents_work_in_place_and_n
     )
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("works_in", ["its-own-folder", "a-folder-it-lists", "a-checkout-with-no-remote"])
 def test_another_stores_project_with_this_projects_id_is_never_this_project(
     folder_api, factory_home, factory_work_item_project, other_store, user, works_in,
@@ -136,6 +138,7 @@ def test_a_save_takes_a_folder_beside_another_stores_project_and_one_that_holds_
     assert _save(folder_api, project_id=factory_work_item_project, folder=notes).status_code == 200
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("change", ["lists-a-folder", "adds-a-checkout-with-no-remote", "adopts-its-own-folder"])
 def test_another_store_refuses_a_folder_over_a_library_folder_here_and_names_this_project(
     folder_api, factory_home, factory_work_item_project, other_store, user, change,
@@ -163,6 +166,7 @@ def test_another_store_refuses_a_folder_over_a_library_folder_here_and_names_thi
 # --- Another store's Library folders -----------------------------------------
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("picked", ["its-library-folder", "a-folder-inside-it", "the-folder-that-holds-it"])
 def test_a_save_refuses_another_stores_library_folder_and_names_its_project(
     folder_api, factory_home, factory_work_item_project, other_store, user, picked,
@@ -187,6 +191,7 @@ def test_a_save_refuses_another_stores_library_folder_and_names_its_project(
     assert _save(folder_api, project_id=factory_work_item_project, folder=beside).status_code == 200
 
 
+@pytest.mark.sqlite_only
 def test_a_store_that_holds_no_project_name_names_its_project_with_a_fixed_label(
     folder_api, factory_home, factory_work_item_project, user,
 ):
@@ -213,7 +218,7 @@ def test_a_store_that_holds_no_project_name_names_its_project_with_a_fixed_label
 # --- Extra folders -----------------------------------------------------------
 
 
-@pytest.mark.parametrize("store", ["this-store", "another-store"])
+@pytest.mark.parametrize("store", ["this-store", pytest.param("another-store", marks=pytest.mark.sqlite_only)])
 @pytest.mark.parametrize("picked", ["the-folder-that-holds-it", "the-extra-folder", "a-folder-inside-it"])
 def test_a_save_refuses_another_projects_extra_folder_and_names_that_project(
     folder_api, factory_home, factory_work_item_project, other_store, user, store, picked,
@@ -258,7 +263,7 @@ def test_a_save_takes_a_folder_this_project_lists_as_an_extra_folder(
     assert saved.status_code == 200, saved.text
 
 
-@pytest.mark.parametrize("store", ["this-store", "another-store"])
+@pytest.mark.parametrize("store", ["this-store", pytest.param("another-store", marks=pytest.mark.sqlite_only)])
 @pytest.mark.parametrize("listed", ["the-folder-that-holds-it", "the-library-folder", "a-folder-inside-it"])
 def test_the_extra_folders_save_refuses_another_projects_library_folder_in_any_store(
     factory_home, factory_work_item_project, other_store, user, store, listed,
@@ -286,6 +291,7 @@ def test_the_extra_folders_save_refuses_another_projects_library_folder_in_any_s
 # --- Reading the other stores ------------------------------------------------
 
 
+@pytest.mark.sqlite_only
 def test_a_save_reads_each_other_store_once_and_never_under_the_writer_lock(
     folder_api, factory_home, factory_work_item_project, other_store, user, monkeypatch,
 ):
@@ -382,6 +388,7 @@ def _write_lock_held(database: Path) -> bool:
     return False
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("change", ["create", "create-from-its-own-folder", "code-save", "code-update", "code-create-remote"])
 def test_a_project_change_reads_the_other_stores_once_before_its_locks(
     factory_home, factory_work_item_project, other_store, user, tmp_path, monkeypatch, change,
@@ -496,6 +503,7 @@ def test_a_code_project_save_refuses_in_the_order_it_did_before_its_folders_are_
         store.create(code.model_copy(update={"resources": [relative]}))
 
 
+@pytest.mark.sqlite_only
 def test_another_stores_library_folders_read_as_library_folders_of_no_project_here(
     factory_home, factory_work_item_project, other_store, user,
 ):
