@@ -28,7 +28,7 @@ from cowork.factory.branch_worktrees import branch_operation_lock
 from cowork.factory.contract import SESSION_ID_PATTERN, SessionCloseEnd
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.first_start import first_start_row
-from cowork.factory.handoffs import starts_on_their_way, wrote_closing_note
+from cowork.factory.handoffs import read_stage_sign_off, starts_on_their_way, wrote_closing_note
 from cowork.factory.inbox_new import read_waiting_line
 from cowork.factory.lifecycle_contracts import (
     Action, AgentDoing, BulkChange, Confirmation, LifecycleResult, LocalBranch, LocalFile, OpenAsk, RunningAgent, Unavailable,
@@ -414,7 +414,8 @@ def _pending_matches(db: Session, rows: list[FactoryWorkItemRow], choice: Confir
 
         item = _read(session=db, row=rows[0])
         starts = starts_on_their_way(session=db, owner_user_id=item.owner_user_id)
-        _, current = handoff_choices(session=db, item=item, start_pending=item.id in starts)
+        _, current = handoff_choices(
+            session=db, item=item, start_pending=item.id in starts, stage=read_stage_sign_off(session=db, item=item))
         return current == choice.close_handoff
     pending = choice.pending
     if pending is None:

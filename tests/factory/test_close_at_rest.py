@@ -10,19 +10,21 @@ from uuid import uuid4
 import pytest
 
 from cowork.factory import events as ev
-from cowork.factory.contract import SessionCloseEnd
+from cowork.factory.contract import HOSTED_HARNESSES, SessionCloseEnd
 from cowork.factory.event_stream import append_event
 from cowork.factory.lifecycle_contracts import Confirmation, LifecycleResult
 from cowork.factory.lifecycle_receipt import read_receipt
 from cowork.factory.models import (
-    AskRow, FactorySendRecordRow, FactorySessionRow, FactoryWorkItemRow, LibraryTraySendRow,
+    AskRow, FactoryHostedTab, FactorySendRecordRow, FactorySessionRow, FactoryWorkItemRow, LibraryTraySendRow,
 )
 from cowork.factory.session_end import end_session
 from cowork.factory.session_state import SessionProjection, SessionState
+from cowork.factory.snapshot import read_factory_state
 from cowork.factory.tray_contracts import TraySendState
+from cowork.factory.tray_joins import SUBMIT_CHECK
 from cowork.factory.work_item_close_ends import CLOSE_UNDO_GRACE, ending_agents
 from cowork.factory.work_item_contracts import WorkItemCreate
-from cowork.factory.work_item_lifecycle import transition
+from cowork.factory.work_item_lifecycle import transition, undo_group
 from cowork.factory.work_items import create_work_item, join_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory import test_session_end
@@ -83,17 +85,37 @@ def test_an_idle_agent_that_something_will_start_again_stays_listed(store, harne
     assert listed == dict.fromkeys(GUARDS, "working")
 
 
-@pytest.mark.parametrize(("launch_offset", "listed"), [(0, True), (-1, False)], ids=["this launch", "an earlier one"])
-def test_text_in_desktop_mains_queue_keeps_its_launch_listed(store, launch_offset, listed):
-    mine, session_id = _agent(store, "claude_code", "idle")
-    now = datetime.now(UTC)
+def _send(store: Store, session_id: str, *, state: str = "queued", launch_offset: int = 0,
+          ago: timedelta | None = None) -> str:
+    """A text the user sent the agent, which desktop main still queues or typed ``ago``."""
+    now, record_id = datetime.now(UTC), f"rec_{uuid4().hex}"
     with write_transaction(db_uri=store.db_uri) as db:
-        seq = db.get(FactorySessionRow, session_id).projection["launch_seq"]
+        row = db.get(FactorySessionRow, session_id)
         db.add(FactorySendRecordRow(
-            record_id=f"rec_{uuid4().hex}", owner_user_id=OWNER, project_id=store.project_id, session_id=session_id,
-            agent_name="build", harness="claude_code", box="chat_view", state="queued", text="Go on",
-            launch_seq=seq + launch_offset, created_at=now, updated_at=now,
+            record_id=record_id, owner_user_id=OWNER, project_id=store.project_id, session_id=session_id,
+            agent_name="build", harness=row.projection["harness"], box="chat_view", state=state, text="Go on",
+            launch_seq=row.projection["launch_seq"] + launch_offset, created_at=now, updated_at=now,
+            written_at=None if ago is None else now - ago,
         ))
+    return record_id
+
+
+@pytest.mark.parametrize(("send", "ran", "listed"), [
+    ({}, False, True), ({"launch_offset": -1}, False, False),
+    ({"state": "written", "ago": timedelta(0)}, False, True),
+    ({"state": "written", "ago": timedelta(0)}, True, False),
+    ({"state": "written", "ago": SUBMIT_CHECK + timedelta(seconds=5)}, False, False),
+    ({"state": "written", "ago": timedelta(0), "launch_offset": -1}, False, False),
+], ids=["queued", "queued for an earlier launch", "just typed", "typed and read", "typed long ago", "typed to an earlier launch"])
+def test_text_on_its_way_keeps_its_agent_listed_and_working(store, send, ran, listed):
+    """The close and the snapshot read the same rule, so the row says Working whenever the close lists the agent."""
+    mine, session_id = _agent(store, "codex_engine", "idle")
+    _send(mine, session_id, **send)
+    if ran:
+        _turn(mine, session_id)
+    row = next(row for row in read_factory_state(db_uri=store.db_uri, owner_user_id=OWNER).sessions
+               if row.session_id == session_id)
+    assert row.text_on_its_way is listed
     assert _listed(mine) == ({session_id: "working"} if listed else {})
 
 
@@ -209,3 +231,48 @@ def test_a_close_ends_an_agent_that_runs_no_process(store, harness, state):
     with read_transaction(db_uri=store.db_uri) as db:
         assert SessionProjection.model_validate(db.get(FactorySessionRow, session_id).projection).state == "done"
         assert ending_agents(session=db, owner=OWNER, at=receipt.closed_at + CLOSE_UNDO_GRACE) == ([], False)
+
+
+def _after_toast(store: Store) -> tuple[list[str], bool]:
+    """The agents whose end is due once the Undo toast is gone, and whether desktop main's poll goes on."""
+    with read_transaction(db_uri=store.db_uri) as db:
+        receipt = read_receipt(stored=db.get(FactoryWorkItemRow, store.work_item_id).lifecycle_receipt)
+        due, later = ending_agents(session=db, owner=OWNER, at=receipt.closed_at + CLOSE_UNDO_GRACE)
+    return [agent.session_id for agent in due], later
+
+
+@pytest.mark.parametrize("harness", ["codex_engine", "anton"])
+def test_an_agent_the_user_writes_to_during_the_toast_ends_once_that_work_is_done(store, harness):
+    """The close asked nothing about an agent at rest, so work the user gives it since is never cut."""
+    mine, session_id = _agent(store, harness, "idle")
+    assert _close(mine).closed
+    record_id = _send(mine, session_id)
+    assert _after_toast(mine) == ([], True)
+    with write_transaction(db_uri=store.db_uri) as db:
+        db.get(FactorySendRecordRow, record_id).state = "answered"
+        row = db.get(FactorySessionRow, session_id)
+        row.projection = {**row.projection, "state": "working"}
+    assert _after_toast(mine) == ([], True)
+    with write_transaction(db_uri=store.db_uri) as db:
+        row = db.get(FactorySessionRow, session_id)
+        row.projection = {**row.projection, "state": "idle"}
+    assert _after_toast(mine) == ([session_id], False)
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_an_undo_in_the_toast_leaves_an_agent_at_rest_open(store, harness):
+    mine, session_id = _agent(store, harness, "idle")
+    if harness in HOSTED_HARNESSES:
+        with write_transaction(db_uri=store.db_uri) as db:
+            db.merge(FactoryHostedTab(
+                tab_id=session_id, user_id=OWNER, project_id=store.project_id, harness=harness, name="build",
+                flow_agent="build", work_item_id=mine.work_item_id, cwd="/tmp/work", extra_dirs=[],
+                launch_mode="own_login", ultracode=False, state="running", tab_open=True,
+                opened_at=datetime.now(UTC),
+            ))
+    closed = _close(mine)
+    assert _after_toast(mine) == ([session_id], False)
+    assert undo_group(db_uri=store.db_uri, owner=OWNER, undo_token=closed.undo_token).results
+    with read_transaction(db_uri=store.db_uri) as db:
+        assert ending_agents(session=db, owner=OWNER, at=datetime.now(UTC) + 2 * CLOSE_UNDO_GRACE) == ([], False)
+        assert db.get(FactorySessionRow, session_id).projection["state"] == "idle"
