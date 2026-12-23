@@ -26,6 +26,7 @@ from cowork.factory.models import LibraryPageRow, PageVersionRow
 from cowork.factory.source_text import SOURCE_TEXT_LABEL
 from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import create_work_item
+from cowork.factory.write_path import read_transaction
 from cowork.server import create_app
 from tests._launch_handoff import PROOF, TOKEN
 
@@ -58,12 +59,12 @@ def project_folder(factory_home) -> Path:
 
 
 def _pages(db_uri: str) -> list[LibraryPageRow]:
-    with Session(db_session.get_engine(db_uri)) as session:
+    with read_transaction(db_uri=db_uri) as session:
         return list(session.exec(select(LibraryPageRow)))
 
 
 def _versions(db_uri: str, page_id: str) -> list[PageVersionRow]:
-    with Session(db_session.get_engine(db_uri)) as session:
+    with read_transaction(db_uri=db_uri) as session:
         return list(session.exec(select(PageVersionRow).where(PageVersionRow.page_id == page_id)))
 
 

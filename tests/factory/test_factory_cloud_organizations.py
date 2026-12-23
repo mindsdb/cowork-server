@@ -20,16 +20,21 @@ import sqlalchemy as sa
 from fastapi.testclient import TestClient
 from sqlmodel import Session
 
+from cowork.coding.project_models import ProjectConnection
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.settings.user_settings import use_settings_scope
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE, MissingTenantScopeError, ScopedSession, TenantScope
-from cowork.factory import cloud, todos, write_path
-from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.factory import cloud, todos, tray_turns, write_path
+from cowork.factory.event_stream import read_stream_position
+from cowork.factory.models import FactoryEventRow
+from cowork.factory.write_path import organization_of, read_transaction, write_transaction
 from cowork.models.project import Project
 from cowork.models.project_access import ProjectAccess
 from cowork.models.project_repository import ProjectRepository
 from cowork.server import create_app
+from cowork.services.project_repositories import ProjectRepositoryService
+from cowork.services.projects import LibraryFolderOwners
 from tests.factory import postgres_databases
 
 pytestmark = [pytest.mark.postgres_service, pytest.mark.usefixtures("no_default_organization")]
@@ -284,6 +289,71 @@ def test_deleting_a_project_clears_its_factory_settings_and_no_other_organizatio
     assert answer.status_code == 204, answer.text
     for table in ("factory_project_modes", "factory_memory_folders", "library_unlisted_files"):
         assert factory_cloud.everything(f"SELECT org_id::text FROM {table}") == [(str(GLOBEX),)], table
+
+
+def test_changing_a_projects_linear_account_clears_its_own_team_and_no_other(factory_cloud):
+    projects = {
+        ACME: factory_cloud.project(organization=ACME, owner=ANA, name="acme"),
+        GLOBEX: factory_cloud.project(organization=GLOBEX, owner=ANA, name="globex"),
+    }
+    for organization, project in projects.items():
+        factory_cloud.everything(f"""
+            INSERT INTO factory_project_linear_teams (org_id, project_id, connection_name, team_key)
+                VALUES ('{organization}', '{project}', 'linear', 'ENG')""")
+
+    with Session(db_session.get_engine(factory_cloud.db_uri)) as session:
+        ProjectRepositoryService(ScopedSession(session, _scope(ACME))).discard_changed_linear_team(
+            session.get(Project, UUID(projects[ACME])), [ProjectConnection(provider="linear", name="another")],
+        )
+        session.commit()
+
+    assert factory_cloud.everything("SELECT org_id::text FROM factory_project_linear_teams") == [(str(GLOBEX),)]
+
+
+def test_a_chosen_folder_is_checked_against_its_own_organizations_library_folders(factory_cloud, tmp_path):
+    folders = {ACME: tmp_path / "acme-notes", GLOBEX: tmp_path / "globex-notes"}
+    for organization, name in ((ACME, "acme"), (GLOBEX, "globex")):
+        project = factory_cloud.project(organization=organization, owner=ANA, name=name)
+        factory_cloud.everything(f"""
+            INSERT INTO factory_project_library_folders
+                (org_id, project_id, owner_user_id, folder, saved_at, folds_case, folds_normalization)
+                VALUES ('{organization}', '{project}', '{ANA}', '{folders[organization]}', now(), true, true)""")
+
+    with Session(db_session.get_engine(factory_cloud.db_uri)) as session:
+        owners = LibraryFolderOwners(ScopedSession(session, _scope(ACME)))
+        found = {organization: owners.owner(path=folder / "inside") for organization, folder in folders.items()}
+
+    assert found == {ACME: "acme", GLOBEX: None}
+
+
+def test_each_organization_counts_its_own_events(factory_cloud):
+    """So a process-wide map keyed by a ``seq`` holds the organization too, as the kept replay of a launch does."""
+    seqs = {}
+    for organization, name in ((ACME, "acme"), (GLOBEX, "globex")):
+        with use_settings_scope(_scope(organization)), read_transaction(db_uri=factory_cloud.db_uri) as session:
+            # Before its first write an organization has no stream, and no stream's epoch is 0.
+            assert read_stream_position(session=session) == (0, 0)
+        project = factory_cloud.project(organization=organization, owner=ANA, name=name)
+        assert factory_cloud.capture(organization=organization, person=ANA, project=project).status_code == 201
+        with use_settings_scope(_scope(organization)), read_transaction(db_uri=factory_cloud.db_uri) as session:
+            assert organization_of(session=session) == str(organization)
+            position = read_stream_position(session=session)
+            assert position.epoch > 0
+            seqs[organization] = position.last_seq
+            launch = session.execute(sa.select(FactoryEventRow).order_by(FactoryEventRow.seq)).scalars().first()
+            tray_turns.LaunchTurns(session=session, launch=launch)
+
+    assert seqs[ACME] == seqs[GLOBEX] > 0
+    kept = {key.organization: key.seq for key in tray_turns._REPLAYS if key.db_uri == factory_cloud.db_uri}
+    assert kept == {str(ACME): 1, str(GLOBEX): 1}
+
+
+def test_the_factorys_connections_keep_the_operators_limits(factory_cloud, monkeypatch):
+    monkeypatch.setattr(get_app_settings().database, "statement_timeout_ms", 4321)
+
+    for transaction in (read_transaction, write_transaction):
+        with use_settings_scope(_scope(ACME)), transaction(db_uri=factory_cloud.db_uri) as session:
+            assert session.connection().exec_driver_sql("SHOW statement_timeout").scalar_one() == "4321ms"
 
 
 def test_a_held_write_lock_stops_neither_the_rest_of_cowork_nor_the_server(factory_cloud, monkeypatch):

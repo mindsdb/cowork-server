@@ -2,9 +2,9 @@
 
 The router declares ``FactoryCaller`` once, and every route added here inherits
 it: only this computer reaches a route on the desktop, and org mode answers 404
-unless ``cowork.factory.cloud`` opens the route. A loopback caller can be agent code on the same machine that holds
-the bearer token, so a route that approves, starts or changes what an agent may
-do also declares ``WindowProof`` (cowork.api.v1.permissions).
+unless ``cowork.factory.cloud`` opens the route. A loopback caller can be agent
+code on the same machine that holds the bearer token, so a route that approves,
+starts or changes what an agent may do also declares ``WindowProof`` (cowork.api.v1.permissions).
 ``BearerTokenMiddleware`` (cowork/auth_middleware.py) still checks the token,
 since neither ``_EXEMPT_PATHS`` nor the paths ``create_app`` exempts name a
 factory path.

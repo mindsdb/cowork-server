@@ -260,6 +260,7 @@ class LibraryFolderOwners:
         from cowork.factory.other_stores import ProjectFolder
 
         others = self.read_other_stores()
+        self.session.reach_factory_rows()
         rows = self.session.exec(
             self.session.select(FactoryProjectLibraryFolder).order_by(FactoryProjectLibraryFolder.folder)
         ).all()
@@ -1291,6 +1292,7 @@ class ProjectService:
         if location_others is not None:
             from cowork.services.project_location import refuse_location
 
+            self.session.reach_factory_rows()
             refuse_location(session=unsafe_unscoped_session(self.session), folder=resolved, others=location_others)
         if (owner := self.library_folders.owner(path=resolved)) is not None:
             raise ValueError(library_folder_overlap(folder=resolved, project_name=owner))
@@ -1830,7 +1832,7 @@ class ProjectService:
             if before_commit is not None:
                 before_commit()
             # After before_commit, which can end a transaction, and with it the reach.
-            self.session.reach_factory_rows(org_id=project.org_id)
+            self.session.reach_factory_rows()
             self._republish_library_pages_in_the_store(project_id)
             self._forget_unlisted_library_files(project_id)
             self.session.delete(project)

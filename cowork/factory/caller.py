@@ -3,10 +3,10 @@
 The desktop's Factory has one person and one organization per database, so its
 code asks nobody. In org mode one database holds every organization, and the
 gate (``cowork.factory.cloud.FactoryCaller``) binds the caller for the rest of
-the request (``bind_caller``), in context variables. A thread started with ``asyncio.to_thread`` or by FastAPI
-carries it. A bare ``threading.Thread``, a ``ThreadPoolExecutor`` and
-``loop.run_in_executor`` don't, so work on one of those runs through
-``contextvars.copy_context().run``.
+the request (``bind_caller``), in context variables. A thread started with
+``asyncio.to_thread`` or by FastAPI carries it. A bare ``threading.Thread``, a
+``ThreadPoolExecutor`` and ``loop.run_in_executor`` don't, so work on one of
+those runs through ``contextvars.copy_context().run``.
 """
 
 from __future__ import annotations
@@ -19,7 +19,6 @@ from cowork.common.settings.user_settings import bind_settings_scope, current_se
 from cowork.db.scoped import LOCAL_SCOPE, MissingTenantScopeError, TenantScope
 
 logger = logging.getLogger(__name__)
-
 
 #: The caller of an org-mode request the gate let into the Factory. A chat's turn binds a settings scope too, and it
 #: isn't the Factory's.

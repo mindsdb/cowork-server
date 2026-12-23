@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -28,7 +29,9 @@ import sqlalchemy as sa
 from cowork.db.hosted_migrate import migrate
 from cowork.db.migrations import _model_tables
 from cowork.factory import measurement_rollup_tables  # noqa: F401  (adds its tables to the metadata)
+from cowork.factory import postgres_lineage
 from cowork.factory.models import FACTORY_METADATA
+from cowork.factory.organization_schema import organization_metadata
 from cowork.factory.postgres_lineage import FACTORY_VERSION_TABLE, PROJECT_CASCADE_TABLES, fenced_metadata
 from scripts import generate_factory_postgres_baseline as generator
 from tests.factory import postgres_databases
@@ -157,10 +160,15 @@ def test_the_baseline_writes_the_views_and_the_cascades_and_no_row(migrated):
             }
             for view in views:
                 connection.exec_driver_sql(f"SELECT * FROM {view} LIMIT 1").all()
+            as_the_caller = set(connection.exec_driver_sql(
+                "SELECT relname FROM pg_class WHERE relkind = 'v' AND 'security_invoker=true' = ANY (reloptions)"
+            ).scalars())
     finally:
         engine.dispose()
 
     assert views == {"factory_turn_records", "factory_claude_managed_hook_gaps"}
+    # Any other view reads its tables with its owner's rights, which can skip the policies.
+    assert views <= as_the_caller
     assert set(PROJECT_CASCADE_TABLES) <= cascades
     assert written == set()
 
@@ -223,6 +231,51 @@ def test_every_factory_table_is_held_to_one_organization(migrated):
         engine.dispose()
 
     assert names == set(FACTORY_METADATA.tables) - set(SHARED)
+
+
+def test_a_key_that_would_clear_the_organization_is_refused():
+    metadata = sa.MetaData()
+    sa.Table("parents", metadata, sa.Column("id", sa.Integer, primary_key=True))
+    sa.Table("children", metadata, sa.Column("id", sa.Integer, primary_key=True),
+             sa.Column("parent", sa.ForeignKey("parents.id", ondelete="SET NULL")))
+
+    with pytest.raises(ValueError, match="children: a key to a fenced table"):
+        organization_metadata(metadata)
+
+
+@pytest.mark.postgres_service
+def test_a_revision_that_would_miss_every_row_fails(migrated, monkeypatch, tmp_path):
+    """The policies hide each row from a migration, which names no organization, so its UPDATE would report success
+    and change nothing. One that lifts FORCE and restores it reaches them all."""
+    change = "UPDATE factory_kind_of_work_picks SET harness = 'codex'"
+    lifted = [f"ALTER TABLE factory_kind_of_work_picks {word} ROW LEVEL SECURITY" for word in ("NO FORCE", "FORCE")]
+    engine = sa.create_engine(migrated, poolclass=sa.pool.NullPool)
+    folder = tmp_path / "alembic_pg"
+    shutil.copytree(postgres_lineage.FACTORY_POSTGRES_SCRIPT_LOCATION, folder)
+    monkeypatch.setattr(postgres_lineage, "FACTORY_POSTGRES_SCRIPT_LOCATION", folder)
+
+    def revision(*statements: str) -> None:
+        (folder / "versions" / "a_later_revision.py").write_text(
+            "from alembic import op\n\nrevision = 'a_later_revision'\n"
+            f"down_revision = {_shipped_baseline().name.partition('_')[0]!r}\n\n\n"
+            f"def upgrade():\n    for statement in {statements!r}:\n        op.execute(statement)\n"
+        )
+
+    try:
+        with engine.begin() as connection:
+            _pick(connection, pick_id="p1", project_id=None)
+        revision(change)
+        with pytest.raises(sa.exc.ProgrammingError, match="row-level security"), engine.begin() as connection:
+            postgres_lineage.run_factory_postgres_migrations(connection)
+        revision(lifted[0], change, lifted[1])
+        with engine.begin() as connection:
+            postgres_lineage.run_factory_postgres_migrations(connection)
+        with engine.connect() as connection:
+            assert unfenced(connection) == {}
+            postgres_databases.set_organization(connection=connection)
+            assert connection.exec_driver_sql("SELECT harness FROM factory_kind_of_work_picks").scalars().all() == ["codex"]
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.postgres_service

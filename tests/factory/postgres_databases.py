@@ -32,6 +32,7 @@ import sqlalchemy as sa
 from sqlalchemy.engine import make_url
 
 from cowork.db.hosted_migrate import migrate
+from cowork.factory import caller
 from tests.integration.prereq import missing_prerequisite
 
 FACTORY_TEST_DATABASE = "COWORK_FACTORY_TEST_DATABASE"
@@ -73,6 +74,12 @@ def _make_app_role(connection: sa.Connection) -> None:
 def set_organization(*, connection: sa.Connection, organization: str = TEST_ORGANIZATION) -> None:
     """Let the connection's open transaction read and write ``organization``'s Factory rows."""
     connection.exec_driver_sql("SELECT set_config('cowork.org_id', %s, true)", (organization,))
+
+
+def use_test_organization() -> None:
+    """Work for ``TEST_ORGANIZATION`` in a child process a test starts, which the ``test_organization`` fixture doesn't
+    reach."""
+    caller.organization_id = lambda: TEST_ORGANIZATION
 
 
 def create_database(*, server_uri: str, template: str | None = None) -> str:

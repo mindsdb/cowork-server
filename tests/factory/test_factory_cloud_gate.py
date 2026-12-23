@@ -19,8 +19,11 @@ from pydantic import ValidationError
 from cowork.api.v1.permissions import AuthenticatedInOrgMode
 from cowork.api.v1.route_walker import checked_routes, declared_permissions
 from cowork.common.settings.app_settings import AppSettings, get_app_settings
+from cowork.db.scoped import MissingTenantScopeError
 from cowork.factory import cloud
+from cowork.factory.caller import caller_scope
 from cowork.factory.cloud import CLOUD_ROUTES, FactoryCaller
+from cowork.factory.environment import factory_owner_user_id
 from cowork.server import create_app
 from tests.test_window_proof_matrix import REACHED, _stop_before_the_endpoint
 
@@ -163,6 +166,13 @@ def test_a_database_that_cannot_answer_is_no_answer(org_mode):
 
     assert client.get(CAPABILITIES, headers=_headers(SERVED)).status_code == 500
     assert client.get("/api/v1/factory/state", headers=_headers(SERVED)).status_code == 500
+
+
+def test_factory_code_with_no_caller_reads_no_table_of_coworks(org_mode):
+    """LOCAL_SCOPE filters nothing, so falling back to it would show every organization's projects."""
+    with pytest.raises(MissingTenantScopeError):
+        caller_scope()
+    assert factory_owner_user_id() is None
 
 
 def test_the_desktop_keeps_its_own_check(monkeypatch):
