@@ -12,7 +12,9 @@ merge check's, holds nothing for one. After the toast, an agent is due:
 - once it is Stopped, Interrupted or Failed, when it was so at the close, or when the close asked it to stop;
 - once it stops, or ``CLOSE_NOTE_WAIT`` after the close without its note, when the close asked it to stop or it
   was already stopping;
-- while it sits Idle, when it was at rest at the close (``agent_rest.agent_hold``);
+- while it is at rest, when it was at rest at the close (``agent_rest.agent_hold``). One that something started or
+  holds since, such as a message the user sent while the toast showed, first does that work, and desktop main's
+  poll goes on until it is at rest again;
 - at once, when it couldn't stop at the close, such as an agent still starting or at Codex's trust prompt;
 - once the user stops it, when the user kept it running.
 
@@ -47,10 +49,11 @@ _CLOSED_STATES = ("done", "dropped")
 
 def undo_toast_ends(*, receipt: LifecycleReceipt, undo_token: str | None) -> datetime | None:
     """When the Undo toast of the close that wrote ``receipt`` ends: ``CLOSE_UNDO_GRACE`` after its ``closed_at``. The
-    background removal keeps the close's folders until then (``work_item_lifecycle.follow_pending_cleanup``), a hosted
-    agent's end waits for it, and the close answers it as ``undo_until``. None when that close shows no toast: a close
-    with no ``undo_token``, such as a merge check's close, a close from a pending prompt or the close of an answered
-    Answer; a cleanup-only retry, whose receipt keeps its ``cleanup``; and a receipt with no ``closed_at``."""
+    background removal keeps the close's folders until then (``work_item_lifecycle.follow_pending_cleanup``), every
+    agent's end waits for it, whatever its harness, and the close answers it as ``undo_until``. None when that close
+    shows no toast: a close with no ``undo_token``, such as a merge check's close, a close from a pending prompt or the
+    close of an answered Answer; a cleanup-only retry, whose receipt keeps its ``cleanup``; and a receipt with no
+    ``closed_at``."""
     if undo_token is None or receipt.closed_at is None or receipt.cleanup is not None:
         return None
     return receipt.closed_at + CLOSE_UNDO_GRACE
@@ -66,10 +69,13 @@ class ClosingAgent(BaseModel):
 
 
 class OwedEnd(NamedTuple):
-    """An end a close still owes one launch. ``due_at`` is None while the user keeps the agent running."""
+    """An end a close still owes one launch. ``due_at`` is None while the user keeps the agent running, and while one
+    that was at rest at the close works or waits on the user again (``held``)."""
 
     agent: ClosingAgent
     due_at: datetime | None
+    #: The end falls due once the agent is at rest again, which no other call asks for, so the poll goes on.
+    held: bool = False
 
 
 def close_ends(*, session: Session, owner: str, project_id: str, session_ids: list[str]) -> dict[str, int]:
@@ -97,6 +103,9 @@ def _tab_open(*, session: Session, session_id: str, owner: str) -> bool:
 def _owed(*, session: Session, item: FactoryWorkItemRow, session_id: str, launch_seq: int) -> OwedEnd | None:
     """The end the close of ``item`` owes ``session_id``'s launch ``launch_seq``, or None when it owes none: the
     agent ended, relaunched or left the item, or Undo reopened the item."""
+    # The senders the check asks import the End path, which imports this module.
+    from cowork.factory.agent_rest import agent_hold
+
     receipt = read_receipt(stored=item.lifecycle_receipt)
     record = session.get(FactorySessionRow, session_id)
     if item.state not in _CLOSED_STATES or receipt.closed_at is None or record is None:
@@ -106,7 +115,7 @@ def _owed(*, session: Session, item: FactoryWorkItemRow, session_id: str, launch
         return None
     closed = receipt.closed_at
     agent = ClosingAgent(session_id=session_id, work_item_id=item.id, launch_seq=launch_seq)
-    finished = receipt.finished.get(session_id) == launch_seq and row.state == "idle"
+    rested = receipt.finished.get(session_id) == launch_seq
     if (receipt.ends or {}).get(session_id) != launch_seq or row.state == "done" or (
             row.harness in HOSTED_HARNESSES
             and not _tab_open(session=session, session_id=session_id, owner=item.owner_user_id)):
@@ -117,14 +126,16 @@ def _owed(*, session: Session, item: FactoryWorkItemRow, session_id: str, launch
     requested = receipt.requested_stops.get(session_id)
     asked_to_stop = requested is not None and requested.launch_seq == launch_seq
     capability = receipt.stop_capabilities.get(session_id)
-    if row.state == "stopped" or finished or (row.state in _ENDED_TURN_STATES and (not running_at_close or asked_to_stop)):
+    hold = agent_hold(session=session, owner=item.owner_user_id, agent=row) if rested else None
+    if (row.state == "stopped" or (rested and hold is None)
+            or (row.state in _ENDED_TURN_STATES and (not running_at_close or asked_to_stop))):
         return OwedEnd(agent=agent, due_at=after_toast)
     if asked_to_stop or (running_at_close and capability is None and row.stop_attempt is not None):
         return OwedEnd(agent=agent, due_at=max(after_toast, closed + CLOSE_NOTE_WAIT))
     if running_at_close and capability is None:
         return OwedEnd(agent=agent, due_at=after_toast)
-    # The user kept it running, or the close's own Stop hasn't reached the sidecar yet.
-    return OwedEnd(agent=agent, due_at=None)
+    # The user kept it running, the close's own Stop hasn't reached the sidecar yet, or it works again.
+    return OwedEnd(agent=agent, due_at=None, held=rested)
 
 
 def owed_end(*, session: Session, owner: str, work_item_id: str | None, session_id: str,
@@ -165,11 +176,11 @@ def ending_agents(*, session: Session, owner: str, at: datetime) -> tuple[list[C
     for item in items:
         for session_id, launch_seq in sorted((read_receipt(stored=item.lifecycle_receipt).ends or {}).items()):
             owed = _owed(session=session, item=item, session_id=session_id, launch_seq=launch_seq)
-            if owed is None or owed.due_at is None:
+            if owed is None:
                 continue
-            if owed.due_at <= at:
+            if owed.due_at is not None and owed.due_at <= at:
                 due.append(owed.agent)
-            else:
+            elif owed.due_at is not None or owed.held:
                 later = True
     return due, later
 

@@ -817,6 +817,7 @@ def withdraw_for_session_event(*, session: Session, event: FactoryEvent, keeps_s
     (``session_launches.runs_the_trust_step``) or a relaunch that never came back
     (``session_launches.never_came_back``). The agent still waits at its sign-off, so none of them withdraws it. Any
     other end keeps only a Start work draft (``pending_start_draft``).
+    An open ``skill_stop`` follows the sign-off's rule.
 
     The sub-issues' card (``opened_ahead``) stays through both too, since it opens only once, at the split's
     approval, and the agent's next process asks for the same parts. No turn waits on it, so an interrupted or failed
@@ -864,7 +865,7 @@ def withdraw_for_session_event(*, session: Session, event: FactoryEvent, keeps_s
     ):
         if opened_ahead(kind=row.kind, source=row.source) and not ends_agent:
             continue
-        if row.kind == "skill_stop" and not explicit_end and (event.kind == "session.launching" or ran_no_agent):
+        if row.kind == "skill_stop" and not explicit_end and (event.kind == "session.launching" or keeps_sign_off):
             continue
         if row.kind == "kept_ask" and not closes_kept_cards:
             continue

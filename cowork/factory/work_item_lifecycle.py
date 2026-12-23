@@ -28,7 +28,7 @@ from cowork.factory.branch_worktrees import branch_operation_lock
 from cowork.factory.contract import SESSION_ID_PATTERN, SessionCloseEnd
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.first_start import first_start_row
-from cowork.factory.handoffs import starts_on_their_way, wrote_closing_note
+from cowork.factory.handoffs import read_stage_sign_off, starts_on_their_way, wrote_closing_note
 from cowork.factory.inbox_new import read_waiting_line
 from cowork.factory.lifecycle_contracts import (
     Action, AgentDoing, BulkChange, Confirmation, LifecycleResult, LocalBranch, LocalFile, OpenAsk, RunningAgent, Unavailable,
@@ -266,7 +266,7 @@ def _commit(db: Session, *, check: Check, action: Action, group: str | None, whe
                 row.lifecycle_receipt = stored_receipt(receipt=LifecycleReceipt(
                     selection=selection, confirmation_token=confirmed, operation_id=operation_id,
                     first_start=next((FirstStart(ask_id=a.ask_id, opened_seq=a.opened_seq) for a in check.asks
-                                      if action == "drop" and (a.start_request_digest or a.ask_id == row.first_launch_id)), None),
+                                      if a.start_request_digest or a.ask_id == row.first_launch_id), None),
                     folders=[ReceiptFolder(t.resource_id, t.branch, t.worktree_id)
                              for t in check.inventory.targets if t.worktree_id] if check.inventory else [],
                     launches={a.session_id: a.launch_seq for a in check.agents},
@@ -414,7 +414,8 @@ def _pending_matches(db: Session, rows: list[FactoryWorkItemRow], choice: Confir
 
         item = _read(session=db, row=rows[0])
         starts = starts_on_their_way(session=db, owner_user_id=item.owner_user_id)
-        _, current = handoff_choices(session=db, item=item, start_pending=item.id in starts)
+        _, current = handoff_choices(
+            session=db, item=item, start_pending=item.id in starts, stage=read_stage_sign_off(session=db, item=item))
         return current == choice.close_handoff
     pending = choice.pending
     if pending is None:

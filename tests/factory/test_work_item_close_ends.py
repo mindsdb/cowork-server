@@ -198,6 +198,23 @@ async def test_undo_inside_the_toast_leaves_an_agent_at_rest_open(api, body, fac
     assert _row(uri, sid)["state"] == "idle"
 
 
+async def test_a_restart_inside_the_toast_leaves_an_agent_at_rest_to_its_close_until_an_undo(
+    api, body, factory_home, factory_work_item_project,
+):
+    """A restart reads the same receipt, so the close still ends the agent once the toast is gone, and an Undo gives
+    its tab back to the restore."""
+    uri = factory_home.db_uri
+    async with api as client:
+        item_id, sid, _ = await _idle_agent(client, uri, body, factory_work_item_project)
+        closed = await _close(client, item_id)
+        assert sid not in {tab.session_id for tab in restorable_tabs(db_uri=uri, owner=OWNER).tabs}
+        assert (await _ready(client))["pending"]
+        undone = await client.post("/api/v1/factory/work-items/bulk/undo", headers=START, json={"undo_token": closed["undo_token"]})
+        assert undone.status_code == 200, undone.text
+        assert sid in {tab.session_id for tab in restorable_tabs(db_uri=uri, owner=OWNER).tabs}
+        assert not (await _ready(client))["pending"]
+
+
 async def test_close_waits_for_the_note_of_an_agent_it_stops_then_ends_it_without_one(
     api, body, factory_home, factory_work_item_project,
 ):
