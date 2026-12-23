@@ -17,6 +17,7 @@ from urllib.request import Request, urlopen
 import pytest
 
 from anton.core.artifacts import render_check
+from anton.core.backends.sandbox import CellSandbox
 from anton.core.backends.seatbelt import SeatbeltSandbox
 
 from cowork.common.settings.app_settings import get_app_settings
@@ -190,9 +191,32 @@ def test_a_sandboxed_page_is_served_with_only_the_files_the_agent_may_read(brows
     assert env["ANTON_HTML_LINT_TARGET"] == env["ANTON_HTML_LINT_SCOPE"] + "page.html"
 
 
-def test_the_shared_server_sandbox_is_refused(browser, page):
+def test_a_file_the_policy_refuses_is_not_served(browser, page, tmp_path, monkeypatch):
+    # A desktop policy grants its whole project, so the refusal is made here.
+    allows_read = SeatbeltSandbox.allows_read
+    monkeypatch.setattr(
+        SeatbeltSandbox, "allows_read", lambda self, path: Path(path).name != "refused.js" and allows_read(self, path),
+    )
+    for name in ("allowed.js", "refused.js"):
+        (page.parent / name).write_text("1")
+    seen = {}
+
+    def visit(target):
+        seen.update({name: _status(urljoin(target, name)) for name in ("allowed.js", "refused.js")})
+
+    browser.visit = visit
+    assert _checker().check(PageCheckRequest(path=page, read_policy=_seatbelt(page, tmp_path))) == []
+    assert seen == {"allowed.js": 200, "refused.js": 404}
+
+
+def test_the_shared_server_sandbox_is_refused(browser, page, tmp_path):
+    project, home, tmp = page.resolve().parents[1], tmp_path.resolve() / "home", tmp_path.resolve() / "tmp"
+    home.mkdir()
+    tmp.mkdir()
+    policy = CellSandbox(project_dir=project, home_dir=home, tmp_dir=tmp, user_name="person")
+    assert policy.allows_read(page.resolve())
     checker = _checker()
-    assert checker.check(PageCheckRequest(path=page, read_policy=object())) is None
+    assert checker.check(PageCheckRequest(path=page, read_policy=policy)) is None
     assert browser.commands == []
     assert not checker.exists(sandboxed=True) and not checker.can_load(sandboxed=True)
     assert "sandbox" in checker.skip_reason(sandboxed=True)
