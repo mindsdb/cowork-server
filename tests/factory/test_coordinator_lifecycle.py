@@ -369,6 +369,7 @@ async def test_deleting_records_does_not_offer_to_replace_a_live_coordinator(sto
         assert await card(client, store) is None
 
 
+@pytest.mark.sqlite_only
 async def test_restart_check_uses_the_stopped_coordinator_index(store):
     now = datetime.now(UTC)
     async with _client() as client:

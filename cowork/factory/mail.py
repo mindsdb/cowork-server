@@ -340,7 +340,7 @@ def wake_turn_ends(
     ``turn.ended`` yet, or that no mail-opened turn followed, is left out."""
     if not wakes:
         return {}
-    turn_index = col(FactoryEventRow.data)["turn_index"].as_integer()
+    turn_index = col(FactoryEventRow.turn_index)
     starts = session.exec(select(FactoryEventRow.session_id, FactoryEventRow.at, turn_index).where(
         FactoryEventRow.user_id == user_id, FactoryEventRow.project_id == project_id,
         col(FactoryEventRow.session_id).in_(sorted({recipient for recipient, _ in wakes})),

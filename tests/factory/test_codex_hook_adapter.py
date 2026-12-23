@@ -207,7 +207,7 @@ def named(home, calls, names):
 def stored_asks(home):
     """Each ask of the session, in the order they opened: its id, kind, state, where it was answered, the decision,
     the answer's length, whether an answer was sent, and its hook mark."""
-    return [(*row[:-1], json.loads(row[-1]) if row[-1] else None) for row in home.rows(
+    return [(*row[:-1], home.stored_json(row[-1])) for row in home.rows(
         sql="SELECT ask_id, kind, state, answered_in, decision, answer_chars, sent_at IS NOT NULL, hook_match "
             "FROM asks WHERE session_id=? ORDER BY opened_seq",
         parameters=(SESSION,),
@@ -254,7 +254,7 @@ def kinds(home):
 
 def projection(home):
     (stored,), = home.rows(sql="SELECT projection FROM factory_session_rows WHERE session_id=?", parameters=(SESSION,))
-    return json.loads(stored)
+    return home.stored_json(stored)
 
 
 def register_tab(home, seq, **spawned):
@@ -467,11 +467,11 @@ async def test_recorded_interrupt_ends_the_turn_and_session_end_waits_for_the_ex
 
 
 def tool_marks(home):
-    """Each stored tool step's id and its ``partial_fields`` column, in ``seq`` order."""
-    return home.rows(sql="""
-        SELECT json_extract(data, '$.tool_use_id'), partial_fields FROM factory_events
+    """Each stored tool step's id and its ``partial_fields`` column as Python, in ``seq`` order."""
+    return [(tool_use_id, home.stored_json(marks)) for tool_use_id, marks in home.rows(sql="""
+        SELECT data ->> 'tool_use_id', partial_fields FROM factory_events
         WHERE session_id=? AND kind='tool.used' ORDER BY seq
-    """, parameters=(SESSION,))
+    """, parameters=(SESSION,))]
 
 
 async def test_a_tool_output_the_mapping_or_the_append_cuts_is_marked(sidecar, factory_home):
@@ -490,7 +490,7 @@ async def test_a_tool_output_the_mapping_or_the_append_cuts_is_marked(sidecar, f
         await post(server, {**shell, "tool_use_id": "short", "tool_name": "mcp__files__list",
                             "tool_input": {"pattern": "*.md"}, "tool_response": {"files": names[:3]}})
         await post(server, {**shell, "tool_use_id": "long", "tool_response": "界" * 3500})
-    assert tool_marks(factory_home) == [("listed", '["output"]'), ("short", "[]"), ("long", '["output"]')]
+    assert tool_marks(factory_home) == [("listed", ["output"]), ("short", []), ("long", ["output"])]
     listed = next(data for kind, _, data in recorded(factory_home) if kind == "tool.used")
     assert json.loads(listed["output"]) == {"files": names[:100]}
 
@@ -786,8 +786,9 @@ async def test_after_a_restart_the_calls_post_tool_use_closes_its_card(sidecar, 
         call = await call_permission(server, factory_home, seq, recorded_requests("tab_asks")[1], request_id=1)
         await asyncio.to_thread(get_ask_broker(db_uri=factory_home.db_uri).recover)
         assert hook_output(await asyncio.wait_for(call.reply, 5)) == ""
-        assert factory_home.rows(sql="SELECT state, answerable_in FROM asks WHERE ask_id=?",
-                                 parameters=(call.ask_id,)) == [("open", '["tab"]')]
+        assert [(state, factory_home.stored_json(where)) for state, where in factory_home.rows(
+            sql="SELECT state, answerable_in FROM asks WHERE ask_id=?", parameters=(call.ask_id,),
+        )] == [("open", ["tab"])]
         await post(server, used)
     assert [ask[1:4] for ask in stored_asks(factory_home)] == [("permission", "answered_in_tab", "tab")]
 

@@ -16,8 +16,10 @@ from sqlmodel import col
 
 from cowork.db.migration_scripts import migration_script
 from cowork.factory.connection_rules import migration_engine
+from cowork.factory.dialect import is_postgresql_uri
 from cowork.factory.foreign_keys import check_foreign_keys
 from cowork.factory.models import FactoryLineageCommit
+from cowork.factory.postgres_lineage import run_factory_postgres_migrations
 
 FACTORY_VERSION_TABLE = "alembic_version_factory"
 #: Read at call time, so a test can point the lineage at a copy that holds
@@ -218,7 +220,19 @@ def run_factory_migrations(*, db_uri: str) -> None:
     step runs it once more before the commit, after it records the checkout's
     commit. Any failure rolls the whole step back and raises
     ``FactoryMigrationFailed`` naming the revision.
+
+    On PostgreSQL it runs the Factory's PostgreSQL lineage instead
+    (``cowork.factory.postgres_lineage``), in one transaction under the
+    migration lock, as org mode's ``db-migrate`` step runs it.
     """
+    if is_postgresql_uri(db_uri):
+        engine = sa.create_engine(db_uri, poolclass=sa.pool.NullPool, hide_parameters=True)
+        try:
+            with engine.begin() as connection:
+                run_factory_postgres_migrations(connection)
+        finally:
+            engine.dispose()
+        return
     config = factory_alembic_config()
     applied: list[str] = []
     config.attributes[APPLIED_REVISIONS_KEY] = applied

@@ -3,6 +3,7 @@
 import hashlib
 import json
 
+import pytest
 from alembic import command
 
 from cowork.factory import events
@@ -19,6 +20,10 @@ from tests.factory.test_otlp_store import boundary, launch, request, tab as tele
 from tests.factory.test_session_records import _turn_started
 
 tab = telemetry_tab
+
+# Each test downgrades the SQLite lineage to an older revision and upgrades it again, and the PostgreSQL lineage
+# starts at one baseline with no earlier revisions.
+pytestmark = pytest.mark.sqlite_only
 
 
 def _upgrade(store, check_previous=None):

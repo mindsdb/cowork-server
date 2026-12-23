@@ -99,6 +99,7 @@ def _assert_history_reads_are_bounded(db, statements):
         assert "SEARCH factory_request_records" in plan and (point_lookup or time_lookup), plan
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("settlement", ["deadline", "successor"])
 def test_first_and_ten_thousandth_request_cost_the_same(factory_home, settlement):
     store = factory_home

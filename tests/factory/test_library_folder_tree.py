@@ -393,6 +393,7 @@ def _plan(factory_home, own: Own, *, key: str) -> list[str]:
     return [step for *_, step in factory_home.rows(sql=f"EXPLAIN QUERY PLAN {sql}")]
 
 
+@pytest.mark.sqlite_only
 def test_a_level_reads_its_subtree_as_a_range_on_the_projects_path_key_index(factory_home, own):
     _big_folder(own)
     for key in ("big", "big/below", ""):

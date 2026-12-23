@@ -516,6 +516,7 @@ class ConversationService:
                 )
             )
         if self._holds_factory_chats():
+            from cowork.factory.dialect import on_postgresql
             from cowork.factory.models import FactorySessionRecordRow, FactorySessionRow
 
             # Factory stores UUIDs as text with hyphens. SQLite's Conversation
@@ -531,7 +532,12 @@ class ConversationService:
                 FactorySessionRow.projection["harness"].as_string() == "anton",
                 FactorySessionRow.projection["records_deleted"].as_boolean().is_(True),
             )
-            stmt = stmt.where(Conversation.id.not_in(records.union_all(deleted)))
+            # PostgreSQL's uuid column compares to no text, so its hyphen-free text form takes the hex's place.
+            conversation_id = (
+                func.replace(cast(Conversation.id, Text), "-", "")
+                if on_postgresql(self.session.get_bind()) else Conversation.id
+            )
+            stmt = stmt.where(conversation_id.not_in(records.union_all(deleted)))
         # created_at then id break ties deterministically so equal-activity rows
         # (e.g. two empty conversations) keep a stable order across polls.
         stmt = stmt.order_by(
@@ -1402,8 +1408,9 @@ class ConversationService:
         """Whether this session reads the desktop's own Factory store, which keeps its Anton agents' chats
         beside the ordinary ones."""
         from cowork.factory.anton_events import registered_anton_store
+        from cowork.factory.dialect import bound_db_uri
 
-        return registered_anton_store() == str(self.session.get_bind().url)
+        return registered_anton_store() == bound_db_uri(self.session.get_bind())
 
     def _start_line(self, conversation_id: UUID) -> StartLine | None:
         """The start line a Factory Anton agent's chat opened with, or None for any other chat. The chat's first

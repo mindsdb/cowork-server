@@ -1008,6 +1008,7 @@ def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(facto
             # the upgrade and rollback with the rows that the published head could actually store.
             seed_columns = (("asks", "update_page_id", "VARCHAR"),
                             ("factory_events", "skill_bundle_digest", "VARCHAR(64)"),
+                            ("factory_events", "turn_index", "INTEGER"),
                             ("factory_mail", "manually_delivered_at", "DATETIME"),
                             ("factory_mail", "original_to_session", "VARCHAR"),
                             ("factory_mail", "prior_wake_session", "VARCHAR"),
@@ -1653,11 +1654,12 @@ def test_the_trust_folders_revision_gives_each_hosted_tab_an_empty_list_and_each
             command.downgrade(config, f"{CLAUDE_TRUST_REVISION}@f9385735928f")
             assert all_columns(connection) == before - {
                 ("asks", "go_start_line_without_plugin"), ("asks", "launch_failure_folder"), ("asks", "skill_step_id"),
+                ("factory_events", "turn_index"),
             }
             command.downgrade(config, "f9385735928f@-1")
             assert all_columns(connection) == before - {
                 ("asks", "go_start_line_without_plugin"), ("asks", "launch_failure_folder"), ("asks", "skill_step_id"),
-                ("factory_hosted_tabs", "trust_folders"),
+                ("factory_hosted_tabs", "trust_folders"), ("factory_events", "turn_index"),
             }
     finally:
         engine.dispose()
@@ -1717,7 +1719,7 @@ def test_the_claude_trust_rollback_drops_its_branch_alone_and_leaves_factory_m0s
                 if table not in {"factory_project_claude_trust", *MESSAGE_SESSION_TABLES, *FINDINGS_TABLES}
             } - MESSAGE_SESSION_MAIL_COLUMNS - {
                 ("factory_hosted_tabs", "trust_folders"), ("asks", "go_start_line_without_plugin"),
-                ("asks", "launch_failure_folder"), ("asks", "skill_step_id"),
+                ("asks", "launch_failure_folder"), ("asks", "skill_step_id"), ("factory_events", "turn_index"),
             } | {("factory_session_rows", "coordinator_first_started_at")}
             assert connection.exec_driver_sql("SELECT mode FROM factory_project_modes").fetchall() == [("auto",)]
             assert connection.exec_driver_sql(
@@ -1756,7 +1758,9 @@ def test_the_message_sessions_rollback_drops_its_tables_and_columns_alone_and_ke
             head_columns = all_columns(connection)
             command.downgrade(config, rollback)
             before = all_columns(connection)
-            assert before == {col for col in head_columns if col[0] not in MESSAGE_SESSION_TABLES} - MESSAGE_SESSION_MAIL_COLUMNS
+            # The turn index's revision sits above this one, so its column goes and comes back with it.
+            dropped = MESSAGE_SESSION_MAIL_COLUMNS | {("factory_events", "turn_index")}
+            assert before == {col for col in head_columns if col[0] not in MESSAGE_SESSION_TABLES} - dropped
             connection.exec_driver_sql(
                 "INSERT INTO factory_mail (id, user_id, project_id, to_session, kind, chain_id, subject, body,"
                 " created_at) VALUES ('mail_1', 'owner', 'project', 'writer', 'notice', 'c', 's', 'b',"
@@ -1767,7 +1771,7 @@ def test_the_message_sessions_rollback_drops_its_tables_and_columns_alone_and_ke
                 ("mail_1", None, None),
             ]
             assert {(table, column) for table, column in all_columns(connection) - before
-                    if table not in MESSAGE_SESSION_TABLES} == MESSAGE_SESSION_MAIL_COLUMNS
+                    if table not in MESSAGE_SESSION_TABLES} == dropped
             connection.exec_driver_sql(
                 "INSERT INTO factory_project_message_sessions (project_id, names) VALUES (?, '[\"lead-*\"]')",
                 (UUID(factory_work_item_project).hex,),

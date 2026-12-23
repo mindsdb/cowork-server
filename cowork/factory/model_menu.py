@@ -19,6 +19,7 @@ from sqlmodel import Session
 from cowork.coding.contracts import ReasoningEffort
 from cowork.factory.ask_records import harness_offers
 from cowork.factory.contract import ClaudeStartEffort, CodexEffort, ModelId, StartHarness
+from cowork.factory.dialect import bound_db_uri
 from cowork.factory.kind_of_work import EngineStartEfforts
 from cowork.factory.kind_pick_contract import CODEX_START_EFFORTS
 
@@ -86,7 +87,7 @@ def model_menu(*, db_uri: str, owner: str) -> FactoryModelMenu | None:
 
 def model_menu_in_transaction(*, session: Session, owner: str) -> FactoryModelMenu | None:
     """``model_menu`` for the store ``session`` writes, for a caller in a transaction that holds no ``db_uri``."""
-    return model_menu(db_uri=session.get_bind().engine.url.render_as_string(hide_password=False), owner=owner)
+    return model_menu(db_uri=bound_db_uri(session), owner=owner)
 
 
 def model_levels(*, session: Session, menu: FactoryModelMenu | None, harness: str, model: str | None) -> list[str]:

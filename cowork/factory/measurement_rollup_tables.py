@@ -2,6 +2,7 @@
 
 import sqlalchemy as sa
 
+from cowork.factory.dialect import JSON_DOCUMENT, NULLABLE_JSON_DOCUMENT, widen_for_postgresql
 from cowork.factory.models import FACTORY_METADATA, UTCDateTime
 
 
@@ -14,7 +15,7 @@ def _count(name: str, type_=sa.Integer):
 
 
 def _json(name: str, default: str):
-    return sa.Column(name, sa.JSON(), nullable=False, server_default=default)
+    return sa.Column(name, JSON_DOCUMENT, nullable=False, server_default=default)
 
 
 def _time_columns(*names: str):
@@ -78,7 +79,7 @@ runs = sa.Table(
     sa.Column("mindshub_unpriced_requests", sa.Integer),
     sa.Column("mindshub_included_requests", sa.Integer),
     _count("mindshub_truncated", sa.Boolean),
-    sa.Column("findings", sa.JSON(none_as_null=True)),
+    sa.Column("findings", NULLABLE_JSON_DOCUMENT),
     _json("interventions", "{}"),
     sa.Column("took_hours", sa.Float),
     sa.Column("work_item_close_seconds", sa.Float),
@@ -93,7 +94,7 @@ estimates = sa.Table(
     FACTORY_METADATA,
     _key("id", sa.Integer),
     sa.Column("session_id", sa.String, nullable=False),
-    sa.Column("value", sa.JSON, nullable=False),
+    sa.Column("value", JSON_DOCUMENT, nullable=False),
 )
 sa.Index("ix_factory_plan_estimates_session", estimates.c.session_id)
 
@@ -120,7 +121,7 @@ items = sa.Table(
     _count("awaiting_first_session", sa.Boolean),
     *_time_columns("working", "waiting_on_person"),
     *_price_columns(),
-    sa.Column("first_estimate", sa.JSON(none_as_null=True)),
+    sa.Column("first_estimate", NULLABLE_JSON_DOCUMENT),
     sa.Column("took_hours", sa.Float),
     sa.Column("estimate_ratio", sa.Float),
     _json("interventions", "{}"),
@@ -130,9 +131,9 @@ items = sa.Table(
     sa.Column("ci_failed_runs", sa.Integer),
     sa.Column("reverted", sa.Boolean),
     _count("finding_reports"),
-    sa.Column("findings", sa.JSON(none_as_null=True)),
+    sa.Column("findings", NULLABLE_JSON_DOCUMENT),
     # The work item's saved cost line (``cowork.factory.work_item_cost``), set once its outcome is.
-    sa.Column("cost_line", sa.JSON(none_as_null=True)),
+    sa.Column("cost_line", NULLABLE_JSON_DOCUMENT),
 )
 
 slices = sa.Table(
@@ -171,3 +172,8 @@ subagent_ids = sa.Table(
     _key("effort"),
     _key("agent_id"),
 )
+
+# models.py imports this module partway through its own tables, and this module
+# imports models.py, so whichever of the two finishes last widens what the other
+# left: both call it at their end, and it skips a column it widened before.
+widen_for_postgresql(FACTORY_METADATA)

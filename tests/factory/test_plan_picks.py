@@ -5,6 +5,7 @@ approval."""
 import logging
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -18,7 +19,7 @@ from sqlmodel import select
 from cowork import capability_tokens as caps
 from cowork.capability_tokens import CapabilityRecord
 from cowork.db import session as db_session
-from cowork.factory import auto_mode, snapshot
+from cowork.factory import auto_mode, coordinator_suggestions, snapshot
 from cowork.factory import events as ev
 from cowork.factory.worktree_edit_rules import NO_EDIT_RULES
 from cowork.factory.ask_answers import PlanAnswer
@@ -27,18 +28,20 @@ from cowork.factory.ask_records import AutoAnswer, HookMatch, OpenAsk, PlanPicks
 from cowork.factory.claude_hook_decisions import KEEP_PLANNING, GoMode, plan_decision
 from cowork.factory.claude_permission_asks import ClaudePermissions, HookReply, SettledHook
 from cowork.factory.contract import FACTORY_WORK_SETTINGS_PATH, PLAN_GO_LINE, LaunchMode
+from cowork.factory.coordinator_suggestions import window_suggestions
 from cowork.factory.credentials import HOOK_TOKEN_HEADER, HOOKS_PATH
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.hooks import create_hook_app
 from cowork.factory.library import LibraryError
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab, FactorySessionRow, FactoryWorkItemRow
 from cowork.factory.plan_picks import (
-    PLAN_RESTART_UNAVAILABLE, held_approvals_in_transaction, plan_picks, suggested_in_plan,
+    PLAN_RESTART_UNAVAILABLE, held_approvals_in_transaction, plan_picks, suggested_in_plan, suggests_picks,
 )
 from cowork.factory.records import launch_pick
 from cowork.factory.session_launches import launch_scope
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.snapshot import read_factory_state
+from cowork.factory.suggested_picks import read_anton_on_mindshub
 from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent
 from cowork.factory.work_settings import SUGGEST_PICKS_SETTING
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -1105,6 +1108,20 @@ async def test_a_plan_whose_settings_cant_be_read_shows_no_suggestion_and_auto_s
         assert approved.status_code == 200, approved.text
         assert hook_answer(wait) == AUTO_ALLOW
         assert _log(store, store.work_item_id) == [APPROVED_LINE]
+
+
+@pytest.mark.parametrize("read", [
+    pytest.param(suggests_picks, id="the plan's suggestion"),
+    pytest.param(partial(window_suggestions, owner="owner", items=[]), id="the coordinator's suggestion"),
+    pytest.param(read_anton_on_mindshub, id="Anton's payer"),
+])
+def test_a_failed_read_of_the_settings_leaves_its_transaction_working(store, monkeypatch, read):
+    """PostgreSQL refuses every later statement of a transaction in which one failed, unless a savepoint held it."""
+    monkeypatch.setattr(coordinator_suggestions, "suggestions_in_transaction", lambda **_: {"wi_1": object()})
+    _settings_table_gone(store)
+    with read_transaction(db_uri=store.db_uri) as session:
+        assert not read(session=session)
+        assert session.exec(select(FactoryWorkItemRow.id)).all() is not None
 
 
 async def test_one_snapshot_reads_an_open_plans_rows_once_for_its_card_and_none_for_auto(store, tmp_path, monkeypatch):

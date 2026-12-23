@@ -135,8 +135,9 @@ def _identity(*, file: Path) -> tuple[int, int, int, bytes]:
 
 
 def _versions(*, factory_home, page_id: str) -> list[tuple]:
+    # The ->> operator reads one key of the actor as text on both SQLite and PostgreSQL.
     return factory_home.rows(
-        sql="SELECT version, json_extract(actor, '$.kind'), json_extract(actor, '$.id') FROM page_versions "
+        sql="SELECT version, actor ->> 'kind', actor ->> 'id' FROM page_versions "
         "WHERE page_id = ? ORDER BY version",
         parameters=(page_id,),
     )

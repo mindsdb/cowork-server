@@ -64,7 +64,7 @@ def moved_on_since(*, db: Session, row: AskRow, seq: int) -> bool:
     without its prompt keeps no mark, so it moves the agent on."""
     data = col(FactoryEventRow.data)
     stays = ("peer_message", "wrap_up") if row.kind == "skill_stop" else ("peer_message",)
-    started = db.exec(select(data["turn_index"].as_integer()).where(
+    started = db.exec(select(col(FactoryEventRow.turn_index)).where(
         FactoryEventRow.user_id == row.user_id, FactoryEventRow.session_id == row.session_id,
         FactoryEventRow.kind == "turn.started", FactoryEventRow.seq > seq,
         *(data["opened_by"].as_string().is_distinct_from(opener) for opener in stays),

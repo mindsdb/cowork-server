@@ -166,6 +166,7 @@ from sqlmodel import Session, col, select
 from sqlmodel.sql.expression import Select
 
 from cowork.factory.contract import TRAY_RECENT_PROMPTS
+from cowork.factory.dialect import bound_db_uri
 from cowork.factory.models import AskRow, FactoryEventRow, LibraryTraySendRow
 from cowork.factory.tray_contracts import TRAY_OPEN_STATES, TrayPrompt
 from cowork.factory.tray_message import prompt_digest
@@ -509,7 +510,7 @@ class LaunchTurns:
             pending.append(_End(
                 place=end.place, kind="hook", turn_index=end.turn_index, prompt_id=end.prompt_id, user_stop=end.user_stop,
             ))
-        key = (str(session.get_bind().url), launch.seq)
+        key = (bound_db_uri(session), launch.seq)
         cached = _kept_replay(session=session, key=key)
         rows = self._rows_since(replay=cached) if cached is not None else None
         stored = [] if rows is None or cached is None or cached.last is None else [cached.last]
@@ -591,7 +592,7 @@ class LaunchTurns:
         data = col(FactoryEventRow.data)
         query = select(
             FactoryEventRow.kind, FactoryEventRow.source, FactoryEventRow.at, FactoryEventRow.seq,
-            FactoryEventRow.prompt_id, data["turn_index"].as_integer(), data["user_stop"].as_boolean(),
+            FactoryEventRow.prompt_id, col(FactoryEventRow.turn_index), data["user_stop"].as_boolean(),
             data["phantom"].as_boolean(), data["restored"].as_boolean(), data["hook_started_at"].as_string(),
         ).where(
             *launch_events(launch=self._launch), or_(
@@ -1157,7 +1158,7 @@ def recent_prompts(*, session: Session, launch: FactoryEventRow) -> list[TrayPro
     prompt, and when its queue drained, come from ``LaunchTurns``."""
     data = col(FactoryEventRow.data)
     found = session.exec(select(
-        FactoryEventRow.at, data["turn_index"].as_integer(), data["prompt"].as_string(), data["prompt_digest"].as_string(),
+        FactoryEventRow.at, col(FactoryEventRow.turn_index), data["prompt"].as_string(), data["prompt_digest"].as_string(),
     ).where(
         *launch_events(launch=launch), FactoryEventRow.kind == "turn.started", FactoryEventRow.source == "hook",
         data["prompt"].as_string().is_not(None),

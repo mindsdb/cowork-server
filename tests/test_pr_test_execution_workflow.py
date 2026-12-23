@@ -269,7 +269,11 @@ def test_a_forwarded_release_names_its_aggregate_job():
 def test_fresh_groups_name_jobs_that_only_a_fresh_label_run_creates():
     caller = jobs("dev-build-deploy.yml")
     fresh_groups = flag_values(verifier_argv("ordinary-evidence"), "--pr-fresh-group")
-    assert fresh_groups == ["run-unit-tests / unit-tests", "run-service-tests / service-tests"]
+    assert fresh_groups == [
+        "run-unit-tests / unit-tests",
+        "run-service-tests / service-tests",
+        "run-service-tests / factory-postgres",
+    ]
     for name in fresh_groups:
         job_id, inner = name.split(" / ")
         called = jobs(Path(caller[job_id]["uses"]).name)

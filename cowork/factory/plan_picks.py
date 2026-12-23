@@ -95,9 +95,11 @@ def suggested_in_plan(*, plan: str | None) -> PlanRestart | None:
 
 def suggests_picks(*, session: Session) -> bool | None:
     """The person's setting, or None when it can't be read. The plan's card then shows no suggestion. It logs
-    the failure."""
+    the failure. The read has a savepoint of its own, since PostgreSQL refuses every later statement of a
+    transaction in which one failed."""
     try:
-        return work_settings_in_transaction(session=session).suggest_picks
+        with session.begin_nested():
+            return work_settings_in_transaction(session=session).suggest_picks
     except (ValidationError, SQLAlchemyError) as error:
         logger.warning(
             "The person's Factory work settings can't be read, so the open plans show no suggestion",

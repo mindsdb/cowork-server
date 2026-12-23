@@ -49,8 +49,7 @@ def _page(*, db_uri: str, page_id: str) -> LibraryPageRow:
 
 def _versions(*, home, page_id: str) -> list[tuple]:
     return home.rows(
-        sql="SELECT version, json_extract(actor, '$.kind'), json_extract(actor, '$.id') FROM page_versions "
-            "WHERE page_id = ? ORDER BY version",
+        sql="SELECT version, actor ->> 'kind', actor ->> 'id' FROM page_versions WHERE page_id = ? ORDER BY version",
         parameters=(page_id,),
     )
 
@@ -209,6 +208,7 @@ def test_the_start_check_reads_only_a_file_whose_stamp_changed(
     assert read == []
 
 
+@pytest.mark.sqlite_only
 def test_the_watcher_reads_no_unchanged_file_at_its_first_look_and_leaves_an_unread_page_unread(
     watched_home, factory_work_item_project, tmp_path, monkeypatch,
 ):
@@ -394,6 +394,7 @@ def test_an_unread_page_goes_to_the_trash_and_back_unread(factory_home, factory_
     assert _stamp(notes / "plan.md") == before
 
 
+@pytest.mark.sqlite_only
 def test_the_stamps_rollback_deletes_each_unread_page_and_the_next_upgrade_adds_the_stamp_again(
     factory_home, factory_work_item_project, notes,
 ):

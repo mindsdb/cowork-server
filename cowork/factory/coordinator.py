@@ -134,12 +134,14 @@ def _started(*, session: Session, owner: str, project: CoordinatorProject) -> li
     """The agents a go launched from a coordinator's ``session_propose`` asks: a first agent's go on the proposal
     itself, or a later agent's go on the hand-off that the proposal's card started. A failed launch clears the
     go's ``launch_session_id``, so it lists only once a launch holds the go."""
+    # SQLite sorts NULL last in a descending order and PostgreSQL first, so the order names it: an unused go never
+    # takes one of the list's places.
     rows = session.exec(select(AskRow).where(
         AskRow.user_id == owner, AskRow.project_id == project.project_id, AskRow.kind == "next_agent",
         col(AskRow.launch_session_id).is_not(None), col(AskRow.work_item_id).is_not(None),
         or_(col(AskRow.proposal)["proposed_by_session_id"].as_string().is_not(None),
             col(AskRow.go_proposal_ask_id).is_not(None)),
-    ).order_by(col(AskRow.go_used_at).desc(), col(AskRow.ask_id).desc()).limit(PANEL_LIST_LIMIT))
+    ).order_by(col(AskRow.go_used_at).desc().nulls_last(), col(AskRow.ask_id).desc()).limit(PANEL_LIST_LIMIT))
     started = []
     for row in rows:
         proposal = proposal_of(row=row)

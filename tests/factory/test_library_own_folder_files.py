@@ -45,7 +45,7 @@ def _listed(*, db_uri: str, project_id: str, folder: Path, path: str, body: byte
 
 def _versions(*, home, page_id: str) -> list[tuple[int, str]]:
     return home.rows(
-        sql="SELECT version, json_extract(actor, '$.kind') FROM page_versions WHERE page_id = ? ORDER BY version",
+        sql="SELECT version, actor ->> 'kind' FROM page_versions WHERE page_id = ? ORDER BY version",
         parameters=(page_id,),
     )
 
@@ -301,7 +301,7 @@ async def _publish_when_the_folder_returns(*, home, page_id: str, project: str, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("by", ["watch", "open", "list", "start"])
+@pytest.mark.parametrize("by", [pytest.param("watch", marks=pytest.mark.sqlite_only), "open", "list", "start"])
 async def test_a_save_while_the_projects_own_folder_is_unplugged_waits_and_publishes_once_it_is_back(
     watched_home, factory_work_item_project, tmp_path, by,
 ):

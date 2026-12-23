@@ -4,10 +4,12 @@ import asyncio
 import logging
 from datetime import UTC, datetime
 
+import sqlalchemy as sa
 from sqlalchemy import func, literal_column
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, col, select, update
 
+from cowork.factory.dialect import on_postgresql
 from cowork.factory.library import _sqlite_busy
 from cowork.factory.library_contracts import reminder_timestamp
 from cowork.factory.models import LibraryPageRow
@@ -17,10 +19,14 @@ from cowork.factory.write_path import read_transaction, startup_sessions, write_
 logger = logging.getLogger(__name__)
 
 
-def _due(*, now: datetime):
-    # The fixed JSON path matches the partial index. All writers store the
-    # instant as UTC, with the same number of fractional digits.
-    deadline = func.json_extract(col(LibraryPageRow.remind_later), literal_column("'$.until'"))
+def _due(*, session: Session, now: datetime):
+    # The fixed JSON path matches the partial index, whose expression each
+    # database spells its own way. All writers store the instant as UTC, with
+    # the same number of fractional digits.
+    if on_postgresql(session):
+        deadline = col(LibraryPageRow.remind_later).op("->>", return_type=sa.String)(literal_column("'until'"))
+    else:
+        deadline = func.json_extract(col(LibraryPageRow.remind_later), literal_column("'$.until'"))
     return (
         col(LibraryPageRow.remind_later).is_not(None),
         col(LibraryPageRow.trashed_at).is_(None),
@@ -29,13 +35,13 @@ def _due(*, now: datetime):
 
 
 def _has_due(*, session: Session, now: datetime) -> bool:
-    return session.exec(select(LibraryPageRow.page_id).where(*_due(now=now)).limit(1)).first() is not None
+    return session.exec(select(LibraryPageRow.page_id).where(*_due(session=session, now=now)).limit(1)).first() is not None
 
 
 def _expire(*, session: Session, now: datetime) -> int:
     # Recheck the deadline under the writer lock. Another window may have
     # postponed or trashed a page since the read.
-    result = session.exec(update(LibraryPageRow).where(*_due(now=now)).values(
+    result = session.exec(update(LibraryPageRow).where(*_due(session=session, now=now)).values(
         read_at=None, remind_later=None, reminder_action_id=None,
     ).execution_options(synchronize_session=False))
     return result.rowcount

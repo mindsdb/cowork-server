@@ -1,7 +1,5 @@
 """Correlate reports across delivery order, process restart, and launch replacement."""
 
-import json
-
 import pytest
 
 from cowork.capability_tokens import CapabilityRecord, SessionScope
@@ -132,12 +130,12 @@ def test_custom_request_waits_for_subagent_type_then_uses_it(tab):
     boundary(store, cap, 1, 1, open_turn=True, prompt="one")
     call = request("custom", 4, "one", **{"agent.name": "custom", "agent_id": "abc", "query_source": "subagent"})
     ingest_logs(capability=cap, observations=[call])
-    assert store.rows(sql="SELECT json_extract(payload, '$.agent_type') FROM factory_pending_requests") == [("custom",)]
+    assert store.rows(sql="SELECT payload ->> 'agent_type' FROM factory_pending_requests") == [("custom",)]
     append_event(db_uri=store.db_uri, event=events.SubagentStarted(
         session_id=cap.session_id, user_id="owner", project_id=cap.scope.project_id, harness="claude_code",
         source="hook", at=when(2), prompt_id="one", data=events.SubagentStartedData(agent_id="abc", agent_type="Analyst"),
     ))
-    assert store.rows(sql="SELECT json_extract(payload, '$.agent_type') FROM factory_pending_requests") == [("Analyst",)]
+    assert store.rows(sql="SELECT payload ->> 'agent_type' FROM factory_pending_requests") == [("Analyst",)]
     boundary(store, cap, 5, 1, open_turn=False, prompt="one")
     flush_due_requests(db_uri=store.db_uri, now=when(50))
     assert store.rows(sql="SELECT agent_id, agent_type FROM factory_request_records") == [("abc", "Analyst")]
@@ -169,7 +167,7 @@ def test_subagent_start_after_stop_identifies_only_unsettled_attempts(tab, settl
     flush_due_requests(db_uri=store.db_uri, now=when(40))
     expected = "custom" if settled else "Analyst"
     assert store.rows(sql="SELECT agent_type, usd_list FROM factory_request_records") == [(expected, 21)]
-    assert store.rows(sql="SELECT json_extract(data, '$.agent_type') FROM factory_events WHERE kind='usage.request'") == [(expected,)]
+    assert store.rows(sql="SELECT data ->> 'agent_type' FROM factory_events WHERE kind='usage.request'") == [(expected,)]
     assert store.rows(sql="SELECT agent_type, runs, requests, usd_list FROM factory_subagent_rollups") == [(expected, 1, 1, 21)]
     assert store.rows(sql="SELECT usd_list FROM factory_run_rollups") == [(21,)]
 
@@ -180,4 +178,4 @@ def test_old_managed_batch_cannot_overwrite_an_explicit_false_or_restore_an_abse
     new = Observation(kind="managed_settings_resolved", at=when(8), attributes={"cowork-factory@inline": False})
     ingest_logs(capability=cap, observations=[old, new, old])
     ((settings,),) = store.rows(sql="SELECT settings FROM factory_claude_managed_settings")
-    assert json.loads(settings) == {"cowork-factory@inline": False}
+    assert store.stored_json(settings) == {"cowork-factory@inline": False}

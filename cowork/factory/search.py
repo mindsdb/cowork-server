@@ -16,7 +16,8 @@ from cowork.factory.findings_document import findings_page_id, latest_contributo
 from cowork.factory.library import page_writer_name, project_labels
 from cowork.factory.library_contracts import PageKind
 from cowork.factory.library_listing import listed
-from cowork.factory.library_text_index import contains, page_text_matches
+from cowork.factory.dialect import json_seq, on_postgresql
+from cowork.factory.library_text_index import contains, folded_needle, page_text_matches
 from cowork.factory.mail import OUTSIDE_RECIPIENT_PREFIX, USER_RECIPIENT
 from cowork.factory.measurement_contracts import Effort
 from cowork.factory.models import (
@@ -29,7 +30,7 @@ from cowork.factory.start_routes import start_owner
 from cowork.factory.work_item_contracts import (
     CLOSED_WORK_ITEM_STATES, SHORT_WORK_ITEM_ID_CHARS, FlowAgent, ItemType, WorkItemState, WorkKind,
 )
-from cowork.factory.write_path import casefold, read_transaction
+from cowork.factory.write_path import read_transaction
 
 # The desktop mirrors the route and these four hit kinds.
 FACTORY_SEARCH_PATH = "/api/v1/search/factory"
@@ -117,7 +118,11 @@ def _item_link(*, owner: str, project: ColumnElement, item_id: ColumnElement, in
 
 def _id_match(*, item_id: ColumnElement, needle: str) -> ColumnElement[bool]:
     """Whether ``needle`` is exactly the work item's full ID or its short ID. No other prefix matches, so a
-    query such as ``3`` finds work items by their titles alone."""
+    query such as ``3`` finds work items by their titles alone. No ID holds a NUL character, and PostgreSQL
+    refuses one in a bound text value, so such a needle matches no ID. The answer for it is ``IS NULL`` on the ID,
+    never true, and not a constant, which both databases refuse in the ORDER BY that ranks exact IDs first."""
+    if "\x00" in needle:
+        return item_id.is_(None)
     if len(needle) == SHORT_WORK_ITEM_ID_CHARS:
         return func.substr(item_id, 1, SHORT_WORK_ITEM_ID_CHARS) == needle
     return item_id == needle
@@ -139,7 +144,7 @@ def _declared_step_labels(*, session: Session, owner: str, hits: list[WorkItemHi
         projection["stage_steps"].label("stage_steps"),
     ).where(
         _sessions.c.user_id == owner, item_id.in_(list(declared)),
-    ).order_by(projection["launch_seq"].as_integer())).all()
+    ).order_by(json_seq(projection["launch_seq"]).nulls_first())).all()
     labels: dict[str, str] = {}
     for agent in agents:
         hit = declared[agent.item_id]
@@ -196,7 +201,7 @@ def _work_items(*, session: Session, owner: str, needle: str) -> list[WorkItemHi
         item.flow_step, item.agent_step, item.created_at, item.updated_at, item.snoozed_until,
         needs_you.label("needs_you"), has_agent(agents=active).label("running"),
     ).where(item.owner_user_id == owner, or_(
-        contains(field=item.title, needle=needle), exact_id,
+        contains(session=session, field=item.title, needle=needle), exact_id,
     )).order_by(
         exact_id.desc(), item.updated_at.desc(), item.created_at.desc(), item.id.desc(),
     ).limit(_GROUP_LIMIT)
@@ -213,6 +218,10 @@ def _agents(*, session: Session, owner: str, needle: str) -> list[AgentHit]:
     agent = _sessions.c
     projection = agent.projection
     name = projection["name"].as_string()
+    # SQLite sorts an agent with no signal time last in a descending order, and PostgreSQL first unless told.
+    last_signal = projection["last_signal_at"].as_string().desc()
+    if on_postgresql(session):
+        last_signal = last_signal.nulls_last()
     query = select(
         agent.session_id.label("id"), agent.project_id, name.label("title"), _items.title.label("work_item_title"),
         projection["harness"].as_string().label("harness"), projection["state"].as_string().label("state"),
@@ -221,9 +230,10 @@ def _agents(*, session: Session, owner: str, needle: str) -> list[AgentHit]:
     ).select_from(_sessions.outerjoin(_members, _members.c.session_id == agent.session_id).outerjoin(FactoryWorkItemRow.__table__, _item_link(
         owner=owner, project=agent.project_id, item_id=projection["work_item_id"].as_string(), include_membership=True,
     ))).where(agent.user_id == owner, or_(
-        contains(field=name, needle=needle), contains(field=_items.title, needle=needle),
+        contains(session=session, field=name, needle=needle),
+        contains(session=session, field=_items.title, needle=needle),
         _id_match(item_id=_items.id, needle=needle),
-    )).order_by(projection["last_signal_at"].as_string().desc(), agent.session_id).limit(_GROUP_LIMIT)
+    )).order_by(last_signal, agent.session_id).limit(_GROUP_LIMIT)
     return [AgentHit(**row, group=state_group(state=row["state"])) for row in session.execute(query).mappings()]
 
 
@@ -244,7 +254,8 @@ def _pages(*, session: Session, owner: str, q: str) -> list[PageHit]:
     ).select_from(page.outerjoin(FactoryWorkItemRow.__table__, _item_link(
         owner=owner, project=page.c.project_id, item_id=page.c.work_item_id,
     ))).where(
-        page.c.owner_user_id == owner, listed(), page.c.kind.not_in(("note", "resume")), page_text_matches(q=q),
+        page.c.owner_user_id == owner, listed(), page.c.kind.not_in(("note", "resume")),
+        page_text_matches(session=session, q=q),
     ).order_by(page.c.updated_at.desc(), page.c.page_id).limit(_GROUP_LIMIT)
     rows = session.execute(query).mappings().all()
     contributors = latest_contributors(session=session, page_ids=[
@@ -283,7 +294,7 @@ def _messages(*, session: Session, owner: str, needle: str) -> list[MessageHit]:
     )).outerjoin(_members, _members.c.session_id == sender.c.session_id).outerjoin(FactoryWorkItemRow.__table__, _item_link(
         owner=owner, project=mail.c.project_id, item_id=sender.c.projection["work_item_id"].as_string(), include_membership=True,
     ))).where(
-        mail.c.user_id == owner, contains(field=mail.c.subject, needle=needle),
+        mail.c.user_id == owner, contains(session=session, field=mail.c.subject, needle=needle),
     ).order_by(mail.c.created_at.desc(), mail.c.id).limit(_GROUP_LIMIT)
     return [MessageHit.model_validate(row) for row in session.execute(query).mappings()]
 
@@ -294,10 +305,10 @@ router = APIRouter(dependencies=[Depends(require(LoopbackDesktopOnly)), Depends(
 @router.get(FACTORY_SEARCH_PATH.removeprefix("/api/v1/search"), response_model=FactorySearchResponse)
 def search_factory(*, request: Request, q: str = "") -> FactorySearchResponse:
     owner = start_owner(request=request)
-    needle = casefold(q.strip())
-    if not needle:
+    if not q.strip():
         return FactorySearchResponse(results=[])
     with read_transaction(db_uri=get_app_settings().database.uri) as session:
+        needle = folded_needle(session=session, text=q.strip())
         results = [
             *_work_items(session=session, owner=owner, needle=needle),
             *_agents(session=session, owner=owner, needle=needle),

@@ -18,6 +18,7 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import tenant_scope_required
 from cowork.factory import branch_worktrees, events
 from cowork.factory.ask_broker import AskHold, get_ask_broker, withdraw_for_session_event
+from cowork.factory.dialect import bound_db_uri
 from cowork.factory.engine_capture import EngineAskData, ask_data, is_ask_opening, is_confirmed_steer
 from cowork.factory.engine_event_map import ConfirmedSteer, project_engine_event
 from cowork.factory.event_stream import append_in_transaction
@@ -59,7 +60,7 @@ def desktop_code_store(*, db: Session) -> CodingStore | None:
     """The desktop's Code store, for a read inside a Factory transaction on ``db``: Code's service may not have
     started yet, as at a close before the first Code request after a restart, and starting it, or waiting on its start,
     needs the Factory writer. None for a store this process doesn't serve, and before Code saved its first task."""
-    if not serves_desktop_store(db_uri=str(db.get_bind().url)):
+    if not serves_desktop_store(db_uri=bound_db_uri(db)):
         return None
     from cowork.common.paths import desktop_coding_root
 
@@ -141,7 +142,7 @@ def record_engine_boundary(*, db: Session, row: FactoryEventRow) -> None:
         return
     windows = _windows(db=db, session_id=session_id)
     with _registry_lock:
-        adapter = _adapters.get(str(db.get_bind().url))
+        adapter = _adapters.get(bound_db_uri(db))
     previous = windows[-1] if windows else None
     if previous is None and row.harness == "codex_engine":
         # An open launch can predate the migration. A close or a replacement

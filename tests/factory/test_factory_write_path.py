@@ -98,8 +98,8 @@ def test_the_writer_is_one_connection_and_engines_are_made_once_per_database(fac
     assert write_path._engines_for(db_uri=table) is not engines
 
 
-def test_the_write_path_refuses_a_database_that_is_not_sqlite():
-    with pytest.raises(ValueError, match="SQLite"), write_transaction(db_uri="postgresql://example.test/cowork"):
+def test_the_write_path_refuses_a_database_that_is_neither_sqlite_nor_postgresql():
+    with pytest.raises(ValueError, match="SQLite and PostgreSQL"), write_transaction(db_uri="mysql://example.test/cowork"):
         pass
 
 

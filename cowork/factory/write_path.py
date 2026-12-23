@@ -35,6 +35,17 @@ database with ``VACUUM``, which drops every free page, also pages freed
 before ``secure_delete`` was on, and then runs that checkpoint, also when
 ``VACUUM`` failed.
 
+On PostgreSQL (cowork-server's org mode) the same three rules hold, and each
+transaction takes the same roles. The writer opens with a transaction-level
+advisory lock that every Factory writer of the database shares
+(``FACTORY_WRITE_LOCK_KEY``), so writes still run one at a time across pods,
+as SQLite's write lock runs them on one Mac. Its ``lock_timeout`` is SQLite's
+``busy_timeout``, so a write that waits on its own request session's lock
+fails after that wait instead of hanging. Readers run ``REPEATABLE READ READ
+ONLY``: every query in a batch sees one snapshot, and a write fails at once.
+Postgres keeps its own files, so ``delete_transaction`` and
+``checkpoint_truncate`` run no ``VACUUM`` or checkpoint there.
+
 Usage::
 
     with write_transaction(db_uri=uri) as session:
@@ -56,7 +67,9 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
 from sqlmodel import Session
 
-from cowork.factory.connection_rules import APP_RULES, install_connection_rules
+from cowork.factory.connection_rules import APP_RULES, BUSY_TIMEOUT_MS, install_connection_rules
+from cowork.factory.dialect import is_postgresql_uri
+from cowork.services.shared_resources import advisory_lock_key
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +87,15 @@ CHECKPOINT_ATTEMPTS = 4
 CHECKPOINT_BUSY_TIMEOUT_MS = 250
 CHECKPOINT_RETRY_PAUSE_SECONDS = 0.2
 
+#: The advisory lock every Factory write transaction on one PostgreSQL
+#: database takes first, so writes run one at a time, as on SQLite.
+FACTORY_WRITE_LOCK_KEY = advisory_lock_key(b"cowork\0factory_write")
+_POSTGRESQL_WRITER_BEGIN = (
+    f"SET LOCAL lock_timeout = {BUSY_TIMEOUT_MS}",
+    f"SELECT pg_advisory_xact_lock({FACTORY_WRITE_LOCK_KEY})",
+)
+_POSTGRESQL_READER_BEGIN = ("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",)
+
 
 class WalCheckpoint(NamedTuple):
     """The row ``PRAGMA wal_checkpoint`` answers."""
@@ -89,6 +111,11 @@ class _FactoryEngines:
 
     def __init__(self, *, db_uri: str) -> None:
         self.write_lock = threading.RLock()
+        self.postgresql = is_postgresql_uri(db_uri)
+        if self.postgresql:
+            self.writer = _postgresql_engine(db_uri=db_uri, begin=_POSTGRESQL_WRITER_BEGIN, pool_size=1)
+            self.readers = _postgresql_engine(db_uri=db_uri, begin=_POSTGRESQL_READER_BEGIN, pool_size=READER_POOL_SIZE)
+            return
         self.writer = _engine(db_uri=db_uri, begin="BEGIN IMMEDIATE", pool_size=1)
         self.readers = _engine(db_uri=db_uri, begin="BEGIN", pool_size=READER_POOL_SIZE)
         # Registered after the connection rules' listener, so it runs after them.
@@ -123,7 +150,7 @@ def _engine(*, db_uri: str, begin: str, pool_size: int) -> Engine:
     ``begin`` instead; the driver still commits and rolls back.
     """
     if not db_uri.startswith("sqlite"):
-        raise ValueError("the factory's write path is for SQLite databases only")
+        raise ValueError("the factory's write path is for SQLite and PostgreSQL databases only")
     engine = create_engine(
         db_uri,
         connect_args={"check_same_thread": False, "isolation_level": None},
@@ -136,6 +163,20 @@ def _engine(*, db_uri: str, begin: str, pool_size: int) -> Engine:
     @event.listens_for(engine, "begin")
     def _begin(connection) -> None:
         connection.exec_driver_sql(begin)
+
+    return engine
+
+
+def _postgresql_engine(*, db_uri: str, begin: tuple[str, ...], pool_size: int) -> Engine:
+    """A PostgreSQL engine whose transactions run ``begin`` first. The driver
+    opens each transaction at its first statement, so ``begin``'s statements
+    are that transaction's first."""
+    engine = create_engine(db_uri, pool_size=pool_size, max_overflow=0, pool_pre_ping=True, hide_parameters=True)
+
+    @event.listens_for(engine, "begin")
+    def _begin(connection) -> None:
+        for statement in begin:
+            connection.exec_driver_sql(statement)
 
     return engine
 
@@ -228,6 +269,8 @@ def delete_transaction(*, db_uri: str) -> Iterator[Session]:
     with engines.write_lock:
         with write_transaction(db_uri=db_uri) as session:
             yield session
+        if engines.postgresql:
+            return
         vacuum_error: Exception | None = None
         try:
             _on_the_writer(engines=engines, statement="VACUUM")
@@ -256,6 +299,8 @@ def checkpoint_truncate(*, db_uri: str) -> bool:
     ``ScrubFailed``.
     """
     engines = _engines_for(db_uri=db_uri)
+    if engines.postgresql:
+        return True
     with engines.write_lock:
         for attempt in range(CHECKPOINT_ATTEMPTS):
             if attempt:

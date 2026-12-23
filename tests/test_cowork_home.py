@@ -671,6 +671,10 @@ _ACCOUNT_LEVEL_COWORK_HOME_CALLS = Counter(
         # self-hosted Linux stack, never on the desktop that switches
         # organizations. Its stores are keyed per person by scoped_storage_root.
         ("cowork/code_sandbox.py", "shared_files_dir", "cowork_home() / 'shared-files'"),
+        # Only a PostgreSQL store, which has no folder of its own, reaches it. The
+        # desktop that switches organizations keeps each store in a SQLite file,
+        # whose folder holds that store's standards.
+        ("cowork/harnesses/memory/store.py", "standards_folder", "cowork_home() / STANDARDS_DIRNAME"),
         (
             "cowork/code_sandbox.py",
             "_sandbox_root",

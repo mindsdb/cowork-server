@@ -402,7 +402,7 @@ def _model_picked_since_turn(
     ended = aliased(FactoryEventRow)
     replied = select(ended.seq).where(
         ended.session_id == session_id, ended.kind == "turn.ended", ended.seq > started.seq,
-        col(ended.data)["turn_index"].as_integer() == col(started.data)["turn_index"].as_integer(),
+        ended.turn_index == started.turn_index,
         col(ended.data)["reason"].as_string() == "stop",
     ).exists()
     turn_since = session.exec(select(started.seq).where(

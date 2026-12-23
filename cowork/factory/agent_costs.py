@@ -135,8 +135,9 @@ def read_today(
         .join(record, col(record.session_id) == turns.c.session_id)
         .where(record.user_id == owner_user_id, col(clock.began_at) >= since)
     ).scalar_one()
+    # PostgreSQL's sum of a bigint is numeric, which its driver reads as Decimal.
     return TodayTotals(
-        since=since, usd_priced=usd_priced, unpriced_requests=requests - priced, working_seconds=working,
+        since=since, usd_priced=int(usd_priced), unpriced_requests=requests - priced, working_seconds=working,
         agents_without_cost=_active_since(session=session, session_ids=unavailable, since=since),
     )
 

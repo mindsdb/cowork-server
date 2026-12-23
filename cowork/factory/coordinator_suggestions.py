@@ -243,12 +243,13 @@ def suggestions_in_transaction(
 def window_suggestions(*, session: Session, owner: str, items: Sequence[WorkItem]) -> dict[str, CoordinatorSuggestion]:
     """The suggestions the window shows: ``suggestions_in_transaction``'s, or none while "Suggest each agent's picks"
     is off. The setting is read only when an item holds a suggestion. A setting that can't be read shows none and
-    logs a warning, as the snapshot's open plans do."""
+    logs a warning, as the snapshot's open plans do, in a savepoint of its own (``plan_picks.suggests_picks``)."""
     suggestions = suggestions_in_transaction(session=session, owner=owner, items=items)
     if not suggestions:
         return {}
     try:
-        suggest = work_settings_in_transaction(session=session).suggest_picks
+        with session.begin_nested():
+            suggest = work_settings_in_transaction(session=session).suggest_picks
     except (ValidationError, SQLAlchemyError) as error:
         logger.warning(
             "The person's Factory work settings can't be read, so the work items show no coordinator suggestion",

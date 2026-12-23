@@ -40,6 +40,7 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.migration_backup import failure_reason
 from cowork.db.session import sqlite_database_file
 from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES, LIBRARY_MAX_FILE_BYTES
+from cowork.factory.dialect import bound_db_uri, sqlite_code
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import Harness, ReportWritten, ReportWrittenData, ResumeCardWritten, ResumeCardWrittenData
 from cowork.factory.library_contracts import (
@@ -646,8 +647,12 @@ def _database_file(*, db_uri: str) -> Path:
 
 
 def _library_directory(*, db_uri: str) -> Path:
-    database = _database_file(db_uri=db_uri)
-    return get_app_settings().library_dir or database.parent / "library"
+    """``COWORK_LIBRARY_DIR``, or ``library/`` beside the SQLite file. A store
+    with no file, such as PostgreSQL, needs the setting."""
+    configured = get_app_settings().library_dir
+    if configured is not None:
+        return configured
+    return _database_file(db_uri=db_uri).parent / "library"
 
 
 def store_library_folder(*, db_uri: str) -> Path:
@@ -855,7 +860,7 @@ def kind_folders(*, roots: LibraryRoots, project_id: str) -> list["WatchedFolder
 def _location(*, session: Session, page: LibraryPageRow) -> PageLocation:
     """Where one page's file lives, read in the caller's transaction, for the
     store that supplied its rows: the store ``session`` is bound to."""
-    return page_location(roots=library_roots(session=session, db_uri=str(session.get_bind().url)), page=page)
+    return page_location(roots=library_roots(session=session, db_uri=bound_db_uri(session)), page=page)
 
 
 def warn_unplaced(*, event: str, count: int, join: str | None = None) -> None:
@@ -1527,17 +1532,12 @@ def _publish_pending_page(*, session: Session, db_uri: str, page_id: str, at: da
     return outside
 
 
-def _sqlite_code(*, error: OperationalError) -> int:
-    # Extended SQLite result codes carry the primary code in their low byte.
-    return getattr(error.orig, "sqlite_errorcode", 0) & 0xff
-
-
 #: The SQLite result codes that say another process holds the writer.
 _SQLITE_BUSY_CODES = frozenset({sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED})
 
 
 def _sqlite_busy(*, error: OperationalError) -> bool:
-    return _sqlite_code(error=error) in _SQLITE_BUSY_CODES
+    return sqlite_code(error) in _SQLITE_BUSY_CODES
 
 
 @contextmanager
@@ -1553,7 +1553,7 @@ def _warn_and_go_on(
     try:
         yield
     except (OSError, OperationalError, PageLocationError) as error:
-        if isinstance(error, OperationalError) and _sqlite_code(error=error) not in sqlite_codes:
+        if isinstance(error, OperationalError) and sqlite_code(error) not in sqlite_codes:
             raise
         cause = (error.orig or error) if isinstance(error, OperationalError) else error
         logger.warning(message, extra={
@@ -1751,7 +1751,7 @@ def _keep_start_stamps_or_go_on(*, session: Session, checks: Sequence[_StartChec
         with session.begin():
             _keep_start_stamps(session=session, checks=checks)
     except OperationalError as error:
-        if _sqlite_code(error=error) != sqlite3.SQLITE_FULL:
+        if sqlite_code(error) != sqlite3.SQLITE_FULL:
             raise
         logger.warning("Could not keep the Library start check's stamps", extra={
             "event": "factory_library_start_stamps_unkept", "pages": len(checks),
@@ -3003,7 +3003,7 @@ def list_pages(
         if unread_only:
             query = query.where(col(LibraryPageRow.read_at).is_(None))
         if q.strip():
-            query = query.where(page_text_matches(q=q))
+            query = query.where(page_text_matches(session=session, q=q))
         rows = session.exec(query.order_by(col(LibraryPageRow.updated_at).desc(), LibraryPageRow.page_id)).all()
         roots = library_roots(session=session, db_uri=db_uri)
         # An archived page keeps its pending write until a Restore. Each waiting page's project, by its id.
@@ -3548,14 +3548,17 @@ def _refuse_a_file_the_save_cannot_write(*, session: Session, page: LibraryPageR
         raise LibraryError("page_file_link")
     if info is not None and not stat.S_ISREG(info.st_mode):
         raise LibraryError("page_file_unreadable")
-    store = _database_file(db_uri=str(session.get_bind().url)).parent
+    # The database's own folder needs room for the new version too, when the
+    # store is a SQLite file; a PostgreSQL store keeps it on another machine.
+    database = sqlite_database_file(db_uri=bound_db_uri(session))
     picked = location.folder.picked_folder()
     folder = path.parent
     while folder != picked and folder != folder.parent and not os.path.isdir(folder):
         folder = folder.parent
     if folder == picked and not os.path.isdir(folder):
         # The project's own Library folder is away, and the publish waits for it.
-        _refuse_without_room(folder=store, needed=size)
+        if database is not None:
+            _refuse_without_room(folder=database.parent, needed=size)
         return
     file_locked = info is not None and _unreplaceable(info=info)
     # An append-only folder takes a new file, so a folder the publish creates
@@ -3563,11 +3566,13 @@ def _refuse_a_file_the_save_cannot_write(*, session: Session, page: LibraryPageR
     folder_locked = folder == path.parent and bool(getattr(os.stat(folder), "st_flags", 0) & _UNREPLACEABLE_FLAGS)
     if file_locked or folder_locked or not os.access(folder, os.W_OK):
         raise LibraryError("page_file_read_only")
-    if _on_one_disk(first=folder, second=store):
+    if database is None:
+        _refuse_without_room(folder=folder, needed=size)
+    elif _on_one_disk(first=folder, second=database.parent):
         _refuse_without_room(folder=folder, needed=2 * size)
     else:
         _refuse_without_room(folder=folder, needed=size)
-        _refuse_without_room(folder=store, needed=size)
+        _refuse_without_room(folder=database.parent, needed=size)
 
 
 def _store_refusal(*, error: OperationalError, page_id: str) -> LibraryError | None:
@@ -3578,7 +3583,7 @@ def _store_refusal(*, error: OperationalError, page_id: str) -> LibraryError | N
     transaction never began. None for any other error. A busy store logs a
     warning that names SQLite's result code, since the request's own log
     line names only a 503."""
-    if _sqlite_code(error=error) == sqlite3.SQLITE_FULL:
+    if sqlite_code(error) == sqlite3.SQLITE_FULL:
         return LibraryError("disk_full")
     if _sqlite_busy(error=error):
         logger.warning(
@@ -4441,7 +4446,7 @@ def note_image_files(*, session: Session, page_id: str | None) -> tuple[Path, ..
     page = session.get(LibraryPageRow, page_id) if page_id is not None else None
     if page is None:
         return ()
-    roots = library_roots(session=session, db_uri=str(session.get_bind().url))
+    roots = library_roots(session=session, db_uri=bound_db_uri(session))
     return linked_image_files(
         roots=roots, project_id=page.project_id, page_path=_stored_path(page=page),
         markdown=_markdown(body=_head_body(session=session, page=page)),

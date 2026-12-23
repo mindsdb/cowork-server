@@ -4,12 +4,14 @@ import json
 
 import pytest
 from alembic import command
+from sqlmodel import select
 
 from cowork.factory.connection_rules import migration_engine
 from cowork.factory.lineage import factory_alembic_config, factory_script, run_factory_migrations
+from cowork.factory.models import ClaudeManagedSettings
 from cowork.factory.otlp_observations import Observation
 from cowork.factory.otlp_store import ingest_logs, last_received_managed_settings, sideload_locked, skill_switches
-from cowork.factory.write_path import read_transaction
+from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_measurement_timing import when
 from tests.factory.test_otlp_store import launch, tab as claude_tab
 
@@ -102,6 +104,21 @@ def test_last_received_follows_admission_order_across_launches_but_ignores_repla
     assert last(store=store) == (first.session_id, {}, True)
 
 
+def test_a_snapshot_kept_before_the_receipt_order_never_outranks_a_later_one(tab):
+    """SQLite sorts a NULL last in a descending order, and PostgreSQL first."""
+    store, first = tab
+    second, third = (launch(store, first.scope.project_id, session_id=f"later-{number}") for number in (1, 2))
+    for number, capability in enumerate((first, second), start=1):
+        report(capability=capability, second=number, sequence=1, switches={"disableAllHooks": True})
+    with write_transaction(db_uri=store.db_uri) as db:
+        for row in db.exec(select(ClaudeManagedSettings)):
+            row.receipt_order = None
+            db.add(row)
+    assert last(store=store) is None
+    report(capability=third, second=3, sequence=1, switches={"disableAllHooks": False})
+    assert last(store=store) == (third.session_id, {"disableAllHooks": False}, False)
+
+
 def test_tied_settings_keep_the_same_first_observation_in_both_readers(tab):
     store, capability = tab
     observations = [
@@ -114,6 +131,7 @@ def test_tied_settings_keep_the_same_first_observation_in_both_readers(tab):
     assert store.rows(sql="SELECT cause FROM factory_claude_hook_policies") == [("all_hooks_off",)]
 
 
+@pytest.mark.sqlite_only  # It runs the SQLite lineage.
 @pytest.mark.parametrize("second_snapshot", [False, True])
 def test_upgrade_keeps_legacy_settings_without_inventing_receipt_order(tab, second_snapshot):
     store, first = tab

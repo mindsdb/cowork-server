@@ -485,6 +485,9 @@ async def test_changed_replacement_returns_partially_published_card_to_review(
     from cowork.harnesses.memory.store import MemoryStore
 
     scope, token, private = caller
+    # A global card takes the first active desktop project. Org mode's migrations seed a General project, which the
+    # Factory-only SQLite database lacks, so alpha is left the only active project on either database.
+    factory_home.execute(sql="UPDATE projects SET is_active = ? WHERE name != ?", parameters=(False, "alpha"))
     directory = factory_home.home / "memory"
     session_id, first_slot = "caller", "profile"
     if tier == "project":
@@ -547,7 +550,7 @@ async def test_changed_replacement_returns_partially_published_card_to_review(
     assert (change.scope, change.slot, change.external_version_id) == (tier, "rules", "3")
     assert factory_home.rows(sql="""
         SELECT b.body FROM factory_memory_slot_versions v JOIN page_blobs b ON b.sha256 = v.sha256
-        WHERE v.project_key = ? AND v.slot = ? AND v.version = ? AND json_extract(v.actor, '$.kind') = 'external'
+        WHERE v.project_key = ? AND v.slot = ? AND v.version = ? AND v.actor ->> 'kind' = 'external'
     """, parameters=(scope.project_id if tier == "project" else "", change.slot, int(change.external_version_id))) == [
         (changed_bytes,)
     ]
@@ -556,7 +559,7 @@ async def test_changed_replacement_returns_partially_published_card_to_review(
     if tier == "project":
         assert first.read_text() == original
         rows = factory_home.rows(sql="""
-            SELECT slot, json_extract(actor, '$.id') FROM factory_memory_slot_versions
+            SELECT slot, actor ->> 'id' FROM factory_memory_slot_versions
             WHERE project_key = ? AND ((slot = 'rules' AND version = 3) OR (slot = 'lessons' AND version = ?))
             ORDER BY slot
         """, parameters=(scope.project_id, int(recovered.memory_change.external_version_id) if existing_card else 3))

@@ -48,6 +48,7 @@ from cowork.factory.change_decisions import current_work_items, undo_available
 from cowork.factory.contract import FIRST_AGENTS, AnswerHistoryWithdrawal
 from cowork.factory.coordinator_lifecycle import reviewing_replacement
 from cowork.factory.coordinator_suggestions import window_suggestions
+from cowork.factory.dialect import json_type_of
 from cowork.factory.launch_frame import launch_part_labels
 from cowork.factory.library_contracts import ANALYSIS_KINDS
 from cowork.factory.event_stream import read_stream_position
@@ -166,7 +167,7 @@ def _recent_expired_asks(*, session: Session, owner: str | None) -> list[OpenAsk
                 and_(AskRow.source == "engine", AskRow.harness == "codex_engine"),
                 and_(AskRow.source == "anton_stream", AskRow.harness == "anton"),
             ),
-        ).order_by(col(AskRow.expires_at).desc(), col(AskRow.opened_seq).desc(), AskRow.ask_id).limit(50)
+        ).order_by(col(AskRow.expires_at).desc().nulls_last(), col(AskRow.opened_seq).desc(), AskRow.ask_id).limit(50)
     )
     return [_closed_ask(row=row, name=name, closed_at=row.closed_at) for row, name in rows]
 
@@ -301,7 +302,7 @@ def _recent_change_cards(*, session: Session, owner: str | None, now: datetime) 
         (row, name, [WorkItemChange.model_validate(data) for data in row.changes])
         for row, name in session.exec(_asks_with_agent_name().where(
             AskRow.user_id == owner, AskRow.kind == "work_item_change", AskRow.state == "answered",
-        ).order_by(col(AskRow.answered_at).desc(), col(AskRow.opened_seq).desc()))
+        ).order_by(col(AskRow.answered_at).desc().nulls_last(), col(AskRow.opened_seq).desc()))
     ]
     current = current_work_items(session=session, work_item_ids={
         change.work_item_id for _, _, changes in answered for change in changes if change.outcome == "applied"
@@ -627,9 +628,7 @@ def of_work_item(*, work_item_id: str) -> ColumnElement[bool]:
 
 def _changed_seqs(*, session: Session, owner_user_id: str, work_item_id: str | None = None) -> dict[str, int]:
     """Each work item's last seq that changes its Inbox entry, by the item's ID."""
-    user_change = or_(*(
-        func.json_type(FactoryEventRow.data, f"$.{field}").is_not(None) for field in INBOX_USER_FIELDS
-    ))
+    user_change = or_(*(json_type_of(session, col(FactoryEventRow.data), field).is_not(None) for field in INBOX_USER_FIELDS))
     query = (
         with_members(
             select(FactoryEventRow.work_item_id, FactoryWorkItemMember.work_item_id, func.max(FactoryEventRow.seq))

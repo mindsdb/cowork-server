@@ -14,7 +14,6 @@ from pathlib import Path
 from uuid import uuid4
 
 import sqlalchemy as sa
-from sqlalchemy.dialects import sqlite
 
 from cowork.coding.computer_identity import local_computer_id
 from cowork.coding.contracts import utc_now
@@ -32,6 +31,7 @@ from cowork.common.paths import O_NOFOLLOW, O_NONBLOCK, open_fd, read_bounded
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, tenant_scope_required
 from cowork.db.session import get_engine
+from cowork.factory.dialect import insert_for, inserted_rows
 from cowork.factory.models import CodeProjectAlias, CodeProjectImportFile, CodeProjectImportState
 from cowork.factory.write_path import write_transaction
 from cowork.models.project import Project
@@ -332,10 +332,10 @@ def import_code_projects() -> int:
         with write_transaction(db_uri=settings.database.uri) as raw:
             session = ScopedSession(raw, LOCAL_SCOPE)
             table = CodeProjectImportState.__table__
-            claim = sqlite.insert(table).values(
+            claim = insert_for(raw, table).values(
                 id=_IMPORT_ID, imported_count=0, notice_claimed=False
             ).on_conflict_do_nothing()
-            if raw.execute(claim).rowcount == 0:
+            if inserted_rows(raw, claim) == 0:
                 return 0
             sources, current = _read_sources(session, Path(settings.coding.root_dir))
             if sources:

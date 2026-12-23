@@ -12,9 +12,10 @@ from typing import NamedTuple
 
 from pydantic import AwareDatetime, ConfigDict, TypeAdapter
 from sqlalchemy import ColumnElement, func, tuple_
-from sqlmodel import col, select
+from sqlmodel import Session, col, select
 from sqlmodel.sql.expression import Select
 
+from cowork.factory.dialect import in_byte_order, on_postgresql
 from cowork.factory.library import (
     LibraryError,
     _file_states,
@@ -79,28 +80,33 @@ def _below(*, key: str) -> list[ColumnElement[bool]]:
     """The pages at any depth below the level whose folded path is ``key``,
     as a range on ``ux_library_pages_project_path_key``: each key that starts
     with ``key/`` sorts from ``key/`` up to ``key0``, since ``0`` is the
-    character after ``/``. Every page is below the root (``key`` empty)."""
+    character after ``/`` in byte order (``in_byte_order``). Every page is
+    below the root (``key`` empty)."""
     if not key:
         return []
-    return [col(LibraryPageRow.path_key) >= f"{key}/", col(LibraryPageRow.path_key) < f"{key}0"]
+    path_key = in_byte_order(LibraryPageRow.path_key)
+    return [path_key >= f"{key}/", path_key < f"{key}0"]
 
 
-def _directly_in(*, key: str) -> ColumnElement[bool]:
+def _directly_in(*, session: Session, key: str) -> ColumnElement[bool]:
     """The pages below the level whose folded path is ``key`` with no ``/``
-    after the level's own path: the level's own files. SQLite counts
-    ``substr`` in characters, as ``len`` does."""
+    after the level's own path: the level's own files. SQLite and PostgreSQL
+    count ``substr`` in characters, as ``len`` does, and PostgreSQL spells
+    ``instr`` as ``strpos``."""
     start = len(key) + 2 if key else 1
-    return func.instr(func.substr(LibraryPageRow.path_key, start), "/") == 0
+    position = func.strpos if on_postgresql(session) else func.instr
+    return position(func.substr(LibraryPageRow.path_key, start), "/") == 0
 
 
 def subtree_query(*, owner_user_id: str, project_id: str, key: str) -> Select:
     """The path, the key and the unread mark of each folder group page of
-    the project below the level whose folded path is ``key``, in key order.
-    It reads no whole row, so a level over thousands of pages stays cheap."""
+    the project below the level whose folded path is ``key``, in key order,
+    by bytes (``in_byte_order``). It reads no whole row, so a level over
+    thousands of pages stays cheap."""
     return select(LibraryPageRow.path, LibraryPageRow.path_key, col(LibraryPageRow.read_at).is_(None)).where(
         LibraryPageRow.owner_user_id == owner_user_id, LibraryPageRow.project_id == project_id, folder_tree_page(),
         *_below(key=key),
-    ).order_by(LibraryPageRow.path_key)
+    ).order_by(in_byte_order(LibraryPageRow.path_key))
 
 
 def read_folder_level(
@@ -144,7 +150,7 @@ def read_folder_level(
             node.unread += page_unread
         is_unread = col(LibraryPageRow.read_at).is_(None)
         query = _page_query(owner_user_id=owner_user_id, project_id=project_id).where(
-            folder_tree_page(), *_below(key=key), _directly_in(key=key),
+            folder_tree_page(), *_below(key=key), _directly_in(session=session, key=key),
         )
         if cursor is not None:
             query = query.where(

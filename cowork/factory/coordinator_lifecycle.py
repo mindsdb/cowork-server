@@ -13,12 +13,14 @@ from sqlmodel import Session, col, select
 from cowork.factory.ask_broker import finish_in_transaction, record_opening_in_transaction, withdraw_in_transaction
 from cowork.factory.ask_records import Ask, Proposal, ReplaceReason
 from cowork.factory.coordinator_successors import visible_coordinator
+from cowork.factory.dialect import on_postgresql
 from cowork.factory.events import STREAM_SOURCES, SessionLaunchingData
 from cowork.factory.library import _head_body, _markdown
 from cowork.factory.library_contracts import PageActor
 from cowork.factory.library_listing import listed
 from cowork.factory.models import (
-    STOPPED_COORDINATOR, AskRow, FactoryEventRow, FactorySessionRow, LibraryPageRow, PageVersionRow,
+    STOPPED_COORDINATOR, STOPPED_COORDINATOR_POSTGRESQL, AskRow, FactoryEventRow, FactorySessionRow, LibraryPageRow,
+    PageVersionRow,
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import active_agent_launch_in_transaction, uncancelled_launch
@@ -330,9 +332,11 @@ def _due_restarts(session: Session) -> Iterator[FactoryEventRow]:
         AskRow.project_id == FactorySessionRow.project_id, AskRow.state == "open",
         col(AskRow.kind).in_(("coordinator_replace", "coordinator_restart")),
     ).exists()
+    # The candidate clause repeats the partial index's own text, so each database's planner can use the index.
+    candidate = STOPPED_COORDINATOR_POSTGRESQL if on_postgresql(session) else STOPPED_COORDINATOR
     candidates = session.exec(select(FactorySessionRow).where(
         ~open_card, visible_coordinator(col(FactorySessionRow.session_id)),
-        STOPPED_COORDINATOR,
+        candidate,
     ))
     for record in candidates:
         if not _restart_offered(session, record):

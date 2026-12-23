@@ -10,8 +10,8 @@ from cowork.factory.events import Stopped, TurnEnded, TurnStarted
 from cowork.factory.models import FactoryEventRow, MeasurementClock, PendingMeasurement
 
 
-#: An event's turn index, spelled as ``ix_factory_event_turn_boundary`` spells it so SQLite can use that index.
-_TURN_INDEX = sa.literal_column("json_extract(data, '$.turn_index')")
+#: An event's turn index, the column ``ix_factory_event_turn_boundary`` indexes on either database.
+_TURN_INDEX = col(FactoryEventRow.turn_index)
 _ENDS = ("turn.ended", "stopped")
 
 
@@ -119,9 +119,9 @@ def observations(session: Session, session_id: str, turn_index: int, began: date
     """Replay only timing fields; prompts, answers and tool output need never be read."""
     events = sa.select(
         FactoryEventRow.at.label("at"), FactoryEventRow.kind,
-        sa.func.json_extract(FactoryEventRow.data, "$.ask_id"),
-        sa.func.json_extract(FactoryEventRow.data, "$.kind"),
-        sa.func.json_extract(FactoryEventRow.data, "$.trigger"),
+        col(FactoryEventRow.data)["ask_id"].as_string(),
+        col(FactoryEventRow.data)["kind"].as_string(),
+        col(FactoryEventRow.data)["trigger"].as_string(),
     ).where(
         FactoryEventRow.session_id == session_id, FactoryEventRow.at >= began, FactoryEventRow.at <= ended, _activity_event(),
     )

@@ -81,7 +81,12 @@ def test_the_upgrade_adds_both_indexes_and_the_downgrade_drops_them_alone(factor
         every_revision = {revision.revision for revision in lineage.factory_script().walk_revisions()}
         assert _applied(factory_home=factory_home) == every_revision - _with_descendants(revision=REVISION)
         downgraded = indexes()
-        assert {table: {name for name in upgraded[table] if name not in downgraded[table]} for table in ADDED} == {
+        # A later revision rebuilds the turn boundary index on the turn_index
+        # column; its earlier expression form is one SQLAlchemy's inspector skips.
+        assert {
+            table: {name for name in upgraded[table] if name not in downgraded[table]} - {"ix_factory_event_turn_boundary"}
+            for table in ADDED
+        } == {
             table: {name} for table, (name, _) in ADDED.items()
         }
 
