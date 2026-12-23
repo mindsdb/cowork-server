@@ -183,6 +183,7 @@ class TurnExecutor:
         get_session: Callable[[str], CodingSession],
         emit: Callable[..., CodingSession],
         run_next_queued: Callable[[str, EngineCredentials], CodingSession],
+        close_approvals: Callable[[str], None] = lambda _session_id: None,
     ) -> None:
         self._runtimes = runtimes
         self._store = store
@@ -191,6 +192,7 @@ class TurnExecutor:
         self._get_session = get_session
         self._emit = emit
         self._run_next_queued = run_next_queued
+        self._close_approvals = close_approvals
 
     def execute(
         self,
@@ -291,6 +293,11 @@ class TurnExecutor:
             if not reservation_released:
                 with self._state_lock:
                     self._running.pop(session_id, None)
+            # A command the turn left behind can still be waiting on a site's card.
+            try:
+                self._close_approvals(session_id)
+            except Exception:  # noqa: BLE001 - the turn has ended, and the queue must still move on.
+                log.exception("Could not close the approvals of coding task %s", session_id)
             if engine_session is not None:
                 self._runtimes.discard_if_closed(session_id, engine_session)
             if finished_status == SessionStatus.completed:

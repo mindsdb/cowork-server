@@ -316,7 +316,7 @@ class PendingApproval(BaseModel):
     grant: ApprovalGrant | None = None
     allow_session: bool = False
     #: What Always allow keeps allowing for the rest of the task: commands that start with these words, run in
-    #: ``cwd``, as ``command_rule`` remembers them. Set whenever ``allow_session`` is: a card shows what it keeps.
+    #: ``cwd``, as ``command_rule`` remembers them, or on a ``site`` card the site. Set whenever ``allow_session`` is: a card shows what it keeps.
     session_rule: str | None = None
     created_at: datetime = Field(default_factory=utc_now)
 
