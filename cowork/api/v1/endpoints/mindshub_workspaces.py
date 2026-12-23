@@ -53,6 +53,7 @@ from cowork.schemas.mindshub_workspaces import (
     MindsHubWorkspaceView,
 )
 from cowork.services.mindshub_workspaces import (
+    clear_pick_if_still,
     fetch_mindshub_workspaces,
     resolve_active,
     selectable,
@@ -78,6 +79,8 @@ async def _build_view(request: Request, scope: TenantScope) -> MindsHubWorkspace
     stored = await run_db(
         lambda session: unit_setting_service(session).load().hub_workspace_id, scope=scope
     )
+    if stored and any(w.id == stored and w.can_use is False for w in listing.workspaces):
+        await _forget_view_only_pick(scope, stored)
     active = resolve_active(listing.workspaces, stored)
     active_id = active.id if active else None
     return MindsHubWorkspaceView(
@@ -89,6 +92,22 @@ async def _build_view(request: Request, scope: TenantScope) -> MindsHubWorkspace
         ],
         active_workspace_id=active_id,
     )
+
+
+async def _forget_view_only_pick(scope: TenantScope, stored: str) -> None:
+    """Clear a pick the caller may now only view, and on a desktop re-mint so turns bill Default now.
+
+    Best effort: the menu already shows Default, and a turn's own mint falls back there too.
+    """
+    try:
+        await run_db(
+            lambda session: clear_pick_if_still(unit_setting_service(session), stored), scope=scope
+        )
+        token, organization_id = runtime_credential.get_minds_credential(), runtime_credential.get_organization()
+        if token and organization_id:
+            await asyncio.to_thread(refresh_inference_key, token, organization_id)
+    except Exception:
+        logger.warning("could not clear a view-only hub workspace pick", exc_info=True)
 
 
 @router.get("/", response_model=MindsHubWorkspaceView)
@@ -112,11 +131,12 @@ async def set_active_mindshub_workspace(
     nothing resolves to the default workspace on the next read, which would look
     like the switch silently doing nothing.
 
-    Two refusals rather than one, because "you may not" and "not any more" are
-    different answers and the client can only act on one of them. A workspace
-    missing from the listing is a grant the caller does not hold, and that is a
-    403. A workspace in the listing but stamped archived is a 409, so the UI can
-    say retrying will not help instead of offering a loop with no exit.
+    Three refusals, because "you may not", "not any more" and "only to look" are
+    different answers. A workspace missing from the listing is a grant the caller
+    does not hold, and that is a 403. A workspace in the listing but stamped
+    archived is a 409, so the UI can say retrying will not help instead of
+    offering a loop with no exit. One the caller may only view is a 403 naming
+    read-only access: MindsHub would refuse every turn's key there.
     """
     bearer = mindshub_credential(request)
     org_id = scope.org_id or ""
@@ -148,6 +168,12 @@ async def set_active_mindshub_workspace(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="that workspace is archived",
+        )
+    # Visible but view-only: MindsHub would refuse every turn's key there, so don't store it.
+    if target.can_use is False:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="read-only access to that workspace",
         )
 
     await run_db(

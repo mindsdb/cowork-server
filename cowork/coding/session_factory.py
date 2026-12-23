@@ -584,7 +584,8 @@ class CodingSessionFactory:
             service_tier=request.service_tier,
             personality=request.personality,
             network_access=request.network_access or permission_mode.value == "full_access",
-            web_search=request.web_search,
+            # Windows Local runs without web search, so its settings show it off.
+            web_search=request.web_search and pending.windows_key is None,
             task_id=snapshot.task.id,
             run_id=snapshot.run.id,
             computer_id=snapshot.computer.id,
@@ -807,7 +808,7 @@ class CodingSessionFactory:
             service_tier=request.service_tier,
             personality=request.personality,
             network_access=request.network_access or preparation.permission_mode.value == "full_access",
-            web_search=request.web_search,
+            web_search=request.web_search and identity is None,
             additional_dirs=list(dict.fromkeys(preparation.additional_dirs)),
             writes_allowed=not untracked,
             task_id=control_snapshot.task.id,

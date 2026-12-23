@@ -11,7 +11,7 @@ import pytest
 from tests.support.coding.service_fakes import CREDS, FakeEngine, git, repository, service_with, wait_for_status, wait_for_workspace
 
 from cowork.coding.contracts import (
-    CodingSession, SessionCreateRequest, SessionStatus, WorkspaceKind, WorkspaceMode, WorkspaceReasonCode,
+    CodingSession, SessionCreateRequest, SessionStatus, SessionUpdateRequest, WorkspaceKind, WorkspaceMode, WorkspaceReasonCode,
 )
 from cowork.coding.workspace import WorkspaceError
 from cowork.coding.project_models import ProjectCreateRequest, ProjectFolder, ProjectUpdateRequest
@@ -79,6 +79,22 @@ def test_a_new_folder_task_records_its_resolved_mode(tmp_path: Path) -> None:
     prepared = wait_for_workspace(service, created.id)
     assert prepared.workspace_mode == WorkspaceMode.in_place
     assert prepared.workspace_kind == WorkspaceKind.direct_folder
+
+
+@pytest.mark.parametrize(("choice", "expected"), [({}, True), ({"web_search": False}, False)])
+def test_a_new_task_searches_the_web_unless_told_not_to_and_keeps_command_network_off(
+    tmp_path: Path, choice: dict, expected: bool,
+) -> None:
+    service = service_with(tmp_path, FakeEngine())
+    created = service.create_session(
+        SessionCreateRequest(path=str(repository(tmp_path)), prompt="Build it", **choice), CREDS, "fake", "fake-model",
+    )
+
+    prepared = wait_for_workspace(service, created.id)
+    assert (prepared.web_search, prepared.network_access) == (expected, False)
+    # A task saved before the default keeps web search off.
+    stored = prepared.model_dump(exclude={"web_search"})
+    assert not type(prepared).model_validate(stored).web_search
 
 
 def test_an_unsupported_in_place_task_is_refused_before_anything_is_prepared(
@@ -744,6 +760,18 @@ def test_windows_local_cannot_switch_to_reapproved_replacement_during_preparatio
     factory.windows_local.enable(folder)
     with pytest.raises(ValueError, match="folder changed"):
         factory.complete(pending, lambda: False, deleted=lambda: False)
+
+
+def test_a_windows_local_task_shows_web_search_off(windows_local_task):
+    service, folder = windows_local_task
+    created = service.create_session(
+        SessionCreateRequest(path=str(folder), prompt="Build", workspace_mode="in_place"), CREDS, "codex", "fake-model",
+    )
+    assert created.windows_local_identity is not None and not created.web_search
+    assert not wait_for_workspace(service, created.id).web_search
+    with pytest.raises(ValueError, match="Web search is unavailable"):
+        service.update_session_config(created.id, SessionUpdateRequest(web_search=True, network_access=False))
+    assert not service.get_session(created.id).web_search
 
 
 def test_windows_local_rechecks_identity_after_pinning_before_any_grant(windows_local_task, monkeypatch):

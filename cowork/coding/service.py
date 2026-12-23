@@ -11,7 +11,8 @@ from datetime import timedelta
 from functools import lru_cache
 from pathlib import Path
 
-from cowork.coding.approvals import ApprovalBroker, read_only_refusal
+from cowork.coding import windows_setup
+from cowork.coding.approvals import SITE_METHOD, ApprovalBroker, read_only_refusal
 from cowork.coding.questions import QuestionBroker
 from cowork.coding.service_questions import CodingQuestionOperations
 from cowork.coding.service_planning import CodingPlanningOperations
@@ -48,6 +49,7 @@ from cowork.coding.control_store import ControlPlaneStore
 from cowork.coding.delivery import ProjectDeliveryService
 from cowork.coding.integrations import local_repository_credentials
 from cowork.coding.engines.base import EngineCredentials
+from cowork.coding.engines.codex_config import persistent_home
 from cowork.coding.engines.registry import CodingEngineRegistry, engine_registry
 from cowork.coding.playbooks import PlaybookService
 from cowork.coding.project_service import CodeProjectService
@@ -78,6 +80,7 @@ from cowork.coding.store import CodingStore
 from cowork.coding.task_delivery import TaskDeliveryService
 from cowork.coding.terminal_service import TaskTerminalService
 from cowork.coding.turns import RunningTurn, TurnExecutor, finish_turn, interrupt_turn
+from cowork.coding.windows_local import local_home
 from cowork.coding.workspace import GitUnavailableError, WorkspaceError, WorkspaceManager, _org_mode
 from cowork.coding.workspace_mode import without_in_place, without_worktree, workspace_mode_options
 from cowork.coding.workspace_retention import RetentionPolicy, WorkspaceRetention
@@ -255,6 +258,7 @@ class CodingService(
             self.get_session,
             self._emit,
             self.run_next_queued,
+            self.approvals.cancel_session,
         )
         sessions_by_run: dict[str, CodingSession] = {}
         for session in self.store.list_sessions():
@@ -392,6 +396,9 @@ class CodingService(
                 # separate from a folder that merely needs a repository.
                 problem = WorkspaceError(str(exc), reason=WorkspaceReasonCode.git_unavailable)
                 return without_worktree(options, problem)
+            if windows_setup.required(self.workspaces.sandbox_home):
+                # Reading a folder's Git status already needs the sandbox.
+                return without_worktree(options, windows_setup.problem())
         if WorkspaceMode.in_place in options.supported and (project is not None or path):
             try:
                 self.session_factory.in_place_roots(project, None, path)
@@ -412,6 +419,15 @@ class CodingService(
                 options, exc, can_initialize_git=not _org_mode() and self.workspaces.can_initialize_git(path),
             )
         return options
+
+    def _run_windows_setup(self) -> None:
+        windows_setup.run(self.workspaces.sandbox_home, persistent_home(local_home(self.root)))
+
+    def setup_windows_worktrees(self, path: str | None, project_id: str | None) -> WorkspaceModeOptions:
+        if sys.platform != "win32" or _org_mode():
+            raise ValueError("Windows sandbox setup is only available on this Windows computer.")
+        self._run_windows_setup()
+        return self.workspace_mode_options(project_id, None, path)
 
     def setup_windows_local(self, path: str | None, project_id: str | None) -> WorkspaceModeOptions:
         if sys.platform != "win32" or _org_mode() or bool(path) == bool(project_id):
@@ -737,6 +753,8 @@ class CodingService(
                 Path(session.workspace_path), expected_identity=session.windows_local_identity,
             )
             return RuntimePlatformStatus(platform=sys.platform, windows_sandbox="ready")
+        if sys.platform == "win32" and not _org_mode() and not self._is_remote(session):
+            self._run_windows_setup()
         return self.runtimes.open(session, credentials).setup_windows_sandbox()
 
     def update_session_config(self, session_id: str, updates: SessionUpdateRequest) -> CodingSession:
@@ -744,6 +762,8 @@ class CodingService(
         self._require_task_capability(current, TaskCapability.task_controls)
         if current.windows_local_identity:
             from cowork.coding.windows_local import check_controls
+            if updates.web_search:
+                raise ValueError("Web search is unavailable for Windows Local tasks.")
             check_controls(updates.permission_mode or current.permission_mode,
                            updates.network_access or False, updates.additional_dirs or [])
         with self.runtimes.session_lock(session_id):
@@ -906,6 +926,12 @@ class CodingService(
         return self.turns.interrupt(active_sessions)
 
     def _approval_opened(self, session_id: str, pending: PendingApproval) -> None:
+        with self._lock:
+            if pending.method == SITE_METHOD and session_id not in self._running:
+                raise RuntimeError("This task has no turn for the site to belong to")
+            self._show_approval(session_id, pending)
+
+    def _show_approval(self, session_id: str, pending: PendingApproval) -> None:
         self._emit(
             session_id,
             CodingEvent(

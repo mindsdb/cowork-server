@@ -19,9 +19,12 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pydantic_settings import BaseSettings, EnvSettingsSource, NoDecode, SettingsConfigDict
+from pydantic_settings import BaseSettings, DotEnvSettingsSource, EnvSettingsSource, NoDecode, SettingsConfigDict
+from pydantic_settings.sources import ENV_FILE_SENTINEL, DotenvType
 from pydantic_settings.sources.utils import parse_env_vars
 
+from cowork.common import env_lines
+from cowork.common.env_lines import AUTH_BASE_FOLDED_NAMES
 from cowork.common.launch_environment import captured_environment, launch_value
 from cowork.common.paths import cowork_home, uses_default_production_home
 from cowork.common.settings.secret_files import SecretFileSettingsSource, require_process_secrets
@@ -266,10 +269,24 @@ def default_minds_url() -> str:
     return f"{default_minds_api_host()}/v1"
 
 
+# A per-PR namespace: ``pr-`` and then lowercase letters, digits and hyphens,
+# at most 63 characters in all. The pattern admits a trailing or doubled
+# hyphen, which no namespace the PR environments create has, but no ``.``,
+# so the host stays under ``dev.mindshub.ai``.
+_PR_NAMESPACE = re.compile(r"pr-[a-z0-9-]{1,60}")
+
+
 def _pr_namespace() -> str:
-    """This pod's per-PR namespace (``pr-...``) from the downward API, else ''."""
+    """This pod's per-PR namespace (``pr-<slug>``) from the downward API, else ''.
+
+    The namespace becomes part of a host name, and the caller's credential
+    goes to that host (``default_minds_auth_host``). So only ``pr-`` and then
+    lowercase letters, digits and hyphens count (``_PR_NAMESPACE``): a ``.``,
+    ``/``, ``@``, ``#`` or ``:`` would move the host out of
+    ``dev.mindshub.ai``.
+    """
     ns = (os.environ.get("POD_NAMESPACE") or os.environ.get("NAMESPACE") or "").strip()
-    return ns if ns.startswith("pr-") else ""
+    return ns if _PR_NAMESPACE.fullmatch(ns) else ""
 
 
 def default_turn_minds_api_host() -> str:
@@ -336,6 +353,12 @@ def default_minds_auth_host() -> str:
     return re.sub(r"^(https?://)api([.-])", r"\1auth\2", default_turn_minds_api_host())
 
 
+#: The auth origin the desktop app signed in against, which it sets in the
+#: server's launch environment. ``cowork-server`` drops a value its startup
+#: ``.env`` load added (``cowork.launch_switches.LAUNCH_ONLY_NAMES``).
+DESKTOP_AUTH_ORIGIN_VAR = "COWORK_MINDS_AUTH_ORIGIN"
+
+
 def _desktop_auth_origin() -> str:
     """The auth origin the desktop signed in against, from its spawn environment.
 
@@ -343,7 +366,7 @@ def _desktop_auth_origin() -> str:
     derived host would be shared dev's. Only a MindsHub https origin counts, and
     only from the launch environment, never the account dotenv.
     """
-    value = (launch_value("COWORK_MINDS_AUTH_ORIGIN") or "").strip().rstrip("/")
+    value = (launch_value(DESKTOP_AUTH_ORIGIN_VAR) or "").strip().rstrip("/")
     match = re.fullmatch(r"https://([a-z0-9-]+\.)*mindshub\.ai", value)
     return value if match else ""
 
@@ -443,6 +466,53 @@ def _dev_oauth_settings_source() -> dict[str, str]:
     }
 
 
+def dotenv_may_set_auth_base() -> bool:
+    """Whether a settings ``.env`` file may set the auth base: on org tenancy
+    alone (``without_auth_base_lines``).
+
+    Only the environment names org tenancy here, as it does for the chain
+    (``_env_file_chain``). Settings read the ``.env`` files on every
+    construction, so agent code could otherwise write a line naming org
+    tenancy and turn the filter off.
+    """
+    return launch_value("COWORK_TENANCY_MODE") == "org"
+
+
+def without_auth_base_lines(dotenv_settings: DotEnvSettingsSource) -> dict[str, str | None]:
+    """Read the local settings chain without its auth-base lines.
+
+    On a desktop install every MindsHub read sends the account's credential to
+    the auth base (``cowork.services.mindshub_client.mindshub_v1``). Agent code
+    runs as the user and can write every file in the chain, and settings read
+    those files on every construction, so a line there would send the next
+    read to the agent's host. The launch environment still sets the base.
+    Settings fold names with ``str.lower()``, so a lowercase spelling, or one
+    with U+212A KELVIN SIGN for the K, is dropped too. Every settings class
+    reads its ``.env`` files through this, so a field added later that reads
+    an auth-base name gets no value from a file either.
+
+    Org tenancy keeps the file when the environment names it
+    (``dotenv_may_set_auth_base``): the hosted image ships none, and the pod
+    environment outranks it. Each line dropped is recorded and logged once,
+    with its file and a value that leaves the environment out
+    (``cowork.common.env_lines``), and ``GET /api/v1/security/events`` lists
+    it from then on, even after the file changes again.
+    """
+    files = dotenv_settings.env_file
+    if files is None:
+        return {}
+    chain = [files] if isinstance(files, (str, os.PathLike)) else files
+    merged: dict[str, str | None] = {}
+    for values in env_lines.read_settings_files(chain=chain, encoding=dotenv_settings.env_file_encoding or "utf-8"):
+        # As in DotEnvSettingsSource, normalize each file before merging it.
+        merged.update(
+            parse_env_vars(
+                values, dotenv_settings.case_sensitive, dotenv_settings.env_ignore_empty, dotenv_settings.env_parse_none_str
+            )
+        )
+    return {name: value for name, value in merged.items() if name.lower() not in AUTH_BASE_FOLDED_NAMES}
+
+
 class LaunchEnvironmentSource(EnvSettingsSource):
     """The ``COWORK_*`` and ``MINDSHUB_*`` variables a local launch moved out of
     the environment (cowork.common.launch_environment), read as the
@@ -462,6 +532,20 @@ class Settings(BaseSettings):
         env_nested_delimiter="_",
         extra="ignore",
     )
+
+    @classmethod
+    def _settings_init_sources(cls, *, _env_file: DotenvType | None = ENV_FILE_SENTINEL, **kwargs):
+        # Pydantic reads the files before settings_customise_sources runs.
+        # Defer that read locally, then populate the selected source in place
+        # so every settings class keeps its own source order and parser options.
+        if dotenv_may_set_auth_base():
+            return super()._settings_init_sources(_env_file=_env_file, **kwargs)
+        sources, init_kwargs = super()._settings_init_sources(_env_file=None, **kwargs)
+        for source in sources:
+            if isinstance(source, DotEnvSettingsSource):
+                source.env_file = cls.model_config.get("env_file") if _env_file == ENV_FILE_SENTINEL else _env_file
+                source.env_vars = without_auth_base_lines(source)
+        return sources, init_kwargs
 
     @classmethod
     def settings_customise_sources(
@@ -667,7 +751,8 @@ class OAuthSettings(Settings):
         # Explicit values, the private desktop handoff, process env (live, then captured), and
         # the isolated COWORK_HOME dotenv all win. The fixed developer file is
         # a narrow fallback and returns only the validation aliases for the
-        # two coding connectors.
+        # two coding connectors. On local tenancy the dotenv sets no auth base
+        # (without_auth_base_lines).
         return (
             init_settings,
             _desktop_connector_secrets,
@@ -745,7 +830,8 @@ class OAuthSettings(Settings):
             "public default_minds_auth_host when this is unset). This is the same "
             "auth service TurnQueueSettings.auth_internal_base_url reaches (just different, "
             "public /v1/... routes instead of /internal/...) — accepts that env var as a "
-            "fallback so a single k8s config value covers both."
+            "fallback so a single k8s config value covers both. On local tenancy only the "
+            "environment sets it, never a .env file (without_auth_base_lines)."
         ),
     )  # AUTH_SERVICE_BASE_URL
 
@@ -1363,6 +1449,34 @@ class AppSettings(Settings):
             "the agent to call doc tools its pod does not have."
         ),
     )
+    ws_enabled: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("COWORK_WS_ENABLED"),
+        description="Serve the realtime WebSocket: POST /api/v1/ws/tickets, /api/v1/ws and the "
+        "'websocket' health capability. Off is the rollback switch.",
+    )  # COWORK_WS_ENABLED
+    ws_max_lifetime_s: int = Field(
+        default=3600,
+        ge=60,
+        le=86400,
+        validation_alias=AliasChoices("COWORK_WS_MAX_LIFETIME_S"),
+        description="Lease of one realtime connection. The server closes it with 4401 and the client "
+        "mints a new ticket, which passes the HTTP auth again.",
+    )  # COWORK_WS_MAX_LIFETIME_S
+    ws_max_connections_per_user: int = Field(
+        default=16,
+        ge=1,
+        le=256,
+        validation_alias=AliasChoices("COWORK_WS_MAX_CONNECTIONS_PER_USER"),
+        description="Realtime connections one user may hold on this process; one more closes with 4429.",
+    )  # COWORK_WS_MAX_CONNECTIONS_PER_USER
+    ws_ticket_ttl_s: int = Field(
+        default=60,
+        ge=5,
+        le=300,
+        validation_alias=AliasChoices("COWORK_WS_TICKET_TTL_S"),
+        description="How long a realtime ticket can open a connection.",
+    )  # COWORK_WS_TICKET_TTL_S
     multi_file_artifacts: bool = Field(
         default=False,
         validation_alias=AliasChoices("COWORK_MULTI_FILE_ARTIFACTS"),
@@ -1817,6 +1931,28 @@ class AppSettings(Settings):
         if isinstance(v, str) and not v.strip():
             return 0
         return v
+
+    preview_port: int = Field(
+        default=0,
+        ge=0,
+        le=65535,
+        validation_alias=AliasChoices("COWORK_PREVIEW_PORT"),
+        description=(
+            "Preferred port of the desktop preview listener; the desktop app "
+            "passes one per app run so a restarted server keeps its previews' "
+            "address. 0 (default) takes any free port."
+        ),
+    )  # COWORK_PREVIEW_PORT
+
+    @field_validator("preview_port", mode="before")
+    @classmethod
+    def _unreadable_preview_port_is_any(cls, v: object) -> object:
+        # Only a preference: a bad value must not keep the server from starting.
+        try:
+            port = int(str(v).strip()) if v not in (None, "") else 0
+        except ValueError:
+            return 0
+        return port if 0 <= port <= 65535 else 0
 
     def draft_host_names(self) -> frozenset[str]:
         """COWORK_DRAFT_HOSTS as lower-case host names, without a trailing dot."""

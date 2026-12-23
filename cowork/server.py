@@ -29,12 +29,13 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from starlette.datastructures import MutableHeaders
 
 from cowork.api.body_limits import BodyLimitMiddleware
-from cowork.api.v1.route_walker import contradictory_routes, route_key, undeclared_routes
+from cowork.api.v1.route_walker import checked_routes, contradictory_routes, route_key, undeclared_routes
 from cowork.api.v1.router import api_router as v1_router
+from cowork.realtime.router import ws_router as realtime_ws_router
 from starlette.responses import JSONResponse
 
 from cowork import app_secret
-from cowork.launch_switches import dropped_env_names, ignored_env_lines
+from cowork.launch_switches import dropped_env_names, ignored_env_lines, launch_only_lines
 from cowork.auth_middleware import (
     BearerTokenMiddleware,
     ensure_auth_token,
@@ -57,6 +58,7 @@ from cowork.db.units import (
 )
 from cowork.common.loop_watchdog import LoopWatchdog
 from cowork.draft_host.listener import start_draft_listener, stop_draft_listener
+from cowork.preview_host.listener import start_preview_listener, stop_preview_listener
 from cowork.handlers.turn_errors import SERVER_BUSY_CODE, server_busy_message
 from cowork.harnesses.anton_harness.settings import AntonHarnessSettings, check_write_approval_startup
 from cowork.harnesses.memory.policy import memory_start_warning
@@ -84,6 +86,7 @@ from cowork.common.launch_environment import launch_value
 from cowork.common.paths import cowork_home
 from cowork.common.settings.app_settings import (
     TurnQueueSettings,
+    dotenv_may_set_auth_base,
     get_app_settings,
     get_export_pdf_settings,
 )
@@ -678,6 +681,25 @@ async def lifespan(app: FastAPI):
             "A .env line is ignored because the launch environment sets this security switch",
             extra={"event": "env_line_ignored", "env_file": line.file, "env_name": line.name, "env_value": line.value},
         )
+    # A .env line for a name the server doesn't read from that file has no
+    # effect either: a name it takes from its launch environment alone, such
+    # as the MindsHub auth base or a proxy, or a tenancy in a startup file
+    # outside the settings chain. A cowork-server start logged its lines when
+    # it found them. Reading the list here reads the settings chain again and
+    # logs, once, each line not logged yet: one written since, or one a
+    # settings read recorded before logging had a handler, as on a uvicorn
+    # start (cowork.common.env_lines.note). A URL shows its origin alone.
+    launch_only_lines()
+    # Settings that name org tenancy from a .env file, where the launch
+    # environment names none, get no auth base from a .env file
+    # (without_auth_base_lines): a developer's org-mode server started from a
+    # checkout's .env then reads MindsHub at the public host.
+    if get_app_settings().tenancy_mode == "org" and not dotenv_may_set_auth_base():
+        logger.warning(
+            "Org tenancy comes from a .env file, so no .env file sets the MindsHub auth base; "
+            "set COWORK_TENANCY_MODE=org in the launch environment to read it from one",
+            extra={"event": "org_tenancy_from_env_file"},
+        )
     # Names only: a dropped value can hold a credential, such as a proxy URL's
     # password.
     if dropped := dropped_env_names():
@@ -830,6 +852,7 @@ async def lifespan(app: FastAPI):
         # not delay readiness while the configured endpoint is unavailable.
         app.state.router_startup_probe = asyncio.create_task(run_router_startup_probe())
     draft_listener = None
+    preview_listener = None
     # Only where turns run remotely: desktop and in-process deployments keep
     # Uvicorn's own SIGTERM handling and end their turns in the teardown below.
     remote_turns = TurnQueueSettings().is_remote
@@ -842,6 +865,7 @@ async def lifespan(app: FastAPI):
         # Shared doc pages follow their edits; only on an org deployment with Redis.
         app.state.doc_publish_worker = start_doc_publish_worker()
         draft_listener = await start_draft_listener()
+        preview_listener = await start_preview_listener()
         clock.finished()
         # Last, once nothing left in startup blocks the loop on purpose.
         watchdog = LoopWatchdog(loop_limiters())
@@ -859,6 +883,7 @@ async def lifespan(app: FastAPI):
         # Early, so no draft request is still reading files or the database
         # while the steps below close them.
         await stop_draft_listener(draft_listener)
+        await stop_preview_listener(preview_listener)
         from cowork.channels.webhooks import drain_background_tasks
         from cowork.services.push.dispatch import drain_background_tasks as drain_push_notifications
         from cowork.common.chat_session import drain_scratchpad_closes
@@ -1506,6 +1531,8 @@ def create_app() -> FastAPI:
 
     # Include v1 API routes
     app.include_router(v1_router)
+    # Beside api_router: its bind_project_viewer takes a Request, which a WebSocket route cannot give.
+    app.include_router(realtime_ws_router)
 
     _install_channels(app, channel_webhook_paths)
 
@@ -1519,6 +1546,9 @@ def create_app() -> FastAPI:
     # walker can tell "open on purpose" from "someone forgot the line" — see
     # route_walker.py and its docstring. Boot-time, not just CI, so a gap
     # can't reach any environment undetected.
+    if not checked_routes(app):
+        # ENG-3364: an empty walk passes every check below, so it must not boot.
+        raise RuntimeError("the route walk found no routes, so no Permission was checked (ENG-2094, ENG-3364)")
     gaps = undeclared_routes(app)
     if gaps:
         # route_key, not route.methods: APIWebSocketRoute has no .methods, so
@@ -1561,16 +1591,13 @@ def _warn_if_the_front_door_outranks_the_identity_layer(app: FastAPI) -> None:
     if settings.tenancy_mode != "org" or settings.identity_enforce == "enforce":
         return
 
-    from fastapi.routing import APIRoute, APIWebSocketRoute
-
     from cowork.api.v1.permissions import Authenticated
     from cowork.api.v1.route_walker import declared_permissions
 
     still_enforcing = sum(
         1
-        for route in app.routes
-        if isinstance(route, (APIRoute, APIWebSocketRoute))
-        and any(issubclass(cls, Authenticated) for cls in declared_permissions(route))
+        for route in checked_routes(app)
+        if any(issubclass(cls, Authenticated) for cls in declared_permissions(route))
     )
     logger.warning(
         "identity_enforce=%s applies to TrustedHeaderMiddleware only. %d route(s) "

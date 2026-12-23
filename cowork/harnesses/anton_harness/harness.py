@@ -14,6 +14,8 @@ from uuid import UUID
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from cowork.build_info import account_kwargs, supported_kwargs, surface_kwarg
+from cowork.page_checker import page_checker_kwargs
+from cowork.preview_policy import preview_policy_kwargs
 from cowork.desktop_sandbox import build_seatbelt_sandbox
 from cowork.code_sandbox import (
     build_cell_sandbox,
@@ -2243,7 +2245,7 @@ class AntonHarness:
             "You can perform operations on these files via the scratchpad. "
             + _project_file_actions_rule(anton_settings.act_first)
             + _file_access_rules(folder_paths, sandboxed=sandboxed)
-            + "Read text files with `read_text_file` (`end_line=-1` returns the whole file), several in one step. Read in the scratchpad only data that goes straight into scratchpad code or a file that needs special parsing: printed scratchpad output stops at 10,000 characters. Use the scratchpad for everything else you do with files. "
+            + "Read text files with `read_text_file` (`end_line=-1` returns the whole file), several in one step. Read in the scratchpad only data that goes straight into scratchpad code or a file that needs special parsing: printed scratchpad output over 12,000 characters is cut in the middle. Use the scratchpad for everything else you do with files. "
             f"Your scratchpad's working directory is {str(base)} — bare relative paths like `open('data.csv')` resolve from the project root."
             # Each turn's scratchpad processes are killed when the turn ends
             # (close_session_scratchpads), with their whole process group.
@@ -2682,6 +2684,12 @@ class AntonHarness:
                 # styles. Dropped by an anton without the field, whose pages
                 # then follow only the Brand guidelines skill the agent reads.
                 **supported_kwargs(ChatSessionConfig, brand=brand),
+                # The hosts the turn's pages may load from. Dropped by an anton
+                # without the field, which then builds pages to its own default.
+                **preview_policy_kwargs(ChatSessionConfig),
+                # The desktop app's browser, which loads the pages anton checks. Dropped
+                # by an anton without the field, which starts that browser itself.
+                **page_checker_kwargs(ChatSessionConfig),
                 # The artifact editor's "does it run in the open preview?"
                 # check (ENG-4207). Dropped by an anton without the field,
                 # whose editor then has no preview check at all.

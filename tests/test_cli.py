@@ -30,6 +30,26 @@ def test_server_shutdown_is_bounded(monkeypatch: pytest.MonkeyPatch, uvicorn_stu
     assert (config.app, config.reload, config.workers) == ("cowork.server:app", False, 1)
 
 
+def test_dev_setup_still_calls_the_migration_helper(monkeypatch) -> None:
+    from unittest.mock import Mock
+
+    from cowork import dev_setup
+
+    migrate = Mock()
+    monkeypatch.setattr(dev_setup, "run_dev_setup", migrate)
+    cli.dev_setup_main()
+    migrate.assert_called_once_with()
+
+
+def test_help_leaves_the_ssl_module_alone(monkeypatch, nothing_may_start, capsys) -> None:
+    import ssl
+
+    before = ssl.SSLContext
+    with pytest.raises(SystemExit):
+        cli.main(["--help"])
+    assert ssl.SSLContext is before
+
+
 def test_a_server_that_never_started_exits_as_uvicorn_run_does(monkeypatch, uvicorn_stubbed) -> None:
     """A failed lifespan startup leaves Server.started False; uvicorn.run
     exits with STARTUP_FAILURE then, and so does cli.main."""

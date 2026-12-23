@@ -225,6 +225,7 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
         "learn whether any path on this computer is a folder or a Git repository"
     ),
     ("/api/v1/coding/workspace/windows-local", ("POST",)): "trigger elevated sandbox setup and authorize direct Local work in a chosen folder",
+    ("/api/v1/coding/workspace/windows-sandbox", ("POST",)): "show Windows' administrator prompt whenever it likes",
     ("/api/v1/coding/workspace/initialize-git", ("POST",)): "make any folder on this computer a Git repository",
     ("/api/v1/coding/git/identity", ("PUT",)): (
         "set the Git author name and email for commits on this computer where none is set"
@@ -320,6 +321,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/voice/consult/outcome", ("POST",)): (
         "turn a voice fix into a lesson in the person's memory, which later voice prompts read"
     ),
+    ("/api/v1/ws/tickets", ("POST",)): (
+        "mint the single-use ticket that opens the realtime WebSocket as this window's user"
+    ),
     # Connections and their credentials.
     ("/api/v1/connectors/oauth/{engine}/credentials", ("GET",)): (
         "read a built-in connector's bundled OAuth client values, which ship in every installer and "
@@ -381,6 +385,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/agent-repairs/{repair_id}/decision", ("POST",)): (
         "accept or reject the agent's own repair of an artifact"
+    ),
+    ("/api/v1/artifacts/checks/{check_id}", ("POST",)): (
+        "answer the preview check that decides whether the agent's edit is kept, so the previewed page passes itself"
     ),
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/agent-repairs/release", ("POST",)): END_A_REPAIR_REVIEW,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/agent-repairs/{repair_id}/cancel", ("POST",)): (
@@ -456,6 +463,13 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/doc-themes/{theme_id}", ("DELETE",)): (
         "delete one of the person's saved doc themes, which only the person's editor writes"
+    ),
+    # Hand out a preview link that opens files without the bearer.
+    ("/api/v1/artifacts/drafts/{project_ref}/{artifact_id}/link", ("POST",)): (
+        "hand out a link that opens the person's files without the bearer"
+    ),
+    ("/api/v1/projects/preview-mount-file", ("POST",)): (
+        "hand out a link that opens the person's files without the bearer"
     ),
     # Anton: run a program on this computer.
     ("/api/v1/artifacts/preview-mount", ("POST",)): (
@@ -616,13 +630,8 @@ CALLER_WITHOUT_THE_PROOF = (
 #: it, or is open by design (tests/test_open_by_design_pin.py).
 WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     # Artifacts.
-    ("/api/v1/artifacts/checks/{check_id}", ("POST",)): (
-        "hands a waiting turn the verdict of its preview check; the check id appears only in that turn's "
-        "stream, which a caller holding the bearer token alone can't read from a preview frame"
-    ),
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/comments-access", ("POST",)): ORG_TENANCY_ONLY,
     ("/api/v1/artifacts/shared-preview", ("POST",)): ORG_TENANCY_ONLY,
-    ("/api/v1/artifacts/drafts/{project_ref}/{artifact_id}/link", ("POST",)): SIGNED_IN_ONLY,
     ("/api/v1/artifacts/live-app-share", ("POST",)): SIGNED_IN_ONLY,
     ("/api/v1/artifacts/live-app-share/{share_id}", ("DELETE",)): SIGNED_IN_ONLY,
     ("/api/v1/artifacts/live-app-duplicate", ("POST",)): SIGNED_IN_ONLY,
@@ -664,7 +673,6 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     # only, and only a private project of their own.
     ("/api/v1/projects/{project_id}/default", ("PUT",)): SIGNED_IN_ONLY,
     ("/api/v1/projects/{project_id}/artifacts/{slug}/remove", ("POST",)): SIGNED_IN_ONLY,
-    ("/api/v1/projects/preview-mount-file", ("POST",)): CHANGES_NOTHING,
     # Notices: reading the inbox off. Nothing the agent does waits on one.
     ("/api/v1/notices/read-all", ("POST",)): "marks the person's notices read; no gate reads a notice's state",
     ("/api/v1/notices/{notice_id}/read", ("POST",)): "marks one of the person's notices read; no gate reads it",
@@ -836,8 +844,12 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     161: voice's consult outcome, which writes a lesson into memory (ENG-5748).
     216: the person's own work, comment writes, stopping work (voice's pending desktop actions included)
     and a published page's tracking and email gate, now that a page in a desktop preview frame may hold
-    the bearer token."""
-    assert len(proof_routes) <= 216, (
+    the bearer token.
+    217: the realtime WebSocket's ticket route.
+    218: the preview check answer, which a page in a preview frame could otherwise send to keep its own edit.
+    220: the two routes that hand out preview-listener links.
+    221: Windows sandbox setup for a new task, which shows an administrator prompt."""
+    assert len(proof_routes) <= 221, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

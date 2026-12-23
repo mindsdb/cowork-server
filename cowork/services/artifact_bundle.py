@@ -36,6 +36,7 @@ import re
 import stat
 import tempfile
 import threading
+import unicodedata
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
@@ -790,6 +791,32 @@ def draft_path_refused(metadata: ArtifactMetadata | None, rel: str) -> bool:
     if multi_file_on():
         return not is_draft_path(rel)
     return False
+
+
+def served_path_refused(rel: str, page: str, *, anton_names: bool = True) -> bool:
+    """Whether the preview listener refuses *rel* in a folder whose page is
+    *page*: a dot or empty component, a backslash, a colon, a control or format
+    character, a secret-looking name and,
+    with *anton_names*, anton's own files at the top. The page always loads.
+
+    Unlike ``draft_path_refused`` there is no multi-file rule: a mounted
+    folder also holds files outside a bundle. The listener answers with
+    ``Access-Control-Allow-Origin: *``, so what it serves the page can read.
+    """
+    if rel == page:
+        return False
+    parts = _plain_parts(rel)
+    if parts is None:
+        return True
+    if any(":" in part or any(ord(c) < 0x20 or unicodedata.category(c) == "Cf" for c in part) for part in parts):
+        return True
+    if _is_secret_sibling(rel):
+        return True
+    if not anton_names:
+        return False
+    api = bundle_api()
+    excluded = getattr(api, "EXCLUDED_TOP_LEVEL", frozenset()) if api is not None else frozenset()
+    return parts[0].casefold() in excluded
 
 
 def multi_file_kwargs(fn) -> dict[str, bool]:

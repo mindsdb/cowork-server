@@ -13,10 +13,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 from cowork.api.v1.endpoints.artifact_checks import MAX_ERRORS
+from cowork.app_secret import WINDOW_PROOF_HEADER
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.server import create_app
 from cowork.streaming.preview_checks import preview_checks
 from cowork.streaming.registry import RunHandle, registry
+from tests._launch_handoff import PROOF, TOKEN
 
 CID = "conv-preview-check-endpoint"
 
@@ -117,6 +119,21 @@ async def test_a_malformed_body_is_422_and_leaves_the_check_open(client, run, bo
     check_id, future = run
     assert _post(client, check_id, body).status_code == 422
     assert not future.done()
+
+
+async def test_on_desktop_only_the_apps_own_window_can_answer(client, run, handoff_held):
+    """A preview frame and agent code hold the bearer token, never the window proof."""
+    check_id, future = run
+    bearer = {"Authorization": f"Bearer {TOKEN}"}
+    url = f"/api/v1/artifacts/checks/{check_id}"
+
+    refused = client.post(url, headers=bearer, json={"status": "passed"})
+    assert refused.status_code == 403
+    assert not future.done()
+
+    accepted = client.post(url, headers=bearer | {WINDOW_PROOF_HEADER: PROOF}, json={"status": "failed"})
+    assert accepted.status_code == 200
+    assert future.result()["status"] == "failed"
 
 
 async def test_an_over_long_id_is_rejected(client, run):
