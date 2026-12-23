@@ -776,11 +776,11 @@ async def test_the_route_takes_the_simple_decider_only_when_asked(loop_env, monk
 
     async def simple(**kwargs):
         seen.append("simple")
-        return vc.Next(call={"tool": "ask", "args": {"question": "?"}}, by="guard", branch="in_window")
+        return vc.Next(call={"tool": "ask", "args": {"question": "?"}}, by="guard", branch="act")
 
     monkeypatch.setattr(vc, "simple_call", simple)
     got = await _post("next", {"goal": "open acmehub", "map": slack(), "decider": "simple"})
-    assert got.status_code == 200 and got.json()["branch"] == "in_window" and seen == ["simple"]
+    assert got.status_code == 200 and got.json()["branch"] == "act" and seen == ["simple"]
     for other in ({}, {"decider": "fancy"}):
         got = await _post("next", {"goal": "open acmehub", "map": slack(), **other})
         assert got.status_code == 200 and "branch" not in got.json() and seen == ["simple"]

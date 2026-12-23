@@ -847,8 +847,8 @@ class VoiceNextRequest(BaseModel):
     state: dict = Field(default_factory=dict)
     map: dict | None = None
     history: list[dict] = Field(default_factory=list, max_length=voice_loop.MAX_HISTORY)
-    # The computer-api.1 decider: "simple" routes, then brings up or acts in the window (voice_computer.simple_call);
-    # absent or anything else is the default decider.
+    # The computer-api.1 decider: "simple" routes to bring up, act or read (voice_computer.simple_call); absent or
+    # anything else is the default decider.
     decider: str = Field(default="", max_length=20)
     # The simple decider's front-window screenshot: {jpeg_b64, w, h, window_ref}. It goes to the person's planning
     # model only, and is never logged or kept.

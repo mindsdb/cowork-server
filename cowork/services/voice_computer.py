@@ -1157,7 +1157,7 @@ async def next_call(*, goal: str, corrections: list[str], map_: dict, history: l
                     decider: str = "default", screen: dict | None = None, run_key: str = "") -> Next:
     """The one next computer-api.1 call toward *goal*. *planning* returns the person's planning LLM (or None), asked
     for words the decisions model can't write and on the help path; it should cache what it opens. *decider*
-    "simple" is the two-branch decider (simple_call)."""
+    "simple" is the simple decider (simple_call)."""
     if decider == "simple":
         return await simple_call(goal=goal, corrections=corrections, map_=map_, history=history, access=access,
                                  planning=planning, decide_timeout=decide_timeout, plan_timeout=plan_timeout, screen=screen,
@@ -1632,9 +1632,10 @@ async def simple_call(*, goal: str, corrections: list[str], map_: dict, history:
                       access: tool_router.Access | None, planning: Callable[[], Awaitable[Any]] | None = None,
                       decide_timeout: float = DECIDE_TIMEOUT_S, plan_timeout: float = PLAN_TIMEOUT_S,
                       screen: dict | None = None, run_key: str = "") -> Next:
-    """The simple decider's next computer-api.1 call: route, then bring up (a pick) or act in the window (one tool
-    call by the planning model, with the window's screenshot when the client sent one). A refused done, or an ask
-    the person already answered, is planned once more without it."""
+    """The simple decider's next computer-api.1 call. A confirmed send's report, or Cowork's own work handed back
+    (not_screen), comes first; else the route: bring up (a pick), act in the window, or read it to answer (one tool
+    call a round by the planning model, with the window's screenshot when the client sent one). A refused done or
+    answer, or an ask the person already answered, is planned once more without it."""
     started = time.monotonic()
     history = [h for h in history if isinstance(h, dict)][-MAX_HISTORY:]
     out = Next()
@@ -1670,7 +1671,7 @@ async def simple_call(*, goal: str, corrections: list[str], map_: dict, history:
             short += ("\nThe goal reads like a reply: the objective is what the calls so far worked toward; the goal and "
                       "what was said since refine it.")
         where, out.model, out.p = await _pick(_route_tool(m), short, access, llm, decide_timeout, plan_timeout)
-        out.branch = {"in_window": "act"}.get(where, where) if where in ("bring_up", "act", "read", "in_window") else "act"
+        out.branch = where if where in ("bring_up", "act", "read") else "act"
         latest = next((c for c in reversed(corrections) if str(c).strip()), goal)
         if out.branch == "read" and _IMPERATIVE.match(str(latest)):
             out.branch, out.reason = "act", "imperative_not_read"
