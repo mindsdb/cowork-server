@@ -252,6 +252,9 @@ async def test_return_in_a_terminal_or_a_filled_composer_and_a_send_button_are_a
     assert got.by == "guard" and got.reason == "terminal_return"
     assert got.call["tool"] == "ask" and got.call["args"]["question"] == 'Send "ship it" to the terminal?'
     assert got.call["args"]["confirm"] == {"tool": "key", "args": {"keys": "return"}}
+    searching = slack()
+    searching["window"]["elements"][3].update(value="budget", focused=True)  # "Search Brightline"
+    assert vc.guarded({"tool": "key", "args": {"keys": "return"}}, vc.Map.of(searching), [])[1] == ""
     composing = slack()
     composing["window"]["elements"][4].update(value="running 5 min late", focused=True)
     got = await _next(models, "tell them I'm late", composing)
@@ -348,6 +351,11 @@ def test_return_asks_by_default_unless_the_field_only_searches_or_moves_on():
     web = browser_page("demo — zsh — 80×24 - Google Chrome", _field("textarea"))
     assert q(web) == ("terminal_return", "Send that to the terminal in demo — zsh — 80×24?")
     assert q(browser_page("Acme Chat", _field("textarea", value="ship it"))) == ("send", 'Send "ship it" in Acme Chat?')
+    # A chat or mail app's search box or address bar sends nothing; a plain field there may be the composer.
+    assert q(browser_page("Inbox - Gmail", _field("textfield", "Search mail", "budget"))) is None
+    assert q(browser_page("Acme Chat", _field("searchfield", "", "budget"))) is None
+    assert q(browser_page("Acme Chat", _field("textfield", "Address and search bar", "mail.example.com"))) is None
+    assert q(browser_page("Acme Chat", _field("textfield", "Note", "budget")))[0] == "send"
     # Unnamed by the title: a web chat's text area and a web terminal's empty one still ask.
     assert q(browser_page("Acme Team", _field("textarea", value="ship it"))) == (
         "return", 'Press Return with "ship it" in Acme Team? It may send or run it.')

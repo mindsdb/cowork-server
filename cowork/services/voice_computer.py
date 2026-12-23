@@ -846,11 +846,17 @@ def _sends_invites(call: dict, m: Map) -> dict | None:
             "why": f"saving it sends {what}" + (f" to {len(names)} people" if names else "")}
 
 
+def _searches(f: dict) -> bool:
+    """A search box or the address bar: Return there searches or goes, it sends nothing."""
+    label = _s(f.get("label"))
+    return _role(f) in ("searchfield", "searchbox", "search field") or bool(_SEARCHY.search(label) or _ADDRESS.match(label))
+
+
 def _only_moves_on(f: dict, m: Map) -> bool:
     """Return there only searches or moves on: a search field, the address bar, a spreadsheet cell or its name box,
     or a single-line field in a form that sends to no one (no send or delete button, no recipients)."""
     role, label = _role(f), _s(f.get("label"))
-    if role in ("searchfield", "searchbox", "search field") or _SEARCHY.search(label) or _ADDRESS.match(label):
+    if _searches(f):
         return True
     if role == "cell" or _CELLISH.match(label):
         return True
@@ -882,7 +888,7 @@ def _return_asks(call: dict, m: Map, history: list[dict]) -> tuple[dict, str] | 
         to = "the terminal" if m.terminal() or not page else f"the terminal in {_s(page, 60)}"
         return ask(f"Send {what} to {to}?", "Return in a terminal runs it", "terminal_return")
     chat = app.casefold() in _CHATS
-    if value and (chat or _CHAT_TITLE.search(m.title)):
+    if value and (chat or _CHAT_TITLE.search(m.title)) and not (focused and _searches(focused)):
         return ask(f'Send "{value}" in {where(chat)}?', "Return in a chat sends it", "send")
     with_text = f' with "{value}"' if value else ""
     generic = f"Press Return{with_text} in {where(False)}? It may send or run it."
