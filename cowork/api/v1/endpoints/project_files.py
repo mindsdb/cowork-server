@@ -37,6 +37,7 @@ from cowork.api.v1.endpoints.connectors.sharepoint import (
     _granted_site,
     _stored_connection,
 )
+from cowork.preview_host.listener import current_preview_listener, preview_url
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, DesktopOnly, WindowProof, require
 from cowork.api.v1.pinned_response import PinnedStreamingResponse
 
@@ -81,7 +82,7 @@ from cowork.schemas.project_files import (
     ProjectUploadResult,
 )
 from cowork.schemas.shared_resources import MutableResourceCapabilities
-from cowork.services import folder_listing
+from cowork.services import artifact_bundle, folder_listing
 from cowork.schemas.sharepoint import (
     SharePointImportedFile,
     SharePointImportResponse,
@@ -2364,7 +2365,12 @@ def _write_project_file(
 
 # Unset fields stay out of each result: a written file has no error, a refused
 # one no size.
-@router.post("/{project_name}/files/upload", response_model=ProjectUploadResponse, response_model_exclude_unset=True)
+@router.post(
+    "/{project_name}/files/upload",
+    response_model=ProjectUploadResponse,
+    response_model_exclude_unset=True,
+    dependencies=[Depends(require(WindowProof))],
+)
 async def upload_project_files(
     project_name: str,
     scope: ScopeDep,
@@ -2556,7 +2562,7 @@ def _project_import_lock(project_id: UUID) -> Iterator[None]:
 
 @router.post(
     "/{project_name}/files/import/sharepoint",
-    dependencies=[Depends(require(DesktopOnly))],
+    dependencies=[Depends(require(DesktopOnly)), Depends(require(WindowProof))],
     response_model=SharePointImportResponse,
 )
 def import_sharepoint_files(
@@ -2750,7 +2756,8 @@ def _delete_project_file(
 
 
 @router.delete(
-    "/{project_name}/skill_drafts/{slug}", status_code=status.HTTP_204_NO_CONTENT
+    "/{project_name}/skill_drafts/{slug}", status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require(WindowProof))],
 )
 async def delete_skill_draft(
     project_name: str,
@@ -2801,18 +2808,48 @@ def _delete_skill_draft(
         return
 
 
-@router.post("/preview-mount-file")
+@router.post("/preview-mount-file", dependencies=[Depends(require(WindowProof))])
 async def preview_mount_file(
     req: _PreviewMountRequest,
     scope: ScopeDep,
 ):
-    return await run_efs_unit(partial(_preview_mount_file, req=req), scope=scope)
+    listening = current_preview_listener() is not None
+    result = await run_efs_unit(partial(_preview_mount_file, req=req, need_file_only=listening), scope=scope)
+    file_only = result.pop("fileOnly", None)
+    # Without a computed fileOnly (the listener appeared after the unit ran) no
+    # link is issued, so a folder listing is never granted by default.
+    if file_only is not None:
+        url = preview_url(
+            "project_asset",
+            {"token": result["token"], "file": result["entry"] if file_only else "", "page": result["entry"]},
+            (result["entry"],),
+        )
+        if url:
+            result["previewUrl"] = url
+    return result
+
+
+def _mount_is_one_file(parent: Path, base: Path) -> bool:
+    """Whether a link may read the mounted page alone: its folder is the
+    project root, anything under `.anton/`, `conversations/` itself, or a
+    folder holding either of them (names compared case-insensitively, as a
+    case-insensitive file system resolves them)."""
+    rel = tuple(part.casefold() for part in parent.relative_to(base).parts)
+    if not rel or ".anton" in rel or rel == (CONVERSATIONS_DIRNAME.casefold(),):
+        return True
+    try:
+        children = {child.name.casefold() for child in parent.iterdir()}
+    except OSError:
+        # An unreadable folder fails closed: the link reads the page alone.
+        return True
+    return CONVERSATIONS_DIRNAME.casefold() in children or ".anton" in children
 
 
 def _preview_mount_file(
     scoped: ScopedSession,
     *,
     req: _PreviewMountRequest,
+    need_file_only: bool = False,
 ):
     base = _project_dir(req.name, scoped)
     target = _safe_relpath(req.path, base)
@@ -2827,11 +2864,14 @@ def _preview_mount_file(
     token = _register_preview_mount(
         target, base, scoped.scope, visible_artifacts=_artifacts_visible_to_mount(target, base, scoped)
     )
-    return {
+    result = {
         "token": token,
         "entry": target.name,
         "relUrl": f"/projects/preview-asset/{token}/{target.name}",
     }
+    if need_file_only:
+        result["fileOnly"] = _mount_is_one_file(target.parent, base.resolve())
+    return result
 
 
 @router.get("/preview-asset/{token}/{rel_path:path}")
@@ -2841,7 +2881,14 @@ async def preview_asset(
     return await run_efs(partial(_preview_asset, token=token, rel_path=rel_path, scope=scope), scope=scope)
 
 
-def _preview_asset(*, token: str, rel_path: str, scope: TenantScope):
+def _preview_asset(
+    *,
+    token: str,
+    rel_path: str,
+    scope: TenantScope,
+    only_file: str = "",
+    refuse_service_files_for: str | None = None,
+):
     # An unknown token, an expired one and another member's one all answer the
     # same 404: which of the three it was is itself information about somebody
     # else's files.
@@ -2867,6 +2914,21 @@ def _preview_asset(*, token: str, rel_path: str, scope: TenantScope):
     # all of them. Same 404 as an unknown token: which it was is information.
     if not mount.serves(target):
         raise HTTPException(status_code=404, detail="Asset not found")
+    if only_file and target != (parent / only_file).resolve():
+        raise HTTPException(status_code=404, detail="Asset not found")
+    if refuse_service_files_for is not None:
+        if any(
+            artifact_bundle.served_path_refused(candidate, refuse_service_files_for, anton_names=False)
+            for candidate in (rel_path, target.relative_to(parent).as_posix())
+        ):
+            raise HTTPException(status_code=404, detail="Asset not found")
+        # A cell can hard-link any of the person's files into the project. The
+        # page is the file the person chose to open, so it is exempt.
+        try:
+            if target != (parent / refuse_service_files_for).resolve() and target.lstat().st_nlink != 1:
+                raise HTTPException(status_code=404, detail="Asset not found")
+        except OSError as exc:
+            raise HTTPException(status_code=404, detail="Asset not found") from exc
     media_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
     return _pinned_stream(
         target,

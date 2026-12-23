@@ -19,6 +19,7 @@ import re
 import sys
 from contextlib import contextmanager
 from types import ModuleType
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pytest
@@ -3377,6 +3378,21 @@ def test_a_third_party_cannot_claim_zdr_ruled_out_the_model(carrier):
     assert result is None or result[0] != te.ZDR_RESTRICTED_CODE
 
 
+@pytest.mark.parametrize("carrier", ["header", "body"])
+def test_a_view_only_workspace_names_itself_rather_than_an_unexpected_error(carrier):
+    exc = _restricted_failure(url=_minds_gateway_url(), carrier=carrier)
+    inner = exc.__cause__
+    if carrier == "header":
+        inner.response.headers["X-MindsHub-Deny-Detail"] = "workspace_read_only"
+    else:
+        inner.body["deny_detail"] = "workspace_read_only"
+    with patch("cowork.services.inference_key.remint_after_view_only") as remint:
+        code, message = te.friendly_turn_error(exc)
+    assert code == te.GENERIC_TURN_ERROR_CODE
+    assert message == te.WORKSPACE_READ_ONLY_USER_MESSAGE
+    remint.assert_called_once()
+
+
 def test_anton_zdr_error_keeps_its_copy_in_process():
     copy = "Zero data retention is on for your organization, so the model 'sonnet' isn't available."
     exc = _FakeModelErr(copy, "zdr_restricted", "sonnet")
@@ -3743,3 +3759,14 @@ def test_gateway_error_attribution_uses_the_launch_origin_when_settings_are_unav
 
     monkeypatch.setattr(user_settings, "get_user_settings", unavailable)
     assert te._configured_minds_host() == urlsplit(private_inference_launch).hostname
+
+
+
+def test_a_hosted_view_only_refusal_shows_its_copy():
+    copy = "You can no longer use the MindsHub workspace this key belongs to, so it can't run models."
+    code, message = te.remote_turn_error(f"WorkspaceReadOnlyError: {copy}")
+    assert code == te.GENERIC_TURN_ERROR_CODE
+    assert message == copy
+    assert te.remote_turn_error("WorkspaceReadOnlyError: ") == (
+        te.GENERIC_TURN_ERROR_CODE, te.WORKSPACE_READ_ONLY_USER_MESSAGE,
+    )

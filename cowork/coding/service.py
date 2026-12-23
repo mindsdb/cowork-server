@@ -803,6 +803,8 @@ class CodingService(
         self._require_task_capability(current, TaskCapability.task_controls)
         if current.windows_local_identity:
             from cowork.coding.windows_local import check_controls
+            if updates.web_search:
+                raise ValueError("Web search is unavailable for Windows Local tasks.")
             check_controls(updates.permission_mode or current.permission_mode,
                            updates.network_access or False, updates.additional_dirs or [])
         with self.runtimes.session_lock(session_id):

@@ -141,7 +141,7 @@ async def test_a_coordinator_proposals_card_cant_carry_the_send_backs_go(api, bo
             proposed_by_name="coord-name", proposal=AgentProposal(
                 flow_agent="start_work", work_item_id=redo.work_item_id, start_line=redo.proposal.start_line,
             ),
-        )
+        ).ask_id
         proposal = _row(factory_home, proposal_id)
         link = {"ask_id": proposal_id, "opened_seq": proposal.opened_seq}
         refused = await _answer(client, redo, "start", pick=ATTEMPT, by_send_back=True,

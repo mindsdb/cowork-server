@@ -1797,7 +1797,7 @@ def test_the_linear_write_values_the_window_reads():
 
 
 def test_the_coordinator_prepares_new_work_values():
-    """The names the window mirrors for the coordinator's preparation of new work: Start's field and its refusal,
+    """The names the window mirrors for the coordinator's preparation of new work: Start's field and the refusals,
     the model menu's route and body, the suggestion's shape, the user's own picks and the API markers."""
     from cowork.factory.ask_records import Proposal, StartOwnPicks
     from cowork.factory.coordinator_suggestions import CoordinatorSuggestion
@@ -1829,6 +1829,15 @@ def test_the_coordinator_prepares_new_work_values():
         "to-dos carry suggestion, Start takes coordinator_prepares, and the send queue takes the coordinator_prepare "
         "and coordinator_suggest lines.\n"
     )
+    assert "create-waits-for-start" in factory_api_markers()
+    assert (FACTORY_API_MARKERS_DIR / "create-waits-for-start.md").read_text(encoding="utf-8") == (
+        "A Start with coordinator_prepares creates the work item with its first agent's card open and no go, for every "
+        "kind of work and with or without a coordinator, and any Start answers 422 repository_not_cloned while a "
+        "repository its work item holds has no clone. A to-do's Start keeps the to-do's repositories, one with "
+        "coordinator_prepares starts in the to-do's own mode, and work_item_suggest's repositories become a to-do's "
+        "too.\n"
+    )
+    assert contract.REPOSITORY_NOT_CLONED == "repository_not_cloned"
     assert "start-own-picks" in factory_api_markers()
     assert "coordinator-creates-work-item" in factory_api_markers()
     assert list(Origin.model_fields) == ["page_id", "session_id", "url", "line", "added_by"]
