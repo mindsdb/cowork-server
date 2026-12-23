@@ -558,6 +558,9 @@ class CodingSession(BaseModel):
     # Chosen while a turn was running, which keeps the mode it started with;
     # the next turn takes this one.
     next_permission_mode: PermissionMode | None = None
+    # Set once the person picks a permission for the task, so the approval of a
+    # Factory writer's plan keeps that pick (CodingPlanningOperations.submit_mode_turn).
+    permission_picked: bool = False
     task_mode: TaskMode = "build"
     reasoning_effort: ReasoningEffort | None = None
     service_tier: ServiceTier = "standard"
@@ -644,6 +647,9 @@ class CodingSession(BaseModel):
     event_count: int = 0
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
+    # When the task's last turn started. None before its first turn, and for a
+    # task whose last turn an older build ran.
+    turn_started_at: datetime | None = None
 
     @property
     def runs_only_here(self) -> bool:
@@ -652,6 +658,19 @@ class CodingSession(BaseModel):
     @property
     def effective_permission_mode(self) -> PermissionMode:
         return effective_permission_mode(self.permission_mode, self.task_mode, self.writes_allowed)
+
+    @property
+    def picked_permission_mode(self) -> PermissionMode | None:
+        """The permission the person picked for the task's next turn, or None when they picked none."""
+        return (self.next_permission_mode or self.permission_mode) if self.permission_picked else None
+
+    @property
+    def effective_network_access(self) -> bool:
+        """Whether the task's sandbox reaches the network now. A Factory agent's does only in a build in Full access,
+        whatever ``network_access`` holds: a plan never does, since Codex can't ask while it plans."""
+        if self.factory_owned:
+            return self.task_mode == "build" and self.permission_mode == PermissionMode.full_access
+        return self.network_access
 
 
 class WorkspaceInspection(BaseModel):

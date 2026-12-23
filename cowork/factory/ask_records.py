@@ -848,9 +848,9 @@ class OpenAsk(Ask):
     withdrawal_reason: EngineWithdrawal | None = Field(default=None, exclude_if=lambda value: value is None)
     # A next-agent ask with a work item carries both of these, whatever its proposal's harness, since its card
     # lets the user switch harness; ``cowork.factory.snapshot`` says when either is None.
-    #: The agent's setting on the Codex engine, from its Code Project's mode as the snapshot reads it. Its
-    #: ``skips_asks`` holds for a Codex engine run only, so Auto keys on the harness that will run, not on
-    #: this field being present. None for every other ask, and when the Project can't be read.
+    #: The agent's setting on the Codex engine, from its Code Project's mode as the snapshot reads it. It holds for a
+    #: Codex engine run only, so Auto keys on the harness that will run, not on this field being present. None for
+    #: every other ask, and when the Project can't be read.
     permission: EnginePermission | None = None
     #: The folder the agent would work in first on Claude Code, for the desktop to read the Claude settings
     #: there. None for every other ask, and when the sidecar can't name the folder: preparing it would refuse,

@@ -14,7 +14,7 @@ from cowork.factory.engine_branch_use import engine_workspace_use
 from cowork.factory.prompt_origins import save_engine_input
 from cowork.factory.project_extra_folders import ExtraFolderUnavailable
 from cowork.coding.context import EngineFailure, classify_engine_failure, safe_engine_error
-from cowork.coding.contracts import CodingEvent, CodingSession, EventType, PermissionMode, SessionStatus
+from cowork.coding.contracts import CodingEvent, CodingSession, EventType, PermissionMode, SessionStatus, utc_now
 from cowork.coding.engines.base import (
     EngineCredentials,
     EngineInputReference,
@@ -87,6 +87,8 @@ class RunningTurn:
 
 def mark_running(session: CodingSession) -> None:
     session.status = SessionStatus.running
+    # Never earlier than the turn before it, so a clock set back leaves a go that already started its turn as sent.
+    session.turn_started_at = max(utc_now(), session.turn_started_at or session.created_at)
     session.last_error = None
     # Consume the choice while reserving this turn. Later edits belong to the next one.
     if session.next_permission_mode is None:

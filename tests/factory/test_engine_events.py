@@ -8,24 +8,27 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import create_engine
 from sqlmodel import select
 
 from cowork.coding import store as coding_store
-from cowork.coding.contracts import CodingEvent, CodingSession, EventType, PermissionMode, WorkspaceKind
+from cowork.coding.contracts import (
+    STOPPING_TASK, CodingEvent, CodingSession, EventType, PermissionMode, WorkspaceKind,
+)
 from cowork.coding.engines.codex_events import map_codex_notification
 from cowork.coding.redaction import REDACTED
 from cowork.coding.store import CodingStore
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory import engine_events, events
-from cowork.factory.ask_broker import get_ask_broker
-from cowork.factory.ask_records import Ask, Grant
+from cowork.factory.ask_broker import get_ask_broker, record_opening_in_transaction
+from cowork.factory.ask_records import Ask, AskQuestion, Grant
 from cowork.factory.contract import GO_CHECK_PATH, STOP_NOW_PATH, STOP_OBSERVATION_PATH
 from cowork.factory.engine_event_map import settings_event
 from cowork.factory.engine_events import EngineEventAdapter
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import (
-    EngineAdapterCursor, EngineAdapterWindow, FactoryEventRow, FactorySessionRow, FactoryTurnRecordDataRow,
+    AskRow, EngineAdapterCursor, EngineAdapterWindow, FactoryEventRow, FactorySessionRow, FactoryTurnRecordDataRow,
 )
 from cowork.factory.records import launch_pick, read_interventions
 from cowork.factory.session_rows import read_session_state
@@ -702,6 +705,52 @@ def test_retry_retains_later_transitions_even_when_disk_has_trimmed_them(db, cod
     ]
 
 
+@pytest.mark.parametrize("first_close", [None, "Agent disconnected", "Cowork restarted"])
+@pytest.mark.parametrize(("title", "status", "kept"), [
+    # Code writes the first as Cowork quits, and at the next start after a crash. The second is the user's Stop.
+    # The third is a quit, or a crash, while that Stop was still stopping the turn.
+    ("Task interrupted", None, True), ("Task stopped", None, False), ("stopping, then Task interrupted", None, False),
+    ("Task completed", "completed", False),
+])
+def test_a_question_that_a_quit_or_a_crash_cut_stays_in_the_inbox(
+    db, code, factory_work_item_project, title, status, kept, first_close,
+):
+    """The question may close before the turn's end reaches the Factory: its bridge disconnects as the engine dies, or
+    Cowork's next start closes it."""
+    agent = task(code=code, project=factory_work_item_project)
+    scope = launch(db=db, task=agent)
+    adapter = EngineEventAdapter(db_uri=db.db_uri, store=code)
+    source(code=code, session=agent, type=EventType.user_message, title="You")
+    sdk(code=code, session=agent, method="turn/started", turnId="t")
+    adapter.drain(session_id=agent.id)
+
+    def ask(ask_id, *, source):
+        with write_transaction(db_uri=db.db_uri) as writer:
+            opened, _ = record_opening_in_transaction(
+                db=writer, user_id="user", project_id=agent.project_id, source=source, tool_name="ask_user",
+                ask=Ask(ask_id=ask_id, kind="question", session_id=agent.id, work_item_id=scope["work_item_id"],
+                        harness="codex_engine", summary="Which side?", questions=[AskQuestion(text="Which side?")],
+                        answerable_in=["inbox"], expiry_effect="no_answer"),
+            )
+            assert opened is not None
+
+    ask("question", source="mcp")
+    if first_close is not None:
+        get_ask_broker(db_uri=db.db_uri).withdraw(ask_id="question", reason=first_close)
+    # The engine's own question closes with its turn, and its Chat shows it.
+    ask("engine-question", source="engine")
+    if title.startswith("stopping"):
+        source(code=code, session=agent, title=STOPPING_TASK)
+        title = "Task interrupted"
+    source(code=code, session=agent, title=title, phase="failed", data={"status": status} if status else {})
+    for _ in range(2):
+        adapter.drain(session_id=agent.id)
+    with read_transaction(db_uri=db.db_uri) as reader:
+        cards = reader.exec(select(AskRow).where(AskRow.kind == "kept_ask")).all()
+    assert [(card.kept_from, card.state, card.kept["cut"]) for card in cards] == (
+        [("question", "open", "quit")] if kept else [])
+
+
 async def test_quit_while_native_start_is_outstanding(api, body, local_engine, factory_home, monkeypatch):
     service, engine = local_engine
     release = threading.Event()
@@ -835,3 +884,14 @@ async def test_factory_chat_followup_and_quit_track_the_running_engine(api, body
     assert row_state() == "interrupted"
     assert [r.data["reason"] for r in events_after(db_uri=uri, after=0)
             if r.session_id == session_id and r.kind == "turn.ended"] == ["stop", "interrupted"]
+
+
+@pytest.mark.parametrize("folder", [r"C:\Users\jo\.cowork", "/Users/josé/.cowork", "/Users/jo (work)/.cowork"])
+def test_the_desktops_store_is_known_by_the_url_its_engine_shows(monkeypatch, folder):
+    """An engine's URL escapes characters the setting holds as they are, such as a Windows drive's colon."""
+    uri = f"sqlite:///{folder}/cowork.db"
+    monkeypatch.setattr(get_app_settings().database, "uri", uri)
+    shown = str(create_engine(uri).url)
+    assert shown != uri
+    assert engine_events.serves_desktop_store(db_uri=shown)
+    assert not engine_events.serves_desktop_store(db_uri="sqlite:////tmp/other/cowork.db")

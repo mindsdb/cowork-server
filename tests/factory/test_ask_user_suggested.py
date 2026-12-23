@@ -1,6 +1,7 @@
 """``ask_user``'s suggested option: the card marks it, and on a work item in Auto, Auto answers with it."""
 
 import asyncio
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -39,8 +40,8 @@ async def _answer(client, ask_id: str, body: dict[str, Any]):
 
 
 async def _asked(caller, project, web, *, mode: str = "auto", arguments=QUESTION):
-    """Answer, on Codex · MindsHub on a General work item in ``mode``, calls ``ask_user`` with ``arguments``: the
-    held call and its open ask."""
+    """Answer, on the ``caller``'s harness on a General work item in ``mode``, calls ``ask_user`` with ``arguments``:
+    the held call and its open ask."""
     item, scope, _, token, client = running(caller, project, role="answer", kind="general")
     if mode == "auto":
         await _set_mode(web, item.id, "auto")
@@ -160,11 +161,13 @@ async def test_auto_answers_a_question_queued_behind_another_once_the_one_before
 async def test_a_question_asked_again_after_a_restart_is_autos_only_if_it_first_opened_in_auto(
     caller, factory_work_item_project, api, opened_in, answers,
 ):
-    """Cowork restarts while a question waits, which withdraws it, and the agent's retry opens it again under a
-    new opening. Auto answers the retry only when it would have answered the question as it first opened, so a
+    """Cowork restarts while a Claude · MindsHub agent's question waits, which withdraws it, and the agent's retry
+    opens it again under a new opening. Auto answers the retry only when it would have answered the question as it first opened, so a
     question that was open when the person switched to Auto stays theirs."""
+    original, *rest = caller
+    on_claude = (replace(original, harness="claude_code", launch_mode="mindshub"), *rest)
     async with api as web:
-        item, scope, token, client, task, ask = await _asked(caller, factory_work_item_project, web, mode=opened_in)
+        item, scope, token, client, task, ask = await _asked(on_claude, factory_work_item_project, web, mode=opened_in)
         if opened_in == "manual":
             await _set_mode(web, item.id, "auto")
         assert _card(scope, ask.ask_id).auto == (AUTO_PART_B if answers else None)
@@ -177,6 +180,19 @@ async def test_a_question_asked_again_after_a_restart_is_autos_only_if_it_first_
             assert _card(scope, fresh.ask_id).auto == (AUTO_PART_B if answers else None)
         finally:
             await _withdrawn(client, token, retry)
+
+
+async def test_auto_leaves_a_codex_mindshub_question_that_a_restart_kept_to_the_user(caller, factory_work_item_project, api):
+    """The restart ends a Codex · MindsHub agent's turn, so its question stays as a card, and the answer starts a
+    new turn. That is the user's to send."""
+    async with api as web:
+        item, scope, token, client, task, ask = await _asked(caller, factory_work_item_project, web)
+        assert _card(scope, ask.ask_id).auto == AUTO_PART_B
+        await asyncio.to_thread(get_ask_broker(db_uri=scope.db_uri).recover)
+        assert await task == "no_answer"
+        kept, = await wait_for_open(scope)
+        assert (kept.kind, kept.kept_from) == ("kept_ask", ask.ask_id)
+        assert _offer(scope, kept.ask_id) is None
 
 
 async def test_the_window_sends_autos_answer_and_the_route_checks_it(
