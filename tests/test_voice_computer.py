@@ -251,7 +251,7 @@ async def test_return_in_a_terminal_or_a_filled_composer_and_a_send_button_are_a
     models = Models(monkeypatch, decide=[("key", {"keys": "return"})] * 2 + [("press", {"element": "E6"})])
     got = await _next(models, "run it", TERMINAL)
     assert got.by == "guard" and got.reason == "terminal_return"
-    assert got.call["tool"] == "ask" and got.call["args"]["question"] == 'Send "ship it" to the terminal?'
+    assert got.call["tool"] == "ask" and got.call["args"]["question"] == "Send that to the terminal?"  # nothing typed
     assert got.call["args"]["confirm"] == {"tool": "key", "args": {"keys": "return"}}
     # Reply with nothing written only opens the reply box; with a draft, or "Reply and send", it asks.
     reply = slack(elements=[{"ref": "E20", "role": "button", "label": "Reply all", "actions": ["press"], "enabled": True},
@@ -369,8 +369,10 @@ def test_return_asks_by_default_unless_the_field_only_searches_or_moves_on():
         got, reason = vc.guarded(ret, vc.Map.of(m), [])
         return (reason, got["args"]["question"]) if reason else None
 
-    assert q(browser_page("zsh — demo-box", _field("textarea", value="git status"))) == (
-        "terminal_return", 'Send "git status" to the terminal in zsh — demo-box?')
+    box = browser_page("zsh — demo-box", _field("textarea", value="demo-box $ git log\ncommit 1a2b\ndemo-box $ "))
+    assert q(box) == ("terminal_return", "Send that to the terminal in zsh — demo-box?")  # the value is scrollback
+    typed = _ran({"tool": "type", "args": {"element": "E1", "text": "git status"}})
+    assert vc.guarded(ret, vc.Map.of(box), [typed])[0]["args"]["question"] == 'Send "git status" to the terminal in zsh — demo-box?'
     web = browser_page("demo — zsh — 80×24 - Google Chrome", _field("textarea"))
     assert q(web) == ("terminal_return", "Send that to the terminal in demo — zsh — 80×24?")
     assert q(browser_page("Acme Chat", _field("textarea", value="ship it"))) == ("send", 'Send "ship it" in Acme Chat?')
@@ -922,3 +924,15 @@ def test_a_comparison_answer_may_carry_figures_computed_from_the_two_reports():
         assert vc.grounded(invented, READ_ITEMS, [], m, screen=False) == "not_grounded", invented
     # The report's clock times aren't figures to compute from.
     assert vc._figures("statsbot 9:00 Daily stats: 1,388 signups, 4.5% churn") == [(1388.0, 0), (4.5, 1)]
+
+
+def test_a_terminal_return_quotes_what_the_run_typed_never_the_scrollback():
+    # Smoke test 3: Terminal's text area value is its whole scrollback, and the confirm quoted "Last login: ...".
+    term = json.loads(json.dumps(TERMINAL))
+    term["window"]["elements"][0]["value"] = "Last login: Mon on ttys001\nuser@host ~ % ls\nnotes  scratch\nuser@host ~ % "
+    ret = {"tool": "key", "args": {"keys": "return"}}
+    typed = _ran({"tool": "type", "args": {"element": "E1", "text": "what changed since yesterday?"}})
+    asked, reason = vc.guarded(ret, vc.Map.of(term), [typed])
+    assert (reason, asked["args"]["question"]) == ("terminal_return", 'Send "what changed since yesterday?" to the terminal?')
+    asked, _ = vc.guarded(ret, vc.Map.of(term), [])
+    assert asked["args"]["question"] == "Send that to the terminal?" and "Last login" not in json.dumps(asked)

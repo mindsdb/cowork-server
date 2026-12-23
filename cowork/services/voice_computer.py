@@ -952,7 +952,8 @@ def _return_asks(call: dict, m: Map, history: list[dict]) -> tuple[dict, str] | 
         return {"tool": "ask", "args": {"question": q, "confirm": call}, "why": why}, reason
 
     if m.terminal() or _TERMINAL_TITLE.search(m.title):
-        text = value or _typed_before(history, m)
+        # Only what the run typed: a terminal's field value is its whole scrollback, never the command.
+        text = _s(_typed_before(history, m), 200)
         what = f'"{text}"' if text else "that"
         # A web terminal is named by its page: the title without the browser's name the window adds.
         page = re.sub(rf"\s*[-—–]\s*{re.escape(app)}\s*$", "", m.title).strip() if app else m.title
