@@ -77,6 +77,11 @@ def _open_ask(*, session: Session, page: LibraryPageRow, item: NeedsYourWordItem
     )
 
 
+def same_question(ask: AskRow, item: NeedsYourWordItem) -> bool:
+    """A key follows a moved question. It cannot transfer an answer to a different prompt."""
+    return bool(ask.questions) and ask.questions[0].get("text") == sanitize(item.text)
+
+
 def _crossed(*, latest: AskRow | None, crossing_base: int | None) -> bool:
     """Whether the save that dropped this item's answer line was based on a version before the version
     that last wrote the Inbox answer."""
@@ -99,7 +104,8 @@ def sync_page_asks_in_transaction(
     if page.kind != FINDINGS_KIND or page.trashed_at is not None:
         return PageAskSync(crossed=[], moved=False)
     at = datetime.now(UTC)
-    items = {item.key: item for item in read_needs_your_word(markdown)}
+    shared = shared_findings(page, session=session)
+    items = {item.key: item for item in read_needs_your_word(markdown, shared=shared)}
     asks = _page_asks(session=session, page=page)
     latest: dict[str, AskRow] = {}
     for row in asks:
@@ -112,7 +118,7 @@ def sync_page_asks_in_transaction(
         if row.state != "open":
             continue
         item = items.get(row.item_key or "")
-        if item is None:
+        if item is None or not same_question(row, item):
             withdraw_in_transaction(session=session, row=row, reason=DROPPED_REASON)
         elif item.answered:
             # Only the window's answer route answers the ask; any other answer line is no answer from the user.
@@ -134,6 +140,8 @@ def sync_page_asks_in_transaction(
         if item.key in kept:
             continue
         previous = latest.get(item.key)
+        if previous is not None and not same_question(previous, item):
+            previous = None
         if _crossed(latest=previous, crossing_base=crossing_base):
             assert previous is not None and previous.answer_text is not None
             # The answer's line and its line break, CRLF at most.
@@ -144,7 +152,7 @@ def sync_page_asks_in_transaction(
                 continue
         if open_asks < MAX_OPEN_ASKS:
             writer = page.writer_session_id
-            if shared_findings(page, session=session):
+            if shared:
                 # Keep the originating session through another contributor's save or a restore.
                 writer = previous.session_id if previous is not None else contributor
             _open_ask(session=session, page=page, item=item, at=at, writer=writer)
