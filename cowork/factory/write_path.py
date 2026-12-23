@@ -150,7 +150,7 @@ def _engine(*, db_uri: str, begin: str, pool_size: int) -> Engine:
     ``begin`` instead; the driver still commits and rolls back.
     """
     if not db_uri.startswith("sqlite"):
-        raise ValueError("the factory's write path is for SQLite databases only")
+        raise ValueError("the factory's write path is for SQLite and PostgreSQL databases only")
     engine = create_engine(
         db_uri,
         connect_args={"check_same_thread": False, "isolation_level": None},

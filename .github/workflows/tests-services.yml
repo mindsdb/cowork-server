@@ -108,7 +108,8 @@ jobs:
     # Factory's records on PostgreSQL"). The desktop's SQLite store keeps the
     # whole Factory suite in the unit job.
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Its 120 files took 34 minutes on 4 workers in CI.
+    timeout-minutes: 45
     services:
       postgres:
         image: postgres:16.13-alpine@sha256:4e6e670bb069649261c9c18031f0aded7bb249a5b6664ddec29c013a89310d50
