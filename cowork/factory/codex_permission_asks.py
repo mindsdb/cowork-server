@@ -27,11 +27,13 @@ from cowork.factory.ask_answers import PermissionAnswer, WindowAnswer, invalid_a
 from cowork.factory.ask_broker import AskHold, HoldLost, get_ask_broker
 from cowork.factory.ask_records import Ask, HookMatch
 from cowork.factory.claude_hook_decisions import HookAnswer, PermissionDecision
-from cowork.factory.claude_permission_asks import id_digest, parse_release
+from cowork.factory.claude_permission_asks import id_digest
 from cowork.factory.claude_permission_grants import patch_grant, permission_grant
 from cowork.factory.codex_hook_adapter import tab_launch
 from cowork.factory.codex_hook_inputs import permission_match_key
-from cowork.factory.contract import CODEX_PERMISSION_HOLD_SECONDS, CODEX_TAB_INBOX_ANSWERS_VERSION, CodexConversationIdText
+from cowork.factory.contract import (
+    CODEX_PERMISSION_HOLD_SECONDS, CODEX_TAB_INBOX_ANSWERS_VERSION, CodexConversationIdText, parse_release,
+)
 from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL, hook_refusal
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.hook_inputs import PermissionRequest

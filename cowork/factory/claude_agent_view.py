@@ -28,20 +28,40 @@ launch when that comes later.
   screen, and a row that moves on, or waits for something else, closes the ask
   as answered in the Terminal. Only Claude Code's own dialogs show on screen: an
   ask a hook opened whose answer Claude Code can't have taken yet and whose tool
-  hasn't reported, the list's own card, or a sent allow whose prompt may still
-  show (``_on_screen``).
+  hasn't reported, the list's own card, or a sent answer whose prompt may still
+  show (``_on_screen``). A sent answer still shows for 1 second after the
+  send, and an allow for 5. A release before Claude Code 2.1.350 waits for
+  every PermissionRequest hook before it applies an answer
+  (``hooks_hold_answers``), so another hook can hold the prompt for as long as
+  it runs, and on such a release a sent answer also shows while the newest
+  reading, taken after the send, shows a dialog the ask can be and no read
+  since the send found none (``ScreenSeen.holds_answer``). An ask whose tool
+  the screen's label clearly is not (``AskDialog.ruled_out``) shows nothing
+  there either, as a subagent's request that Claude Code queues behind the
+  writer's dialog. Only a reading a poll took once the ask opened speaks for
+  it, since one kept through failed reads can be of the dialog before.
   A submitted sign-off, a Cowork tool call's card, or an answer Claude Code
   already took shows nothing there.
 - A dialog that blocks the agent on the tab's screen, as desktop main reads it
   (``AgentViewScreen``), opens the same Terminal-only ask when it shows on two
-  polls in a row and no open ask can be it, whatever the row says, so a hook's
-  own ask comes first. A permission dialog's ask names its tool, and so does a
-  card Claude Code's reminder opened for it. A screen desktop main could not
-  read reads as no dialog too, so the screen counts as changed only once a new
-  reading shows on two polls in a row (``_Step.held_screen``). The list's card,
-  and a card only a reminder opened, stays while the screen holds a dialog, and
-  closes as answered in the Terminal once the screen holds that dialog no
-  longer, unless a waiting row says the agent still waits.
+  polls in a row and no open ask can be it, so a hook's own ask comes first. A
+  permission dialog opens it whatever the row says, and an ``unreadable`` one
+  only while the row waits for something other than a slash command's panel
+  (``SLASH_PANEL``). A permission dialog's ask names its tool, and so does a
+  card Claude Code's reminder opened for it. A poll whose screen read failed
+  leaves the key out and keeps the last reading. Two readings show the same
+  dialog unless they name two different tools, where neither label is the
+  other cut short with Claude Code's "…", or one shows none (``same_dialog``),
+  so a redraw that reads ``unreadable`` or a label the window cut changes
+  nothing, and the screen counts as changed only once a new dialog, or none,
+  shows on two polls in a row (``_Step.held_screen``). A permission reading and
+  an ``unreadable`` one show two dialogs, though, once the row's wait says so:
+  an ``unreadable`` reading while the row waits for something other than
+  "permission prompt", or a permission reading after rows that did
+  (``_Step.new_kind``). The list's card, and a card only a reminder opened,
+  stays while the screen holds a dialog, and closes as answered in the
+  Terminal once the screen holds that dialog no longer, unless a waiting row
+  says the agent still waits.
 - A permission prompt that still shows 5 seconds after the window's allow of
   the oldest open wait, the one on screen, with no hook since but Claude
   Code's reminder of that prompt, sends that ask back to the Terminal, once.
@@ -65,6 +85,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import cached_property
 from threading import Lock
 from uuid import uuid4
 
@@ -77,9 +98,11 @@ from cowork.factory.ask_broker import (
 )
 from cowork.factory.ask_records import Ask, AskKind, HookMatch
 from cowork.factory.claude_hook_watch import open_window, policy_at
+from cowork.factory.claude_tool_buckets import CLAUDE_BUILTIN_TOOLS
 from cowork.factory.claude_trust import named_wait_folders, wait_folders
 from cowork.factory.contract import (
-    AgentViewAnswer, AgentViewPoll, AgentViewScreen, AgentViewSession, AgentViewStatus, AgentViewTurn,
+    AgentViewAnswer, AgentViewPoll, AgentViewRow, AgentViewScreen, AgentViewSession, AgentViewStatus, AgentViewTurn,
+    parse_release,
 )
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
@@ -112,6 +135,166 @@ ANSWER_GRACE = timedelta(seconds=1)
 SEEN_TTL = timedelta(minutes=10)
 #: The ``waiting_for`` of Claude Code's own permission dialog.
 PERMISSION_PROMPT = "permission prompt"
+#: The ``waiting_for`` Claude Code 2.1.355 gives only while a panel the user's own slash command opened shows, which
+#: blocks no turn and asks nothing of the user.
+SLASH_PANEL = "dialog open"
+#: The tools whose dialogs Claude Code 2.1.355 draws alike. A Write over an existing file asks "Do you want to make
+#: this edit to …?" under its "Overwrite file" header, which desktop main labels ``Edit`` when a tall dialog pushes
+#: the header off screen.
+_FILE_EDIT_TOOLS = frozenset({"Edit", "MultiEdit", "Write"})
+#: The first Claude Code release that applies the first answer to a permission prompt at once. An earlier release
+#: waits for every PermissionRequest hook before it applies an answer, so another hook of the user's can hold an
+#: answered prompt on screen.
+CLAUDE_CODE_FIRST_ANSWER_VERSION = "2.1.350"
+#: What sets a connector's name off from its tool's title in an MCP tool's label.
+_MCP_LABEL_MARK = " — "
+#: What ends a label the window's width cut short.
+_CUT_MARK = "…"
+
+
+def hooks_hold_answers(harness_version: str | None) -> bool:
+    """Whether a launch of this Claude Code release waits for every PermissionRequest hook before it applies an
+    answer, so another hook of the user's can hold an answered prompt on screen. A missing or other reading counts as
+    a current release, which applies the first answer at once."""
+    release, first = parse_release(harness_version), parse_release(CLAUDE_CODE_FIRST_ANSWER_VERSION)
+    return release is not None and first is not None and release < first
+
+
+def _raw_label(screen: AgentViewScreen | None) -> str | None:
+    """The tool label of a permission reading as desktop main posted it; None for any other reading."""
+    if screen is None or screen.dialog != "permission" or not screen.tool:
+        return None
+    return screen.tool
+
+
+def _label(screen: AgentViewScreen | None) -> str | None:
+    """The tool label of a permission reading, without the mark of a cut; None for any other reading."""
+    raw = _raw_label(screen)
+    if raw is None:
+        return None
+    return raw.removesuffix(_CUT_MARK) or None
+
+
+def _cut_from(short: str, long: str) -> bool:
+    """Whether the label ``short`` is ``long`` cut short. Claude Code ends a label the window cuts with ``_CUT_MARK``.
+    A label that only starts another, as "Linear — Create issue" starts "Linear — Create issue comment", names another
+    tool. Desktop main cuts a label at ``AGENT_VIEW_SCREEN_TOOL_MAX_CHARS`` characters with no mark, which no reading
+    can be longer than, so two readings it cut are equal."""
+    return short.endswith(_CUT_MARK) and long.removesuffix(_CUT_MARK).startswith(short.removesuffix(_CUT_MARK))
+
+
+def same_dialog(one: AgentViewScreen, other: AgentViewScreen) -> bool:
+    """Whether two readings that each show a dialog can show the same one. A redraw can read a dialog as
+    ``unreadable``, a read can miss the label, and a narrow window cuts it (``_cut_from``), so only two labels where
+    neither is the other cut short say the dialog changed."""
+    first, second = _raw_label(one), _raw_label(other)
+    if first is None or second is None or first == second:
+        return True
+    return _cut_from(first, second) or _cut_from(second, first)
+
+
+def _same_reading(one: AgentViewScreen | None, other: AgentViewScreen | None) -> bool:
+    """Whether two readings show the same dialog (``same_dialog``), or both show none."""
+    if one is None or other is None:
+        return one is None and other is None
+    return same_dialog(one, other)
+
+
+def _fuller(held: AgentViewScreen, new: AgentViewScreen) -> AgentViewScreen:
+    """Of two readings of the same dialog, the one that says more: a longer label, or a permission dialog over an
+    unreadable one."""
+    held_label, new_label = _label(held), _label(new)
+    if new_label is not None and (held_label is None or len(new_label) > len(held_label)):
+        return new
+    return new if held.dialog == "unreadable" and new.dialog == "permission" else held
+
+
+def label_can_be(label: str, tool: str) -> bool:
+    """Whether a permission dialog whose screen label is ``label`` can be the dialog of the tool a hook names. Desktop
+    main labels a built-in tool's dialog with the tool's own name (``CLAUDE_BUILTIN_TOOLS``), such as ``Bash`` under
+    "Bash command", and an MCP tool's with its connector's name and its tool's title joined by ``_MCP_LABEL_MARK``.
+    Two different built-in names clearly differ, unless Claude Code draws both tools' dialogs alike
+    (``_FILE_EDIT_TOOLS``), and so do a built-in name and an MCP tool. A connector's title can't be matched to its
+    tool's name reliably, so an MCP label can be any MCP tool."""
+    builtin_label = label in CLAUDE_BUILTIN_TOOLS
+    if tool.startswith("mcp__"):
+        return not builtin_label
+    if builtin_label:
+        return label == tool or {label, tool} <= _FILE_EDIT_TOOLS
+    return _MCP_LABEL_MARK not in label
+
+
+@dataclass(frozen=True)
+class AskDialog:
+    """The dialog a hook's ask stands for, as the screen can show it: the tool its hook named, and whether desktop main
+    reads that dialog as ``unreadable``, as for an elicitation, AskUserQuestion and ExitPlanMode."""
+
+    tool: str | None
+    unreadable: bool
+
+    @classmethod
+    def of(cls, wait: AskRow) -> AskDialog:
+        """The dialog of an open ask a hook opened."""
+        return cls(tool=HookMatch.model_validate(wait.hook_match).tool, unreadable=wait.kind in ("question", "plan_review"))
+
+    def ruled_out(self, screen: AgentViewScreen | None) -> bool:
+        """Whether the screen names a tool this dialog clearly can't be (``label_can_be``). An elicitation names no
+        tool, and its dialog never shows a permission label."""
+        label = _label(screen)
+        if label is None:
+            return False
+        if self.tool is None:
+            return self.unreadable
+        return not label_can_be(label, self.tool)
+
+    def held_by(self, screen: AgentViewScreen | None) -> bool:
+        """Whether the screen shows a dialog this can be: a permission dialog that doesn't rule it out, or an
+        unreadable one for a dialog desktop main reads so."""
+        if screen is None or self.ruled_out(screen):
+            return False
+        return screen.dialog == "permission" or self.unreadable
+
+
+@dataclass(frozen=True)
+class ScreenSeen:
+    """What the newest polls of a launch read off its tab's screen."""
+
+    #: The newest reading; a poll whose read failed keeps the one before.
+    latest: AgentViewScreen | None = None
+    #: The dialog the screen showed on two polls in a row, kept until another one, or none, does
+    #: (``_Step.held_screen``).
+    held: AgentViewScreen | None = None
+    #: When a poll last read the screen and found no dialog; None when none did.
+    cleared_at: datetime | None = None
+    #: When the newest reading started to show a dialog other than the reading before it, or none; None before any
+    #: reading.
+    changed_at: datetime | None = None
+    #: When a poll took the newest reading; None before any reading.
+    read_at: datetime | None = None
+
+    def since(self, at: datetime) -> AgentViewScreen | None:
+        """The newest reading when a poll took it at ``at`` or later; None when no poll read the screen since then, as
+        when the reads after it failed, or when the reading shows no dialog."""
+        return self.latest if self.read_at is not None and self.read_at >= at else None
+
+    def shows(self, dialog: AskDialog, *, since: datetime) -> bool:
+        """Whether the screen showed a dialog ``dialog`` can be all along since ``since``: no read since then found
+        none, neither the newest reading nor the held one rules it out, and one of them shows a dialog it can be
+        (``AskDialog.held_by``)."""
+        if self.cleared_at is not None and self.cleared_at >= since:
+            return False
+        if dialog.ruled_out(self.latest) or dialog.ruled_out(self.held):
+            return False
+        return dialog.held_by(self.latest) or dialog.held_by(self.held)
+
+    def holds_answer(self, dialog: AskDialog, *, sent_at: datetime) -> bool:
+        """Whether the screen still shows the dialog of an answer sent at ``sent_at``: no read since the send found no
+        dialog, and the newest reading, which a poll took after the send, shows a dialog the ask can be
+        (``AskDialog.held_by``). The held reading doesn't count, since the dialog that follows the answer, which can
+        read ``unreadable``, keeps it."""
+        if self.cleared_at is not None and self.cleared_at >= sent_at:
+            return False
+        return dialog.held_by(self.since(sent_at))
 
 
 @dataclass(frozen=True)
@@ -130,10 +313,10 @@ class _Seen:
     listed: bool
     #: The open asks a waiting poll showed since each opened.
     waited_asks: frozenset[str]
-    #: The dialog the newest poll read off the tab's screen; None when it read none.
-    screen: AgentViewScreen | None = None
-    #: The reading the screen showed on two polls in a row, kept until another one does (``_Step.held_screen``).
-    held_screen: AgentViewScreen | None = None
+    #: What the polls of this launch read off the tab's screen so far.
+    screen: ScreenSeen = ScreenSeen()
+    #: What the newest waiting row of this launch waited for, as one line; None before any row waited.
+    last_waiting_for: str | None = None
 
 
 class AgentViewTracker:
@@ -271,16 +454,21 @@ def _reported(wait: AskRow) -> bool:
     return wait.hook_match is not None and HookMatch.model_validate(wait.hook_match).reported_tool_id is not None
 
 
-def hook_ask_shows(wait: AskRow, *, at: datetime) -> bool:
+def hook_ask_shows(wait: AskRow, *, at: datetime, held_on: ScreenSeen | None) -> bool:
     """Whether an open ask a hook opened can still be its dialog on the agent's screen at ``at``.
 
     Its tool hasn't reported (``_reported``), and its answer wasn't sent, or was sent within ``ANSWER_GRACE``, before
-    Claude Code can have applied it. A sent allow can still show while another hook holds its prompt: for
-    ``ALLOW_SETTLE`` after the send, and then only once ``_still_asks`` sent it back to the Terminal."""
+    Claude Code can have applied it. ``held_on`` is the tab's screen when its Claude Code release lets another hook
+    hold an answered prompt there (``hooks_hold_answers``), and None otherwise. On such a release a sent answer, an
+    allow or a deny, still shows while the screen shows its dialog (``ScreenSeen.holds_answer``). Otherwise a sent
+    allow still shows for ``ALLOW_SETTLE`` after the send, and then only once ``_still_asks`` sent it back to the
+    Terminal."""
     mark = HookMatch.model_validate(wait.hook_match)
     if mark.reported_tool_id is not None:
         return False
     if wait.sent_at is None or mark.terminal_reason == "still_asks" or at - wait.sent_at < ANSWER_GRACE:
+        return True
+    if held_on is not None and held_on.holds_answer(AskDialog.of(wait), sent_at=wait.sent_at):
         return True
     return wait.decision in ALLOWS and at - wait.sent_at < ALLOW_SETTLE
 
@@ -317,13 +505,67 @@ class _Step:
         return self.observed.session_id
 
     @property
+    def read(self) -> bool:
+        """Whether this poll read the tab's screen. Desktop main leaves ``screen`` out when the read failed, and an
+        older desktop never posts it."""
+        return "screen" in self.observed.model_fields_set
+
+    @cached_property
+    def screen(self) -> ScreenSeen:
+        """What the polls of this launch read off the tab's screen, this one included. A poll whose read failed keeps
+        the last reading.
+
+        The held dialog stays while each new reading can show it (``same_dialog``), taking the reading that says
+        more. A new dialog, or none, replaces it once it shows on this poll and the one before, so one stray reading
+        changes nothing."""
+        before = self.previous.screen if self.previous is not None else ScreenSeen()
+        if not self.read:
+            return before
+        now = self.observed.screen
+        if self.new_kind:
+            # The row's wait says the dialog changed, which no two polls need to confirm.
+            return ScreenSeen(latest=now, cleared_at=before.cleared_at, changed_at=self.polled_at,
+                              read_at=self.polled_at)
+        held = before.held
+        same = self.previous is not None and _same_reading(before.latest, now)
+        if held is not None and now is not None and same_dialog(held, now):
+            held = _fuller(held, now)
+        elif same:
+            held = None if now is None else _fuller(before.latest, now)
+        return ScreenSeen(
+            latest=now, held=held, cleared_at=self.polled_at if now is None else before.cleared_at,
+            changed_at=before.changed_at if same and before.changed_at is not None else self.polled_at,
+            read_at=self.polled_at,
+        )
+
+    @cached_property
+    def waiting_for(self) -> str | None:
+        """What this poll's waiting row waits for, as one line; None unless the row waits."""
+        row = self.observed.row
+        return one_line_summary(text=row.waiting_for) if row is not None and row.status == "waiting" else None
+
+    @cached_property
+    def new_kind(self) -> bool:
+        """Whether this poll reads another kind of dialog than the held one, or than the last reading when none is
+        held, ``permission`` against ``unreadable``, while the row's wait says the dialog changed. ``same_dialog``
+        takes the two kinds for one dialog, since a redraw can read a permission dialog as ``unreadable``, but the row
+        waits for "permission prompt" (the ``waiting_for`` of every permission dialog and of a plan's) all the while.
+        So an ``unreadable`` reading while the row waits for something else, as "input needed" for a form, is a new
+        dialog, and so is a permission reading after rows that waited for something else."""
+        previous, now, wait = self.previous, self.observed.screen, self.waiting_for
+        if not self.read or previous is None or now is None or wait is None:
+            return False
+        held = previous.screen.held if previous.screen.held is not None else previous.screen.latest
+        if held is None or held.dialog == now.dialog:
+            return False
+        if now.dialog == "unreadable":
+            return wait != PERMISSION_PROMPT
+        return previous.last_waiting_for not in (None, PERMISSION_PROMPT)
+
+    @property
     def held_screen(self) -> AgentViewScreen | None:
-        """The reading the screen showed on this poll and the one before, or else the one it held before. A screen
-        desktop main could not read reads as no dialog, so one failed read changes nothing."""
-        previous = self.previous
-        if previous is None:
-            return None
-        return self.observed.screen if previous.screen == self.observed.screen else previous.held_screen
+        """The dialog the screen showed on two polls in a row, kept until another one, or none, does."""
+        return self.screen.held
 
     @property
     def overdue(self) -> bool:
@@ -515,26 +757,37 @@ class _Step:
         """Whether an open wait can be the dialog on the agent's screen now, so no other card opens for it.
 
         Only Claude Code's own dialogs show there: the list's own card, or an ask a hook opened that can still show
-        (``hook_ask_shows``), since Claude Code takes a hook's answer at once. A submitted sign-off, a Cowork tool
-        call's card and a Linear card (``shows_linear_prompt``) hold no dialog on this screen."""
+        (``hook_ask_shows``), since Claude Code takes a hook's answer at once. An ask whose tool the screen's label
+        clearly is not (``AskDialog.ruled_out``) waits behind the dialog on screen, as a subagent's request does
+        behind the writer's dialog. Only a reading a poll took once the ask opened speaks for it (``ScreenSeen.since``),
+        since one kept through failed reads can be of the dialog before. A submitted sign-off, a Cowork tool call's
+        card and a Linear card (``shows_linear_prompt``) hold no dialog on this screen."""
         if wait.source == "agent_view":
             return True
-        return wait.source == "hook" and hook_ask_shows(wait, at=self.polled_at)
+        if wait.source != "hook" or AskDialog.of(wait).ruled_out(self.screen.since(wait.opened_at)):
+            return False
+        held_on = self.screen if hooks_hold_answers(self.launch.data.get("harness_version")) else None
+        return hook_ask_shows(wait, at=self.polled_at, held_on=held_on)
 
     def _screen_moved(self, *, waits: list[AskRow], waiting: bool) -> list[AskRow]:
         """Close each Terminal card no hook holds (``_tab_card``) as answered in the Terminal once the screen that held
         a dialog holds another one, or none while no waiting row says the agent still waits (``held_screen``). Returns
         the waits still open.
 
-        A screen desktop main could not read shows none too, so one such read leaves the card open, and only a
-        reading on two polls in a row closes it."""
+        A failed read keeps the last reading, and a stray reading changes nothing held, so only a new dialog, or
+        none, on two polls in a row closes the card. A reading of a new kind of dialog that the row's wait confirms
+        (``new_kind``) closes it at once. A card that opened once the new reading showed, as a waiting row's, stands
+        for the new dialog and stays."""
         previous = self.previous
-        before = previous.held_screen if previous is not None else None
+        before = previous.screen.held if previous is not None else None
         held = self.held_screen
-        if before is None or before == held or (waiting and held is None):
+        if not self.new_kind and (
+            before is None or (held is not None and same_dialog(before, held)) or (waiting and held is None)
+        ):
             return waits
+        changed_at = self.screen.changed_at
         for row in waits:
-            if _tab_card(row):
+            if _tab_card(row) and (changed_at is None or row.opened_at < changed_at):
                 finish_in_transaction(
                     session=self.db, row=row, state="answered_in_tab", source="agent_view", at=self.polled_at,
                 )
@@ -543,18 +796,24 @@ class _Step:
         return [wait for wait in waits if wait.state == "open"]
 
     def _name_screens_tool(self, *, waits: list[AskRow]) -> None:
-        """Name the tool of the permission dialog the screen showed on this poll and the one before on each Terminal
+        """Name the tool of the permission dialog the screen holds (``held_screen``) and still shows on each Terminal
         card that stands for it with no tool named (``_tab_card``), as one Claude Code's reminder opened, or one a
         waiting row opened before the screen showed the dialog."""
-        screen = self.observed.screen
-        previous = self.previous
-        if (screen is None or screen.dialog != "permission" or not screen.tool or previous is None
-                or previous.screen != screen):
+        held, latest = self.held_screen, self.screen.latest
+        if (held is None or held.dialog != "permission" or not held.tool or latest is None
+                or not same_dialog(held, latest)):
             return
         for card in waits:
             if _tab_card(card) and card.summary == "Permission":
-                card.summary = one_line_summary(text=f"Permission: {screen.tool}") or card.summary
+                card.summary = one_line_summary(text=f"Permission: {held.tool}") or card.summary
                 self.changes.state_changed = True
+
+    def _shown_screen(self) -> AgentViewScreen | None:
+        """The dialog on screen as this poll reads it, with the label the held reading of the same dialog adds."""
+        latest, held = self.screen.latest, self.held_screen
+        if latest is None or held is None:
+            return latest
+        return _fuller(held, latest) if same_dialog(held, latest) else latest
 
     def _open_wait(self, *, waiting_for: str | None, screen: AgentViewScreen | None) -> str | None:
         """Open a Terminal-only ask for a wait no hook reported, named after the tool a permission dialog on screen
@@ -578,37 +837,50 @@ class _Step:
         self.changes.stored |= opened
         return admitted.ask_id if admitted is not None and admitted.state == "open" else None
 
-    def _open_unshown(self, *, waits: list[AskRow], waits_now: bool, waiting_for: str | None) -> str | None:
+    def _open_unshown(self, *, waits: list[AskRow], waits_now: bool, row: AgentViewRow | None) -> str | None:
         """Open the list's card for a wait the row shows (``waits_now``), or for a dialog the screen showed on this poll
-        and the one before, when no open ask can be the dialog on screen. Returns the card's id when it opened.
-
-        A process that sent no hook and that the list never showed shows its folder-trust prompt or Claude Code's
-        first-run setup, which ``session.trust_pending`` speaks for, so its screen opens nothing. Nor does the screen
-        while a Linear write's prompt shows, which its own card stands for."""
-        screen = self.observed.screen
-        previous = self.previous
-        screen_waits = (screen is not None and previous is not None and previous.screen == screen
-                        and (self.hook is not None or previous.listed))
-        if not (waits_now or screen_waits) or any(self._on_screen(wait=wait) for wait in waits):
+        and the one before (``_screen_opens``), when no open ask can be the dialog on screen. Returns the card's id when
+        it opened. A Linear write's prompt opens nothing, since its own card stands for it."""
+        if not (waits_now or self._screen_opens(row=row)) or any(self._on_screen(wait=wait) for wait in waits):
             return None
         if shows_linear_prompt(db=self.db, db_uri=self.db_uri, session_id=self.session_id):
             return None
-        return self._open_wait(waiting_for=waiting_for, screen=screen)
+        waiting_for = row.waiting_for if row is not None and row.status == "waiting" else None
+        return self._open_wait(waiting_for=waiting_for, screen=self._shown_screen())
+
+    def _screen_opens(self, *, row: AgentViewRow | None) -> bool:
+        """Whether this poll read a dialog that the poll before read too (``same_dialog``) and that may open a card.
+
+        A permission dialog opens one whatever the row says, since desktop main reads it from the dialog itself. Any
+        other dialog opens one only while the row waits for something other than a slash command's panel
+        (``SLASH_PANEL``): an idle or busy agent shows a panel or Claude Code's effort nudge, which ask nothing, and a
+        listed process that sent no hook shows its folder-trust prompt so. A process that sent no hook and that the
+        list never showed shows that prompt or Claude Code's first-run setup, which ``session.trust_pending`` stands
+        for, so its screen opens nothing."""
+        latest, previous = self.screen.latest, self.previous
+        if not self.read or latest is None or previous is None or previous.screen.latest is None:
+            return False
+        if self.new_kind or not same_dialog(previous.screen.latest, latest):
+            return False
+        if latest.dialog != "permission" and (
+            row is None or row.status != "waiting" or one_line_summary(text=row.waiting_for) == SLASH_PANEL
+        ):
+            return False
+        return self.hook is not None or previous.listed
 
     def run(self) -> _Seen:
         row = self.observed.row
         previous = self.previous
         waited = previous.waited_asks if previous is not None else frozenset()
-        screen = self.observed.screen
         if row is None:
             self._trust_pending()
-            waits = self._screen_moved(waits=_open_waits(db=self.db, session_id=self.session_id), waiting=False)
+            waits = self._screen_moved(waits=open_waits(session=self.db, session_id=self.session_id), waiting=False)
             self._name_screens_tool(waits=waits)
-            self._open_unshown(waits=waits, waits_now=False, waiting_for=None)
+            self._open_unshown(waits=waits, waits_now=False, row=None)
             return _Seen(
                 launch_seq=self.launch.seq, polled_at=self.polled_at, status=None, waiting_for=None, waiting_polls=0,
-                listed=previous is not None and previous.listed, waited_asks=waited, screen=screen,
-                held_screen=self.held_screen,
+                listed=previous is not None and previous.listed, waited_asks=waited, screen=self.screen,
+                last_waiting_for=previous.last_waiting_for if previous is not None else None,
             )
         last_hook = self.hook.last_accepted_at if self.hook is not None else None
         hookless = last_hook is None
@@ -642,7 +914,7 @@ class _Step:
                 session=self.db, launch=self.launch, window=window, policy=live_policy,
                 at=max(self.polled_at, live_policy.at) if live_policy else self.polled_at,
             )
-        waiting_for = one_line_summary(text=row.waiting_for) if row.status == "waiting" else None
+        waiting_for = self.waiting_for
         switched = row.status == "waiting" and previous is not None and previous.status == "waiting" and (
             previous.waiting_for != waiting_for
         )
@@ -666,19 +938,22 @@ class _Step:
             waiting_polls = 1 if switched or previous is None else previous.waiting_polls + 1
         # A hook reports its own ask, so a hooked session waits one more poll for it.
         follows_waits = hooks_missing if hookless else waiting_polls >= 2
+        # A slash command's panel blocks no turn and asks the user nothing.
         opened = self._open_unshown(
-            waits=waits, waits_now=row.status == "waiting" and follows_waits,
-            waiting_for=row.waiting_for if row.status == "waiting" else None,
+            waits=waits, waits_now=row.status == "waiting" and follows_waits and waiting_for != SLASH_PANEL, row=row,
         )
         waited = waited & {wait.ask_id for wait in waits}
         if row.status == "waiting":
             waited |= {wait.ask_id for wait in waits if wait.opened_at <= self.polled_at}
             if opened is not None:
                 waited |= {opened}
+        last_waiting_for = previous.last_waiting_for if previous is not None else None
+        if waiting_for is not None:
+            last_waiting_for = waiting_for
         return _Seen(
             launch_seq=self.launch.seq, polled_at=self.polled_at, status=row.status, waiting_for=waiting_for,
-            waiting_polls=waiting_polls, listed=True, waited_asks=frozenset(waited), screen=screen,
-            held_screen=self.held_screen,
+            waiting_polls=waiting_polls, listed=True, waited_asks=frozenset(waited), screen=self.screen,
+            last_waiting_for=last_waiting_for,
         )
 
 
@@ -728,6 +1003,14 @@ def observe_agent_view(*, db_uri: str, poll: AgentViewPoll, now: datetime) -> Ag
         tracker.seen = {key: entry for key, entry in tracker.seen.items() if newest - entry.polled_at <= SEEN_TTL}
         changes.after_commit(db_uri=db_uri)
     return AgentViewAnswer(sessions=answers)
+
+
+def screen_seen(*, db_uri: str, session_id: str, launch_seq: int) -> ScreenSeen | None:
+    """What the polls of the session's launch read off its tab's screen, as the newest poll left it; None when no poll
+    of that launch came since this sidecar process started. Read it under the store's writer lock, as a hook's store
+    does."""
+    seen = agent_view_tracker(db_uri=db_uri).seen.get(session_id)
+    return seen.screen if seen is not None and seen.launch_seq == launch_seq else None
 
 
 def open_agent_list_ask_in_transaction(*, db: Session, session_id: str) -> AskRow | None:

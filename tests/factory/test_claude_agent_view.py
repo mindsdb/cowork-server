@@ -106,12 +106,14 @@ def launch(home, *, session_id: str = SESSION, launched_at: datetime = START, ha
 
 def poll(home, seq: int, seconds: float, status=None, waiting_for=None, *, session_id: str = SESSION,
          pid: int = PID, polled_at: datetime | None = None, spawned_at: datetime = START,
-         now: datetime | None = None, screen: AgentViewScreen | None = None) -> AgentViewAnswer:
-    """Post one poll. The spawn defaults to ``START``, so the launch's own time decides when its hooks are late."""
+         now: datetime | None = None, screen: AgentViewScreen | None = None, unread: bool = False) -> AgentViewAnswer:
+    """Post one poll. The spawn defaults to ``START``, so the launch's own time decides when its hooks are late. With
+    ``unread``, the poll leaves ``screen`` out, as desktop main does when its read of the screen failed."""
     when = polled_at or at(seconds)
     row = AgentViewRow(status=status, waiting_for=waiting_for) if status else None
+    read = {} if unread else {"screen": screen}
     return observe_agent_view(db_uri=home.db_uri, now=now or when, poll=AgentViewPoll(polled_at=when, sessions=[
-        AgentViewSession(session_id=session_id, launch_seq=seq, pid=pid, spawned_at=spawned_at, row=row, screen=screen),
+        AgentViewSession(session_id=session_id, launch_seq=seq, pid=pid, spawned_at=spawned_at, row=row, **read),
     ]))
 
 
@@ -1683,9 +1685,9 @@ def test_a_late_stop_after_the_lists_end_with_nothing_queued_stores_no_second_en
 DOCS_CREATE = AgentViewScreen(dialog="permission", tool="Claude Docs — Create doc, tab, or comment")
 
 
-def _hooked(home) -> tuple[int, ClaudePermissions]:
+def _hooked(home, *, harness_version: str = VERSION) -> tuple[int, ClaudePermissions]:
     """A hooked agent in its first turn."""
-    seq = launch(home)
+    seq = launch(home, harness_version=harness_version)
     permissions = ClaudePermissions(home.db_uri)
     hook(home, seq, 1, "SessionStart", source="startup")
     hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1")
@@ -1798,7 +1800,7 @@ def test_a_permission_dialog_on_screen_opens_a_card_naming_its_tool_and_settles_
         "agent_view", "permission", "Permission: Claude Docs — Create doc, tab, or comment", ["tab"], None, "open",
     )
     assert projection(home).state == "needs_you"
-    # A screen desktop main could not read reads as no dialog too, so one such poll leaves the card open.
+    # One poll that reads no dialog leaves the card open, since a new reading counts once it shows on two polls.
     poll(home, seq, 25, status)
     assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")]
     poll(home, seq, 30, status)
@@ -1809,9 +1811,8 @@ def test_a_permission_dialog_on_screen_opens_a_card_naming_its_tool_and_settles_
 
 
 @pytest.mark.parametrize("status", [None, "busy"])
-def test_a_screen_read_that_fails_once_keeps_the_dialogs_one_card(home, status):
-    """Desktop main posts a null screen when its mirror read times out, so a dialog that reads again on the next poll
-    keeps the card it had, and no second card opens for it."""
+def test_a_screen_read_that_shows_no_dialog_once_keeps_the_dialogs_one_card(home, status):
+    """A dialog that reads again on the next poll keeps the card it had, and no second card opens for it."""
     seq, _ = _hooked(home)
     for seconds in (5, 10):
         poll(home, seq, seconds, status, screen=DOCS_CREATE)
@@ -1821,13 +1822,14 @@ def test_a_screen_read_that_fails_once_keeps_the_dialogs_one_card(home, status):
         assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")], seconds
 
 
-def test_a_dialog_factory_cant_read_opens_a_card_for_the_terminal(home):
+def test_a_dialog_factory_cant_read_opens_a_card_for_the_terminal_while_the_row_waits_for_the_user(home):
+    """An MCP server's form or a question that no hook reported reads ``unreadable``, and the row waits for input."""
     seq, _ = _hooked(home)
-    for seconds in (5, 10):
-        poll(home, seq, seconds, screen=AgentViewScreen(dialog="unreadable"))
+    poll(home, seq, 5, "busy", screen=AgentViewScreen(dialog="unreadable"))
+    poll(home, seq, 10, "waiting", "input needed", screen=AgentViewScreen(dialog="unreadable"))
     card, = asks(home)
     assert (card.source, card.kind, card.summary, card.answerable_in, card.questions) == (
-        "agent_view", "question", "Question", ["tab"], [],
+        "agent_view", "question", "input needed", ["tab"], [],
     )
 
 
@@ -1873,7 +1875,7 @@ def test_another_dialog_on_screen_closes_the_last_ones_card_and_opens_its_own(ho
 
 
 def test_a_waiting_row_keeps_the_card_when_the_screen_reads_no_dialog(home):
-    """A screen desktop main could not read shows none, and the row still says the agent waits."""
+    """The row still says the agent waits."""
     seq, _ = _hooked(home)
     for seconds in (5, 10):
         poll(home, seq, seconds, "waiting", "permission prompt", screen=DOCS_CREATE)
@@ -2147,3 +2149,466 @@ def test_a_refused_opening_logs_why(home, caplog):
     assert (logged.levelno, logged.event, logged.session_id, logged.source, logged.kind, logged.reason) == (
         logging.WARNING, "ask_opening_refused", SESSION, "agent_view", "permission", "not_current_launch_or_turn",
     )
+
+
+BASH_SCREEN = AgentViewScreen(dialog="permission", tool="Bash")
+#: Claude Code 2.1.355's header for the claude-artifacts publish tool, and the same label a narrow window cut.
+ARTIFACTS_PUBLISH = AgentViewScreen(dialog="permission", tool="claude-artifacts — publish_version")
+ARTIFACTS_CUT = AgentViewScreen(dialog="permission", tool="claude-artifacts — publish_ver…")
+
+
+@pytest.mark.parametrize("body", [{"decision": "allow_once"}, {"decision": "deny", "note": "Not that"}])
+@pytest.mark.parametrize("status", [None, "busy"])
+def test_an_inbox_answer_another_hook_holds_on_screen_keeps_its_one_card(home, tmp_path, status, body):
+    """Another PermissionRequest hook of the user's holds the prompt on screen after the Inbox's allow or deny, so
+    the session file holds no decision yet and the screen still shows the answered ask's dialog. Claude Code's
+    reminder of it and the screen's reading on two polls open no second card, however long the hold lasts, while the
+    agent list lags or fails."""
+    transcript = _transcript_path(tmp_path)
+    _write_bash_call(transcript)
+    seq, permissions = _hooked(home)
+    bash(3, home, seq, permissions, transcript_path=str(transcript))
+    answered, = asks(home)
+    poll(home, seq, 4, status, screen=BASH_SCREEN)
+    sent = get_ask_broker(db_uri=home.db_uri).answer(ask_id=answered.ask_id, body=body).sent_at
+    later = (sent - START).total_seconds()
+    for seconds in (2, 7, 12, 17, 22):
+        poll(home, seq, 0, status, polled_at=sent + timedelta(seconds=seconds), screen=BASH_SCREEN)
+        if seconds == 2:
+            hook(home, seq, later + 4, "Notification", permissions=permissions, prompt_id="p1",
+                 notification_type="permission_prompt", message="Claude needs your permission",
+                 transcript_path=str(transcript), started_at=(sent + timedelta(seconds=4)).isoformat())
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(answered.ask_id, "open")]
+
+
+def test_a_dialog_after_an_inbox_deny_that_the_screen_saw_go_gets_its_own_card(home):
+    """A read that finds no dialog after the send says Claude Code took the answer, so the same tool's next dialog,
+    whose hook never came, is a new one."""
+    seq, permissions = _hooked(home)
+    bash(3, home, seq, permissions)
+    denied, = asks(home)
+    sent = get_ask_broker(db_uri=home.db_uri).answer(ask_id=denied.ask_id, body={"decision": "deny", "note": "No"}).sent_at
+    for seconds, screen in ((2, None), (7, BASH_SCREEN), (12, BASH_SCREEN)):
+        poll(home, seq, 0, "busy", polled_at=sent + timedelta(seconds=seconds), screen=screen)
+    card, = [ask for ask in asks(home) if ask.ask_id != denied.ask_id]
+    assert (card.source, card.summary, card.state) == ("agent_view", "Permission: Bash", "open")
+
+
+@pytest.mark.parametrize("status", [None, "busy"])
+def test_a_failed_screen_read_leaves_the_key_out_and_keeps_the_last_reading(home, status):
+    """Desktop main leaves ``screen`` out when its read fails, so two failed reads in a row neither close the dialog's
+    card nor open a second one."""
+    seq, _ = _hooked(home)
+    for seconds in (5, 10):
+        poll(home, seq, seconds, status, screen=DOCS_CREATE)
+    card, = asks(home)
+    for seconds in (15, 20, 25):
+        poll(home, seq, seconds, status, unread=True)
+        assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")], seconds
+    for seconds in (30, 35):
+        poll(home, seq, seconds, status, screen=DOCS_CREATE)
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")]
+    # A read that finds no dialog on two polls in a row still settles it.
+    for seconds in (40, 45):
+        poll(home, seq, seconds, status, screen=None)
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "answered_in_tab")]
+
+
+def test_a_poll_that_left_the_screen_out_confirms_no_new_reading(home):
+    """A failed read keeps the last reading but is no second reading of it, so one read and a failed one open no
+    card."""
+    seq, _ = _hooked(home)
+    poll(home, seq, 5, screen=DOCS_CREATE)
+    poll(home, seq, 10, unread=True)
+    assert asks(home) == []
+    poll(home, seq, 15, screen=DOCS_CREATE)
+    card, = asks(home)
+    assert card.summary == "Permission: Claude Docs — Create doc, tab, or comment"
+
+
+@pytest.mark.parametrize("reread", [
+    AgentViewScreen(dialog="unreadable"), AgentViewScreen(dialog="permission"), ARTIFACTS_CUT,
+], ids=["unreadable", "no_label", "cut_label"])
+@pytest.mark.parametrize("status", [None, "busy", "waiting"])
+def test_a_redraw_or_a_cut_label_mid_wait_keeps_the_dialogs_one_card(home, status, reread):
+    """A redraw can read the dialog as unreadable, a read can miss its label, and a narrow window cuts it, on two
+    polls in a row. None of them says the dialog changed."""
+    seq, _ = _hooked(home)
+    waiting_for = "permission prompt" if status == "waiting" else None
+    for seconds in (5, 10):
+        poll(home, seq, seconds, status, waiting_for, screen=ARTIFACTS_PUBLISH)
+    card, = asks(home)
+    for seconds, screen in ((15, reread), (20, reread), (25, ARTIFACTS_PUBLISH), (30, ARTIFACTS_PUBLISH)):
+        poll(home, seq, seconds, status, waiting_for, screen=screen)
+        assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")], seconds
+    assert asks(home)[0].summary == "Permission: claude-artifacts — publish_version"
+
+
+def test_a_cut_label_on_the_screens_first_polls_names_the_card_and_the_full_one_keeps_it(home):
+    seq, _ = _hooked(home)
+    for seconds, screen in ((5, ARTIFACTS_CUT), (10, ARTIFACTS_CUT), (15, ARTIFACTS_PUBLISH), (20, ARTIFACTS_PUBLISH)):
+        poll(home, seq, seconds, screen=screen)
+    card, = asks(home)
+    assert (card.summary, card.state) == ("Permission: claude-artifacts — publish_ver…", "open")
+
+
+@pytest.mark.parametrize(("dialog", "status", "waiting_for", "screen"), [
+    ("bash", "busy", None, BASH_SCREEN),
+    ("bash", "waiting", "permission prompt", BASH_SCREEN),
+    ("elicitation", "waiting", "input needed", AgentViewScreen(dialog="unreadable")),
+])
+def test_a_dialogs_late_hook_takes_over_the_screens_card(home, dialog, status, waiting_for, screen):
+    """The dialog opened before the poll at 10, and its hook's shim started only at 16, after the screen opened its
+    card at 15. The screen still shows a dialog the hook's can be, so the hook takes the card over, and nothing records
+    a Terminal answer."""
+    seq, permissions = _hooked(home)
+    poll(home, seq, 5, "busy", screen=None)
+    for seconds in (10, 15):
+        poll(home, seq, seconds, status, waiting_for, screen=screen)
+    card, = asks(home)
+    if dialog == "bash":
+        bash(16, home, seq, permissions, started_at=at(16).isoformat())
+    else:
+        hook(home, seq, 16, "Elicitation", permissions=permissions, prompt_id="p1", mcp_server_name="probe-srv",
+             message="Pick a deploy target", requested_schema={"type": "object"}, started_at=at(16).isoformat())
+    adopted, = asks(home)
+    assert (adopted.ask_id, adopted.source, adopted.state) == (card.ask_id, "hook", "open")
+    assert [kind for kind, _ in kinds(home) if kind.startswith("ask.")] == ["ask.opened"]
+
+
+def test_a_late_hook_whose_dialog_the_screen_saw_go_opens_its_own_ask(home):
+    """The screen read no dialog after the card opened, so the card showed an earlier dialog that Claude Code has
+    moved on from, and it closes as answered in the Terminal."""
+    seq, permissions = _hooked(home)
+    for seconds in (5, 10):
+        poll(home, seq, seconds, "busy", screen=DOCS_CREATE)
+    card, = asks(home)
+    poll(home, seq, 15, "busy", screen=None)
+    bash(16, home, seq, permissions, started_at=at(16).isoformat())
+    assert [(ask.ask_id == card.ask_id, ask.source, ask.state) for ask in asks(home)] == [
+        (True, "agent_view", "answered_in_tab"), (False, "hook", "open"),
+    ]
+
+
+@pytest.mark.parametrize(("status", "waiting_for", "opens"), [
+    (None, None, False), ("idle", None, False), ("busy", None, False), ("waiting", "dialog open", False),
+    ("waiting", "input needed", True), ("waiting", "permission prompt", True),
+])
+def test_an_unreadable_screen_opens_a_card_only_while_the_row_waits_for_the_user(home, status, waiting_for, opens):
+    """A slash command's panel or Claude Code's effort nudge over an agent that asks nothing reads ``unreadable``
+    too. Claude Code 2.1.355 lists the agent idle or busy, or waiting for ``dialog open`` while a panel shows."""
+    seq, _ = _hooked(home)
+    for seconds in (5, 10, 15):
+        poll(home, seq, seconds, status, waiting_for, screen=AgentViewScreen(dialog="unreadable"))
+    assert [ask.source for ask in asks(home)] == (["agent_view"] if opens else [])
+
+
+def test_a_row_waiting_on_a_slash_commands_panel_opens_no_card(home):
+    """Claude Code 2.1.355 lists the agent waiting for ``dialog open`` only while a panel the user opened shows."""
+    seq, _ = _hooked(home)
+    for seconds in (5, 10, 15):
+        poll(home, seq, seconds, "waiting", "dialog open")
+    assert asks(home) == []
+
+
+@pytest.mark.parametrize("status", ["idle", "busy"])
+def test_a_folder_trust_prompt_the_list_shows_opens_no_card(home, status):
+    """A process that sent no hook waits on its folder-trust prompt, which desktop main reads as no agent dialog or as
+    ``unreadable``, while the list shows the process idle or busy."""
+    seq = launch(home)
+    for seconds in (12, 17, 22, 27, 32):
+        poll(home, seq, seconds, status, screen=AgentViewScreen(dialog="unreadable"))
+    assert asks(home) == []
+
+
+def _subagents_edit(home, seq: int, permissions: ClaudePermissions, seconds: float, *,
+                    tool: str = "Edit", tool_input: dict | None = None) -> None:
+    hook(home, seq, seconds, "PermissionRequest", permissions=permissions, prompt_id="p1", tool_name=tool,
+         tool_input=tool_input or {"file_path": "/probe/notes.md", "old_string": "draft", "new_string": "final"},
+         agent_id="subagent-1", agent_type="Explore")
+
+
+@pytest.mark.parametrize("status", [None, "busy", "waiting"])
+def test_the_writers_dialog_in_front_of_a_subagents_queued_ask_gets_its_own_card(home, status):
+    """The writer's Bash dialog, whose hook never came, shows while a subagent's Edit asks and waits behind it. The
+    screen names Bash, which the subagent's ask can't be, so that ask doesn't stand for the dialog on screen."""
+    seq, permissions = _hooked(home)
+    _subagents_edit(home, seq, permissions, 4)
+    waiting_for = "permission prompt" if status == "waiting" else None
+    for seconds in (5, 10):
+        poll(home, seq, seconds, status, waiting_for, screen=BASH_SCREEN)
+    subagents, card = asks(home)
+    assert (subagents.source, subagents.state) == ("hook", "open")
+    assert (card.source, card.summary, card.state) == ("agent_view", "Permission: Bash", "open")
+
+
+def test_the_writers_reminder_in_front_of_a_subagents_queued_ask_opens_its_own_card(home):
+    """The writer's reminder names no agent, and the screen's last reading names Bash, which the subagent's queued
+    Edit ask can't be, so the reminder is of a dialog no hook reported."""
+    seq, permissions = _hooked(home)
+    _subagents_edit(home, seq, permissions, 4)
+    poll(home, seq, 5, "busy", screen=BASH_SCREEN)
+    _reminder(home, seq, 6, permissions)
+    subagents, card = asks(home)
+    assert (subagents.summary, subagents.state) == ("Edit", "open")
+    assert (card.source, card.kind, card.state) == ("hook", "permission", "open")
+    poll(home, seq, 10, "busy", screen=BASH_SCREEN)
+    assert [ask.summary for ask in asks(home)] == ["Edit", "Permission: Bash"]
+
+
+def test_an_mcp_title_on_screen_stays_the_subagents_mcp_ask(home):
+    """A connector's title can't be matched to its tool's name reliably, so the subagent's MCP ask can be the dialog
+    the screen shows."""
+    seq, permissions = _hooked(home)
+    _subagents_edit(home, seq, permissions, 4, tool="mcp__claude_ai_Claude_Docs__create",
+                    tool_input={"object": "file", "payload": {"title": "probe"}})
+    for seconds in (5, 10, 15):
+        poll(home, seq, seconds, "busy", screen=DOCS_CREATE)
+    assert [ask.source for ask in asks(home)] == ["hook"]
+
+
+@pytest.mark.parametrize(("label", "tool", "can_be"), [
+    ("Bash", "Bash", True), ("Edit", "Bash", False), ("Write", "Bash", False), ("WebFetch", "WebFetch", True),
+    ("NotebookEdit", "NotebookEdit", True), ("Edit", "Write", True), ("Write", "Edit", True), ("Edit", "MultiEdit", True),
+    ("Bash", "mcp__claude_ai_Claude_Docs__create", False),
+    ("Claude Docs — Create doc, tab, or comment", "Bash", False),
+    ("Claude Docs — Create doc, tab, or comment", "mcp__claude_ai_Claude_Docs__create", True),
+    ("Claude Docs — Create doc, tab, or comment", "mcp__probe-srv__lookup", True),
+    ("claude-art", "Bash", True),
+])
+def test_a_screen_label_rules_out_only_a_tool_it_clearly_is_not(label, tool, can_be):
+    assert claude_agent_view.label_can_be(label, tool) is can_be
+
+
+QUESTION_INPUT = {"questions": [{"question": "Which parser?", "options": [{"label": "streaming"}]}]}
+
+
+@pytest.mark.parametrize("screen", [AgentViewScreen(dialog="unreadable"), AgentViewScreen(dialog="permission")],
+                         ids=["unreadable", "no_label"])
+@pytest.mark.parametrize(("tool", "tool_input", "waiting_for"), [
+    ("AskUserQuestion", QUESTION_INPUT, "input needed"),
+    ("ExitPlanMode", {"plan": "# Plan\n\n1. Split the parser."}, "permission prompt"),
+])
+def test_a_question_or_plan_whose_hook_fired_keeps_its_one_card_on_screen(home, tool, tool_input, waiting_for, screen):
+    """AskUserQuestion's and ExitPlanMode's dialogs read ``unreadable``, or a permission dialog with no label, and the
+    row waits. The hook's own ask is the dialog on screen, before and after the Inbox's answer is sent."""
+    seq, permissions = _hooked(home)
+    hook(home, seq, 3, "PermissionRequest", permissions=permissions, prompt_id="p1", tool_name=tool,
+         tool_input=tool_input)
+    for seconds in (5, 10, 15):
+        poll(home, seq, seconds, "waiting", waiting_for, screen=screen)
+    ask, = asks(home)
+    assert (ask.source, ask.state) == ("hook", "open")
+
+
+def test_a_relaunch_does_not_carry_the_held_screen_over(home):
+    """The new launch's first poll is its first reading, so the same dialog opens no card until a second poll reads
+    it, and the hook's view of the screen is the new launch's alone."""
+    seq, _ = _hooked(home)
+    for seconds in (5, 10):
+        poll(home, seq, seconds, "busy", screen=BASH_SCREEN)
+    first, = asks(home)
+    assert claude_agent_view.screen_seen(db_uri=home.db_uri, session_id=SESSION, launch_seq=seq).held == BASH_SCREEN
+    relaunched = launch(home, launched_at=at(12))
+    assert claude_agent_view.screen_seen(db_uri=home.db_uri, session_id=SESSION, launch_seq=relaunched) is None
+    poll(home, relaunched, 15, "busy", screen=BASH_SCREEN, spawned_at=at(12))
+    seen = claude_agent_view.screen_seen(db_uri=home.db_uri, session_id=SESSION, launch_seq=relaunched)
+    assert (seen.latest, seen.held) == (BASH_SCREEN, None)
+    assert [ask.ask_id for ask in asks(home) if ask.state == "open" and ask.ask_id != first.ask_id] == []
+
+
+def test_two_sessions_in_one_poll_get_a_card_only_for_the_one_whose_dialog_shows(home):
+    seq, _ = _hooked(home)
+    other = "agent-list-session-b"
+    other_seq = launch(home, session_id=other)
+    for seconds in (5, 10, 15):
+        observe_agent_view(db_uri=home.db_uri, now=at(seconds), poll=AgentViewPoll(polled_at=at(seconds), sessions=[
+            AgentViewSession(session_id=SESSION, launch_seq=seq, pid=PID, spawned_at=START,
+                             row=AgentViewRow(status="busy"), screen=BASH_SCREEN),
+            AgentViewSession(session_id=other, launch_seq=other_seq, pid=PID, spawned_at=START,
+                             row=AgentViewRow(status="busy"), screen=None),
+        ]))
+    assert [(ask.session_id, ask.summary) for ask in asks(home)] == [(SESSION, "Permission: Bash")]
+
+
+def test_a_card_the_row_opened_for_the_next_dialog_stays_when_the_screen_moves_to_it(home):
+    """The Terminal answers the writer's Bash prompt, and the next dialog shows. The waiting row opens the list's card
+    for it at the first poll that reads it, so the screen's move to that dialog on the next poll leaves the card."""
+    seq, permissions = _hooked(home)
+    bash(3, home, seq, permissions)
+    for seconds in (5, 10):
+        poll(home, seq, seconds, "waiting", "permission prompt", screen=BASH_SCREEN)
+    edit_screen = AgentViewScreen(dialog="permission", tool="Edit")
+    poll(home, seq, 15, "waiting", "permission prompt", screen=edit_screen)
+    hook(home, seq, 15.5, "PostToolUse", permissions=permissions, prompt_id="p1", tool_name="Bash", tool_use_id="t1",
+         tool_input={"command": "make test"}, tool_response={"stdout": ""})
+    for seconds in (20, 25):
+        poll(home, seq, seconds, "waiting", "permission prompt", screen=edit_screen)
+    writers, card = asks(home)
+    assert writers.state == "answered_in_tab"
+    assert (card.source, card.summary, card.state) == ("agent_view", "Permission: Edit", "open")
+
+
+#: Claude Code 2.1.355, which applies the first answer to a permission prompt at once.
+CURRENT = "2.1.355"
+WRITE_SCREEN = AgentViewScreen(dialog="permission", tool="Write")
+UNREADABLE = AgentViewScreen(dialog="unreadable")
+
+
+def _denied_with_a_note(home, *, harness_version: str = VERSION) -> tuple[int, AskRow, datetime]:
+    """The Inbox denies the writer's Bash prompt with a note, so the agent goes on, and nothing settles the deny."""
+    seq, permissions = _hooked(home, harness_version=harness_version)
+    bash(3, home, seq, permissions)
+    denied, = asks(home)
+    poll(home, seq, 4, "waiting", "permission prompt", screen=BASH_SCREEN)
+    sent = get_ask_broker(db_uri=home.db_uri).answer(ask_id=denied.ask_id, body={"decision": "deny", "note": "No"}).sent_at
+    return seq, denied, sent
+
+
+@pytest.mark.parametrize(("status", "waiting_for"), [("busy", None), ("waiting", "permission prompt")])
+def test_on_a_release_that_applies_the_first_answer_a_sent_deny_holds_no_later_dialog(home, status, waiting_for):
+    """Claude Code 2.1.350 and later apply the Inbox's deny at once, so no other hook holds its prompt, and the same
+    tool's next dialog, whose hook never came, gets its own card though no poll read the screen clear between."""
+    seq, denied, sent = _denied_with_a_note(home, harness_version=CURRENT)
+    for seconds in (4, 9, 14):
+        poll(home, seq, 0, status, waiting_for, polled_at=sent + timedelta(seconds=seconds), screen=BASH_SCREEN)
+    card, = [ask for ask in asks(home) if ask.ask_id != denied.ask_id]
+    assert (card.source, card.summary, card.state) == ("agent_view", "Permission: Bash", "open")
+
+
+def test_a_held_deny_stops_counting_once_the_newest_reading_is_another_kind_of_dialog(home):
+    """The held reading of the denied Bash prompt doesn't keep the deny on screen: a form whose Elicitation never
+    came reads ``unreadable``, which the Bash ask can't be."""
+    seq, denied, sent = _denied_with_a_note(home)
+    for seconds in (4, 9, 14):
+        poll(home, seq, 0, "waiting", "input needed", polled_at=sent + timedelta(seconds=seconds), screen=UNREADABLE)
+    card, = [ask for ask in asks(home) if ask.ask_id != denied.ask_id]
+    assert (card.source, card.kind, card.state) == ("agent_view", "question", "open")
+
+
+def test_a_held_deny_needs_a_reading_taken_after_the_send(home):
+    """Reads that fail after the send keep a reading from before it, which says nothing of the answered prompt, so
+    the waiting row's card opens."""
+    seq, denied, sent = _denied_with_a_note(home)
+    for seconds in (4, 9, 14):
+        poll(home, seq, 0, "busy" if seconds == 4 else "waiting", "permission prompt",
+             polled_at=sent + timedelta(seconds=seconds), unread=True)
+    card, = [ask for ask in asks(home) if ask.ask_id != denied.ask_id]
+    assert (card.source, card.state) == ("agent_view", "open")
+
+
+@pytest.mark.parametrize("between", [False, True], ids=["straight", "busy_between"])
+def test_a_form_after_a_permission_dialog_the_terminal_answered_gets_its_own_card(home, between):
+    """The list's card stands for a Bash dialog no hook reported. The Terminal answers it, and a form whose hook never
+    came follows: the screen reads ``unreadable`` and the row waits for "input needed", which no permission dialog
+    does, so the Bash card closes as answered in the Terminal and a question card opens."""
+    seq, _ = _hooked(home)
+    for seconds in (5, 10):
+        poll(home, seq, seconds, "waiting", "permission prompt", screen=BASH_SCREEN)
+    bash_card, = asks(home)
+    if between:
+        poll(home, seq, 12, "busy", screen=UNREADABLE)
+    for seconds in (15, 20, 25):
+        poll(home, seq, seconds, "waiting", "input needed", screen=UNREADABLE)
+    closed, card = asks(home)
+    assert (closed.ask_id, closed.summary, closed.state) == (bash_card.ask_id, "Permission: Bash", "answered_in_tab")
+    assert (card.source, card.kind, card.summary, card.state) == ("agent_view", "question", "input needed", "open")
+
+
+def test_a_permission_dialog_after_a_form_the_terminal_answered_gets_its_own_card(home):
+    seq, _ = _hooked(home)
+    for seconds in (5, 10):
+        poll(home, seq, seconds, "waiting", "input needed", screen=UNREADABLE)
+    form_card, = asks(home)
+    for seconds in (15, 20, 25):
+        poll(home, seq, seconds, "waiting", "permission prompt", screen=BASH_SCREEN)
+    closed, card = asks(home)
+    assert (closed.ask_id, closed.kind, closed.state) == (form_card.ask_id, "question", "answered_in_tab")
+    assert (card.source, card.summary, card.state) == ("agent_view", "Permission: Bash", "open")
+
+
+@pytest.mark.parametrize("late", ["bash", "elicitation"])
+def test_a_late_hook_of_another_dialog_than_the_screens_card_opens_its_own_ask(home, late):
+    """The list's card stands for a hookless dialog the Terminal answers, and the next dialog's hook comes after a poll
+    read that dialog. The held reading names the card's dialog, which the hook's can't be, so the card closes as
+    answered in the Terminal and the hook opens its own ask."""
+    seq, permissions = _hooked(home)
+    first = WRITE_SCREEN if late == "bash" else BASH_SCREEN
+    for seconds in (5, 10):
+        poll(home, seq, seconds, "busy", screen=first)
+    card, = asks(home)
+    if late == "bash":
+        poll(home, seq, 15, "busy", screen=BASH_SCREEN)
+        bash(16, home, seq, permissions, started_at=at(14).isoformat())
+    else:
+        for seconds in (15, 20):
+            poll(home, seq, seconds, "busy", screen=UNREADABLE)
+        hook(home, seq, 21, "Elicitation", permissions=permissions, prompt_id="p1", mcp_server_name="probe-srv",
+             message="Pick", requested_schema={"type": "object"}, started_at=at(21).isoformat())
+    assert [(ask.ask_id == card.ask_id, ask.source, ask.state) for ask in asks(home)] == [
+        (True, "agent_view", "answered_in_tab"), (False, "hook", "open"),
+    ]
+
+
+@pytest.mark.parametrize(("status", "waiting_for"), [("busy", None), ("waiting", "permission prompt")])
+def test_a_write_over_a_file_the_screen_labels_edit_keeps_its_one_card(home, status, waiting_for):
+    """Claude Code 2.1.355 asks "Do you want to make this edit to …?" for a Write over an existing file, which desktop
+    main labels ``Edit`` once a tall dialog pushes the "Overwrite file" header off screen."""
+    seq, permissions = _hooked(home)
+    hook(home, seq, 3, "PermissionRequest", permissions=permissions, prompt_id="p1", tool_name="Write",
+         tool_input={"file_path": "/test/project/existing.txt", "content": "x"})
+    edit_screen = AgentViewScreen(dialog="permission", tool="Edit")
+    poll(home, seq, 5, status, waiting_for, screen=edit_screen)
+    _reminder(home, seq, 9, permissions)
+    for seconds in (10, 15):
+        poll(home, seq, seconds, status, waiting_for, screen=edit_screen)
+    ask, = asks(home)
+    assert (ask.source, ask.summary, ask.state) == ("hook", "Write", "open")
+
+
+def test_a_reading_kept_through_failed_reads_never_rules_out_a_later_ask(home):
+    """The list's card stands for a hookless Write dialog that the Terminal answers, and the writer's Bash hook comes
+    next. The reads after it fail, so the newest reading, from before the Bash ask opened, still names Write. It says
+    nothing of the Bash ask, so Claude Code's reminder of the Bash dialog opens no second card."""
+    seq, permissions = _hooked(home)
+    for seconds in (5, 10):
+        poll(home, seq, seconds, "waiting", "permission prompt", screen=WRITE_SCREEN)
+    bash(12, home, seq, permissions, started_at=at(11.9).isoformat())
+    poll(home, seq, 15, "waiting", "permission prompt", unread=True)
+    _reminder(home, seq, 18, permissions)
+    poll(home, seq, 20, "waiting", "permission prompt", unread=True)
+    for seconds in (25, 30):
+        poll(home, seq, seconds, "waiting", "permission prompt", screen=BASH_SCREEN)
+    assert [(ask.source, ask.summary, ask.state) for ask in asks(home)] == [
+        ("agent_view", "Permission: Write", "answered_in_tab"), ("hook", "Bash", "open"),
+    ]
+
+
+def test_two_connector_dialogs_whose_titles_start_alike_get_a_card_each(home):
+    """Neither label ends with Claude Code's cut mark, so "Linear — Create issue comment" names another tool than
+    "Linear — Create issue"."""
+    seq, _ = _hooked(home)
+    for seconds in (5, 10):
+        poll(home, seq, seconds, "busy", screen=AgentViewScreen(dialog="permission", tool="Linear — Create issue"))
+    for seconds in (15, 20, 25):
+        poll(home, seq, seconds, "busy",
+             screen=AgentViewScreen(dialog="permission", tool="Linear — Create issue comment"))
+    assert [(ask.summary, ask.state) for ask in asks(home)] == [
+        ("Permission: Linear — Create issue", "answered_in_tab"), ("Permission: Linear — Create issue comment", "open"),
+    ]
+
+
+@pytest.mark.parametrize(("one", "other", "same"), [
+    ("claude-artifacts — publish_version", "claude-artifacts — publish_version", True),
+    ("claude-artifacts — publish_ver…", "claude-artifacts — publish_version", True),
+    ("claude-artifacts — publish_ver…", "claude-artifacts — publish_versi…", True),
+    ("Linear — Create issue", "Linear — Create issue comment", False),
+    ("Linear — Create…", "Linear — Create issue comment", True),
+    ("Linear — Create issue…", "Linear — Create comment", False),
+    ("Bash", None, True),
+])
+def test_only_a_cut_label_reads_as_the_same_dialog_as_a_longer_one(one, other, same):
+    def reading(label: str | None) -> AgentViewScreen:
+        return AgentViewScreen(dialog="permission", tool=label)
+    assert claude_agent_view.same_dialog(reading(one), reading(other)) is same
+    assert claude_agent_view.same_dialog(reading(other), reading(one)) is same

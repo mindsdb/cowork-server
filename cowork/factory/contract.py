@@ -1372,8 +1372,11 @@ class AgentViewSession(BaseModel):
     #: None when the agent list had no row with this pid, as while Claude
     #: Code shows its folder-trust prompt.
     row: AgentViewRow | None
-    #: The dialog that blocks the agent on its tab's screen; None when none shows, or when desktop main could not read
-    #: the screen.
+    #: The dialog that blocks the agent on its tab's screen. Desktop main sends null when it read the screen and found
+    #: no such dialog or when the tab has no screen to read for as long as its pty host lasts (no mirror, a dropped
+    #: mirror or a host that is gone). It leaves the key out when one read timed out or threw, so the sidecar keeps
+    #: the last reading (``"screen" in model_fields_set``). It sends
+    #: ``unreadable`` only while the row reads ``waiting`` for something other than ``dialog open``.
     screen: AgentViewScreen | None = None
 
 
@@ -1976,6 +1979,14 @@ GO_CHECK_TIMEOUT_SECONDS = 15
 #: changes the hook's behavior, after the checks run on it. Desktop main warns at
 #: launch below it. Mirrored in cowork's src/shared/factory-contract.ts.
 CLAUDE_CODE_INBOX_ANSWERS_VERSION = "2.1.337"
+
+_RELEASE = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)")
+
+
+def parse_release(version: str | None) -> tuple[int, int, int] | None:
+    """A bare release's numbers, such as ``(2, 1, 337)`` for "2.1.337", or None for any other reading."""
+    parts = _RELEASE.fullmatch(version or "")
+    return None if parts is None else (int(parts[1]), int(parts[2]), int(parts[3]))
 
 #: The oldest Codex release whose permission asks the Inbox answers. On it, a
 #: ``permission_request`` reply's allow or deny decides the ask, an empty reply

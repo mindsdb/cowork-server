@@ -1654,8 +1654,10 @@ def test_the_agent_list_route_and_bodies():
         '"spawned_at":"2026-12-06T08:00:00.000Z","row":{"status":"waiting","waiting_for":"permission prompt"}}]}'
     )
     assert poll.polled_at.utcoffset() == timedelta(0) and poll.sessions[0].row is None
-    # A body from before the screen read names none.
+    # A body from before the screen read names none, and so does a session whose read failed: the key is left out,
+    # which the sidecar tells from null, so it keeps the last reading.
     assert [session.screen for session in poll.sessions] == [None, None]
+    assert ["screen" in session.model_fields_set for session in poll.sessions] == [False, False]
     screens = contract.AgentViewPoll.model_validate_json(
         '{"polled_at":"2026-12-06T09:00:00.000Z","sessions":[{"session_id":"s","launch_seq":3,"pid":42,'
         '"spawned_at":"2026-12-06T08:59:30.000Z","row":null,"screen":{"dialog":"permission",'
@@ -1667,6 +1669,7 @@ def test_the_agent_list_route_and_bodies():
         contract.AgentViewScreen(dialog="permission", tool="Claude Docs — Create doc, tab, or comment"),
         contract.AgentViewScreen(dialog="unreadable"), None,
     ]
+    assert all("screen" in session.model_fields_set for session in screens.sessions)
     assert poll.sessions[0].spawned_at == poll.polled_at - timedelta(seconds=30)
     for spawned_at in ('', ',"spawned_at":"2026-12-06T08:59:30"'):
         with pytest.raises(ValidationError):
