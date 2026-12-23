@@ -334,7 +334,23 @@ def _compact(text: str) -> str:
 
 
 #: What a sidebar row adds after a place's name ("acme_daily (Channel)", "Dana Example (DM)"): not part of the name.
-_DESCRIPTOR = re.compile(r"(?i)\s*\((?:private |public )?(?:channel|dm|direct message|group dm|group)[^()]{0,40}\)\s*$")
+_DESCRIPTORS = ("channel", "dm", "direct message", "group dm", "group")
+
+
+def _without_descriptor(name: str) -> str:
+    """*name* without a row's trailing "(Channel)" / "(Private channel, 3 new)" (plain string steps, no pattern)."""
+    bare = name.rstrip()
+    if not bare.endswith(")") or "(" not in bare:
+        return name
+    at = bare.rindex("(")
+    inner = bare[at + 1:-1].casefold().strip()
+    for lead in ("private ", "public "):
+        inner = inner.removeprefix(lead)
+    if "(" in inner or len(inner) > 60 or not any(inner == d or inner.startswith(d + ",") or inner.startswith(d + " ")
+                                                   for d in _DESCRIPTORS):
+        return name
+    return bare[:at].rstrip()
+
 
 
 def name_key(text: str) -> str:
@@ -344,10 +360,14 @@ def name_key(text: str) -> str:
     return "".join(name_tokens(text))
 
 
+_SEPARATORS = str.maketrans({c: " " for c in "_-./·"})
+
+
 def name_tokens(text: str) -> list[str]:
     """The name's words under ``name_key``'s rule: ["acmehub", "daily", "stats"] for "#AcmeHub_Daily-Stats"."""
-    bare = _DESCRIPTOR.sub("", " ".join(str(text or "").split())).lstrip("#@ ")
-    return [w for w in re.split(r"[\s_\-./·]+", _fold(bare)) if w and re.search(r"[^\W_]", w)]
+    bare = _without_descriptor(" ".join(str(text or "").split())).lstrip("#@ ")
+    spaced = _fold(bare).translate(_SEPARATORS)
+    return [w for w in spaced.split() if any(c.isalnum() for c in w)]
 
 
 def same_name(said: str, shown: str) -> bool:
@@ -362,7 +382,7 @@ def _name_pool(context: dict, kind: str = "") -> list[str]:
            *(_memory(context).get("candidates") or [])]
     names, seen = [], set()
     for n in raw:
-        n = _DESCRIPTOR.sub("", n) if isinstance(n, str) else n  # "acme_daily (Channel)" is the row of acme_daily
+        n = _without_descriptor(n) if isinstance(n, str) else n  # "acme_daily (Channel)" is the row of acme_daily
         if not isinstance(n, str) or not n.strip() or len(n) > 120 or n in seen:
             continue
         seen.add(n)
@@ -941,7 +961,10 @@ def _instruction(t: str, context: dict, spelled: str | None) -> Pick | None:
         out = rule(t, low, context, spelled)
         if out is not None:
             return out
-    parts = [p for p in re.split(r"(?<=[.!?])\s+|\s*(?<=\w)-\s+", t) if p.strip(" .,!?-")]
+    marked = t
+    for end in ("! ", "? ", "- ", ". "):
+        marked = marked.replace(end, end[0] + "\n")
+    parts = [p for p in marked.split("\n") if p.strip(" .,!?-")]
     if len(parts) > 1:  # "Can you- yeah, thank you. Can you open the channel X": the last thing said is the step
         last = _norm(parts[-1])
         if last and last != t:
@@ -1664,7 +1687,7 @@ def _r_open_named(t, low, context, spelled):
         x = spelled
     # A person or channel name, never a line of page text ("Welcome to the Acme docs."): short, no sentence end.
     names = [n for n in _name_pool(context) if len(n.split()) <= 4 and not re.search(r"[.!?:]$", n.strip())]
-    context = {**context, "screen_names": [n for n in context["screen_names"] if isinstance(n, str) and _DESCRIPTOR.sub("", n) in names]}
+    context = {**context, "screen_names": [n for n in context["screen_names"] if isinstance(n, str) and _without_descriptor(n) in names]}
     if not names:
         return None
     name, cands = resolve_name(x, context, spelled)
