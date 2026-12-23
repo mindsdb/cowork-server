@@ -52,6 +52,7 @@ class WorkspaceReasonCode(str, Enum):
     """Why a workspace mode is refused, stable so a client can word it in its own language."""
 
     git_unavailable = "git_unavailable"
+    windows_sandbox_setup = "windows_sandbox_setup"
     not_a_repository = "not_a_repository"
     no_commits = "no_commits"
     in_place_unsupported_platform = "in_place_unsupported_platform"

@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from cowork.coding import windows_setup
 from cowork.coding.contracts import PermissionMode
 from cowork.coding.engines.codex_config import toml_string
 from cowork.coding.workspace import WorkspaceError, _org_mode
@@ -312,15 +313,19 @@ def sandboxed_argv(
     read_only: Sequence[Path] = (),
     storage: Sequence[Path] = (),
     codex: Path | None = None,
+    for_setup: bool = False,
 ) -> list[str]:
     """Wrap a command so it runs inside the task's sandbox.
 
     ``read_only`` names paths inside a writable root that stay read-only, such
     as a repository's Git directory, which Codex protects only by default.
     ``storage`` names filter storage that stays writable even for a read.
+    ``for_setup`` lets the command show Windows' administrator prompt.
     """
     if not policy.sandboxed:
         return list(argv)
+    if policy.sandbox_home is not None and not for_setup:
+        windows_setup.require(policy.sandbox_home)
     temp = Path(tempfile.gettempdir()).resolve()
     filesystem: dict[str, str] = {":root": "read"}
     roots: list[Path] = []
@@ -552,14 +557,15 @@ def run_sandboxed(
     git: GitDirectories | None = None,
     read_only: Sequence[Path] = (),
     storage: Sequence[Path] = (),
-    timeout: int = HOOK_TIMEOUT_SECONDS,
+    timeout: float = HOOK_TIMEOUT_SECONDS,
+    for_setup: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     if _org_mode():
         raise WorkspaceError("Local Code Project commands are not available on this deployment")
     if policy.sandboxed:
         refuse_excluded_folder(cwd, git.common if git is not None else None)
-    return subprocess.run(
-        sandboxed_argv(argv, policy, writable, git=git, read_only=read_only, storage=storage),
+    result = subprocess.run(
+        sandboxed_argv(argv, policy, writable, git=git, read_only=read_only, storage=storage, for_setup=for_setup),
         cwd=str(cwd),
         env=sandbox_environment(environment, policy),
         text=True,
@@ -570,3 +576,6 @@ def run_sandboxed(
         shell=False,
         timeout=timeout,
     )
+    if policy.sandboxed:
+        windows_setup.note_output(policy.sandbox_home, result.stderr)
+    return result

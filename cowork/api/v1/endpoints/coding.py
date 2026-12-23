@@ -338,6 +338,12 @@ def setup_windows_local(body: InitializeGitRequest):
     return _call(_service().setup_windows_local, body.path, body.project_id)
 
 
+@router.post("/workspace/windows-sandbox", response_model=WorkspaceModeOptions, dependencies=[Depends(require(WindowProof))])
+def setup_windows_worktrees(body: InitializeGitRequest):
+    """Show Windows' administrator prompt once, because the person asked for it."""
+    return _call(_service().setup_windows_worktrees, body.path, body.project_id)
+
+
 @router.get("/models")
 def models(session: SessionDep, scope: ScopeDep, engine_id: str = Query(default="codex", alias="engineId")):
     settings = _settings(session, scope)
