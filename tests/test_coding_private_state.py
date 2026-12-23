@@ -366,7 +366,10 @@ def test_full_access_keeps_the_built_in_policy_on_mac(tmp_path: Path, monkeypatc
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="The profile is applied on macOS only")
-@pytest.mark.parametrize(("mode", "resources"), [(PermissionMode.workspace, MAX_PROJECT_RESOURCES), (PermissionMode.read_only, 2)])
+@pytest.mark.parametrize(("mode", "resources"), [
+    # Intermediate cache sets can generate longer regexes than the largest project.
+    (PermissionMode.workspace, 32), (PermissionMode.workspace, MAX_PROJECT_RESOURCES), (PermissionMode.read_only, 2),
+])
 @pytest.mark.parametrize("connected_worker", [False, True], ids=["desktop", "worker"])
 def test_codex_refuses_private_reads_and_keeps_the_workspace_working(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: PermissionMode, resources: int, connected_worker: bool,
