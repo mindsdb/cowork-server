@@ -557,14 +557,15 @@ def run_sandboxed(
     git: GitDirectories | None = None,
     read_only: Sequence[Path] = (),
     storage: Sequence[Path] = (),
-    timeout: int = HOOK_TIMEOUT_SECONDS,
+    timeout: float = HOOK_TIMEOUT_SECONDS,
+    for_setup: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     if _org_mode():
         raise WorkspaceError("Local Code Project commands are not available on this deployment")
     if policy.sandboxed:
         refuse_excluded_folder(cwd, git.common if git is not None else None)
     result = subprocess.run(
-        sandboxed_argv(argv, policy, writable, git=git, read_only=read_only, storage=storage),
+        sandboxed_argv(argv, policy, writable, git=git, read_only=read_only, storage=storage, for_setup=for_setup),
         cwd=str(cwd),
         env=sandbox_environment(environment, policy),
         text=True,

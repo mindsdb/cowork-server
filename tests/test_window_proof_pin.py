@@ -225,6 +225,7 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
         "learn whether any path on this computer is a folder or a Git repository"
     ),
     ("/api/v1/coding/workspace/windows-local", ("POST",)): "trigger elevated sandbox setup and authorize direct Local work in a chosen folder",
+    ("/api/v1/coding/workspace/windows-sandbox", ("POST",)): "show Windows' administrator prompt whenever it likes",
     ("/api/v1/coding/workspace/initialize-git", ("POST",)): "make any folder on this computer a Git repository",
     ("/api/v1/coding/git/identity", ("PUT",)): (
         "set the Git author name and email for commits on this computer where none is set"
@@ -842,8 +843,9 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     the bearer token.
     217: the realtime WebSocket's ticket route.
     218: the preview check answer, which a page in a preview frame could otherwise send to keep its own edit.
-    220: the two routes that hand out preview-listener links."""
-    assert len(proof_routes) <= 220, (
+    220: the two routes that hand out preview-listener links.
+    221: Windows sandbox setup for a new task, which shows an administrator prompt."""
+    assert len(proof_routes) <= 221, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

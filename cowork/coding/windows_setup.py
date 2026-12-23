@@ -99,14 +99,13 @@ def run(home: Path, *others: Path) -> None:
         folder = home.parent / "sandbox-setup"
         folder.mkdir(parents=True, exist_ok=True)
         policy = check_sandbox.CheckPolicy.for_task(PermissionMode.read_only, False, sandbox_home=home)
-        environment = check_sandbox.sandbox_environment(check_sandbox.check_environment(os.environ), policy)
-        # Any sandboxed command makes Codex run its setup first.
-        argv = check_sandbox.sandboxed_argv(["cmd.exe", "/d", "/c", "exit 0"], policy, (), for_setup=True)
+        environment = check_sandbox.check_environment(os.environ)
 
         def launch(timeout: float) -> subprocess.CompletedProcess[str]:
-            return subprocess.run(
-                argv, cwd=str(folder), env=environment, text=True, encoding="utf-8", errors="replace",
-                capture_output=True, check=False, shell=False, timeout=timeout,
+            # Any sandboxed command makes Codex run its setup first.
+            return check_sandbox.run_sandboxed(
+                ["cmd.exe", "/d", "/c", "exit 0"], cwd=folder, policy=policy, environment=environment,
+                writable=(), timeout=timeout, for_setup=True,
             )
 
         with recorded(home, *others):
@@ -114,7 +113,6 @@ def run(home: Path, *others: Path) -> None:
                 result = check_sandbox.run_windows_read(folder, _SETUP_SECONDS, launch)
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise WorkspaceError(f"Windows sandbox setup could not run: {exc}") from exc
-            note_output(home, result.stderr)
             if result.returncode != 0:
                 raise WorkspaceError(f"Windows sandbox setup failed: {result.stderr.strip()}"[:4_000])
         require(home)
