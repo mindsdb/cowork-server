@@ -81,7 +81,7 @@ def test_outside_versions_name_only_the_unique_working_session_at_detection(fact
     launch(session_id="review")
     path.write_text("changed while Build and Review both work")
     write_page(**store, page_id=page_id, base_version=3)
-    versions = library.list_page_versions(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page_id)
+    versions = library.list_page_versions(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page_id).versions
     assert [v.actor.model_dump() for v in versions if v.actor.kind == "external"] == [
         {"kind": "external", "id": None}, {"kind": "external", "id": "build", "name": "Agent build"},
         {"kind": "external", "id": None},

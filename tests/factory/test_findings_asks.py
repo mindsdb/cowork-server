@@ -233,6 +233,31 @@ def test_an_editor_save_that_crossed_the_inbox_answer_gets_the_answer_written_ba
     assert list(open_by_key(factory_home, written.page_id)) == ["q2"]
 
 
+def test_an_answer_written_back_splits_the_users_run_and_stays_out_of_both(
+    factory_home, write_report, library_api, handoff_held,
+):
+    written = write_report(markdown=page(*questions(2)))
+    q1 = open_by_key(factory_home, written.page_id)["q1"]
+    assert answer(library_api, q1.ask_id, "Both together.").status_code == 200
+
+    def save(*, base_version, markdown):
+        saved = library_api.post(f"{PAGES}/{written.page_id}/versions", headers=WINDOW, json={
+            "base_version": base_version, "body_markdown": markdown, "save_id": str(uuid.uuid4()),
+        })
+        assert saved.status_code == 201
+        return saved.json()["version"]
+
+    # Version 3 drops the answer, so the sidecar writes it back as version 4, and version 5 keeps it.
+    assert save(base_version=1, markdown=page(*questions(2), above=1)) == 3
+    assert save(base_version=4, markdown=head_markdown(factory_home, written.page_id) + "\nMore.\n") == 5
+    listed = library_api.get(f"{PAGES}/{written.page_id}/versions").json()
+    assert [version["version"] for version in listed["versions"]] == [5, 4, 3, 2, 1]
+    assert listed["runs"] == [
+        {"first_version": 5, "last_version": 5, "base_version": 4},
+        {"first_version": 3, "last_version": 3, "base_version": 1},
+    ]
+
+
 def test_a_later_version_that_drops_an_answer_line_opens_a_new_ask(factory_home, write_report, library_api, handoff_held):
     written = write_report(markdown=page(*questions(2)))
     q1 = open_by_key(factory_home, written.page_id)["q1"]
