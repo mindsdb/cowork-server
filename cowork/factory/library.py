@@ -70,7 +70,7 @@ from cowork.factory.library_contracts import (
 )
 from cowork.factory.findings_asks import sync_page_asks_in_transaction, withdraw_page_asks_in_transaction
 from cowork.factory.findings_document import contributed_lines, findings_page_id, item_findings_id, latest_contributors, shared_findings
-from cowork.factory.findings_section import read_needs_your_word, sections, unclosed_block_end, with_answer
+from cowork.factory.findings_section import page_lines, read_needs_your_word, sections, unclosed_block_end, with_answer
 from cowork.factory.library_listing import folder_tree_page, listed
 from cowork.factory.library_text_index import drop_page_text, kick_text_index, page_text_matches, replace_page_text
 from cowork.factory.library_update import granted_page, granted_read
@@ -2211,12 +2211,18 @@ def _agent_findings_markdown(*, head: str, markdown: str) -> str:
         result.append(original)
 
     body = "".join(result)
-    if any(saved.values()):
+    # Before sign-off, an older writer can replace the blank template with a
+    # plain report. Restore only sections that already hold something.
+    missing = [
+        text for group in saved.values() for text in group
+        if any(line.strip() for line in page_lines(text)[1:])
+    ]
+    if missing:
         # An omitted section must stay outside an unfinished example in the agent's report.
         end = unclosed_block_end(body)
         if end is not None:
             body += "\n" + end
-        body += _line_ends_before_an_append(head=body) + "\n\n".join(text for group in saved.values() for text in group)
+        body += _line_ends_before_an_append(head=body) + "\n\n".join(missing)
     if appended.strip():
         body = _insert_findings_text(body=body, heading="## Findings", text=_appended_text(markdown=appended))
     return body
