@@ -123,6 +123,8 @@ class FindingsSyncWorker:
         finally:
             self.next_retry[page_id] = self.loop.time() + RETRY_SECONDS
             self.syncing.discard(page_id)
+            if (owner, page_id) in self.opened:
+                self.wake.set()
 
     @staticmethod
     def _log(error: Exception) -> None:
@@ -157,6 +159,10 @@ class FindingsSyncWorker:
                     for page_id, error in due.items():
                         failed = error or page_id in self.raised
                         if page_id in self.syncing or failed and page_id in self.next_retry:
+                            # The running sync may already have read Linear. Keep one
+                            # refresh for its finish or the end of the retry delay.
+                            if (owner, page_id) in opened:
+                                self.opened.add((owner, page_id))
                             continue
                         self.syncing.add(page_id)
                         pages.create_task(self._sync(owner, page_id))

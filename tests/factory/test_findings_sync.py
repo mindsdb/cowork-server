@@ -378,6 +378,70 @@ def test_only_the_signed_in_desktop_can_grant_the_exact_destination(world, libra
     assert world.service.creates == 1
 
 
+@pytest.mark.parametrize("failed", [False, True])
+async def test_open_during_a_sync_refreshes_again_after_the_inflight_read(world, monkeypatch, failed):
+    world.allow()
+    doc, = world.service.documents.values()
+    monkeypatch.setattr(workers, "SCAN_SECONDS", 60)
+    monkeypatch.setattr(workers, "factory_owner_user_id", lambda: "owner")
+    worker = workers.FindingsSyncWorker(db_uri=world.db_uri)
+    read = asyncio.Event()
+    scanned = asyncio.Event()
+    release = asyncio.Event()
+    deferred = asyncio.Event()
+    refreshed = asyncio.Event()
+    complete = workers.run_to_completion
+    wait = worker.wake.wait
+    reads = []
+
+    async def hold_first_read(work):
+        result = await complete(work)
+        reads.append(world.read().body_markdown)
+        if len(reads) == 1:
+            read.set()
+            await release.wait()
+            if failed:
+                raise OSError("Lost the reply after reading")
+        else:
+            refreshed.set()
+        return result
+
+    async def after_scan():
+        if release.is_set():
+            deferred.set()
+        elif read.is_set():
+            scanned.set()
+        return await wait()
+
+    monkeypatch.setattr(workers, "run_to_completion", hold_first_read)
+    monkeypatch.setattr(worker.wake, "wait", after_scan)
+    task = asyncio.create_task(worker.run())
+    try:
+        async with asyncio.timeout(5):
+            await read.wait()
+            doc["content"] = "Edited after the first read."
+            worker.page_opened(owner="owner", page_id=world.page)
+            worker.page_opened(owner="owner", page_id=world.page)
+            # Let the scanner handle both opens before the first pass can finish.
+            await scanned.wait()
+            assert len(reads) == 1
+            release.set()
+            if failed:
+                # A failed read waits for its retry time, even for a second open.
+                await deferred.wait()
+                assert len(reads) == 1 and world.page in worker.raised
+                worker.next_retry[world.page] = worker.loop.time() - 1
+                worker.wake.set()
+            await refreshed.wait()
+        assert len(reads) == 2 and reads[0] != reads[1] == doc["content"]
+        assert not worker.opened
+    finally:
+        release.set()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
 async def test_background_refreshes_on_open_and_sends_a_committed_local_edit(world, monkeypatch):
     world.allow()
     doc = next(iter(world.service.documents.values()))
