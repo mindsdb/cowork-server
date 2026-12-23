@@ -871,8 +871,11 @@ def _return_asks(call: dict, m: Map, history: list[dict]) -> tuple[dict, str] | 
 
     if m.terminal() or _TERMINAL_TITLE.search(m.title):
         text = value or _typed_before(history)
-        q = f'Run "{text}" in {where(m.terminal())}?' if text else f"Run that in {where(m.terminal())}?"
-        return ask(q, "Return in a terminal runs it", "terminal_return")
+        what = f'"{text}"' if text else "that"
+        # A web terminal is named by its page: the title without the browser's name the window adds.
+        page = re.sub(rf"\s*[-—–]\s*{re.escape(app)}\s*$", "", m.title).strip() if app else m.title
+        to = "the terminal" if m.terminal() or not page else f"the terminal in {_s(page, 60)}"
+        return ask(f"Send {what} to {to}?", "Return in a terminal runs it", "terminal_return")
     chat = app.casefold() in _CHATS
     if value and (chat or _CHAT_TITLE.search(m.title)):
         return ask(f'Send "{value}" in {where(chat)}?', "Return in a chat sends it", "send")

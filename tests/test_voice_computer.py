@@ -250,7 +250,7 @@ async def test_return_in_a_terminal_or_a_filled_composer_and_a_send_button_are_a
     models = Models(monkeypatch, decide=[("key", {"keys": "return"})] * 2 + [("press", {"element": "E6"})])
     got = await _next(models, "run it", TERMINAL)
     assert got.by == "guard" and got.reason == "terminal_return"
-    assert got.call["tool"] == "ask" and got.call["args"]["question"] == 'Run "ship it" in Terminal?'
+    assert got.call["tool"] == "ask" and got.call["args"]["question"] == 'Send "ship it" to the terminal?'
     assert got.call["args"]["confirm"] == {"tool": "key", "args": {"keys": "return"}}
     composing = slack()
     composing["window"]["elements"][4].update(value="running 5 min late", focused=True)
@@ -344,7 +344,9 @@ def test_return_asks_by_default_unless_the_field_only_searches_or_moves_on():
         return (reason, got["args"]["question"]) if reason else None
 
     assert q(browser_page("zsh — demo-box", _field("textarea", value="git status"))) == (
-        "terminal_return", 'Run "git status" in zsh — demo-box?')
+        "terminal_return", 'Send "git status" to the terminal in zsh — demo-box?')
+    web = browser_page("demo — zsh — 80×24 - Google Chrome", _field("textarea"))
+    assert q(web) == ("terminal_return", "Send that to the terminal in demo — zsh — 80×24?")
     assert q(browser_page("Acme Chat", _field("textarea", value="ship it"))) == ("send", 'Send "ship it" in Acme Chat?')
     # Unnamed by the title: a web chat's text area and a web terminal's empty one still ask.
     assert q(browser_page("Acme Team", _field("textarea", value="ship it"))) == (
