@@ -647,7 +647,7 @@ def _stored_origins_for(settings: UserSettings, ptype: str) -> set[str]:
     operator never chose.
     """
     if ptype == "minds-cloud" and (fallback := _minds_fallback_url(settings)) is not None:
-        return {_origin(fallback)} - {""}
+        return {url_origin(fallback)} - {""}
     origins = set()
     try:
         cards = json.loads(settings.providers_json or "[]")
