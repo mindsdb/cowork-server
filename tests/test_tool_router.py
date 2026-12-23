@@ -838,8 +838,8 @@ def test_the_operate_computer_tool():
     params = tool["parameters"]
     # inputs is required (ENG-5770): a name to go to is typed from it.
     assert params["required"] == ["goal", "inputs"]
-    # read_first (ENG-5822): the app to read before acting, optional.
-    assert set(params["properties"]) == {"goal", "app", "inputs", "read_first"}
+    # read_first (ENG-5822): the app to read before acting, optional; submit: Return after inputs.text, optional.
+    assert set(params["properties"]) == {"goal", "app", "inputs", "read_first", "submit"}
     assert set(params["properties"]["read_first"]["properties"]) == {"app", "what"}
     assert '{"channel": "Daily Stats"}' in tool["description"]
 
