@@ -2,6 +2,7 @@
 line. The card closes once Code has the line, and stays open and clickable whenever the line doesn't go."""
 
 import asyncio
+import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -12,11 +13,11 @@ from sqlmodel import select
 
 from cowork.coding.contracts import QueuedInstruction, SessionStatus
 from cowork.coding.control_errors import EngineRecordsDeleted, InstructionQueueFull, NoActiveTurn, StateConflict
-from cowork.factory import engine_kept_line
+from cowork.factory import branch_worktrees, engine_kept_line
 from cowork.factory.ask_broker import get_ask_broker, record_opening_in_transaction
 from cowork.factory.ask_records import Ask, AskOption, AskQuestion
 from cowork.factory.contract import SESSION_END_PATH
-from cowork.factory.engine_branch_use import RECLAIM
+from cowork.factory.engine_branch_use import RECLAIM, engine_branch_busy
 from cowork.factory.models import AskRow
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.snapshot import read_factory_state
@@ -245,6 +246,7 @@ async def test_an_agent_whose_folder_moved_on_says_so_until_it_has_the_folder_ba
         assert (await prepare(client, card, review, build)).status_code == 200
         assert (await start_engine(client, card, review)).status_code == 200
         await asyncio.to_thread(wait_for_status, service, review, SessionStatus.completed, timeout=20)
+        await asyncio.to_thread(_lets_folder_go, db_uri=factory_home.db_uri, session_id=review)
         refused = await _click(client, ask_id, ANSWER)
         assert (refused.status_code, refused.json()) == (409, {"reason": "folder_moved"})
         back = await client.post("/api/v1/factory/worktrees/reacquire", headers=WINDOW,
@@ -254,6 +256,19 @@ async def test_an_agent_whose_folder_moved_on_says_so_until_it_has_the_folder_ba
         again = await _click(client, ask_id, ANSWER)
         assert (again.status_code, again.json()) == (409, {"reason": "agent_stopped"})
         assert _card(db_uri=factory_home.db_uri, ask_id=ask_id) == UNSENT and _line(engine.prompts) == []
+
+
+def _lets_folder_go(*, db_uri: str, session_id: str, timeout: float = 20) -> None:
+    """Wait until the holder can give its folder back: its Factory projection can read idle after its task completes."""
+    deadline = time.monotonic() + timeout
+    while True:
+        with read_transaction(db_uri=db_uri) as db:
+            projection = branch_worktrees._projection(db, session_id)
+        state = projection.state if projection is not None else None
+        if state in branch_worktrees._TRANSFERABLE and not engine_branch_busy(db_uri=db_uri, session_id=session_id):
+            return
+        assert time.monotonic() < deadline, f"{session_id} still holds its folder as {state}"
+        time.sleep(0.01)
 
 
 def _ended(**_):
