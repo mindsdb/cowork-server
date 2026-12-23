@@ -231,6 +231,34 @@ def test_notes_for_a_stopped_writer_wait_until_the_writers_turn_resumes(
     assert (answer["delivered"], answer["writer_state"], answer["parts"]) == ("to_type", after_resume, held["parts"])
 
 
+def test_a_send_waits_behind_the_prompt_of_a_confirmed_resume_after_a_restart(*, factory_home, library_api, page, writer):
+    """The user sends to a Stopped writer whose process a restart ended, then presses Resume. Resume starts the
+    process again and types its own prompt first, so the send waits through that start, before the process registers
+    and at its first SessionStart, for Send now and an empty input box too. The prompt's turn releases it."""
+    db_uri = factory_home.db_uri
+    set_state(db_uri=db_uri, state="stopped")
+    record_exit(db_uri=db_uri, session_id=WRITER, exited=HostedTabExit(quitting=True, pid=4242))
+    answer = send(client=library_api, page_id=page, notes=[add_note(client=library_api, page_id=page)]).json()
+    assert (answer["delivered"], answer["reason"]) == ("queued", "stopped")
+    seq = launch(db_uri=db_uri, relaunch="resume", prompt_follows=True)
+    capability = hook_capability(db_uri=db_uri, seq=seq)
+
+    def waits() -> None:
+        for send_now in (False, True):
+            held = release(client=library_api, send_id=answer["send_id"], send_now=send_now,
+                           screen_turn="idle", screen_box="clear").json()
+            assert (held["delivered"], held["reason"]) == ("queued", "stopped"), send_now
+
+    waits()
+    spawn(db_uri=db_uri, expected_seq=seq)
+    waits()
+    hook(capability=capability, kind="SessionStart", source="resume")
+    waits()
+    hook(capability=capability, kind="UserPromptSubmit", prompt="continue", prompt_id="resume-prompt")
+    released = release(client=library_api, send_id=answer["send_id"]).json()
+    assert (released["delivered"], released["writer_state"]) == ("to_type", "working")
+
+
 def test_without_send_now_a_writer_that_waits_for_resume_holds_the_send(*, factory_home, library_api, page, writer):
     send_id = _queued(factory_home=factory_home, library_api=library_api, page_id=page)["send_id"]
     set_state(db_uri=factory_home.db_uri, state="failed")

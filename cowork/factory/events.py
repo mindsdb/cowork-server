@@ -195,6 +195,10 @@ class SessionLaunchingData(EventData):
     #: the agent list shows that setup (``SessionTrustPendingData.prompt``).
     #: Left out of the stored data when False, as ``trust_step`` is.
     first_run_setup: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: Hosted Claude Code only: the user confirmed this ``resume``, and desktop main types its prompt once the
+    #: process is ready, so a Stopped agent stays Stopped until a turn starts (``session_state._launch``). Left out
+    #: of the stored data when False, as ``trust_step`` is.
+    prompt_follows: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def _only_a_library_update_names_its_page(self) -> SessionLaunchingData:
