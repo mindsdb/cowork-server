@@ -13,6 +13,8 @@ from cowork.factory.work_item_contracts import CloseHandoff, WorkItem
 Action = Literal["done", "drop", "reopen"]
 #: The stop a Close dialog offers a running launch. ``graceful`` is Stop: the agent writes its note, then stops.
 StopCapability = Literal["graceful"]
+#: Why a close lists an agent: it still has work of its own, or an ask of its own holds it for the person.
+AgentDoing = Literal["working", "needs_you"]
 #: Why Close could not compare a local branch with its remote: ``remote_unreachable`` when the remote did not list its
 #: branches, ``fetch_failed`` when it listed commits this clone lacks and their fetch failed. The branch then counts as
 #: unpushed, and its commit count is against the clone's own remote-tracking refs for that remote.
@@ -59,6 +61,8 @@ class GroupUndo(BaseModel):
 class OpenAsk(BaseModel):
     work_item_id: str
     ask_id: str
+    #: The agent that asks, so the close dialog names an agent and its own ask once. None on an ask of no agent.
+    session_id: str | None = None
     summary: str
     #: A draft PR ask's push and PR, for the close dialog to word its question in the window's language; left off
     #: every other ask.
@@ -77,6 +81,8 @@ class RunningAgent(BaseModel):
     session_id: str
     name: str
     harness: str
+    #: Read with the answer, so the confirmation token leaves it out.
+    doing: AgentDoing
 
 
 class LocalFile(BaseModel):
