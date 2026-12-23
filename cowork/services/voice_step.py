@@ -987,6 +987,8 @@ def _meta(raw: str, t: str, low: str, spelled: str | None, context: dict, mem: d
         if bare in ("go ahead",) and offer:
             return Pick("yes", {}, rerun=offer)
         return _p("go_on")
+    if (picked := _one_suggestion(bare, context)) is not None and not offer:
+        return picked
     if _YES.match(bare):
         if offer:
             return Pick("yes", {}, rerun=offer)
@@ -3328,13 +3330,39 @@ def _r_save(t, low, context, spelled):
     return _p("press_keys", combo="cmd+s")
 
 
+def _offered(context: dict) -> list[str]:
+    """What a field offered after the last step typed in it: memory.suggestions, else the candidates the client read
+    there (``memory.candidates`` right after a type_text)."""
+    mem = _memory(context)
+    last = mem.get("last_macro") or {}
+    raw = mem.get("suggestions") or (mem.get("candidates") if last.get("macro") == "type_text" else None) or []
+    return [str(x) for x in raw if isinstance(x, str) and x.strip()][:20]
+
+
+def _one_suggestion(low: str, context: dict) -> Pick | None:
+    """ "yeah her" / "yes" / "that one" right after typing brought up exactly one suggestion: that one, picked in the
+    field typed in (never a screen control a pronoun looks like)."""
+    offered = _offered(context)
+    if not offered:
+        return None
+    if not re.fullmatch(r"(?i)(?:(?:yes|yeah|yep|sure|ok(?:ay)?|sí|si)[,.!]?\s*)?(?:her|him|them|that one|that|this one|the one|"
+                        r"ella|él|el|esa|ese|esa misma)?[.!]?", low.strip()) or not low.strip():
+        return None
+    names = list(dict.fromkeys(re.sub(r"\s*<[^>]*>\s*$", "", o).strip() for o in offered))  # "Name <address>": Name
+    if len(names) > 1:
+        return Pick("ask", {"question": f"Which one: {', '.join(names[:-1][:3])} or {names[-1]}?"},
+                    confidence=SURE)  # the suggestions by name, never a screen control
+    field = ((_memory(context).get("last_macro") or {}).get("params") or {}).get("field")
+    return _p("pick_option", option=names[0], **({"menu": field} if field else {}))
+
+
 def _r_suggestion(t, low, context, spelled):
     """"The first suggestion" after typing in a field: the shown name that holds what was typed, picked in that field
     (its suggestions list); without one shown, the rules after this read it."""
     m = re.fullmatch(r"(?i)(?:(?:pick|choose|select|take|use) )?(?:the )?(?:first|top) (?:suggestion|one|option|match)|"
                      r"(?:la )?primera (?:sugerencia|opción)", low)
     last = _memory(context).get("last_macro") or {}
-    offered = [str(x) for x in _memory(context).get("suggestions") or [] if isinstance(x, str) and x.strip()]
+    offered = _offered(context)
     field = (last.get("params") or {}).get("field")
     if offered and (m or (len(offered) == 1 and re.fullmatch(
             r"(?i)(?:(?:yes|yeah|yep|sure|ok(?:ay)?|sí)[,.]?\s*)?(?:her|him|them|that one|that|this one|the one|ella|él|esa|ese)?|"

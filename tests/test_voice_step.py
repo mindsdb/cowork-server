@@ -1005,3 +1005,19 @@ def test_an_email_about_a_word_is_a_mail_row_never_a_tab_or_window_title():
     # Only a tab holds the word: a question, never the tab.
     only_tab = {**ctx, "screen_names": ["Inbox", "Launch review \u2013 Google Slides"]}
     assert voice_step.pick_rules("open the first email about the launch", only_tab).macro == "ask"
+
+
+def test_yes_or_a_pronoun_after_one_suggestion_picks_it_never_a_control():
+    mem = {"last_value": "minura", "candidates": ["Minura Testperson <minura@example.com>"],
+           "last_macro": {"macro": "type_text", "params": {"text": "minura", "field": "guests", "payload": True}}}
+    ctx = {"front_app": "Google Chrome", "front_window": "Event - Google Calendar",
+           "screen_names": ["Minura Testperson <minura@example.com>", "You", "Save"], "memory": mem}
+    for say in ("yeah her", "him", "that one", "s\u00ed, ella", "esa", "yes"):
+        got = voice_step.pick_rules(say, ctx)
+        assert (got.macro, got.params) == ("pick_option", {"option": "Minura Testperson", "menu": "guests"}), say
+    two = {**ctx, "memory": {**mem, "candidates": ["Minura Testperson <m@example.com>", "Minura Other <o@example.com>"]}}
+    got = voice_step.pick_rules("yeah her", two)
+    assert got.macro == "ask" and "Minura Testperson" in got.params["question"] and "You" not in got.params["question"]
+    # Candidates from an earlier name lookup (not a type) are not a suggestion list.
+    looked = {**ctx, "memory": {**mem, "last_macro": {"macro": "open_place", "params": {"name": "minura"}}}}
+    assert getattr(voice_step.pick_rules("yeah her", looked), "macro", None) != "pick_option"
