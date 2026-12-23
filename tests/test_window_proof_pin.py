@@ -724,6 +724,7 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/voice/consult", ("POST",)): ASKS_A_MODEL,
     ("/api/v1/voice/extract", ("POST",)): ASKS_A_MODEL,
     ("/api/v1/voice/v2/{job}", ("POST",)): ASKS_A_MODEL,
+    ("/api/v1/voice/v2/confirm", ("POST",)): ASKS_A_MODEL,
     ("/api/v1/voice/step", ("POST",)): ASKS_A_MODEL,
     ("/api/v1/voice/next", ("POST",)): ASKS_A_MODEL,
     ("/api/v1/voice/resolve", ("POST",)): ASKS_A_MODEL,
