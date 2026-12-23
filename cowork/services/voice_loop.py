@@ -27,6 +27,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from cowork.services import tool_router
+# A control whose press sends, deletes or pays is asked first: computer-api.1's guard words, one list for both contracts.
+from cowork.services.voice_computer import _DELETES, _SENDS
 
 logger = logging.getLogger(__name__)
 
@@ -47,10 +49,6 @@ ACTIONS = ("click", "double_click", "right_click", "type", "replace", "key", "sc
 #: Steps that act on one element of the state.
 _TARGETED = frozenset({"click", "double_click", "right_click", "type", "replace", "drag"})
 _TERMINALS = frozenset({"terminal", "iterm", "iterm2", "warp", "ghostty", "alacritty", "kitty", "wezterm", "hyper"})
-#: A control whose press sends, deletes or pays: asked first, with its words.
-_SENDS = re.compile(r"(?i)^(?:send|post|submit|reply(?: all)?|publish|share|send now|enviar|env[ií]a|publicar)\b")
-_DELETES = re.compile(r"(?i)^(?:delete|remove|trash|move to trash|discard|erase|empty trash|eliminar|borrar|"
-                      r"pay|buy|book|purchase|place order|confirm (?:purchase|payment|booking))\b")
 _RETURN = frozenset({"return", "enter", "cmd+return", "cmd+enter", "ctrl+return", "ctrl+enter", "shift+return"})
 #: Typed text that starts as an instruction does ("type Minds into the search"): the goal's words, not the field's.
 _INSTRUCTION = re.compile(r"(?i)^(?:type|write|enter|put|search for|look for|replace|escribe|busca)\s")
