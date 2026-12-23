@@ -16,7 +16,7 @@ from cowork.services import tool_router, voice_computer as vc
 
 FIXTURES = Path(__file__).resolve().parents[1] / "evals/voice_agent/datasets/v2"
 API_SHA = "4b583336919af5e723318bfad120153cfecbcd9e154b43a39e7746ef07799108"
-MAP_SHA = "c51cb17fc8533ff4a3103d44ac7a98637a53821ac74aae6cf06023863bbf74ae"
+MAP_SHA = "ddd5abd20a24c7ead9c507f606984f10fb6efd7dc728004cd245cca7c13e0572"
 JEV = "jev-1.13.0"
 ACCESS = tool_router.Access(target=object(), model=JEV)  # type: ignore[arg-type]
 

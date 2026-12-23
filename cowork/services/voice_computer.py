@@ -188,7 +188,7 @@ class Map:
         m.elements = [e for e in (win.get("elements") or []) if isinstance(e, dict) and e.get("ref")][:MAX_ELEMENTS]
         focused = next((w for w in m.windows if w.get("ref") == (win.get("ref") or focus.get("window"))), None) or \
             next((w for w in m.windows if w.get("focused")), None)
-        m.title = _s((focused or {}).get("title"), 200)
+        m.title = _s(win.get("title") or (focused or {}).get("title"), 200)
         for item in (*m.apps, *m.windows, *m.structure, *m.menus, *m.elements):
             if item.get("ref"):
                 m.by_ref[str(item["ref"])] = item
@@ -413,9 +413,10 @@ def build_tools(m: Map, goal: str, corrections: list[str], history: list[dict], 
     tabs = by_kind("tab") + [(str(e["ref"]), _describe(m, e)) for e in ranked if _role(e) == "tab"]
     areas = [(str(s["ref"]), f"{m.where(s['ref'])} ({s.get('kind')}) showing '{_s((s.get('scroll') or {}).get('first'), 30)}' to "
               f"'{_s((s.get('scroll') or {}).get('last'), 30)}'") for s in m.structure if isinstance(s.get("scroll"), dict)
-             or s.get("kind") == "scroll_area"][:choices]
+             or s.get("kind") in ("scroll_area", "list")][:choices]
     menus = sorted(m.menus, key=lambda x: -len(_words(" ".join(map(str, x["path"]))) & said))
-    menus = [(str(x["ref"]), " > ".join(_s(p, 30) for p in x["path"])) for x in menus if x.get("enabled") is not False][:choices]
+    menus = [(str(x["ref"]), " > ".join(_s(p, 30) for p in x["path"]) + (f" ({_s(x['shortcut'], 20)})" if x.get("shortcut") else ""))
+             for x in menus if x.get("enabled") is not False and not x.get("submenu")][:choices]
     buttons = [(str(e["ref"]), f"{_describe(m, e)}") for e in ranked if m.in_dialog(e) and "press" in (e.get("actions") or [])]
     dismiss = [(f"dialog:{d['ref']}", f"close the dialog '{_s(d.get('label'))}'") for d in m.dialogs()] + buttons
     options = [(f"{e['ref']}::{_s(o, 60)}", f"{_describe(m, e)} -> '{_s(o, 60)}'") for e in choosers
@@ -446,7 +447,7 @@ def build_tools(m: Map, goal: str, corrections: list[str], history: list[dict], 
         add("menu_select", "Choose a menu bar item.", {"menu": _enum(menus, "The menu item.")}, ["menu"])
     if tabs:
         add("tab_select", "Select a tab.", {"tab": _enum(tabs[:choices], "The tab.")}, ["tab"])
-    panes = by_kind("pane", "sidebar")
+    panes = by_kind("pane", "sidebar", "web_area")
     if panes:
         add("pane_focus", "Move focus to a pane or sidebar.", {"pane": _enum(panes, "The pane.")}, ["pane"])
     sections = by_kind("section")
