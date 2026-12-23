@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -320,7 +321,7 @@ def test_a_run_sends_its_map_once_and_then_its_digest():
     for key, digest in (("p:run1", "other"), ("p:run2", "abc123"), ("p:run1", "")):
         with pytest.raises(vc.MapResend):
             vc.held_map(key, {"digest": digest})
-    vc._MAPS["p:run1"] = ("abc123", full, 0.0)  # expired
+    vc._MAPS["p:run1"] = ("abc123", full, time.monotonic() - vc.MAP_TTL_S - 1)  # expired
     with pytest.raises(vc.MapResend):
         vc.held_map("p:run1", {"digest": "abc123"})
 
