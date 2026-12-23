@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import stat
 import time
+from collections import deque
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from datetime import UTC, datetime
@@ -67,7 +68,7 @@ from cowork.factory.library_contracts import (
 )
 from cowork.factory.findings_asks import sync_page_asks_in_transaction, withdraw_page_asks_in_transaction
 from cowork.factory.findings_document import contributed_lines, findings_page_id, item_findings_id, latest_contributors, shared_findings
-from cowork.factory.findings_section import read_needs_your_word, unclosed_block_end, with_answer
+from cowork.factory.findings_section import read_needs_your_word, sections, unclosed_block_end, with_answer
 from cowork.factory.library_listing import folder_tree_page, listed
 from cowork.factory.library_text_index import drop_page_text, kick_text_index, page_text_matches, replace_page_text
 from cowork.factory.library_update import granted_page, granted_read
@@ -2173,6 +2174,50 @@ def _insert_findings_text(*, body: str, heading: str, text: str) -> str:
     return "".join(lines)
 
 
+_HANDOFF_LINE = re.compile(r"^[ \t]*\*\*\d{4}-\d\d-\d\d [^*\r\n]+\*\* · [^:\r\n]+:")
+
+
+def _agent_findings_markdown(*, head: str, markdown: str) -> str:
+    """Take the signed plan and hand-off log from the same version the agent read.
+
+    A person can edit either section in the Library or Linear. Replaying the original
+    sign-offs here would undo those edits. Keep the current sections verbatim instead.
+    """
+    # Keep repeated sections already in the person's copy, but never add a second
+    # copy from an agent's report.
+    saved: dict[str, deque[str]] = {"## Signed plan": deque(), "## Change log": deque()}
+    for heading, text in sections(markdown=head):
+        if heading in saved:
+            saved[heading].append(text)
+    result = []
+    appended = ""
+    for heading, text in sections(markdown=markdown):
+        if heading not in saved:
+            result.append(text)
+            continue
+        if not saved[heading]:
+            continue
+        original = saved[heading].popleft()
+        # Older agents append plain findings to the end of the template, below its last heading.
+        if heading == "## Change log" and text != original and text.startswith(original) and markdown.startswith(head):
+            extra = text[len(original):].splitlines(keepends=True)
+            appended = "".join(line for line in extra if not _HANDOFF_LINE.match(line))
+        if not original.endswith(("\n", "\r")) and text.endswith(("\n", "\r")):
+            original += "\n\n"
+        result.append(original)
+
+    body = "".join(result)
+    if any(saved.values()):
+        # An omitted section must stay outside an unfinished example in the agent's report.
+        end = unclosed_block_end(body)
+        if end is not None:
+            body += "\n" + end
+        body += _line_ends_before_an_append(head=body) + "\n\n".join(text for group in saved.values() for text in group)
+    if appended.strip():
+        body = _insert_findings_text(body=body, heading="## Findings", text=_appended_text(markdown=appended))
+    return body
+
+
 def _signed_block(body: str) -> tuple[int, int] | None:
     """The opening blockquote under Signed plan, with the surrounding text left untouched."""
     from cowork.factory.library_folder import heading_line
@@ -2630,6 +2675,7 @@ def write_page(
             asked = None
         concurrent_with = None
         concurrent_actor = None
+        contribution_summary = None
         if page is None:
             if page_id is not None and session.exec(own_pages.where(LibraryPageRow.page_id == page_id)).first() is not None:
                 # The writer's own page, which the user archived. It
@@ -2653,26 +2699,33 @@ def write_page(
                 # A legacy writer's first report contains only its own contribution.
                 # Append it without replacing the template or links from adoption.
                 head = _markdown(body=_head_body(session=session, page=page))
-                contribution = _appended_text(markdown=markdown)
+                # Strip copied sections before inserting the report. A copied log
+                # would otherwise include older findings below the insertion point.
+                contribution = _appended_text(markdown=_agent_findings_markdown(head="", markdown=markdown))
+                if not contribution.strip():
+                    return PageWriteResult(page_id=page.page_id, version=page.head_version, concurrent_with=None)
                 markdown = _insert_findings_text(
                     body=head, heading="## Findings", text=f"### {FLOW_AGENT_LABELS[flow_agent]}\n\n{contribution}",
                 )
-                body = _body_bytes(markdown=markdown)
                 base_version = page.head_version
             if base_version is None:
                 raise LibraryError("base_version_required", head_version=page.head_version, page_id=page.page_id)
             if not 1 <= base_version <= page.head_version:
                 raise LibraryError("invalid_argument")
-            if base_version < page.head_version:
-                if shared is not None or shared_findings(page, session=session):
+            if shared is not None or shared_findings(page, session=session):
+                if base_version < page.head_version:
                     raise LibraryError("base_version_stale", head_version=page.head_version, page_id=page.page_id)
+                previous = _head_body(session=session, page=page)
+                markdown = _agent_findings_markdown(head=_markdown(body=previous), markdown=markdown)
+                body = _body_bytes(markdown=markdown)
+                if body == previous:
+                    # An edit only to the managed sections isn't a stage's report.
+                    return PageWriteResult(page_id=page.page_id, version=page.head_version, concurrent_with=None)
+                if shared is not None:
+                    contribution_summary = summary_line(markdown=contributed_lines(previous=previous, body=body), title=title)
+            elif base_version < page.head_version:
                 concurrent_with = page.head_version
                 concurrent_actor = _head_actor(session=session, page=page).kind
-        contribution_summary = None
-        if shared is not None:
-            contribution_summary = summary_line(
-                markdown=contributed_lines(previous=_head_body(session=session, page=shared), body=body), title=title,
-            )
         if asked is not None:
             page.asked = asked
         saved = _save_version(
