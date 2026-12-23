@@ -735,6 +735,8 @@ def factory_task(tmp_path, *, reads_only: bool):
 
 def test_a_factory_agent_that_writes_no_code_stays_read_only(tmp_path, monkeypatch):
     service, _engine, task = factory_task(tmp_path, reads_only=True)
+    # The stand-in below puts back what it replaced, so the first turn must have left the running table.
+    wait_for_turn_thread(task.id)
     for mode in (PermissionMode.supervised, PermissionMode.workspace, PermissionMode.full_access):
         with pytest.raises(ValueError, match="stays Read only"):
             service.update_session_config(task.id, SessionUpdateRequest(permission_mode=mode))
