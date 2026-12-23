@@ -1853,7 +1853,8 @@ class LibraryTraySendRow(FactoryModel, table=True):
     #: When the sidecar's check of the send is next due: a ``typed`` or
     #: ``next_step`` send's submit check (``TRAY_SUBMIT_CHECK_SECONDS``), or
     #: a ``queued`` one's (``TRAY_QUEUED_CHECK_SECONDS``). None while no
-    #: check waits, as for a ``next_step`` send whose turn still runs.
+    #: check waits, as for a ``next_step`` send whose turn still runs or a
+    #: send whose writer's hooks can't confirm a prompt.
     check_due_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
     created_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
     updated_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
@@ -1968,7 +1969,8 @@ class FactorySendRecordRow(FactoryModel, table=True):
     text_sha256: str | None = None
     text_length: int | None = None
     #: ``idle`` or ``working`` from the latest ``to_type`` answer, which a
-    #: written record keeps; None while the writer's state holds the record.
+    #: written record keeps unless its ``written`` write says ``working``;
+    #: None while the writer's state holds the record.
     writer_state: str | None = None
     #: The seq of the session's launch the latest answer read, or that was
     #: newest when the record moved to ``written``.
@@ -1989,7 +1991,8 @@ class FactorySendRecordRow(FactoryModel, table=True):
     #: (``send_records.close_send_records_at_records_delete``).
     records_deleted_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
     #: When the record's next check is due: a ``written`` record's submit
-    #: check, or a ``queued`` one's. None while no check waits.
+    #: check, or a ``queued`` one's. None while no check waits, as for a
+    #: ``written`` record whose writer's hooks can't confirm a prompt.
     check_due_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
     #: The writer's turn whose prompt held the record's text.
     reading_turn_index: int | None = None

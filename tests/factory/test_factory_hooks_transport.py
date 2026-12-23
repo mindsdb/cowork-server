@@ -1306,7 +1306,9 @@ def _writer_answer(factory_home):
     from cowork.factory.tray import writer_answer
 
     (projection,), = factory_home.rows(sql=f"SELECT projection FROM factory_session_rows WHERE session_id = '{SESSION}'")
-    return writer_answer(projection=SessionProjection.model_validate_json(projection), terminal_running=True)
+    return writer_answer(
+        projection=SessionProjection.model_validate_json(projection), terminal_running=True, now=datetime.now(UTC),
+    )
 
 
 @pytest.mark.parametrize("inbox_answers", [True, False], ids=["inbox-answerable", "terminal-only"])

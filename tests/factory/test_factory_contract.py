@@ -329,6 +329,7 @@ def test_the_tray_literals_and_bodies():
     assert sorted(tray_contracts.TrayPrompt.model_fields) == ["at", "digest", "drained_at", "queued"]
     assert sorted(tray_contracts.TrayDelivery.model_fields) == [
         "after_keys", "anton_attempt_id", "at", "entered_at", "evidence", "reason", "recipient_session_id", "result", "send_now",
+        "writer_state",
     ]
     assert sorted(tray_contracts.TrayRelease.model_fields) == ["attempt_id", "recipient_session_id", "screen", "send_now"]
     assert tray_contracts.TRAY_RELEASE_ATTEMPT_ID_PATTERN == r"^ra_[0-9a-f]{32}$"
@@ -376,12 +377,14 @@ def test_the_tray_literals_and_bodies():
         assert tray_contracts.TraySendRequest.model_validate(request).screen == tray_contracts.TrayScreenRead(
             session_id="s", turn=turn,
         )
-    # A clear box may come under a turn the screen can't tell, as under auto mode's footer.
-    for read in ({"session_id": "s", "box": "clear"}, {"session_id": "s", "turn": None, "box": "clear"}):
-        request = {"page_id": "p", "notes": [note], "screen": read}
-        assert tray_contracts.TraySendRequest.model_validate(request).screen == tray_contracts.TrayScreenRead(
-            session_id="s", turn=None, box="clear",
-        )
+    # A box may come under a turn the screen can't tell, as under auto mode's footer or over a draft.
+    assert get_args(tray_contracts.TrayScreenBox) == ("clear", "text")
+    for box in ("clear", "text"):
+        for read in ({"session_id": "s", "box": box}, {"session_id": "s", "turn": None, "box": box}):
+            request = {"page_id": "p", "notes": [note], "screen": read}
+            assert tray_contracts.TraySendRequest.model_validate(request).screen == tray_contracts.TrayScreenRead(
+                session_id="s", turn=None, box=box,
+            )
     assert tray_contracts.TrayScreenRead.model_validate({"session_id": "s", "turn": "idle"}).box is None
     for refused in (
         {"session_id": "s", "turn": "busy"}, {"turn": "idle"}, {"session_id": "", "turn": "idle"},
@@ -471,11 +474,18 @@ def test_the_queue_s_tray_bodies():
         {"result": "written", "entered_at": "2026-12-06T09:00:04.900Z", "after_keys": True},
         {"result": "removed", "reason": "restarted", "after_keys": True},
         {"result": "tab_gone", "after_keys": True},
+        {"result": "written", "entered_at": "2026-12-06T09:00:04.900Z", "writer_state": "idle"},
+        {"result": "queued", "reason": "needs_you", "writer_state": "working"},
+        {"result": "removed", "reason": "restarted", "writer_state": "working"},
+        {"result": "tab_gone", "writer_state": "working"},
+        {"result": "taken_back", "at": "2026-12-06T09:00:04.900Z", "writer_state": "working"},
     ):
         with pytest.raises(ValidationError):
             tray_contracts.TrayDelivery.model_validate(refused)
     written = {"result": "written", "entered_at": "2026-12-06T09:00:04.900Z", "send_now": True}
     assert tray_contracts.TrayDelivery.model_validate(written).send_now is True
+    assert tray_contracts.TrayDelivery.model_validate(written).writer_state is None
+    assert tray_contracts.TrayDelivery.model_validate({**written, "writer_state": "working"}).writer_state == "working"
     assert tray_contracts.TrayRelease.model_validate({}) == tray_contracts.TrayRelease(
         screen=None, send_now=False, attempt_id=None,
     )
@@ -542,7 +552,7 @@ def test_the_send_record_literals_and_bodies():
     assert records.SEND_RECORD_ID_PATTERN == r"^rec_[0-9a-f]{32}$"
     assert sorted(records.SendRecordWrite.model_fields) == [
         "ask_id", "box", "entered_at", "kept", "mail_batch_id", "reason", "retry", "screen", "send_now", "session_id", "state",
-        "text", "work_item_id",
+        "text", "work_item_id", "writer_state",
     ]
     with pytest.raises(ValidationError):
         records.SendRecordWrite.model_validate({
@@ -562,6 +572,7 @@ def test_the_send_record_literals_and_bodies():
         {**base, "state": "queued", "text": "x" * records.SEND_RECORD_TEXT_MAX_CHARS},
         {**base, "state": "queued", "text": "go", "send_now": True, "screen": {"session_id": "s", "turn": "idle"}},
         {**base, "state": "written", "entered_at": "2026-12-09T09:00:00.120Z", "send_now": True},
+        {**base, "state": "written", "entered_at": "2026-12-09T09:00:00.120Z", "writer_state": "working"},
         {**base, "state": "tab_gone"},
         *({**base, "state": "removed", "reason": reason}
           for reason in ("removed_by_user", "restarted", "switched_accounts", "not_delivered")),
@@ -584,6 +595,10 @@ def test_the_send_record_literals_and_bodies():
         {**base, "state": "tab_gone", "send_now": True},
         {**base, "state": "removed", "reason": "restarted", "send_now": True},
         {**base, "state": "tab_gone", "screen": {"session_id": "s", "turn": "idle"}},
+        {**base, "state": "written", "entered_at": "2026-12-09T09:00:00Z", "writer_state": "idle"},
+        {**base, "state": "queued", "text": "go", "writer_state": "working"},
+        {**base, "state": "tab_gone", "writer_state": "working"},
+        {**base, "state": "removed", "reason": "restarted", "writer_state": "working"},
         {**base, "state": "queued", "text": "go", "box": "sidebar"},
         {**base, "state": "queued", "text": "go", "session_id": ""},
         {**base, "state": "queued", "text": "go", "record_id": "rec_1"},
@@ -1207,7 +1222,7 @@ def test_the_launch_bodies():
     assert contract.GoCheckAnswer.model_validate(_go_answer(**fallback)).model_dump(include=set(fallback)) == fallback
     assert contract.HostedTabSpawned.model_fields["cowork_tools"].is_required()
     assert list(contract.SideloadAnswer.model_fields) == ["sideload_locked", "factory_plugin_enabled", "project_folder"]
-    assert list(contract.HostedTabExit.model_fields) == ["quitting", "exit_code", "pid", "hung_up_at"]
+    assert list(contract.HostedTabExit.model_fields) == ["quitting", "exit_code", "pid", "hung_up_at", "relaunching"]
     assert list(contract.HostedTabVisibility.model_fields) == ["tab_open"]
     assert list(contract.SessionEndRequest.model_fields) == ["ask_ids", "close"]
     assert list(contract.SessionCloseEnd.model_fields) == ["work_item_id", "launch_seq"]

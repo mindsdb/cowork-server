@@ -347,7 +347,9 @@ def _apply_exit(row: FactoryHostedTab, receipt: FactoryHostedExit) -> None:
         row.closed_at = receipt.at
 
 
-def _project_exit(*, db: Session, launch: FactoryEventRow, receipt: FactoryHostedExit) -> list[str]:
+def _project_exit(
+    *, db: Session, launch: FactoryEventRow, receipt: FactoryHostedExit, relaunching: bool = False,
+) -> list[str]:
     """Confirm a pending hook end only on process exit. A quit leaves the session restorable, a quit of Codex's
     trust step included (``session_launches.runs_the_trust_step``), so the next start's restore relaunches it."""
     scope = dict(user_id=launch.user_id, project_id=launch.project_id, session_id=launch.session_id,
@@ -376,9 +378,13 @@ def _project_exit(*, db: Session, launch: FactoryEventRow, receipt: FactoryHoste
     else:
         stopped = tab.state == "stopped"
     if receipt.quitting:
+        # The sends in desktop main's queue keep waiting where it brings the agent back: it says so for a relaunch,
+        # and it stops Codex's trust step as at a quit for its Start or Resume. After a real quit there, its next
+        # start returns them (``QueuedSends``).
+        keep_queued = relaunching or runs_the_trust_step(launch=launch, tab=tab)
         if stopped:
             # Desktop main types and reports nothing more after a quit, so its queued and sending sends come back.
-            return_unwritten_sends_at_quit(session=db, launch=launch, at=receipt.at)
+            return_unwritten_sends_at_quit(session=db, launch=launch, at=receipt.at, keep_queued=keep_queued)
             return []
         # What the dying process closed after desktop main hung it up stays in the Inbox as kept cards.
         keep_quit_closes_in_transaction(session=db, launch=launch, receipt=receipt)
@@ -403,9 +409,9 @@ def _project_exit(*, db: Session, launch: FactoryEventRow, receipt: FactoryHoste
         ).limit(1)).first()
         if (row is not None and row.state == "limit_reached") or not (open_ask or open_turn):
             # The writer's input and queue still go with its process.
-            return_sends_at_quit(session=db, launch=launch, at=receipt.at)
+            return_sends_at_quit(session=db, launch=launch, at=receipt.at, keep_queued=keep_queued)
             return []
-        return_unwritten_sends_at_quit(session=db, launch=launch, at=receipt.at)
+        return_unwritten_sends_at_quit(session=db, launch=launch, at=receipt.at, keep_queued=keep_queued)
         interrupted = Interrupted(**scope, data=InterruptedData(exit_code=receipt.exit_code))
         append_in_transaction(session=db, event=interrupted)
         # The next start brings the agent back, and Sign off needs no process, so a submitted sign-off stays open.
@@ -484,7 +490,7 @@ def record_exit(*, db_uri: str, session_id: str, exited: HostedTabExit, expected
             db.add(row)
             _release_after_exit(db=db, launch=launch, receipt=receipt)
         finish_managed_hook_gap(session=db, session_id=session_id, until=receipt.at)
-        released = _project_exit(db=db, launch=launch, receipt=receipt)
+        released = _project_exit(db=db, launch=launch, receipt=receipt, relaunching=exited.relaunching)
         snapshot_key = None
         if claim is not None:
             from cowork.factory.ask_broker import reopen_launch_ask
