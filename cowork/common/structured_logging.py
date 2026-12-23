@@ -173,8 +173,8 @@ EVENT_FIELDS = frozenset(
         "skill",
         "layer",
         # A team Git skill source a Factory launch leaves out
-        # (factory_team_source_unavailable, in cowork.coding.skill_layers,
-        # cowork.coding.skill_runtime and cowork.factory.launches).
+        # (factory_team_source_unavailable, in cowork.coding.skill_layers
+        # and cowork.factory.team_guidance).
         "source_id",
         # A tray send join that failed or left out a page's file
         # (cowork.factory.tray_joins).

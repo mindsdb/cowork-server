@@ -4,8 +4,9 @@ Adapt writes the store's folder for a Factory name with the package's
 frontmatter and the person's body, in one of two forms (AdaptedForm), and
 records in the skill's flat metadata which shipped text it started from
 (ADAPTED_FROM, ``built-in@<fingerprint>`` of the packaged folder) and its form
-(ADAPTED_FORM). A body-only adaptation keeps the package's metadata. Its two Factory
-dependency declarations can be edited independently. adaptation_of compares that record with the package
+(ADAPTED_FORM). A body-only adaptation keeps the package's metadata, except that a
+thin version leaves the stage steps out and inherits them (_adapted_metadata). Each
+Factory declaration can be edited independently. adaptation_of compares that record with the package
 shipped now, skill by skill, so a release that changes one built-in flags only
 the versions made from it.
 
@@ -23,9 +24,9 @@ holds again, and then drops the starting text.
 A team's skill from a Git skill source in Code's Skills Library adapts the same
 way (adapt_team_skill), from the text agents run: the source's clone at the
 revision Apply recorded, read through SkillLibraryService.document. The copy
-keeps the team SKILL.md's frontmatter and records ``team:<source id>@<revision>``
-as ADAPTED_FROM. A full copy also takes every other file of the skill folder
-that the Factory bundle's own copy takes, binary ones and the executable bit
+keeps the team SKILL.md's frontmatter, less the stage steps in a thin version, and
+records ``team:<source id>@<revision>`` as ADAPTED_FROM. A full copy also takes
+every other file of the skill folder that the Factory bundle's own copy takes, binary ones and the executable bit
 included, under a skill's limits (_team_files). Each refusal of a team skill's
 copy names its code (AdaptRefusal), which the routes answer in
 ERROR_CODE_HEADER. The thin form is only for a team skill that claims a Factory name, since only
@@ -93,7 +94,9 @@ from cowork.models.skill import (
     Skill,
 )
 # The two closed sets live beside the response that names them.
-from cowork.schemas.skills import AdaptationState, AdaptedForm, BuiltinUpdate, FactorySkillFields, SkillAdaptationView
+from cowork.schemas.skills import (
+    FACTORY_METADATA_FIELDS, AdaptationState, AdaptedForm, BuiltinUpdate, FactorySkillFields, SkillAdaptationView,
+)
 from cowork.services.skill_links import reconcile_skill_links
 from cowork.services.skills import (
     BUILTIN_RUNTIME_SIDECAR,
@@ -558,11 +561,27 @@ def _left_by_a_crashed_create(folders: SkillStoreFolders, slug: str) -> bool:
         raise
 
 
+def _adapted_metadata(
+    *, skill: Skill, settings: Mapping[str, str], source: str, form: AdaptedForm,
+    factory_fields: FactorySkillFields | None,
+) -> dict[str, str]:
+    """The metadata of a new version of ``skill``: the skill's own, the person's ``settings``, the two adaptation keys
+    and the declarations the person sent. A thin version follows the text it adapts, so it holds stage steps only when
+    the person sent them. Otherwise it inherits them, and a stop that text gains later reaches it. A full copy keeps
+    the steps it copied."""
+    metadata = {**skill.metadata, **settings, ADAPTED_FROM: source, ADAPTED_FORM: form.value}
+    if form == AdaptedForm.THIN:
+        metadata.pop(FACTORY_METADATA_FIELDS["factory_steps"], None)
+    if factory_fields is not None:
+        factory_fields.apply_to(metadata)
+    return metadata
+
+
 def adapt(*, service: SkillService, folders: SkillStoreFolders, slug: str, form: AdaptedForm, body: str,
           factory_fields: FactorySkillFields | None = None) -> Skill:
     """Write the person's version of the Factory built-in ``slug``: the package's
-    frontmatter with ``body`` and the two adaptation keys, into the store's folder for the
-    name, creating it when absent. A folder a crashed create left (_left_by_a_crashed_create)
+    frontmatter with ``body`` and the new version's metadata (_adapted_metadata), into the
+    store's folder for the name, creating it when absent. A folder a crashed create left (_left_by_a_crashed_create)
     goes first, as the store discards one (SkillService.discard_incomplete_skill), so it
     adapts as if absent. The person's own on or off and project links carry over. Refused
     when that folder already holds a skill that isn't the built-in as shipped
@@ -593,9 +612,9 @@ def adapt(*, service: SkillService, folders: SkillStoreFolders, slug: str, form:
     skill = package.skill.model_copy(deep=True)
     skill.name = slug
     skill.instructions = body
-    skill.metadata = {**skill.metadata, **settings, ADAPTED_FROM: package.source, ADAPTED_FORM: form.value}
-    if factory_fields is not None:
-        factory_fields.apply_to(skill.metadata)
+    skill.metadata = _adapted_metadata(
+        skill=skill, settings=settings, source=package.source, form=form, factory_fields=factory_fields,
+    )
     service._stamp_creator(skill.metadata)
     try:
         _write_with_starting_text(
@@ -762,9 +781,9 @@ def adapt_team_skill(
     team_item_id: str, factory_fields: FactorySkillFields | None = None, library: SkillLibraryService | None = None,
 ) -> Skill:
     """Write the person's version of the team library item ``team_item_id`` under its name ``slug``: the team
-    SKILL.md's frontmatter, less the person's own settings (_SETTINGS_KEYS), with ``body`` and the two adaptation
-    keys, and for a full copy every other file of the skill folder (_team_files). The skill is read from its source's
-    clone at the applied revision (_read_team_skill).
+    SKILL.md's frontmatter, less the person's own settings (_SETTINGS_KEYS), with ``body`` and the new version's
+    metadata (_adapted_metadata), and for a full copy every other file of the skill folder (_team_files). The skill is
+    read from its source's clone at the applied revision (_read_team_skill).
 
     The thin form is only for a team skill that claims the Factory name it carries (``cowork.builtin``), since only
     Factory's bundle fills ``replaced/team.md``: AdaptFormUnavailable otherwise. A Factory name's folder must hold
@@ -813,9 +832,9 @@ def adapt_team_skill(
     skill = _without_settings(team.package.skill)
     skill.name = slug
     skill.instructions = body
-    skill.metadata = {**skill.metadata, **settings, ADAPTED_FROM: team.package.source, ADAPTED_FORM: form.value}
-    if factory_fields is not None:
-        factory_fields.apply_to(skill.metadata)
+    skill.metadata = _adapted_metadata(
+        skill=skill, settings=settings, source=team.package.source, form=form, factory_fields=factory_fields,
+    )
     service._stamp_creator(skill.metadata)
     try:
         _write_with_starting_text(

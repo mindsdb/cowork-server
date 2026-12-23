@@ -1,22 +1,30 @@
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 from tests.support.coding.service_fakes import CREDS, FakeEngine, service_with, wait_for_status
 
 from cowork.coding.contracts import SessionCreateRequest, SessionStatus
 from cowork.coding.control_errors import StateConflict
-from cowork.coding.guidance_items import discover_guidance_items
-from cowork.coding.project_models import ProjectCreateRequest, ProjectFolder
-from cowork.coding.skill_models import ProjectSkillSource, SkillProjectAssignment, TeamSkillSource
+from cowork.coding.guidance_items import TEAM_STANDARD_FILES, discover_guidance_items
+from cowork.coding.project_models import CodeProject, ProjectCreateRequest, ProjectFolder, ProjectUpdateRequest
+from cowork.coding.service import CodingService
+from cowork.coding.skill_models import (
+    ProjectSkillSource, SkillProjectAssignment, SkillSourceItemsRequest, TeamSkillSource,
+)
 from cowork.coding.workspace import GitRunner, WorkspaceError
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.harnesses.memory.registry import StandardSlot
 from cowork.services.skills import CodeSkillService, SkillService
 
 
 pytestmark = pytest.mark.usefixtures("desktop_project_catalogue")
+
+CODING_STANDARD = "standards/coding-standards.md"
 
 
 class GitSpy(GitRunner):
@@ -63,6 +71,90 @@ def add_skill(repo: Path, body: str, name: str = "review") -> str:
     git(repo, "add", ".")
     git(repo, "commit", "-m", f"skill: {body}")
     return f"skills/{name}/SKILL.md"
+
+
+def write_files(root: Path, files: dict[str, bytes]) -> None:
+    for relative, body in files.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
+
+
+def commit_files(repo: Path, files: dict[str, bytes]) -> None:
+    write_files(repo, files)
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "team guidance")
+
+
+def add_source(service: CodingService, repo: Path, name: str) -> str:
+    return service.skill_library.add(str(repo), git(repo, "branch", "--show-current"), name).id
+
+
+def add_product(service: CodingService, root: Path) -> CodeProject:
+    return service.projects.create(ProjectCreateRequest(
+        name="Product",
+        folders=[ProjectFolder(id="product", name="Product", path=str(repository(root, "product")))],
+        default_engine_id="fake",
+        default_model="fake-model",
+    ))
+
+
+def save_unchecked(service: CodingService, project_id: str, switched_on: dict[str, list[str]]) -> None:
+    """Switch paths on past the library's checks, as a project saved before the checks holds them."""
+    bindings = [ProjectSkillSource(source_id=source_id, enabled_paths=paths) for source_id, paths in switched_on.items()]
+    service.project_store.update(project_id, lambda current: setattr(current, "skill_sources", bindings))
+
+
+def by_switch(service: CodingService, project_id: str, source_id: str, paths: list[str]) -> None:
+    service.skill_library.set_project_items(project_id, source_id, paths)
+
+
+def by_assignment(service: CodingService, project_id: str, source_id: str, paths: list[str]) -> None:
+    service.skill_library.set_project_assignments(
+        source_id, [SkillProjectAssignment(project_id=project_id, enabled_paths=paths)],
+    )
+
+
+def by_project_update(service: CodingService, project_id: str, source_id: str, paths: list[str]) -> None:
+    others = [item for item in service.projects.get(project_id).skill_sources if item.source_id != source_id]
+    service.projects.update(project_id, ProjectUpdateRequest(
+        skill_sources=[*others, ProjectSkillSource(source_id=source_id, enabled_paths=paths)],
+    ))
+
+
+SwitchOn = Callable[[CodingService, str, str, list[str]], None]
+EVERY_SAVE = pytest.mark.parametrize("switch_on", [by_switch, by_assignment, by_project_update])
+
+
+class Undeliverable(NamedTuple):
+    """Files agents can't load whole, and the refusal that names one of them."""
+
+    files: dict[str, bytes]
+    message: str
+
+
+EVERY_UNDELIVERABLE = pytest.mark.parametrize("refused", [
+    pytest.param(Undeliverable({CODING_STANDARD: b"x" * 96_001}, (
+        "Product can’t use standards/coding-standards.md from Engineering: it is 96,001 bytes, and agents load at "
+        "most 96,000. Shorten the file in the source, or switch it off for Product."
+    )), id="standard-too-large"),
+    pytest.param(Undeliverable({"AGENTS.md": b"x" * 96_001}, (
+        "Product can’t use AGENTS.md from Engineering: it is 96,001 bytes, and agents load at most 96,000. "
+        "Shorten the file in the source, or switch it off for Product."
+    )), id="instructions-too-large"),
+    pytest.param(Undeliverable({CODING_STANDARD: b"caf\xe9"}, (
+        "Product can’t use standards/coding-standards.md from Engineering: it isn’t UTF-8 text. "
+        "Save it as UTF-8 in the source, or switch it off for Product."
+    )), id="standard-not-utf8"),
+    pytest.param(Undeliverable({"AGENTS.md": b"caf\xe9"}, (
+        "Product can’t use AGENTS.md from Engineering: it isn’t UTF-8 text. "
+        "Save it as UTF-8 in the source, or switch it off for Product."
+    )), id="instructions-not-utf8"),
+    pytest.param(Undeliverable({"AGENTS.md": b"x" * 70_000, "docs/AGENTS.md": b"x" * 50_001}, (
+        "Product can’t use AGENTS.md from Engineering: its instruction files would hold 120,001 bytes together, "
+        "and agents load at most 120,000."
+    )), id="instructions-too-large-together"),
+])
 
 
 def test_code_catalogue_never_inherits_cowork_skills(tmp_path: Path, monkeypatch) -> None:
@@ -593,6 +685,271 @@ def test_discovery_skips_vendor_trees_and_only_indexes_github_workflows(tmp_path
         ("workflow", ".github/workflows/verify.yml"),
         ("skill", "skills/release/SKILL.md"),
     ]
+
+
+def test_a_source_past_the_item_limit_still_lists_its_standards(tmp_path: Path) -> None:
+    write_files(tmp_path, {f"skills/skill-{index:03}/SKILL.md": b"Do it.\n" for index in range(300)})
+    write_files(tmp_path, {path: b"x" * size for size, path in enumerate(TEAM_STANDARD_FILES, start=1)})
+
+    items = discover_guidance_items(tmp_path)
+
+    assert [(item.kind, item.name, item.path, item.standard, item.size) for item in items[:3]] == [
+        ("standard", "coding-standards.md", CODING_STANDARD, StandardSlot.CODING, 1),
+        ("standard", "writing-register.md", "standards/writing-register.md", StandardSlot.WRITING, 2),
+        ("standard", "review-rules.md", "standards/review-rules.md", StandardSlot.REVIEW, 3),
+    ]
+    # The standards take no skill's place.
+    assert [item.kind for item in items[3:]] == ["skill"] * 250
+    # A project can have everything the source lists on.
+    paths = [item.path for item in items]
+    assert ProjectSkillSource(source_id="source", enabled_paths=paths).enabled_paths == paths
+    assert SkillSourceItemsRequest(enabled_paths=paths).enabled_paths == paths
+    assert SkillProjectAssignment(project_id="project", enabled_paths=paths).enabled_paths == paths
+
+
+@pytest.mark.parametrize("path", [
+    "team/standards/coding-standards.md",
+    "standards/team/coding-standards.md",
+    "coding-standards.md",
+    "Standards/coding-standards.md",
+    "standards/Coding-Standards.md",
+    "standards/other.md",
+])
+def test_a_standard_counts_only_at_its_exact_path(tmp_path: Path, path: str) -> None:
+    write_files(tmp_path, {path: b"Prefer direct code.\n"})
+
+    assert discover_guidance_items(tmp_path) == []
+
+
+@pytest.mark.parametrize("linked", ["file", "folder"])
+def test_a_linked_standard_is_not_listed(tmp_path: Path, linked: str) -> None:
+    outside, cache = tmp_path / "outside", tmp_path / "cache"
+    write_files(outside, {"coding-standards.md": b"Prefer direct code.\n"})
+    cache.mkdir()
+    link, target = cache / "standards", outside
+    if linked == "file":
+        link.mkdir()
+        link, target = cache / CODING_STANDARD, outside / "coding-standards.md"
+    try:
+        link.symlink_to(target, target_is_directory=linked == "folder")
+    except OSError as exc:
+        pytest.skip(f"symlinks unavailable on this platform: {exc}")
+
+    assert discover_guidance_items(cache) == []
+
+
+def test_the_library_lists_a_standard_with_its_kind_and_text(tmp_path: Path) -> None:
+    repo = repository(tmp_path, "engineering")
+    commit_files(repo, {CODING_STANDARD: b"Prefer direct code.\n", "AGENTS.md": b"Run the checks.\n"})
+    service = service_with(tmp_path, FakeEngine())
+    add_source(service, repo, "Engineering")
+
+    standard, instructions = service.skill_library.list().items
+
+    assert standard.model_dump(mode="json", include={"kind", "standard", "name", "path"}) == {
+        "kind": "standard", "standard": "coding", "name": "coding-standards.md", "path": CODING_STANDARD,
+    }
+    assert (instructions.kind, instructions.standard) == ("instructions", None)
+    assert service.skill_library.document(CodeSkillService(), standard.id).content == "Prefer direct code.\n"
+
+
+@EVERY_SAVE
+@EVERY_UNDELIVERABLE
+def test_a_save_refuses_a_file_agents_cant_load_whole(tmp_path: Path, switch_on: SwitchOn, refused: Undeliverable) -> None:
+    repo = repository(tmp_path, "engineering")
+    commit_files(repo, refused.files)
+    service = service_with(tmp_path, FakeEngine())
+    project = add_product(service, tmp_path)
+    source_id = add_source(service, repo, "Engineering")
+
+    with pytest.raises(WorkspaceError) as error:
+        switch_on(service, project.id, source_id, sorted(refused.files))
+
+    assert str(error.value) == refused.message
+    assert service.projects.get(project.id).skill_sources == []
+
+
+@EVERY_SAVE
+def test_a_save_takes_files_at_the_limits(tmp_path: Path, switch_on: SwitchOn) -> None:
+    files = {CODING_STANDARD: b"x" * 96_000, "AGENTS.md": b"x" * 96_000, "docs/AGENTS.md": b"x" * 24_000}
+    repo = repository(tmp_path, "engineering")
+    commit_files(repo, files)
+    service = service_with(tmp_path, FakeEngine())
+    project = add_product(service, tmp_path)
+    source_id = add_source(service, repo, "Engineering")
+
+    switch_on(service, project.id, source_id, sorted(files))
+
+    [binding] = service.projects.get(project.id).skill_sources
+    assert set(binding.enabled_paths) == set(files)
+
+
+@EVERY_SAVE
+def test_a_save_refuses_a_second_standard_of_one_kind(tmp_path: Path, switch_on: SwitchOn) -> None:
+    service = service_with(tmp_path, FakeEngine())
+    project = add_product(service, tmp_path)
+    source_ids = []
+    for name in ("Engineering", "Platform"):
+        repo = repository(tmp_path, name.lower())
+        commit_files(repo, {CODING_STANDARD: b"Prefer direct code.\n", "standards/review-rules.md": b"Read it all.\n"})
+        source_ids.append(add_source(service, repo, name))
+    first, second = source_ids
+    switch_on(service, project.id, first, [CODING_STANDARD])
+
+    with pytest.raises(WorkspaceError) as error:
+        switch_on(service, project.id, second, [CODING_STANDARD])
+
+    assert str(error.value) == (
+        "Product already includes Coding standards from Engineering. Switch one of them off."
+    )
+    switch_on(service, project.id, second, ["standards/review-rules.md"])
+    assert {item.source_id for item in service.projects.get(project.id).skill_sources} == {first, second}
+
+
+@EVERY_UNDELIVERABLE
+def test_an_update_refuses_a_file_agents_cant_load_whole_and_rolls_back(tmp_path: Path, refused: Undeliverable) -> None:
+    repo = repository(tmp_path, "engineering")
+    commit_files(repo, dict.fromkeys(refused.files, b"Short.\n"))
+    service = service_with(tmp_path, FakeEngine())
+    project = add_product(service, tmp_path)
+    source_id = add_source(service, repo, "Engineering")
+    service.skill_library.set_project_items(project.id, source_id, sorted(refused.files))
+    applied = service.skill_library.store.get(source_id).applied_revision
+    commit_files(repo, refused.files)
+    service.skill_library.refresh(source_id)
+
+    with pytest.raises(WorkspaceError) as error:
+        service.skill_library.apply_update(source_id)
+
+    assert str(error.value) == refused.message
+    source, cache = service.skill_library.cache_for(source_id)
+    assert source.applied_revision == applied != source.available_revision
+    assert git(cache, "rev-parse", "HEAD") == applied
+
+
+def test_an_update_refuses_a_second_standard_of_one_kind_and_rolls_back(tmp_path: Path) -> None:
+    service = service_with(tmp_path, FakeEngine())
+    project = add_product(service, tmp_path)
+    source_ids = []
+    for name in ("Engineering", "Platform"):
+        repo = repository(tmp_path, name.lower())
+        commit_files(repo, {CODING_STANDARD: b"Prefer direct code.\n"})
+        source_ids.append(add_source(service, repo, name))
+    save_unchecked(service, project.id, {source_id: [CODING_STANDARD] for source_id in source_ids})
+    commit_files(repo, {CODING_STANDARD: b"Prefer boring code.\n"})
+    service.skill_library.refresh(source_ids[1])
+    applied = service.skill_library.store.get(source_ids[1]).applied_revision
+
+    with pytest.raises(WorkspaceError, match="Product already includes Coding standards from Engineering"):
+        service.skill_library.apply_update(source_ids[1])
+
+    source, cache = service.skill_library.cache_for(source_ids[1])
+    assert source.applied_revision == applied
+    assert git(cache, "rev-parse", "HEAD") == applied
+
+
+def test_an_old_oversize_file_refuses_no_other_change(tmp_path: Path) -> None:
+    old_repo = repository(tmp_path, "engineering")
+    commit_files(old_repo, {"AGENTS.md": b"x" * 130_000, "docs/AGENTS.md": b"Short.\n"})
+    other_repo = repository(tmp_path, "platform")
+    commit_files(other_repo, {"AGENTS.md": b"Run the checks.\n", CODING_STANDARD: b"Prefer direct code.\n"})
+    service = service_with(tmp_path, FakeEngine())
+    project = add_product(service, tmp_path)
+    old, other = add_source(service, old_repo, "Engineering"), add_source(service, other_repo, "Platform")
+    save_unchecked(service, project.id, {old: ["AGENTS.md"]})
+
+    assert service.projects.update(project.id, ProjectUpdateRequest(name="Renamed")).name == "Renamed"
+    service.skill_library.set_project_items(project.id, other, ["AGENTS.md", CODING_STANDARD])
+    service.skill_library.set_project_items(project.id, old, ["AGENTS.md", "docs/AGENTS.md"])
+    commit_files(other_repo, {"AGENTS.md": b"Run every check.\n"})
+    service.skill_library.refresh(other)
+    assert service.skill_library.apply_update(other).update_available is False
+
+    enabled = {item.source_id: item.enabled_paths for item in service.projects.get(project.id).skill_sources}
+    assert enabled == {old: ["AGENTS.md", "docs/AGENTS.md"], other: ["AGENTS.md", CODING_STANDARD]}
+
+
+def test_old_files_over_the_limit_together_refuse_no_other_change(tmp_path: Path) -> None:
+    old_repo = repository(tmp_path, "engineering")
+    commit_files(old_repo, {"AGENTS.md": b"x" * 70_000, "docs/AGENTS.md": b"x" * 70_000})
+    other_repo = repository(tmp_path, "platform")
+    commit_files(other_repo, {"AGENTS.md": b"Run the checks.\n", "docs/AGENTS.md": b"Short.\n"})
+    service = service_with(tmp_path, FakeEngine())
+    project = add_product(service, tmp_path)
+    old, other = add_source(service, old_repo, "Engineering"), add_source(service, other_repo, "Platform")
+    save_unchecked(service, project.id, {old: ["AGENTS.md", "docs/AGENTS.md"], other: ["AGENTS.md"]})
+
+    service.skill_library.set_project_items(project.id, other, ["AGENTS.md", "docs/AGENTS.md"])
+    # An update that leaves the old files' bytes alone applies, in either source.
+    for repo, source_id in ((other_repo, other), (old_repo, old)):
+        commit_files(repo, {"skills/notes/SKILL.md": b"Take notes.\n"})
+        service.skill_library.refresh(source_id)
+        assert service.skill_library.apply_update(source_id).update_available is False
+
+
+def test_an_update_that_grows_the_instruction_files_past_the_limit_is_refused(tmp_path: Path) -> None:
+    repo = repository(tmp_path, "engineering")
+    commit_files(repo, {"AGENTS.md": b"x" * 70_000, "docs/AGENTS.md": b"x" * 70_000})
+    service = service_with(tmp_path, FakeEngine())
+    project = add_product(service, tmp_path)
+    source_id = add_source(service, repo, "Engineering")
+    save_unchecked(service, project.id, {source_id: ["AGENTS.md", "docs/AGENTS.md"]})
+    commit_files(repo, {"docs/AGENTS.md": b"x" * 70_001})
+    service.skill_library.refresh(source_id)
+
+    with pytest.raises(WorkspaceError, match="can’t use docs/AGENTS.md from Engineering: its instruction files would "):
+        service.skill_library.apply_update(source_id)
+
+
+def test_a_sources_files_keep_the_bytes_git_holds(tmp_path: Path, monkeypatch) -> None:
+    config = tmp_path / "gitconfig"
+    config.write_text("[core]\n\tautocrlf = true\n", encoding="utf-8")
+    repo = repository(tmp_path, "engineering")
+    text = b"x" * 9 + b"\n"
+    commit_files(repo, {CODING_STANDARD: text * 9_600})
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    service = service_with(tmp_path, FakeEngine())
+    project = add_product(service, tmp_path)
+    source_id = add_source(service, repo, "Engineering")
+
+    service.skill_library.set_project_items(project.id, source_id, [CODING_STANDARD])
+
+    _, cache = service.skill_library.cache_for(source_id)
+    assert (cache / CODING_STANDARD).stat().st_size == 96_000
+
+
+@EVERY_SAVE
+def test_an_old_oversize_file_can_be_switched_off(tmp_path: Path, switch_on: SwitchOn) -> None:
+    repo = repository(tmp_path, "engineering")
+    commit_files(repo, {"AGENTS.md": b"x" * 130_000, "docs/AGENTS.md": b"x" * 97_000})
+    service = service_with(tmp_path, FakeEngine())
+    project = add_product(service, tmp_path)
+    source_id = add_source(service, repo, "Engineering")
+    save_unchecked(service, project.id, {source_id: ["AGENTS.md", "docs/AGENTS.md"]})
+
+    switch_on(service, project.id, source_id, ["docs/AGENTS.md"])
+
+    [binding] = service.projects.get(project.id).skill_sources
+    assert binding.enabled_paths == ["docs/AGENTS.md"]
+
+
+def test_a_code_task_gets_no_standard(tmp_path: Path) -> None:
+    repo = repository(tmp_path, "engineering")
+    commit_files(repo, {CODING_STANDARD: b"Prefer direct code.\n", "AGENTS.md": b"Run the checks.\n"})
+    engine = FakeEngine()
+    service = service_with(tmp_path, engine)
+    project = add_product(service, tmp_path)
+    source_id = add_source(service, repo, "Engineering")
+    service.skill_library.set_project_items(project.id, source_id, ["AGENTS.md", CODING_STANDARD])
+
+    created = service.create_session(
+        SessionCreateRequest(project_id=project.id, prompt="Apply the team guidance"), CREDS, "fake", "fake-model",
+    )
+    wait_for_status(service, created.id, SessionStatus.completed)
+
+    assert [item.source_path for item in service.get_session(created.id).resolved_skills] == ["AGENTS.md"]
+    assert "Run the checks." in engine.configs[0].developer_instructions
+    assert "Prefer direct code." not in engine.configs[0].developer_instructions
 
 
 def test_legacy_skill_snapshot_view_on_resume_and_fork(tmp_path: Path) -> None:

@@ -20,7 +20,7 @@ from cowork.common.paths import desktop_coding_root
 from cowork.db import scoped
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE
-from cowork.factory import launches
+from cowork.factory import launches, team_guidance
 from cowork.factory.skill_layer_contract import (
     FACTORY_SKILL_LAYERS_PATH,
     FACTORY_SKILL_SOURCE_UPDATE_PATH,
@@ -184,7 +184,9 @@ async def test_every_projects_team_layer_reads_through_one_library(store, projec
     for each Project, as a launch does."""
     team.library.set_project_items(projects.billing, team.source_id, [TEAM_PATH])
     built = []
-    monkeypatch.setattr(launches, "desktop_skill_library", lambda: built.append("library"))
+    # The team layer builds its own library in team_guidance, and a launch builds one in launches.
+    for module in (launches, team_guidance):
+        monkeypatch.setattr(module, "desktop_skill_library", lambda: built.append("library"))
     projects_by_name = by_name(await read_layers())
     assert [projects_by_name[name]["skills"][NAME]["layer"] for name in ("auth", "billing")] == ["team", "team"]
     assert built == []

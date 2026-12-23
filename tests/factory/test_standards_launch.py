@@ -1,7 +1,7 @@
 """What a launch gets beside test_standards.py's cases: a Codex tab's standards, a Build's Coding standards after
 Cowork quits and restores it, a Project's own Claude Code memory folder at a relaunch, a stored memory folder that
 Cowork now refuses, and the memory folder that only Claude Code takes. The engine's instructions read the session's
-launch once."""
+launch once, and each harness reads the team's files with no writer lock and no transaction held."""
 
 import logging
 from pathlib import Path
@@ -10,7 +10,7 @@ from uuid import UUID
 import pytest
 from pydantic import ValidationError
 
-from cowork.factory import launch_memory, launches, other_stores, standards, write_path
+from cowork.factory import launch_memory, launches, other_stores, standards, team_guidance, write_path
 from cowork.factory import relaunch as relaunches
 from cowork.factory.contract import CodexRelaunchAnswer, ExtraFoldersWrite, GoCheckAnswer, GoCheckRequest
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
@@ -23,6 +23,7 @@ from cowork.factory.standards import STANDARDS_HEADING, set_memory_folder
 from cowork.factory.write_path import write_transaction, writer_lock
 from cowork.harnesses.memory.registry import STANDARD_REGISTRY, StandardSlot
 from cowork.models.project import Project
+from tests.factory.both_ways_standards import add_team_source
 from tests.factory.test_codex_tab import CODEX_PICK, codex_check, codex_launched, exit_tab
 from tests.factory.test_hosted_tab_relaunch import exited, launched, relaunch
 from tests.factory.test_launch_go import (  # noqa: F401
@@ -80,6 +81,22 @@ def _checks_under_the_writer_lock(db_uri: str, monkeypatch) -> list[bool]:
         return check(**kwargs)
 
     monkeypatch.setattr(standards, "memory_folder_refusal", checked)
+    return held
+
+
+def team_reads(db_uri: str, monkeypatch) -> list[tuple[bool, int]]:
+    """For each read of a team source from here on, its catalog and its git process alike, whether the thread that ran
+    it held the store's writer lock, and how many of the store's connections a transaction held."""
+    engines = write_path._engines_for(db_uri=db_uri)
+    read = team_guidance._source_files
+    held: list[tuple[bool, int]] = []
+
+    def reading(**kwargs):
+        in_transactions = engines.readers.pool.checkedout() + engines.writer.pool.checkedout()
+        held.append((engines.write_lock._is_owned(), in_transactions))
+        return read(**kwargs)
+
+    monkeypatch.setattr(team_guidance, "_source_files", reading)
     return held
 
 
@@ -166,6 +183,43 @@ async def test_the_engine_instructions_read_the_sessions_launch_once(store, monk
     assert reads == [session_id]
     assert _headings(text) == _expected("build")
     assert text.index("Your job skill is") < text.index("Developer.") < text.index(STANDARDS_HEADING)
+
+
+@pytest.mark.parametrize("harness", PICKS)
+async def test_the_team_files_are_read_while_no_writer_lock_and_no_transaction_is_held(
+    store, tmp_path, monkeypatch, harness,
+):
+    """The read opens the sources' catalog and starts git, which can hang on a network volume that dropped. The go
+    and the relaunch of a hosted tab, and an engine session's opening, each run it with nothing held, so every other
+    Factory write goes on meanwhile. Anton's turns have the same check in test_team_guidance.py."""
+    source = add_team_source(root=tmp_path, db_uri=store.db_uri, project_id=store.project_id,
+                             files={"AGENTS.md": b"Team: ask before you add a dependency."}, monkeypatch=monkeypatch)
+    source.switch_on(["AGENTS.md"])
+    held = team_reads(store.db_uri, monkeypatch)
+    if harness == "codex_engine":
+        _fit_kind(store, "build")
+        store_go_directly(store, pick=ENGINE_PICK, go_by="click")
+        session_id = _session()
+        _engine_go(store, session_id=session_id)
+        # The engine's go reads none, since its runtime reads them when it opens.
+        assert held == []
+        text = engine_memory_instructions(db_uri=store.db_uri, session_id=session_id, project_id=store.project_id,
+                                          instructions="Developer.")
+        assert held == [(False, 0)]
+    else:
+        async with _client() as client:
+            if harness == "claude_code":
+                agent = await launched(client=client, store=store)
+                await exited(client=client, agent=agent, quitting=True)
+                session_id, seq = agent.session_id, agent.launch_seq
+            else:
+                session_id, seq = await codex_launched(client, store)
+                await exit_tab(client, session_id=session_id, seq=seq, quitting=True, exit_code=None)
+            response = await relaunch(client=client, session_id=session_id, intent="restore", seq=seq)
+        assert response.status_code == 200, response.text
+        text = response.json()["memory_md"]
+        assert held == [(False, 0)] * 2
+    assert "Team: ask before you add a dependency." in text
 
 
 # Claude Code's memory folder.

@@ -2,15 +2,28 @@ from __future__ import annotations
 
 import os
 import re
+import stat
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from types import MappingProxyType
 from typing import TextIO
 
 from anton.core.tools.skill_format import parse_skill_text
 
+from cowork.coding.skill_models import SOURCE_ITEMS_MAX
+from cowork.harnesses.memory.registry import StandardSlot
 from cowork.models.skill import is_factory_skill
 
+#: A repository's top-level folder that holds its team's standards.
+_STANDARDS_FOLDER = "standards"
+#: The path of each file a team source supplies as a standard, exact in case, and the standard it is.
+TEAM_STANDARD_FILES: Mapping[str, StandardSlot] = MappingProxyType({
+    f"{_STANDARDS_FOLDER}/coding-standards.md": StandardSlot.CODING,
+    f"{_STANDARDS_FOLDER}/writing-register.md": StandardSlot.WRITING,
+    f"{_STANDARDS_FOLDER}/review-rules.md": StandardSlot.REVIEW,
+})
 _INSTRUCTION_FILES = {"agents.md", "claude.md", "instructions.md"}
 _WORKFLOW_SUFFIXES = {".yml", ".yaml"}
 _IGNORED_DIRECTORIES = {".git", ".next", ".venv", "__pycache__", "build", "dist", "node_modules", "venv"}
@@ -19,15 +32,22 @@ _FRONTMATTER_DESCRIPTION = re.compile(r"^description:\s*['\"]?(.*?)['\"]?\s*$", 
 
 @dataclass(frozen=True)
 class GuidanceItemSpec:
+    #: ``skill``, ``instructions``, ``workflow`` or ``standard``.
     kind: str
     name: str
     path: str
     description: str = ""
+    #: Which standard the file is; None for every kind but ``standard``.
+    standard: StandardSlot | None = None
+    #: The file's bytes, by stat.
+    size: int = 0
 
 
-def discover_guidance_items(cache: Path, *, limit: int = 250) -> list[GuidanceItemSpec]:
-    """Discover portable agent guidance without following repository symlinks."""
-    items: list[GuidanceItemSpec] = []
+def discover_guidance_items(cache: Path, *, limit: int = SOURCE_ITEMS_MAX) -> list[GuidanceItemSpec]:
+    """Discover portable agent guidance without following repository symlinks. The team's standards come first and
+    don't count toward ``limit``, so a source with many skills still lists them and they push no skill out."""
+    items = _team_standards(cache)
+    limit += len(items)
     for directory, directories, files in os.walk(cache, followlinks=False):
         current = Path(directory)
         directories[:] = sorted(
@@ -38,7 +58,8 @@ def discover_guidance_items(cache: Path, *, limit: int = 250) -> list[GuidanceIt
         )
         for filename in sorted(files):
             path = current / filename
-            if path.is_symlink():
+            size = _file_size(path)
+            if size is None:
                 continue
             relative_path = path.relative_to(cache)
             relative = relative_path.as_posix()
@@ -50,15 +71,50 @@ def discover_guidance_items(cache: Path, *, limit: int = 250) -> list[GuidanceIt
                         name=path.parent.name,
                         path=relative,
                         description=_skill_description(path),
+                        size=size,
                     )
                 )
             elif lower_name in _INSTRUCTION_FILES:
-                items.append(GuidanceItemSpec(kind="instructions", name=path.name, path=relative))
+                items.append(GuidanceItemSpec(kind="instructions", name=path.name, path=relative, size=size))
             elif _is_github_workflow(relative_path):
-                items.append(GuidanceItemSpec(kind="workflow", name=path.stem, path=relative))
+                items.append(GuidanceItemSpec(kind="workflow", name=path.stem, path=relative, size=size))
             if len(items) >= limit:
                 return items
     return items
+
+
+def _team_standards(cache: Path) -> list[GuidanceItemSpec]:
+    """The files of ``TEAM_STANDARD_FILES`` that the repository holds. Their names are matched against the folders'
+    listings, since a file system that ignores case also opens ``Standards`` as ``standards``."""
+    folder = cache / _STANDARDS_FOLDER
+    if _STANDARDS_FOLDER not in _names(cache) or folder.is_symlink():
+        return []
+    names = _names(folder)
+    items: list[GuidanceItemSpec] = []
+    for relative, slot in TEAM_STANDARD_FILES.items():
+        path = cache / relative
+        size = _file_size(path) if path.name in names else None
+        if size is not None:
+            items.append(GuidanceItemSpec(kind="standard", name=path.name, path=relative, standard=slot, size=size))
+    return items
+
+
+def _names(folder: Path) -> set[str]:
+    """The names in ``folder``; none for one that can't be listed, as ``os.walk`` passes over it."""
+    try:
+        return set(os.listdir(folder))
+    except OSError:
+        return set()
+
+
+def _file_size(path: Path) -> int | None:
+    """The bytes of the regular file at ``path``, by stat. None for a link, for anything else that isn't a file, and
+    for one that went after its folder was listed."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    return info.st_size if stat.S_ISREG(info.st_mode) else None
 
 
 def _delimiter_line(stream: TextIO, line: str) -> bool:

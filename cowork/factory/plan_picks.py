@@ -21,10 +21,10 @@ The call's PostToolUse then answers a stop (``claude_hook_decisions.restart_stop
 under "PostToolUse:ExitPlanMode hook stopped Claude" and does no work. That report also finishes the ask as
 answered (``claude_permission_asks``), and the same write saves the rows as the agent's picks for its next start
 (``cowork.factory.session_picks``). The window then ends the idle process and starts it again on the same
-conversation with them, and types the go's line, which names the writer's own build step
-(``engine_plan_go.build_line``). An approval that never reaches the agent is discarded with its rows, and the
-agent's picks stay as they were. Rows equal to what the process runs at restart nothing, so the approval is a
-plain one.
+conversation with them, and types the go's line, which names the writer's own build step, or a stop its skill
+declares before that step while no person has answered it (``engine_plan_go.build_line``). An approval that never
+reaches the agent is discarded with its rows, and the agent's picks stay as they were. Rows equal to what the
+process runs at restart nothing, so the approval is a plain one.
 
 The held approval's go belongs to the plan ask and not to a launch (``held_approvals_in_transaction``). Every
 start of the agent on the plan's conversation carries it (``held_plan_go``) until a prompt starts a turn in a
@@ -47,7 +47,7 @@ from sqlmodel import Session, col, select
 from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_records import HookMatch, PlanPicks, PlanRestart
 from cowork.factory.contract import ClaudeStartEffort, GoMode, HeldPlanGo
-from cowork.factory.engine_plan_go import build_line
+from cowork.factory.engine_plan_go import build_line, owed_before_build
 from cowork.factory.event_stream import UnknownSession
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.handoffs import WRITER_PLANS
@@ -275,15 +275,16 @@ def held_plan_go(
     ``conversation`` is the digest of the conversation the start resumes, as an ask's mark keeps it
     (``claude_permission_asks.id_digest``). The go's line goes only into the conversation that holds the plan,
     so a start that resumes another one carries none. ``flow_agent`` is the agent's own, whose build step the
-    line names. ``go_mode`` is the mode Approve plan sets for this agent
-    (``cowork.factory.claude_permission_asks.go_mode``)."""
+    line names, or a stop its skill still owes before that step (``engine_plan_go.owed_before_build``).
+    ``go_mode`` is the mode Approve plan sets for this agent (``cowork.factory.claude_permission_asks.go_mode``)."""
     held = _held_writer_approval(
         session=session, session_id=session_id, conversation=conversation, flow_agent=flow_agent,
     )
     if held is None:
         return None
     return HeldPlanGo(
-        permission_mode=go_mode, line=build_line(flow_agent),
+        permission_mode=go_mode,
+        line=build_line(flow_agent, owed=owed_before_build(db=session, plan=held, flow_agent=flow_agent)),
         note=HookMatch.model_validate(held.hook_match).held_note,
     )
 

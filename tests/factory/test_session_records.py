@@ -508,6 +508,23 @@ def test_answers_by_auto_and_asks_that_are_starts_or_unlisted(store, project):
     ]
 
 
+def test_continue_at_a_stop_the_skill_declares_counts_as_an_answer_with_its_wait(store, project):
+    work_item_id = _work_item(store=store, project=project)
+    _launch(store=store, project=project, session_id="tab", work_item_id=work_item_id)
+    get_ask_broker(db_uri=store.db_uri).open(
+        ask=Ask(ask_id="design", summary="Read the design.", kind="skill_stop", skill_step_id="design",
+                session_id="tab", harness="claude_code", work_item_id=work_item_id, answerable_in=["inbox"]),
+        user_id=OWNER, project_id=project, source="sidecar",
+    )
+    _append(store=store, event=ev.AskAnswered(
+        **_envelope(project=project, session_id="tab"), source="window",
+        data=ev.AskAnsweredData(ask_id="design", decision="continue_step", answered_in="inbox", waited_seconds=90),
+    ))
+
+    assert [(i.kind, i.actor, i.waited_seconds, i.ask_id)
+            for i in read_interventions(db_uri=store.db_uri, session_id="tab")] == [("answer", "user", 90, "design")]
+
+
 def test_a_redo_and_a_continuation_are_stored_as_sent(store, project):
     work_item_id = _work_item(store=store, project=project)
     _launch(store=store, project=project, session_id="first", work_item_id=work_item_id)

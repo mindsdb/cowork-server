@@ -73,6 +73,7 @@ ASK_INTERVENTIONS: dict[AskKind, InterventionKind] = {
     "question": "answer",
     "plan_review": "answer",
     "sign_off": "answer",
+    "skill_stop": "answer",
     "rule_proposal": "answer",
     "kept_ask": "answer",
 }

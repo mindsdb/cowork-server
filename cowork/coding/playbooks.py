@@ -207,7 +207,12 @@ class PlaybookService:
         return project, project.playbook, cache
 
     def _discover(self, cache: Path) -> list[PlaybookItem]:
-        return [PlaybookItem(**item.__dict__) for item in discover_guidance_items(cache)]
+        # A playbook has no standards: only a team source supplies them.
+        return [
+            PlaybookItem(kind=item.kind, name=item.name, path=item.path, description=item.description)
+            for item in discover_guidance_items(cache)
+            if item.kind != "standard"
+        ]
 
     def _items(self, project: CodeProject, cache: Path) -> list[PlaybookItem]:
         disabled = set(project.playbook.disabled_items if project.playbook else [])
