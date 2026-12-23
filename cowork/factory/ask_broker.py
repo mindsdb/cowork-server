@@ -748,6 +748,16 @@ def reopen_launch_ask(
     return auto_log_page_id
 
 
+def open_waits(*, session: Session, session_id: str) -> list[AskRow]:
+    """The session's open asks that hold the agent, oldest first. The sub-issues' card holds nothing
+    (``opened_ahead``), and neither does a question on the agent's Library page."""
+    rows = session.exec(select(AskRow).where(
+        AskRow.session_id == session_id, AskRow.state == "open", col(AskRow.kind).in_(WAITING_ASK_KINDS),
+        col(AskRow.page_id).is_(None),
+    ).order_by(col(AskRow.opened_at), col(AskRow.opened_seq), col(AskRow.ask_id))).all()
+    return [row for row in rows if not opened_ahead(kind=row.kind, source=row.source)]
+
+
 def submitted_sign_off(*, row: AskRow) -> bool:
     """An agent's submitted sign-off, which a relaunch, such as a restore after Cowork quits, leaves open: Sign off
     and Send back start the next agent or a redo, so neither needs the process that asked."""

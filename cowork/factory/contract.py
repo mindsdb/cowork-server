@@ -487,6 +487,77 @@ FACTORY_PROJECT_LIBRARY_FOLDER_PLAN_PATH = FACTORY_PROJECT_LIBRARY_FOLDER_PATH +
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 FACTORY_PROJECT_SHARED_CONTEXT_PATH = "/api/v1/factory/projects/{project_id}/shared-context"
 
+#: The Claude Code sessions on this computer that a project's Claude Code
+#: agents may message: GET reads the list and PUT replaces it. The PUT needs
+#: the window's proof and ``FACTORY_SIGNED_IN_HEADER``.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+FACTORY_PROJECT_MESSAGE_SESSIONS_PATH = "/api/v1/factory/projects/{project_id}/message-sessions"
+
+#: The most session names one project lists.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+MESSAGE_SESSIONS_MAX = 16
+
+#: The longest session name a project lists, in Unicode code points after its
+#: NFC form is trimmed.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+MESSAGE_SESSION_NAME_MAX_CHARS = 100
+
+#: The character that stands for any text in a listed name, the empty text
+#: included. A name holds at most one.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+MESSAGE_SESSION_WILDCARD = "*"
+
+#: The fewest characters a name with a wildcard holds beside it, spaces not
+#: counted, so one name can't open nearly every session.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+MESSAGE_SESSION_WILDCARD_MIN_CHARS = 3
+
+
+class MessageSessionRefusalCode(StrEnum):
+    """Why Save refused a session name.
+    Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    #: The first name past ``MESSAGE_SESSIONS_MAX``, repeats not counted.
+    too_many = "too_many"
+    #: Nothing is left of the name once it is trimmed.
+    empty = "empty"
+    too_long = "too_long"
+    #: A control character, a line break inside the name, or an invisible format character.
+    invalid_characters = "invalid_characters"
+    #: More than one wildcard, or fewer than ``MESSAGE_SESSION_WILDCARD_MIN_CHARS`` characters beside it.
+    wildcard_too_wide = "wildcard_too_wide"
+
+
+class MessageSessionRefusalDetail(BaseModel):
+    """The 422 ``detail`` of a Save that refused a session name. Save changed
+    nothing. Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    code: MessageSessionRefusalCode
+    #: The name as the user sent it, with ``?`` for a lone surrogate.
+    name: str
+
+
+class MessageSessions(BaseModel):
+    """The session names a project lists, in the user's order. Mirrored in
+    cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    project_id: str
+    names: list[str]
+
+
+class MessageSessionsWrite(BaseModel):
+    """Save's body, which replaces the project's whole list.
+    Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+
+    names: list[str]
+
+
 #: Maximum Unicode code points in the title sent by the window.
 LIBRARY_MAX_TITLE_CHARS = 512
 
@@ -2868,6 +2939,7 @@ FACTORY_SIGNED_IN_ROUTES: tuple[FactorySignedInRoute, ...] = (
     FactorySignedInRoute(method="PATCH", path=FACTORY_PROJECT_LIBRARY_FOLDER_PATH),
     FactorySignedInRoute(method="POST", path=FACTORY_PROJECT_LIBRARY_FOLDER_LISTING_PATH),
     FactorySignedInRoute(method="POST", path=FACTORY_PROJECT_LIBRARY_FOLDER_PLAN_PATH),
+    FactorySignedInRoute(method="PUT", path=FACTORY_PROJECT_MESSAGE_SESSIONS_PATH),
     FactorySignedInRoute(method="POST", path=REPOSITORY_IMPORT_ADD_PATH),
     FactorySignedInRoute(method="POST", path=REPOSITORY_IMPORT_PREVIEW_PATH),
     FactorySignedInRoute(method="PATCH", path=FACTORY_PROJECT_SHARED_CONTEXT_PATH),

@@ -15,6 +15,7 @@ from weakref import WeakValueDictionary
 
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import JsonValue, ValidationError
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.requests import ClientDisconnect
 
 from cowork.capability_tokens import CapabilityRecord, live_hook_sessions
@@ -22,10 +23,12 @@ from cowork.factory.claude_permission_asks import ClaudePermissions, HookReply
 from cowork.factory.codex_hook_inputs import CODEX_HOOK_INPUT, CodexHook, CodexHookInput, hook_key
 from cowork.factory.codex_hook_inputs import SessionStart as CodexSessionStart
 from cowork.factory.contract import HostedHarness
-from cowork.factory.credentials import HOOKS_PATH, SocketCapabilityMiddleware
+from cowork.factory.credentials import HOOKS_PATH, SEND_GATE_PATH, SocketCapabilityMiddleware
 from cowork.factory.hook_inputs import HOOK_INPUT, ClaudeHook, PermissionRequest, UserPromptSubmit, source_event_id
 from cowork.factory.mcp import router as mcp_router
+from cowork.factory.mcp_hooks import WRONG_AGENT, refuse_wrong_agent
 from cowork.factory.mcp_hooks import router as mcp_hooks_router
+from cowork.factory.send_gate import SendGateAnswer, SendGateRequest, decide_send
 from cowork.streaming.disconnect import DisconnectWatch
 
 if TYPE_CHECKING:
@@ -430,5 +433,26 @@ def create_hook_app(
     @app.post(HOOKS_PATH, response_model=None)
     async def receive_hook(request: Request) -> dict[str, JsonValue]:
         return await hook_receiver.handle(request, db_uri=db_uri, account_home=account_home)
+
+    @app.post(SEND_GATE_PATH)
+    async def receive_send(request: Request) -> SendGateAnswer:
+        # The desktop's hook refuses the message on any answer but 200, so every failure here keeps it unsent.
+        capability: CapabilityRecord = request.state.capability
+        scope = capability.scope
+        assert scope is not None
+        if scope.harness != "claude_code":
+            await refuse_wrong_agent(request, capability)
+            raise HTTPException(status_code=403, detail=WRONG_AGENT)
+        body = await _read_hook_body(request)
+        try:
+            send = SendGateRequest.model_validate_json(body)
+        except ValidationError:
+            # Pydantic's input can contain the names the agent wrote.
+            raise HTTPException(status_code=422, detail="Invalid send") from None
+        try:
+            return await asyncio.to_thread(decide_send, scope=scope, session_id=capability.session_id, request=send)
+        except SQLAlchemyError as error:
+            logger.error("Could not decide a message to a Claude Code session (%s)", type(error).__name__)
+            raise HookStorageUnavailable() from None
 
     return app

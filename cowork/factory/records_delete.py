@@ -5,8 +5,9 @@ A records delete removes what Factory recorded about an agent: its session
 record with its conversations, interventions, requests and turns, its
 measurement rows and rollups, its rule turns, the prompts the window
 submitted to it, the records of the text sends desktop main queued for it,
-the user's text from Chat or the coordinator's panel (``send_records``), and
-its events. It keeps the event kinds that belong to
+the user's text from Chat or the coordinator's panel (``send_records``), its
+allowed sends to the Claude Code sessions its Project lists (``send_gate``),
+and its events. It keeps the event kinds that belong to
 records it keeps (every ``ask.*`` kind and ``KEPT_EVENT_KINDS``), and the
 tables ``KEPT_TABLES`` names, each for its reason: the agent's Agents row,
 its asks, memory, mail, pull requests, Library pages, the Library tray's
@@ -262,6 +263,7 @@ _SESSION_TABLES: tuple[str, ...] = (
     "factory_mindshub_reads",
     "factory_claude_usage_periods",
     "factory_send_records",
+    "factory_session_send_decisions",
 )
 
 #: The tables a delete seeds rows in for an open launch beside its empty

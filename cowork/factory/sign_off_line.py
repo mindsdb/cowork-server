@@ -502,9 +502,9 @@ def _hosted_line_on_its_way(*, db: Session, session_id: str, answered_at: dateti
     ).limit(1)).first() is not None
 
 
-def lines_on_their_way(*, db: Session, owner: str) -> set[str]:
-    """The work items of ``owner``'s agents whose due line (_due_line) is on its way to them now, read in the
-    caller's transaction: the Sign off was answered, or its line claimed, under ``SUBMIT_CHECK`` ago, or a hosted
+def agents_with_line_on_its_way(*, db: Session, owner: str) -> dict[str, str]:
+    """``owner``'s agents whose due line (_due_line) is on its way to them now, each session with its work item, read
+    in the caller's transaction: the Sign off was answered, or its line claimed, under ``SUBMIT_CHECK`` ago, or a hosted
     tab's line waits in desktop main's queue or was typed that recently (_hosted_line_on_its_way). The agent's next
     turn ends the wait, and a line that never arrives stops counting once those times pass, when Continue carries it.
     """
@@ -517,7 +517,7 @@ def lines_on_their_way(*, db: Session, owner: str) -> set[str]:
     lately = or_(col(AskRow.answered_at) >= recent, col(AskRow.go_used_at) >= recent, col(AskRow.session_id).in_(held))
     candidates = {*db.exec(select(AskRow.session_id).where(AskRow.user_id == owner, *_line_asks(), lately)).all(),
                   *db.exec(select(AskRow.session_id).where(AskRow.user_id == owner, *plan_line_asks(), lately)).all()}
-    items: set[str] = set()
+    agents: dict[str, str] = {}
     for session_id in candidates:
         assert session_id is not None
         try:
@@ -528,8 +528,13 @@ def lines_on_their_way(*, db: Session, owner: str) -> set[str]:
             continue
         claimed_lately = any(at is not None and at >= recent for at in (row.answered_at, row.go_used_at))
         if claimed_lately or _hosted_line_on_its_way(db=db, session_id=session_id, answered_at=row.answered_at):
-            items.add(row.work_item_id)
-    return items
+            agents[session_id] = row.work_item_id
+    return agents
+
+
+def lines_on_their_way(*, db: Session, owner: str) -> set[str]:
+    """The work items of ``owner``'s agents whose line is on its way to them now (``agents_with_line_on_its_way``)."""
+    return set(agents_with_line_on_its_way(db=db, owner=owner).values())
 
 
 def send_continue_line(*, db_uri: str, owner: str, session_id: str) -> SessionContinueSent:
