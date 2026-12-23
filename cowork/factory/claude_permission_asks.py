@@ -30,8 +30,8 @@ from cowork.factory.ask_broker import (
 )
 from cowork.factory.ask_records import Ask, AskKind, AskQuestion, DraftPr, Grant, HookMatch, TerminalReason
 from cowork.factory.claude_agent_view import (
-    AskDialog, ScreenSeen, hook_ask_shows, hooks_hold_answers, moved_past_dialog, open_agent_list_ask_in_transaction,
-    screen_seen,
+    AskDialog, ScreenSeen, hook_ask_shows, hooks_hold_answers, moved_past_dialog, note_transcript,
+    open_agent_list_ask_in_transaction, screen_seen,
 )
 from cowork.factory.claude_hook_decisions import (
     DIALOG_TOOLS, QUESTION_TOOL, GoMode, HookAnswer, StopAnswer, ask_questions, plan_decision, plan_text, question_decision,
@@ -136,6 +136,9 @@ class ClaudePermissions:
                     "hook_event_name": hook.payload.hook_event_name, "reason": reason,
                 })
             return
+        if hook.payload.agent_id is None:
+            note_transcript(db_uri=self.db_uri, session_id=hook.capability.session_id, launch_seq=launch.seq,
+                            path=hook.payload.transcript_path)
         if not _changes_asks(hook.payload):
             with self._lock:
                 if (launch.seq, hook.payload.session_id) not in self._sent:
@@ -991,35 +994,38 @@ def _of_new_dialog(*, db: Session, cards: list[AskRow], payload: Notification, b
     """Whether a ``permission_prompt`` reminder whose shim started at ``began`` is of a new dialog, though it found
     ``cards`` open for the dialog it can be. Claude Code sends one such reminder per dialog, about 6 s after the dialog
     opens (fixtures/claude_2_1_355), so a card that a reminder of the same agent already opened or took over
-    (``HookMatch.reminder_began``) stood for an earlier dialog, which the Terminal answered. The agent list's card and
-    a hook's ask have had no reminder yet, so a reminder takes them over or counts as theirs. A reminder whose shim
-    started no later than the card's own reminder is that reminder relayed again, and so is one that comes while the
-    card's dialog surely still shows (``_still_shows``)."""
+    (``HookMatch.reminder_began``) stood for an earlier dialog, once something says that dialog went since that
+    reminder (``_dialog_went``): those cards close as answered in the Terminal. The agent list's card and a hook's ask
+    have had no reminder yet, so a reminder takes them over or counts as theirs. A reminder whose shim started no
+    later than the card's own reminder is that reminder relayed again. With nothing that says the card's dialog went,
+    the reminder joins the card: a teammate's reminder names no agent, and a dialog that Claude Code draws anew can be
+    reminded of twice."""
     if not cards:
         return False
     for card in cards:
         mark = HookMatch.model_validate(card.hook_match)
         if mark.origin != "permission_prompt" or mark.reminder_began is None or began <= mark.reminder_began \
-                or not _owners(card, payload) or _still_shows(db=db, card=card, since=mark.reminder_began,
-                                                              screen=screen, launch_seq=launch_seq):
+                or not _owners(card, payload) or not _dialog_went(db=db, card=card, since=mark.reminder_began,
+                                                                  screen=screen, launch_seq=launch_seq,
+                                                                  transcript=payload.transcript_path):
             return False
     return True
 
 
-def _still_shows(*, db: Session, card: AskRow, since: datetime, screen: ScreenSeen | None, launch_seq: int) -> bool:
-    """Whether the dialog of a reminder's card, whose reminder's shim started at ``since``, surely still shows: a poll
-    read the screen since then, every read since then found a permission dialog (``ScreenSeen.shows``) and none
-    missed, the dialog on screen never changed and never went, and no turn end or tool report says the agent moved
-    past it (``claude_agent_view.moved_past_dialog``). The recordings show one reminder per dialog, but none remounts
-    a dialog, so a second reminder of the dialog on screen can't be ruled out. Two dialogs of the same tool back to
-    back read the same, so the first one's tool report, or a read in the gap between them, tells them apart."""
-    if (screen is None or screen.missed or screen.since(since) is None
-            or (screen.changed_at is not None and screen.changed_at > since)
-            or (screen.gone_at is not None and screen.gone_at >= since)
-            or not screen.shows(AskDialog.of(card), since=since)):
-        return False
-    return not moved_past_dialog(db, session_id=card.session_id, launch_seq=launch_seq, after=since,
-                                 reading=screen.latest, agent=HookMatch.model_validate(card.hook_match).agent)
+def _dialog_went(*, db: Session, card: AskRow, since: datetime, screen: ScreenSeen | None, launch_seq: int,
+                 transcript: str | None) -> bool:
+    """Whether something says the dialog of a reminder's card, whose reminder's shim started at ``since``, went since
+    then: a poll read the screen and found no dialog (``ScreenSeen.cleared_at``), read another dialog, or saw the row
+    move on from the wait (``ScreenSeen.parted_at``), or a turn end or a tool report from the dialog's agent says the
+    agent moved past it (``claude_agent_view.moved_past_dialog``). A failed read, an unknown screen and a lost one say
+    nothing, so a missed read never parts one dialog in two. Two dialogs of the same tool and agent back to back, with
+    no poll in the gap between them and no tool report, read as one, so the second one's reminder joins the first
+    one's card, which then stands for both. ``transcript`` is the writer's session file the reminder names."""
+    if screen is not None and any(at is not None and at >= since for at in (screen.cleared_at, screen.parted_at)):
+        return True
+    reading = (screen.held or screen.latest or screen.went) if screen is not None else None
+    return moved_past_dialog(db, session_id=card.session_id, launch_seq=launch_seq, after=since, reading=reading,
+                             agent=HookMatch.model_validate(card.hook_match).agent, transcript=transcript)
 
 
 def _reminded_summary(*, screen: ScreenSeen | None, began: datetime) -> str:

@@ -19,7 +19,7 @@ from cowork.factory import claude_agent_view, events, linear_permission_hooks
 from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.ask_records import Ask, Grant, HookMatch, ask_from_row
-from cowork.factory.claude_agent_view import SEEN_TTL, observe_agent_view, record_sidecar_restart
+from cowork.factory.claude_agent_view import DARK_SCREEN_SETTLE, SEEN_TTL, observe_agent_view, record_sidecar_restart
 from cowork.factory.claude_hook_adapter import store_hook_with_permissions
 from cowork.factory.claude_hook_decisions import SetMode
 from cowork.factory.claude_permission_asks import ClaudePermissions, HookWait, inbox_answers
@@ -106,12 +106,14 @@ def launch(home, *, session_id: str = SESSION, launched_at: datetime = START, ha
 
 def poll(home, seq: int, seconds: float, status=None, waiting_for=None, *, session_id: str = SESSION,
          pid: int = PID, polled_at: datetime | None = None, spawned_at: datetime = START,
-         now: datetime | None = None, screen: AgentViewScreen | None = None, unread: bool = False) -> AgentViewAnswer:
+         now: datetime | None = None, screen: AgentViewScreen | None = None, unread: bool = False,
+         lost: bool = False) -> AgentViewAnswer:
     """Post one poll. The spawn defaults to ``START``, so the launch's own time decides when its hooks are late. With
-    ``unread``, the poll leaves ``screen`` out, as desktop main does when its read of the screen failed."""
+    ``unread``, the poll leaves ``screen`` out, as desktop main does when its read of the screen failed; with ``lost``,
+    it posts a null screen with ``screen_lost``, as desktop main does once the tab has no screen to read."""
     when = polled_at or at(seconds)
     row = AgentViewRow(status=status, waiting_for=waiting_for) if status else None
-    read = {} if unread else {"screen": screen}
+    read = {} if unread else {"screen": None, "screen_lost": True} if lost else {"screen": screen}
     return observe_agent_view(db_uri=home.db_uri, now=now or when, poll=AgentViewPoll(polled_at=when, sessions=[
         AgentViewSession(session_id=session_id, launch_seq=seq, pid=pid, spawned_at=spawned_at, row=row, **read),
     ]))
@@ -2030,10 +2032,11 @@ def _tool_reports(home, seq: int, seconds: float, *, tool: str = "mcp__claude_ai
          tool_use_id=use_id, tool_input={}, tool_response={}, **agent)
 
 
-def _reminder(home, seq: int, seconds: float, permissions: ClaudePermissions) -> None:
+def _reminder(home, seq: int, seconds: float, permissions: ClaudePermissions, **agent) -> None:
+    """Claude Code's reminder of the dialog on screen; with ``agent``, a subagent's."""
     hook(home, seq, seconds, "Notification", permissions=permissions, prompt_id="p1",
          notification_type="permission_prompt", message="Claude needs your permission",
-         started_at=at(seconds).isoformat())
+         started_at=at(seconds).isoformat(), **agent)
 
 
 @pytest.mark.parametrize("status", [None, "busy"])
@@ -2766,9 +2769,9 @@ def test_a_reading_of_no_dialog_under_a_waiting_row_still_needs_two_polls(home):
 @pytest.mark.parametrize("status", ["busy", None])
 @pytest.mark.parametrize("opener", ["reminder", "screen"])
 def test_a_lost_mirror_keeps_a_card_no_waiting_row_showed_until_the_agent_moves_on(home, status, opener):
-    """Desktop main posts no dialog once it lost the tab's mirror, as for a dialog that closed, while the row lags or
-    the list fails. The card a reminder or the screen opened stays while the dialog's tool hasn't reported, and closes
-    as answered in the Terminal once it has."""
+    """Desktop main says it lost the tab's mirror (``screen_lost``) while the row lags or the list fails, so its null
+    screen says nothing of the dialog. The card a reminder or the screen opened stays while the dialog's tool hasn't
+    reported, and closes as answered in the Terminal once it has."""
     seq, permissions = _hooked(home)
     poll(home, seq, 5, status, screen=BASH_SCREEN)
     if opener == "reminder":
@@ -2776,23 +2779,23 @@ def test_a_lost_mirror_keeps_a_card_no_waiting_row_showed_until_the_agent_moves_
     poll(home, seq, 10, status, screen=BASH_SCREEN)
     card, = asks(home)
     for seconds in (15, 20, 25, 30):
-        poll(home, seq, seconds, status, screen=None)
+        poll(home, seq, seconds, status, lost=True)
     assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")]
     _tool_reports(home, seq, 32, tool="Bash", permissions=permissions)
     assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")]
-    poll(home, seq, 35, status, screen=None)
+    poll(home, seq, 35, status, lost=True)
     assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "answered_in_tab")]
 
 
 def test_a_screen_card_closes_once_the_turn_ends_with_no_dialog_on_screen(home):
-    """With no tool report, an idle row says the turn ended, so no dialog that blocks it shows."""
+    """With no tool report and the mirror lost, an idle row says the turn ended, so no dialog that blocks it shows."""
     seq, _ = _hooked(home)
     for seconds in (5, 10):
         poll(home, seq, seconds, "busy", screen=BASH_SCREEN)
     for seconds in (15, 20):
-        poll(home, seq, seconds, "busy", screen=None)
+        poll(home, seq, seconds, "busy", lost=True)
     assert [ask.state for ask in asks(home)] == ["open"]
-    poll(home, seq, 25, "idle", screen=None)
+    poll(home, seq, 25, "idle", lost=True)
     assert [ask.state for ask in asks(home)] == ["answered_in_tab"]
 
 
@@ -2858,60 +2861,91 @@ def test_a_lost_mirror_keeps_the_card_while_only_another_dialogs_tool_reports(ho
         poll(home, seq, seconds, status, screen=screen)
     card, = asks(home)
     for seconds in (15, 20, 25):
-        poll(home, seq, seconds, status, screen=None)
+        poll(home, seq, seconds, status, lost=True)
     agent = {"agent_id": "subagent-1", "agent_type": "Explore"} if reporter == "subagent" else {}
     _tool_reports(home, seq, 27, tool=tool, permissions=permissions, use_id="toolu_beside", **agent)
-    poll(home, seq, 30, status, screen=None)
+    poll(home, seq, 30, status, lost=True)
     assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")]
     _tool_reports(home, seq, 32, tool="Bash", permissions=permissions)
-    poll(home, seq, 35, status, screen=None)
+    poll(home, seq, 35, status, lost=True)
     assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "answered_in_tab")]
+
+
+WORKER3 = {"agent_id": "aworker3-e37b0309907d1c0e", "agent_type": "worker3"}
+WORKER3_BASH = AgentViewScreen(dialog="permission", tool="Bash", agent="worker3")
 
 
 @pytest.mark.parametrize("status", ["busy", None])
 @pytest.mark.parametrize("opener", ["screen", "reminder"])
-def test_a_lost_mirror_card_no_hook_named_an_agent_for_closes_once_any_agent_reports_its_tool(home, status, opener):
-    """A teammate's Bash dialog shows, and its card names no agent: the list's own card, or one Claude Code's reminder
-    opened, which names no agent for a teammate's dialog on 2.1.355 (recording r09). The mirror drops, the Terminal
-    answers the dialog, and the teammate's Bash reports while the lead's turn runs on. The screen's label names the
-    reported tool, so the card closes as answered in the Terminal at the next poll, not when the lead's turn ends."""
+@pytest.mark.parametrize(("shown", "reporter", "closes"), [
+    ("writer", "teammate", False), ("writer", "writer", True), ("teammate", "writer", False),
+    ("teammate", "teammate", True),
+], ids=["writers-dialog-teammates-report", "writers-dialog-writers-report", "teammates-dialog-writers-report",
+        "teammates-dialog-teammates-report"])
+def test_a_lost_mirror_card_closes_only_on_a_report_from_the_agent_the_screen_named(
+        home, status, opener, shown, reporter, closes):
+    """A Bash dialog shows, the list or Claude Code's reminder gives it a card that names no agent, and the mirror
+    drops (``screen_lost``). The screen read the dialog's header first: with no agent for the writer's own dialog, or
+    with "worker3" for a teammate's, as Claude Code 2.1.355 draws " Bash command · from the worker3 agent" (recordings
+    r09 and m3). A Bash report then closes the card as answered in the Terminal only when it comes from that agent, so
+    a teammate's Bash beside the writer's dialog leaves the writer's card open, and the writer's Bash beside the
+    teammate's dialog leaves the teammate's card open."""
     seq, permissions = _hooked(home)
-    poll(home, seq, 5, status, screen=BASH_SCREEN)
+    screen = BASH_SCREEN if shown == "writer" else WORKER3_BASH
+    poll(home, seq, 5, status, screen=screen)
     if opener == "reminder":
         _reminder(home, seq, 6, permissions)
-    poll(home, seq, 10, status, screen=BASH_SCREEN)
+    poll(home, seq, 10, status, screen=screen)
     card, = asks(home)
     for seconds in (15, 20, 25):
-        poll(home, seq, seconds, status, screen=None)
-    _tool_reports(home, seq, 27, tool="Bash", permissions=permissions, use_id="toolu_teammate",
-                  agent_id="aworker3-1", agent_type="worker")
-    poll(home, seq, 30, status, screen=None)
-    assert [(ask.ask_id, ask.state, ask.closed_at) for ask in asks(home)] == [
-        (card.ask_id, "answered_in_tab", at(30)),
-    ]
+        poll(home, seq, seconds, status, lost=True)
+    agent = WORKER3 if reporter == "teammate" else {}
+    _tool_reports(home, seq, 27, tool="Bash", permissions=permissions, use_id="toolu_beside", **agent)
+    poll(home, seq, 30, status, lost=True)
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "answered_in_tab" if closes else "open")]
+
+
+@pytest.mark.parametrize("status", ["busy", None])
+@pytest.mark.parametrize(("reporter", "closes"), [("writer", True), ("teammate", False)])
+def test_a_lost_mirror_card_whose_agent_no_reading_named_keeps_the_hooks_rule(home, status, reporter, closes):
+    """Claude Code's reminder opens a card while the screen reads only ``unreadable``, as a redraw draws it, and the
+    mirror then drops. No permission reading named the dialog's agent or tool, so the card's hook decides, which named
+    no agent: the writer's report closes the card as answered in the Terminal, and another agent's, which no label
+    can tie to the dialog, leaves it open."""
+    seq, permissions = _hooked(home)
+    poll(home, seq, 5, status, screen=AgentViewScreen(dialog="unreadable"))
+    _reminder(home, seq, 6, permissions)
+    poll(home, seq, 10, status, screen=AgentViewScreen(dialog="unreadable"))
+    card, = asks(home)
+    for seconds in (15, 20, 25):
+        poll(home, seq, seconds, status, lost=True)
+    agent = WORKER3 if reporter == "teammate" else {}
+    _tool_reports(home, seq, 27, tool="Bash", permissions=permissions, use_id="toolu_reported", **agent)
+    poll(home, seq, 30, status, lost=True)
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "answered_in_tab" if closes else "open")]
 
 
 @pytest.mark.parametrize("status", ["busy", None])
 @pytest.mark.parametrize("ends", ["stop", "esc"])
 def test_a_lost_mirror_card_stays_until_the_turn_ends(home, status, ends):
     """The Terminal answers the dialog and its tool runs long, so no report comes, or the person rejects the dialog
-    with Esc, which reports no tool, while the row lags or the list fails. A dropped mirror reads the same as a dialog
-    that closed for as long as its pty host lasts, so the card stays however long the screen holds no dialog, and
-    closes as answered in the Terminal once the turn's Stop, or the Interrupt Claude Code fires for the Esc, ends the
-    turn."""
+    with Esc, which reports no tool, while the row lags or the list fails and desktop main has lost the mirror
+    (``screen_lost``). A lost screen says nothing of the dialog, so the card stays for the 110 s the screen is lost,
+    and closes as answered in the Terminal once the turn's Stop, or the Interrupt Claude Code fires for the Esc, ends
+    the turn."""
     seq, permissions = _hooked(home)
     for seconds in (5, 10):
         poll(home, seq, seconds, status, screen=BASH_SCREEN)
     card, = asks(home)
     for seconds in range(15, 120, 5):
-        poll(home, seq, seconds, status, screen=None)
+        poll(home, seq, seconds, status, lost=True)
     assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")]
     if ends == "stop":
         hook(home, seq, 121, "Stop", permissions=permissions, prompt_id="p1", last_assistant_message="Done")
     else:
         hook(home, seq, 121, "Interrupt", permissions=permissions, prompt_id="p1", reason="permission_denied",
              source="user")
-    poll(home, seq, 125, status, screen=None)
+    poll(home, seq, 125, status, lost=True)
     assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "answered_in_tab")]
 
 
@@ -2985,6 +3019,251 @@ def test_a_reminder_of_the_same_dialog_or_another_agent_leaves_the_reminders_car
          message="Claude needs your permission", started_at=at(6 if second == "relayed_again" else 20).isoformat(),
          **agent)
     assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")]
+
+
+@pytest.mark.parametrize("status", ["busy", None, "waiting"])
+@pytest.mark.parametrize("reads", ["one_fails", "all_fail"])
+def test_a_second_reminder_after_a_failed_read_joins_the_reminders_card(home, status, reads):
+    """The writer's Bash dialog shows from before 5 to past 25, and only Claude Code's reminder, at 12, reports it. The
+    screen read at 20 times out, or every read does, and a second reminder comes at 22: a teammate's, whose dialog
+    queues behind the writer's and whose reminder names no agent (recording r09), or the same dialog's sent again.
+    A missed read says nothing of the dialog, and nothing else says it went: no read found no dialog or another one,
+    the row didn't move on, and no tool reported. So the reminder joins the card, which stays open, and no second
+    card opens."""
+    seq, permissions = _hooked(home)
+    waiting_for = "permission prompt" if status == "waiting" else None
+
+    def read(seconds: float) -> None:
+        missed = reads == "all_fail" or seconds == 20
+        poll(home, seq, seconds, status, waiting_for, **({"unread": True} if missed else {"screen": BASH_SCREEN}))
+
+    for seconds in (5, 10):
+        read(seconds)
+    _reminder(home, seq, 12, permissions)
+    for seconds in (15, 20):
+        read(seconds)
+    card, = asks(home)
+    _reminder(home, seq, 22, permissions)
+    read(25)
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")]
+
+
+@pytest.mark.parametrize("status", ["busy", None])
+@pytest.mark.parametrize("opener", ["screen", "reminder"])
+def test_a_card_closes_once_three_reads_find_no_dialog_though_no_tool_reports_and_the_turn_runs_on(
+        home, status, opener):
+    """The Terminal lets a Bash command through that never ends, as a dev server, so no tool reports and no Stop
+    comes, while the row lags or the list fails. Desktop main still has the mirror, so its null screen with no
+    ``screen_lost`` is a read that found no dialog: three of them in a row (``SCREEN_CLEARS_GONE``) say the dialog
+    went, and the card closes as answered in the Terminal at the third."""
+    seq, permissions = _hooked(home)
+    poll(home, seq, 5, status, screen=BASH_SCREEN)
+    if opener == "reminder":
+        _reminder(home, seq, 6, permissions)
+    poll(home, seq, 10, status, screen=BASH_SCREEN)
+    card, = asks(home)
+    for seconds in (15, 20):
+        poll(home, seq, seconds, status, screen=None)
+        assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")]
+    poll(home, seq, 25, status, screen=None)
+    assert [(ask.ask_id, ask.state, ask.closed_at) for ask in asks(home)] == [(card.ask_id, "answered_in_tab", at(25))]
+
+
+@pytest.mark.parametrize("status", ["busy", None])
+@pytest.mark.parametrize("opener", ["screen", "reminder"])
+def test_a_dialog_two_reads_miss_keeps_its_one_card(home, status, opener):
+    """The writer's Bash dialog shows from before 5 to past 35 while the row lags or the list fails. A view over it,
+    as Claude Code's transcript view (Ctrl+O), hides it from the reads at 15 and 20, which find no dialog, and the
+    dialog shows again from 25. Two readings of no dialog under a row that says nothing don't close the card, so the
+    dialog keeps its one card, open."""
+    seq, permissions = _hooked(home)
+    poll(home, seq, 5, status, screen=BASH_SCREEN)
+    if opener == "reminder":
+        _reminder(home, seq, 6, permissions)
+    poll(home, seq, 10, status, screen=BASH_SCREEN)
+    card, = asks(home)
+    for seconds in (15, 20):
+        poll(home, seq, seconds, status, screen=None)
+    for seconds in (25, 30, 35):
+        poll(home, seq, seconds, status, screen=BASH_SCREEN)
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")]
+
+
+@pytest.mark.parametrize("status", ["busy", None])
+def test_a_card_stays_while_every_screen_read_times_out_past_the_lost_screens_settle(home, status):
+    """The writer's Bash dialog shows and the screen reads it at 5 and 10, and from 15 every read times out, so
+    desktop main leaves the screen out, while the row lags or the list fails. A read that timed out says nothing of
+    the dialog and a later one can find it again, so ``DARK_SCREEN_SETTLE``, which stands only for a screen desktop
+    main lost, closes nothing: the card stays open long past it."""
+    seq, permissions = _hooked(home)
+    poll(home, seq, 5, status, screen=BASH_SCREEN)
+    _reminder(home, seq, 6, permissions)
+    poll(home, seq, 10, status, screen=BASH_SCREEN)
+    card, = asks(home)
+    for seconds in range(15, 15 + int(DARK_SCREEN_SETTLE.total_seconds()) + 30, 5):
+        poll(home, seq, seconds, status, unread=True)
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")]
+
+
+@pytest.mark.parametrize("status", ["busy", None])
+def test_a_lost_mirror_card_nothing_settles_closes_once_the_screen_stayed_lost_for_the_settle(home, status):
+    """The Terminal lets a Bash command through that never ends while desktop main has lost the mirror from 15, so no
+    reading, row, tool report or turn end ever says the dialog went. The card stays for ``DARK_SCREEN_SETTLE`` after
+    the screen lost the dialog, and then closes as answered in the Terminal."""
+    seq, permissions = _hooked(home)
+    poll(home, seq, 5, status, screen=BASH_SCREEN)
+    _reminder(home, seq, 6, permissions)
+    poll(home, seq, 10, status, screen=BASH_SCREEN)
+    card, = asks(home)
+    settle = 15 + DARK_SCREEN_SETTLE.total_seconds()
+    for seconds in range(15, int(settle), 5):
+        poll(home, seq, seconds, status, lost=True)
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")]
+    poll(home, seq, settle, status, lost=True)
+    assert [(ask.ask_id, ask.state, ask.closed_at) for ask in asks(home)] == [
+        (card.ask_id, "answered_in_tab", at(settle)),
+    ]
+
+
+def _write_parallel_bash(path: Path, *, dialog_settled: datetime | None) -> None:
+    """Claude Code's lines for two Bash calls of one message at 4: the dialog's ``cat /outside/notes.md``, which waits
+    on the person, and a read-only ``ls`` beside it that a rule allowed and that ran at 27; with ``dialog_settled``,
+    the dialog's call's result once the Terminal's Yes ran it."""
+    lines: list[dict] = [{"type": "assistant", "timestamp": _stamp(at(4)), "sessionId": CONVERSATION, "message": {
+        "role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_dialog", "name": "Bash", "input": {"command": "cat /outside/notes.md"}},
+            {"type": "tool_use", "id": "toolu_ls", "name": "Bash", "input": {"command": "ls"}},
+        ],
+    }}]
+    settled = [("toolu_ls", at(27), "config")] + ([("toolu_dialog", dialog_settled, "user_temporary")]
+                                                  if dialog_settled is not None else [])
+    for use_id, moment, source in settled:
+        lines.append({"type": "user", "timestamp": _stamp(moment), "sessionId": CONVERSATION, "promptId": "p1",
+                      "permissionDecision": {"decision": "accept", "source": source},
+                      "message": {"role": "user", "content": [
+                          {"type": "tool_result", "tool_use_id": use_id, "content": "done", "is_error": False},
+                      ]}})
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+
+
+@pytest.mark.parametrize("status", ["busy", None])
+def test_a_lost_mirror_card_stays_while_the_session_file_shows_the_dialogs_call_waiting(home, tmp_path, status):
+    """The writer's Bash dialog shows and the screen reads it with no agent, then the mirror drops. A read-only Bash
+    call of the same message runs beside the dialog and reports at 27, from the writer. Claude Code's session file
+    still holds the dialog's call with no result, so the report is the call beside it, and the card stays open. Once
+    the Terminal's Yes runs the dialog's call, its result and its report close the card as answered in the
+    Terminal."""
+    transcript = _transcript_path(tmp_path)
+    _write_parallel_bash(transcript, dialog_settled=None)
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup", transcript_path=str(transcript))
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1", transcript_path=str(transcript))
+    for seconds in (5, 10):
+        poll(home, seq, seconds, status, screen=BASH_SCREEN)
+    card, = asks(home)
+    for seconds in (15, 20, 25):
+        poll(home, seq, seconds, status, lost=True)
+    _tool_reports(home, seq, 27.1, tool="Bash", permissions=permissions, use_id="toolu_ls",
+                  transcript_path=str(transcript))
+    poll(home, seq, 30, status, lost=True)
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")]
+    _write_parallel_bash(transcript, dialog_settled=at(31))
+    _tool_reports(home, seq, 31.1, tool="Bash", permissions=permissions, use_id="toolu_dialog",
+                  transcript_path=str(transcript))
+    poll(home, seq, 35, status, lost=True)
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "answered_in_tab")]
+
+
+@pytest.mark.parametrize("status", ["busy", None, "waiting"])
+def test_a_teammates_same_tool_dialog_after_the_writers_gets_its_own_card(home, status):
+    """The writer's Bash dialog shows, Claude Code reminds of it at 12, and the screen reads it with no agent. The
+    Terminal answers it at 19 and its command runs on, so no tool reports. A teammate's Bash dialog queued behind it
+    shows from 19.2 with no poll in the gap, the screen reads it with "worker3" in its header, and its reminder at 25.2
+    names no agent. The two readings name two agents, so the screen holds a new dialog from 25: the writer's card
+    closes as answered in the Terminal, and the teammate's dialog gets its own card."""
+    seq, permissions = _hooked(home)
+    waiting_for = "permission prompt" if status == "waiting" else None
+    for seconds in (5, 10):
+        poll(home, seq, seconds, status, waiting_for, screen=BASH_SCREEN)
+    _reminder(home, seq, 12, permissions)
+    poll(home, seq, 15, status, waiting_for, screen=BASH_SCREEN)
+    writers = [ask.ask_id for ask in asks(home)]
+    for seconds in (20, 25):
+        poll(home, seq, seconds, status, waiting_for, screen=WORKER3_BASH)
+    _reminder(home, seq, 25.2, permissions)
+    poll(home, seq, 30, status, waiting_for, screen=WORKER3_BASH)
+    assert [(ask.ask_id in writers, ask.summary, ask.state, ask.closed_at) for ask in asks(home)] == [
+        (True, "Permission: Bash", "answered_in_tab", at(25)), (False, "Permission: Bash", "open", None),
+    ]
+
+
+@pytest.mark.parametrize("status", ["busy", None, "waiting"])
+@pytest.mark.parametrize("names", [
+    ("worker3", "worker3", None, None, None, "worker3", "worker3"),
+    ("general-purpose", "general-purpose", "general-", "general- purpose", "general-", "general-purpose",
+     "general-purpose"),
+], ids=["header-off", "name-wrapped"])
+def test_a_teammates_dialog_keeps_its_one_card_while_its_header_goes_off_or_its_name_wraps(home, status, names):
+    """A teammate's Bash dialog shows from before 5 to past 35, and the screen reads its header's agent at 5 and 10.
+    Claude Code's reminder of it comes at 12 and names no agent (recording r09), and again at 27 as a resize redraws
+    it. A resize then pushes the tall dialog's header off the top, so desktop main posts no agent, or wraps the name,
+    so it reads "general-" or "general- purpose", and the full name shows again at 35. A reading that names no agent,
+    or the same name cut or wrapped, can be the same dialog, so it keeps its one card, open."""
+    seq, permissions = _hooked(home)
+    waiting_for = "permission prompt" if status == "waiting" else None
+    moments = (5, 10, 15, 20, 25, 30, 35)
+    for seconds, name in zip(moments, names, strict=True):
+        if seconds == 15:
+            _reminder(home, seq, 12, permissions)
+        if seconds == 30:
+            _reminder(home, seq, 27, permissions)
+        poll(home, seq, seconds, status, waiting_for,
+             screen=AgentViewScreen(dialog="permission", tool="Bash", agent=name))
+    assert [(ask.summary, ask.state) for ask in asks(home)] == [("Permission: Bash", "open")]
+
+
+SUBAGENT = {"agent_id": "subagent-1", "agent_type": "Explore"}
+
+
+@pytest.mark.parametrize("status", ["busy", None])
+def test_a_lost_mirror_card_a_subagents_reminder_opened_stays_while_only_the_writer_reports(home, status):
+    """A subagent's tall Bash dialog shows with its header off the top of the screen, so the readings name no agent,
+    and the subagent's reminder, which names it, opens the card. The mirror then drops. The writer's own Bash beside
+    the dialog reports at 27, and that leaves the card open: a reading that names no agent says nothing against the
+    reminder's agent. The subagent's own report at 32 closes the card as answered in the Terminal."""
+    seq, permissions = _hooked(home)
+    poll(home, seq, 5, status, screen=BASH_SCREEN)
+    _reminder(home, seq, 6, permissions, **SUBAGENT)
+    poll(home, seq, 10, status, screen=BASH_SCREEN)
+    card, = asks(home)
+    for seconds in (15, 20, 25):
+        poll(home, seq, seconds, status, lost=True)
+    _tool_reports(home, seq, 27, tool="Bash", permissions=permissions, use_id="toolu_beside")
+    poll(home, seq, 30, status, lost=True)
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")]
+    _tool_reports(home, seq, 32, tool="Bash", permissions=permissions, use_id="toolu_subagent", **SUBAGENT)
+    poll(home, seq, 35, status, lost=True)
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "answered_in_tab")]
+
+
+@pytest.mark.parametrize("status", ["busy", None])
+def test_a_lost_mirror_card_of_a_named_agents_dialog_stays_while_another_agent_reports(home, status):
+    """The screen reads a teammate's Bash dialog, whose header names "worker3", and the list's card opens for it.
+    The mirror then drops. A subagent's Bash beside it reports at 27 with the agent type "Explore", which isn't the
+    header's name, so the card stays open. worker3's own report at 32 closes it as answered in the Terminal."""
+    seq, permissions = _hooked(home)
+    for seconds in (5, 10):
+        poll(home, seq, seconds, status, screen=WORKER3_BASH)
+    card, = asks(home)
+    for seconds in (15, 20, 25):
+        poll(home, seq, seconds, status, lost=True)
+    _tool_reports(home, seq, 27, tool="Bash", permissions=permissions, use_id="toolu_beside", **SUBAGENT)
+    poll(home, seq, 30, status, lost=True)
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")]
+    _tool_reports(home, seq, 32, tool="Bash", permissions=permissions, use_id="toolu_worker3", **WORKER3)
+    poll(home, seq, 35, status, lost=True)
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "answered_in_tab")]
 
 
 @pytest.mark.parametrize("status", ["busy", None])

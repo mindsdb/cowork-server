@@ -1354,6 +1354,10 @@ class AgentViewScreen(BaseModel):
     #: and its tool's title for an MCP tool, cut to the bound; None when the screen didn't show one desktop main could
     #: read.
     tool: str | None = Field(default=None, max_length=AGENT_VIEW_SCREEN_TOOL_MAX_CHARS)
+    #: The name Claude Code draws in a permission dialog's header for the teammate or subagent that asks, as
+    #: "worker3" in Claude Code 2.1.355's " Edit file · from the worker3 agent", cut to the bound; None for the
+    #: agent's own dialog and for ``unreadable``.
+    agent: str | None = Field(default=None, max_length=AGENT_VIEW_SCREEN_TOOL_MAX_CHARS)
 
 
 class AgentViewSession(BaseModel):
@@ -1373,11 +1377,15 @@ class AgentViewSession(BaseModel):
     #: Code shows its folder-trust prompt.
     row: AgentViewRow | None
     #: The dialog that blocks the agent on its tab's screen. Desktop main sends null when it read the screen and found
-    #: no such dialog or when the tab has no screen to read for as long as its pty host lasts (no mirror, a dropped
-    #: mirror or a host that is gone). It leaves the key out when one read timed out or threw, so the sidecar keeps
-    #: the last reading (``"screen" in model_fields_set``). It sends
-    #: ``unreadable`` only while the row reads ``waiting`` for something other than ``dialog open``.
+    #: no such dialog, and null with ``screen_lost`` when the tab has no screen to read (no mirror, a dropped mirror or
+    #: a host that is gone). It leaves the key out when one read timed out or threw, so the sidecar keeps the last
+    #: reading (``"screen" in model_fields_set``). It sends ``unreadable`` only while the row reads ``waiting`` for
+    #: something other than ``dialog open``.
     screen: AgentViewScreen | None = None
+    #: Whether the tab had no screen to read at the poll (no mirror, a dropped mirror or a host that is gone), so a
+    #: null ``screen`` says nothing of the dialog. False for a read that found no dialog, and left out with ``screen``
+    #: when the read timed out or threw.
+    screen_lost: bool = False
 
 
 class AgentViewPoll(BaseModel):

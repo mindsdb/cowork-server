@@ -1696,15 +1696,16 @@ def test_the_agent_list_route_and_bodies():
     assert get_args(TerminalReason) == ("still_asks",)
     assert list(contract.AgentViewPoll.model_fields) == ["polled_at", "sessions"]
     assert list(contract.AgentViewSession.model_fields) == [
-        "session_id", "launch_seq", "pid", "spawned_at", "row", "screen",
+        "session_id", "launch_seq", "pid", "spawned_at", "row", "screen", "screen_lost",
     ]
     assert contract.AgentViewSession.model_fields["session_id"].metadata[-1].max_length == contract.STOP_SESSION_ID_MAX_CHARS
     assert list(contract.AgentViewRow.model_fields) == ["status", "waiting_for"]
     assert contract.AGENT_VIEW_SCREEN_TOOL_MAX_CHARS == 200
     assert get_args(contract.AgentViewScreenDialog) == ("permission", "unreadable")
-    assert list(contract.AgentViewScreen.model_fields) == ["dialog", "tool"]
-    tool = contract.AgentViewScreen.model_fields["tool"]
-    assert tool.metadata[-1].max_length == contract.AGENT_VIEW_SCREEN_TOOL_MAX_CHARS
+    assert list(contract.AgentViewScreen.model_fields) == ["dialog", "tool", "agent"]
+    for name in ("tool", "agent"):
+        assert contract.AgentViewScreen.model_fields[name].metadata[-1].max_length == \
+            contract.AGENT_VIEW_SCREEN_TOOL_MAX_CHARS
     assert list(contract.AgentViewAnswer.model_fields) == ["sessions"]
     assert list(contract.AgentViewTurn.model_fields) == ["session_id", "turn_index", "harness_session_id"]
     poll = contract.AgentViewPoll.model_validate_json(
@@ -1729,6 +1730,18 @@ def test_the_agent_list_route_and_bodies():
         contract.AgentViewScreen(dialog="unreadable"), None,
     ]
     assert all("screen" in session.model_fields_set for session in screens.sessions)
+    # A null screen is a read that found no dialog unless desktop main says the tab had no screen to read, and a
+    # teammate's or subagent's permission dialog names the agent its header draws.
+    assert [session.screen_lost for session in (*poll.sessions, *screens.sessions)] == [False] * 5
+    named = contract.AgentViewPoll.model_validate_json(
+        '{"polled_at":"2026-12-06T09:00:00.000Z","sessions":[{"session_id":"s","launch_seq":3,"pid":42,'
+        '"spawned_at":"2026-12-06T08:59:30.000Z","row":null,"screen":{"dialog":"permission","tool":"Edit",'
+        '"agent":"worker3"}},{"session_id":"t","launch_seq":4,"pid":43,"spawned_at":"2026-12-06T08:00:00.000Z",'
+        '"row":null,"screen":null,"screen_lost":true}]}'
+    )
+    assert [(session.screen, session.screen_lost) for session in named.sessions] == [
+        (contract.AgentViewScreen(dialog="permission", tool="Edit", agent="worker3"), False), (None, True),
+    ]
     assert poll.sessions[0].spawned_at == poll.polled_at - timedelta(seconds=30)
     for spawned_at in ('', ',"spawned_at":"2026-12-06T08:59:30"'):
         with pytest.raises(ValidationError):
