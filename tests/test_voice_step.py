@@ -15,7 +15,7 @@ import pytest
 from cowork.server import create_app
 from cowork.services import tool_router, voice_step
 
-CONTRACT_SHA = "ce0b8883c5ef6c439c6befe2dff5828f7d9b24068b6d4e89b9b3980bb0c67189"
+CONTRACT_SHA = "b5c81da6482565212bdfb676ead0ed611acf3cc5d8948fe1ec9a118e89440015"
 NAMES = ["Minura Example", "Dana Example", "acme-daily-stats", "general"]
 SLACK = {"front_app": "Slack", "screen_names": NAMES, "memory": {"last_place": {"app": "Slack"}}}
 
@@ -424,7 +424,10 @@ def test_bare_search_filters_telegraphic_and_widget_labels():
     got = voice_step.pick_rules("presupuesto en Slack", {"front_app": "Chrome", "apps": ["Slack", "Chrome"]})
     assert (got.macro, got.params, got.place) == ("search", {"text": "presupuesto"}, {"app": "Slack"})
     got = voice_step.pick_rules("now go to messages and filter by M", {"front_app": "Slack", "apps": ["Slack"]})
-    assert (got.macro, got.params, got.place) == ("search", {"text": "M"}, {"app": "Slack"})
+    # Two steps: the chat app's direct messages, then the search in them.
+    assert (got.macro, got.params, got.place) == ("search", {"text": "M", "scope": "direct_messages"}, {"app": "Slack"})
+    got = voice_step.pick_rules("filter by M", {"front_app": "Slack", "apps": ["Slack"]})
+    assert got.macro == "search" and "scope" not in got.params
     w = {"front_app": "Slack", "widgets": ["Daily signups"], "widgets_shown": ["Daily signups"]}
     assert voice_step.pick_rules("click wednesday's bar", w).params["label"] == "Wed"
     assert voice_step.pick_rules("click trials in the legend", w).params == {"title": "Daily signups", "label": "trials", "of": "legend"}
@@ -1021,3 +1024,23 @@ def test_yes_or_a_pronoun_after_one_suggestion_picks_it_never_a_control():
     # Candidates from an earlier name lookup (not a type) are not a suggestion list.
     looked = {**ctx, "memory": {**mem, "last_macro": {"macro": "open_place", "params": {"name": "minura"}}}}
     assert getattr(voice_step.pick_rules("yeah her", looked), "macro", None) != "pick_option"
+
+
+def test_an_ask_a_drag_and_a_copy_carry_what_the_screen_and_the_words_say():
+    # The window it could be, as the ask's options; a divider's drag, how far; the code beside the words, as the copy.
+    two = {"front_app": "Slack", "apps": ["Slack", "Ledger"], "windows": [
+        {"app": "Ledger", "title": "headcount_plan", "desktop": 1}, {"app": "Ledger", "title": "budget_2026", "desktop": 2}]}
+    got = voice_step.pick_rules("open the window with the spreadsheet", two)
+    assert (got.macro, got.params) == ("ask", {"question": "window", "options": ["budget_2026", "headcount_plan"]})
+    for said, amount in (("make the sidebar wider", "some"), ("make the sidebar a bit wider", "bit"),
+                         ("make the sidebar much wider", "lot"), ("make the sidebar slightly narrower", "bit")):
+        got = voice_step.pick_rules(said, {"front_app": "Slack", "apps": ["Slack"]})
+        assert (got.macro, got.params.get("amount")) == ("drag", amount), said
+    page = {"front_app": "Chrome", "apps": ["Chrome"], "visible": ["heading 'Invoice INV-0042'"], "screen_names": ["Pay now"]}
+    got = voice_step.pick_rules("copy the invoice number", page)
+    assert (got.macro, got.params) == ("clipboard", {"op": "copy", "what": "INV-0042"})
+    # Two codes beside the words, or none: the words stay as said.
+    both = {**page, "visible": ["heading 'Invoice INV-0042'", "row 'Invoice INV-0043'"]}
+    assert voice_step.pick_rules("copy the invoice number", both).params["what"] == "invoice number"
+    assert voice_step.pick_rules("copy the order number", page).params["what"] == "order number"
+    assert voice_step.pick_rules("copy the link", page).params == {"op": "copy_link"}

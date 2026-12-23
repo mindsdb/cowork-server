@@ -630,6 +630,7 @@ def pick_rules(say: str, context: dict | None = None) -> Pick | None:
         if out is not None and place and out.macro == "search" and place.get("app", "").casefold() == "messages" and \
                 re.search(r"(?i)\bfilter\b", low) and _discussed_app(context).casefold() in _CHAT:
             place = {}  # "go to messages and filter by M" in a chat app: its DM list, not the Messages app
+            out.params.setdefault("scope", "direct_messages")
         if out is not None and place:
             out.place = {**place, **out.place}
     if out is None and context.get("focused") and _text_field(str(context.get("focused"))) and not _QUESTION.match(t):
@@ -1770,7 +1771,7 @@ def _r_messages(t, low, context, spelled):
         return Pick("open_view", {"view": "Direct messages"}, place={"app": app})
     m = re.match(r"(?i)^(?:go to |open )?(?:the )?(?:messages|dms)(?: and)? (?:filter|search) (?:by |for )?(?P<x>.+)$", t)
     if m:
-        return Pick("search", {"text": spelled or m.group("x").strip()}, place={"app": app})
+        return Pick("search", {"text": spelled or m.group("x").strip(), "scope": "direct_messages"}, place={"app": app})
     return None
 
 
@@ -1937,7 +1938,8 @@ def _r_window_by_title(t, low, context, spelled):
     if not hits:
         return None
     if len(hits) > 1:
-        return Pick("ask", {"question": "window"}, confidence=SURE,
+        # The windows it could be, as the question's options (the client says them and remembers them as choices).
+        return Pick("ask", {"question": "window", "options": sorted(str(w["title"]) for w in hits[:4])}, confidence=SURE,
                     alternatives=[{"macro": "window_pick", "params": {"app": w["app"], "title": w["title"]}} for w in hits[:4]])
     w = hits[0]
     return Pick("window_pick", {"app": str(w["app"]), "title": token or str(w["title"])}, place={"app": str(w["app"])},
@@ -1977,10 +1979,12 @@ def _r_search(t, low, context, spelled):
     if re.fullmatch(r"(?i)search(?: now| it)?|busca(?:lo)?|run (?:the|that) search", low) and \
             re.search(r"(?i)search|find|filter|busca", str(context.get("focused") or "")) and str(context.get("value") or "").strip():
         return _p("submit")  # the query is already typed: run it
-    m = re.match(r"(?i)^(?:(?:now )?(?:go to|open|in) (?:the )?(?:messages|dms|direct messages|mensajes) and )?filter (?:it |them )?"
+    m = re.match(r"(?i)^(?P<dms>(?:now )?(?:go to|open|in) (?:the )?(?:messages|dms|direct messages|mensajes) and )?filter (?:it |them )?"
                  r"(?:by|for|on|to) (?P<q>.+)$", t)
     if m:
-        return _p("search", text=spelled or _strip_quotes(m.group("q")))
+        # Said with the list to go to first: the search is in the chat app's direct messages.
+        scope = {"scope": "direct_messages"} if m.group("dms") and _discussed_app(context).casefold() in _CHAT else {}
+        return _p("search", text=spelled or _strip_quotes(m.group("q")), **scope)
     m = re.fullmatch(r"(?i)(?P<q>[\w'-]+(?: [\w'-]+)?) (?:en|in) (?P<app>[\w .]+)", t)
     if m and _is_app(m.group("app"), context) and not _VERBISH.match(m.group("q")):
         return Pick("search", {"text": m.group("q")}, place={"app": _is_app(m.group("app"), context)}, confidence=LIKELY)
@@ -2122,7 +2126,7 @@ def _r_clipboard(t, low, context, spelled):
         return _p("clipboard", op="copy_link")
     m = re.fullmatch(r"(?i)copy (?:the |that |this )?(?P<w>[\w ]{1,25} (?:number|code|id|total|amount|address|name))", low)
     if m:
-        return _p("clipboard", op="copy", what=screen_label(m.group("w"), context))
+        return _p("clipboard", op="copy", what=screen_value(m.group("w"), context))
     if re.fullmatch(r"(?i)copy(?: (?:the|this|that) (?:link|url|address))|copy link(?: address)?|copia el enlace", low):
         return _p("clipboard", op="copy_link")
     if re.fullmatch(r"(?i)copy(?: (?:it|that|this|them|the text|the selection|selection|everything))?|copia(?:lo)?", low):
@@ -2489,6 +2493,21 @@ def tab_title(said: str, context: dict) -> str:
     return hits[0] if len(hits) == 1 else screen_label(said, context)
 
 
+def screen_value(said: str, context: dict) -> str:
+    """The text on screen that "the invoice number" names: the code beside "Invoice" in the one visible name that
+    holds the said words and a code ("Invoice INV-0042" -> "INV-0042"); else the element the words name."""
+    label = screen_label(said, context) or said
+    kind = re.search(r"(?i)\b(number|code|id)$", said.strip())
+    if not kind:
+        return label
+    words = [_stem(w) for w in re.findall(r"[^\W_]+", said[: kind.start()]) if len(w) > 1]
+    names = [n for n in [*(context.get("visible") or []), *(context.get("screen_names") or [])][:300]
+             if isinstance(n, str) and 0 < len(n) <= 80]
+    codes = {code for n in names if words and all(w in _title_words(n) for w in words)
+             for code in re.findall(r"(?<![\w-])(?=[\w-]*\d)[A-Za-z0-9][\w-]{2,}(?![\w-])", n)}
+    return codes.pop() if len(codes) == 1 else label
+
+
 def screen_label(said: str | None, context: dict) -> str | None:
     """The visible element the words name, with the screen's spelling: an exact name, else the one name that has
     every said word (or starts with them): "subscribe" -> "Subscribe to updates", "date" -> "Date Modified"."""
@@ -2645,11 +2664,21 @@ _FIELD_WORD = re.compile(r"(?i)(?:subject|title|name|email|search|message|body|a
                          r"first name|last name|composer|query)(?: (?:line|field|box))?|[\w ]{1,25} (?:field|box)")
 
 
+def drag_amount(low: str) -> str:
+    """How far a divider moves, from the words: a bit, a lot, else some."""
+    if re.search(r"(?i)\b(?:a (?:little|tiny|wee) bit|(?:a )?(?:little|bit|tad|touch)|slightly|un poco|un poquito)\b", low):
+        return "bit"
+    if re.search(r"(?i)\b(?:a lot|lots|much|way|really|mucho|bastante)\b", low):
+        return "lot"
+    return "some"
+
+
 def _r_drag(t, low, context, spelled):
     if re.search(r"(?i)\b(?:make|drag)\b.*\b(?:sidebar|panel|pane|column|divider)\b.*\b(?:wider|narrower|bigger|smaller)\b", low):
         m = re.search(r"(?i)\b(sidebar|panel|pane|column|divider)\b", low)
         wider = bool(re.search(r"(?i)wider|bigger", low))
-        return _p("drag", what=f"{m.group(1)} divider" if m.group(1) != "divider" else "divider", to="right" if wider else "left")
+        return _p("drag", what=f"{m.group(1)} divider" if m.group(1) != "divider" else "divider", to="right" if wider else "left",
+                  amount=drag_amount(low))
     m = re.match(r"(?i)^(?:drag|move|put|drop|arrastra|mueve)\s+(?:the\s+|this\s+|that\s+|el\s+|la\s+|este\s+|esta\s+)?(?P<w>.+?)\s+"
                  r"(?:to|into|onto|over to|in|al|a la|a|en)\s+(?:the\s+)?(?P<to>.+)$", t)
     if not m:
