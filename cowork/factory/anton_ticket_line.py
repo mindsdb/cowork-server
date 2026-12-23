@@ -1,4 +1,5 @@
-"""Deliver a signed Plan's invitation to preview its Linear ticket to the same Anton chat.
+"""Deliver a signed Plan's invitation to preview its Linear ticket to the same Anton chat, and the line that carries
+a person's answer to a stop the stage's skill declares (``cowork.factory.skill_stops``).
 
 The answer starts the delivery. A chat whose turn is still answering, as the
 Plan's own turn often is when the person signs off, or that has a send of the
@@ -11,8 +12,11 @@ Only the saved question is a receipt. If the server died between the chat
 commit and marking the sign-off, that same question settles the send. A line
 that can never go, since the work item has its Linear issue, the chat is
 deleted or a newer sign-off replaced this one, is marked used with nothing
-sent. Every other line stays due: a stopped agent, a dropped work item and a
-removed Linear team can all come back.
+sent. Every other ticket line stays due: a stopped agent, a dropped work item
+and a removed Linear team can all come back. A declared stop's line answers one
+wait of the agent's, so it is marked used with nothing sent once the agent was
+stopped or went on without it (``sign_off_line.skill_line_gone``) or its chat is
+deleted. It stays due while a Stop is still under way.
 """
 
 import asyncio
@@ -33,7 +37,7 @@ from cowork.factory.handoffs import approved_start_draft, current_flow_session, 
 from cowork.factory.models import AskRow, FactorySessionRow
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.send_record_contracts import SKILL_STEP_LINE
-from cowork.factory.sign_off_line import skill_line_due
+from cowork.factory.sign_off_line import skill_line_due, skill_line_gone
 from cowork.factory.work_item_contracts import WorkItem
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -113,7 +117,10 @@ def _recipient(*, db_uri: str, owner: str, ask_id: str) -> _Delivery | None:
         except WorkItemNotFound:
             return None
         custom = row.kind == "skill_stop"
-        if not custom and _can_never_go(db=db, row=row, item=item):
+        if custom:
+            if db.get(Conversation, UUID(row.session_id)) is None or skill_line_gone(db=db, row=row):
+                raise _Gone
+        elif _can_never_go(db=db, row=row, item=item):
             raise _Gone
         launch = read_anton_launch(db=db, db_uri=db_uri, session_id=row.session_id)
         if (launch is None or launch.tool_scope.flow_agent != item.flow_step or (not custom and launch.launch_seq > row.opened_seq)
@@ -220,7 +227,8 @@ async def _send(*, db_uri: str, owner: str, ask_id: str, agent_warmup: asyncio.T
         if handle is not None and await handle.wait_for_saved_question():
             await asyncio.to_thread(_settle_saved, db_uri=db_uri, owner=owner, ask_id=ask_id, delivery=recipient)
         return
-    logger.warning("Anton Plan's chat stayed busy, so its signed ticket draft stays due", extra={"ask_id": ask_id})
+    logger.warning("An Anton agent's chat stayed busy, so the line of its answered ask stays due",
+                   extra={"ask_id": ask_id})
 
 
 # The asks whose line a delivery holds now. The answer and the ready polls run on the server's single event loop, and
@@ -239,7 +247,7 @@ async def _deliver(*, db_uri: str, owner: str, ask_id: str, agent_warmup: asynci
         except _Gone:
             await asyncio.to_thread(_retire, db_uri=db_uri, owner=owner, ask_id=ask_id)
     except Exception as error:  # A failed turn leaves the line due for the next ready poll.
-        logger.warning("Could not deliver the signed ticket draft to Anton Plan",
+        logger.warning("Could not deliver the line of its answered ask to an Anton agent",
                        extra={"ask_id": ask_id, "error_type": type(error).__name__})
     finally:
         _sending.discard(key)

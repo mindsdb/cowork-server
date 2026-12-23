@@ -21,6 +21,13 @@ can't take the line, so its send sets the claim and sends nothing: no line fires
 never reads as stranded, since an agent leaves Stopped only through a turn, which moves its task past the claim. Its
 frame tells it to read its sign-off first whatever starts its next turn (``cowork.factory.launch_frame``).
 
+A person's answer to a stop that the stage's skill declares (``cowork.factory.skill_stops``) goes the same ways, as
+``SKILL_STEP_LINE``. That line names no step, so it goes only while the agent still waits where the answer left it
+(_carried_answer), and never reaches a later stop. Cowork sends it by itself only while no Stop and no end of the
+agent followed the answer (skill_line_due), and a queued one is checked again before it types
+(queued_line_still_due), so a line from before a Stop never goes out by itself after Resume. A line that can no longer
+go by itself is claimed with nothing sent, once no Stop is still under way (skill_line_gone).
+
 Continue, on the agent's page, carries the same click again when the line never reached the agent
 (``cowork.factory.contract.SESSION_CONTINUE_PATH``). The line is due while the agent's newest sign-off is a Sign off
 that asked for it, and no turn that moved the agent on started past that answer's ``ask.answered``
@@ -28,10 +35,12 @@ that asked for it, and no turn that moved the agent on started past that answer'
 agent on, while a turn that the person's chat message or another agent's mail started leaves the line due. Continue
 checks again at the click. For a hosted tab it clears the ask's ``go_used_at`` in the write that checks, so the
 window's next ``sign_off_delivery`` send record claims the line again (claim_typed_line). Desktop main is the only
-sender of a hosted line, so nothing else takes that claim. That claim is the one guard that keeps a hosted line to one
-send, since desktop main queues every ``sign_off_delivery`` record it gets. So Continue leaves the claim while the
-line is still on its way in the agent's newest launch: a ``sign_off_delivery`` record waits in desktop main's queue,
-or Cowork's Enter typed one so recently that the hook may not have reported its turn yet (_hosted_line_on_its_way).
+sender of a hosted line, so nothing else takes that claim. A declared stop's answer is due for Continue after a Stop
+and Resume too, so the click is kept as the ask's ``go_recorded_at``, and the window's claim then counts only a Stop
+that came after the click. The claim is the one guard that keeps a hosted line to one send, since desktop main queues
+every ``sign_off_delivery`` record it gets. So Continue leaves the claim while the line is still on its way in the
+agent's newest launch: a ``sign_off_delivery`` record waits in desktop main's queue, or Cowork's Enter typed one so
+recently that the hook may not have reported its turn yet (_hosted_line_on_its_way).
 For a Codex engine agent, Continue claims the line and gives it under the agent's sender lock (send_continue_line),
 so neither the answer route's retries nor the sweep send it a second time.
 
@@ -45,7 +54,7 @@ import time
 from datetime import UTC, datetime
 from typing import NamedTuple
 
-from sqlalchemy import and_, func, or_
+from sqlalchemy import ColumnElement, and_, func, or_
 from sqlmodel import Session, col, select
 
 from cowork.coding.control_errors import EngineRecordsDeleted, NoActiveTurn, StateConflict
@@ -65,9 +74,11 @@ from cowork.factory.engine_plan_go import (
 from cowork.factory.engine_wrap_up import EngineTexts
 from cowork.factory.event_stream import UnknownSession
 from cowork.factory.models import AskRow, FactoryEventRow, FactorySendRecordRow, FactorySessionRow
-from cowork.factory.plan_line import carries_line, due_plan_line, moved_on_since, plan_line_asks
+from cowork.factory.plan_line import answered_seq, carries_line, due_plan_line, moved_on_since, plan_line_asks
 from cowork.factory.send_record_contracts import SIGN_OFF_LINE, SKILL_STEP_LINE
-from cowork.factory.session_launches import last_launch_state_in_transaction
+from cowork.factory.session_launches import (
+    active_launch_in_transaction, last_launch_state_in_transaction, stored_projection,
+)
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.tray_joins import SUBMIT_CHECK
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -128,15 +139,20 @@ def claim_typed_line(*, session: Session, owner: str, project_id: str, ask_id: s
                      text: str | None = SIGN_OFF_LINE) -> bool:
     """Claim the line of the owner's answered sign-off ``ask_id`` for a send into the hosted tab of ``session_id``,
     inside the send record's write transaction. False when the ask is not that agent's due sign-off, or another send
-    already claimed it."""
+    already claimed it. The line of a declared stop is claimed the same way: from the answer while no Stop followed it,
+    or from the person's Continue (send_continue_line) while no Stop followed that click."""
     row = session.exec(select(AskRow).where(
         AskRow.ask_id == ask_id, AskRow.user_id == owner, AskRow.project_id == project_id,
         AskRow.session_id == session_id, col(AskRow.go_used_at).is_(None), *_line_asks(),
     )).first()
     if row is None or text != _text(row):
         return False
-    if row.kind == "skill_stop" and not skill_line_due(db=session, row=row):
-        return False
+    if row.kind == "skill_stop":
+        clicked = row.go_recorded_at
+        due = (skill_line_due(db=session, row=row) if clicked is None
+               else _skill_line_due_since(db=session, row=row, at=clicked))
+        if not due:
+            return False
     row.go_used_at = datetime.now(UTC)
     session.add(row)
     return True
@@ -154,34 +170,81 @@ def _engine_agent_waits(*, db: Session, session_id: str) -> bool:
     return projection.stop_attempt is not None or projection.state == "stopped"
 
 
-def skill_line_due(*, db: Session, row: AskRow) -> bool:
-    from cowork.factory.skill_stops import running
+def _takes_skill_line(*, db: Session, session_id: str) -> bool:
+    """Whether the agent can take a declared stop's line, as it could a Sign off's: its launch is open, and no Stop is
+    stopping it or stopped it. A failed agent can, since the line starts its next turn."""
+    state = stored_projection(session=db, session_id=session_id)
+    return (active_launch_in_transaction(session=db, session_id=session_id) is not None and state is not None
+            and state.stop_attempt is None and state.state != "stopped")
+
+
+def _carried_answer(*, db: Session, row: AskRow) -> int | None:
+    """The stream ``seq`` of the person's answer to the declared stop ``row`` while its line can still carry it to the
+    agent, read in the caller's transaction, or None. The agent can take the line now, it still runs the work item's
+    stage at that step, no later plan, stop or Sign-off exists, and no turn moved it on after the answer. Continue goes
+    by this rule alone, since the person's click says that the line goes now."""
     from cowork.factory.handoffs import current_flow_session
     from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
-    from cowork.factory.plan_line import answered_seq
 
-    if not row.session_id or not row.work_item_id or not running(db=db, session_id=row.session_id):
-        return False
+    if not row.session_id or not row.work_item_id or not _takes_skill_line(db=db, session_id=row.session_id):
+        return None
     try:
         item = get_work_item_in_transaction(session=db, owner_user_id=row.user_id, work_item_id=row.work_item_id)
     except WorkItemNotFound:
-        return False
+        return None
     if (item.state != "in_progress" or item.agent_step != row.skill_step_id or item.project_id != row.project_id
             or current_flow_session(session=db, item=item) != row.session_id):
-        return False
+        return None
     latest = db.exec(select(AskRow.ask_id).where(
         AskRow.session_id == row.session_id, AskRow.user_id == row.user_id,
         col(AskRow.kind).in_(("plan_review", "skill_stop", "sign_off")), AskRow.opened_seq > row.opened_seq,
     ).limit(1)).first()
     if latest is not None:
-        return False
+        return None
     seq = answered_seq(db=db, row=row)
-    if seq is None or moved_on_since(db=db, row=row, seq=seq):
-        return False
+    return None if seq is None or moved_on_since(db=db, row=row, seq=seq) else seq
+
+
+def _stopped(*, db: Session, row: AskRow, after: ColumnElement[bool]) -> bool:
+    """Whether a Stop of ``row``'s agent was asked for or done, or the agent ended, in the events ``after`` picks."""
     return db.exec(select(FactoryEventRow.seq).where(
-        FactoryEventRow.session_id == row.session_id, FactoryEventRow.seq > seq,
+        FactoryEventRow.session_id == row.session_id, after,
         col(FactoryEventRow.kind).in_(("stop.requested", "stopped", "session.ended")),
-    ).limit(1)).first() is None
+    ).limit(1)).first() is not None
+
+
+def skill_line_due(*, db: Session, row: AskRow) -> bool:
+    """Whether Cowork sends the line of the answered stop ``row`` by itself, read in the caller's transaction: the line
+    can still carry the answer (_carried_answer), and no Stop and no end of the agent followed the answer."""
+    seq = _carried_answer(db=db, row=row)
+    return seq is not None and not _stopped(db=db, row=row, after=col(FactoryEventRow.seq) > seq)
+
+
+def _skill_line_due_since(*, db: Session, row: AskRow, at: datetime) -> bool:
+    """Whether the line of the answered stop ``row`` that was sent on its way at ``at`` is still due: it can still
+    carry the answer (_carried_answer), and no Stop and no end of the agent reached Cowork after ``at``."""
+    return (_carried_answer(db=db, row=row) is not None
+            and not _stopped(db=db, row=row, after=col(FactoryEventRow.received_at) > at))
+
+
+def skill_line_gone(*, db: Session, row: AskRow) -> bool:
+    """Whether the line of the answered stop ``row`` can never go by itself again: it isn't due (skill_line_due), and
+    no Stop is under way. A Stop under way can still be dropped with the agent at work, so its line is kept."""
+    if row.session_id is not None and active_launch_in_transaction(session=db, session_id=row.session_id) is not None:
+        state = stored_projection(session=db, session_id=row.session_id)
+        if state is not None and state.stop_attempt is not None:
+            return False
+    return not skill_line_due(db=db, row=row)
+
+
+def queued_line_still_due(*, session: Session, record: FactorySendRecordRow) -> bool:
+    """Whether the queued ``sign_off_delivery`` record may still type its line, in the record write's transaction. A
+    declared stop's line may while it is due since the record was made (_skill_line_due_since): desktop main's release
+    check drops it otherwise, so it never types at a later stop or after a Resume. A Sign off's line always may."""
+    row = session.get(AskRow, record.ask_id) if record.ask_id is not None else None
+    if row is None or row.kind != "skill_stop":
+        return True
+    return row.go_used_at is not None and _skill_line_due_since(db=session, row=row, at=record.created_at)
 
 
 def _engine_line(*, db: Session, ask_id: str) -> AskRow | None:
@@ -189,14 +252,22 @@ def _engine_line(*, db: Session, ask_id: str) -> AskRow | None:
     return row if row is None or row.kind != "skill_stop" or skill_line_due(db=db, row=row) else None
 
 
+def _engine_line_never_goes(*, db: Session, row: AskRow) -> bool:
+    """Whether a Codex engine agent's line is claimed with nothing sent: its agent can't take it (_engine_agent_waits),
+    or, for a declared stop's, it can never go by itself again (skill_line_gone)."""
+    if row.kind == "skill_stop":
+        return skill_line_gone(db=db, row=row)
+    assert row.session_id is not None
+    return _engine_agent_waits(db=db, session_id=row.session_id)
+
+
 def _consume_lines(*, db_uri: str, ask_ids: list[str]) -> None:
-    """Set the claim of each due line whose agent can't take it, in one write, so it never goes."""
+    """Set the claim of each unclaimed line that never goes (_engine_line_never_goes), in one write."""
     if not ask_ids:
         return
     with write_transaction(db_uri=db_uri) as db:
         for row in db.exec(select(AskRow).where(col(AskRow.ask_id).in_(ask_ids), *_engine_line_asks())).all():
-            assert row.session_id is not None
-            if row.go_used_at is None and _engine_agent_waits(db=db, session_id=row.session_id):
+            if row.go_used_at is None and _engine_line_never_goes(db=db, row=row):
                 row.go_used_at = datetime.now(UTC)
                 db.add(row)
 
@@ -278,7 +349,7 @@ def send_engine_line(*, db_uri: str, ask_id: str, service: EngineTexts, credenti
 
 
 def _log_line_failure(*, ask_id: str, error: Exception) -> None:
-    logger.warning("Could not send a Factory agent the line of its sign-off",
+    logger.warning("Could not send a Factory agent the line of its answered ask",
                    extra={"ask_id": ask_id, "error_type": type(error).__name__})
 
 
@@ -313,23 +384,23 @@ def send_due_sign_off_lines(*, db_uri: str) -> None:
     MindsHub key, or whose claim a process that ended mid-send left. The desktop's credential push runs it after its
     response (``cowork.api.v1.endpoints.runtime_credential``).
 
-    One read sorts the line asks: a due line whose agent can't take it is claimed with the others in one write, and
-    sends nothing; a claimed line of such an agent is skipped. Only an agent that can take its line reaches Code.
+    One read sorts the line asks: an unclaimed line that never goes (_engine_line_never_goes) is claimed with the
+    others in one write, and sends nothing; any other line of an agent that can't take one is skipped. Only an agent
+    that can take its line reaches Code.
     """
     service = desktop_code_service(db_uri=db_uri)
     if service is None:
         return
     with read_transaction(db_uri=db_uri) as db:
-        rows = db.exec(select(AskRow.ask_id, AskRow.session_id, AskRow.go_used_at).where(*_engine_line_asks())).all()
-        waiting: list[str] = []
+        never: list[str] = []
         owed: list[str] = []
-        for ask_id, session_id, mark in rows:
-            assert session_id is not None
-            if not _engine_agent_waits(db=db, session_id=session_id):
-                owed.append(ask_id)
-            elif mark is None:
-                waiting.append(ask_id)
-    _consume_lines(db_uri=db_uri, ask_ids=waiting)
+        for row in db.exec(select(AskRow).where(*_engine_line_asks())).all():
+            assert row.session_id is not None
+            if row.go_used_at is None and _engine_line_never_goes(db=db, row=row):
+                never.append(row.ask_id)
+            elif not _engine_agent_waits(db=db, session_id=row.session_id):
+                owed.append(row.ask_id)
+    _consume_lines(db_uri=db_uri, ask_ids=never)
     if not owed:
         return
     credentials = desktop_credentials()
@@ -372,7 +443,8 @@ def _due_line(*, db: Session, owner: str, session_id: str) -> AskRow | None:
     harness Cowork has a sender for (LINE_HARNESSES), and no turn that moved the agent on (``plan_line.moved_on_since``)
     has a ``seq`` past that answer's ``ask.answered``. Every event kind takes the stream's ``seq``, so the order holds
     whatever the events' own clocks say, and a restore, which moves the agent's ``state_since``, changes nothing. Both
-    lines can't be due at once, since the agent's turns after one answer are what bring it to the other. Raises
+    lines can't be due at once, since the agent's turns after one answer are what bring it to the other. A declared
+    stop's line is due while it can still carry the answer (_carried_answer), after a Stop and Resume too. Raises
     ``UnknownSession`` for a session that isn't one of ``owner``'s agents.
     """
     agent = db.get(FactorySessionRow, session_id)
@@ -385,7 +457,8 @@ def _due_line(*, db: Session, owner: str, session_id: str) -> AskRow | None:
     if row is None or row.harness not in LINE_HARNESSES:
         return due_plan_line(db=db, owner=owner, session_id=session_id)
     if row.kind == "skill_stop":
-        return row if skill_line_due(db=db, row=row) else due_plan_line(db=db, owner=owner, session_id=session_id)
+        carried = _carried_answer(db=db, row=row) is not None
+        return row if carried else due_plan_line(db=db, owner=owner, session_id=session_id)
     answered = db.exec(select(func.max(FactoryEventRow.seq)).where(
         FactoryEventRow.user_id == owner, FactoryEventRow.session_id == session_id,
         FactoryEventRow.kind == "ask.answered", col(FactoryEventRow.data)["ask_id"].as_string() == row.ask_id,
@@ -558,5 +631,8 @@ def send_continue_line(*, db_uri: str, owner: str, session_id: str) -> SessionCo
         if _hosted_line_on_its_way(db=db, session_id=session_id, answered_at=row.answered_at):
             raise ContinueOnItsWay
         row.go_used_at = None
+        if row.kind == "skill_stop":
+            # A Stop before this click no longer keeps the line back (claim_typed_line).
+            row.go_recorded_at = datetime.now(UTC)
         db.add(row)
         return SessionContinueSent(delivery="window", ask_id=row.ask_id, line=_line_of(row))

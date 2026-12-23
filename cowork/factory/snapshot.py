@@ -31,6 +31,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
 
 from cowork.coding.contracts import PermissionMode
+from cowork.factory import skill_stops
 from cowork.factory.agent_costs import local_midnight, read_session_costs, read_today
 from cowork.factory.ask_answers import hook_plan
 from cowork.factory.auto_mode import auto_offer
@@ -56,7 +57,8 @@ from cowork.factory.handoffs import (
 from cowork.factory.inbox_new import marked_seqs, read_unread
 from cowork.factory.kind_of_work import personal_kind_behind_override
 from cowork.factory.models import (
-    AskRow, FactoryEventRow, FactoryRuleTurn, FactorySendRecordRow, FactoryWorkItemMember, FactoryWorkItemRow, LibraryPageRow,
+    AskRow, FactoryEventRow, FactoryRuleTurn, FactorySendRecordRow, FactorySessionRecordRow, FactoryWorkItemMember,
+    FactoryWorkItemRow, LibraryPageRow,
 )
 from cowork.factory.memory_versions import blocked_rule_undos
 from cowork.factory.permission_contracts import AgentFolder, AntonWriteApproval, EnginePermission, engine_permission
@@ -768,6 +770,31 @@ def _latest_pages(
     }
 
 
+def _approved_stops(*, session: Session, rows: list[SessionRow]) -> dict[str, list[str]]:
+    """The declared stops a person approved in each agent's attempt (``SnapshotSessionRow.approved_stops``), by session.
+    It reads nothing while no agent's skill declares a stop. One read answers for every agent that continues none."""
+    declared = {
+        row.session_id: stops for row in rows
+        if (stops := [step.id for step in row.stage_steps or () if step.label is not None and step.kind == "stop"])
+    }
+    if not declared:
+        return {}
+    record = FactorySessionRecordRow
+    answers = skill_stops.approved_by_session(db=session, session_ids=declared)
+    for session_id, user_id, work_item_id in session.exec(select(
+        record.session_id, record.user_id, record.work_item_id,
+    ).where(col(record.session_id).in_(list(declared)), col(record.continues).is_not(None))).all():
+        if work_item_id is None:
+            continue
+        try:
+            item = get_work_item_in_transaction(session=session, owner_user_id=user_id, work_item_id=work_item_id)
+        except WorkItemNotFound:
+            continue
+        answers[session_id] = skill_stops.approved(db=session, item=item, session_id=session_id)
+    return {session_id: [step_id for step_id in declared[session_id] if step_id in answered]
+            for session_id, answered in answers.items()}
+
+
 def _read_snapshot(
     *, db_uri: str, now: datetime, owner_user_id: str | None,
     include: Collection[FactoryStateInclude] = FACTORY_STATE_INCLUDES,
@@ -778,6 +805,7 @@ def _read_snapshot(
         rows = read_session_rows(session=session)
         owed = start_lines_owed_in_transaction(session=session, rows=rows)
         part_labels = launch_part_labels(session=session, session_ids=[row.session_id for row in rows])
+        approved_stops = _approved_stops(session=session, rows=rows)
         pages = _latest_pages(session=session, owner_user_id=owner_user_id, rows=rows)
         # Only a Claude Code agent's own plan holds a go.
         held_gos = held_approvals_in_transaction(
@@ -799,7 +827,8 @@ def _read_snapshot(
                                    latest_page=pages.get(row.session_id), codex_telemetry_missing=row.session_id in missing,
                                    plan_restart=launch_restart(session=session, held=held_gos.get(row.session_id),
                                                                launch_seq=row.launch_seq),
-                                   part_label=part_labels.get(row.session_id))
+                                   part_label=part_labels.get(row.session_id),
+                                   approved_stops=approved_stops.get(row.session_id, []))
                 for row in rows
             ],
             work_items=_work_items(session=session, owner_user_id=owner_user_id, include=include),

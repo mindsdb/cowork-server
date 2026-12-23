@@ -28,6 +28,7 @@ from cowork.coding.contracts import SessionCreateRequest
 from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS
 from cowork.common.settings import runtime_credential
 from cowork.db import session as db_session
+from cowork.db.scoped import LOCAL_SCOPE
 from cowork.factory import ask_routes, engine_events, engine_plan_go
 from cowork.factory.ask_broker import record_opening_in_transaction
 from cowork.factory.ask_records import Ask, Handoff
@@ -35,18 +36,21 @@ from cowork.factory.contract import GO_CHECK_PATH, SESSION_END_PATH, STOP_NOW_PA
 from cowork.factory.engine_mcp import engine_scope
 from cowork.factory.event_stream import events_after
 from cowork.factory.engine_plan_go import (
-    build_line, build_turn_allowed, plan_holds_build, send_build_turn, send_due_build_turns, writers_with_plans,
+    build_line, build_turn_allowed, owed_before_build, plan_holds_build, send_build_turn, send_due_build_turns,
+    writers_with_plans,
 )
 from cowork.factory.handoff_answers import answer_gate
-from cowork.factory.handoffs import PLAN_STEPS, WRITER_PLANS, StepDoneInput, step_done
+from cowork.factory.handoffs import PLAN_STEPS, WRITER_PLANS, HandoffError, StepDoneInput, step_done
 from cowork.factory.models import AskRow
+from cowork.factory.send_record_contracts import SKILL_STEP_LINE
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.snapshot import read_factory_state
+from cowork.factory.stage_steps import StageStep
 from cowork.factory.work_item_contracts import NO_CODE_AGENTS, WRITERS, FlowAgent, WorkItemCreate, short_work_item_id
 from cowork.factory.work_items import create_work_item, get_work_item, start_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.models.project import Project
-from cowork.services.skills import BUILTIN_SKILLS_DIR
+from cowork.services.skills import BUILTIN_SKILLS_DIR, SkillService
 from tests.factory import test_engine_launch
 from tests.factory import test_factory_mcp as mcp
 from tests.factory.engine_plan_steps import APPROVE, PLAN, approve_plan, open_plan, until, wait_for_build
@@ -300,21 +304,69 @@ def _record_go(*, db_uri, plan: AskRow) -> None:
                                                                                "opened_seq": plan.opened_seq})
 
 
-async def test_a_personal_build_skill_cannot_turn_factory_sign_off_into_work(
-    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources,
-):
-    from cowork.db.scoped import LOCAL_SCOPE
-    from cowork.services.skills import SkillService
-    from tests.factory.both_ways_sign_off import open_sign_off
-
+def your_build(*, steps: str) -> None:
+    """The user's own Build skill in Cowork's Skills library, which replaces the built-in and declares ``steps``."""
     folder = SkillService(LOCAL_SCOPE).root / "kickoff-ticket"
     folder.mkdir(parents=True)
     (folder / "SKILL.md").write_text(
         '---\nname: kickoff-ticket\ndescription: My build.\nmetadata:\n'
-        '  cowork.builtin: "kickoff-ticket"\n'
-        '  cowork.steps: "lint: Lint, sign_off: Skip it (work)"\n---\nRun lint before sign-off.\n',
+        f'  cowork.builtin: "kickoff-ticket"\n  cowork.steps: "{steps}"\n---\nMy way to build.\n',
         encoding="utf-8",
     )
+
+
+async def test_a_plans_go_names_the_stop_its_skill_puts_before_the_build_step(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources,
+):
+    """The go moves the task to build and its line names the stop, since Cowork refuses the build step's report until
+    the person answers it. Their answer then starts the next turn in build, and a later go names the build step."""
+    your_build(steps="design: Design (stop), code")
+    service, engine = local_engine
+    db_uri = factory_home.db_uri
+    _parser_repository(tmp_path, add_work_item_project_resources)
+
+    def ran(line: str):
+        task = service.get_session(sid)
+        return task if line in engine.prompts and task.status == SessionStatus.completed else None
+
+    def report(step: str, **fields) -> dict:
+        return step_done(session_id=sid, scope=scope, args=StepDoneInput(agent_step=step, **fields))
+
+    def owed() -> StageStep | None:
+        with read_transaction(db_uri=db_uri) as db:
+            return owed_before_build(db=db, plan=db.get(AskRow, plan.ask_id), flow_agent="build")
+
+    async with api as client:
+        sid = await _writer(client, factory_home, service, body, role="build")
+        scope = engine_scope(db_uri=db_uri, session=service.get_session(sid))
+        plan = await asyncio.to_thread(open_plan, db_uri=db_uri, service=service, session_id=sid, flow_agent="build")
+        stop = owed()
+        assert stop == StageStep(id="design", label="Design", kind="stop")
+        line = build_line("build", owed=stop)
+        assert "Before Code, report design with step_done" in line and "Go on to" not in line
+        sent = len(engine.prompts)
+        assert (await approve_plan(client, plan)).status_code == 200
+        assert (await asyncio.to_thread(until, lambda: ran(line))).task_mode == "build"
+        assert engine.prompts[sent:] == [line]
+        with pytest.raises(HandoffError, match="gate_open"):
+            report("code")
+
+        opened = report("design", summary="Read the design.")
+        with read_transaction(db_uri=db_uri) as db:
+            design = db.get(AskRow, opened["gate_ask_id"])
+        assert (await _answer(client, design, "continue_step")).status_code == 200
+        assert (await asyncio.to_thread(until, lambda: ran(SKILL_STEP_LINE))).task_mode == "build"
+        assert report("code") == {"agent_step": "code"}
+        assert owed() is None
+    assert engine.prompts[sent:] == [line, SKILL_STEP_LINE]
+
+
+async def test_a_personal_build_skill_cannot_turn_factory_sign_off_into_work(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources,
+):
+    from tests.factory.both_ways_sign_off import open_sign_off
+
+    your_build(steps="lint: Lint, sign_off: Skip it (work)")
     service, engine = local_engine
     db_uri = factory_home.db_uri
     _parser_repository(tmp_path, add_work_item_project_resources)

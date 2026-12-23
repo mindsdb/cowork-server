@@ -15,10 +15,11 @@ from cowork.factory.launch_frame import (
     AGENT_FRAMES, CLAUDE_CODE_READS_APART, FrameHarness, agent_frame, frame_step_ids, served_tools,
 )
 from cowork.factory.mcp_tools import TOOLS
+from cowork.factory.stage_steps import StageStep, default_steps, resolve_steps
 from cowork.factory.starter_skills import AGENT_SKILLS
 from cowork.factory.work_item_contracts import FlowAgent, WorkKind
 from cowork.services.skills import BUILTIN_SKILLS_DIR
-from tests.factory.test_launch_frame import HARNESSES, ITEM_ID, TOOL_NAME, work_item
+from tests.factory.test_launch_frame import HARNESSES, ITEM_ID, TOOL_NAME, line_starting, stops_of, work_item
 
 #: Tools the sidecar does not serve to a work-item agent, so no frame names them.
 UNSERVED_TOOLS = ("part_set",)
@@ -233,3 +234,75 @@ def test_an_anton_frame_names_only_tools_its_turn_registers_even_unquoted(kind, 
     frame = agent_frame(item=work_item(kind=kind), flow_agent=agent, harness="anton", part_label=part_label)
     named = {name for name in TOOLS if re.search(rf"\b{name}\b", frame)}
     assert named <= served, (kind, agent, named - served)
+
+
+def declared(*, flow_agent: FlowAgent, steps: str) -> list[StageStep]:
+    """The steps a launch on a feature records for a skill that declares ``steps``."""
+    resolved, _ = resolve_steps(declaration=steps, flow_agent=flow_agent, work_kind="feature")
+    assert resolved is not None
+    return resolved
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize("agent", ["start_work", "build", "review"])
+def test_a_frame_names_the_stops_a_skill_declares_beside_factorys_own(agent, harness):
+    item = work_item(kind="feature")
+    plain = agent_frame(item=item, flow_agent=agent, harness=harness)
+    frame = agent_frame(item=item, flow_agent=agent, harness=harness,
+                        stage_steps=declared(flow_agent=agent, steps="design: Design (stop), lint: Lint, risks: Risks (stop)"))
+    skill_stops = line_starting(frame, "- Skill stops: ")
+    # Only the stops, in the stage's order, by id: the author's labels stay out of the frame.
+    assert skill_stops.startswith("- Skill stops: design, risks. ")
+    assert "call `step_done` with its agent_step and a summary" in skill_stops
+    assert "Design" not in skill_stops
+    # Factory's own stops stay, word for word, and the skill's follow them.
+    assert stops_of(frame) == stops_of(plain)
+    lines = frame.splitlines()
+    assert lines[lines.index(skill_stops) - 1].startswith("- ")
+    assert "Skill stops" not in plain
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize(("kind", "agent"), FLOW_CASES)
+def test_a_skill_that_declares_no_stop_leaves_the_frame_as_it_is(kind, agent, harness):
+    item = work_item(kind=kind)
+    plain = agent_frame(item=item, flow_agent=agent, harness=harness)
+    for steps in (None, default_steps(agent, kind), [StageStep(id="lint", label="Lint", kind="work")]):
+        assert agent_frame(item=item, flow_agent=agent, harness=harness, stage_steps=steps) == plain
+
+
+@pytest.mark.parametrize("agent", ["start_work", "build", "review"])
+def test_an_anton_frame_sends_no_skill_stop_to_ask_user(agent):
+    """Anton turns the approvals of a skill written for another tool into ``ask_user`` questions. The Inbox alone
+    answers a skill stop, so the frame leaves those out."""
+    frame = agent_frame(item=work_item(kind="feature"), flow_agent=agent, harness="anton",
+                        stage_steps=declared(flow_agent=agent, steps="design: Design (stop)"))
+    approvals = line_starting(frame, "In a skill written for another tool, ")
+    assert approvals.startswith("In a skill written for another tool, except at the skill stops above, an approval ")
+
+
+@pytest.mark.parametrize(("steps", "before_plan"), [
+    ("scope: Scope (stop), verify", True), ("risks: Risks (stop), push_fixes", False), ("scope: Scope, verify", False),
+])
+def test_a_claude_code_writer_reports_a_stop_that_comes_before_its_plan_first(steps, before_plan):
+    """Its plan goes through ExitPlanMode, which nothing refuses while the stop is owed, and its frame holds every
+    other report made in plan mode until that plan is approved."""
+    def frame(harness: FrameHarness) -> str:
+        return agent_frame(item=work_item(kind="feature"), flow_agent="review", harness=harness,
+                           stage_steps=declared(flow_agent="review", steps=steps))
+
+    first = "Skill stops before your plan (scope) come first: report each before you call EnterPlanMode."
+    assert (first in frame("claude_code")) is before_plan
+    assert first not in frame("codex_engine")
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_a_labeled_build_that_kept_its_steps_reads_the_whole_frame(harness):
+    """A launch records no steps for a part of an approved split, so one that did owns its stage, whatever label its
+    proposal carries."""
+    item = work_item(kind="feature")
+    steps = declared(flow_agent="build", steps="design: Design (stop), code")
+    whole = agent_frame(item=item, flow_agent="build", harness=harness, stage_steps=steps)
+    assert agent_frame(item=item, flow_agent="build", harness=harness, stage_steps=steps, part_label="api") == whole
+    part = agent_frame(item=item, flow_agent="build", harness=harness, part_label="api")
+    assert stops_of(part) == [] != stops_of(whole)

@@ -36,7 +36,7 @@ from cowork.factory.contract import GoCheckAnswer, GoCheckRequest, GoRefusal
 from cowork.factory.engine_branch_use import branch_workspace_use, engine_branch_busy
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.go_records import GO_DECISION, GoPick
-from cowork.factory.launch_frame import factory_frame, with_frame
+from cowork.factory.launch_frame import factory_frame, names_split_part, with_frame
 from cowork.factory.launches import (
     ApprovedLaunch, GoRefused, TeamSourcesUnreadable, approved_launch, check_skill_warnings, checked_skill_graph, dependency_layers, fail_launch,
     hosted_skill_runtime, skill_refusal_headers, use_go_in_transaction,
@@ -542,11 +542,11 @@ def launch_anton(*, db_uri: str, request: GoCheckRequest, start_turn: Callable[[
                 raise GoRefused(status_code=409, detail="team_sources_unreadable") from error
             graph_read.pop_all()
             names = {skill.name for skill in manifest.skills}
+            steps = None if names_split_part(session=db, item=item, proposal=checked_proposal) else graph.stage_steps
             frame = factory_frame(item=item, flow_agent=pick.flow_agent, harness="anton", skill_slug=graph.agent_skill,
-                                skill_available=graph.agent_skill in names,
+                                skill_available=graph.agent_skill in names, stage_steps=steps,
                                 part_label=checked_proposal.part_label if checked_proposal else None)
-            if not (checked_proposal and checked_proposal.part_label):
-                frame = with_frame(frame, stage_steps_instruction(graph.stage_steps))
+            frame = with_frame(frame, stage_steps_instruction(steps))
             shared = shared_context_instruction(session=db, project_id=item.project_id, flow_agent=pick.flow_agent)
             line = launch_skills_instruction(line=row.go_start_line, role=graph.agent_skill, work_kind=item.work_kind,
                                              flow_agent=pick.flow_agent, harness="anton", available_names=names)
@@ -554,7 +554,7 @@ def launch_anton(*, db_uri: str, request: GoCheckRequest, start_turn: Callable[[
             # answers no Library folders for desktop main to compare with a tab's config folders.
             issued = use_go_in_transaction(session=db, request=request.model_copy(update={"harness_version": installed}),
                                            memory_md="", extra_folders=[], library_folders=[], engine_start_line=line,
-                                           engine_stage_steps=graph.stage_steps)
+                                           engine_stage_steps=steps)
             if isinstance(issued, GoCheckAnswer):
                 db.get_one(FactoryEventRow, issued.launch_seq).skill_bundle_digest = digest
                 # launch_session_id spends this click immediately. The opening becomes

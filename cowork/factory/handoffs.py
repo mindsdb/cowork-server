@@ -46,7 +46,7 @@ from cowork.factory.session_launches import (
     active_launch_in_transaction, last_launch_state_in_transaction, session_boundary, started_no_agent,
 )
 from cowork.factory.session_state import SessionProjection
-from cowork.factory.stage_steps import CUSTOMIZABLE_STAGES, DEFAULT_STEP_IDS
+from cowork.factory.stage_steps import CUSTOMIZABLE_STAGES, DEFAULT_STEP_IDS, StageStep, default_steps
 from cowork.factory.starter_skills import approval_instruction, review_facts_instruction, skills_instruction
 from cowork.factory.suggested_picks import SuggestionRefused, runs_on_mindshub, suggested_pick
 from cowork.factory.work_item_contracts import (
@@ -176,8 +176,9 @@ KIND_REQUIRED_HINT = (
 )
 
 
-#: Each work-item agent's step ids. Review's ``verify`` and Start work's ``create_ticket`` depend on the kind of
-#: work, so callers check a step with ``step_allowed``.
+#: Each work-item agent's built-in step ids. Review's ``verify`` and Start work's ``create_ticket`` depend on the kind
+#: of work, which ``step_allowed`` reads as well. An agent's report is checked against its own session's steps
+#: (``skill_stops.stage_steps``), which also hold the steps its skill declares.
 AGENT_STEPS: dict[FlowAgent, frozenset[str]] = {
     agent: frozenset(ids) for agent, ids in DEFAULT_STEP_IDS.items()
 }
@@ -206,12 +207,8 @@ PLAN_STEPS: dict[FlowAgent, str] = {writer: plan.plan_step for writer, plan in W
 
 
 def step_allowed(*, work_kind: WorkKind | None, flow_agent: FlowAgent, step: str) -> bool:
-    """Whether the sidecar takes this step id from this agent on this kind of work."""
-    if flow_agent == "review" and step == "verify":
-        return work_kind == "debug"
-    if flow_agent == "start_work" and work_kind == "general" and step == "create_ticket":
-        return False
-    return step in AGENT_STEPS.get(flow_agent, frozenset())
+    """Whether this step is one of the agent's built-in steps on this kind of work."""
+    return any(built_in.id == step for built_in in default_steps(flow_agent, work_kind))
 
 
 #: Each work-item agent's first step, as its skill numbers it. Review's is ``verify`` where it takes that step
@@ -765,7 +762,9 @@ def _open(
             before="sign_off" if kind == "sign_off" else None,
         )
         if preceding:
-            raise HandoffError("gate_open", hint=f"Wait for the person to answer {preceding.id}.")
+            # The person's own calls end here, which their routes answer with this code. An agent's call for the same
+            # progress was refused with a hint before it opens anything (``_refuse_owed_stop``).
+            raise HandoffError("skill_stop_due", hint=f"Wait for the person to answer {preceding.id}.")
     if kind == "next" and redo_of is None:
         # Every forward hand-off opens here: the agent's own ``step_done``, the page's Start and an ended card's Start.
         _refuse_after_stop_here(session=session, item=item, subject_session_id=subject_session_id)
@@ -1277,6 +1276,21 @@ def _take_repositories(*, session: Session, item: WorkItem, args: StepDoneInput)
         )) from None
 
 
+def _refuse_owed_stop(
+    *, session: Session, item: WorkItem, session_id: str, steps: list[StageStep], before: str | None,
+) -> None:
+    """Refuse the agent's progress past a stop that its skill declares and no person has answered, with a hint that
+    names the stop. ``before`` is the step the agent reports, and None for a hand-off or its final findings."""
+    if not any(step.label is not None and step.kind == "stop" for step in steps):
+        return
+    waiting = skill_stops.waiting(db=session, item=item, session_id=session_id)
+    if waiting is not None and waiting.skill_step_id != before:
+        raise HandoffError("gate_open", hint=f"Wait for the person to answer {waiting.skill_step_id}.")
+    missed = skill_stops.owed(db=session, item=item, session_id=session_id, steps=steps, before=before)
+    if missed:
+        raise HandoffError("gate_open", hint=f"Report {missed.id} with a summary and wait for the person.")
+
+
 def _submit(
     *, session: Session, item: WorkItem, session_id: str, launch_name: str, scope: SessionScope, args: StepDoneInput,
 ) -> tuple[dict, Literal["event", "refresh"] | None]:
@@ -1294,24 +1308,14 @@ def _submit(
             available = "Available steps: " + ", ".join(step.id for step in steps) + "."
             hint = f"{hint} {available}" if hint else available
         raise HandoffError("invalid_argument", hint=hint)
-    if any(step.label is not None for step in steps) and not skill_stops.running(db=session, session_id=session_id):
-        raise HandoffError("wrong_agent")
-    if any(step.label is not None and step.kind == "stop" for step in steps):
-        waiting = session.exec(skill_stops.rows(db=session, item=item, session_id=session_id).where(
-            AskRow.state == "open",
-        ).limit(1)).first()
-        if waiting is not None and waiting.skill_step_id != args.agent_step:
-            raise HandoffError("gate_open", hint=f"Wait for the person to answer {waiting.skill_step_id}.")
-        missed = skill_stops.owed(db=session, item=item, session_id=session_id, steps=steps, before=args.agent_step)
-        if missed:
-            raise HandoffError("gate_open", hint=f'Report {missed.id} with a summary and wait for the person.')
-        if reported is not None and reported.label is not None and reported.kind == "stop":
-            if not args.summary or args.model_fields_set != {"agent_step", "summary"}:
-                raise HandoffError("invalid_argument", hint="Report a skill stop with its step id and summary only.")
-            if existing is not None:
-                raise HandoffError("gate_open")
-            return skill_stops.submit(db=session, item=item, session_id=session_id, harness=scope.harness,
-                                      step=reported, summary=args.summary)
+    _refuse_owed_stop(session=session, item=item, session_id=session_id, steps=steps, before=args.agent_step)
+    if reported is not None and reported.label is not None and reported.kind == "stop":
+        if not args.summary or args.model_fields_set != {"agent_step", "summary"}:
+            raise HandoffError("invalid_argument", hint="Report a skill stop with its step id and summary only.")
+        if existing is not None:
+            raise HandoffError("gate_open")
+        return skill_stops.submit(db=session, item=item, session_id=session_id, harness=scope.harness,
+                                  step=reported, summary=args.summary)
     suggested = args.suggested
     if suggested is not None and "next" not in args.model_fields_set and args.agent_step != "sign_off":
         raise HandoffError("invalid_argument", hint=(
@@ -1554,6 +1558,9 @@ def step_done(*, session_id: str, scope: SessionScope, args: StepDoneInput) -> d
                 raise HandoffError("invalid_argument", hint=(
                     "Send findings alone with raised, confirmed and refuted counts. The person ends the agent in chat."
                 ))
+            # The final findings end the review as a hand-off does, so they wait for every stop too.
+            _refuse_owed_stop(session=db, item=item, session_id=session_id, before=None,
+                              steps=skill_stops.stage_steps(db=db, item=item, session_id=session_id))
             saved = _record_findings(session=db, session_id=session_id, findings=args.findings, new_handoff=False)
             return {"findings": saved}
         result, notification = _submit(session=db, item=item, session_id=session_id, launch_name=launch.data["name"],
@@ -1580,7 +1587,9 @@ def read_gate_decisions(*, db_uri: str, item: WorkItem, session_id: str) -> dict
     """The answer to the session's newest sign-off and to its newest plan, as ``work_item_get`` reads them to an
     agent, with Keep planning's note on a plan sent back. A Start work that runs again and goes on with the draft signed
     before it reads that sign-off, so it creates the ticket instead of writing a second draft
-    (``carried_start_draft``)."""
+    (``carried_start_draft``). ``skill_stop`` is the newest stop of the session's attempt, so an agent
+    that continues another also reads the person's answer to that agent's stop. One that closed with no answer reads
+    withdrawn, and needs a new report."""
     with read_transaction(db_uri=db_uri) as db:
         asks = _subject_asks(item=item, subject_session_id=session_id)
         result = {}

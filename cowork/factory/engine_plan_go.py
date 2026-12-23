@@ -26,7 +26,7 @@ from sqlmodel import Session, col, select
 from cowork.coding.contracts import CodingSession, ModeTurnRequest, PermissionMode, SessionStatus
 from cowork.coding.control_errors import EngineRecordsDeleted, StateConflict
 from cowork.coding.engines.base import EngineCredentials
-from cowork.factory import session_wrap_up
+from cowork.factory import session_wrap_up, skill_stops
 from cowork.factory.engine_events import serves_desktop_store
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.go_records import engine_build_mode
@@ -34,7 +34,9 @@ from cowork.factory.handoffs import WRITER_PLANS
 from cowork.factory.models import AskRow, FactoryEventRow, FactorySessionRow
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.session_state import SessionProjection
+from cowork.factory.stage_steps import DEFAULT_STEP_IDS, StageStep
 from cowork.factory.work_item_contracts import NO_CODE_AGENTS, FlowAgent
+from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
 from cowork.factory.write_path import read_transaction, write_transaction
 
 logger = logging.getLogger(__name__)
@@ -76,8 +78,35 @@ class ModeTurns(Protocol):
     def return_to_plan(self, session_id: str) -> CodingSession: ...
 
 
-def build_line(flow_agent: FlowAgent) -> str:
-    return f"Your plan is approved. Go on to {WRITER_PLANS[flow_agent].build_step_label}."
+def build_line(flow_agent: FlowAgent, *, owed: StageStep | None = None) -> str:
+    """The line a plan's go starts the writer's build turn with. It names ``owed``, the skill's stop that comes
+    before the build step (``owed_before_build``), in place of the build step, which that stop still holds.
+
+    The go moves the task to build either way, as an approval takes a Claude Code writer out of plan mode, so one go
+    starts one turn, and the answer to the stop finds the task ready to build. Until a person answers it, Cowork
+    refuses the agent's report of the build step, its Sign-off and its hand-off (``skill_stops.owed``)."""
+    build_step = WRITER_PLANS[flow_agent].build_step_label
+    if owed is None:
+        return f"Your plan is approved. Go on to {build_step}."
+    return (f"Your plan is approved. Before {build_step}, report {owed.id} with step_done and a summary, end your turn "
+            "and wait for the person's answer. Change no file until then.")
+
+
+def owed_before_build(*, db: Session, plan: AskRow, flow_agent: FlowAgent) -> StageStep | None:
+    """The first stop that the skill of ``plan``'s writer puts before its build step, the one after its plan step,
+    and that no person has answered yet, or None. A plan on no work item has no stage, so it owes none."""
+    if plan.work_item_id is None or plan.session_id is None:
+        return None
+    try:
+        item = get_work_item_in_transaction(session=db, owner_user_id=plan.user_id, work_item_id=plan.work_item_id)
+    except WorkItemNotFound:
+        return None
+    steps = DEFAULT_STEP_IDS[flow_agent]
+    build_step = steps[steps.index(WRITER_PLANS[flow_agent].plan_step) + 1]
+    return skill_stops.owed(
+        db=db, item=item, session_id=plan.session_id, before=build_step,
+        steps=skill_stops.stage_steps(db=db, item=item, session_id=plan.session_id),
+    )
 
 
 def _flow_agent(launch: FactoryEventRow) -> FlowAgent | None:
@@ -270,6 +299,7 @@ def send_build_turn(*, db_uri: str, session_id: str, service: ModeTurns, credent
                 return False
             mark = newest.go_used_at
             permission_mode = engine_build_mode(session=db, project_id=newest.project_id, flow_agent=flow_agent)
+            line = build_line(flow_agent, owed=owed_before_build(db=db, plan=newest, flow_agent=flow_agent))
         if permission_mode is None:
             return False
         task = _code_task(service, session_id)
@@ -285,7 +315,7 @@ def send_build_turn(*, db_uri: str, session_id: str, service: ModeTurns, credent
         try:
             # Code refuses the mode turn when the task changed since the read above (its event-count precondition).
             service.submit_mode_turn(session_id, ModeTurnRequest(
-                task_mode="build", prompt=build_line(flow_agent), expected_event_count=task.event_count,
+                task_mode="build", prompt=line, expected_event_count=task.event_count,
             ), credentials, permission_mode=permission_mode)
         except Exception:
             clear_claim(db_uri=db_uri, claim=claim)

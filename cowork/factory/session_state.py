@@ -545,7 +545,10 @@ def _activity(row: SessionProjection, event: FactoryEventRow) -> SessionProjecti
 def _ask(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
     data = event.data
     ask_id = data.get("ask_id")
-    if not isinstance(ask_id, str) or not ask_id or row.state in INACTIVE_SESSION_STATES:
+    if not isinstance(ask_id, str) or not ask_id:
+        return row
+    settles = event.kind in {"ask.sent", "ask.answered", "ask.withdrawn", "ask.expired"}
+    if row.state in INACTIVE_SESSION_STATES and not settles:
         return row
     outstanding = row.blocking_asks.copy()
     if event.kind == "ask.opened":
@@ -575,7 +578,7 @@ def _ask(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
         return _transition(row, "needs_you", "needs_you", event.at)
     # A delivered answer ends the wait. The ask's own close, when the harness's record settles it, then finds
     # nothing left to release.
-    if event.kind not in {"ask.sent", "ask.answered", "ask.withdrawn", "ask.expired"}:
+    if not settles:
         return row
     opened_seq = data.get("opened_seq")
     if opened_seq is None:
@@ -587,6 +590,9 @@ def _ask(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
         return row
     del outstanding[opened_seq]
     row = row.model_copy(update={"blocking_asks": outstanding})
+    if row.state in INACTIVE_SESSION_STATES:
+        # The agent stays stopped. Its next turn then waits on no ask that is already settled.
+        return row
     if row.state == "needs_you" and not outstanding:
         if row.idle_under_ask:
             return _between_turns(row.model_copy(update={"idle_under_ask": False}), event.at)

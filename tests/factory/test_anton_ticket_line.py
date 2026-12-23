@@ -1,6 +1,8 @@
-"""Anton Plan resumes its original private chat exactly once after signing the ticket draft."""
+"""Anton Plan resumes its original private chat exactly once after signing the ticket draft, and after the person
+answers a stop that its skill declares."""
 
 import asyncio
+import logging
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
@@ -8,10 +10,11 @@ import pytest
 from sqlmodel import Session
 
 from cowork.db.session import get_engine
-from cowork.factory import anton_ticket_line, launch_routes
+from cowork.factory import anton_ticket_line, events, launch_routes
 from cowork.factory.anton_ticket_line import send_anton_ticket_lines
 from cowork.factory.contract import GO_CHECK_PATH
 from cowork.factory.models import AskRow, FactoryProjectLinearTeam, FactoryWorkItemRow
+from cowork.factory.send_record_contracts import SKILL_STEP_LINE
 from cowork.factory.work_item_contracts import SourceLink
 from cowork.factory.work_items import add_linear_source_in_transaction, get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -27,6 +30,7 @@ from tests.factory.test_anton_launch import _go, _opening, api, app_store, body,
 from tests.factory.test_engine_launch import _prepare
 from tests.factory.test_handoff_answers import _answer, _submit_draft
 from tests.factory.test_launch_go import DESKTOP, OWNER
+from tests.factory.test_skill_stops import agent_scope, emit, open_design, set_row
 
 
 @pytest.fixture
@@ -70,6 +74,16 @@ async def _drafted(client, *, db_uri, body, starts, session_id):
     return _submit_draft(db_uri=db_uri, item=item, sid=session_id, draft="Title\n\nScope and checks.")
 
 
+async def _at_a_stop(client, *, db_uri, body, starts, session_id):
+    """Start an Anton Plan whose skill declares a stop, and let its chat rest there: the stop's ask."""
+    start = await _opening(client, body, starts)
+    await _prepare(client=client, receipt=start, session_id=session_id)
+    launched = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(start, session_id))
+    assert launched.status_code == 200, launched.text
+    set_row(agent_scope(db_uri, session_id), session_id, state="idle")
+    return open_design(db_uri, session_id)
+
+
 def _stored(db_uri, ask_id):
     with read_transaction(db_uri=db_uri) as db:
         return db.get(AskRow, ask_id)
@@ -106,15 +120,8 @@ async def test_sign_off_resumes_the_original_anton_plan_and_a_restart_recognizes
 async def test_skill_stop_continues_the_same_anton_chat_once(
     api, app_store, body, starts, factory_home, session_id, sent,
 ):
-    from cowork.factory.send_record_contracts import SKILL_STEP_LINE
-    from tests.factory.test_skill_stops import open_design
-
     async with api as client:
-        start = await _opening(client, body, starts)
-        await _prepare(client=client, receipt=start, session_id=session_id)
-        launched = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(start, session_id))
-        assert launched.status_code == 200
-        card = open_design(factory_home.db_uri, session_id)
+        card = await _at_a_stop(client, db_uri=factory_home.db_uri, body=body, starts=starts, session_id=session_id)
         assert (await _answer(client, card, "continue_step")).status_code == 200
         await send_anton_ticket_lines(db_uri=factory_home.db_uri, owner=OWNER)
     assert [line.input for line in sent] == [f"{SKILL_STEP_LINE} (record {card.opened_seq})"]
@@ -250,3 +257,53 @@ async def test_a_line_that_can_never_go_stops_being_due_and_any_other_waits(
         await send_anton_ticket_lines(db_uri=uri, owner=OWNER)
     assert sent == []
     assert (_stored(uri, gate.ask_id).go_used_at is not None) is used
+
+
+def _stop(db_uri, session_id, *, finished):
+    """The person's Stop now of the agent, still under way unless ``finished``."""
+    scope = agent_scope(db_uri, session_id)
+    emit(scope, session_id, events.StopRequested, source="window",
+         data=events.StopRequestedData(attempt_id="stop", how="now"))
+    if finished:
+        emit(scope, session_id, events.Stopped, source="window", data=events.StoppedData(attempt_id="stop", how="now"))
+
+
+@pytest.mark.parametrize(("change", "used"), [
+    ("own_turn", True), ("chat_deleted", True), ("stopped", True), ("stopping", False),
+])
+async def test_a_stops_line_that_can_never_go_stops_being_due_and_waits_out_a_stop_under_way(
+    api, app_store, body, starts, factory_home, session_id, sent, monkeypatch, change, used,
+):
+    uri = factory_home.db_uri
+    async with api as client:
+        card = await _at_a_stop(client, db_uri=uri, body=body, starts=starts, session_id=session_id)
+        with monkeypatch.context() as held:
+            # The answer's own delivery never runs, as when the app quits right after Continue.
+            held.setattr(anton_ticket_line, "_send", AsyncMock())
+            assert (await _answer(client, card, "continue_step")).status_code == 200
+        if change == "own_turn":
+            emit(agent_scope(uri, session_id), session_id, events.TurnStarted, source="anton_stream",
+                 data=events.TurnStartedData(turn_index=1, opened_by="user"))
+        elif change == "chat_deleted":
+            with write_transaction(db_uri=uri) as db:
+                db.delete(db.get(Conversation, UUID(session_id)))
+        else:
+            _stop(uri, session_id, finished=change == "stopped")
+        await send_anton_ticket_lines(db_uri=uri, owner=OWNER)
+    assert sent == []
+    assert (_stored(uri, card.ask_id).go_used_at is not None) is used
+
+
+async def test_a_stops_line_whose_delivery_fails_stays_due_and_its_log_names_an_answered_ask(
+    api, app_store, body, starts, factory_home, session_id, sent, monkeypatch, caplog,
+):
+    monkeypatch.setattr(anton_ticket_line, "_send", AsyncMock(side_effect=RuntimeError("no model")))
+    uri, name = factory_home.db_uri, anton_ticket_line.logger.name
+    async with api as client:
+        card = await _at_a_stop(client, db_uri=uri, body=body, starts=starts, session_id=session_id)
+        with caplog.at_level(logging.WARNING, logger=name):
+            assert (await _answer(client, card, "continue_step")).status_code == 200
+    assert [record.getMessage() for record in caplog.records if record.name == name] == [
+        "Could not deliver the line of its answered ask to an Anton agent",
+    ]
+    assert _stored(uri, card.ask_id).go_used_at is None

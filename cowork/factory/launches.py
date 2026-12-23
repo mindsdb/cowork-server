@@ -109,7 +109,7 @@ from cowork.factory.go_records import (
 from cowork.factory.hook_listener import install_mcp_shim
 from cowork.factory.kind_of_work import resolve_start_prefill
 from cowork.factory.kind_pick_contract import StartPrefill
-from cowork.factory.launch_frame import factory_frame, with_frame
+from cowork.factory.launch_frame import factory_frame, names_split_part, with_frame
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
 from cowork.factory.library import (
     AfterResponse, agent_images_folder, create_project_pages_in_transaction, publish_new_pages_after,
@@ -418,7 +418,8 @@ def hosted_prompt_memory(
         with_standards(memory_md=memory, standards=launch_standards(session=session), flow_agent=flow_agent),
     )
     frame = partial(factory_frame, item=item, flow_agent=flow_agent, harness=harness, part_label=part_label,
-                    skill_slug=role, namespace_skill=not locked, messages_sessions=bool(sessions))
+                    skill_slug=role, namespace_skill=not locked, messages_sessions=bool(sessions),
+                    stage_steps=stage_steps)
     without = with_frame(frame(skill_available=False), memory)
     if harness != "claude_code" or item is None or flow_agent == "coordinator" or not role_available:
         return without, None
@@ -1122,7 +1123,13 @@ def go_write_in_transaction(
         except (ResumeError, WorkItemNotFound, LibraryError):
             raise GoRefused(status_code=409, detail="go_changed") from None
 
+    # A continued agent keeps the steps its stage pinned, and its Resume shows no skill warning to confirm. A
+    # coordinator's replacement starts from a card that does.
+    confirms = request if continued_launch is None or row.note_continuation.get("replacement_ask_id") else None
     deliver_skills = pick.harness in HOSTED_HARNESSES
+    # The skill's declared steps and stops hold the stage on every launch, also on one that can't load the skill: a
+    # Codex tab in a plain folder, or Claude Code with Factory's plugin off.
+    stage_steps = engine_stage_steps
     if pick.harness == "codex_tab":
         from cowork.factory.worktrees import coordinator_has_worktree
 
@@ -1134,11 +1141,13 @@ def go_write_in_transaction(
             try:
                 graph = checked_skill_graph(work_kind=work_item.work_kind if work_item else None, flow_agent=pick.flow_agent,
                                    layers=dependency_layers(session=session, project_id=row.project_id), harness=pick.harness)
-                check_skill_warnings(graph, request.skill_warning_revision)
+                if confirms is not None:
+                    check_skill_warnings(graph, confirms.skill_warning_revision)
             except TeamSourcesUnreadable as error:
                 raise GoRefused(status_code=409, detail="team_sources_unreadable") from error
             except SkillUnavailable as error:
                 raise GoRefused(status_code=409, detail="skill_unavailable", headers=skill_refusal_headers(error=error)) from error
+            stage_steps = graph.stage_steps
     locked, plugin_enabled = skill_switches(session=session, user_id=row.user_id)
     plugin_skills: list[PluginSkill] = []
     if deliver_skills:
@@ -1146,7 +1155,7 @@ def go_write_in_transaction(
             plugin_skills = launch_plugin_skills(
                 session=session, session_id=request.session_id, project_id=row.project_id,
                 work_kind=work_item.work_kind if work_item else None, flow_agent=pick.flow_agent,
-                harness=pick.harness, namespace_requires=pick.harness == "claude_code" and not locked, go=request,
+                harness=pick.harness, namespace_requires=pick.harness == "claude_code" and not locked, go=confirms,
             )
         except SkillUnavailable as error:
             # Raised inside the write, so the go stays unused for a click once the skill is fixed.
@@ -1161,7 +1170,6 @@ def go_write_in_transaction(
     start_line_without_plugin = None
     start_line = engine_start_line or row.go_start_line
     role_available = True
-    stage_steps = engine_stage_steps
     bundle_digest = ""
     if deliver_skills:
         if rollback is not None:
@@ -1170,15 +1178,16 @@ def go_write_in_transaction(
         role = manifest.agent_skill or role
         names = hosted_skill_names(manifest, harness=pick.harness, plugin_enabled=plugin_enabled)
         role_available = role in names
-        stage_steps = manifest.stage_steps if role_available else None
+        stage_steps = manifest.stage_steps
         next_offset = check_skill_delivery(manifest, harness=pick.harness, paging=request.skill_paging)
         start_line, start_line_without_plugin = _hosted_start_lines(
             line=start_line, proposal=proposal, harness=pick.harness, work_kind=work_item.work_kind if work_item else None,
             flow_agent=pick.flow_agent, role=role, names=names, locked=locked,
         )
     if continued_launch is not None:
+        # A continued agent goes on with the steps its stage started with, though its skill changed since.
         stage_steps = continued_launch.stage_steps
-    if proposal and proposal.part_label:
+    elif work_item is not None and names_split_part(session=session, item=work_item, proposal=proposal):
         stage_steps = None
     row.go_start_line = start_line
     row.go_start_line_without_plugin = start_line_without_plugin

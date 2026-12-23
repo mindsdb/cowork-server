@@ -257,6 +257,11 @@ class SnapshotSessionRow(SessionRow):
     #: part's agent carries it from its launch, before the work item's ``parts`` name its session. cowork nests
     #: such an agent under Build in the Agents list.
     part_label: str | None = None
+    #: The ids of the stops the agent's skill declares that a person approved in this attempt of its stage
+    #: (``skill_stops.approved``), in the stage's order, the answers given to an agent that it continues included. The
+    #: window's lists read no history, so this tells them which stops are behind the agent. Left out when empty.
+    #: Mirrored in cowork's ``InboxAgent`` (src/renderer/cowork/factory/inbox/inboxModel.ts).
+    approved_stops: list[str] = Field(default_factory=list, exclude_if=lambda value: not value)
 
 
 class SessionCost(BaseModel):

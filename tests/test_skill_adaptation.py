@@ -27,15 +27,16 @@ from cowork.coding.contracts import ResolvedSkill
 from cowork.coding.git_transport import is_local_git_source
 from cowork.coding.project_models import CodeProject
 from cowork.coding.project_store import CodeProjectStore
-from cowork.coding.skill_layers import REPLACED_TEAM, FolderFile
+from cowork.coding.skill_layers import REPLACED_TEAM, FolderFile, SkillLayers, TeamLayerSource
 from cowork.coding.skill_library import SkillLibraryService
 from cowork.coding.skill_models import ProjectSkillSource
-from cowork.coding.skill_runtime import SkillRuntimeResolver
+from cowork.coding.skill_runtime import SkillRuntimeResolver, resolve_factory_graph
 from cowork.common.paths import desktop_coding_root
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.structured_logging import EVENT_FIELDS
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope
 from cowork.db.session import get_open_session
+from cowork.factory.stage_steps import default_steps
 from cowork.factory.starter_skills import FACTORY_BUILTIN_ORIGIN, FACTORY_SKILL_SLUGS
 from cowork.schemas.skills import SkillUpdateRequest
 from cowork.services import skill_adaptation
@@ -931,6 +932,58 @@ def test_factory_skill_declarations_on_a_new_skill_round_trip_through_the_editor
     assert "factoryRequires" not in inherited.json() and "cowork.requires" not in service.get_skill(slug).metadata
 
 
+def test_a_skills_steps_round_trip_through_the_editor(api, package):
+    service = seeded()
+    slug, declared = "build-lite", "design: Design (stop), risks: Risks"
+    url = f"{SKILLS}/{slug}"
+    created = api.post(f"{SKILLS}/", headers=WINDOW, json={
+        "label": slug, "declarative": "Build in small steps.", "factorySteps": declared,
+    })
+    assert created.status_code == 201, created.text
+    # An edit that leaves the field out keeps the stored steps.
+    unrelated = api.put(url, headers=WINDOW, json={"description": "My build steps."})
+    assert unrelated.status_code == 200, unrelated.text
+    for skill in (created.json(), unrelated.json(), api.get(url).json(), _listed(api)[slug]):
+        assert skill["factorySteps"] == declared
+    assert service.get_skill(slug).metadata["cowork.steps"] == declared
+    # An empty value clears the steps, and null inherits them from the layer below, so the two read differently.
+    cleared = api.put(url, headers=WINDOW, json={"factorySteps": ""})
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["factorySteps"] == api.get(url).json()["factorySteps"] == _listed(api)[slug]["factorySteps"] == ""
+    inherited = api.put(url, headers=WINDOW, json={"factorySteps": None})
+    assert inherited.status_code == 200, inherited.text
+    for skill in (inherited.json(), api.get(url).json(), _listed(api)[slug]):
+        assert "factorySteps" not in skill
+    assert "cowork.steps" not in service.get_skill(slug).metadata
+
+
+@pytest.mark.parametrize(("sent", "thin", "copy"), [
+    ({}, None, "scan: Scan (stop)"),
+    ({"factorySteps": None}, None, None),
+    ({"factorySteps": ""}, "", ""),
+    ({"factorySteps": "scan: Scan (stop)"}, "scan: Scan (stop)", "scan: Scan (stop)"),
+    ({"factorySteps": "risks: Risks"}, "risks: Risks", "risks: Risks"),
+])
+@pytest.mark.parametrize("form", list(AdaptedForm), ids=lambda form: form.value)
+def test_a_thin_version_of_a_built_in_stores_only_the_steps_the_person_sent(api, package, form, sent, thin, copy):
+    path = package / SLUG / "SKILL.md"
+    origin = f'  {FACTORY_BUILTIN_ORIGIN}: "{SLUG}"\n'
+    text = path.read_text(encoding="utf-8")
+    assert origin in text
+    path.write_text(text.replace(origin, f'{origin}  cowork.steps: "scan: Scan (stop)"\n', 1), encoding="utf-8")
+    skills_mod._packaged_factory_skill.cache_clear()
+    service = seeded()
+
+    answer = api.post(f"{SKILLS}/{SLUG}/adapt", headers=WINDOW, json={
+        "form": form.value, "declarative": body_for(SLUG, form), **sent,
+    })
+
+    assert answer.status_code == 200, answer.text
+    expected = thin if form == AdaptedForm.THIN else copy
+    assert service.get_skill(SLUG).metadata.get("cowork.steps") == expected
+    assert answer.json().get("factorySteps") == expected
+
+
 def test_existing_skill_declarations_stay_readable_and_survive_unrelated_edits(api, package):
     service = seeded()
     service.import_skill(b'---\nname: imported-notes\ndescription: My notes.\nmetadata:\n'
@@ -976,7 +1029,7 @@ def test_the_kind_editor_reads_the_adapted_declarations_and_keeps_the_packaged_s
     ("factoryAgents", "build: Bad Name"), ("factoryRequires", "git-hygiene, Bad Name"),
     ("factoryAgents", "build: qa--gate"), ("factoryRequires", "git-hygiene-"),
     ("factoryAgents", "build: git-hygiene-"), ("factoryRequires", "qa--gate"),
-    ("factoryAgents", "build: one, build: two"),
+    ("factoryAgents", "build: one, build: two"), ("factorySteps", "design: Design [stop]"),
 ])
 def test_a_malformed_factory_declaration_identifies_the_field_before_writing(api, package, field, invalid):
     service = seeded()
@@ -991,6 +1044,18 @@ def test_a_malformed_factory_declaration_identifies_the_field_before_writing(api
         assert answer.json()["detail"][0]["loc"] == ["body", field]
     assert skill_md(service, "my-notes").read_bytes() == original and not (service.root / "new-notes").exists()
     assert api.get(f"{SKILLS}/feature").json()["canAdapt"]
+
+
+@pytest.mark.parametrize(("declaration", "code"), [
+    ("Design: Design (stop)", "id"), ("design: Design [stop]", "marker"), ("sign_off: Skip it (work)", "reserved"),
+    ("ticket_draft, design: Design (stop), draft", "order"),
+])
+def test_a_refused_step_declaration_answers_its_reason(api, package, declaration, code):
+    seeded().create_skill("my-notes", "Notes.")
+    answer = api.put(f"{SKILLS}/my-notes", headers=WINDOW, json={"factorySteps": declaration})
+    assert answer.status_code == 422, answer.text
+    [error] = answer.json()["detail"]
+    assert (error["loc"], error["type"]) == (["body", "factorySteps"], f"stage_steps_{code}")
 
 
 def test_an_oversized_serialized_header_preserves_the_previous_skill(api, package):
@@ -1421,19 +1486,23 @@ class Team(NamedTuple):
     def source(self) -> str:
         return f"team:{self.source_id}@{self.library.store.get(self.source_id).applied_revision}"
 
-    def apply(self, name: str, *, body: str) -> None:
+    def apply(self, name: str, *, body: str, claims: bool = False, steps: str | None = None) -> None:
         """Commit a change to the team's ``name``, then fetch and Apply it, as the Skills Library's Update does."""
-        commit_team_skill(self.repo, name, body=body)
+        commit_team_skill(self.repo, name, body=body, claims=claims, steps=steps)
         self.library.refresh(self.source_id)
         self.library.apply_update(self.source_id)
 
 
 def commit_team_skill(
-    repo: Path, name: str, *, body: str, claims: bool = False, files: dict[str, str] | None = None,
+    repo: Path, name: str, *, body: str, claims: bool = False, steps: str | None = None,
+    files: dict[str, str] | None = None,
 ) -> None:
+    """Commit the team's ``name``. A skill that ``claims`` its Factory name can declare its stage's ``steps``."""
     folder = repo / "skills" / name
     folder.mkdir(parents=True, exist_ok=True)
     metadata = f'metadata:\n  cowork.builtin: "{name}"\n  version: "7"\n' if claims else ""
+    if steps is not None:
+        metadata += f'  cowork.steps: "{steps}"\n'
     (folder / "SKILL.md").write_text(
         f"---\nname: {name}\ndescription: The team's {name}.\n{metadata}---\n{body}\n", encoding="utf-8", newline="\n",
     )
@@ -1514,6 +1583,40 @@ def test_a_thin_team_version_keeps_the_team_header(api, package, team):
     assert adapt_team(api, SLUG, item=team.item(SLUG), form="thin", body=team_body(AdaptedForm.THIN)).status_code == 200
     edit = api.put(f"{SKILLS}/{SLUG}", json={"declarative": "Mine alone."}, headers=WINDOW)
     assert (edit.status_code, edit.json()["detail"]) == (422, TEAM_THIN_HEADER_MISSING)
+
+
+def _build_steps(service: SkillService, team: Team) -> list[str]:
+    """The steps of a Build that starts now, in a Project that switches the team's Build skill on."""
+    source, cache = team.library.cache_for(team.source_id)
+    layer = TeamLayerSource(
+        source_id=source.id, name=source.name, applied_revision=source.applied_revision, cache=cache,
+        enabled_paths=frozenset({f"skills/{SLUG}/SKILL.md"}),
+    )
+    graph = resolve_factory_graph(
+        work_kind=None, flow_agent="build", harness="claude_code", layers=SkillLayers(own=service, team=(layer,)),
+    )
+    assert graph.preview.warnings == []
+    assert next(skill.layer for skill in graph.preview.skills if skill.name == SLUG) == "yours"
+    return [step.id for step in graph.stage_steps or default_steps("build", None)]
+
+
+@pytest.mark.parametrize(("form", "after"), [
+    (AdaptedForm.THIN, ["plan", "code", "design", "risks", "sign_off"]),
+    (AdaptedForm.COPY, ["plan", "code", "risks", "sign_off"]),
+], ids=["thin", "copy"])
+def test_a_stop_the_team_adds_later_reaches_a_thin_version_and_not_a_full_copy(api, package, team, form, after):
+    service = seeded()
+    team.apply(SLUG, body="The team's kickoff, with risks.", claims=True, steps="risks: Risks")
+    answer = adapt_team(api, SLUG, item=team.item(SLUG), form=form.value, body=team_body(form))
+    assert answer.status_code == 200, answer.text
+    # The editor reads a missing field as inherited and a value as the version's own.
+    assert answer.json().get("factorySteps") == (None if form == AdaptedForm.THIN else "risks: Risks")
+    assert ("cowork.steps" in service.get_skill(SLUG).metadata) is (form == AdaptedForm.COPY)
+    assert _build_steps(service, team) == ["plan", "code", "risks", "sign_off"]
+
+    team.apply(SLUG, body="The team's kickoff, with a design.", claims=True, steps="design: Design (stop), risks: Risks")
+
+    assert _build_steps(service, team) == after
 
 
 def test_a_team_skill_with_any_other_name_adapts_as_a_full_copy(api, package, team):

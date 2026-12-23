@@ -29,6 +29,7 @@ from cowork.factory.models import (
     FactoryWorkItemRow,
     MailMessage,
 )
+from cowork.factory.stage_steps import steps_for_session
 from cowork.factory.work_item_contracts import CLOSED_WORK_ITEM_STATES, FlowAgent
 
 logger = logging.getLogger(__name__)
@@ -83,6 +84,8 @@ class NewLineParams(BaseModel):
     checks: list[str] = Field(default_factory=list)
     #: A part's label.
     part: str | None = None
+    #: With ``ask.skill_stop``: the label that the agent's skill declares for the stop. Left out when None.
+    step: str | None = Field(default=None, exclude_if=lambda value: value is None)
     #: Held messages, the passes a cut chain made, or how many more folders a Claude Code agent waits to trust after
     #: ``target`` (``trust_pending``; None when none).
     count: int | None = None
@@ -109,6 +112,16 @@ class NewLine(BaseModel):
 def _flow_agent(*, session: Session, session_id: str | None) -> FlowAgent | None:
     row = session.get(FactorySessionRow, session_id) if session_id is not None else None
     return row.projection.get("flow_agent") if row is not None else None
+
+
+def _declared_label(
+    *, session: Session, session_id: str | None, agent: FlowAgent | None, step_id: str | None,
+) -> str | None:
+    """The label that the agent's skill declares for the step, from the steps its launch pinned."""
+    if agent is None:
+        return None
+    steps = steps_for_session(session=session, session_id=session_id, flow_agent=agent, work_kind=None)
+    return next((step.label for step in steps if step.id == step_id), None)
 
 
 def _item_id(*, session: Session, row: FactoryEventRow) -> str | None:
@@ -197,7 +210,11 @@ def _ask_line(*, session: Session, row: FactoryEventRow) -> NewLine | None:
     if kind in ("next_agent", "sign_off") and row.source == "window":
         # The user opened this gate from the window, so the click is the user's own and nothing is new.
         return None
-    agent = _flow_agent(session=session, session_id=data.get("session_id") or row.session_id)
+    session_id = data.get("session_id") or row.session_id
+    agent = _flow_agent(session=session, session_id=session_id)
+    if kind == "skill_stop":
+        step = _declared_label(session=session, session_id=session_id, agent=agent, step_id=data.get("skill_step_id"))
+        return NewLine(code="ask.skill_stop", params=NewLineParams(agent=agent, step=step))
     if kind == "permission":
         grant = data.get("grant") or {}
         match grant.get("type"):
