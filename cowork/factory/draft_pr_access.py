@@ -271,7 +271,7 @@ def own_git_line(*, own: OwnGit, pushed: bool) -> str:
     else:
         keep = "Tell the user what is missing, and that the branch is pushed with no PR."
     if own.harness not in ASKS_BEFORE_PUSH:
-        return f"Don't push with git or gh: here neither would ask the user first. {keep}"
+        return f"Don't push with git or gh from here. {keep}"
     if not own.asks_hold:
         return ("Don't push with git or gh: the organization's managed Claude Code settings stop Cowork from asking"
                 f" the user before each push. {keep} Say that those settings are why.")
