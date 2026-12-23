@@ -1,4 +1,4 @@
-"""Reads one file for a verified preview capability, through the same code the
+"""Answers a request with a verified preview capability, through the same code the
 API's routes use for that source, in LOCAL_SCOPE: the listener runs only on a
 desktop launch, where that scope is the one person's own."""
 from __future__ import annotations
@@ -23,6 +23,7 @@ from cowork.db.units import run_efs
 from cowork.preview_host.capability import Capability
 from cowork.services import pdf_viewer
 from cowork.services.artifacts import preview_mount_for
+from cowork.services.preview_proxy import proxy_artifact_request
 
 
 def _not_found() -> HTTPException:
@@ -31,6 +32,10 @@ def _not_found() -> HTTPException:
 
 async def read_source(cap: Capability, token: str, rel_path: str, request: Request) -> Response:
     ref = cap.ref
+    if cap.source == "app":
+        return await proxy_artifact_request(
+            ref["token"], rel_path, request, scope=LOCAL_SCOPE, prefix=f"/_t/{token}"
+        )
     if cap.source == "draft":
         project, artifact = _draft_selectors(ref["proj"], ref["art"])
         _artifact, response = await review_artifact_and_read(

@@ -53,7 +53,13 @@ def mindshub_v1() -> str:
 
     A desktop install sets neither variable and reads the public host
     (``default_minds_auth_host``) from the user's own address, as does any
-    deployment that sets neither.
+    deployment that sets neither. On local tenancy no ``.env`` line sets
+    either (``app_settings.without_auth_base_lines``), and ``cowork-server``
+    drops both from the file it loads at startup (``cowork.cli.main``), with
+    the desktop's auth origin (``app_settings.DESKTOP_AUTH_ORIGIN_VAR``), which
+    moves the public host: agent code can write those files, and every read
+    here carries the caller's credential. Only the launch environment moves a
+    desktop's reads.
     """
     from cowork.common.settings.app_settings import OAuthSettings, default_minds_auth_host
 
