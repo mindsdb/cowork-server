@@ -231,8 +231,20 @@ def _shared_page(*, read: _ReadPage, marker: dict[str, str]) -> SharedPage:
 
 
 def shared_page_marker(*, scope: SessionScope, session_id: str, page: PageDetail) -> dict[str, str] | None:
-    """The marker of a page that Shared context opened to the agent ``session_id`` (``_project_page_marker``), or None
-    for a page it reads without the setting, as the project's current coordinator reads all three."""
+    """Mark shared findings on every member read, and project pages opened by Shared context."""
+    if page.is_findings_document:
+        # A member's own save carries earlier stages and imported text forward. Inspect
+        # the versions up to the one returned, even if a newer save raced this read.
+        actor = col(PageVersionRow.actor)
+        kind = actor["kind"].as_string()
+        with read_transaction(db_uri=scope.db_uri) as session:
+            writers = set(session.exec(select(kind).distinct().where(
+                PageVersionRow.page_id == page.page_id, PageVersionRow.version <= page.version,
+                or_(kind == "external", and_(kind == "session", actor["id"].as_string() != session_id)),
+            )))
+        if "session" in writers:
+            return _PEER_WORDS_WITH_OUTSIDE_EDIT if "external" in writers else PEER_SESSION_MESSAGE
+        return UNTRUSTED_REFERENCE if "external" in writers else None
     if page.kind not in SHARED_PAGE_KINDS:
         return None
     with read_transaction(db_uri=scope.db_uri) as session:

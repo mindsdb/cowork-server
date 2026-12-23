@@ -527,7 +527,8 @@ def test_the_inbox_answers_a_codex_tabs_hook_asks_in_any_order(broker):
 def test_end_withdraws_held_ask_and_survives_replayed_late_open_but_page_question_has_own_lifetime(broker):
     hold = Hold()
     _open(broker=broker, hold=hold)
-    store_findings_page(db_uri=broker.db_uri, page_id="page", owner=SCOPE["user_id"], project=SCOPE["project_id"])
+    store_findings_page(db_uri=broker.db_uri, page_id="page", owner=SCOPE["user_id"], project=SCOPE["project_id"],
+                        question="Who reviews?")
     question = _ask(ask_id="page", kind="question", page_id="page", item_key="q1", line=3, questions=[
         AskQuestion(text="Who reviews?", options=[], multi_select=False),
     ])
@@ -1036,7 +1037,7 @@ def test_a_choice_whose_words_may_hold_a_credential_is_dropped_but_allow_once_re
 
 def test_writer_owned_library_question_opens_and_settles_without_a_harness(broker):
     store_findings_page(db_uri=broker.db_uri, page_id="findings", owner=SCOPE["user_id"], project=SCOPE["project_id"],
-                        writer="writer")
+                        writer="writer", question="Who reviews?")
     opened = _open(broker=broker, ask=_ask(kind="question", session_id="writer", harness=None,
         page_id="findings", item_key="q1", line=3, summary="Who reviews?"), source="sidecar")
     assert opened.questions == [AskQuestion(text="Who reviews?")] and opened.session_id == "writer"

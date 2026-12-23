@@ -8,7 +8,7 @@ from sqlmodel import select
 
 from cowork.factory import library
 from cowork.factory.findings_document import findings_page_id
-from cowork.factory.models import LibraryPageRow, PageVersionRow
+from cowork.factory.models import FactoryWorkItemRow, LibraryPageRow, PageVersionRow
 from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import create_work_item, join_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -173,8 +173,7 @@ def test_agent_save_preserves_the_persons_plan_notes_and_log_entry(store, writer
     assert plan in text and log in text
     assert text.count("## Signed plan") == text.count("## Change log") == 1
     assert "Extra column exported." in text
-    if writer == "first-report":
-        assert "### Plan\n\nEarlier finding." in text
+    assert "### Plan\n\nEarlier finding." in text
     assert "Agent draft." not in text and "Agent log." not in text
 
 
@@ -234,6 +233,156 @@ def test_plain_findings_appended_after_the_log_survive_without_an_agent_handoff(
     assert entry not in result
     assert finding in result.split("## Findings\n")[1].split("## Change log\n")[0]
     assert result.endswith("## Change log\n")
+
+
+@pytest.fixture
+def shared_build(store):
+    scope, project = store
+    item = create_work_item(**scope, project_id=project, item=WorkItemCreate(title="Preserve the record"))
+    join_work_item(**scope, work_item_id=item.id, session_id="build")
+    page_id = findings_page_id(item.id)
+
+    def read():
+        return library.get_page(**scope, page_id=page_id)
+
+    def edit(markdown):
+        library.save_page_version(**scope, page_id=page_id, base_version=read().version,
+                                  markdown=markdown, summary=None, save_id=str(uuid4()))
+
+    def save(markdown, version=None):
+        return library.write_page(
+            **scope, project_id=project, session_id="build", work_item_id=item.id, flow_agent="build", harness="anton",
+            kind="findings", title="Build report", page_id=page_id if version else None,
+            base_version=version, markdown=markdown,
+        )
+
+    return item, read, edit, save
+
+
+def test_second_standalone_save_revises_only_build_and_keeps_answered_questions(shared_build):
+    _, read, edit, save = shared_build
+    decisions = "## Decisions\n\n- Keep the old field for compatibility."
+    plan = "### Plan\n\nPrevious checks."
+    questions = "## Needs your word\n\n- [q1] Keep the archive?\n  **Answer (user):** Yes."
+    links = "## Earlier findings\n\n- [Earlier](library:pg_prior)"
+    edit(f"{decisions}\n\n## Findings\n\n{plan}\n\n{questions}\n\n{links}\n")
+    first = save("Provisional.")
+    second = save("Verified the export.", first.version)
+    text = read().body_markdown
+    assert first.page_id == second.page_id == read().page_id
+    assert "Provisional." not in text
+    assert "### Build\n\nVerified the export." in text
+    assert all(text.count(part) == 1 for part in (decisions, plan, questions, links))
+    save("## Findings\n\n### Build\n\nFinal checks.\n", second.version)
+    revised = read().body_markdown
+    assert "Final checks." in revised and "Verified the export." not in revised
+    assert all(revised.count(part) == 1 for part in (decisions, plan, questions, links))
+
+
+@pytest.mark.parametrize("heading", ["## **Signed plan**", "Signed plan\n---"])
+def test_formatting_cannot_remove_plan_protection_or_change_where_a_handoff_goes(store, shared_build, heading):
+    scope, _ = store
+    item, read, edit, save = shared_build
+    log = "**Change log**\n---\n\nEarlier entry."
+    edit(f"{heading}\n\n> Approved.\n\n## Findings\n\n{log}")
+    old = read()
+    proposed = old.body_markdown.replace("Approved.", "Shortened.").replace("Earlier entry.", "Edited.")
+    proposed = proposed.replace("## Findings", "## Signed plan\n\n> Duplicate.\n\n## Findings\n\n### Build\n\nPassed.")
+    save(proposed, old.version)
+    text = read().body_markdown
+    assert f"{heading}\n\n> Approved." in text and log in text and "Passed." in text
+    assert all(word not in text for word in ("Shortened.", "Duplicate.", "Edited."))
+    with write_transaction(db_uri=scope["db_uri"]) as db:
+        library.append_findings_handoff(
+            session=db, item=item, stage="build", session_id="build", handoff_id="handoff:build",
+            summary="Verified.", signed_plan=None, at=datetime.now(UTC),
+        )
+    text = read().body_markdown
+    assert "**Change log**\n---\n\n**" in text and "· Build: Verified.\n\nEarlier entry." in text
+    assert text.count("Change log") == 1
+
+
+def test_edit_above_log_and_fenced_example_after_it_survive_one_save(shared_build):
+    _, read, edit, save = shared_build
+    edit("## Decisions\n\nFirst choice.\n\n## Findings\n\n## Change log\n\nEarlier entry.")
+    old = read()
+    entry = "**2026-12-23 10:15** · Build: Example."
+    example = f"### Build\n\n~~~text\n{entry}\n~~~\n"
+    save(old.body_markdown.replace("First choice.", "New choice.") + f"\n\n{entry}\n\n{example}", old.version)
+    text = read().body_markdown
+    assert "New choice." in text and example in text.partition("## Change log")[0]
+    assert text.count(entry) == 1 and text.endswith("## Change log\n\nEarlier entry.")
+
+
+def test_ambiguous_stage_after_a_rewritten_log_is_refused(shared_build):
+    _, read, edit, save = shared_build
+    edit("## Decisions\n\nDo X.\n\n## Change log\n\nLogged.")
+    old = read()
+    proposed = old.body_markdown.replace("Do X.", "Do Y.").replace("Logged.", "Edited.")
+    with pytest.raises(library.LibraryError, match="invalid_argument"):
+        save(proposed + "\n\n### Build\n\nImportant check.\n", old.version)
+    assert read().version == old.version
+
+
+def test_partial_update_keeps_the_legacy_preamble_and_refuses_an_unlabelled_overwrite(shared_build):
+    _, read, edit, save = shared_build
+    edit("Original plain report.\n\n## Findings\n\nEarlier checks.\n\n## Change log\n\nLogged.")
+    old = read()
+    with pytest.raises(library.LibraryError, match="invalid_argument"):
+        save("## Findings\n\nReplacement.", old.version)
+    save("## Findings\n\n### Build\n\nNew checks.", old.version)
+    text = read().body_markdown
+    assert text.startswith("Original plain report.") and text.count("Earlier checks.") == 1
+    assert "New checks." in text and "Logged." in text
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_managed_only_changes_never_count_as_a_stage_report(shared_build, store, empty):
+    from cowork.factory.handoffs import _report_written
+
+    scope, _ = store
+    item, read, edit, save = shared_build
+    if not empty:
+        edit("## Decisions\n\nDo X.\n\n## Findings\n\n## Change log\n\nLogged.")
+    old = read()
+    proposed = (old.body_markdown.removesuffix("## Change log\n") if empty
+                else old.body_markdown + "\n\n**2026-12-23 10:15** · Build: Wrong.\n")
+    assert save(proposed, old.version).version == old.version
+    assert read().body_markdown == old.body_markdown
+    with read_transaction(db_uri=scope["db_uri"]) as db:
+        assert not _report_written(session=db, item=item, subject_session_id="build")
+
+
+def test_active_page_cannot_be_archived_and_an_old_archive_needs_restore_before_handoff(store, shared_build):
+    from cowork.factory.work_items import adopt_existing_findings
+
+    scope, _ = store
+    item, read, _, save = shared_build
+    old = read()
+    library.trash_page(**scope, page_id=old.page_id)
+    with write_transaction(db_uri=scope["db_uri"]) as db:
+        db.get(FactoryWorkItemRow, item.id).state = "in_progress"
+    adopt_existing_findings(db_uri=scope["db_uri"])
+
+    def handoff():
+        with write_transaction(db_uri=scope["db_uri"]) as db:
+            return library.append_findings_handoff(
+                session=db, item=item, stage="start_work", session_id="plan", handoff_id="handoff:plan",
+                summary="Ready to build.", signed_plan="Approved.", at=datetime.now(UTC),
+            )
+
+    for write in (handoff, lambda: save("Working.")):
+        with pytest.raises(library.LibraryError, match="not_found") as refused:
+            write()
+        assert "Restore" in refused.value.details["action"]
+    library.restore_trashed_page(**scope, page_id=old.page_id)
+    assert read().version == old.version
+    assert handoff() == old.page_id
+    assert save("Working.").page_id == old.page_id
+    with pytest.raises(library.LibraryError, match="kind_not_deletable"):
+        library.trash_page(**scope, page_id=old.page_id)
+    text = read().body_markdown
+    assert "Working." in text and "Approved." in text and text.count("Ready to build.") == 1
 
 
 def test_older_items_keep_their_pages_and_versions_at_their_original_links(store, page_of_kind):
