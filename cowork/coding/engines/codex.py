@@ -739,6 +739,8 @@ class CodexEngineSession:
         """
         state = self._client.register_goal_operation(self._session_id)
         try:
+            # Codex can run the project's compaction hooks in this turn.
+            self._start_gateway_turn()
             self._client.thread_compact(self._session_id)
             turn_id = state.wait_for_start(_COMPACTION_START_TIMEOUT_SECONDS)
             if not turn_id:
