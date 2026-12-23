@@ -285,7 +285,9 @@ def test_a_put_back_by_copy_holds_a_chunk_in_memory_whatever_the_files_size(
     left = _files_in(file.parent)
     [kept] = set(left) - {file.name}
     assert (left[file.name], left[kept]) == (landed, words)
-    assert peak < LARGE_EDIT_BYTES // 4, f"the run held {peak >> 20} MiB at its peak"
+    # tracemalloc counts the whole process, so a busy CI worker's other threads add a few MiB (9 MiB seen); a
+    # whole-file copy holds at least the file's 32 MiB, so half of it still tells the two apart.
+    assert peak < LARGE_EDIT_BYTES // 2, f"the run held {peak >> 20} MiB at its peak"
 
 
 @pytest.mark.parametrize("meanwhile", ["write-fails", "edit-changes", "sync-takes-the-name"])

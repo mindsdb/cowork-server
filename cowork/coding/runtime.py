@@ -11,6 +11,8 @@ from pathlib import Path
 from time import monotonic
 
 from cowork import capability_tokens
+from cowork.coding import windows_local
+from cowork.coding.contracts import WorkspaceMode
 from cowork.coding.contracts import CodingSession, TerminalPage, TerminalShellPreference, WorkspaceKind
 from cowork.coding.engines.base import (
     ApprovalHandler,
@@ -95,6 +97,28 @@ class RuntimeManager:
     def session_lock(self, session_id: str) -> threading.RLock:
         with self._lock:
             return self._session_locks.setdefault(session_id, threading.RLock())
+
+    def _check_local(self, session: CodingSession) -> None:
+        # A Factory agent's in-place folders are the ones Factory prepared, not the user's own (session_factory).
+        local = session.workspace_mode == WorkspaceMode.in_place and windows_local.on_windows() and not session.factory_owned
+        if local != (session.windows_local_identity is not None):
+            raise RuntimeError("Windows Local requires a verified folder.")
+        if local:
+            windows_local.check_controls(session.permission_mode, session.network_access, session.additional_dirs)
+            key = windows_local.folder_key(Path(session.workspace_path), self._root)
+            if session.engine_id != "codex" or key[1:] != session.windows_local_identity:
+                raise RuntimeError("The Windows Local folder or engine has changed.")
+
+    @contextmanager
+    def turn_access(self, session: CodingSession):
+        from cowork.coding.windows_ancestors import access
+
+        self._check_local(session)
+        if session.windows_local_identity:
+            with access(Path(session.workspace_path), session.windows_local_identity):
+                yield
+        else:
+            yield
 
     def open(self, session: CodingSession, credentials: EngineCredentials, *, recheck_zdr: bool = False) -> EngineSession:
         with self.session_lock(session.id):
@@ -207,6 +231,7 @@ class RuntimeManager:
         """Open or reuse a runtime while the caller owns ``session_lock``.
 
         ``recheck_zdr`` (between turns only) restarts a reused runtime without web search once ZDR is on."""
+        self._check_local(session)
         if fork_from_thread_id is None:
             self._refuse_deleted_engine_thread(session)
         previous = ExitStack()
@@ -269,13 +294,14 @@ class RuntimeManager:
                 # whatever Shared context says.
                 images = agent_images_folder(db_uri=self._factory_db_uri, project_id=mcp.scope.project_id)
                 read_folders = (str(images),) if images is not None else ()
-            web_search = session.web_search and not (zdr_on or _zdr_known_on(credentials))
+            web_search = not session.windows_local_identity and session.web_search and not (zdr_on or _zdr_known_on(credentials))
 
             def open_engine(existing_session_id: str | None) -> EngineSession:
                 return engine.open_session(
                     cowork_root=str(self._root),
                     workspace=runtime_workspace,
                     config=EngineSessionConfig(
+                        windows_local=session.windows_local_identity is not None,
                         model=session.model,
                         permission_mode=session.permission_mode,
                         task_mode=session.task_mode,

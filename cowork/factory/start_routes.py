@@ -55,11 +55,11 @@ def start_owner(*, request: Request) -> str:
     response_model=FactoryStartAnswer, status_code=201,
 )
 def start_from_box(*, request: Request, body: FactoryStartRequest) -> FactoryStartAnswer | JSONResponse:
-    """The Start box's click. The window's proof gates it, so only the person's window picks the mode a new work
-    item starts in: an agent that holds the bearer token alone can't start work in Auto. The answer carries the new
-    work item's row, so the window draws it without waiting on its next read of the state. That read runs after the
-    Start committed, on every replay too, so a read that fails logs a warning and answers ``started`` as None rather
-    than failing a Start that stands."""
+    """Create, or an older window's Start (``FactoryStartRequest.coordinator_prepares``). The window's proof gates it,
+    so only the person's window picks the mode a new work item starts in: an agent that holds the bearer token alone
+    can't start work in Auto. The answer carries the new work item's row, so the window draws it without waiting on its
+    next read of the state. That read runs after the request committed, on every replay too, so a read that fails logs
+    a warning and answers ``started`` as None rather than failing a request that stands."""
     db_uri = get_app_settings().database.uri
     owner = start_owner(request=request)
     try:

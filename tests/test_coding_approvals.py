@@ -126,6 +126,19 @@ def test_an_access_card_lists_each_path_and_the_network_its_click_grants() -> No
     ])
 
 
+def test_a_command_card_lists_what_the_command_asks_to_run_with() -> None:
+    command = {"command": "/bin/zsh -lc 'curl https://example.com'", "cwd": "/repo"}
+    pending = ApprovalBroker.describe("item/commandExecution/requestApproval", {
+        **command, "additionalPermissions": {"network": {"enabled": True}, "fileSystem": {
+            "read": None, "write": ["/out"], "entries": [{"path": {"type": "path", "path": "/out"}, "access": "write"}],
+        }},
+    })
+    assert pending.kind == "command" and not pending.allow_session
+    # Codex sends the path twice, and the card lists it once.
+    assert pending.grant == ApprovalGrant(network=True, paths=[GrantedPath(path="/out", access="write")])
+    assert ApprovalBroker.describe("item/commandExecution/requestApproval", command).grant is None
+
+
 @pytest.mark.parametrize(("permissions", "other"), [
     # A special path that is no one folder, and a field this card doesn't know, show as Codex sent them.
     ({"fileSystem": {"entries": [{"path": {"type": "special", "value": {"kind": "minimal"}}, "access": "read"}]}},

@@ -59,6 +59,9 @@ KEPT_UPSTREAM_CODES = {402: frozenset({"budget_exceeded"}), 403: frozenset({"mod
 # A 403 whose deny detail says zero data retention rules the model out: the
 # credential is fine, so it must not read as a sign-in failure.
 ZDR_RESTRICTED_DETAIL = "zdr_restricted"
+# Same for a key whose owner may now only view its MindsHub workspace.
+WORKSPACE_READ_ONLY_DETAIL = "workspace_read_only"
+KEPT_DENY_DETAILS = frozenset({ZDR_RESTRICTED_DETAIL, WORKSPACE_READ_ONLY_DETAIL})
 RATE_LIMIT_RETRIES = 3
 RATE_LIMIT_DEFAULT_WAIT_SECONDS = 2.0
 # Codex holds the request open while the proxy waits, so the total wait stays
@@ -317,8 +320,13 @@ async def proxy_inference(request: Request, path: str, credentials: EngineCreden
         )
         if upstream.status_code == 403 and code is None:
             detail = upstream_deny_detail(raw, upstream.headers.get("x-mindshub-deny-detail"))
-            if detail == ZDR_RESTRICTED_DETAIL:
-                code = ZDR_RESTRICTED_DETAIL
+            if detail in KEPT_DENY_DETAILS:
+                code = detail
+            if detail == WORKSPACE_READ_ONLY_DETAIL:
+                # The coding task's key is view-only now; on a desktop, replace it.
+                from cowork.services.inference_key import remint_after_view_only
+
+                remint_after_view_only()
         return _terminal_response(upstream, raw, code)
     return _UpstreamStreamingResponse(upstream)
 

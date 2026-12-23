@@ -171,11 +171,19 @@ def add_note(*, client, page_id: str, **fields) -> dict:
     return response.json()
 
 
+def screen_read(*, session_id: str, turn: str | None, box: str | None) -> dict | None:
+    """Desktop main's screen read of ``session_id``'s tab, or None when it read neither a turn nor a box."""
+    if turn is None and box is None:
+        return None
+    return {"session_id": session_id, "turn": turn, "box": box}
+
+
 def send(
     *, client, page_id: str, notes: list[dict], version: int = 1, line: int = 3, headers=MAIN,
-    screen_turn: str | None = None, screen_session: str = WRITER,
+    screen_turn: str | None = None, screen_box: str | None = None, screen_session: str = WRITER,
 ):
-    """Desktop main's send, with its screen read of ``screen_session``'s tab when ``screen_turn`` is given."""
+    """Desktop main's send, with its screen read of ``screen_session``'s tab when ``screen_turn`` or ``screen_box``
+    is given."""
     body = {
         "page_id": page_id, "to": "writer",
         "notes": [
@@ -183,19 +191,21 @@ def send(
             for number, note in enumerate(notes, start=1)
         ],
     }
-    if screen_turn is not None:
-        body["screen"] = {"session_id": screen_session, "turn": screen_turn}
+    screen = screen_read(session_id=screen_session, turn=screen_turn, box=screen_box)
+    if screen is not None:
+        body["screen"] = screen
     return client.post(FACTORY_TRAY_SEND_PATH, json=body, headers=headers)
 
 
 def release(
-    *, client, send_id: str, send_now: bool = False, screen_turn: str | None = None, screen_session: str = WRITER,
-    headers=MAIN,
+    *, client, send_id: str, send_now: bool = False, screen_turn: str | None = None, screen_box: str | None = None,
+    screen_session: str = WRITER, headers=MAIN,
 ):
     """Desktop main's check of a queued send just before it would type it."""
     body: dict = {"send_now": send_now}
-    if screen_turn is not None:
-        body["screen"] = {"session_id": screen_session, "turn": screen_turn}
+    screen = screen_read(session_id=screen_session, turn=screen_turn, box=screen_box)
+    if screen is not None:
+        body["screen"] = screen
     return client.post(FACTORY_TRAY_RELEASE_PATH.replace("{send_id}", send_id), json=body, headers=headers)
 
 

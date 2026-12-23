@@ -441,9 +441,9 @@ def test_every_reader_of_work_items_and_their_events_reads_on_after_a_delete(wor
     assert client.post(f"{ITEMS}/{todo['id']}/done", headers=PROVED).status_code == 200
     assert client.post(f"{ITEMS}/{todo['id']}/reopen", headers=PROVED).status_code == 200
     # Both saved list filters name the to-do.
-    assert client.patch(f"/api/v1/factory/library/preferences?project_id={item.project_id}",
+    assert client.patch(f"/api/v1/factory/library/preferences?project_id={item.project_id}", headers=PROVED,
                         json={"work_item_id": todo["id"]}).json()["work_item_id"] == todo["id"]
-    assert client.patch("/api/v1/factory/agents/preferences", json={"work_item_id": todo["id"]}).json()[
+    assert client.patch("/api/v1/factory/agents/preferences", headers=PROVED, json={"work_item_id": todo["id"]}).json()[
         "work_item_id"] == todo["id"]
     assert [page.page_id for page in list_pages(db_uri=db_uri, owner_user_id="owner", work_item_id=todo["id"])] == [
         todo["notes_page_id"]]

@@ -142,7 +142,7 @@ def _project_plan(session: ScopedSession, *, project_ref: str, to_write: bool = 
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown project") from exc
 
 
-@router.post("/")
+@router.post("/", dependencies=[Depends(require(WindowProof))])
 async def create_blank_doc(body: _CreateBody, scope: TenantScope = Depends(get_tenant_scope)):
     """A doc the person starts themselves (the agent's own path is create_doc)."""
     await require_product_permission(scope, "artifact.manage")
@@ -285,7 +285,7 @@ async def _body_within(request: Request, limit: int) -> bytes:
     return bytes(data)
 
 
-@router.post("/{project_ref}/{artifact_id}/images")
+@router.post("/{project_ref}/{artifact_id}/images", dependencies=[Depends(require(WindowProof))])
 async def add_doc_image(
     project_ref: str, artifact_id: ArtifactIdDep, request: Request, scope: TenantScope = Depends(get_tenant_scope)
 ):
