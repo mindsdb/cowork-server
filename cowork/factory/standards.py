@@ -95,6 +95,7 @@ _MISSING_BECAUSE: dict[MissingReason, str] = {
     "over_total": f"would take the team's instruction files over {TEAM_INSTRUCTIONS_MAX_BYTES:,} bytes together",
     "not_utf8": "isn't UTF-8 text",
     "link": "is a link, and agents load only the file it points to",
+    "not_applied": "isn't in the source at the revision your Projects use",
     "unreadable": "couldn't be read",
 }
 #: The line breaks JSON leaves as they are, which a model may still read as new lines.
@@ -239,6 +240,16 @@ def with_standards(
     if not blocks:
         return memory_md
     return "\n\n".join(filter(None, (memory_md, *blocks)))
+
+
+def with_team_instructions(*, instructions: str, team: TeamGuidance) -> str:
+    """``instructions``, then ``team``'s instruction files as an agent gets them. For a Code task forked from an
+    agent, which takes no team standard."""
+    files = TeamGuidance(
+        instructions=team.instructions, missing=tuple(file for file in team.missing if file.standard is None),
+    )
+    # The files reach every flow agent, so which one is named here changes nothing.
+    return with_standards(memory_md=instructions, standards={}, flow_agent="build", team=files)
 
 
 def _team_blocks(

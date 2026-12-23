@@ -1,4 +1,4 @@
-"""Read a quota reset from the authenticated Codex conversation's own rollout."""
+"""Read a quota reset, and the instructions still held, from the authenticated Codex conversation's own rollout."""
 
 import os
 import re
@@ -9,8 +9,10 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
+from cowork.coding.engines.codex_history import developer_texts
 from cowork.common.paths import O_NOFOLLOW, O_NONBLOCK, dir_open, opened_subdir_nofollow, read_bounded
 from cowork.factory.contract import CODEX_CONVERSATION_ID_PATTERN
+from cowork.factory.watched_files import open_named_file
 
 # A model request reports its token_count near the end of the rollout. Read
 # backward from the end in chunks, at most this far, as for Claude's hook
@@ -72,16 +74,17 @@ def _newest_token_count(*, fd: int, size: int) -> bytes | None:
     return None
 
 
-def reset_time(*, transcript_path: str | None, conversation: str | None, codex_home: str | None = None) -> datetime | None:
-    """The reset of the rate-limit window the newest ``token_count`` line of the
-    conversation's rollout reports at or above 100% used, or the later one when
-    both are; None when the file, the line or such a window is missing.
+def _rollout_parts(
+    *, transcript_path: str | None, conversation: str | None, codex_home: str | None,
+) -> tuple[Path, tuple[str, ...]] | None:
+    """The Codex home's real path and the names below it that lead to the conversation's rollout, or None when
+    ``transcript_path`` isn't that conversation's rollout.
 
     ``codex_home`` is the tab's Codex home as its login shell sets it. Without
     one, the sidecar's own ``CODEX_HOME`` or ``~/.codex`` stands in. The home's
     real path is the trusted base, so a home behind a link reads as its target,
     and nothing below it (``sessions/<Y>/<M>/<D>/<rollout>``) may be a link."""
-    if not transcript_path or not conversation or not re.fullmatch(CODEX_CONVERSATION_ID_PATTERN, conversation) or not O_NOFOLLOW:
+    if not transcript_path or not conversation or not re.fullmatch(CODEX_CONVERSATION_ID_PATTERN, conversation):
         return None
     home = Path(codex_home or os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     if not home.is_absolute():
@@ -100,9 +103,38 @@ def reset_time(*, transcript_path: str | None, conversation: str | None, codex_h
         return None
     if not re.fullmatch(rf"rollout-{year}-{month}-{day}T[0-9]{{2}}-[0-9]{{2}}-[0-9]{{2}}-{conversation}\.jsonl", name):
         return None
+    return trusted, parts
+
+
+def held_developer_texts(
+    *, transcript_path: str | None, conversation: str | None, codex_home: str | None,
+) -> list[str] | None:
+    """The developer texts the conversation still holds (``codex_history.developer_texts``), or None when its rollout
+    can't be found or read."""
+    found = _rollout_parts(transcript_path=transcript_path, conversation=conversation, codex_home=codex_home)
+    if found is None:
+        return None
+    trusted, parts = found
+    try:
+        with open_named_file(base=trusted, parts=parts) as fd, open(fd, "rb", closefd=False) as rollout:
+            return developer_texts(rollout)
+    except (OSError, ValueError):
+        return None
+
+
+def reset_time(*, transcript_path: str | None, conversation: str | None, codex_home: str | None = None) -> datetime | None:
+    """The reset of the rate-limit window the newest ``token_count`` line of the
+    conversation's rollout reports at or above 100% used, or the later one when
+    both are; None when the file, the line or such a window is missing."""
+    if not O_NOFOLLOW:
+        return None
+    found = _rollout_parts(transcript_path=transcript_path, conversation=conversation, codex_home=codex_home)
+    if found is None:
+        return None
+    trusted, parts = found
     try:
         with opened_subdir_nofollow(trusted, *parts[:-1]) as folder:
-            fd = dir_open(folder, name, os.O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+            fd = dir_open(folder, parts[-1], os.O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
             try:
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():

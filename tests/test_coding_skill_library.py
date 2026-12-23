@@ -136,19 +136,19 @@ class Undeliverable(NamedTuple):
 EVERY_UNDELIVERABLE = pytest.mark.parametrize("refused", [
     pytest.param(Undeliverable({CODING_STANDARD: b"x" * 96_001}, (
         "Product can’t use standards/coding-standards.md from Engineering: it is 96,001 bytes, and agents load at "
-        "most 96,000. Shorten the file in the source, or switch it off for Product."
+        "most 96,000. Shorten the file in the source, or switch it off for Product and save."
     )), id="standard-too-large"),
     pytest.param(Undeliverable({"AGENTS.md": b"x" * 96_001}, (
         "Product can’t use AGENTS.md from Engineering: it is 96,001 bytes, and agents load at most 96,000. "
-        "Shorten the file in the source, or switch it off for Product."
+        "Shorten the file in the source, or switch it off for Product and save."
     )), id="instructions-too-large"),
     pytest.param(Undeliverable({CODING_STANDARD: b"caf\xe9"}, (
         "Product can’t use standards/coding-standards.md from Engineering: it isn’t UTF-8 text. "
-        "Save it as UTF-8 in the source, or switch it off for Product."
+        "Save it as UTF-8 in the source, or switch it off for Product and save."
     )), id="standard-not-utf8"),
     pytest.param(Undeliverable({"AGENTS.md": b"caf\xe9"}, (
         "Product can’t use AGENTS.md from Engineering: it isn’t UTF-8 text. "
-        "Save it as UTF-8 in the source, or switch it off for Product."
+        "Save it as UTF-8 in the source, or switch it off for Product and save."
     )), id="instructions-not-utf8"),
     pytest.param(Undeliverable({"AGENTS.md": b"x" * 70_000, "docs/AGENTS.md": b"x" * 50_001}, (
         "Product can’t use AGENTS.md from Engineering: its instruction files would hold 120,001 bytes together, "
@@ -800,7 +800,7 @@ def test_a_save_refuses_a_second_standard_of_one_kind(tmp_path: Path, switch_on:
         switch_on(service, project.id, second, [CODING_STANDARD])
 
     assert str(error.value) == (
-        "Product already includes Coding standards from Engineering. Switch one of them off."
+        "Product already includes Coding standards from Engineering. Switch one of them off and save."
     )
     switch_on(service, project.id, second, ["standards/review-rules.md"])
     assert {item.source_id for item in service.projects.get(project.id).skill_sources} == {first, second}
@@ -869,22 +869,58 @@ def test_an_old_oversize_file_refuses_no_other_change(tmp_path: Path) -> None:
     assert enabled == {old: ["AGENTS.md", "docs/AGENTS.md"], other: ["AGENTS.md", CODING_STANDARD]}
 
 
-def test_old_files_over_the_limit_together_refuse_no_other_change(tmp_path: Path) -> None:
+def test_old_files_over_the_limit_together_refuse_no_save_or_update_that_adds_none(tmp_path: Path) -> None:
     old_repo = repository(tmp_path, "engineering")
     commit_files(old_repo, {"AGENTS.md": b"x" * 70_000, "docs/AGENTS.md": b"x" * 70_000})
     other_repo = repository(tmp_path, "platform")
-    commit_files(other_repo, {"AGENTS.md": b"Run the checks.\n", "docs/AGENTS.md": b"Short.\n"})
+    commit_files(other_repo, {"AGENTS.md": b"Run the checks.\n", CODING_STANDARD: b"Prefer direct code.\n"})
     service = service_with(tmp_path, FakeEngine())
     project = add_product(service, tmp_path)
     old, other = add_source(service, old_repo, "Engineering"), add_source(service, other_repo, "Platform")
     save_unchecked(service, project.id, {old: ["AGENTS.md", "docs/AGENTS.md"], other: ["AGENTS.md"]})
 
-    service.skill_library.set_project_items(project.id, other, ["AGENTS.md", "docs/AGENTS.md"])
+    assert service.projects.update(project.id, ProjectUpdateRequest(name="Renamed")).name == "Renamed"
+    service.skill_library.set_project_items(project.id, other, ["AGENTS.md", CODING_STANDARD])
     # An update that leaves the old files' bytes alone applies, in either source.
     for repo, source_id in ((other_repo, other), (old_repo, old)):
         commit_files(repo, {"skills/notes/SKILL.md": b"Take notes.\n"})
         service.skill_library.refresh(source_id)
         assert service.skill_library.apply_update(source_id).update_available is False
+
+
+@EVERY_SAVE
+def test_a_save_cant_switch_on_a_file_that_pushes_out_one_agents_get(tmp_path: Path, switch_on: SwitchOn) -> None:
+    repo = repository(tmp_path, "engineering")
+    commit_files(repo, {"a/AGENTS.md": b"x" * 60_000, "b/AGENTS.md": b"x" * 70_000, "c/AGENTS.md": b"x" * 70_000})
+    service = service_with(tmp_path, FakeEngine())
+    project = add_product(service, tmp_path)
+    source_id = add_source(service, repo, "Engineering")
+    save_unchecked(service, project.id, {source_id: ["b/AGENTS.md", "c/AGENTS.md"]})
+
+    with pytest.raises(WorkspaceError, match="can’t use a/AGENTS.md from Engineering: its instruction files would "):
+        switch_on(service, project.id, source_id, ["a/AGENTS.md", "b/AGENTS.md", "c/AGENTS.md"])
+
+    [binding] = service.projects.get(project.id).skill_sources
+    assert binding.enabled_paths == ["b/AGENTS.md", "c/AGENTS.md"]
+
+
+@pytest.mark.parametrize("old", [b"x" * 97_000, b"caf\xe9"], ids=["too-large", "not-utf8"])
+def test_an_old_file_agents_cant_load_refuses_an_update_only_once_it_changes(tmp_path: Path, old: bytes) -> None:
+    repo = repository(tmp_path, "engineering")
+    commit_files(repo, {"AGENTS.md": old})
+    service = service_with(tmp_path, FakeEngine())
+    project = add_product(service, tmp_path)
+    source_id = add_source(service, repo, "Engineering")
+    save_unchecked(service, project.id, {source_id: ["AGENTS.md"]})
+
+    commit_files(repo, {"skills/notes/SKILL.md": b"Take notes.\n"})
+    service.skill_library.refresh(source_id)
+    assert service.skill_library.apply_update(source_id).update_available is False
+
+    commit_files(repo, {"AGENTS.md": old + b"y"})
+    service.skill_library.refresh(source_id)
+    with pytest.raises(WorkspaceError, match="Product can’t use AGENTS.md from Engineering"):
+        service.skill_library.apply_update(source_id)
 
 
 def test_an_update_that_grows_the_instruction_files_past_the_limit_is_refused(tmp_path: Path) -> None:

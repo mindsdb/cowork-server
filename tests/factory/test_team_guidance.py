@@ -231,7 +231,8 @@ def test_a_folder_the_clone_lost_makes_its_file_unreadable(add_source):
     lost_file = clone / ".git/objects" / lost[:2] / lost[2:]
     lost_file.unlink()
     assert _read(source, "docs/team/AGENTS.md", "docs/other/AGENTS.md", AGENTS_PATH) == TeamGuidance(
-        instructions=_read(source, AGENTS_PATH).instructions, missing=(_missing("docs/team/AGENTS.md", "unreadable"),),
+        instructions=_read(source, AGENTS_PATH).instructions,
+        missing=(_missing("docs/team/AGENTS.md", "unreadable"), _missing("docs/other/AGENTS.md", "not_applied")),
     )
 
 
@@ -245,9 +246,32 @@ def test_a_source_read_after_the_time_ran_out_starts_no_git(add_source, monkeypa
 @pytest.mark.parametrize("path", [
     "docs/AGENTS.md", "docs/team/AGENTS.md", "standards/AGENTS.md", "standards/team/AGENTS.md", "README.md/AGENTS.md",
 ])
-def test_a_path_the_revision_lacks_and_an_empty_file_are_left_out(add_source, path):
+def test_a_path_the_revision_lacks_is_missing_and_an_empty_file_is_left_out(add_source, path):
     source = add_source({CODING_PATH: b" \n"})
-    assert _read(source, path, CODING_PATH) == NO_TEAM_GUIDANCE
+    assert _read(source, path, CODING_PATH) == TeamGuidance(missing=(_missing(path, "not_applied"),))
+
+
+def test_a_file_a_save_took_while_apply_moved_the_clone_is_missing_until_the_update_is_recorded(add_source):
+    source = add_source()
+    source.fetch({"docs/AGENTS.md": b"Docs."})
+    git(_clone(source), "checkout", "--detach", source.library.store.get(source.source_id).available_revision)
+    source.switch_on([AGENTS_PATH, "docs/AGENTS.md"])
+    guidance = _read(source, AGENTS_PATH, "docs/AGENTS.md")
+    assert [file.path for file in guidance.instructions] == [AGENTS_PATH]
+    assert guidance.missing == (_missing("docs/AGENTS.md", "not_applied"),)
+
+
+@pytest.mark.parametrize("submodule", ["vendor", "vendor/AGENTS.md"])
+def test_a_submodule_in_a_files_way_leaves_the_sources_other_files_readable(add_source, submodule):
+    source = add_source()
+    clone = _clone(source)
+    git(clone, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},{submodule}")
+    git(clone, "commit", "-m", "Add a submodule")
+    source.library.store.update(source.source_id, lambda saved: setattr(
+        saved, "applied_revision", git(clone, "rev-parse", "HEAD")))
+    guidance = _read(source, "vendor/AGENTS.md", AGENTS_PATH)
+    assert [file.text for file in guidance.instructions] == [AGENTS_TEXT]
+    assert guidance.missing == (_missing("vendor/AGENTS.md", "unreadable"),)
 
 
 @pytest.mark.parametrize("damage", ["git", "revision"])
@@ -371,6 +395,7 @@ def test_each_missing_file_the_agent_would_have_got_has_a_line():
     for reason, because in (
         ("over_total", "would take the team's instruction files over 120,000 bytes together"),
         ("link", "is a link, and agents load only the file it points to"),
+        ("not_applied", "isn't in the source at the revision your Projects use"),
     ):
         line = f'Missing: "AGENTS.md" from Team standards {because}. {tell}'
         assert line in with_standards(memory_md="", standards={}, flow_agent="answer",
