@@ -685,6 +685,10 @@ START_DRAFT_SIGN_OFF_REFUSALS: frozenset[str] = frozenset({
     "not_found",
 })
 
+#: The same Library reason can refer to the description or to the shared findings file.
+FINDINGS_WRITE_REFUSAL_STATUS = 409
+FINDINGS_WRITE_REFUSAL_DETAIL = "findings"
+
 #: Why the answer route refuses a Linear card, as the body's ``reason``. ``linear_changed``, with 409: the Project's
 #: team or connection, or the work item's priority, changed since the card opened. ``linear_text_refused``, with 422:
 #: the title or the description is blank, past its limit, or holds text Cowork hides as a credential. The card stays

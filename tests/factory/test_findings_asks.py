@@ -136,6 +136,17 @@ def test_a_dropped_key_withdraws_and_a_moved_item_keeps_its_ask_at_the_new_line(
     assert stored_page(factory_home, written.page_id).open_asks == 2
 
 
+def test_a_changed_question_cannot_inherit_an_earlier_answer(factory_home, write_report, library_api, handoff_held):
+    written = write_report(markdown=page("- [q1] Keep seven days?"))
+    before = open_by_key(factory_home, written.page_id)["q1"]
+    assert answer(library_api, before.ask_id, "Yes.").status_code == 200
+    write_report(markdown=page("- [q1] Keep ninety days?"), page_id=written.page_id, base_version=1)
+    after = open_by_key(factory_home, written.page_id)["q1"]
+    assert after.ask_id != before.ask_id
+    assert after.questions[0]["text"] == "Keep ninety days?"
+    assert "**Answer (user):**" not in head_markdown(factory_home, written.page_id)
+
+
 def test_an_answer_line_written_outside_the_inbox_withdraws_the_ask_and_records_no_answer(factory_home, write_report):
     written = write_report(markdown=page(*questions(3)))
     q3 = open_by_key(factory_home, written.page_id)["q3"]

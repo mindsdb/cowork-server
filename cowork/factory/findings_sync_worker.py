@@ -94,17 +94,18 @@ class FindingsSyncWorker:
         self.opened.add((owner, page_id))
         self.wake.set()
 
-    def _with_replaced_images(self, due: dict[str, str | None], stamps: dict[str, ImageStamps]) -> None:
+    def _with_replaced_images(self, due: dict[str, str | None], stamps: dict[str, ImageStamps],
+                              in_flight: set[str]) -> None:
         """Add each page whose image files changed since the last scan. A file seen for the first time counts too,
         since it can have changed after the sync that sent it read it."""
         for page_id, stamp in stamps.items():
-            # A page that is syncing now takes no new sync in this pass, so its change is still ahead.
-            if page_id not in self.syncing:
+            # A skipped page must not consume the stamp that will trigger its next sync.
+            if page_id not in in_flight:
                 earlier = self.stamps.get(page_id, {})
                 if any(path not in earlier or stamp[path] != earlier[path] for path in stamp):
                     due[page_id] = None
                 self.stamps[page_id] = stamp
-        for page_id in self.stamps.keys() - stamps.keys():
+        for page_id in self.stamps.keys() - stamps.keys() - in_flight:
             del self.stamps[page_id]
 
     async def _sync(self, owner: str, page_id: str) -> None:
@@ -146,9 +147,12 @@ class FindingsSyncWorker:
             owner = factory_owner_user_id()
             if owner:
                 try:
+                    # A sync can persist a refusal and finish between the two reads.
+                    # Its completion wakes us for a fresh scan of any queued open.
+                    in_flight = self.syncing.copy()
                     due = await asyncio.to_thread(due_pages, db_uri=self.db_uri, owner=owner, recover=first)
                     self._with_replaced_images(
-                        due, await asyncio.to_thread(image_stamps, db_uri=self.db_uri, owner=owner))
+                        due, await asyncio.to_thread(image_stamps, db_uri=self.db_uri, owner=owner), in_flight)
                     first = False
                     opened, self.opened = self.opened, set()
                     for who, page in opened:
@@ -158,7 +162,7 @@ class FindingsSyncWorker:
                     self.next_retry = {p: until for p, until in self.next_retry.items() if until > now}
                     for page_id, error in due.items():
                         failed = error or page_id in self.raised
-                        if page_id in self.syncing or failed and page_id in self.next_retry:
+                        if page_id in in_flight or failed and page_id in self.next_retry:
                             # The running sync may already have read Linear. Keep one
                             # refresh for its finish or the end of the retry delay.
                             if (owner, page_id) in opened:
