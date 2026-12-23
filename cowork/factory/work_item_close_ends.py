@@ -1,7 +1,8 @@
 """End a closed work item's agents once each one's note is in, or its wait is over.
 
-A close records in the item's lifecycle receipt when it closed (``closed_at``), and each of the item's agents on
-Claude Code or Codex whose process still ran, with its launch (``ends``). Desktop main reads the agents whose end is
+A close records in the item's lifecycle receipt when it closed (``closed_at``), and each of the item's agents that
+hadn't ended, with its launch (``ends``): one on Claude Code or Codex while its process still ran, and one on the
+engine or Anton, which runs no process of its own, always. Desktop main reads the agents whose end is
 due in each Stop batch (``stop_commands.StopBatch.ending_agents``) and ends each one through End agent's path, which
 stores ``session.ended`` with ``events.CLOSE_END_REASON`` (``session_end.end_session``).
 
@@ -11,16 +12,13 @@ merge check's, holds nothing for one. After the toast, an agent is due:
 - once it is Stopped, Interrupted or Failed, when it was so at the close, or when the close asked it to stop;
 - once it stops, or ``CLOSE_NOTE_WAIT`` after the close without its note, when the close asked it to stop or it
   was already stopping;
-- while it sits Idle, when the close counted it done with its step (``work_item_lifecycle.transition``'s
-  ``end_idle_agents``);
+- while it sits Idle, when it was at rest at the close (``work_item_lifecycle._at_rest``);
 - at once, when it couldn't stop at the close, such as an agent still starting or at Codex's trust prompt;
 - once the user stops it, when the user kept it running.
 
 A relaunch since the close, such as a Library note's reopen of the writer, is a new launch the close never ends, and
-Undo reopens the item, which drops the receipt. Engine and Anton agents run no process of their own. The close of an
-answered Answer ends the ones it counted done with their step at once, through End's path (``processless_ends``), since
-that close shows no Undo toast and keeps no process alive, and desktop main ends a hosted one at once. Any other close
-ends none of them.
+Undo reopens the item, which drops the receipt. The close of an answered Answer shows no Undo toast, so the sidecar
+ends the engine and Anton agents at rest itself, at once, through End's path (``processless_ends``).
 """
 
 from datetime import datetime, timedelta
@@ -77,8 +75,8 @@ class OwedEnd(NamedTuple):
 
 
 def close_ends(*, session: Session, owner: str, project_id: str, session_ids: list[str]) -> dict[str, int]:
-    """The launch of each listed agent on Claude Code or Codex whose process a close ends: the ones that haven't
-    ended, with a tab that hasn't closed."""
+    """The launch of each listed agent a close ends: the ones that haven't ended, and on Claude Code or Codex only
+    with a tab that hasn't closed."""
     rows = session.exec(select(FactorySessionRow).where(
         FactorySessionRow.user_id == owner, FactorySessionRow.project_id == project_id,
         col(FactorySessionRow.session_id).in_(session_ids),
@@ -86,12 +84,16 @@ def close_ends(*, session: Session, owner: str, project_id: str, session_ids: li
     ends = {}
     for record in rows:
         row = SessionProjection.model_validate(record.projection)
-        if row.harness not in HOSTED_HARNESSES or row.launch_seq is None or row.state == "done":
+        if row.launch_seq is None or row.state == "done":
             continue
-        tab = session.get(FactoryHostedTab, record.session_id)
-        if tab is not None and tab.user_id == owner and tab.closed_at is None:
+        if row.harness not in HOSTED_HARNESSES or _tab_open(session=session, session_id=record.session_id, owner=owner):
             ends[record.session_id] = row.launch_seq
     return ends
+
+
+def _tab_open(*, session: Session, session_id: str, owner: str) -> bool:
+    tab = session.get(FactoryHostedTab, session_id)
+    return tab is not None and tab.user_id == owner and tab.closed_at is None
 
 
 def _owed(*, session: Session, item: FactoryWorkItemRow, session_id: str, launch_seq: int) -> OwedEnd | None:
@@ -107,10 +109,9 @@ def _owed(*, session: Session, item: FactoryWorkItemRow, session_id: str, launch
     closed = receipt.closed_at
     agent = ClosingAgent(session_id=session_id, work_item_id=item.id, launch_seq=launch_seq)
     finished = receipt.finished.get(session_id) == launch_seq and row.state == "idle"
-    if row.harness not in HOSTED_HARNESSES:
-        return OwedEnd(agent=agent, due_at=closed) if finished else None
-    tab = session.get(FactoryHostedTab, session_id)
-    if (receipt.ends or {}).get(session_id) != launch_seq or tab is None or tab.closed_at is not None:
+    if (receipt.ends or {}).get(session_id) != launch_seq or row.state == "done" or (
+            row.harness in HOSTED_HARNESSES
+            and not _tab_open(session=session, session_id=session_id, owner=item.owner_user_id)):
         # The agent ended, or its process exited alone and the agent keeps its Resume.
         return None
     after_toast = undo_toast_ends(receipt=receipt, undo_token=item.undo_token) or closed
@@ -140,9 +141,9 @@ def owed_end(*, session: Session, owner: str, work_item_id: str | None, session_
 
 
 def processless_ends(*, session: Session, item: FactoryWorkItemRow, at: datetime) -> list[ClosingAgent]:
-    """The engine and Anton agents, which run no process of their own, that the close of ``item`` counted done with
-    their step and whose end is due at ``at``: each one's end is due at the close. Desktop main ends a hosted agent
-    together with its process (``ending_agents``)."""
+    """The engine and Anton agents at rest at the close of ``item`` whose end is due at ``at``. The sidecar can end
+    them itself, since they run no process of their own. Desktop main ends a hosted agent together with its process
+    (``ending_agents``)."""
     ending = []
     for session_id, launch_seq in sorted(read_receipt(stored=item.lifecycle_receipt).finished.items()):
         record = session.get(FactorySessionRow, session_id)

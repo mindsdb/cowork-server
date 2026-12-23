@@ -23,7 +23,7 @@ from datetime import UTC, datetime
 from uuid import UUID
 
 import sqlalchemy as sa
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
 
@@ -35,6 +35,8 @@ from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.handoffs import approved_start_draft, current_flow_session, linear_ticket_pending
 from cowork.factory.models import AskRow, FactorySessionRow
 from cowork.factory.session_state import SessionProjection
+from cowork.factory.send_record_contracts import SKILL_STEP_LINE
+from cowork.factory.sign_off_line import skill_line_due
 from cowork.factory.work_item_contracts import WorkItem
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -72,9 +74,12 @@ class _Gone(Exception):
 
 def _due(owner: str):
     return (
-        AskRow.user_id == owner, AskRow.harness == "anton", AskRow.kind == "sign_off",
-        AskRow.state == "answered", AskRow.answered_in == "inbox", AskRow.decision == "sign_off",
-        col(AskRow.handoff)["linear_ticket_due"].as_boolean().is_(True), col(AskRow.go_used_at).is_(None),
+        AskRow.user_id == owner, AskRow.harness == "anton", AskRow.state == "answered", AskRow.answered_in == "inbox",
+        col(AskRow.go_used_at).is_(None), or_(
+            and_(AskRow.kind == "sign_off", AskRow.decision == "sign_off", col(AskRow.handoff)["linear_ticket_due"].as_boolean().is_(True)),
+            and_(AskRow.kind == "skill_stop", AskRow.decision == "continue_step", AskRow.source == "sidecar",
+                 col(AskRow.skill_step_id).is_not(None)),
+        ),
     )
 
 
@@ -110,10 +115,11 @@ def _recipient(*, db_uri: str, owner: str, ask_id: str) -> _Delivery | None:
             item = get_work_item_in_transaction(session=db, owner_user_id=owner, work_item_id=row.work_item_id)
         except WorkItemNotFound:
             return None
-        if _can_never_go(db=db, row=row, item=item):
+        custom = row.kind == "skill_stop"
+        if not custom and _can_never_go(db=db, row=row, item=item):
             raise _Gone
         launch = read_anton_launch(db=db, db_uri=db_uri, session_id=row.session_id)
-        if (launch is None or launch.tool_scope.flow_agent != "start_work" or launch.launch_seq > row.opened_seq
+        if (launch is None or launch.tool_scope.flow_agent != item.flow_step or (not custom and launch.launch_seq > row.opened_seq)
                 or (launch.scope.user_id, launch.scope.project_id, launch.scope.work_item_id) != (
                     owner, row.project_id, row.work_item_id)):
             return None
@@ -123,6 +129,13 @@ def _recipient(*, db_uri: str, owner: str, ask_id: str) -> _Delivery | None:
         agent = SessionProjection.model_validate(session.projection)
         if agent.stop_attempt is not None or agent.state == "stopped":
             return None
+        if custom:
+            if not skill_line_due(db=db, row=row):
+                return None
+            # Each stop has its own receipt even if the same stage later runs another one.
+            return _Delivery(session_id=row.session_id, launch_seq=launch.launch_seq,
+                             line=f"{SKILL_STEP_LINE} (record {row.opened_seq})",
+                             model=agent.pick.model, effort=agent.pick.effort)
         if (item.state != "in_progress" or item.flow_step != "start_work"
                 or current_flow_session(session=db, item=item) != row.session_id):
             return None

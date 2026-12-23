@@ -13,7 +13,7 @@ The baseline's statements come from two places:
   CHECK and index the models declare, with each partial index's
   ``postgresql_where``;
 - ``HAND_WRITTEN``: what only the SQLite revisions make, in PostgreSQL's form.
-  That is the two views, the eight cascade keys to cowork's ``projects`` table,
+  That is the two views, the nine cascade keys to cowork's ``projects`` table,
   one CHECK and the stream's one row. ``SQLITE_REVISION_ONLY_OBJECTS`` names
   their SQLite side, and a test fails when the SQLite head gains an object
   that no entry here covers.
@@ -64,6 +64,7 @@ PROJECT_CASCADE_TABLES = (
     "factory_project_extra_folders",
     "factory_project_library_folders",
     "factory_project_linear_teams",
+    "factory_project_message_sessions",
     "factory_project_modes",
     "factory_project_shared_contexts",
     "factory_project_worktree_folders",

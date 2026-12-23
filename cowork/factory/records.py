@@ -803,14 +803,18 @@ def latest_conversation_reseeded_in_transaction(*, session: Session, session_id:
 def _joins_started_turn(*, session: Session, row: FactoryEventRow) -> bool:
     """Whether the stored ``turn.started`` ``row`` is a further prompt of a turn the session already started: an
     earlier start carries its turn index and its native prompt id, as for a Codex tab's message entered while a turn
-    runs, which joins that turn (``codex_hook_adapter``)."""
-    if row.prompt_id is None:
-        return False
-    return session.exec(select(FactoryEventRow.seq).where(
+    runs, which joins that turn (``codex_hook_adapter``). Another Claude Code session's message joins by its turn index
+    alone, since the start of a turn mail opened has no prompt id and a drained turn's id is new
+    (``claude_hook_adapter``)."""
+    earlier = select(FactoryEventRow.seq).where(
         FactoryEventRow.session_id == row.session_id, FactoryEventRow.kind == "turn.started",
-        FactoryEventRow.prompt_id == row.prompt_id, FactoryEventRow.seq < row.seq,
-        FactoryEventRow.turn_index == row.data.get("turn_index"),
-    ).limit(1)).first() is not None
+        FactoryEventRow.seq < row.seq, FactoryEventRow.turn_index == row.data.get("turn_index"),
+    )
+    if row.data.get("opened_by") != "peer_message":
+        if row.prompt_id is None:
+            return False
+        earlier = earlier.where(FactoryEventRow.prompt_id == row.prompt_id)
+    return session.exec(earlier.limit(1)).first() is not None
 
 
 def _current_conversation(

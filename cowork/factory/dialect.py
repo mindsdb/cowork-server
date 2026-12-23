@@ -14,7 +14,8 @@ the session or connection it runs on. Everything else stays plain SQLAlchemy.
 - ``widen_for_postgresql`` gives the Factory's columns on PostgreSQL the
   range they have on SQLite: SQLite's ``INTEGER`` is 64-bit and it never
   enforces a ``VARCHAR`` length, so each integer column is ``bigint`` there
-  and each string column has no length.
+  and each string column has no length. A column a model declares as plain
+  ``sa.JSON`` gets ``JSON_DOCUMENT``'s ``JSONB`` there too.
 - ``insert_for`` gives the dialect's ``insert``, whose ``on_conflict_do_*``
   methods take the same arguments on both databases.
 - ``folded`` folds a column for a case-insensitive match: SQLite's readers
@@ -78,7 +79,8 @@ NULLABLE_JSON_DOCUMENT = sa.JSON(none_as_null=True).with_variant(_StorableJSONB(
 
 def widen_for_postgresql(metadata: sa.MetaData) -> None:
     """Give each integer column of ``metadata`` the type ``bigint`` on
-    PostgreSQL, and each string column with a length a ``VARCHAR`` with none,
+    PostgreSQL, each string column with a length a ``VARCHAR`` with none, and
+    each plain ``JSON`` column the ``JSONB`` that ``JSON_DOCUMENT`` writes,
     unless the column names its PostgreSQL type itself. SQLite's ``INTEGER``
     holds 64 bits and SQLite never enforces a length, so the Factory's values
     and its contracts' bounds (``SQLITE_MAX``) assume both. SQLite's columns
@@ -94,6 +96,8 @@ def widen_for_postgresql(metadata: sa.MetaData) -> None:
                 column.type = kind.with_variant(sa.BigInteger(), POSTGRESQL)
             elif isinstance(stored, sa.String) and not isinstance(stored, sa.Enum) and stored.length is not None:
                 column.type = kind.with_variant(sa.String(collation=stored.collation), POSTGRESQL)
+            elif type(stored) is sa.JSON:
+                column.type = kind.with_variant(_StorableJSONB(none_as_null=stored.none_as_null), POSTGRESQL)
 
 
 def dialect_name(bind: Session | Connection | sa.Engine) -> str:

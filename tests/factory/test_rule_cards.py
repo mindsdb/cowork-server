@@ -643,3 +643,14 @@ async def test_keep_blocks_a_previous_same_day_rule_undo(caller, enabled, signed
     assert not state(scope).recent_rule_saves
     assert (await signed_window.post(path + "/undo")).status_code == 409
     assert slot.read_bytes() == kept
+
+
+async def test_a_message_that_joins_the_turn_leaves_its_rule_card_and_supplies_no_quote(caller, enabled):
+    scope, token, private = caller
+    boundary(scope, start=True)
+    pending = await call(private, token)
+    boundary(scope, start=True, text="prefer green", origin=None, opener="peer_message")
+    assert await call(private, token, text="Use green.", quote="prefer green") != pending
+    boundary(scope, start=False)
+    card, = state(scope).open_asks
+    assert [rule.text for rule in card.rules] == ["Use purple."]

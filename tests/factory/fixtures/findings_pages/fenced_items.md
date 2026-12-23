@@ -12,7 +12,7 @@ You asked for an example of the Needs your word syntax. It looks like this:
 - [q9] Is 100 runs on CI too slow for every PR?
   **Answer (user):** Only on PRs that touch login.
 
-Each of these waits on you in the Inbox, and your answer is written back here.
+Each of these needs you in the Inbox, and your answer is written back here.
 ```
 
 ## Where it stands
@@ -41,7 +41,7 @@ Keep both parts, and run the login test 50 times before review.
 ```
 ````
 
-Each of these waits on you in the Inbox, and your answer is written back here.
+Each of these needs you in the Inbox, and your answer is written back here.
 
 ## How I checked
 

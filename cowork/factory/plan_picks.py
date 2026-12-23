@@ -214,10 +214,10 @@ def held_approvals_in_transaction(*, session: Session, session_ids: Collection[s
 
     An agent has one while the newest plan ask it opened itself closed as answered with a held approval, and no
     turn of the agent has started in a launch recorded after that ask opened. The first prompt in such a launch
-    takes the go away, whether it is the go's typed line or the user's own: the agent has gone on. A launch
-    that failed, or whose process ended before any prompt, leaves the go for the next start. An agent has none
-    while that ask is still open, when the hold was discarded or the terminal's answer won, and once the agent
-    opened another plan.
+    takes the go away, whether it is the go's typed line or the user's own: the agent has gone on. A message
+    from another Claude Code session takes no go away, though it opens a turn. A launch that failed, or whose
+    process ended before any prompt, leaves the go for the next start. An agent has none while that ask is still
+    open, when the hold was discarded or the terminal's answer won, and once the agent opened another plan.
 
     The relaunch's go (``held_plan_go``) and the snapshot's ``plan_restart`` (``launch_restart``) both read
     this, so a row names a restart only when a relaunch of the agent has a go to answer."""
@@ -235,6 +235,7 @@ def held_approvals_in_transaction(*, session: Session, session_ids: Collection[s
     went_on = select(turn.seq).where(
         launch.session_id == AskRow.session_id, launch.kind == "session.launching", launch.seq > AskRow.opened_seq,
         turn.session_id == AskRow.session_id, turn.kind == "turn.started", turn.seq > launch.seq,
+        col(turn.data)["opened_by"].as_string().is_distinct_from("peer_message"),
     ).exists()
     newest = session.exec(
         select(AskRow, went_on).join(ranked, ranked.c.ask_id == AskRow.ask_id).where(ranked.c.newest == 1),

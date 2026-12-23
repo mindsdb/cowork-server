@@ -80,6 +80,7 @@ from cowork.factory.models import (
     FactoryRuleTurn,
     FactorySessionRecordRow,
     FactorySessionRow,
+    FactorySessionSendDecision,
 )
 from cowork.factory.price_catalog import SNAPSHOT_DATE, load_snapshot
 from cowork.factory.price_store import import_prices
@@ -282,9 +283,13 @@ def test_a_row_delete_removes_the_agents_records_and_keeps_what_belongs_to_other
             repo="acme/server", number=7, branch="build", linked_by="branch", state="open", ci="none",
         ),
     ))
+    with write_transaction(db_uri=store.db_uri) as session:
+        session.add_all([FactorySessionSendDecision(session_id=sender, tool_use_id="call-1", target_name="infra-lead", target_socket="/s")
+                         for sender in ("start", "build")])
     _end_agent(store=store, turn=build)
     _settle(store=store)
     planning_before = _session_rows(store=store, session_id="start")
+    assert planning_before["factory_session_send_decisions"] == 1
     assert _count(store=store, table="factory_request_records", session_id="build") == 1
     assert _row(store=store, session_id="build").state == "done"
 

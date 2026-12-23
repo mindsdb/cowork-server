@@ -177,16 +177,13 @@ async def test_the_persons_close_reads_a_line_that_says_an_agent_waits(desk):
     assert _unread(desk, item) == [("waiting", {"agent": "answer"})]
     path = f"{FACTORY_WORK_ITEMS_PATH}/{item.item_id}/done"
 
-    # Close lists Plan and Answer, which sit Idle, and Close anyway closes the work item.
-    checked = await desk.client.post(path, headers=START, json={})
-    assert checked.status_code == 200, checked.text
-    assert sorted(agent["session_id"] for agent in checked.json()["running_agents"]) == sorted([plan, answer])
-    closed = await desk.client.post(path, headers=START, json={
-        "confirm": True, "confirmation_token": checked.json()["confirmation_token"],
-    })
+    # Plan and Answer sit Idle and ask nothing, so Close lists neither and closes the work item at once.
+    closed = await desk.client.post(path, headers=START, json={})
     assert closed.status_code == 200, closed.text
+    assert (closed.json()["closed"], closed.json()["running_agents"]) == (True, [])
 
     assert _item(desk, item).state == "done"
+    assert set(read_receipt(stored=_item(desk, item).lifecycle_receipt).finished) == {plan, answer}
     assert _unread(desk, item) == []
 
 

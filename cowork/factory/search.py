@@ -17,7 +17,7 @@ from cowork.factory.library_contracts import PageKind
 from cowork.factory.library_listing import listed
 from cowork.factory.dialect import on_postgresql
 from cowork.factory.library_text_index import contains, folded_needle, page_text_matches
-from cowork.factory.mail import USER_RECIPIENT
+from cowork.factory.mail import OUTSIDE_RECIPIENT_PREFIX, USER_RECIPIENT
 from cowork.factory.measurement_contracts import Effort
 from cowork.factory.models import (
     AskRow, FactorySessionRow, FactoryWorkItemMember, FactoryWorkItemRow, LibraryPageRow, MailMessage, PageVersionRow,
@@ -227,11 +227,14 @@ def _messages(*, session: Session, owner: str, needle: str) -> list[MessageHit]:
     sender = _sessions.alias("sender")
     recipient = _sessions.alias("recipient")
     # Only messages with an agent destination in the sender's own account and project
-    # can open in Factory. Notices and external peer messages have no sending agent.
+    # can open in Factory. Notices and messages from a Claude Code session Cowork doesn't host have no sending agent.
+    # A message to such a session has one, and its recipient column holds that session's name.
     query = select(
         mail.c.id, mail.c.project_id, mail.c.subject.label("title"), mail.c.created_at, sender.c.session_id.label("sender_id"),
         sender.c.projection["name"].as_string().label("sender_name"),
         case((mail.c.to_session == USER_RECIPIENT, USER_RECIPIENT),
+             (mail.c.to_session.startswith(OUTSIDE_RECIPIENT_PREFIX, autoescape=True),
+              func.substr(mail.c.to_session, len(OUTSIDE_RECIPIENT_PREFIX) + 1)),
              else_=recipient.c.projection["name"].as_string()).label("recipient_name"),
         _items.title.label("work_item_title"),
     ).select_from(mail.join(sender, and_(

@@ -870,8 +870,8 @@ def test_an_anton_build_agent_that_hands_off_is_read_when_its_pr_merges(priced_s
                                                                          mindshub, minds_key):
     """An Anton Build agent using MindsHub ends its turn,
     hands off with ``step_done`` and is never ended. The work item's PR outcome turning
-    merged marks it again, and the read stores its total. An open PR and a repeated merge
-    mark nothing."""
+    merged marks it again, and so does the work item's close, which the merge brings over an
+    agent at rest. One read stores its total. An open PR and a repeated merge mark nothing."""
     item = _item(store=priced_store, project=factory_work_item_project)
     turn = _launch(store=priced_store, item=item, session_id="anton-build", agent="build", harness="anton", first=True)
     with write_transaction(db_uri=priced_store.db_uri) as session:
@@ -898,9 +898,9 @@ def test_an_anton_build_agent_that_hands_off_is_read_when_its_pr_merges(priced_s
 
     assert read_session_record(db_uri=priced_store.db_uri, session_id="anton-build").outcome == "merged"
     mark = _mark(store=priced_store, session_id="anton-build")
-    assert mark.mark_seq == 4 and mark.due_at is not None
+    assert mark.mark_seq == 5 and mark.due_at is not None
     apply_pr_observations(**poll, observations=[merged])
-    assert _mark(store=priced_store, session_id="anton-build").mark_seq == 4
+    assert _mark(store=priced_store, session_id="anton-build").mark_seq == 5
     mindshub.answer("anton-build", body=_answer(session_id="anton-build", estimated_cost_usd=1.5))
 
     assert read_next_due(db_uri=priced_store.db_uri, now=mark.due_at) == NextRead(0.0)
@@ -932,9 +932,9 @@ def test_an_open_pr_closed_unmerged_marks_the_member_with_the_abandoned_outcome(
 
 
 def test_a_new_pr_after_a_merge_marks_again_when_it_closes_unmerged(priced_store, factory_work_item_project):
-    """A merge marks the member. A new PR on the same item turns the outcome open, which marks
-    nothing. When the new PR closes without a merge, the earlier merge is the outcome again,
-    and that change marks the member a second time."""
+    """A merge marks the member, and so does the close it brings. A new PR on the same item turns
+    the outcome open, which marks nothing. When the new PR closes without a merge, the earlier merge
+    is the outcome again, and that change marks the member once more."""
     item = _item(store=priced_store, project=factory_work_item_project)
     turn = _launch(store=priced_store, item=item, session_id="engine", agent="start_work", harness="codex_engine",
                    first=True)
@@ -945,17 +945,17 @@ def test_a_new_pr_after_a_merge_marks_again_when_it_closes_unmerged(priced_store
 
     apply_pr_observations(**poll, observations=[merged])
     assert read_session_record(db_uri=priced_store.db_uri, session_id="engine").outcome == "merged"
-    assert _mark_seqs(store=priced_store) == {"engine": 2}
+    assert _mark_seqs(store=priced_store) == {"engine": 3}
 
     _link_prs(store=priced_store, item=item, numbers=[7, 8], who="engine")
     apply_pr_observations(**poll, observations=[merged, _pr(number=8, state="open", minute=5, opened=5)])
     assert read_session_record(db_uri=priced_store.db_uri, session_id="engine").outcome == "open"
-    assert _mark_seqs(store=priced_store) == {"engine": 2}
+    assert _mark_seqs(store=priced_store) == {"engine": 3}
 
     apply_pr_observations(**poll, observations=[merged, _pr(number=8, state="closed", minute=6, opened=5)])
 
     assert read_session_record(db_uri=priced_store.db_uri, session_id="engine").outcome == "merged"
-    assert _mark_seqs(store=priced_store) == {"engine": 3}
+    assert _mark_seqs(store=priced_store) == {"engine": 4}
 
 
 @pytest.mark.parametrize("closed", sorted(CLOSED_WORK_ITEM_STATES))
@@ -1714,9 +1714,9 @@ def test_a_failed_read_keeps_the_total_and_backs_off_until_its_attempts_run_out(
 def test_a_failed_read_that_runs_out_after_a_pr_mark_is_marked_again_by_the_next_sweep(
     priced_store, factory_work_item_project, mindshub, minds_key,
 ):
-    """A completed read covers the agent's activity. A merged PR marks it again with no new
-    activity, and every try of that read fails. Giving up leaves the activity uncovered,
-    so the next start's sweep marks the agent though its activity never moved."""
+    """A completed read covers the agent's activity. A merged PR and the close it brings mark
+    it again with no new activity, and every try of that read fails. Giving up leaves the activity
+    uncovered, so the next start's sweep marks the agent though its activity never moved."""
     turn = _engine_session(store=priced_store, project=factory_work_item_project)
     mindshub.answer("h-engine", body=_answer(session_id="h-engine", estimated_cost_usd=0.25))
     mindshub.answer("thread-sub", body=_answer(session_id="thread-sub", estimated_cost_usd=0.5))
@@ -1732,7 +1732,7 @@ def test_a_failed_read_that_runs_out_after_a_pr_mark_is_marked_again_by_the_next
     apply_pr_observations(db_uri=priced_store.db_uri, owner_user_id=OWNER, project_id=turn["project_id"],
                           work_item_id=turn["work_item_id"], observations=[_pr(number=7, state="merged", minute=4)])
     marked = _mark(store=priced_store, session_id="engine")
-    assert (marked.mark_seq, marked.attempts, marked.read_activity_at) == (2, 0, activity)
+    assert (marked.mark_seq, marked.attempts, marked.read_activity_at) == (3, 0, activity)
     mindshub.answer("thread-sub", status=500, body=b'{"detail": "internal"}')
     now = marked.due_at
     for _ in range(MAX_ATTEMPTS):
@@ -1746,7 +1746,7 @@ def test_a_failed_read_that_runs_out_after_a_pr_mark_is_marked_again_by_the_next
 
     assert mark_unread_activity_due(db_uri=priced_store.db_uri) == 1
     swept = _mark(store=priced_store, session_id="engine")
-    assert (swept.mark_seq, swept.attempts) == (3, 0) and swept.due_at is not None
+    assert (swept.mark_seq, swept.attempts) == (4, 0) and swept.due_at is not None
 
 
 def test_an_unexpected_error_in_the_read_is_logged_at_error_and_counts_as_a_failed_try(

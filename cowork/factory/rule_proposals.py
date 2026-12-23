@@ -19,6 +19,7 @@ from cowork.factory.ask_answers import AskError, prepare_opening
 from cowork.factory.ask_records import Ask, MemorySlot, RuleItem
 from cowork.factory.dialect import json_array_length, on_postgresql
 from cowork.factory.events import NATIVE_SOURCES, EventSource, MemoryProposed, MemoryProposedData
+from cowork.factory.measurement_boundaries import turn_opener
 from cowork.factory.models import (
     AskRow, FactoryDroppedRule, FactoryEventRow, FactoryRuleTurn, FactorySessionRow, MemoryRuleQuote, MemorySlotVersion,
 )
@@ -235,6 +236,7 @@ def open_native_turn(*, db: Session, scope: SessionScope, session_id: str, sourc
                    .order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
     if turn is None:
         return None
+    turn = turn_opener(db, turn, after_seq=scope.launch_seq, source=source)
     ended = session_events.where(
         FactoryEventRow.seq > turn.seq,
         col(FactoryEventRow.turn_index) == turn.data["turn_index"],
@@ -672,6 +674,8 @@ def completed_turns(*, session: Session, end: FactoryEventRow, native_source: Ev
     if confirmed_stop and end.harness_session_id:
         starts = starts.where(FactoryEventRow.harness_session_id == end.harness_session_id)
     turn = session.exec(starts.order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+    if turn is not None:
+        turn = turn_opener(session, turn, after_seq=launch.seq, source=native_source)
     if turn is None or (turn.prompt_id and end.prompt_id and turn.prompt_id != end.prompt_id):
         return None
     return CompletedTurns(launch=launch, turn=turn)

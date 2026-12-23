@@ -52,7 +52,7 @@ from cowork.factory.library_contracts import ANALYSIS_KINDS
 from cowork.factory.event_stream import read_stream_position
 from cowork.factory.handoffs import (
     STOP_HERE_AGENTS, approved_start_draft, close_after_sign_off, counts_as_sign_off, current_flow_session,
-    latest_sign_off, linear_ticket_pending, starts_on_their_way, stop_in_force, takes_linear_ticket,
+    done_stage_session, latest_sign_off, linear_ticket_pending, starts_on_their_way, stop_in_force, takes_linear_ticket,
 )
 from cowork.factory.inbox_new import marked_seqs, read_unread
 from cowork.factory.kind_of_work import personal_kind_behind_override
@@ -735,6 +735,7 @@ def _work_items(
             takes_linear_ticket=(item.state == "in_progress" and item.flow_step == "start_work"
                                  and takes_linear_ticket(session=session, item=item)),
             start_sign_off=plan, close_handoff=close, handoff_under_way=item.id in under_way,
+            done_stage_session=done_stage_session(session=session, item=item),
         ))
     return result
 

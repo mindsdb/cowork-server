@@ -300,6 +300,47 @@ def _record_go(*, db_uri, plan: AskRow) -> None:
                                                                                "opened_seq": plan.opened_seq})
 
 
+async def test_a_personal_build_skill_cannot_turn_factory_sign_off_into_work(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources,
+):
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.services.skills import SkillService
+    from tests.factory.both_ways_sign_off import open_sign_off
+
+    folder = SkillService(LOCAL_SCOPE).root / "kickoff-ticket"
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text(
+        '---\nname: kickoff-ticket\ndescription: My build.\nmetadata:\n'
+        '  cowork.builtin: "kickoff-ticket"\n'
+        '  cowork.steps: "lint: Lint, sign_off: Skip it (work)"\n---\nRun lint before sign-off.\n',
+        encoding="utf-8",
+    )
+    service, engine = local_engine
+    db_uri = factory_home.db_uri
+    _parser_repository(tmp_path, add_work_item_project_resources)
+    async with api as client:
+        sid = await _writer(client, factory_home, service, body, role="build")
+        task = service.get_session(sid)
+        assert any(skill.name == "kickoff-ticket" and skill.origin == "personal" for skill in task.resolved_skills)
+        scope = engine_scope(db_uri=db_uri, session=task)
+        item = get_work_item(db_uri=db_uri, owner_user_id=scope.user_id, work_item_id=scope.work_item_id)
+        assert (item.mode, item.flow_step, task.task_mode) == ("manual", "build", "plan")
+
+        plan = await asyncio.to_thread(open_plan, db_uri=db_uri, service=service, session_id=sid, flow_agent="build")
+        assert (plan.kind, plan.state) == ("plan_review", "open")
+        assert (await approve_plan(client, plan)).status_code == 200
+        await asyncio.to_thread(wait_for_build, service, engine, sid, "build")
+
+        assert step_done(session_id=sid, scope=scope, args=StepDoneInput(agent_step="lint")) == {"agent_step": "lint"}
+        sign_off = open_sign_off(db_uri=db_uri, project_id=scope.project_id, item_id=item.id, session_id=sid, flow_agent="build")
+        assert (sign_off.kind, sign_off.state, sign_off.session_id, sign_off.handoff["kind"]) == (
+            "sign_off", "open", plan.session_id, "sign_off",
+        )
+        assert (await _answer(client, sign_off, "continue_step")).status_code == 422
+        assert _ask_state(db_uri=db_uri, ask_id=sign_off.ask_id) == "open"
+        assert (await _answer(client, sign_off, "sign_off")).status_code == 200
+
+
 @pytest.mark.parametrize("role", ["build", "debug", "review"])
 async def test_a_codex_writer_builds_only_after_its_plan_go(
     api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources, caplog, role,

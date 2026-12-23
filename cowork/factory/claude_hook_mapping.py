@@ -163,13 +163,14 @@ def tool_used_data(
             if sanitized.cut:
                 # The append reads only this JSON of what the bounds kept, so it can't see this cut.
                 cut_fields = frozenset({"output"})
-    # The stored output keeps only its first 8 KiB, so the background, interrupted and exit marks are read from
-    # the whole response.
+    # The stored output keeps only its first 8 KiB, so the background, interrupted and exit marks and a teammate's
+    # name are read from the whole response.
     interrupted = isinstance(response, dict) and response.get("interrupted") is True
     # Claude Code reads exit 1 of test, [, grep, diff and git diff as no error, and says so only in the response.
     nonzero_exit = isinstance(response, dict) and bool(response.get("returnCodeInterpretation"))
+    given = response.get("name") if tool_name == "Agent" and isinstance(response, dict) else None
     return MappedToolUse(events.ToolUsedData(
-        tool_name=tool_name, tool_use_id=tool_use_id, success=success, input=tool_input, output=output,
+        agent_name=given if isinstance(given, str) else None, tool_name=tool_name, tool_use_id=tool_use_id, success=success, input=tool_input, output=output,
         from_agent=from_agent, background=background, interrupted=interrupted, nonzero_exit=nonzero_exit, cwd=cwd,
     ), cut_fields)
 
