@@ -53,6 +53,17 @@ def recorded_boundary(
     return session.exec(query.order_by(FactoryEventRow.seq).limit(1)).first()
 
 
+def turn_opener(session: Session, start: FactoryEventRow, *, after_seq: int, source: str | None = None) -> FactoryEventRow:
+    """The ``turn.started`` that opened ``start``'s turn: ``start`` itself, unless it is another Claude Code session's
+    message that came while the turn ran. Such a message stores a start under the running turn's index
+    (``claude_hook_adapter``), and the turn stays with the first start stored after ``after_seq``, from ``source``
+    when it names one."""
+    if start.session_id is None or start.data.get("opened_by") != "peer_message":
+        return start
+    first = recorded_boundary(session, start.session_id, start.data["turn_index"], "turn.started", after_seq=after_seq, source=source)
+    return session.get(FactoryEventRow, first) or start
+
+
 def anton_turn_ask_ids(session: Session, clock: MeasurementClock) -> set[str]:
     """The questions and approvals opened by this Anton response, including its write approvals."""
     start_id = session.exec(select(FactoryEventRow.source_event_id).where(

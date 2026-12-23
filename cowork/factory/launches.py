@@ -115,6 +115,7 @@ from cowork.factory.library import (
     AfterResponse, agent_images_folder, create_project_pages_in_transaction, publish_new_pages_after,
     publish_pending_page,
 )
+from cowork.factory.message_sessions import message_sessions_instruction, project_message_sessions
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow
 from cowork.factory.repository_memory import work_item_repository_tiers
 from cowork.factory.notifier import notifier_for
@@ -405,15 +406,19 @@ def hosted_prompt_memory(
     part_label: str | None, role: str | None, role_available: bool, locked: bool,
     stage_steps: list[StageStep] | None = None,
 ) -> tuple[str, str | None]:
-    """The launch frame, the line that says the project shares its pages when it does, and the shared memory, plus
-    Claude's alternative if desktop omits the selected skill."""
+    """The launch frame, the line that says the project shares its pages when it does, the Claude Code sessions a
+    Claude Code agent may message when the project lists any, and the shared memory, plus Claude's alternative if
+    desktop omits the selected skill."""
+    # Only Claude Code has SendMessage.
+    sessions = project_message_sessions(session=session, project_id=project_id) if harness == "claude_code" else []
     memory = with_frame(
         stage_steps_instruction(stage_steps),
         shared_context_instruction(session=session, project_id=project_id, flow_agent=flow_agent),
+        message_sessions_instruction(names=sessions),
         with_standards(memory_md=memory, standards=launch_standards(session=session), flow_agent=flow_agent),
     )
     frame = partial(factory_frame, item=item, flow_agent=flow_agent, harness=harness, part_label=part_label,
-                    skill_slug=role, namespace_skill=not locked)
+                    skill_slug=role, namespace_skill=not locked, messages_sessions=bool(sessions))
     without = with_frame(frame(skill_available=False), memory)
     if harness != "claude_code" or item is None or flow_agent == "coordinator" or not role_available:
         return without, None

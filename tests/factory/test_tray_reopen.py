@@ -148,14 +148,19 @@ def record_go(*, store: Store, ask_id: str) -> None:
         db.add(ask)
 
 
-@pytest.mark.parametrize("quitting,cleanup_delayed", [(False, False), (True, True)],
-                         ids=["closed-tab", "quit-receipt-and-late-cleanup"])
+@pytest.mark.parametrize("at_rest,quitting,cleanup_delayed", [
+    (False, False, False), (False, True, True), (True, False, False),
+], ids=["closed-tab", "quit-receipt-and-late-cleanup", "at-rest"])
 async def test_closed_claude_writer_answers_on_its_passage(
-    store, monkeypatch, quitting, cleanup_delayed,
+    store, monkeypatch, at_rest, quitting, cleanup_delayed,
 ):
+    """The close lists a writer that a wakeup will start again, and the user stops it. It lists no writer at rest, and
+    ends that one itself after the toast. Either writer reopens for the note."""
     from cowork.coding.skill_layers import pinned_manifest
     from cowork.factory import work_item_lifecycle as lifecycle
     from cowork.factory.launches import hosted_skill_runtime
+    from cowork.factory.lifecycle_receipt import read_receipt, stored_receipt
+    from cowork.factory.models import FactoryWorkItemRow
     from cowork.factory.work_item_cleanup import CleanupResult
     from cowork.factory.work_item_close_ends import CLOSE_UNDO_GRACE
     from cowork.factory.work_items import get_work_item
@@ -168,20 +173,36 @@ async def test_closed_claude_writer_answers_on_its_passage(
             flow_agent="start_work", harness="claude_code", work_item_id=store.work_item_id, kind="findings",
             title="Clock test", markdown=FIRST, base_version=None,
         )
+        if not at_rest:
+            with write_transaction(db_uri=store.db_uri) as db:
+                row = db.get(FactorySessionRow, agent.session_id)
+                row.projection = {**row.projection, "pending_wakeups": 1}
         url = f"{FACTORY_WORK_ITEMS_PATH}/{store.work_item_id}/done"
         checked = await client.post(url, headers=START_HEADERS, json={})
-        assert checked.status_code == 200 and checked.json()["needs_confirm"]
+        assert checked.status_code == 200 and checked.json()["needs_confirm"] is not at_rest
         with monkeypatch.context() as patch:
             if cleanup_delayed:
                 patch.setattr(lifecycle, "apply_item", lambda *, confirmed, **_: CleanupResult(status="held", remaining=confirmed))
-            closed = await client.post(url, headers=START_HEADERS, json={
+            closed = checked if at_rest else await client.post(url, headers=START_HEADERS, json={
                 "confirm": True, "confirmation_token": checked.json()["confirmation_token"],
             })
             assert closed.status_code == 200 and closed.json()["closed"]
             sweep_after_the_toast(store.db_uri, owner=OWNER)
         selected = {"session_id": agent.session_id, "close_work_item_id": store.work_item_id}
-        stopped = await client.post(STOP_NOW_PATH, headers=seq_headers(seq=agent.launch_seq), json=selected)
-        assert stopped.status_code == 200 and _row(store=store, session_id=agent.session_id).projection["state"] == "stopped"
+        if at_rest:
+            with write_transaction(db_uri=store.db_uri) as db:
+                item_row = db.get(FactoryWorkItemRow, store.work_item_id)
+                receipt = read_receipt(stored=item_row.lifecycle_receipt)
+                receipt.closed_at -= CLOSE_UNDO_GRACE
+                item_row.lifecycle_receipt = stored_receipt(receipt=receipt)
+            ended = await client.post(SESSION_END_PATH.format(session_id=agent.session_id), headers=DESKTOP, json={
+                "close": {"work_item_id": store.work_item_id, "launch_seq": agent.launch_seq},
+            })
+            assert ended.status_code == 204, ended.text
+        else:
+            stopped = await client.post(STOP_NOW_PATH, headers=seq_headers(seq=agent.launch_seq), json=selected)
+            assert stopped.status_code == 200, stopped.text
+        assert _row(store=store, session_id=agent.session_id).projection["state"] == ("done" if at_rest else "stopped")
         await exited(client=client, agent=agent, quitting=quitting)
 
         snapshot = hosted_skill_runtime().snapshots / agent.session_id

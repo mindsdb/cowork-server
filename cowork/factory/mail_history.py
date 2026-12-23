@@ -11,8 +11,8 @@ from sqlalchemy.orm import defer
 from sqlmodel import col, select
 
 from cowork.factory.events import MailWakeReason, mail_blocked_source_id
-from cowork.factory.mail import wake_turn_ends
-from cowork.factory.models import PEER_HISTORY_FILTER, FactoryEventRow, FactorySessionRow, MailMessage
+from cowork.factory.mail import outside_recipient_name, wake_turn_ends
+from cowork.factory.models import PEER_HISTORY_FILTER, FactoryEventRow, FactorySessionRow, MailDelivery, MailMessage
 from cowork.factory.session_launches import agent_names, last_launch_state_in_transaction
 from cowork.factory.write_path import read_transaction
 
@@ -29,6 +29,8 @@ class HistoryMessage(BaseModel):
     from_fallback: Literal["claude_session"] | None = None
     to_session: str
     to_name: str
+    #: Set when the recipient is a Claude Code session Cowork doesn't host, whose name is ``to_name``.
+    to_fallback: Literal["claude_session"] | None = None
     subject: str
     body: str
     created_at: datetime
@@ -41,6 +43,8 @@ class HistoryMessage(BaseModel):
     #: When the wake recipient ended the turn this message's wake opened (``mail.wake_turn_ends``). None when the
     #: message woke no one, that turn hasn't ended, or no turn that mail opened followed the wake.
     answered_at: datetime | None
+    #: What Claude Code last said of a message to a session Cowork doesn't host. None for every other message.
+    delivery: MailDelivery | None = None
 
 
 class LoopSender(BaseModel):
@@ -114,6 +118,7 @@ def read_history(
         )).first() if loop_mail_id else None
         if loop_mail and loop_mail.from_session:
             peers.add(loop_mail.from_session)
+        outside = {row.id: name for row in rows if (name := outside_recipient_name(to_session=row.to_session)) is not None}
         names = agent_names(session=db, user_id=owner, project_id=project, session_ids=peers)
         loop_sender = LoopSender(name=names.get(loop_mail.from_session, loop_mail.from_session)) if loop_mail else None
 
@@ -128,9 +133,10 @@ def read_history(
         answers = wake_turn_ends(session=db, user_id=owner, project_id=project, wakes=set(woken.values()))
         answered = {mail_id: answers.get(wake) for mail_id, wake in woken.items()}
 
-        # Message content is immutable. Only receipts, answers, display names and hold decisions can change.
+        # Message content is immutable. Only receipts, answers, deliveries, display names and hold decisions
+        # can change.
         metadata = [(row.id, str(row.read_at), str(row.announced_at), row.prior_wake_session, row.to_session,
-                     reasons.get(row.id), str(answered.get(row.id))) for row in rows]
+                     reasons.get(row.id), str(answered.get(row.id)), row.delivery) for row in rows]
         version = hashlib.sha256(json.dumps([cursor, metadata, names, loop_mail_id], sort_keys=True).encode()).hexdigest()
         if revision == version:
             return MailHistory(loop_sender=loop_sender, messages=[], next_cursor=cursor, revision=version, unchanged=True)
@@ -141,8 +147,9 @@ def read_history(
             from_name=names.get(row.from_session, row.from_session) if row.from_session else "another Claude Code session",
             from_fallback=None if row.from_session else "claude_session",
             to_session=row.original_to_session or row.to_session,
-            to_name=names.get(row.original_to_session or row.to_session, row.original_to_session or row.to_session),
+            to_name=outside.get(row.id, names.get(row.original_to_session or row.to_session, row.original_to_session or row.to_session)),
+            to_fallback="claude_session" if row.id in outside else None,
             subject=row.subject, body=bodies[row.id], created_at=row.created_at, read_at=row.read_at,
             announced_at=row.announced_at, wake_recipient=wakes.get(row.id), kind=row.kind, chain_id=row.chain_id,
-            wake_blocked_reason=reasons.get(row.id), answered_at=answered.get(row.id),
+            wake_blocked_reason=reasons.get(row.id), answered_at=answered.get(row.id), delivery=row.delivery,
         ) for row in rows])

@@ -327,6 +327,25 @@ def counts_as_sign_off(*, session: Session, item: WorkItem, signed: AskRow | Non
     )
 
 
+def done_stage_session(*, session: Session, item: WorkItem) -> str | None:
+    """The agent whose stage of ``item``, the one the work item is at, the person has accepted, or None while the
+    stage isn't done. Its newest sign-off is answered Sign off or Stop here, or a Plan that runs again goes on with a
+    signed draft (``approved_start_draft``), or its newest hand-off is a closing note, which ends a stage with no
+    sign-off, such as Answer's. What the agent does afterwards, such as opening its draft PR, doesn't undo it."""
+    subject = current_flow_session(session=session, item=item)
+    if subject is None:
+        return None
+    signed = latest_sign_off(session=session, item=item, subject_session_id=subject)
+    if signed is not None and signed.state == "answered" and signed.decision in ("sign_off", "stop_here"):
+        return subject
+    if item.flow_step == "start_work" and approved_start_draft(session=session, item=item, subject_session_id=subject):
+        return subject
+    newest = session.exec(_subject_asks(item=item, subject_session_id=subject).limit(1)).first()
+    # A closing note the person asked for from the window stays open until the agent writes it.
+    closed = newest is not None and newest.state != "open" and Handoff.model_validate(newest.handoff).kind == "final"
+    return subject if closed else None
+
+
 def takes_linear_ticket(*, session: Session, item: WorkItem) -> bool:
     """Whether a signed draft of ``item`` can still become a Linear ticket: its kind of work has Start work's
     ``create_ticket`` step, it has no Linear issue yet, and its Project names one Linear connection with a team.

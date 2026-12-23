@@ -147,6 +147,34 @@ class FactoryProjectSharedContext(FactoryModel, table=True):
     enabled: bool
 
 
+class FactoryProjectMessageSessions(FactoryModel, table=True):
+    """The Claude Code sessions on this computer that the Project's Claude Code agents may message. A Project with no
+    row lists none (``cowork.factory.message_sessions``)."""
+
+    __tablename__ = "factory_project_message_sessions"
+
+    project_id: UUID = Field(primary_key=True)
+    #: The names as Save stored them, in the user's order. One ``MESSAGE_SESSION_WILDCARD`` in a name stands for any text.
+    names: list[str] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
+
+
+class FactorySessionSendDecision(FactoryModel, table=True):
+    """A SendMessage call to a listed Claude Code session that the send gate allowed
+    (``cowork.factory.send_gate``). The hook after the call carries only the recipient as the agent wrote it, which can be
+    a socket's address, so the message's record takes the session's name from here."""
+
+    __tablename__ = "factory_session_send_decisions"
+
+    #: The sending agent's session.
+    session_id: str = Field(primary_key=True, max_length=255)
+    #: Claude Code's id of the call.
+    tool_use_id: str = Field(primary_key=True, max_length=255)
+    #: The session's name when the gate read it, cut to the column.
+    target_name: str = Field(max_length=255)
+    #: The path of the session's socket. The desktop's hook can rewrite the call's recipient to its ``uds:`` address.
+    target_socket: str = Field(max_length=255)
+
+
 class FactoryProjectMode(FactoryModel, table=True):
     """The Mode the Start box's Mode pill last picked in the Project, which the Project's next work item starts in
     (``cowork.factory.project_modes``). A Project with no row never had a pick."""
@@ -2127,8 +2155,12 @@ class MeasurementToolObservation(FactoryModel, table=True):
 
 
 #: ``mail`` is an agent's message, ``notice`` one of Cowork's own status lines,
-#: and ``peer_message`` a Claude Code peer message the Cowork mod held.
+#: and ``peer_message`` a message between an agent and a Claude Code session
+#: Cowork doesn't host: one the Cowork mod held, or one the agent sent.
 MailKind = Literal["mail", "notice", "peer_message"]
+#: What Claude Code last said of a message to a session Cowork doesn't host: sent, held for that session's user, or
+#: not delivered.
+MailDelivery = Literal["sent", "held", "not_delivered"]
 
 # Use the same literal predicate in the desktop history query so SQLite can
 # use these partial indexes even with bound session and cursor values.
@@ -2160,7 +2192,8 @@ class MailMessage(FactoryModel, table=True):
     #: The sending agent's session; None for a notice, and for a held peer
     #: message from a Claude Code session Cowork doesn't host.
     from_session: str | None = Field(default=None, max_length=255)
-    #: A session ID, or ``user`` for a message to the user.
+    #: A session ID, ``user`` for a message to the user, or ``claude_session:`` and the name of a Claude Code session
+    #: Cowork doesn't host (``mail.outside_recipient``).
     to_session: str = Field(max_length=255)
     #: Immutable first recipient once an unread peer message follows a coordinator replacement.
     original_to_session: str | None = Field(default=None, max_length=255)
@@ -2179,6 +2212,10 @@ class MailMessage(FactoryModel, table=True):
     manually_delivered_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
     read_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
     done_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: Claude Code's own id of a message to a session Cowork doesn't host, which its delivery notices name.
+    peer_msg_id: str | None = Field(default=None, max_length=255)
+    #: Whether that session got the message; None for every message Cowork delivers itself.
+    delivery: MailDelivery | None = Field(default=None, sa_type=sa.String(16))  # type: ignore[call-overload]
 
 
 # Register the normalized rollup dimensions on the same isolated Factory metadata.

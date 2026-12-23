@@ -67,23 +67,31 @@ def may_run_at_its_own_level(*, db: Session, session_id: str, launch_seq: int, t
     too, since nothing says it didn't. A records delete reads this before it
     removes the start of the turn the agent is in, and keeps the answer on
     the agent's row (``SessionProjection.deleted_turn_at_own_level``), where
-    the turn's Stop then reads it."""
-    started = db.exec(select(FactoryEventRow).where(
+    the turn's Stop then reads it.
+
+    Another session's message that came while the turn ran stores a start of
+    its own under the turn's index, so every start of the turn counts."""
+    starts = db.exec(select(FactoryEventRow).where(
         FactoryEventRow.session_id == session_id, FactoryEventRow.seq > launch_seq,
         FactoryEventRow.kind == "turn.started", col(FactoryEventRow.data)["turn_index"].as_integer() == turn_index,
-    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
-    if started is None:
+    ).order_by(col(FactoryEventRow.seq))).all()
+    if not starts:
         return _deleted_turn_at_own_level(db=db, session_id=session_id, launch_seq=launch_seq, turn_index=turn_index)
+    if any(_may_set_a_level(started=started) for started in starts):
+        return True
+    # The Stop is the turn's end, so every tool use since its start is the turn's own.
+    return _ran_a_skill(db=db, session_id=session_id, after_seq=starts[0].seq)
+
+
+def _may_set_a_level(*, started: FactoryEventRow) -> bool:
+    """Whether the prompt of ``started`` may set the level of its turn, or isn't in the store whole."""
     try:
         prompt = TurnStartedData.model_validate(started.data).prompt
     except ValidationError:
         return True
     if prompt is None or len(prompt) >= MAX_SANITIZED_STRING_CHARS:
         return True
-    if prompt.lstrip().startswith("/") or _ULTRATHINK.search(prompt) is not None:
-        return True
-    # The Stop is the turn's end, so every tool use since its start is the turn's own.
-    return _ran_a_skill(db=db, session_id=session_id, after_seq=started.seq)
+    return prompt.lstrip().startswith("/") or _ULTRATHINK.search(prompt) is not None
 
 
 def _deleted_turn_at_own_level(*, db: Session, session_id: str, launch_seq: int, turn_index: int) -> bool:

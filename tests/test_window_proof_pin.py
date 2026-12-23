@@ -288,6 +288,10 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/projects/{project_id}/extra-folders", ("PUT",)): (
         "change which folders outside the Project every agent of the Project can read and write"
     ),
+    ("/api/v1/factory/projects/{project_id}/message-sessions", ("PUT",)): (
+        "open any Claude Code session on this computer, the user's own ones outside Cowork included, to messages from"
+        " every Claude Code agent of the Project"
+    ),
     ("/api/v1/factory/projects/{project_id}/claude-trust", ("PUT",)): (
         "answer for the person whether Claude Code trusts a repository or extra folder of the Project, which desktop"
         " main then records in Claude Code's global config file at the next Claude Code launch"

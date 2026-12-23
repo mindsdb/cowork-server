@@ -66,7 +66,7 @@ class LifecycleReceipt(BaseModel):
     folders: list[ReceiptFolder] | None = None
     #: The launch of each agent that ran at the close.
     launches: dict[str, int | None] = Field(default_factory=dict)
-    #: The launch of each Idle agent that the close counted done with its step.
+    #: The launch of each agent at rest at the close, which it ends without listing it (``work_item_lifecycle._at_rest``).
     finished: dict[str, int | None] = Field(default_factory=dict)
     #: The Stop that the close offered each running agent (``lifecycle_contracts.StopCapability``), or None when it
     #: could offer none. It reads as a string, so a receipt that names a Stop no launch offers now still reads, and
@@ -74,7 +74,7 @@ class LifecycleReceipt(BaseModel):
     stop_capabilities: dict[str, str | None] = Field(default_factory=dict)
     #: When the close committed.
     closed_at: AwareDatetime | None = None
-    #: The launch of each hosted agent whose process the close still ends (``work_item_close_ends``).
+    #: The launch of each agent the close still ends (``work_item_close_ends``).
     ends: dict[str, int] | None = None
     #: The Stop the close's confirm sent each agent, which a retry of that Stop must repeat (``stop_commands``).
     requested_stops: dict[str, RequestedStop] = Field(default_factory=dict)
