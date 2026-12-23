@@ -830,7 +830,8 @@ def _writer_answer(
     a Claude Code screen that reads ``working`` keeps ``no_input_state``,
     since nothing says that the tab's hooks reach the sidecar
     (``_box_answer``), and so does a row that its state holds
-    (``_box_held``).
+    (``_box_held``). An open launch with no such tab whose row reads Stopped
+    is a Resume's, whose process hasn't registered, and answers ``stopped``.
 
     A launch that is no longer open (``active`` False) answers ``tab_gone``,
     unless it waits for Resume: its tab closed on an exit that wasn't a quit
@@ -856,6 +857,9 @@ def _writer_answer(
             and not ended_by_user_in_transaction(session=session, launch=launch)
         )
         return "stopped" if waits_for_resume else "tab_gone"
+    if tab is None and projection is not None and projection.state == "stopped":
+        # A Resume launched the agent's next process, which hasn't registered. The send waits behind its prompt.
+        return "stopped"
     if tab is None or projection is None:
         if box is not None and (projection is None or not _box_held(projection=projection, now=now)):
             # Nothing says that the tab's hooks reach the sidecar.

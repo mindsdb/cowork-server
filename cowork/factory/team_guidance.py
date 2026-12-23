@@ -42,7 +42,7 @@ TEAM_READ_SECONDS = 5
 #: The source's name in a ``MissingTeamFile`` when the catalog that holds the names can't be read.
 UNNAMED_SOURCE = "a team source"
 
-MissingReason = Literal["too_large", "over_total", "not_utf8", "link", "unreadable"]
+MissingReason = Literal["too_large", "over_total", "not_utf8", "link", "not_applied", "unreadable"]
 
 
 class TeamSourcesUnreadable(Exception):
@@ -167,10 +167,9 @@ def read_team_guidance(*, bindings: Sequence[ProjectSkillSource]) -> TeamGuidanc
 
     It never raises for a source or a file, since a file that can't be delivered stops no agent: the file goes in
     ``missing`` with a warning, and the agent's text names it (``standards.with_standards``). A source whose record
-    or clone is gone is left out with a warning, as its skills are, and a path the revision doesn't hold is left
-    out, as is an empty file. When two sources give one standard, the first one keeps it. An instruction file that
-    would take them all over ``TEAM_INSTRUCTIONS_MAX_BYTES`` together is missing, and a smaller one after it still
-    goes in."""
+    or clone is gone is left out with a warning, as its skills are, and an empty file is left out. When two sources
+    give one standard, the first one keeps it. An instruction file that would take them all over
+    ``TEAM_INSTRUCTIONS_MAX_BYTES`` together is missing, and a smaller one after it still goes in."""
     guided = [(binding.source_id, paths) for binding in bindings if (paths := _guided_paths(binding.enabled_paths))]
     if not guided:
         return NO_TEAM_GUIDANCE
@@ -284,17 +283,17 @@ def _read_files(
             raise ValueError("The team source's clone doesn't hold its applied revision")
         for path in asked:
             found = [_next_object(answers) for _ in path.split("/")]
-            file = _file_at(source=source, path=path, root=root, found=found)
-            if file is not None:
-                files.append(file)
+            files.append(_file_at(source=source, path=path, root=root, found=found))
     return files
 
 
 def _file_at(
     *, source: TeamSkillSource, path: str, root: _GitObject, found: Sequence[_GitObject | None],
-) -> TeamFile | MissingTeamFile | None:
-    """The file at ``path``, from git's answers for each folder down to it and for itself. None when the revision
-    holds no such path. A folder the revision holds and the clone lacks makes the file unreadable."""
+) -> TeamFile | MissingTeamFile:
+    """The file at ``path``, from git's answers for each folder down to it and for itself. A path the revision
+    doesn't hold is missing too. The Skills Library lists the clone's working tree, which can show a path that git
+    has under another case, or one that a save took while Apply moved the clone. A folder the revision holds and the
+    clone lacks makes the file unreadable."""
     folder: _GitObject | None = root
     mode = b""
     for name, answer in zip(path.split("/"), found, strict=True):
@@ -302,15 +301,16 @@ def _file_at(
             return _missing(source_name=source.name, path=path, reason="unreadable")
         entry_mode = _entry_mode(folder=folder, name=name, id_bytes=len(source.applied_revision) // 2)
         if entry_mode is None:
-            return None
+            return _missing(source_name=source.name, path=path, reason="not_applied")
         folder, mode = answer, entry_mode
     return _team_file(source=source, path=path, mode=mode, blob=folder)
 
 
 def _next_object(answers: IO[bytes]) -> _GitObject | None:
-    """The next answer of ``git cat-file --batch``, or None for a name git can't find."""
+    """The next answer of ``git cat-file --batch``, or None for a name git can't find and for a submodule, whose
+    commit another repository holds."""
     header = answers.readline()
-    if header.endswith(b" missing\n"):
+    if header.endswith((b" missing\n", b" submodule\n")):
         return None
     _, kind, digits = header.split()
     size = int(digits)

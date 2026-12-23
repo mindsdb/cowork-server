@@ -318,6 +318,9 @@ class SessionProjection(SessionRow):
     launched_at: AwareDatetime
     relaunched: bool = False
     awaiting_relaunch_start: bool = False
+    #: The user's confirmed Resume launched this process, and the row keeps the agent's Stopped state until a turn
+    #: starts (``SessionLaunchingData.prompt_follows``).
+    prompt_follows: bool = False
     conversation_had_turn: bool = False
     #: No turn runs while an ask holds the row in Needs you: the turn ended under the ask, as a sign-off's does,
     #: or the ask opened between turns. The ask's answer then leaves the row idle, not working.
@@ -450,7 +453,8 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
         return previous
     # The optional nested launch/metrics snapshot may be truncated in old
     # events. The launcher's stable identity and picks precede that payload.
-    fields = ("name", "flow_agent", "stage_steps", "mode", "launch_mode", "model", "effort", "ultracode", "relaunch", "reopen_send_id", "trust_step")
+    fields = ("name", "flow_agent", "stage_steps", "mode", "launch_mode", "model", "effort", "ultracode", "relaunch", "reopen_send_id", "trust_step",
+              "prompt_follows")
     launch_fields = {key: event.data[key] for key in fields if key in event.data}
     if isinstance(launch_fields.get("name"), str) and not launch_fields["name"].strip():
         launch_fields["name"] = event.session_id
@@ -470,11 +474,15 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
     # process, so the relaunch after it brings the agent back as a restore does.
     # A refusal leaves the agent Stopped for another try. Reopen after that refusal, like an approved Library
     # follow-up, brings the agent back at its prompt. An actual Stop still carries over on an ordinary Reopen.
+    # A Resume brings the agent back at its prompt too, unless the user confirmed one whose prompt desktop main types
+    # next. That agent stays Stopped, with its line, stop time and Resume, until the prompt's turn starts, so the
+    # reads before the prompt answer what the user reviewed (``session_resume``), a queued message keeps waiting
+    # behind it, and a Resume that typed nothing is still offered.
     reopen_at_prompt = launch.relaunch == "reopen" and (
         launch.reopen_send_id is not None or (previous is not None and previous.line_code == "not_back")
     )
     stopped = (previous is not None and previous.state == "stopped" and not previous.trust_step and not fresh
-               and launch.relaunch != "resume" and not reopen_at_prompt)
+               and (launch.relaunch != "resume" or launch.prompt_follows) and not reopen_at_prompt)
     # A relaunch on the recorded conversation sends no start line, so its
     # first session.started leaves the agent at its prompt, as an
     # interrupted agent's restore does.
@@ -484,6 +492,9 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
         interrupted_step_at = previous.interrupted_step_at
         if launch.relaunch == "restore" and previous.interrupted_on_restore:
             interrupted_step_at = interrupted_step_at or (previous.state_since if previous.state == "interrupted" else event.at)
+        elif launch.prompt_follows and previous.state == "interrupted":
+            # The confirmed Resume of an Interrupted agent keeps offering Continue until its prompt's turn starts.
+            interrupted_step_at = interrupted_step_at or previous.state_since
     # The new process waits on the same usage limit until its reset, so the
     # relaunch keeps the limit and its reset time unless that time has passed.
     limit = previous.line_args if resumed and previous is not None and previous.state == "limit_reached" else None
@@ -509,6 +520,9 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
         mail_batch_id=previous.mail_batch_id if previous else None,
         mail_delivered_through=previous.mail_delivered_through if previous else None,
         relaunched=previous is not None, awaiting_relaunch_start=previous is not None and not fresh,
+        prompt_follows=stopped and launch.prompt_follows,
+        # The resume card of an agent whose records were deleted stays out of its prompt (``session_resume._note``).
+        records_deleted=previous.records_deleted if previous and stopped and launch.prompt_follows else False,
         conversation_had_turn=previous.conversation_had_turn if previous else False,
         restoring=resumed or (previous is not None and previous.state == "interrupted" and not fresh),
         interrupted_step_at=interrupted_step_at,
@@ -668,6 +682,14 @@ def _degraded(row: SessionProjection, event: FactoryEventRow) -> SessionProjecti
     return _activity(row, event)
 
 
+def _in_its_start(row: SessionProjection) -> bool:
+    """Whether the row's process hasn't come up yet: the row reads a start state, or it stays Stopped through a
+    confirmed Resume (``prompt_follows``) whose process has sent no first start."""
+    return row.state in STARTING_SESSION_STATES or (
+        row.state == "stopped" and row.prompt_follows and row.awaiting_relaunch_start
+    )
+
+
 def _failed(row: SessionProjection, event: FactoryEventRow, *, in_hook: bool | None = None) -> SessionProjection:
     """``in_hook`` says whether a hook reported the failure, by default when ``event`` is a hook's."""
     exit_code = event.data.get("exit_code")
@@ -679,7 +701,7 @@ def _failed(row: SessionProjection, event: FactoryEventRow, *, in_hook: bool | N
         line = "managed_settings_rejected"
     action: ActionCode | None = None
     if row.harness == "claude_code":
-        action = "open_terminal" if row.state in STARTING_SESSION_STATES else "resume"
+        action = "open_terminal" if _in_its_start(row) else "resume"
     elif row.harness == "codex_tab" and row.state in STARTING_SESSION_STATES:
         action = "open_terminal"
     args = LineArguments(exit_code=exit_code if type(exit_code) is int else None)
@@ -1068,7 +1090,7 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
             return _transition(row.model_copy(update={"blocking_asks": {}}), "stopped", "not_back", event.at, action="resume")
         if row.trust_step and source == "launcher" and reason == "process_exit":
             return _transition(row.model_copy(update={"blocking_asks": {}}), "stopped", "stopped", event.at, action="resume")
-        if row.state in STARTING_SESSION_STATES and source == "launcher" and reason in _LAUNCH_FAILURE_REASONS:
+        if _in_its_start(row) and source == "launcher" and reason in _LAUNCH_FAILURE_REASONS:
             return _failed(row, event)
         # A nonzero process exit first writes a launcher failure, clearing failed_in_hook.
         clean_exit_after_turn_failure = row.state == "failed" and row.failed_in_hook and (

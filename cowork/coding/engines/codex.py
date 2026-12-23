@@ -44,6 +44,7 @@ from cowork.coding.engines.base import (
     TerminalOutputHandler,
 )
 from cowork.coding.engines.codex_extensions import add_extension_response
+from cowork.coding.engines.codex_history import developer_texts, text_to_send
 from cowork.coding.engines.codex_models import model_catalog
 from cowork.coding.site_gateway import SiteGateway, terminal_environment
 from cowork.coding.processes import (
@@ -366,6 +367,11 @@ class CodexEngineSession:
                 })
             elif existing_session_id:
                 response = self._client.thread_resume(existing_session_id, thread_params)
+                if self._factory_mcp:
+                    self._renew_instructions(
+                        thread_id=response.thread.id, rollout=response.thread.path,
+                        text=thread_params.get("developerInstructions", ""),
+                    )
             else:
                 response = self._client.thread_start(thread_params)
         except Exception:
@@ -739,6 +745,8 @@ class CodexEngineSession:
         """
         state = self._client.register_goal_operation(self._session_id)
         try:
+            # Codex can run the project's compaction hooks in this turn.
+            self._start_gateway_turn()
             self._client.thread_compact(self._session_id)
             turn_id = state.wait_for_start(_COMPACTION_START_TIMEOUT_SECONDS)
             if not turn_id:
@@ -1153,6 +1161,28 @@ class CodexEngineSession:
             self._goal_states.pop(logical_turn_id, None)
             state.finish()
             self._client.unregister_goal_operation(state)
+
+    def _renew_instructions(self, *, thread_id: str, rollout: str | None, text: str) -> None:
+        """Give a resumed thread ``text`` unless its newest copy is already that. Codex takes ``thread/resume``'s
+        developer instructions only at the next compaction, so until then the agent would follow the ones the thread
+        started with. A Factory agent's change between two opens, as when the user applies a team source's update."""
+        from openai_codex.generated.v2_all import ThreadInjectItemsResponse
+
+        held = None
+        if rollout:
+            try:
+                with open(rollout, "rb") as lines:
+                    held = developer_texts(lines)
+            except (OSError, ValueError):
+                logger.warning("A Codex thread's rollout can't be read, so it gets its instructions again")
+        # A thread that holds none hasn't run a turn since it started or compacted. Its next turn takes the new ones.
+        if not text or held == []:
+            return
+        renewed = text_to_send(text=text, held=held)
+        if renewed:
+            self._client.request("thread/inject_items", {"threadId": thread_id, "items": [
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": renewed}]},
+            ]}, response_model=ThreadInjectItemsResponse)
 
     def _route_global_notifications(self) -> None:
         while not self.is_closed:

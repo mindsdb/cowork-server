@@ -17,9 +17,11 @@ from cowork.api.v1.endpoints import coding
 from cowork.coding.contracts import ResolvedSkill, SessionStatus
 from cowork.coding.engines import codex_config
 from cowork.coding.engines.codex import CodexEngine
+from cowork.coding.engines.codex_history import REPLACES_EARLIER
 from cowork.coding.project_models import RepositoryResource
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE
+from cowork.factory import team_guidance
 from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH, GO_CHECK_PATH
 from cowork.factory.hook_listener import serve_hook_app
 from cowork.factory.hooks import create_hook_app
@@ -265,6 +267,83 @@ async def test_native_factory_start_scoped_bridge_and_resume(
             skill.name for group in listings.data for skill in group.skills if skill.enabled
             and Path(skill.path.root).resolve().is_relative_to(child_root)
         } == {"small-fix", "start-work", "findings-format"}
+
+
+async def test_a_resumed_agent_and_its_fork_hold_the_applied_team_file_once(
+    api, body, local_engine, private_listener, tmp_path, add_work_item_project_resources, monkeypatch,
+):
+    """What the model receives, since Codex takes a resumed thread's developer instructions only when it compacts."""
+    service, registry_engine = local_engine
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "operator" / ".codex"))
+    monkeypatch.setattr(team_guidance, "desktop_coding_root", lambda: service.skill_library.root.parent)
+    monkeypatch.setattr(registry_engine, "open_session", CodexEngine().open_session)
+    source = make_repository(tmp_path, "selected")
+    add_work_item_project_resources(RepositoryResource(
+        id="selected", name="selected", source_url="https://github.com/example/selected", local_path=str(source),
+        default_branch="staging",
+    ))
+    first, second = "Team rule one.", "Team rule two."
+    repo = repository(tmp_path, "team")
+
+    def commit(text):
+        (repo / "AGENTS.md").write_text(text, encoding="utf-8")
+        git(repo, "add", ".")
+        git(repo, "commit", "-m", text)
+
+    commit(first)
+    team = service.skill_library.add(str(repo), git(repo, "branch", "--show-current"), "Team")
+    service.skill_library.set_project_items(body["project_id"], team.id, ["AGENTS.md"])
+    session_id = str(uuid4())
+    requests = []
+
+    def rules():
+        """The rules in the newest request, in order, each with whether its text says it replaces the earlier ones."""
+        parts = [part["text"] for item in requests[-1]["input"] if item.get("role") == "developer" for part in item["content"]]
+        return [(rule, part.startswith(REPLACES_EARLIER)) for part in parts for rule in (first, second) if rule in part]
+
+    with closing(ScriptedModel([], requests=requests)) as model:
+        monkeypatch.setattr(codex_config, "local_inference_base_url", lambda _port: model.url)
+        async with api as client:
+
+            async def turn(task_id, prompt="Go on.", *, reopen=False):
+                if reopen:
+                    await asyncio.to_thread(service.runtimes.close_session, task_id)
+                before = len(requests)
+                sent = await client.post(f"/api/v1/coding/sessions/{task_id}/turns", headers=WINDOW, json={"prompt": prompt})
+                assert sent.status_code == 200, sent.text
+                async with asyncio.timeout(90):
+                    while len(requests) == before:  # The task reads completed until the turn starts.
+                        await asyncio.sleep(0.01)
+                await asyncio.to_thread(wait_for_status, service, task_id, SessionStatus.completed, timeout=90)
+
+            receipt = await _start(client=client, body=body)
+            await _prepare(client=client, receipt=receipt, session_id=session_id)
+            go = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt=receipt, session_id=session_id))
+            assert go.status_code == 200, go.text
+            await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed, timeout=90)
+            assert rules() == [(first, False)]
+            await turn(session_id, reopen=True)
+            assert rules() == [(first, False)]
+
+            commit(second)
+            await asyncio.to_thread(service.skill_library.refresh, team.id)
+            await asyncio.to_thread(service.skill_library.apply_update, team.id)
+            await turn(session_id, reopen=True)
+            assert rules() == [(first, False), (second, True)]
+            await turn(session_id, reopen=True)
+            assert rules() == [(first, False), (second, True)]
+
+            child = await asyncio.to_thread(service.fork_session, session_id, CREDS)
+            assert child.developer_instructions.count(second) == 1 and first not in child.developer_instructions
+            # A compaction drops the copied history, and the thread then takes its own instructions again.
+            for task_id in (session_id, child.id):
+                await turn(task_id, "/compact")
+                await turn(task_id)
+                assert rules() == [(second, False)]
+                await turn(task_id, reopen=True)
+                assert rules() == [(second, False)]
 
 
 async def test_native_code_new_task_hides_marked_copies_on_open_and_resume(api, local_engine, tmp_path, monkeypatch):
