@@ -14,7 +14,7 @@ logs a warning for each, and ``GET /api/v1/security/events``
 
 The server takes other names from its launch environment alone
 (``LAUNCH_ONLY_NAMES``), because each one picks where the account's MindsHub
-credential goes, or who can read its calls. Agent code can write the ``.env``
+credential goes, who can read its calls, or a program the server runs. Agent code can write the ``.env``
 file ``cowork.cli.main`` loads at startup, so the start drops each such name
 that file added, and on local tenancy no settings ``.env`` file sets the auth
 base (``cowork.common.settings.app_settings.without_auth_base_lines``).
@@ -64,7 +64,7 @@ from cowork.common.settings.app_settings import (
     AppSettings,
     dotenv_may_set_auth_base,
 )
-from cowork.page_checker import APP_ENV_VAR
+from cowork.page_checker import APP_ENV_VAR, BROWSER_ENV_VAR
 
 __all__ = [
     "LAUNCH_ONLY_FOLDED_NAMES",
@@ -143,6 +143,8 @@ LAUNCH_ONLY_NAMES = (
     # connection to Postgres, after the startup load.
     "OPENSSL_CONF",
     "OPENSSL_MODULES",
+    # The program a page check runs, outside the agent's sandbox.
+    BROWSER_ENV_VAR,
     # The first argument of the desktop app's browser when it checks a page,
     # so a name of the agent's would be a script or a switch.
     APP_ENV_VAR,
