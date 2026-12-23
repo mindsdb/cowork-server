@@ -15,8 +15,8 @@
 accepted:
   - {namespace: pr-42, slug: pr-42}
   - {namespace: pr-cowork-server-1118, slug: pr-cowork-server-1118}
-  - {namespace: pr-auth-867, slug: pr-auth-867}
-  - {namespace: pr-mindshub-frontend-1651, slug: pr-mindshub-frontend-1651}
+  - {namespace: pr-example-42, slug: pr-example-42}
+  - {namespace: pr-example-ui-17, slug: pr-example-ui-17}
   - {namespace: pr-cowork-1091, slug: pr-cowork-1091}
   - {namespace: " pr-7\n", slug: pr-7}
   # A doubled or trailing hyphen, which no PR environment's namespace has,
@@ -40,6 +40,6 @@ refused:
   - pr-
   # A repository name's underscore, which the PR environments turn into a
   # hyphen.
-  - pr-mindshub_frontend-1
+  - pr-example_ui-1
   # 64 characters, one past the longest namespace.
   - pr-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa

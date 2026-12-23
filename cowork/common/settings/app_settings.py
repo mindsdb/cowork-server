@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import os
 import re
 import tempfile
@@ -21,6 +20,7 @@ from pydantic import (
     model_validator,
 )
 from pydantic_settings import BaseSettings, DotEnvSettingsSource, EnvSettingsSource, NoDecode, SettingsConfigDict
+from pydantic_settings.sources import ENV_FILE_SENTINEL, DotenvType
 from pydantic_settings.sources.utils import parse_env_vars
 
 from cowork.common import env_lines
@@ -34,8 +34,6 @@ from cowork.schemas.artifact_export import ExportPdfSettings
 
 if TYPE_CHECKING:
     from anton.core.llm.identity import DeploymentIdentity
-
-_log = logging.getLogger(__name__)
 
 
 # ── Global model catalog ───────────────────────────────────────────────
@@ -480,8 +478,8 @@ def dotenv_may_set_auth_base() -> bool:
     return launch_value("COWORK_TENANCY_MODE") == "org"
 
 
-def without_auth_base_lines(dotenv_settings: DotEnvSettingsSource) -> DotEnvSettingsSource:
-    """``dotenv_settings`` without its auth-base lines, on local tenancy.
+def without_auth_base_lines(dotenv_settings: DotEnvSettingsSource) -> dict[str, str | None]:
+    """Read the local settings chain without its auth-base lines.
 
     On a desktop install every MindsHub read sends the account's credential to
     the auth base (``cowork.services.mindshub_client.mindshub_v1``). Agent code
@@ -500,23 +498,19 @@ def without_auth_base_lines(dotenv_settings: DotEnvSettingsSource) -> DotEnvSett
     (``cowork.common.env_lines``), and ``GET /api/v1/security/events`` lists
     it from then on, even after the file changes again.
     """
-    if dotenv_may_set_auth_base():
-        return dotenv_settings
-    kept = {name: value for name, value in dotenv_settings.env_vars.items() if name.lower() not in AUTH_BASE_FOLDED_NAMES}
-    if len(kept) < len(dotenv_settings.env_vars):
-        env_lines.note(env_lines.auth_base_events(chain=_dotenv_files(dotenv_settings)))
-    dotenv_settings.env_vars = kept
-    return dotenv_settings
-
-
-def _dotenv_files(dotenv_settings: DotEnvSettingsSource) -> list[str | Path]:
-    """The files ``dotenv_settings`` reads, in its order."""
     files = dotenv_settings.env_file
     if files is None:
-        return []
-    if isinstance(files, (str, Path)):
-        return [files]
-    return list(files)
+        return {}
+    chain = [files] if isinstance(files, (str, os.PathLike)) else files
+    merged: dict[str, str | None] = {}
+    for values in env_lines.read_settings_files(chain=chain, encoding=dotenv_settings.env_file_encoding or "utf-8"):
+        # As in DotEnvSettingsSource, normalize each file before merging it.
+        merged.update(
+            parse_env_vars(
+                values, dotenv_settings.case_sensitive, dotenv_settings.env_ignore_empty, dotenv_settings.env_parse_none_str
+            )
+        )
+    return {name: value for name, value in merged.items() if name.lower() not in AUTH_BASE_FOLDED_NAMES}
 
 
 class LaunchEnvironmentSource(EnvSettingsSource):
@@ -540,6 +534,20 @@ class Settings(BaseSettings):
     )
 
     @classmethod
+    def _settings_init_sources(cls, *, _env_file: DotenvType | None = ENV_FILE_SENTINEL, **kwargs):
+        # Pydantic reads the files before settings_customise_sources runs.
+        # Defer that read locally, then populate the selected source in place
+        # so every settings class keeps its own source order and parser options.
+        if dotenv_may_set_auth_base():
+            return super()._settings_init_sources(_env_file=_env_file, **kwargs)
+        sources, init_kwargs = super()._settings_init_sources(_env_file=None, **kwargs)
+        for source in sources:
+            if isinstance(source, DotEnvSettingsSource):
+                source.env_file = cls.model_config.get("env_file") if _env_file == ENV_FILE_SENTINEL else _env_file
+                source.env_vars = without_auth_base_lines(source)
+        return sources, init_kwargs
+
+    @classmethod
     def settings_customise_sources(
         cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings
     ):
@@ -547,7 +555,7 @@ class Settings(BaseSettings):
             init_settings,
             env_settings,
             LaunchEnvironmentSource(settings_cls),
-            without_auth_base_lines(dotenv_settings),
+            dotenv_settings,
             file_secret_settings,
         )
 
@@ -750,7 +758,7 @@ class OAuthSettings(Settings):
             _desktop_connector_secrets,
             env_settings,
             LaunchEnvironmentSource(settings_cls),
-            without_auth_base_lines(dotenv_settings),
+            dotenv_settings,
             _dev_oauth_settings_source,
             file_secret_settings,
         )
@@ -1191,7 +1199,7 @@ class AppSettings(Settings):
             SecretFileSettingsSource(settings_cls),
             env_settings,
             LaunchEnvironmentSource(settings_cls),
-            without_auth_base_lines(dotenv_settings),
+            dotenv_settings,
             file_secret_settings,
         )
 

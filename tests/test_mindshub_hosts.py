@@ -315,42 +315,44 @@ class TestDesktopEnvLines:
 
 
 def _cowork_settings_classes() -> list[type[BaseSettings]]:
-    """Every settings class cowork defines, once the server's modules are
-    imported."""
-    import cowork.server  # noqa: F401  (imports every settings module)
+    """Include settings imported lazily by request handlers, even in an isolated test run."""
+    from cowork.common.settings import app_settings
+    from cowork.common.settings.user_settings import UserSettings
+    from cowork.harnesses.anton_harness.settings import AntonHarnessSettings
+    from cowork.services.connectors.teams.bot import TeamsSettings
+    from cowork.services.content_safety import ContentSafetySettings
 
-    found: list[type[BaseSettings]] = []
+    expected = {
+        app_settings.AppSettings, OAuthSettings, TurnQueueSettings, UserSettings,
+        AntonHarnessSettings, TeamsSettings, ContentSafetySettings,
+    }
+    classes = set()
     pending = list(BaseSettings.__subclasses__())
     while pending:
         cls = pending.pop()
         pending.extend(cls.__subclasses__())
-        if cls.__module__.startswith("cowork.") and cls not in found:
-            found.append(cls)
-    return sorted(found, key=lambda cls: f"{cls.__module__}.{cls.__qualname__}")
+        if cls.__module__.startswith("cowork."):
+            classes.add(cls)
+    assert expected <= classes
+    return sorted(classes, key=lambda cls: (cls.__module__, cls.__qualname__))
 
 
 @pytest.mark.parametrize("settings_class", _cowork_settings_classes(), ids=lambda cls: cls.__qualname__)
 def test_no_settings_class_reads_an_auth_base_line(desktop, settings_class, tmp_path):
-    """A field added later that reads an auth-base name gets no value from a
-    .env file either: every settings class's .env source drops the lines on
-    local tenancy (without_auth_base_lines)."""
-    env_file = tmp_path / "planted.env"
+    env_file = tmp_path / "settings.txt"
     env_file.write_text(f"AUTH_SERVICE_BASE_URL={PLANTED}\ncowork_turn_auth_internal_base_url={PLANTED}\nKEPT=1\n")
-    dotenv = DotEnvSettingsSource(settings_class, env_file=env_file)
+    sources, _ = settings_class._settings_init_sources(_env_file=env_file)
+    (dotenv,) = [source for source in sources if isinstance(source, DotEnvSettingsSource)]
 
-    sources = settings_class.settings_customise_sources(
-        settings_class,
-        init_settings=None,
-        env_settings=None,
-        dotenv_settings=dotenv,
-        file_secret_settings=None,
-    )
+    assert {name.lower(): value for name, value in dotenv.env_vars.items()} == {"kept": "1"}
 
-    dotenv_sources = [source for source in sources if isinstance(source, DotEnvSettingsSource)]
-    for source in dotenv_sources:
-        assert {name for name in source.env_vars if name.lower() not in {base.lower() for base in AUTH_BASE_NAMES}} == set(
-            source.env_vars
-        )
+
+def test_shared_user_settings_have_no_file_source(org_deployment, tmp_path):
+    from cowork.common.settings.user_settings import UserSettings
+
+    sources, _ = UserSettings._settings_init_sources(_env_file=tmp_path / "settings.txt")
+
+    assert not any(isinstance(source, DotEnvSettingsSource) for source in sources)
 
 
 class TestLaunchEnvironment:

@@ -28,7 +28,6 @@ from cowork.common.settings.app_settings import (
     get_app_settings,
     get_export_pdf_settings,
 )
-from cowork.dev_setup import run_dev_setup
 from cowork.realtime.limits import uvicorn_ws_options
 
 # Long enough for in-flight requests to finish, short enough that a supervisor
@@ -78,20 +77,20 @@ def main(argv: Sequence[str] | None = None) -> None:
     """Run the server. ``argv`` defaults to ``sys.argv[1:]``, as the
     ``cowork-server`` console script runs it."""
     _parse_arguments(argv)
-    # Every TLS client in this process trusts the operating system's root
-    # store, as well as any roots the client loads itself. IT installs a
-    # corporate root there, and on macOS and Windows nothing adds one without
-    # the user's or an admin's consent. A packaged desktop drops the CA names
-    # it inherited (SCRUBBED_LAUNCH_ENV, src/main/launch-guard.ts in the
-    # cowork repository), because agent code can set them for the app's next
-    # launch, so its server reaches MindsHub through a network that inspects
-    # TLS with the store alone. This comes before anything below builds a TLS
-    # context: a context built earlier keeps Python's own roots.
+    # A packaged desktop drops inherited CA paths. Select the system store
+    # for Python's TLS clients before reading settings or importing the app.
+    # A context built earlier keeps its original roots.
     truststore.inject_into_ssl()
+    # The database module initializes logging and caches application settings.
+    # Keep that before the startup file joins the environment and before
+    # Uvicorn configures logging, as in the original dev setup import.
+    from cowork.db import session  # noqa: F401
+
     # The environment the server was started with, before the .env file below
     # joins it: settings read it above every .env file, so a .env line for a
     # name set here has no effect.
     spawned = dict(os.environ)
+    settings = get_app_settings()
     # Read the PDF export settings before the .env file below joins the
     # environment: they come from the environment the server started with.
     # On the desktop that file can be <COWORK_HOME>/.env, which
@@ -148,7 +147,6 @@ def main(argv: Sequence[str] | None = None) -> None:
         spawned=spawned,
         folded=launch_switches.LAUNCH_ONLY_FOLDED_NAMES | {launch_switches.TENANCY_FOLDED_NAME},
     )
-    settings = get_app_settings()
     # anton's own settings read some ANTON_* names from their own chain
     # (launch_switches.find_launch_only_lines). Imported here, as the server
     # imports it anyway, after the drops above.
@@ -326,6 +324,10 @@ def _end_after_closed_stdin(*, code: int) -> NoReturn:
 
 def dev_setup_main() -> None:
     """Run local dev setup (schema create + base seed data)."""
+    # Importing the database initializes settings and loads provider clients.
+    # Keep this out of the server's imports before it selects its TLS roots.
+    from cowork.dev_setup import run_dev_setup
+
     run_dev_setup()
 
 

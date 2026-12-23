@@ -29,6 +29,7 @@ import certifi
 import httpx
 import pytest
 from dotenv import dotenv_values
+from dotenv.main import DotEnv
 from fastapi import FastAPI
 
 # Imported at module scope: cowork.server builds an app at import time.
@@ -131,6 +132,133 @@ def desktop_launch(monkeypatch):
     yield
     for name in [name for name in os.environ if name.lower() in LAUNCH_ONLY_FOLDED]:
         del os.environ[name]
+
+
+@pytest.mark.parametrize("change", ["replace", "unlink"])
+def test_settings_record_the_file_they_read(tmp_path, desktop_launch, monkeypatch, caplog, change):
+    """Change the file immediately after expansion, before recording its lines."""
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
+    monkeypatch.delenv("HUBSPOT_CLIENT_ID", raising=False)
+    monkeypatch.setenv("EXAMPLE_HOST", "expanded.example.test")
+    caplog.set_level(logging.WARNING, logger=env_lines.__name__)
+    path = _env_file(
+        folder=tmp_path,
+        text=(
+            "AUTH_SERVICE_BASE_URL=https://one.example.test/v1\n"
+            "COWORK_TURN_AUTH_INTERNAL_BASE_URL=https://${EXAMPLE_HOST}/v1\n"
+            "HUBSPOT_CLIENT_ID=${EXAMPLE_HOST}\n"
+        ),
+    )
+    replacement = tmp_path / "replacement"
+    replacement.write_text("AUTH_SERVICE_BASE_URL=https://two.example.test/v1\n", encoding="utf-8")
+    read = DotEnv.dict
+    changed = False
+
+    def change_after_expansion(source):
+        nonlocal changed
+        values = read(source)
+        if source.interpolate and "AUTH_SERVICE_BASE_URL" in values and not changed:
+            changed = True
+            if change == "replace":
+                replacement.replace(path)
+            else:
+                path.unlink()
+        return values
+
+    monkeypatch.setattr(DotEnv, "dict", change_after_expansion)
+    settings = OAuthSettings(_env_file=path)
+
+    assert changed
+    assert settings.hubspot_client_id == "expanded.example.test"
+    assert settings.auth_service_base_url == ""
+    expected = [
+        ("AUTH_SERVICE_BASE_URL", "https://one.example.test"),
+        ("COWORK_TURN_AUTH_INTERNAL_BASE_URL", ""),
+    ]
+    assert [(event.name, event.value) for event in env_lines.noted()] == expected
+    assert [
+        (record.env_name, record.env_value)
+        for record in caplog.records if getattr(record, "event", None) == "env_line_ignored"
+    ] == expected
+
+
+def test_settings_keep_the_last_assignment_per_spelling_in_each_file(tmp_path, desktop_launch, monkeypatch):
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
+    monkeypatch.delenv("HUBSPOT_CLIENT_ID", raising=False)
+    first = _env_file(
+        folder=tmp_path / "first",
+        text=(
+            "AUTH_SERVICE_BASE_URL=https://earlier.example.test\n"
+            "AUTH_SERVICE_BASE_URL=https://last.example.test\n"
+            "auth_service_base_url=https://lower.example.test\n"
+            "HUBSPOT_CLIENT_ID=first\n"
+        ),
+    )
+    second = _env_file(
+        folder=tmp_path / "second",
+        text="AUTH_SERVICE_BASE_URL=https://second.example.test\nhubspot_client_id=second\n",
+    )
+
+    settings = OAuthSettings(_env_file=[first, second])
+
+    assert settings.auth_service_base_url == ""
+    assert settings.hubspot_client_id == "second"
+    assert _found(lines=list(env_lines.noted())) == [
+        (str(first.resolve()), "AUTH_SERVICE_BASE_URL", "https://last.example.test"),
+        (str(first.resolve()), "auth_service_base_url", "https://lower.example.test"),
+        (str(second.resolve()), "AUTH_SERVICE_BASE_URL", "https://second.example.test"),
+    ]
+
+
+def test_rotation_follows_the_configured_link_and_keeps_its_limit(
+    tmp_path, desktop_launch, launch_environment_restored, monkeypatch, caplog
+):
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
+    caplog.set_level(logging.WARNING, logger=env_lines.__name__)
+    tmp_path = tmp_path.resolve()
+    monkeypatch.chdir(tmp_path)
+    link = tmp_path / "current"
+    old = tmp_path / "old"
+    old.write_text("AUTH_SERVICE_BASE_URL=https://old.example.test\n", encoding="utf-8")
+    try:
+        link.symlink_to(old)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"This filesystem cannot create a symlink here: {exc}")
+    launch_switches.record_launch_only_lines(lines=env_lines.auth_base_events(chain=["current"]), chain=["current"])
+
+    monkeypatch.chdir(tmp_path.parent)
+    old.write_text("AUTH_SERVICE_BASE_URL=https://retired.example.test\n", encoding="utf-8")
+    for index in range(env_lines.MAX_LINES_PER_NAME + 2):
+        target = tmp_path / f"target-{index}"
+        target.write_text(f"AUTH_SERVICE_BASE_URL=https://new-{index}.example.test\n", encoding="utf-8")
+        next_link = tmp_path / "next"
+        next_link.symlink_to(target)
+        next_link.replace(link)
+        # The route discovers the new target even before another settings read.
+        events = launch_switches.launch_only_lines()
+        assert OAuthSettings(_env_file=link).auth_service_base_url == ""
+        assert env_lines.noted() == events
+
+    assert [event.value for event in events] == [
+        "https://old.example.test",
+        *(f"https://new-{index}.example.test" for index in range(env_lines.MAX_LINES_PER_NAME - 1)),
+    ]
+    assert sum(getattr(record, "event", None) == "env_lines_not_listed" for record in caplog.records) == 1
+
+
+def test_windows_startup_spellings_share_one_warning_limit(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(launch_switches, "_ENVIRON_UPPER_CASES_NAMES", True)
+    caplog.set_level(logging.WARNING, logger=env_lines.__name__)
+    spellings = ["HTTPS_PROXY", "HTTPſ_PROXY"]
+    for index in range(env_lines.MAX_LINES_PER_NAME + 1):
+        startup = StartupFile.parse(
+            path=tmp_path / "startup",
+            text="".join(f"{name}=https://proxy-{index}.example.test\n" for name in spellings),
+        )
+        env_lines.note(launch_switches.find_launch_only_lines(environ={}, chain=[], startup=startup))
+
+    assert [event.name for event in env_lines.noted()] == spellings * (env_lines.MAX_LINES_PER_NAME // 2)
+    assert sum(getattr(record, "event", None) == "env_lines_not_listed" for record in caplog.records) == 1
 
 
 class TestFindLaunchOnlyLines:
@@ -714,7 +842,7 @@ class TestFindIgnoredLines:
     ],
 )
 def test_a_literal_line_reads_as_settings_read_it(tmp_path, monkeypatch, text):
-    """Settings read dotenv_values with ${VAR} expanded. _dotenv_lines must
+    """Settings read dotenv_values with ${VAR} expanded. parse_dotenv must
     give the same names in the same order, and a line it calls literal the
     value settings read, which a python-dotenv upgrade could otherwise change
     unseen."""
@@ -874,10 +1002,9 @@ def test_another_spelling_of_a_launch_name_is_dropped(launch, monkeypatch, name)
     object built later keeps the launch environment's value, and the line is
     named. A name the launch environment leaves unset still loads.
 
-    A real start builds AppSettings at import, before load_dotenv; the
-    fixture's cache_clear makes it stand in for a settings object built
-    later, such as each turn's AntonSettings
-    (test_a_turn_keeps_the_launch_environments_analytics_switch)."""
+    A real start builds AppSettings before load_dotenv. The separate
+    test_a_turn_keeps_the_launch_environments_analytics_switch checks
+    AntonSettings, which is built later for each turn."""
     kept = "LAUNCH_SWITCHES_TEST_KEPT"
     work_env = _env_file(folder=launch.work, text=f"{name}=false\n{kept}=1\n")
     monkeypatch.setenv("COWORK_REQUIRE_AUTH", "true")
@@ -1178,8 +1305,8 @@ def test_a_terminal_start_with_a_malformed_origins_line_still_fails(launch, monk
 
 
 # cowork.cli.main in a child process, in the order a real start imports and
-# loads: settings are built at import, before load_dotenv, and nothing clears
-# them. The whole uvicorn module is stubbed, as in the launch fixture. It
+# loads. The CLI builds settings before load_dotenv and keeps them cached.
+# The whole uvicorn module is stubbed, as in the launch fixture. It
 # reports the MindsHub hosts the server reaches afterwards, every spelling of a
 # launch-only name in the environment or the launch values, and the desktop's
 # security events.
@@ -1302,8 +1429,8 @@ def test_a_turn_keeps_the_launch_environments_analytics_switch(tmp_path):
 
 
 def test_a_malformed_origins_line_does_not_stop_a_real_start(tmp_path):
-    """Settings are built at import, so the start would stop there, before
-    cli.main runs, if settings decoded the .env line."""
+    """The initial settings read would stop the start before load_dotenv
+    if settings decoded the overridden .env line."""
     started = _start_in_real_order(
         tmp_path=tmp_path,
         launched_with={
@@ -1482,7 +1609,7 @@ def test_a_startup_auth_origin_line_leaves_the_build_environments_hosts(tmp_path
 def test_the_launched_auth_origin_still_applies(tmp_path, desktop_launch):
     """A desktop signed in against a PR environment's auth launches the
     server with that origin, and a line for it changes nothing."""
-    origin = "https://auth-pr-auth-867.dev.mindshub.ai"
+    origin = "https://auth-pr-example-42.dev.mindshub.ai"
     started = _start_in_real_order(
         tmp_path=tmp_path,
         launched_with={"COWORK_MINDS_AUTH_ORIGIN": origin},

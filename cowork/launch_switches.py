@@ -275,14 +275,13 @@ def _found_files(*, files: Sequence[str | Path], startup: StartupFile | None) ->
 
 
 def _chain_path(*, chain: Sequence[str | Path], startup: StartupFile) -> Path | None:
-    """The first path in ``chain`` that names the ``startup`` file, or None
-    when the file is outside the chain."""
+    """The first configured entry naming the startup file, preserving links."""
     if startup.identity is None:
         return None
     for file in chain:
         path = real_path(file)
         if path is not None and file_identity(path) == startup.identity:
-            return path
+            return env_lines.absolute_path(file)
     return None
 
 
@@ -390,7 +389,7 @@ def find_launch_only_lines(
         in_chain = chain_path is not None
         in_anton_chain = _chain_path(chain=anton_chain, startup=startup) is not None
         # A file named by two paths shows the chain's, as find_ignored_lines does.
-        shown_path = chain_path or startup.path
+        shown_path = (real_path(chain_path) if chain_path is not None else None) or startup.path
         for line in startup.lines:
             if line.text is None:
                 continue
@@ -419,7 +418,11 @@ def find_launch_only_lines(
                 value = line.text
             else:
                 continue
-            events.append(EnvLineIgnored.of(file=str(shown_path), line=line, value=value, at=at))
+            events.append(
+                EnvLineIgnored.of(
+                    file=str(shown_path), entry=chain_path, line=line, value=value, at=at, folded_name=folded
+                )
+            )
     return events
 
 
@@ -456,11 +459,12 @@ def record_launch_only_lines(
     *, lines: Sequence[EnvLineIgnored | EnvFileUnread], chain: Sequence[str | Path]
 ) -> None:
     """Record ``lines``, the ignored launch-only lines this start found, and
-    hold the settings ``.env`` chain, resolved now, so a later read doesn't
-    depend on the working folder (``cowork.cli.main``)."""
+    anchor the settings chain to the startup folder. Resolve its links on
+    each scan so a rotated link picks up its current target."""
     global _launch_only
     env_lines.note(lines)
-    _launch_only = _LaunchOnlyStart(chain=tuple(path for file in chain if (path := real_path(file)) is not None))
+    entries = tuple(path for file in chain if (path := env_lines.absolute_path(file)) is not None)
+    _launch_only = _LaunchOnlyStart(chain=entries)
 
 
 def launch_only_lines() -> tuple[EnvLineIgnored | EnvFileUnread, ...]:

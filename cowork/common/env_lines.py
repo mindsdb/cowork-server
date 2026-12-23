@@ -19,7 +19,7 @@ import os
 import stat
 import threading
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -63,20 +63,34 @@ class EnvLineIgnored(BaseModel):
     # the same value, such as two URLs that both show nothing. Never shown or
     # logged.
     _line: str = PrivateAttr(default="")
+    # Count a configured path across link rotations and a startup name across
+    # all spellings the operating system treats as the same name.
+    _entry: str = PrivateAttr(default="")
+    _folded_name: str = PrivateAttr(default="")
 
     @classmethod
-    def of(cls, *, file: str, line: DotenvLine, value: str, at: datetime) -> EnvLineIgnored:
+    def of(
+        cls,
+        *,
+        file: str,
+        line: DotenvLine,
+        value: str,
+        at: datetime,
+        entry: Path | None = None,
+        folded_name: str | None = None,
+    ) -> EnvLineIgnored:
         """The event for ``line`` in ``file``, showing ``value``."""
         event = cls(file=file, name=line.name, value=value, at=at)
         event._line = hashlib.sha256((line.text or "").encode()).hexdigest()
+        event._entry = str(entry) if entry is not None else file
+        event._folded_name = folded_name or line.name.lower()
         return event
 
 
 class EnvFileUnread(BaseModel):
-    """A settings ``.env`` file that is a pipe, not a regular file. Settings
-    read it, but a second read here could block or get other content, so the
-    server can't list the lines it ignores there. On local tenancy settings
-    drop its auth-base lines all the same."""
+    """A pipe in the settings chain. Only settings consume it, since another
+    read could block or get other content. Report the pipe once and still
+    filter its auth-base lines on local tenancy."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -85,6 +99,7 @@ class EnvFileUnread(BaseModel):
     file: str
     #: When this process first found the file, in UTC.
     at: datetime
+    _entry: str = PrivateAttr(default="")
 
 
 SecurityEvent = Annotated[EnvLineIgnored | EnvFileUnread, Field(discriminator="kind")]
@@ -126,7 +141,7 @@ class DotenvLine(BaseModel):
 
 
 def parse_dotenv(text: str) -> tuple[DotenvLine, ...]:
-    """Each name ``text`` sets, as a ``.env`` file that holds it."""
+    """The last assignment for each exact spelling in one read, as in python-dotenv."""
     values = dotenv_values(stream=io.StringIO(text), interpolate=False)
     return tuple(DotenvLine(name=name, text=value) for name, value in values.items())
 
@@ -171,6 +186,14 @@ def read_dotenv_text(path: str | Path) -> str:
         return file.read()
 
 
+def absolute_path(file: str | Path) -> Path | None:
+    """Anchor an entry to the current directory while preserving symlinks."""
+    try:
+        return Path(file).expanduser().absolute()
+    except OSError:
+        return None
+
+
 def real_path(file: str | Path) -> Path | None:
     """``file`` absolute, with links resolved, or None when a relative path
     has no working folder left to resolve against.
@@ -207,7 +230,7 @@ def shown_value(*, line: DotenvLine, url: bool, proxy: bool = False) -> str:
     - a backslash, which a WHATWG parser, as Node and pydantic's ``AnyHttpUrl``
       use, reads as a ``/``: ``https://evil.test\\@render.example`` reaches
       ``evil.test``;
-    - an ``@`` outside the authority ``urlsplit`` reads, where userinfo holds
+    - an ``@`` in the URL but none in the authority, where userinfo holds
       an unencoded ``/``, ``?`` or ``#``: ``https://admin:12/34@evil.test``
       would show ``https://admin:12``;
     - no scheme, as in ``//evil.test``.
@@ -248,6 +271,66 @@ def launched_auth_base() -> dict[str, str]:
     return {name: value for name, value in found.items() if value is not None}
 
 
+def _auth_base_lines(
+    *, entry: Path, path: Path, lines: Iterable[DotenvLine], at: datetime, launched: Mapping[str, str]
+) -> Iterator[EnvLineIgnored]:
+    for line in lines:
+        name = line.name.lower()
+        if name not in AUTH_BASE_FOLDED_NAMES or line.text is None:
+            continue
+        canonical = next(base for base in AUTH_BASE_NAMES if base.lower() == name)
+        if line.literal and line.text in ("", launched.get(canonical)):
+            continue
+        yield EnvLineIgnored.of(
+            file=str(path), entry=entry, line=line, value=shown_value(line=line, url=True), at=at
+        )
+
+
+def _unread_pipe(*, entry: Path, path: Path, at: datetime) -> EnvFileUnread:
+    event = EnvFileUnread(file=str(path), at=at)
+    event._entry = str(entry)
+    return event
+
+
+def read_settings_files(*, chain: Iterable[str | Path], encoding: str) -> Iterator[dict[str, str | None]]:
+    """Yield python-dotenv's expanded values in chain order for local settings.
+
+    The snapshot used for expansion also supplies the unexpanded diagnostics.
+    Keep the parser's per-file precedence even if two entries are hard links.
+    Only the diagnostics count the same file once.
+    """
+    seen: set[FileIdentity] = set()
+    for file in chain:
+        entry = absolute_path(file)
+        if entry is None or not (entry.is_file() or entry.is_fifo()):
+            continue
+        # Open the entry itself. A rotation can retire a resolved target
+        # between lookup and open. Never attribute its bytes to a new target.
+        with entry.open(encoding=encoding) as stream:
+            metadata = os.fstat(stream.fileno())
+            identity = FileIdentity(metadata.st_dev, metadata.st_ino)
+            path = real_path(entry) or entry
+            if path != entry and file_identity(path) != identity:
+                path = entry
+            text = stream.read()
+        values = dotenv_values(stream=io.StringIO(text))
+        if identity not in seen:
+            seen.add(identity)
+            if stat.S_ISFIFO(metadata.st_mode):
+                note([_unread_pipe(entry=entry, path=path, at=datetime.now(UTC))])
+            elif any(name.lower() in AUTH_BASE_FOLDED_NAMES for name in values):
+                note(
+                    _auth_base_lines(
+                        entry=entry,
+                        path=path,
+                        lines=parse_dotenv(text),
+                        at=datetime.now(UTC),
+                        launched=launched_auth_base(),
+                    )
+                )
+        yield values
+
+
 def auth_base_events(
     *,
     chain: Iterable[str | Path],
@@ -275,7 +358,10 @@ def auth_base_events(
     events: list[EnvLineIgnored | EnvFileUnread] = []
     seen: set[FileIdentity] = set()
     for file in chain:
-        path = real_path(file)
+        entry = absolute_path(file)
+        if entry is None:
+            continue
+        path = real_path(entry)
         identity = file_identity(path) if path is not None else None
         if path is None or identity is None or identity in seen:
             continue
@@ -286,21 +372,14 @@ def auth_base_events(
             try:
                 mode = path.stat().st_mode
                 if stat.S_ISFIFO(mode):
-                    events.append(EnvFileUnread(file=str(path), at=at))
+                    events.append(_unread_pipe(entry=entry, path=path, at=at))
                     continue
                 if not stat.S_ISREG(mode):
                     continue
                 lines = parse_dotenv(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
-        for line in lines:
-            name = line.name.lower()
-            if name not in AUTH_BASE_FOLDED_NAMES or line.text is None:
-                continue
-            canonical = next(base for base in AUTH_BASE_NAMES if base.lower() == name)
-            if line.literal and line.text in ("", launched.get(canonical)):
-                continue
-            events.append(EnvLineIgnored.of(file=str(path), line=line, value=shown_value(line=line, url=True), at=at))
+        events.extend(_auth_base_lines(entry=entry, path=path, lines=lines, at=at, launched=launched))
     return events
 
 
@@ -324,7 +403,8 @@ class _EventKey(NamedTuple):
 
 def _key(event: EnvLineIgnored | EnvFileUnread) -> _EventKey:
     if isinstance(event, EnvFileUnread):
-        return _EventKey(name=_NameKey(kind=event.kind, file=event.file, name=""), line="")
+        # One unread warning per configured pipe even when its target changes.
+        return _EventKey(name=_NameKey(kind=event.kind, file=event._entry or event.file, name=""), line="")
     return _EventKey(name=_NameKey(kind=event.kind, file=event.file, name=event.name), line=event._line)
 
 
@@ -348,8 +428,8 @@ def note(events: Iterable[EnvLineIgnored | EnvFileUnread]) -> None:
     """Record each event not recorded yet, and log what is not logged yet,
     once logging has a handler.
 
-    Settings are first built at import, before logging has a handler, where
-    Python's last-resort handler would print the message without its fields.
+    Settings can be built before logging has a handler, where Python's
+    last-resort handler would print the message without its fields.
     The next note after logging is set up logs those events instead:
     ``cowork.launch_switches.launch_only_lines`` notes at least once, from the
     server's lifespan. For one name in one file, the record keeps the first
@@ -361,8 +441,9 @@ def note(events: Iterable[EnvLineIgnored | EnvFileUnread]) -> None:
             key = _key(event)
             if key in record.events:
                 continue
-            # Settings fold names with str.lower(). Keep the spelling on the event.
-            limit_key = key.name._replace(name=key.name.name.lower())
+            limit_key = key.name
+            if isinstance(event, EnvLineIgnored):
+                limit_key = _NameKey(event.kind, event._entry or event.file, event._folded_name or event.name.lower())
             if record.per_name[limit_key] >= MAX_LINES_PER_NAME:
                 if limit_key not in record.full:
                     record.full.add(limit_key)
