@@ -213,8 +213,8 @@ def test_openapi_publishes_the_answer_shapes(sidecar):
     route = sidecar.openapi()["paths"]["/api/v1/factory/asks/{ask_id}/answer"]["post"]
     body = route["requestBody"]
     content = body["content"]["application/json"]
-    (permission, question, draft_pr, linear_ticket, claude_plan, handoff, plan, first, not_now, proposal, rules, retry,
-     memory, changes, kept, kept_again, kept_answer) = content["schema"]["anyOf"]
+    (permission, question, draft_pr, linear_ticket, claude_plan, handoff, plan, skill_stop, first, not_now, proposal,
+     rules, retry, memory, changes, kept, kept_again, kept_answer) = content["schema"]["anyOf"]
     # A kept card takes Dismiss here, and a Codex engine agent's also takes Ask again and Answer. A hosted tab's go
     # through a send record.
     assert kept["required"] == ["decision"] and kept["properties"]["decision"]["const"] == "dismiss"
@@ -237,6 +237,12 @@ def test_openapi_publishes_the_answer_shapes(sidecar):
     assert "start_line" not in first["properties"] and "start_line" in proposal["properties"]
     # A Factory plan takes its approval, or, on a Codex tab writer's plan, Keep planning with the person's note.
     assert plan["properties"]["decision"]["enum"] == ["approve_review_edits", "send_back"] and "note" in plan["properties"]
+    assert skill_stop["required"] == ["decision", "opened_seq"]
+    assert set(skill_stop["properties"]) == {"decision", "opened_seq"}
+    assert skill_stop["properties"]["decision"]["const"] == "continue_step"
+    assert skill_stop["properties"]["opened_seq"]["type"] == "integer"
+    assert skill_stop["properties"]["opened_seq"]["exclusiveMinimum"] == 0
+    assert skill_stop["additionalProperties"] is False
     from cowork.factory.start_box import FactoryProposalAnswer
     first_start = TypeAdapter(FactoryProposalAnswer).validate_python(content["examples"]["first_start"]["value"])
     assert first_start.memory_level == "normal"

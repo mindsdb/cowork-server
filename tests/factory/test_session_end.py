@@ -127,6 +127,8 @@ def open_ask(store: Store, session_id: str | None, kind: str, *, harness: str = 
     extra: dict = {}
     if kind == "permission":
         extra, tool_name = {"grant": Grant(type="command", command="pnpm test")}, "Bash"
+    elif kind == "skill_stop":
+        extra, source = {"skill_step_id": "design"}, "sidecar"
     elif kind == "rule_proposal":
         extra, source = {"rules": [RuleItem(slot="rules", text="Run the tests first", scope="project")]}, "sidecar"
     elif kind == "next_agent":
@@ -263,7 +265,7 @@ class FakeCoding:
 # The both-ways run: each case's asks against what End agent's confirm must name.
 # Must hold: an ask to the user that End withdraws. Must stay free: everything else.
 #: The ask kinds an agent opens that hold it.
-HOLD_KINDS = ["permission", "question", "plan_review", "sign_off", "reaches_people"]
+HOLD_KINDS = ["permission", "question", "plan_review", "sign_off", "skill_stop", "reaches_people"]
 COORDINATOR_CARDS = ["coordinator_replace", "coordinator_restart"]
 HOLDS = [*HOLD_KINDS, "engine_hold", "hold_after_failure", "agent_question", "agent_repository_add", "kept_card"]
 FREE = ["no_ask", "rule_card", "library_question", "answered", "expired", "expired_agent_question", "other_agent",

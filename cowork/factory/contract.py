@@ -1014,7 +1014,7 @@ ContinueDelivery = Literal["window", "sent"]
 
 #: Which line Continue carries: a Sign off's (``SIGN_OFF_LINE``), or the approval or Keep planning of a Codex tab
 #: writer's plan (``send_record_contracts.PLAN_LINES``). Mirrored in cowork's src/shared/factory-contract.ts.
-ContinueLine = Literal["sign_off", "plan_approved", "keep_planning"]
+ContinueLine = Literal["sign_off", "skill_stop", "plan_approved", "keep_planning"]
 
 
 class SessionContinue(BaseModel):

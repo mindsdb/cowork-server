@@ -289,6 +289,7 @@ def _skill_response(
         description=skill.description,
         instructions=skill.instructions,
         factory_agents=skill.metadata.get("cowork.agents"),
+        factory_steps=skill.metadata.get("cowork.steps"),
         factory_requires=skill.metadata.get("cowork.requires"),
         created_at=skill.created_at,
         updated_at=skill.updated_at,
