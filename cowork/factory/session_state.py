@@ -449,10 +449,13 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
     fresh = launch.relaunch == "start_again" or launch.trust_step
     # A trust step's exit leaves the row Stopped, though no agent ran in its
     # process, so the relaunch after it brings the agent back as a restore does.
-    # Resume and an approved Library follow-up bring the stopped agent back at its prompt.
-    tray_reopen = launch.relaunch == "reopen" and launch.reopen_send_id is not None
+    # A refusal leaves the agent Stopped for another try. Reopen after that refusal, like an approved Library
+    # follow-up, brings the agent back at its prompt. An actual Stop still carries over on an ordinary Reopen.
+    reopen_at_prompt = launch.relaunch == "reopen" and (
+        launch.reopen_send_id is not None or (previous is not None and previous.line_code == "not_back")
+    )
     stopped = (previous is not None and previous.state == "stopped" and not previous.trust_step and not fresh
-               and launch.relaunch != "resume" and not tray_reopen)
+               and launch.relaunch != "resume" and not reopen_at_prompt)
     # A relaunch on the recorded conversation sends no start line, so its
     # first session.started leaves the agent at its prompt, as an
     # interrupted agent's restore does.

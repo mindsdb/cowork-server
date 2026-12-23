@@ -2815,8 +2815,8 @@ class CodexRelaunchAnswer(RelaunchAnswerFields):
     #: opened it, or was a Start again that no process registered on. The
     #: user's Start again then starts the agent.
     trust_step: bool = False
-    #: The go's Ask in the Inbox, as the go check answered it, so the new
-    #: process gets the same Codex flags.
+    #: A Codex relaunch asks first, including one on an older go. This
+    #: defaults to false for answers from earlier sidecars.
     ask_first: bool = False
     #: Resume the writer settings for the current conversation and its approved plan.
     plan_approved: bool = False
