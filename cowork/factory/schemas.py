@@ -262,6 +262,9 @@ class SnapshotSessionRow(SessionRow):
     #: window's lists read no history, so this tells them which stops are behind the agent. Left out when empty.
     #: Mirrored in cowork's ``InboxAgent`` (src/renderer/cowork/factory/inbox/inboxModel.ts).
     approved_stops: list[str] = Field(default_factory=list, exclude_if=lambda value: not value)
+    #: Text of Cowork's still starts the Idle agent's next turn (``agent_rest.texts_on_their_way``), as a close counts
+    #: it, so the window reads the agent Working. False on an agent that isn't Idle.
+    text_on_its_way: bool = False
 
 
 class SessionCost(BaseModel):

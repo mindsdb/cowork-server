@@ -5,11 +5,12 @@ from datetime import UTC, datetime
 import pytest
 
 from cowork.factory import events
-from cowork.factory.ask_broker import get_ask_broker
+from cowork.factory.ask_broker import get_ask_broker, withdraw_for_session_event
 from cowork.factory.ask_records import ask_from_row
 from cowork.factory.auto_mode import auto_answer
 from cowork.factory.contract import SESSION_END_PATH
 from cowork.factory.event_stream import append_event, events_after
+from cowork.factory.events import ReasonData, SessionEnded
 from cowork.factory.handoff_answers import answer_gate
 from cowork.factory.handoffs import HandoffError, StepDoneInput, step_done
 from cowork.factory.models import (
@@ -446,3 +447,29 @@ async def test_a_plan_that_runs_again_with_no_signed_draft_owes_its_stops_again(
             assert await report(client, token, **step) == (
                 "gate_open: Report design with a summary and wait for the person."
             )
+
+
+async def open_risks(caller, project):
+    _, scope, sid, token, client = running(caller, project, role="build")
+    install_steps(scope, sid, "risks: Risks (stop)")
+    await mcp.library_call(client, token, "step_done", agent_step="risks", summary="Review the risks")
+    return scope, sid
+
+
+@pytest.mark.parametrize(("source", "reason"), [("launcher", "process_exit"), ("hook", "prompt_input_exit")])
+async def test_an_agents_own_end_withdraws_its_open_stop(caller, factory_work_item_project, source, reason):
+    scope, sid = await open_risks(caller, factory_work_item_project)
+    end_event(scope, sid, reason, source=source)
+    assert [ask.state for ask in asks(scope) if ask.kind == "skill_stop"] == ["withdrawn"]
+
+
+async def test_an_end_that_keeps_a_sign_off_keeps_an_open_stop(caller, factory_work_item_project):
+    """Cowork's quit and a relaunch that never came back leave the agent waiting at its stop, as at a sign-off."""
+    scope, sid = await open_risks(caller, factory_work_item_project)
+    end = SessionEnded(
+        user_id=scope.user_id, project_id=scope.project_id, work_item_id=scope.work_item_id, session_id=sid,
+        harness=scope.harness, source="launcher", data=ReasonData(reason="process_exit"),
+    )
+    with write_transaction(db_uri=scope.db_uri) as db:
+        assert withdraw_for_session_event(session=db, event=end, keeps_sign_off=True) == []
+    assert [ask.state for ask in asks(scope)] == ["open"]
