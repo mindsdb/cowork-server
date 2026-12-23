@@ -144,6 +144,10 @@ def local_repository_credentials(project: CodeProject, resource: RepositoryResou
         integration.close()
 
 
+class LinkedFileTooLarge(WorkspaceError):
+    """A file a developer tool stores is over the size the caller takes."""
+
+
 class DeveloperIntegrationService:
     """Agent-neutral reads and explicit, user-confirmed developer-tool writes."""
 
@@ -278,6 +282,30 @@ class DeveloperIntegrationService:
         """Use one selected account for a bounded sequence of reads and writes, even if the name is reconnected."""
         _, fields = self._connection(project, "linear", connection_name, exact=True)
         return partial(self._linear_graphql, authorization=self._linear_authorization(fields=fields))
+
+    def pin_project_linear_image(self, *, project: CodeProject, connection_name: str) -> Callable[..., bytes]:
+        """Read the private files Linear stores with the one selected account."""
+        _, fields = self._connection(project, "linear", connection_name, exact=True)
+        return partial(self._linear_image, authorization=self._linear_authorization(fields=fields))
+
+    def _linear_image(self, *, authorization: str, url: str, max_bytes: int) -> bytes:
+        """The file's bytes. The credential goes to Linear's own file host alone, so a redirect is refused."""
+        target = urlparse(url)
+        if (target.scheme, target.netloc) != ("https", "uploads.linear.app"):
+            raise ProjectSourceOutOfScope("out_of_scope")
+        data = bytearray()
+        try:
+            with self.client.stream("GET", url, follow_redirects=False,
+                                    headers={"Authorization": authorization}) as response:
+                if response.status_code != 200:
+                    raise WorkspaceError(f"The connected developer tool returned HTTP {response.status_code}")
+                for chunk in response.iter_bytes():
+                    data += chunk
+                    if len(data) > max_bytes:
+                        raise LinkedFileTooLarge("The linked file is too large")
+        except (httpx.HTTPError, httpx.InvalidURL) as error:
+            raise WorkspaceError("The connected developer tool is currently unavailable") from error
+        return bytes(data)
 
     def _linear_graphql(self, *, authorization: str, query: str, variables: dict[str, Any]) -> dict[str, Any]:
         response = self._request(

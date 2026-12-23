@@ -517,3 +517,18 @@ def test_a_reserved_create_keeps_its_sent_version_while_the_new_document_is_not_
     assert result.state == "synced"
     assert world.read().body_markdown == remote["content"] == "Edited title.\n\nReview.\nRemote addition.\n"
     assert (world.service.creates, world.service.writes) == (1, 1)
+
+
+def test_a_merge_of_the_findings_document_leaves_a_named_image_as_it_is_written(world):
+    text = "A ![Chart][c] here.\n\nMiddle.\n\nEnd.\n\n[c]: https://o.example/a.png\n"
+    world.write(text)
+    world.allow()
+    remote, = world.service.documents.values()
+    for mine in ("Mine 1.", "Mine 2."):
+        world.write(text.replace("Middle.", mine))
+    remote["content"] = text.replace("End.", "Theirs.")
+    world.reconcile()
+    state = sync.status(**world.target)
+    sync.resolve_conflict(**world.target, apply=True, shown=state.destination,
+                          local_version=state.conflict_version, common_version=state.common_version)
+    assert remote["content"] == text.replace("Middle.", "Mine 2.").replace("End.", "Theirs.")

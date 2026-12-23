@@ -1,6 +1,5 @@
 """Agent inputs, the exact Linear change the window asks its user to approve, and the private record that binds it."""
 
-import re
 from collections.abc import Mapping
 from typing import Annotated, Literal, Self
 from uuid import UUID
@@ -22,9 +21,6 @@ LINEAR_DECISIONS: Mapping[LinearWriteKind, LinearDecision] = {
 }
 APPROVED_LINEAR_DECISIONS: frozenset[str] = frozenset(LINEAR_DECISIONS.values())
 
-_IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9]*-[1-9][0-9]*")
-
-
 class LinearRefusal(Exception):
     """A refusal the agent reads, optionally followed by the provider's message."""
 
@@ -36,7 +32,9 @@ class _Fields(BaseModel):
 def canonical_ref(ref: str) -> str:
     """An identifier as Linear writes it, ``ENG-12``, and a UUID in its canonical form. Any other text stays as it is
     and finds no issue."""
-    if _IDENTIFIER.fullmatch(ref):
+    team, _, number = ref.partition("-")
+    if (team.isascii() and team[:1].isalpha() and team.isalnum()
+            and number.isascii() and number.isdigit() and not number.startswith("0")):
         return ref.upper()
     try:
         return str(UUID(ref))

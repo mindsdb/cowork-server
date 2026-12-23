@@ -12,6 +12,7 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory import findings_sync
 from cowork.factory.findings_sync import SyncState, SyncTarget
 from cowork.factory.library import LibraryError
+from cowork.factory.library_linear_markdown import ImageRefusal
 from cowork.factory.linear_contracts import LinearRefusal
 from cowork.factory.start_routes import start_owner
 from cowork.factory.work_items import WorkItemNotFound, get_work_item
@@ -43,7 +44,8 @@ def _errors() -> Iterator[None]:
         if isinstance(error, WorkItemNotFound) or isinstance(error, LibraryError) and error.code == "not_found":
             raise HTTPException(status_code=404, detail="not_found") from None
         code = findings_sync.sync_error_code(error)
-        raise HTTPException(status_code=409, detail=code) from None
+        detail = {"error": code, "image": error.image} if isinstance(error, ImageRefusal) else code
+        raise HTTPException(status_code=409, detail=detail) from None
 
 
 @router.get("")
