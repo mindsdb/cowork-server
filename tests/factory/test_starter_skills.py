@@ -187,6 +187,7 @@ def test_the_shared_review_runs_a_vulnerability_pass_over_the_diff():
     section = body[body.index("## vulnerability pass"):]
     in_order(section, "even when nothing mentions security", "build runs it before its sign-off",
              "again on its own repairs before it pushes them", "removed lines as closely as the added ones",
+             "each commit's own diff with git log -p <base>..head", "a later commit removed is still in the branch",
              "access:", "input:", "secrets:", "exposure:", "weakened guard:",
              "only when you can show all four parts", "entry point", "attacker controls", "path from there to the harm",
              "missing guard", "look outside the diff", "where it is mounted", "not settled",

@@ -16,7 +16,7 @@ For each finding, give the location, the user-visible consequence, the evidence,
 
 Run this pass on the diff of each changed repository against its base, on every kind of work, with or without an open PR, even when nothing mentions security. Build runs it before its sign-off. Review runs it for the fix plan, and again on its own repairs before it pushes them.
 
-First list what the diff makes reachable or changes access to: routes, commands, jobs, webhooks, queries, files, outgoing requests, returned or logged fields, settings, permissions and credentials. Read the removed lines as closely as the added ones. When the list is empty, write “Vulnerability pass: nothing in this diff to check” under `## How I checked`, and go on with the review. Otherwise check the list for these five:
+First list what the diff makes reachable or changes access to: routes, commands, jobs, webhooks, queries, files, outgoing requests, returned or logged fields, settings, permissions and credentials. Read the removed lines as closely as the added ones. Then read each commit's own diff with `git log -p <base>..HEAD`, since a key that a later commit removed is still in the branch and gets published with it. When the list is empty, write “Vulnerability pass: nothing in this diff to check” under `## How I checked`, and go on with the review. Otherwise check the list for these five:
 
 - **Access:** someone can reach data or an action without the sign-in or permission it needs, one user can reach another's, or a caller can set a field such as a role or an owner.
 - **Input:** text a caller controls, stored text and model output included, reaches a query, command, template, file path, parser or outgoing request with nothing that binds, escapes or limits it.
