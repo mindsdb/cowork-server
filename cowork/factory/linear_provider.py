@@ -159,6 +159,10 @@ class LinearConnectionUnusable(LinearRefusal):
     """The Project's Linear account is gone from Cowork or needs reconnecting."""
 
 
+class LinearMutationRejected(LinearRefusal):
+    """Linear explicitly returned success=false, so this attempt cannot have landed."""
+
+
 class LinearProvider:
     def __init__(self, project: CodeProject, connection: str, team: str, sources: list[SourceLink]):
         self.project = project
@@ -178,7 +182,7 @@ class LinearProvider:
             project=self.project, connection_name=self.connection, query=query, variables=variables,
         )
 
-    def _query(self, query: str, **variables: Any) -> dict[str, Any]:
+    def _query(self, query: str, /, **variables: Any) -> dict[str, Any]:
         try:
             return self._graphql(query, variables)
         except ProjectSourceOutOfScope:
@@ -233,10 +237,12 @@ class LinearProvider:
                     return issue
         raise LinearRefusal("out_of_scope")
 
-    def _mutate(self, query: str, name: str, **variables: Any) -> dict[str, Any]:
+    def _mutate(self, query: str, name: str, /, **variables: Any) -> dict[str, Any]:
         answer = self._query(query, **variables).get(name)
-        if not isinstance(answer, dict) or answer.get("success") is not True:
-            raise LinearRefusal("linear_failed: Linear did not confirm the write")
+        success = answer.get("success") if isinstance(answer, dict) else None
+        if success is not True:
+            refusal = LinearMutationRejected if success is False else LinearRefusal
+            raise refusal("linear_failed: Linear did not confirm the write")
         return answer
 
     def _team(self) -> _Team:

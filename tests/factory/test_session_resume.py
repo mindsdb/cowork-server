@@ -1,6 +1,7 @@
 """The window's Resume reads, confirms and records one delivered turn on the intended session."""
 
 import asyncio
+from dataclasses import replace
 from uuid import UUID, uuid4
 
 import pytest
@@ -22,7 +23,9 @@ from cowork.factory.tray_message import prompt_digest
 from cowork.factory.write_path import write_transaction
 from tests.factory.test_coordinator import _start
 from tests.factory.test_factory_mcp import _page_file, library_call
-from tests.factory.test_hosted_tab_relaunch import Agent, exited, hook_scope, launched, spawned, started, stop_now, worked
+from tests.factory.test_hosted_tab_relaunch import (
+    Agent, exited, hook_scope, launched, relaunch, spawned, started, state_of, stop_now, worked,
+)
 from tests.factory.test_launch_go import (
     BEARER, DESKTOP, OWNER, START_HEADERS, WINDOW, _client, check, store,  # noqa: F401
 )
@@ -379,6 +382,205 @@ async def test_a_quit_receipt_drops_the_retained_pid_from_the_stopped_preview(st
         answer = await preview(client=client, session_id=agent.session_id)
         assert answer.status_code == 200, answer.text
         assert answer.json()["agent"]["pid"] is None
+
+
+async def resumed_after_a_restart(*, client, store, agent, prompt_follows=True, hooks_ready=True) -> tuple[Agent, dict]:
+    """The agent as a confirmed Resume leaves it after Cowork quit and started again: the user's Stop, the quit, the
+    preview the user confirmed, the relaunch, the new process and its first SessionStart. Answers the agent on its
+    new launch, and that preview."""
+    if state_of(store=store, session_id=agent.session_id) != "stopped":
+        await stop_now(client=client, agent=agent)
+    await exited(client=client, agent=agent, quitting=True)
+    shown = await preview(client=client, session_id=agent.session_id)
+    assert shown.status_code == 200, shown.text
+    confirmed = await confirm(client=client, session_id=agent.session_id, revision=shown.json()["revision"])
+    assert confirmed.status_code == 200, confirmed.text
+    relaunched = await relaunch(client=client, session_id=agent.session_id, intent="resume", seq=agent.launch_seq,
+                                **({"prompt_follows": True} if prompt_follows else {}))
+    assert relaunched.status_code == 200, relaunched.text
+    back = replace(agent, launch_seq=relaunched.json()["launch_seq"])
+    if hooks_ready:
+        await spawned(client=client, agent=back, pid=4343)
+        started(store=store, agent=back, work_item_id=store.work_item_id)
+    return back, confirmed.json()
+
+
+def reviewed(target: dict) -> tuple:
+    """What desktop main compares between the preview the user confirmed and its read before it types
+    (``matchesReviewed`` in cowork's src/main/factory/agent-resume.ts)."""
+    note = target["note"] or {}
+    return (target["session_id"], target["project_id"], target["harness"], target["state"], target["input"],
+            note.get("version"), note.get("page_id"))
+
+
+@pytest.mark.parametrize("card", ["fresh", "older", "failed-wrap-up", "none", "records-deleted"])
+async def test_a_confirmed_resume_after_a_restart_reads_as_the_user_reviewed_it_until_its_prompt_goes_out(store, card):
+    """A quit ends the Stopped agent's process, so Resume starts it again before it types. The agent stays Stopped
+    through that start, so desktop main's read before it types answers the target the user reviewed. The prompt's
+    turn then sets the agent to work and takes the receipt."""
+    async with _client() as client:
+        agent = await launched(client=client, store=store, turns=0 if card in {"older", "failed-wrap-up"} else 1)
+        if card != "none":
+            write_note(store=store, agent=agent, text="Review the new tests")
+        if card in {"older", "failed-wrap-up"}:
+            worked(store=store, agent=agent, work_item_id=store.work_item_id, turns=1)
+        await stop_now(client=client, agent=agent)
+        if card in {"failed-wrap-up", "records-deleted"}:
+            with write_transaction(db_uri=store.db_uri) as session:
+                row = session.get(FactorySessionRow, agent.session_id)
+                changed = {"line_code": "stopped_no_note"} if card == "failed-wrap-up" else {"records_deleted": True}
+                row.projection = {**row.projection, **changed}
+        back, confirmed = await resumed_after_a_restart(client=client, store=store, agent=agent)
+
+        read = await preview(client=client, session_id=agent.session_id)
+        assert read.status_code == 200, read.text
+        target = read.json()["agent"]
+        assert reviewed(target) == reviewed(confirmed["agent"])
+        assert (target["state"], target["launch_seq"], target["turn_seq"], target["hook_ready"], target["pid"]) == (
+            "stopped", back.launch_seq, 0, True, 4343,
+        )
+        assert target["stopped_at"] == confirmed["agent"]["stopped_at"]
+        assert target["input"] == ("Continue from your resume card." if card == "fresh" else "continue")
+
+        turn = user_turn(store=store, agent=back, index=2, prompt=target["input"])
+        assert state_of(store=store, session_id=agent.session_id) == "working"
+        receipt = await client.post(SESSION_RESUME_RECEIPT_PATH.format(session_id=agent.session_id), headers=START_HEADERS,
+                                    json={"launch_seq": back.launch_seq, "turn_seq": turn.row.seq})
+        assert receipt.status_code == 204, receipt.text
+        # The turn ends the Stopped state for good, so nothing resumes the agent a second time.
+        append_event(db_uri=store.db_uri, event=ev.TurnEnded(
+            **hook_scope(store=store, agent=back, work_item_id=store.work_item_id),
+            data=ev.TurnEndedData(turn_index=2, reason="stop"),
+        ))
+        assert state_of(store=store, session_id=agent.session_id) == "idle"
+        refused = await preview(client=client, session_id=agent.session_id)
+        assert (refused.status_code, refused.json()["detail"]) == (409, "not_resumable")
+
+
+async def test_a_resume_that_no_prompt_follows_leaves_an_idle_agent_that_nothing_resumes(store):
+    """Entering Factory brings a Stopped coordinator back, and the Terminal's Resume any agent, with no prompt after
+    it. The agent waits Idle at its prompt, and the resume routes refuse it."""
+    async with _client() as client:
+        agent = await launched(client=client, store=store)
+        write_note(store=store, agent=agent, text="Review the new tests")
+        _, confirmed = await resumed_after_a_restart(client=client, store=store, agent=agent, prompt_follows=False)
+        assert state_of(store=store, session_id=agent.session_id) == "idle"
+        for answer in (await preview(client=client, session_id=agent.session_id),
+                       await confirm(client=client, session_id=agent.session_id, revision=confirmed["revision"])):
+            assert (answer.status_code, answer.json()["detail"]) == (409, "not_resumable")
+
+
+async def test_a_bring_after_a_confirmed_resume_that_typed_nothing_leaves_the_agent_idle(store):
+    """Cowork quits after a confirmed Resume started the process and before its prompt. The agent is still Stopped, so
+    the next start restores nothing. A relaunch that no prompt follows then brings it back at its prompt, as it does
+    any Stopped agent, whatever the earlier Resume confirmed."""
+    async with _client() as client:
+        agent = await launched(client=client, store=store)
+        back, _ = await resumed_after_a_restart(client=client, store=store, agent=agent)
+        await exited(client=client, agent=back, quitting=True, pid=4343)
+        assert state_of(store=store, session_id=agent.session_id) == "stopped"
+        assert (await client.get(HOSTED_TABS_RESTORABLE_PATH, headers=DESKTOP)).json()["tabs"] == []
+        brought = await relaunch(client=client, session_id=agent.session_id, intent="resume", seq=back.launch_seq)
+        assert brought.status_code == 200, brought.text
+        idle = replace(back, launch_seq=brought.json()["launch_seq"])
+        await spawned(client=client, agent=idle, pid=4444)
+        started(store=store, agent=idle, work_item_id=store.work_item_id)
+        assert state_of(store=store, session_id=agent.session_id) == "idle"
+        assert (await preview(client=client, session_id=agent.session_id)).status_code == 409
+
+
+@pytest.mark.parametrize("quit_at", ["before-the-process", "after-the-process", "after-the-prompt"])
+async def test_a_quit_during_a_confirmed_resume_leaves_resume_on_offer_until_its_prompt_ran(store, quit_at):
+    async with _client() as client:
+        agent = await launched(client=client, store=store)
+        back, _ = await resumed_after_a_restart(client=client, store=store, agent=agent,
+                                                hooks_ready=quit_at != "before-the-process")
+        if quit_at == "after-the-prompt":
+            user_turn(store=store, agent=back, index=2, prompt="continue")
+        if quit_at != "before-the-process":
+            await exited(client=client, agent=back, quitting=True, pid=4343)
+        listed = (await client.get(HOSTED_TABS_RESTORABLE_PATH, headers=DESKTOP)).json()["tabs"]
+        if quit_at == "after-the-prompt":
+            assert [tab["session_id"] for tab in listed] == [agent.session_id]
+            return
+        assert listed == []
+        again = await preview(client=client, session_id=agent.session_id)
+        assert (again.status_code, again.json()["agent"]["state"]) == (200, "stopped")
+        retried = await relaunch(client=client, session_id=agent.session_id, intent="resume", seq=back.launch_seq,
+                                 prompt_follows=True)
+        assert retried.status_code == 200, retried.text
+
+
+def waits_at_trust(*, store, agent, work_item_id=None) -> None:
+    append_event(db_uri=store.db_uri, event=ev.SessionTrustPending(
+        **{**hook_scope(store=store, agent=agent, work_item_id=work_item_id), "source": "agent_view"},
+    ))
+
+
+async def test_a_quit_at_a_resumes_trust_prompt_leaves_the_agent_stopped_with_resume(store):
+    async with _client() as client:
+        agent = await launched(client=client, store=store)
+        write_note(store=store, agent=agent, text="Review the new tests")
+        back, confirmed = await resumed_after_a_restart(client=client, store=store, agent=agent, hooks_ready=False)
+        await spawned(client=client, agent=back, pid=4343)
+        waits_at_trust(store=store, agent=back, work_item_id=store.work_item_id)
+        assert state_of(store=store, session_id=agent.session_id) == "waiting_on_trust"
+        await exited(client=client, agent=back, quitting=True, pid=4343)
+        assert state_of(store=store, session_id=agent.session_id) == "stopped"
+        assert (await client.get(HOSTED_TABS_RESTORABLE_PATH, headers=DESKTOP)).json()["tabs"] == []
+        again = await preview(client=client, session_id=agent.session_id)
+        assert again.status_code == 200, again.text
+        assert reviewed(again.json()["agent"]) == reviewed(confirmed["agent"])
+
+
+async def test_an_answered_trust_prompt_reads_the_target_the_user_reviewed(store):
+    async with _client() as client:
+        agent = await launched(client=client, store=store)
+        write_note(store=store, agent=agent, text="Review the new tests")
+        back, confirmed = await resumed_after_a_restart(client=client, store=store, agent=agent, hooks_ready=False)
+        await spawned(client=client, agent=back, pid=4343)
+        waits_at_trust(store=store, agent=back, work_item_id=store.work_item_id)
+        started(store=store, agent=back, work_item_id=store.work_item_id)
+        read = await preview(client=client, session_id=agent.session_id)
+        assert read.status_code == 200, read.text
+        assert reviewed(read.json()["agent"]) == reviewed(confirmed["agent"])
+
+
+async def test_a_worker_resumed_with_its_stopped_coordinator_still_names_it_once_the_coordinator_is_back(store):
+    """The user confirms one preview for the worker and its Stopped coordinator. Desktop main starts the coordinator
+    first and reads that same preview again before it types there, so the preview still names the coordinator."""
+    async with _client() as client:
+        agent = await launched(client=client, store=store)
+        opened = await client.post(FACTORY_COORDINATOR_PATH, headers=START_HEADERS, json=_start(store.project_id))
+        session_id = str(uuid4())
+        launch = await check(client, session_id=session_id, ask_id=opened.json()["proposal_ask_id"])
+        coordinator = Agent(session_id=session_id, launch_seq=launch.json()["launch_seq"], conversation=str(uuid4()))
+        await spawned(client=client, agent=coordinator)
+        started(store=store, agent=coordinator)
+        worked(store=store, agent=coordinator, turns=1)
+        write_note(store=store, agent=coordinator, coordinator=True, text="Waiting for review")
+        for each in (agent, coordinator):
+            await stop_now(client=client, agent=each)
+            await exited(client=client, agent=each, quitting=True)
+        shown = (await preview(client=client, session_id=agent.session_id)).json()
+        confirmed = await confirm(client=client, session_id=agent.session_id, revision=shown["revision"])
+        assert confirmed.status_code == 200, confirmed.text
+        relaunched = await relaunch(client=client, session_id=session_id, intent="resume", seq=coordinator.launch_seq,
+                                    prompt_follows=True)
+        assert relaunched.status_code == 200, relaunched.text
+        back = replace(coordinator, launch_seq=relaunched.json()["launch_seq"])
+        await spawned(client=client, agent=back, pid=4343)
+        started(store=store, agent=back)
+
+        read = await preview(client=client, session_id=agent.session_id)
+        assert read.status_code == 200, read.text
+        assert reviewed(read.json()["coordinator"]) == reviewed(shown["coordinator"])
+        assert reviewed(read.json()["agent"]) == reviewed(shown["agent"])
+        assert shown["coordinator"]["input"] == "Continue from your resume card."
+        # The coordinator's own preview answers too, as its panel's Restart reads it.
+        own = await preview(client=client, session_id=session_id)
+        assert (own.status_code, own.json()["agent"]["state"]) == (200, "stopped")
+
 
 @pytest.mark.parametrize("turns", [0, 1])
 async def test_verified_missing_transcript_retires_only_the_exact_nonempty_conversation(store, turns):

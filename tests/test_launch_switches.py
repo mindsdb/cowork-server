@@ -69,6 +69,7 @@ LAUNCH_ONLY = (
     "SSLKEYLOGFILE",
     "OPENSSL_CONF",
     "OPENSSL_MODULES",
+    "ANTON_HTML_LINT_APP",
 )
 LAUNCH_ONLY_FOLDED = frozenset(name.lower() for name in LAUNCH_ONLY)
 PROD_HOSTS = {

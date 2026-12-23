@@ -5,10 +5,10 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 from uuid import UUID, uuid5
 
+from markdown_it import MarkdownIt
 from sqlalchemy import and_, func, tuple_
 from sqlmodel import Session, col, select
 
-from cowork.factory.dialect import contains_bytes
 from cowork.factory.library_contracts import Anchor, LibraryPage
 from cowork.factory.models import FactoryEventRow, FactorySessionRow, FactoryWorkItemMember, FactoryWorkItemRow, LibraryPageRow, PageBlobRow, PageVersionRow
 
@@ -59,52 +59,106 @@ def latest_contributors(*, session: Session, page_ids: Sequence[str]) -> dict[st
     return {page_id: (writer, projection or {}, saved_at) for page_id, writer, projection, saved_at in session.exec(summaries)}
 
 
-def passage_writer(*, session: Session, page: LibraryPageRow, anchor: Anchor) -> str | None:
-    """Identify the version that introduced the selected words in their uninterrupted run up to the anchor.
+_READER = MarkdownIt("commonmark").enable("strikethrough")
 
-    An ambiguous passage has no single writer. Verify membership before making its author a delivery target.
-    """
-    versions = select(PageVersionRow.version, PageVersionRow.actor).where(
-        PageVersionRow.page_id == page.page_id, PageVersionRow.version <= anchor.version,
-    )
-    body = session.exec(select(PageBlobRow.body).join(
-        PageVersionRow, col(PageBlobRow.sha256) == col(PageVersionRow.sha256),
-    ).where(PageVersionRow.page_id == page.page_id, PageVersionRow.version == anchor.version)).first()
-    if body is None:
+
+def _passage_sections(body: bytes) -> dict[tuple[str, str], tuple[str, dict[int, int]]]:
+    """Index reader text and block starts once per version, including selections across paragraphs."""
+    section = stage = ""
+    blocks: dict[tuple[str, str], list[tuple[int, str]]] = {}
+    heading = None
+    for token in _READER.parse(body.decode("utf-8", "replace")):
+        if token.type == "heading_open":
+            heading = token.tag
+            continue
+        if token.type == "inline":
+            text = "".join(
+                " " if part.type in ("softbreak", "hardbreak") else part.content
+                for part in token.children or () if part.type != "html_inline"
+            )
+        elif token.type in ("fence", "code_block"):
+            text = token.content
+        else:
+            continue
+        text = " ".join(text.split())
+        if heading in ("h1", "h2"):
+            section, stage = text, ""
+        elif heading == "h3":
+            stage = text
+        heading = None
+        if text and token.map:
+            blocks.setdefault((section, stage), []).append((token.map[0] + 1, text))
+    indexed = {}
+    for key, parts in blocks.items():
+        starts = {}
+        offset = 0
+        for line, text in parts:
+            starts[line] = offset
+            offset += len(text) + 1
+        indexed[key] = (" ".join(text for _, text in parts), starts)
+    return indexed
+
+
+def _passages_writer(*, session: Session, page: LibraryPageRow, anchors: Sequence[Anchor]) -> str | None:
+    """Trace the selected words back through uninterrupted saves. A mixed or ambiguous send has no single writer."""
+    if not anchors or any(not a.quote or a.page_id != page.page_id or a.version > page.head_version for a in anchors):
         return None
-    quote = anchor.quote.encode()
-    if not quote or quote not in body:
-        return None
-    if body.count(quote) > 1:
-        # Use the saved surrounding text to distinguish equal passages. A single writer is required for delivery.
-        quote = anchor.prefix.encode() + quote + (b"" if anchor.end_quote else anchor.suffix.encode())
-        if body.count(quote) != 1:
-            return None
-    # Compare UTF-8 blobs inside the database so reading a passage doesn't load the whole document history.
-    matching = contains_bytes(session, col(PageBlobRow.body), quote)
-    if anchor.end_quote:
-        matching = and_(matching, contains_bytes(session, col(PageBlobRow.body), anchor.end_quote.encode()))
-    missing = select(func.max(PageVersionRow.version)).join(
+    versions = select(PageVersionRow.version, PageVersionRow.actor, PageBlobRow.body).join(
         PageBlobRow, col(PageBlobRow.sha256) == col(PageVersionRow.sha256),
-    ).where(PageVersionRow.page_id == page.page_id, PageVersionRow.version <= anchor.version,
-            ~matching).correlate(None).scalar_subquery()
-    first = session.exec(versions.where(PageVersionRow.version > func.coalesce(missing, 0)).order_by(
-        PageVersionRow.version,
-    ).limit(1)).first()
-    if first is None or first.actor.get("kind") != "session":
+    ).where(PageVersionRow.page_id == page.page_id, PageVersionRow.version <= max(a.version for a in anchors)).order_by(
+        col(PageVersionRow.version).desc(),
+    )
+    active = dict(enumerate(anchors))
+    targets: dict[int, tuple[str, str]] = {}
+    writers: list[str | None] = [None] * len(anchors)
+    rows = session.exec(versions.execution_options(yield_per=1))
+    try:
+        for version, actor, body in rows:
+            sections = _passage_sections(body)
+            for index, anchor in list(active.items()):
+                if version > anchor.version:
+                    continue
+                if version == anchor.version:
+                    target = next((key for key, (_, starts) in sections.items() if anchor.block_line in starts), None)
+                    if target is None:
+                        return None
+                    targets[index] = target
+                if index not in targets:
+                    return None
+                text, starts = sections.get(targets[index], ("", {}))
+                start = text.find(anchor.quote)
+                end = start + len(anchor.quote)
+                if start < 0 or (anchor.end_quote and text.find(anchor.end_quote, end) < 0):
+                    del active[index]
+                    continue
+                if text.find(anchor.quote, start + 1) >= 0:
+                    return None
+                if version == anchor.version:
+                    line = max(line for line, offset in starts.items() if offset <= start)
+                    if line != anchor.block_line:
+                        return None
+                writers[index] = actor.get("id") if actor.get("kind") == "session" else None
+            if not active:
+                break
+    finally:
+        rows.close()
+    writer = writers[0]
+    if writer is None or any(other != writer for other in writers):
         return None
     return session.exec(select(FactoryWorkItemMember.session_id).where(
-        FactoryWorkItemMember.work_item_id == page.work_item_id, FactoryWorkItemMember.session_id == first.actor["id"],
+        FactoryWorkItemMember.work_item_id == page.work_item_id, FactoryWorkItemMember.session_id == writer,
     )).first()
+
+
+def passage_writer(*, session: Session, page: LibraryPageRow, anchor: Anchor) -> str | None:
+    return _passages_writer(session=session, page=page, anchors=[anchor])
 
 
 def findings_writer(*, session: Session, page: LibraryPageRow, anchors: Sequence[Anchor] = ()) -> str | None:
     if not shared_findings(page, session=session):
         return page.writer_session_id
     if anchors:
-        unique = {(a.version, a.quote, a.end_quote, a.prefix, a.suffix): a for a in anchors}
-        writers = {passage_writer(session=session, page=page, anchor=anchor) for anchor in unique.values()}
-        return writers.pop() if len(writers) == 1 else None
+        return _passages_writer(session=session, page=page, anchors=anchors)
     latest = latest_contributors(session=session, page_ids=[page.page_id]).get(page.page_id)
     return latest[0] if latest else None
 
