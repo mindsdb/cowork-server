@@ -361,12 +361,14 @@ def note(events: Iterable[EnvLineIgnored | EnvFileUnread]) -> None:
             key = _key(event)
             if key in record.events:
                 continue
-            if record.per_name[key.name] >= MAX_LINES_PER_NAME:
-                if key.name not in record.full:
-                    record.full.add(key.name)
+            # Settings fold names with str.lower(). Keep the spelling on the event.
+            limit_key = key.name._replace(name=key.name.name.lower())
+            if record.per_name[limit_key] >= MAX_LINES_PER_NAME:
+                if limit_key not in record.full:
+                    record.full.add(limit_key)
                     record.unlogged.append(key.name)
                 continue
-            record.per_name[key.name] += 1
+            record.per_name[limit_key] += 1
             record.events[key] = event
             record.unlogged.append(event)
         if not record.unlogged or not _log.hasHandlers():

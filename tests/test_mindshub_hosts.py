@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
 
@@ -90,6 +91,28 @@ def _ignored_lines() -> list[tuple[str, str, str]]:
         for event in env_lines.noted()
         if isinstance(event, EnvLineIgnored)
     ]
+
+
+def test_warning_limit_groups_case_spellings_per_file(caplog):
+    caplog.set_level(logging.WARNING, logger=env_lines.__name__)
+    spellings = ("Example_Setting", "EXAMPLE_SETTING", "example_setting")
+    now = datetime.now(UTC)
+    inputs = [
+        ("first", spellings[index % len(spellings)], str(index))
+        for index in range(env_lines.MAX_LINES_PER_NAME + 3)
+    ]
+    inputs.extend([("second", spellings[0], "0"), ("first", "OTHER_SETTING", "0")])
+    env_lines.note(
+        EnvLineIgnored.of(file=file, line=env_lines.DotenvLine(name=name, text=value), value=value, at=now)
+        for file, name, value in inputs
+    )
+
+    retained = inputs[:env_lines.MAX_LINES_PER_NAME] + inputs[-2:]
+    assert [(event.file, event.name, event.value) for event in env_lines.noted()] == retained
+    logged = [record for record in caplog.records if getattr(record, "event", None) == "env_line_ignored"]
+    assert [(record.env_file, record.env_name, record.env_value) for record in logged] == retained
+    overflow = [record for record in caplog.records if getattr(record, "event", None) == "env_lines_not_listed"]
+    assert [(record.env_file, record.env_name) for record in overflow] == [inputs[env_lines.MAX_LINES_PER_NAME][:2]]
 
 
 class TestDesktopEnvLines:
