@@ -2612,3 +2612,22 @@ def test_a_typing_goal_comes_from_inputs_text_never_the_goal():
     by_name = {t["function"]["name"]: t["function"] for t in operator.TOOLS + operator.DESKTOP_TOOLS}
     assert "submit" in by_name["operate_computer"]["parameters"]["properties"]
     assert "never where typed words come from" in by_name["operate_computer"]["parameters"]["properties"]["inputs"]["description"]
+
+
+SLACK_UP = {"app": "Slack", "window_title": "all-eng_product - Brightline - Slack", "running": ["Slack", "Google Chrome"]}
+
+
+async def test_an_app_the_quick_move_already_brought_up_is_said_without_a_look(inference, mac, no_server_work):
+    # 11:08: "go to Slack" was moved locally in 142 ms, then the round looked at Slack to say so.
+    for said in ("Hey, can you go to Slack", "bring slack to the front please", "Can you go to my Slack window please"):
+        answered = await _operate({"messages": [{"role": "user", "content": said}],
+                                   "capabilities": ["look_at_screen", "open_app"], "screen": SLACK_UP})
+        assert answered.status_code == 200, answered.text
+        assert answered.json() == {"content": "Slack's up.", "tool_calls": []}
+    assert inference.seen == []  # no model, no look
+    # Anything more than bringing it up, another app, or another window still goes to the round.
+    for said, screen in (("what's on Slack", SLACK_UP), ("go to Chrome", SLACK_UP),
+                         ("switch to the other slack window", SLACK_UP), ("go to Slack", {**SLACK_UP, "app": "Google Chrome"})):
+        await _operate({"messages": [{"role": "user", "content": said}], "capabilities": ["look_at_screen", "open_app"],
+                        "screen": screen})
+    assert len(inference.seen) >= 4

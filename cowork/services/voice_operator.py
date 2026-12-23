@@ -687,6 +687,26 @@ def loop_goal(answer: dict[str, Any], messages: list[Any]) -> dict[str, Any]:
     return {**answer, "tool_calls": calls} if calls else answer
 
 
+def already_up(said: str, screen: Any) -> dict[str, Any] | None:
+    """A request only to bring up an app (voice_step's rules: ``app_open``, or ``window_pick`` naming nothing but the
+    app) when the screen already shows that app in front, as the call's quick move leaves it: "<App>'s up.", with no
+    look and no model. The 11:08 call looked at Slack after the move had brought it up, and said so slowly."""
+    from cowork.services import voice_step
+
+    seen = getattr(screen, "screen", None)
+    front = str(getattr(seen, "app", "") or "").strip()
+    if not said or not front or getattr(seen, "own", False):
+        return None
+    running = [str(a) for a in (getattr(seen, "running", None) or []) if a]
+    picked = voice_step.pick_rules(said, {"front_app": front, "apps": [front, *running]})
+    if picked is None or not (picked.macro == "app_open" or (picked.macro == "window_pick" and set(picked.params) == {"app"})):
+        return None
+    app = str(picked.params.get("app") or "")
+    if not app or not (app.casefold() == front.casefold() or app.casefold() in front.casefold().split()):
+        return None
+    return {"content": f"{front}'s up.", "tool_calls": []}
+
+
 #: What a round may still do once a computer task for the person's request came back done.
 _ACTING = frozenset({OPERATE_COMPUTER, "open_app", LOOK_AT_SCREEN})
 
@@ -2089,6 +2109,8 @@ async def run_round(
     if messages and messages[-1].role == "user" and (
             widget := widget_call(_person_request(messages), offered, installed, docked)):
         return finish("ok", widget, DECISION_ROUTE)
+    if messages and messages[-1].role == "user" and (up := already_up(_person_request(messages), screen)):
+        return finish("ok", up, DECISION_ROUTE)
 
     frame = (messages[-1].image if messages else None) or (screen.frame if screen is not None else None)
     if screen is not None and frame and (look_id := voice_screen.is_look_result(messages)):
