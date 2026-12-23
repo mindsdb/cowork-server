@@ -133,18 +133,40 @@ def _recipient(*, db_uri: str, owner: str, ask_id: str) -> _Delivery | None:
             return _Delivery(session_id=row.session_id, launch_seq=launch.launch_seq,
                              line=f"{SKILL_STEP_LINE} (record {row.opened_seq})",
                              model=agent.pick.model, effort=agent.pick.effort)
-        if (item.state != "in_progress" or item.flow_step != "start_work"
-                or current_flow_session(session=db, item=item) != row.session_id):
-            return None
-        signed = approved_start_draft(session=db, item=item, subject_session_id=row.session_id)
-        if (signed is None or signed.ask_id != ask_id
-                or not linear_ticket_pending(session=db, item=item, signed=signed)):
+        if not _ticket_line_due(db=db, row=row, item=item):
             return None
         # The sequence identifies this signed draft even if the same chat later signs off a revised draft.
         line = (f"The ticket draft is signed off (record {row.opened_seq}). Read sign_off with work_item_get "
                 "and call linear_issue_create to show the ticket for approval.")
         return _Delivery(session_id=row.session_id, launch_seq=launch.launch_seq, line=line,
                          model=agent.pick.model, effort=agent.pick.effort)
+
+
+def _ticket_line_due(*, db: Session, row: AskRow, item: WorkItem) -> bool:
+    """Whether the signed draft ``row`` is the one whose Linear ticket ``item``'s Plan still has to preview."""
+    if (row.session_id is None or item.state != "in_progress" or item.flow_step != "start_work"
+            or current_flow_session(session=db, item=item) != row.session_id):
+        return False
+    signed = approved_start_draft(session=db, item=item, subject_session_id=row.session_id)
+    return signed is not None and signed.ask_id == row.ask_id and linear_ticket_pending(session=db, item=item, signed=signed)
+
+
+def line_due(*, db: Session, owner: str, session_id: str) -> bool:
+    """Whether a line still goes to ``owner``'s Anton agent in ``session_id``, read in the caller's transaction."""
+    for row in db.exec(select(AskRow).where(*_due(owner), AskRow.session_id == session_id)).all():
+        if row.kind == "skill_stop":
+            if skill_line_due(db=db, row=row):
+                return True
+            continue
+        if row.work_item_id is None:
+            continue
+        try:
+            item = get_work_item_in_transaction(session=db, owner_user_id=owner, work_item_id=row.work_item_id)
+        except WorkItemNotFound:
+            continue
+        if _ticket_line_due(db=db, row=row, item=item) and not _can_never_go(db=db, row=row, item=item):
+            return True
+    return False
 
 
 def _settle_saved(*, db_uri: str, owner: str, ask_id: str, delivery: _Delivery) -> bool:
