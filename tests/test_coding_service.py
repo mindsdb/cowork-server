@@ -3318,9 +3318,9 @@ def test_remove_and_steer_refuse_a_wrap_up_text(tmp_path: Path) -> None:
     queued = service.queue_turn(created.id, WRAP_UP_TEXT, factory_input=WRAP_UP, first=True)
     instruction_id = queued.queued_instructions[0].id
 
-    with pytest.raises(WrapUpInstruction, match="Use Stop now"):
+    with pytest.raises(WrapUpInstruction, match="Use Stop to end it without its note"):
         service.remove_queued_turn(created.id, instruction_id)
-    with pytest.raises(WrapUpInstruction, match="Use Stop now"):
+    with pytest.raises(WrapUpInstruction, match="Use Stop to end it without its note"):
         service.steer_queued_turn(created.id, instruction_id)
     assert _queued_prompts(service, created.id) == [WRAP_UP_TEXT]
     assert engine.steers == []
