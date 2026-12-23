@@ -57,12 +57,16 @@ class LocalEngineRequests:
         approval.future.add_done_callback(settle)
         return InputRequest(future=reply, abandon=approval.abandon, withdraw=approval.withdraw)
 
+    def ask(self, method: str, params: dict | None) -> dict:
+        """Block the calling thread until the request is answered. A request that can't be shown raises."""
+        return self.begin(method, params).future.result()
+
     def __call__(self, method: str, params: dict | None) -> dict:
         # This runs on the engine client's only reader. An exception there
         # ends the client and with it the task's turn, so a request that
         # cannot be shown is refused instead.
         try:
-            return self.begin(method, params).future.result()
+            return self.ask(method, params)
         except Exception as exc:
             # Validation exceptions may contain the agent's original input.
             logger.warning("Coding task %s could not handle the engine's %s request (%s)", self.session_id, method, type(exc).__name__)
