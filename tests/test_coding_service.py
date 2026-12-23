@@ -2714,7 +2714,7 @@ def _task_with_a_running_turn(tmp_path: Path, engine: FakeEngine, mode: Permissi
         SessionCreateRequest(path=str(repository(tmp_path)), prompt="First turn", permission_mode=mode),
         CREDS, "fake", "fake-model",
     )
-    assert engine.started.wait(timeout=1)
+    assert engine.started.wait(timeout=10)  # a loaded runner with coverage can take over a second to start the turn
     return service, created
 
 
