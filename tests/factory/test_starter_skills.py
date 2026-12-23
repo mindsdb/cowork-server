@@ -7,7 +7,7 @@ from anton.core.tools.skill_format import parse_skill_dir
 
 from cowork.factory.contract import ASK_PLAN_MAX_CHARS
 from cowork.factory.starter_skills import (
-    AGENT_SKILLS, FACTORY_SKILL_SLUGS, review_facts_instruction, starter_skill_names,
+    AGENT_SKILLS, FACTORY_SKILL_SLUGS, SHARED_REVIEW_SKILL, review_facts_instruction, starter_skill_names,
 )
 from cowork.services.skills import BUILTIN_SKILL_SLUGS, BUILTIN_SKILLS_DIR
 
@@ -196,13 +196,14 @@ def test_the_shared_review_runs_a_vulnerability_pass_over_the_diff():
 
 @pytest.mark.parametrize("name", ("kickoff-ticket", "review-own-pr"))
 def test_build_and_review_load_the_shared_review_by_its_name(name):
-    # Cowork puts a required skill in the agent's folder and loads none of them, so the step has to name it.
+    # Cowork puts a required skill in the agent's folder and loads none of them, so the step names it, as the frame does.
     assert "cowork-review" in packaged(name).metadata["cowork.requires"]
     assert re.search(r"load (and use|the) cowork-review", prose(name))
+    assert SHARED_REVIEW_SKILL == "cowork-review"
 
 
 def test_review_folds_the_passs_findings_into_its_fix_plan_and_reports_what_stays_open():
-    in_order(prose("review-own-pr"), "2. fix plan.", "its vulnerability pass included",
+    in_order(prose("review-own-pr"), "2. fix plan.", "load the cowork-review skill first", "its vulnerability pass included",
              "repair of each high and medium finding", "sign-off", "send open_high_findings",
              "name each one first in the summary")
 

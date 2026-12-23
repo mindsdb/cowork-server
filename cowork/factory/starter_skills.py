@@ -18,8 +18,12 @@ AGENT_SKILLS: dict[FlowAgent, str] = {
     "pr_review": "pr-review",
     "coordinator": "coordinator",
 }
+#: The skill that Build and Review check a change with. Cowork puts it in their folder, and their frame has them load
+#: it with their job skill (``launch_frame.agent_frame``), since no harness loads a skill that another one requires.
+SHARED_REVIEW_SKILL = "cowork-review"
+SHARED_REVIEW_AGENTS: frozenset[FlowAgent] = frozenset({"build", "review"})
 KIND_SKILLS: dict[WorkKind, str] = {kind: kind.replace("_", "-") for kind in get_args(WorkKind)}
-FACTORY_SKILL_SLUGS = frozenset((*KIND_SKILLS.values(), *AGENT_SKILLS.values(), "cowork-review", "anton-git-pr", "findings-format",
+FACTORY_SKILL_SLUGS = frozenset((*KIND_SKILLS.values(), *AGENT_SKILLS.values(), SHARED_REVIEW_SKILL, "anton-git-pr", "findings-format",
                                  "work-item-format"))
 # A personal copy records the packaged skill's identity in this flat metadata field.
 FACTORY_BUILTIN_ORIGIN = "cowork.builtin"
@@ -37,8 +41,8 @@ def starter_skill_names(work_kind: WorkKind | None, flow_agent: FlowAgent) -> tu
         return (agent_skill,)
     names = [KIND_SKILLS[work_kind]] if work_kind is not None else []
     names.append(agent_skill)
-    if flow_agent in ("build", "review"):
-        names.append("cowork-review")
+    if flow_agent in SHARED_REVIEW_AGENTS:
+        names.append(SHARED_REVIEW_SKILL)
     names.append("findings-format")
     if flow_agent in ("build", "review", "debug"):
         names.append("work-item-format")

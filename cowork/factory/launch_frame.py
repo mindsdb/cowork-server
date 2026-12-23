@@ -28,7 +28,9 @@ from cowork.factory.handoffs import PLAN_STEPS, following_agent, sign_off_succes
 from cowork.factory.models import AskRow
 from cowork.factory.plan_estimates import ANTON_PLAN_APPROVAL
 from cowork.factory.stage_steps import StageStep
-from cowork.factory.starter_skills import AGENT_SKILLS, FACTORY_PLUGIN_SKILL_PREFIX
+from cowork.factory.starter_skills import (
+    AGENT_SKILLS, FACTORY_PLUGIN_SKILL_PREFIX, SHARED_REVIEW_AGENTS, SHARED_REVIEW_SKILL,
+)
 from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, WRITERS, FlowAgent, WorkItem, short_work_item_id
 
 #: The harnesses that also read the role-specific stops and hand-off.
@@ -368,7 +370,11 @@ def agent_frame(
         return ""
     served = served_tools(flow_agent=flow_agent, harness=harness, work_item_id=item.id)
     slug = skill_slug or AGENT_SKILLS[flow_agent]
-    skill = FACTORY_PLUGIN_SKILL_PREFIX + slug if harness == "claude_code" and namespace_skill else slug
+    prefix = FACTORY_PLUGIN_SKILL_PREFIX if harness == "claude_code" and namespace_skill else ""
+    skill = prefix + slug
+    # A person's skill under another name says what it needs itself.
+    review_skill = (f" Load {prefix}{SHARED_REVIEW_SKILL} with it."
+                    if flow_agent in SHARED_REVIEW_AGENTS and slug == AGENT_SKILLS[flow_agent] else "")
     kind = item.work_kind.replace("_", " ") if item.work_kind else "no kind"
     short_id = short_work_item_id(work_item_id=item.id)
     # The start box keeps the whole typed text as the title, so its line breaks stay out of the frame's lines.
@@ -401,7 +407,7 @@ def agent_frame(
                     f"{report_asks}")
         lines = [
             f'You are the {FLOW_AGENT_LABELS[flow_agent]} agent on work item {short_id} ({kind}), "{title}".'
-            + (f" Your job skill is {skill}." if skill_available else ""),
+            + (f" Your job skill is {skill}.{review_skill}" if skill_available else ""),
             work,
         ]
         if flow_agent in FINDINGS_FIRST_AGENTS and "memory_read" in served:
