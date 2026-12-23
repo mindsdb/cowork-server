@@ -14,9 +14,9 @@ agent's question, a sign-off, a permission prompt, the sub-issues' card), and wh
 new plan, a Dismiss, and a second crash or quit.
 
 Changed: a must-hold case changes only by its kept cards, and at an ``ask_user`` timeout by the call's result, which
-tells the agent that the question stays in the Inbox. Three free cases change a line and open no card: a Dismiss finds
+tells the agent that the question stays in the Inbox. Two free cases change a line and open no card: a Dismiss finds
 the kept card the head opened, and an Esc on a draft PR call withdraws its request as "Request canceled", not "Hold
-lost", and a Done over a restored agent at rest sends no Stop.
+lost".
 
 The set drops no case, since the base expresses each one. Three steps run as approximations:
 
@@ -71,7 +71,6 @@ The numbers, over 47 cases (18 must hold, 29 must stay free):
     crash and restore bring nothing back at either commit.
   - esc_draft_pr_call: the Esc withdraws the request as "Request canceled" at the head and "Hold lost" at the base.
     Neither leaves a card.
-  - done_after_restore: the restored agent is at rest, so the close ends it without the Stop the base sends first.
 """
 
 from pathlib import Path
@@ -130,7 +129,6 @@ MCP_RECONNECTS = ("mcp_reconnect_then_crash", "mcp_reconnect_then_quit")
 #: The free cases whose other records change at the head, though neither leaves a card.
 DISMISSED = "dismiss_then_restore"
 ESC = "esc_draft_pr_call"
-AT_REST = "done_after_restore"
 
 
 def _expected(case: str) -> KeptRun:
@@ -143,8 +141,6 @@ def _expected(case: str) -> KeptRun:
     if case == DISMISSED:
         expected.results = ["dismissed 1 kept cards" if line == "dismissed 0 kept cards" else line
                             for line in base.results]
-    if case == AT_REST:
-        expected.results = [line for line in base.results if line != "Stop: 200"]
     if case == ESC:
         for ask in expected.asks:
             ask.reasons = ["Request canceled" if reason == "Hold lost" else reason for reason in ask.reasons]
@@ -176,8 +172,8 @@ def test_the_numbers_the_docstring_gives():
         closed = {ask.name for ask in BASE.case(case).asks if ask.state in ("withdrawn", "expired")}
         assert {card.of for card in cards} <= closed, case
     changed = [case for case in ALL_CASES if _expected(case) != BASE.case(case)]
-    assert changed == [case for case in ALL_CASES if case in KEPT or case in (DISMISSED, ESC, AT_REST)]
-    assert len(changed) == 21
+    assert changed == [case for case in ALL_CASES if case in KEPT or case in (DISMISSED, ESC)]
+    assert len(changed) == 20
 
 
 def _check(case: str, head: KeptRun) -> None:
