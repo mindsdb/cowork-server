@@ -192,6 +192,15 @@ class SessionLifecycleOperations:
             child_ports = {}
             child_environment = parent.environment
             instructions = parent.developer_instructions
+        if project and parent.factory_owned and not parent.skill_instructions:
+            # A Factory agent reads the team's instruction files at each open and saves none, and its fork is a Code
+            # task, which reads only its own saved instructions. An older agent's task still saves them.
+            from cowork.factory.standards import with_team_instructions
+            from cowork.factory.team_guidance import read_team_guidance
+
+            instructions = with_team_instructions(
+                instructions=instructions, team=read_team_guidance(bindings=project.skill_sources),
+            )
 
         prepared_kind = prepared.workspace_kind if isinstance(prepared, TaskWorkspace) else prepared.kind
         prepared_warning = None if isinstance(prepared, TaskWorkspace) else prepared.warning
