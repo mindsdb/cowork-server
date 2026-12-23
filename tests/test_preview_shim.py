@@ -1542,3 +1542,69 @@ def test_print_is_taken_from_the_parent_only_with_its_tag():
         "print({ data: { type: 'print' } });\n"
         "print({ data: 'print' });"
     ) == 0
+
+
+# The controls' tokens and the base sheet (owner's request: previews on the theme's background, controls in the app's
+# style). A stand-in head, createElement and getComputedStyle; a page's own text color and background are set per test.
+_STYLED = r"""
+const head = html.add(new El('head'));
+head.insertBefore = (child, before) => { child.parentElement = head; head.children.unshift(child); };
+fakeDocument.head = head;
+fakeDocument.createElement = (tag) => Object.defineProperty(new El(tag), 'textContent', { value: '', writable: true });
+const page = { color: null, bg: null };
+html.style.removeProperty = (name) => { delete html.style[name]; if (name === 'color-scheme') delete html.style.colorScheme; };
+fakeWindow.getComputedStyle = (el) => ({
+  color: page.color || (html.style.colorScheme === 'dark' ? 'rgb(255, 255, 255)' : 'rgb(0, 0, 0)'),
+  backgroundColor: el === html ? (html.style['background-color'] ? 'rgb(1, 2, 3)' : 'rgba(0, 0, 0, 0)') : (page.bg || 'rgba(0, 0, 0, 0)'),
+});
+const styled = () => process.stderr.write(JSON.stringify({
+  sheets: head.children.filter((c) => c.id === 'anton-host-base').length,
+  first: head.children[0] && head.children[0].id, css: (head.children[0] || {}).textContent || '',
+  bg: html.style['background-color'] || null, scheme: html.style.colorScheme || null, vars: hostVars(),
+}));
+"""
+
+_CONTROL_VARS = {"accentSolid": "#d43f1e", "accentInk": "#ffffff", "control": "#26262b", "borderStrong": "#3f3f46",
+                 "ring": "rgb(212 63 30 / 40%)", "hover": "#2f2f35", "track": "#1f1f23", "selected": "#3a3a40"}
+
+
+def _run_styled(scenario: str) -> dict:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    script = _VIEW_HARNESS.replace("__SHIM__", _node_shim()).replace("__SCENARIO__", _THEME + _STYLED + scenario + "\nstyled();")
+    done = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30, check=True)
+    return json.loads(done.stderr)
+
+
+@pytest.mark.parametrize("mode", ["light", "dark"])
+def test_the_controls_tokens_and_one_base_sheet_land_first_under_either_theme(mode):
+    out = _run_styled(_vars({**_HOST_VARS, **_CONTROL_VARS}, mode) + _vars({**_HOST_VARS, **_CONTROL_VARS}, mode))
+    assert out["vars"]["--host-accent-solid"] == "#d43f1e" and out["vars"]["--host-border-strong"] == "#3f3f46"
+    assert {f"--host-{k}" for k in ("accent-ink", "control", "ring", "hover", "track", "selected")} <= set(out["vars"])
+    assert out["sheets"] == 1 and out["first"] == "anton-host-base"  # once, before any style of the page's own
+    assert out["scheme"] == mode and out["bg"] == "var(--host-bg, Canvas)"
+
+
+def test_a_custom_skins_tokens_follow_it_and_unsafe_ones_are_dropped():
+    skin = {**_CONTROL_VARS, "accentSolid": "#7c3aed", "ring": "url(https://evil.example/x)"}
+    out = _run_styled(_vars(_CONTROL_VARS, "dark") + _vars(skin, "dark"))
+    assert out["vars"]["--host-accent-solid"] == "#7c3aed" and "--host-ring" not in out["vars"]
+
+
+def test_every_base_rule_yields_to_the_pages_own_styles():
+    css = _run_styled(_vars(_CONTROL_VARS, "dark"))["css"]
+    rules = [r.strip() for r in css.split("}") if r.strip()]
+    assert rules and all(r.startswith(":where(") for r in rules)  # zero specificity: any page selector wins
+    for token in ("--host-accent-solid", "--host-control", "--host-border-strong", "--host-ring", "--host-hover",
+                  "--host-track", "--host-selected", "accent-color", "[role=tab]", "[aria-pressed=true]", ":focus-visible"):
+        assert token in css, token
+
+
+def test_the_background_and_scheme_only_where_the_page_leaves_them_to_the_theme():
+    # The page paints its own background: the root's stays its own.
+    out = _run_styled("page.bg = 'rgb(250, 250, 250)';" + _vars(_CONTROL_VARS, "dark"))
+    assert out["bg"] is None and out["scheme"] == "dark"
+    # Its own dark text with no background: neither the dark scheme nor the dark background (it stays readable).
+    out = _run_styled("page.color = 'rgb(20, 20, 20)';" + _vars(_CONTROL_VARS, "dark"))
+    assert out["scheme"] is None and out["bg"] is None
