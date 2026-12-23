@@ -950,3 +950,26 @@ def test_words_submitted_in_a_terminal_are_a_send_asked_once_with_the_words():
     # A command said as one runs as before (a risky one asked); typing without Return is typing.
     assert voice_step.pick_rules("run ls", term).params == {"text": "ls", "submit": True}
     assert voice_step.pick_rules('type "ship it"', term).macro == "type_text"
+
+
+def test_live_pass_rows_open_and_click_by_the_names_on_screen():
+    rows = ["Inbox", "Invoice INV-0042", "Launch checklist", "Kenzie Example, Lunch on Friday?", "weekly standup"]
+    ctx = {"front_app": "Google Chrome", "front_window": "Inbox - Mail", "screen_names": rows, "memory": {}}
+    assert voice_step.pick_rules("open the email about the invoice", ctx).params == {"label": "Invoice INV-0042"}
+    assert voice_step.pick_rules("open the first email about the launch", ctx).params == {"label": "Launch checklist"}
+    for say in ("click on weekly standup in the sidebar", "click weekly standup on the left"):
+        assert voice_step.pick_rules(say, ctx).params == {"label": "weekly standup"}, say
+    # A name on screen that holds where-words keeps them.
+    assert voice_step.pick_rules("click Notes on the left", {**ctx, "screen_names": ["Notes on the left"]}).params == {
+        "label": "Notes on the left"}
+
+
+def test_right_after_a_scroll_too_far_and_back_a_little_scroll_the_other_way():
+    after = {"front_app": "Slack", "memory": {"last_macro": {"macro": "scroll", "params": {"dir": "down", "amount": "page"}},
+                                             "last_place": {"app": "Slack"}}}
+    for say in ("too far", "go back a little", "back a bit", "whoa, too far", "te pasaste"):
+        got = voice_step.pick_rules(say, after)
+        assert (got.macro, got.params) == ("scroll", {"dir": "up", "amount": "bit"}), say
+    # Not after a scroll, or a plain "go back": as before.
+    assert voice_step.pick_rules("go back", after).macro != "scroll"
+    assert voice_step.pick_rules("too far", {"front_app": "Slack", "memory": {}}).macro != "scroll"

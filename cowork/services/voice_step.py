@@ -672,6 +672,7 @@ def terminal_send(out: Pick, context: dict) -> Pick:
 _ROW_KINDS = frozenset("email emails mail mails message messages thread threads row rows one ones item items file files "
                        "doc docs document documents event events result results invoice invoices".split())
 _ROW_BY = frozenset("about from called named titled regarding re".split())
+_ROW_ARTICLES = frozenset("the a an my our this that el la los las un una mi".split())
 _ROW_ORDS = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5, "last": -1, "latest": 1, "newest": 1, "top": 1}
 
 
@@ -698,7 +699,7 @@ def _about_row(out: Pick, context: dict) -> Pick:
     head = [w.casefold().strip(",.") for w in words[:by] if w.casefold() not in ("the", "a", "an", "that", "this")]
     if not head or head[-1] not in _ROW_KINDS or len(head) > 2 or (len(head) == 2 and head[0] not in _ROW_ORDS):
         return out
-    said = name_tokens(" ".join(words[by + 1:]))
+    said = [w for w in name_tokens(" ".join(words[by + 1:])) if w not in _ROW_ARTICLES]  # "about the invoice": invoice
     if not said:
         return out
     held = [n for n in _name_pool(context) if set(said) <= set(name_tokens(n)) and not same_name(" ".join(said), n)]
@@ -714,9 +715,31 @@ def _about_row(out: Pick, context: dict) -> Pick:
     return Pick("ask", {"question": f"I don't see one {what}. Which one do you mean?"}, place=out.place, confidence=GUESS)
 
 
+#: Where an item is, said after its name ("weekly standup in the sidebar"): never part of the label.
+_WHERE_TAILS = ("in the sidebar", "on the sidebar", "in the side bar", "in the left sidebar", "in the left panel",
+                "in the left pane", "on the left", "on the right", "at the top of the list", "at the bottom of the list",
+                "at the top", "at the bottom", "in the list", "in the menu", "in the toolbar", "en la barra lateral",
+                "a la izquierda", "a la derecha", "arriba", "abajo")
+
+
+def _without_where(label: str, context: dict) -> str:
+    """A click label without a trailing where ("in the sidebar"), unless the whole label is a name on screen."""
+    if any(same_name(label, n) for n in _name_pool(context)):
+        return label
+    low = label.casefold().rstrip(" .")
+    for tail in _WHERE_TAILS:
+        if low.endswith(" " + tail) and len(low) > len(tail) + 1:
+            return label[:len(low) - len(tail)].rstrip(" ,")
+    return label
+
+
 def _tidy_params(out: Pick, context: dict) -> None:
     """A pick's params as the client reads them: no pronoun targets, folders by their shown names, the focused
-    field for typing."""
+    field for typing, a click's label without where it is."""
+    if out.macro == "click":
+        for k in ("label", "target"):
+            if isinstance(out.params.get(k), str):
+                out.params[k] = _without_where(out.params[k], context)
     for k in ("target", "item", "control", "label", "to") + (("what",) if out.macro == "drag" else ()):
         v = out.params.get(k)
         if not isinstance(v, str):
@@ -863,6 +886,23 @@ def _with_value(last: dict, value: str) -> dict | None:
     return {"macro": last["macro"], "params": params}
 
 
+_OPPOSITE = {"up": "down", "down": "up", "left": "right", "right": "left"}
+#: Right after a scroll, words that undo part of it: "too far", "go back a little", "back up a bit", "te pasaste".
+_BACK_A_BIT = re.compile(r"(?i)(?:(?:no|oops|whoa|okay|ok)[,.!]?\s+)?(?:(?:that's |you went |it's )?too far|(?:go |come )?back"
+                         r" (?:a (?:little|bit|tad)|a little bit|some|slightly)|te pasaste|"
+                         r"(?:vuelve|regresa) un poco|un poco (?:atrás|para atrás))[.!]?")
+
+
+def _scrolled_back(last: dict | None, bare: str) -> Pick | None:
+    """Right after a scroll, "too far" / "go back a little": a bit of scroll the other way, never a "Back" button."""
+    if not isinstance(last, dict) or last.get("macro") != "scroll" or not _BACK_A_BIT.fullmatch(bare.strip()):
+        return None
+    params = dict(last.get("params") or {})
+    went = str(params.get("dir") or ("up" if params.get("amount") == "top" else "down"))
+    return Pick("scroll", {**{k: v for k, v in params.items() if k == "area"}, "dir": _OPPOSITE.get(went, "up"),
+                           "amount": "bit"}, confidence=SURE)
+
+
 def _scaled(last: dict, scale: str) -> dict | None:
     if not isinstance(last, dict) or not last.get("macro"):
         return None
@@ -963,6 +1003,8 @@ def _meta(raw: str, t: str, low: str, spelled: str | None, context: dict, mem: d
                                              "find_on_page", "open_place", "drag", "list_rows"):
             return _p("edit_text", op="undo")
         return _p("undo")
+    if (back := _scrolled_back(last, bare)) is not None:
+        return back
     if _AGAIN.match(bare) or (last and re.fullmatch(r"(?i)(?:(?:too (?:much|far|big|small)|that's too much|demasiado)[,.]?\s*)?"
                                                     r"(?:a (?:little|bit|tiny bit) )?(?:less|more|smaller|bigger|menos|más)"
                                                     r"(?: than that)?", bare)):
