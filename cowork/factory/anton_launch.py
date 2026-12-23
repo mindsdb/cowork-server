@@ -36,7 +36,7 @@ from cowork.factory.contract import GoCheckAnswer, GoCheckRequest, GoRefusal
 from cowork.factory.engine_branch_use import branch_workspace_use, engine_branch_busy
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.go_records import GO_DECISION, GoPick
-from cowork.factory.launch_frame import factory_frame, with_frame
+from cowork.factory.launch_frame import factory_frame, names_split_part, with_frame
 from cowork.factory.launches import (
     ApprovedLaunch, GoRefused, TeamSourcesUnreadable, approved_launch, check_skill_warnings, checked_skill_graph, dependency_layers, fail_launch,
     hosted_skill_runtime, skill_refusal_headers, use_go_in_transaction,
@@ -47,9 +47,12 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.shared_context import shared_context_instruction
-from cowork.factory.standards import STANDARDS_BEFORE_MEMORY_PRECEDENCE, launch_standards, with_standards
+from cowork.factory.standards import (
+    STANDARDS_BEFORE_MEMORY_PRECEDENCE, TEAM_BEFORE_MEMORY_PRECEDENCE, launch_standards, with_standards,
+)
 from cowork.factory.start_box import go_item_closed
 from cowork.factory.starter_skills import launch_skills_instruction
+from cowork.factory.team_guidance import read_team_guidance, team_bindings
 from cowork.factory.work_item_contracts import WRITERS, FlowAgent, WorkItem
 from cowork.factory.work_items import get_work_item_in_transaction, restore_failed_handoff
 from cowork.factory.worktree_ports import AntonPortNameUnsupported, session_ports, validate_anton_ports
@@ -191,9 +194,10 @@ class AntonTurnWorkspace:
     folders: tuple[Path, ...]
     ports: dict[str, int]
     flow_agent: FlowAgent | None = None
-    #: The user's standards that ``flow_agent`` takes, under their heading (``with_standards``), or "" for none. The
-    #: harness puts them in the turn's system prompt, as a Codex engine agent gets them in its instructions. Anton
-    #: reads the user's memory itself, so the standards come without ``FactoryLaunchMemory``'s copy of it.
+    #: The user's standards that ``flow_agent`` takes and the team's files the project switches on, under their
+    #: headings (``with_standards``), or "" for none. The harness puts them in the turn's system prompt, as a Codex
+    #: engine agent gets them in its instructions. Anton reads the user's memory itself, so the standards come without
+    #: ``FactoryLaunchMemory``'s copy of it.
     standards: str = ""
     pinned_skills: tuple[tuple[str, Path], ...] | None = None
     #: The folders the agent reads and never writes: its project's Library ``images/``
@@ -358,13 +362,19 @@ def anton_turn_workspace(*, db_uri: str | None, conversation_id: str, project_id
                                        opening=None, resumed=True)
                 workspace = replace(
                     workspace, pinned_skills=verified_anton_skills(conversation_id, launch.skill_bundle_digest),
-                    standards=with_standards(memory_md="", standards=launch_standards(session=db),
-                                             flow_agent=record.flow_agent, precedence=STANDARDS_BEFORE_MEMORY_PRECEDENCE),
                 )
+                flow_agent = record.flow_agent
+                standards = launch_standards(session=db)
+                bindings = team_bindings(session=db, project_id=project_id)
         except ReaderMoved as error:
             raise AntonWorkspaceUnavailable(CHECKOUT_MOVED) from error
         except (StateConflict, WorktreeHeld, WorktreeRefused, WorkspaceError, OSError) as error:
             raise AntonWorkspaceUnavailable("This Factory agent no longer holds its working folders.") from error
+        # Read once the transaction has closed, since the team's files come from git.
+        workspace = replace(workspace, standards=with_standards(
+            memory_md="", standards=standards, flow_agent=flow_agent, precedence=STANDARDS_BEFORE_MEMORY_PRECEDENCE,
+            team=read_team_guidance(bindings=bindings), team_precedence=TEAM_BEFORE_MEMORY_PRECEDENCE,
+        ))
         images = agent_images_folder(db_uri=db_uri, project_id=project_id)
         if images is not None:
             workspace = replace(workspace, read_folders=(images,))
@@ -542,11 +552,11 @@ def launch_anton(*, db_uri: str, request: GoCheckRequest, start_turn: Callable[[
                 raise GoRefused(status_code=409, detail="team_sources_unreadable") from error
             graph_read.pop_all()
             names = {skill.name for skill in manifest.skills}
+            steps = None if names_split_part(session=db, item=item, proposal=checked_proposal) else graph.stage_steps
             frame = factory_frame(item=item, flow_agent=pick.flow_agent, harness="anton", skill_slug=graph.agent_skill,
-                                skill_available=graph.agent_skill in names,
+                                skill_available=graph.agent_skill in names, stage_steps=steps,
                                 part_label=checked_proposal.part_label if checked_proposal else None)
-            if not (checked_proposal and checked_proposal.part_label):
-                frame = with_frame(frame, stage_steps_instruction(graph.stage_steps))
+            frame = with_frame(frame, stage_steps_instruction(steps))
             shared = shared_context_instruction(session=db, project_id=item.project_id, flow_agent=pick.flow_agent)
             line = launch_skills_instruction(line=row.go_start_line, role=graph.agent_skill, work_kind=item.work_kind,
                                              flow_agent=pick.flow_agent, harness="anton", available_names=names)
@@ -554,7 +564,7 @@ def launch_anton(*, db_uri: str, request: GoCheckRequest, start_turn: Callable[[
             # answers no Library folders for desktop main to compare with a tab's config folders.
             issued = use_go_in_transaction(session=db, request=request.model_copy(update={"harness_version": installed}),
                                            memory_md="", extra_folders=[], library_folders=[], engine_start_line=line,
-                                           engine_stage_steps=graph.stage_steps)
+                                           engine_stage_steps=steps)
             if isinstance(issued, GoCheckAnswer):
                 db.get_one(FactoryEventRow, issued.launch_seq).skill_bundle_digest = digest
                 # launch_session_id spends this click immediately. The opening becomes

@@ -59,13 +59,15 @@ def moved_on_since(*, db: Session, row: AskRow, seq: int) -> bool:
     caller's transaction. Each such turn moves it on, as one the person typed in the tab or one an answer's line typed,
     unless a send of Cowork's that carries no answer typed its prompt, as the person's chat message or another agent's
     mail: the prompt's typed mark keeps that turn as the send's reading turn (``send_records.typed_record_labels``),
-    one turn per send. A turn that another Claude Code session's message opened doesn't move it on either. A turn seen
+    one turn per send. A turn that another Claude Code session's message opened doesn't move it on either, and neither
+    does a Stop's wrap-up turn after a stop its skill declares, since the wrap-up text carries no answer. A turn seen
     without its prompt keeps no mark, so it moves the agent on."""
     data = col(FactoryEventRow.data)
+    stays = ("peer_message", "wrap_up") if row.kind == "skill_stop" else ("peer_message",)
     started = db.exec(select(data["turn_index"].as_integer()).where(
         FactoryEventRow.user_id == row.user_id, FactoryEventRow.session_id == row.session_id,
         FactoryEventRow.kind == "turn.started", FactoryEventRow.seq > seq,
-        data["opened_by"].as_string().is_distinct_from("peer_message"),
+        *(data["opened_by"].as_string().is_distinct_from(opener) for opener in stays),
     )).all()
     if not started or row.answered_at is None:
         return bool(started)

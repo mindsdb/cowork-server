@@ -3,7 +3,6 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
-import logging
 import os
 import re
 import shutil
@@ -18,7 +17,7 @@ from pathlib import Path
 from typing import Literal, NamedTuple
 
 from anton.core.tools.skill_format import SKILL_FILE, normalize_name
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from cowork.coding.contracts import CodingSession, ResolvedSkill
 from cowork.coding.guidance_items import discover_guidance_items, factory_document, is_factory_guidance, read_guidance_text
@@ -52,7 +51,6 @@ from cowork.coding.skill_layers import (
 )
 from cowork.coding.skill_library import SkillLibraryService
 from cowork.coding.skill_models import SKILL_LIBRARY_FOLDER, SNAPSHOTS_FOLDER, SkillResolution
-from cowork.coding.workspace import WorkspaceError
 from cowork.common.paths import (
     O_NOFOLLOW, O_NONBLOCK, PinnedDir, dir_atomic_write, dir_lstat, dir_open, dir_rename, dir_rmdir,
     dir_scandir, dir_unlink, direct_child_name, is_child_name, open_pinned_child, pinned_dir, retry_while_file_is_held,
@@ -60,14 +58,14 @@ from cowork.common.paths import (
 )
 from cowork.factory.ask_records import Harness
 from cowork.factory.contract import GUIDANCE_MAX_BYTES, PLUGIN_SKILL_NAME_PATTERN
-from cowork.factory.stage_steps import StageStep, resolve_steps
+from cowork.factory.stage_steps import (
+    CUSTOMIZABLE_STAGES, StageStep, StepsError, StepsErrorCode, declaration_text, resolve_steps,
+)
 from cowork.factory.starter_skills import AGENT_SKILLS, FACTORY_PLUGIN_SKILL_PREFIX, KIND_SKILLS
 from cowork.factory.work_item_contracts import FlowAgent, WorkKind
 from cowork.models.skill import is_factory_skill
 from cowork.services.skill_adaptation import adapted_team_copy, team_copy_store
 from cowork.services.skills import BUILTIN_RUNTIME_SIDECAR, BUILTIN_SKILLS_DIR, BUILTIN_SKILL_SLUGS, CodeSkillService
-
-logger = logging.getLogger(__name__)
 
 #: The 8 MB limit per skill: one skill's copy in a snapshot holds at most this many bytes. A Factory winner and the
 #: team's skill it replaced count toward their own limits.
@@ -100,9 +98,15 @@ class FactorySkillNode(BaseModel):
 
 class FactorySkillWarning(BaseModel):
     code: Literal["skill_disabled", "skill_depth", "skill_entry_budget", "skill_catalog_budget",
-                  "skill_step_invalid", "skill_step_reserved"]
+                  "skill_step_invalid", "skill_stop_reserved", "skill_step_reserved", "skill_steps_unused"]
     name: str
     parent: str | None = None
+    #: Why a skill's step declaration can't be used, for ``skill_step_invalid`` alone.
+    reason: StepsErrorCode | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+#: The warnings that only inform. Every other one holds the start until the person confirms it.
+_INFORMATIONAL_WARNINGS = frozenset({"skill_disabled", "skill_step_reserved", "skill_steps_unused"})
 
 
 class FactorySkillRefusal(BaseModel):
@@ -277,18 +281,31 @@ def resolve_factory_graph(
         budget = 4000 if harness == "claude_code" else 8000
         if len("\n".join(listing)) > budget:
             warnings.append(FactorySkillWarning(code="skill_catalog_budget", name=agent))
-    declaration = metadata.get(agent, {}).get("cowork.steps", "")
+    declarations = {name: metadata.get(name, {}).get("cowork.steps", "") for name in roots}
     try:
-        stage_steps, reserved = resolve_steps(declaration=declaration, flow_agent=flow_agent, work_kind=work_kind)
-    except ValueError:
+        stage_steps, reserved = resolve_steps(
+            declaration=declarations[agent], flow_agent=flow_agent, work_kind=work_kind,
+        )
+    except StepsError as error:
         stage_steps = None
-        warnings.append(FactorySkillWarning(code="skill_step_invalid", name=agent))
+        warnings.append(FactorySkillWarning(code="skill_step_invalid", name=agent, reason=error.code))
     else:
-        warnings.extend(FactorySkillWarning(code="skill_step_reserved", name=agent, parent=step) for step in reserved)
-    # A malformed declaration or reserved id leaves the Factory defaults in place. The preview
-    # explains it, while the independently enforced stops remain available on the first click.
-    actionable = sorted((warning.code, warning.name, warning.parent or "") for warning in warnings
-                        if warning.code not in {"skill_disabled", "skill_step_invalid", "skill_step_reserved"})
+        warnings.extend(
+            FactorySkillWarning(code="skill_stop_reserved" if step.kind == "stop" else "skill_step_reserved",
+                                name=agent, parent=step.id)
+            for step in reserved
+        )
+    # Only the role skill of a stage that takes a declaration has its steps read.
+    read_from = agent if flow_agent in CUSTOMIZABLE_STAGES else None
+    warnings.extend(
+        FactorySkillWarning(code="skill_steps_unused", name=name) for name, declaration in declarations.items()
+        if name != read_from and declaration_text(declaration)
+    )
+    # A declaration that can't be used leaves only Factory's own steps, and a reserved id leaves its entry out. Either
+    # can drop a stop where the skill's author asked for a person, so the start waits until a person confirms the
+    # warning, in Auto too.
+    actionable = sorted((warning.code, warning.name, warning.parent or "", warning.reason or "") for warning in warnings
+                        if warning.code not in _INFORMATIONAL_WARNINGS)
     warning_revision = hashlib.sha256(json.dumps(actionable).encode()).hexdigest() if actionable else None
     preview = FactorySkillPreview(warning_revision=warning_revision, roots=roots, skills=[nodes[name] for name in names], warnings=warnings,
                                   refusal=refusal or cycle)
@@ -554,7 +571,9 @@ class SkillRuntimeResolver:
         factory_graph: FactorySkillGraph | None = None,
     ) -> SkillResolution:
         """Write the session's snapshot and answer what it holds. Each of ``factory_skill_names`` resolves through
-        ``factory_layers`` (``cowork.coding.skill_layers``), and the snapshot then also holds the bundle's list."""
+        ``factory_layers`` (``cowork.coding.skill_layers``), and the snapshot then also holds the bundle's list. A
+        Factory task takes nothing from the project's sources here: its layers hold the team's skills, and its launch
+        text carries the team's standards and instruction files."""
         if factory_graph is not None:
             if factory_graph.preview.refusal is not None:
                 raise FactorySkillGraphError(factory_graph.preview.refusal)
@@ -598,33 +617,17 @@ class SkillRuntimeResolver:
                 with pinned_dir(staging, nofollow_base=True) as staged:
                     dir_atomic_write(staged, BUNDLE_FILE, content=content)
 
-            if project:
+            if project and not factory:
                 # The person's copy of a team skill (skill_adaptation.adapt_team_skill) is the one the task receives,
                 # in the team skill's place, as the copy wins over the team's skill in Factory's layers. Code mode's
                 # Skills Library lists it the same way (SkillLibraryService.catalog), through adapted_team_copy.
-                team_copies = team_copy_store() if project.skill_sources and not factory else None
+                team_copies = team_copy_store() if project.skill_sources else None
                 for binding in project.skill_sources:
-                    try:
-                        source, cache = self.library.cache_for(binding.source_id)
-                    except (KeyError, WorkspaceError) as error:
-                        if not factory:
-                            raise
-                        # A Factory task's layers leave out a source whose record or clone is gone
-                        # (``launches.team_layer_sources``), so its names fall to the next layer, and its other
-                        # items stay out of the task with it.
-                        logger.warning(
-                            "A team skill source switched on for the Project is unavailable, so it stays out",
-                            extra={"event": "factory_team_source_unavailable", "source_id": binding.source_id,
-                                   "error_class": type(error).__name__},
-                        )
-                        continue
+                    source, cache = self.library.cache_for(binding.source_id)
                     selected = set(binding.enabled_paths)
                     for spec in discover_guidance_items(cache):
-                        if spec.path not in selected:
-                            continue
-                        if factory and spec.kind == "workflow":
-                            # Factory's Project settings lists no GitHub workflow, so a path a Code task switched
-                            # on stays out of a Factory agent's instructions.
+                        # Only a Factory agent gets a team's standards, in its launch text.
+                        if spec.path not in selected or spec.kind == "standard":
                             continue
                         source_file = cache / spec.path
                         content = ""
@@ -632,7 +635,7 @@ class SkillRuntimeResolver:
                         if spec.kind == "skill":
                             # A team's skill can have the same name as a Factory skill.
                             # Only its declared built-in origin makes it a Factory copy.
-                            if factory or is_factory_guidance(cache, spec.path):
+                            if is_factory_guidance(cache, spec.path):
                                 continue
                             adapted = adapted_team_copy(
                                 store=team_copies, source_id=source.id, name=spec.name, project_name=project.name,

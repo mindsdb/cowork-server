@@ -91,7 +91,7 @@ from cowork.factory.session_state import held_mail_ids
 from cowork.factory.kept_asks import (
     KeptAnswerInvalid, card_holds_record, claim_kept_line, clear_kept_sent, settle_kept_record_in_transaction,
 )
-from cowork.factory.sign_off_line import claim_typed_line
+from cowork.factory.sign_off_line import claim_typed_line, queued_line_still_due
 from cowork.factory.tray import (
     TRAY_SENDING_TIMEOUT,
     QueueOutcome,
@@ -320,8 +320,12 @@ def write_send_record(
     is ``harness_not_supported``; and a write that names another session or
     box than the record's is ``invalid_argument``. Each ``queued`` write of a
     coordinator line checks its coordinator and its item again
-    (``_check_coordinator_line``). A write that moves a
-    record it doesn't create stores a change event for each move.
+    (``_check_coordinator_line``). Each ``queued`` write of a plan's line or
+    of a declared stop's line checks that the line is still due
+    (``plan_line.line_still_due``, ``sign_off_line.queued_line_still_due``),
+    and closes the record ``removed`` as ``not_due`` once it isn't. A write
+    that moves a record it doesn't create stores a change event for each
+    move.
 
     A ``kept_ask`` record's create claims its kept card and takes the card's line as its text
     (``kept_asks.claim_kept_line``), and every later ``queued`` write checks that the card is still open and Sent
@@ -431,6 +435,11 @@ def write_send_record(
                     and not line_still_due(session=session, ask_id=write.ask_id, session_id=write.session_id)):
                 # A revised plan, a turn that moved the agent on or another conversation made the line stale since it
                 # queued (plan_line.moved_on_since).
+                _close(record=record, state="removed", reason="not_due")
+            elif (write.box == "sign_off_delivery" and outcome.delivered != "held"
+                    and not queued_line_still_due(session=session, record=record)):
+                # The agent went on, reached another stop or was stopped since a declared stop's line queued. The line
+                # names no step, so typed now it would read as the answer to whatever the agent waits for next.
                 _close(record=record, state="removed", reason="not_due")
             elif plan_hold is not None:
                 record.writer_state = None

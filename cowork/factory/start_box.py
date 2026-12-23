@@ -292,7 +292,10 @@ class AgentProposal(BaseModel):
         ),
     )
     parts_requested: int | None = Field(default=None, ge=1, le=PROPOSAL_PARTS_MAX)
-    part_label: str | None = Field(default=None, min_length=1, max_length=PROPOSAL_PART_LABEL_MAX_CHARS)
+    part_label: str | None = Field(
+        default=None, min_length=1, max_length=PROPOSAL_PART_LABEL_MAX_CHARS,
+        description="Build only: the part of the split this agent builds. Refused for any other agent.",
+    )
 
     @field_validator("start_line")
     @classmethod
@@ -1033,8 +1036,11 @@ def propose_agent(
     item has one Start.
     Raises ``WorkItemNotFound`` for a work item outside the project, and
     ``ProposalRefused`` for a work item that is neither a Draft nor In
-    progress, a to-do, or a ``work_kind`` other than the work item's own.
+    progress, a to-do, a ``work_kind`` other than the work item's own, or a
+    ``part_label`` on an agent other than Build.
     """
+    if proposal.part_label is not None and proposal.flow_agent != "build":
+        raise ProposalRefused("only Build runs in parts")
     if proposal.replaces is not None:
         from cowork.factory.coordinator_lifecycle import CoordinatorChanged, propose_replacement
 

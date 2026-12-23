@@ -37,6 +37,7 @@ from cowork.factory.models import (
     PageVersionRow,
 )
 from cowork.factory.search import FACTORY_SEARCH_PATH, SEARCH_BLOCKING_ASK_KINDS, _agents, _work_items
+from cowork.factory.stage_steps import StageStep, default_steps
 from cowork.factory.work_item_contracts import WorkItemCreate, new_work_item_id, short_work_item_id
 from cowork.factory.work_items import create_work_item, join_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -537,6 +538,71 @@ def test_search_looks_up_item_labels_by_primary_key_and_avoids_per_item_subqueri
         assert any(step.startswith("SEARCH factory_work_items USING ") and "(id=?)" in step
                    for step in plan(query=agent_query)), plan(query=agent_query)
         assert all("CORRELATED" not in step for step in plan(query=item_query))
+
+
+def _build_at(factory_home, project, *, title, agent_step, labels):
+    """A work item whose Build is at ``agent_step``. Each of ``labels`` is one Build launch in turn, whose skill
+    declares the step ``design`` under that label."""
+    item = _create(factory_home, project, title)
+    for label in labels:
+        append_event(db_uri=factory_home.db_uri, event=SessionLaunching(
+            user_id="owner", project_id=project, work_item_id=item.id, session_id=str(uuid4()), harness="claude_code",
+            source="launcher", data=SessionLaunchingData(name="Build", flow_agent="build", mode="manual", stage_steps=[
+                *default_steps("build", None)[:1], StageStep(id="design", label=label, kind="stop"),
+            ]),
+        ))
+    with write_transaction(db_uri=factory_home.db_uri) as db:
+        _change_item(db=db, item=item, state="in_progress", flow_step="build", agent_step=agent_step)
+    return item
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_a_work_item_hit_names_a_step_its_current_agents_skill_declares(
+    factory_home, factory_work_item_project, library_api,
+):
+    project = factory_work_item_project
+    built_in = default_steps("build", None)[0].id
+    for title, agent_step, labels in (
+        ("Step label declared", "design", ["Design check"]), ("Step label launched again", "design", ["Old", "New"]),
+        ("Step label built in", built_in, ["Design check"]), ("Step label not reported", None, ["Design check"]),
+    ):
+        _build_at(factory_home, project, title=title, agent_step=agent_step, labels=labels)
+    _create(factory_home, project, "Step label not started")
+    hits = [hit for hit in _search(client=library_api, q="Step label") if hit["type"] == "work_item"]
+    assert {hit["title"].removeprefix("Step label "): hit["agent_step_label"] for hit in hits} == {
+        "declared": "Design check", "launched again": "New", "built in": None, "not reported": None,
+        "not started": None,
+    }
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_the_step_labels_take_one_read_for_every_hit_and_none_at_built_in_steps(
+    factory_home, factory_work_item_project, library_api,
+):
+    built_in = default_steps("build", None)[0].id
+    for title, agent_step in (("Built 1", built_in), ("Built 2", built_in), ("Declared 1", "design"),
+                              ("Declared 2", "design"), ("Declared 3", "design")):
+        _build_at(factory_home, factory_work_item_project, title=title, agent_step=agent_step, labels=["Design check"])
+
+    def statements(needle):
+        sent = []
+
+        def count(conn, cursor, statement, parameters, context, executemany):
+            sent.append(statement)
+
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            connection = db.connection()
+            event.listen(connection, "before_cursor_execute", count)
+            try:
+                hits = _work_items(session=db, owner="owner", needle=needle)
+            finally:
+                event.remove(connection, "before_cursor_execute", count)
+        return len(hits), len(sent)
+
+    hits, without_labels = statements("built")
+    assert hits == 2
+    assert statements("declared 1") == (1, without_labels + 1)
+    assert statements("declared") == (3, without_labels + 1)
 
 
 @pytest.mark.usefixtures("handoff_held")

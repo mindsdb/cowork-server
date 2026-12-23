@@ -1048,6 +1048,25 @@ async def test_start_on_a_todo_saves_changed_text_as_a_new_note_version_by_the_u
     assert [v.version for v in kept] == [1]
 
 
+@pytest.mark.parametrize("flow_agent", ["start_work", "debug", "review"])
+def test_only_a_proposal_of_build_names_a_part(factory_home, factory_work_item_project, flow_agent):
+    """Only a Build is split. A label on another agent would read as a part, which has none of its stage's stops."""
+    from cowork.factory.work_item_contracts import WorkItemCreate
+    from cowork.factory.work_items import create_work_item
+
+    run_factory_migrations(db_uri=factory_home.db_uri)
+    item = create_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, project_id=factory_work_item_project,
+                            item=WorkItemCreate(title="Retry the sync job"))
+    with pytest.raises(start_box.ProposalRefused, match="only Build runs in parts"):
+        start_box.propose_agent(
+            db_uri=factory_home.db_uri, owner=OWNER, project_id=factory_work_item_project,
+            proposed_by_session_id="coord", proposed_by_name="coord-alpha",
+            proposal=start_box.AgentProposal(flow_agent=flow_agent, work_item_id=item.id, start_line="Go on.",
+                                             part_label="api"),
+        )
+    assert factory_home.rows(sql="SELECT count(*) FROM asks") == [(0,)]
+
+
 async def test_start_refuses_a_work_item_a_closed_todo_and_another_owners_or_projects_todo(api, body, factory_home, monkeypatch):
     from cowork.factory.work_item_contracts import WorkItemCreate
     from cowork.factory.work_items import create_work_item

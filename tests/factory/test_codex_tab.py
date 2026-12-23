@@ -1385,6 +1385,22 @@ async def test_the_coordinator_starts_in_a_codex_tab(api, factory_work_item_proj
     assert answer["plugin_skills"] == []
 
 
+async def test_a_codex_tab_in_a_plain_folder_keeps_the_steps_its_skill_declares(store):
+    """The work item has no repository, so the tab gets no copy of the skill. Its launch still records the skill's
+    steps, which hold the stage, and its memory tells the agent about them."""
+    test_launch_go._your_start_work(metadata='  cowork.steps: "design: Design (stop)"\n')
+    recorded_go(store, pick=CODEX_PICK)
+    async with _client() as client:
+        go = await codex_check(client, session_id=str(uuid4()))
+    assert go.status_code == 200, go.text
+    assert go.json()["plugin_skills"] == []
+    (launch,) = launches_of(store)
+    assert [step["id"] for step in launch.data["stage_steps"]] == [
+        "draft", "ticket_draft", "design", "sign_off", "create_ticket",
+    ]
+    assert "design (skill stop)" in go.json()["memory_md"]
+
+
 async def test_the_coordinator_never_starts_as_a_codex_engine_session(api, factory_home, factory_work_item_project):
     request = {"request_id": str(uuid4()), "project_id": factory_work_item_project, "memory_level": None,
                "pick": {**CODEX_START_PICK, "harness": "codex_engine", "effort": "high"}}

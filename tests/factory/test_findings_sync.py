@@ -18,7 +18,7 @@ from cowork.factory.findings_document import findings_page_id
 from cowork.factory.linear_contracts import LinearRefusal
 from cowork.factory.models import FactoryProjectLinearTeam, FactoryWorkItemRow
 from cowork.factory.work_item_contracts import SourceLink, WorkItemCreate
-from cowork.factory.work_items import create_work_item
+from cowork.factory.work_items import create_work_item, join_work_item
 from cowork.factory.write_path import write_transaction
 from cowork.models.project import Project
 from tests._launch_handoff import PROOF
@@ -129,6 +129,30 @@ def world(factory_home, factory_work_item_project, monkeypatch):
                                 SourceLink(provider="linear", ref=issue["identifier"], url=issue["url"]),
                             ]))
     return World(factory_home.db_uri, item.id, service)
+
+
+def test_stage_save_keeps_plan_and_log_edits_from_linear_and_the_library(world, factory_work_item_project):
+    world.allow()
+    doc, = world.service.documents.values()
+    doc["content"] = doc["content"].replace("## Signed plan", "## Signed plan\n\n> Confirmed in Linear.")
+    world.reconcile()
+    world.write(world.read().body_markdown + "\nAdded in the Library.\n")
+    world.reconcile()
+    current = world.read()
+    assert "Confirmed in Linear." in current.body_markdown and "Added in the Library." in current.body_markdown
+
+    join_work_item(**world.target, session_id="build")
+    library.write_page(
+        **world.target, project_id=factory_work_item_project, session_id="build", flow_agent="build",
+        harness="anton", kind="findings", title=current.title, page_id=world.page, base_version=current.version,
+        markdown="## Findings\n\n### Build\n\nVerified the export.\n",
+    )
+    world.reconcile()
+    assert world.service.creates == 1
+    assert doc["content"] == world.read().body_markdown
+    assert "Confirmed in Linear." in doc["content"]
+    assert "Added in the Library." in doc["content"]
+    assert "Verified the export." in doc["content"]
 
 
 def test_consent_lost_response_and_local_recovery(world):

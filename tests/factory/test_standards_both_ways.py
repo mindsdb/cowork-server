@@ -32,9 +32,14 @@ then name Review themselves, and Review's frame gains a Push fixes line before i
 To capture the base again after a launch's text changes, export the tree to capture with `git archive`, and run its
 tests/factory/both_ways_standards.py there as a test file with STANDARDS_BOTH_WAYS_CAPTURE naming this fixture's path
 and STANDARDS_BOTH_WAYS_COMMIT the full factory-m0 commit the tree merged in last.
+
+The team's files run both ways too. A team source that is switched off changes no launch. Switched on, it adds the
+team's standards that each agent takes and the user hasn't saved, and then its instruction file, after the user's
+standards on every harness. Anton's base turns come from their own fixture (``ANTON_FIXTURE``), captured at
+08fd3765f, before a team source reached an agent's text.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 
 import pytest
@@ -43,7 +48,7 @@ from cowork.factory.draft_prs import DRAFT_PR_AGENTS
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.launch_frame import ANSWER_END_TEXT, FINDINGS_BEFORE_FACTS, FINDINGS_FIRST_AGENTS
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
-from cowork.factory.standards import STANDARDS_HEADING, STANDARDS_PRECEDENCE
+from cowork.factory.standards import STANDARDS_HEADING, STANDARDS_PRECEDENCE, TEAM_BEFORE_MEMORY_PRECEDENCE, TEAM_PRECEDENCE
 from cowork.factory.standards_contract import FACTORY_STANDARD_PATH
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.harnesses.memory.registry import STANDARD_REGISTRY, StandardSlot
@@ -53,16 +58,25 @@ from tests.factory.both_ways_frame import (
     with_head_names, with_head_note_append, with_head_plan_hand_off, with_head_send_back,
     with_head_sign_off_and_ticket,
 )
-from tests.factory.both_ways_standards import (
+from tests.factory.both_ways_standards import (  # noqa: F401 - anton_store and starts are fixtures
+    ANTON_AGENTS,
     CASES,
+    AntonTurn,
+    AntonTurns,
     StandardsCase,
     StandardsLaunch,
     StandardsLaunches,
+    TeamSource,
+    add_team_source,
+    anton_store,
     case_id,
+    run_anton_case,
     run_standards_case,
+    starts,
 )
 from tests.factory.test_launch_go import OWNER, Store, _client, store  # noqa: F401 - store is a fixture
-from tests.factory.test_start_box import START
+from tests.factory.test_start_box import START, api, body  # noqa: F401 - api and body are fixtures
+from tests.factory.test_writer_relaunch import repository  # noqa: F401 - a fixture
 
 BASE_COMMIT = "4ce9ed78f41e923061241559b04bb97873ed938b"
 BASE = StandardsLaunches.model_validate_json(with_head_send_back(with_head_names(with_head_plan_hand_off(with_head_sign_off_and_ticket(
@@ -197,29 +211,67 @@ def _base(case: StandardsCase) -> list[StandardsLaunch]:
 
 
 async def _run(
-    *, store: Store, stored_memory_enabled: Callable[[str], None], case: StandardsCase, standards: bool,
+    *, store: Store, stored_memory_enabled: Callable[[str], None], case: StandardsCase,
+    standards: Collection[StandardSlot],
 ) -> list[StandardsLaunch]:
     async with _client() as client:
-        if standards:
-            for kind, text in TEXTS.items():
-                saved = await client.put(FACTORY_STANDARD_PATH.format(kind=kind.value), headers=START,
-                                         json={"text": text, "source_name": f"{kind.value}.md"})
-                assert saved.status_code == 200, saved.text
+        for kind in standards:
+            saved = await client.put(FACTORY_STANDARD_PATH.format(kind=kind.value), headers=START,
+                                     json={"text": TEXTS[kind], "source_name": f"{kind.value}.md"})
+            assert saved.status_code == 200, saved.text
         return await run_standards_case(
             client=client, store=store, case=case, stored_memory_enabled=stored_memory_enabled,
         )
 
 
-def _with_standards(launch: StandardsLaunch) -> StandardsLaunch:
-    """``launch`` with the standards its agent takes where the head adds them: after a hosted tab's memory.md, and
-    before an engine session's memory proposal instruction."""
-    sections = [f"## {STANDARD_REGISTRY[kind].description}\n{TEXTS[kind]}" for kind in TAKES[launch.case.flow_agent]]
-    block = "\n\n".join((STANDARDS_HEADING, STANDARDS_PRECEDENCE, *sections))
+#: The team's repository: a standard of every kind, and an instruction file for every agent.
+TEAM_STANDARDS = {
+    CODING: ("standards/coding-standards.md", "Team: keep each function short."),
+    WRITING: ("standards/writing-register.md", "Team: write in the present tense."),
+    REVIEW: ("standards/review-rules.md", "Team: run the change before you review it."),
+}
+TEAM_INSTRUCTIONS = ("AGENTS.md", "Team: ask before you add a dependency.")
+TEAM_FILES = {path: text.encode() for path, text in (*TEAM_STANDARDS.values(), TEAM_INSTRUCTIONS)}
+
+
+def _own_block(*, flow_agent: FlowAgent, saved: Collection[StandardSlot]) -> str:
+    """The user's ``saved`` standards that ``flow_agent`` takes, or "" for none."""
+    sections = [f"## {STANDARD_REGISTRY[kind].description}\n{TEXTS[kind]}" for kind in TAKES[flow_agent] if kind in saved]
+    return "\n\n".join((STANDARDS_HEADING, STANDARDS_PRECEDENCE, *sections)) if sections else ""
+
+
+def _team_block(
+    *, flow_agent: FlowAgent, saved: Collection[StandardSlot], revision: str, precedence: str = TEAM_PRECEDENCE,
+) -> str:
+    """What the team's files add for ``flow_agent`` when the user has ``saved`` standards of their own."""
+
+    def section(title: str, path: str, text: str) -> str:
+        return f'## {title} from Team standards at {revision[:12]}: "{path}"\n{text}'
+
+    standards = [section(STANDARD_REGISTRY[kind].description, *TEAM_STANDARDS[kind])
+                 for kind in TAKES[flow_agent] if kind not in saved]
+    instructions = section("AGENTS.md", *TEAM_INSTRUCTIONS)
+    if not standards:
+        return "\n\n".join(("# Your team's instructions", precedence, instructions))
+    return "\n\n".join(("# Your team's standards", precedence, *standards, "# Your team's instructions", instructions))
+
+
+def _with_blocks(launch: StandardsLaunch, *blocks: str) -> StandardsLaunch:
+    """``launch`` with ``blocks`` where the head adds them: after a hosted tab's memory.md, and before an engine
+    session's memory proposal instruction."""
     if launch.engine_instructions is None:
-        return launch.model_copy(update={"memory_md": "\n\n".join(filter(None, (launch.memory_md, block)))})
+        return launch.model_copy(update={"memory_md": "\n\n".join(filter(None, (launch.memory_md, *blocks)))})
     assert launch.engine_instructions.endswith(MEMORY_PROPOSAL_INSTRUCTION)
     before = launch.engine_instructions.removesuffix(MEMORY_PROPOSAL_INSTRUCTION).removesuffix("\n\n")
-    return launch.model_copy(update={"engine_instructions": "\n\n".join((before, block, MEMORY_PROPOSAL_INSTRUCTION))})
+    return launch.model_copy(update={
+        "engine_instructions": "\n\n".join(filter(None, (before, *blocks, MEMORY_PROPOSAL_INSTRUCTION))),
+    })
+
+
+def _team_source(store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TeamSource:
+    return add_team_source(
+        root=tmp_path, db_uri=store.db_uri, project_id=store.project_id, files=TEAM_FILES, monkeypatch=monkeypatch,
+    )
 
 
 def test_the_fixture_holds_every_case_at_the_base():
@@ -242,11 +294,98 @@ def test_the_draft_pr_hand_off_changes_only_the_frames_of_the_agents_that_push()
 
 @pytest.mark.parametrize("case", CASES, ids=case_id)
 async def test_no_standards_launch_as_the_base(store, stored_memory_enabled, case):
-    head = await _run(store=store, stored_memory_enabled=stored_memory_enabled, case=case, standards=False)
+    head = await _run(store=store, stored_memory_enabled=stored_memory_enabled, case=case, standards=())
     assert head == _base(case)
 
 
 @pytest.mark.parametrize("case", CASES, ids=case_id)
 async def test_all_three_standards_add_only_those_the_agent_takes(store, stored_memory_enabled, case):
-    head = await _run(store=store, stored_memory_enabled=stored_memory_enabled, case=case, standards=True)
-    assert head == [_with_standards(launch) for launch in _base(case)]
+    head = await _run(store=store, stored_memory_enabled=stored_memory_enabled, case=case, standards=TEXTS)
+    own = _own_block(flow_agent=case.flow_agent, saved=TEXTS)
+    assert head == [_with_blocks(launch, own) for launch in _base(case)]
+
+
+#: The team's files are read apart from the user's memory, so its cases run with Memory on, and one agent on each
+#: harness runs with Memory off as well.
+TEAM_CASES = [case for case in CASES if case.memory_enabled or case.flow_agent == "build"]
+
+
+@pytest.mark.parametrize("case", TEAM_CASES, ids=case_id)
+async def test_a_team_source_that_is_switched_off_changes_no_launch(
+    store, stored_memory_enabled, tmp_path, monkeypatch, case,
+):
+    _team_source(store, tmp_path, monkeypatch)
+    head = await _run(store=store, stored_memory_enabled=stored_memory_enabled, case=case, standards=())
+    assert head == _base(case)
+
+
+@pytest.mark.parametrize("saved", [(), (CODING,), tuple(TEXTS)], ids=["none-saved", "coding-saved", "all-saved"])
+@pytest.mark.parametrize("case", TEAM_CASES, ids=case_id)
+async def test_a_team_source_adds_the_files_the_agent_takes_and_the_user_lacks(
+    store, stored_memory_enabled, tmp_path, monkeypatch, case, saved,
+):
+    source = _team_source(store, tmp_path, monkeypatch)
+    source.switch_on(list(TEAM_FILES))
+    head = await _run(store=store, stored_memory_enabled=stored_memory_enabled, case=case, standards=saved)
+    own = _own_block(flow_agent=case.flow_agent, saved=saved)
+    team = _team_block(flow_agent=case.flow_agent, saved=saved, revision=source.revision())
+    assert head == [_with_blocks(launch, own, team) for launch in _base(case)]
+
+
+# Anton, whose agents get the standards at each turn.
+
+ANTON_BASE_COMMIT = "08fd3765f18f11e1ebacb1ca72f56eabf7f3a361"
+ANTON_FIXTURE = Path(__file__).parent / "fixtures" / "standards_anton_08fd3765f.json"
+STANDARDS_SAVED = pytest.mark.parametrize("standards_saved", [False, True], ids=["no-standards", "standards"])
+
+
+def _anton_base(*, standards_saved: bool) -> list[AntonTurn]:
+    base = AntonTurns.model_validate_json(ANTON_FIXTURE.read_text(encoding="utf-8"))
+    assert base.commit == ANTON_BASE_COMMIT
+    assert [(turn.standards_saved, turn.flow_agent, turn.turn) for turn in base.turns] == [
+        (saved, agent, turn) for saved in (False, True) for agent in ANTON_AGENTS for turn in ("first", "next")
+    ]
+    return [turn for turn in base.turns if turn.standards_saved == standards_saved]
+
+
+@pytest.mark.parametrize("source", ["none", "off"])
+@STANDARDS_SAVED
+async def test_anton_turns_with_no_team_file_on_read_as_the_base(
+    anton_store, api, body, starts, repository, factory_home, tmp_path, monkeypatch, standards_saved, source,  # noqa: F811
+):
+    if source == "off":
+        add_team_source(root=tmp_path, db_uri=anton_store, project_id=body["project_id"], files=TEAM_FILES,
+                        monkeypatch=monkeypatch)
+    async with api as client:
+        head = await run_anton_case(client=client, factory_home=factory_home, body=body, pick=starts,
+                                    monkeypatch=monkeypatch, standards_saved=standards_saved)
+    assert head == _anton_base(standards_saved=standards_saved)
+
+
+@STANDARDS_SAVED
+async def test_anton_turns_add_the_teams_files_and_the_next_turn_reads_an_update(
+    anton_store, api, body, starts, repository, factory_home, tmp_path, monkeypatch, standards_saved,  # noqa: F811
+):
+    """Each next turn follows an Apply, so it names the new revision, while the agent stays the same."""
+    source = add_team_source(root=tmp_path, db_uri=anton_store, project_id=body["project_id"], files=TEAM_FILES,
+                             monkeypatch=monkeypatch)
+    source.switch_on(list(TEAM_FILES))
+    revisions = [source.revision()]
+
+    def update() -> None:
+        source.apply({"README.md": f"update {len(revisions)}\n".encode()})
+        revisions.append(source.revision())
+
+    async with api as client:
+        head = await run_anton_case(client=client, factory_home=factory_home, body=body, pick=starts,
+                                    monkeypatch=monkeypatch, standards_saved=standards_saved, between_turns=update)
+    assert len(set(revisions)) == 3
+    # Start work's first turn, the update before its next one, Build's first turn at that revision, and one more.
+    at = [revisions[0], revisions[1], revisions[1], revisions[2]]
+    saved = tuple(TEXTS) if standards_saved else ()
+    assert head == [
+        turn.model_copy(update={"standards": "\n\n".join(filter(None, (turn.standards, _team_block(
+            flow_agent=turn.flow_agent, saved=saved, revision=revision, precedence=TEAM_BEFORE_MEMORY_PRECEDENCE,
+        ))))})
+        for turn, revision in zip(_anton_base(standards_saved=standards_saved), at, strict=True)
+    ]
