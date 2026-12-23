@@ -513,7 +513,8 @@ async def test_an_engine_agent_resolves_its_skills_through_the_layers(api, body,
     folder = SkillService(LOCAL_SCOPE).root / "start-work"
     folder.mkdir(parents=True)
     (folder / "SKILL.md").write_text(
-        '---\nname: start-work\ndescription: My Start work.\nmetadata:\n  cowork.builtin: "start-work"\n---\n'
+        '---\nname: start-work\ndescription: My Start work.\nmetadata:\n  cowork.builtin: "start-work"\n'
+        '  cowork.steps: "design: Design (stop)"\n---\n'
         "My way to start.\n", encoding="utf-8",
     )
     session_id = str(uuid4())
@@ -524,6 +525,13 @@ async def test_an_engine_agent_resolves_its_skills_through_the_layers(api, body,
         assert response.status_code == 200, response.text
         assert response.json()["plugin_skills"] == []
         task = await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
+    from cowork.factory.stage_steps import steps_for_session
+
+    with read_transaction(db_uri=factory_home.db_uri) as db:
+        assert [s.id for s in steps_for_session(session=db, session_id=session_id,
+                                                flow_agent="start_work", work_kind="small_fix")] == [
+            "draft", "ticket_draft", "design", "sign_off", "create_ticket",
+        ]
     [start_work] = [item for item in task.resolved_skills if item.name == "start-work"]
     assert (start_work.id, start_work.origin, start_work.source_name) == ("factory:start-work", "personal", "Yours")
     copied = service.skill_runtime.snapshots / session_id / "start-work"

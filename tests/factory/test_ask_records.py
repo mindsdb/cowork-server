@@ -33,6 +33,7 @@ from cowork.factory.write_path import read_transaction, write_transaction
                           "branch_created_at": "2026-12-02T12:00:00Z"}],
     }}),
     ("sign_off", {}),
+    ("skill_stop", {"skill_step_id": "design", "session_id": "plan-1", "work_item_id": "feature"}),
     ("reaches_people", {"draft_message": "The tests pass."}),
     ("rule_proposal", {"messages_unchecked": True, "rules": [{
         "slot": "rules", "text": "Run parser tests", "scope": "project", "rule_kind": "always",

@@ -38,6 +38,7 @@ from cowork.factory.events import (
 from cowork.factory.models import FactoryEventRow
 from cowork.factory.pr_attribution import KeptBranchOwner
 from cowork.factory.session_stops import StopAttempt, apply_stop
+from cowork.factory.stage_steps import StageStep
 from cowork.factory.work_item_contracts import FlowAgent
 
 _PERMISSION_MODE = re.compile(r"[A-Za-z][A-Za-z_-]{0,39}")
@@ -88,7 +89,7 @@ _ENGINE_TASK_END_LINES: dict[str, LineCode] = {"archived": "archived", "deleted"
 #: The ask kinds that hold their agent until answered, so the Agents row shows it needs you. The sub-issues' card,
 #: which opens before Build waits on it, holds nothing (``ask_records.opened_ahead``) until a part's hook or call waits
 #: on it, which its ``ask.returned`` says (``linear_writes._part_ask``).
-WAITING_ASK_KINDS = frozenset({"permission", "question", "plan_review", "sign_off", "reaches_people", "repository_add"})
+WAITING_ASK_KINDS = frozenset({"permission", "question", "plan_review", "sign_off", "skill_stop", "reaches_people", "repository_add"})
 #: A harness's permission mode name, such as ``acceptEdits`` or ``read_only``.
 #: Anything else, a redacted or cut value included, leaves the row's mode as it was.
 _PERMISSION_MODE = re.compile(PERMISSION_MODE_PATTERN)
@@ -176,6 +177,7 @@ class SessionRow(BaseModel):
     name: str
     harness: AgentHarness
     flow_agent: FlowAgent
+    stage_steps: list[StageStep] | None = Field(default=None, exclude_if=lambda value: value is None)
     pick: HarnessPick
     harness_session_id: str | None = None
     conversation_count: int = 0
@@ -423,7 +425,7 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
         return previous
     # The optional nested launch/metrics snapshot may be truncated in old
     # events. The launcher's stable identity and picks precede that payload.
-    fields = ("name", "flow_agent", "mode", "launch_mode", "model", "effort", "ultracode", "relaunch", "reopen_send_id", "trust_step")
+    fields = ("name", "flow_agent", "stage_steps", "mode", "launch_mode", "model", "effort", "ultracode", "relaunch", "reopen_send_id", "trust_step")
     launch_fields = {key: event.data[key] for key in fields if key in event.data}
     if isinstance(launch_fields.get("name"), str) and not launch_fields["name"].strip():
         launch_fields["name"] = event.session_id
@@ -465,7 +467,7 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
     return SessionProjection(
         session_id=event.session_id, project_id=event.project_id, work_item_id=event.work_item_id,
         name=previous.name if previous is not None and launch.relaunch is None else launch.name,
-        flow_agent=launch.flow_agent,
+        flow_agent=launch.flow_agent, stage_steps=launch.stage_steps,
         harness=event.harness, pick=pick, state="stopped" if stopped else "starting",
         state_since=previous.state_since if stopped else event.at, last_signal_at=event.at,
         line_code=previous.line_code if stopped else "starting", action_code="resume" if stopped else None,
