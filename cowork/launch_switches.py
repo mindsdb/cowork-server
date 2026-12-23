@@ -105,8 +105,9 @@ _SWITCHES_BY_FOLDED_NAME = {switch.lower(): switch for switch in SECURITY_SWITCH
 # desktop that carries the scrub
 # (SCRUBBED_LAUNCH_ENV, src/main/launch-guard.ts in the cowork repository)
 # drops each name below that it inherited, apart from the PDF export
-# settings, COWORK_MINDS_AUTH_ORIGIN and the page check's browser, which it
-# sets itself, and the proxy names, so the server gets the build's own.
+# settings, COWORK_MINDS_AUTH_ORIGIN and the page check's browser and app,
+# which it sets itself, and the proxy names, so the server gets the build's
+# own.
 LAUNCH_ONLY_NAMES = (
     # PDF export: the render service gets the artifact's content.
     EXPORT_PDF_ENGINE_VAR,
