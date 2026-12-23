@@ -655,6 +655,39 @@ def _gathered_within_bounds(given: dict) -> dict:
     return {**given, "attempts": out[::-1]}
 
 
+class VoiceConfirmRequest(BaseModel):
+    """A change of mind after a yes: the action asked about, the question, their yes, what was said back, and what
+    they said while it played (``heard``)."""
+
+    action: str = Field(default="act", max_length=20)
+    question: str = Field(default="", max_length=500)
+    yes: str = Field(default="", max_length=500)
+    said: str = Field(default="", max_length=500)
+    heard: list[Annotated[str, Field(max_length=voice_v2.MAX_HEARD_CHARS)]] = Field(
+        default_factory=list, max_length=voice_v2.MAX_HEARD)
+
+
+# Before /v2/{job}: its own body.
+@router.post("/v2/confirm", dependencies=[Depends(require(AuthenticatedInOrgMode))])
+async def voice_v2_confirm(
+    body: VoiceConfirmRequest, request: Request, response: Response, scope: TenantScope = Depends(get_tenant_scope),
+) -> dict:
+    """Whether the person changed their mind while their yes was confirmed (``voice_v2.confirm_change``):
+    ``{choice: proceed | stop | change, why?}`` by their decisions model, failing closed. Gated as the v2 jobs."""
+    if not get_app_settings().voice_v2_enabled:
+        raise HTTPException(status_code=404, detail="Not Found")
+    if (zdr := await _zdr_state(request, scope)) is not ZdrState.OFF:
+        raise _refuse_under_zdr(zdr)
+    if not await _computer_usable(scope, zdr):
+        raise HTTPException(status_code=403, detail={"code": "computer_unavailable", "message": "Computer control is off."})
+    started = time.monotonic()
+    access = await tool_router.access_for(scope, bearer=mindshub_credential(request), org_bearer=caller_bearer(request)) \
+        if body.heard else tool_router.Access()
+    done = await voice_v2.confirm_change(access, body.action, body.question, body.yes, body.said, body.heard)
+    response.headers["X-Voice-V2-Ms"] = str(int((time.monotonic() - started) * 1000))
+    return done
+
+
 @router.post("/v2/{job}", dependencies=[Depends(require(AuthenticatedInOrgMode))])
 async def voice_v2_decide(
     job: Literal["resolve", "plan", "queue", "route", "recall", "anchor", "form", "method", "answer", "next", "turn", "think"],

@@ -2669,6 +2669,57 @@ async def queue_op(access: tool_router.Access, say: str, queue: dict, *, timeout
     return out
 
 
+# ── a change of mind after a yes ──────────────────────────────────────────
+
+CONFIRM_ACTIONS = ("send", "return", "delete", "buy", "commit", "act")
+CONFIRM_TIMEOUT_S = 3.0
+#: The least sure a proceed may be: anything less, as any doubt, is a stop.
+CONFIRM_PROCEED_P = 0.6
+MAX_HEARD, MAX_HEARD_CHARS = 6, 500
+CONFIRM_CHOICES = {
+    "proceed": "The new words still approve doing it now (\"yeah go\", \"mm-hm\", or talk about something else).",
+    "stop": "They don't want it now (\"wait, no\", \"don't\", \"hold on\").",
+    "change": "They want something changed first (\"actually change X\", \"add Y\", \"delete that\").",
+}
+
+
+async def confirm_change(access: tool_router.Access, action: str, question: str, yes: str, said: str, heard: list[str],
+                         *, timeout: float = CONFIRM_TIMEOUT_S) -> dict:
+    """Whether what the person said while "OK, sending it" played still approves the action: ``{choice: proceed |
+    stop | change, why?}`` by the decisions model's pick among the three. Fails closed: no model, a timeout, an error
+    or an unsure proceed is a stop. Nothing heard is a proceed (nothing changed their yes). The words are never
+    logged."""
+    started = time.monotonic()
+    heard = [" ".join(str(h).split())[:MAX_HEARD_CHARS] for h in heard[:MAX_HEARD] if str(h).strip()]
+    out: dict = {"choice": "proceed"} if not heard else {"choice": "stop", "why": "no_model"}
+    if heard and access.target is not None:
+        state = {"action": action if action in CONFIRM_ACTIONS else "act", "asked": question[:300], "their yes": yes[:200],
+                 "we said": said[:200], "they said while we spoke": heard}
+        try:
+            result = await _route(access, [_tool(name, about) for name, about in CONFIRM_CHOICES.items()], state, {
+                "instructions": "The person said yes to an action, then said more while we confirmed it. Do their new "
+                                "words still approve doing it now? Any doubt is stop.",
+                "none": "Unsure."}, timeout=timeout)
+            name, _ = _call(result)
+            if result.error:
+                out["why"] = "timeout" if "timeout" in str(result.error) else "model_failed"
+            elif name == "proceed" and (result.p is None or result.p >= CONFIRM_PROCEED_P):
+                out = {"choice": "proceed"}
+            elif name in ("stop", "change"):
+                out = {"choice": name}
+            else:
+                out["why"] = "unsure"
+        except (TimeoutError, asyncio.TimeoutError):
+            out["why"] = "timeout"
+        except Exception as exc:  # noqa: BLE001 -- fails closed: the client asks again
+            out["why"] = f"model_failed: {type(exc).__name__}"
+    logger.info("voice v2 confirm: %s", out["choice"], extra={
+        "event": "voice_v2_confirm", "choice": out["choice"], "why": out.get("why", ""), "heard": len(heard),
+        "action": action if action in CONFIRM_ACTIONS else "act", "model": access.model if heard else None,
+        "ms": int((time.monotonic() - started) * 1000)})
+    return out
+
+
 def _say_action(action: Action | None) -> str:
     if not action:
         return "nothing"

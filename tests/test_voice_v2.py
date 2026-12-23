@@ -2330,3 +2330,60 @@ def test_a_request_handed_back_as_not_screen_work_is_asked_not_bounced():
     later = [*messages, vo.OperatorMessage(role="assistant", content="Anton's connecting Gmail."),
              vo.OperatorMessage(role="user", content="now open Slack")]
     assert vo.not_screen_twice(again, later) == again
+
+
+
+def _confirm_router(monkeypatch, name="", p=0.9, error=None, raises=None):
+    seen = []
+
+    async def route(**kwargs):
+        seen.append(kwargs)
+        if raises:
+            raise raises
+        calls = [{"function": {"name": name, "arguments": "{}"}, "p": p}] if name else []
+        return tool_router.RouterResult(tool_calls=calls, model="jev-latest", ms=5, fast_path=not name, p=p if name else None,
+                                        error=error)
+    monkeypatch.setattr(tool_router, "route", route)
+    return seen
+
+
+@pytest.mark.parametrize("name, p, want", [("proceed", 0.9, {"choice": "proceed"}), ("stop", 0.8, {"choice": "stop"}),
+                                           ("change", 0.7, {"choice": "change"}),
+                                           ("proceed", 0.4, {"choice": "stop", "why": "unsure"}),
+                                           ("", None, {"choice": "stop", "why": "unsure"})])
+async def test_a_change_of_mind_after_a_yes_is_picked_and_fails_closed(monkeypatch, caplog, name, p, want):
+    seen = _confirm_router(monkeypatch, name, p)
+    heard = ["actually add that the call moved to Thursday"] if name == "change" else ["wait no"] if name == "stop" else ["yeah go"]
+    with caplog.at_level("INFO"):
+        got = await voice_v2.confirm_change(ACCESS, "send", "Done. Want me to send it?", "Yes", "OK, sending it.", heard)
+    assert got == want
+    assert [t["function"]["name"] for t in seen[0]["tools"]] == ["proceed", "stop", "change"]
+    assert seen[0]["timeout_seconds"] == voice_v2.CONFIRM_TIMEOUT_S and seen[0]["state"]["they said while we spoke"] == heard
+    assert heard[0] not in caplog.text and "Thursday" not in json.dumps([r.__dict__ for r in caplog.records], default=str)
+
+
+async def test_a_confirm_with_nothing_heard_proceeds_and_without_a_model_or_on_a_timeout_stops(monkeypatch):
+    seen = _confirm_router(monkeypatch, "proceed")
+    assert await voice_v2.confirm_change(ACCESS, "send", "Send it?", "yes", "OK, sending it.", []) == {"choice": "proceed"}
+    assert not seen  # nothing heard: no model call
+    assert await voice_v2.confirm_change(tool_router.Access(), "send", "Send it?", "yes", "OK.", ["yeah go"]) == {
+        "choice": "stop", "why": "no_model"}
+    _confirm_router(monkeypatch, error="timeout")
+    assert await voice_v2.confirm_change(ACCESS, "delete", "Delete it?", "yes", "OK.", ["mm-hm"]) == {
+        "choice": "stop", "why": "timeout"}
+    _confirm_router(monkeypatch, raises=RuntimeError("boom"))
+    assert (await voice_v2.confirm_change(ACCESS, "buy", "Buy it?", "yes", "OK.", ["sure"]))["choice"] == "stop"
+
+
+def test_the_confirm_route_is_its_own_before_the_v2_jobs(monkeypatch):
+    from fastapi.routing import APIRoute
+
+    from cowork.api.v1.endpoints import voice as endpoint
+
+    paths = [r.path for r in endpoint.router.routes if isinstance(r, APIRoute)]
+    assert paths.index("/v2/confirm") < paths.index("/v2/{job}")
+    body = endpoint.VoiceConfirmRequest(action="send", question="Done. Want me to send it?", yes="Yes",
+                                        said="OK, sending it.", heard=["wait"] * 6)
+    assert body.heard == ["wait"] * 6
+    with pytest.raises(ValueError):
+        endpoint.VoiceConfirmRequest(heard=["x"] * 7)
