@@ -421,6 +421,7 @@ class CodexEngineSession:
         state = self._client.reserve_goal_operation(self._session_id)
         activated = False
         try:
+            self._start_gateway_turn()
             state.activate_turn_routing()
             self._client.thread_goal_set(self._session_id, status=ThreadGoalStatus.active)
             activated = True
@@ -455,6 +456,7 @@ class CodexEngineSession:
 
     def start_review(self) -> str:
         self._require_windows_sandbox()
+        self._start_gateway_turn()
         from openai_codex.generated.v2_all import ReviewStartResponse
 
         response = self._client.request(
