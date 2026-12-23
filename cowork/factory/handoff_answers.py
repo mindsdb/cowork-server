@@ -1,6 +1,7 @@
 """Settle a Factory hand-off and any resulting proposal in one window decision, and open the next agent's ask from
 the work item's page."""
 
+import logging
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Annotated, Literal, NamedTuple, get_args
@@ -9,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, TypeAdapter, Vali
 from pydantic_core import PydanticCustomError
 from sqlmodel import Session, col, select
 
-from cowork.factory import handoffs, skill_stops, worktrees
+from cowork.factory import handoffs, worktrees
 from cowork.factory.ask_answers import AskError
 from cowork.factory.auto_mode import (
     AUTO_DECLINED, log_auto_answer_in_transaction, require_auto_answer, require_auto_start,
@@ -41,6 +42,7 @@ from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transac
 from cowork.factory.work_item_lock import work_item_lock
 from cowork.factory.write_path import read_transaction, write_transaction
 
+logger = logging.getLogger(__name__)
 
 #: ``stop_here`` answers a sign-off of an agent in ``handoffs.STOP_HERE_AGENTS``: it signs the agent off, opens no next
 #: agent, and leaves the work item's close offered at once (``handoffs.close_after_sign_off``).
@@ -617,6 +619,8 @@ def _answerable_handoff(*, row: AskRow, handoff: Handoff) -> bool:
 
 
 def _continue_skill_step(*, db_uri: str, session: Session, owner: str, row: AskRow, body: object) -> Ask:
+    """Take the person's Continue on the stop ``row``. An agent that is stopping, stopped or failed keeps its launch,
+    so its stop takes the answer as its Sign-off would, and the agent reads it once it runs again."""
     choice = SkillStopAnswer.model_validate(body)
     if choice.opened_seq != row.opened_seq:
         raise AskError(status_code=409, body={"reason": "ask_reopened"})
@@ -629,7 +633,7 @@ def _continue_skill_step(*, db_uri: str, session: Session, owner: str, row: AskR
     item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=row.work_item_id)
     if (row.project_id != item.project_id or item.state != "in_progress" or item.agent_step != row.skill_step_id
             or handoffs.current_flow_session(session=session, item=item) != row.session_id
-            or not skill_stops.running(db=session, session_id=row.session_id)):
+            or active_launch_in_transaction(session=session, session_id=row.session_id) is None):
         raise AskError(status_code=409, body={"reason": "go_changed"})
     get_ask_broker(db_uri=db_uri).require_oldest(session=session, row=row)
     _settle(session=session, row=row, decision="continue_step", auto=None)
@@ -719,8 +723,18 @@ class NextAgentRefused(Exception):
         self.body = NextAgentRefusal(error=error, ask_id=ask_id)
 
 
-#: Reads a code that the gate's or the ended card's opening raised as one of the route's own.
 _NEXT_AGENT_REFUSAL: TypeAdapter[NextAgentRefusalCode] = TypeAdapter(NextAgentRefusalCode)
+
+
+def _next_agent_refusal(*, error: handoffs.HandoffError) -> NextAgentRefusalCode:
+    """The route's own code for a refusal that the gate's or the ended card's opening raised. Those openings also
+    refuse with codes the page doesn't know, such as ``invalid_argument``. The checks before them leave no known way
+    to one of these, so it is logged, and the page reads that the agent can't start next."""
+    try:
+        return _NEXT_AGENT_REFUSAL.validate_python(str(error))
+    except ValidationError:
+        logger.warning("The work item page's Start was refused with a code its route doesn't list: %s", error)
+        return "wrong_agent"
 
 
 class NextAgentOpened(NamedTuple):
@@ -840,10 +854,10 @@ def open_next_agent(*, db_uri: str, owner: str, work_item_id: str, request: Next
             item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=work_item_id)
             opened = _next_agent_in_transaction(session=session, item=item, flow_agent=request.flow_agent)
     except handoffs.HandoffError as error:
-        # The gate's and the card's openings refuse with their own codes: ``sign_off_required``, or ``wrong_agent``
-        # when the subject's launch no longer names the work item's agent. The checks above rule out each of their
-        # other codes, so one of those fails the request rather than reach the page as a code it doesn't know.
-        raise NextAgentRefused(_NEXT_AGENT_REFUSAL.validate_python(str(error))) from None
+        # The gate's and the card's openings refuse with their own codes: ``sign_off_required``, ``skill_stop_due``
+        # while a stop the current agent's skill declares waits for the person, ``not_open`` after their Stop here,
+        # or ``wrong_agent`` when the subject's launch no longer names the work item's agent.
+        raise NextAgentRefused(_next_agent_refusal(error=error)) from None
     if opened.created:
         notifier_for(db_uri=db_uri).publish()
     return opened

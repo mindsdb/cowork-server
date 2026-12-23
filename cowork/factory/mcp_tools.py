@@ -1434,7 +1434,7 @@ STEP_DONE = Tool(
     name="step_done", input_model=StepDoneInput,
     description=(
         "Report a work step with agent_step alone. For a declared stop, send its agent_step and summary only, "
-        "then end your turn. Read skill_stop with work_item_get for the person's answer. For Sign-off, send agent_step='sign_off' and summary, "
+        "then end your turn. While that stop is open, a new summary replaces it. Read skill_stop with work_item_get for the person's answer. For Sign-off, send agent_step='sign_off' and summary, "
         "without next. The Plan agent submits the full draft this way and ends its turn. Keep the draft within "
         f"{START_DRAFT_MAX_CHARS:,} characters and leave credential-shaped name: value or name=value text out of it: "
         "Cowork opens only a draft it can show in full. When the person signs off, Cowork adds the draft to the work "

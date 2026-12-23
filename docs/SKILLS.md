@@ -88,8 +88,10 @@ On the Skills page, Adapt on a skill from a Git URL source makes the person's ow
 
 A copy takes one of two forms:
 
-- **Full copy.** The copy holds the person's whole text and every file of the team skill's folder. It shows "Update available" once Apply takes a newer revision. Review the update shows the change to the team's `SKILL.md`, and Keep mine records the new revision.
-- **Start from the team's version.** The body begins with "Follow `replaced/team.md`, with these changes:" and lists only the person's changes. It is only for a team skill that claims a Factory skill's name, with `cowork.builtin` set to that name, because only Factory's bundle puts the team's `SKILL.md` beside the copy as `replaced/team.md`. Any other name takes the full copy only.
+- **Full copy.** The copy holds the person's whole text and every file of the team skill's folder. It also keeps the [steps](../FACTORY.md#steps-a-skill-declares) that the team skill declares in `cowork.steps`, as they stand at that revision. It shows "Update available" once Apply takes a newer revision. Review the update shows the change to the team's `SKILL.md`, and Keep mine records the new revision.
+- **Start from the team's version.** The body begins with "Follow `replaced/team.md`, with these changes:" and lists only the person's changes. It is only for a team skill that claims a Factory skill's name, with `cowork.builtin` set to that name, because only Factory's bundle puts the team's `SKILL.md` beside the copy as `replaced/team.md`. Any other name takes the full copy only. This form leaves out the team skill's `cowork.steps` and inherits them, so a stop the team adds later reaches the copy once Apply takes that revision.
+
+In either form, steps that the person enters in the **Steps** field take the place of the team's. With **Use inherited steps** cleared, an empty field selects Factory's own steps.
 
 ### What a full copy takes
 

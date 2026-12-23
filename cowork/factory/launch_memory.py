@@ -88,11 +88,12 @@ def _engine_frame(*, session: Session, launch: FactoryEventRow, flow_agent: Flow
         return ""
     role = bundle.agent_skill if bundle else None
     available = bundle is None or role is None or any(node.name == role for node in bundle.skills)
+    stage_steps = SessionLaunchingData.model_validate(launch.data).stage_steps
     frame = factory_frame(
         item=item, flow_agent=flow_agent, harness="codex_engine", skill_slug=role, skill_available=available,
-        part_label=launch_part_label(session=session, session_id=launch.session_id),
+        part_label=launch_part_label(session=session, session_id=launch.session_id), stage_steps=stage_steps,
     )
-    return with_frame(frame, stage_steps_instruction(SessionLaunchingData.model_validate(launch.data).stage_steps))
+    return with_frame(frame, stage_steps_instruction(stage_steps))
 
 
 def engine_memory_instructions(

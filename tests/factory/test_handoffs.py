@@ -24,7 +24,7 @@ from cowork.factory import handoffs, launches
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory import test_factory_mcp as mcp
 from tests.factory import test_start_box as start_box
-from tests.factory.test_handoff_answers import _gate
+from tests.factory.test_handoff_answers import _answer, _gate
 from tests.factory.test_launch_go import BEARER
 
 
@@ -103,6 +103,29 @@ async def test_one_manual_opening_takes_a_late_summary_and_a_deliberate_retry(ca
         assert again["gate_ask_id"] != row.ask_id
         end_event(scope, name, "end_agent")
         assert [(r.state, r.handoff["kind"]) for r in asks(scope)] == [("answered", "next"), ("open", "next")]
+
+
+async def test_the_manual_gate_names_a_stop_the_skill_declares(caller, factory_work_item_project, api):
+    from tests.factory.test_skill_stops import install_steps
+
+    item, scope, name, token, client = running(caller, factory_work_item_project, role="build", harness="claude_code")
+    install_steps(scope, name, "risks: Risks (stop)")
+    path = f"/api/v1/factory/work-items/{item.id}/gate"
+
+    async def gate(kind):
+        answered = await web.post(path, headers=start_box.START, json={"kind": kind})
+        return answered.status_code, answered.json()
+
+    async with api as web:
+        due = (409, {"detail": "skill_stop_due"})
+        assert [await gate(kind) for kind in ("sign_off", "next_agent")] == [due, due]
+        await mcp.library_call(client, token, "step_done", agent_step="risks", summary="Review the risks")
+        assert [await gate(kind) for kind in ("sign_off", "next_agent")] == [due, due]
+        stop, = asks(scope)
+        assert (await _answer(web, stop, "continue_step")).status_code == 200
+        assert (await gate("sign_off"))[0] == 201
+        # The sign-off that opened holds the hand-off now, which is not the stop's doing.
+        assert await gate("next_agent") == (409, {"detail": "gate_open"})
 
 
 async def test_progress_sign_off_answer_and_current_session(caller, factory_work_item_project):

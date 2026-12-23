@@ -6,29 +6,38 @@ Review goes on to Ask for reviews and PR review to Post, and Build and Debug to 
 input: through desktop main's send queue into a hosted tab, or as a Code turn for a Codex engine agent. Send back, a
 Sign off that offers the next agent, and an Anton agent's Sign off send nothing. Each Sign off sends one line, and a
 stopped or ended Codex engine agent gets none. test_sign_off_both_ways.py runs every sign-off both ways.
+
+A person's answer to a stop that the stage's skill declares goes the same ways as ``SKILL_STEP_LINE``. That line names
+no step, so it never goes by itself once the agent was stopped or went on, and only the person's Continue sends it after
+a Resume.
 """
 
 import asyncio
+import logging
 import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 from sqlmodel import col, select
 
 from cowork.coding.contracts import SessionStatus
-from cowork.factory import ask_routes, mcp_tools
+from cowork.coding.control_errors import NoActiveTurn
+from cowork.factory import ask_routes, events, mcp_tools, sign_off_line
 from cowork.factory.ask_records import Handoff
-from cowork.factory.contract import DRAFT_PR_TOOL, SESSION_END_PATH
+from cowork.factory.contract import DRAFT_PR_TOOL, FACTORY_SEND_RECORD_PATH, SESSION_CONTINUE_PATH, SESSION_END_PATH
+from cowork.factory.handoffs import StepDoneInput, step_done
 from cowork.factory.models import AskRow, FactoryEventRow
-from cowork.factory.send_record_contracts import FACTORY_MAIL_DELIVERY_TEXT, SIGN_OFF_LINE
-from cowork.factory.session_launches import last_launch_state_in_transaction
+from cowork.factory.send_record_contracts import FACTORY_MAIL_DELIVERY_TEXT, SIGN_OFF_LINE, SKILL_STEP_LINE
+from cowork.factory.session_launches import last_launch_state_in_transaction, stored_projection
 from cowork.factory.sign_off_line import send_due_sign_off_lines, send_engine_line
 from cowork.factory.snapshot import read_factory_state
+from cowork.factory.stop_commands import StopObservation, StopRequest, observe_stop, request_stops
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory import test_engine_plan_go, test_handoff_answers
-from tests.factory.both_ways_sign_off import SignOffCell, open_sign_off, plant_agent
+from tests.factory.both_ways_sign_off import MAIN, SignOffCell, open_sign_off, plant_agent
 from tests.factory.draft_pr_tool import offer_draft_pr
 from tests.factory.test_engine_plan_go import _writer
 from tests.factory.test_handoff_answers import _answer, _gate, _only_card, _set_state, _start_item
@@ -46,6 +55,8 @@ from tests.factory.test_send_records import (  # noqa: F401 - store and writer a
     store,
     writer,
 )
+from tests.factory.test_skill_stops import agent_scope, emit, install_steps, open_design, set_row
+from tests.factory.test_start_box import START
 from tests.factory.tray_setup import OWNER, PROJECT, WRITER, hook
 from tests.support.coding.service_fakes import CREDS, wait_for_status
 
@@ -270,9 +281,6 @@ def _go_used_at(*, db_uri: str, ask_id: str):
 async def test_skill_stop_starts_the_same_engine_review_once(
     api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources,
 ):
-    from cowork.factory.send_record_contracts import SKILL_STEP_LINE
-    from tests.factory.test_skill_stops import open_design
-
     service, engine = local_engine
     _parser_repository(tmp_path, add_work_item_project_resources)
     async with api as client:
@@ -434,3 +442,331 @@ async def test_an_ended_codex_engine_agent_gets_no_line_at_a_later_sweep(
     assert engine.prompts[sent:] == []
     # The sweep claimed the ended agent's line unsent, so no later sweep reads it as due.
     assert _go_used_at(db_uri=factory_home.db_uri, ask_id=card.ask_id) is not None
+
+
+def _review_with_stops(factory_home, project_id, *, harness="claude_code") -> str:
+    """An idle Review whose skill declares two stops with a work step between them: its session id."""
+    cell = SignOffCell(work_kind="feature", flow_agent="review", harness=harness, draft_pr=False,
+                       decisions=("sign_off",))
+    _, session_id = plant_agent(db_uri=factory_home.db_uri, project_id=project_id, cell=cell)
+    _set_state(factory_home, session_id, "idle")
+    install_steps(agent_scope(factory_home.db_uri, session_id), session_id,
+                  "design: Design (stop), risks: Risks, due: Due diligence (stop)")
+    return session_id
+
+
+def _report(factory_home, session_id, **report) -> dict:
+    """The agent's own ``step_done``."""
+    scope = agent_scope(factory_home.db_uri, session_id)
+    return step_done(scope=scope, session_id=session_id, args=StepDoneInput(**report))
+
+
+def _open_stop(factory_home, session_id, step="design") -> AskRow:
+    """The ask of the declared stop ``step``, as the agent's report opens it."""
+    opened = _report(factory_home, session_id, agent_step=step, summary=f"Read the {step}.")
+    with read_transaction(db_uri=factory_home.db_uri) as db:
+        return db.get(AskRow, opened["gate_ask_id"])
+
+
+def _request_stop(factory_home, session_id, attempt="stop") -> None:
+    """The person's Stop now of the agent, which is under way until _finish_stop."""
+    emit(agent_scope(factory_home.db_uri, session_id), session_id, events.StopRequested, source="window",
+         data=events.StopRequestedData(attempt_id=attempt, how="now"))
+
+
+def _finish_stop(factory_home, session_id, attempt="stop") -> None:
+    emit(agent_scope(factory_home.db_uri, session_id), session_id, events.Stopped, source="window",
+         data=events.StoppedData(attempt_id=attempt, how="now"))
+
+
+def _stored_row(factory_home, session_id):
+    with read_transaction(db_uri=factory_home.db_uri) as db:
+        return stored_projection(session=db, session_id=session_id)
+
+
+def _resume(factory_home, session_id) -> None:
+    """The person's Resume, whose new launch brings the agent back at its prompt."""
+    emit(agent_scope(factory_home.db_uri, session_id), session_id, events.SessionLaunching, source="launcher",
+         data=events.SessionLaunchingData(name="Review", flow_agent="review", mode="manual", launch_mode="own_login",
+                                          relaunch="resume"))
+    _set_state(factory_home, session_id, "idle")
+
+
+async def _queue_line(client, session_id, card, *, record_id=None):
+    """Desktop main's ``queued`` write of the stop's line, its create or a release check. The tab shows a clear input
+    box, so nothing but the line itself can hold it."""
+    path = FACTORY_SEND_RECORD_PATH.replace("{record_id}", record_id or f"rec_{uuid4().hex}")
+    return await client.put(path, headers=MAIN, json={
+        "state": "queued", "session_id": session_id, "box": "sign_off_delivery", "text": SKILL_STEP_LINE,
+        "ask_id": card.ask_id, "screen": {"session_id": session_id, "turn": "idle", "box": "clear"},
+    })
+
+
+async def _refuses_line(client, session_id, card) -> bool:
+    refused = await _queue_line(client, session_id, card)
+    return (refused.status_code, refused.json().get("detail")) == (409, "send_record_closed")
+
+
+async def _continue_due(client, session_id) -> bool:
+    read = await client.get(SESSION_CONTINUE_PATH.format(session_id=session_id), headers=START)
+    assert read.status_code == 200, read.text
+    return read.json()["due"]
+
+
+async def _continue(client, session_id, card) -> None:
+    """The person's Continue on the agent's page, which names the stop's line."""
+    path = SESSION_CONTINUE_PATH.format(session_id=session_id)
+    line = {"ask_id": card.ask_id, "line": "skill_stop"}
+    assert (await client.get(path, headers=START)).json() == {"due": True, **line}
+    sent = await client.post(path, headers=START)
+    assert (sent.status_code, sent.json()) == (200, {"delivery": "window", **line}), sent.text
+
+
+async def test_a_stops_wrap_up_turn_keeps_continue(api, factory_home, factory_work_item_project):
+    """The wrap-up text of a Stop carries no answer, so its turn doesn't use the line up."""
+    session_id = _review_with_stops(factory_home, factory_work_item_project)
+    card = _open_stop(factory_home, session_id)
+    async with api as client:
+        assert (await _answer(client, card, "continue_step")).status_code == 200
+        emit(agent_scope(factory_home.db_uri, session_id), session_id, events.TurnStarted, source="hook",
+             data=events.TurnStartedData(turn_index=1, opened_by="wrap_up"))
+        _set_state(factory_home, session_id, "stopped")
+        _resume(factory_home, session_id)
+        await _continue(client, session_id, card)
+
+
+@pytest.mark.parametrize("state", ["stopping", "stopped", "failed"])
+async def test_continue_carries_an_answer_given_while_the_agent_was_stopping_stopped_or_failed(
+    api, factory_home, factory_work_item_project, state,
+):
+    session_id = _review_with_stops(factory_home, factory_work_item_project)
+    card = _open_stop(factory_home, session_id)
+    if state == "stopping":
+        request_stops(db_uri=factory_home.db_uri, owner=OWNER, request=StopRequest(session_id=session_id))
+    else:
+        _set_state(factory_home, session_id, state)
+    async with api as client:
+        answered = await _answer(client, card, "continue_step")
+        assert answered.status_code == 200, answered.text
+        if state != "failed":
+            # Neither the window nor Continue types a line into an agent that is stopping or stopped.
+            assert "continue_line" not in answered.json()
+            assert await _refuses_line(client, session_id, card)
+            assert not await _continue_due(client, session_id)
+        if state == "stopping":
+            # The agent ended its turn at the stop, so the window's next read of the Stops settles this one.
+            assert request_stops(db_uri=factory_home.db_uri, owner=OWNER, ready_only=True).commands == []
+            row = _stored_row(factory_home, session_id)
+            assert (row.state, row.action_code, row.stop_attempt) == ("stopped", "resume", None)
+            assert await _refuses_line(client, session_id, card)
+            assert not await _continue_due(client, session_id)
+        _resume(factory_home, session_id)
+        await _continue(client, session_id, card)
+        typed = await _queue_line(client, session_id, card)
+        assert (typed.status_code, typed.json()["delivered"]) == (200, "to_type"), typed.text
+        assert await _refuses_line(client, session_id, card)
+
+
+@pytest.mark.parametrize("closing", ["allow", "deny", "withdrawn"])
+async def test_a_stop_settles_after_continue_once_the_agents_other_ask_closes(
+    api, factory_home, factory_work_item_project, closing,
+):
+    """A subagent's permission ask can stay open between the agent's turns, so Continue isn't always the last answer."""
+    session_id = _review_with_stops(factory_home, factory_work_item_project)
+    card = _open_stop(factory_home, session_id)
+    scope = agent_scope(factory_home.db_uri, session_id)
+    other = "subagent-permission"
+    emit(scope, session_id, events.AskOpened, source="hook", data=events.AskOpenedData(
+        ask_id=other, kind="permission", summary="Run the tests", answerable_in=["inbox"],
+    ))
+    request_stops(db_uri=factory_home.db_uri, owner=OWNER, request=StopRequest(session_id=session_id))
+    async with api as client:
+        assert (await _answer(client, card, "continue_step")).status_code == 200
+        waiting = _stored_row(factory_home, session_id)
+        assert (waiting.state, waiting.stop_attempt.phase) == ("needs_you", "pending_ask")
+        if closing == "withdrawn":
+            emit(scope, session_id, events.AskWithdrawn, source="hook",
+                 data=events.AskWithdrawnData(ask_id=other, reason="turn_ended"))
+        else:
+            emit(scope, session_id, events.AskAnswered, source="hook",
+                 data=events.AskAnsweredData(ask_id=other, decision=closing, answered_in="inbox"))
+        assert request_stops(db_uri=factory_home.db_uri, owner=OWNER, ready_only=True).commands == []
+        row = _stored_row(factory_home, session_id)
+        assert (row.state, row.action_code, row.stop_attempt) == ("stopped", "resume", None)
+        _resume(factory_home, session_id)
+        await _continue(client, session_id, card)
+
+
+async def test_an_answer_given_to_a_stopped_agent_leaves_nothing_for_its_next_turn_to_wait_on(
+    api, factory_home, factory_work_item_project,
+):
+    session_id = _review_with_stops(factory_home, factory_work_item_project)
+    card = _open_stop(factory_home, session_id)
+    # Stop now waits for the answer. Stop now on the row again interrupts the agent under its open card.
+    request_stops(db_uri=factory_home.db_uri, owner=OWNER, request=StopRequest(session_id=session_id))
+    command, = request_stops(db_uri=factory_home.db_uri, owner=OWNER, request=StopRequest(
+        session_id=session_id, interrupt_pending=True,
+    )).commands
+    for outcome in ("authorized", "dispatched", "stopped"):
+        observe_stop(db_uri=factory_home.db_uri, owner=OWNER, observation=StopObservation(
+            session_id=session_id, attempt_id=command.attempt_id, outcome=outcome, at=datetime.now(UTC),
+        ))
+    stopped = _stored_row(factory_home, session_id)
+    assert (stopped.state, list(stopped.blocking_asks)) == ("stopped", [card.opened_seq])
+    async with api as client:
+        assert (await _answer(client, card, "continue_step")).status_code == 200
+    row = _stored_row(factory_home, session_id)
+    assert (row.state, row.blocking_asks) == ("stopped", {})
+    # The person types in the agent's own tab instead of clicking Resume.
+    emit(agent_scope(factory_home.db_uri, session_id), session_id, events.TurnStarted, source="hook",
+         data=events.TurnStartedData(turn_index=2, opened_by="user"))
+    assert _stored_row(factory_home, session_id).state == "working"
+
+
+async def test_a_stops_line_that_was_due_before_a_stop_goes_only_by_continue_after_resume(
+    api, factory_home, factory_work_item_project,
+):
+    session_id = _review_with_stops(factory_home, factory_work_item_project)
+    card = _open_stop(factory_home, session_id)
+    async with api as client:
+        answered = await _answer(client, card, "continue_step")
+        assert (answered.status_code, answered.json()["continue_line"]) == (200, True)
+        # The first Stop follows the answer. The second one follows Continue's click, before the window's send.
+        for attempt in ("first", "second"):
+            _request_stop(factory_home, session_id, attempt)
+            assert await _refuses_line(client, session_id, card)
+            assert not await _continue_due(client, session_id)
+            _finish_stop(factory_home, session_id, attempt)
+            assert await _refuses_line(client, session_id, card)
+            assert not await _continue_due(client, session_id)
+            _resume(factory_home, session_id)
+            assert await _refuses_line(client, session_id, card)
+            await _continue(client, session_id, card)
+        assert (await _queue_line(client, session_id, card)).status_code == 200
+        assert await _refuses_line(client, session_id, card)
+
+
+@pytest.mark.parametrize("change", ["next_step", "next_stop", "stopped"])
+async def test_a_queued_stop_line_is_dropped_at_its_release_once_it_is_no_longer_due(
+    api, factory_home, factory_work_item_project, change,
+):
+    """The line names no step, so typed at the agent's next stop it would read as that stop's answer."""
+    session_id = _review_with_stops(factory_home, factory_work_item_project)
+    card = _open_stop(factory_home, session_id)
+    record_id = f"rec_{uuid4().hex}"
+    async with api as client:
+        assert (await _answer(client, card, "continue_step")).status_code == 200
+        for _ in ("create", "release check"):
+            queued = await _queue_line(client, session_id, card, record_id=record_id)
+            assert (queued.status_code, queued.json()["delivered"]) == (200, "to_type"), queued.text
+        if change == "next_step":
+            _report(factory_home, session_id, agent_step="risks")
+        elif change == "next_stop":
+            due = _open_stop(factory_home, session_id, "due")
+        else:
+            _request_stop(factory_home, session_id)
+            _finish_stop(factory_home, session_id)
+            _resume(factory_home, session_id)
+        released = await _queue_line(client, session_id, card, record_id=record_id)
+        assert released.status_code == 200, released.text
+        record = released.json()["record"]
+        assert (released.json()["delivered"], record["state"], record["reason"]) == (None, "removed", "not_due")
+        assert await _refuses_line(client, session_id, card)
+        # Continue carries the answer only while the agent still waits where the answer left it.
+        assert await _continue_due(client, session_id) is (change == "stopped")
+    if change == "next_stop":
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            assert db.get(AskRow, due.ask_id).state == "open"
+
+
+class _IdleCode:
+    """The part of Code's service that takes a line for a task that runs no turn, or fails on it with ``error``."""
+
+    def __init__(self, *, error: Exception | None = None) -> None:
+        self.error = error
+        self.lines: list[str] = []
+
+    def get_session(self, session_id):
+        return SimpleNamespace(id=session_id, status=SessionStatus.completed, updated_at=datetime.now(UTC),
+                               queued_instructions=[])
+
+    def queue_turn(self, session_id, prompt, attachments=(), *, factory_input=None, first=False):
+        raise NoActiveTurn
+
+    def submit_turn(self, session_id, prompt, credentials, attachments=(), *, factory_input=None):
+        if self.error is not None:
+            raise self.error
+        self.lines.append(prompt)
+
+
+def _engine_with(monkeypatch, code) -> None:
+    """``code`` as the desktop's Code service. The answer route's own send goes nowhere, so the line waits for the
+    sweep."""
+    monkeypatch.setattr(ask_routes, "send_engine_sign_off_line_now", lambda **call: None)
+    monkeypatch.setattr(sign_off_line, "desktop_code_service", lambda **_: code)
+    monkeypatch.setattr(sign_off_line, "desktop_credentials", lambda: CREDS)
+
+
+@pytest.mark.parametrize("change", ["next_step", "own_turn", "stopped"])
+async def test_the_sweep_retires_an_engine_agents_stop_line_that_can_never_go(
+    api, factory_home, factory_work_item_project, monkeypatch, change,
+):
+    code = _IdleCode()
+    _engine_with(monkeypatch, code)
+    uri = factory_home.db_uri
+    session_id = _review_with_stops(factory_home, factory_work_item_project, harness="codex_engine")
+    card = _open_stop(factory_home, session_id)
+    async with api as client:
+        assert (await _answer(client, card, "continue_step")).status_code == 200
+    if change == "next_step":
+        _report(factory_home, session_id, agent_step="risks")
+    elif change == "own_turn":
+        emit(agent_scope(uri, session_id), session_id, events.TurnStarted, source="engine",
+             data=events.TurnStartedData(turn_index=1, opened_by="user"))
+    else:
+        _request_stop(factory_home, session_id)
+        _finish_stop(factory_home, session_id)
+    send_due_sign_off_lines(db_uri=uri)
+    assert code.lines == []
+    assert _go_used_at(db_uri=uri, ask_id=card.ask_id) is not None
+
+
+@pytest.mark.parametrize("ends", ["dropped", "stopped"])
+async def test_the_sweep_keeps_an_engine_agents_stop_line_while_a_stop_is_under_way(
+    api, factory_home, factory_work_item_project, monkeypatch, ends,
+):
+    code = _IdleCode()
+    _engine_with(monkeypatch, code)
+    uri = factory_home.db_uri
+    session_id = _review_with_stops(factory_home, factory_work_item_project, harness="codex_engine")
+    card = _open_stop(factory_home, session_id)
+    _request_stop(factory_home, session_id)
+    async with api as client:
+        assert (await _answer(client, card, "continue_step")).status_code == 200
+    send_due_sign_off_lines(db_uri=uri)
+    assert (code.lines, _go_used_at(db_uri=uri, ask_id=card.ask_id)) == ([], None)
+    if ends == "dropped":
+        set_row(agent_scope(uri, session_id), session_id, stop_attempt=None, stop_pending=None)
+    else:
+        _finish_stop(factory_home, session_id)
+    for _ in range(2):
+        send_due_sign_off_lines(db_uri=uri)
+        assert code.lines == ([SKILL_STEP_LINE] if ends == "dropped" else [])
+        assert _go_used_at(db_uri=uri, ask_id=card.ask_id) is not None
+
+
+async def test_a_stops_line_that_code_refuses_stays_due_and_its_log_names_an_answered_ask(
+    api, factory_home, factory_work_item_project, monkeypatch, caplog,
+):
+    _engine_with(monkeypatch, _IdleCode(error=RuntimeError("engine closed")))
+    uri = factory_home.db_uri
+    session_id = _review_with_stops(factory_home, factory_work_item_project, harness="codex_engine")
+    card = _open_stop(factory_home, session_id)
+    async with api as client:
+        assert (await _answer(client, card, "continue_step")).status_code == 200
+    with caplog.at_level(logging.WARNING, logger=sign_off_line.logger.name):
+        send_due_sign_off_lines(db_uri=uri)
+    assert [record.getMessage() for record in caplog.records if record.name == sign_off_line.logger.name] == [
+        "Could not send a Factory agent the line of its answered ask",
+    ]
+    assert _go_used_at(db_uri=uri, ask_id=card.ask_id) is None

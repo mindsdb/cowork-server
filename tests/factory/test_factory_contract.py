@@ -661,7 +661,7 @@ def test_the_next_agent_route_and_bodies():
     assert contract.WORK_ITEM_NEXT_AGENT_PATH == "/api/v1/factory/work-items/{work_item_id}/next-agent"
     assert get_args(contract.NextAgentRefusalCode) == (
         "not_open", "invalid_agent", "wrong_agent", "ask_open", "redo_session_unavailable", "go_pending",
-        "agent_running", "sign_off_required", "draft_pr_due", "linear_ticket_due",
+        "agent_running", "sign_off_required", "draft_pr_due", "linear_ticket_due", "skill_stop_due",
     )
     assert {code: NextAgentRefused(code).status_code for code in get_args(contract.NextAgentRefusalCode)} == {
         code: 422 if code == "invalid_agent" else 409 for code in get_args(contract.NextAgentRefusalCode)
@@ -683,6 +683,17 @@ def test_the_next_agent_route_and_bodies():
     }
     with pytest.raises(ValidationError):
         NextAgentRequest.model_validate({"flow_agent": "review", "agent": "review"})
+
+
+def test_the_skill_stop_marker():
+    """The marker that tells the window this sidecar names a declared stop which holds its two routes."""
+    from cowork.factory.schemas import FACTORY_API_MARKERS_DIR, factory_api_markers
+
+    assert "skill-stop-holds" in factory_api_markers()
+    assert (FACTORY_API_MARKERS_DIR / "skill-stop-holds.md").read_text(encoding="utf-8") == (
+        "POST next-agent and POST gate answer 409 `skill_stop_due` while a stop that the current agent's skill declares "
+        "waits for the person, and a new summary from the agent replaces the open stop's ask.\n"
+    )
 
 
 def test_the_anton_ask_wire_values():

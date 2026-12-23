@@ -46,6 +46,8 @@ class StopAttempt(BaseModel):
     tool_name: str | None = None
     # An adapter can finish the tool by ending its turn instead of publishing tool.used.
     allowed_tool: bool = False
+    #: The person answered Continue at the stop the agent's skill declares, while the Stop waited for its asks.
+    continued: bool = False
     # Keep journal offsets rather than copying potentially sensitive adapter payloads.
     held_end_seq: int | None = None
     confirmation_seq: int | None = None
@@ -369,6 +371,13 @@ def apply_stop(*, current: SessionProjection, reduced: SessionProjection, event:
             attempt = attempt.model_copy(update={"allowed_tool": allowed, "tool_name": ask.tool_name if ask else None,
                                                  "tool_use_id": ask.tool_use_id if ask else None})
             return _phase(row=reduced, attempt=attempt, phase="pending_tool" if allowed else "ready", event=event)
+        if attempt.phase == "pending_ask" and event.kind == "ask.answered" and event.data.get("decision") == "continue_step":
+            attempt = attempt.model_copy(update={"continued": True})
+            reduced = reduced.model_copy(update={"stop_attempt": attempt})
+        if attempt.phase == "pending_ask" and attempt.continued and reduced.state in {"idle", "waiting_outside"}:
+            # The agent ended its turn at the stop its skill declares, so once its last ask closes, the person's
+            # Continue leaves it between turns. The Stop settles there, and Resume then carries the answer.
+            return _phase(row=reduced, attempt=attempt, phase="ready", event=event)
         if (attempt.phase == "pending_tool" and event.kind == "tool.used" and event.source in {"hook", "engine", "anton_stream"}
                 and event.at >= (attempt.phase_at or attempt.requested_at)
                 and (not attempt.tool_use_id or event.data.get("tool_use_id") == attempt.tool_use_id)

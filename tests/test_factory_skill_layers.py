@@ -1886,10 +1886,65 @@ def test_kind_and_helper_steps_never_become_the_role_steps(own):
     graph = _graph(own)
     assert [step.id for step in graph.stage_steps] == ["plan", "code", "design", "sign_off"]
     assert [(w.code, w.name, w.parent) for w in graph.preview.warnings] == [
-        ("skill_step_reserved", "build-lite", "sign_off"),
+        ("skill_step_reserved", "build-lite", "sign_off"), ("skill_steps_unused", "feature", None),
     ]
+    # Neither drops a stop from the stage, so the start doesn't wait for a confirmation.
     assert graph.preview.warning_revision is None
-    write(own.root / "build-lite", text=skill_md(name="build-lite", claims=None, metadata={"cowork.steps": "broken"}))
-    invalid = _graph(own)
-    assert invalid.stage_steps is None
-    assert [w.code for w in invalid.preview.warnings] == ["skill_step_invalid"]
+
+
+def _role_steps(own: SkillService, declaration: str) -> skill_runtime.FactorySkillGraph:
+    """The Build graph whose role skill holds ``declaration``, on a work item with no kind of work."""
+    write(own.root / "kickoff-ticket", text=skill_md(
+        name="kickoff-ticket", claims="kickoff-ticket", metadata={"cowork.steps": declaration},
+    ))
+    return _graph(own, kind=None)
+
+
+def test_a_declaration_that_cant_be_read_holds_the_start_and_says_why(own):
+    revisions = set()
+    for declaration, reason in [
+        ("design: Design (stop), Risks: Risks", "id"), ("design: Design (stop).", "marker"),
+        ("design: Design (stop), code, lint: Lint, code", "repeated"),
+    ]:
+        graph = _role_steps(own, declaration)
+        assert graph.stage_steps is None
+        assert [w.model_dump() for w in graph.preview.warnings] == [
+            {"code": "skill_step_invalid", "name": "kickoff-ticket", "parent": None, "reason": reason},
+        ]
+        revisions.add(graph.preview.warning_revision)
+    # A confirmation covers the reason the person read, so another one asks again.
+    assert None not in revisions and len(revisions) == 3
+
+
+def test_a_stop_written_on_a_factory_id_holds_the_start_and_keeps_the_other_steps(own):
+    graph = _role_steps(own, "verify: Check it with me (stop), code, design: Design (stop)")
+    assert [step.id for step in graph.stage_steps] == ["plan", "code", "design", "sign_off"]
+    assert [(w.code, w.name, w.parent) for w in graph.preview.warnings] == [
+        ("skill_stop_reserved", "kickoff-ticket", "verify"),
+    ]
+    assert graph.preview.warning_revision is not None
+
+
+@pytest.mark.parametrize("declaration", ["", "None", "plan, code, sign_off", "plan, code, design: Design (stop), sign_off"])
+def test_an_empty_declaration_or_one_that_lists_factory_steps_alone_gives_no_warning(own, declaration):
+    graph = _role_steps(own, declaration)
+    assert (graph.preview.warnings, graph.preview.warning_revision) == ([], None)
+
+
+def test_a_yaml_key_with_no_value_reads_as_an_empty_declaration(own, team_cache):
+    write(team_cache / NAME, text=skill_md(name=NAME, metadata={"cowork.steps": "team_check: Team check (stop)"}))
+    text = skill_md(name=NAME, metadata={"cowork.steps": ""})
+    write(own.root / NAME, text=text.replace('cowork.steps: ""', "cowork.steps:"))
+    graph = _graph(own, role="review", team=(team_of(team_cache, f"{NAME}/SKILL.md"),))
+    assert (graph.stage_steps, graph.preview.warnings) == (None, [])
+
+
+@pytest.mark.parametrize(("kind", "role", "skill"), [
+    ("debug", "debug", "find-and-fix"), ("general", "answer", "answer-question"), ("pr_review", "pr_review", "pr-review"),
+])
+def test_steps_on_a_role_that_takes_no_declaration_are_named_as_unused(own, kind, role, skill):
+    for declaration, expected in [("design: Design (stop)", ["skill_steps_unused"]), ("BROKEN", ["skill_steps_unused"]), ("", [])]:
+        write(own.root / skill, text=skill_md(name=skill, claims=skill, metadata={"cowork.steps": declaration}))
+        graph = _graph(own, kind=kind, role=role)
+        assert graph.stage_steps is None and graph.preview.warning_revision is None
+        assert [(w.code, w.name) for w in graph.preview.warnings] == [(code, skill) for code in expected]

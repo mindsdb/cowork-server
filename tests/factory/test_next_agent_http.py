@@ -9,7 +9,7 @@ from uuid import uuid4
 import pytest
 from sqlmodel import col, select
 
-from cowork.factory import launches
+from cowork.factory import handoffs, launches
 from cowork.factory.contract import (
     FACTORY_WORK_ITEMS_PATH, SESSION_END_PATH, SESSION_RECORDS_PATH, WORK_ITEM_NEXT_AGENT_PATH, GoCheckRequest,
 )
@@ -33,6 +33,7 @@ from tests.factory.test_handoff_answers import _answer, _launch, _start_item, _s
 from tests.factory.test_handoffs import end_event, running
 from tests.factory.test_hosted_tab_relaunch import relaunch
 from tests.factory.test_launch_go import BEARER, DESKTOP, OWNER, WINDOW, check
+from tests.factory.test_skill_stops import install_steps
 from tests.factory.test_start_box import PICK, START
 
 api = test_start_box.api
@@ -81,6 +82,37 @@ async def _signed_off(client, db_uri, item_id, first):
     assert (await _answer(client, sign_off, "sign_off")).status_code == 200
     answer, = _handoffs(db_uri, item_id)
     return sign_off, answer
+
+
+@pytest.mark.parametrize("ended", [False, True])
+async def test_the_page_names_a_stop_the_current_agent_still_owes(caller, api, factory_work_item_project, ended):
+    item, scope, sid, token, agent = running(caller, factory_work_item_project, role="build", harness="claude_code")
+    install_steps(scope, sid, "risks: Risks (stop)")
+    async with api as client:
+        due = (409, {"error": "skill_stop_due"})
+        refused = await _next(client, item.id, "review")
+        assert (refused.status_code, refused.json()) == due
+        await mcp.library_call(agent, token, "step_done", agent_step="risks", summary="Review the risks")
+        if ended:
+            end_event(scope, sid, "end_agent")
+        refused = await _next(client, item.id, "review")
+        assert (refused.status_code, refused.json()) == due
+    # Nothing was written, so an ended agent's card still offers its run again.
+    assert [row.handoff["kind"] for row in _handoffs(scope.db_uri, item.id)] == (["ended"] if ended else [])
+
+
+@pytest.mark.parametrize("code", ["gate_open", "invalid_argument"])
+async def test_a_refusal_the_page_has_no_code_for_is_still_a_refusal(
+    caller, api, factory_work_item_project, monkeypatch, code,
+):
+    def refuse(**_):
+        raise handoffs.HandoffError(code)
+
+    item, *_ = running(caller, factory_work_item_project, role="build", harness="claude_code")
+    monkeypatch.setattr(handoffs, "open_manual_gate_in_transaction", refuse)
+    async with api as client:
+        refused = await _next(client, item.id, "review")
+    assert (refused.status_code, refused.json()) == (409, {"error": "wrong_agent"})
 
 
 async def test_the_page_opens_the_next_agents_ask_once_and_names_the_ask_that_holds_it(api, body, factory_home):

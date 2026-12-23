@@ -24,6 +24,7 @@ from cowork.factory.models import (
 )
 from cowork.factory.session_state import SessionState, StateGroup, state_group
 from cowork.factory.snapshot import handoffs_under_way
+from cowork.factory.stage_steps import StageStep, default_steps
 from cowork.factory.start_routes import start_owner
 from cowork.factory.work_item_contracts import (
     CLOSED_WORK_ITEM_STATES, SHORT_WORK_ITEM_ID_CHARS, FlowAgent, ItemType, WorkItemState, WorkKind,
@@ -51,6 +52,9 @@ class WorkItemHit(_Hit):
     work_kind: WorkKind | None
     flow_step: FlowAgent | None
     agent_step: str | None
+    #: The label that the agent's skill declares for ``agent_step``; None at one of Factory's own steps, whose names
+    #: the window holds.
+    agent_step_label: str | None = None
     needs_you: bool
     running: bool
     created_at: AwareDatetime
@@ -119,6 +123,35 @@ def _id_match(*, item_id: ColumnElement, needle: str) -> ColumnElement[bool]:
     return item_id == needle
 
 
+def _declared_step_labels(*, session: Session, owner: str, hits: list[WorkItemHit]) -> dict[str, str]:
+    """The label of each hit's ``agent_step`` by the hit's id, from the steps that the launch of its current agent
+    pinned. One read covers every hit, and none runs while each hit is at one of Factory's own steps."""
+    declared = {
+        hit.id: hit for hit in hits if hit.flow_step is not None and hit.agent_step is not None
+        and all(step.id != hit.agent_step for step in default_steps(hit.flow_step, hit.work_kind))
+    }
+    if not declared:
+        return {}
+    projection = _sessions.c.projection
+    item_id = projection["work_item_id"].as_string()
+    agents = session.execute(select(
+        item_id.label("item_id"), _sessions.c.project_id, projection["flow_agent"].as_string().label("flow_agent"),
+        projection["stage_steps"].label("stage_steps"),
+    ).where(
+        _sessions.c.user_id == owner, item_id.in_(list(declared)),
+    ).order_by(projection["launch_seq"].as_integer())).all()
+    labels: dict[str, str] = {}
+    for agent in agents:
+        hit = declared[agent.item_id]
+        if (agent.project_id, agent.flow_agent) != (hit.project_id, hit.flow_step):
+            continue
+        # A start clears the work item's step, so the newest launch that declares it is the one that reported it.
+        for step in map(StageStep.model_validate, agent.stage_steps or ()):
+            if step.id == hit.agent_step and step.label is not None:
+                labels[hit.id] = step.label
+    return labels
+
+
 def _work_items(*, session: Session, owner: str, needle: str) -> list[WorkItemHit]:
     item = _items
     ask = AskRow.__table__
@@ -170,7 +203,10 @@ def _work_items(*, session: Session, owner: str, needle: str) -> list[WorkItemHi
     hits = [WorkItemHit.model_validate(row) for row in session.execute(query).mappings()]
     # An item between an answer and its next agent's launch or turn runs as the side bar shows it (buildEntries).
     under_way = handoffs_under_way(session=session, owner_user_id=owner) if hits else set()
-    return [hit.model_copy(update={"running": True}) if hit.id in under_way else hit for hit in hits]
+    labels = _declared_step_labels(session=session, owner=owner, hits=hits)
+    return [hit.model_copy(update={
+        "running": hit.running or hit.id in under_way, "agent_step_label": labels.get(hit.id),
+    }) for hit in hits]
 
 
 def _agents(*, session: Session, owner: str, needle: str) -> list[AgentHit]:

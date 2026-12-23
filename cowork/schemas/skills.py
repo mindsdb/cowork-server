@@ -4,8 +4,9 @@ from typing import get_args
 
 from anton.core.tools.skill_format import validate_name
 from pydantic import AliasChoices, BaseModel, Field, field_validator
+from pydantic_core import PydanticCustomError
 
-from cowork.factory.stage_steps import parse_declaration
+from cowork.factory.stage_steps import StepsError, check_declaration
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.schemas.base import CamelRequest, CamelResponse
 from cowork.schemas.shared_resources import ResourceAttribution, SkillCapabilities
@@ -67,7 +68,11 @@ class FactorySkillFields(StoredFactorySkillFields, CamelRequest):
     @classmethod
     def _stage_steps(cls, value: str | None) -> str | None:
         if value is not None:
-            parse_declaration(value)
+            try:
+                check_declaration(value)
+            except StepsError as error:
+                # The type tells the editor which reason to show.
+                raise PydanticCustomError(f"stage_steps_{error.code}", "{reason}", {"reason": str(error)}) from error
         return value
 
     @field_validator("factory_agents")

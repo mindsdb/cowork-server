@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Literal, NamedTuple
 
 from anton.core.tools.skill_format import SKILL_FILE, normalize_name
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from cowork.coding.contracts import CodingSession, ResolvedSkill
 from cowork.coding.guidance_items import discover_guidance_items, factory_document, is_factory_guidance, read_guidance_text
@@ -58,7 +58,9 @@ from cowork.common.paths import (
 )
 from cowork.factory.ask_records import Harness
 from cowork.factory.contract import GUIDANCE_MAX_BYTES, PLUGIN_SKILL_NAME_PATTERN
-from cowork.factory.stage_steps import StageStep, resolve_steps
+from cowork.factory.stage_steps import (
+    CUSTOMIZABLE_STAGES, StageStep, StepsError, StepsErrorCode, declaration_text, resolve_steps,
+)
 from cowork.factory.starter_skills import AGENT_SKILLS, FACTORY_PLUGIN_SKILL_PREFIX, KIND_SKILLS
 from cowork.factory.work_item_contracts import FlowAgent, WorkKind
 from cowork.models.skill import is_factory_skill
@@ -96,9 +98,15 @@ class FactorySkillNode(BaseModel):
 
 class FactorySkillWarning(BaseModel):
     code: Literal["skill_disabled", "skill_depth", "skill_entry_budget", "skill_catalog_budget",
-                  "skill_step_invalid", "skill_step_reserved"]
+                  "skill_step_invalid", "skill_stop_reserved", "skill_step_reserved", "skill_steps_unused"]
     name: str
     parent: str | None = None
+    #: Why a skill's step declaration can't be used, for ``skill_step_invalid`` alone.
+    reason: StepsErrorCode | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+#: The warnings that only inform. Every other one holds the start until the person confirms it.
+_INFORMATIONAL_WARNINGS = frozenset({"skill_disabled", "skill_step_reserved", "skill_steps_unused"})
 
 
 class FactorySkillRefusal(BaseModel):
@@ -273,18 +281,31 @@ def resolve_factory_graph(
         budget = 4000 if harness == "claude_code" else 8000
         if len("\n".join(listing)) > budget:
             warnings.append(FactorySkillWarning(code="skill_catalog_budget", name=agent))
-    declaration = metadata.get(agent, {}).get("cowork.steps", "")
+    declarations = {name: metadata.get(name, {}).get("cowork.steps", "") for name in roots}
     try:
-        stage_steps, reserved = resolve_steps(declaration=declaration, flow_agent=flow_agent, work_kind=work_kind)
-    except ValueError:
+        stage_steps, reserved = resolve_steps(
+            declaration=declarations[agent], flow_agent=flow_agent, work_kind=work_kind,
+        )
+    except StepsError as error:
         stage_steps = None
-        warnings.append(FactorySkillWarning(code="skill_step_invalid", name=agent))
+        warnings.append(FactorySkillWarning(code="skill_step_invalid", name=agent, reason=error.code))
     else:
-        warnings.extend(FactorySkillWarning(code="skill_step_reserved", name=agent, parent=step) for step in reserved)
-    # A malformed declaration or reserved id leaves the Factory defaults in place. The preview
-    # explains it, while the independently enforced stops remain available on the first click.
-    actionable = sorted((warning.code, warning.name, warning.parent or "") for warning in warnings
-                        if warning.code not in {"skill_disabled", "skill_step_invalid", "skill_step_reserved"})
+        warnings.extend(
+            FactorySkillWarning(code="skill_stop_reserved" if step.kind == "stop" else "skill_step_reserved",
+                                name=agent, parent=step.id)
+            for step in reserved
+        )
+    # Only the role skill of a stage that takes a declaration has its steps read.
+    read_from = agent if flow_agent in CUSTOMIZABLE_STAGES else None
+    warnings.extend(
+        FactorySkillWarning(code="skill_steps_unused", name=name) for name, declaration in declarations.items()
+        if name != read_from and declaration_text(declaration)
+    )
+    # A declaration that can't be used leaves only Factory's own steps, and a reserved id leaves its entry out. Either
+    # can drop a stop where the skill's author asked for a person, so the start waits until a person confirms the
+    # warning, in Auto too.
+    actionable = sorted((warning.code, warning.name, warning.parent or "", warning.reason or "") for warning in warnings
+                        if warning.code not in _INFORMATIONAL_WARNINGS)
     warning_revision = hashlib.sha256(json.dumps(actionable).encode()).hexdigest() if actionable else None
     preview = FactorySkillPreview(warning_revision=warning_revision, roots=roots, skills=[nodes[name] for name in names], warnings=warnings,
                                   refusal=refusal or cycle)
