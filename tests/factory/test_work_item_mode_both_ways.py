@@ -439,7 +439,7 @@ def test_the_cells_run_every_flow_agent_of_a_work_item():
 
 
 def test_each_reason_names_a_change_and_each_cell_label_is_its_own():
-    """Every reason the rule gives is in ``REASONS``, and no two cells of a group share a label, so a label finds one
+    """Every cell the rule changes has a reason, every reason is in ``REASONS``, and no two cells of a group share a label, so a label finds one
     cell in an older capture."""
     labels = Counter((cell.group, cell.id) for cell in CELLS)
     assert [label for label, count in labels.items() if count > 1] == []
@@ -448,6 +448,9 @@ def test_each_reason_names_a_change_and_each_cell_label_is_its_own():
     assert {outcome.cell.kind: outcome.go.mode for outcome in base if isinstance(outcome.cell, FirstStartCell)
             and outcome.cell.pill is None and outcome.cell.kind in KIND_MODES and outcome.go is not None} == KIND_MODES
     assert {name for outcome in base for name in reasons(outcome, _expected(outcome))} <= set(REASONS)
+    unexplained = [f"{outcome.cell.group} {outcome.cell.id}" for outcome in base
+                   if outcome != _expected(outcome) and not reasons(outcome, _expected(outcome))]
+    assert unexplained == []
 
 
 @pytest.fixture

@@ -2,8 +2,8 @@
 
 The project holds a README, Context, State and Log, the coordinator's findings page, two sources (one added for a
 work item), and two agents, Build on one work item and Review on another, each with a note, a findings page and a
-plan. A third agent belongs to another project. Every caller reads every page. With the setting saved off, each
-answer is the one ``library_read`` gives without the setting, so ``OFF`` holds at the commit before the setting too.
+plan. A third agent belongs to another project. Every caller reads every page. Work-item members share that item's
+findings with the setting off or on.
 The setting is on until the project saves it off: a project that never saved it reads as ``ON``, which opens the
 README, Context and State to every agent of the project and nothing else."""
 
@@ -41,8 +41,8 @@ OFF = {
     "older open coordinator": {*SOURCES, "Build's description", "Review's description"},
     "Build": {*SOURCES, "Build's description", "Build's note", "Build's findings", "Build's plan"},
     "Review": {*SOURCES, "Review's description", "Review's note", "Review's findings", "Review's plan"},
-    "Codex tab": {*SOURCES, "Build's description"},
-    "Anton": {*SOURCES, "Build's description"},
+    "Codex tab": {*SOURCES, "Build's description", "Build's findings"},
+    "Anton": {*SOURCES, "Build's description", "Build's findings"},
     "another project's agent": set(),
 }
 #: What turning it on adds: the README, Context and State, for each agent of the project that read none of them.
@@ -125,7 +125,7 @@ async def readable(mcp, *, tokens: dict[str, str], pages: dict[str, str]) -> dic
 async def test_each_caller_reads_what_the_projects_saved_setting_allows(
     store, factory_work_item_project, add_factory_project, saved, expected,
 ):
-    """A project that never saved the setting reads as on; one saved off reads what it did before the setting."""
+    """A project that never saved the setting shares its project pages by default."""
     from tests.factory.test_shared_context import save_or_leave
 
     async with hooks(store) as mcp:

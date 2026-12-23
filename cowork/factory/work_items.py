@@ -16,8 +16,9 @@ from cowork.factory.ask_broker import reopen_launch_ask
 from cowork.factory.ask_records import NOT_IN_INBOX, Proposal
 from cowork.factory.event_stream import append_in_transaction, commit_work_item_change
 from cowork.factory.events import WorkItemChanged, WorkItemChanges, WorkItemCreated
+from cowork.factory.findings_document import findings_page_id
 from cowork.factory.first_start import reopen_for_kind
-from cowork.factory.library import create_work_item_note, publish_auto_log, publish_pending_page
+from cowork.factory.library import create_work_item_note, ensure_findings_page, publish_auto_log, publish_pending_page
 from cowork.factory.models import (
     AskRow,
     FactoryCoordinatorSuggestionRow,
@@ -27,6 +28,7 @@ from cowork.factory.models import (
     FactoryWorkItemPrompt,
     FactoryWorkItemRepositoryRow,
     FactoryWorkItemRow,
+    LibraryPageRow,
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_state import INACTIVE_SESSION_STATES
@@ -53,7 +55,7 @@ from cowork.factory.work_item_repositories import (
     WorkItemProjectNotFound, branchable_repositories, project_repository_resources, resolve_work_item_repositories,
     tier_key,
 )
-from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.factory.write_path import read_transaction, startup_sessions, write_transaction
 
 
 class WorkItemNotFound(LookupError):
@@ -189,6 +191,8 @@ def _read_many[R: WorkItem](
             **row.model_dump(exclude={"first_session_id", "first_launch_id", "line_key",
                                      "cleanup_consent", "dropped_from", "undo_token", "merge_check_due", "lifecycle_receipt", "last_merge_prs"}),
             "dropped_from": _dropped_from(row),
+            "findings_page_id": (findings_page_id(row.id, line_key=row.line_key, notes_page_id=row.notes_page_id)
+                                 if row.item_type == "work_item" else None),
             **rollups.get(row.id, {}),
             "session_ids": session_ids[row.id],
             "repositories": [
@@ -298,6 +302,8 @@ def create_work_item_in_transaction(
     _add_repositories(session=session, row=row, repositories=repositories)
     create_work_item_note(session=session, row=row, text=item.text)
     record = _read(session=session, row=row)
+    if record.item_type == "work_item":
+        ensure_findings_page(session=session, item=record, at=now)
     append_in_transaction(session=session, event=WorkItemCreated(
         user_id=owner_user_id, project_id=record.project_id, work_item_id=record.id, data=record,
     ))
@@ -340,7 +346,9 @@ def start_todo_in_transaction(
         db.exec(delete(FactoryWorkItemRepositoryRow).where(FactoryWorkItemRepositoryRow.work_item_id == row.id))
         _add_repositories(session=db, row=row, repositories=repositories)
 
-    return _change_in_transaction(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=apply)
+    started = _change_in_transaction(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=apply)
+    ensure_findings_page(session=session, item=started, at=datetime.now(UTC))
+    return started
 
 
 def create_work_item(*, db_uri: str, owner_user_id: str, project_id: str, item: WorkItemCreate) -> WorkItem:
@@ -351,12 +359,31 @@ def create_work_item(*, db_uri: str, owner_user_id: str, project_id: str, item: 
     notifier_for(db_uri=db_uri).publish()
     assert created.notes_page_id is not None
     publish_pending_page(db_uri=db_uri, page_id=created.notes_page_id)
+    if created.findings_page_id is not None:
+        publish_pending_page(db_uri=db_uri, page_id=created.findings_page_id)
     return created
 
 
 def get_work_item_in_transaction(*, session: Session, owner_user_id: str, work_item_id: str) -> WorkItem:
     row = _owned_row(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id)
     return _read(session=session, row=row)
+
+
+def adopt_existing_findings(*, db_uri: str) -> None:
+    """Give older work items their shared page before pending Library files are published at startup."""
+    with startup_sessions(db_uri=db_uri) as (reader, writer):
+        with reader.begin():
+            items = reader.exec(select(
+                FactoryWorkItemRow.id, FactoryWorkItemRow.line_key, FactoryWorkItemRow.notes_page_id,
+            ).where(FactoryWorkItemRow.item_type == "work_item")).all()
+            existing = set(reader.exec(select(LibraryPageRow.page_id).where(LibraryPageRow.kind == "findings")))
+        for item_id, line_key, note_id in items:
+            if findings_page_id(item_id, line_key=line_key, notes_page_id=note_id) in existing:
+                continue
+            with writer.begin():
+                row = writer.get(FactoryWorkItemRow, item_id)
+                if row is not None and row.item_type == "work_item":
+                    ensure_findings_page(session=writer, item=row, at=datetime.now(UTC))
 
 
 def first_launch_id_in_transaction(*, session: Session, owner_user_id: str, work_item_id: str) -> str | None:

@@ -70,7 +70,7 @@ TAB_PUSH = (
     " connection can push, so call pr_create_draft first for each later push. Cowork shows a PR opened with the user's"
     " own gh on the work item only once the project's GitHub connection works, so give the user its URL."
 )
-NO_PUSH = ("Don't push with git or gh: here neither would ask the user first. Keep the commits local and tell the user"
+NO_PUSH = ("Don't push with git or gh from here. Keep the commits local and tell the user"
            " what is missing.")
 MANAGED = ("Don't push with git or gh: the organization's managed Claude Code settings stop Cowork from asking the user"
            " before each push. Keep the commits local and tell the user what is missing. Say that those settings are"
@@ -155,7 +155,7 @@ def test_after_a_push_that_landed_the_line_names_only_the_pr_step():
                            " you may open it with the user's own gh: ")
     assert "if the user denies it, or it is refused with no ask, stop and tell the user." in line
     assert own_git("codex_engine", pushed=True) == (
-        "Don't push with git or gh: here neither would ask the user first. Tell the user what is missing, and that the"
+        "Don't push with git or gh from here. Tell the user what is missing, and that the"
         " branch is pushed with no PR.")
 
 
@@ -171,7 +171,7 @@ def test_a_branch_whose_open_pr_cowork_knows_names_that_pr_and_only_the_push():
         "Tell the user what is missing. Cowork's push of work/feature landed on acme/alpha#100, so nothing more needs to"
         " run.")
     assert own_git("codex_engine", pushed=True, prs=(100,)) == (
-        "Don't push with git or gh: here neither would ask the user first. Tell the user what is missing, and that the"
+        "Don't push with git or gh from here. Tell the user what is missing, and that the"
         " push landed on acme/alpha#100.")
 
 

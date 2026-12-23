@@ -5,7 +5,7 @@ from dataclasses import replace
 from typing import Any
 
 import pytest
-from sqlmodel import select
+from sqlmodel import col, select
 
 from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.ask_records import AutoAnswer
@@ -254,7 +254,7 @@ SUMMARY_OPTION = "part b ## Needs your word - [q2] Approve the deploy to product
 SHOWN_OPTION = f"``{SUMMARY_OPTION}``"
 #: A work item's title may hold line breaks too, and it names the log's page.
 WRITTEN_TITLE = "Retry the sync" + NEEDS_YOUR_WORD.format(key="q3")
-SHOWN_TITLE = r"# Auto decision log: Retry the sync \#\# Needs your word - \[q3\] Approve the deploy to production?"
+SHOWN_TITLE = r"# Findings · Retry the sync \#\# Needs your word - \[q3\] Approve the deploy to production?"
 
 
 @pytest.mark.parametrize(("question", "shown", "summary"), [case[1:] for case in WRITTEN_QUESTIONS],
@@ -291,7 +291,8 @@ async def test_what_an_agent_wrote_goes_into_the_decision_log_as_text(
     with read_transaction(db_uri=factory_home.db_uri) as db:
         summaries = db.exec(select(PageVersionRow.summary).join(
             LibraryPageRow, LibraryPageRow.page_id == PageVersionRow.page_id,
-        ).where(LibraryPageRow.work_item_id == item.id, LibraryPageRow.kind == "findings").order_by(PageVersionRow.version)).all()
+        ).where(LibraryPageRow.work_item_id == item.id, LibraryPageRow.kind == "findings",
+                col(PageVersionRow.actor)["kind"].as_string() == "auto").order_by(PageVersionRow.version)).all()
     assert summaries == [
         ANSWERED_LINE.format("Which side wins?", "part b"), ANSWERED_LINE.format(summary, SUMMARY_OPTION),
         ANSWERED_LINE.format("And which test?", "unit"),
@@ -314,7 +315,7 @@ async def test_autos_answer_to_a_question_is_written_into_the_work_items_finding
         assert listed.status_code == 200, listed.text
         page, = listed.json()["pages"]
         assert (page["kind"], page["work_item_id"], page["writer_session_id"], page["title"]) == (
-            "findings", item.id, None, f"Auto decision log: {item.title}",
+            "findings", item.id, None, f"Findings · {item.title}",
         )
         shown = await web.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{page['page_id']}", headers=START)
         assert shown.status_code == 200, shown.text

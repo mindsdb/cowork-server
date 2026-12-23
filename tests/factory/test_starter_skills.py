@@ -435,16 +435,12 @@ def test_start_work_puts_its_hand_off_remarks_on_the_resume_card_not_in_the_draf
     assert "include the hand-off facts in the draft" not in body
 
 
-def test_plans_report_is_its_draft_so_no_skill_asks_it_for_a_findings_page():
-    """The sign-off shows Plan's draft, and the window notes no missing report for it, so neither Plan's skill nor the
-    shared findings format asks Plan for a findings page beside the draft. Plan still replies to the user's notes on
-    its own findings page."""
+def test_plan_reports_its_findings_on_the_shared_page_and_submits_its_full_draft_for_sign_off():
     body = prose("start-work")
-    assert "save a findings page" not in body
-    in_order(body, "1. draft.", "your ticket draft is your report, so it needs no findings page beside it",
-             "2. ticket draft.")
-    in_order(prose("findings-format"), "plan's report is its ticket draft", "plan writes a findings page only for its "
-             "replies to the user's notes")
+    in_order(body, "1. draft.", "save your stage findings and the reasons for decisions on the shared findings page",
+             "2. ticket draft.", "3. sign-off.")
+    in_order(prose("findings-format"), "one findings document", "plan submits the full ticket draft for sign-off",
+             "cowork records the signed plan")
 
 
 def test_plan_lists_the_projects_pages_and_reads_the_ones_that_bear_on_the_request_before_it_drafts():

@@ -194,6 +194,8 @@ class WorkItem(WorkItemFields):
     priority: Priority = 0
     due: CalendarDate | None = None
     notes_page_id: str | None = None
+    #: The shared findings record. Older stored events and to-dos can omit it.
+    findings_page_id: str | None = None
     mode: WorkItemMode = "manual"
     prompts: list[SavedPrompt] = Field(default_factory=list)
     combined_into: str | None = None

@@ -473,6 +473,7 @@ async def test_work_item_reads_follow_membership_and_the_coordinators_project(
     shown = " Find the login flake $(id) \"quoted\" 'single'\n" + source.url + "\n"
     expected = {
         "id": item.id, "item_type": "work_item", "title": item.title, "state": "draft", "flow_step": "start_work",
+        "findings_page_id": item.findings_page_id,
         "agent_step": None, "work_kind": "tests", "mode": "manual", "note": {"version": 1, "markdown": shown},
         "gates": {"start_work": "ask_me", "build": "ask_me", "review": "ask_me"},
         "sources": [source.model_dump()], "branch": None, "parts": [], "prs": [],
@@ -548,7 +549,7 @@ async def test_current_coordinator_reads_the_findings_named_by_session_get(calle
     assert await library_call(client, coordinator, "library_read", address=page_id) == "not_found"
 
 
-async def test_earlier_and_foreign_coordinators_and_work_item_peer_cannot_read_findings(caller, factory_work_item_project):
+async def test_members_and_the_current_project_coordinator_read_shared_findings(caller, factory_work_item_project):
     scope, _, client = caller
     scope = replace(scope, project_id=factory_work_item_project)
     item = create_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, project_id=scope.project_id,
@@ -564,9 +565,13 @@ async def test_earlier_and_foreign_coordinators_and_work_item_peer_cannot_read_f
     current = agent_token(coord_scope, "current")
     other_project = agent_token(coord_scope, "other-project-coord", project_id="other-project")
     other_owner = agent_token(coord_scope, "other-owner-coord", user_id="other-owner")
-    for token in (peer, older, other_project, other_owner):
+    nonmember = agent_token(scope, "nonmember")
+    for token in (nonmember, older, other_project, other_owner):
         assert await library_call(client, token, "library_read", address=saved["page_id"]) == "not_found"
-    assert (await library_call(client, current, "library_read", address=saved["page_id"]))["markdown"] == "result"
+    assert saved["page_id"] == item.findings_page_id
+    for token in (peer, current):
+        read = await library_call(client, token, "library_read", address=saved["page_id"])
+        assert "result" in read["markdown"].splitlines()
 
 
 async def test_current_coordinator_reads_the_work_items_auto_findings(caller, factory_work_item_project):
@@ -576,8 +581,7 @@ async def test_current_coordinator_reads_the_work_items_auto_findings(caller, fa
                             item=WorkItemCreate(title="Check the fixture"))
     with write_transaction(db_uri=scope.db_uri) as session:
         page_id = library.append_auto_decision(
-            session=session, owner_user_id=scope.user_id, project_id=scope.project_id, work_item_id=item.id,
-            title="Auto decision log", line="Auto started Review.", summary="Review started", at=datetime.now(UTC),
+            session=session, item=item, line="Auto started Review.", summary="Review started", at=datetime.now(UTC),
         )
     library.publish_pending_page(db_uri=scope.db_uri, page_id=page_id)
     coordinator = agent_token(scope, "coord", flow_agent="coordinator", work_item_id=None)
@@ -632,7 +636,7 @@ async def test_library_owner_versions_and_audited_refusals(caller, factory_home,
     lines = [f"actual {n}" for n in range(1, 81)]
     lines[0] = "## 😄"
     lines[1] = "## Scope"
-    report = {"kind": "findings", "title": "Fixture ordering", "markdown": "\r\n".join(lines)}
+    report = {"kind": "design", "title": "Fixture ordering", "markdown": "\r\n".join(lines)}
     first = await library_call(client, writer, "library_write", **report)
     page_id = first["page_id"]
     assert first == {"page_id": page_id, "version": 1, "concurrent_with": None}
@@ -757,8 +761,8 @@ async def test_library_window_lists_filters_and_reads_database_head(
             return result.json()["pages"]
 
         listed = await pages(project_id=scope.project_id)
-        assert [row["page_id"] for row in listed] == [page_id, later["page_id"]]
-        assert [(row["asked"], row["read_at"]) for row in listed] == [(asked, None), (None, None)]
+        assert [row["page_id"] for row in listed] == [page_id, later["page_id"], item.findings_page_id]
+        assert [(row["asked"], row["read_at"]) for row in listed] == [(asked, None), (None, None), (None, None)]
         assert all("body_markdown" not in row for row in listed)
         assert (listed[0]["head_version"], listed[0]["work_item_title"], listed[0]["work_item_id"]) == (
             2, item.title, item.id,
@@ -768,7 +772,7 @@ async def test_library_window_lists_filters_and_reads_database_head(
         assert await pages(project_id="another-project", writer_session_id="writer") == []
         per_item = {row["page_id"]: row for row in await pages(work_item_id=item.id)}
         assert per_item[item.notes_page_id]["body_markdown"] == "Original request\n"
-        assert set(per_item) == {item.notes_page_id, page_id}
+        assert set(per_item) == {item.notes_page_id, item.findings_page_id, page_id}
         # The Library's work-item search excludes the description even when its title matches.
         matches = await pages(project_id=scope.project_id, work_item_id=item.id, kind=["plan", "design"], q="fixture")
         assert [row["page_id"] for row in matches] == [page_id]
@@ -1063,6 +1067,7 @@ async def test_every_agent_in_the_project_reads_a_source_page_marked_as_data(cal
     ))
     item = create_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, project_id=scope.project_id,
                             item=WorkItemCreate(title="Fix the login flake"))
+    join_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id, session_id="build")
     build = agent_token(scope, "build", work_item_id=item.id)
     coordinator = agent_token(scope, "coord", flow_agent="coordinator", work_item_id=None)
     unrelated = agent_token(scope, "unrelated", work_item_id=None)

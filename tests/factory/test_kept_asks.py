@@ -675,7 +675,7 @@ async def test_a_trust_steps_exit_keeps_a_kept_card(store):
     with write_transaction(db_uri=store.db_uri) as db:
         end = ev.SessionEnded(**hook_scope(store=store, agent=agent, work_item_id=store.work_item_id) | {
             "source": "launcher"}, data=ev.ReasonData(reason="process_exit"))
-        assert card not in withdraw_for_session_event(session=db, event=end, ran_no_agent=True)
+        assert card not in withdraw_for_session_event(session=db, event=end, keeps_sign_off=True)
     assert row_of(store=store, ask_id=card).state == "open"
 
 

@@ -1163,7 +1163,7 @@ def test_a_process_that_ran_no_agent_leaves_the_sub_issues_card_until_the_user_e
 
     def withdrawn_by(reason):
         with write_transaction(db_uri=broker.db_uri) as db:
-            return broker_module.withdraw_for_session_event(session=db, ran_no_agent=True, event=SessionEnded(
+            return broker_module.withdraw_for_session_event(session=db, keeps_sign_off=True, event=SessionEnded(
                 **SCOPE, session_id="start", harness="codex_tab", source="launcher", data=ReasonData(reason=reason)))
 
     assert withdrawn_by("process_exit") == []

@@ -156,8 +156,10 @@ def test_the_list_with_folder_tree_leaves_out_exactly_the_folder_groups_pages(ow
         after = _pages(own, folder_tree=True, **filters)
         assert after == [page for page in before if page.page_id not in tree]
         assert tree <= set(_ids(before))
-    assert set(_ids(_pages(own, folder_tree=True))) == {intake, *handed_over, on_item}
-    assert set(_ids(_pages(own, folder_tree=True, **everything))) == {intake, *handed_over, on_item, archived, reminded}
+    assert set(_ids(_pages(own, folder_tree=True))) == {intake, *handed_over, on_item, item.findings_page_id}
+    assert set(_ids(_pages(own, folder_tree=True, **everything))) == {
+        intake, *handed_over, on_item, item.findings_page_id, archived, reminded,
+    }
 
 
 def test_the_list_with_folder_tree_publishes_a_folder_group_pages_pending_write(own):

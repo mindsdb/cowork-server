@@ -16,7 +16,7 @@ from sqlmodel import Session, select
 
 from cowork.coding.contracts import PermissionMode
 from cowork.factory.ask_broker import settle_in_transaction
-from cowork.factory.ask_records import Ask, Harness, ask_from_row, harness_offers
+from cowork.factory.ask_records import CODEX_HARNESSES, Ask, Harness, ask_from_row, harness_offers
 from cowork.factory.contract import ModelId, PermissionModeFlag
 from cowork.factory.events import Effort, HarnessPick, MemoryLevel
 from cowork.factory.models import AskRow
@@ -32,10 +32,6 @@ GoBy = Literal["click", "auto"]
 
 #: The decision a go records on its next-agent ask.
 GO_DECISION = "start"
-
-#: The harnesses that run Codex: a tab on the user's own sign-in, and Cowork's own engine on MindsHub. Each of their
-#: agents starts with Ask in the Inbox, in Manual and in Auto (``codex_asks_first``).
-CODEX_HARNESSES: frozenset[Harness] = frozenset({"codex_tab", "codex_engine"})
 
 
 class GoPick(BaseModel):
@@ -61,10 +57,10 @@ class GoPick(BaseModel):
     #: Ask in the Inbox, which a Claude Code go takes from its work item's Mode (``first_start.claude_permission``)
     #: and every Codex go sets (``codex_asks_first``). Claude Code then starts with ``permission_mode`` ``default``, a
     #: Codex tab with its Codex recommendation, and a Codex engine agent that writes code runs ``supervised`` after
-    #: its plan go, or ``read_only`` on a Read only Project.
+    #: its plan go, or ``read_only`` on a Read only Project, unless the person picked another mode in its Chat.
     ask_first: bool = Field(default=False, exclude_if=lambda value: not value)
-    #: Codex engine only: the Code Project mode the next-agent ask showed for the agent, as the window sent it.
-    #: The go holds only while its Code Project keeps that mode (``engine_go_holds``).
+    #: Codex engine only: the Code Project's mode as the next-agent ask carried it for the agent, and the window sent
+    #: it back. The go holds while its Code Project is still Read only, or still isn't (``engine_go_holds``).
     engine_permission_mode: PermissionMode | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
@@ -131,8 +127,8 @@ class CodexStartLineShell(GoPickInvalid):
 
 
 class GoPermissionChanged(GoNotRecorded, ValueError):
-    """The ask of a Codex engine agent that writes code showed its Code Project's permission mode, and the Project
-    no longer holds that mode, or no longer exists."""
+    """The ask of a Codex engine agent that writes code opened on a Read only Code Project that no longer is one, or
+    on another that now is, or the Project no longer exists (``engine_go_holds``)."""
 
 
 class AutoGoNeedsClick(GoNotRecorded, ValueError):
@@ -167,28 +163,27 @@ def auto_may_start(*, session: Session, pick: GoPick) -> bool:
 
 
 def binds_project_mode(*, pick: GoPick) -> bool:
-    """Whether the go's engine task takes its mode from the Code Project mode its ask showed: a Codex engine
-    agent that writes code, on a pick that names that mode."""
+    """Whether the go holds only while its Code Project stays Read only, or stays not Read only, as its ask showed
+    (``engine_go_holds``): a Codex engine agent that writes code, on a pick that names the Project's mode."""
     return (pick.harness == "codex_engine" and pick.flow_agent not in NO_CODE_AGENTS
             and pick.engine_permission_mode is not None)
 
 
-def engine_task_mode(*, pick: GoPick) -> PermissionMode:
-    """The permission mode a Codex engine agent's task is made with, by ``engine_mode`` from the Code Project mode
-    the ask showed. A pick that names no mode, as from the Start box, counts as Ask for approval. A writer plans in
-    it, held to reading by its task mode, and its plan's go sets the mode it builds in (``engine_build_mode``)."""
+def engine_task_mode(*, pick: GoPick, project_mode: PermissionMode | None) -> PermissionMode:
+    """The permission mode a Codex engine agent's task is made with, by ``engine_mode`` from its Code Project's mode
+    at the launch, so a writer's Chat shows the mode its build takes: a pick from the Start box names no Project mode.
+    A writer plans in it, held to reading by its task mode, and its plan's go sets the mode it builds in
+    (``engine_build_mode``). With no ``project_mode``, the Project is gone, and making the task fails."""
     return engine_mode(
-        flow_agent=pick.flow_agent,
-        project_mode=PermissionMode.supervised if pick.engine_permission_mode is None else pick.engine_permission_mode,
-        ask_first=pick.ask_first,
+        flow_agent=pick.flow_agent, project_mode=project_mode or PermissionMode.supervised, ask_first=pick.ask_first,
     )
 
 
 def engine_build_mode(*, session: Session, project_id: str, flow_agent: FlowAgent) -> PermissionMode | None:
-    """The permission mode a Codex engine writer builds in from its plan's go: Ask for approval, or Read only on a
-    Read only Project, in Manual and in Auto. It reads the Code Project's mode as it stands at that go, in the
-    caller's transaction, since a start from the Start box compares its pick with no Project mode. None when the
-    Project no longer exists."""
+    """The permission mode a Codex engine writer builds in from its plan's go when the person picked none in its Chat
+    (``CodingSession.picked_permission_mode``): Ask for approval, or Read only on a Read only Project, in Manual and in
+    Auto. It reads the Code Project's mode as it stands in the caller's transaction, as the go's build turn is sent,
+    since the Project can change while the agent plans. None when the Project no longer exists."""
     project_mode = project_permission_mode(session=session, project_id=project_id)
     if project_mode is None:
         return None
@@ -196,15 +191,17 @@ def engine_build_mode(*, session: Session, project_id: str, flow_agent: FlowAgen
 
 
 def engine_go_holds(*, session: Session, project_id: str, pick: GoPick) -> bool:
-    """Whether the Code Project still holds the permission mode a go's ask showed.
+    """Whether the Code Project is still Read only, or still isn't, as a go's ask opened on it.
 
-    Only a go that binds the Project's mode (``binds_project_mode``) depends on it, since the task runs read only
-    on a Read only Project. The Project is read in the caller's transaction, and a Project that no longer exists
-    holds no mode.
+    Only a go that binds the Project's mode (``binds_project_mode``) depends on it, and only on whether that mode is
+    Read only: the task runs read only on such a Project, and in Ask for approval on any other. The Project is read in
+    the caller's transaction, and one that no longer exists holds no go.
     """
     if not binds_project_mode(pick=pick):
         return True
-    return project_permission_mode(session=session, project_id=project_id) == pick.engine_permission_mode
+    project_mode = project_permission_mode(session=session, project_id=project_id)
+    read_only = PermissionMode.read_only
+    return project_mode is not None and (project_mode == read_only) == (pick.engine_permission_mode == read_only)
 
 
 def _valid_pick(*, pick: GoPick) -> GoPick:
@@ -271,7 +268,8 @@ def record_go(*, db_uri: str, ask_id: str, pick: GoPick, start_line: str, go_by:
     ``GoNotRecorded`` subclass, having written nothing, for an unknown ask,
     an ask of another kind, an ask that isn't open, a pick or start line that
     fails its checks, an Auto go on the user's own sign-in, and a Codex
-    engine pick whose Code Project no longer holds the mode the ask showed.
+    engine pick whose Code Project turned to or from Read only since the ask
+    showed its mode.
     """
     with write_transaction(db_uri=db_uri) as db:
         recorded = record_go_in_transaction(db=db, ask_id=ask_id, pick=pick, start_line=start_line, go_by=go_by)
@@ -302,7 +300,7 @@ def record_go_in_transaction(
     if go_by == "auto" and auto_needs_click(project_id=row.project_id, pick=pick):
         raise AutoGoNeedsClick("go_auto_skips_asks")
     if not engine_go_holds(session=db, project_id=row.project_id, pick=pick):
-        raise GoPermissionChanged("the Code Project's permission mode is not the one the ask showed")
+        raise GoPermissionChanged("the Code Project changed to or from Read only after the ask opened")
     row.memory_level = memory_level
     row.launch_failure_reason = row.launch_failure_folder = None
     row.go_pick = pick.model_dump(mode="json")

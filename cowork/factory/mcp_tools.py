@@ -306,7 +306,7 @@ class LibraryWriteInput(ToolInput):
     ))
     page_id: str | None = Field(default=None, min_length=1)
     base_version: int | None = Field(default=None, ge=1, description=(
-        "The version you read before editing. A log entry needs none. A context or state save on an older version "
+        "The version you read before editing. A log entry needs none. A shared findings, context or state save on an older version "
         "is refused with base_version_stale: read the page again, apply your change to what it holds now, and save "
         "with its new version."
     ))
@@ -890,7 +890,7 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
         **decisions,
         **item.model_dump(mode="json", include={
             "id", "item_type", "title", "state", "flow_step", "agent_step", "work_kind", "mode",
-            "sources", "branch", "parts", "combined_from",
+            "sources", "branch", "parts", "combined_from", "findings_page_id",
         }),
         "repositories": [
             repo.model_dump(include={"resource_id", "repo", "base_branch"}) for repo in item.repositories
@@ -1510,7 +1510,7 @@ SESSION_FINDINGS = Tool(
 LIBRARY_WRITE = Tool(
     name="library_write",
     description=(
-        "Create a report or save a new version of your existing page with its base_version. The coordinator also"
+        "Save work-item findings to the findings_page_id from work_item_get with the base_version you read. Create a report or save a new version of your existing page with its base_version. The coordinator also"
         " saves its project's Context and State with kind context or state and the base_version it read, and adds"
         " one Log entry per call with kind log. The README is the user's page."
     ),
