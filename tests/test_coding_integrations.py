@@ -993,3 +993,48 @@ def test_missing_expired_and_ambiguous_connections_have_actionable_errors(tmp_pa
         integration.read(current, SourceContextRequest(
             provider="github", kind="issue", url="https://github.com/mindsdb/cowork/issues/42",
         ))
+
+
+LINEAR_IMAGE = "https://uploads.linear.app/workspace/image"
+
+
+def linear_image_reader(handler, tmp_path: Path):
+    integration = service(handler, {("linear", "linear-work"): {"api_key": "linear-secret"}})
+    return integration.pin_project_linear_image(project=project(tmp_path), connection_name="linear-work")
+
+
+def test_a_linear_image_is_read_with_the_projects_own_credential(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert (str(request.url), request.headers["authorization"]) == (LINEAR_IMAGE, "linear-secret")
+        return httpx.Response(200, content=b"image")
+
+    assert linear_image_reader(handler, tmp_path)(url=LINEAR_IMAGE, max_bytes=5) == b"image"
+
+
+@pytest.mark.parametrize("url", [
+    "http://uploads.linear.app/image",
+    "https://uploads.linear.app.example/image",
+    "https://uploads.linear.app@evil.example/image",
+    "https://uploads.linear.app:8443/image",
+    "https://linear.app/image",
+])
+def test_the_linear_credential_never_goes_to_another_host(tmp_path: Path, url: str) -> None:
+    read = linear_image_reader(lambda _request: pytest.fail("the token was sent to the network"), tmp_path)
+    with pytest.raises(WorkspaceError):
+        read(url=url, max_bytes=9)
+
+
+@pytest.mark.parametrize("response", [
+    httpx.Response(302, headers={"location": "https://evil.example/image"}),
+    httpx.Response(200, content=b"0123456789"),
+])
+def test_a_redirected_or_oversized_linear_image_is_refused(tmp_path: Path, response: httpx.Response) -> None:
+    asked = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.host)
+        return response
+
+    with pytest.raises(WorkspaceError):
+        linear_image_reader(handler, tmp_path)(url=LINEAR_IMAGE, max_bytes=9)
+    assert asked == ["uploads.linear.app"]

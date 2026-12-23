@@ -1,12 +1,23 @@
 """A signed-in person's selection and approval of a Library page's Linear destination."""
 
+from typing import Literal
 from uuid import uuid4
+
+from sqlmodel import Session, col, select
 
 from cowork.factory import findings_sync as sync
 from cowork.factory import library
-from cowork.factory.library_linear_contracts import LibrarySyncState, PageSyncTarget, PageTargets, TargetChoice, UploadPreview
+from cowork.factory.library_linear_contracts import (
+    ApprovedUpload,
+    LibrarySyncState,
+    PageSyncTarget,
+    PageTargets,
+    TargetChoice,
+    UploadPreview,
+)
 from cowork.factory.library_linear_images import prepare_images
 from cowork.factory.linear_contracts import LinearRefusal
+from cowork.factory.linear_library_provider import LibraryDocumentProvider
 from cowork.factory.models import FindingsSyncRow
 from cowork.factory.work_item_lock import library_linear_lock
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -25,25 +36,51 @@ def preview(*, db_uri: str, owner: str, page_id: str, choice: TargetChoice) -> U
         with prepare_images(db_uri=db_uri, owner_user_id=owner, page_id=page.page_id, page_path=page.path,
                             markdown=page.body_markdown) as files:
             return UploadPreview(page_id=page.page_id, destination=destination, title=page.title, version=page.version,
-                                 image_count=files.image_count, image_names=files.paths, image_digest=files.digest)
+                                 image_count=len(files.paths), image_names=files.paths, image_digest=files.digest,
+                                 hidden_comments=files.page.comments)
+
+
+def _refused_upload(db: Session, page_id: str) -> FindingsSyncRow | None:
+    """The approval that ended before its first transfer, because the page changed first."""
+    return db.exec(select(FindingsSyncRow).where(
+        FindingsSyncRow.page_id == page_id, col(FindingsSyncRow.enabled).is_(False),
+        FindingsSyncRow.last_error == "preview_changed",
+    )).first()
 
 
 def status(*, db_uri: str, owner: str, page_id: str) -> LibrarySyncState:
     with read_transaction(db_uri=db_uri) as db:
         scope = sync.page_scope(db=db, owner=owner, page_id=page_id)
-        row = sync._enabled(db, scope.page.page_id)
+        row = sync.enabled_row(db, scope.page.page_id)
         if row is None:
-            return LibrarySyncState(page_id=scope.page.page_id, state="local")
+            refused = _refused_upload(db, scope.page.page_id)
+            if refused is None:
+                return LibrarySyncState(page_id=scope.page.page_id, state="local")
+            return LibrarySyncState(page_id=scope.page.page_id, state="needs_consent", error=refused.last_error,
+                                    destination=PageSyncTarget.model_validate(refused.destination))
         target = PageSyncTarget.model_validate(row.destination)
         try:
-            sync._check(db, target)
+            sync.check_target(db, target)
         except LinearRefusal as error:
             return LibrarySyncState(page_id=scope.page.page_id, state="unavailable", error=sync.sync_error_code(error),
                                     destination=target, document_url=row.document_url)
-        return sync._state(target, scope, row)
+        return sync.sync_state(target, scope, row)
+
+
+def _earlier_document(*, provider: LibraryDocumentProvider, target: PageSyncTarget,
+                      document_id: str) -> Literal["there", "absent", "gone"]:
+    """What Linear has of the document an earlier approval reserved. One deleted or moved away is ``gone``."""
+    try:
+        document = provider.read_document(issue_id=target.id, document_id=document_id)
+    except LinearRefusal as error:
+        if sync.sync_error_code(error) != "document_unavailable":
+            raise
+        return "gone"
+    return "absent" if document is None else "there"
 
 
 def confirm(*, db_uri: str, owner: str, page_id: str, shown: UploadPreview) -> LibrarySyncState:
+    """Commit the approval. The worker sends the page, so a slow upload never holds the person's window."""
     with library_linear_lock(page_id=shown.page_id):
         current = preview(db_uri=db_uri, owner=owner, page_id=page_id,
                           choice=TargetChoice(kind=shown.destination.kind, ref=shown.destination.ref))
@@ -52,32 +89,70 @@ def confirm(*, db_uri: str, owner: str, page_id: str, shown: UploadPreview) -> L
         if current != shown:
             raise LinearRefusal("preview_changed")
         target = current.destination
-        with sync._current_destination(db_uri=db_uri, target=target) as provider:
+        with sync.current_destination(db_uri=db_uri, target=target) as provider:
+            with read_transaction(db_uri=db_uri) as db:
+                earlier = db.get(FindingsSyncRow, (target.page_id, target.id))
+                stopped_id = earlier.document_id if earlier is not None and not earlier.enabled else None
+            found = (_earlier_document(provider=provider, target=target, document_id=stopped_id)
+                     if stopped_id is not None else "absent")
             with write_transaction(db_uri=db_uri) as db:
-                scope = sync._check(db, target)
+                scope = sync.check_target(db, target)
                 if scope.page.head_version != shown.version or scope.page.title != shown.title:
                     raise LinearRefusal("preview_changed")
-                row = sync._enabled(db, target.page_id)
+                row = sync.enabled_row(db, target.page_id)
                 if row is not None:
-                    if row.destination != target.model_dump():
+                    if not sync.is_approved(row, target):
                         raise LinearRefusal("already_linked")
-                    return sync._state(target, scope, row)
+                    return sync.sync_state(target, scope, row)
+                refused = _refused_upload(db, target.page_id)
+                if refused is not None:
+                    refused.last_error = None
+                    db.add(refused)
+                unanswered: list[int] = []
                 row = db.get(FindingsSyncRow, (target.page_id, target.id))
                 if row is None:
                     row = FindingsSyncRow(page_id=target.page_id, issue_id=target.id, document_id=str(uuid4()),
                                           destination=target.model_dump())
-                elif row.destination != target.model_dump():
-                    # Never reuse receipts obtained under a different account or in another workspace.
-                    raise LinearRefusal("destination_changed")
-                row.first_upload = {"version": shown.version, "title": shown.title, "digest": shown.image_digest}
+                elif found == "gone" or (found == "absent" and row.common_version is not None):
+                    _start_over(row)
+                elif row.common_version is None:
+                    unanswered = ApprovedUpload.model_validate(row.first_upload).unanswered
+                    if found == "absent":
+                        # Nothing arrived, so this approval's version goes first, under the id already reserved.
+                        unanswered = [*unanswered, *([row.pending_version] if row.pending_version else [])]
+                        row.pending_version = None
+                if PageSyncTarget.model_validate(row.destination).workspace_id != target.workspace_id:
+                    row.image_receipts = row.sent_images = None
+                row.destination = target.model_dump()
+                row.first_upload = ApprovedUpload(version=shown.version, title=shown.title,
+                                                  digest=shown.image_digest, unanswered=unanswered).model_dump()
+                # The person approved the page as it shows now, so an earlier conflict's offer is over.
+                row.conflict_version = row.conflict_base_version = None
                 row.enabled = True
                 row.last_error = None
                 db.add(row)
-            sync._run(db_uri, target, provider)
-    result = status(db_uri=db_uri, owner=owner, page_id=page_id)
-    if result.state == "local":
-        raise LinearRefusal("preview_changed")
-    return result
+                return sync.sync_state(target, scope, row)
+
+
+def _start_over(row: FindingsSyncRow) -> None:
+    """Reserve a new document in place of one that Linear no longer has."""
+    row.document_id = str(uuid4())
+    row.document_url = row.remote_digest = row.last_synced_at = None
+    row.common_version = row.pending_version = None
+    row.image_receipts = row.sent_images = None
+
+
+def stop(*, db_uri: str, owner: str, page_id: str) -> LibrarySyncState:
+    """End the page's sync and keep both copies. This takes no page lock, so it also stops a transfer that is running:
+    each write to Linear checks the approval first."""
+    with write_transaction(db_uri=db_uri) as db:
+        page = sync.page_scope(db=db, owner=owner, page_id=page_id).page
+        for row in (sync.enabled_row(db, page.page_id), _refused_upload(db, page.page_id)):
+            if row is not None:
+                row.enabled = False
+                row.last_error = None
+                db.add(row)
+        return LibrarySyncState(page_id=page.page_id, state="local")
 
 
 def resolve(*, db_uri: str, owner: str, page_id: str, shown: PageSyncTarget, action: str,
@@ -87,7 +162,7 @@ def resolve(*, db_uri: str, owner: str, page_id: str, shown: PageSyncTarget, act
             page = sync.page_scope(db=db, owner=owner, page_id=page_id).page
             if (page.page_id, owner) != (shown.page_id, shown.owner_user_id):
                 raise LinearRefusal("destination_changed")
-            sync._granted(db, shown)
-        with sync._current_destination(db_uri=db_uri, target=shown) as provider:
+            sync.granted(db, shown)
+        with sync.current_destination(db_uri=db_uri, target=shown) as provider:
             return sync.settle_conflict(db_uri=db_uri, target=shown, provider=provider, local_version=conflict_version,
                                         common_version=common_version, apply=action == "apply")

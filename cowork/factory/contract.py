@@ -2919,6 +2919,7 @@ FACTORY_SIGNED_IN_ROUTES: tuple[FactorySignedInRoute, ...] = (
     FactorySignedInRoute(method="POST", path="/api/v1/factory/library/pages/{page_id}/linear-sync/preview"),
     FactorySignedInRoute(method="POST", path="/api/v1/factory/library/pages/{page_id}/linear-sync/resolve"),
     FactorySignedInRoute(method="POST", path="/api/v1/factory/library/pages/{page_id}/linear-sync/retry"),
+    FactorySignedInRoute(method="POST", path="/api/v1/factory/library/pages/{page_id}/linear-sync/stop"),
     FactorySignedInRoute(method="GET", path="/api/v1/factory/library/pages/{page_id}/linear-sync/targets"),
     FactorySignedInRoute(method="POST", path=FACTORY_LIBRARY_THREADS_PATH),
     FactorySignedInRoute(method="PATCH", path=FACTORY_LIBRARY_THREAD_PATH),

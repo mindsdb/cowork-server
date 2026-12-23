@@ -2290,6 +2290,11 @@ class FindingsSyncRow(FactoryModel, table=True):
     conflict_version: int | None = None
     document_url: str | None = None
     last_error: str | None = None
-    # The immutable version, title and image manifest for an ordinary page's first transfer.
+    # What the person approved for an ordinary page's first transfer, an ``ApprovedUpload``.
     first_upload: dict | None = Field(default=None, sa_type=sa.JSON)
+    # The Linear address of each image file sent, by the digest of its bytes and its Library path.
     image_receipts: dict[str, str] | None = Field(default=None, sa_type=sa.JSON)
+    # The digest of each image file Linear shows, by Library path, or null for one it shows by name alone.
+    sent_images: dict[str, str | None] | None = Field(default=None, sa_type=sa.JSON)
+    # The image ``last_error`` names.
+    error_image: str | None = None

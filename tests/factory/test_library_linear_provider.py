@@ -63,6 +63,14 @@ def test_project_document_uses_its_selected_container(monkeypatch, provider):
         api.read_document(document_id=document_id, issue_id=project_id)
 
 
+def test_a_team_key_linear_does_not_know_is_its_own_refusal(monkeypatch, provider):
+    api, _, _ = provider
+    query = api._query
+    monkeypatch.setattr(api, "_query", lambda *a, **kw: {**query(*a, **kw), "teams": {"nodes": []}})
+    with pytest.raises(LinearRefusal, match="team_unknown"):
+        api.search_targets(query="")
+
+
 def test_picker_refuses_unexpected_team_and_destination_url(provider):
     api, team, _ = provider
     team["issues"]["nodes"][0]["team"]["key"] = "OTHER"
@@ -72,3 +80,14 @@ def test_picker_refuses_unexpected_team_and_destination_url(provider):
     team["projects"]["nodes"][0]["url"] = "file:///tmp/example"
     with pytest.raises(LinearRefusal, match="out_of_scope"):
         api.search_targets(query="")
+
+
+def test_a_pasted_image_that_cannot_be_read_is_one_refusal(monkeypatch, provider):
+    api, _, _ = provider
+    read = Mock(return_value=b"image")
+    api.integrations.pin_project_linear_image.return_value = read
+    assert api.read_image(url="https://uploads.linear.app/a", max_bytes=9) == b"image"
+    read.assert_called_once_with(url="https://uploads.linear.app/a", max_bytes=9)
+    read.side_effect = OSError("connection reset by https://uploads.linear.app/a")
+    with pytest.raises(LinearRefusal, match="^image_unavailable$"):
+        api.read_image(url="https://uploads.linear.app/a", max_bytes=9)

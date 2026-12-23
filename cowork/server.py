@@ -1007,7 +1007,9 @@ async def lifespan(app: FastAPI):
         await _cancel_and_wait(inbox_watch)
         await _cancel_and_wait(tray_checks)
         await _cancel_and_wait(mindshub_reads)
-        await _cancel_and_wait(findings_sync_task)
+        if findings_sync_task is not None:
+            # It ends at its next image, which can take a storage request's whole timeout. Waited for below.
+            findings_sync_task.cancel()
         await _cancel_and_wait(library_watch)
         await _cancel_and_wait(library_text_index)
         await _cancel_and_wait(library_folder_listing)
@@ -1053,6 +1055,7 @@ async def lifespan(app: FastAPI):
         else:
             _log_cancelled_turns(await registry.shutdown())
         await revoking_turn_keys
+        await _cancel_and_wait(findings_sync_task)
         from cowork.factory.anton_events import close_anton_hooks
 
         # After the turn drains above, whose endings each queued an Anton agent's turn end.

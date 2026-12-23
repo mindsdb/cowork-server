@@ -97,8 +97,6 @@ THREAD_TABLES = {"library_threads", "library_thread_replies"}
 #: drops what it added.
 MESSAGE_SESSIONS_REVISION = "a94e0c6d17b3"
 MESSAGE_SESSIONS_PARENT = "c31b48d256a9"
-# Where that branch joins the findings one.
-MESSAGE_SESSIONS_JOIN = "a41be6fc347a"
 MESSAGE_SESSION_TABLES = {"factory_project_message_sessions", "factory_session_send_decisions"}
 MESSAGE_SESSION_MAIL_COLUMNS = {("factory_mail", "peer_msg_id"), ("factory_mail", "delivery")}
 #: The word index's tables, which its revision makes: the companion table, and the FTS5 table with the shadow
@@ -1755,8 +1753,6 @@ def test_the_message_sessions_rollback_drops_its_tables_and_columns_alone_and_ke
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
             rollback = f"{MESSAGE_SESSIONS_REVISION}@{MESSAGE_SESSIONS_PARENT}"
-            # Revisions that build on the join go with it, so measure this one from the join.
-            command.downgrade(config, MESSAGE_SESSIONS_JOIN)
             head_columns = all_columns(connection)
             command.downgrade(config, rollback)
             before = all_columns(connection)
@@ -1766,7 +1762,7 @@ def test_the_message_sessions_rollback_drops_its_tables_and_columns_alone_and_ke
                 " created_at) VALUES ('mail_1', 'owner', 'project', 'writer', 'notice', 'c', 's', 'b',"
                 " CURRENT_TIMESTAMP)",
             )
-            command.upgrade(config, MESSAGE_SESSIONS_JOIN)
+            command.upgrade(config, "heads")
             assert connection.exec_driver_sql("SELECT id, peer_msg_id, delivery FROM factory_mail").fetchall() == [
                 ("mail_1", None, None),
             ]

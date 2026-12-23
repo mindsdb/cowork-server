@@ -6,8 +6,9 @@ from uuid import UUID
 
 from pydantic import BaseModel
 
+from cowork.coding.integrations import LinkedFileTooLarge
 from cowork.coding.project_models import CodeProject
-from cowork.factory.connector_reads import linear_issue_team
+from cowork.factory.connector_reads import _PROVIDER_ERRORS, linear_issue_team
 from cowork.factory.linear_contracts import LinearRefusal
 from cowork.factory.linear_documents import DocumentProvider
 from cowork.factory.linear_provider import _refuses_unexpected_replies
@@ -60,13 +61,23 @@ class LibraryDocumentProvider(DocumentProvider):
         super().__init__(project=project, connection=connection, team=team, sources=sources)
         self.container_kind = target_kind
 
+    def read_image(self, *, url: str, max_bytes: int) -> bytes:
+        """The bytes of an image Linear stores. ``too_large`` stays true, and ``image_unavailable`` may pass."""
+        try:
+            read = self.integrations.pin_project_linear_image(project=self.project, connection_name=self.connection)
+            return read(url=url, max_bytes=max_bytes)
+        except LinkedFileTooLarge:
+            raise LinearRefusal("too_large") from None
+        except _PROVIDER_ERRORS:
+            raise LinearRefusal("image_unavailable") from None
+
     def _targets(self, *, issues: dict, projects: dict, first: int,
                  kind: TargetKind | None = None) -> tuple[dict[str, Any], list[LibraryLinearTarget]]:
         data = self._query(_TARGETS, team=self.team, issues=issues, projects=projects, first=first,
                            includeIssues=kind != "project", includeProjects=kind != "issue")
         teams = data["teams"]["nodes"]
         if len(teams) != 1 or teams[0]["key"] != self.team:
-            raise LinearRefusal("out_of_scope")
+            raise LinearRefusal("team_unknown")
         team = teams[0]
         targets: list[LibraryLinearTarget] = []
         for container in ("issue", "project"):

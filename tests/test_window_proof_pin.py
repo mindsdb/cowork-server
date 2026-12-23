@@ -195,6 +195,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/library/pages/{page_id}/linear-sync/retry", ("POST",)): (
         "retry a transfer between the person's Library page and its linked Linear document"
     ),
+    ("/api/v1/factory/library/pages/{page_id}/linear-sync/stop", ("POST",)): (
+        "end the sync the person approved, which cuts their page off from the teammates who edit it in Linear"
+    ),
     ("/api/v1/factory/library/pages/{page_id}/linear-sync/resolve", ("POST",)): (
         "choose which competing edit to the person's Library page and Linear document to keep"
     ),

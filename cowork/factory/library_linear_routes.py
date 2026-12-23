@@ -54,10 +54,20 @@ def preview_upload(page_id: str, owner: Owner, body: TargetChoice) -> UploadPrev
 
 
 @router.post("/confirm")
-def confirm_upload(page_id: str, owner: Owner, body: UploadConfirmation) -> LibrarySyncState:
+def confirm_upload(page_id: str, request: Request, owner: Owner, body: UploadConfirmation) -> LibrarySyncState:
     with _errors():
-        return library_linear.confirm(db_uri=get_app_settings().database.uri, owner=owner,
-                                      page_id=page_id, shown=body.preview)
+        state = library_linear.confirm(db_uri=get_app_settings().database.uri, owner=owner,
+                                       page_id=page_id, shown=body.preview)
+    worker = getattr(request.app.state, "findings_sync_worker", None)
+    if worker is not None:
+        worker.page_opened(owner=owner, page_id=state.page_id)
+    return state
+
+
+@router.post("/stop")
+def stop_page(page_id: str, owner: Owner) -> LibrarySyncState:
+    with _errors():
+        return library_linear.stop(db_uri=get_app_settings().database.uri, owner=owner, page_id=page_id)
 
 
 @router.post("/retry")
