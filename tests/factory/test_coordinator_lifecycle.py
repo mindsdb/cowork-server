@@ -1,5 +1,6 @@
 """The same coordinator lifecycle ask survives duplicate signals, cancel and the window's Stop receipts."""
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 from uuid import uuid4
@@ -486,6 +487,31 @@ async def test_leave_it_stopped_closes_the_restart_card_until_the_next_stop(stor
         again = await card(client, store)
         assert (again["kind"], again["note"]["markdown"]) == ("coordinator_restart", "A later note")
         assert again["ask_id"] != offered["ask_id"]
+
+
+@pytest.mark.parametrize("left", [False, True], ids=["card-open", "left-stopped"])
+async def test_a_resumes_trust_prompt_keeps_the_restart_offer_of_the_stop_it_came_from(store, left):
+    async with _client() as client:
+        agent = await coordinator(client, store, datetime.now(UTC))
+        write_note(store=store, agent=agent, text="Resume here", coordinator=True)
+        await stop_now(client=client, agent=agent)
+        offered = await card(client, store)
+        if left:
+            assert (await answer(client, store, offered, "cancel")).status_code == 200
+        await exited(client=client, agent=agent, quitting=True)
+        relaunched = await relaunch(client=client, session_id=agent.session_id, intent="resume", seq=agent.launch_seq,
+                                    prompt_follows=True)
+        assert relaunched.status_code == 200, relaunched.text
+        back = replace(agent, launch_seq=relaunched.json()["launch_seq"])
+        await spawned(client=client, agent=back, pid=4343)
+        append_event(db_uri=store.db_uri, event=ev.SessionTrustPending(
+            **{**hook_scope(store=store, agent=back), "source": "agent_view"},
+        ))
+        assert (await _coordinator_read(client, store))[0] == "waiting_on_trust"
+        started(store=store, agent=back)
+        assert (await _coordinator_read(client, store))[0] == "stopped"
+        kept = await card(client, store)
+        assert (kept and kept["ask_id"]) == (None if left else offered["ask_id"])
 
 
 async def _coordinator_read(client, store) -> tuple[str, bool]:

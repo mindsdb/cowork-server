@@ -10,6 +10,7 @@ from cowork.factory.library import LibraryError
 from cowork.factory.library_files import PageImage
 from cowork.factory.library_linear_markdown import ImageRefusal, inline_references, parse_page
 from cowork.factory.linear_contracts import LinearRefusal
+from cowork.factory.linear_library_provider import LibraryDocumentProvider
 
 
 ASSET = "https://uploads.linear.app/workspace/image"
@@ -36,6 +37,17 @@ def library_images(monkeypatch):
 
     monkeypatch.setattr(images, "read_page_image", read)
     return gone
+
+
+@pytest.fixture
+def linear(monkeypatch):
+    """A real provider that answers from `graph`, so an upload goes through the provider's own mutation call."""
+    monkeypatch.setattr("cowork.factory.linear_provider.DeveloperIntegrationService", MagicMock())
+    provider = LibraryDocumentProvider(project=None, team="ENG", connection="tracker", sources=[])
+    graph = MagicMock()
+    monkeypatch.setattr(provider, "_graphql", graph)
+    yield provider, graph
+    provider.integrations.close()
 
 
 def test_page_reader_bytes_freeze_at_preview_and_references_round_trip(monkeypatch):
@@ -126,12 +138,12 @@ def test_a_failed_second_upload_reuses_first_receipt(monkeypatch):
 
 
 @pytest.mark.parametrize("status,valid", [(200, True), (301, False), (403, False)])
-def test_signed_put_uses_only_storage_headers_and_never_follows_redirects(monkeypatch, status, valid):
-    parent = MagicMock()
-    parent._mutate.return_value = {"uploadFile": {
+def test_signed_put_uses_only_storage_headers_and_never_follows_redirects(monkeypatch, linear, status, valid):
+    provider, graph = linear
+    graph.return_value = {"fileUpload": {"success": True, "uploadFile": {
         "uploadUrl": "https://storage.example/upload?capability=private",
         "assetUrl": ASSET, "headers": [{"key": "x-signed", "value": "required"}],
-    }}
+    }}}
     puts, client = [], httpx.Client
 
     def store(request):
@@ -139,16 +151,16 @@ def test_signed_put_uses_only_storage_headers_and_never_follows_redirects(monkey
         return httpx.Response(status, headers={"location": "https://elsewhere.example/"})
 
     monkeypatch.setattr(images.httpx, "Client", lambda **options: client(transport=httpx.MockTransport(store), **options))
-    args = dict(provider=parent, path="images/x.png", media_type="image/png", data=b"PNG")
+    args = dict(provider=provider, path="images/x.png", media_type="image/png", data=b"PNG")
     if valid:
         assert images.upload_image(**args) == ASSET
     else:
         with pytest.raises(ImageRefusal, match="^image_upload_failed$") as refused:
             images.upload_image(**args)
         assert refused.value.image == "images/x.png"
-    graph = parent._mutate.call_args
-    assert "fileUpload" in graph.args[0] and "makePublic" not in graph.args[0]
-    assert graph.kwargs == {"type": "image/png", "name": "x.png", "size": 3}
+    query, variables = graph.call_args.args
+    assert "fileUpload" in query and "makePublic" not in query
+    assert variables == {"type": "image/png", "name": "x.png", "size": 3}
     (put,) = puts
     assert (put.method, str(put.url), put.content) == ("PUT", "https://storage.example/upload?capability=private", b"PNG")
     assert (put.headers["content-type"], put.headers["x-signed"]) == ("image/png", "required")
@@ -156,16 +168,16 @@ def test_signed_put_uses_only_storage_headers_and_never_follows_redirects(monkey
 
 
 @pytest.mark.parametrize("url", ["https://storage.example:99999/upload?capability=private", "https://storage.example/upload?capability=private"])
-def test_a_failed_put_never_names_the_signed_address(monkeypatch, url):
-    parent, client = MagicMock(), httpx.Client
-    parent._mutate.return_value = {"uploadFile": {"uploadUrl": url, "assetUrl": ASSET, "headers": []}}
+def test_a_failed_put_never_names_the_signed_address(monkeypatch, linear, url):
+    (provider, graph), client = linear, httpx.Client
+    graph.return_value = {"fileUpload": {"success": True, "uploadFile": {"uploadUrl": url, "assetUrl": ASSET, "headers": []}}}
 
     def away(request):
         raise httpx.ConnectError(f"no route to {request.url}", request=request)
 
     monkeypatch.setattr(images.httpx, "Client", lambda **options: client(transport=httpx.MockTransport(away), **options))
     with pytest.raises(ImageRefusal, match="^image_upload_failed$") as refused:
-        images.upload_image(provider=parent, path="images/x.png", media_type="image/png", data=b"PNG")
+        images.upload_image(provider=provider, path="images/x.png", media_type="image/png", data=b"PNG")
     assert refused.value.__suppress_context__ and refused.value.__cause__ is None
 
 

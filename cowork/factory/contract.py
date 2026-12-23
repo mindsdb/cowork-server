@@ -685,6 +685,10 @@ START_DRAFT_SIGN_OFF_REFUSALS: frozenset[str] = frozenset({
     "not_found",
 })
 
+#: The same Library reason can refer to the description or to the shared findings file.
+FINDINGS_WRITE_REFUSAL_STATUS = 409
+FINDINGS_WRITE_REFUSAL_DETAIL = "findings"
+
 #: Why the answer route refuses a Linear card, as the body's ``reason``. ``linear_changed``, with 409: the Project's
 #: team or connection, or the work item's priority, changed since the card opened. ``linear_text_refused``, with 422:
 #: the title or the description is blank, past its limit, or holds text Cowork hides as a credential. The card stays
@@ -2556,6 +2560,16 @@ class RelaunchRequest(BaseModel):
     shell_effort_override: ClaudeStartEffort | None = None
     #: As ``GoCheckRequest.first_run_setup``, for the new ``session.launching``.
     first_run_setup: bool = Field(default=False, strict=True)
+    #: The user confirmed a Resume, whose prompt desktop main types into the new process, so a Stopped agent stays
+    #: Stopped until a turn starts. Only a ``resume`` carries it. One that types nothing, as entering Factory's for
+    #: the coordinator and the Terminal's Resume, leaves it out and brings the agent back at its prompt.
+    prompt_follows: bool = Field(default=False, strict=True)
+
+    @model_validator(mode="after")
+    def _only_a_resume_is_followed_by_its_prompt(self) -> Self:
+        if self.prompt_follows and self.intent != "resume":
+            raise ValueError("only a resume is followed by its prompt")
+        return self
 
 
 class RelaunchAnswerFields(BaseModel):

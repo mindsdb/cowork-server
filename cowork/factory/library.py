@@ -69,9 +69,11 @@ from cowork.factory.library_contracts import (
     one_line_summary,
     summary_line,
 )
-from cowork.factory.findings_asks import sync_page_asks_in_transaction, withdraw_page_asks_in_transaction
+from cowork.factory.findings_asks import same_question, sync_page_asks_in_transaction, withdraw_page_asks_in_transaction
 from cowork.factory.findings_document import contributed_lines, findings_page_id, item_findings_id, latest_contributors, shared_findings
-from cowork.factory.findings_section import page_lines, read_needs_your_word, sections, unclosed_block_end, with_answer
+from cowork.factory.findings_section import (
+    _visible_lines, read_needs_your_word, section_body, sections, unclosed_block_end, with_answer,
+)
 from cowork.factory.library_listing import folder_tree_page, listed
 from cowork.factory.library_text_index import drop_page_text, kick_text_index, page_text_matches, replace_page_text
 from cowork.factory.library_update import granted_page, granted_read
@@ -2109,6 +2111,10 @@ def _findings_heading(title: str) -> str:
     return f"# {inline_text(one_line_summary(text=title) or 'Findings')}"
 
 
+def _findings_template(title: str) -> str:
+    return f"{_findings_heading(title)}\n\n## Signed plan\n\n## Decisions\n\n## Findings\n\n## Change log\n"
+
+
 def ensure_findings_page(
     *, session: Session, item: WorkItem | FactoryWorkItemRow, at: datetime,
 ) -> LibraryPageRow:
@@ -2127,6 +2133,10 @@ def ensure_findings_page(
             item.owner_user_id, item.project_id, item.id, "findings",
         ):
             raise LibraryError("not_your_page")
+        if page.trashed_at is not None:
+            # An older or reopened work item may still have its page in Archive.
+            # A hand-off must wait for the same Restore as a member's report.
+            raise LibraryError("not_found", page_id=page.page_id, action="Restore the work item's findings from Archived.")
         return page
     title = f"Findings · {item.title}"
     page = _new_page(
@@ -2134,7 +2144,7 @@ def ensure_findings_page(
         page_id=page_id, title=title, kind="findings", at=at,
         path=initial_path(title=title, kind="findings", day=item.created_at.date(), page_id=page_id),
     )
-    markdown = f"{_findings_heading(title)}\n\n## Signed plan\n\n## Decisions\n\n## Findings\n\n## Change log\n"
+    markdown = _findings_template(title)
     earlier = session.exec(select(LibraryPageRow).where(
         LibraryPageRow.owner_user_id == item.owner_user_id, LibraryPageRow.project_id == item.project_id,
         LibraryPageRow.work_item_id == item.id, col(LibraryPageRow.kind).in_(("findings", "security", "architecture")),
@@ -2178,47 +2188,156 @@ def _insert_findings_text(*, body: str, heading: str, text: str) -> str:
     return "".join(lines)
 
 
-_HANDOFF_LINE = re.compile(r"^[ \t]*\*\*\d{4}-\d\d-\d\d [^*\r\n]+\*\* · [^:\r\n]+:")
+_HANDOFF_LINE = re.compile(r"^ {0,3}\*\*\d{4}-\d\d-\d\d [^*\r\n]+\*\* · [^:\r\n]+:")
+_MANAGED_FINDINGS = {"## Signed plan", "## Change log"}
 
 
-def _agent_findings_markdown(*, head: str, markdown: str) -> str:
-    """Take the signed plan and hand-off log from the same version the agent read.
+def _after_log(extra: str) -> str:
+    """Legacy writers append reports after the final log. A timestamp in an example is evidence."""
+    lines = extra.splitlines(keepends=True)
+    for index, line in _visible_lines(lines=[part.rstrip("\r\n") for part in lines]):
+        if _HANDOFF_LINE.match(line):
+            lines[index] = ""
+    return "".join(lines)
 
-    A person can edit either section in the Library or Linear. Replaying the original
-    sign-offs here would undo those edits. Keep the current sections verbatim instead.
+
+def _keep_other_stages(*, original: str, proposed: str, stage: str) -> str:
+    """A partial section can replace this stage, never another stage's work.
+
+    An omitted stage is unambiguous. A rewrite of another contributor's text
+    needs a fresh full-page edit so the writer can see what would be lost.
     """
-    # Keep repeated sections already in the person's copy, but never add a second
-    # copy from an agent's report.
-    saved: dict[str, deque[str]] = {"## Signed plan": deque(), "## Change log": deque()}
-    for heading, text in sections(markdown=head):
-        if heading in saved:
-            saved[heading].append(text)
+    if not section_body(original):
+        return proposed
+    if not section_body(proposed):
+        return original
+    current = list(sections(markdown=original, stages=True))
+    incoming = list(sections(markdown=proposed, stages=True))
+    existing: dict[str, deque[str]] = {}
+    for name, text in current:
+        if name.startswith("### "):
+            existing.setdefault(name, deque()).append(text)
+    for name, text in incoming:
+        if existing.get(name):
+            earlier = existing[name].popleft()
+            if name != f"### {stage}" and section_body(earlier) != section_body(text):
+                raise LibraryError("invalid_argument", action=f"Keep {name} intact and edit only your stage's findings.")
+    missing = [text for group in existing.values() for text in group]
+    prefix = "".join(text for name, text in incoming if not name.startswith("### "))
+    earlier = "".join(text for name, text in current if not name.startswith("### "))
+    # Preserve unlabelled findings that predate the first stage heading.
+    old_intro, new_intro = section_body(earlier), section_body(prefix)
+    keep_intro = bool(old_intro and not new_intro)
+    if old_intro and new_intro and old_intro not in new_intro and any(name == "## Findings" for name, _ in current):
+        raise LibraryError("invalid_argument", action="Keep the earlier findings intact and add your stage below them.")
+    if missing or keep_intro:
+        # Place the preserved stages before the new ones, outside any unfinished example.
+        intro = earlier if keep_intro else prefix
+        if unclosed_block_end(intro) is not None:
+            raise LibraryError("invalid_argument", action="Close the unfinished example before the next stage.")
+        restored = "".join(text + _line_ends_before_an_append(head=text) for text in missing)
+        proposed = intro + _line_ends_before_an_append(head=intro) + restored + proposed[len(prefix):]
+    return proposed
+
+
+def _standalone_report(*, head: str, markdown: str, stage: str, same_writer: bool) -> str:
+    """Replace only the writer's stage when an older agent resubmits its own report."""
+    if not markdown.strip():
+        return head
+    # A report title must not end the shared Findings section.
+    lines = markdown.splitlines(keepends=True)
+    for index, line in _visible_lines(lines=[part.rstrip("\r\n") for part in lines]):
+        if re.match(r"^ {0,3}#{1,3}[ \t]", line):
+            lines[index] = re.sub(r"^ {0,3}#{1,3}", "####", lines[index])
+    contribution = _appended_text(markdown="".join(lines))
+    report = f"### {stage}\n\n{contribution}"
+    parts = list(sections(markdown=head, stages=True))
+    in_findings = False
+    matches = []
+    for index, (name, _) in enumerate(parts):
+        if not name.startswith("### "):
+            in_findings = name == "## Findings"
+        elif in_findings and name == f"### {stage}":
+            matches.append(index)
+    if not matches:
+        return _insert_findings_text(body=head, heading="## Findings", text=report)
+    if len(matches) != 1 or not same_writer:
+        raise LibraryError("invalid_argument", action="Read the full findings page and edit only your contribution.")
+    parts[matches[0]] = ("", report + _line_ends_before_an_append(head=report))
+    return "".join(text for _, text in parts)
+
+
+def _agent_findings_markdown(*, head: str, markdown: str, stage: str, same_writer: bool, blank: bool) -> str:
+    """Keep other stages and human edits when a report supplies only part of the shared page."""
+    saved: dict[str, deque[str]] = {}
+    before = list(sections(markdown=head))
+    for heading, text in before:
+        if heading.startswith("## "):
+            saved.setdefault(heading, deque()).append(text)
+    incoming = list(sections(markdown=markdown))
+    if not any(name.startswith("## ") for name, _ in incoming):
+        if (blank or same_writer and not saved) and markdown.strip():
+            return markdown
+        return _standalone_report(head=head, markdown=markdown, stage=stage, same_writer=same_writer)
     result = []
     appended = ""
-    for heading, text in sections(markdown=markdown):
-        if heading not in saved:
-            result.append(text)
-            continue
-        if not saved[heading]:
-            continue
-        original = saved[heading].popleft()
-        # Older agents append plain findings to the end of the template, below its last heading.
-        if heading == "## Change log" and text != original and text.startswith(original) and markdown.startswith(head):
-            extra = text[len(original):].splitlines(keepends=True)
-            appended = "".join(line for line in extra if not _HANDOFF_LINE.match(line))
-        if not original.endswith(("\n", "\r")) and text.endswith(("\n", "\r")):
-            original += "\n\n"
-        result.append(original)
+    for heading, text in incoming:
+        group = saved.get(heading)
+        original = group.popleft() if group else None
+        if heading in _MANAGED_FINDINGS:
+            if original is None:
+                continue
+            # Match the log itself. The same report may have edited Decisions above it.
+            if heading == "## Change log" and text != original:
+                extra = text[len(original):]
+                if text.startswith(original) and (original.endswith(("\r", "\n")) or extra.startswith(("\r", "\n"))):
+                    appended += _after_log(extra)
+                elif any(name == f"### {stage}" for name, _ in sections(markdown=text, stages=True)):
+                    raise LibraryError("invalid_argument", action="Keep the change log intact and write under Findings.")
+            text = original
+        elif original is not None and original != text:
+            if heading in ("## Findings", "## Decisions", "## How I checked", "## TLDR and the combined answer"):
+                text = _keep_other_stages(original=original, proposed=text, stage=stage)
+            if heading in ("## Earlier findings", "## Needs your word", "## Decisions"):
+                # Do not silently erase existing links, keyed questions, answers or decision lists.
+                entries = {line.strip() for line in text.splitlines()}
+                for line in section_body(original).splitlines():
+                    if line.lstrip().startswith(("- ", "* ", "+ ", "**Answer (user):**")) and line.strip() not in entries:
+                        raise LibraryError("invalid_argument", action=f"Keep the existing entries under {heading}.")
+        if result and result[-1] and not result[-1].endswith(("\r", "\n")):
+            result.append("\n\n")
+        result.append(text)
+
+    # A managed-only edit, including a removed empty heading or changed
+    # trailing whitespace, must not count as a report at hand-off.
+    def editable(parts: list[tuple[str, str]]) -> list[str]:
+        contents = (section_body(text) if name else text.strip() for name, text in parts if name not in _MANAGED_FINDINGS)
+        return [content for content in contents if content]
+
+    if not appended.strip():
+        report = editable(incoming)
+        if not report or report == editable(before):
+            return head
 
     body = "".join(result)
-    # Before sign-off, an older writer can replace the blank template with a
-    # plain report. Restore only sections that already hold something.
-    missing = [
-        text for group in saved.values() for text in group
-        if any(line.strip() for line in page_lines(text)[1:])
-    ]
+    # An older writer's original report may still precede the first H2,
+    # even after a hand-off has added its own sections below the report.
+    if not same_writer or saved:
+        preamble = []
+        for name, text in before:
+            if name.startswith("## "):
+                break
+            content = section_body(text) if name else text.strip()
+            if content:
+                preamble.append(text)
+        prior = "".join(preamble)
+        if prior and prior.rstrip() not in body:
+            prior = _appended_text(markdown=prior)
+            body = prior + _line_ends_before_an_append(head=prior) + body
+    # Omitted, populated sections survive a partial report. Leave an older
+    # writer's plain report free of the blank template's empty headings.
+    missing = [text for group in saved.values() for text in group if section_body(text)]
     if missing:
-        # An omitted section must stay outside an unfinished example in the agent's report.
         end = unclosed_block_end(body)
         if end is not None:
             body += "\n" + end
@@ -2397,8 +2516,9 @@ def answer_page_question_in_transaction(*, session: Session, ask: AskRow, settle
         raise LibraryError("ask_closed")
     _keep_outside_edit_before_save(session=session, page=page, at=datetime.now(UTC))
     markdown = _markdown(body=_head_body(session=session, page=page))
-    item = next((item for item in read_needs_your_word(markdown) if item.key == ask.item_key), None)
-    if ask.state != "open" or item is None or item.answered:
+    items = read_needs_your_word(markdown, shared=shared_findings(page, session=session))
+    item = next((item for item in items if item.key == ask.item_key), None)
+    if ask.state != "open" or item is None or item.answered or not same_question(ask, item):
         raise LibraryError("ask_closed")
     body = with_answer(markdown, item_line=item.line, text=ask.answer_text).encode("utf-8")
     if len(body) > LIBRARY_MAX_BODY_BYTES:
@@ -2614,10 +2734,7 @@ def _member_findings(
         FactoryWorkItemMember.work_item_id == work_item_id, FactoryWorkItemMember.session_id == session_id,
     )).first() is None:
         raise LibraryError("not_your_page")
-    page = ensure_findings_page(session=session, item=item, at=at)
-    if page.trashed_at is not None:
-        raise LibraryError("not_found")
-    return page
+    return ensure_findings_page(session=session, item=item, at=at)
 
 
 def write_page(
@@ -2706,17 +2823,7 @@ def write_page(
             _keep_outside_edit_before_save(session=session, page=page, at=at)
             if (shared is not None and base_version is None and page_id is None
                     and not _has_contributed(session=session, page=shared, session_id=session_id)):
-                # A legacy writer's first report contains only its own contribution.
-                # Append it without replacing the template or links from adoption.
-                head = _markdown(body=_head_body(session=session, page=page))
-                # Strip copied sections before inserting the report. A copied log
-                # would otherwise include older findings below the insertion point.
-                contribution = _appended_text(markdown=_agent_findings_markdown(head="", markdown=markdown))
-                if not contribution.strip():
-                    return PageWriteResult(page_id=page.page_id, version=page.head_version, concurrent_with=None)
-                markdown = _insert_findings_text(
-                    body=head, heading="## Findings", text=f"### {FLOW_AGENT_LABELS[flow_agent]}\n\n{contribution}",
-                )
+                # A legacy writer's first report has no page ID or base.
                 base_version = page.head_version
             if base_version is None:
                 raise LibraryError("base_version_required", head_version=page.head_version, page_id=page.page_id)
@@ -2726,7 +2833,13 @@ def write_page(
                 if base_version < page.head_version:
                     raise LibraryError("base_version_stale", head_version=page.head_version, page_id=page.page_id)
                 previous = _head_body(session=session, page=page)
-                markdown = _agent_findings_markdown(head=_markdown(body=previous), markdown=markdown)
+                head = _markdown(body=previous)
+                # A plain report can replace the untouched template, then the
+                # writer's own plain text. Once shared, it updates just its stage.
+                markdown = _agent_findings_markdown(
+                    head=head, markdown=markdown, stage=FLOW_AGENT_LABELS[flow_agent], blank=head == _findings_template(page.title),
+                    same_writer=_head_actor(session=session, page=page) == PageActor(kind="session", id=session_id),
+                )
                 body = _body_bytes(markdown=markdown)
                 if body == previous:
                     # An edit only to the managed sections isn't a stage's report.
@@ -3765,6 +3878,12 @@ def move_to_trash(*, session: Session, page: LibraryPageRow, at: datetime) -> bo
     """Archive the page and withdraw its open asks, in the caller's write."""
     if page.kind not in DELETABLE_KINDS:
         return False
+    if shared_findings(page, session=session):
+        item = session.get(FactoryWorkItemRow, page.work_item_id)
+        if item is not None and item.state == "in_progress":
+            # The next stage and hand-off both need this exact page. Older
+            # reports and the pages of completed items can still be archived.
+            return False
     page.trashed_at = at
     withdraw_page_asks_in_transaction(session=session, page=page)
     return True

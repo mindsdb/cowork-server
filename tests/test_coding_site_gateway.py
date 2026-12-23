@@ -6,7 +6,9 @@ import http.client
 import socket
 import threading
 import time
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -15,6 +17,7 @@ from cowork.coding.approvals import SITE_METHOD, ApprovalBroker
 from cowork.coding.contracts import ApprovalDecision, PermissionMode
 from cowork.coding.engines import codex_config
 from cowork.coding.engines.base import EngineSessionConfig
+from cowork.coding.engines.codex import CodexEngineSession
 
 
 class _Site(BaseHTTPRequestHandler):
@@ -184,12 +187,18 @@ def test_a_stopped_gateway_lets_nothing_through(gateway, site) -> None:
         socket.create_connection(gateway._server.server_address, timeout=2)
 
 
-def _broker(grants: list[str], opened: list):
+def _broker(grants: list[str], opened: list, answer: ApprovalDecision | None = None):
+    def open_card(session, pending):
+        opened.append(pending)
+        if answer is not None:
+            broker.resolve(session, pending.id, answer)
+
     def close(_session, _pending, _decision, grant=None):
         if grant:
             grants.append(grant)
 
-    return ApprovalBroker(lambda _session, pending: opened.append(pending), close, lambda _session: grants)
+    broker = ApprovalBroker(open_card, close, lambda _session: grants)
+    return broker
 
 
 def _until(ready) -> None:
@@ -223,6 +232,53 @@ def test_allowing_a_site_for_the_task_covers_that_site_only() -> None:
     broker.resolve("s", opened[1].id, ApprovalDecision.deny)
     thread.join(5)
     assert result == [{"decision": "decline"}]
+
+
+def _task_with(gateway, goal_status: str = "paused"):
+    """A Codex task where only the gateway is real, so its turns start at once."""
+    task = MagicMock(
+        spec=CodexEngineSession, _client=MagicMock(), _goal_states={}, _gateway=gateway, _session_id="s",
+        _skill_policy=MagicMock(),  # Only factory-m0's engine reads it.
+    )
+    task._start_gateway_turn = partial(CodexEngineSession._start_gateway_turn, task)
+    task.goal_status.return_value = {"status": goal_status}
+    return task
+
+
+_STARTS = [CodexEngineSession.start_review, CodexEngineSession.resume_goal]
+if hasattr(CodexEngineSession, "compact"):  # factory-m0 runs a compaction as a turn: test_coding_codex_adapter.py.
+    _STARTS.append(CodexEngineSession.compact)
+
+
+@pytest.mark.parametrize("start", _STARTS)
+@pytest.mark.parametrize(("answer", "allowed", "cards"), [
+    (ApprovalDecision.approve_once, True, 2),
+    (ApprovalDecision.deny, False, 2),
+    (ApprovalDecision.approve_session, True, 1),
+])
+def test_what_starts_after_a_turn_asks_again_unless_the_site_is_allowed_for_the_task(
+    start, answer, allowed, cards,
+) -> None:
+    opened: list = []
+    gateway = site_gateway.SiteGateway(partial(_broker([], opened, answer).request, "s"))
+    try:
+        gateway.start_turn()
+        assert [gateway.allows("example.net", 443) for _ in range(2)] == [allowed] * 2
+        assert len(opened) == 1
+        start(_task_with(gateway))
+        assert [gateway.allows("example.net", 443) for _ in range(2)] == [allowed] * 2
+        assert len(opened) == cards
+    finally:
+        gateway.close()
+
+
+def test_a_refused_resume_keeps_the_running_goals_answers(gateway) -> None:
+    gateway.answers["example.net"] = "accept"
+    assert gateway.allows("example.net", 443)
+    with pytest.raises(RuntimeError, match="already active"):
+        CodexEngineSession.resume_goal(_task_with(gateway, goal_status="active"))
+    assert gateway.allows("example.net", 443)
+    assert gateway.asked == ["example.net"]
 
 
 @pytest.mark.parametrize("second", [SITE_METHOD, "item/commandExecution/requestApproval"])

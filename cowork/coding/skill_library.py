@@ -399,6 +399,7 @@ class SkillLibraryService:
             return self.refresh(source.id)
         previous = source.applied_revision
         previous_specs = discover_guidance_items(cache)
+        changed_paths = self._changed_paths(cache, previous, available)
         self.git.run(cache, "switch", "--detach", available)
         try:
             specs = discover_guidance_items(cache)
@@ -413,6 +414,7 @@ class SkillLibraryService:
                         candidate_source_id=source.id,
                         candidate_specs=specs,
                         previous_specs=previous_specs,
+                        changed_paths=changed_paths,
                     )
             source = self.store.update(source.id, lambda current: self._record_apply(current, available))
         except Exception as exc:
@@ -666,6 +668,14 @@ class SkillLibraryService:
     def _project_count(self, source_id: str) -> int:
         return sum(bool(self._binding(project, source_id)) for project in self.projects.list())
 
+    def _changed_paths(self, cache: Path, before: str, after: str) -> frozenset[str]:
+        """The files whose bytes or mode differ between two revisions of a source's clone. ``diff-tree`` reads only
+        git objects, so unlike ``diff`` it needs no sandbox for the filters git may have."""
+        listed = self.git.run(
+            cache, "diff-tree", "-r", "--no-renames", "--name-only", "-z", "--end-of-options", before, after,
+        ).stdout
+        return frozenset(filter(None, listed.split("\0")))
+
     def _validate_project_bindings(
         self,
         project: CodeProject,
@@ -675,17 +685,18 @@ class SkillLibraryService:
         candidate_source_id: str | None = None,
         candidate_specs: list[GuidanceItemSpec] | None = None,
         previous_specs: Sequence[GuidanceItemSpec] = (),
+        changed_paths: frozenset[str] = frozenset(),
     ) -> None:
         """Keep project skill selections resolvable across sources and updates. Only the paths ``bindings`` switches
         on beyond the project's ``saved`` ones are checked as text agents load (``_check_team_files``), so a file
-        that was already on never refuses an unrelated save. An update passes its source as ``candidate_source_id``,
-        and every path of that source is checked, since the update can change any of them. ``previous_specs`` are
-        that source's items before the update."""
+        that was already on never refuses an unrelated save. An update passes its source as ``candidate_source_id``
+        with the ``changed_paths`` it brings, and only those are checked, so one project's old file never keeps the
+        update from the others. ``previous_specs`` are that source's items before the update."""
         names: dict[str, str] = {}
         saved_paths = {
             (binding.source_id, path)
-            for binding in saved if binding.source_id != candidate_source_id
-            for path in binding.enabled_paths
+            for binding in saved for path in binding.enabled_paths
+            if binding.source_id != candidate_source_id or path not in changed_paths
         }
         kept: list[_SwitchedOnItem] = []
         turned_on: list[_SwitchedOnItem] = []
@@ -716,20 +727,21 @@ class SkillLibraryService:
                         f"{project.name} already includes a team skill named {spec.name!r} from {existing}"
                     )
                 names[slug] = source.name
-        updated = {path for binding in bindings if binding.source_id == candidate_source_id
-                   for path in binding.enabled_paths}
+        updated = {item.spec.path for item in turned_on}
         self._check_team_files(
-            project.name, kept=kept, turned_on=turned_on,
+            project.name, kept=kept, turned_on=turned_on, updating=candidate_source_id is not None,
             replaced_bytes=_instruction_bytes(spec for spec in previous_specs if spec.path in updated),
         )
 
     @classmethod
     def _check_team_files(
-        cls, project_name: str, *, kept: list[_SwitchedOnItem], turned_on: list[_SwitchedOnItem], replaced_bytes: int,
+        cls, project_name: str, *, kept: list[_SwitchedOnItem], turned_on: list[_SwitchedOnItem], updating: bool,
+        replaced_bytes: int,
     ) -> None:
         """Refuse a ``turned_on`` standard or instruction file that agents couldn't load whole, or that adds a second
-        standard of one kind, beside the ``kept`` items the project already had on. Instruction files that are over
-        their limit together refuse only a change that takes them there: ``turned_on`` must hold more than the
+        standard of one kind, beside the ``kept`` items the project already had on. Instruction files that would be
+        over their limit together refuse any save that switches one on, since it could push out one that agents get
+        now. They refuse an update only when it takes them there: ``turned_on`` must hold more than the
         ``replaced_bytes`` it had before, and the ``kept`` files alone must fit. It runs inside the project store's
         write, so it reads files and never starts Git."""
         standards = {item.spec.standard: item.source.name for item in kept if item.spec.standard is not None}
@@ -741,14 +753,14 @@ class SkillLibraryService:
             if spec.size > TEAM_FILE_MAX_BYTES:
                 raise WorkspaceError(
                     f"{refusal}: it is {spec.size:,} bytes, and agents load at most {TEAM_FILE_MAX_BYTES:,}. "
-                    f"Shorten the file in the source, or switch it off for {project_name}."
+                    f"Shorten the file in the source, or switch it off for {project_name} and save."
                 )
             try:
                 cls._contained_file(item.cache, spec.path).read_bytes().decode("utf-8")
             except UnicodeError as exc:
                 raise WorkspaceError(
                     f"{refusal}: it isn’t UTF-8 text. "
-                    f"Save it as UTF-8 in the source, or switch it off for {project_name}."
+                    f"Save it as UTF-8 in the source, or switch it off for {project_name} and save."
                 ) from exc
             except OSError as exc:
                 raise WorkspaceError(f"{refusal}: it couldn’t be read.") from exc
@@ -758,14 +770,15 @@ class SkillLibraryService:
             if existing is not None:
                 raise WorkspaceError(
                     f"{project_name} already includes {STANDARD_REGISTRY[spec.standard].description} from {existing}. "
-                    "Switch one of them off."
+                    "Switch one of them off and save."
                 )
             standards[spec.standard] = item.source.name
         added = [item for item in turned_on if item.spec.kind == "instructions"]
         kept_bytes = _instruction_bytes(item.spec for item in kept)
         added_bytes = _instruction_bytes(item.spec for item in added)
         total = kept_bytes + added_bytes
-        if added_bytes > replaced_bytes and kept_bytes <= TEAM_INSTRUCTIONS_MAX_BYTES < total:
+        already_over = updating and kept_bytes > TEAM_INSTRUCTIONS_MAX_BYTES
+        if added_bytes > replaced_bytes and total > TEAM_INSTRUCTIONS_MAX_BYTES and not already_over:
             largest = max(added, key=lambda item: item.spec.size)
             raise WorkspaceError(
                 f"{project_name} can’t use {largest.spec.path} from {largest.source.name}: its instruction files "
