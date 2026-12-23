@@ -20,6 +20,7 @@ from cowork.coding.engines import codex_config
 from cowork.coding.engines.codex import CodexEngine
 from cowork.coding.project_models import RepositoryResource
 from cowork.factory.contract import GO_CHECK_PATH
+from cowork.factory.findings_document import findings_page_id
 from tests.factory import test_engine_launch
 from tests.factory.test_engine_launch import _go, _prepare, _start
 from tests.factory.test_handoff_answers import _answer, _only_card
@@ -105,8 +106,14 @@ async def test_codex_start_work_calls_cowork_tools_and_edits_nothing(
             assert (successor.proposal.flow_agent, successor.summary) == ("answer", draft.summary)
             assert len(requests) == before_click
 
-    pages = factory_home.rows(
-        sql="SELECT kind, title FROM library_pages WHERE writer_session_id = ?", parameters=(session_id,),
+    reports = factory_home.rows(
+        sql="""SELECT v.page_id, b.body FROM factory_events e
+               JOIN page_versions v ON v.page_id = json_extract(e.data, '$.page_id')
+                                   AND v.version = json_extract(e.data, '$.version')
+               JOIN page_blobs b ON b.sha256 = v.sha256
+               WHERE e.kind = 'report.written' AND e.session_id = ?
+                 AND json_extract(e.data, '$.report_kind') = 'findings'""",
+        parameters=(session_id,),
     )
     asks = factory_home.rows(
         sql="SELECT kind, state FROM asks WHERE session_id = ? ORDER BY opened_seq", parameters=(session_id,),
@@ -117,7 +124,9 @@ async def test_codex_start_work_calls_cowork_tools_and_edits_nothing(
     declined = [event.title for event in service.events(session_id).items if event.type == EventType.command_result]
     assert (task.task_mode, task.permission_mode.value) == ("build", "read_only")
     assert requests and PLAN_MODE not in json.dumps(requests)
-    assert pages == [("findings", "Login test flake")]
+    (page_id, markdown), = reports
+    assert page_id == findings_page_id(receipt["id"])
+    assert FINDINGS.strip() in markdown.decode()
     assert asks == [("sign_off", "answered"), ("next_agent", "open")]
     assert any(draft.ask_id in output for output in outputs)
     # The patch and the escalated write ask first, and a Read only task declines both.

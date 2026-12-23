@@ -497,13 +497,8 @@ def _row_item(*, session: Session, row: AskRow) -> WorkItem:
 
 
 def _append_log_line(*, session: Session, item: WorkItem, line: str, summary: str) -> str:
-    """Add ``line`` to ``item``'s Auto decision log in the caller's write, with ``summary``, the line as text, as
-    its version's summary, under the log's title for the work item's title now. Answers the log's page id. Raises
-    ``LibraryError`` when the log takes no line."""
-    return append_auto_decision(
-        session=session, owner_user_id=item.owner_user_id, project_id=item.project_id, work_item_id=item.id,
-        title=f"Auto decision log: {item.title}", line=line, summary=summary, at=datetime.now(UTC),
-    )
+    """Record Auto's decision in the work item's shared findings document."""
+    return append_auto_decision(session=session, item=item, line=line, summary=summary, at=datetime.now(UTC))
 
 
 def log_auto_answer_in_transaction(*, session: Session, row: AskRow, answer: AutoAnswer) -> str:

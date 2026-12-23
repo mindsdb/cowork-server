@@ -94,6 +94,7 @@ from cowork.factory.project_extra_folders import (
     refusal_headers,
     save_extra_folders,
 )
+from cowork.factory.findings_sync_routes import router as findings_sync_router
 from cowork.factory.lifecycle_routes import router as lifecycle_router
 from cowork.factory.next_agent_routes import router as next_agent_router
 from cowork.factory.prompt_origins import router as prompt_router
@@ -139,6 +140,7 @@ router = APIRouter(dependencies=[Depends(require(LoopbackDesktopOnly))])
 router.include_router(ask_router)
 router.include_router(start_router)
 router.include_router(lifecycle_router)
+router.include_router(findings_sync_router)
 router.include_router(todo_router)
 router.include_router(inbox_router)
 router.include_router(kind_of_work_router)

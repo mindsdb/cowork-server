@@ -222,6 +222,7 @@ def _public_rows(*, session: Session, stored: Iterable[FactorySessionRow]) -> li
 
 def read_session_rows(*, session: Session) -> list[SessionRow]:
     """Read the agents at the caller's snapshot cursor, including ended agents, each with its last finding."""
+    from cowork.factory.findings_document import session_report_summaries
     from cowork.factory.library import page_summary_lines
 
     stored = list(session.exec(select(FactorySessionRow).where(
@@ -235,9 +236,11 @@ def read_session_rows(*, session: Session) -> list[SessionRow]:
         pages.update(latest_page_ids_in_transaction(
             session=session, user_id=user_id, project_id=project_id, session_ids=session_ids, kinds=("findings",),
         ))
-    summaries = page_summary_lines(session=session, page_ids=set(pages.values())) if pages else {}
+    attributed = session_report_summaries(session=session, pages=pages)
+    remaining = {page_id for writer, page_id in pages.items() if writer not in attributed}
+    summaries = page_summary_lines(session=session, page_ids=remaining) if remaining else {}
     return [
-        row.model_copy(update={"last_finding": summaries.get(pages[row.session_id])})
+        row.model_copy(update={"last_finding": attributed.get(row.session_id) or summaries.get(pages[row.session_id])})
         if row.session_id in pages else row
         for row in _public_rows(session=session, stored=stored)
     ]
