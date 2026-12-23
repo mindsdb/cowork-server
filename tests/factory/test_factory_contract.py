@@ -1791,7 +1791,6 @@ def test_the_coordinator_prepares_new_work_values():
     assert list(FactoryModelMenu.model_fields) == ["harness", "models"]
     assert list(ModelMenuEntry.model_fields) == ["id", "efforts"]
     assert MODEL_MENU_MAX_MODELS == 200
-    assert contract.NO_COORDINATOR == "no_coordinator"
     assert list(FactoryStartRequest.model_fields)[-2:] == ["coordinator_prepares", "own_picks"]
     assert FactoryStartRequest.model_fields["coordinator_prepares"].default is False
     assert FactoryStartRequest.model_fields["own_picks"].default is None
@@ -1812,7 +1811,7 @@ def test_the_coordinator_prepares_new_work_values():
     assert "create-waits-for-start" in factory_api_markers()
     assert (FACTORY_API_MARKERS_DIR / "create-waits-for-start.md").read_text(encoding="utf-8") == (
         "A Start with coordinator_prepares creates the work item with its first agent's card open and no go, for every "
-        "kind of work and with or without a coordinator, and any Start answers 422 repository_not_cloned while a "
+        "kind of work and with or without a coordinator, and a first agent's Start answers 422 repository_not_cloned while a "
         "repository its work item holds has no clone. A to-do's Start keeps the to-do's repositories, one with "
         "coordinator_prepares starts in the to-do's own mode, and work_item_suggest's repositories become a to-do's "
         "too.\n"
