@@ -859,8 +859,11 @@
       '  background-color: var(--host-track, var(--host-control, transparent)); }',
       ':where([role=tab]) { border: 0; background-color: transparent; color: var(--host-muted, inherit);',
       '  border-radius: var(--host-radius, 6px); padding: 0.3em 0.8em; }',
-      ':where([role=tab][aria-selected=true], [aria-pressed=true], [aria-selected=true]) {',
+      ':where([role=tab][aria-selected=true], [aria-selected=true]) {',
       '  background-color: var(--host-selected, var(--host-surface, Highlight)); color: var(--host-text, inherit); }',
+      ':where([aria-pressed=true]) { color: var(--host-text, inherit);',
+      '  background-color: color-mix(in srgb, var(--host-accent, Highlight) 12%, var(--host-selected, transparent));',
+      '  border-color: var(--host-accent-solid, var(--host-accent, Highlight)); }',
       ':where(button, input, select, textarea, a, [role=tab], [tabindex]):where(:focus-visible) {',
       '  outline: 2px solid var(--host-ring, var(--host-accent, Highlight)); outline-offset: 2px; }',
       ':where(:disabled) { opacity: 0.55; cursor: default; }'
@@ -871,9 +874,14 @@
     var theme = '';
     var hostVars = null;
     var paintedBg = false;
-    var baseSheet = function () {
+    var baseSheet = function (on) {
       var head = document.head;
-      if (!head || !document.createElement || document.getElementById(BASE_ID)) return;
+      var had = document.getElementById ? document.getElementById(BASE_ID) : null;
+      if (!on) {  // a page that keeps its own colors keeps its own controls too
+        if (had && had.parentNode) had.parentNode.removeChild(had);
+        return;
+      }
+      if (!head || !document.createElement || had) return;
       var sheet = document.createElement('style');
       sheet.id = BASE_ID;
       sheet.textContent = BASE_CSS;
@@ -889,12 +897,15 @@
     var applyTheme = function () {
       var root = document.documentElement;
       if (!theme || !root) return;
-      root.dataset.theme = theme;
-      // The scheme only where the page's text follows it: its text under light and dark the same is its own color.
+      // The scheme only where the page's text follows the theme (by data-theme, as the skill styles it, or by the
+      // color scheme): its text the same under both is its own color.
+      root.dataset.theme = 'light';
       root.style.colorScheme = 'light';
       var light = computed(document.body || root, 'color');
+      root.dataset.theme = 'dark';
       root.style.colorScheme = 'dark';
       var dark = computed(document.body || root, 'color');
+      root.dataset.theme = theme;
       var own = light !== null && light === dark;
       if (own) root.style.removeProperty ? root.style.removeProperty('color-scheme') : (root.style.colorScheme = '');
       else root.style.colorScheme = theme;
@@ -904,7 +915,7 @@
         if (hostVars[name]) root.style.setProperty(cssName(name), hostVars[name]);
         else root.style.removeProperty(cssName(name));
       }
-      baseSheet();
+      baseSheet(!own);
       // The theme's background only on a page that leaves its own transparent (and follows the scheme).
       if (paintedBg) root.style.removeProperty('background-color');
       paintedBg = false;

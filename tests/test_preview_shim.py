@@ -1553,8 +1553,13 @@ fakeDocument.head = head;
 fakeDocument.createElement = (tag) => Object.defineProperty(new El(tag), 'textContent', { value: '', writable: true });
 const page = { color: null, bg: null };
 html.style.removeProperty = (name) => { delete html.style[name]; if (name === 'color-scheme') delete html.style.colorScheme; };
+El.prototype.removeChild = function (child) { this.children = this.children.filter((c) => c !== child); };
+Object.defineProperty(El.prototype, 'parentNode', { get() { return this.parentElement; } });
+fakeDocument.getElementById = (id) => all(html).find((e) => e.id === id) || null;
+const follows = { by: 'scheme' };  // what the page's tokens key off: the color scheme, or data-theme (as the skill says)
 fakeWindow.getComputedStyle = (el) => ({
-  color: page.color || (html.style.colorScheme === 'dark' ? 'rgb(255, 255, 255)' : 'rgb(0, 0, 0)'),
+  color: page.color || ((follows.by === 'data-theme' ? html.dataset.theme : html.style.colorScheme) === 'dark'
+    ? 'rgb(255, 255, 255)' : 'rgb(0, 0, 0)'),
   backgroundColor: el === html ? (html.style['background-color'] ? 'rgb(1, 2, 3)' : 'rgba(0, 0, 0, 0)') : (page.bg || 'rgba(0, 0, 0, 0)'),
 });
 const styled = () => process.stderr.write(JSON.stringify({
@@ -1605,6 +1610,21 @@ def test_the_background_and_scheme_only_where_the_page_leaves_them_to_the_theme(
     # The page paints its own background: the root's stays its own.
     out = _run_styled("page.bg = 'rgb(250, 250, 250)';" + _vars(_CONTROL_VARS, "dark"))
     assert out["bg"] is None and out["scheme"] == "dark"
-    # Its own dark text with no background: neither the dark scheme nor the dark background (it stays readable).
+    # Its own dark text with no background: neither the dark scheme, the dark background nor the base sheet (it stays
+    # readable, its controls its own), even after a theme that did add them.
     out = _run_styled("page.color = 'rgb(20, 20, 20)';" + _vars(_CONTROL_VARS, "dark"))
-    assert out["scheme"] is None and out["bg"] is None
+    assert out["scheme"] is None and out["bg"] is None and out["sheets"] == 0
+    out = _run_styled(_vars(_CONTROL_VARS, "dark") + "page.color = 'rgb(20, 20, 20)';" + _vars(_CONTROL_VARS, "dark"))
+    assert out["scheme"] is None and out["bg"] is None and out["sheets"] == 0
+
+
+def test_a_page_styled_from_data_theme_as_the_skill_says_takes_the_dark_scheme_and_background():
+    out = _run_styled("follows.by = 'data-theme';" + _vars(_CONTROL_VARS, "dark"))
+    assert out["scheme"] == "dark" and out["bg"] == "var(--host-bg, Canvas)" and out["sheets"] == 1
+
+
+def test_a_pressed_toggle_shows_the_accent_in_either_theme():
+    css = _run_styled(_vars(_CONTROL_VARS, "light"))["css"]
+    pressed = css[css.index(":where([aria-pressed=true])"):]
+    pressed = pressed[:pressed.index("}")]
+    assert "--host-accent" in pressed and "border-color" in pressed
