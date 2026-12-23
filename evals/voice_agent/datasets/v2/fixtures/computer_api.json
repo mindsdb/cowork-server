@@ -361,6 +361,12 @@
    "args": {
     "text": "a fact to keep across steps; recorded in history with {ok: true}, nothing runs on screen"
    }
+  },
+  "not_screen": {
+   "group": "end",
+   "args": {
+    "why": "why the goal isn't screen work (cowork_app, cowork_work, connect, or the model's words); the client ends the run and hands it back to the operator"
+   }
   }
  },
  "rules": [

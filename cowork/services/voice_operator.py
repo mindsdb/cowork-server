@@ -565,6 +565,41 @@ def _named_app(request: str, apps: list[str]) -> str:
     return ""
 
 
+#: Work for Cowork itself, never the screen: connecting an app or account, widgets, Cowork's own pages.
+COWORK_WORK = re.compile(
+    r"(?i)\b(?:connect|reconnect|disconnect|conecta|conectar|desconecta)\b|\bwidgets?\b|"
+    r"\bconnected apps(?: and data)?\b|\bapps and data\b|\bconnectors?\b|\bcowork(?:'s)? settings\b")
+#: The most connectors the operator reads by name.
+MAX_CONNECTORS = 40
+#: An operate_computer result that says the goal isn't screen work: the computer loop handed it back (not_screen).
+_NOT_SCREEN_RESULT = re.compile(r"(?i)\bnot[ _]screen(?: work)?\b")
+NOT_SCREEN_ASK = "Should Anton do that, or should I do it on your screen?"
+
+
+def connectors_line(connectors: dict | None) -> str:
+    """The person's connectors for the operator (names and kinds only): what is connected, and that any other can be
+    connected through Anton. "" without any."""
+    if not connectors:
+        return ""
+    connected = [f"{c.get('label') or c.get('id')}" + (f" ({c['kind']})" if c.get("kind") else "")
+                 for c in (connectors.get("connected") or [])[:MAX_CONNECTORS]]
+    line = (f"Connectors: connected: {', '.join(connected) if connected else 'none'}. Others can be connected; "
+            "connecting one, widgets, and work a connector does go to Anton (ask_anton)." +
+            ("" if connectors.get("widgets", True) else " Widgets are off."))
+    return line.replace("\n", " ")
+
+
+def not_screen_twice(answer: dict[str, Any], messages: list[OperatorMessage]) -> dict[str, Any]:
+    """An operate_computer call for a request the computer loop already handed back as not screen work: ask the
+    person which instead of bouncing it again."""
+    if not any(c["name"] == OPERATE_COMPUTER for c in answer.get("tool_calls") or []):
+        return answer
+    if not any(m.role == "tool" and _NOT_SCREEN_RESULT.search(m.content or "") for m in messages[_current_start(messages):]):
+        return answer
+    logger.info("voice operator: not screen work twice; asked", extra={"event": "voice_operator_not_screen_twice"})
+    return {"content": NOT_SCREEN_ASK, "tool_calls": []}
+
+
 def enforce_tiers(answer: dict[str, Any], messages: list[OperatorMessage], apps: list[str]) -> dict[str, Any]:
     """A desktop v2 round's calls through the turn's tier (ENG-5836 draft.13): ask_anton, queue_for_anton or
     look_at_screen for a request about something on this computer (an app it has, a place in one, the screen, a place
@@ -581,6 +616,9 @@ def enforce_tiers(answer: dict[str, Any], messages: list[OperatorMessage], apps:
             "goal": request[:voice_tools.MAX_OBJECTIVE_CHARS]}}]}
     if not any(c["name"] in ANTON_TOOLS | {LOOK_AT_SCREEN} for c in calls):
         return answer
+    if any(c["name"] in ANTON_TOOLS for c in calls) and COWORK_WORK.search(request) \
+            and not voice_v2.tier_parts(request, {}, apps):
+        return answer  # connecting an app, a widget, Cowork's pages: Anton's, even when an app here has the name
     if not request or not voice_v2.names_local(request, {}, apps):
         return answer
     goal = ""
@@ -2019,6 +2057,7 @@ async def run_round(
     client_caps: list[str] | None = None,
     tier: str | None = None,
     tiers: bool = False,
+    connectors: dict | None = None,
 ) -> OperatorRound:
     """One operator round. First the caller's decisions model (*decisions*)
     picks among the round's own tools (``decide``): a call that clears its
@@ -2045,6 +2084,8 @@ async def run_round(
     the model and time on an OperatorError it raises."""
     if not bearer:
         raise OperatorError(401, "unauthorized", "Sign in to MindsHub.")
+    if line := connectors_line(connectors):
+        snapshot = f"{line}\n{snapshot}" if snapshot else line  # first: the snapshot is cut at its end
     started = time.monotonic()
     model = get_app_settings().voice_operator_model
     # A desktop v2 turn's tier (draft.12): act or think never offers Anton's tools; none (the web) changes nothing.
@@ -2068,6 +2109,7 @@ async def run_round(
 
     def finish(status: str, answer: dict[str, Any] | None = None, route: str = LLM_ROUTE) -> OperatorRound:
         if answer:
+            answer = not_screen_twice(answer, messages)
             answer = done_stays_done(answer, messages)
             answer = loop_goal(answer, messages) if get_app_settings().voice_loop else typed_goal(answer)
         done = OperatorRound(

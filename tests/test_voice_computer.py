@@ -17,7 +17,7 @@ from cowork.server import create_app
 from cowork.services import tool_router, voice_computer as vc
 
 FIXTURES = Path(__file__).resolve().parents[1] / "evals/voice_agent/datasets/v2"
-API_SHA = "5a984515d751c7eaf46bb89577fe34701252d16f5f1a33ef312e128a041b2ae9"
+API_SHA = "4ac58e0e873400ff166efb5e57c79d8e8901ab7c20d5d2651a8a7ec23a009216"
 MAP_SHA = "92d53b5df11f23757ef9bd87ac6a8ca02452602616fe0eb7784b27d763f1bd80"
 JEV = "jev-1.13.0"
 ACCESS = tool_router.Access(target=object(), model=JEV)  # type: ignore[arg-type]
@@ -749,7 +749,7 @@ async def test_the_simple_decider_acts_in_the_window_by_one_planning_call_with_t
     got = await _simple(models, "open acmehub_daily_stats", slack(), ran)
     assert (got.branch, got.by, got.model, got.call) == ("act", "planning", "planner-y", {"tool": "press", "args": {"element": "E2"}})
     names, state, system = models.planned[0]
-    assert set(names) <= {*vc.IN_WINDOW, "note", "answer"} and {"press", "type", "scroll", "menu_select", "done", "ask"} <= set(names)
+    assert set(names) <= {*vc.IN_WINDOW, "note", "answer", "not_screen"} and {"press", "type", "scroll", "menu_select", "done", "ask"} <= set(names)
     assert not {"go_app", "go_window", "go_desktop", "system"} & set(names) and system == vc.SIMPLE_SYSTEM
     assert state["goal"] == "open acmehub_daily_stats" and state["history"][0]["result"]["changed"] is False
     assert state["window"]["elements"][1]["ref"] == "E2" and "apps" not in state
@@ -1033,3 +1033,67 @@ async def test_a_yes_said_before_the_question_confirms_it_and_an_ask_keeps_what_
     noted = {"call": {"tool": "note", "args": {"text": "the CLI chat is in front"}}, "by": "planning", "result": {"ok": True}}
     asked, _ = vc.guarded(ret, vc.Map.of(TERMINAL), [typed, corrected, noted])
     assert asked["args"]["question"] == 'Send "what\'s the build status?" to the terminal?'
+
+
+
+async def test_cowork_work_and_cowork_itself_are_handed_back_as_not_screen(monkeypatch):
+    # The smoke test: "create a widget that checks my email ... connected apps and data ... connect Gmail first" asked
+    # "Which app or window should I bring up?" twice: the Cowork window isn't driven.
+    for goal, why in [("create a widget that checks my email", "cowork_work"), ("connect Gmail", "connect"),
+                      ("go to connected apps and data on MindsHub", "cowork_work"), ("open Cowork settings", "cowork_work"),
+                      ("open MindsHub Cowork", "cowork_app"), ("bring up anton", "cowork_app")]:
+        models = SimpleModels(monkeypatch)
+        got = await _simple(models, goal, slack())
+        assert (got.branch, got.by, got.call) == ("not_screen", "rules", {
+            "tool": "not_screen", "args": {"why": why}, "why": "not screen work"}), goal
+        assert not models.offered and not models.planned
+    # Screen work that only sounds like it stays on the screen.
+    for goal in ["connect to the office wifi", "open the acmehub_daily_stats channel", "tell anton's channel I'm late"]:
+        assert vc.not_screen_why(goal, []) == "", goal
+    # A bring-up the route sends that names Cowork: handed back, never asked which window.
+    models = SimpleModels(monkeypatch, picks=["bring_up", "ask"])
+    got = await _simple(models, "show me what anton made", slack())
+    assert (got.branch, got.call["tool"], got.reason) == ("not_screen", "not_screen", "cowork_app")
+    # The planning model may hand it back too.
+    models = SimpleModels(monkeypatch, picks=["act"], plans=[("not_screen", {"why": "Anton's work through the mail connector"})])
+    got = await _simple(models, "file my receipts from mail", slack())
+    assert got.call == {"tool": "not_screen", "args": {"why": "Anton's work through the mail connector"}}
+    assert "not_screen" in models.planned[0][0]
+
+
+async def test_a_sent_report_is_given_once_per_run(monkeypatch):
+    after = {"settled": True, "cleared": True}
+    history = _sent_history(after)
+    models = SimpleModels(monkeypatch)
+    first = await vc.next_call(goal="ask it", corrections=[], map_=TERMINAL, history=history, access=ACCESS,
+                               planning=models.planning, decider="simple", run_key="owner-1:run-7")
+    assert first.call["tool"] == "answer" and first.call["args"]["text"] == "Sent."
+    later = await vc.next_call(goal="ask it", corrections=["what did it say"], map_=TERMINAL, history=history, access=ACCESS,
+                               planning=models.planning, decider="simple", run_key="owner-1:run-7")
+    assert (later.by, later.reason, later.call["tool"]) == ("guard", "already_reported", "done")
+    other = await vc.next_call(goal="ask it", corrections=[], map_=TERMINAL, history=history, access=ACCESS,
+                               planning=models.planning, decider="simple", run_key="owner-1:run-8")
+    assert other.call["tool"] == "answer"
+
+
+async def test_the_operate_endpoint_merges_the_clients_cowork_context(monkeypatch):
+    from cowork.api.v1.endpoints import voice as endpoint
+    from cowork.api.v1.endpoints.connectors import connections
+
+    endpoint._connectors_seen.clear()
+
+    async def listed(scope, request):
+        return [SimpleNamespace(engine="gmail", label="Gmail", name="me@example.com")]
+    monkeypatch.setattr(connections, "list_connections", listed)
+    sent = {"connectors": [{"name": "Warehouse", "kind": "postgres", "connected": True},
+                           {"name": "Slack", "kind": "slack", "connected": False}], "widgets": False}
+    got = await endpoint._voice_connectors(SimpleNamespace(org_id="o", user_id="u"), SimpleNamespace(), sent)
+    assert [c["id"] for c in got["connected"]] == ["gmail", "postgres"] and got["widgets"] is False
+    assert "me@example.com" not in json.dumps(got)
+
+    async def unread(scope, request):
+        raise TimeoutError
+    monkeypatch.setattr(connections, "list_connections", unread)
+    endpoint._connectors_seen.clear()
+    assert await endpoint._voice_connectors(SimpleNamespace(org_id="o", user_id="v"), SimpleNamespace()) is None
+    assert endpoint.VoiceOperateRequest.model_fields["cowork"].default is None

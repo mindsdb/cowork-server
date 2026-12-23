@@ -83,6 +83,7 @@ API: dict[str, tuple[str, ...]] = {
     "notification.dismiss": ("notification", "all"),
     "done": ("evidence", "say"), "ask": ("question", "options", "confirm"), "fail": ("why",),
     "read": ("ref", "direction", "until", "max_items", "max_ms"), "answer": ("text",), "note": ("text",),
+    "not_screen": ("why",),
 }
 
 _TERMINALS = frozenset({"terminal", "iterm", "iterm2", "warp", "ghostty", "alacritty", "kitty", "wezterm", "hyper",
@@ -810,6 +811,8 @@ def as_call(name: str, args: dict, m: Map, tools: Tools) -> tuple[dict | None, s
         call = {"tool": "read", "args": {"ref": a["ref"], "direction": direction, **({"until": until} if until else {}),
                                          "max_items": number("max_items", READ_MAX_ITEMS, READ_MAX_ITEMS_CAP),
                                          "max_ms": number("max_ms", READ_MAX_MS, READ_MAX_MS_CAP)}}
+    elif name == "not_screen":
+        call = {"tool": "not_screen", "args": {"why": " ".join(str(args.get("why") or "").split())[:200] or "not screen work"}}
     elif name in ("answer", "note"):
         text = " ".join(str(args.get("text") or "").split())[:1500 if name == "answer" else 500]
         if not text:
@@ -1074,7 +1077,7 @@ class Next:
     reason: str = ""
     ms: int = 0
     p: float | None = None
-    branch: str = ""  # the simple decider's: bring_up, act or read
+    branch: str = ""  # the simple decider's: bring_up, act, read or not_screen
     items_read: int = 0  # how many items the run's reads collected (a count only: items are never logged)
     target: dict = field(default_factory=dict)  # the call's target ref and its role, for the round log
 
@@ -1151,13 +1154,14 @@ def planning_filler(planning: Callable[[], Awaitable[Any]], full_state: str) -> 
 async def next_call(*, goal: str, corrections: list[str], map_: dict, history: list[dict],
                     access: tool_router.Access | None, planning: Callable[[], Awaitable[Any]] | None = None,
                     decide_timeout: float = DECIDE_TIMEOUT_S, plan_timeout: float = PLAN_TIMEOUT_S,
-                    decider: str = "default", screen: dict | None = None) -> Next:
+                    decider: str = "default", screen: dict | None = None, run_key: str = "") -> Next:
     """The one next computer-api.1 call toward *goal*. *planning* returns the person's planning LLM (or None), asked
     for words the decisions model can't write and on the help path; it should cache what it opens. *decider*
     "simple" is the two-branch decider (simple_call)."""
     if decider == "simple":
         return await simple_call(goal=goal, corrections=corrections, map_=map_, history=history, access=access,
-                                 planning=planning, decide_timeout=decide_timeout, plan_timeout=plan_timeout, screen=screen)
+                                 planning=planning, decide_timeout=decide_timeout, plan_timeout=plan_timeout, screen=screen,
+                                 run_key=run_key)
     started = time.monotonic()
     history = [h for h in history if isinstance(h, dict)][-MAX_HISTORY:]
     out = Next()
@@ -1441,7 +1445,10 @@ def _simple_extras(m: Map, branch: str) -> list[dict]:
         return {"type": "function", "function": {"name": name, "description": about, "parameters": {
             "type": "object", "properties": props, "required": required}}}
     out = [tool("answer", "Answer the person, spoken: from what was read or noted only. Ends the run.",
-                {"text": _text("The answer, short and spoken.")}, ["text"])]
+                {"text": _text("The answer, short and spoken.")}, ["text"]),
+           tool("not_screen", "The goal isn't work on this screen (connecting an app or account, widgets, Cowork's own "
+                "pages, work Anton does through a connector): hand it back. Ends the run.",
+                {"why": _text("Why it isn't screen work, in a few words.")}, ["why"])]
     if branch == "read":
         areas = [(str(x["ref"]), f"{m.where(x['ref'])} ({x.get('kind')})") for x in m.structure
                  if x.get("kind") in ("list", "pane", "scroll_area", "web_area", "sidebar")]
@@ -1573,10 +1580,58 @@ async def _report_send(after: dict, planner: Any, goal: str, corrections: list[s
     return call, model, ""
 
 
+#: Cowork itself, named to bring up: never "Which app or window?" (the Cowork window isn't driven): show_cowork.
+_COWORK_APP = re.compile(r"(?i)\b(?:mindshub\s+cowork|cowork|anton)\b")
+_BRINGS_UP = re.compile(r"(?i)^\W*(?:(?:please|can you|could you)\s+)?(?:open|show(?: me)?|bring up|bring back|go to|go back "
+                        r"to|switch to|take me to|abre|muestra|ve a)\b")
+#: Cowork's own work, never the screen: widgets and Cowork's pages; connecting a connector the catalog has.
+_COWORK_PLACES = re.compile(r"(?i)\bwidgets?\b|\bconnected apps(?: and data)?\b|\bapps and data\b|\bconnectors?\b|"
+                            r"\bcowork(?:'s)? settings\b|\bsettings (?:in|of|on) cowork\b")
+_CONNECTS = re.compile(r"(?i)\b(?:connect|reconnect|disconnect|conecta|conectar)\s+(?:my\s+|the\s+|mi\s+)?(?P<what>[\w .-]{2,40})")
+_CONNECTOR_NAMES: set[str] = set()
+#: Sent reports already given, by run and send: a run's report is said once.
+_REPORTED: dict[str, float] = {}
+MAX_REPORTED = 2_000
+
+
+def _connector_names() -> set[str]:
+    if not _CONNECTOR_NAMES:
+        from cowork.services.connectors.specs._registry import registry
+
+        _CONNECTOR_NAMES.update(" ".join(_words(str(c.get("label") or cid))) for cid, c in registry.get_connectors().items())
+    return _CONNECTOR_NAMES
+
+
+def not_screen_why(goal: str, corrections: list[str]) -> str:
+    """Why the goal isn't screen work ("" when it may be): Cowork itself to bring up, a widget or a Cowork page, or
+    connecting a connector."""
+    words = " ".join([goal, *corrections])
+    if _COWORK_PLACES.search(words):
+        return "cowork_work"
+    if _COWORK_APP.search(goal) and _BRINGS_UP.match(goal):
+        return "cowork_app"
+    if (m := _CONNECTS.search(words)) and any(f" {n} " in f" {' '.join(_words(m.group('what')))} " for n in _connector_names() if n):
+        return "connect"
+    return ""
+
+
+def _first_report(run_key: str, sent: dict) -> bool:
+    """Whether this run's send hasn't been reported yet (and mark it); always True without a run."""
+    if not run_key:
+        return True
+    key = f"{run_key}:{hash(json.dumps(sent, sort_keys=True, default=str))}"
+    if key in _REPORTED:
+        return False
+    if len(_REPORTED) > MAX_REPORTED:
+        _REPORTED.clear()
+    _REPORTED[key] = time.time()
+    return True
+
+
 async def simple_call(*, goal: str, corrections: list[str], map_: dict, history: list[dict],
                       access: tool_router.Access | None, planning: Callable[[], Awaitable[Any]] | None = None,
                       decide_timeout: float = DECIDE_TIMEOUT_S, plan_timeout: float = PLAN_TIMEOUT_S,
-                      screen: dict | None = None) -> Next:
+                      screen: dict | None = None, run_key: str = "") -> Next:
     """The simple decider's next computer-api.1 call: route, then bring up (a pick) or act in the window (one tool
     call by the planning model, with the window's screenshot when the client sent one). A refused done, or an ask
     the person already answered, is planned once more without it."""
@@ -1596,9 +1651,19 @@ async def simple_call(*, goal: str, corrections: list[str], map_: dict, history:
         if (after := _after_send(history)) is not None:
             # The owner: send it, wait to see what changed, and tell the person, so more work can continue.
             out.branch, out.by = "act", "planning"
+            if not _first_report(run_key, history[-1]):
+                # Reported once: the run is finished, and later words don't answer it again.
+                out.by, out.reason = "guard", "already_reported"
+                out.call, out.target = {"tool": "done", "args": {"evidence": "sent", "say": ""}, "why": "reported"}, {}
+                return _done(out, started, goal)
             call, out.model, out.reason = await _report_send(after, await llm(), goal, corrections, m, history, plan_timeout)
             out.items_read = len(_read_items(history))
             out.call, out.target = call, {}
+            return _done(out, started, goal)
+        if why := not_screen_why(goal, corrections):
+            # Cowork's own work, or Cowork itself: the operator takes it back (ask_anton, show_cowork).
+            out.branch, out.by, out.reason = "not_screen", "rules", why
+            out.call, out.target = {"tool": "not_screen", "args": {"why": why}, "why": "not screen work"}, {}
             return _done(out, started, goal)
         short = prompt(goal, corrections, m, history, full=False)
         if history and _FOLLOW_UP.match(goal):
@@ -1616,6 +1681,9 @@ async def simple_call(*, goal: str, corrections: list[str], map_: dict, history:
                 call = {"tool": "app.open", "args": {"app": target[4:]}, "why": "bring it up"}
             elif target and target != "ask" and target in m.by_ref:
                 call = {"tool": "window.focus", "args": {"window": target}, "why": "bring it up"}
+            elif _COWORK_APP.search(goal):
+                out.branch, out.reason = "not_screen", "cowork_app"
+                call = {"tool": "not_screen", "args": {"why": "cowork_app"}, "why": "Cowork isn't driven"}
             else:
                 call = {"tool": "ask", "args": {"question": "Which app or window should I bring up?"}, "why": "none fits"}
                 out.reason = "bring_up: ask"

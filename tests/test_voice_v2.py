@@ -2287,3 +2287,46 @@ def test_answers_and_silence_that_claim_nothing_stay():
     assert vo.no_unbacked_done({"content": "", "tool_calls": []}, [vo.OperatorMessage(role="user", content="thanks")])["content"] == ""
     after_tool = [*ask, vo.OperatorMessage(role="tool", tool_call_id="x", content="ok")]
     assert vo.no_unbacked_done({"content": "Done.", "tool_calls": []}, after_tool)["content"] == "Done."
+
+
+
+@pytest.mark.parametrize("say", ["connect Gmail", "make a widget that checks my email", "connect Slack first",
+                                 "go to connected apps and data and connect Google Calendar"])
+def test_cowork_work_stays_with_anton_even_when_an_app_here_has_the_name(say):
+    from cowork.services import voice_operator as vo
+
+    answer = {"content": "", "tool_calls": [{"id": "c1", "name": "ask_anton", "arguments": {"request": say}}]}
+    [call] = vo.enforce_tiers(answer, _op_messages(say), ["Slack", "Mail", "Gmail", "Google Chrome"])["tool_calls"]
+    assert call["name"] == "ask_anton"
+
+
+def test_the_operator_reads_the_persons_connectors_and_widgets():
+    from cowork.services import voice_operator as vo
+
+    line = vo.connectors_line({"connected": [{"id": "gmail", "label": "Gmail", "kind": "communication"},
+                                             {"id": "postgres", "label": "PostgreSQL", "kind": "database"}],
+                               "widgets": False})
+    assert line.startswith("Connectors: connected: Gmail (communication), PostgreSQL (database).")
+    assert "ask_anton" in line and line.endswith("Widgets are off.")
+    assert vo.connectors_line(None) == "" and "connected: none" in vo.connectors_line({"connected": []})
+    prompt = vo.system_prompt(f"{line}\nTask on screen: Q3 plan", "UTC")
+    assert "Gmail (communication)" in prompt
+
+
+def test_a_request_handed_back_as_not_screen_work_is_asked_not_bounced():
+    from cowork.services import voice_operator as vo
+
+    call = {"id": "c1", "type": "function", "function": {"name": "operate_computer", "arguments": json.dumps({"goal": "connect Gmail"})}}
+    messages = [vo.OperatorMessage(role="user", content="connect Gmail"),
+                vo.OperatorMessage(role="assistant", tool_calls=[call]),
+                vo.OperatorMessage(role="tool", tool_call_id="c1", content=(
+                    "Not screen work: connect. Use ask_anton for Cowork's own work (connectors, widgets, Anton's tasks) or "
+                    "show_cowork to open Cowork; don't call operate_computer for it again."))]
+    again = {"content": "", "tool_calls": [{"id": "c2", "name": "operate_computer", "arguments": {"goal": "connect Gmail"}}]}
+    assert vo.not_screen_twice(again, messages) == {"content": vo.NOT_SCREEN_ASK, "tool_calls": []}
+    anton = {"content": "", "tool_calls": [{"id": "c2", "name": "ask_anton", "arguments": {"request": "connect Gmail"}}]}
+    assert vo.not_screen_twice(anton, messages) == anton
+    # A new request after it starts clean.
+    later = [*messages, vo.OperatorMessage(role="assistant", content="Anton's connecting Gmail."),
+             vo.OperatorMessage(role="user", content="now open Slack")]
+    assert vo.not_screen_twice(again, later) == again

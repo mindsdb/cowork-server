@@ -153,6 +153,16 @@ class VoiceOperateRequest(BaseModel):
     # opens any of them, running or not, and the server picks the one a
     # request is for ("set an alarm" -> Clock).
     installed_apps: list[str] = Field(default_factory=list, max_length=voice_apps.MAX_INSTALLED * 2)
+    # The desktop's Cowork context: {connectors: [{name, kind, connected}], widgets: bool}, names and engine ids
+    # only. It joins the server's own list of the person's connections in the operator's context.
+    cowork: dict | None = None
+
+    @field_validator("cowork")
+    @classmethod
+    def _cowork_bounded(cls, value: Any) -> Any:
+        if value is not None and len(json.dumps(value, default=str)) > 20_000:
+            raise ValueError("cowork is at most 20 KB")
+        return value
     # What the client can do with an answer (ENG-5822): "silent_after_task"
     # when its narrator says a computer task's start and result and an empty
     # answer is silence. An older client says "Done." for one, so without it
@@ -308,6 +318,7 @@ async def voice_operate(
             screen=_screen_round(scope, body),
             installed_apps=voice_apps.clean_installed(body.installed_apps),
             client_caps=body.client_caps,
+            connectors=await _voice_connectors(scope, request, body.cowork),
             **({"tier": tier} if (tier := voice_tier(body.tier)) else {}),
             # Desktop v2 (draft.13): Anton and look calls for things on this computer go through the tiers first.
             **({"tiers": True} if voice_tier("act") else {}),
@@ -877,7 +888,9 @@ async def voice_next_step(
             done: Any = await voice_computer.next_call(goal=body.goal, corrections=body.corrections, map_=map_,
                                                        history=body.history, access=access, planning=planning,
                                                        decider="simple" if body.decider == "simple" else "default",
-                                                       screen=body.screen if body.decider == "simple" else None)
+                                                       screen=body.screen if body.decider == "simple" else None,
+                                                       run_key=f"{voice_desktop.owner_of(scope)}:{body.run_id}" if body.run_id
+                                                       else "")
             await asyncio.to_thread(voice_computer.record_round, done, "simple" if body.decider == "simple" else "default")
         else:
             done = await voice_loop.next_step(goal=body.goal, corrections=body.corrections, state=body.state,
@@ -886,6 +899,47 @@ async def voice_next_step(
         await planning.close()
     response.headers["X-Voice-Loop-Ms"] = str(done.ms)
     return done.as_response()
+
+
+#: How long a round waits for the person's connections, and how long a read is reused (they change rarely).
+CONNECTORS_TIMEOUT_S = 1.5
+CONNECTORS_TTL_S = 60.0
+_connectors_seen: dict[tuple, tuple[float, dict]] = {}
+
+
+async def _voice_connectors(scope: TenantScope, request: Request, sent: dict | None = None) -> dict | None:
+    """The person's connectors for the voice operator's context: the connected ones (the Connected apps and data
+    list: local vault or org catalogue, reused for a minute, plus what the client sent: verified databases, custom
+    connections), by id, label and kind only, and whether widgets are on. None when none can be read in time: the
+    round goes without them."""
+    from cowork.api.v1.endpoints.connectors.connections import list_connections
+    from cowork.services.connectors.specs._registry import registry
+
+    specs = registry.get_connectors()
+
+    def kind(engine: str) -> str:
+        return str((specs.get(engine) or {}).get("category") or "")
+    key = (getattr(scope, "org_id", None), getattr(scope, "user_id", None))
+    if (seen := _connectors_seen.get(key)) and time.monotonic() - seen[0] < CONNECTORS_TTL_S:
+        connected = dict(seen[1])
+    else:
+        try:
+            mine = await asyncio.wait_for(list_connections(scope, request), CONNECTORS_TIMEOUT_S)
+            connected = {c.engine: {"id": c.engine, "label": c.label or c.engine, "kind": kind(c.engine)} for c in mine}
+            if len(_connectors_seen) > 1000:
+                _connectors_seen.clear()
+            _connectors_seen[key] = (time.monotonic(), dict(connected))
+        except Exception as exc:  # noqa: BLE001 -- the round goes without the server's list
+            logger.info("voice: connectors unread (%s)", type(exc).__name__)
+            connected = {}
+    for c in (sent or {}).get("connectors") or []:
+        engine = str(c.get("kind") or c.get("name") or "")[:60] if isinstance(c, dict) and c.get("connected") is not False else ""
+        if engine and engine not in connected:
+            label = str((specs.get(engine) or {}).get("label") or c.get("name") or engine)[:60]
+            connected[engine] = {"id": engine, "label": label, "kind": kind(engine)}
+    if not connected and not sent:
+        return None
+    return {"connected": list(connected.values()), "widgets": (sent or {}).get("widgets") is not False}
 
 
 class VoiceResolveRequest(BaseModel):
