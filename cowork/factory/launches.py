@@ -35,7 +35,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import Literal, NamedTuple, TypedDict
+from typing import Literal, NamedTuple, TypedDict, get_args
 from urllib.parse import quote
 
 from sqlmodel import Session, col, select
@@ -77,6 +77,7 @@ from cowork.factory.contract import (
     GoCheckRequest,
     GoRefusal,
     LaunchFailedReason,
+    LaunchMode,
     PluginSkill,
     SideloadAnswer,
     StartHarness,
@@ -1106,7 +1107,9 @@ def go_write_in_transaction(
             except SkillUnavailable as error:
                 raise GoRefused(status_code=409, detail="skill_unavailable", headers=skill_refusal_headers(error=error)) from error
             stage_steps = graph.stage_steps
-    locked, plugin_enabled = skill_switches(session=session, user_id=row.user_id)
+    locked, plugin_enabled, hooks_locked = skill_switches(
+        session=session, user_id=row.user_id, launch_mode=pick.launch_mode,
+    )
     plugin_skills: list[PluginSkill] = []
     if deliver_skills:
         try:
@@ -1226,6 +1229,7 @@ def go_write_in_transaction(
         auto_memory_directory=auto_memory_directory if pick.harness == "claude_code" else None,
         extra_folders=extra_folders, library_folders=library_folders, read_folders=list(read_folders),
         plugin_skills=plugin_skills, plugin_skills_next=next_offset, sideload_locked=locked,
+        hooks_locked=hooks_locked and pick.harness == "claude_code",
         factory_plugin_enabled=plugin_enabled if pick.harness == "claude_code" else None,
         claude_trust=launch_claude_trust(session=session, project_id=row.project_id)
         if request.harness == "claude_code" else ClaudeTrust(),
@@ -1258,9 +1262,12 @@ def read_sideload(*, db_uri: str, user_id: str, project_id: str | None) -> Sidel
     from cowork.factory.worktrees import runs_in_project_folder
 
     with read_transaction(db_uri=db_uri) as db:
-        locked, plugin_enabled = skill_switches(session=db, user_id=user_id)
+        # The check doesn't name the launch mode, so a lock on either one counts. The go reads its own mode's report.
+        modes = [skill_switches(session=db, user_id=user_id, launch_mode=mode) for mode in get_args(LaunchMode)]
+        enabled = [switches.factory_plugin_enabled for switches in modes if switches.factory_plugin_enabled is not None]
         return SideloadAnswer(
-            sideload_locked=locked, factory_plugin_enabled=plugin_enabled,
+            sideload_locked=any(switches.sideload_locked for switches in modes),
+            factory_plugin_enabled=all(enabled) if enabled else None,
             project_folder=project_id is not None and runs_in_project_folder(session=db, project_id=project_id),
         )
 

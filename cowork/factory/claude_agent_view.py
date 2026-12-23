@@ -26,7 +26,8 @@ launch when that comes later.
   ends on the next listed poll.
 - A waiting row opens a Terminal-only ask when no ask is open, and a row that
   moves on, or waits for something else, closes the ask as answered in the
-  Terminal.
+  Terminal. A card that only Claude Code's reminder of a dialog opened closes
+  on the next row that waits for nothing, though no poll saw its dialog.
 - A permission prompt that still shows 5 seconds after the window's allow of
   the oldest open wait, the one on screen, with no hook since but Claude
   Code's reminder of that prompt, sends that ask back to the Terminal, once.
@@ -200,13 +201,14 @@ def _record_hookless_watch(*, session: Session, launch: FactoryEventRow, window:
 
 
 def reconcile_managed_hook_settings(*, session: Session, launch: FactoryEventRow,
-                                    changed: set[datetime], received_at: datetime) -> None:
-    """Name newly identified coverage gaps. Closed windows never change the current Agents row."""
+                                    changed: set[datetime], received_at: datetime) -> bool:
+    """Name newly identified coverage gaps, and return whether the launch had any window to correct. Closed windows
+    never change the current Agents row."""
     windows = session.exec(select(ClaudeHookWindow).where(
         ClaudeHookWindow.session_id == launch.session_id, ClaudeHookWindow.launch_seq == launch.seq,
     ).order_by(ClaudeHookWindow.began_at)).all()
     if not windows:
-        return
+        return False
     current = policy_at(session=session, launch=launch, at=received_at)
     for window in windows:
         if window.ended_at is None:
@@ -234,6 +236,7 @@ def reconcile_managed_hook_settings(*, session: Session, launch: FactoryEventRow
                 data=AdapterDegradedData(reason=policy.cause, watch_level="agent_list", historical=True,
                                          gap=(start, until - timedelta(microseconds=1))),
             ))
+    return True
 
 
 def _turn_open(*, db: Session, launch: FactoryEventRow, turn_index: int) -> bool:
@@ -422,7 +425,8 @@ class _Step:
         """A row that no longer waits, or waits for something else, answered in the Terminal each Claude Code ask
         that a waiting row showed.
 
-        An ask opened before this sidecar process started had no poll to show it waiting.
+        An ask opened before this sidecar process started had no poll to show it waiting. Nor may the card of a dialog
+        that only a reminder reported (``_reminded_dialog_gone``).
         A held Inbox ask closes the same way, and its hook gets no decision: Claude Code's
         list shows a session waiting for as long as its PermissionRequest hook holds the
         dialog, so moving on means the Terminal answered. An Inbox answer stores
@@ -446,12 +450,25 @@ class _Step:
             if awaits_draft_pr_call(row=row):
                 # An answer at the Terminal's prompt never counts as the user's: the call takes the ask over.
                 continue
-            if row.ask_id in waited or row.opened_at < self.tracker.started_at:
+            if (row.ask_id in waited or row.opened_at < self.tracker.started_at
+                    or self._reminded_dialog_gone(ask=row)):
                 finish_in_transaction(
                     session=self.db, row=row, state="answered_in_tab", source="agent_view", at=self.polled_at,
                 )
                 self.changes.released.append(row.ask_id)
                 self.changes.stored = True
+
+    def _reminded_dialog_gone(self, *, ask: AskRow) -> bool:
+        """Whether only Claude Code's reminder reported the ask's dialog, and this later row waits for nothing.
+
+        Claude Code sends that reminder about 6 s after a dialog opens and only while it shows. For a dialog with no
+        PermissionRequest hook, as the one that holds another session's message, no hook names the ask when the user
+        answers, and a denied message fires none at all. So the first later row that doesn't wait shows that the user
+        answered, whether or not a poll saw the dialog. A row that waits for something else may show this dialog."""
+        row = self.observed.row
+        return (ask.source == "hook" and ask.hook_match is not None
+                and HookMatch.model_validate(ask.hook_match).origin == "permission_prompt"
+                and row is not None and row.status != "waiting" and ask.opened_at < self.polled_at)
 
     def _open_wait(self, *, waiting_for: str | None) -> str | None:
         """Open a Terminal-only ask for a wait no hook reported. Returns its id when it is open."""

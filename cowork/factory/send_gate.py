@@ -15,11 +15,12 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, StringConstraints
 from sqlalchemy import func, or_
 from sqlmodel import Session, col, select
-from sqlmodel.sql.expression import SelectOfScalar
+from sqlmodel.sql.expression import Select
 
 from cowork.capability_tokens import SessionScope
+from cowork.common.unshown_text import UNSHOWN_CATEGORIES
 from cowork.factory.contract import MESSAGE_SESSION_NAME_MAX_CHARS
-from cowork.factory.message_sessions import UNSHOWN_CATEGORIES, names_a_listed_session, project_message_sessions
+from cowork.factory.message_sessions import names_a_listed_session, project_message_sessions, recipient_name
 from cowork.factory.models import FactoryEventRow, FactorySessionSendDecision
 from cowork.factory.session_launches import hosting_launch_in_transaction
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -63,11 +64,21 @@ class SendGateAnswer(BaseModel):
     own_agent: bool = False
 
 
+#: A subagent, or a teammate, which runs in the agent's team and gets a name of its own from Claude Code.
+OwnAgent = Literal["subagent", "teammate"]
+
 _ALLOW = SendGateAnswer(decision="allow")
+#: The name a teammate has for the agent that leads its team, which Claude Code never takes for a session's own name.
+_TEAM_LEAD = "team-lead"
+#: The fewest characters of a session's name that Claude Code completes to the whole name.
+_NAME_BEGINNING_MIN_CHARS = 3
+#: Ends each refusal, since a recipient's name can also be the agent's own subagent's. A message to an agent ID asks
+#: nothing here.
+_OWN_SUBAGENT = "If you meant your own subagent, use its agent ID."
 
 
 def _deny(reason: str) -> SendGateAnswer:
-    return SendGateAnswer(decision="deny", reason=f"Cowork refused this message: {reason}")
+    return SendGateAnswer(decision="deny", reason=f"Cowork refused this message: {reason} {_OWN_SUBAGENT}")
 
 
 def _shown(name: str) -> str:
@@ -78,15 +89,21 @@ def _shown(name: str) -> str:
     return line[:MESSAGE_SESSION_NAME_MAX_CHARS - 1] + "…"
 
 
-def _own_agent_names(*, session_id: str, to: str) -> SelectOfScalar[int]:
-    """The successful Agent calls of this session that started a subagent or a teammate named exactly ``to``, by the
-    name the call asked for or the one Claude Code gave."""
+def _own_agent_names(*, session_id: str) -> Select[tuple[str | None, str | None]]:
+    """The names of the subagents and teammates that this session's successful Agent calls started: the one each call
+    asked for and the one Claude Code gave."""
     data = col(FactoryEventRow.data)
-    return select(FactoryEventRow.seq).where(
+    return select(data[("input", "name")].as_string(), data["agent_name"].as_string()).where(
         FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "tool.used", FactoryEventRow.source == "hook",
         data["tool_name"].as_string() == "Agent", data["success"].as_boolean().is_(True),
-        or_(data[("input", "name")].as_string() == to, data["agent_name"].as_string() == to),
-    ).limit(1)
+    )
+
+
+def _reading_as(*, session: Session, names: Select[tuple[str | None, str | None]], to: str) -> list[OwnAgent]:
+    """The kind of each agent in ``names`` that Claude Code takes the recipient ``to`` for."""
+    wanted = recipient_name(to)
+    return ["teammate" if given is not None else "subagent" for asked, given in session.exec(names)
+            if any(name is not None and recipient_name(name) == wanted for name in (asked, given))]
 
 
 def _may_name_own_agent(*, session: Session, session_id: str, to: str) -> bool:
@@ -95,43 +112,90 @@ def _may_name_own_agent(*, session: Session, session_id: str, to: str) -> bool:
     launched = select(func.max(FactoryEventRow.seq)).where(
         FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "session.launching",
     ).scalar_subquery()
-    return session.exec(_own_agent_names(session_id=session_id, to=to).where(
+    return bool(_reading_as(session=session, to=to, names=_own_agent_names(session_id=session_id).where(
         or_(col(FactoryEventRow.data)["agent_name"].as_string().is_(None), FactoryEventRow.seq > launched),
-    )).first() is not None
+    )))
 
 
-def _names_own_agent(*, session: Session, session_id: str, to: str) -> bool:
-    """Whether this session started a subagent or a teammate named ``to`` since its process or its conversation last
-    started. Claude Code can forget a name at each of those starts, and the name can then reach a session on this
-    computer."""
+def _current_agent_names(*, session_id: str) -> Select[tuple[str | None, str | None]]:
+    """``_own_agent_names`` since the session's process or its conversation last started. Claude Code can forget a name at
+    each of those starts, and the name can then reach a session on this computer."""
     started = select(func.max(FactoryEventRow.seq)).where(
         FactoryEventRow.session_id == session_id,
         col(FactoryEventRow.kind).in_(("session.launching", "session.started", "conversation.started")),
     ).scalar_subquery()
     data = col(FactoryEventRow.data)
-    return session.exec(_own_agent_names(session_id=session_id, to=to).where(
+    return _own_agent_names(session_id=session_id).where(
         FactoryEventRow.seq > started,
-        # A late hook of the process or conversation before that start is stored after it, with one of these marks.
+        # A late hook of a process that exited or of a conversation that ended is stored with one of these marks.
         data["after_process_exit"].as_boolean().is_(None), data["after_conversation_end"].as_boolean().is_(None),
-    )).first() is not None
+    )
+
+
+def _taken_off_the_list(*, session: Session, scope: SessionScope, session_id: str, to: str) -> str | None:
+    """The name of a session that this agent messaged, whose name begins with ``to``, and that the user took off the
+    Project's list since; None when there is none. When no agent or session has the name ``to`` itself, Claude Code
+    takes it for the beginning of the name of a session that the conversation already messaged."""
+    beginning = recipient_name(to)
+    if len(beginning) < _NAME_BEGINNING_MIN_CHARS:
+        return None
+    listed = project_message_sessions(session=session, project_id=scope.project_id)
+    messaged = session.exec(select(FactorySessionSendDecision.target_name).where(
+        FactorySessionSendDecision.session_id == session_id,
+    ).distinct().order_by(FactorySessionSendDecision.target_name))
+    return next((name for name in messaged if recipient_name(name).startswith(beginning)
+                 and not names_a_listed_session(names=listed, name=name)), None)
+
+
+def _without_a_session(*, session: Session, scope: SessionScope, session_id: str, to: str) -> SendGateAnswer:
+    """The answer for a recipient that no live session has as its name.
+
+    Claude Code keeps a subagent's name after the subagent ends, and reads it before any session's. A teammate's name
+    goes when the teammate ends, and ``team-lead`` names the lead only in a session with a team, which its first
+    teammate starts. After that, either can be the beginning of a session's name (``_taken_off_the_list``)."""
+    current = _current_agent_names(session_id=session_id)
+    if to == _TEAM_LEAD:
+        reaches_own = any(given is not None for _, given in session.exec(current))
+        may_be_own = True
+    else:
+        agents = _reading_as(session=session, to=to, names=current)
+        reaches_own, may_be_own = "subagent" in agents, bool(agents)
+    if reaches_own:
+        return _ALLOW
+    if not may_be_own:
+        return _deny(
+            f"no Claude Code session named {_shown(to)} is running on this computer. If you meant a running "
+            "session, use its full name, which ListAgents or the user can give you. Agents can message only the "
+            'sessions the user lists in Project settings, under Factory, in "Claude Code sessions".'
+        )
+    removed = _taken_off_the_list(session=session, scope=scope, session_id=session_id, to=to)
+    if removed is None:
+        return _ALLOW
+    return _deny(f"it could reach {_shown(removed)}, which isn't on this project's list of Claude Code sessions any more.")
+
+
+def _hosted_refusal(*, scope: SessionScope, hosted: FactoryEventRow, name: str) -> SendGateAnswer:
+    """The refusal of a message to the Claude Code session ``name`` of a Cowork agent, whose open launch is
+    ``hosted``."""
+    if hosted.project_id != scope.project_id:
+        return _deny(f"{_shown(name)} is an agent of another Cowork project.")
+    # mail_send takes the launch's name, and not one the user gave the agent's Claude Code session.
+    agent = hosted.data["name"]
+    if agent == name:
+        return _deny(f"{_shown(name)} is a Cowork agent. Use mail_send to message it.")
+    return _deny(f"{_shown(name)} is the Cowork agent {_shown(agent)}. Use mail_send to message {_shown(agent)}.")
 
 
 def _decide(*, session: Session, scope: SessionScope, session_id: str, request: SendGateRequest) -> SendGateAnswer:
     target = request.target
     if target is None:
-        if _names_own_agent(session=session, session_id=session_id, to=request.to):
-            return _ALLOW
-        return _deny(
-            f"no Claude Code session named {_shown(request.to)} is running on this computer. Agents can message only "
-            'the sessions the user lists in Project settings, under Factory, in "Claude Code sessions". To message '
-            "your own subagent, use its agent ID."
-        )
+        return _without_a_session(session=session, scope=scope, session_id=session_id, to=request.to)
     # A Cowork agent's tab is a Claude Code session too, and the user can rename it to a listed name.
-    hosted = hosting_launch_in_transaction(session=session, harness_session_id=target.session_id)
-    if hosted is not None and hosted.project_id == scope.project_id:
-        return _deny(f"{_shown(target.name)} is a Cowork agent. Use mail_send to message it.")
+    hosted = hosting_launch_in_transaction(
+        session=session, harness_session_id=target.session_id, name=target.name, socket=target.socket,
+    )
     if hosted is not None:
-        return _deny(f"{_shown(target.name)} is an agent of another Cowork project.")
+        return _hosted_refusal(scope=scope, hosted=hosted, name=target.name)
     listed = project_message_sessions(session=session, project_id=scope.project_id)
     if names_a_listed_session(names=listed, name=target.name):
         return SendGateAnswer(
@@ -139,8 +203,7 @@ def _decide(*, session: Session, scope: SessionScope, session_id: str, request: 
         )
     return _deny(
         f"{_shown(target.name)} isn't on this project's list of Claude Code sessions its agents can message. The user "
-        'can add it in Project settings, under Factory, in "Claude Code sessions". If you meant your own subagent, use '
-        "its agent ID."
+        'can add it in Project settings, under Factory, in "Claude Code sessions".'
     )
 
 

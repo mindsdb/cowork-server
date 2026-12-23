@@ -49,6 +49,7 @@ event.
 """
 
 import hashlib
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Literal, NamedTuple
 
@@ -742,6 +743,58 @@ def queued_sends(*, db_uri: str, owner_user_id: str) -> QueuedSends:
     return read
 
 
+def _unmarked_records(*, session: Session, launch: FactoryEventRow, at: datetime) -> Sequence[FactorySendRecordRow]:
+    """The text sends to the writer of ``launch``, its newest launch, that no prompt marked yet and that a prompt
+    stamped ``at`` can carry (``typed_record_labels`` names them)."""
+    earliest = at - TRAY_SENDING_TIMEOUT
+    record = FactorySendRecordRow
+    return session.exec(select(record).where(
+        record.session_id == launch.session_id, record.owner_user_id == launch.user_id,
+        record.project_id == launch.project_id, record.launch_seq == launch.seq, col(record.typed_at).is_(None),
+        or_(
+            and_(record.state == "written", col(record.written_at) <= at, or_(
+                col(record.written_at) >= earliest,
+                and_(col(record.box).not_in(_FIXED_LINE_BOXES), or_(
+                    col(record.check_due_at).is_(None), col(record.check_due_at) >= earliest + SUBMIT_CHECK,
+                )),
+            )),
+            and_(record.state == "needs_attention", record.reason == "typed_not_sent", col(record.written_at) <= at),
+            and_(
+                record.state == "queued", col(record.writer_state).is_not(None),
+                col(record.updated_at) <= at, col(record.updated_at) >= earliest,
+            ),
+        ),
+    )).all()
+
+
+class _TextDigest(NamedTuple):
+    """The SHA-256 of a text's comparison form and that form's length, as a ``written`` record keeps them."""
+
+    sha256: str | None
+    length: int | None
+
+
+def _digest_of(*, text: str) -> _TextDigest:
+    form = _comparison_form(text=text)
+    return _TextDigest(sha256=_text_sha256(text=form), length=len(form))
+
+
+def _text_digest(*, record: FactorySendRecordRow) -> _TextDigest:
+    """The digest of the text of ``record``, one of ``_unmarked_records``. A ``queued`` one has none stored yet."""
+    if record.state != "queued":
+        return _TextDigest(sha256=record.text_sha256, length=record.text_length)
+    assert record.text is not None
+    return _digest_of(text=record.text)
+
+
+def sent_from_cowork(*, session: Session, launch: FactoryEventRow, prompt: str, at: datetime) -> bool:
+    """Whether ``prompt``, stamped ``at``, is the whole text of a text send that no prompt carried yet, so the user
+    sent it from Chat or the coordinator's panel. A prompt that only ends with a send's text doesn't count, since
+    another session's message can end with the same words."""
+    records = _unmarked_records(session=session, launch=launch, at=at)
+    return bool(records) and _digest_of(text=prompt) in [_text_digest(record=record) for record in records]
+
+
 class TypedMark(NamedTuple):
     """The ``typed`` span a prompt carries over a text send's words, and the
     change event of the record the prompt read."""
@@ -786,25 +839,7 @@ def typed_record_labels(*, session: Session, started: TurnStarted, at: datetime)
     launch = launch_of(session=session, session_id=started.session_id, seq=UNSTORED_SEQ)
     if launch is None:
         return TypedMark(spans=[])
-    earliest = at - TRAY_SENDING_TIMEOUT
-    record = FactorySendRecordRow
-    candidates = session.exec(select(record).where(
-        record.session_id == started.session_id, record.owner_user_id == started.user_id,
-        record.project_id == started.project_id, record.launch_seq == launch.seq, col(record.typed_at).is_(None),
-        or_(
-            and_(record.state == "written", col(record.written_at) <= at, or_(
-                col(record.written_at) >= earliest,
-                and_(col(record.box).not_in(_FIXED_LINE_BOXES), or_(
-                    col(record.check_due_at).is_(None), col(record.check_due_at) >= earliest + SUBMIT_CHECK,
-                )),
-            )),
-            and_(record.state == "needs_attention", record.reason == "typed_not_sent", col(record.written_at) <= at),
-            and_(
-                record.state == "queued", col(record.writer_state).is_not(None),
-                col(record.updated_at) <= at, col(record.updated_at) >= earliest,
-            ),
-        ),
-    )).all()
+    candidates = _unmarked_records(session=session, launch=launch, at=at)
     if not candidates:
         return TypedMark(spans=[])
     # The prompt's comparison form, each character with the place in the prompt it comes from.
@@ -815,12 +850,7 @@ def typed_record_labels(*, session: Session, started: TurnStarted, at: datetime)
     compared = "".join(char for char, _ in form)
     matched: list[tuple[int, FactorySendRecordRow]] = []
     for found in candidates:
-        if found.state != "queued":
-            digest, length = found.text_sha256, found.text_length
-        else:
-            assert found.text is not None
-            text = _comparison_form(text=found.text)
-            digest, length = _text_sha256(text=text), len(text)
+        digest, length = _text_digest(record=found)
         if length is None or not 0 < length <= len(compared):
             continue
         if _text_sha256(text=compared[len(compared) - length:]) != digest:

@@ -5,6 +5,7 @@ import json
 from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 from itertools import batched, groupby
+from typing import NamedTuple, get_args
 
 import sqlalchemy as sa
 from sqlalchemy.orm import aliased
@@ -12,6 +13,7 @@ from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import CapabilityRecord, SessionScope
 from cowork.factory.claude_proxy_usage import observed_models
+from cowork.factory.contract import LaunchMode
 from cowork.factory.dialect import bound_db_uri, insert_for, on_postgresql
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.measurement_contracts import SQLITE_MAX
@@ -23,7 +25,9 @@ from cowork.factory.models import (
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.claude_hook_watch import remember_policy
-from cowork.factory.otlp_observations import FACTORY_INLINE_PLUGIN, Observation
+from cowork.factory.otlp_observations import (
+    CLAUDE_AI_SOURCE, FACTORY_INLINE_PLUGIN, MANAGED_SOURCES, Observation, hook_lock_cause,
+)
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.write_path import write_transaction
 
@@ -117,13 +121,19 @@ def _snapshot_proxy_models(*, session: Session, db_uri: str, session_id: str, st
 
 
 def last_received_managed_settings(
-    *, session: Session, user_id: str, whole_only: bool = False,
+    *, session: Session, user_id: str, whole_only: bool = False, launch_mode: LaunchMode | None = None,
 ) -> ClaudeManagedSettings | None:
     """The last accepted snapshot in this user's store, including an explicitly truncated one. With
-    ``whole_only``, the last one that carries its settings whole."""
+    ``whole_only``, the last one that carries its settings whole, and with ``launch_mode``, the last one from a launch
+    in that mode."""
     query = select(ClaudeManagedSettings).join(FactorySessionRecordRow).where(
         FactorySessionRecordRow.user_id == user_id,
     )
+    if launch_mode is not None:
+        launched = sa.func.coalesce(col(FactoryEventRow.data)["launch_mode"].as_string(), "own_login")
+        query = query.outerjoin(FactoryEventRow, col(FactoryEventRow.seq) == ClaudeManagedSettings.launch_seq).where(
+            launched == launch_mode,
+        )
     if whole_only:
         query = query.where(sa.not_(col(ClaudeManagedSettings.settings_truncated)))
     candidates = session.exec(query.order_by(col(ClaudeManagedSettings.receipt_order).desc().nulls_last()).limit(2)).all()
@@ -138,15 +148,51 @@ def sideload_locked(*, session: Session, user_id: str) -> bool:
     Claude Code exits on ``--plugin-dir`` and ``--mcp-config``. A truncated snapshot carries only part of the
     settings, so the read skips it, and a lock stays on through a later launch's truncated snapshot. With no whole
     snapshot the switch is unknown, and the answer is False, so the launch passes the flags as before."""
-    return skill_switches(session=session, user_id=user_id)[0]
-
-
-def skill_switches(*, session: Session, user_id: str) -> tuple[bool, bool | None]:
-    """Read the inline plugin and sideload switches from the same accepted whole settings report."""
     row = last_received_managed_settings(session=session, user_id=user_id, whole_only=True)
-    settings = row.settings if row is not None else {}
-    plugin = settings.get(FACTORY_INLINE_PLUGIN)
-    return settings.get("disableSideloadFlags") is True, plugin if isinstance(plugin, bool) else None
+    return row is not None and row.settings.get("disableSideloadFlags") is True
+
+
+class LaunchSwitches(NamedTuple):
+    """What the managed settings the user received whole say of the user's next Claude Code launch."""
+
+    sideload_locked: bool
+    #: None when the settings don't name Cowork's inline plugin.
+    factory_plugin_enabled: bool | None
+    #: Whether Claude Code drops the hooks a launch passes (``hook_lock_cause``).
+    hooks_locked: bool
+
+
+def _reports_for_launch(*, session: Session, user_id: str, launch_mode: LaunchMode) -> list[ClaudeManagedSettings]:
+    """The whole reports that a launch in ``launch_mode`` goes by.
+
+    A policy on the computer binds the launches of both modes, so the newest report counts, whichever mode it came
+    from. The settings that claude.ai serves bind only the user's own login. A newer report of the other mode with
+    no other source is passed over, and where either report may hold such settings, neither replaces the other."""
+    own, other = (
+        last_received_managed_settings(session=session, user_id=user_id, whole_only=True, launch_mode=mode)
+        for mode in sorted(get_args(LaunchMode), key=lambda mode: mode != launch_mode)
+    )
+    if own is None or other is None:
+        return [report for report in (own, other) if report is not None]
+    own_sources, other_sources = (report.settings.get(MANAGED_SOURCES) or [] for report in (own, other))
+    if (own.receipt_order or 0) >= (other.receipt_order or 0) or other_sources == [CLAUDE_AI_SOURCE]:
+        return [own]
+    # A report from before the sources were kept names none, so its settings may be claude.ai's.
+    if not own_sources or CLAUDE_AI_SOURCE in (*own_sources, *other_sources):
+        return [own, other]
+    return [other]
+
+
+def skill_switches(*, session: Session, user_id: str, launch_mode: LaunchMode) -> LaunchSwitches:
+    """The switches of the user's next launch in ``launch_mode``. A lock counts when any report the launch goes by
+    holds it (``_reports_for_launch``). With no such report, no lock is known."""
+    reports = [report.settings for report in _reports_for_launch(session=session, user_id=user_id, launch_mode=launch_mode)]
+    plugins = [plugin for settings in reports if isinstance(plugin := settings.get(FACTORY_INLINE_PLUGIN), bool)]
+    return LaunchSwitches(
+        sideload_locked=any(settings.get("disableSideloadFlags") is True for settings in reports),
+        factory_plugin_enabled=all(plugins) if plugins else None,
+        hooks_locked=any(hook_lock_cause(settings=settings) is not None for settings in reports),
+    )
 
 
 def _managed(*, session: Session, session_id: str, launch_seq: int, observation: Observation) -> None:
@@ -221,10 +267,11 @@ def ingest_logs(*, capability: CapabilityRecord, observations: list[Observation]
         }
         if newest_settings is not None:
             _managed(session=session, session_id=capability.session_id, launch_seq=scope.launch_seq, observation=newest_settings)
+        corrected = False
         if changed:
             from cowork.factory.claude_agent_view import reconcile_managed_hook_settings
 
-            reconcile_managed_hook_settings(session=session, launch=launch, changed=changed, received_at=now)
+            corrected = reconcile_managed_hook_settings(session=session, launch=launch, changed=changed, received_at=now)
         table = PendingClaudeObservation.__table__
         if staged:
             if scope.launch_mode == "mindshub":
@@ -244,7 +291,7 @@ def ingest_logs(*, capability: CapabilityRecord, observations: list[Observation]
                     session.execute(insert_for(session, table).values(**values, expires_at=expires_at).on_conflict_do_nothing())
         new_event = stream.last_seq != before_seq
         after_deadline = min_deadline(next_due(session=session), next_observation_deadline(session))
-    if changed and not new_event:
+    if corrected and not new_event:
         # An out-of-order unlock can correct a closed turn without changing the live Agents row.
         notifier_for(db_uri=scope.db_uri).publish_state_change()
     elif new_event:

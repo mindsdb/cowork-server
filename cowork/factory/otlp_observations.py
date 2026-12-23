@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Literal, get_args
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue
 
 from cowork.common.claude_identifiers import identifier as _label, model_identifier
 from cowork.factory.measurement_contracts import SQLITE_MAX, ProxyMiss
@@ -21,6 +21,8 @@ from cowork.factory.measurement_rollups import tool_counter_name
 from cowork.factory.starter_skills import FACTORY_PLUGIN_NAME
 
 ObservationKind = Literal["api_request", "api_error", "tool_result", "managed_settings_resolved"]
+#: Why managed settings stop the hooks that Cowork passes at launch (``hook_lock_cause``).
+HookLockCause = Literal["all_hooks_off", "managed_hooks_only"]
 Attribute = str | int | bool
 
 
@@ -30,7 +32,7 @@ class Observation(BaseModel):
     kind: ObservationKind
     at: AwareDatetime
     prompt_id: str | None = None
-    attributes: dict[str, Attribute]
+    attributes: dict[str, JsonValue]
     # Separate ordering and completeness metadata from the settings visible to callers.
     settings_sequence: int | None = Field(default=None, exclude_if=lambda value: value is None)
     settings_truncated: bool = Field(default=False, exclude_if=lambda value: not value)
@@ -59,15 +61,24 @@ _TOKEN_COUNTS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_cr
 _LOG_KEYS = frozenset({
     *_REQUEST_LABELS, *_TOKEN_COUNTS, "event.name", "event.timestamp", "prompt.id", "event.sequence",
     "model", "speed", "effort", "query_source", "duration_ms", "cost_usd", "cost_usd_micros", "status_code", "attempt",
-    "managed_settings.settings", "managed_settings.settings_truncated", "tool_name", "tool_use_id", "success",
-    "mcp_server_scope",
+    "managed_settings.settings", "managed_settings.settings_truncated", "managed_settings.trigger",
+    "managed_settings.helper.state", "tool_name", "tool_use_id", "success", "mcp_server_scope",
 })
 #: The managed Claude Code setting under which Claude Code ignores the ask, allow and deny rules a launch passes with
 #: ``--settings``, Cowork's ask before each ``git push`` included (``draft_pr_access.ask_rules_dropped``).
 MANAGED_RULES_ONLY = "allowManagedPermissionRulesOnly"
-_SETTINGS = ("disableSideloadFlags", "allowManagedHooksOnly", "disableAllHooks", "allowManagedModsOnly",
-             MANAGED_RULES_ONLY)
+MANAGED_HOOKS_ONLY = "allowManagedHooksOnly"
+PLUGIN_ONLY_CUSTOMIZATION = "strictPluginOnlyCustomization"
+_SETTINGS = ("disableSideloadFlags", "disableAllHooks", "allowManagedModsOnly", MANAGED_RULES_ONLY)
+#: The settings kept whatever type Claude Code reported them with, since it reads some values that aren't Booleans as
+#: the lock turned on (``hook_lock_cause``).
+_HOOK_LOCKS = (MANAGED_HOOKS_ONLY, PLUGIN_ONLY_CUSTOMIZATION)
 FACTORY_INLINE_PLUGIN = f"{FACTORY_PLUGIN_NAME}@inline"
+#: The event's list of the managed sources its settings come from, kept beside them under this name.
+MANAGED_SOURCES = "managed_settings.sources"
+#: The source of the settings that an organization serves from claude.ai, which Claude Code takes only on the user's
+#: own login. Every other source is on the computer and binds each launch there.
+CLAUDE_AI_SOURCE = "remote"
 _BUILTIN_AGENTS = frozenset({
     "Explore", "Plan", "general-purpose", "claude", "statusline-setup", "claude-code-guide", "web-fetch",
 })
@@ -191,8 +202,62 @@ def _request(kind: ObservationKind, values: dict, *, legacy: bool) -> dict[str, 
     return attrs
 
 
-def _managed_settings(values: dict) -> dict[str, Attribute] | None:
+def _lock_value(*, value: JsonValue) -> JsonValue:
+    """What a hook lock's rule reads of ``value``: a scalar as it is, the strings of a list, and only that an object is
+    one. The rest is the organization's own text, which nothing reads, and a deep nesting fails the whole export."""
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, str)]
+    return {} if isinstance(value, dict) else value
+
+
+def hook_lock_cause(*, settings: dict[str, JsonValue]) -> HookLockCause | None:
+    """Why managed ``settings`` keep Claude Code from running the hooks a launch passes with ``--settings``; None when
+    they don't.
+
+    Claude Code takes only ``true`` for ``disableAllHooks``. It reads a value of the wrong type on the other two keys
+    as the lock turned on: any ``allowManagedHooksOnly`` but ``false`` and the string ``"false"``, and any
+    ``strictPluginOnlyCustomization`` but ``false`` and a list, which locks only the kinds it names. Desktop main
+    reads the managed settings it finds itself by the same rule."""
+    if settings.get("disableAllHooks") is True:
+        return "all_hooks_off"
+    managed_only = settings.get(MANAGED_HOOKS_ONLY)
+    plugin_only = settings.get(PLUGIN_ONLY_CUSTOMIZATION)
+    locked = managed_only is not None and managed_only is not False and managed_only != "false"
+    if isinstance(plugin_only, list):
+        locked = locked or "hooks" in plugin_only
+    else:
+        locked = locked or (plugin_only is not None and plugin_only is not False)
+    return "managed_hooks_only" if locked else None
+
+
+def _managed_sources(*, record: dict) -> list[str] | None:
+    """The managed sources the event lists, highest priority first; None when it has no list Cowork can read."""
+    for pair in _objects(record.get("attributes")):
+        if pair.get("key") != MANAGED_SOURCES:
+            continue
+        value = pair.get("value")
+        array = value.get("arrayValue") if isinstance(value, dict) else None
+        entries = array.get("values", []) if isinstance(array, dict) else None
+        if not isinstance(entries, list):
+            return None
+        names = [name for entry in _objects(entries) if (name := _label(entry.get("stringValue"))) is not None]
+        return names if len(names) == len(entries) else None
+    return None
+
+
+def _no_managed_settings(*, values: dict, sources: list[str] | None) -> bool:
+    """Whether the event says that the session runs under no managed settings: Claude Code then lists no source and
+    leaves the settings out. A refused start and a failed policy helper leave them out too, and say nothing of what
+    the next launch runs under."""
+    return (sources == [] and values.get("managed_settings.trigger") in ("startup", "change")
+            and values.get("managed_settings.helper.state", "none") in ("none", "ok"))
+
+
+def _managed_settings(*, record: dict, values: dict) -> dict[str, JsonValue] | None:
     raw = values.get("managed_settings.settings")
+    sources = _managed_sources(record=record)
+    if raw is None and _no_managed_settings(values=values, sources=sources):
+        return {}
     if not isinstance(raw, str):
         return None
     try:
@@ -202,10 +267,13 @@ def _managed_settings(values: dict) -> dict[str, Attribute] | None:
         return None
     if not isinstance(settings, dict):
         return None
-    attrs: dict[str, Attribute] = {key: settings[key] for key in _SETTINGS if type(settings.get(key)) is bool}
+    attrs: dict[str, JsonValue] = {key: settings[key] for key in _SETTINGS if type(settings.get(key)) is bool}
+    attrs.update({key: _lock_value(value=settings[key]) for key in _HOOK_LOCKS if settings.get(key) is not None})
     plugins = settings.get("enabledPlugins")
     if isinstance(plugins, dict) and type(plugins.get(FACTORY_INLINE_PLUGIN)) is bool:
         attrs[FACTORY_INLINE_PLUGIN] = plugins[FACTORY_INLINE_PLUGIN]
+    if sources:
+        attrs[MANAGED_SOURCES] = sources
     return attrs
 
 
@@ -223,7 +291,7 @@ def _observation(record: dict, *, legacy: bool, launch_seq: int | None) -> Obser
     prompt_id = _label(values.get("prompt.id"))
     if kind == "managed_settings_resolved":
         truncated = values.get("managed_settings.settings_truncated") is True
-        attrs = {} if truncated else _managed_settings(values)
+        attrs = {} if truncated else _managed_settings(record=record, values=values)
         if attrs is None:
             return None
         return Observation(kind=kind, at=at, attributes=attrs, settings_truncated=truncated,

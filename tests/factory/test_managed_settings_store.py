@@ -4,13 +4,18 @@ import json
 
 import pytest
 from alembic import command
+from sqlalchemy import event
 from sqlmodel import select
 
 from cowork.factory.connection_rules import migration_engine
+from cowork.factory.launches import read_sideload
 from cowork.factory.lineage import factory_alembic_config, factory_script, run_factory_migrations
 from cowork.factory.models import ClaudeManagedSettings
+from cowork.factory.notifier import StreamNotifier
 from cowork.factory.otlp_observations import Observation
-from cowork.factory.otlp_store import ingest_logs, last_received_managed_settings, sideload_locked, skill_switches
+from cowork.factory.otlp_store import (
+    LaunchSwitches, ingest_logs, last_received_managed_settings, sideload_locked, skill_switches,
+)
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_measurement_timing import when
 from tests.factory.test_otlp_store import launch, tab as claude_tab
@@ -38,13 +43,17 @@ def locked(*, store, user_id="owner"):
         return sideload_locked(session=db, user_id=user_id)
 
 
+def switches_of(db, *, user_id="owner", launch_mode="own_login"):
+    return skill_switches(session=db, user_id=user_id, launch_mode=launch_mode)
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 def test_factory_plugin_switch_uses_the_owners_last_whole_report(tab, enabled):
     store, capability = tab
     report(capability=capability, second=1, sequence=1, switches={"cowork-factory@inline": enabled})
     with read_transaction(db_uri=store.db_uri) as db:
-        assert skill_switches(session=db, user_id="owner") == (False, enabled)
-        assert skill_switches(session=db, user_id="other-owner") == (False, None)
+        assert switches_of(db) == LaunchSwitches(False, enabled, False)
+        assert switches_of(db, user_id="other-owner") == LaunchSwitches(False, None, False)
 
 
 @pytest.mark.parametrize(("switches", "truncated", "expected"), [
@@ -62,6 +71,120 @@ def test_the_sideload_lock_is_the_last_snapshots_explicit_switch(tab, switches, 
     assert locked(store=store) is expected
     # Another user's store rows say nothing about this user.
     assert locked(store=store, user_id="other-owner") is False
+
+
+@pytest.mark.parametrize(("switches", "expected"), [
+    ({"disableAllHooks": True}, True),
+    ({"allowManagedHooksOnly": True}, True),
+    # Claude Code reads a present value it can't take as the lock turned on.
+    ({"allowManagedHooksOnly": "true"}, True), ({"allowManagedHooksOnly": 1}, True), ({"allowManagedHooksOnly": 0}, True),
+    ({"allowManagedHooksOnly": ""}, True), ({"allowManagedHooksOnly": []}, True),
+    ({"strictPluginOnlyCustomization": True}, True), ({"strictPluginOnlyCustomization": ["skills", "hooks"]}, True),
+    ({"strictPluginOnlyCustomization": "true"}, True), ({"strictPluginOnlyCustomization": "false"}, True),
+    ({"strictPluginOnlyCustomization": {"hooks": False}}, True), ({"strictPluginOnlyCustomization": 0}, True),
+    ({"allowManagedHooksOnly": False, "strictPluginOnlyCustomization": ["hooks"]}, True),
+    # The launch's hooks run under these.
+    ({}, False), ({"disableAllHooks": False}, False),
+    # Claude Code drops a disableAllHooks that isn't a Boolean.
+    ({"disableAllHooks": "true"}, False), ({"disableAllHooks": 1}, False),
+    ({"allowManagedHooksOnly": False}, False), ({"allowManagedHooksOnly": "false"}, False),
+    ({"allowManagedHooksOnly": None}, False),
+    ({"strictPluginOnlyCustomization": False}, False), ({"strictPluginOnlyCustomization": None}, False),
+    ({"strictPluginOnlyCustomization": []}, False), ({"strictPluginOnlyCustomization": ["skills", "agents"]}, False),
+    ({"disableSideloadFlags": True, "allowManagedPermissionRulesOnly": True}, False),
+])
+def test_the_hooks_lock_is_whether_the_last_snapshot_stops_a_launchs_hooks(tab, switches, expected):
+    store, capability = tab
+    report(capability=capability, second=1, sequence=1, switches=switches)
+    with read_transaction(db_uri=store.db_uri) as db:
+        assert switches_of(db).hooks_locked is expected
+        # Another user's store rows say nothing about this user.
+        assert switches_of(db, user_id="other-owner").hooks_locked is False
+
+
+def from_sources(*sources, locked=True):
+    """The switches of a report whose settings come from ``sources``."""
+    locks = {"allowManagedHooksOnly": True, "disableSideloadFlags": True} if locked else {}
+    return {**locks, **({"managed_settings.sources": list(sources)} if sources else {})}
+
+
+#: The last report of the own-login launches and of the MindsHub ones, in the order they came, and whether the next
+#: launch of each kind counts as locked.
+REPORTS_BY_MODE = {
+    "claude.ai's lock, then no settings": ([("own_login", from_sources("remote")), ("mindshub", {})], (True, False)),
+    "no settings, then claude.ai's lock": ([("mindshub", {}), ("own_login", from_sources("remote"))], (True, False)),
+    "claude.ai's lock alone": ([("own_login", from_sources("remote"))], (True, True)),
+    "claude.ai's lock lifted": ([("own_login", from_sources("remote")), ("mindshub", {}), ("own_login", {})], (False, False)),
+    "no settings, then a profile's lock": ([("own_login", {}), ("mindshub", from_sources("plist"))], (True, True)),
+    "no settings, then a managed file's lock": ([("mindshub", {}), ("own_login", from_sources("file"))], (True, True)),
+    "a profile's lock, then no settings": ([("own_login", from_sources("plist")), ("mindshub", {})], (False, False)),
+    "a profile's lock, then claude.ai over it": (
+        [("mindshub", from_sources("plist")), ("own_login", from_sources("remote", "plist", locked=False))], (False, True)),
+    "claude.ai's lock, then a profile without one": (
+        [("own_login", from_sources("remote", "plist")), ("mindshub", from_sources("plist", locked=False))], (True, False)),
+    "a lock with no source kept, then no settings": ([("own_login", from_sources()), ("mindshub", {})], (True, False)),
+}
+
+
+@pytest.mark.parametrize(("reports", "expected"), REPORTS_BY_MODE.values(), ids=REPORTS_BY_MODE)
+def test_a_lock_on_the_computer_binds_both_launch_modes_and_one_from_claude_ai_only_the_own_login(tab, reports, expected):
+    """Claude Code takes the settings claude.ai serves only on the user's own login, and a policy on the computer in
+    every session."""
+    store, own = tab
+    launches = {"own_login": own, "mindshub": launch(
+        store, own.scope.project_id, session_id="hosted-tab", launch_mode="mindshub",
+    )}
+    for second, (mode, switches) in enumerate(reports, start=1):
+        report(capability=launches[mode], second=second, sequence=second, switches=switches)
+    with read_transaction(db_uri=store.db_uri) as db:
+        found = [switches_of(db, launch_mode=mode) for mode in ("own_login", "mindshub")]
+    assert tuple(switches.hooks_locked for switches in found) == expected
+    assert tuple(switches.sideload_locked for switches in found) == expected
+    # The check before a launch doesn't know the mode, so a lock on either one counts.
+    assert read_sideload(db_uri=store.db_uri, user_id="owner", project_id=None).sideload_locked is any(expected)
+
+
+def test_an_own_login_report_from_before_reports_had_an_order_keeps_its_lock_beside_a_mindshub_one(tab):
+    store, own = tab
+    report(capability=own, second=1, sequence=1, switches=from_sources())
+    with write_transaction(db_uri=store.db_uri) as db:
+        db.exec(select(ClaudeManagedSettings)).one().receipt_order = None
+    hosted = launch(store, own.scope.project_id, session_id="hosted-tab", launch_mode="mindshub")
+    report(capability=hosted, second=2, sequence=1, switches={})
+    with read_transaction(db_uri=store.db_uri) as db:
+        assert [switches_of(db, launch_mode=mode).hooks_locked for mode in ("own_login", "mindshub")] == [True, False]
+
+
+def test_a_first_report_asks_no_window_to_reload(tab, monkeypatch):
+    """Each launch reports its settings, and only a launch whose hooks Cowork already watches for has a view to correct."""
+    _, capability = tab
+    reloads = []
+    monkeypatch.setattr(StreamNotifier, "publish_state_change", lambda self: reloads.append("reload"))
+    report(capability=capability, second=1, sequence=1, switches={})
+    report(capability=capability, second=2, sequence=2, switches=from_sources("file"))
+    assert reloads == []
+
+
+def test_every_switch_comes_from_the_last_whole_snapshot(tab):
+    store, first = tab
+    other = launch(store, first.scope.project_id, session_id="other-tab")
+
+    def switches() -> LaunchSwitches:
+        with read_transaction(db_uri=store.db_uri) as db:
+            reads = []
+            event.listen(db.connection(), "before_cursor_execute", lambda *call: reads.append(call[2]))
+            found = switches_of(db)
+        # One read for each launch mode's last whole report.
+        assert len(reads) == 2
+        return found
+
+    assert switches() == LaunchSwitches(False, None, False)
+    report(capability=first, second=1, sequence=1, switches={"disableSideloadFlags": True, "allowManagedHooksOnly": "true"})
+    # A truncated snapshot says nothing of either lock.
+    report(capability=other, second=2, sequence=1, switches={}, truncated=True)
+    assert switches() == LaunchSwitches(True, None, True)
+    report(capability=other, second=3, sequence=2, switches={"disableSideloadFlags": True})
+    assert switches() == LaunchSwitches(True, None, False)
 
 
 def test_the_sideload_lock_follows_the_last_received_snapshot_across_launches(tab):

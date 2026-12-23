@@ -148,7 +148,8 @@ def test_stop_on_an_idle_agent_stops_it_with_nothing_typed(desktop, factory_home
     assert _stopped(uri) == [("idle", "wrap_up", False)]
 
 
-def test_a_limit_during_the_wrap_up_waits_then_the_turn_end_types_the_text(desktop, factory_home):
+@pytest.mark.parametrize("resumed", [True, False], ids=["limit-resumed", "another-sessions-message"])
+def test_a_limit_during_the_wrap_up_waits_then_the_turn_end_types_the_text(desktop, factory_home, resumed):
     uri = factory_home.db_uri
     scope = agent(uri, "held")
     _stop(desktop, "held")
@@ -156,13 +157,17 @@ def test_a_limit_during_the_wrap_up_waits_then_the_turn_end_types_the_text(deskt
     row = _row(uri, "held")
     assert (row["state"], row["line_code"], row["stop_pending"]) == ("limit_reached", "stop_wrap_up_waits_limit", "wrap_up")
     assert _ready(desktop)["commands"] == []
-    append_event(db_uri=uri, event=events.LimitResumed(**scope, source="hook", data=events.NoData()))
+    turn = 1 if resumed else 2
+    if resumed:
+        append_event(db_uri=uri, event=events.LimitResumed(**scope, source="hook", data=events.NoData()))
+    else:
+        _turn(uri, scope, turn, opened_by="peer_message", prompt="hi")
     row = _row(uri, "held")
     assert (row["state"], row["line_code"], row["stop_pending"]) == ("stopping", "stopping_wrap_up", None)
-    _end(uri, scope, 1)
-    _type_once(desktop, uri, scope, 2)
+    _end(uri, scope, turn)
+    _type_once(desktop, uri, scope, turn + 1)
     _card(uri, scope)
-    _end(uri, scope, 2)
+    _end(uri, scope, turn + 1)
     assert _row(uri, "held")["line_code"] == "stopped_wrote_note"
 
 
@@ -399,6 +404,96 @@ def test_a_text_typed_but_not_sent_is_never_typed_again_and_the_next_turn_is_the
     _end(uri, scope, 2)
     assert _row(uri, "build")["line_code"] == "stopped_wrote_note"
     assert _stopped(uri) == [("build", "wrap_up", True)]
+
+
+def _typed_not_sent(client, uri: str, name: str) -> dict:
+    """An idle agent whose box holds the wrap-up's text, since the typing stopped before Enter."""
+    scope = agent(uri, name)
+    _stop(client, name)
+    _end(uri, scope, 1)
+    command, = _ready(client)["commands"]
+    for outcome in ("authorized", "typed_not_sent"):
+        assert observe(client, command, outcome).status_code == 204
+    return scope
+
+
+@pytest.mark.parametrize(("opened", "ended"), [
+    (None, None), ("claimed", None), ("claimed", "authorized"), ("authorized", None), ("authorized", "authorized"),
+])
+def test_another_sessions_turn_leaves_a_text_typed_but_not_sent_waiting_for_its_enter(desktop, factory_home, opened, ended):
+    """The message sent none of the text, so the agent wasn't asked for its note yet. The message's first turn starts
+    after the receipt, or while desktop main holds the grant (``opened``), and can end before the receipt (``ended``)."""
+    uri = factory_home.db_uri
+    scope = agent(uri, "build")
+    _stop(desktop, "build")
+    _end(uri, scope, 1)
+    command, = _ready(desktop)["commands"]
+    for phase in ("claimed", "authorized", "typed_not_sent"):
+        if phase != "claimed":
+            assert observe(desktop, command, phase).status_code == 204
+        if phase == opened:
+            _turn(uri, scope, 2, opened_by="peer_message", prompt="hi")
+        if phase == ended:
+            _end(uri, scope, 2)
+    waiting = ("stopping", "stop_wrap_up_typed_not_sent", "stop_now")
+    for index in (2, 3):
+        if index == 3 or opened is None:
+            _turn(uri, scope, index, opened_by="peer_message", prompt="hi")
+        row = _row(uri, "build")
+        assert (row["state"], row["line_code"], row["action_code"]) == waiting
+        if index == 3 or ended is None:
+            _end(uri, scope, index)
+        row = _row(uri, "build")
+        assert (row["state"], row["line_code"], row["action_code"]) == waiting
+        assert (_phase(uri, "build"), _stopped(uri)) == ("typed_not_sent", [])
+    assert _ready(desktop)["commands"] == []
+    _turn(uri, scope, 4, opened_by="wrap_up", prompt=WRAP_UP_TEXT)
+    assert _phase(uri, "build") == "wrap_up_running"
+    _card(uri, scope)
+    _end(uri, scope, 4)
+    assert _row(uri, "build")["line_code"] == "stopped_wrote_note"
+    assert _stopped(uri) == [("build", "wrap_up", True)]
+
+
+def test_the_users_own_turn_during_the_typing_ends_a_text_typed_but_not_sent(desktop, factory_home):
+    """The user's Enter can go in before Cowork's, on the text that Cowork typed so far."""
+    uri = factory_home.db_uri
+    scope = agent(uri, "build")
+    _stop(desktop, "build")
+    _end(uri, scope, 1)
+    command, = _ready(desktop)["commands"]
+    assert observe(desktop, command, "authorized").status_code == 204
+    _turn(uri, scope, 2, opened_by="user", prompt="Write your resume")
+    assert observe(desktop, command, "typed_not_sent").status_code == 204
+    _end(uri, scope, 2)
+    assert _stopped(uri) == [("build", "wrap_up", False)]
+
+
+def test_another_sessions_turn_during_a_typing_that_wrote_nothing_makes_the_text_wait_for_its_end(desktop, factory_home):
+    uri = factory_home.db_uri
+    scope = agent(uri, "build")
+    _stop(desktop, "build")
+    _end(uri, scope, 1)
+    command, = _ready(desktop)["commands"]
+    assert observe(desktop, command, "authorized").status_code == 204
+    _turn(uri, scope, 2, opened_by="peer_message", prompt="hi")
+    assert observe(desktop, command, "unconfirmed").status_code == 204
+    assert (_phase(uri, "build"), _ready(desktop)["commands"]) == ("awaiting_turn_end", [])
+    _end(uri, scope, 2)
+    command, = _ready(desktop)["commands"]
+    assert (command["how"], command["turn_index"]) == ("wrap_up", 2)
+
+
+@pytest.mark.parametrize("running", [True, False])
+def test_stop_now_stops_an_agent_whose_unsent_wrap_up_text_another_sessions_turn_left(desktop, factory_home, running):
+    uri = factory_home.db_uri
+    scope = _typed_not_sent(desktop, uri, "build")
+    _turn(uri, scope, 2, opened_by="peer_message", prompt="hi")
+    if not running:
+        _end(uri, scope, 2)
+    commands = _stop(desktop, "build", how="now")["commands"]
+    assert [(command["how"], command["turn_index"]) for command in commands] == ([("now", 2)] if running else [])
+    assert _row(uri, "build")["state"] == ("working" if running else "stopped")
 
 
 def test_a_later_turn_that_reads_as_the_users_ends_a_typed_wrap_up(desktop, factory_home):

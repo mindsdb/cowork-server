@@ -1024,6 +1024,20 @@ def test_the_launch_answers_carry_every_library_folder_on_this_desktop():
         contract.GoCheckAnswer.model_validate(without)
 
 
+def test_every_launch_answer_says_whether_managed_settings_stop_its_hooks():
+    """Desktop main passes the send gate as a hook, so an answer that left the lock out would read as a gate that
+    holds. The sideload read has no launch and carries no hooks lock."""
+    for model in (contract.GoCheckAnswer, contract.ClaudeRelaunchAnswer, contract.CodexRelaunchAnswer):
+        field = model.model_fields["hooks_locked"]
+        assert (field.annotation, field.is_required()) == (bool, True), model.__name__
+        names = list(model.model_fields)
+        assert names[names.index("sideload_locked") + 1] == "hooks_locked", model.__name__
+    without = {name: value for name, value in _go_answer().items() if name != "hooks_locked"}
+    with pytest.raises(ValidationError, match="hooks_locked"):
+        contract.GoCheckAnswer.model_validate(without)
+    assert "hooks_locked" not in contract.SideloadAnswer.model_fields
+
+
 def test_the_launch_answers_carry_the_folders_a_tab_reads_only_when_there_are_some():
     """Desktop main gives a tab each of ``read_folders`` to read: the project's Library images/. An answer with none,
     a Codex engine session's or an Anton agent's, leaves the field out, and one that lacks it reads as none."""
@@ -1110,7 +1124,7 @@ CLAUDE_ANSWER = {
     "extra_dirs": [], "model": None, "effort": None, "ultracode": False, "resume_effort": "xhigh",
     "resume_model": None, "permission_pick": None, "permission_mode": None, "conversation_empty": False, "memory_md": "",
     "auto_memory_directory": None, "library_folders": [], "plugin_skills": [], "tab_open": True,
-    "sideload_locked": False,
+    "sideload_locked": False, "hooks_locked": False,
 }
 CODEX_ANSWER = {**CLAUDE_ANSWER, "harness": "codex_tab", "harness_session_id": CODEX_CONVERSATION, "effort": "ultra",
                 "resume_effort": "ultra"}
@@ -1143,7 +1157,7 @@ def test_the_launch_bodies():
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "launch_mode", "project_id", "model",
         "effort", "ultracode", "mode", "permission_mode", "ask_first", "plan_approved", "start_line", "memory_md",
         "auto_memory_directory", "extra_folders", "claude_trust", "library_folders", "read_folders", "plugin_skills",
-        "plugin_skills_next", "sideload_locked", "start_line_without_plugin", "memory_without_plugin",
+        "plugin_skills_next", "sideload_locked", "hooks_locked", "start_line_without_plugin", "memory_without_plugin",
         "factory_plugin_enabled",
     ]
     assert list(contract.PluginSkill.model_fields) == ["name", "markdown", "files"]
@@ -1292,7 +1306,7 @@ def test_the_relaunch_bodies():
         "worktree", "extra_dirs", "model", "effort", "ultracode", "resume_effort", "resume_model", "permission_pick",
         "permission_mode", "conversation_empty", "memory_md", "auto_memory_directory", "extra_folders", "claude_trust",
         "library_folders", "read_folders", "plugin_skills", "plugin_skills_next", "tab_open", "ports",
-        "sideload_locked", "memory_without_plugin", "factory_plugin_enabled", "start_line",
+        "sideload_locked", "hooks_locked", "memory_without_plugin", "factory_plugin_enabled", "start_line",
         "trust_step", "ask_first", "plan_approved", "pick_hint",
     ])
     # Only Claude Code has a plan mode a held approval leaves, so only its answer carries the held go. Auto
@@ -1553,7 +1567,7 @@ def _go_answer(**fields):
         "flow_agent": "coordinator", "work_item_id": None, "harness": "claude_code", "launch_mode": "own_login",
         "model": None, "effort": None, "ultracode": False, "mode": "manual", "permission_mode": "default",
         "start_line": "Coordinate.", "memory_md": "", "auto_memory_directory": None, "library_folders": [],
-        "plugin_skills": [], "sideload_locked": False, **fields,
+        "plugin_skills": [], "sideload_locked": False, "hooks_locked": False, **fields,
     }
 
 
@@ -1747,7 +1761,7 @@ def _answer_fields() -> dict:
         "session_id": "9e4a1b2c-0d3e-4f50-8a61-7b8c9d0e1f20", "launch_seq": 1, "name": "start", "flow_agent": "start_work",
         "work_item_id": "wi_1", "harness": "claude_code", "launch_mode": "own_login", "model": None, "effort": None,
         "ultracode": False, "mode": "manual", "permission_mode": None, "start_line": "Start", "memory_md": "",
-        "auto_memory_directory": None, "library_folders": [], "sideload_locked": False,
+        "auto_memory_directory": None, "library_folders": [], "sideload_locked": False, "hooks_locked": False,
     }
 
 

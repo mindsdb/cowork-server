@@ -19,6 +19,7 @@ from typing import Any, Literal
 from uuid import UUID
 
 import sqlalchemy as sa
+from pydantic import JsonValue
 from sqlalchemy.orm import registry
 from sqlmodel import Field, SQLModel
 
@@ -1195,7 +1196,7 @@ class PendingClaudeObservation(FactoryModel, table=True):
 
 
 class ClaudeManagedSettings(FactoryModel, table=True):
-    """The most recent allowlisted switches reported by each Claude launch."""
+    """The most recent allowlisted switches reported by each Claude launch, and the managed sources they came from."""
 
     __tablename__ = "factory_claude_managed_settings"
     __table_args__ = (sa.Index("ix_factory_claude_settings_receipt_order", "receipt_order", unique=True),)
@@ -1203,7 +1204,7 @@ class ClaudeManagedSettings(FactoryModel, table=True):
     session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
     launch_seq: int = Field(primary_key=True)
     at: datetime = Field(sa_type=UTCDateTime)
-    settings: dict[str, bool] = Field(sa_type=JSON_DOCUMENT)
+    settings: dict[str, JsonValue] = Field(sa_type=JSON_DOCUMENT)
     event_sequence: int | None = None
     settings_truncated: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
     # Older snapshots have a Claude timestamp but no record of their arrival order.
