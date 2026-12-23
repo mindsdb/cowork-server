@@ -167,10 +167,9 @@ def _hosted_machine_root(folder: Path, root: x509.Certificate) -> Iterator[None]
         try:
             yield
         finally:
-            try:
-                run("sudo", "-n", security, "remove-trusted-cert", "-d", cert)
-            finally:
-                run("sudo", "-n", security, "delete-certificate", "-Z", thumbprint.upper(), keychain)
+            # remove-trusted-cert asks for authorization even as root, so it would wait out its timeout.
+            # With the certificate gone from the keychain, its admin trust setting matches nothing.
+            run("sudo", "-n", security, "delete-certificate", "-Z", thumbprint.upper(), keychain)
     elif sys.platform == "win32":
         run("certutil.exe", "-f", "-addstore", "Root", cert)
         try:
