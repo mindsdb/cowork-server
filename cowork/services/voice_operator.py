@@ -503,7 +503,8 @@ _DENIES = re.compile(
     r"(?i)^\W*(?:no|nope|nah|um+|uh+)?[,.!]?\s*(?:you(?:'re| are) not|you(?:'re| are)n'?t|you (?:did|have)n'?t|you didn'?t|"
     r"it(?:'s| is)n'?t|it(?:'s| is) not|that(?:'s| is) not (?:it|right|true|open|there)|that(?:'s| is)n'?t|"
     r"nothing (?:happened|opened|changed)|not (?:really|true|open|there)|"
-    r"no(?:,)? no (?:es|está|lo (?:hiciste|abriste|has hecho))|no se abrió|no está|no lo (?:hiciste|abriste))\b[^?]{0,60}$")
+    r"no(?:,)? no (?:es|está|lo (?:hiciste|abriste|has hecho))|no se abrió|no está|no lo (?:hiciste|abriste)|"
+    r"(?:please |can you |just )?(?:try (?:it )?again|do it again|one more time|otra vez|inténtalo de nuevo))\b[^?]{0,60}$")
 
 
 def denied_retry(messages: list[OperatorMessage], apps: list[str], offered: frozenset[str]) -> dict[str, Any] | None:
@@ -514,8 +515,9 @@ def denied_retry(messages: list[OperatorMessage], apps: list[str], offered: froz
         return None
     said = next((i for i in range(len(messages) - 1, -1, -1)
                  if messages[i].role == "assistant" and not messages[i].tool_calls and (messages[i].content or "").strip()), None)
-    if said is None or any(m.role == "assistant" and (m.content or "").strip() for m in messages[said + 1:]):
-        return None
+    if said is None or said < _current_start(messages) - 1 or any(
+            m.role == "assistant" and (m.content or "").strip() for m in messages[said + 1:]):
+        return None  # only the line right before the denial: the most recent request, never an older one
     earlier = _person_request(messages, before=said)
     if not earlier or _DENIES.match(earlier) or not _ACTION.search(earlier) and not re.search(
             r"(?i)\b(?:find|go|show|join|abre|busca|ve)\b", earlier):
@@ -576,11 +578,45 @@ _ACT_ASKED = re.compile(r"(?i)\b(?P<verb>click|tap|press|open|join|select|pick|c
 _NOT_DONE = re.compile(r"(?i)\b(?:not|couldn'?t|can'?t|didn'?t|nothing|still|spell|no (?:such|match))\b")
 
 
+def _current_start(messages: list[Any]) -> int:
+    """Where the person's current request starts: its first line in the run of user lines that ends the history (or
+    that the round's own calls and results follow)."""
+    end = len(messages)
+    while end and getattr(messages[end - 1], "role", "") != "user":
+        end -= 1
+    start = end
+    while start and getattr(messages[start - 1], "role", "") == "user":
+        start -= 1
+    return start
+
+
+#: What a request names its thing by ("the first email about Brex", "the one from Dana", "the deck called Q4").
+_NAMED_BY = re.compile(r"(?i)\b(?:about|from|called|named|titled|regarding|labell?ed|sobre|llamad[oa])\s+(?:the\s+|el\s+|la\s+)?"
+                       r"(?P<w>[^\W\d_][\w'.-]{1,40})")
+
+
+def _holds_what_was_said(target: str, request: str) -> bool:
+    """A look's label for what the person asked to open holds the word they named it by ("about Brex": Brex), by the
+    shared name rule; a request naming nothing passes."""
+    from cowork.services import voice_step
+
+    said = [m.group("w") for m in _NAMED_BY.finditer(request or "")]
+    if not said:
+        return True
+    shown = voice_step.name_key(target)
+    return any(voice_step.name_key(w) and voice_step.name_key(w) in shown for w in said)
+
+
 def pending_goal(messages: list[Any]) -> str:
-    """The last computer task's goal when its result says it didn't get there (the person's request still owed), else
-    ""."""
+    """The goal still owed: the computer task that answered the person's request just before the current one, when
+    its result says it didn't get there. A request is closed once the person asks something new after the one that
+    followed it, so only the request right before this one can be owed; "" otherwise."""
     results = {str(getattr(m, "tool_call_id", "") or ""): str(m.content or "") for m in messages if getattr(m, "role", "") == "tool"}
-    for m in reversed(messages):
+    start = _current_start(messages)
+    for i in range(start - 1, -1, -1):
+        m = messages[i]
+        if getattr(m, "role", "") == "user":
+            return ""  # an older request: closed by the ones after it
         for c in getattr(m, "tool_calls", None) or []:
             if c.function.name != OPERATE_COMPUTER:
                 continue
@@ -590,6 +626,30 @@ def pending_goal(messages: list[Any]) -> str:
                 return ""
             return goal if _NOT_DONE.search(results.get(str(c.id or ""), "")) else ""
     return ""
+
+
+#: What a round may still do once a computer task for the person's request came back done.
+_ACTING = frozenset({OPERATE_COMPUTER, "open_app", LOOK_AT_SCREEN})
+
+
+def done_stays_done(answer: dict[str, Any], messages: list[Any]) -> dict[str, Any]:
+    """The round after operate_computer came back done for the current request starts no new action (no other task,
+    no app, no look) unless that request asked for more than one thing: an older request is never picked up again
+    here. Its words stay."""
+    from cowork.services import voice_v2
+
+    calls = answer.get("tool_calls") or []
+    if not calls or not messages or getattr(messages[-1], "role", "") != "tool" or not any(c["name"] in _ACTING for c in calls):
+        return answer
+    call_id = str(messages[-1].tool_call_id or "")
+    ran = next((c for m in reversed(messages) for c in getattr(m, "tool_calls", None) or [] if str(c.id or "") == call_id), None)
+    if ran is None or ran.function.name != OPERATE_COMPUTER or _NOT_DONE.search(str(messages[-1].content or "")):
+        return answer
+    if len(voice_v2.split_request(_person_request(messages))) > 1:
+        return answer  # "go to Chrome and open a new tab": its next part may follow
+    logger.info("voice operator: no new action after a done task", extra={
+        "event": "voice_operator_done_stays_done", "dropped": [c["name"] for c in calls if c["name"] in _ACTING]})
+    return {**answer, "tool_calls": [c for c in calls if c["name"] not in _ACTING]}
 
 
 def _goal_name(goal: str) -> str:
@@ -636,7 +696,7 @@ def looked_target_call(messages: list[Any], target: str, offered: frozenset[str]
     else or there is no label."""
     request = _person_request(messages)
     asked = _ACT_ASKED.search(request) or _ACT_ASKED.search(pending_goal(messages))  # or the task still owed
-    if not target or not asked or OPERATE_COMPUTER not in offered:
+    if not target or not asked or OPERATE_COMPUTER not in offered or not _holds_what_was_said(target, request):
         return None
     verb = {"open": "Open", "abre": "Open", "join": "Join", "únete": "Join", "unete": "Join"}.get(asked.group("verb").casefold(), "Click")
     app = ""
@@ -1924,6 +1984,8 @@ async def run_round(
     earlier = await memory.earlier(messages) if memory is not None else []
 
     def finish(status: str, answer: dict[str, Any] | None = None, route: str = LLM_ROUTE) -> OperatorRound:
+        if answer:
+            answer = done_stays_done(answer, messages)
         done = OperatorRound(
             answer=answer or {}, model=decided.model if route == DECISION_ROUTE and decided else model,
             ms=_ms(started), route=route,

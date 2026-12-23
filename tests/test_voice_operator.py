@@ -2461,3 +2461,81 @@ def test_the_name_a_look_read_is_the_owed_places_by_the_shared_rule():
     assert operator.seen_name("I see acme.hub.daily.stats in the sidebar.", "Open the Acme Hub Daily Stats channel") == \
         "acme.hub.daily.stats"
     assert operator.seen_name("I see #general in the sidebar.", "Open the Acme Hub Daily Stats channel") == ""
+
+
+def _history(*turns):
+    """A call's history from (role, text) lines and ("call", id, goal, app) / ("result", id, text) steps."""
+    out = []
+    for t in turns:
+        if t[0] == "call":
+            out.append(operator.OperatorMessage.model_validate({"role": "assistant", "content": "", "tool_calls": [
+                {"id": t[1], "type": "function", "function": {"name": operator.OPERATE_COMPUTER,
+                                                              "arguments": json.dumps({"goal": t[2], "app": t[3]})}}]}))
+        elif t[0] == "result":
+            out.append(operator.OperatorMessage(role="tool", tool_call_id=t[1], content=t[2]))
+        else:
+            out.append(operator.OperatorMessage(role=t[0], content=t[1]))
+    return out
+
+
+#: The call where the operator went back to an old channel request after a browse that worked (made-up names).
+_MOVED_ON = (
+    ("user", "Can you open the channel that says Acme Hub Daily Stats"),
+    ("call", "o1", "Open the Slack channel named Acme Hub Daily Stats", "Slack"),
+    ("result", "o1", "It shows inbound-inquiries, not acmehub_daily_stats. Say that in a few words."),
+    ("assistant", "It's still showing inbound-inquiries."),
+    ("user", "Can you scroll down just a little bit"),
+    ("call", "o2", "Scroll down a little in the Acme Hub Daily Stats channel", "Slack"),
+    ("result", "o2", "Now showing Turns to 82. Say that in a few words."),
+    ("assistant", "Now showing Turns to 82."),
+    ("user", "Okay, now, can you go to Chrome, and in Chrome open a new tab"),
+    ("call", "o3", "Open a new tab in Google Chrome", "Google Chrome"),
+    ("result", "o3", "New tab. Say that in a few words."),
+    ("assistant", "New tab."),
+    ("user", "Now go to mail.example.com"),
+    ("call", "o4", "Go to mail.example.com", "Google Chrome"),
+    ("result", "o4", "Opened mail.example.com. Say that in a few words."),
+)
+
+
+def test_a_done_task_for_the_current_request_starts_no_old_one():
+    history = _history(*_MOVED_ON)
+    replay = {"content": "", "tool_calls": [{"id": "x1", "name": operator.OPERATE_COMPUTER, "arguments": {
+        "goal": "Go to the acmehub_daily_stats channel", "app": "Slack"}}]}
+    assert operator.done_stays_done(replay, history)["tool_calls"] == []
+    looked = {"content": "", "tool_calls": [{"id": "x2", "name": operator.LOOK_AT_SCREEN, "arguments": {"app": "Slack"}}]}
+    assert operator.done_stays_done(looked, history)["tool_calls"] == []
+    words = {"content": "Opened mail.example.com.", "tool_calls": []}
+    assert operator.done_stays_done(words, history) == words
+    # A request with more than one part goes on to its next part; a task that didn't get there may be tried again.
+    compound = _history(("user", "Go to Chrome and then open a new tab"), ("call", "c1", "Go to Chrome", "Google Chrome"),
+                        ("result", "c1", "Google Chrome is up. Say that in a few words."))
+    nxt = {"content": "", "tool_calls": [{"id": "x3", "name": operator.OPERATE_COMPUTER, "arguments": {"goal": "Open a new tab"}}]}
+    assert operator.done_stays_done(nxt, compound) == nxt
+    stuck = _history(("user", "Open the Acme Hub Daily Stats channel"), ("call", "s1", "Open it", "Slack"),
+                     ("result", "s1", "It shows inbound-inquiries, not acmehub_daily_stats. Say that in a few words."))
+    assert operator.done_stays_done(replay, stuck) == replay
+
+
+def test_an_older_request_is_closed_once_the_person_moves_on():
+    history = _history(*_MOVED_ON[:4], ("user", "Okay, now go to mail.example.com"))
+    # The channel request was owed only until the person asked something new.
+    assert operator.pending_goal(history) == "Open the Slack channel named Acme Hub Daily Stats"
+    assert operator.pending_goal(_history(*_MOVED_ON[:8], ("user", "Now go to mail.example.com"))) == ""
+    # A denial retries only the most recent request, never an older one.
+    offered = frozenset({operator.OPERATE_COMPUTER})
+    denied = _history(("user", "Open the Acme Hub Daily Stats channel"), ("assistant", "It's open."),
+                      ("user", "Now go to mail.example.com"), ("assistant", "Opened mail.example.com."), ("user", "No, you didn't"))
+    assert operator.denied_retry(denied, ["Slack"], offered)["tool_calls"][0]["arguments"]["goal"] == "Now go to mail.example.com"
+    again = _history(("user", "Open the Acme Hub Daily Stats channel"), ("assistant", "It's open."), ("user", "Try again"))
+    assert operator.denied_retry(again, ["Slack"], offered)["tool_calls"][0]["arguments"]["goal"] == \
+        "Open the Acme Hub Daily Stats channel"
+
+
+def test_a_look_never_opens_a_row_that_doesnt_hold_the_word_said():
+    offered = frozenset({operator.OPERATE_COMPUTER})
+    asked = _history(("user", "Nice. Can you open that first email about Northwind"))
+    assert operator.looked_target_call(asked, "Notice of upcoming debit to your account", offered) is None
+    call = operator.looked_target_call(asked, "Welcome to Northwind - your card is on the way", offered)
+    assert call["tool_calls"][0]["arguments"]["goal"] == "Open Welcome to Northwind - your card is on the way"
+    assert operator.looked_target_call(_history(("user", "open the newsletter")), "Weekly digest", offered) is not None

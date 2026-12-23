@@ -646,9 +646,55 @@ def pick_rules(say: str, context: dict | None = None) -> Pick | None:
         out = Pick("widget_change", {"title": w, "change": raw, "send": True}, place={}, confidence=out.confidence)  # the widget's list
     if spelled and out.spelled is None:
         out.spelled = spelled
+    out = _about_row(out, context)
     _tidy_params(out, context)
     _with_place(out, context)
     return out
+
+
+_ROW_KINDS = frozenset("email emails mail mails message messages thread threads row rows one ones item items file files "
+                       "doc docs document documents event events result results invoice invoices".split())
+_ROW_BY = frozenset("about from called named titled regarding re".split())
+_ROW_ORDS = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5, "last": -1, "latest": 1, "newest": 1, "top": 1}
+
+
+def _about_row(out: Pick, context: dict) -> Pick:
+    """ "open the first email about Brex": a click on the shown row that holds the word said (sender, subject or
+    label, by ``name_tokens``), the nth of them when an ordinal was said; with no shown row holding it, a question
+    that names what was said, never a guess at a row that doesn't hold it."""
+    label = out.params.get("label") if out.macro == "click" else None
+    if not isinstance(label, str) or not label.strip():
+        return out
+    words = label.split()
+    by = next((i for i, w in enumerate(words) if w.casefold() in _ROW_BY), None)
+    if by is None:
+        # "the first Brex email (in Gmail)": a capitalized name before the kind is what it is about
+        kind = next((i for i, w in enumerate(words) if w.casefold().strip(",.") in _ROW_KINDS), None)
+        lead = [w for w in words[:kind or 0] if w.casefold() not in _ROW_ORDS and w.casefold() not in ("the", "a", "an", "that", "this")]
+        if not kind or not lead or not all(w[:1].isupper() for w in lead):
+            return out
+        ords = [w.casefold() for w in words[:kind] if w.casefold() in _ROW_ORDS]
+        words = [*ords, words[kind], "about", *lead]
+        by = len(ords) + 1
+    if by == 0 or by == len(words) - 1:
+        return out
+    head = [w.casefold().strip(",.") for w in words[:by] if w.casefold() not in ("the", "a", "an", "that", "this")]
+    if not head or head[-1] not in _ROW_KINDS or len(head) > 2 or (len(head) == 2 and head[0] not in _ROW_ORDS):
+        return out
+    said = name_tokens(" ".join(words[by + 1:]))
+    if not said:
+        return out
+    held = [n for n in _name_pool(context) if set(said) <= set(name_tokens(n)) and not same_name(" ".join(said), n)]
+    held = held or [n for n in _name_pool(context) if set(said) <= set(name_tokens(n))]
+    nth = _ROW_ORDS.get(head[0], 1) if len(head) == 2 else 1
+    if held:
+        pick = held[nth - 1] if 0 < nth <= len(held) else held[-1]
+        return Pick("click", {**{k: v for k, v in out.params.items() if k != "label"}, "label": pick}, place=out.place,
+                    confidence=out.confidence)
+    if not context.get("screen_names"):
+        return out  # nothing read from the screen: the client resolves the label
+    what = " ".join(words[by:]).strip(" ,.?")
+    return Pick("ask", {"question": f"I don't see one {what}. Which one do you mean?"}, place=out.place, confidence=GUESS)
 
 
 def _tidy_params(out: Pick, context: dict) -> None:
@@ -707,7 +753,16 @@ def _with_place(out: Pick, context: dict) -> None:
     if not named and out.macro in ("files",) and _discussed_app(context).casefold() not in _LISTS:
         named = next((a for a in (context.get("apps") or []) if isinstance(a, str) and a.casefold() in _LISTS), "")
     last = _memory(context).get("last_place")
-    app = named or (last.get("app") if isinstance(last, dict) else "") or context.get("front_app") or ""
+    front = str(context.get("front_app") or "")
+    remembered = str(last.get("app") or "") if isinstance(last, dict) else ""
+    ran = (_memory(context).get("last_macro") or {}).get("place")
+    ran = str(ran.get("app") or "") if isinstance(ran, dict) else ""
+    # The app in front, as the client reads it, wins over the place the last step ran in: the person moved on from it
+    # (another app came up since). The remembered place stands when the person named it without a step there ("in
+    # Slack"), while our own window or widget is in front, or when the client sent no front app.
+    stepped = bool(ran) and ran.casefold() == remembered.casefold()
+    held = front and not _ours(front) and str(context.get("ours_front") or "") != "widget" and stepped
+    app = named or (front if held else "") or remembered or front
     if _ours(str(app)):
         hist = [h for h in (_memory(context).get("app_history") or []) if isinstance(h, str) and not _ours(h)]
         app = hist[-1].split(":")[0].split("@")[0] if hist else ""

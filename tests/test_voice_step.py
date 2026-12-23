@@ -881,3 +881,28 @@ def test_one_name_rule_matches_underscores_hyphens_dots_and_joined_words(shown):
                "screen_names": ["inbound-inquiries", "acmehub_payments", shown]}
     got = voice_step.pick_rules("Can you- Yeah, thank you. Can you open the channel Acme Hub Daily Stats", context)
     assert got.macro == "open_place" and voice_step.same_name(got.params["name"], shown) and "(" not in got.params["name"]
+
+
+def test_the_front_app_wins_over_the_place_the_last_step_ran_in():
+    ran = {"last_place": {"app": "Slack"}, "last_macro": {"macro": "open_place", "params": {"name": "general"},
+                                                          "place": {"app": "Slack"}}}
+    got = voice_step.pick_rules("click Starred", {"front_app": "Google Chrome", "memory": ran})
+    assert got.place.get("app") == "Google Chrome"
+    # Named with no step there ("in Slack"), our widget in front, or no front app: the remembered place stands.
+    named = {"last_place": {"app": "Slack"}, "last_macro": None}
+    assert voice_step.pick_rules("click Starred", {"front_app": "Ledger", "memory": named}).place.get("app") == "Slack"
+    assert voice_step.pick_rules("click Starred", {"front_app": "Ledger", "ours_front": "widget", "memory": ran}).place.get("app") == "Slack"
+    assert voice_step.pick_rules("click Starred", {"memory": ran}).place.get("app") == "Slack"
+
+
+def test_the_first_email_about_a_name_is_a_shown_row_that_holds_it():
+    rows = ["Inbox", "Notice of upcoming debit to your account", "first time", "Northwind",
+            "Welcome to Northwind - your card is on the way", "Your statement is ready"]
+    ctx = {"front_app": "Google Chrome", "screen_names": rows}
+    for say in ("open the first email about Northwind", "Open the first Northwind email in the inbox"):
+        got = voice_step.pick_rules(say, ctx)
+        assert (got.macro, got.params) == ("click", {"label": "Welcome to Northwind - your card is on the way"}), say
+    # No shown row holds the word: a question naming it, never a guess at another row.
+    got = voice_step.pick_rules("open the first email about Northwind", {**ctx, "screen_names": rows[:3]})
+    assert got.macro == "ask" and "about Northwind" in got.params["question"]
+    assert voice_step.pick_rules("open the first unread email", ctx).params.get("label") != "Northwind"
