@@ -1009,7 +1009,7 @@ def _propose(bench: Bench, item_id: str, flow_agent: FlowAgent) -> str:
         db_uri=bench.db_uri, owner=OWNER, project_id=bench.project_id, proposed_by_session_id=_coordinator(bench),
         proposed_by_name="coord-alpha",
         proposal=AgentProposal(flow_agent=flow_agent, work_item_id=item_id, start_line="Work on the login test."),
-    )
+    ).ask_id
 
 
 async def _coordinator_proposal(bench: Bench, cell: AutoCell) -> Opened:

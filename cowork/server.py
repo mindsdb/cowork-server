@@ -29,8 +29,9 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from starlette.datastructures import MutableHeaders
 
 from cowork.api.body_limits import BodyLimitMiddleware
-from cowork.api.v1.route_walker import contradictory_routes, route_key, undeclared_routes
+from cowork.api.v1.route_walker import checked_routes, contradictory_routes, route_key, undeclared_routes
 from cowork.api.v1.route_groups import V1_DEPENDENCIES, V1_PREFIX, V1_ROUTERS
+from cowork.realtime.router import ws_router as realtime_ws_router
 from starlette.responses import JSONResponse
 
 from cowork import app_secret
@@ -60,6 +61,7 @@ from cowork.db.units import (
 )
 from cowork.common.loop_watchdog import LoopWatchdog
 from cowork.draft_host.listener import start_draft_listener, stop_draft_listener
+from cowork.preview_host.listener import start_preview_listener, stop_preview_listener
 from cowork.handlers.turn_errors import SERVER_BUSY_CODE, server_busy_message
 from cowork.harnesses.anton_harness.settings import AntonHarnessSettings, check_write_approval_startup
 from cowork.harnesses.memory.policy import memory_start_warning
@@ -884,6 +886,7 @@ async def lifespan(app: FastAPI):
         app.state.router_startup_probe = asyncio.create_task(run_router_startup_probe())
     draft_listener = None
     hook_listener = None
+    preview_listener = None
     # Only where turns run remotely: desktop and in-process deployments keep
     # Uvicorn's own SIGTERM handling and end their turns in the teardown below.
     remote_turns = TurnQueueSettings().is_remote
@@ -985,6 +988,7 @@ async def lifespan(app: FastAPI):
             price_refresh = asyncio.create_task(refresh_prices_daily(
                 db_uri=app_settings.database.uri, key=app_settings.factory_statsig_client_key,
             ))
+        preview_listener = await start_preview_listener()
         clock.finished()
         # Last, once nothing left in startup blocks the loop on purpose.
         watchdog = LoopWatchdog(loop_limiters())
@@ -1026,6 +1030,7 @@ async def lifespan(app: FastAPI):
         if (receiver := getattr(app.state, "hook_receiver", None)) is not None:
             await receiver.stop_feedback()
             await receiver.stop_timings()
+        await stop_preview_listener(preview_listener)
         from cowork.channels.webhooks import drain_background_tasks
         from cowork.services.push.dispatch import drain_background_tasks as drain_push_notifications
         from cowork.common.chat_session import drain_scratchpad_closes
@@ -1688,6 +1693,8 @@ def create_app() -> FastAPI:
 
     for router, prefix, tags in V1_ROUTERS:
         app.include_router(router, prefix=V1_PREFIX + prefix, tags=tags, dependencies=V1_DEPENDENCIES)
+    # Beside the v1 routers: their bind_project_viewer takes a Request, which a WebSocket route cannot give.
+    app.include_router(realtime_ws_router)
 
     _install_channels(app, channel_webhook_paths)
 
@@ -1701,6 +1708,9 @@ def create_app() -> FastAPI:
     # walker can tell "open on purpose" from "someone forgot the line" — see
     # route_walker.py and its docstring. Boot-time, not just CI, so a gap
     # can't reach any environment undetected.
+    if not checked_routes(app):
+        # ENG-3364: an empty walk passes every check below, so it must not boot.
+        raise RuntimeError("the route walk found no routes, so no Permission was checked (ENG-2094, ENG-3364)")
     gaps = undeclared_routes(app)
     if gaps:
         # route_key, not route.methods: APIWebSocketRoute has no .methods, so
@@ -1743,16 +1753,13 @@ def _warn_if_the_front_door_outranks_the_identity_layer(app: FastAPI) -> None:
     if settings.tenancy_mode != "org" or settings.identity_enforce == "enforce":
         return
 
-    from fastapi.routing import APIRoute, APIWebSocketRoute
-
     from cowork.api.v1.permissions import Authenticated
     from cowork.api.v1.route_walker import declared_permissions
 
     still_enforcing = sum(
         1
-        for route in app.routes
-        if isinstance(route, (APIRoute, APIWebSocketRoute))
-        and any(issubclass(cls, Authenticated) for cls in declared_permissions(route))
+        for route in checked_routes(app)
+        if any(issubclass(cls, Authenticated) for cls in declared_permissions(route))
     )
     logger.warning(
         "identity_enforce=%s applies to TrustedHeaderMiddleware only. %d route(s) "

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 import threading
 import time
@@ -31,6 +32,7 @@ from cowork.coding.contracts import (
     QueuedInstruction,
     PermissionMode,
     QueuedInstruction,
+    RuntimePlatformStatus,
     SessionPage,
     SessionStatus,
     SessionUpdateRequest,
@@ -114,6 +116,9 @@ class CodingService(
         factory_db_uri: str | None = None,
     ) -> None:
         self.root = root
+        if os.name == "nt" and not _org_mode():
+            from cowork.coding.windows_ancestors import recover
+            recover()
         self.root.mkdir(parents=True, exist_ok=True)
         #: The desktop's factory store, resolved once at start; None elsewhere.
         self.factory_db_uri = factory_db_uri
@@ -382,11 +387,21 @@ class CodingService(
         """
         project = self.projects.get(project_id) if project_id else None
         runs_locally = computer_id in {None, self.control.local_computer.id}
+        setup = ready = False
+        if sys.platform == "win32" and runs_locally and not _org_mode() and (project or path):
+            try:
+                folder = self.session_factory.windows_folder(project, path)
+                ready = self.session_factory.windows_local.configured(folder)
+                setup = not ready
+            except (ValueError, WorkspaceError, OSError):
+                pass
         options = workspace_mode_options(
             project.default_workspace_mode if project else None,
             runs_locally=runs_locally,
-            org_mode=_org_mode(),
+            org_mode=_org_mode(), windows_ready=ready,
         )
+        options.windows_local_setup = setup
+        options.windows_local_ready = ready
         if not runs_locally:
             return options
         if sys.platform == "win32" and not _org_mode():
@@ -417,6 +432,14 @@ class CodingService(
                 options, exc, can_initialize_git=not _org_mode() and self.workspaces.can_initialize_git(path),
             )
         return options
+
+    def setup_windows_local(self, path: str | None, project_id: str | None) -> WorkspaceModeOptions:
+        if sys.platform != "win32" or _org_mode() or bool(path) == bool(project_id):
+            raise ValueError("Choose one folder on this Windows computer.")
+        project = self.projects.get(project_id) if project_id else None
+        folder = self.session_factory.windows_folder(project, path)
+        self.session_factory.windows_local.enable(folder)
+        return self.workspace_mode_options(project_id, None, path)
 
     def initialize_git(self, path: str | None, project_id: str | None = None) -> WorkspaceModeOptions:
         """Make a folder, or a project's folders, ready for a worktree task, then say what they allow."""
@@ -757,15 +780,33 @@ class CodingService(
     def platform_status(self, session_id: str, credentials: EngineCredentials):
         session = self._prepared_session(session_id)
         self._require_task_capability(session, TaskCapability.platform_settings)
+        if session.windows_local_identity:
+            status = self.session_factory.windows_local.status()
+            return RuntimePlatformStatus(platform=sys.platform, windows_sandbox=status)
         return self.runtimes.open(session, credentials).platform_status()
 
     def setup_windows_sandbox(self, session_id: str, credentials: EngineCredentials):
         session = self._prepared_session(session_id)
         self._require_task_capability(session, TaskCapability.platform_settings)
+        if session.windows_local_identity:
+            # A runtime that requires readiness cannot be the way to repair it.
+            if _org_mode() or self._is_remote(session):
+                raise ValueError("Windows Local requires the Windows desktop app.")
+            self.session_factory.windows_local.enable(
+                Path(session.workspace_path), expected_identity=session.windows_local_identity,
+            )
+            return RuntimePlatformStatus(platform=sys.platform, windows_sandbox="ready")
         return self.runtimes.open(session, credentials).setup_windows_sandbox()
 
     def update_session_config(self, session_id: str, updates: SessionUpdateRequest) -> CodingSession:
-        self._require_task_capability(self.get_session(session_id), TaskCapability.task_controls)
+        current = self.get_session(session_id)
+        self._require_task_capability(current, TaskCapability.task_controls)
+        if current.windows_local_identity:
+            from cowork.coding.windows_local import check_controls
+            if updates.web_search:
+                raise ValueError("Web search is unavailable for Windows Local tasks.")
+            check_controls(updates.permission_mode or current.permission_mode,
+                           updates.network_access or False, updates.additional_dirs or [])
         with self.runtimes.session_lock(session_id):
             if updates.model_fields_set == {"permission_mode"} and updates.permission_mode is not None:
                 with self._lock:

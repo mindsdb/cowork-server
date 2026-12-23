@@ -138,6 +138,12 @@ def first_start_row(*, session: Session, owner: str, work_item_id: str) -> AskRo
     )).one_or_none()
 
 
+def first_start_waits(*, row: AskRow) -> bool:
+    """Whether the first agent's ask ``row`` still has a start to give: it is open, or the user clicked its Start and
+    no launch has used that go, which the work item's page then offers again."""
+    return row.state == "open" or (row.state == "answered" and row.go_recorded_at is not None and row.go_used_at is None)
+
+
 def is_original_opening(*, session: Session, row: AskRow) -> bool:
     # Recording a go clears the row's failure reason. Its opening event keeps
     # that reason even if a second click accepts all the same settings.

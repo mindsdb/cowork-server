@@ -266,6 +266,31 @@ def test_a_queued_write_to_a_writer_that_takes_no_text_yet_holds_it_with_the_rea
     assert (again["delivered"], again["record"]["reason"]) == ("to_type", None)
 
 
+@pytest.mark.parametrize(("screen_session", "idle_under_ask", "delivered", "writer_state", "reason"), [
+    (WRITER, True, "to_type", "idle", None),
+    # The turn still runs under the ask, so the text joins it as its next step.
+    (WRITER, False, "to_type", "working", None),
+    # A clear box read of another session's tab changes nothing.
+    ("someone-else", True, "queued", None, "needs_you"),
+])
+def test_a_queued_write_whose_writers_screen_reads_a_clear_box_types_into_a_needs_you_writer(
+    *, store, library_api, writer, screen_session, idle_under_ask, delivered, writer_state, reason,
+):
+    set_state(db_uri=store.db_uri, state="needs_you", blocking=True)
+    with write_transaction(db_uri=store.db_uri) as db:
+        row = db.get(FactorySessionRow, WRITER)
+        row.projection = {**row.projection, "idle_under_ask": idle_under_ask}
+        db.add(row)
+    answer = _put(client=library_api, body=_queued(
+        screen={"session_id": screen_session, "turn": None, "box": "clear"},
+    )).json()
+    assert (answer["delivered"], answer["writer_state"], answer["record"]["reason"]) == (
+        delivered, writer_state, reason,
+    )
+    # The record keeps the answer's writer state, from which its typing's submit check starts.
+    assert _record(store=store).writer_state == writer_state
+
+
 @pytest.mark.parametrize(("state", "delivered", "writer_state"), [
     ("starting", "to_type", "working"),
     # Desktop main never types a Send now into a dialog, nor into a writer that waits for Resume.

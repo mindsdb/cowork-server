@@ -1921,7 +1921,7 @@ async def test_a_repeated_proposal_answers_the_open_one(caller, factory_work_ite
 
     first = (await propose(coordinator))["proposal_ask_id"]
     for _ in range(3):
-        assert await propose(coordinator, line="Build it again.") == {"proposal_ask_id": first, "state": "open"}
+        assert await propose(coordinator, line="Build it again.") == {"proposal_ask_id": first, "state": "already_open"}
     (card,) = open_asks(scope.db_uri)
     assert card.proposal.start_line == "Build the fix."
     # Another agent, or another coordinator, opens its own card.

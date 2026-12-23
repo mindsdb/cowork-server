@@ -25,6 +25,15 @@ from cowork.coding.store import CodingStore
 
 logger = logging.getLogger(__name__)
 
+
+def _release(access: ExitStack, session_id: str) -> None:
+    """Folder grants end with the turn. Removal refuses rather than overwrite a
+    concurrent ACL change; that is logged, never a reason to fail the turn."""
+    try:
+        access.close()
+    except Exception:  # noqa: BLE001 - Win32 and journal errors alike.
+        logger.warning("Windows Local grant cleanup failed for %s", session_id, exc_info=True)
+
 _TERMINAL_STATUSES = {
     "completed": SessionStatus.completed,
     "interrupted": SessionStatus.interrupted,
@@ -216,6 +225,7 @@ class TurnExecutor:
         compaction: bool = False,
         restart_runtime: bool = False,
     ) -> None:
+        access = ExitStack()
         engine_session: EngineSession | None = None
         turn_id = ""
         finished_status: SessionStatus | None = None
@@ -232,6 +242,8 @@ class TurnExecutor:
             session = self._get_session(session_id)
             branch_use.enter_context(engine_workspace_use(db_uri=self._factory_db_uri, task=session))
             model = session.model
+            if session.windows_local_identity:
+                access.enter_context(self._runtimes.turn_access(session))
             engine_session = self._runtimes.open_for_turn(session, credentials)
             self._store.update_session(
                 session_id,
@@ -261,6 +273,7 @@ class TurnExecutor:
             status, terminal_event, error_text = self._collect_events(
                 session_id, engine_session, turn_id, start_recorded=session.factory_owned,
             )
+            _release(access, session_id)
             with self._state_lock:
                 if self._interruption_requested(session_id):
                     status = SessionStatus.interrupted
@@ -308,6 +321,7 @@ class TurnExecutor:
                         # final teardown fallback.
                         pass
             finally:
+                _release(access, session_id)
                 failure = (
                     exc.failure() if isinstance(exc, ExtraFolderUnavailable)
                     else classify_engine_failure(str(exc), credentials, model)

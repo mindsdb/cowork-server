@@ -2649,7 +2649,7 @@ def test_zdr_turns_off_codex_web_search_only_when_known_on(
     engine = FakeEngine()
     service = service_with(tmp_path, engine)
     created = service.create_session(
-        SessionCreateRequest(path=str(repo), prompt="First turn"), CREDS, "fake", "fake-model"
+        SessionCreateRequest(path=str(repo), prompt="First turn", web_search=False), CREDS, "fake", "fake-model"
     )
     wait_for_status(service, created.id, SessionStatus.completed)
     assert engine.configs[-1].web_search is False
@@ -2858,7 +2858,7 @@ def test_reused_codex_runtime_without_web_search_skips_the_zdr_read(
     engine = FakeEngine()
     service = service_with(tmp_path, engine)
     created = service.create_session(
-        SessionCreateRequest(path=str(repo), prompt="First turn"), CREDS, "fake", "fake-model"
+        SessionCreateRequest(path=str(repo), prompt="First turn", web_search=False), CREDS, "fake", "fake-model"
     )
     wait_for_status(service, created.id, SessionStatus.completed)
     service.submit_turn(created.id, "Second turn", CREDS)

@@ -13,6 +13,7 @@ from __future__ import annotations
 import httpx
 import pytest
 from starlette.requests import Request
+from starlette.responses import StreamingResponse
 
 from cowork import app_secret
 from cowork.db.scoped import LOCAL_SCOPE
@@ -83,3 +84,45 @@ async def test_the_backend_gets_none_of_the_apps_credentials(backend):
     assert forwarded.headers["x-artifact-header"] == "kept"
     assert forwarded.headers["accept"] == "application/json"
     assert forwarded.headers["host"] == "127.0.0.1:4242"
+
+
+#: What a backend may answer that the proxy must not pass on to the frame.
+DROPPED = {
+    "Service-Worker-Allowed": "/",
+    "Clear-Site-Data": '"cache", "executionContexts"',
+}
+
+
+#: A login that sets two cookies at once, as Django's does.
+COOKIES = ["csrftoken=a; Path=/", "sessionid=b; Path=/; HttpOnly"]
+
+
+@pytest.fixture
+def answering_with_dropped_headers(monkeypatch, backend):
+    """The stub backend answers HTML at the root and JSON elsewhere, each
+    with the headers the proxy drops and the ones it keeps."""
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        headers = [*DROPPED.items(), *(("Set-Cookie", cookie) for cookie in COOKIES), ("X-Backend-Header", "kept")]
+        if request.url.path == "/":
+            return httpx.Response(200, html="<html><head></head><body>app</body></html>", headers=headers)
+        return httpx.Response(200, json={"ok": True}, headers=headers)
+
+    monkeypatch.setattr(
+        preview_proxy, "get_proxy_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(answer))
+    )
+
+
+@pytest.mark.parametrize("rel_path", ["", "api/data"], ids=["root-html", "streamed"])
+async def test_the_frame_gets_none_of_the_backends_origin_wide_headers(answering_with_dropped_headers, rel_path):
+    request = _request(headers={"Accept": "*/*"})
+
+    response = await preview_proxy.proxy_artifact_request(TOKEN, rel_path, request, scope=LOCAL_SCOPE)
+
+    assert response.status_code == 200
+    assert isinstance(response, StreamingResponse) is (rel_path != "")
+    for name in DROPPED:
+        assert name.lower() not in response.headers
+    assert response.headers["x-backend-header"] == "kept"
+    # Cookie sessions of a fullstack app keep working, each cookie in its own header.
+    assert response.headers.getlist("set-cookie") == COOKIES

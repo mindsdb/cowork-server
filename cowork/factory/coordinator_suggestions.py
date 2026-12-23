@@ -2,14 +2,14 @@
 
 The coordinator stores it with ``work_item_suggest`` (``cowork.factory.mcp_tools``) after the person's typed line asks
 for it (``send_record_contracts.COORDINATOR_PREPARE_LINE`` and ``COORDINATOR_SUGGEST_LINE``), and in its first turn for
-each open to-do that has none. It leaves out each pick that equals the kind's row. One row holds each work item's newest
-suggestion, and it goes with its work item by its foreign key. Storing one opens no ask, marks nothing New, writes no
-event, starts no agent and changes no kind, pick or mode: the window reads it in the snapshot
-(``SnapshotWorkItem.suggestion``), and only the person's Start applies it.
+each unstarted work item and open to-do that has none. It leaves out each pick that equals the kind's row. One row
+holds each work item's newest suggestion, and it goes with its work item by its foreign key. Storing one opens no ask,
+marks nothing New, writes no event, starts no agent and changes no kind, pick or mode: the window reads it in the
+snapshot (``SnapshotWorkItem.suggestion``), and only the person's Start applies it.
 
-The one exception is the repositories the coordinator picks for a work item. They become the work item's repositories
-at once, so the Start card lists them and Plan gets folders only there, while the person hasn't changed the list: the
-list still holds every repository a new work item takes, or the coordinator's previous pick (``_apply_pick``).
+The one exception is the repositories the coordinator picks for a work item or a to-do. They become its repositories
+at once, so its card lists them and Plan gets folders only there, while the person hasn't changed the list: the list
+still holds every repository a new work item takes, or the coordinator's previous pick (``_apply_pick``).
 
 With "Suggest each agent's picks" off (``cowork.factory.work_settings``) the sidecar still stores a suggestion and
 serves it to ``work_item_get``, but serves none to the window, and a start records none. A start of a work item's first
@@ -33,7 +33,7 @@ from cowork.factory.events import HarnessPick
 from cowork.factory.kind_of_work import resolve_start_prefill
 from cowork.factory.kind_pick_contract import CODEX_START_EFFORTS
 from cowork.factory.model_menu import model_levels, model_menu
-from cowork.factory.models import FactoryCoordinatorSuggestionRow, FactoryWorkItemRow
+from cowork.factory.models import AskRow, FactoryCoordinatorSuggestionRow, FactoryWorkItemRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import active_agent_launch_in_transaction, agent_names
 from cowork.factory.work_item_contracts import (
@@ -90,8 +90,10 @@ def store_suggestion(
     that is gone or belongs to another project or owner; and ``not_open`` for one that is done, dropped or combined.
     ``invalid_argument`` also names the project's repositories when ``repositories`` names one it lacks or none.
     The write reads the work item and the current coordinator, so the row is stored beside the facts it checked.
-    ``repositories``, names as Project settings or owner/name give them, become the work item's own while the person
-    hasn't changed its list (``_apply_pick``)."""
+    ``repositories``, names as Project settings or owner/name give them, become the work item's or the to-do's own
+    while the person hasn't changed its list (``_apply_pick``). While a Start waits for its launch
+    (``_start_waits_for_its_launch``) they are neither applied nor stored: the row keeps the older pick, which the
+    list still holds, so a pick after a failed launch doesn't read that list as the person's."""
     with write_transaction(db_uri=db_uri) as session:
         current = active_agent_launch_in_transaction(
             session=session, user_id=owner, project_id=project_id, flow_agent="coordinator",
@@ -118,10 +120,15 @@ def store_suggestion(
                 "invalid_argument: the work item already has a kind of work, which stays. Leave work_kind out."
             )
         picked = None if repositories is None else _picked_ids(session=session, project_id=project_id, names=repositories)
-        applied = picked is not None and _apply_pick(
-            session=session, owner=owner, row=item, picked=picked,
-            previous=session.get(FactoryCoordinatorSuggestionRow, item.id),
-        )
+        previous = session.get(FactoryCoordinatorSuggestionRow, item.id)
+        applied = False
+        if picked is not None and _start_waits_for_its_launch(session=session, row=item):
+            logger.info("The coordinator's repository pick isn't kept: a Start of the work item hasn't launched yet",
+                        extra={"work_item_id": item.id})
+            picked = previous.repositories if previous is not None else None
+            repositories_from = previous.repositories_from if previous is not None else None
+        elif picked is not None:
+            applied = _apply_pick(session=session, owner=owner, row=item, picked=picked, previous=previous)
         # Merged on the work item's id, so a newer suggestion replaces every field of the older one.
         session.merge(FactoryCoordinatorSuggestionRow(
             work_item_id=item.id, work_kind=work_kind, model=model, depth=depth, reason=reason, session_id=session_id,
@@ -149,16 +156,25 @@ def _picked_ids(*, session: Session, project_id: str, names: list[str]) -> list[
     return [resource.id for resource in resources]
 
 
+def _start_waits_for_its_launch(*, session: Session, row: FactoryWorkItemRow) -> bool:
+    """Whether a go of the work item is recorded and no agent used it yet. New repositories would open its card again
+    and cancel the Start (``ask_broker.reopen_launch_ask``), so the agent starts on the ones its card showed."""
+    return session.exec(select(AskRow.ask_id).where(
+        AskRow.user_id == row.owner_user_id, AskRow.work_item_id == row.id, AskRow.kind == "next_agent",
+        AskRow.state == "answered", col(AskRow.go_recorded_at).is_not(None), col(AskRow.go_used_at).is_(None),
+    ).limit(1)).first() is not None
+
+
 def _apply_pick(
     *, session: Session, owner: str, row: FactoryWorkItemRow, picked: list[str],
     previous: FactoryCoordinatorSuggestionRow | None,
 ) -> bool:
-    """Make ``picked`` the work item's repositories, and say whether they changed. A pick applies only to a work item,
-    not a to-do, whose Start sends its own, and not to Fix my PR, which works in its PR's repository. It applies only
-    while the person hasn't changed the list: the list still holds every repository a new work item takes, or the
-    coordinator's previous pick. It applies only until a launch prepares the work item's folders or its branch exists
-    (``work_items.RepositoriesFixed``), as the person's own change does."""
-    if row.item_type != "work_item" or row.work_kind == PR_FIX:
+    """Make ``picked`` the work item's or the to-do's repositories, and say whether they changed. A pick doesn't apply to
+    Fix my PR, which works in its PR's repository. It applies only while the person hasn't changed the list: the list
+    still holds every repository a new work item takes, or the coordinator's previous pick. It applies only until a
+    launch prepares the work item's folders or its branch exists (``work_items.RepositoriesFixed``), as the person's
+    own change does."""
+    if row.work_kind == PR_FIX:
         return False
     current = [repo.resource_id for repo in get_work_item_in_transaction(
         session=session, owner_user_id=owner, work_item_id=row.id,
