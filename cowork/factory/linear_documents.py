@@ -49,6 +49,8 @@ class DocumentProvider(LinearProvider):
                }""",
             filter={"id": {"eq": document_id}},
         )["documents"]["nodes"]
+        if not isinstance(nodes, list):
+            raise LinearRefusal("document_unavailable")
         if not nodes:
             return None
         return self._document(nodes[0], issue_id=issue_id, document_id=document_id)

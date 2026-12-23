@@ -1,6 +1,7 @@
 """Run Plan, Build and Review on one findings page through MCP and the window."""
 
 import json
+from uuid import UUID
 
 import httpx
 import pytest
@@ -37,6 +38,7 @@ def linear_documents(linear_project, monkeypatch):
         elif op == "FactoryFindingsCreate":
             fields = args["input"]
             doc_id = fields["id"]
+            assert UUID(doc_id).version == 4, "Linear documentCreate requires a UUIDv4"
             assert fields["issueId"] in linear_project.issues
             assert doc_id not in documents
             documents[doc_id] = {
