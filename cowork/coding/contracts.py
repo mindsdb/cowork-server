@@ -293,7 +293,7 @@ class ChangedFile(BaseModel):
 class ApprovalGrant(BaseModel):
     """What a click on the card grants, from the request's structured fields (``approval_grant``)."""
 
-    #: The files a file change writes, from the patch the model sent before Codex asked (``PATCH_FILES``).
+    #: The files a file change writes, from the patch's item, which Codex starts before it asks (``PATCH_FILES``).
     files: list[ChangedFile] = Field(default_factory=list)
     paths: list[GrantedPath] = Field(default_factory=list)
     network: bool = False
