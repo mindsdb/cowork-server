@@ -34,6 +34,7 @@ import pytest
 from pydantic import ValidationError
 
 from cowork.capability_tokens import CapabilityRecord, SessionScope
+from cowork.coding.engines.codex_history import REPLACES_EARLIER, developer_texts
 from cowork.factory import codex_hook_adapter, codex_permission_asks, codex_rollout, events, hosted_tabs, stop_commands
 from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.ask_records import Ask, AskQuestion
@@ -303,13 +304,52 @@ async def test_session_start_and_compaction_return_the_authenticated_launch_snap
         assert kinds(factory_home) == ["session.started"]
         precompact = next(row for row in capture("subagent_and_compact") if row["hook_event_name"] == "PreCompact")
         await post(server, {**precompact, "session_id": start["session_id"], "model": start["model"]})
-        await post(server, compact, context=markdown)
+        # The recorded rollout isn't on this machine, so the answer says that it replaces any copy still there.
+        await post(server, compact, context=REPLACES_EARLIER + markdown)
         # The relaunched session uses the same folder. An earlier process may retry while its token still exists.
         launch(factory_home)
         file.write_text("Private to the next launch.", encoding="utf-8")
         await post(server, start)
     assert kinds(factory_home) == ["session.started", "compacted"]
     assert "Project’s final rule" not in str(recorded(factory_home))
+
+
+async def test_a_resumed_conversation_gets_its_memory_only_when_it_holds_no_current_copy(
+    sidecar, factory_home, tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    path = rollout(tmp_path)
+    launch(factory_home)
+    file = write_launch_memory(factory_home.home, SESSION, "Rules “one”.\n")
+
+    def write(*texts):
+        with path.open("a", encoding="utf-8") as stream:
+            stream.writelines(developer_line(text) for text in texts)
+
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+
+        async def start(source, context):
+            await post(server, {"session_id": CODEX_CONVERSATION, "hook_event_name": "SessionStart", "source": source,
+                                "transcript_path": str(path)}, context=context)
+
+        await start("startup", "Rules “one”.\n")
+        write("<permissions instructions>", "Rules “one”.\n")
+        await start("resume", None)
+        file.write_text("Rules two.", encoding="utf-8")
+        await start("resume", REPLACES_EARLIER + "Rules two.")
+        write(REPLACES_EARLIER + "Rules two.")
+        await start("resume", None)
+        # The first text again: its old copy is there, and the newest copy says something else.
+        file.write_text("Rules “one”.\n", encoding="utf-8")
+        await start("resume", REPLACES_EARLIER + "Rules “one”.\n")
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(compacted_line())
+        await start("compact", "Rules “one”.\n")
+        write("Rules “one”.\n")
+        await start("compact", None)
+        path.unlink()
+        await start("resume", REPLACES_EARLIER + "Rules “one”.\n")
 
 
 async def test_session_start_retry_after_new_only_returns_memory_to_the_current_conversation(sidecar, factory_home):
@@ -1267,6 +1307,32 @@ def rollout(home):
     folder = home / "sessions" / "2026" / "12" / "01"
     folder.mkdir(parents=True)
     return folder / f"rollout-2026-12-01T16-05-00-{CODEX_CONVERSATION}.jsonl"
+
+
+def developer_line(*texts):
+    """One developer message as Codex 0.154.0 and 0.180.0 write it to a rollout."""
+    return json.dumps({"timestamp": "2026-12-23T14:28:05.000Z", "type": "response_item", "payload": {
+        "type": "message", "role": "developer", "content": [{"type": "input_text", "text": text} for text in texts],
+    }}, ensure_ascii=False, separators=(",", ":")) + "\n"
+
+
+def compacted_line(*kept):
+    """A compaction, whose replacement history holds ``kept`` as developer messages."""
+    history = [json.loads(developer_line(text))["payload"] for text in kept]
+    return json.dumps({"timestamp": "2026-12-23T14:28:06.000Z", "type": "compacted", "payload": {
+        "message": "Summary", "replacement_history": [{"type": "message", "role": "user", "content": []}, *history],
+    }}, separators=(",", ":")) + "\n"
+
+
+def test_the_texts_a_conversation_holds_follow_its_compactions():
+    quoted = json.dumps({"type": "response_item", "payload": {"type": "function_call_output", "output": developer_line("Quoted")}},
+                        separators=(",", ":")) + "\n"
+    lines = [developer_line("One", "Two"), quoted, developer_line("Three")]
+    assert developer_texts(line.encode() for line in lines) == ["One", "Two", "Three"]
+    lines += [compacted_line("Kept"), developer_line("Four")]
+    assert developer_texts(line.encode() for line in lines) == ["Kept", "Four"]
+    with pytest.raises(ValueError):
+        developer_texts([developer_line("Torn").encode()[:-20]])
 
 
 def token_count(primary, secondary=None):

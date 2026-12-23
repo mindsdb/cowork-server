@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, assert_never
 from sqlmodel import Session, and_, col, or_, select
 
 from cowork.capability_tokens import CapabilityRecord
+from cowork.coding.engines.codex_history import text_to_send
 from cowork.coding.redaction import redact_text
 from cowork.common.paths import read_bounded
 from cowork.factory import codex_hook_inputs as inputs
@@ -22,7 +23,7 @@ from cowork.factory.ask_broker import (
 from cowork.factory.ask_records import Ask, HookMatch
 from cowork.factory.claude_hook_mapping import HookEnvelope, HookObservation, tool_used_data
 from cowork.factory.claude_permission_asks import id_digest
-from cowork.factory.codex_rollout import reset_time
+from cowork.factory.codex_rollout import held_developer_texts, reset_time
 from cowork.factory.contract import WRAP_UP_TEXT
 from cowork.factory.dialect import json_seq
 from cowork.factory.event_stream import append_in_transaction
@@ -90,7 +91,9 @@ def tab_launch(*, db: Session, capability: CapabilityRecord) -> FactoryEventRow 
 
 
 def session_start_memory(*, hook: ReceivedHook, account_home: Path, limit: int) -> str:
-    """The authenticated launch's snapshot, including for a retry whose event is already in the journal."""
+    """The authenticated launch's snapshot, including for a retry whose event is already in the journal. Codex keeps
+    each answer in the conversation, so one that already holds the snapshot gets nothing, and one that may hold an
+    older snapshot is told that this one replaces it."""
     capability = hook.capability
     if capability.scope is None or capability.purpose != "hooks" or not isinstance(hook.payload, inputs.SessionStart):
         return ""
@@ -99,11 +102,13 @@ def session_start_memory(*, hook: ReceivedHook, account_home: Path, limit: int) 
     # the previous token is still inside the revocation grace period.
     with writer_lock(db_uri=db_uri):
         with read_transaction(db_uri=db_uri) as db:
-            if tab_launch(db=db, capability=capability) is None:
+            launch = tab_launch(db=db, capability=capability)
+            if launch is None:
                 return ""
             state = db.get(FactoryClaudeHookState, capability.session_id)
             if state is None or state.harness_session_id != hook.payload.session_id:
                 return ""
+            codex_home = _codex_home(tab=db.get(FactoryHostedTab, capability.session_id), launch=launch)
         parts = ("factory", "sessions", capability.session_id, "memory.md")
         try:
             with open_named_file(base=account_home, parts=parts) as fd:
@@ -112,9 +117,25 @@ def session_start_memory(*, hook: ReceivedHook, account_home: Path, limit: int) 
                     return ""
                 if os.name != "nt" and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
                     return ""
-                return b"".join(read_bounded(fd, info.st_size)).decode("utf-8")
+                memory = b"".join(read_bounded(fd, info.st_size)).decode("utf-8")
         except (OSError, ValueError):
             return ""
+    # A long conversation's rollout takes a while to read, so nothing waits on the lock for it.
+    return _unsent_memory(payload=hook.payload, memory=memory, codex_home=codex_home)
+
+
+def _unsent_memory(*, payload: inputs.SessionStart, memory: str, codex_home: str | None) -> str:
+    if not memory or payload.source in {"startup", "clear"}:
+        return memory  # A new conversation holds no copy.
+    held = held_developer_texts(
+        transcript_path=payload.transcript_path, conversation=payload.session_id, codex_home=codex_home,
+    )
+    return memory if held == [] else text_to_send(text=memory, held=held)
+
+
+def _codex_home(*, tab: FactoryHostedTab | None, launch: FactoryEventRow) -> str | None:
+    """The Codex home the launch's tab reported, or None before it reports one."""
+    return tab.codex_home if tab is not None and tab.launch_seq == launch.seq else None
 
 
 def _receipt(*, db: Session, launch: FactoryEventRow, at: datetime) -> FactoryClaudeHookState:
@@ -245,8 +266,7 @@ def _rollout_reset(*, capability: CapabilityRecord, payload: inputs.CodexHook) -
         if (launch is None or state is None or state.launch_seq != launch.seq
                 or state.harness_session_id not in (None, payload.session_id)):
             return _RolloutReset()
-        tab = db.get(FactoryHostedTab, capability.session_id)
-        codex_home = tab.codex_home if tab is not None and tab.launch_seq == launch.seq else None
+        codex_home = _codex_home(tab=db.get(FactoryHostedTab, capability.session_id), launch=launch)
         missing_seq = db.exec(select(FactoryEventRow.seq).where(
             FactoryEventRow.session_id == capability.session_id, FactoryEventRow.source == "hook",
             FactoryEventRow.kind == "limit.reached", FactoryEventRow.harness_session_id == payload.session_id,
