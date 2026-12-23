@@ -21,8 +21,8 @@ from cowork.common.paths import cowork_data_by_prefix, cowork_data_locations, co
 
 # Preserve the original deny patterns for projects at or below the former repository limit.
 _LEGACY_PROJECT_SIZE = 24
-# Empirical budget for the alternatives in one glob, checked with the bundled Codex at 64 caches on macOS.
-_CACHE_ALTERNATIVES_BUDGET = 320
+# Leave room for the absolute path and anchors in each macOS sandbox regex.
+_CACHE_ALTERNATIVES_BUDGET = 512
 
 
 def private_roots(*, platform: str | None = None) -> list[Path]:
@@ -109,12 +109,14 @@ def _bounded_cache_batches(stems: Iterable[str]) -> Iterable[list[str]]:
     batch = []
     size = 0
     for stem in stems:
-        if batch and size + len(stem) > _CACHE_ALTERNATIVES_BUDGET:
+        # Codex expands a single-character wildcard into a non-separator character class.
+        width = len(stem) + 3 * stem.count("?")
+        if batch and size + width > _CACHE_ALTERNATIVES_BUDGET:
             yield batch
             batch = []
             size = 0
         batch.append(stem)
-        size += len(stem) + 1  # Include the comma before the next alternative.
+        size += width + 1  # Include the comma before the next alternative.
     if batch:
         yield batch
 
@@ -199,6 +201,9 @@ def _other_child_patterns(names: set[str], *, large_cache: bool = False) -> Iter
                 # Every overlength child is also private. The extra '?' requires a non-separator.
                 yield "?" * (length + 1) + "**"
                 continue
+            if len(group) == 1:
+                yield group[0] + tail
+                continue
             columns = [set(column) for column in zip(*group)]
             competing = [
                 prefix for other_tail, other_group in groups.items() if other_tail != tail for prefix in other_group
@@ -210,7 +215,7 @@ def _other_child_patterns(names: set[str], *, large_cache: bool = False) -> Iter
                 competing = [prefix for prefix in competing if prefix[used] in columns[used]]
                 used += 1
             stem = _column_pattern(columns[:used]) + "?" * (length - used)
-            if competing or (large_cache and len(stem + tail[:-2]) > _CACHE_ALTERNATIVES_BUDGET):
+            if competing:
                 yield from (prefix + tail for prefix in group)
             else:
                 yield stem + tail
