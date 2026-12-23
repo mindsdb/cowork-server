@@ -246,6 +246,22 @@ def stored_file_stamp(*, page: LibraryPageRow) -> FileStamp | None:
     )
 
 
+def _append_version_to_history(
+    *, session: Session, page: LibraryPageRow, body: bytes, actor: PageActor, base_version: int | None,
+    at: datetime, restored_from: int | None = None, summary: str | None = None, save_id: str | None = None,
+) -> int:
+    """Allocate the next immutable version. The caller installs the visible head in the same transaction."""
+    digest = save_body_blob(session=session, body=body)
+    page.head_version += 1
+    # Make the parent keys visible before inserting the version's two foreign keys.
+    session.flush()
+    session.add(PageVersionRow(
+        page_id=page.page_id, version=page.head_version, sha256=digest, actor=actor.model_dump(),
+        base_version=base_version, created_at=at, restored_from=restored_from, summary=summary, save_id=save_id,
+    ))
+    return page.head_version
+
+
 def _save_version(
     *, session: Session, page: LibraryPageRow, body: bytes, actor: PageActor,
     base_version: int | None, at: datetime, restored_from: int | None = None, summary: str | None = None,
@@ -269,20 +285,14 @@ def _save_version(
     The new head's text replaces the page's words in the word index
     (``replace_page_text``).
     """
-    digest = save_body_blob(session=session, body=body)
-    page.head_version += 1
     page.updated_at = at
-    page.pending_version = page.head_version
     if actor.kind == "session" and restored_from is None and not keep_read:
         page.read_at = None
     store_file_stamp(session=session, page=page, stamp=None)
-    # Make the parent keys visible before inserting the version's two foreign keys.
-    session.flush()
-    session.add(PageVersionRow(
-        page_id=page.page_id, version=page.head_version, sha256=digest, actor=actor.model_dump(),
-        base_version=base_version, created_at=at, restored_from=restored_from, summary=summary, save_id=save_id,
-    ))
-    version = page.head_version
+    version = _append_version_to_history(session=session, page=page, body=body, actor=actor,
+                                         base_version=base_version, at=at, restored_from=restored_from,
+                                         summary=summary, save_id=save_id)
+    page.pending_version = version
     markdown = _markdown(body=body)
     replace_page_text(session=session, page_id=page.page_id, text=markdown)
     synced = sync_page_asks_in_transaction(

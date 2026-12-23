@@ -43,10 +43,10 @@ def linear_documents(linear_project, monkeypatch):
                 "id": doc_id, "content": fields["content"], "issue": {"id": fields["issueId"]},
                 "url": f"https://linear.app/example/document/{doc_id}", "archivedAt": None, "trashed": False,
             }
-            data = {"documentCreate": {"success": True}}
+            data = {"documentCreate": {"success": True, "document": documents[doc_id]}}
         elif op == "FactoryFindingsUpdate":
             documents[args["id"]]["content"] = args["input"]["content"]
-            data = {"documentUpdate": {"success": True}}
+            data = {"documentUpdate": {"success": True, "document": documents[args["id"]]}}
         else:
             return issue_request(request)
         assert request.url == "https://api.linear.app/graphql"

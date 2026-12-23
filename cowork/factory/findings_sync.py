@@ -10,6 +10,7 @@ from typing import Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from pydantic import BaseModel
+from sqlalchemy import func
 from sqlmodel import Session, col, select
 
 from cowork.coding.project_models import CodeProject
@@ -18,7 +19,6 @@ from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES
 from cowork.factory.library_contracts import PageActor
 from cowork.factory.linear_contracts import LinearRefusal
 from cowork.factory.linear_documents import DocumentBody, DocumentIdentity, DocumentProvider
-from cowork.factory.linear_provider import _normalized
 from cowork.factory.linear_writes import _connection
 from cowork.factory.models import FindingsSyncRow, LibraryPageRow, PageVersionRow
 from cowork.factory.notifier import notifier_for
@@ -234,10 +234,80 @@ def _import(db: Session, page: LibraryPageRow, remote: str) -> int:
 class Push:
     body: str
     title: str
+    version: int
 
 
-def _compare(db_uri: str, target: SyncTarget, remote: DocumentBody | None) -> Push | None:
-    """Commit the receipt before sending, or import Linear's head together with the recoverable local version."""
+@dataclass(frozen=True)
+class _ConflictHistory:
+    common: int
+    head: int
+    retained: int | None
+    retained_base: int | None
+
+    def compose(self, db_uri: str, page_id: str) -> bytes:
+        """Replay each editor's changes against the version that editor actually saw."""
+        with read_transaction(db_uri=db_uri) as db:
+            saves = db.exec(select(PageVersionRow).where(
+                PageVersionRow.page_id == page_id, PageVersionRow.version > self.common,
+                PageVersionRow.version <= self.head,
+            ).order_by(PageVersionRow.version)).all()
+            common = _version(db, page_id, self.common)
+            candidate = _version(db, page_id, self.retained) if self.retained is not None else common
+            if self.retained_base is not None:
+                candidate = _apply_local_edits(_version(db, page_id, self.retained_base), candidate, common)
+            for save in saves:
+                base = _version(db, page_id, save.base_version) if save.base_version is not None else common
+                candidate = _apply_local_edits(base, _version(db, page_id, save.version), candidate)
+        return library._body_bytes(markdown=candidate)
+
+
+def _keep_conflict(db: Session, page: LibraryPageRow, row: FindingsSyncRow, edit_base: int | None,
+                   prepared: tuple[_ConflictHistory, bytes] | None) -> _ConflictHistory | None:
+    """Ask for a merge outside the writer lock, then install it only if the history still matches."""
+    if row.common_version is None or (row.conflict_version is None and page.head_version == row.common_version + 1):
+        row.conflict_base_version = edit_base
+        row.conflict_version = page.head_version
+        return None
+
+    history = _ConflictHistory(row.common_version, page.head_version, row.conflict_version, row.conflict_base_version)
+    if prepared is None or prepared[0] != history:
+        return history
+    candidate = prepared[1]
+    row.conflict_base_version = row.common_version
+    if candidate == library._head_body(session=db, page=page):
+        row.conflict_version = page.head_version
+    else:
+        # Only Linear's immediately following import should update the file, search index and Inbox.
+        row.conflict_version = library._append_version_to_history(
+            session=db, page=page, body=candidate, actor=PageActor(kind="auto", id=None),
+            base_version=row.common_version, at=datetime.now(UTC), summary="Retained local findings edits",
+        )
+    return None
+
+
+def _confirmed(row: FindingsSyncRow, *, version: int, remote: DocumentBody) -> None:
+    row.common_version = version
+    row.remote_digest = sha256(remote.content.encode("utf-8")).hexdigest()
+    row.document_url = remote.url
+    row.last_synced_at = datetime.now(UTC)
+    row.pending_version = None
+    row.last_error = None
+
+
+def _compare(db_uri: str, target: SyncTarget, remote: DocumentBody | None,
+             *, included_update: tuple[int, int] | None = None) -> Push | None:
+    prepared = None
+    while True:
+        result = _compare_heads(db_uri, target, remote, included_update=included_update, prepared=prepared)
+        if not isinstance(result, _ConflictHistory):
+            return result
+        prepared = result, result.compose(db_uri, target.page_id)
+
+
+def _compare_heads(db_uri: str, target: SyncTarget, remote: DocumentBody | None, *,
+                   included_update: tuple[int, int] | None,
+                   prepared: tuple[_ConflictHistory, bytes] | None) -> Push | _ConflictHistory | None:
+    """Choose a version to send, or install Linear's head alongside the retained local edits."""
     with write_transaction(db_uri=db_uri) as db:
         scope, row = _granted(db, target)
         page = scope.page
@@ -246,58 +316,69 @@ def _compare(db_uri: str, target: SyncTarget, remote: DocumentBody | None) -> Pu
         if remote is None:
             if row.common_version is not None:
                 raise LinearRefusal("document_unavailable")
+            if row.pending_version is not None:
+                # A lost create may still be hidden by the provider. Retry its original version at
+                # the reserved ID so a newer local draft cannot be mistaken for the version already sent.
+                return Push(_version(db, page.page_id, row.pending_version), page.title, row.pending_version)
         else:
             row.document_url = remote.url
-            checked_at = datetime.now(UTC)
             digest = sha256(remote.content.encode("utf-8")).hexdigest()
             # A lost reply can leave a confirmed push outstanding while the user continues to edit.
             if row.pending_version is not None:
                 sent = _version(db, page.page_id, row.pending_version)
-                if _normalized(sent) == _normalized(remote.content):
+                if sent == remote.content:
+                    _confirmed(row, version=row.pending_version, remote=remote)
+                elif row.common_version is None:
+                    # This ID was absent immediately before the reserved create. The document now at that
+                    # ID descends from the sent version even when a teammate edited it before the restart.
                     row.common_version = row.pending_version
-                    row.remote_digest = digest
+                    row.pending_version = None
+                elif included_update == (row.common_version, row.pending_version):
+                    # The later remote head already contains our sent edits. Compare subsequent local edits
+                    # against that sent version and import the teammate's remaining changes.
+                    row.common_version = row.pending_version
                     row.pending_version = None
             base = _version(db, page.page_id, row.common_version) if row.common_version else None
-            if local == remote.content:
-                row.common_version = page.head_version
-                row.remote_digest = digest
-                row.last_synced_at = checked_at
-                row.pending_version = None
-                row.last_error = None
+            if row.conflict_version is not None:
+                version = row.common_version
+                if page.head_version != version:
+                    history = _keep_conflict(db, page, row, version, prepared)
+                    if history is not None:
+                        return history
+                    version = _import(db, page, remote.content)
+                elif digest != row.remote_digest:
+                    version = _import(db, page, remote.content)
+                _confirmed(row, version=version, remote=remote)
+                db.add(row)
+                return None
+            if local == remote.content or (local == base and digest == row.remote_digest):
+                _confirmed(row, version=page.head_version, remote=remote)
                 db.add(row)
                 return None
             # The editor can stay dirty while a remote read installs a new common head. Its later
             # save still names the older edit base; do not send that draft over the remote edit.
-            head = db.get(PageVersionRow, (page.page_id, page.head_version))
-            stale_local = False
-            if head and head.base_version is not None and row.common_version and head.base_version < row.common_version:
-                stale_local = db.exec(select(PageVersionRow.version).where(
-                    PageVersionRow.page_id == target.page_id, PageVersionRow.version > head.base_version,
+            stale_base = None
+            if row.common_version is not None and page.head_version > row.common_version:
+                earliest_base = db.exec(select(func.min(PageVersionRow.base_version)).where(
+                    PageVersionRow.page_id == target.page_id, PageVersionRow.version > row.common_version,
+                    col(PageVersionRow.base_version) < row.common_version,
+                )).one()
+                if earliest_base is not None and db.exec(select(PageVersionRow.version).where(
+                    PageVersionRow.page_id == target.page_id, PageVersionRow.version > earliest_base,
                     PageVersionRow.version <= row.common_version,
                     col(PageVersionRow.actor)["provider"].as_string() == "linear",
-                ).limit(1)).first() is not None
-            if base is None or digest != row.remote_digest or local == base or stale_local:
+                ).limit(1)).first() is not None:
+                    stale_base = earliest_base
+            if base is None or digest != row.remote_digest or local == base or stale_base is not None:
                 if base is None or local != base:
-                    row.conflict_base_version = head.base_version if stale_local else row.common_version
-                    row.conflict_version = page.head_version
-                row.common_version = _import(db, page, remote.content)
-                row.remote_digest = digest
-                row.last_synced_at = checked_at
-                row.pending_version = None
-                row.last_error = None
+                    edit_base = stale_base if stale_base is not None else row.common_version
+                    history = _keep_conflict(db, page, row, edit_base, prepared)
+                    if history is not None:
+                        return history
+                _confirmed(row, version=_import(db, page, remote.content), remote=remote)
                 db.add(row)
                 return None
-        if row.conflict_version is not None:
-            # New local changes made during an unresolved clash stay recoverable alongside the current Linear head.
-            if remote is not None and local != remote.content:
-                row.conflict_base_version = row.common_version
-                row.conflict_version = page.head_version
-                row.common_version = _import(db, page, remote.content)
-            db.add(row)
-            return None
-        row.pending_version = page.head_version
-        db.add(row)
-        return Push(local, page.title)
+        return Push(local, page.title, page.head_version)
 
 
 def _run(db_uri: str, target: SyncTarget, provider: DocumentProvider) -> None:
@@ -307,35 +388,58 @@ def _run(db_uri: str, target: SyncTarget, provider: DocumentProvider) -> None:
             scope, row = _granted(db, target)
             doc_id = row.document_id
             before = scope.page.head_version
+            pending_update = None
+            if row.common_version is not None and row.pending_version is not None:
+                pending_update = (row.common_version, row.pending_version, row.remote_digest,
+                                  _version(db, target.page_id, row.common_version),
+                                  _version(db, target.page_id, row.pending_version))
+
+        def compare(remote: DocumentBody | None) -> Push | None:
+            included = None
+            if remote is not None and pending_update is not None:
+                common, pending, previous_digest, base, sent = pending_update
+                # On recovery, compare immutable versions outside the SQLite writer transaction.
+                if (sha256(remote.content.encode("utf-8")).hexdigest() != previous_digest
+                        and _apply_local_edits(base, sent, remote.content) == remote.content):
+                    included = (common, pending)
+            return _compare(db_uri, target, remote, included_update=included)
 
         def read() -> DocumentBody | None:
             return provider.read_document(issue_id=target.issue_id, document_id=doc_id)
 
         remote = read()
-        push = _compare(db_uri, target, remote)
+        push = compare(remote)
         if push:
-            # Check again after the reservation. Linear has no conditional Markdown update.
+            # Check again before reserving the outgoing version. Linear has no conditional Markdown update.
             latest = read()
             if remote != latest:
-                _compare(db_uri, target, latest)
+                compare(latest)
                 return
             identity = provider.identify(target.ticket)
             if (identity.issue_id, identity.workspace_id, identity.viewer_id) != (
                 target.issue_id, target.workspace_id, target.viewer_id,
             ):
                 raise LinearRefusal("destination_changed")
-            with read_transaction(db_uri=db_uri) as db:
-                _granted(db, target)
+            with write_transaction(db_uri=db_uri) as db:
+                scope, row = _granted(db, target)
+                if scope.page.head_version != push.version and row.pending_version != push.version:
+                    return
+                row.pending_version = push.version
+                db.add(row)
             if remote is None:
-                provider.create_document(document_id=doc_id, issue_id=target.issue_id, title=push.title, body=push.body)
+                ack = provider.create_document(document_id=doc_id, issue_id=target.issue_id, title=push.title, body=push.body)
             else:
-                provider.update_document(document_id=doc_id, body=push.body)
+                ack = provider.update_document(document_id=doc_id, issue_id=target.issue_id, body=push.body)
+            with write_transaction(db_uri=db_uri) as db:
+                _, row = _granted(db, target)
+                _confirmed(row, version=push.version, remote=ack)
+                db.add(row)
+            # A read which follows the mutation may already include someone else's edit. Only the
+            # mutation payload ties Linear's stored Markdown to the exact local version just sent.
             confirmed = read()
             if confirmed is None:
                 raise LinearRefusal("document_unavailable")
-            next_push = _compare(db_uri, target, confirmed)
-            if next_push and next_push == push:
-                raise LinearRefusal("write_unconfirmed")
+            _compare(db_uri, target, confirmed)
     except (LinearRefusal, library.LibraryError) as error:
         _remember_error(db_uri, target, error)
     finally:
@@ -407,7 +511,15 @@ def _apply_local_edits(base: str, local: str, remote: str) -> str:
             group.append(edits[index])
             end = max(end, edits[index].end)
             index += 1
-        for edit in ([change for change in group if change.local] or group):
+        local_changes = [change for change in group if change.local]
+        remote_changes = [change for change in group if not change.local]
+        if len(local_changes) == len(remote_changes) == 1 and first.start == end:
+            added = local_changes[0].replacement
+            theirs = remote_changes[0].replacement
+            if any(theirs[i:i + len(added)] == added for i in range(len(theirs) - len(added) + 1)):
+                # Both inserted at the same anchor; their later insertion already contains our complete addition.
+                local_changes = remote_changes
+        for edit in (local_changes or group):
             merged.extend(original[cursor:edit.start])
             merged.extend(edit.replacement)
             cursor = edit.end
