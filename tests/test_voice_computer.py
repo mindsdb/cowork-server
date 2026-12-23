@@ -242,6 +242,56 @@ async def test_return_in_a_terminal_or_a_filled_composer_and_a_send_button_are_a
     assert got.by == "confirmed" and json.dumps(got.call) == json.dumps({"tool": "key", "args": {"keys": "return"}})
 
 
+def calendar(guests="Dana Example, Jonas Mockley", rows=(), dialogs=(), to=""):
+    """A made-up event editor: a guests field (and a To field), Save and Cancel, File > Save."""
+    return {"version": "computer-map.1", "apps": [{"ref": "A3", "name": "Calendar", "front": True, "running": True,
+                                                   "windows": [{"ref": "W3", "title": "Planning sync", "focused": True}]}],
+            "focus": {"app": "A3", "window": "W3"},
+            "window": {"ref": "W3", "structure": [{"ref": "S5", "kind": "group", "name": "Guests"}, *dialogs],
+                       "menus": [{"ref": "M2", "path": ["File", "Save"], "enabled": True}],
+                       "elements": [
+                           {"ref": "E1", "role": "textfield", "label": "Title", "value": "Planning sync", "settable": ["value"]},
+                           {"ref": "E2", "role": "textfield", "label": "Add guests", "value": guests, "settable": ["value"]},
+                           {"ref": "E3", "role": "button", "label": "Save", "actions": ["press"], "enabled": True},
+                           {"ref": "E4", "role": "button", "label": "Cancel", "actions": ["press"], "enabled": True},
+                           {"ref": "E5", "role": "textfield", "label": "to", "value": "3:30 PM", "settable": ["value"]},
+                           {"ref": "E6", "role": "textfield", "label": "To", "value": to, "settable": ["value"]},
+                           *rows]}}
+
+
+async def test_saving_an_event_with_guests_is_asked_first_and_names_them(monkeypatch):
+    # APP-CALENDAR-08: "save it" pressed Save on an event with a guest, which sends invites, with no ask.
+    save = {"tool": "press", "args": {"element": "E3"}}
+    models = Models(monkeypatch, decide=[("press", {"element": "E3"})] * 4 + [("menu_select", {"menu": "M2"})])
+    got = await _next(models, "save it", calendar())
+    assert (got.by, got.reason) == ("guard", "send_invites")
+    assert got.call["args"] == {"question": "Save and send invites to Dana Example and Jonas Mockley?", "confirm": save}
+    # Under a guests section, in the "Add guests" field's place.
+    rows = [_row("E7", "Priya Fakename", area="S5"), _row("E8", "Add guests", area="S5"),
+            {"ref": "E9", "role": "statictext", "label": "Remove Priya Fakename", "in": "S5"}]
+    got = await _next(models, "save it", calendar(guests="", rows=rows))
+    assert got.call["args"]["question"] == "Save and send invites to Priya Fakename?"
+    # A dialog that offers to send invites, names or not.
+    offer = [{"ref": "S6", "kind": "dialog", "name": "Would you like to send invitations to the guests?"}]
+    got = await _next(models, "save it", calendar(guests="", dialogs=offer))
+    assert (got.reason, got.call["args"]["question"]) == ("send_invites", "Save and send invites?")
+    # A To field holding someone sends the form, not invites; a time beside a "to" label is nobody.
+    got = await _next(models, "save it", calendar(guests="", to="ops@example.com"))
+    assert got.call["args"]["question"] == "Save and send it to ops@example.com?"
+    got = await _next(models, "save it", calendar(guests=""))
+    assert (got.by, got.call) == ("decisions", {"tool": "menu.select", "args": {"menu": "M2"}})
+    # The yes comes back as the save itself.
+    asked = {"call": {"tool": "ask", "args": {"question": "Save and send invites?", "confirm": save}},
+             "result": {"ok": True, "answer": "yes", "yes": True}}
+    got = await _next(models, "save it", calendar(), [asked])
+    assert (got.by, got.call) == ("confirmed", save) and models.decided == 5
+    # File > Save, cmd+s and Cancel.
+    m = vc.Map.of(calendar())
+    assert vc.guarded({"tool": "menu.select", "args": {"menu": "M2"}}, m, [])[1] == "send_invites"
+    assert vc.guarded({"tool": "key", "args": {"keys": "cmd+s"}}, m, [])[1] == "send_invites"
+    assert vc.guarded({"tool": "press", "args": {"element": "E4"}}, m, []) == ({"tool": "press", "args": {"element": "E4"}}, "")
+
+
 async def test_the_same_failure_twice_or_a_planning_run_not_landing_skips_the_decider(monkeypatch):
     miss = _ran({"tool": "click", "args": {"element": "E2", "how": "click"}}, verified=False, changed=False)
     models = Models(monkeypatch, plan=[("press", {"element": "E2"}), ("menu_select", {"menu": "M1"})])

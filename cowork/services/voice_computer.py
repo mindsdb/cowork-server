@@ -90,6 +90,14 @@ _SENDS = re.compile(r"(?i)^\W*(?:send|post|submit|reply(?: all)?|publish|share|s
 _DELETES = re.compile(r"(?i)^\W*(?:delete|remove|trash|move to trash|discard|erase|empty trash|eliminar|borrar|"
                       r"pay|buy|book|purchase|place order|confirm (?:purchase|payment|booking))\b")
 _RETURN = frozenset({"return", "enter", "cmd+return", "cmd+enter", "ctrl+return", "ctrl+enter"})
+# Save/Done/Update/Create on an event or form that has guests or recipients sends them invites or the form.
+_COMMITS = re.compile(r"(?i)^\W*(?:save|done|update|create|ok|guardar|listo|hecho|actualizar|crear|aceptar)\b")
+# "Add guests" and "Guests" both name the field; a bare "to" only leads one.
+_GUESTS = re.compile(r"(?i)\b(?:guests?|attendees?|invitees?|participants?|invitados?|asistentes|participantes)\b")
+_RECIPIENTS = re.compile(r"(?i)^\W*(?:to|cc|bcc|para)\b|\b(?:recipients?|destinatarios)\b")
+_INVITES = re.compile(r"(?i)\b(?:send (?:an? |the )?(?:invit|updates?)|invitations?|notify (?:the )?guests|email guests|"
+                      r"enviar (?:las )?invitaci|notificar a los invitados)")
+_NOT_A_GUEST = re.compile(r"(?i)^\W*(?:add|remove|delete|invite|search|find|a[nñ]adir|agregar|quitar|eliminar|buscar)\b")
 _COMPOSER = re.compile(r"(?i)\b(?:message|reply|compose|comment|chat|prompt|write)\b")
 _TEXT_ROLES = frozenset({"textfield", "textarea", "searchfield", "combobox", "text field", "text area", "search field"})
 _TOGGLE_ROLES = frozenset({"checkbox", "switch", "toggle", "radio", "radiobutton"})
@@ -720,6 +728,68 @@ def _typed_before(history: list[dict]) -> str:
     return ""
 
 
+def recipients(m: Map) -> tuple[list[str], bool]:
+    """Who a save would reach: the entries of a guests/To field or the rows under a guests section, and whether
+    it sends invites (a guests field holds them or a dialog offers to send them) rather than the form."""
+    names: list[str] = []
+    guests = False
+
+    def take(text: str) -> None:
+        for part in re.split(r"[,;\n]+", text):
+            name = _s(part, 80)
+            # A time or a date beside a "to" label is a range, not a person.
+            if name and not re.match(r"^\W*\d", name) and not _NOT_A_GUEST.match(name) and name not in names:
+                names.append(name)
+
+    for e in m.elements:
+        label = _s(e.get("label"))
+        if (_GUESTS.search(label) or _RECIPIENTS.search(label)) and _role(e) in _TEXT_ROLES | {"tokenfield", "token field"}:
+            before = len(names)
+            take(str(e.get("value") or ""))
+            guests = guests or bool(_GUESTS.search(label) and len(names) > before)
+    for s in m.structure:
+        if s.get("kind") == "dialog" or not _GUESTS.search(_s(s.get("name") or s.get("label"))):
+            continue
+        before = len(names)
+        for e in m.elements:
+            if str(e.get("in") or "") == str(s["ref"]) and _role(e) in ("row", "cell", "statictext", "token", "listitem") \
+                    and not _GUESTS.search(_s(e.get("label"))):
+                take(_s(e.get("label") or e.get("value"), 80))
+        guests = guests or len(names) > before
+    offers = any(_INVITES.search(_s(d.get("name") or d.get("label"), 200)) or any(
+        _INVITES.search(_s(e.get("label"), 200)) for e in m.elements if str(e.get("in") or "") == str(d["ref"]))
+        for d in m.dialogs())
+    return names, guests or offers
+
+
+def _named(names: list[str]) -> str:
+    shown = names[:4] if len(names) <= 5 else names[:3]
+    rest = f"{len(names) - len(shown)} more" if len(names) > len(shown) else ""
+    head = shown + ([rest] if rest else [])
+    return head[0] if len(head) == 1 else f"{', '.join(head[:-1])} and {head[-1]}"
+
+
+def _sends_invites(call: dict, m: Map) -> dict | None:
+    """Saving an event or form with guests or recipients sends to them: an ``ask`` that names them."""
+    tool, args = call.get("tool"), call.get("args") or {}
+    if tool in ("press", "click") and args.get("how") in (None, "click", "double") or tool == "dialog.dismiss":
+        label = _s((m.by_ref.get(str(args.get("element") or args.get("button") or "")) or {}).get("label"))
+    elif tool == "menu.select":
+        label = _s(((m.by_ref.get(str(args.get("menu") or "")) or {}).get("path") or [""])[-1])
+    elif tool == "key" and args.get("keys") == "cmd+s":
+        label = "Save"
+    else:
+        return None
+    if not (_COMMITS.match(label) or _SENDS.match(label)):
+        return None
+    names, invites = recipients(m)
+    if not names and not invites:
+        return None
+    what, to = ("invites" if invites else "it"), (f" to {_named(names)}" if names else "")
+    return {"tool": "ask", "args": {"question": f"{label} and send {what}{to}?", "confirm": call},
+            "why": f"saving it sends {what}" + (f" to {len(names)} people" if names else "")}
+
+
 def guarded(call: dict, m: Map, history: list[dict]) -> tuple[dict, str]:
     """A send, delete or pay, or Return in a terminal or a composer that holds words, as ``ask`` with them."""
     tool, args = call.get("tool"), call.get("args") or {}
@@ -734,6 +804,8 @@ def guarded(call: dict, m: Map, history: list[dict]) -> tuple[dict, str]:
         if composer:
             return {"tool": "ask", "args": {"question": f'Send "{text}"?', "confirm": call},
                     "why": "Return in a composer sends it"}, "send"
+    if invite := _sends_invites(call, m):
+        return invite, "send_invites"
     if tool in ("press", "click") and (args.get("how") in (None, "click", "double")) or tool == "dialog.dismiss" and args.get("button"):
         e = m.by_ref.get(str(args.get("element") or args.get("button") or "")) or {}
         label = _s(e.get("label"))
