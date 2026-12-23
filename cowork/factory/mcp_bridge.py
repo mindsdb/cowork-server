@@ -44,6 +44,9 @@ PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2024-11-05")
 SERVER_NAME = "cowork"
 SESSION_FOLDER_ENV = "COWORK_SESSION_FOLDER"
 DRAFT_PR_TOOL = "pr_create_draft"
+# The contract's COWORK_TOOL_TIMEOUT_ENV: the tool timeout, in seconds, that the launch gave its harness for this server.
+TOOL_TIMEOUT_ENV = "COWORK_MCP_TOOL_TIMEOUT"
+TOOL_TIMEOUT_HEADER = "X-Cowork-MCP-Tool-Timeout"
 # Mirrored from the contract. This standalone bridge runs without package imports.
 HELD_WRITE_TOOLS = (DRAFT_PR_TOOL, "linear_issue_create", "linear_issue_update")
 # The contract's REPOSITORY_ADD_TOOL, whose call also waits on the user's answer in the Inbox but writes only to Cowork.
@@ -51,6 +54,12 @@ HELD_ASK_TOOLS = ("repository_add",)
 USAGE = "usage: cowork-mcp hooks | cowork-mcp [SESSION_FOLDER [ENGINE_TOKEN_SHA256]]"
 CONNECT_SECONDS = 30.0
 MAX_IN_FLIGHT = 8
+# How long the bridge waits for the sidecar's reply to any message but a question, whose older asks can hold it for
+# hours. The harness's own tool timeout covers that question, so it no longer ends a call the sidecar never answers.
+TOOL_REPLY_SECONDS = 600.0
+# How much longer it waits for a tool whose ask the user may allow at the end of those ten minutes, so the fetch or
+# the push that follows can finish and the agent reads its result. The sidecar closes the ask itself.
+ALLOWED_WORK_SECONDS = 300.0
 # The private hook app's routes for the session bridge and ``cowork-mcp hooks``; a test pins them to the
 # credentials module's.
 MCP_PATH = "/mcp"
@@ -166,7 +175,7 @@ def _connect(*, factory: Path, deadline: float, retry: bool = True) -> socket.so
             # A second account can claim a short socket path while the sidecar restarts.
             if peer_uid(peer) != os.geteuid():
                 raise PermissionError("unexpected socket owner")
-            # The reconnect deadline ends at dispatch. A tool may wait for the user's answer.
+            # The reconnect deadline ends at dispatch. A tool may wait for the user's answer, which _relay bounds.
             peer.settimeout(None)
             return peer
         except OSError as error:
@@ -249,10 +258,12 @@ def _hooks_transport(folder: Path, expected_digest: str | None, deadline: float)
 
 def _relay(*, folder: Path, body: bytes, expected_digest: str | None, deadline: float, transport,
            client_id: str, started_at: str | None = None, retry: bool = False,
-           path: str = MCP_PATH) -> tuple[bytes, str | None]:
+           path: str = MCP_PATH, question: bool = False, held_call: bool = False) -> tuple[bytes, str | None]:
     # Connect before sending. A lost response to a dispatched tool call is ambiguous:
     # replaying the call could perform the operation twice.
     token, stream = transport(folder, expected_digest, deadline)
+    if not question:
+        stream.settimeout(TOOL_REPLY_SECONDS + (ALLOWED_WORK_SECONDS if held_call else 0))
     connection = http.client.HTTPConnection("localhost")
     connection.auto_open = False
     connection.sock = stream
@@ -264,6 +275,9 @@ def _relay(*, folder: Path, body: bytes, expected_digest: str | None, deadline: 
         }
         if started_at is not None:
             headers["X-Cowork-MCP-Started-At"] = started_at
+        declared = os.environ.get(TOOL_TIMEOUT_ENV, "")
+        if question and declared.isascii() and declared.isdigit():
+            headers[TOOL_TIMEOUT_HEADER] = declared
         if retry:
             headers["X-Cowork-MCP-Retry"] = "1"
         connection.request("POST", path, body=body, headers=headers)
@@ -402,7 +416,8 @@ class Message:
         try:
             try:
                 result, receipt = _relay(folder=folder, transport=transport, body=self.body, expected_digest=expected_digest,
-                                         client_id=client_id, started_at=self.started_at, deadline=deadline)
+                                         client_id=client_id, started_at=self.started_at, deadline=deadline,
+                                         question=self.question, held_call=self.held_call)
             except (LostResponse, HttpRefusal) as error:
                 # A graceful sidecar shutdown can send HTTP 500 as it cancels held handlers.
                 if not self.question or (isinstance(error, HttpRefusal) and error.status not in {500, 503}):
@@ -415,7 +430,8 @@ class Message:
                         raise RelayError("Cowork MCP question was cancelled")
                     try:
                         result, receipt = _relay(folder=folder, transport=transport, body=self.body, expected_digest=expected_digest,
-                                                 client_id=client_id, started_at=self.started_at, deadline=deadline, retry=True)
+                                                 client_id=client_id, started_at=self.started_at, deadline=deadline, retry=True,
+                                                 question=True)
                         break
                     except (LostResponse, HttpRefusal) as failure:
                         # Main re-registers a running tab after the new socket starts.

@@ -15,8 +15,8 @@ due a line of its own.
 Each send claims the ask's ``go_used_at`` first, as a compare-and-set, so one Sign off sends one line. A Codex engine
 send that fails clears its claim, so the line stays due: the answer route tries again after each of
 ``engine_plan_go.REFUSED_MOVE_WAITS``, and the sweep after the desktop's next MindsHub credential push sends it
-(send_due_sign_off_lines). A claim that a process which ended mid-send left is claimed again by the rule a plan go's
-send uses (``engine_plan_go.claim_stranded``). A Codex engine agent that ended, or that a Stop is stopping or stopped,
+(send_due_sign_off_lines). A claim that a process which ended mid-send left is claimed again
+(``engine_plan_go.claim_stranded``). A Codex engine agent that ended, or that a Stop is stopping or stopped,
 can't take the line, so its send sets the claim and sends nothing: no line fires late, after a Resume. Such a claim
 never reads as stranded, since an agent leaves Stopped only through a turn, which moves its task past the claim. Its
 frame tells it to read its sign-off first whatever starts its next turn (``cowork.factory.launch_frame``).
@@ -43,7 +43,7 @@ no sign-off line is due (``cowork.factory.plan_line``): it clears that plan's cl
 import logging
 import time
 from datetime import UTC, datetime
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 from sqlalchemy import and_, func, or_
 from sqlmodel import Session, col, select
@@ -143,16 +143,21 @@ def claim_typed_line(*, session: Session, owner: str, project_id: str, ask_id: s
     return True
 
 
-def _engine_agent_waits(*, db: Session, session_id: str) -> bool:
-    """Whether a Codex engine agent can't take the line: it ended, or a Stop is stopping or stopped it."""
+def engine_line_block(*, db: Session, session_id: str) -> Literal["ended", "stopped"] | None:
+    """Why a Codex engine agent can't take a line: it ended, or a Stop is stopping or stopped it. None when it can."""
     state = last_launch_state_in_transaction(session=db, session_id=session_id)
     if state is None or not state[1] or state[0].harness != "codex_engine":
-        return True
+        return "ended"
     stored = db.get(FactorySessionRow, session_id)
     if stored is None:
-        return False
+        return None
     projection = SessionProjection.model_validate(stored.projection)
-    return projection.stop_attempt is not None or projection.state == "stopped"
+    return "stopped" if projection.stop_attempt is not None or projection.state == "stopped" else None
+
+
+def _engine_agent_waits(*, db: Session, session_id: str) -> bool:
+    """Whether a Codex engine agent can't take the line (engine_line_block)."""
+    return engine_line_block(db=db, session_id=session_id) is not None
 
 
 def skill_line_due(*, db: Session, row: AskRow) -> bool:
@@ -217,8 +222,8 @@ def _claim_engine_line(*, db_uri: str, ask_id: str, stranded: datetime | None) -
         return GoClaim(ask_id=row.ask_id, used_at=row.go_used_at)
 
 
-def _give_line(*, service: EngineTexts, session_id: str, credentials: EngineCredentials, text: str) -> None:
-    """Queue the line behind the agent's running turn, or start a turn on it when none runs, as a Stop's wrap-up text
+def give_engine_line(*, service: EngineTexts, session_id: str, text: str, credentials: EngineCredentials) -> None:
+    """Queue ``text`` behind the agent's running turn, or start a turn on it when none runs, as a Stop's wrap-up text
     goes (``cowork.factory.engine_wrap_up``). Code refuses a new turn while a turn holds the task even when its status
     still reads idle, and takes a queued one then, so the queue goes first."""
     try:
@@ -228,7 +233,7 @@ def _give_line(*, service: EngineTexts, session_id: str, credentials: EngineCred
 
 
 def send_engine_line(*, db_uri: str, ask_id: str, service: EngineTexts, credentials: EngineCredentials) -> bool:
-    """Send a Codex engine agent its due line: a turn queued behind its running one, or a new turn (_give_line). True
+    """Send a Codex engine agent its due line: a turn queued behind its running one, or a new turn (give_engine_line). True
     when the line went to Code.
 
     An agent that can't take the line (_engine_agent_waits) gets none, and its due line is claimed, so it never goes.
@@ -268,7 +273,7 @@ def send_engine_line(*, db_uri: str, ask_id: str, service: EngineTexts, credenti
         if claim is None:
             return False
         try:
-            _give_line(service=service, session_id=session_id, credentials=credentials, text=text)
+            give_engine_line(service=service, session_id=session_id, credentials=credentials, text=text)
         except KeyError:
             # The task was deleted through Code's API, which leaves the agent nothing to read, so the claim stays.
             return False
@@ -464,7 +469,7 @@ def _send_engine_continue(*, db_uri: str, owner: str, session_id: str) -> Sessio
             raise ContinueUnavailable
         claim = _claim_continue_line(db_uri=db_uri, owner=owner, session_id=session_id)
         try:
-            _give_line(service=service, session_id=session_id, credentials=credentials,
+            give_engine_line(service=service, session_id=session_id, credentials=credentials,
                        text=SKILL_STEP_LINE if claim.line == "skill_stop" else SIGN_OFF_LINE)
         except (KeyError, EngineRecordsDeleted):
             raise EngineRecordsDeleted() from None

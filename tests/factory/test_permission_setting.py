@@ -49,7 +49,7 @@ def _go(agent: str, mode: PermissionMode) -> PermissionMode:
         harness="codex_engine", model=None, effort=None, ultracode=False,
         engine_permission_mode=engine_permission(flow_agent=agent, project_mode=mode).engine_mode,
     )
-    return engine_task_mode(pick=pick.go_pick(flow_agent=agent, mode="manual"))
+    return engine_task_mode(pick=pick.go_pick(flow_agent=agent, mode="manual"), project_mode=mode)
 
 
 @pytest.fixture(scope="module", autouse=True)

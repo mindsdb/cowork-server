@@ -116,8 +116,8 @@ def with_draft_pr_hand_off(text: str) -> str:
 
 #: The cases whose cards must stay as the base left them.
 FREE = (
-    "unrelated_tool", "ask_user_expires", "tab_git_push", "tab_git_push_hook_drops", "bash_agent_list_closes",
-    "bash_prompt_closes", "bash_restart", "auto_other_ask",
+    "unrelated_tool", "tab_git_push", "tab_git_push_hook_drops", "bash_agent_list_closes", "bash_prompt_closes",
+    "bash_restart", "auto_other_ask",
 )
 #: A command Build runs in its tab, which Claude Code asks about.
 _TESTS = {"tool_name": "Bash", "tool_input": {"command": "npm test"}}

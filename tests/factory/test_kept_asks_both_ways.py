@@ -3,37 +3,36 @@ captured in an export of 72d0a6e1d, the factory-m0 commit this branch merged las
 runs here.
 
 Must hold: when a restart, a quit or the ten-minute limit cuts off a plan, an ``ask_user`` or AskUserQuestion
-question, a Codex tab's question, or a draft PR or Linear request, the base leaves nothing to answer. The head leaves
+question, a Codex tab's question, a Codex engine agent's question, or a draft PR or Linear request, the base leaves nothing to answer. The head leaves
 exactly one kept card per cut ask, never two, with the cut it names and the actions its original allows. An answer
 the agent never confirmed keeps a card with Ask again and Dismiss only.
 
 Must stay free: every other run leaves the base's asks in the Inbox and no kept card. These runs cover the user's own
 ends (Esc, End agent, /exit, /clear, Stop, a Drop and a Done through the close's ends), answers in time, in the tab or
-to a retry, the asks a kept card never shows (a Library page's question, a secret, a subagent's dialog, a Codex engine
-agent's question, a sign-off, a permission prompt, the sub-issues' card), and what follows a kept card: a Reopen, a
+to a retry, the asks a kept card never shows (a Library page's question, a secret, a subagent's dialog, a
+sign-off, a permission prompt, the sub-issues' card), and what follows a kept card: a Reopen, a
 new plan, a Dismiss, and a second crash or quit.
 
 Changed: a must-hold case changes only by its kept cards, and at an ``ask_user`` timeout by the call's result, which
-tells the agent that the question stays in the Inbox. Three free cases change a line and open no card: a Dismiss finds
+tells the agent that the question stays in the Inbox. Two free cases change a line and open no card: a Dismiss finds
 the kept card the head opened, and an Esc on a draft PR call withdraws its request as "Request canceled", not "Hold
-lost", and a Done over a restored agent at rest sends no Stop.
+lost".
 
 The set drops no case, since the base expresses each one. Three steps run as approximations:
 
 - The agent's own withdrawal runs as ``esc_ask_user``: the MCP client cancels the agent's call, which the base and the
-  head both close as answered in the tab. A Claude Code agent has no other way to withdraw its own ask. The reasons
-  "Agent withdrew the question" and "Agent withdrew the request" come only from a Codex engine agent and Anton, whose
-  asks are never kept.
+  head both close as answered in the tab. A Claude Code agent has no other way to withdraw its own ask. No card
+  keeps an ask closed as "Agent withdrew the question" or "Agent withdrew the request".
 - A draft PR or Linear request in the store's world opens through the ask broker with its producer's fields, since the
   go check's agent has no repositories or Linear connection. The draft PR world's three cases make the real
   ``pr_create_draft`` call.
 - The base's exit receipt has no ``hung_up_at``, so a base quit posts the receipt without it.
 
-The numbers, over 47 cases (18 must hold, 29 must stay free):
+The numbers, over 47 cases (19 must hold, 28 must stay free):
 
-- Catches: the head adds 20 kept cards in the 18 must-hold cases, one per cut ask, and the base leaves none. No case
+- Catches: the head adds 21 kept cards in the 19 must-hold cases, one per cut ask, and the base leaves none. No case
   shows two cards for one ask.
-- New flags: none in the 29 free cases, 0 per 100 cases. The first run of this set flagged 2 (4.3 per 100):
+- New flags: none in the 28 free cases, 0 per 100 cases. The first run of this set flagged 2 (4.3 per 100):
   the restore's look-back kept every keepable close since the agent's last turn started, so it also kept a question
   that the MCP bridge's disconnect closed while Cowork ran. ``mcp_reconnect_then_crash`` and
   ``mcp_reconnect_then_quit`` showed it (the user reconnects Cowork's MCP server in the tab while the agent's
@@ -51,6 +50,7 @@ The numbers, over 47 cases (18 must hold, 29 must stay free):
   - linear_crash_restore: ``recover()`` withdrew the Linear request. The head keeps it as one restart card.
   - question_deadline: the question expired at ten minutes. The head keeps it as one timeout card with Answer, and
     the call's result tells the agent that the question stays in the Inbox.
+  - engine_deadline: a Codex engine agent's question expired. The head keeps it as question_deadline's.
   - draft_pr_deadline: the draft PR request expired. The head keeps it as one timeout card.
   - linear_deadline: the Linear request expired. The head keeps it as one timeout card.
   - resume_after_nonzero_exit: Claude Code exited with code 1 with a plan open, and the user resumed it. The head
@@ -71,7 +71,6 @@ The numbers, over 47 cases (18 must hold, 29 must stay free):
     crash and restore bring nothing back at either commit.
   - esc_draft_pr_call: the Esc withdraws the request as "Request canceled" at the head and "Hold lost" at the base.
     Neither leaves a card.
-  - done_after_restore: the restored agent is at rest, so the close ends it without the Stop the base sends first.
 """
 
 from pathlib import Path
@@ -91,7 +90,7 @@ BASE = KeptRuns.model_validate_json(
     (Path(__file__).parent / "fixtures" / f"kept_asks_both_ways_{BASE_COMMIT[:9]}.json").read_text(encoding="utf-8"),
 )
 TIMEOUT_RESULT = (
-    "ask_user: no_answer: the user didn't answer within ten minutes. The question stays in the user's Inbox, and the"
+    "ask_user: no_answer: the user didn't answer in time. The question stays in the user's Inbox, and the"
     " user's answer may come later as a message from Cowork. Don't ask the same question again."
 )
 
@@ -110,6 +109,7 @@ KEPT = {
     "draft_pr_quit": [_kept("draft_pr", "quit")],
     "linear_crash_restore": [_kept("linear", "restart")],
     "question_deadline": [_kept("question", "timeout", answer=True)],
+    "engine_deadline": [_kept("question", "timeout", answer=True)],
     "draft_pr_deadline": [_kept("draft_pr", "timeout")],
     "linear_deadline": [_kept("linear", "timeout")],
     "resume_after_nonzero_exit": [_kept("plan", "restart")],
@@ -130,7 +130,6 @@ MCP_RECONNECTS = ("mcp_reconnect_then_crash", "mcp_reconnect_then_quit")
 #: The free cases whose other records change at the head, though neither leaves a card.
 DISMISSED = "dismiss_then_restore"
 ESC = "esc_draft_pr_call"
-AT_REST = "done_after_restore"
 
 
 def _expected(case: str) -> KeptRun:
@@ -138,13 +137,11 @@ def _expected(case: str) -> KeptRun:
     base = BASE.case(case)
     expected = base.model_copy(deep=True)
     expected.inbox = base.inbox + KEPT.get(case, [])
-    if case == "question_deadline":
+    if case in ("question_deadline", "engine_deadline"):
         expected.results = [TIMEOUT_RESULT if line == "ask_user: no_answer" else line for line in base.results]
     if case == DISMISSED:
         expected.results = ["dismissed 1 kept cards" if line == "dismissed 0 kept cards" else line
                             for line in base.results]
-    if case == AT_REST:
-        expected.results = [line for line in base.results if line != "Stop: 200"]
     if case == ESC:
         for ask in expected.asks:
             ask.reasons = ["Request canceled" if reason == "Hold lost" else reason for reason in ask.reasons]
@@ -164,19 +161,19 @@ def test_every_case_ran_at_the_base_and_none_kept_an_ask():
 
 
 def test_the_numbers_the_docstring_gives():
-    assert (len(ALL_CASES), len(MUST_HOLD), len(FREE)) == (47, 18, 29)
+    assert (len(ALL_CASES), len(MUST_HOLD), len(FREE)) == (47, 19, 28)
     # The base leaves nothing to answer in any must-hold case.
     assert all(BASE.case(case).inbox == [] for case in MUST_HOLD)
     # Each cut ask gets one card, and no ask gets two.
     catches = [card for cards in KEPT.values() for card in cards]
-    assert len(catches) == 20
+    assert len(catches) == 21
     assert all(len({card.of for card in cards}) == len(cards) for cards in KEPT.values())
     # Each kept card keeps one of its case's asks that the base shows closed.
     for case, cards in KEPT.items():
         closed = {ask.name for ask in BASE.case(case).asks if ask.state in ("withdrawn", "expired")}
         assert {card.of for card in cards} <= closed, case
     changed = [case for case in ALL_CASES if _expected(case) != BASE.case(case)]
-    assert changed == [case for case in ALL_CASES if case in KEPT or case in (DISMISSED, ESC, AT_REST)]
+    assert changed == [case for case in ALL_CASES if case in KEPT or case in (DISMISSED, ESC)]
     assert len(changed) == 21
 
 
