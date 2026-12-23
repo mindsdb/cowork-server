@@ -6,7 +6,6 @@ Each refusal is checked on the store: a refused relaunch records no launch.
 """
 
 import errno
-import json
 import logging
 import os
 import shutil
@@ -233,7 +232,7 @@ async def test_a_restore_after_a_quit_starts_the_agent_again_on_its_conversation
             # The project's Library images/, which every launch reads.
             "read_folders": [os.path.realpath(store_library_folder(db_uri=store.db_uri) / store.project_id / "images")],
             "plugin_skills": answer["plugin_skills"],
-            "tab_open": True, "ports": {}, "sideload_locked": False, "start_line": None, "trust_step": False, "ask_first": False,
+            "tab_open": True, "ports": {}, "sideload_locked": False, "hooks_locked": False, "start_line": None, "trust_step": False, "ask_first": False,
             "plan_approved": False, "pick_hint": None,
         }
         assert [skill["name"] for skill in answer["plugin_skills"]] == ["start-work", "findings-format"]
@@ -1016,7 +1015,7 @@ async def test_an_agent_started_to_update_a_page_comes_back_with_its_page_grant(
             markdown="The sync job retries four times.\n", page_id=page_id, base_version=1,
         )
     assert saved == {"page_id": page_id, "version": 2, "concurrent_with": None}
-    assert [(version, json.loads(actor)) for version, _, actor in kept_versions(factory_home, page_id)] == [
+    assert [(version, factory_home.stored_json(actor)) for version, _, actor in kept_versions(factory_home, page_id)] == [
         (1, {"kind": "session", "id": "writer"}), (2, {"kind": "session", "id": session_id}),
     ]
 

@@ -391,6 +391,7 @@ def test_unpolled_explicit_link_with_unknown_origin_reserves_the_claim(scope, en
     assert {e.data["number"] for e in _events(scope=scope)} == {8}
 
 
+@pytest.mark.sqlite_only  # It runs the SQLite lineage.
 def test_upgrade_preserves_an_old_sessions_primary_repo_and_distinguishes_missing_confirmations(scope):
     _launch(scope=scope)
     engine = migration_engine(db_uri=scope["db_uri"])

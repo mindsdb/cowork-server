@@ -1,7 +1,5 @@
 """Read and save the Claude Code sessions a Project's agents may message."""
 
-from collections.abc import Iterator
-from contextlib import contextmanager
 from typing import Annotated
 from uuid import UUID
 
@@ -16,25 +14,17 @@ from cowork.factory.contract import (
 from cowork.factory.launch_routes import factory_route
 from cowork.factory.library_routes import library_owner
 from cowork.factory.message_sessions import MessageSessionRefused, get_message_sessions, save_message_sessions
+from cowork.factory.shared_context_routes import project_errors
 from cowork.factory.start_routes import start_owner
-from cowork.services.projects import ProjectNotFoundError
 
 router = APIRouter(dependencies=[Depends(require_single_user)])
-
-
-@contextmanager
-def _project_errors() -> Iterator[None]:
-    try:
-        yield
-    except ProjectNotFoundError:
-        raise HTTPException(status_code=404, detail="project_not_found") from None
 
 
 @router.get(factory_route(FACTORY_PROJECT_MESSAGE_SESSIONS_PATH), response_model=MessageSessions)
 def read_project_message_sessions(
     *, project_id: UUID, _owner: Annotated[str, Depends(library_owner)],
 ) -> MessageSessions:
-    with _project_errors():
+    with project_errors():
         return get_message_sessions(db_uri=get_app_settings().database.uri, project_id=project_id)
 
 
@@ -48,7 +38,7 @@ def save_project_message_sessions(
 ) -> MessageSessions:
     # Opens the user's own sessions to every Claude Code agent in the project, so no agent may add one for itself.
     try:
-        with _project_errors():
+        with project_errors():
             return save_message_sessions(
                 db_uri=get_app_settings().database.uri, project_id=project_id, write=body,
             )

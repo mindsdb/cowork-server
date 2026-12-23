@@ -114,6 +114,7 @@ from cowork.factory.tray_contracts import (
     TrayRetry,
     TrayRetryNote,
     TrayReturned,
+    TrayScreenBox,
     TrayScreenRead,
     TrayScreenTurn,
     TraySendAnswer,
@@ -134,9 +135,12 @@ from cowork.factory.tray_joins import (
     DRAWN_EVIDENCE,
     ReadingPrompt,
     attend,
+    beyond_confirming,
     clear_typing,
     close_carried_returns,
     closed_for_good,
+    hook_turn_ran,
+    prompt_check,
     queue_check,
     reading_prompt,
     return_send,
@@ -194,12 +198,13 @@ _SIDECAR_HOLDS: frozenset[str] = frozenset(get_args(SidecarHold))
 #: main's queue; the report's other reasons return it.
 _HOLD_REASONS: frozenset[str] = frozenset(get_args(TrayHoldReason))
 
-#: Each Agents state's answer while the writer's screen reads no clear input
-#: box. ``working`` holds with ``needs_you`` while an ask is open, and
-#: ``done`` answers ``no_input_state`` while its terminal still runs. A
-#: stopped writer holds its notes until Resume opens a turn, even when its
-#: terminal still shows an idle prompt. A clear box overrules the holds of
-#: the states outside ``BOX_HELD_STATES`` (``writer_answer``).
+#: Each Agents state's answer while the writer's screen reads no input box,
+#: or one with something over it. ``working`` holds with ``needs_you`` while
+#: an ask is open, and ``done`` answers ``no_input_state`` while its terminal
+#: still runs. A stopped writer holds its notes until Resume opens a turn,
+#: even when its terminal still shows an idle prompt. A box with nothing over
+#: it, clear or holding text, overrules every hold but ``_box_held``'s, and
+#: ``_box_answer`` holds one running turn.
 STATE_ANSWERS: dict[SessionState, WriterAnswer] = {
     "starting": "no_input_state",
     "waiting_on_trust": "needs_you",
@@ -217,10 +222,11 @@ STATE_ANSWERS: dict[SessionState, WriterAnswer] = {
     "done": "tab_gone",
 }
 
-#: The states that hold a send even while the writer's screen reads a clear
-#: input box: a writer that waits for Resume or has ended, a stop under way,
-#: a usage limit, and the trust, approval and setup waits, which the agent
-#: list alone may open while the box still shows.
+#: The states that hold a send even while the writer's screen reads an input
+#: box with nothing over it: a writer that waits for Resume or has ended, a
+#: stop under way, a usage limit until its reset time passes, and the trust,
+#: approval and setup waits, which the agent list alone may open while the
+#: box still shows.
 BOX_HELD_STATES: frozenset[SessionState] = frozenset({
     "stopped", "interrupted", "failed", "done", "stopping", "limit_reached",
     "waiting_on_trust", "waiting_on_approval", "waiting_on_setup",
@@ -317,25 +323,60 @@ class _Recipient(NamedTuple):
     ended: bool
 
 
+def _box_held(*, projection: SessionProjection, now: datetime) -> bool:
+    """Whether the row holds a send even while the writer's screen reads an
+    input box with nothing over it: its state is in ``BOX_HELD_STATES``, and
+    for a usage limit the row names no reset time, or one after ``now``. The
+    user's Stop holds it too, while it waits on the row's ask or usage limit
+    (``stop_pending``) and at a limit that came after it (``stop_attempt``),
+    since the send would start the agent on more work. A Stop left pending on
+    an idle row doesn't: it ends only at the next turn's start, which the
+    send makes."""
+    if projection.stop_pending is not None and projection.state != "idle":
+        return True
+    if projection.state == "limit_reached":
+        until = projection.line_args.until
+        return projection.stop_attempt is not None or until is None or until > now
+    return projection.state in BOX_HELD_STATES
+
+
+def _box_answer(*, turn: TrayScreenTurn, harness: str | None, hooks_reach_sidecar: bool) -> WriterAnswer:
+    """What a writer whose input box shows with nothing over it answers a send at ``turn``: that turn, so the send
+    types, but for a Claude Code writer whose hooks aren't known to reach the sidecar
+    (``SessionProjection.hooks_reach_sidecar``) while its turn runs, which answers ``no_input_state``. A running turn
+    can open a permission dialog, and an Enter that reaches one approves it. Claude Code 2.1.355 with no hooks takes
+    keys for the dialog about 16 ms before it draws it, and draws the tool's "Waiting…" row in the same burst, so only
+    the tool's PreToolUse hook warns desktop main in time to hold Cowork's Enter. Codex 0.180.0 reports the block
+    before its dialog takes a key, so its tab types at any watch level."""
+    if turn == "working" and harness == "claude_code" and not hooks_reach_sidecar:
+        return "no_input_state"
+    return turn
+
+
 def writer_answer(
-    *, projection: SessionProjection, terminal_running: bool, screen: TrayScreenTurn | None = None,
-    box_clear: bool = False,
+    *, projection: SessionProjection, terminal_running: bool, now: datetime, screen: TrayScreenTurn | None = None,
+    box: TrayScreenBox | None = None,
 ) -> WriterAnswer:
-    """What the writer's Agents row answers a send, beside its own tab's
-    screen: the turn it reads, ``screen``, and whether its input box reads
-    clear, ``box_clear``.
+    """What the writer's Agents row answers a send at ``now``, beside its
+    own tab's screen: the turn it reads, ``screen``, and its input box,
+    ``box``.
 
-    The screen decides first. A clear box shows, holds nothing and has
-    nothing over it, so the send types into it whatever the writer's ask
-    state or watch level says: a ``needs_you`` row, an open ask, a
-    ``starting`` or ``waiting_outside`` row, and a row whose hooks don't all
-    reach the sidecar, for any cause. The answer is the screen's turn when
-    it reads one. Otherwise it is ``working`` for a ``working`` row and for
-    a ``needs_you`` row whose turn still runs under the ask (not
-    ``idle_under_ask``), and ``idle`` for the rest. A row in
-    ``BOX_HELD_STATES`` answers as it does without a clear box.
+    The screen decides first. A box that reads ``clear`` or ``text`` shows
+    with nothing over it, so the row's ask state and watch level don't hold
+    the send: not a ``needs_you`` row, an open ask, a ``starting`` or
+    ``waiting_outside`` row, a usage limit whose reset time has passed, nor
+    a row whose hooks don't all reach the sidecar, for any cause, while its
+    turn is idle. Desktop main's own check of the box then decides whether
+    the send joins the text in it. The answer is the screen's turn when it
+    reads one. Otherwise it is ``working`` for a ``working`` row and for a
+    ``needs_you`` row whose turn still runs under the ask (not
+    ``idle_under_ask``), and ``idle`` for the rest. A Claude Code row whose
+    hooks aren't known to reach the sidecar answers ``no_input_state`` in
+    place of ``working``, since no hook would hold Cowork's Enter off a permission
+    dialog that its running turn opens (``_box_answer``). A row that its
+    state holds (``_box_held``) answers as it does without a box.
 
-    Without a clear box, a dialog, as a ``needs_you``,
+    Without a box, a dialog, as a ``needs_you``,
     ``waiting_on_trust``, ``waiting_on_approval`` or ``waiting_on_setup``
     row or an ask the writer waits on, answers ``needs_you``, and a writer
     waiting for Resume answers ``stopped``, whatever the row's watch level:
@@ -349,9 +390,10 @@ def writer_answer(
     a tab that ``codex resume`` restored runs no hook before the user's
     first prompt, so its row reads idle at watch level ``none`` with no
     cause. The screen decides at full watch, and below it while the row's
-    cause is that restore or a sidecar restart. Any other cause means the
-    tab's hooks don't reach the sidecar, so no UserPromptSubmit could
-    confirm the send, and the row holds it.
+    cause is that restore or a sidecar restart. A row with any other cause
+    holds the send, since no hook could confirm it
+    (``SessionProjection.hooks_can_confirm``) and no box shows that the tab
+    takes input.
 
     Otherwise a row whose hooks don't all reach the sidecar can't be trusted
     to say the writer takes input, except when the only unknown is a sidecar
@@ -360,18 +402,25 @@ def writer_answer(
     watch, such as hooks that never reach the sidecar (``session_state``),
     so its cause names the restart only when the restart alone made the
     state unknown."""
-    if box_clear and projection.state not in BOX_HELD_STATES:
-        if screen is not None:
-            return screen
+    if box is not None and not _box_held(projection=projection, now=now):
         turn_open = projection.state == "needs_you" and not projection.idle_under_ask
-        return "working" if projection.state == "working" or turn_open else "idle"
+        row_turn: TrayScreenTurn = "working" if projection.state == "working" or turn_open else "idle"
+        return _box_answer(
+            turn=screen or row_turn, harness=projection.harness, hooks_reach_sidecar=projection.hooks_reach_sidecar,
+        )
     answer = STATE_ANSWERS[projection.state]
     if answer == "needs_you" or projection.blocking_asks:
         return "needs_you"
     if answer == "stopped":
         return "stopped"
-    hooks_can_confirm = projection.watch_level == "full" or projection.watch_cause in (None, "sidecar_restarted")
-    if projection.harness == "codex_tab" and screen is not None and answer in ("idle", "working") and hooks_can_confirm:
+    if answer == "working" and projection.stop_pending is not None and not (
+        projection.harness == "codex_tab" and screen == "idle"
+    ):
+        # Cowork's Esc waits for the tool the user allowed, and Claude Code submits its queue at that Esc. A Codex
+        # row stays working after a turn that failed, so its idle screen says that nothing is left to stop.
+        return "no_input_state"
+    if (projection.harness == "codex_tab" and screen is not None and answer in ("idle", "working")
+            and projection.hooks_can_confirm):
         return screen
     if projection.watch_level != "full":
         if projection.watch_cause == "sidecar_restarted" and screen == "idle" and answer in ("idle", "working"):
@@ -397,16 +446,16 @@ class QueueOutcome(BaseModel):
 
 def queue_outcome(*, answer: WriterAnswer, send_now: bool) -> QueueOutcome:
     """What the writer's ``answer`` (``writer_answer``) does to a send, the
-    user's Send now when ``send_now``: a tray send's (``send_notes``,
+    user's Send now or Send anyway when ``send_now``: a tray send's (``send_notes``,
     ``release_send``) and a text send's from Chat or the coordinator's panel
     (``send_records.write_send_record``) alike. ``idle`` and ``working``
-    type it at that writer state, as a writer whose own tab reads a clear
-    input box answers, and so does ``no_input_state`` with Send now, as a
-    working writer's. ``needs_you`` comes only while the screen reads no
-    clear box, or from a trust, approval or setup wait, so Cowork never
-    types into a dialog; neither does it type into a writer that waits for
-    Resume (``stopped``). Those hold it, Send now or not, as
-    ``no_input_state`` does without it. ``tab_gone`` returns it."""
+    type it at that writer state, as a writer whose own tab reads an input
+    box with nothing over it answers, and so does ``no_input_state`` with
+    either click, as a working writer's. ``needs_you`` comes only while the
+    screen reads no such box, or from a trust, approval or setup wait, so
+    Cowork never types into a dialog; neither does it type into a writer
+    that waits for Resume (``stopped``). Those hold it, clicked or not, as
+    ``no_input_state`` does without a click. ``tab_gone`` returns it."""
     if answer == "idle":
         return QueueOutcome(delivered="to_type", writer_state="idle")
     if answer == "working" or (send_now and answer == "no_input_state"):
@@ -544,7 +593,8 @@ def _return_lost_sends(*, db_uri: str, owner_user_id: str, page_id: str | None) 
     whole timeout from its release. A ``queued`` send is never lost:
     desktop main's queue holds it until it releases or removes it, and a
     typed one that no prompt holds in time moves to ``needs_attention``
-    instead (``tray_checks``). The return closes the send for good
+    instead (``tray_checks``), or stays as it is until the writer's launch
+    ends where no hook could report that prompt (``tray_joins.prompt_check``). The return closes the send for good
     (``closed_for_good``): a prompt that holds its message later reads
     nothing, its notes stay in the tray, and the writer may get them twice.
     A page with no lost send takes no writer lock.
@@ -766,21 +816,27 @@ def _tray_notes(*, session: Session, page: LibraryPageRow, note_ids: Sequence[st
 
 
 def _writer_answer(
-    *, session: Session, launch: FactoryEventRow, active: bool, screen: TrayScreenTurn | None, box_clear: bool,
+    *, session: Session, launch: FactoryEventRow, active: bool, screen: TrayScreenTurn | None,
+    box: TrayScreenBox | None, now: datetime,
 ) -> WriterAnswer:
     """The answer of the writer's state, read from its Agents row and its
     hosted tab, which must belong to the writer's newest launch, ``launch``,
     in that launch's account and Cowork project, and from its screen's turn
-    and box, ``screen`` and ``box_clear``, as ``writer_answer`` reads them.
+    and box, ``screen`` and ``box``, as ``writer_answer`` reads them.
     A tab the user closed still has its running terminal, so it takes the
     send. An open launch with no such tab or row answers
-    ``no_input_state``, but for a clear box, which takes the send at the
-    screen's turn, or ``idle`` when the screen reads none.
+    ``no_input_state``, but for a box with nothing over it, which takes the
+    send at the screen's turn, or ``idle`` when the screen reads none. There
+    a Claude Code screen that reads ``working`` keeps ``no_input_state``,
+    since nothing says that the tab's hooks reach the sidecar
+    (``_box_answer``), and so does a row that its state holds
+    (``_box_held``).
 
     A launch that is no longer open (``active`` False) answers ``tab_gone``,
     unless it waits for Resume: its tab closed on an exit that wasn't a quit
-    of Cowork's, its row waits for Resume and offers
-    Resume (``action_code`` ``resume``), and End agent didn't end it. That
+    of Cowork's, or a relaunch registered no process, its row waits for
+    Resume and offers it (``action_code`` ``resume``), and End agent didn't
+    end it. That
     one answers ``stopped``, so the send waits in desktop main's queue for
     the Resume, as at an exit while it waited. A Failed row that offers no
     Resume, as after an exit before any hook, answers ``tab_gone``."""
@@ -795,18 +851,19 @@ def _writer_answer(
     )
     if not active:
         waits_for_resume = (
-            tab is not None and tab.closed_at is not None and projection is not None
+            (tab is None or tab.closed_at is not None) and projection is not None
             and STATE_ANSWERS[projection.state] == "stopped" and projection.action_code == "resume"
             and not ended_by_user_in_transaction(session=session, launch=launch)
         )
         return "stopped" if waits_for_resume else "tab_gone"
     if tab is None or projection is None:
-        if box_clear:
-            return screen if screen is not None else "idle"
+        if box is not None and (projection is None or not _box_held(projection=projection, now=now)):
+            # Nothing says that the tab's hooks reach the sidecar.
+            return _box_answer(turn=screen or "idle", harness=launch.harness, hooks_reach_sidecar=False)
         return "no_input_state"
     return writer_answer(
         projection=projection, terminal_running=tab.pid is not None and tab.closed_at is None, screen=screen,
-        box_clear=box_clear,
+        box=box, now=now,
     )
 
 
@@ -826,7 +883,8 @@ def launch_writer_answer(
     if turn == "idle":
         end_phantom_turn(session=session, launch=launch)
     return _writer_answer(
-        session=session, launch=launch, active=active, screen=turn, box_clear=own is not None and own.box == "clear",
+        session=session, launch=launch, active=active, screen=turn, box=own.box if own is not None else None,
+        now=datetime.now(UTC),
     )
 
 
@@ -1419,7 +1477,9 @@ def record_delivery(*, db_uri: str, owner_user_id: str, send_id: str, delivery: 
     """Desktop main's report on a send it was to type. Written types the
     send: the writer's state from the answer that moved it to ``sending``,
     the send's own or its latest release's, makes it ``typed`` or
-    ``next_step``. A queued report whose reason is a ``TrayHoldReason`` holds
+    ``next_step``. The report's own ``writer_state``, ``working`` when
+    desktop main typed into a turn the sidecar's answer missed, replaces it.
+    A queued report whose reason is a ``TrayHoldReason`` holds
     a ``sending`` send that desktop main typed nothing of in its queue, as
     ``queued``. A queued report of any other reason, and one with
     ``after_keys`` (Cowork's typing stopped after its first key) whatever its
@@ -1429,7 +1489,9 @@ def record_delivery(*, db_uri: str, owner_user_id: str, send_id: str, delivery: 
     ``written`` report sets a ``typed`` send's submit check, due
     ``TRAY_SUBMIT_CHECK_SECONDS`` after Cowork's Enter, and a ``next_step``
     one's once the writer's turn it was typed under has ended
-    (``tray_checks``).
+    (``tray_checks``). A writer whose hooks can't confirm a prompt gets
+    neither (``prompt_check``), so its send stays as it was typed until the
+    writer's launch ends, when it needs attention.
     A ``written`` send carries its notes to the writer, so it closes for good
     each returned send of the same writer that may still read and carries
     one of them (``close_carried_returns``). A ``written`` report with
@@ -1562,6 +1624,7 @@ def record_delivery(*, db_uri: str, owner_user_id: str, send_id: str, delivery: 
         if taken_back:
             return False
         send.entered_at = delivery.entered_at
+        send.writer_state = delivery.writer_state or send.writer_state
         if delivery.result == "written":
             close_carried_returns(session=session, send=send)
         if held_by_prompt:
@@ -1579,10 +1642,10 @@ def record_delivery(*, db_uri: str, owner_user_id: str, send_id: str, delivery: 
             send.state = "next_step" if send.writer_state == "working" else "typed"
             send.reason = None
             if send.state == "typed":
-                submit_check(send=send, since=delivery.entered_at)
-            elif not _writer_works(session=session, send=send, at=datetime.now(UTC)):
-                # The turn the send was typed under ended before this report.
-                submit_check(send=send, since=datetime.now(UTC))
+                prompt_check(session=session, send=send, since=delivery.entered_at)
+            elif not hook_turn_ran(session=session, send=send, at=datetime.now(UTC)):
+                # The turn the send was typed under ended before this report, or no hook reported it.
+                prompt_check(session=session, send=send, since=datetime.now(UTC))
         elif delivery.result == "tab_gone":
             # The terminal went away while desktop main typed the send.
             attend(send=send, reason="tab_gone", at=datetime.now(UTC))
@@ -1603,7 +1666,8 @@ def _written_again(*, session: Session, send: LibraryTraySendRow) -> bool:
     """A repeated ``written`` report on a send no prompt holds: a dialog that
     fires no hook still holds Cowork's message in the writer's tab. A
     ``typed`` send's submit check, or a ``next_step`` one's that its turn's
-    end started, moves to ``TRAY_SUBMIT_CHECK_SECONDS`` after the repeat. A
+    end started, moves to ``TRAY_SUBMIT_CHECK_SECONDS`` after the repeat,
+    while the writer's hooks can confirm a prompt (``prompt_check``). A
     send the check already moved to ``needs_attention`` (``typed_not_sent``)
     goes back to what it was typed as, with that new check. Whether the
     send changed state."""
@@ -1612,7 +1676,7 @@ def _written_again(*, session: Session, send: LibraryTraySendRow) -> bool:
         send.state == "next_step" and send.check_due_at is None
     )):
         return False
-    submit_check(send=send, since=datetime.now(UTC))
+    prompt_check(session=session, send=send, since=datetime.now(UTC))
     session.add(send)
     if not attention:
         return False
@@ -2323,7 +2387,8 @@ def _take_back(
     hook. A prompt whose hook started before the key and lands after this
     report ends its own turn as it lands (``tray_joins``).
 
-    Without evidence, the key returns: one typed for a working
+    Without evidence, the key returns nothing typed where no hook could
+    report its prompt (``tray_joins.beyond_confirming``). It returns: one typed for a working
     writer whose typing report hasn't landed, a ``typed`` send no prompt
     holds while the writer works, a ``next_step`` send, a ``read`` send whose
     queued prompt drained less than ``TRAY_DRAIN_MARGIN_SECONDS`` before
@@ -2381,6 +2446,9 @@ def _take_back(
             reason="stopped_by_hook" if evidence == "stopped" else "taken_back",
         )
         return True
+    if beyond_confirming(session=session, send=send):
+        # The writer may have read it long before the key, and no hook says so.
+        return False
     typing = send.state == "sending" and send.writer_state == "working"
     unheld = send.state == "typed" and send.reading_turn_index is None and _writer_works(session=session, send=send, at=at)
     if not typing and not unheld and state not in ("next_step", "read"):

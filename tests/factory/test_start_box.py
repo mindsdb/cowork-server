@@ -1040,12 +1040,31 @@ async def test_start_on_a_todo_saves_changed_text_as_a_new_note_version_by_the_u
             posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START,
                                        json={**body, "request_id": str(uuid4()), "work_item_id": todo["id"]})
             assert posted.status_code == 201, posted.text
-    versions = list_page_versions(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=changed["notes_page_id"])
+    versions = list_page_versions(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=changed["notes_page_id"]).versions
     assert [(v.version, v.actor.kind, v.base_version) for v in versions] == [(2, "user", 1), (1, "user", None)]
     note = get_page(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=changed["notes_page_id"])
     assert note.body_markdown == body["text"]
-    kept = list_page_versions(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=same["notes_page_id"])
+    kept = list_page_versions(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=same["notes_page_id"]).versions
     assert [v.version for v in kept] == [1]
+
+
+@pytest.mark.parametrize("flow_agent", ["start_work", "debug", "review"])
+def test_only_a_proposal_of_build_names_a_part(factory_home, factory_work_item_project, flow_agent):
+    """Only a Build is split. A label on another agent would read as a part, which has none of its stage's stops."""
+    from cowork.factory.work_item_contracts import WorkItemCreate
+    from cowork.factory.work_items import create_work_item
+
+    run_factory_migrations(db_uri=factory_home.db_uri)
+    item = create_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, project_id=factory_work_item_project,
+                            item=WorkItemCreate(title="Retry the sync job"))
+    with pytest.raises(start_box.ProposalRefused, match="only Build runs in parts"):
+        start_box.propose_agent(
+            db_uri=factory_home.db_uri, owner=OWNER, project_id=factory_work_item_project,
+            proposed_by_session_id="coord", proposed_by_name="coord-alpha",
+            proposal=start_box.AgentProposal(flow_agent=flow_agent, work_item_id=item.id, start_line="Go on.",
+                                             part_label="api"),
+        )
+    assert factory_home.rows(sql="SELECT count(*) FROM asks") == [(0,)]
 
 
 async def test_start_refuses_a_work_item_a_closed_todo_and_another_owners_or_projects_todo(api, body, factory_home, monkeypatch):
@@ -1084,7 +1103,7 @@ def _note_versions(home, page_id: str) -> list[tuple[int, str, int | None]]:
     from cowork.factory.library import list_page_versions
 
     return [(v.version, v.actor.kind, v.base_version)
-            for v in list_page_versions(db_uri=home.db_uri, owner_user_id=OWNER, page_id=page_id)]
+            for v in list_page_versions(db_uri=home.db_uri, owner_user_id=OWNER, page_id=page_id).versions]
 
 
 async def test_start_with_a_todos_own_note_keeps_its_title_and_writes_no_version(api, body, factory_home):

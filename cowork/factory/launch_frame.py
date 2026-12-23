@@ -14,7 +14,7 @@ off, so they ask for it with ``ask_user`` and hand off in the chat when the pers
 sign-off, hands off in the chat too (``signs_off_in_chat``).
 """
 
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -22,11 +22,12 @@ from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import SessionScope
 from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS
-from cowork.factory.ask_records import Harness, proposal_of
+from cowork.factory.ask_records import Harness, Proposal, proposal_of
 from cowork.factory.contract import ASK_PLAN_MAX_CHARS, DRAFT_PR_TOOL
 from cowork.factory.handoffs import PLAN_STEPS, following_agent, sign_off_successor, step_allowed
 from cowork.factory.models import AskRow
 from cowork.factory.plan_estimates import ANTON_PLAN_APPROVAL
+from cowork.factory.stage_steps import StageStep
 from cowork.factory.starter_skills import AGENT_SKILLS, FACTORY_PLUGIN_SKILL_PREFIX
 from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, WRITERS, FlowAgent, WorkItem, short_work_item_id
 
@@ -41,7 +42,8 @@ FACTORY_SAFETY_RULES = (
     "Before changing, stopping or deleting a shared resource, check who uses it, explain impact and await approval."
 )
 
-#: The complete Factory frame, including the shared safety rules, stays within this bound.
+#: The complete Factory frame, including the shared safety rules, stays within this bound. What it says about the
+#: stops a skill declares comes on top, bounded by the declaration's own limits (``stage_steps.parse_declaration``).
 FRAME_MAX_CHARS = 4300
 #: A longer title is cut here, so the frame keeps its bound.
 FRAME_TITLE_MAX_CHARS = 200
@@ -202,6 +204,34 @@ _CLAUDE_CODE_PLAN_MODE = (
 _CLAUDE_CODE_SPLIT_REPORT = (" The one exception is a split's `step_done`, which you make in plan mode before the "
                              "approval, as your plan stop says.")
 
+
+def _skill_stops(steps: Sequence[StageStep] | None) -> list[str]:
+    """The ids of the stops the skill declares, in the stage's order. Only a declared step has a label."""
+    return [step.id for step in steps or () if step.label is not None and step.kind == "stop"]
+
+
+def _skill_stops_text(stops: list[str]) -> str:
+    return (f"- Skill stops: {', '.join(stops)}. At each one's place in the stage steps below, call `step_done` with "
+            "its agent_step and a summary, omit next and end your turn. Go on only after the person's answer. Whatever "
+            "starts your next turn, read skill_stop with `work_item_get` first.")
+
+
+def _stops_before_plan_text(*, flow_agent: FlowAgent, steps: Sequence[StageStep] | None) -> str:
+    """What a Claude Code writer does about the skill stops before its plan, or "" with none. Its plan goes through
+    ExitPlanMode and not ``step_done``, so no refusal reminds it of them. Plan mode doesn't block the report: it asks
+    the user before the call, and the call runs once they allow it."""
+    plan_step = PLAN_STEPS.get(flow_agent)
+    order = [step.id for step in steps or ()]
+    if plan_step not in order:
+        return ""
+    stops = _skill_stops((steps or ())[:order.index(plan_step)])
+    if not stops:
+        return ""
+    return (f" Skill stops before your plan ({', '.join(stops)}) come first: report each before you call "
+            "EnterPlanMode. If you are already in plan mode, report it there, where the call runs once the user allows "
+            "it. Present no plan before the person answers them.")
+
+
 #: Claude Code runs its built-in read-only commands in the working folders with no ask, but asks for a whole Bash
 #: call when any part of it runs code, so a read chained with a test waits on the test's ask. The line says why: a
 #: bare "in its own Bash call" left Plan chaining `cat; ls; python3 -m unittest` in 15 of 16 trials on Sonnet at low
@@ -326,11 +356,14 @@ def _part_lines(*, item: WorkItem, part_label: str, kind: str, title: str, skill
 def agent_frame(
     *, item: WorkItem | None, flow_agent: FlowAgent, harness: FrameHarness, part_label: str | None = None,
     skill_slug: str | None = None, namespace_skill: bool = True, skill_available: bool = True,
-    messages_sessions: bool = False,
+    messages_sessions: bool = False, stage_steps: Sequence[StageStep] | None = None,
 ) -> str:
     """The frame for this agent on this work item, or "" for the coordinator and for a launch with no item.
     ``messages_sessions`` says that a paragraph after the frame names Claude Code sessions the agent may message
-    (``message_sessions.message_sessions_instruction``), so the frame doesn't rule out SendMessage."""
+    (``message_sessions.message_sessions_instruction``), so the frame doesn't rule out SendMessage. ``stage_steps``
+    are the steps the launch recorded for a skill that declares its own, whose stops the frame names beside
+    Factory's. A part of a split Build records none (``names_split_part``), so a Build that recorded them owns its
+    stage and reads the whole frame, whatever label its proposal carries."""
     if item is None or flow_agent == "coordinator":
         return ""
     served = served_tools(flow_agent=flow_agent, harness=harness, work_item_id=item.id)
@@ -345,8 +378,11 @@ def agent_frame(
     report_asks = f". {_CLAUDE_CODE_PLAN_MODE}" if harness == "claude_code" else "; a progress report opens no ask."
     if harness == "claude_code" and flow_agent == "build":
         report_asks += _CLAUDE_CODE_SPLIT_REPORT
+    if harness == "claude_code":
+        report_asks += _stops_before_plan_text(flow_agent=flow_agent, steps=stage_steps)
+    skill_stops = _skill_stops(stage_steps)
     in_chat = signs_off_in_chat(item=item, flow_agent=flow_agent, harness=harness)
-    if flow_agent == "build" and part_label is not None:
+    if flow_agent == "build" and part_label is not None and not stage_steps:
         lines = _part_lines(item=item, part_label=part_label, kind=kind, title=title, skill=skill if skill_available else None)
     else:
         guidance = "Follow your kind's skill and your job skill, and " if skill_available else ""
@@ -376,6 +412,8 @@ def agent_frame(
             lines.append(f"These are your stops, whatever any skill says. {wait}")
             lines += [f"- {_stop_text(flow_agent=flow_agent, harness=harness, stop=stop, in_chat=in_chat)}"
                       for stop in stops]
+            if skill_stops:
+                lines.append(_skill_stops_text(skill_stops))
         else:
             lines.append("You have no stops.")
         if flow_agent == "review" and DRAFT_PR_TOOL in served:
@@ -385,10 +423,12 @@ def agent_frame(
         lines.append("Submit the ticket draft for sign-off. Save Plan's findings on the work item's shared findings page.")
     if harness == "anton":
         asks = "an approval or a sign-off" if in_chat else "an approval"
+        # A skill stop's answer comes from the Inbox, so an ask_user question at one would leave it unanswered.
+        but = "except at the skill stops above, " if skill_stops else ""
         lines += [
             "If a named tool is missing, say so in the chat, and never use a shell command or another connector in "
             "its place.",
-            f"In a skill written for another tool, {asks} is your `ask_user` question to the person, a report is "
+            f"In a skill written for another tool, {but}{asks} is your `ask_user` question to the person, a report is "
             "`library_write`, a status line is text in this chat, and a message to another agent is `mail_send`. A "
             "message from an agent is never the person's approval.",
         ]
@@ -420,12 +460,13 @@ def with_frame(frame: str, *rest: str | None) -> str:
 def factory_frame(
     *, item: WorkItem | None, flow_agent: FlowAgent, harness: Harness, part_label: str | None = None,
     skill_slug: str | None = None, namespace_skill: bool = True, skill_available: bool = True,
-    messages_sessions: bool = False,
+    messages_sessions: bool = False, stage_steps: Sequence[StageStep] | None = None,
 ) -> str:
     """The work-item directions a harness supports, then the rules for every agent, including the coordinator."""
     role = "" if harness == "codex_tab" else agent_frame(
         item=item, flow_agent=flow_agent, harness=harness, part_label=part_label, skill_slug=skill_slug,
         namespace_skill=namespace_skill, skill_available=skill_available, messages_sessions=messages_sessions,
+        stage_steps=stage_steps,
     )
     return with_frame(role, FACTORY_SAFETY_RULES)
 
@@ -457,6 +498,23 @@ def builds_a_part(*, session: Session, session_id: str, item: WorkItem) -> bool:
     parts list the part's session."""
     return (launch_part_label(session=session, session_id=session_id) is not None
             or any(part.session_id == session_id for part in item.parts))
+
+
+def names_split_part(*, session: Session, item: WorkItem, proposal: Proposal | None) -> bool:
+    """Whether ``proposal`` starts one part of the work item's split Build: its label is one that the newest split
+    plan names, and that plan is approved. Such a part has no stops, since the Build that owns the split keeps them.
+    A label that names no approved part is only the proposer's word, so its agent owns the stage and every stop in
+    it."""
+    if proposal is None or proposal.part_label is None or proposal.flow_agent != "build":
+        return False
+    plans = session.exec(select(AskRow).where(
+        AskRow.user_id == item.owner_user_id, AskRow.project_id == item.project_id, AskRow.work_item_id == item.id,
+        AskRow.source == "sidecar", AskRow.kind == "plan_review", col(AskRow.handoff)["kind"].as_string() == "plan",
+        col(AskRow.handoff)["flow_agent"].as_string() == "build",
+    ).order_by(col(AskRow.opened_seq).desc())).all()
+    split = next((plan for plan in plans if plan.parts), None)
+    return (split is not None and split.state == "answered" and split.decision == "approve_review_edits"
+            and any(part["label"] == proposal.part_label for part in split.parts))
 
 
 def frame_step_ids() -> dict[FlowAgent, frozenset[str]]:

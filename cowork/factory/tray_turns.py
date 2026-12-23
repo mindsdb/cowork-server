@@ -166,6 +166,7 @@ from sqlmodel import Session, col, select
 from sqlmodel.sql.expression import Select
 
 from cowork.factory.contract import TRAY_RECENT_PROMPTS
+from cowork.factory.dialect import bound_db_uri
 from cowork.factory.models import AskRow, FactoryEventRow, LibraryTraySendRow
 from cowork.factory.tray_contracts import TRAY_OPEN_STATES, TrayPrompt
 from cowork.factory.tray_message import prompt_digest
@@ -509,7 +510,7 @@ class LaunchTurns:
             pending.append(_End(
                 place=end.place, kind="hook", turn_index=end.turn_index, prompt_id=end.prompt_id, user_stop=end.user_stop,
             ))
-        key = (str(session.get_bind().url), launch.seq)
+        key = (bound_db_uri(session), launch.seq)
         cached = _kept_replay(session=session, key=key)
         rows = self._rows_since(replay=cached) if cached is not None else None
         stored = [] if rows is None or cached is None or cached.last is None else [cached.last]
@@ -591,7 +592,7 @@ class LaunchTurns:
         data = col(FactoryEventRow.data)
         query = select(
             FactoryEventRow.kind, FactoryEventRow.source, FactoryEventRow.at, FactoryEventRow.seq,
-            FactoryEventRow.prompt_id, data["turn_index"].as_integer(), data["user_stop"].as_boolean(),
+            FactoryEventRow.prompt_id, col(FactoryEventRow.turn_index), data["user_stop"].as_boolean(),
             data["phantom"].as_boolean(), data["restored"].as_boolean(), data["hook_started_at"].as_string(),
         ).where(
             *launch_events(launch=self._launch), or_(
@@ -1041,6 +1042,34 @@ class LaunchTurns:
             turn.start < place and (turn.stop is None or place < turn.stop) for turn in self._turns.values()
         )
 
+    def runs_unlisted_at(self, *, place: Place) -> bool:
+        """Whether a turn of this launch ran at ``place`` that the agent list
+        had not ended before it. A list end alone leaves a turn running for
+        ``runs_at``, since its hook end may still come, and never does once
+        the tab's hooks stop."""
+        return any(
+            turn.start < place and (turn.stop is None or place < turn.stop)
+            and (turn.index not in self._list_ends or place < self._list_ends[turn.index])
+            for turn in self._turns.values()
+        )
+
+    def ran_to(self, *, place: Place, end: datetime) -> bool:
+        """Whether a turn of this launch that started before ``place`` had
+        no end before ``end``, from a hook or from the agent list."""
+        return any(
+            turn.start < place
+            and all(ended is None or ended.at >= end for ended in (turn.stop, self._list_ends.get(turn.index)))
+            for turn in self._turns.values()
+        )
+
+    def never_ended_from(self, *, place: Place) -> bool:
+        """Whether a turn of this launch that started before ``place`` has no
+        end, from a hook or from the agent list."""
+        return any(
+            turn.start < place and turn.stop is None and turn.index not in self._list_ends
+            for turn in self._turns.values()
+        )
+
     def waits_in_queue(self, *, turn_index: int) -> bool:
         """Whether the prompt of ``turn_index`` was queued and never left
         the queue to run: no turn end drained or ended it yet. A take-back
@@ -1157,7 +1186,7 @@ def recent_prompts(*, session: Session, launch: FactoryEventRow) -> list[TrayPro
     prompt, and when its queue drained, come from ``LaunchTurns``."""
     data = col(FactoryEventRow.data)
     found = session.exec(select(
-        FactoryEventRow.at, data["turn_index"].as_integer(), data["prompt"].as_string(), data["prompt_digest"].as_string(),
+        FactoryEventRow.at, col(FactoryEventRow.turn_index), data["prompt"].as_string(), data["prompt_digest"].as_string(),
     ).where(
         *launch_events(launch=launch), FactoryEventRow.kind == "turn.started", FactoryEventRow.source == "hook",
         data["prompt"].as_string().is_not(None),

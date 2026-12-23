@@ -2,6 +2,7 @@
 hooks store of each, by Claude Code 2.1.355's own recordings (``fixtures/claude_2_1_355``) and by hand."""
 
 import hashlib
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -10,9 +11,10 @@ from pydantic import JsonValue
 from sqlmodel import col, select
 
 from cowork import capability_tokens
+from cowork.common.structured_logging import make_formatter
 from cowork.factory import prompt_origins
 from cowork.factory.event_stream import append_event, events_after
-from cowork.factory.events import TurnStarted, TurnStartedData
+from cowork.factory.events import TurnEnded, TurnEndedData, TurnStarted, TurnStartedData
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.mail import MAIL_BODY_MAX_CHARS, MAIL_SUBJECT_MAX_CHARS
 from cowork.factory.models import (
@@ -31,6 +33,10 @@ START = datetime.now(UTC).replace(microsecond=0) - timedelta(hours=2)
 SOCKET = "/tmp/cc-socks/5424.sock"
 MSG_ID = "3abf7490-3072-45a5-bedd-058bd1e7843c"
 PEER = '<cross-session-message from="uds:/tmp/cc-socks/5426.sock" from-name="probe-sd" from-mode="prompting">\nhi\n</cross-session-message>'
+#: A message with no address to answer, in the attributes Claude Code 2.1.355's own parser allows without ``from``: one
+#: a Claude Code Remote server relays, and one from the user's session on another computer.
+RELAYED = '<cross-session-message from-session="session_01">\nhi\n</cross-session-message>'
+ONE_WAY = '<cross-session-message from-name="laptop">\nhi\n</cross-session-message>'
 HELD = (f"[Cross-session delivery notice] Your message to another session was held by that session (recipient: "
         f"uds:/tmp/cc-socks/5424.sock; msg_id: {MSG_ID}). NOT delivered: its Claude has not seen it. Another notice "
         "follows on release, denial or expiry.")
@@ -157,7 +163,10 @@ def test_a_delivered_send_the_gate_never_allowed_is_audited_and_names_no_session
 
 @pytest.mark.parametrize(("to", "recorded_name"), [
     ("probe-rx", "claude_session:probe-rx"), (f"uds:{SOCKET}", "claude_session:probe-rx"),
-    ("private-session", None), ("uds:/tmp/cc-socks/9.sock", None), ("Probe-RX", None), ("uds:", None),
+    # The gate matches a name in any case, and leaves the agent's spelling when a subagent of its own has it too.
+    ("Probe-RX", "claude_session:probe-rx"),
+    ("private-session", None), ("probe-r", None), ("probe-rx-2", None), ("uds:/tmp/cc-socks/9.sock", None),
+    (f"UDS:{SOCKET}", None), (f"uds:{SOCKET.upper()}", None), ("uds:", None), ("", None),
 ])
 def test_a_message_keeps_the_allowed_name_only_when_it_went_to_that_session(agent, to, recorded_name):
     """Another hook can change the recipient after the gate allowed the call."""
@@ -165,6 +174,16 @@ def test_a_message_keeps_the_allowed_name_only_when_it_went_to_that_session(agen
     agent.sends(3, tool_input={"to": to, "message": "Which port do you use?"})
     assert [mail.to_session for mail in agent.mail()] == ([recorded_name] if recorded_name else [])
     assert [event.data["reason"] for event in agent.events("security.denied")] == ([] if recorded_name else [SEND_NOT_CHECKED])
+
+
+@pytest.mark.parametrize(("name", "to"), [
+    ("Café", "CAFE\u0301"), ("Release notes", "release-notes"), ("release-notes", " Release\u00a0 Notes"),
+])
+def test_the_recipient_is_compared_as_claude_code_compares_names(agent, name, to):
+    agent.allows(name=name)
+    agent.sends(3, tool_input={"to": to, "message": "Which port do you use?"})
+    assert [mail.to_session for mail in agent.mail()] == [f"claude_session:{name}"]
+    assert agent.events("security.denied") == []
 
 
 def test_an_allow_of_another_call_or_another_agent_records_nothing(agent):
@@ -213,14 +232,25 @@ def test_a_message_whose_hook_comes_after_the_process_ended_is_still_recorded(ag
 @pytest.mark.parametrize(("tool_input", "subject", "body"), [
     ({"message": "\n  First line  \nSecond"}, "First line", "\n  First line  \nSecond"),
     ({"summary": "  ", "message": "Only this"}, "Only this", "Only this"),
-    ({"summary": "s" * 300, "message": "m" * (MAIL_BODY_MAX_CHARS + 5)}, "s" * MAIL_SUBJECT_MAX_CHARS, "m" * MAIL_BODY_MAX_CHARS),
+    ({"summary": "s" * 300, "message": "m" * MAIL_BODY_MAX_CHARS}, "s" * MAIL_SUBJECT_MAX_CHARS, "m" * MAIL_BODY_MAX_CHARS),
     ({"message": {"type": "plan", "text": "é"}}, '{"type": "plan", "text": "é"}', '{"type": "plan", "text": "é"}'),
-])
+], ids=["first-line", "blank-summary", "at-the-bounds", "not-text"])
 def test_the_subject_falls_back_to_the_first_line_and_both_fit_mails_bounds(agent, tool_input, subject, body):
     agent.allows(name="n" * 255)
     agent.sends(3, tool_input={"to": f"uds:{SOCKET}", **tool_input})
     mail, = agent.mail()
     assert (mail.subject, mail.body, len(mail.to_session)) == (subject, body, 255)
+
+
+def test_a_message_longer_than_mail_holds_ends_with_a_mark_that_it_was_cut(agent):
+    """Claude Code delivers it whole, and mail_send refuses one that long, so only these records are ever cut."""
+    assert MAIL_BODY_MAX_CHARS == 32_768
+    agent.allows()
+    agent.sends(3, tool_input={"to": "probe-rx", "message": "m" * 40_007})
+    mail, = agent.mail()
+    text, _, mark = mail.body.partition("…")
+    assert mark == " (cut: the message had 40,007 characters)"
+    assert (len(mail.body), set(text)) == (MAIL_BODY_MAX_CHARS, {"m"})
 
 
 def test_two_calls_leave_two_messages(agent):
@@ -273,6 +303,8 @@ NAMED = f"(recipient: uds:/tmp/cc-socks/5424.sock; msg_id: {MSG_ID})"
     (f"Your messages to another session: one was dropped; of another it is not known whether that session's Claude was "
      f"given it {NAMED}.", None),
     (f"Something new happened {NAMED}.", None),
+    # Only the words before the recipient say that the message is held.
+    (f"Your message to another session was refused {NAMED}: messages there are held by a policy.", "not_delivered"),
 ])
 def test_each_notice_says_what_became_of_the_message(text, delivery):
     assert _noticed_delivery(NOTICE + text) == delivery
@@ -308,12 +340,50 @@ def test_a_notice_of_no_known_message_or_outcome_and_a_message_that_quotes_one_c
     assert sent.deliveries() == ["sent"]
 
 
+@pytest.mark.parametrize(("notice", "deliveries", "warned"), [
+    # A notice that names all it covers leaves no trace, whether or not it says how many.
+    (HELD, ["held", "sent"], []),
+    (f"{NOTICE}2 of your messages to another session were held by that session (recipient: uds:{SOCKET}; msg_id: "
+     f"{MSG_ID}, second).", ["held", "held"], []),
+    # Claude Code names at most five messages, and an ellipsis stands for the rest.
+    (f"{NOTICE}7 of your messages to another session were held by that session (recipient: uds:{SOCKET}; msg_id: "
+     f"{MSG_ID}, …).", ["held", "sent"], [("covers more messages than it names", 6)]),
+    (f"{NOTICE}Your messages to another session were held by that session (recipient: uds:{SOCKET}; msg_id: "
+     f"{MSG_ID}, …).", ["held", "sent"], [("covers more messages than it names", None)]),
+    (f"{NOTICE}2 of your messages to another session were held by that session (recipient: uds:{SOCKET}; msg_id: "
+     f"{MSG_ID}).", ["held", "sent"], [("covers more messages than it names", 1)]),
+    (f"{NOTICE}Your message to another session was held by that session (recipient: uds:{SOCKET}).", ["sent", "sent"],
+     [("covers more messages than it names", None)]),
+    # The hook after the call never reached the sidecar, so the message the notice names has no record.
+    (HELD.replace(MSG_ID, "lost"), ["sent", "sent"], [("names messages with no record", 1)]),
+    (f"{NOTICE}2 of your messages to another session were held by that session (recipient: uds:{SOCKET}; msg_id: "
+     f"{MSG_ID}, lost).", ["held", "sent"], [("names messages with no record", 1)]),
+], ids=["one", "all-named", "ellipsis", "ellipsis-no-count", "count", "no-id", "no-record", "one-without-record"])
+def test_a_notice_that_leaves_a_message_without_its_outcome_is_logged(sent, caplog, notice, deliveries, warned):
+    sent.allows(call="call-2")
+    sent.sends(3.5, call="call-2", response={"success": True, "msg_id": "second"})
+    sent.prompt(5, notice, "p2")
+    assert sent.deliveries() == deliveries
+    # The JSON log line keeps only the fields ``EVENT_FIELDS`` names, so each value must be one of them.
+    lines = [json.loads(make_formatter().format(record)) for record in caplog.records
+             if record.name == "cowork.factory.peer_sends"]
+    assert [(line["message"], line["session_id"], line["outcome"], line.get("count")) for line in lines] == [
+        (f"A cross-session delivery notice {text}", SESSION, "held", count) for text, count in warned]
+
+
 # What another session sends the agent.
 
 
 @pytest.mark.parametrize(("prompt", "peer"), [
-    (PEER, True), (HELD, True), ('[Cross-session idle notice] "x" is idle now', True), ("\n " + PEER, True),
-    ("Look at <cross-session-message from=", False), ("<task-notification>", False), ("", False),
+    (PEER, True), (RELAYED, True), (ONE_WAY, True), (HELD, True), ('[Cross-session idle notice] "x" is idle now', True),
+    ("\n " + PEER, True), ("\n " + RELAYED, True), ("<cross-session-message>hi", True),
+    ('<cross-session-message\tfrom-name="laptop">', True), ('<cross-session-message\nfrom-name="laptop">', True),
+    # What the user can type stays the user's.
+    ("Look at <cross-session-message from=", False), (f"Why did I get this?\n{RELAYED}", False),
+    ("<cross-session-message", False), ("<cross-session-messages> is the tag I mean", False),
+    ("<cross-session-message-list>", False), ("</cross-session-message>", False), ("cross-session-message from=", False),
+    ("[Cross-session] delivery notice", False), ("[Cross-session delivery notices] are noisy", False),
+    ("<task-notification>", False), ("", False),
 ])
 def test_a_peer_prompt_reads_by_its_start(prompt, peer):
     assert reads_as_peer_prompt(prompt) is peer
@@ -370,22 +440,82 @@ def test_a_message_joins_the_drained_turn_that_runs(home, agent):
     assert agent.state() == "idle"
 
 
-@pytest.mark.parametrize("ended", [False, True])
-def test_a_message_joins_a_turn_that_mail_opened_with_no_receipt(agent, ended):
-    """The mail's opener has no prompt ID, and the hook that would tell it can go unmatched."""
-    agent.hook(3, "Stop", prompt_id="p1")
+#: What an event of the agent's row names beside its own data.
+SCOPE = dict(user_id="owner", project_id="project", session_id=SESSION, work_item_id="item", harness="claude_code",
+             harness_session_id=CONVERSATION)
+
+
+def mail_opens(agent: Agent, seconds: float, *, turn: int) -> None:
+    """Mail wakes the agent. The opener has no prompt ID, and the hook that would tell it can go unmatched."""
     append_event(db_uri=agent.db_uri, event=TurnStarted(
-        user_id="owner", project_id="project", session_id=SESSION, work_item_id="item", harness="claude_code",
-        harness_session_id=CONVERSATION, source="sidecar", at=agent.at(4),
-        data=TurnStartedData(turn_index=2, opened_by="mail"),
+        **SCOPE, source="sidecar", at=agent.at(seconds), data=TurnStartedData(turn_index=turn, opened_by="mail"),
     ))
-    if ended:
-        agent.hook(5, "Stop", prompt_id="w1")
-    agent.prompt(6, PEER, "w2" if ended else "w1")
-    assert agent.turns()[-1] == ("turn.started", 3 if ended else 2, "peer_message")
-    agent.hook(7, "Stop", prompt_id="w2" if ended else "w1")
-    assert agent.turns()[-1] == ("turn.ended", 3 if ended else 2, None)
+
+
+def runs_the_message(agent: Agent, seconds: float, *, prompt_id: str, turn: int) -> None:
+    """The message comes under ``prompt_id``, and ``turn`` runs it to its end."""
+    agent.prompt(seconds, PEER, prompt_id)
+    assert agent.turns()[-1] == ("turn.started", turn, "peer_message")
+    assert agent.state() == "working"
+    agent.hook(seconds + 1, "PostToolUse", prompt_id=prompt_id, tool_name="Bash", tool_use_id="b1",
+               tool_input={"command": "ls"}, tool_response={})
+    assert agent.state() == "working"
+    agent.hook(seconds + 2, "Stop", prompt_id=prompt_id)
+    assert agent.turns()[-1] == ("turn.ended", turn, None)
     assert agent.state() == "idle"
+
+
+FAILED = {"prompt_id": "w1", "error": "server_error"}
+LIMITED = {"prompt_id": "w1", "error": "rate_limit"}
+RESUMED = {"notification_type": "quota_auto_resume_fired", "message": "Resumed"}
+
+
+@pytest.mark.parametrize(("hooks", "runs"), [
+    ([], True),
+    # A StopFailure of the turn before the mail's can come late, and leaves the mail's turn running.
+    ([("StopFailure", FAILED | {"prompt_id": "p1"})], True),
+    ([("Stop", {"prompt_id": "w1"})], False),
+    ([("StopFailure", FAILED)], False),
+    ([("StopFailure", LIMITED)], False),
+    # Claude Code goes on after a usage limit in a turn of its own.
+    ([("StopFailure", LIMITED), ("Notification", RESUMED)], False),
+], ids=["nothing", "earlier turn's failure", "stop", "failure", "limit", "limit that passed"])
+def test_a_message_joins_the_turn_that_mail_opened_only_while_it_runs(agent, hooks, runs):
+    agent.hook(3, "Stop", prompt_id="p1")
+    mail_opens(agent, 4, turn=2)
+    for number, (kind, fields) in enumerate(hooks):
+        agent.hook(5 + number / 10, kind, **fields)
+    runs_the_message(agent, 6, prompt_id="w1" if runs else "w2", turn=2 if runs else 3)
+
+
+def test_a_message_after_the_agent_list_saw_the_mails_turn_end_opens_its_own(agent):
+    agent.hook(3, "Stop", prompt_id="p1")
+    mail_opens(agent, 4, turn=2)
+    append_event(db_uri=agent.db_uri, event=TurnEnded(
+        **SCOPE, source="agent_view", at=agent.at(5), data=TurnEndedData(turn_index=2, reason="unknown"),
+    ))
+    runs_the_message(agent, 6, prompt_id="w2", turn=3)
+
+
+@pytest.mark.parametrize("error", ["server_error", "rate_limit"])
+def test_a_message_joins_the_turn_that_mail_opened_after_an_earlier_turn_failed(agent, error):
+    agent.hook(3, "StopFailure", prompt_id="p1", error=error)
+    agent.prompt(4, "Go on", "p2")
+    agent.hook(5, "Stop", prompt_id="p2")
+    mail_opens(agent, 6, turn=3)
+    runs_the_message(agent, 7, prompt_id="w1", turn=3)
+
+
+def test_a_message_after_a_usage_limit_puts_the_agent_to_work_until_the_limit_shows_again(agent):
+    agent.hook(3, "StopFailure", prompt_id="p1", error="rate_limit")
+    assert agent.state() == "limit_reached"
+    agent.prompt(4, PEER, "p2")
+    assert (agent.turns()[-1], agent.state()) == (("turn.started", 2, "peer_message"), "working")
+    agent.hook(5, "StopFailure", prompt_id="p2", error="rate_limit")
+    assert agent.state() == "limit_reached"
+    agent.prompt(6, PEER, "p3")
+    agent.hook(7, "Stop", prompt_id="p3")
+    assert (agent.turns()[-1], agent.state()) == (("turn.ended", 3, None), "idle")
 
 
 def test_the_first_prompt_of_a_launch_can_be_another_sessions(home):
@@ -434,8 +564,39 @@ def test_another_sessions_message_leaves_the_receipt_of_what_the_user_types_next
     assert receipt(agent) is None
 
 
+def test_a_receipt_follows_its_prompt_past_the_turns_other_sessions_messages_open_first(agent):
+    agent.hook(3, "Stop", prompt_id="p1")
+    attest(agent, text="Use tabs", seconds=3.5, after_turn=1)
+    agent.prompt(4, PEER, "p2")
+    agent.hook(5, "Stop", prompt_id="p2")
+    agent.prompt(6, PEER, "p3")
+    assert receipt(agent).native_turn == f"{CONVERSATION}:4"
+    agent.prompt(7, "Use tabs", "p3")
+    started = agent.events("turn.started")[-1]
+    assert (started.data["turn_index"], started.data["opened_by"]) == (4, "user")
+    assert [span["origin"] for span in started.data["spans"]] == ["pasted"]
+    assert receipt(agent) is None
+
+
+def test_a_message_leaves_a_receipt_that_is_bound_to_another_turn(agent):
+    attest(agent, text="Use tabs", seconds=3.5, after_turn=4)
+    agent.prompt(4, PEER, "p2")
+    assert agent.turns()[-1] == ("turn.started", 2, "peer_message")
+    assert receipt(agent).native_turn == f"{CONVERSATION}:5"
+
+
+def test_a_receipt_that_followed_a_message_still_proves_only_its_own_text(agent):
+    agent.hook(3, "Stop", prompt_id="p1")
+    attest(agent, text="Use tabs", seconds=3.5, after_turn=1)
+    agent.prompt(4, PEER, "p2")
+    agent.prompt(5, "Use spaces", "p2")
+    started = agent.events("turn.started")[-1]
+    assert (started.data["turn_index"], started.data["opened_by"], started.data["spans"]) == (3, "user", [])
+
+
 @pytest.mark.parametrize(("prompt", "prompt_id", "stays"), [
     ("Never mind", "p2", False), (PEER, "p2", True), (HELD, "p2", True), (PEER, "p1", True),
+    (RELAYED, "p2", True), (ONE_WAY, "p2", True), ("<cross-session-messages> is the tag I mean", "p2", False),
     ('[Cross-session idle notice] "x" is idle now', "p2", True),
 ])
 @pytest.mark.parametrize("request_fields", [

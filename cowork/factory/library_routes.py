@@ -49,8 +49,8 @@ from cowork.factory.library_contracts import (
     PageKind,
     PageListItem,
     PageSummary,
-    PageVersion,
     PageVersionDetail,
+    PageVersionList,
     PageWriteResult,
     SourcePageCreate,
 )
@@ -91,10 +91,6 @@ class WindowPageDetail(PageDetail):
 
 class PageOpened(BaseModel):
     version: int = Field(ge=1, strict=True)
-
-
-class PageVersionList(BaseModel):
-    versions: list[PageVersion]
 
 
 class PageSave(BaseModel):
@@ -251,7 +247,7 @@ def read_library_page(page_id: str, request: Request) -> WindowPageDetail:
             raise
         raise _refused(error=error, status_code=status_code) from None
     worker = getattr(request.app.state, "findings_sync_worker", None)
-    if worker and page.is_findings_document:
+    if worker:
         worker.page_opened(owner=owner, page_id=page.page_id)
     stopped = watcher_status(db_uri=db_uri, owner=owner, project_id=page.project_id, page_id=page.page_id)
     context = page_writer_context(db_uri=db_uri, owner=owner, page_id=page.page_id) if page.writer_session_id else None
@@ -269,9 +265,9 @@ def read_library_page_version(page_id: str, version: int) -> PageVersionDetail:
 @pages_router.get("/{page_id}/versions", response_model=PageVersionList)
 def read_library_page_versions(page_id: str) -> PageVersionList:
     with _page_or_404():
-        return PageVersionList(versions=list_page_versions(
+        return list_page_versions(
             db_uri=get_app_settings().database.uri, owner_user_id=library_owner(), page_id=page_key(page_id),
-        ))
+        )
 
 
 #: A page file a save or a restore won't replace: one the sidecar can't read, a link, or one it can't keep as a version.

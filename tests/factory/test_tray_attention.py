@@ -3,6 +3,7 @@ whose reading turn stopped with no answer reads Finished without answering,
 and the user's Retry or Ask again types either again under the same send id.
 The timed checks run on a clock each test passes in (``settle_due_sends``)."""
 
+import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -24,20 +25,25 @@ from cowork.factory.contract import (
 from cowork.factory.event_stream import append_event
 from cowork.factory.hosted_tabs import record_exit, set_visibility
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.models import FactoryEventRow, LibraryTraySendRow
+from cowork.factory.models import ClaudeHookPolicy, FactoryEventRow, LibraryTraySendRow
 from cowork.factory.session_end import end_session
 from cowork.factory.tray_checks import settle_due_sends
-from cowork.factory.write_path import read_transaction
+from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.tray_setup import (
     MAIN,
     OWNER,
     PROJECT,
+    UNCONFIRMABLE_CAUSES,
     WINDOW,
     WRITER,
     add_note,
     hook,
     hook_capability,
+    launch,
+    list_turn,
+    lose_hooks,
     ready_writer,
+    recorded_writer,
     release,
     send,
     sends,
@@ -65,6 +71,15 @@ def writer(*, factory_home, library_api, handoff_held):
     hook(capability=capability, kind="Stop", last_assistant_message="Saved it.")
     set_state(db_uri=factory_home.db_uri, state="idle")
     return page_id, capability
+
+
+@pytest.fixture
+def hookless(*, factory_home, library_api, handoff_held):
+    """The page and the hook capability of a writer none of whose hooks has reached the sidecar."""
+    run_factory_migrations(db_uri=factory_home.db_uri)
+    page_id = write(db_uri=factory_home.db_uri).page_id
+    seq = ready_writer(db_uri=factory_home.db_uri)
+    return page_id, hook_capability(db_uri=factory_home.db_uri, seq=seq)
 
 
 def _delivery(*, send_id: str) -> str:
@@ -191,6 +206,319 @@ def test_a_send_typed_under_a_working_turn_needs_attention_only_30_seconds_after
     assert settle_due_sends(db_uri=factory_home.db_uri, now=ended + SUBMIT - timedelta(seconds=1)) == 0
     assert settle_due_sends(db_uri=factory_home.db_uri, now=ended + SUBMIT) == 1
     assert _state(factory_home=factory_home, send_id=send_id) == ("needs_attention", "typed_not_sent")
+
+
+@pytest.mark.parametrize("cause", UNCONFIRMABLE_CAUSES)
+@pytest.mark.parametrize(("state", "typed_as"), [("idle", "typed"), ("working", "next_step")])
+def test_a_send_to_a_writer_whose_hooks_cant_confirm_it_is_never_typed_not_sent(
+    *, factory_home, library_api, hookless, cause, state, typed_as,
+):
+    page_id, _ = hookless
+    lose_hooks(db_uri=factory_home.db_uri, cause=cause, state=state)
+    answer = send(client=library_api, page_id=page_id, notes=[add_note(client=library_api, page_id=page_id)],
+                  screen_box="clear").json()
+    send_id = answer["send_id"]
+    if state == "working":
+        # It waits for the turn's end, and the user's Send now types it into the turn.
+        assert (answer["delivered"], answer["reason"]) == ("queued", "no_input_state")
+        answer = release(client=library_api, send_id=send_id, send_now=True, screen_box="clear").json()
+    assert answer["delivered"] == "to_type", answer
+    # Cowork's Enter, then the repeat desktop main sends while a dialog that fires no hook holds the message.
+    for _ in range(2):
+        report = library_api.post(_delivery(send_id=send_id), json=written(), headers=MAIN)
+        assert report.json()["state"] == typed_as, report.text
+        assert _stored(factory_home=factory_home, send_id=send_id).check_due_at is None
+    list_turn(db_uri=factory_home.db_uri, turn_index=1)
+    assert _stored(factory_home=factory_home, send_id=send_id).check_due_at is None
+    assert settle_due_sends(db_uri=factory_home.db_uri, now=datetime.now(UTC) + timedelta(days=1)) == 0
+    assert _state(factory_home=factory_home, send_id=send_id) == (typed_as, None)
+
+
+def _typed_unconfirmed(*, factory_home, library_api, page_id: str, state: str) -> str:
+    """A send typed while no hook of the tab can confirm it: into an idle writer, or by Send now into a turn."""
+    lose_hooks(db_uri=factory_home.db_uri, cause="no_hooks", state=state)
+    send_id = send(client=library_api, page_id=page_id, notes=[add_note(client=library_api, page_id=page_id)],
+                   screen_box="clear").json()["send_id"]
+    if state == "working":
+        release(client=library_api, send_id=send_id, send_now=True, screen_box="clear").raise_for_status()
+    report = library_api.post(_delivery(send_id=send_id), json=written(), headers=MAIN)
+    assert report.json()["state"] == ("next_step" if state == "working" else "typed"), report.text
+    return send_id
+
+
+def _open_turn(*, factory_home) -> int:
+    with read_transaction(db_uri=factory_home.db_uri) as session:
+        return session.exec(select(FactoryEventRow).where(FactoryEventRow.kind == "turn.started").order_by(
+            FactoryEventRow.seq.desc(),
+        )).first().data["turn_index"]
+
+
+def _list_ends_turn(*, factory_home) -> None:
+    """The agent list ends the writer's open turn, with no Stop hook."""
+    append_event(db_uri=factory_home.db_uri, event=events.TurnEnded(
+        user_id=OWNER, project_id=PROJECT, session_id=WRITER, harness="claude_code", work_item_id="wi_12", source="agent_view",
+        data=events.TurnEndedData(turn_index=_open_turn(factory_home=factory_home), reason="unknown"),
+    ))
+
+
+def _list_starts_turn(*, factory_home) -> None:
+    """The agent list opens the writer's next turn, with no prompt hook."""
+    append_event(db_uri=factory_home.db_uri, event=events.TurnStarted(
+        user_id=OWNER, project_id=PROJECT, session_id=WRITER, harness="claude_code", work_item_id="wi_12", source="agent_view",
+        data=events.TurnStartedData(turn_index=_open_turn(factory_home=factory_home) + 1, opened_by="task_notification"),
+    ))
+
+
+def _end_launch(*, factory_home, how: str) -> None:
+    if how == "relaunch":
+        launch(db_uri=factory_home.db_uri)
+        return
+    record_exit(db_uri=factory_home.db_uri, session_id=WRITER, exited=HostedTabExit(
+        quitting=how == "quit", pid=4242, exit_code=None if how == "quit" else 1,
+    ))
+
+
+@pytest.mark.parametrize("how", ["exit", "quit"])
+def test_the_end_of_a_launch_asks_the_user_about_a_send_whose_turn_ended_before_its_hooks_went_off(
+    *, factory_home, library_api, writer, how,
+):
+    """Claude Code ran the queued send in a turn no hook reported, so its notes don't go back to the tray."""
+    page_id, capability = writer
+    hook(capability=capability, kind="UserPromptSubmit", prompt="Run the tests.", prompt_id="p-1")
+    send_id = send(client=library_api, page_id=page_id, notes=[add_note(client=library_api, page_id=page_id)]).json()["send_id"]
+    report = library_api.post(_delivery(send_id=send_id), json=written(), headers=MAIN)
+    assert report.json()["state"] == "next_step", report.text
+    hook(capability=capability, kind="Stop", last_assistant_message="Done.", prompt_id="p-1")
+    assert _stored(factory_home=factory_home, send_id=send_id).check_due_at is not None
+    lose_hooks(db_uri=factory_home.db_uri, cause="all_hooks_off", state="working")
+    assert settle_due_sends(db_uri=factory_home.db_uri, now=datetime.now(UTC) + SUBMIT) == 0
+    _end_launch(factory_home=factory_home, how=how)
+    assert _state(factory_home=factory_home, send_id=send_id) == (
+        "needs_attention", "writer_interrupted" if how == "quit" else "writer_ended",
+    )
+
+
+@pytest.mark.parametrize("how", ["exit", "quit", "relaunch"])
+@pytest.mark.parametrize("state", ["idle", "working"])
+def test_the_end_of_a_launch_asks_the_user_about_a_send_no_hook_could_confirm(
+    *, factory_home, library_api, hookless, state, how,
+):
+    """The agent may have read it, so its notes stay out of the tray, and the user may still take them back."""
+    page_id, _ = hookless
+    send_id = _typed_unconfirmed(factory_home=factory_home, library_api=library_api, page_id=page_id, state=state)
+    _end_launch(factory_home=factory_home, how=how)
+    reached, reason = _state(factory_home=factory_home, send_id=send_id)
+    assert reached == "needs_attention" and reason == ("writer_interrupted" if how == "quit" else "writer_ended")
+    assert tray_notes(client=library_api, page_id=page_id) == []
+    back = library_api.post(FACTORY_TRAY_TAKE_BACK_PATH.replace("{send_id}", send_id), headers=WINDOW)
+    assert (back.status_code, back.json()["state"]) == (200, "returned"), back.text
+
+
+@pytest.mark.parametrize("how", ["exit", "quit", "relaunch"])
+@pytest.mark.parametrize("in_a_turn", [False, True])
+def test_the_end_of_a_launch_returns_a_send_whose_missing_prompt_says_it_was_never_read(
+    *, factory_home, library_api, writer, in_a_turn, how,
+):
+    page_id, capability = writer
+    if in_a_turn:
+        hook(capability=capability, kind="UserPromptSubmit", prompt="Run the tests.", prompt_id="p-1")
+    answer = send(client=library_api, page_id=page_id, notes=[add_note(client=library_api, page_id=page_id)]).json()
+    report = library_api.post(_delivery(send_id=answer["send_id"]), json=written(), headers=MAIN)
+    assert report.json()["state"] == ("next_step" if in_a_turn else "typed"), report.text
+    _end_launch(factory_home=factory_home, how=how)
+    assert _state(factory_home=factory_home, send_id=answer["send_id"]) == ("returned", "not_delivered")
+
+
+@pytest.mark.parametrize("how", ["exit", "quit", "relaunch"])
+def test_the_end_of_a_launch_asks_about_a_send_typed_after_the_list_alone_ended_the_hooks_last_turn(
+    *, factory_home, library_api, writer, how,
+):
+    """The tab's hooks stopped inside a turn, so its Stop never comes, and Send now typed into a later one."""
+    page_id, capability = writer
+    hook(capability=capability, kind="UserPromptSubmit", prompt="Run the tests.", prompt_id="p-1")
+    _list_ends_turn(factory_home=factory_home)
+    send_id = _typed_unconfirmed(factory_home=factory_home, library_api=library_api, page_id=page_id, state="working")
+    _end_launch(factory_home=factory_home, how=how)
+    assert _state(factory_home=factory_home, send_id=send_id)[0] == "needs_attention"
+    assert tray_notes(client=library_api, page_id=page_id) == []
+
+
+@pytest.mark.parametrize(("evidence", "after"), [(None, ("next_step", None)), ("queued", ("returned", "taken_back"))])
+def test_a_key_takes_back_a_send_no_hook_could_confirm_only_on_the_screens_evidence(
+    *, factory_home, library_api, hookless, evidence, after,
+):
+    """An Up long after the send recalls the prompt history, and the agent may have read the message. Only the screen
+    can say that the key took it back."""
+    page_id, _ = hookless
+    send_id = _typed_unconfirmed(factory_home=factory_home, library_api=library_api, page_id=page_id, state="working")
+    key = {"result": "taken_back", "at": datetime.now(UTC).isoformat(), "evidence": evidence}
+    library_api.post(_delivery(send_id=send_id), json=key, headers=MAIN).raise_for_status()
+    assert _state(factory_home=factory_home, send_id=send_id) == after
+
+
+def test_the_end_of_the_turn_a_send_was_typed_under_starts_its_check_when_it_came_before_the_report(
+    *, factory_home, library_api, writer,
+):
+    """The turn ended just after Cowork's Enter, and the hook that says so is stored after desktop main's report."""
+    page_id, capability = writer
+    hook(capability=capability, kind="UserPromptSubmit", prompt="Run the tests.", prompt_id="p-1")
+    answer = send(client=library_api, page_id=page_id, notes=[add_note(client=library_api, page_id=page_id)]).json()
+    assert (answer["delivered"], answer["writer_state"]) == ("to_type", "working")
+    send_id = answer["send_id"]
+    entered, ended = datetime.now(UTC), datetime.now(UTC) + timedelta(milliseconds=1)
+    time.sleep(0.005)
+    report = library_api.post(_delivery(send_id=send_id), json=written(entered_at=entered), headers=MAIN)
+    assert report.json()["state"] == "next_step", report.text
+    hook(capability=capability, kind="Stop", last_assistant_message="Done.", prompt_id="p-1", received_at=ended)
+    assert _stored(factory_home=factory_home, send_id=send_id).check_due_at == ended + SUBMIT
+
+
+def test_hooks_that_come_back_for_a_turns_end_give_a_send_typed_into_it_no_check(*, factory_home, library_api, writer):
+    """The hooks stopped inside a turn the list alone ended. The agent may have read the send at a step of the turn
+    that followed, before the hooks worked again."""
+    page_id, capability = writer
+    hook(capability=capability, kind="UserPromptSubmit", prompt="Run the tests.", prompt_id="p-1")
+    _list_ends_turn(factory_home=factory_home)
+    _list_starts_turn(factory_home=factory_home)
+    send_id = _typed_unconfirmed(factory_home=factory_home, library_api=library_api, page_id=page_id, state="working")
+    set_state(db_uri=factory_home.db_uri, state="working")
+    hook(capability=capability, kind="Stop", last_assistant_message="Done.", prompt_id="p-2")
+    assert _stored(factory_home=factory_home, send_id=send_id).check_due_at is None
+
+
+def test_a_later_turns_end_starts_no_check_of_a_send_whose_own_turn_ended_before(*, factory_home, library_api, writer):
+    """The hooks went off after that turn, which dropped the send's check, and then came back. The agent may have read
+    the send in between."""
+    page_id, capability = writer
+    hook(capability=capability, kind="UserPromptSubmit", prompt="Run the tests.", prompt_id="p-1")
+    send_id = send(client=library_api, page_id=page_id, notes=[add_note(client=library_api, page_id=page_id)]).json()["send_id"]
+    library_api.post(_delivery(send_id=send_id), json=written(), headers=MAIN).raise_for_status()
+    hook(capability=capability, kind="Stop", last_assistant_message="Done.", prompt_id="p-1")
+    assert _stored(factory_home=factory_home, send_id=send_id).check_due_at is not None
+    lose_hooks(db_uri=factory_home.db_uri, cause="all_hooks_off", state="working")
+    settle_due_sends(db_uri=factory_home.db_uri, now=datetime.now(UTC) + SUBMIT)
+    set_state(db_uri=factory_home.db_uri, state="idle")
+    hook(capability=capability, kind="UserPromptSubmit", prompt="Another task.", prompt_id="p-2")
+    hook(capability=capability, kind="Stop", last_assistant_message="Done.", prompt_id="p-2")
+    assert _stored(factory_home=factory_home, send_id=send_id).check_due_at is None
+    assert _state(factory_home=factory_home, send_id=send_id) == ("next_step", None)
+
+
+@pytest.mark.parametrize("heard_since", [False, True])
+def test_a_hook_policy_no_hook_came_after_gives_a_send_no_check_before_the_row_says_so(
+    *, factory_home, library_api, handoff_held, heard_since,
+):
+    """The policy turned the tab's hooks off inside a turn, and its row still reads full watch at that turn's end."""
+    db_uri = factory_home.db_uri
+    run_factory_migrations(db_uri=db_uri)
+    page_id = write(db_uri=db_uri).page_id
+    seq = recorded_writer(db_uri=db_uri)
+    capability = hook_capability(db_uri=db_uri, seq=seq)
+    hook(capability=capability, kind="SessionStart", source="startup")
+    hook(capability=capability, kind="UserPromptSubmit", prompt="Run the tests.", prompt_id="p-1")
+    with write_transaction(db_uri=db_uri) as session:
+        session.add(ClaudeHookPolicy(
+            session_id=WRITER, launch_seq=seq, at=datetime.now(UTC), event_sequence=1, cause="all_hooks_off",
+        ))
+    if heard_since:
+        hook(capability=capability, kind="PostToolUse", tool_name="Bash", tool_input={"command": "sleep 3"},
+             tool_response="done", tool_use_id="toolu_1", prompt_id="p-1")
+    send_id = send(client=library_api, page_id=page_id, notes=[add_note(client=library_api, page_id=page_id)]).json()["send_id"]
+    library_api.post(_delivery(send_id=send_id), json=written(), headers=MAIN).raise_for_status()
+    _list_ends_turn(factory_home=factory_home)
+    assert (_stored(factory_home=factory_home, send_id=send_id).check_due_at is not None) is heard_since
+
+
+def test_a_send_typed_into_a_turn_only_the_list_reports_gets_its_check_at_its_report(*, factory_home, library_api, writer):
+    """The user's Esc ended the hooks' last turn with no Stop, and a background task's end started the next one."""
+    page_id, capability = writer
+    hook(capability=capability, kind="UserPromptSubmit", prompt="Run the tests.", prompt_id="p-1")
+    _list_ends_turn(factory_home=factory_home)
+    _list_starts_turn(factory_home=factory_home)
+    set_state(db_uri=factory_home.db_uri, state="working")
+    answer = send(client=library_api, page_id=page_id, notes=[add_note(client=library_api, page_id=page_id)]).json()
+    assert (answer["delivered"], answer["writer_state"]) == ("to_type", "working")
+    report = library_api.post(_delivery(send_id=answer["send_id"]), json=written(), headers=MAIN)
+    assert report.json()["state"] == "next_step", report.text
+    assert _stored(factory_home=factory_home, send_id=answer["send_id"]).check_due_at is not None
+
+
+def test_hooks_that_come_back_after_a_mid_turn_send_give_it_no_check(*, factory_home, library_api, writer):
+    """The hooks reported the launch's first turn, stopped, and came back after the send. The end of the turn they
+    then report says nothing of it."""
+    page_id, capability = writer
+    send_id = _typed_unconfirmed(factory_home=factory_home, library_api=library_api, page_id=page_id, state="working")
+    hook(capability=capability, kind="UserPromptSubmit", prompt="Another task.", prompt_id="p-1")
+    hook(capability=capability, kind="Stop", last_assistant_message="Done.", prompt_id="p-1")
+    assert _stored(factory_home=factory_home, send_id=send_id).check_due_at is None
+    assert settle_due_sends(db_uri=factory_home.db_uri, now=datetime.now(UTC) + timedelta(days=1)) == 0
+
+
+@pytest.mark.parametrize("cause", UNCONFIRMABLE_CAUSES)
+def test_a_send_typed_before_the_sidecar_learns_its_hooks_cant_confirm_it_drops_its_check(
+    *, factory_home, library_api, hookless, cause,
+):
+    """The first message of a tab, typed before the sidecar can tell that no hook of it arrives."""
+    page_id, _ = hookless
+    set_state(db_uri=factory_home.db_uri, state="starting", watch_level="none")
+    entered = datetime.now(UTC)
+    answer = send(client=library_api, page_id=page_id, notes=[add_note(client=library_api, page_id=page_id)],
+                  screen_box="clear").json()
+    send_id = answer["send_id"]
+    library_api.post(_delivery(send_id=send_id), json=written(entered_at=entered), headers=MAIN).raise_for_status()
+    assert _stored(factory_home=factory_home, send_id=send_id).check_due_at == entered + SUBMIT
+    lose_hooks(db_uri=factory_home.db_uri, cause=cause)
+    assert settle_due_sends(db_uri=factory_home.db_uri, now=entered + SUBMIT) == 0
+    stored = _stored(factory_home=factory_home, send_id=send_id)
+    assert (stored.state, stored.reason, stored.check_due_at) == ("typed", None, None)
+
+
+def test_hooks_that_start_after_a_mid_turn_send_give_it_no_check(*, factory_home, library_api, hookless):
+    """The user trusts the tab's hooks after their Send now typed a send into a turn no hook reported. A later turn's
+    end says nothing of that send."""
+    page_id, capability = hookless
+    lose_hooks(db_uri=factory_home.db_uri, cause="no_hooks", state="working")
+    send_id = send(client=library_api, page_id=page_id, notes=[add_note(client=library_api, page_id=page_id)],
+                   screen_box="clear").json()["send_id"]
+    released = release(client=library_api, send_id=send_id, send_now=True, screen_box="clear").json()
+    assert (released["delivered"], released["writer_state"]) == ("to_type", "working")
+    report = library_api.post(_delivery(send_id=send_id), json=written(), headers=MAIN)
+    assert report.json()["state"] == "next_step", report.text
+    hook(capability=capability, kind="UserPromptSubmit", prompt="Another task.", prompt_id="p-1")
+    hook(capability=capability, kind="Stop", last_assistant_message="Done.", prompt_id="p-1")
+    assert _stored(factory_home=factory_home, send_id=send_id).check_due_at is None
+    assert settle_due_sends(db_uri=factory_home.db_uri, now=datetime.now(UTC) + timedelta(days=1)) == 0
+
+
+@pytest.mark.parametrize(("watch_level", "watch_cause"), [
+    ("full", None), ("none", None), ("agent_list", "sidecar_restarted"),
+])
+def test_a_send_to_a_writer_whose_hooks_can_confirm_it_keeps_its_check(
+    *, factory_home, library_api, hookless, watch_level, watch_cause,
+):
+    page_id, _ = hookless
+    set_state(db_uri=factory_home.db_uri, state="idle", watch_level=watch_level, watch_cause=watch_cause)
+    entered = datetime.now(UTC)
+    answer = send(client=library_api, page_id=page_id, notes=[add_note(client=library_api, page_id=page_id)],
+                  screen_box="clear").json()
+    send_id = answer["send_id"]
+    library_api.post(_delivery(send_id=send_id), json=written(entered_at=entered), headers=MAIN).raise_for_status()
+    assert _stored(factory_home=factory_home, send_id=send_id).check_due_at == entered + SUBMIT
+    assert settle_due_sends(db_uri=factory_home.db_uri, now=entered + SUBMIT) == 1
+    assert _state(factory_home=factory_home, send_id=send_id) == ("needs_attention", "typed_not_sent")
+
+
+def test_a_send_desktop_main_typed_into_a_turn_the_sidecar_missed_is_its_next_step(
+    *, factory_home, library_api, writer,
+):
+    page_id, _ = writer
+    answer = send(client=library_api, page_id=page_id, notes=[add_note(client=library_api, page_id=page_id)]).json()
+    assert (answer["delivered"], answer["writer_state"]) == ("to_type", "idle")
+    send_id = answer["send_id"]
+    report = library_api.post(_delivery(send_id=send_id), json=written(writer_state="working"), headers=MAIN)
+    assert report.json()["state"] == "next_step", report.text
+    assert _stored(factory_home=factory_home, send_id=send_id).writer_state == "working"
+    assert tray_events(db_uri=factory_home.db_uri)[-1] == (send_id, "next_step", None, "window")
 
 
 def test_a_queued_send_needs_attention_10_minutes_after_the_later_of_its_queuing_and_the_last_turn_end(

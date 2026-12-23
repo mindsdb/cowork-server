@@ -21,7 +21,7 @@ The scrub maps the run's folder to `/probe/work`, the probe's folder to `/probe`
 
 Claude Code puts another session's message, and its own notices about one, to the agent as a prompt, and fires UserPromptSubmit for it as for a prompt the user types. A message that comes while a turn runs fires its hook at that turn's next step, under the running turn's `prompt_id`. One that comes at an idle session gets a new `prompt_id`.
 
-Each `<run>.jsonl` holds the hook inputs of one session in the order Claude Code fired them, with each hook's time in whole seconds from the run's first prompt. Long waits between two turns are part of the times. The working folder, the home folder and the scratch folder are scrubbed to `/probe/...`, and the sessions' names to `probe-...`.
+Each `<run>.jsonl` holds the hook inputs of one session in the order Claude Code fired them, with each hook's time in whole seconds from the run's first prompt. Long waits between two turns are part of the times. The working folder and the scratch folder are scrubbed to `/probe/...`, the home folder to `/Users/probe`, and the sessions' names to `probe-...`.
 
 - `idle`: a user's prompt, then a message from another session at the idle prompt.
 - `midturn`: a user's prompt that runs two Bash commands, and a message that comes between them. The second command and the Stop carry the same `prompt_id` as both prompts.

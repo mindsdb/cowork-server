@@ -213,11 +213,12 @@ class CodeProjectService:
         root: Path,
         store: CodeProjectStore | None = None,
         workspaces: WorkspaceManager | None = None,
-        validator: Callable[[CodeProject], None] | None = None,
+        validator: Callable[[CodeProject, CodeProject | None], None] | None = None,
         computer_id: str = "local",
     ) -> None:
         self.store = store or CodeProjectStore(root, computer_id)
         self.workspaces = workspaces or WorkspaceManager(root)
+        #: Refuses a project's configuration, given it and the saved project it replaces, None for a new one.
         self.validator = validator
         self.computer_id = computer_id
 
@@ -271,7 +272,7 @@ class CodeProjectService:
             if "resources" in values:
                 updated = self._normalize(updated)
             if self.validator:
-                self.validator(updated)
+                self.validator(updated, project)
             for name in values:
                 setattr(project, name, getattr(updated, name))
 
@@ -519,7 +520,7 @@ class CodeProjectService:
     def _validated(self, project: CodeProject) -> CodeProject:
         normalized = self._normalize(project)
         if self.validator:
-            self.validator(normalized)
+            self.validator(normalized, None)
         return normalized
 
     @staticmethod

@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
+from sqlalchemy import exc as sa_exc
 from sqlalchemy import text
 
 from cowork.factory import events as ev
@@ -72,7 +73,7 @@ def test_four_producers_get_ten_thousand_distinct_seqs_with_no_gap(db_uri):
 
 def test_a_record_write_that_raises_stores_neither_the_event_nor_the_record(db_uri, factory_home):
     with write_transaction(db_uri=db_uri) as session:
-        session.connection().execute(text("CREATE TABLE probe_records (id INTEGER PRIMARY KEY, seq INTEGER)"))
+        session.connection().execute(text("CREATE TABLE probe_records (seq INTEGER)"))
     before = stream_position(db_uri=db_uri)
 
     def records(session, row) -> None:
@@ -91,7 +92,7 @@ def test_a_record_write_that_raises_stores_neither_the_event_nor_the_record(db_u
 
 def test_an_event_and_its_record_commit_together(db_uri, factory_home):
     with write_transaction(db_uri=db_uri) as session:
-        session.connection().execute(text("CREATE TABLE probe_records (id INTEGER PRIMARY KEY, seq INTEGER)"))
+        session.connection().execute(text("CREATE TABLE probe_records (seq INTEGER)"))
 
     def records(session, row) -> None:
         session.connection().execute(text("INSERT INTO probe_records (seq) VALUES (:seq)"), {"seq": row.seq})
@@ -137,17 +138,15 @@ def test_the_same_key_on_another_session_or_source_is_another_event(db_uri):
 
 def test_the_dedupe_index_refuses_a_second_keyed_row_written_around_the_writer(db_uri, factory_home):
     append_event(db_uri=db_uri, event=_turn(source_event_id="k"))
-    connection = factory_home.connect()
-    try:
-        with pytest.raises(sqlite3.IntegrityError):
-            connection.execute(
-                "INSERT INTO factory_events (seq, event_id, schema_version, kind, at, received_at, user_id, "
-                "project_id, session_id, source, source_event_id, data) SELECT seq + 100, event_id, "
-                "schema_version, kind, at, received_at, user_id, project_id, session_id, source, "
-                "source_event_id, data FROM factory_events"
-            )
-    finally:
-        connection.close()
+    # The SQLite helper raises sqlite3's error, and the PostgreSQL helper raises SQLAlchemy's.
+    refusal = sqlite3.IntegrityError if factory_home.database is not None else sa_exc.IntegrityError
+    with pytest.raises(refusal):
+        factory_home.execute(sql=(
+            "INSERT INTO factory_events (seq, event_id, schema_version, kind, at, received_at, user_id, "
+            "project_id, session_id, source, source_event_id, data) SELECT seq + 100, event_id, "
+            "schema_version, kind, at, received_at, user_id, project_id, session_id, source, "
+            "source_event_id, data FROM factory_events"
+        ))
 
 
 def test_a_secret_in_data_is_stored_redacted(db_uri, factory_home):
@@ -295,10 +294,10 @@ def _reply(*, reply: str | None) -> ev.TurnEnded:
     return ev.TurnEnded(**SESSION, source="hook", data=ev.TurnEndedData(turn_index=0, reason="stop", reply=reply))
 
 
-def _stored_marks(*, factory_home, seq: int) -> str | None:
-    """The ``partial_fields`` column as SQLite holds it."""
+def _stored_marks(*, factory_home, seq: int) -> list[str] | None:
+    """The ``partial_fields`` column as the database holds it, read back as Python."""
     ((marks,),) = factory_home.rows(sql="SELECT partial_fields FROM factory_events WHERE seq = ?", parameters=(seq,))
-    return marks
+    return factory_home.stored_json(marks)
 
 
 def test_an_output_of_exactly_8_kib_is_unmarked_and_one_byte_more_is_marked(db_uri, factory_home):
@@ -307,7 +306,7 @@ def test_an_output_of_exactly_8_kib_is_unmarked_and_one_byte_more_is_marked(db_u
 
     assert (whole.data["output"], whole.partial_fields) == ("a" * TOOL_OUTPUT_BYTES, [])
     assert (cut.data["output"], cut.partial_fields) == ("a" * TOOL_OUTPUT_BYTES, ["output"])
-    assert [_stored_marks(factory_home=factory_home, seq=row.seq) for row in (whole, cut)] == ["[]", '["output"]']
+    assert [_stored_marks(factory_home=factory_home, seq=row.seq) for row in (whole, cut)] == [[], ["output"]]
 
 
 def test_a_multibyte_output_under_8192_characters_but_over_8_kib_is_marked(db_uri):
@@ -564,6 +563,7 @@ def test_a_fresh_database_seeds_the_epoch_from_the_clock(empty_factory_database,
     assert before <= position.epoch <= time.time_ns() // 1_000_000
 
 
+@pytest.mark.sqlite_only
 def test_the_restore_marker_moves_the_epoch_and_goes(db_uri, factory_home):
     before = stream_position(db_uri=db_uri)
     marker = factory_home.home / f"cowork.db{RESTORE_MARKER_SUFFIX}"

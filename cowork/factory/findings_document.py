@@ -8,6 +8,7 @@ from uuid import UUID, uuid5
 from sqlalchemy import and_, func, tuple_
 from sqlmodel import Session, col, select
 
+from cowork.factory.dialect import contains_bytes
 from cowork.factory.library_contracts import Anchor, LibraryPage
 from cowork.factory.models import FactoryEventRow, FactorySessionRow, FactoryWorkItemMember, FactoryWorkItemRow, LibraryPageRow, PageBlobRow, PageVersionRow
 
@@ -79,10 +80,10 @@ def passage_writer(*, session: Session, page: LibraryPageRow, anchor: Anchor) ->
         quote = anchor.prefix.encode() + quote + (b"" if anchor.end_quote else anchor.suffix.encode())
         if body.count(quote) != 1:
             return None
-    # Compare UTF-8 blobs inside SQLite so reading a passage doesn't load the whole document history.
-    matching = func.instr(PageBlobRow.body, quote) > 0
+    # Compare UTF-8 blobs inside the database so reading a passage doesn't load the whole document history.
+    matching = contains_bytes(session, col(PageBlobRow.body), quote)
     if anchor.end_quote:
-        matching = and_(matching, func.instr(PageBlobRow.body, anchor.end_quote.encode()) > 0)
+        matching = and_(matching, contains_bytes(session, col(PageBlobRow.body), anchor.end_quote.encode()))
     missing = select(func.max(PageVersionRow.version)).join(
         PageBlobRow, col(PageBlobRow.sha256) == col(PageVersionRow.sha256),
     ).where(PageVersionRow.page_id == page.page_id, PageVersionRow.version <= anchor.version,

@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import itertools
+import json
 import os
 import shutil
 import socket
@@ -44,6 +45,7 @@ from cowork.models.project_repository import ProjectRepository
 from cowork.models.setting import Setting
 from cowork.services.project_repositories import ProjectRepositoryService
 from cowork.services.projects import ProjectService
+from tests.factory import postgres_databases
 
 
 @pytest.fixture
@@ -95,24 +97,52 @@ def roomy_go_check_budget(monkeypatch):
 
 @dataclass(frozen=True)
 class FactoryHome:
-    """One test's database file, its URI, and its COWORK_HOME."""
+    """One test's database, its URI, and its COWORK_HOME. ``database`` is the
+    SQLite file, and None when the run gives the test a PostgreSQL database
+    (tests/factory/postgres_databases.py)."""
 
     home: Path
-    database: Path
+    database: Path | None
     db_uri: str
 
+    def _database_file(self) -> Path:
+        if self.database is None:
+            raise RuntimeError("this test reads the SQLite file, and its database is PostgreSQL")
+        return self.database
+
     def connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(self.database)
+        return sqlite3.connect(self._database_file())
 
     def sha256(self) -> str:
-        return hashlib.sha256(self.database.read_bytes()).hexdigest()
+        return hashlib.sha256(self._database_file().read_bytes()).hexdigest()
 
     def rows(self, *, sql: str, parameters: tuple = ()) -> list[tuple]:
+        if self.database is None:
+            return postgres_databases.rows(db_uri=self.db_uri, sql=sql, parameters=parameters)
         connection = self.connect()
         try:
             return connection.execute(sql, parameters).fetchall()
         finally:
             connection.close()
+
+    def execute(self, *, sql: str, parameters: tuple = ()) -> None:
+        """Run and commit one statement, written with ``?`` placeholders, on either database."""
+        if self.database is None:
+            postgres_databases.execute(db_uri=self.db_uri, sql=sql, parameters=parameters)
+            return
+        connection = self.connect()
+        try:
+            with connection:
+                connection.execute(sql, parameters)
+        finally:
+            connection.close()
+
+    def stored_json(self, value: str | None) -> object:
+        """A JSON column's value, as ``rows`` returns it, as Python: SQLite
+        returns the JSON text, and PostgreSQL's JSONB arrives decoded."""
+        if self.database is None or value is None:
+            return value
+        return json.loads(value)
 
 
 @pytest.fixture(scope="session")
@@ -146,20 +176,75 @@ def factory_database_template(request, migrated_factory_database) -> Path | None
     return migrated_factory_database
 
 
+def _sqlite_only(item: pytest.Item) -> bool:
+    """Whether ``item`` runs only on SQLite: it is marked ``sqlite_only``, or it
+    starts from an empty SQLite file (``empty_factory_database``)."""
+    return item.get_closest_marker("sqlite_only") is not None or "empty_factory_database" in getattr(
+        item, "fixturenames", (),
+    )
+
+
+def pytest_collection_modifyitems(config, items):
+    """On a PostgreSQL run, leave out each test that runs only on SQLite, as
+    ``-m "not sqlite_only"`` would, so a run that requires its services
+    (tests/skip_guard.py) counts no skip for it."""
+    if not postgres_databases.factory_tests_on_postgresql():
+        return
+    left_out = [item for item in items if _sqlite_only(item)]
+    if left_out:
+        config.hook.pytest_deselected(items=left_out)
+        items[:] = [item for item in items if not _sqlite_only(item)]
+
+
+@pytest.fixture(scope="session")
+def postgres_factory_template() -> str:
+    """A PostgreSQL database org mode's ``db-migrate`` ran on, once per test process."""
+    server_uri = postgres_databases.postgres_server_uri()
+    with postgres_databases.migrated_template(server_uri=server_uri) as template:
+        yield template
+
+
 @pytest.fixture
-def factory_home(tmp_path, monkeypatch, factory_database_template) -> FactoryHome:
+def factory_db_uri(request, tmp_path) -> str:
+    """The database this test's ``factory_home`` uses: a SQLite file under
+    ``tmp_path``, or, with ``COWORK_FACTORY_TEST_DATABASE=postgres``, a copy of
+    the migrated PostgreSQL template."""
+    if not postgres_databases.factory_tests_on_postgresql():
+        yield f"sqlite:///{tmp_path / 'home' / 'cowork.db'}"
+        return
+    server_uri = postgres_databases.postgres_server_uri()
+    template = request.getfixturevalue("postgres_factory_template")
+    database_uri = postgres_databases.create_database(server_uri=server_uri, template=template)
+    yield database_uri
+    write_path.dispose_engines()
+    app_engine = db_session._engines.pop(database_uri, None)
+    if app_engine is not None:
+        app_engine.dispose()
+    postgres_databases.drop_database(server_uri=server_uri, database_uri=database_uri)
+
+
+@pytest.fixture
+def factory_home(tmp_path, monkeypatch, factory_db_uri, request) -> FactoryHome:
     """Point the app's settings at a database under ``tmp_path`` that starts as
-    a copy of ``factory_database_template``, or empty when that is None.
+    a copy of ``factory_database_template``, or empty when that is None. With
+    ``COWORK_FACTORY_TEST_DATABASE=postgres``, the database is a fresh copy of
+    the migrated PostgreSQL template instead (``factory_db_uri``).
 
     The app engine and the factory engines made for it are closed afterwards,
     and the engine cache is put back as it was.
     """
     home = tmp_path / "home"
     home.mkdir()
-    database = home / "cowork.db"
-    if factory_database_template is not None:
-        shutil.copyfile(factory_database_template, database)
-    db_uri = f"sqlite:///{database}"
+    db_uri = factory_db_uri
+    database: Path | None = None
+    if postgres_databases.factory_tests_on_postgresql():
+        # The Library's folder sits beside the SQLite file; a PostgreSQL store names it.
+        monkeypatch.setenv("COWORK_LIBRARY_DIR", str(home / "library"))
+    else:
+        database = home / "cowork.db"
+        factory_database_template = request.getfixturevalue("factory_database_template")
+        if factory_database_template is not None:
+            shutil.copyfile(factory_database_template, database)
     monkeypatch.setenv("COWORK_HOME", str(home))
     monkeypatch.setenv("DATABASE_URI", db_uri)
     get_app_settings.cache_clear()

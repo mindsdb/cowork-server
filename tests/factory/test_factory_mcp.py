@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from sqlalchemy.engine import make_url
 
 from cowork import capability_tokens
 from cowork.capability_tokens import SessionScope
@@ -620,7 +621,7 @@ async def test_a_save_to_the_writers_own_page_in_the_trash_is_not_found_and_no_s
     # Another agent's save to that page is still a denial.
     assert await library_call(client, peer, "library_write", **revision) == "not_your_page"
     audits = factory_home.rows(sql="SELECT session_id, data FROM factory_events WHERE kind = 'security.denied'")
-    assert [(session, json.loads(data)["reason"]) for session, data in audits] == [("peer", "not_your_page")]
+    assert [(session, factory_home.stored_json(data)["reason"]) for session, data in audits] == [("peer", "not_your_page")]
     assert factory_home.rows(sql="SELECT count(*) FROM page_versions WHERE page_id = ?", parameters=(saved["page_id"],)) == [(1,)]
 
 
@@ -683,7 +684,7 @@ async def test_library_owner_versions_and_audited_refusals(caller, factory_home,
     assert (await library_call(client, writer, "library_read", address=page_id))["version"] == 3
     audits = factory_home.rows(sql="SELECT session_id, data FROM factory_events WHERE kind = 'security.denied'")
     assert len(audits) == len(RESERVED_KINDS) + 1
-    assert all(session == "peer" and json.loads(data)["reason"] == "not_your_page" for session, data in audits)
+    assert all(session == "peer" and factory_home.stored_json(data)["reason"] == "not_your_page" for session, data in audits)
     reports = factory_home.rows(sql="SELECT session_id FROM factory_events WHERE kind = 'report.written' ORDER BY seq")
     assert reports == [("writer",)] * 3 + [("peer",)]
 
@@ -793,7 +794,7 @@ def _page_file(factory_home, page_id):
 
 def _actors(factory_home, page_id):
     return factory_home.rows(sql="""
-        SELECT version, base_version, json_extract(actor, '$.kind') FROM page_versions WHERE page_id = ? ORDER BY version
+        SELECT version, base_version, actor ->> 'kind' FROM page_versions WHERE page_id = ? ORDER BY version
         """, parameters=(page_id,))
 
 
@@ -833,27 +834,42 @@ async def test_library_write_saves_with_every_outbound_connection_refused(
         return refused
 
     real_connect = socket.socket.connect
+    real_getaddrinfo = socket.getaddrinfo
+    # On PostgreSQL the Factory's own database is a TCP server, so the trap lets that one host and port through.
+    # A SQLite store opens no socket, so nothing passes there.
+    database = make_url(factory_home.db_uri)
+    database_host = database.host if database.get_backend_name() == "postgresql" else None
+    database_port = database.port or 5432
 
     def connect(sock, address):
         # The MCP client here runs in process, so only a network socket counts.
         if sock.family == getattr(socket, "AF_UNIX", None):
             return real_connect(sock, address)
+        if database_host is not None and address[0] in {"127.0.0.1", "::1"} and address[1] == database_port:
+            return real_connect(sock, address)
         return refuse("connect")(sock, address)
 
-    monkeypatch.setattr(socket.socket, "connect", connect)
-    monkeypatch.setattr(socket.socket, "connect_ex", refuse("connect_ex"))
-    monkeypatch.setattr(socket, "create_connection", refuse("create_connection"))
-    monkeypatch.setattr(socket, "getaddrinfo", refuse("getaddrinfo"))
-    # The trap catches a real outbound attempt before it is trusted to see none.
-    with pytest.raises(OSError), socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        probe.connect(("192.0.2.1", 443))
-    assert attempts == ["connect"]
-    attempts.clear()
-    saved = await library_call(client, writer, "library_write", kind="findings", title="Clock test", page_id=page_id,
-                               markdown="v1\nOffline\n", base_version=1)
-    assert saved == {"page_id": page_id, "version": 2, "concurrent_with": None}
-    assert _page_file(factory_home, page_id).read_bytes() == b"v1\nOffline\n"
-    assert attempts == []
+    def getaddrinfo(host, *args, **kwargs):
+        if database_host is not None and host == database_host:
+            return real_getaddrinfo(host, *args, **kwargs)
+        return refuse("getaddrinfo")(host, *args, **kwargs)
+
+    # The trap comes off before the fixtures' teardown, which drops a PostgreSQL test database.
+    with monkeypatch.context() as trap:
+        trap.setattr(socket.socket, "connect", connect)
+        trap.setattr(socket.socket, "connect_ex", refuse("connect_ex"))
+        trap.setattr(socket, "create_connection", refuse("create_connection"))
+        trap.setattr(socket, "getaddrinfo", getaddrinfo)
+        # The trap catches a real outbound attempt before it is trusted to see none.
+        with pytest.raises(OSError), socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.connect(("192.0.2.1", 443))
+        assert attempts == ["connect"]
+        attempts.clear()
+        saved = await library_call(client, writer, "library_write", kind="findings", title="Clock test", page_id=page_id,
+                                   markdown="v1\nOffline\n", base_version=1)
+        assert saved == {"page_id": page_id, "version": 2, "concurrent_with": None}
+        assert _page_file(factory_home, page_id).read_bytes() == b"v1\nOffline\n"
+        assert attempts == []
 
 
 async def test_library_window_reads_each_version_and_404s_the_rest(
@@ -1165,7 +1181,7 @@ def denials(factory_home, session_id):
     rows = factory_home.rows(
         sql="SELECT data FROM factory_events WHERE kind = 'security.denied' AND session_id = ?", parameters=(session_id,),
     )
-    return [(json.loads(data)["route"], json.loads(data)["reason"]) for data, in rows]
+    return [(factory_home.stored_json(data)["route"], factory_home.stored_json(data)["reason"]) for data, in rows]
 
 
 def kept_versions(factory_home, page_id):
@@ -1194,7 +1210,7 @@ async def test_an_agent_started_to_update_a_page_saves_it_as_its_writer_would(ca
     assert factory_home.rows(sql=page, parameters=(page_id,)) == [
         ("writer", "build", "findings", "Clock test", "Why does the clock drift?"),
     ]
-    assert [(version, json.loads(actor)) for version, _, actor in kept_versions(factory_home, page_id)] == [
+    assert [(version, factory_home.stored_json(actor)) for version, _, actor in kept_versions(factory_home, page_id)] == [
         (1, {"kind": "session", "id": "writer"}), (2, {"kind": "session", "id": "updater"}),
     ]
     assert _actors(factory_home, page_id) == [(1, None, "session"), (2, 1, "session")]
@@ -1204,7 +1220,7 @@ async def test_an_agent_started_to_update_a_page_saves_it_as_its_writer_would(ca
     )
     # The updater's save names it, so the page's saved line credits it, and it moves the updater's own work
     # item in the Inbox, not the page's. The writer's own saves carry no name.
-    assert [(session, item, json.loads(data)["version"], json.loads(data).get("actor_name", "absent"))
+    assert [(session, item, factory_home.stored_json(data)["version"], factory_home.stored_json(data).get("actor_name", "absent"))
             for session, item, data in reports] == [("writer", "work", 1, "absent"), ("updater", "update-work", 2, "updater")]
     # The page stays its writer's to save too.
     again = await library_call(client, writer, "library_write", **CLOCK_TEST, markdown="v3\n", page_id=page_id, base_version=2)
@@ -1310,12 +1326,9 @@ async def test_a_page_column_on_a_start_box_agents_record_grants_nothing(caller,
     scope, _, client = caller
     page_id = await written_page(client, agent_token(scope, "writer"))
     plain = started_token(scope, "plain")
-    connection = factory_home.connect()
-    try:
-        connection.execute("UPDATE factory_session_records SET update_page_id = ? WHERE session_id = 'plain'", (page_id,))
-        connection.commit()
-    finally:
-        connection.close()
+    factory_home.execute(
+        sql="UPDATE factory_session_records SET update_page_id = ? WHERE session_id = 'plain'", parameters=(page_id,),
+    )
     stored = "SELECT started_by, update_page_id FROM factory_session_records WHERE session_id = 'plain'"
     assert factory_home.rows(sql=stored) == [("user", page_id)]
     versions_before = kept_versions(factory_home, page_id)
@@ -1352,7 +1365,7 @@ async def test_a_page_address_typed_into_a_start_grants_its_agent_nothing(caller
     (data,), = factory_home.rows(
         sql="SELECT data FROM factory_events WHERE kind = 'report.written' AND session_id = ?", parameters=(sent.session_id,),
     )
-    assert sent.name.startswith("start-work-") and json.loads(data)["actor_name"] == sent.name
+    assert sent.name.startswith("start-work-") and factory_home.stored_json(data)["actor_name"] == sent.name
 
 
 async def test_an_update_agents_write_by_title_makes_its_own_page(caller, factory_home):
@@ -1927,7 +1940,9 @@ async def test_a_repeated_proposal_answers_the_open_one(caller, factory_work_ite
 
     first = (await propose(coordinator))["proposal_ask_id"]
     for _ in range(3):
-        assert await propose(coordinator, line="Build it again.") == {"proposal_ask_id": first, "state": "already_open"}
+        assert await propose(coordinator, line="Build it again.") == {
+            "proposal_ask_id": first, "state": "already_open", "waiting_agent": "build",
+        }
     (card,) = open_asks(scope.db_uri)
     assert card.proposal.start_line == "Build the fix."
     # Another agent, or another coordinator, opens its own card.

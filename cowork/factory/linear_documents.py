@@ -1,7 +1,7 @@
 """Read and write an issue's findings document through its project's selected Linear connection."""
 
 from functools import cached_property
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel
@@ -22,6 +22,8 @@ class DocumentBody(BaseModel):
 
 
 class DocumentProvider(LinearProvider):
+    container_kind: Literal["issue", "project"] = "issue"
+
     @cached_property
     def _account_call(self):
         return self.integrations.pin_project_linear_graphql(project=self.project, connection_name=self.connection)
@@ -42,18 +44,19 @@ class DocumentProvider(LinearProvider):
         nodes = self._query(
             """query FactoryFindingsDocument($filter: DocumentFilter!) {
                  documents(first: 1, filter: $filter, includeArchived: true) {
-                   nodes { id content url archivedAt trashed issue { id } }
+                   nodes { id content url archivedAt trashed issue { id } project { id } }
                  }
                }""",
             filter={"id": {"eq": document_id}},
         )["documents"]["nodes"]
+        if not isinstance(nodes, list):
+            raise LinearRefusal("document_unavailable")
         if not nodes:
             return None
         return self._document(nodes[0], issue_id=issue_id, document_id=document_id)
 
-    @staticmethod
-    def _document(doc: dict, *, issue_id: str, document_id: str) -> DocumentBody:
-        if (doc["id"] != document_id or (doc["issue"] or {}).get("id") != issue_id
+    def _document(self, doc: dict, *, issue_id: str, document_id: str) -> DocumentBody:
+        if (doc["id"] != document_id or (doc[self.container_kind] or {}).get("id") != issue_id
                 or doc["trashed"] or doc["archivedAt"]):
             raise LinearRefusal("document_unavailable")
         url = urlsplit(doc["url"])
@@ -71,9 +74,9 @@ class DocumentProvider(LinearProvider):
     def create_document(self, *, document_id: str, issue_id: str, title: str, body: str) -> DocumentBody:
         result = self._mutate(
             """mutation FactoryFindingsCreate($input: DocumentCreateInput!) {
-                 documentCreate(input: $input) { success document { id content url archivedAt trashed issue { id } } }
+                 documentCreate(input: $input) { success document { id content url archivedAt trashed issue { id } project { id } } }
                }""",
-            "documentCreate", input={"id": document_id, "issueId": issue_id, "title": title, "content": body},
+            "documentCreate", input={"id": document_id, f"{self.container_kind}Id": issue_id, "title": title, "content": body},
         )
         return self._acknowledgement(result, issue_id=issue_id, document_id=document_id)
 
@@ -84,7 +87,7 @@ class DocumentProvider(LinearProvider):
             raise LinearRefusal("empty_document")
         result = self._mutate(
             """mutation FactoryFindingsUpdate($id: String!, $input: DocumentUpdateInput!) {
-                 documentUpdate(id: $id, input: $input) { success document { id content url archivedAt trashed issue { id } } }
+                 documentUpdate(id: $id, input: $input) { success document { id content url archivedAt trashed issue { id } project { id } } }
                }""",
             "documentUpdate", id=document_id, input={"content": body},
         )

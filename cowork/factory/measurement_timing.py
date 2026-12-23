@@ -302,7 +302,7 @@ def _historical_tool_turn(session: Session, event: ToolUsed) -> int | None:
         MeasurementClock.session_id == event.session_id, MeasurementClock.harness_session_id == event.harness_session_id,
     )
     if event.prompt_id is not None:
-        openers = select(col(FactoryEventRow.data)["turn_index"].as_integer()).where(
+        openers = select(col(FactoryEventRow.turn_index)).where(
             FactoryEventRow.session_id == event.session_id, FactoryEventRow.harness_session_id == event.harness_session_id,
             col(FactoryEventRow.kind).in_(("turn.started", "mail.wake_observed")), FactoryEventRow.prompt_id == event.prompt_id,
         )

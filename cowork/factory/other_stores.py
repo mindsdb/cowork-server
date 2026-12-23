@@ -49,6 +49,7 @@ from cowork.factory.contract import (
     STORE_DATABASE,
     LibraryFolderClashKind,
 )
+from cowork.factory.dialect import is_postgresql_uri
 from cowork.factory.environment import process_quarantine_bucket
 from cowork.factory.models import (
     FactoryHostedTab,
@@ -224,7 +225,10 @@ def _read(*, database: Path, queries: Sequence[_Query]) -> _Rows:
 
 def _each_store[T](*, db_uri: str, queries: Sequence[_Query], take: Callable[[_Rows], T]) -> list[T]:
     """What ``take`` makes of each other store's rows for ``queries``. A store that can't be read, or whose rows
-    ``take`` can't read, is left out with a warning."""
+    ``take`` can't read, is left out with a warning. A PostgreSQL ``db_uri`` is cowork-server's own store, which is
+    none of a desktop build's stores, so it has no other stores and reads no SQLite file under the shared home."""
+    if is_postgresql_uri(db_uri):
+        return []
     taken = []
     for database in _other_databases(db_uri=db_uri):
         try:

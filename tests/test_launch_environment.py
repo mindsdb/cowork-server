@@ -299,15 +299,16 @@ _RAW_READS_ALLOWED: Mapping[_RawRead, str] = {
     _RawRead("cowork/cli.py", "main", "COWORK_APP_SECRET_STDIN"): (
         "runs before the scrub, and before .env joins the environment"
     ),
-    _RawRead("cowork/cli.py", "main", "COWORK_EXPORT_PDF_ENGINE"): (
-        "runs before the scrub, to keep the PDF setting the server started with"
-    ),
-    _RawRead("cowork/cli.py", "main", "COWORK_EXPORT_RENDER_URL"): (
-        "runs before the scrub, to keep the PDF setting the server started with"
-    ),
     _RawRead("cowork/cli.py", "main", _WHOLE_ENVIRONMENT): (
-        "runs before the scrub: a copy of the environment the server started with, and a pass that drops "
-        "each name load_dotenv added under another spelling of a started name"
+        "runs before the scrub: a copy of the environment the server started with"
+    ),
+    _RawRead("cowork/cli.py", "_drop_added_names", _WHOLE_ENVIRONMENT): (
+        "runs before the scrub: drops the names load_dotenv added under another spelling of a started "
+        "name, and the launch-only names and tenancy it added"
+    ),
+    _RawRead("cowork/common/env_lines.py", "launched_auth_base", _WHOLE_ENVIRONMENT): (
+        "reads the environment and the copy the scrub moves COWORK_* names into (captured_environment), "
+        "so a launched auth base the scrub moved still counts"
     ),
     _RawRead("cowork/common/settings/app_settings.py", "AppSettings", "COWORK_SERVER_OWNER"): (
         "a field default, evaluated at import, before the scrub"
@@ -333,6 +334,9 @@ _RAW_READS_ALLOWED: Mapping[_RawRead, str] = {
     _RawRead("cowork/factory/repository_asks.py", "_make_branch", _WHOLE_ENVIRONMENT): (
         "hands it to work_item_branch's Git, which drops every COWORK_* and MINDSHUB_* name: an agent's "
         "repository_add carries no environment of desktop main's, and the base's fetch needs the SSH agent"
+    ),
+    _RawRead("cowork/coding/windows_setup.py", "run", _WHOLE_ENVIRONMENT): (
+        "hands it to check_sandbox.check_environment, which keeps only platform and proxy names"
     ),
     _RawRead("cowork/coding/runtime_worker.py", "main", "COWORK_RUNTIME_SERVER"): (
         "the cowork-code-runtime command's own process, which never scrubs"

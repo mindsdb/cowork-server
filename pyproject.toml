@@ -165,6 +165,9 @@ dependencies = [
     # The http2 extra (h2) is for APNs, which only speaks HTTP/2
     # (cowork/services/push/apns.py).
     "httpx[http2]>=0.27",
+    # cowork.cli.main makes every TLS client in the server trust the operating
+    # system's root store with it. anton-agent and httpx2 depend on it too.
+    "truststore>=0.10.4",
     # Structured app-server integration with a pinned, bundled Codex runtime;
     # users do not need to install a separate CLI.
     "openai-codex==0.154.0",
@@ -211,6 +214,7 @@ dependencies = [
     # Export: Markdown rendering, the fetch-free HTML inliner (lxml parses,
     # tinycss2 rewrites CSS) and the Word writer.
     "markdown==3.11.2",
+    "markdown-it-py==4.2.0",
     # A doc's page and PDF highlight code blocks (cowork/docs/highlight.py).
     "pygments==2.20.0",
     "python-docx==1.2.0",
@@ -316,5 +320,6 @@ markers = [
     "production_read_only: GET-only smoke selected by the production nightly",
     "redis_service: needs a Redis at COWORK_TEST_REDIS_URL; runs in make test/services",
     "postgres_service: needs a disposable PostgreSQL at COWORK_TEST_POSTGRES_URI; runs in make test/services",
+    "sqlite_only: a Factory test of the desktop's SQLite store (its file, its query plans, its migrations); skipped when COWORK_FACTORY_TEST_DATABASE=postgres",
     "link_title_sync: runs the real turn-end link title sync instead of the autouse no-op",
 ]

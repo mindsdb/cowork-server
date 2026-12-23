@@ -25,6 +25,41 @@ def submit(measurement_store, observation, at):
     record_request(db_uri=measurement_store.db_uri, request=observation, now=when(at))
 
 
+def fail_inserts(store, *, trigger, request_id, message):
+    """Make each insert of ``request_id`` into factory_request_records fail with ``message``, through a trigger
+    named ``trigger``. SQLite's RAISE(ABORT) and PostgreSQL's check_violation both reach the writer as an
+    IntegrityError."""
+    if store.database is not None:
+        store.execute(sql=f"""
+            CREATE TRIGGER {trigger} BEFORE INSERT ON factory_request_records WHEN NEW.request_id = '{request_id}'
+            BEGIN SELECT RAISE(ABORT, '{message}'); END
+        """)
+        return
+    store.execute(sql=f"""
+        CREATE FUNCTION {trigger}() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF NEW.request_id = '{request_id}' THEN
+                RAISE EXCEPTION '{message}' USING ERRCODE = 'check_violation';
+            END IF;
+            RETURN NEW;
+        END
+        $$
+    """)
+    store.execute(sql=f"""
+        CREATE TRIGGER {trigger} BEFORE INSERT ON factory_request_records
+        FOR EACH ROW EXECUTE FUNCTION {trigger}()
+    """)
+
+
+def stop_failing_inserts(store, *, trigger):
+    """Drop the trigger ``fail_inserts`` made, and on PostgreSQL its function."""
+    if store.database is not None:
+        store.execute(sql=f"DROP TRIGGER {trigger}")
+        return
+    store.execute(sql=f"DROP TRIGGER {trigger} ON factory_request_records")
+    store.execute(sql=f"DROP FUNCTION {trigger}()")
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_retries_with_one_producer_id_and_changed_delivery_ids(measurement_store, legacy):
     emit(measurement_store, "turn.started", 0, turn_index=0, opened_by="user")
@@ -32,13 +67,11 @@ def test_retries_with_one_producer_id_and_changed_delivery_ids(measurement_store
     second = request("api", 3, attempt=2, source_event_id="client")
     submit(measurement_store, first, 0)
     if legacy:
-        with measurement_store.connect() as db:
-            db.execute("UPDATE factory_pending_requests SET source_event_id='client'")
+        measurement_store.execute(sql="UPDATE factory_pending_requests SET source_event_id='client'")
     submit(measurement_store, first.model_copy(update={"request_id": "alias-1"}), 1)
     submit(measurement_store, second, 3)
     if legacy:
-        with measurement_store.connect() as db:
-            db.execute("UPDATE factory_events SET source_event_id='client' WHERE kind='usage.request'")
+        measurement_store.execute(sql="UPDATE factory_events SET source_event_id='client' WHERE kind='usage.request'")
     submit(measurement_store, first.model_copy(update={"request_id": "alias-1-again"}), 4)
     submit(measurement_store, second.model_copy(update={"request_id": "alias-2"}), 4)
     emit(measurement_store, "turn.ended", 10, turn_index=0, reason="stop")
@@ -85,16 +118,11 @@ def test_a_failed_settlement_leaves_healthy_rows_committed_and_can_retry(measure
     submit(measurement_store, request("fail", 0), 0)
     submit(measurement_store, request("healthy", 1, maker="subagent", agent_id="other"), 1)
     emit(measurement_store, "turn.ended", 5, turn_index=0, reason="stop")
-    with measurement_store.connect() as db:
-        db.execute("""
-            CREATE TRIGGER fail_one BEFORE INSERT ON factory_request_records WHEN NEW.request_id = 'fail'
-            BEGIN SELECT RAISE(ABORT, 'invalid observation'); END
-        """)
+    fail_inserts(measurement_store, trigger="fail_one", request_id="fail", message="invalid observation")
     assert flush_due_requests(db_uri=measurement_store.db_uri, now=when(35)) == 1
     assert measurement_store.rows(sql="SELECT request_id FROM factory_request_records") == [("healthy",)]
     assert measurement_store.rows(sql="SELECT request_id, retry_at IS NOT NULL FROM factory_pending_requests") == [("fail", 1)]
-    with measurement_store.connect() as db:
-        db.execute("DROP TRIGGER fail_one")
+    stop_failing_inserts(measurement_store, trigger="fail_one")
     assert flush_due_requests(db_uri=measurement_store.db_uri, now=when(40)) == 1
     assert measurement_store.rows(sql="SELECT COUNT(*), SUM(working_seconds), SUM(usd_list) FROM factory_request_records") == [(2, 5, 2000)]
 
@@ -103,11 +131,7 @@ def test_late_calls_can_settle_around_an_earlier_failed_attempt(measurement_stor
     emit(measurement_store, "turn.started", 0, turn_index=0, opened_by="user")
     submit(measurement_store, request("first", 2), 2)
     emit(measurement_store, "turn.ended", 10, turn_index=0, reason="stop")
-    with measurement_store.connect() as db:
-        db.execute("""
-            CREATE TRIGGER fail_first BEFORE INSERT ON factory_request_records WHEN NEW.request_id='first'
-            BEGIN SELECT RAISE(ABORT, 'hold this attempt'); END
-        """)
+    fail_inserts(measurement_store, trigger="fail_first", request_id="first", message="hold this attempt")
     with pytest.raises(IntegrityError, match="hold this attempt"):
         flush_due_requests(db_uri=measurement_store.db_uri, now=when(40))
     submit(measurement_store, request("prefix", 0), 45)
@@ -116,8 +140,7 @@ def test_late_calls_can_settle_around_an_earlier_failed_attempt(measurement_stor
         ("overlap", 0), ("prefix", 2),
     ]
     assert measurement_store.rows(sql="SELECT request_id, reserved_seconds FROM factory_pending_requests") == [("first", 8)]
-    with measurement_store.connect() as db:
-        db.execute("DROP TRIGGER fail_first")
+    stop_failing_inserts(measurement_store, trigger="fail_first")
     assert flush_due_requests(db_uri=measurement_store.db_uri, now=when(120)) == 1
     assert measurement_store.rows(sql="SELECT COUNT(*), SUM(working_seconds), SUM(usd_list) FROM factory_request_records") == [(3, 10, 3000)]
 

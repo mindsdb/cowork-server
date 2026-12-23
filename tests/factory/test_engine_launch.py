@@ -27,7 +27,7 @@ from cowork.common.settings import runtime_credential, user_settings
 from cowork.common.structured_logging import make_formatter
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE
-from cowork.factory import engine_launch, launches
+from cowork.factory import engine_launch, launches, team_guidance
 from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH, GO_CHECK_PATH, LAUNCH_FAILED_PATH, GoCheckRequest
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event, events_after
@@ -554,6 +554,7 @@ async def test_engine_reopen_and_agent_page_refuse_a_damaged_confirmed_pin(
     service, engine = local_engine
     (factory_home.home / "projects" / "alpha").mkdir(parents=True)
     monkeypatch.setattr(launches, "desktop_coding_root", lambda: service.store.root)
+    monkeypatch.setattr(team_guidance, "desktop_coding_root", lambda: service.store.root)
     sid = str(uuid4())
     async with api as client:
         receipt = await _start(client=client, body=body)
@@ -710,6 +711,7 @@ async def test_an_engine_agent_bundles_the_teams_claiming_skill_and_still_skips_
     (factory_home.home / "projects" / "alpha").mkdir(parents=True)
     # The engine's Code store is the desktop's, where the go reads the team's sources.
     monkeypatch.setattr(launches, "desktop_coding_root", lambda: service.skill_library.root.parent)
+    monkeypatch.setattr(team_guidance, "desktop_coding_root", lambda: service.skill_library.root.parent)
     repo = repository(tmp_path, "team-skills")
     commit_start_work(repo, body="The team's way, one.")
     (repo / "skills" / "notes").mkdir()
@@ -749,6 +751,7 @@ async def test_an_engine_agent_whose_team_source_is_gone_starts_with_the_built_i
     service, engine = local_engine
     (factory_home.home / "projects" / "alpha").mkdir(parents=True)
     monkeypatch.setattr(launches, "desktop_coding_root", lambda: service.skill_library.root.parent)
+    monkeypatch.setattr(team_guidance, "desktop_coding_root", lambda: service.skill_library.root.parent)
     repo = repository(tmp_path, "team-skills")
     commit_start_work(repo, body="The team's way, one.")
     source = service.skill_library.add(str(repo), git(repo, "branch", "--show-current"), "Team standards")
@@ -770,7 +773,7 @@ async def test_an_engine_agent_whose_team_source_is_gone_starts_with_the_built_i
     assert (service.skill_runtime.snapshots / session_id / "start-work" / "SKILL.md").read_bytes() == (
         skill_runtime.BUILTIN_SKILLS_DIR / "start-work" / "SKILL.md"
     ).read_bytes()
-    [logged] = [record for record in caplog.records if record.name == skill_runtime.__name__
+    logged, *_ = [record for record in caplog.records if record.name == team_guidance.__name__
                 and getattr(record, "event", None) == "factory_team_source_unavailable"]
     # The JSON log line keeps only the fields ``EVENT_FIELDS`` names, so the source id must be one of them.
     line = json.loads(make_formatter().format(logged))
@@ -821,6 +824,7 @@ async def test_an_engine_go_whose_catalog_of_team_sources_cant_be_read_refuses_a
     service, engine = local_engine
     (factory_home.home / "projects" / "alpha").mkdir(parents=True)
     monkeypatch.setattr(launches, "desktop_coding_root", lambda: service.skill_library.root.parent)
+    monkeypatch.setattr(team_guidance, "desktop_coding_root", lambda: service.skill_library.root.parent)
     repo = repository(tmp_path, "team-skills")
     commit_start_work(repo, body="The team's way, one.")
     source = service.skill_library.add(str(repo), git(repo, "branch", "--show-current"), "Team standards")
@@ -907,9 +911,8 @@ async def test_setup_failure_requires_start_anyway_and_checked_reservation(api, 
         other = await _start(client=client, body={**body, "request_id": str(uuid4())})
         go = _go(receipt=receipt, session_id=reserved_id)
         await _prepare(client=client, receipt=receipt, session_id=reserved_id)
-        with factory_home.connect() as db:
-            db.execute("UPDATE factory_worktrees SET setup=? WHERE session_id=?",
-                       ('{"ok":false,"output":"setup failed","timed_out":false}', reserved_id))
+        factory_home.execute(sql="UPDATE factory_worktrees SET setup=? WHERE session_id=?",
+                             parameters=('{"ok":false,"output":"setup failed","timed_out":false}', reserved_id))
         refused = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
         assert (refused.status_code, refused.json()["detail"]) == (409, "engine_worktree_not_ready")
         wrong_receipt = {**_go(receipt=other, session_id=reserved_id), "allow_failed_setup": True}

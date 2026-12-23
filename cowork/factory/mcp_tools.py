@@ -110,8 +110,8 @@ from cowork.factory.tray import (
 )
 from cowork.factory.tray_message import tray_text
 from cowork.factory.work_item_contracts import (
-    ORIGIN_URL_MAX_CHARS, SUGGESTION_REASON_MAX_CHARS, TODO_TEXT_MAX_CHARS, Depth, RepositoriesFrom, SourceLink, TodoTitle,
-    WorkItem, WorkItemState, WorkItemSummary, WorkKind, short_work_item_id,
+    ORIGIN_URL_MAX_CHARS, SUGGESTION_REASON_MAX_CHARS, TODO_TEXT_MAX_CHARS, Depth, RepositoriesFrom,
+    RepositoriesOutcome, SourceLink, TodoTitle, WorkItem, WorkItemState, WorkItemSummary, WorkKind, short_work_item_id,
 )
 from cowork.factory.work_item_repositories import (
     WorkItemProjectNotFound,
@@ -213,8 +213,11 @@ class WorkItemListResult(ToolResult):
 class SessionProposeResult(ToolResult):
     proposal_ask_id: str
     #: ``open``: this call opened the card, or a replacement's. ``already_open``: the card waited before this call,
-    #: and the start line and the picks this call sent are not on it. The user has answered neither yet.
+    #: and the start line and the picks this call sent are not on it. The user may have clicked its Start already, with
+    #: no launch yet.
     state: Literal["open", "already_open"]
+    #: The agent the waiting card starts, with ``already_open`` alone. It can be another than this call's.
+    waiting_agent: FlowAgent | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class WorkItemProposeResult(ToolResult):
@@ -397,6 +400,10 @@ class WorkItemSuggestInput(ToolInput):
 class WorkItemSuggestResult(ToolResult):
     #: The suggestion is stored, in place of any older one.
     stored: Literal[True] = True
+    #: What became of the repositories the call named, or absent when it named none: they are the work item's
+    #: (``applied``), or its list stays because the user changed it (``user_changed``), clicked Start (``started``), or
+    #: its branch or its PR fixes it (``fixed``).
+    repositories: RepositoriesOutcome | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class RepositoryAddInput(ToolInput):
@@ -679,6 +686,7 @@ def _session_propose(caller: Caller, args: SessionProposeInput) -> SessionPropos
         raise ToolRefusal("invalid_argument") from None
     return SessionProposeResult(
         proposal_ask_id=proposed.ask_id, state="already_open" if proposed.already_open else "open",
+        waiting_agent=proposed.waiting_agent,
     )
 
 
@@ -983,14 +991,18 @@ def _work_item_note_append(caller: Caller, args: WorkItemNoteAppendInput) -> Wor
 def _work_item_suggest(caller: Caller, args: WorkItemSuggestInput) -> WorkItemSuggestResult:
     scope = caller.scope
     try:
-        store_suggestion(
+        outcome = store_suggestion(
             db_uri=scope.db_uri, owner=scope.user_id, project_id=scope.project_id, session_id=caller.session_id,
             work_item_id=args.work_item_id, work_kind=args.work_kind, model=args.model, depth=args.depth,
             reason=args.reason, repositories=args.repositories, repositories_from=args.repositories_from,
         )
     except WorkItemSuggestRefused as refusal:
         raise ToolRefusal(str(refusal)) from None
-    return WorkItemSuggestResult()
+    except WorkItemProjectNotFound:
+        raise ToolRefusal("project_not_found") from None
+    except WorkItemRepositoryError as error:
+        raise ToolRefusal(f"repository_unavailable: {error}") from None
+    return WorkItemSuggestResult(repositories=outcome)
 
 
 def _work_item_create(caller: Caller, args: WorkItemCreateInput) -> WorkItemCreateResult:
@@ -1336,7 +1348,8 @@ SESSION_PROPOSE = Tool(
         " user starts it this call opens nothing: suggest its picks with work_item_suggest, and put what the agent"
         " should know in the description with work_item_note_append."
         " While your proposal of the same agent on the same work item is open, a second call opens nothing either."
-        " Both answer the waiting card's proposal_ask_id with state already_open, and the card takes neither the"
+        " Both answer the waiting card's proposal_ask_id with state already_open and, as waiting_agent, the agent that"
+        " card starts, which can be another than yours. The card takes neither the"
         " start line nor the picks you sent, so never tell the user it has them. To propose replacing yourself, set flow_agent to coordinator and"
         " replaces to your own name or session ID. Omit work_item_id, start_line, and the work-item settings."
         " The user reviews the successor's start line and settings in the coordinator panel."
@@ -1421,7 +1434,7 @@ STEP_DONE = Tool(
     name="step_done", input_model=StepDoneInput,
     description=(
         "Report a work step with agent_step alone. For a declared stop, send its agent_step and summary only, "
-        "then end your turn. Read skill_stop with work_item_get for the person's answer. For Sign-off, send agent_step='sign_off' and summary, "
+        "then end your turn. While that stop is open, a new summary replaces it. Read skill_stop with work_item_get for the person's answer. For Sign-off, send agent_step='sign_off' and summary, "
         "without next. The Plan agent submits the full draft this way and ends its turn. Keep the draft within "
         f"{START_DRAFT_MAX_CHARS:,} characters and leave credential-shaped name: value or name=value text out of it: "
         "Cowork opens only a draft it can show in full. When the person signs off, Cowork adds the draft to the work "
@@ -1553,7 +1566,9 @@ WORK_ITEM_SUGGEST = Tool(
         " and the project's Context, with repositories_from naming which: Plan and each later agent get folders only"
         " in them, so pick the fewest the work needs, and an agent can ask to add one later. A newer call replaces"
         " your older suggestion. Your repositories become the work item's or the to-do's at once while the user hasn't"
-        " changed its list or started it, and its card lists them. Storing changes nothing else: no kind, pick or mode"
+        " changed its list or started it, and its card lists them. The answer's repositories says applied, or why its"
+        " list stays: user_changed, started, or fixed by its branch or PR, so never tell the user it has your"
+        " repositories then. Storing changes nothing else: no kind, pick or mode"
         " changes, no agent starts and no ask opens, and only the user's Start applies the rest."
     ),
     input_model=WorkItemSuggestInput,

@@ -91,6 +91,151 @@ def test_signed_plan_auto_and_three_handoffs_survive_duplicate_delivery(store):
     assert all(f"Finished {name}" in changes for name in ("start work", "build", "review"))
 
 
+@pytest.mark.parametrize("plan, log", [
+    pytest.param("", "", id="omitted"),
+    pytest.param("## Signed plan\n\n> Short draft.\n\n",
+                 "## Change log\n\n**2026-12-23 11:2x** · Build: Agent entry.\n", id="rewritten"),
+])
+def test_current_build_save_keeps_the_signed_plan_and_one_log_entry_per_handoff(store, plan, log):
+    scope, project = store
+    item = create_work_item(**scope, project_id=project, item=WorkItemCreate(title="Check the export"))
+    page_id = findings_page_id(item.id)
+    join_work_item(**scope, work_item_id=item.id, session_id="build")
+
+    def handoff(*, stage, summary, signed_plan=None):
+        with write_transaction(db_uri=scope["db_uri"]) as db:
+            library.append_findings_handoff(
+                session=db, item=item, stage=stage, session_id=stage, handoff_id=f"handoff:{stage}",
+                summary=summary, signed_plan=signed_plan, at=datetime.now(UTC),
+            )
+
+    handoff(stage="start_work", summary="Ready to build.", signed_plan="## Story\n\nKeep both columns.")
+    head = library.get_page(**scope, page_id=page_id)
+    changes = "## Decisions\n\nKeep the order for compatibility.\n\n## Findings\n\n### Build\n\nBoth columns exported."
+    library.write_page(
+        **scope, project_id=project, session_id="build", work_item_id=item.id, flow_agent="build", harness="anton",
+        kind="findings", title=head.title, page_id=page_id, base_version=head.version, markdown=f"{plan}{changes}\n\n{log}",
+    )
+    for _ in range(2):
+        handoff(stage="build", summary="Export verified.")
+    handoff(stage="review", summary="Approved.")
+
+    text = library.get_page(**scope, page_id=page_id).body_markdown
+    assert text.count("## Signed plan") == text.count("## Change log") == 1
+    assert "> ## Story\n> \n> Keep both columns." in text
+    assert "Short draft." not in text
+    assert changes in text
+    assert text.count("· Plan: Ready to build.") == 1
+    assert text.count("· Build: Export verified.") == 1
+    assert text.count("· Review: Approved.") == 1
+    assert "Agent entry." not in text
+
+
+@pytest.mark.parametrize("writer", ["member", "first-report", "library-update"])
+def test_agent_save_preserves_the_persons_plan_notes_and_log_entry(store, writer):
+    from cowork.factory import events
+    from cowork.factory.event_stream import append_event
+    from cowork.factory.records import launch_pick
+
+    scope, project = store
+    item = create_work_item(**scope, project_id=project, item=WorkItemCreate(title="Revise the export"))
+    page_id = findings_page_id(item.id)
+    join_work_item(**scope, work_item_id=item.id, session_id="build")
+    head = library.get_page(**scope, page_id=page_id)
+    plan = "## Signed plan\n\n> Edited by the user.\n\n### Notes\n\nKeep the heading."
+    log = "## Change log\n\nUser added a column."
+    library.save_page_version(
+        **scope, page_id=page_id, base_version=head.version,
+        markdown=f"{plan}\n\n## Findings\n\n### Plan\n\nEarlier finding.\n\n{log}\n",
+        summary=None, save_id=str(uuid4()),
+    )
+    current = library.get_page(**scope, page_id=page_id)
+    target = {} if writer == "first-report" else {"page_id": page_id, "base_version": current.version}
+    work_item_id = item.id
+    if writer == "library-update":
+        work_item_id = create_work_item(**scope, project_id=project, item=WorkItemCreate(title="Update")).id
+        pick = events.HarnessPick(harness="claude_code", launch_mode="own_login", mode="manual")
+        append_event(db_uri=scope["db_uri"], event=events.SessionLaunching(
+            user_id=scope["owner_user_id"], project_id=project, session_id="updater", work_item_id=work_item_id,
+            harness="claude_code", source="launcher", data=events.SessionLaunchingData(
+                name="Updater", flow_agent="build", mode="manual", launch=launch_pick(launched=pick),
+                started_by="library_update", update_page_id=page_id,
+            ),
+        ))
+    saved = library.write_page(
+        **scope, project_id=project, session_id="updater" if writer == "library-update" else "build",
+        work_item_id=work_item_id, flow_agent="build", harness="claude_code",
+        kind="findings", title=current.title, **target,
+        markdown="## Signed plan\n\n> Agent draft.\n\n## Findings\n\nExtra column exported.\n\n## Change log\n\nAgent log.\n",
+    )
+    assert saved.page_id == page_id
+    text = library.get_page(**scope, page_id=page_id).body_markdown
+    assert plan in text and log in text
+    assert text.count("## Signed plan") == text.count("## Change log") == 1
+    assert "Extra column exported." in text
+    if writer == "first-report":
+        assert "### Plan\n\nEarlier finding." in text
+    assert "Agent draft." not in text and "Agent log." not in text
+
+
+def test_agent_save_keeps_examples_and_sections_beside_the_log(store):
+    scope, project = store
+    item = create_work_item(**scope, project_id=project, item=WorkItemCreate(title="Check headings"))
+    page_id = findings_page_id(item.id)
+    join_work_item(**scope, work_item_id=item.id, session_id="build")
+    head = library.get_page(**scope, page_id=page_id)
+    examples = ("---\r\n## Signed plan\r\n---\r\n## Findings\r\n\r\n### Build\r\n"
+                "~~~md\r\n## Change log\r\nExample\r\n~~~\r\n<!--\r\n## Change log\r\n-->\r\n")
+    earlier = "## Earlier findings\r\n\r\nKeep this link."
+    signed = "## Signed plan\r\n\r\n> ## Change log\r\n> A heading in the accepted draft.\r\n"
+    log = "## Change log\r\n\r\nOriginal entry.\r\n"
+    library.save_page_version(
+        **scope, page_id=page_id, base_version=head.version, markdown=examples + signed + log + earlier,
+        summary=None, save_id=str(uuid4()),
+    )
+    current = library.get_page(**scope, page_id=page_id)
+    changed = examples.replace("### Build", "### Build\r\n\r\nChecked the sample.")
+    library.write_page(
+        **scope, project_id=project, session_id="build", work_item_id=item.id, flow_agent="build",
+        harness="anton", kind="findings", title=current.title, page_id=page_id, base_version=current.version,
+        markdown=changed + signed + "## Change log\r\nRewritten\r\n## Change log\r\nDuplicate\r\n" + earlier,
+    )
+    assert library.get_page(**scope, page_id=page_id).body_markdown == changed + signed + log + earlier
+    with write_transaction(db_uri=scope["db_uri"]) as db:
+        library.append_findings_handoff(
+            session=db, item=item, stage="build", session_id="build", handoff_id="handoff:build",
+            summary="Verified.", signed_plan=None, at=datetime.now(UTC),
+        )
+    result = library.get_page(**scope, page_id=page_id).body_markdown
+    assert result.startswith(changed + signed + "## Change log\r\n\r\n**")
+    assert result.endswith("· Build: Verified.\r\n\r\nOriginal entry.\r\n" + earlier)
+
+
+def test_plain_findings_appended_after_the_log_survive_without_an_agent_handoff(store):
+    scope, project = store
+    item = create_work_item(**scope, project_id=project, item=WorkItemCreate(title="Check the count"))
+    page_id = findings_page_id(item.id)
+    join_work_item(**scope, work_item_id=item.id, session_id="build")
+    head = library.get_page(**scope, page_id=page_id)
+    entry = "**2026-12-23 11:2x** · Build: Agent entry.\n"
+
+    def append(*, text):
+        return library.write_page(
+            **scope, project_id=project, session_id="build", work_item_id=item.id, flow_agent="build",
+            harness="anton", kind="findings", title=head.title, page_id=page_id, base_version=head.version,
+            markdown=head.body_markdown + text,
+        )
+
+    # Ignoring the only change must not count as a report for the hand-off.
+    assert append(text=entry).version == head.version
+    finding = "    assert total == 42\n\n**Build** · Tests: 42 passed.\n"
+    append(text=entry + finding)
+    result = library.get_page(**scope, page_id=page_id).body_markdown
+    assert entry not in result
+    assert finding in result.split("## Findings\n")[1].split("## Change log\n")[0]
+    assert result.endswith("## Change log\n")
+
+
 def test_older_items_keep_their_pages_and_versions_at_their_original_links(store, page_of_kind):
     scope, project = store
     item = create_work_item(**scope, project_id=project, item=WorkItemCreate(title="Current item"))

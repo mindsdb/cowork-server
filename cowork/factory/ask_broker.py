@@ -809,13 +809,15 @@ def _session_done(*, session: Session, session_id: str | None) -> bool:
     return stored is not None and SessionProjection.model_validate(stored.projection).state == "done"
 
 
-def withdraw_for_session_event(*, session: Session, event: FactoryEvent, ran_no_agent: bool = False) -> list[str]:
+def withdraw_for_session_event(*, session: Session, event: FactoryEvent, keeps_sign_off: bool = False) -> list[str]:
     """An end or relaunch and the withdrawals it causes occupy one stream transaction.
 
-    A launcher's relaunch keeps an agent's submitted sign-off (``submitted_sign_off``), and so does the end of a
-    process that ran no agent (``ran_no_agent``): Codex's trust step, which desktop main opens in place of a
-    restore's ``codex resume`` (``session_launches.runs_the_trust_step``). The agent still waits at its sign-off, so
-    neither withdraws it. Any other end keeps only a Start work draft (``pending_start_draft``).
+    A launcher's relaunch keeps an agent's submitted sign-off (``submitted_sign_off``), and so does an event with
+    ``keeps_sign_off``: Cowork's quit, and the exit of a process that ran no agent, which is Codex's trust step
+    (``session_launches.runs_the_trust_step``) or a relaunch that never came back
+    (``session_launches.never_came_back``). The agent still waits at its sign-off, so none of them withdraws it. Any
+    other end keeps only a Start work draft (``pending_start_draft``).
+    An open ``skill_stop`` follows the sign-off's rule.
 
     The sub-issues' card (``opened_ahead``) stays through both too, since it opens only once, at the split's
     approval, and the agent's next process asks for the same parts. No turn waits on it, so an interrupted or failed
@@ -849,8 +851,8 @@ def withdraw_for_session_event(*, session: Session, event: FactoryEvent, ran_no_
     if event.kind == "failed" or (event.kind == "turn.ended" and event.data.reason == "failed"):
         reason = AGENT_FAILED
     explicit_end = event.kind == "session.ended" and event.source == "launcher" and event.data.reason == END_AGENT_REASON
-    ends_agent = explicit_end or (event.kind == "session.ended" and not ran_no_agent)
-    kept = submitted_sign_off if event.kind == "session.launching" or ran_no_agent else pending_start_draft
+    ends_agent = explicit_end or (event.kind == "session.ended" and not keeps_sign_off)
+    kept = submitted_sign_off if event.kind == "session.launching" or keeps_sign_off else pending_start_draft
     # A kept card waits for the user while its agent comes and goes: only the user's end (End agent, or the close
     # of its work item) and an end that leaves the agent Done close it. A trust step's exit and a crash that leaves
     # the agent Failed keep it.
@@ -863,7 +865,7 @@ def withdraw_for_session_event(*, session: Session, event: FactoryEvent, ran_no_
     ):
         if opened_ahead(kind=row.kind, source=row.source) and not ends_agent:
             continue
-        if row.kind == "skill_stop" and not explicit_end and (event.kind == "session.launching" or ran_no_agent):
+        if row.kind == "skill_stop" and not explicit_end and (event.kind == "session.launching" or keeps_sign_off):
             continue
         if row.kind == "kept_ask" and not closes_kept_cards:
             continue
@@ -909,7 +911,7 @@ def _current_opening(*, db: Session, ask: Ask, user_id: str, project_id: str, la
                 col(FactoryEventRow.data)["reason"].as_string().in_(_ENGINE_TURN_END_REASONS),
             )
             if started is not None:
-                terminal_turn = and_(terminal_turn, col(FactoryEventRow.data)["turn_index"].as_integer() == started.data["turn_index"])
+                terminal_turn = and_(terminal_turn, FactoryEventRow.turn_index == started.data["turn_index"])
             terminal = turns.where(FactoryEventRow.source == "engine", or_(
                 col(FactoryEventRow.kind).in_(("interrupted", "failed")), terminal_turn,
             ))

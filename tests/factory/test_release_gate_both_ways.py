@@ -87,6 +87,7 @@ class BaseRun(BaseModel):
 BASE = BaseRun.model_validate_json(FIXTURE.read_text(encoding="utf-8"))
 #: The launch's time for every event row, a day back, so the agent list's polls fall seconds after it.
 START = datetime.now(UTC).replace(microsecond=0) - timedelta(days=1)
+NOW = START + timedelta(days=1)
 PID = 4242
 DIALOG_STATES = frozenset({"waiting_on_trust", "waiting_on_setup", "waiting_on_approval", "needs_you"})
 #: The Agents states that came after the base. ``waiting_on_setup``, Claude Code's first-run setup before its
@@ -336,7 +337,7 @@ def test_every_changed_grid_cell_has_its_reason_and_no_dialog_types():
     cells = []
     for row in (row for row in BASE.rows if row.kind == "grid"):
         answer = tray.writer_answer(
-            projection=_grid_projection(row), terminal_running=row.terminal_running, screen=row.screen,
+            projection=_grid_projection(row), terminal_running=row.terminal_running, screen=row.screen, now=NOW,
         )
         cells += [Cell(row=row, send_now=send_now, head=head_outcome(answer=answer, send_now=send_now))
                   for send_now in (False, True)]
@@ -352,7 +353,7 @@ def test_a_telemetry_row_answers_as_the_same_row_at_none():
         telemetry = row.model_copy(update={"watch_level": "telemetry"})
         answers = [
             tray.writer_answer(projection=_grid_projection(each), terminal_running=each.terminal_running,
-                               screen=each.screen)
+                               screen=each.screen, now=NOW)
             for each in (row, telemetry)
         ]
         assert answers[1] == answers[0], row.id
@@ -371,7 +372,7 @@ def test_a_setup_row_answers_as_the_same_row_on_the_trust_prompt():
         setup = row.model_copy(update={"state": "waiting_on_setup"})
         answers = [
             tray.writer_answer(projection=_grid_projection(each), terminal_running=each.terminal_running,
-                               screen=each.screen)
+                               screen=each.screen, now=NOW)
             for each in (row, setup)
         ]
         assert answers[1] == answers[0], row.id

@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
+from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 
 from cowork.factory import library, library_folder, library_text_index, lineage
@@ -54,6 +55,12 @@ def _listed(*, db_uri: str, q: str, owner: str = OWNER) -> list[str]:
 def _text_rows(*, home, page_id: str) -> list[int]:
     return [row_id for (row_id,) in home.rows(sql="SELECT id FROM library_page_texts WHERE page_id = ?",
                                               parameters=(page_id,))]
+
+
+def _on_sqlite(*, home) -> bool:
+    """Whether the test's database is SQLite, the only one with the FTS5 word index. PostgreSQL has no index
+    table and matches a page's head text directly (``library_text_index.page_text_matches``)."""
+    return home.database is not None
 
 
 def _indexed_rowids(*, home) -> set[int]:
@@ -147,21 +154,46 @@ def own_folder(factory_home, factory_work_item_project, tmp_path) -> Path:
     return _own_folder(db_uri=factory_home.db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
 
 
+def _quarterly_notes(*, write_report) -> str:
+    """Write the page the whole-word tests search, and a page that holds none of its words, and answer the first
+    page's id."""
+    page = write_report("Quarterly notes", "The Kinaxis deploy runs at the Café on Hauptstraße 5", owner=OWNER).page_id
+    write_report("Other notes", "Nothing to see", owner=OWNER)
+    return page
+
+
 @pytest.mark.usefixtures("handoff_held")
 def test_an_opened_page_matches_whole_words_and_word_starts_in_both_searches_and_its_title_anywhere(
     factory_home, write_report, folder_api,
 ):
-    """The index folds case and diacritics and takes the query as typed, so a word the person types with an ß
-    or an accent finds the page. Each word must match a whole word or a word's start, in any order; a word
-    with no letter or digit holds nothing to match, and a quote in a word is text."""
+    """Both searches fold case and take the query as typed, so a word the person types with an ß or an accent
+    finds the page. Each word must match, in any order; a word with no letter or digit holds nothing to match,
+    and a quote in a word is text. The index's own rules, which PostgreSQL does not follow, are in the test
+    after this one."""
     db_uri = factory_home.db_uri
-    page = write_report("Quarterly notes", "The Kinaxis deploy runs at the Café on Hauptstraße 5", owner=OWNER).page_id
-    write_report("Other notes", "Nothing to see", owner=OWNER)
+    page = _quarterly_notes(write_report=write_report)
 
-    for q in ("kinaxis", " KIN ", "cafe", "CAFÉ", "Hauptstraße", "deploy kin", "kin deploy", "deploy --", 'kinaxis"', "arterly"):
+    for q in ("kinaxis", " KIN ", "CAFÉ", "Hauptstraße", "deploy kin", "kin deploy", "deploy --", 'kinaxis"', "arterly"):
         assert _listed(db_uri=db_uri, q=q) == [page], q
         assert _found(client=folder_api, q=q) == [page], q
-    for q in ("naxis", "ploy", "deploy zebra", "--", '"'):
+    for q in ("deploy zebra", "--", '"'):
+        assert _listed(db_uri=db_uri, q=q) == [], q
+        assert _found(client=folder_api, q=q) == [], q
+
+
+@pytest.mark.sqlite_only
+@pytest.mark.usefixtures("handoff_held")
+def test_the_index_folds_diacritics_and_matches_a_word_whole_or_at_its_start_in_both_searches(
+    factory_home, write_report, folder_api,
+):
+    """The FTS5 index folds diacritics, so ``cafe`` finds Café, and a word matches only a whole word or a word's
+    start. PostgreSQL matches a folded substring anywhere and folds no diacritics, so these rules are SQLite's."""
+    db_uri = factory_home.db_uri
+    page = _quarterly_notes(write_report=write_report)
+
+    assert _listed(db_uri=db_uri, q="cafe") == [page]
+    assert _found(client=folder_api, q="cafe") == [page]
+    for q in ("naxis", "ploy"):
         assert _listed(db_uri=db_uri, q=q) == [], q
         assert _found(client=folder_api, q=q) == [], q
 
@@ -176,7 +208,8 @@ def test_a_new_head_replaces_the_pages_words(factory_home, write_report, folder_
     assert _found(client=folder_api, q="okapi") == [page.page_id] == _listed(db_uri=db_uri, q="okapi")
     # One row, whose words are the head's only.
     row_id, = _text_rows(home=factory_home, page_id=page.page_id)
-    assert _indexed_rowids(home=factory_home) == {row_id}
+    if _on_sqlite(home=factory_home):
+        assert _indexed_rowids(home=factory_home) == {row_id}
 
 
 def test_the_pass_indexes_a_page_with_a_version_from_its_stored_head_and_reads_no_file(
@@ -192,7 +225,9 @@ def test_the_pass_indexes_a_page_with_a_version_from_its_stored_head_and_reads_n
         with write_transaction(db_uri=db_uri) as session:
             for page_id in pages:
                 library_text_index.drop_page_text(session=session, page_id=page_id)
-        assert _listed(db_uri=db_uri, q="pangolin") == [] and _indexed_rowids(home=factory_home) == set()
+        assert all(_text_rows(home=factory_home, page_id=page_id) == [] for page_id in pages)
+        if _on_sqlite(home=factory_home):
+            assert _listed(db_uri=db_uri, q="pangolin") == [] and _indexed_rowids(home=factory_home) == set()
 
     def no_read(**_):
         raise AssertionError("the pass read a file for a page with a version")
@@ -221,6 +256,7 @@ def test_the_pass_indexes_a_page_with_a_version_from_its_stored_head_and_reads_n
     assert len(writes) == 1
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.usefixtures("handoff_held")
 def test_a_word_only_in_an_unread_file_is_found_by_both_searches_after_the_pass(
     factory_home, factory_work_item_project, own_folder, folder_api, monkeypatch,
@@ -252,6 +288,7 @@ def test_a_word_only_in_an_unread_file_is_found_by_both_searches_after_the_pass(
     assert read == [pages["latin1.md"]]
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.usefixtures("handoff_held")
 def test_a_word_inside_chinese_japanese_or_korean_text_is_found_by_both_searches(
     factory_home, factory_work_item_project, own_folder, write_report, folder_api,
@@ -282,24 +319,46 @@ def test_a_word_inside_chinese_japanese_or_korean_text_is_found_by_both_searches
         assert _listed(db_uri=db_uri, q=q) == [] == _found(client=folder_api, q=q), q
 
 
+def _punctuated_pages(*, write_report) -> SimpleNamespace:
+    """Write the pages the Chinese, Japanese and Korean punctuation tests search, and answer their ids."""
+    return SimpleNamespace(
+        sentence=write_report("First", "社会。議論", owner=OWNER).page_id,
+        heading=write_report("Second", "社会\n\n## 議論", owner=OWNER).page_id,
+        name=write_report("Third", "スミス・ジョン", owner=OWNER).page_id,
+        spaced=write_report("Fourth", "東京 大阪", owner=OWNER).page_id,
+    )
+
+
 @pytest.mark.usefixtures("handoff_held")
 def test_a_chinese_japanese_or_korean_word_never_spans_punctuation_or_a_line_break(
     factory_home, write_report, folder_api,
 ):
     """The index sets a break token where punctuation or a line break stands between two such characters, so a
-    word's phrase can't run across it, while white space within a line leaves the characters beside it as they
-    are. A query word that holds the same punctuation gets the same break, and a query never holds the break token
-    itself, so it can't match every break."""
+    word's phrase can't run across it. A query word that holds the same punctuation gets the same break, and a
+    query never holds the break token itself, so it can't match every break. PostgreSQL matches each run of
+    token characters in the query, so the same queries find the same pages there."""
     db_uri = factory_home.db_uri
-    sentence = write_report("First", "社会。議論", owner=OWNER).page_id
-    heading = write_report("Second", "社会\n\n## 議論", owner=OWNER).page_id
-    name = write_report("Third", "スミス・ジョン", owner=OWNER).page_id
-    spaced = write_report("Fourth", "東京 大阪", owner=OWNER).page_id
+    pages = _punctuated_pages(write_report=write_report)
+    sentence, heading, name = pages.sentence, pages.heading, pages.name
 
-    for q, pages in (("会議", set()), ("社会", {sentence, heading}), ("議論", {sentence, heading}),
-                     ("会。議", {sentence, heading}), ("スジ", set()), ("スミス", {name}), ("京大", {spaced}),
-                     (library_text_index._BREAK, set()), (f"社{library_text_index._BREAK}", {sentence, heading})):
-        assert set(_listed(db_uri=db_uri, q=q)) == pages == set(_found(client=folder_api, q=q)), q
+    for q, expected in (("会議", set()), ("社会", {sentence, heading}), ("議論", {sentence, heading}),
+                        ("会。議", {sentence, heading}), ("スジ", set()), ("スミス", {name}),
+                        (library_text_index._BREAK, set()), (f"社{library_text_index._BREAK}", {sentence, heading})):
+        assert set(_listed(db_uri=db_uri, q=q)) == expected == set(_found(client=folder_api, q=q)), q
+
+
+@pytest.mark.sqlite_only
+@pytest.mark.usefixtures("handoff_held")
+def test_white_space_within_a_line_leaves_the_chinese_japanese_or_korean_characters_beside_it_together(
+    factory_home, write_report, folder_api,
+):
+    """The index keeps white space within a line out of a run of such characters, so ``京大`` finds 東京 大阪.
+    PostgreSQL matches the query as a substring of the head text, where the space stands, so this rule is
+    SQLite's."""
+    db_uri = factory_home.db_uri
+    pages = _punctuated_pages(write_report=write_report)
+
+    assert set(_listed(db_uri=db_uri, q="京大")) == {pages.spaced} == set(_found(client=folder_api, q="京大"))
 
 
 @pytest.mark.usefixtures("handoff_held")
@@ -310,6 +369,22 @@ def test_a_control_character_in_q_reads_as_white_space_in_both_searches(factory_
 
     for q in ("foo\x00bar", "\x00foo", "foo\x1fbar\x7f"):
         assert _listed(db_uri=db_uri, q=q) == [page] == _found(client=folder_api, q=q), q
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_a_nul_in_one_persons_page_breaks_no_ones_search(factory_home, write_report, folder_api):
+    """PostgreSQL's text holds no NUL, and it fails a whole statement on one body it can't read as text. Once
+    ANALYZE has counted the tables, its plan reads every body before it drops the other owners' pages."""
+    db_uri = factory_home.db_uri
+    page = write_report("Quarterly notes", "The foo -> the bar", owner=OWNER).page_id
+    write_report("Split notes", "The foo\x00 -> the bar", owner="someone-else")
+    if not _on_sqlite(home=factory_home):
+        with write_transaction(db_uri=db_uri) as session:
+            session.execute(text("ANALYZE"))
+
+    for q in ("foo", "->"):
+        assert _listed(db_uri=db_uri, q=q) == [page] == _found(client=folder_api, q=q), q
+    assert len(_listed(db_uri=db_uri, q="split", owner="someone-else")) == 1
 
 
 @pytest.mark.usefixtures("handoff_held")
@@ -326,22 +401,41 @@ def test_fts5_operators_in_q_match_as_plain_text_in_both_searches(factory_home, 
         assert set(_listed(db_uri=db_uri, q=q)) == pages == set(_found(client=folder_api, q=q)), q
 
 
+def _languages_animals_and_flow(*, write_report) -> SimpleNamespace:
+    """Write the pages the token and punctuation tests search, and answer their ids."""
+    return SimpleNamespace(
+        language=write_report("Languages", "We write C++ and Rust", owner=OWNER).page_id,
+        animals=write_report("Animals", "A cat and a dog", owner=OWNER).page_id,
+        arrow=write_report("Flow", "Plan -> build -> review", owner=OWNER).page_id,
+    )
+
+
 @pytest.mark.usefixtures("handoff_held")
 def test_a_word_that_ends_past_its_last_letter_matches_whole_and_one_of_punctuation_alone_matches_anywhere(
     factory_home, write_report, folder_api,
 ):
-    """``C++`` holds the one token ``c``, which the person typed to its end, so it matches the word C and no word
-    that starts with c, as ``c`` does. A query of punctuation alone holds no token, so it matches a head's text
-    anywhere."""
+    """A query of punctuation alone holds no token, so it matches a head's text anywhere, on both databases.
+    ``C++`` matching its token whole is the index's rule, in the test after this one."""
     db_uri = factory_home.db_uri
-    language = write_report("Languages", "We write C++ and Rust", owner=OWNER).page_id
-    animals = write_report("Animals", "A cat and a dog", owner=OWNER).page_id
-    arrow = write_report("Flow", "Plan -> build -> review", owner=OWNER).page_id
+    pages = _languages_animals_and_flow(write_report=write_report)
 
-    for q, pages in (("C++", {language}), ("c", {language, animals}), ("->", {arrow}), ("+=", set())):
-        assert set(_listed(db_uri=db_uri, q=q)) == pages == set(_found(client=folder_api, q=q)), q
+    for q, expected in (("c", {pages.language, pages.animals}), ("->", {pages.arrow}), ("+=", set())):
+        assert set(_listed(db_uri=db_uri, q=q)) == expected == set(_found(client=folder_api, q=q)), q
 
 
+@pytest.mark.sqlite_only
+@pytest.mark.usefixtures("handoff_held")
+def test_a_word_that_ends_past_its_last_letter_matches_its_token_whole(factory_home, write_report, folder_api):
+    """``C++`` holds the one token ``c``, which the person typed to its end, so it matches the word C and no word
+    that starts with c, as ``c`` does. PostgreSQL matches the run ``c`` as a substring, which cat holds, so this
+    rule is SQLite's."""
+    db_uri = factory_home.db_uri
+    pages = _languages_animals_and_flow(write_report=write_report)
+
+    assert set(_listed(db_uri=db_uri, q="C++")) == {pages.language} == set(_found(client=folder_api, q="C++"))
+
+
+@pytest.mark.sqlite_only
 @pytest.mark.usefixtures("handoff_held")
 def test_a_new_stamp_on_an_unread_page_indexes_its_file_again(
     factory_home, factory_work_item_project, own_folder, folder_api, worker,
@@ -372,6 +466,7 @@ def test_a_new_stamp_on_an_unread_page_indexes_its_file_again(
     )
 
 
+@pytest.mark.sqlite_only
 def test_an_edit_while_the_pass_reads_leaves_the_page_for_a_later_pass(
     factory_home, factory_work_item_project, own_folder, monkeypatch,
 ):
@@ -398,6 +493,7 @@ def test_an_edit_while_the_pass_reads_leaves_the_page_for_a_later_pass(
     assert library.stored_file_stamp(page=_page(db_uri=db_uri, page_id=page_id)) == _stamp(file)
 
 
+@pytest.mark.sqlite_only
 def test_a_stamp_the_watcher_keeps_after_the_passs_read_leaves_the_page_for_the_pass_it_kicks(
     factory_home, factory_work_item_project, own_folder,
 ):
@@ -423,7 +519,7 @@ def test_a_stamp_the_watcher_keeps_after_the_passs_read_leaves_the_page_for_the_
     assert _listed(db_uri=db_uri, q="capybara") == [page_id] and _listed(db_uri=db_uri, q="tapir") == []
 
 
-@pytest.mark.parametrize("since", ["opened", "indexed"])
+@pytest.mark.parametrize("since", ["opened", pytest.param("indexed", marks=pytest.mark.sqlite_only)])
 def test_the_passes_write_keeps_no_read_of_a_page_opened_or_indexed_since(
     factory_home, factory_work_item_project, own_folder, since,
 ):
@@ -461,6 +557,7 @@ def test_the_passes_write_keeps_no_head_read_before_a_newer_head(factory_home, w
     assert _listed(db_uri=db_uri, q="okapi") == [page.page_id] and _listed(db_uri=db_uri, q="aardvark") == []
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.skipif(sys.platform == "win32", reason="a symbolic link")
 def test_the_pass_reads_no_file_whose_stamp_names_no_text(
     factory_home, factory_work_item_project, own_folder, tmp_path, monkeypatch,
@@ -480,6 +577,7 @@ def test_the_pass_reads_no_file_whose_stamp_names_no_text(
     assert _listed(db_uri=db_uri, q="gecko") == [pages["kept.md"]]
 
 
+@pytest.mark.sqlite_only
 def test_the_worker_reads_a_file_it_could_not_index_again_only_once_its_stamp_changes(
     factory_home, factory_work_item_project, own_folder, monkeypatch,
 ):
@@ -512,6 +610,7 @@ def _unplaced_counts(*, caplog) -> list[int]:
     ]
 
 
+@pytest.mark.sqlite_only
 def test_a_pass_warns_once_of_the_pages_no_library_folder_holds_and_the_workers_later_passes_leave_them(
     factory_home, factory_work_item_project, own_folder, caplog,
 ):
@@ -534,6 +633,7 @@ def test_a_pass_warns_once_of_the_pages_no_library_folder_holds_and_the_workers_
         assert _unplaced_counts(caplog=caplog) == []
 
 
+@pytest.mark.sqlite_only
 def test_the_pass_reads_no_file_of_a_project_whose_own_folder_is_away(
     factory_home, factory_work_item_project, own_folder, tmp_path, monkeypatch,
 ):
@@ -557,6 +657,7 @@ def test_the_pass_reads_no_file_of_a_project_whose_own_folder_is_away(
     assert _listed(db_uri=db_uri, q="tamarin") == [page_id]
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.usefixtures("handoff_held")
 def test_the_pass_indexes_an_archived_unread_page_for_the_archived_lists_q_and_the_search_box_still_hides_it(
     factory_home, factory_work_item_project, own_folder, folder_api,
@@ -584,10 +685,12 @@ def test_delete_for_good_takes_the_pages_words(factory_home, write_report):
     library.delete_archived(db_uri=db_uri, owner_user_id=OWNER, page_id=page.page_id, keep_file=False)
 
     assert _text_rows(home=factory_home, page_id=page.page_id) == []
-    assert row_id not in _indexed_rowids(home=factory_home)
+    if _on_sqlite(home=factory_home):
+        assert row_id not in _indexed_rowids(home=factory_home)
     assert _listed(db_uri=db_uri, q="wombat") == [kept.page_id]
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.usefixtures("handoff_held")
 def test_delete_for_good_scrubs_the_pages_words_from_the_indexs_pages(factory_home, write_report, worker):
     """With ``contentless_delete``, a deleted row's words stay in the index's pages until a merge rewrites them, so
@@ -604,6 +707,7 @@ def test_delete_for_good_scrubs_the_pages_words_from_the_indexs_pages(factory_ho
     assert _listed(db_uri=db_uri, q="okapi") == [kept.page_id]
 
 
+@pytest.mark.sqlite_only
 def test_a_saves_run_ends_before_the_pass_reads_one_of_its_files(
     factory_home, factory_work_item_project, notes, folder_api, worker, monkeypatch,  # noqa: F811
 ):
@@ -636,6 +740,7 @@ def test_a_saves_run_ends_before_the_pass_reads_one_of_its_files(
     assert phases == ["listed"]
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("by", ["look", "start"])
 def test_a_look_and_the_start_listing_kick_the_pass(
     factory_home, factory_work_item_project, notes, folder_api, worker, by,  # noqa: F811
@@ -652,6 +757,7 @@ def test_a_look_and_the_start_listing_kick_the_pass(
     _eventually(lambda: len(_found(client=folder_api, q="numbat")) == 1)
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("by", ["save", "look", "start"])
 def test_a_listing_that_fails_after_its_batches_commit_kicks_the_pass(
     factory_home, factory_work_item_project, notes, folder_api, worker, monkeypatch, by,  # noqa: F811
@@ -685,6 +791,7 @@ def test_a_listing_that_fails_after_its_batches_commit_kicks_the_pass(
     _eventually(lambda: len(_found(client=folder_api, q="numbat")) == 1)
 
 
+@pytest.mark.sqlite_only
 def test_a_pass_another_process_held_the_writer_through_runs_again(factory_home, write_report, monkeypatch):
     db_uri = factory_home.db_uri
     page = write_report("Quarterly notes", "A pika", owner=OWNER)
@@ -715,6 +822,7 @@ def test_a_pass_another_process_held_the_writer_through_runs_again(factory_home,
     assert len(calls) == 2
 
 
+@pytest.mark.sqlite_only
 def test_the_index_revision_downgrades_and_upgrades_again(factory_home, write_report):
     """The rollback drops the index, its trigger and its rows; the next start makes them again, empty, for the
     pass to fill."""

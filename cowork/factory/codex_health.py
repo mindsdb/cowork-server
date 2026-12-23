@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 import sqlalchemy as sa
 from sqlmodel import Session, col, select
 
+from cowork.factory.dialect import bound_db_uri
 from cowork.factory.models import STREAM_ROW_ID, FactoryCodexObservation, FactoryCodexTelemetryGap, FactoryStreamState
 from cowork.factory.notifier import notifier_for
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -28,7 +29,7 @@ def observe_hook(*, session: Session, session_id: str, launch_seq: int, at: date
         gap.launch_seq = launch_seq
         gap.due_at = due_at
         gap.fired = False
-    notifier = notifier_for(db_uri=str(session.get_bind().engine.url))
+    notifier = notifier_for(db_uri=bound_db_uri(session))
     sa.event.listen(session, "after_commit", lambda _: notifier.publish_deadline(), once=True)
 
 
@@ -43,7 +44,7 @@ def observe_match(*, session: Session, session_id: str, launch_seq: int, at: dat
     boundary = max(last_match, hook_at) if last_match and hook_at else last_match or hook_at or at
     outstanding = session.scalar(select(sa.func.min(row.at)).where(*scope, col(row.matched).is_(False), row.at > boundary))
     if gap.fired or gap.due_at <= at:
-        notifier = notifier_for(db_uri=str(session.get_bind().engine.url))
+        notifier = notifier_for(db_uri=bound_db_uri(session))
         sa.event.listen(session, "after_commit", lambda _: notifier.publish_state_change(), once=True)
     if outstanding is None:
         session.delete(gap)

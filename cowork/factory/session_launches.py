@@ -1,12 +1,14 @@
 """Read the launch that currently owns a Factory session's identity."""
 
 import logging
+import re
 from collections.abc import Collection
 from itertools import batched
+from pathlib import PurePath
 from typing import NamedTuple, cast
 
 from pydantic import ValidationError
-from sqlalchemy import and_, func, or_, true, tuple_
+from sqlalchemy import and_, case, func, or_, true, tuple_
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
@@ -15,10 +17,11 @@ from sqlmodel.sql.expression import SelectOfScalar
 from cowork.capability_tokens import SessionScope
 from cowork.factory.contract import LaunchMode
 from cowork.factory.coordinator_successors import visible_coordinator
-from cowork.factory.events import USER_END_REASONS, Harness, SessionLaunchingData
+from cowork.factory.events import NOT_BACK_REASON, USER_END_REASONS, Harness, SessionLaunchingData
 from cowork.factory.library_listing import listed
 from cowork.factory.models import (
-    FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow, LibraryPageRow,
+    FactoryClaudeHookState, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation,
+    FactorySessionRow, LibraryPageRow,
 )
 from cowork.factory.session_state import STARTING_SESSION_STATES, SessionProjection, SessionRow
 from cowork.factory.work_item_contracts import FlowAgent
@@ -123,9 +126,7 @@ def reached_harness(*, session: Session, launch: FactoryEventRow, projection: Se
     """Whether this launch's process reached its harness, so that its exit code alone says whether it failed.
     ``projection`` is the agent's stored row (``stored_projection``), which the caller already read.
 
-    A start or turn event after the launch shows it did, and so does any
-    event a hook stored, since only the harness runs hooks, and a records
-    delete that removed them and seeded the session's record. A Codex tab
+    The launch's own signals show it ran (``_signaled``). A Codex tab
     whose own ``[otel]`` table keeps Cowork's telemetry out
     (``user_exporter``) may run with no hook and no telemetry, so its exit
     code decides. Any other process that ends before its first event, as at
@@ -135,6 +136,17 @@ def reached_harness(*, session: Session, launch: FactoryEventRow, projection: Se
     keeps them, and a Claude Code launch's owed start line reads it too
     (``owes_start_line``).
     """
+    if launch.harness == "codex_tab" and SessionLaunchingData.model_validate(launch.data).telemetry == "user_exporter":
+        return True
+    return _signaled(session=session, launch=launch, projection=projection)
+
+
+def _signaled(*, session: Session, launch: FactoryEventRow, projection: SessionProjection | None) -> bool:
+    """Whether this launch has evidence of activity, even after a records delete.
+
+    A Codex tab can open an MCP ask with no hook or telemetry. The broker checks the launch when it admits the
+    opening (``ask_broker._current_opening``). Settling an older ask and opening a sidecar card prove nothing.
+    """
     # A row still in a start state never reached the harness, so the delete removed no start there, and neither
     # did a Stopped row that its resume keeps Stopped until the new process's first start
     # (``awaiting_relaunch_start``).
@@ -142,12 +154,27 @@ def reached_harness(*, session: Session, launch: FactoryEventRow, projection: Se
                 and not (projection.state == "stopped" and projection.awaiting_relaunch_start))
     if reseeded:
         return True
-    if launch.harness == "codex_tab" and SessionLaunchingData.model_validate(launch.data).telemetry == "user_exporter":
-        return True
     return session.exec(after_launch(launch=launch).where(or_(
         col(FactoryEventRow.kind).in_(("session.started", "conversation.started", "turn.started", "turn.ended")),
         FactoryEventRow.source == "hook",
+        and_(FactoryEventRow.harness == "codex_tab", FactoryEventRow.source == "mcp",
+             FactoryEventRow.kind == "ask.opened"),
     )).limit(1)).first() is not None
+
+
+def _returns_codex_tab(launch: FactoryEventRow) -> bool:
+    return launch.harness == "codex_tab" and launch.data.get("relaunch") in (*_BRINGS_BACK, "reopen")
+
+
+def never_came_back(
+    *, session: Session, launch: FactoryEventRow, exit_code: int | None, projection: SessionProjection | None,
+) -> bool:
+    """Whether the process that ``launch`` opened to bring a Codex tab's agent back exited with an error before the
+    agent came back, as when Codex refuses the resume's arguments or no longer has the conversation. ``exit_code`` is
+    None for a process that never started. A user's own exporter can explain missing telemetry but cannot prove
+    the agent ran. Without a signal the sign-off stays open and Resume tries again."""
+    return (_returns_codex_tab(launch) and exit_code != 0
+            and not _signaled(session=session, launch=launch, projection=projection))
 
 
 #: The launch intents whose process gets the go's start line as its launch prompt: the go's own launch and Start again.
@@ -222,14 +249,22 @@ def owes_start_line(
 def started_no_agent(*, session: Session, launch: FactoryEventRow, tab: FactoryHostedTab | None) -> bool:
     """Whether no agent ran in the hosted launch ``launch``, with ``tab`` the session's hosted-tab row: the launch
     still owes the agent its go's start line (``owes_start_line``), or desktop main ran Codex's trust step in place
-    of the process the launch asked for (``trust_step_in_place``). Unless End agent ended the launch
-    (``ended_by_user_in_transaction``), the user's Start again or Resume of the session starts or resumes the
-    agent, so a run again of it would start a second agent beside it."""
+    of the process the launch asked for (``trust_step_in_place``), or the launcher recorded a refused return.
+    Unless the user chose End agent (``ended_by_user_in_transaction``), Start again or Resume still starts the
+    agent, so Run again would start a second agent beside it."""
     # Only a Claude Code launch reads the agent's stored row.
     projection = (stored_projection(session=session, session_id=launch.session_id)
                   if launch.harness == "claude_code" else None)
-    return (owes_start_line(session=session, launch=launch, tab=tab, projection=projection)
-            or trust_step_in_place(launch=launch, tab=tab))
+    if owes_start_line(session=session, launch=launch, tab=tab, projection=projection) or trust_step_in_place(
+        launch=launch, tab=tab,
+    ):
+        return True
+    # Sign off can arrive after the exit, while the Plan still needs to create the ticket. Only the launcher
+    # can report a refused return on this launch. A hook can supply any end reason.
+    return _returns_codex_tab(launch) and session.exec(after_launch(launch=launch).where(
+        FactoryEventRow.kind == "session.ended", FactoryEventRow.source == "launcher",
+        col(FactoryEventRow.data)["reason"].as_string() == NOT_BACK_REASON,
+    ).limit(1)).first() is not None
 
 
 def _may_owe(row: SessionRow) -> bool:
@@ -381,23 +416,57 @@ def open_hosted_launches_in_transaction(
     ).order_by(col(FactoryEventRow.seq))).all())
 
 
-def hosting_launch_in_transaction(*, session: Session, harness_session_id: str) -> FactoryEventRow | None:
-    """The open Claude Code launch whose tab holds the conversation ``harness_session_id``, in any account and project
-    of the store, or None for a conversation no agent of Cowork's runs. A first launch's conversation has the
-    agent's own session ID, so that ID counts too until a process registers on the launch (``registered_on``) with
-    its conversation."""
+#: The file name of a Claude Code session's socket, which names the session's process.
+_SESSION_SOCKET = re.compile(r"([1-9][0-9]{0,9})\.sock")
+
+
+def _socket_pid(*, socket: str) -> int | None:
+    """The process ID in the socket path ``socket``, or None for a file name of another form."""
+    named = _SESSION_SOCKET.fullmatch(PurePath(socket).name)
+    return int(named[1]) if named is not None else None
+
+
+def hosting_launch_in_transaction(
+    *, session: Session, harness_session_id: str, name: str, socket: str,
+) -> FactoryEventRow | None:
+    """The open Claude Code launch, in any account and project of the store, that runs the Claude Code session ``name``
+    with the conversation ``harness_session_id`` and the socket path ``socket``, or None for a session no agent of
+    Cowork's runs. Any of these finds the launch:
+
+    - Its tab holds the conversation.
+    - Its tab holds the process ID that names the socket. When the SessionStart hook of a new conversation is lost, the
+      tab keeps the earlier one, and the process is still the same.
+    - Its hooks reported the conversation, which they can do before the process registers (``registered_on``).
+    - It has the session's name, which desktop main passes to Claude Code, and it holds neither a registered process
+      nor an exit record. Until the first hook, the store holds no other sign of the process. A stop before the
+      spawn, as by a quit, leaves the launch open with an exit record, and no process runs on it.
+
+    A tab's process ID counts only on the launch it registered on, so the ID of a process that ended with no exit
+    record, as in a crash, stops counting at the agent's next launch."""
     # An alias, so the closed-tab check in ``_launch_is_active`` keeps its own FROM.
     tab = aliased(FactoryHostedTab)
-    return session.exec(select(FactoryEventRow).outerjoin(tab, tab.tab_id == FactoryEventRow.session_id).where(
+    hooks = aliased(FactoryClaudeHookState)
+    known = [tab.harness_session_id == harness_session_id, hooks.harness_session_id == harness_session_id]
+    pid = _socket_pid(socket=socket)
+    if pid is not None:
+        known.append(and_(tab.pid == pid, tab.launch_seq == FactoryEventRow.seq))
+    runs_it = or_(*known)
+    exited = select(FactoryHostedExit.session_id).where(
+        FactoryHostedExit.session_id == FactoryEventRow.session_id, FactoryHostedExit.launch_seq == FactoryEventRow.seq,
+    ).exists()
+    starts_it = and_(
+        col(FactoryEventRow.data)["name"].as_string() == name,
+        col(tab.launch_seq).is_distinct_from(FactoryEventRow.seq), ~exited,
+    )
+    launches = select(FactoryEventRow).outerjoin(tab, tab.tab_id == FactoryEventRow.session_id).outerjoin(
+        hooks, and_(hooks.session_id == FactoryEventRow.session_id, hooks.launch_seq == FactoryEventRow.seq),
+    ).where(
         FactoryEventRow.source == "launcher", FactoryEventRow.kind == "session.launching",
-        FactoryEventRow.harness == "claude_code",
-        or_(
-            tab.harness_session_id == harness_session_id,
-            and_(FactoryEventRow.session_id == harness_session_id,
-                 or_(col(tab.harness_session_id).is_(None),
-                     col(tab.launch_seq).is_distinct_from(FactoryEventRow.seq))),
-        ),
-        _launch_is_active(),
+        FactoryEventRow.harness == "claude_code", or_(runs_it, starts_it), _launch_is_active(),
+    )
+    # The user can give an agent's session the name of another agent that is starting, so the sure match comes first.
+    return session.exec(launches.order_by(
+        case((runs_it, 0), else_=1), col(FactoryEventRow.seq).desc(),
     ).limit(1)).first()
 
 

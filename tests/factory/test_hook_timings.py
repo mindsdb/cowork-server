@@ -136,7 +136,9 @@ async def test_a_handled_hook_is_answered_before_its_row_is_written(factory_home
     assert before <= received_at <= datetime.now(UTC)
     assert (user_id, harness, kind) == (USER, "claude_code", "UserPromptSubmit")
     assert handling_ms >= 0
-    columns = {column for (_, column, *_) in factory_home.rows(sql="PRAGMA table_info('factory_hook_timings')")}
+    # SQLAlchemy's inspector reads the table's columns on either database, where PRAGMA table_info is SQLite's own.
+    with read_transaction(db_uri=factory_home.db_uri) as session:
+        columns = {column["name"] for column in inspect(session.connection()).get_columns("factory_hook_timings")}
     assert columns == {"id", "received_at", "user_id", "harness", "kind", "handling_ms"}
     assert not any("private words" in str(row) for row in factory_home.rows(sql="SELECT * FROM factory_hook_timings"))
 
@@ -212,6 +214,7 @@ async def test_the_app_without_kept_timings_writes_no_row(factory_home, token):
     assert _stored(store=factory_home) == []
 
 
+@pytest.mark.sqlite_only
 def test_the_summarys_hook_read_finds_the_owners_rows_through_their_index(factory_home):
     engine = migration_engine(db_uri=factory_home.db_uri)
     try:

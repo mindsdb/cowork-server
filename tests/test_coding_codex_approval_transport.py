@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from queue import Queue
@@ -13,7 +14,7 @@ import pytest
 from openai_codex.client import CodexClient, CodexConfig
 from openai_codex.errors import TransportClosedError
 
-from cowork.coding.approvals import ApprovalBroker
+from cowork.coding.approvals import SITE_METHOD, ApprovalBroker
 from cowork.coding.contracts import ApprovalDecision, ChangedFile
 from cowork.coding.engines import codex_client
 from cowork.coding.engines.codex_client import LocalCodexClient, PatchFilesCodexClient, patch_files
@@ -42,7 +43,7 @@ for line in sys.stdin:
               "params": {"threadId": "parent", "questions": [{"id": "name", "question": msg["params"].get("question", "Which name?")}]}})
     elif method == "patch":
         for item in msg["params"]["items"]:
-            send({"method": "rawResponseItem/completed",
+            send({"method": "item/started",
                   "params": {"threadId": "parent", "turnId": "t1", "item": item}})
         send({"id": msg["params"]["id"], "method": "item/fileChange/requestApproval",
               "params": {"threadId": "parent", "turnId": "t1", "itemId": msg["params"]["itemId"]}})
@@ -86,6 +87,15 @@ def received(client, executor):
     return notification.payload.params
 
 
+def _patch_item(item_id: str) -> dict:
+    return {"type": "fileChange", "id": item_id, "status": "inProgress", "changes": [
+        {"path": "/outside/new.txt", "kind": {"type": "add"}, "diff": "stream\n"},
+        {"path": "/repo/notes.py", "kind": {"type": "update", "move_path": "/repo/lib/notes.py"}, "diff": "@@\n-a\n+b\n"},
+        {"path": "/repo/a.py", "kind": {"type": "update", "move_path": None}, "diff": "@@\n-a\n+b\n"},
+        {"path": "/repo/old.txt", "kind": {"type": "delete"}, "diff": "old\n"},
+    ]}
+
+
 def test_fork_response_arrives_while_same_thread_approval_is_open(tmp_path):
     with connection(tmp_path) as (client, requests, opened, _, executor):
         fork_and_wait(client, executor)
@@ -113,6 +123,57 @@ def test_fork_response_arrives_while_same_thread_approval_is_open(tmp_path):
         requests.questions.resolve("parent", second_question.id, QuestionResponse(answers={"name": ["blue"]}))
         assert received(client, executor) == {"id": 3, "result": {"answers": {"name": {"answers": ["blue"]}}}}
         assert opened.empty()
+
+
+def test_a_command_behind_a_site_card_leaves_the_reader_free_and_is_answered_in_turn(tmp_path):
+    with connection(tmp_path) as (client, requests, opened, _, executor), ThreadPoolExecutor(1) as gateway:
+        # The gateway asks from its own connection's thread, and waits there.
+        site = gateway.submit(requests.ask, SITE_METHOD, {"site": "example.net"})
+        site_card = opened.get(timeout=3)
+        client.notify("approval", {"id": 0})
+        fork_and_wait(client, executor)
+        assert opened.empty() and not site.done()
+        requests.approvals.resolve("parent", site_card.id, ApprovalDecision.approve_once)
+        assert site.result(timeout=3) == {"decision": "accept"}
+        command_card = opened.get(timeout=3)
+        assert command_card.kind == "command"
+        requests.approvals.resolve("parent", command_card.id, ApprovalDecision.deny)
+        assert received(client, executor) == {"id": 0, "result": {"decision": "decline"}}
+
+
+def test_codex_can_withdraw_a_command_that_waits_behind_a_site_card(tmp_path):
+    with connection(tmp_path) as (client, requests, opened, closed, executor), ThreadPoolExecutor(1) as gateway:
+        site = gateway.submit(requests.ask, SITE_METHOD, {"site": "example.net"})
+        site_card = opened.get(timeout=3)
+        client.notify("approval", {"id": 0})
+        fork_and_wait(client, executor)
+        client.notify("withdraw", {"threadId": "parent", "requestId": 0})
+        # The next request gets through only once the withdrawn one has let go of the client.
+        client.notify("question", {"id": 1})
+        question = opened.get(timeout=3)
+        requests.questions.resolve("parent", question.id, QuestionResponse(answers={"name": ["Ada"]}))
+        requests.approvals.resolve("parent", site_card.id, ApprovalDecision.approve_once)
+        assert site.result(timeout=3) == {"decision": "accept"}
+        assert opened.empty()
+
+
+def test_a_command_whose_card_cannot_open_in_its_turn_gets_an_error_reply(tmp_path, monkeypatch):
+    with connection(tmp_path) as (client, requests, opened, _, executor), ThreadPoolExecutor(1) as gateway:
+        gateway.submit(requests.ask, SITE_METHOD, {"site": "example.net"})
+        site_card = opened.get(timeout=3)
+        client.notify("approval", {"id": 0})
+        fork_and_wait(client, executor)
+        deadline = time.monotonic() + 3
+        while not requests.approvals._lines and time.monotonic() < deadline:
+            time.sleep(0.005)
+
+        def refuse(*_):
+            raise OSError("disk unavailable")
+
+        monkeypatch.setattr(requests.approvals, "_on_open", refuse)
+        requests.approvals.resolve("parent", site_card.id, ApprovalDecision.approve_once)
+        reply = received(client, executor)
+        assert reply["id"] == 0 and "could not open" in reply["error"]["message"]
 
 
 def test_queue_overflow_reports_a_retryable_error_and_preserves_the_queued_card(tmp_path, monkeypatch):
@@ -302,35 +363,17 @@ def test_peer_withdrawal_releases_only_the_matching_wire_input(tmp_path):
         assert received(client, executor) == {"id": "next", "result": {"decision": "decline"}}
 
 
-PATCH = """*** Begin Patch
-*** Add File: /outside/new.txt
-+stream
-*** Update File: notes.py
-*** Move to: lib/notes.py
-@@
--a
-+b
-*** Delete File: old.txt
-*** End Patch
-"""
-
-
-def _patch_call(call_id: str) -> dict:
-    return {"type": "custom_tool_call", "name": "apply_patch", "call_id": call_id, "input": PATCH}
-
-
-def test_a_patch_approval_names_the_files_of_the_call_the_model_sent_before_it(tmp_path):
-    shell = {"type": "function_call", "name": "shell", "call_id": "call-0", "arguments": "{}"}
-    with connection(tmp_path) as (client, requests, opened, _, executor):
-        client.notify("patch", {"id": 0, "itemId": "call-1", "items": [shell, _patch_call("call-1")]})
+def test_a_patch_approval_names_the_files_of_the_item_started_before_it(tmp_path):
+    command = {"type": "commandExecution", "id": "call-0", "command": "make"}
+    with connection(tmp_path) as (client, requests, opened, _, _):
+        client.notify("patch", {"id": 0, "itemId": "call-1", "items": [command, _patch_item("call-1")]})
         approval = opened.get(timeout=5)
         assert approval.grant.files == [
-            ChangedFile(path="/outside/new.txt", kind="add"), ChangedFile(path="notes.py", kind="delete"),
-            ChangedFile(path="lib/notes.py", kind="add"), ChangedFile(path="old.txt", kind="delete"),
+            ChangedFile(path="/outside/new.txt", kind="add"), ChangedFile(path="/repo/notes.py", kind="delete"),
+            ChangedFile(path="/repo/lib/notes.py", kind="add"), ChangedFile(path="/repo/a.py", kind="update"),
+            ChangedFile(path="/repo/old.txt", kind="delete"),
         ]
         requests.approvals.resolve("parent", approval.id, ApprovalDecision.deny)
-        # The client passes no raw item on: the next notification is the reply's echo.
-        assert received(client, executor) == {"id": 0, "result": {"decision": "decline"}}
         client.notify("patch", {"id": 1, "itemId": "call-1", "items": []})
         assert opened.get(timeout=5).grant is None
 
@@ -338,23 +381,18 @@ def test_a_patch_approval_names_the_files_of_the_call_the_model_sent_before_it(t
 def test_the_client_keeps_only_the_latest_patches(tmp_path, monkeypatch):
     monkeypatch.setattr(codex_client, "KEPT_PATCHES", 1)
     with connection(tmp_path) as (client, _, opened, _, _):
-        client.notify("patch", {"id": 0, "itemId": "call-1", "items": [_patch_call("call-1"), _patch_call("call-2")]})
+        client.notify("patch", {"id": 0, "itemId": "call-1", "items": [_patch_item("call-1"), _patch_item("call-2")]})
         assert opened.get(timeout=5).grant is None
 
 
-@pytest.mark.parametrize(("item", "files"), [
-    ({"type": "function_call", "name": "apply_patch", "call_id": "c",
-      "arguments": '{"input": "*** Begin Patch\\n*** Delete File: a.txt\\n*** End Patch"}'},
-     [{"path": "a.txt", "kind": "delete"}]),
-    ({"type": "function_call", "name": "apply_patch", "call_id": "c", "arguments": "not json"}, []),
-    ({"type": "function_call", "name": "apply_patch", "call_id": "c", "arguments": '["*** Add File: a.txt"]'}, []),
-    ({"type": "custom_tool_call", "name": "exec", "call_id": "c", "input": "*** Add File: a.txt"}, []),
-    ({"type": "custom_tool_call", "name": "apply_patch", "call_id": "c", "input": "*** Add File:   \n"}, []),
-    ({"type": "message", "role": "assistant", "content": []}, []),
-    (None, []),
+@pytest.mark.parametrize("item", [
+    {"type": "commandExecution", "id": "c", "changes": [{"path": "/a", "kind": {"type": "add"}}]},
+    {"type": "fileChange", "id": "c", "changes": [None, {"path": "/a"}, {"kind": {"type": "add"}}]},
+    {"type": "fileChange", "id": "c"},
+    None,
 ])
-def test_a_patch_call_names_the_files_it_writes(item, files):
-    assert patch_files(item) == files
+def test_an_item_without_file_changes_names_no_files(item):
+    assert patch_files(item) == []
 
 
 # Answers an interrupt only once nothing holds the reader.

@@ -180,6 +180,27 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/library/pages/{page_id}/versions/{version}/restore", ("POST",)): (
         "save a Library page version as the person, so the agent rolls a page back and its history says the person did"
     ),
+    ("/api/v1/factory/library/pages/{page_id}/linear-sync", ("GET",)): (
+        "read the person's linked Linear document and sync status, and request a refresh of the page"
+    ),
+    ("/api/v1/factory/library/pages/{page_id}/linear-sync/targets", ("GET",)): (
+        "search issues and projects with the person's connected Linear account"
+    ),
+    ("/api/v1/factory/library/pages/{page_id}/linear-sync/preview", ("POST",)): (
+        "inspect a page's referenced image names and its proposed destination in the person's Linear workspace"
+    ),
+    ("/api/v1/factory/library/pages/{page_id}/linear-sync/confirm", ("POST",)): (
+        "authorize sharing a Library page and its referenced images to Linear on the person's behalf"
+    ),
+    ("/api/v1/factory/library/pages/{page_id}/linear-sync/retry", ("POST",)): (
+        "retry a transfer between the person's Library page and its linked Linear document"
+    ),
+    ("/api/v1/factory/library/pages/{page_id}/linear-sync/stop", ("POST",)): (
+        "end the sync the person approved, which cuts their page off from the teammates who edit it in Linear"
+    ),
+    ("/api/v1/factory/library/pages/{page_id}/linear-sync/resolve", ("POST",)): (
+        "choose which competing edit to the person's Library page and Linear document to keep"
+    ),
     ("/api/v1/factory/library/pages/{page_id}/threads", ("GET",)): "read private comments before the user shares them",
     ("/api/v1/factory/library/pages/{page_id}/threads", ("POST",)): "leave a local comment in the user's name",
     ("/api/v1/factory/library/pages/{page_id}/threads/{thread_id}", ("PATCH",)): (
@@ -516,6 +537,7 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/coding/project-resources/clone/{clone_id}/stop", ("POST",)): "stop a clone the window started",
     ("/api/v1/coding/workspace/windows-local", ("POST",)): "trigger elevated sandbox setup and authorize direct Local work in a chosen folder",
+    ("/api/v1/coding/workspace/windows-sandbox", ("POST",)): "show Windows' administrator prompt whenever it likes",
     ("/api/v1/coding/workspace/initialize-git", ("POST",)): "make any folder on this computer a Git repository",
     ("/api/v1/coding/git/identity", ("PUT",)): (
         "set the Git author name and email for commits on this computer where none is set"

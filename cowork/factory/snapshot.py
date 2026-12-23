@@ -31,11 +31,13 @@ from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
 
 from cowork.coding.contracts import PermissionMode
+from cowork.factory import skill_stops
 from cowork.factory.agent_costs import local_midnight, read_session_costs, read_today
 from cowork.factory.ask_answers import hook_plan
 from cowork.factory.auto_mode import auto_offer
 from cowork.factory.codex_health import missing_telemetry
 from cowork.factory.plan_picks import held_approvals_in_transaction, launch_restart, plan_picks, suggests_picks
+from cowork.factory.agent_rest import texts_on_their_way
 from cowork.factory.ask_broker import (
     COWORK_RESTARTED, TerminalState, ask_holders, clock_waits, deadline_action, event_session_id, get_ask_broker,
 )
@@ -46,17 +48,19 @@ from cowork.factory.change_decisions import current_work_items, undo_available
 from cowork.factory.contract import FIRST_AGENTS, AnswerHistoryWithdrawal
 from cowork.factory.coordinator_lifecycle import reviewing_replacement
 from cowork.factory.coordinator_suggestions import window_suggestions
+from cowork.factory.dialect import json_type_of
 from cowork.factory.launch_frame import launch_part_labels
 from cowork.factory.library_contracts import ANALYSIS_KINDS
 from cowork.factory.event_stream import read_stream_position
 from cowork.factory.handoffs import (
-    STOP_HERE_AGENTS, approved_start_draft, close_after_sign_off, counts_as_sign_off, current_flow_session,
-    done_stage_session, latest_sign_off, linear_ticket_pending, starts_on_their_way, stop_in_force, takes_linear_ticket,
+    STOP_HERE_AGENTS, StageSignOff, approved_start_draft, close_after_sign_off, counts_as_sign_off, done_stage_session,
+    linear_ticket_pending, read_stage_sign_off, starts_on_their_way, stop_in_force, takes_linear_ticket,
 )
 from cowork.factory.inbox_new import marked_seqs, read_unread
 from cowork.factory.kind_of_work import personal_kind_behind_override
 from cowork.factory.models import (
-    AskRow, FactoryEventRow, FactoryRuleTurn, FactorySendRecordRow, FactoryWorkItemMember, FactoryWorkItemRow, LibraryPageRow,
+    AskRow, FactoryEventRow, FactoryRuleTurn, FactorySendRecordRow, FactorySessionRecordRow, FactoryWorkItemMember,
+    FactoryWorkItemRow, LibraryPageRow,
 )
 from cowork.factory.memory_versions import blocked_rule_undos
 from cowork.factory.permission_contracts import AgentFolder, AntonWriteApproval, EnginePermission, engine_permission
@@ -163,7 +167,7 @@ def _recent_expired_asks(*, session: Session, owner: str | None) -> list[OpenAsk
                 and_(AskRow.source == "engine", AskRow.harness == "codex_engine"),
                 and_(AskRow.source == "anton_stream", AskRow.harness == "anton"),
             ),
-        ).order_by(col(AskRow.expires_at).desc(), col(AskRow.opened_seq).desc(), AskRow.ask_id).limit(50)
+        ).order_by(col(AskRow.expires_at).desc().nulls_last(), col(AskRow.opened_seq).desc(), AskRow.ask_id).limit(50)
     )
     return [_closed_ask(row=row, name=name, closed_at=row.closed_at) for row, name in rows]
 
@@ -298,7 +302,7 @@ def _recent_change_cards(*, session: Session, owner: str | None, now: datetime) 
         (row, name, [WorkItemChange.model_validate(data) for data in row.changes])
         for row, name in session.exec(_asks_with_agent_name().where(
             AskRow.user_id == owner, AskRow.kind == "work_item_change", AskRow.state == "answered",
-        ).order_by(col(AskRow.answered_at).desc(), col(AskRow.opened_seq).desc()))
+        ).order_by(col(AskRow.answered_at).desc().nulls_last(), col(AskRow.opened_seq).desc()))
     ]
     current = current_work_items(session=session, work_item_ids={
         change.work_item_id for _, _, changes in answered for change in changes if change.outcome == "applied"
@@ -624,9 +628,7 @@ def of_work_item(*, work_item_id: str) -> ColumnElement[bool]:
 
 def _changed_seqs(*, session: Session, owner_user_id: str, work_item_id: str | None = None) -> dict[str, int]:
     """Each work item's last seq that changes its Inbox entry, by the item's ID."""
-    user_change = or_(*(
-        func.json_type(FactoryEventRow.data, f"$.{field}").is_not(None) for field in INBOX_USER_FIELDS
-    ))
+    user_change = or_(*(json_type_of(session, col(FactoryEventRow.data), field).is_not(None) for field in INBOX_USER_FIELDS))
     query = (
         with_members(
             select(FactoryEventRow.work_item_id, FactoryWorkItemMember.work_item_id, func.max(FactoryEventRow.seq))
@@ -659,17 +661,16 @@ def _changed_seqs(*, session: Session, owner_user_id: str, work_item_id: str | N
 
 
 def handoff_choices(
-    *, session: Session, item: WorkItem, start_pending: bool,
+    *, session: Session, item: WorkItem, start_pending: bool, stage: StageSignOff | None,
 ) -> tuple[StartSignOff | None, CloseHandoff | None]:
     """Read the current Plan's sign-off and the forward hand-off the person may close. The Done route reads
     these same choices again in its closing transaction, after any concurrent Start or new sign-off."""
     if (item.item_type != "work_item" or item.state != "in_progress"
             or item.flow_step not in STOP_HERE_AGENTS):
         return None, None
-    subject = current_flow_session(session=session, item=item)
-    if subject is None:
+    if stage is None:
         return None, None
-    latest = latest_sign_off(session=session, item=item, subject_session_id=subject)
+    subject, latest = stage
     if latest is not None and stop_in_force(session=session, item=item, signed=latest):
         # The person's Stop here opened no next agent, so its close is offered at once. While it holds, a Plan
         # stopped here has no Sign off that Build's Start counts (``approved_start_draft``), so no
@@ -728,7 +729,8 @@ def _work_items(
     under_way = handoffs_under_way(session=session, owner_user_id=owner_user_id, starts=starts)
     result = []
     for item in items:
-        plan, close = handoff_choices(session=session, item=item, start_pending=item.id in starts)
+        stage = read_stage_sign_off(session=session, item=item)
+        plan, close = handoff_choices(session=session, item=item, start_pending=item.id in starts, stage=stage)
         result.append(SnapshotWorkItem(
             **item.model_dump(exclude={"repositories"}), repositories=item.repositories,
             changed_seq=changed.get(item.id, 0), suggestion=suggestions.get(item.id),
@@ -736,7 +738,7 @@ def _work_items(
             takes_linear_ticket=(item.state == "in_progress" and item.flow_step == "start_work"
                                  and takes_linear_ticket(session=session, item=item)),
             start_sign_off=plan, close_handoff=close, handoff_under_way=item.id in under_way,
-            done_stage_session=done_stage_session(session=session, item=item),
+            done_stage_session=done_stage_session(session=session, item=item, stage=stage),
         ))
     return result
 
@@ -768,6 +770,31 @@ def _latest_pages(
     }
 
 
+def _approved_stops(*, session: Session, rows: list[SessionRow]) -> dict[str, list[str]]:
+    """The declared stops a person approved in each agent's attempt (``SnapshotSessionRow.approved_stops``), by session.
+    It reads nothing while no agent's skill declares a stop. One read answers for every agent that continues none."""
+    declared = {
+        row.session_id: stops for row in rows
+        if (stops := [step.id for step in row.stage_steps or () if step.label is not None and step.kind == "stop"])
+    }
+    if not declared:
+        return {}
+    record = FactorySessionRecordRow
+    answers = skill_stops.approved_by_session(db=session, session_ids=declared)
+    for session_id, user_id, work_item_id in session.exec(select(
+        record.session_id, record.user_id, record.work_item_id,
+    ).where(col(record.session_id).in_(list(declared)), col(record.continues).is_not(None))).all():
+        if work_item_id is None:
+            continue
+        try:
+            item = get_work_item_in_transaction(session=session, owner_user_id=user_id, work_item_id=work_item_id)
+        except WorkItemNotFound:
+            continue
+        answers[session_id] = skill_stops.approved(db=session, item=item, session_id=session_id)
+    return {session_id: [step_id for step_id in declared[session_id] if step_id in answered]
+            for session_id, answered in answers.items()}
+
+
 def _read_snapshot(
     *, db_uri: str, now: datetime, owner_user_id: str | None,
     include: Collection[FactoryStateInclude] = FACTORY_STATE_INCLUDES,
@@ -778,6 +805,7 @@ def _read_snapshot(
         rows = read_session_rows(session=session)
         owed = start_lines_owed_in_transaction(session=session, rows=rows)
         part_labels = launch_part_labels(session=session, session_ids=[row.session_id for row in rows])
+        approved_stops = _approved_stops(session=session, rows=rows)
         pages = _latest_pages(session=session, owner_user_id=owner_user_id, rows=rows)
         # Only a Claude Code agent's own plan holds a go.
         held_gos = held_approvals_in_transaction(
@@ -786,6 +814,7 @@ def _read_snapshot(
         missing = missing_telemetry(
             session=session, now=now, launches={row.session_id: row.launch_seq for row in rows if row.harness == "codex_tab"},
         )
+        texts = texts_on_their_way(session=session, agents=[row for row in rows if row.state == "idle"])
         costs = read_session_costs(session=session, rows=rows, owner_user_id=owner_user_id, now=now)
         return FactoryState(
             as_of_seq=position.last_seq, epoch=position.epoch, included=sorted(set(include)),
@@ -799,7 +828,8 @@ def _read_snapshot(
                                    latest_page=pages.get(row.session_id), codex_telemetry_missing=row.session_id in missing,
                                    plan_restart=launch_restart(session=session, held=held_gos.get(row.session_id),
                                                                launch_seq=row.launch_seq),
-                                   part_label=part_labels.get(row.session_id))
+                                   part_label=part_labels.get(row.session_id), text_on_its_way=row.session_id in texts,
+                                   approved_stops=approved_stops.get(row.session_id, []))
                 for row in rows
             ],
             work_items=_work_items(session=session, owner_user_id=owner_user_id, include=include),

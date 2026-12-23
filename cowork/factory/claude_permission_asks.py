@@ -44,6 +44,7 @@ from cowork.factory.claude_transcript import (
 from cowork.factory.contract import (
     CLAUDE_CODE_INBOX_ANSWERS_VERSION, DIALOG_PROMPT_GRACE_SECONDS, PermissionModeFlag, parse_release,
 )
+from cowork.factory.dialect import json_seq
 from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL, ask_summary, hook_draft_pr, hook_refusal
 from cowork.factory.draft_prs import hook_decision as draft_pr_hook_decision
 from cowork.factory.go_records import GoPick, launch_go, recorded_pick
@@ -1029,7 +1030,7 @@ def _observe_hook(
         AskRow.session_id == session_id, AskRow.user_id == scope.user_id,
         AskRow.project_id == scope.project_id, AskRow.work_item_id == scope.work_item_id,
         AskRow.source == "hook",
-        col(AskRow.hook_match)["launch"].as_integer() == scope.launch_seq,
+        json_seq(col(AskRow.hook_match)["launch"]) == scope.launch_seq,
     )
     # Clear and resume end only the previous native conversation.
     # A real session exit releases every hold in this launch.

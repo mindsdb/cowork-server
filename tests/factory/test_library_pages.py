@@ -81,7 +81,7 @@ def test_outside_versions_name_only_the_unique_working_session_at_detection(fact
     launch(session_id="review")
     path.write_text("changed while Build and Review both work")
     write_page(**store, page_id=page_id, base_version=3)
-    versions = library.list_page_versions(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page_id)
+    versions = library.list_page_versions(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page_id).versions
     assert [v.actor.model_dump() for v in versions if v.actor.kind == "external"] == [
         {"kind": "external", "id": None}, {"kind": "external", "id": "build", "name": "Agent build"},
         {"kind": "external", "id": None},
@@ -104,7 +104,7 @@ def test_repeated_saves_keep_every_version_deduplicate_and_attribute_events(fact
     assert factory_home.rows(sql="SELECT count(*) FROM page_blobs") == [(1,)]
     assert factory_home.rows(sql="""
         SELECT count(*) FROM factory_events WHERE kind='report.written' AND session_id='writer'
-          AND work_item_id='wi_12' AND project_id='alpha' AND json_extract(data,'$.page_id')=?
+          AND work_item_id='wi_12' AND project_id='alpha' AND data->>'page_id'=?
         """, parameters=(created.page_id,)) == [(100,)]
 
 
@@ -128,6 +128,7 @@ def test_publication_uses_the_store_database_folder_or_its_library_override(fact
     assert not _file(home=factory_home, page=page).exists()
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("override", ["", "   "])
 def test_blank_override_publishes_beside_the_database(factory_home, store, monkeypatch, tmp_path, override):
     from cowork.common.settings.app_settings import get_app_settings
@@ -169,6 +170,7 @@ def test_page_byline_keeps_each_original_launch_name_after_exit_and_relaunch(fac
     assert _detail(home=factory_home, page_id=second.page_id).writer_name == "Build, part B"
 
 
+@pytest.mark.sqlite_only
 def test_committed_changes_and_reads_succeed_while_publication_waits_for_a_writer(
     factory_home, factory_work_item_project, store, monkeypatch, caplog,
 ):
@@ -343,7 +345,7 @@ def test_project_rename_keeps_the_original_path_and_refreshes_the_display_name(f
 
 
 @pytest.mark.parametrize("during", ["before-rename", "after-rename"])
-@pytest.mark.parametrize("recover", ["read", "startup"])
+@pytest.mark.parametrize("recover", ["read", pytest.param("startup", marks=pytest.mark.sqlite_only)])
 def test_pending_is_replayed_without_another_version_or_event(factory_home, store, monkeypatch, during, recover):
     first = write_page(**store)
     page = _detail(home=factory_home, page_id=first.page_id)
@@ -369,6 +371,7 @@ def test_pending_is_replayed_without_another_version_or_event(factory_home, stor
     assert factory_home.rows(sql="SELECT count(*) FROM factory_events") == [(2,)]
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.skipif(os.name != "posix", reason="SIGKILL is a POSIX process exit")
 def test_killed_writer_leaves_pending_head_for_the_next_start(factory_home, store):
     first = write_page(**store)
@@ -408,7 +411,7 @@ library.write_page(**json.load(sys.stdin))
 
 def _versions(*, home, page_id):
     return home.rows(sql="""
-        SELECT version, base_version, json_extract(actor, '$.kind'), json_extract(actor, '$.id')
+        SELECT version, base_version, actor->>'kind', actor->>'id'
           FROM page_versions WHERE page_id = ? ORDER BY version
         """, parameters=(page_id,))
 
@@ -441,6 +444,7 @@ def test_open_keeps_an_outside_edit_as_a_version_and_an_unchanged_or_missing_fil
     assert len(_versions(home=factory_home, page_id=first.page_id)) == 2
 
 
+@pytest.mark.sqlite_only
 def test_a_busy_writer_leaves_an_outside_edit_for_the_next_read_and_fails_no_read_or_start(
     factory_home, store, monkeypatch,
 ):
@@ -477,8 +481,8 @@ def test_a_save_keeps_an_outside_edit_first_and_names_it_as_the_race(factory_hom
     assert _stored_body(home=factory_home, page_id=created.page_id, version=5) == b"v4\nedited outside\n"
     assert file.read_bytes() == b"v4\nDone\n"
     assert factory_home.rows(sql="""
-        SELECT json_extract(data, '$.version'), json_extract(data, '$.concurrent_with'),
-               json_extract(data, '$.concurrent_actor')
+        SELECT CAST(data->>'version' AS INTEGER), CAST(data->>'concurrent_with' AS INTEGER),
+               data->>'concurrent_actor'
           FROM factory_events WHERE kind = 'report.written' ORDER BY seq DESC LIMIT 1
         """) == [(6, 5, "external")]
     # The kept edit is stamped no later than the save that follows it.
@@ -494,8 +498,8 @@ def test_report_written_names_its_version_and_the_head_it_raced(factory_home, st
     write_page(**{**store, "markdown": "second"}, base_version=1)
     write_page(**{**store, "markdown": "raced"}, page_id=created.page_id, base_version=1)
     assert factory_home.rows(sql="""
-        SELECT json_extract(data, '$.page_id'), json_extract(data, '$.version'),
-               json_extract(data, '$.concurrent_with'), json_extract(data, '$.concurrent_actor')
+        SELECT data->>'page_id', CAST(data->>'version' AS INTEGER),
+               CAST(data->>'concurrent_with' AS INTEGER), data->>'concurrent_actor'
           FROM factory_events WHERE kind = 'report.written' ORDER BY seq
         """) == [(created.page_id, 1, None, None), (created.page_id, 2, None, None), (created.page_id, 3, 2, "session")]
 
@@ -516,6 +520,7 @@ def test_anchor_limits_match_the_desktop_resolver_and_count_code_points():
             Anchor(**fields, **values)
 
 
+@pytest.mark.sqlite_only
 def test_start_keeps_an_edit_made_while_the_sidecar_was_down_once(factory_home, store):
     created = write_page(**store)
     file = _file(home=factory_home, page=_detail(home=factory_home, page_id=created.page_id))
@@ -591,7 +596,8 @@ def test_a_link_or_fifo_at_the_page_path_adds_no_version_and_reads_nothing_throu
     assert _versions(home=factory_home, page_id=created.page_id) == [
         (1, None, "session", "writer"),
     ]
-    assert factory_home.rows(sql="SELECT count(*) FROM page_blobs WHERE instr(body, 'planted') > 0") == [(0,)]
+    # PostgreSQL keeps the blob as BYTEA and has no instr(), so the test searches the bytes in Python.
+    assert not [body for (body,) in factory_home.rows(sql="SELECT body FROM page_blobs") if b"planted" in bytes(body)]
 
 
 def test_an_outside_edit_that_is_not_utf8_never_becomes_a_version_and_a_save_leaves_it(factory_home, store):
@@ -666,7 +672,7 @@ def test_an_edit_that_lands_between_a_saves_commit_and_its_rename_is_kept(factor
     assert len(_versions(home=factory_home, page_id=created.page_id)) == 3
 
 
-@pytest.mark.parametrize("recover", ["startup", "read"])
+@pytest.mark.parametrize("recover", [pytest.param("startup", marks=pytest.mark.sqlite_only), "read"])
 def test_an_edit_made_while_a_pending_write_waits_is_kept_and_stays_in_the_file(
     factory_home, store, monkeypatch, recover,
 ):
@@ -693,6 +699,7 @@ def test_an_edit_made_while_a_pending_write_waits_is_kept_and_stays_in_the_file(
     assert factory_home.rows(sql="SELECT head_version, pending_version FROM library_pages") == [(3, None)]
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("refusal", [
     "too_large",
     pytest.param("unreadable", marks=pytest.mark.skipif(
@@ -733,6 +740,7 @@ def test_a_pending_write_leaves_a_file_it_cannot_keep_and_the_next_save_refuses(
     assert factory_home.rows(sql="SELECT head_version, pending_version FROM library_pages") == [(2, 2)]
 
 
+@pytest.mark.sqlite_only
 def test_a_held_writer_stops_the_start_check_once_instead_of_waiting_per_page(factory_home, store, monkeypatch, caplog):
     busy_timeout_s = 0.5
     pages = [write_page(**{**store, "title": f"Page {index}"}).page_id for index in range(20)]
@@ -763,10 +771,11 @@ def test_a_held_writer_stops_the_start_check_once_instead_of_waiting_per_page(fa
     for index, page_id in enumerate(pages):
         assert _detail(home=factory_home, page_id=page_id).body_markdown == f"edited {index}"
     assert factory_home.rows(sql="""
-        SELECT count(*) FROM page_versions WHERE json_extract(actor, '$.kind') = 'external'
+        SELECT count(*) FROM page_versions WHERE actor->>'kind' = 'external'
         """) == [(len(pages),)]
 
 
+@pytest.mark.sqlite_only
 def test_a_sqlite_error_in_the_outside_check_still_serves_the_head(factory_home, store, caplog):
     created = write_page(**store)
     file = _file(home=factory_home, page=_detail(home=factory_home, page_id=created.page_id))

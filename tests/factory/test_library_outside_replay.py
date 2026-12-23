@@ -83,12 +83,18 @@ def _replay(*, home, plan: ReplayPlan, cycles: int, edits: int, rng: random.Rand
         elif action == "open":
             list_pages(db_uri=home.db_uri, owner_user_id=OWNER, project_id=PROJECT)
             get_page(db_uri=home.db_uri, owner_user_id=OWNER, page_id=page_id)
+        elif home.database is None:
+            # The start's steps belong to the desktop and do nothing on PostgreSQL. There a restart becomes a read of
+            # the page, which runs the outside check on it, and the writer's last-seen version stays unchanged, as
+            # it does after a restart.
+            get_page(db_uri=home.db_uri, owner_user_id=OWNER, page_id=page_id)
         else:
             write_path.dispose_engines()
             start.after_public_migrations(db_uri=home.db_uri)
+    # The ->> operator reads one key of the actor as text on both SQLite and PostgreSQL.
     outside = home.rows(sql="""
         SELECT b.body FROM page_versions v JOIN page_blobs b ON b.sha256 = v.sha256
-         WHERE json_extract(v.actor, '$.kind') = 'external'
+         WHERE v.actor ->> 'kind' = 'external'
         """)
     kept = sum(1 for body in edit_bodies if (body,) in outside)
     return ReplayCount(

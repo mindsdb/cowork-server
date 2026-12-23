@@ -46,9 +46,11 @@ class AntonPayerRead(Protocol):
 def read_anton_on_mindshub(*, session: Session) -> bool | None:
     """``anton_on_mindshub``, or None when the person's settings can't be read: a stored value they refuse, a
     secret the server's key doesn't open, or a read the database fails. Auto reads it this way, so such a failure
-    leaves each Anton ask to the person. It logs the failure."""
+    leaves each Anton ask to the person. It logs the failure. The read has a savepoint of its own
+    (``plan_picks.suggests_picks``)."""
     try:
-        return anton_on_mindshub(session=session)
+        with session.begin_nested():
+            return anton_on_mindshub(session=session)
     except (ValidationError, SQLAlchemyError, UnopenableSettingError, KeyFileError) as error:
         logger.warning(
             "The person's settings can't be read, so Auto takes their Anton agents as off MindsHub",

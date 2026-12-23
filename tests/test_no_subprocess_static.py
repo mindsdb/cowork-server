@@ -232,6 +232,12 @@ ALLOWLIST = (
         "shell-free commit hook inside the task's Codex sandbox, refused by _org_mode()",
     ),
     (
+        "coding/windows_setup.py",
+        "<module>",
+        "subprocess",
+        "import for its timeout error only; setup runs through check_sandbox.run_sandboxed, refused by _org_mode()",
+    ),
+    (
         "coding/workspace.py",
         "<module>",
         "subprocess",

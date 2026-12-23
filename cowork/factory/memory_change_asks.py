@@ -14,6 +14,7 @@ from sqlmodel import Session, col, select
 from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS, sanitize
 from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_records import Ask, MemoryChange, MemoryChangeScope
+from cowork.factory.dialect import bound_db_uri
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import AskUpdated, AskUpdatedData
@@ -195,7 +196,7 @@ def notify_memory_change_after_commit(session: Session) -> None:
 
 def _notify(session: Session) -> None:
     if not session.in_nested_transaction() and session.info.pop("memory_change_wake", False):
-        notifier_for(db_uri=str(session.get_bind().engine.url)).publish_state_change()
+        notifier_for(db_uri=bound_db_uri(session)).publish_state_change()
 
 
 def comparison_version(*, session: Session, row: AskRow | None, external: MemorySlotVersion) -> MemorySlotVersion:

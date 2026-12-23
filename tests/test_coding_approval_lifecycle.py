@@ -3,13 +3,14 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
 
 from cowork import capability_tokens
 from tests.support.coding.service_fakes import CREDS, FakeEngine, repository, service_with, wait_for_status, wait_for_turn_thread
-from cowork.coding.approvals import MCP_ELICITATION_METHOD, PERMISSIONS_METHOD, ApprovalBroker, engine_reply
+from cowork.coding.approvals import MCP_ELICITATION_METHOD, PERMISSIONS_METHOD, SITE_METHOD, ApprovalBroker, engine_reply
 from cowork.coding.control_errors import StateConflict
 from cowork.coding.contracts import (
     ApprovalDecision, CodingEvent, CodingSession, EventType, PermissionMode, SessionCreateRequest, SessionStatus,
@@ -184,6 +185,77 @@ def test_task_waits_until_both_pending_inputs_close(tmp_path, question_closes_fi
     finally:
         engine.release_events.set()
     wait_for_status(service, task.id, SessionStatus.completed)
+
+
+def test_a_turn_that_ends_withdraws_the_site_card_it_left_and_the_line_behind_it(tmp_path):
+    service, engine, task = make_task(tmp_path)
+    engine.block_until_release = True
+    engine.release_timeout = 30
+    service.submit_turn(task.id, "Continue", CREDS)
+    try:
+        site = service.approvals.begin_request(task.id, SITE_METHOD, {"site": "example.net"})
+        behind = service.approvals.begin_request(task.id, METHOD, request())
+        card = service.get_session(task.id).pending_approval
+        assert card.kind == "site" and card.session_rule == "example.net"
+    finally:
+        engine.release_events.set()
+    assert site.future.result(timeout=10) == behind.future.result(timeout=10) == {"decision": "decline"}
+    wait_for_turn_thread(task.id)
+    current = service.get_session(task.id)
+    assert current.status == SessionStatus.completed and current.pending_approval is None
+    records = [event for event in service.store.events_after(task.id) if event.data.get("approvalId")]
+    # No one answered the card, so its record says withdrawn, and the command behind it was never on show.
+    assert [(event.data["approvalId"], event.data.get("status")) for event in records] == [
+        (card.id, None), (card.id, "withdrawn"),
+    ]
+    # A command that outlives the turn gets no card.
+    with pytest.raises(RuntimeError, match="no longer accepting approvals"):
+        service._requests_for_session(task.id).ask(SITE_METHOD, {"site": "example.net"})
+    assert service.get_session(task.id).pending_approval is None
+
+
+def test_a_close_that_fails_at_the_turns_end_still_lets_the_queue_move_on(tmp_path, monkeypatch, caplog):
+    service, engine, task = make_task(tmp_path)
+    engine.block_until_release = True
+    engine.release_timeout = 30
+
+    def fail(_task):
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr(service.turns, "_close_approvals", fail)
+    turns = len(engine.prompts)
+    service.submit_turn(task.id, "Continue", CREDS)
+    service.queue_turn(task.id, "Then this")
+    engine.release_events.set()
+    deadline = time.monotonic() + 10
+    while len(engine.prompts) < turns + 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert engine.prompts[turns:] == ["Continue", "Then this"]
+    wait_for_status(service, task.id, SessionStatus.completed)
+    wait_for_turn_thread(task.id)
+    assert "Could not close the approvals" in caplog.text
+
+
+def test_always_allow_on_a_site_covers_that_site_until_the_permissions_change(tmp_path):
+    service, engine, task = make_task(tmp_path)
+    engine.block_until_release = True
+    engine.release_timeout = 30
+    service.submit_turn(task.id, "Continue", CREDS)
+    try:
+        site = service.approvals.begin_request(task.id, SITE_METHOD, {"site": "example.net"})
+        service.resolve_approval(task.id, service.get_session(task.id).pending_approval.id, ApprovalDecision.approve_session)
+        assert site.future.result(timeout=5) == {"decision": "accept"}
+        again = service.approvals.begin_request(task.id, SITE_METHOD, {"site": "example.net"})
+        assert again.future.result(timeout=5) == {"decision": "accept"}
+        other = service.approvals.begin_request(task.id, SITE_METHOD, {"site": "example.org"})
+        assert not other.future.done()
+        other.abandon()
+    finally:
+        engine.release_events.set()
+    wait_for_status(service, task.id, SessionStatus.completed)
+    wait_for_turn_thread(task.id)
+    service.update_session_config(task.id, SessionUpdateRequest(permission_mode=PermissionMode.workspace))
+    assert service.get_session(task.id).command_approval_grants == []
 
 
 @pytest.mark.parametrize("turn_already_finished", [False, True])

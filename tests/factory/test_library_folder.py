@@ -851,12 +851,11 @@ def _picked(
         # A worktree an earlier setting placed, which no setting names now.
         earlier = tmp_path / "earlier" / "_cowork-factory"
         (earlier / "workspaces" / "s2").mkdir(parents=True)
-        with factory_home.connect() as connection:
-            connection.execute(
-                "INSERT INTO factory_worktrees (owner_user_id, session_id, position, kind, path, created_at, "
-                "project_id, root_path) VALUES (?, 's2', 0, 'private_folder', ?, CURRENT_TIMESTAMP, ?, ?)",
-                (OWNER, str(earlier / "workspaces" / "s2"), project_id, str(earlier)),
-            )
+        factory_home.execute(
+            sql="INSERT INTO factory_worktrees (owner_user_id, session_id, position, kind, path, created_at, "
+            "project_id, root_path) VALUES (?, 's2', 0, 'private_folder', ?, CURRENT_TIMESTAMP, ?, ?)",
+            parameters=(OWNER, str(earlier / "workspaces" / "s2"), project_id, str(earlier)),
+        )
         return str(earlier / "workspaces" / "s2")
     if case == "another-stores-worktrees":
         # A worktree another organization's store placed, which no row of this store names.
@@ -915,7 +914,8 @@ def _picked(
 
 def _project_id_named(*, factory_home, name: str) -> str:
     ((project_id,),) = factory_home.rows(sql="SELECT id FROM projects WHERE name = ?", parameters=(name,))
-    return str(UUID(project_id))
+    # SQLite returns the ID as hex text, and PostgreSQL's uuid column returns a UUID.
+    return str(UUID(str(project_id)))
 
 
 @pytest.mark.parametrize(("case", "detail"), REFUSALS)
@@ -946,13 +946,12 @@ def test_the_folder_that_held_only_removed_worktrees_is_saved(
     Every such worktree is removed and the folder is gone, so Factory keeps no worktrees in ~/Documents now."""
     documents = tmp_path / "Documents"
     _put(folder=documents, path="plan.md", body=b"# Plan\n")
-    with factory_home.connect() as connection:
-        connection.execute(
-            "INSERT INTO factory_worktrees (owner_user_id, session_id, position, kind, path, created_at, removed_at, "
-            "project_id, root_path) VALUES (?, 's1', 0, 'private_folder', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?, ?)",
-            (OWNER, str(documents / "_cowork-factory" / "workspaces" / "s1"), factory_work_item_project,
-             str(documents / "_cowork-factory")),
-        )
+    factory_home.execute(
+        sql="INSERT INTO factory_worktrees (owner_user_id, session_id, position, kind, path, created_at, removed_at, "
+        "project_id, root_path) VALUES (?, 's1', 0, 'private_folder', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?, ?)",
+        parameters=(OWNER, str(documents / "_cowork-factory" / "workspaces" / "s1"), factory_work_item_project,
+                    str(documents / "_cowork-factory")),
+    )
 
     response = _save(folder_api, project_id=factory_work_item_project, folder=documents)
 
@@ -4289,6 +4288,7 @@ def test_the_start_lists_only_the_folders_the_sidecars_owner_saved(
     ] == [("factory_library_folder_start_failed", gamma, "library_folder_not_found")]
 
 
+@pytest.mark.sqlite_only
 async def test_the_lifespan_lists_the_owners_folders_beside_the_port(boot, factory_home, monkeypatch):  # noqa: F811
     from cowork.factory import ask_broker, environment, lineage, pr_worker
 
@@ -4349,6 +4349,7 @@ def _killed_scene(*, folder_api, factory_home, project_id: str, notes: Path) -> 
     return _Killed(finding=Path(_row(db_uri=factory_home.db_uri, page_id=page_id).path), image=image)
 
 
+@pytest.mark.sqlite_only
 def test_the_start_removes_what_a_killed_write_left_in_a_library_folder_and_nothing_else(
     folder_api, factory_home, factory_work_item_project, notes,
 ):
@@ -4423,6 +4424,7 @@ def test_the_start_removes_a_staged_name_left_as_a_second_name_of_the_page_s_fil
     assert all(link.is_symlink() for link in links)
 
 
+@pytest.mark.sqlite_only
 def test_the_start_removes_a_leftover_only_while_it_holds_the_writer_lock(
     folder_api, factory_home, factory_work_item_project, notes, monkeypatch,
 ):
@@ -4462,6 +4464,7 @@ def _sweep_records(caplog) -> list[tuple[str, str, str | int]]:
     ]
 
 
+@pytest.mark.sqlite_only
 def test_the_start_keeps_an_edit_displaced_by_a_swap_beside_the_log(
     folder_api, factory_home, factory_work_item_project, notes,
 ):
@@ -4591,6 +4594,7 @@ def _leftover_per_project(*, db_uri: str, folders: dict[str, Path]) -> dict[str,
     return leftovers
 
 
+@pytest.mark.sqlite_only
 def test_a_failed_sweep_of_one_project_is_logged_and_the_start_and_the_other_projects_sweeps_go_on(
     factory_home, factory_work_item_project, add_factory_project, tmp_path, monkeypatch, caplog,
 ):
@@ -4618,6 +4622,7 @@ def test_a_failed_sweep_of_one_project_is_logged_and_the_start_and_the_other_pro
     assert not leftovers[other].exists()
 
 
+@pytest.mark.sqlite_only
 def test_a_writer_another_process_holds_stops_the_sweep_until_the_next_start(
     factory_home, factory_work_item_project, add_factory_project, tmp_path, monkeypatch, caplog,
 ):

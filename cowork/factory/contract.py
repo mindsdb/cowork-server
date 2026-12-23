@@ -854,6 +854,10 @@ NextAgentRefusalCode = Literal[
     "draft_pr_due",
     # Plan signed off locally and awaits the separate Linear ticket approval.
     "linear_ticket_due",
+    # A stop that the current agent's skill declares has no answer from the
+    # person yet, whether or not the agent has reported it. The gate route
+    # answers the same code as its 409 ``detail``.
+    "skill_stop_due",
 ]
 
 #: The coordinator's panel: POST starts the Cowork project's coordinator from
@@ -920,10 +924,6 @@ FIRST_AGENTS: frozenset[FlowAgent] = frozenset(get_args(FirstAgent))
 #: also answers it while the project's coordinator exited with an error and
 #: still offers Resume. Mirrored in cowork's src/shared/factory-contract.ts.
 COORDINATOR_RUNNING = "coordinator_running"
-
-#: A 409 ``reason`` that cowork's src/shared/factory-contract.ts mirrors for a Start with ``coordinator_prepares`` on a
-#: project with no coordinator. No Start answers it: one with no coordinator creates its work item all the same.
-NO_COORDINATOR = "no_coordinator"
 
 #: The 422 ``reason`` of a Start click while a repository its work item holds has no checkout on this computer
 #: (``work_item_repositories.uncloned_repositories``). The body's ``repositories`` names each one, and its ``detail``
@@ -2225,6 +2225,10 @@ class GoCheckAnswer(BaseModel):
     #: ``--plugin-dir`` and ``--mcp-config``
     #: (``cowork.factory.otlp_store.sideload_locked``).
     sideload_locked: bool
+    #: True when those same settings keep Claude Code from running the hooks a launch passes
+    #: (``cowork.factory.otlp_store.LaunchSwitches.hooks_locked``), the send gate among them, so desktop main
+    #: denies the tools that gate checks instead. Always False on Codex.
+    hooks_locked: bool
     #: A Claude start with no delivered skills uses these alternatives. Each omitted field keeps
     #: its ordinary value, including the full start line when the user wrote the opening.
     start_line_without_plugin: str | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -2397,11 +2401,15 @@ class HostedTabExit(BaseModel):
     #: machine's clock just before the hang-up. Only with ``quitting``; None from an older desktop, whose receipt
     #: then keeps only what it withdraws itself.
     hung_up_at: AwareDatetime | None = None
+    #: Whether desktop main ended the process to relaunch the agent at once, as for Start again or a plan's go, or
+    #: closed a relaunch that started none and can be tried again. The sends in its queue then wait for the process
+    #: that follows. Only with ``quitting``.
+    relaunching: bool = False
 
     @model_validator(mode="after")
-    def _hung_up_only_when_quitting(self) -> Self:
-        if self.hung_up_at is not None and not self.quitting:
-            raise ValueError("hung_up_at comes only with quitting")
+    def _only_when_quitting(self) -> Self:
+        if (self.hung_up_at is not None or self.relaunching) and not self.quitting:
+            raise ValueError("hung_up_at and relaunching come only with quitting")
         return self
 
 
@@ -2631,6 +2639,8 @@ class RelaunchAnswerFields(BaseModel):
     ports: dict[str, int] = Field(default_factory=dict)
     #: As ``GoCheckAnswer.sideload_locked``, read when the relaunch writes.
     sideload_locked: bool
+    #: As ``GoCheckAnswer.hooks_locked``, read when the relaunch writes.
+    hooks_locked: bool
     #: Claude's instructions when desktop cannot deliver the plugin or its worktree copy.
     #: When omitted, memory_md already applies to this launch.
     memory_without_plugin: str | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -2851,8 +2861,8 @@ class CodexRelaunchAnswer(RelaunchAnswerFields):
     #: opened it, or was a Start again that no process registered on. The
     #: user's Start again then starts the agent.
     trust_step: bool = False
-    #: The go's Ask in the Inbox, as the go check answered it, so the new
-    #: process gets the same Codex flags.
+    #: A Codex relaunch asks first, including one on an older go. This
+    #: defaults to false for answers from earlier sidecars.
     ask_first: bool = False
     #: Resume the writer settings for the current conversation and its approved plan.
     plan_approved: bool = False
@@ -2950,6 +2960,13 @@ FACTORY_SIGNED_IN_ROUTES: tuple[FactorySignedInRoute, ...] = (
     FactorySignedInRoute(method="POST", path=FACTORY_LIBRARY_PAGES_PATH),
     FactorySignedInRoute(method="POST", path=FACTORY_LIBRARY_ATTACHMENT_PATH),
     FactorySignedInRoute(method="GET", path=FACTORY_LIBRARY_ATTACHMENT_AVAILABILITY_PATH),
+    FactorySignedInRoute(method="GET", path="/api/v1/factory/library/pages/{page_id}/linear-sync"),
+    FactorySignedInRoute(method="POST", path="/api/v1/factory/library/pages/{page_id}/linear-sync/confirm"),
+    FactorySignedInRoute(method="POST", path="/api/v1/factory/library/pages/{page_id}/linear-sync/preview"),
+    FactorySignedInRoute(method="POST", path="/api/v1/factory/library/pages/{page_id}/linear-sync/resolve"),
+    FactorySignedInRoute(method="POST", path="/api/v1/factory/library/pages/{page_id}/linear-sync/retry"),
+    FactorySignedInRoute(method="POST", path="/api/v1/factory/library/pages/{page_id}/linear-sync/stop"),
+    FactorySignedInRoute(method="GET", path="/api/v1/factory/library/pages/{page_id}/linear-sync/targets"),
     FactorySignedInRoute(method="POST", path=FACTORY_LIBRARY_THREADS_PATH),
     FactorySignedInRoute(method="PATCH", path=FACTORY_LIBRARY_THREAD_PATH),
     FactorySignedInRoute(method="POST", path=FACTORY_TRAY_NOTES_PATH),

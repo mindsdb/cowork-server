@@ -1,4 +1,5 @@
-"""Deliver a signed Plan's invitation to preview its Linear ticket to the same Anton chat.
+"""Deliver a signed Plan's invitation to preview its Linear ticket to the same Anton chat, and the line that carries
+a person's answer to a stop the stage's skill declares (``cowork.factory.skill_stops``).
 
 The answer starts the delivery. A chat whose turn is still answering, as the
 Plan's own turn often is when the person signs off, or that has a send of the
@@ -11,8 +12,11 @@ Only the saved question is a receipt. If the server died between the chat
 commit and marking the sign-off, that same question settles the send. A line
 that can never go, since the work item has its Linear issue, the chat is
 deleted or a newer sign-off replaced this one, is marked used with nothing
-sent. Every other line stays due: a stopped agent, a dropped work item and a
-removed Linear team can all come back.
+sent. Every other ticket line stays due: a stopped agent, a dropped work item
+and a removed Linear team can all come back. A declared stop's line answers one
+wait of the agent's, so it is marked used with nothing sent once the agent was
+stopped or went on without it (``sign_off_line.skill_line_gone``) or its chat is
+deleted. It stays due while a Stop is still under way.
 """
 
 import asyncio
@@ -22,18 +26,21 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID
 
+import sqlalchemy as sa
 from sqlalchemy import and_, func, or_
+from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
 
 from cowork.agent_warmup import wait_for_agent_runtime
 from cowork.factory.anton_events import read_anton_launch
+from cowork.factory.dialect import on_postgresql
 from cowork.factory.engine_events import serves_desktop_store
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.handoffs import approved_start_draft, current_flow_session, linear_ticket_pending
 from cowork.factory.models import AskRow, FactorySessionRow
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.send_record_contracts import SKILL_STEP_LINE
-from cowork.factory.sign_off_line import skill_line_due
+from cowork.factory.sign_off_line import skill_line_due, skill_line_gone
 from cowork.factory.work_item_contracts import WorkItem
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -113,7 +120,10 @@ def _recipient(*, db_uri: str, owner: str, ask_id: str) -> _Delivery | None:
         except WorkItemNotFound:
             return None
         custom = row.kind == "skill_stop"
-        if not custom and _can_never_go(db=db, row=row, item=item):
+        if custom:
+            if db.get(Conversation, UUID(row.session_id)) is None or skill_line_gone(db=db, row=row):
+                raise _Gone
+        elif _can_never_go(db=db, row=row, item=item):
             raise _Gone
         launch = read_anton_launch(db=db, db_uri=db_uri, session_id=row.session_id)
         if (launch is None or launch.tool_scope.flow_agent != item.flow_step or (not custom and launch.launch_seq > row.opened_seq)
@@ -133,18 +143,48 @@ def _recipient(*, db_uri: str, owner: str, ask_id: str) -> _Delivery | None:
             return _Delivery(session_id=row.session_id, launch_seq=launch.launch_seq,
                              line=f"{SKILL_STEP_LINE} (record {row.opened_seq})",
                              model=agent.pick.model, effort=agent.pick.effort)
-        if (item.state != "in_progress" or item.flow_step != "start_work"
-                or current_flow_session(session=db, item=item) != row.session_id):
-            return None
-        signed = approved_start_draft(session=db, item=item, subject_session_id=row.session_id)
-        if (signed is None or signed.ask_id != ask_id
-                or not linear_ticket_pending(session=db, item=item, signed=signed)):
+        if not _ticket_line_due(db=db, row=row, item=item):
             return None
         # The sequence identifies this signed draft even if the same chat later signs off a revised draft.
         line = (f"The ticket draft is signed off (record {row.opened_seq}). Read sign_off with work_item_get "
                 "and call linear_issue_create to show the ticket for approval.")
         return _Delivery(session_id=row.session_id, launch_seq=launch.launch_seq, line=line,
                          model=agent.pick.model, effort=agent.pick.effort)
+
+
+def _json_text(*, db: Session, document: ColumnElement) -> ColumnElement:
+    """The JSON ``document`` read as text: a string's own characters, and any other value's JSON. SQLite reads it
+    with ``json_extract`` at ``$``, and PostgreSQL with ``#>>`` at the empty path."""
+    if on_postgresql(db):
+        return document.op("#>>", return_type=sa.String)(sa.literal_column("'{}'::text[]"))
+    return func.json_extract(document, "$")
+
+
+def _ticket_line_due(*, db: Session, row: AskRow, item: WorkItem) -> bool:
+    """Whether the signed draft ``row`` is the one whose Linear ticket ``item``'s Plan still has to preview."""
+    if (row.session_id is None or item.state != "in_progress" or item.flow_step != "start_work"
+            or current_flow_session(session=db, item=item) != row.session_id):
+        return False
+    signed = approved_start_draft(session=db, item=item, subject_session_id=row.session_id)
+    return signed is not None and signed.ask_id == row.ask_id and linear_ticket_pending(session=db, item=item, signed=signed)
+
+
+def line_due(*, db: Session, owner: str, session_id: str) -> bool:
+    """Whether a line still goes to ``owner``'s Anton agent in ``session_id``, read in the caller's transaction."""
+    for row in db.exec(select(AskRow).where(*_due(owner), AskRow.session_id == session_id)).all():
+        if row.kind == "skill_stop":
+            if skill_line_due(db=db, row=row):
+                return True
+            continue
+        if row.work_item_id is None:
+            continue
+        try:
+            item = get_work_item_in_transaction(session=db, owner_user_id=owner, work_item_id=row.work_item_id)
+        except WorkItemNotFound:
+            continue
+        if _ticket_line_due(db=db, row=row, item=item) and not _can_never_go(db=db, row=row, item=item):
+            return True
+    return False
 
 
 def _settle_saved(*, db_uri: str, owner: str, ask_id: str, delivery: _Delivery) -> bool:
@@ -155,7 +195,7 @@ def _settle_saved(*, db_uri: str, owner: str, ask_id: str, delivery: _Delivery) 
         # ResponsesHandler preserves the exact string as the user message's JSON content.
         saved = db.exec(select(Message.id).where(
             Message.conversation_id == UUID(delivery.session_id), Message.role == Role.user,
-            func.json_extract(col(Message.content), "$") == delivery.line,
+            _json_text(db=db, document=col(Message.content)) == delivery.line,
         ).limit(1)).first()
         if saved is None:
             return False
@@ -220,7 +260,8 @@ async def _send(*, db_uri: str, owner: str, ask_id: str, agent_warmup: asyncio.T
         if handle is not None and await handle.wait_for_saved_question():
             await asyncio.to_thread(_settle_saved, db_uri=db_uri, owner=owner, ask_id=ask_id, delivery=recipient)
         return
-    logger.warning("Anton Plan's chat stayed busy, so its signed ticket draft stays due", extra={"ask_id": ask_id})
+    logger.warning("An Anton agent's chat stayed busy, so the line of its answered ask stays due",
+                   extra={"ask_id": ask_id})
 
 
 # The asks whose line a delivery holds now. The answer and the ready polls run on the server's single event loop, and
@@ -239,7 +280,7 @@ async def _deliver(*, db_uri: str, owner: str, ask_id: str, agent_warmup: asynci
         except _Gone:
             await asyncio.to_thread(_retire, db_uri=db_uri, owner=owner, ask_id=ask_id)
     except Exception as error:  # A failed turn leaves the line due for the next ready poll.
-        logger.warning("Could not deliver the signed ticket draft to Anton Plan",
+        logger.warning("Could not deliver the line of its answered ask to an Anton agent",
                        extra={"ask_id": ask_id, "error_type": type(error).__name__})
     finally:
         _sending.discard(key)

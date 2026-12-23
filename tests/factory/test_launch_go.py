@@ -69,6 +69,7 @@ from cowork.factory.measurement_rollups import get_run_rollup
 from cowork.factory.models import (
     AskRow, FactoryClaudeHookState, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation, FactoryWorkItemRow,
 )
+from cowork.factory.otlp_store import LaunchSwitches
 from cowork.factory.records import (
     LibraryUpdateSessionRecord,
     NextAgentSessionRecord,
@@ -317,6 +318,7 @@ async def test_a_yes_marks_the_go_used_and_records_the_launch_in_one_write(store
             "read_folders": [images_folder(store)],
             "plugin_skills": answer["plugin_skills"],
             "sideload_locked": False,
+            "hooks_locked": False,
         }
         # The go made the project's images/ for the agent to read.
         assert Path(images_folder(store)).is_dir()
@@ -499,7 +501,9 @@ def start_work_frame(store: Store, *, skill_available: bool = True) -> str:
 
 @pytest.mark.parametrize(("managed", "edited_head"), [(None, False), (False, False), (None, True)])
 async def test_claude_rewrites_only_the_factory_head_and_keeps_the_approved_suffix(store, monkeypatch, managed, edited_head):
-    monkeypatch.setattr(launches, "skill_switches", lambda **_: (False, managed))
+    monkeypatch.setattr(launches, "skill_switches", lambda **_: LaunchSwitches(
+        sideload_locked=False, factory_plugin_enabled=managed, hooks_locked=False,
+    ))
     item = get_work_item(db_uri=store.db_uri, owner_user_id=OWNER, work_item_id=store.work_item_id)
     proposal = first_proposal(
         item=item, pick=FactoryStartPick(model=None, effort=None, ultracode=False), images=(),

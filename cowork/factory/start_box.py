@@ -71,11 +71,13 @@ from cowork.factory.work_item_repositories import (
     CLONE_REPOSITORY, check_coordinator_repositories, uncloned_repositories,
 )
 from cowork.factory.work_items import (
+    NoRepositoryLeft,
     NotADraftTodo,
     WorkItemNotFound,
     create_work_item_in_transaction,
     first_launch_id_in_transaction,
     get_work_item_in_transaction,
+    leave_out_departed_repositories_in_transaction,
     patch_work_item_in_transaction,
     start_todo_in_transaction,
 )
@@ -290,7 +292,10 @@ class AgentProposal(BaseModel):
         ),
     )
     parts_requested: int | None = Field(default=None, ge=1, le=PROPOSAL_PARTS_MAX)
-    part_label: str | None = Field(default=None, min_length=1, max_length=PROPOSAL_PART_LABEL_MAX_CHARS)
+    part_label: str | None = Field(
+        default=None, min_length=1, max_length=PROPOSAL_PART_LABEL_MAX_CHARS,
+        description="Build only: the part of the split this agent builds. Refused for any other agent.",
+    )
 
     @field_validator("start_line")
     @classmethod
@@ -321,13 +326,17 @@ class AgentProposal(BaseModel):
 
 
 class ProposedAgent(BaseModel):
-    """The card a coordinator's proposal has now. ``already_open`` says it waited before the proposal, which changed
-    nothing on it."""
+    """The card a coordinator's proposal has now. ``waiting_agent`` is the agent of a card that waited before the
+    proposal, which changed nothing on it, or None for a card the proposal opened."""
 
     model_config = ConfigDict(frozen=True)
 
     ask_id: str
-    already_open: bool = False
+    waiting_agent: FlowAgent | None = None
+
+    @property
+    def already_open(self) -> bool:
+        return self.waiting_agent is not None
 
 
 class ProposalRefused(ValueError):
@@ -563,7 +572,15 @@ def _record_click(
     start_line = proposal.start_line
     item = _proposal_item(session=session, row=row)
     if item is not None:
-        _check_clones(session=session, item=item)
+        try:
+            remaining = leave_out_departed_repositories_in_transaction(session=session, item=item)
+        except NoRepositoryLeft as error:
+            raise AskError(status_code=422, body={"detail": str(error)}) from None
+        _check_clones(session=session, item=remaining)
+        if remaining.repositories != item.repositories:
+            proposal = proposal.model_copy(update={"repositories": remaining.repositories})
+            row.proposal = proposal.model_dump(mode="json")
+        item = remaining
     if not coordinator and not by_coordinator and item is not None:
         # The user never edits this line, and the description can change while the card waits. So the go's line names
         # the images the description links now, and the first agent's skills for the harness the click picked.
@@ -1015,12 +1032,15 @@ def propose_agent(
     While the work item's own first agent's card can still start it, because it
     waits for the user's Start or no launch has used that Start yet, or this
     coordinator's proposal of the same agent on the same work item is open, it
-    answers that card as ``already_open`` and opens nothing, so the work item
-    has one Start.
+    answers that card with its ``waiting_agent`` and opens nothing, so the work
+    item has one Start.
     Raises ``WorkItemNotFound`` for a work item outside the project, and
     ``ProposalRefused`` for a work item that is neither a Draft nor In
-    progress, a to-do, or a ``work_kind`` other than the work item's own.
+    progress, a to-do, a ``work_kind`` other than the work item's own, or a
+    ``part_label`` on an agent other than Build.
     """
+    if proposal.part_label is not None and proposal.flow_agent != "build":
+        raise ProposalRefused("only Build runs in parts")
     if proposal.replaces is not None:
         from cowork.factory.coordinator_lifecycle import CoordinatorChanged, propose_replacement
 
@@ -1050,13 +1070,13 @@ def propose_agent(
         own = first_start_row(session=session, owner=owner, work_item_id=item.id)
         if own is not None and first_start_waits(row=own) and first_agent_may_start(
                 session=session, ask_id=own.ask_id, item=item):
-            return ProposedAgent(ask_id=own.ask_id, already_open=True)
+            return ProposedAgent(ask_id=own.ask_id, waiting_agent=first_agent(item.work_kind))
         already = open_proposal_from(
             session=session, owner=owner, project_id=project_id, work_item_id=item.id,
             proposed_by_session_id=proposed_by_session_id, flow_agent=proposal.flow_agent,
         )
         if already is not None:
-            return ProposedAgent(ask_id=already, already_open=True)
+            return ProposedAgent(ask_id=already, waiting_agent=proposal.flow_agent)
         # The card starts Claude Code only and follows no kind's row, so it opens on Claude Code's defaults with
         # no kind of work: the user's default pick, or else the recommendation.
         opening = resolve_start_prefill(

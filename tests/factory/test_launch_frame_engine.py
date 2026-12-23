@@ -12,13 +12,14 @@ from cowork.factory.launch_frame import FACTORY_SAFETY_RULES, factory_frame, lau
 from cowork.factory.launch_memory import engine_memory_instructions
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
 from cowork.factory.models import AskRow
+from cowork.factory.stage_steps import StageStep, resolve_steps
 from cowork.factory.work_item_contracts import WorkItemPatch
 from cowork.factory.work_items import get_work_item, patch_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_launch_go import OWNER, Store, plant_memory, store  # noqa: F401
 
 
-def launched_build(store: Store) -> str:
+def launched_build(store: Store, *, stage_steps: list[StageStep] | None = None) -> str:
     # Build runs only once a work item has its kind, and the kind's flow names Review after it.
     patch_work_item(db_uri=store.db_uri, owner_user_id=OWNER, work_item_id=store.work_item_id,
                     patch=WorkItemPatch(work_kind="feature"))
@@ -26,7 +27,8 @@ def launched_build(store: Store) -> str:
     append_event(db_uri=store.db_uri, event=SessionLaunching(
         user_id=OWNER, project_id=store.project_id, session_id=session_id, work_item_id=store.work_item_id,
         harness="codex_engine", source="launcher",
-        data=SessionLaunchingData(name="build-1", flow_agent="build", launch_mode="mindshub", mode="manual"),
+        data=SessionLaunchingData(name="build-1", flow_agent="build", launch_mode="mindshub", mode="manual",
+                                   stage_steps=stage_steps),
     ))
     return session_id
 
@@ -98,3 +100,17 @@ def test_the_part_label_comes_from_the_go_that_launched_the_session(store):
         assert launch_part_label(session=db, session_id=part_session) == "api"
         assert launch_part_label(session=db, session_id=whole_session) is None
         assert launch_part_label(session=db, session_id=str(uuid4())) is None
+
+
+@pytest.mark.parametrize("part_label", [None, "api"])
+def test_a_codex_builds_frame_lists_the_stops_its_launch_pinned(store, shared_context_off, part_label):
+    """A Build that keeps its declared steps owns the stage, so a label no split names doesn't make it a part."""
+    steps, _ = resolve_steps(declaration="design: Design (stop), code", flow_agent="build", work_kind="feature")
+    session_id = launched_build(store, stage_steps=steps)
+    if part_label:
+        go_launched(store, session_id=session_id, part_label=part_label)
+    instructions = engine_memory_instructions(
+        db_uri=store.db_uri, session_id=session_id, project_id=store.project_id, instructions="Own words.",
+    )
+    assert "- Skill stops: design. " in instructions
+    assert "You have no stops" not in instructions and 'next set to "review"' in instructions

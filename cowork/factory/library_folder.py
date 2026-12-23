@@ -66,7 +66,7 @@ from cowork.factory.contract import (
     LibrarySkipReason,
 )
 from cowork.factory.environment import factory_owner_user_id
-from cowork.factory.findings_section import _closes, _fence_marker, page_lines
+from cowork.factory.findings_section import _closes, _fence_marker, page_lines, section_headings
 from cowork.factory.library import (
     PASTED_IMAGES_DIRNAME,
     FolderCopy,
@@ -518,8 +518,10 @@ def _data_folders(*, db_uri: str) -> tuple[Path, ...]:
     so a folder there answers ``library_folder_data_folder``. Factory's
     worktrees have a refusal of their own (``_refuse_overlaps``)."""
     library = store_library_folder(db_uri=db_uri)
-    # ``store_library_folder`` raises for a store with no database file.
-    database = sqlite_database_file(db_uri=db_uri) or library
+    database = sqlite_database_file(db_uri=db_uri)
+    if database is None:
+        # A PostgreSQL store keeps its data on another machine: only its Library folder is here.
+        return (library, *app_data_roots())
     return (database.expanduser().absolute().parent, library, *app_data_roots())
 
 
@@ -1069,9 +1071,9 @@ def title_line(*, lines: list[str]) -> int | None:
 
 
 def heading_line(*, lines: list[str], heading: str) -> int | None:
-    """The index of a page's first line that is exactly ``heading``, outside
-    a leading YAML front matter block and outside fenced code blocks, as
-    ``title_line`` reads them. None when it has none."""
+    """Find a findings section or the project's exact log heading outside examples."""
+    if heading.startswith("## "):
+        return next((index for index, name in section_headings(lines=lines) if name == heading), None)
     return next((index for index in _text_lines(lines=lines) if lines[index] == heading), None)
 
 

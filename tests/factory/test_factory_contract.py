@@ -329,6 +329,7 @@ def test_the_tray_literals_and_bodies():
     assert sorted(tray_contracts.TrayPrompt.model_fields) == ["at", "digest", "drained_at", "queued"]
     assert sorted(tray_contracts.TrayDelivery.model_fields) == [
         "after_keys", "anton_attempt_id", "at", "entered_at", "evidence", "reason", "recipient_session_id", "result", "send_now",
+        "writer_state",
     ]
     assert sorted(tray_contracts.TrayRelease.model_fields) == ["attempt_id", "recipient_session_id", "screen", "send_now"]
     assert tray_contracts.TRAY_RELEASE_ATTEMPT_ID_PATTERN == r"^ra_[0-9a-f]{32}$"
@@ -376,12 +377,14 @@ def test_the_tray_literals_and_bodies():
         assert tray_contracts.TraySendRequest.model_validate(request).screen == tray_contracts.TrayScreenRead(
             session_id="s", turn=turn,
         )
-    # A clear box may come under a turn the screen can't tell, as under auto mode's footer.
-    for read in ({"session_id": "s", "box": "clear"}, {"session_id": "s", "turn": None, "box": "clear"}):
-        request = {"page_id": "p", "notes": [note], "screen": read}
-        assert tray_contracts.TraySendRequest.model_validate(request).screen == tray_contracts.TrayScreenRead(
-            session_id="s", turn=None, box="clear",
-        )
+    # A box may come under a turn the screen can't tell, as under auto mode's footer or over a draft.
+    assert get_args(tray_contracts.TrayScreenBox) == ("clear", "text")
+    for box in ("clear", "text"):
+        for read in ({"session_id": "s", "box": box}, {"session_id": "s", "turn": None, "box": box}):
+            request = {"page_id": "p", "notes": [note], "screen": read}
+            assert tray_contracts.TraySendRequest.model_validate(request).screen == tray_contracts.TrayScreenRead(
+                session_id="s", turn=None, box=box,
+            )
     assert tray_contracts.TrayScreenRead.model_validate({"session_id": "s", "turn": "idle"}).box is None
     for refused in (
         {"session_id": "s", "turn": "busy"}, {"turn": "idle"}, {"session_id": "", "turn": "idle"},
@@ -471,11 +474,18 @@ def test_the_queue_s_tray_bodies():
         {"result": "written", "entered_at": "2026-12-06T09:00:04.900Z", "after_keys": True},
         {"result": "removed", "reason": "restarted", "after_keys": True},
         {"result": "tab_gone", "after_keys": True},
+        {"result": "written", "entered_at": "2026-12-06T09:00:04.900Z", "writer_state": "idle"},
+        {"result": "queued", "reason": "needs_you", "writer_state": "working"},
+        {"result": "removed", "reason": "restarted", "writer_state": "working"},
+        {"result": "tab_gone", "writer_state": "working"},
+        {"result": "taken_back", "at": "2026-12-06T09:00:04.900Z", "writer_state": "working"},
     ):
         with pytest.raises(ValidationError):
             tray_contracts.TrayDelivery.model_validate(refused)
     written = {"result": "written", "entered_at": "2026-12-06T09:00:04.900Z", "send_now": True}
     assert tray_contracts.TrayDelivery.model_validate(written).send_now is True
+    assert tray_contracts.TrayDelivery.model_validate(written).writer_state is None
+    assert tray_contracts.TrayDelivery.model_validate({**written, "writer_state": "working"}).writer_state == "working"
     assert tray_contracts.TrayRelease.model_validate({}) == tray_contracts.TrayRelease(
         screen=None, send_now=False, attempt_id=None,
     )
@@ -542,7 +552,7 @@ def test_the_send_record_literals_and_bodies():
     assert records.SEND_RECORD_ID_PATTERN == r"^rec_[0-9a-f]{32}$"
     assert sorted(records.SendRecordWrite.model_fields) == [
         "ask_id", "box", "entered_at", "kept", "mail_batch_id", "reason", "retry", "screen", "send_now", "session_id", "state",
-        "text", "work_item_id",
+        "text", "work_item_id", "writer_state",
     ]
     with pytest.raises(ValidationError):
         records.SendRecordWrite.model_validate({
@@ -562,6 +572,7 @@ def test_the_send_record_literals_and_bodies():
         {**base, "state": "queued", "text": "x" * records.SEND_RECORD_TEXT_MAX_CHARS},
         {**base, "state": "queued", "text": "go", "send_now": True, "screen": {"session_id": "s", "turn": "idle"}},
         {**base, "state": "written", "entered_at": "2026-12-09T09:00:00.120Z", "send_now": True},
+        {**base, "state": "written", "entered_at": "2026-12-09T09:00:00.120Z", "writer_state": "working"},
         {**base, "state": "tab_gone"},
         *({**base, "state": "removed", "reason": reason}
           for reason in ("removed_by_user", "restarted", "switched_accounts", "not_delivered")),
@@ -584,6 +595,10 @@ def test_the_send_record_literals_and_bodies():
         {**base, "state": "tab_gone", "send_now": True},
         {**base, "state": "removed", "reason": "restarted", "send_now": True},
         {**base, "state": "tab_gone", "screen": {"session_id": "s", "turn": "idle"}},
+        {**base, "state": "written", "entered_at": "2026-12-09T09:00:00Z", "writer_state": "idle"},
+        {**base, "state": "queued", "text": "go", "writer_state": "working"},
+        {**base, "state": "tab_gone", "writer_state": "working"},
+        {**base, "state": "removed", "reason": "restarted", "writer_state": "working"},
         {**base, "state": "queued", "text": "go", "box": "sidebar"},
         {**base, "state": "queued", "text": "go", "session_id": ""},
         {**base, "state": "queued", "text": "go", "record_id": "rec_1"},
@@ -661,7 +676,7 @@ def test_the_next_agent_route_and_bodies():
     assert contract.WORK_ITEM_NEXT_AGENT_PATH == "/api/v1/factory/work-items/{work_item_id}/next-agent"
     assert get_args(contract.NextAgentRefusalCode) == (
         "not_open", "invalid_agent", "wrong_agent", "ask_open", "redo_session_unavailable", "go_pending",
-        "agent_running", "sign_off_required", "draft_pr_due", "linear_ticket_due",
+        "agent_running", "sign_off_required", "draft_pr_due", "linear_ticket_due", "skill_stop_due",
     )
     assert {code: NextAgentRefused(code).status_code for code in get_args(contract.NextAgentRefusalCode)} == {
         code: 422 if code == "invalid_agent" else 409 for code in get_args(contract.NextAgentRefusalCode)
@@ -683,6 +698,17 @@ def test_the_next_agent_route_and_bodies():
     }
     with pytest.raises(ValidationError):
         NextAgentRequest.model_validate({"flow_agent": "review", "agent": "review"})
+
+
+def test_the_skill_stop_marker():
+    """The marker that tells the window this sidecar names a declared stop which holds its two routes."""
+    from cowork.factory.schemas import FACTORY_API_MARKERS_DIR, factory_api_markers
+
+    assert "skill-stop-holds" in factory_api_markers()
+    assert (FACTORY_API_MARKERS_DIR / "skill-stop-holds.md").read_text(encoding="utf-8") == (
+        "POST next-agent and POST gate answer 409 `skill_stop_due` while a stop that the current agent's skill declares "
+        "waits for the person, and a new summary from the agent replaces the open stop's ask.\n"
+    )
 
 
 def test_the_anton_ask_wire_values():
@@ -1013,6 +1039,20 @@ def test_the_launch_answers_carry_every_library_folder_on_this_desktop():
         contract.GoCheckAnswer.model_validate(without)
 
 
+def test_every_launch_answer_says_whether_managed_settings_stop_its_hooks():
+    """Desktop main passes the send gate as a hook, so an answer that left the lock out would read as a gate that
+    holds. The sideload read has no launch and carries no hooks lock."""
+    for model in (contract.GoCheckAnswer, contract.ClaudeRelaunchAnswer, contract.CodexRelaunchAnswer):
+        field = model.model_fields["hooks_locked"]
+        assert (field.annotation, field.is_required()) == (bool, True), model.__name__
+        names = list(model.model_fields)
+        assert names[names.index("sideload_locked") + 1] == "hooks_locked", model.__name__
+    without = {name: value for name, value in _go_answer().items() if name != "hooks_locked"}
+    with pytest.raises(ValidationError, match="hooks_locked"):
+        contract.GoCheckAnswer.model_validate(without)
+    assert "hooks_locked" not in contract.SideloadAnswer.model_fields
+
+
 def test_the_launch_answers_carry_the_folders_a_tab_reads_only_when_there_are_some():
     """Desktop main gives a tab each of ``read_folders`` to read: the project's Library images/. An answer with none,
     a Codex engine session's or an Anton agent's, leaves the field out, and one that lacks it reads as none."""
@@ -1099,7 +1139,7 @@ CLAUDE_ANSWER = {
     "extra_dirs": [], "model": None, "effort": None, "ultracode": False, "resume_effort": "xhigh",
     "resume_model": None, "permission_pick": None, "permission_mode": None, "conversation_empty": False, "memory_md": "",
     "auto_memory_directory": None, "library_folders": [], "plugin_skills": [], "tab_open": True,
-    "sideload_locked": False,
+    "sideload_locked": False, "hooks_locked": False,
 }
 CODEX_ANSWER = {**CLAUDE_ANSWER, "harness": "codex_tab", "harness_session_id": CODEX_CONVERSATION, "effort": "ultra",
                 "resume_effort": "ultra"}
@@ -1132,7 +1172,7 @@ def test_the_launch_bodies():
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "launch_mode", "project_id", "model",
         "effort", "ultracode", "mode", "permission_mode", "ask_first", "plan_approved", "start_line", "memory_md",
         "auto_memory_directory", "extra_folders", "claude_trust", "library_folders", "read_folders", "plugin_skills",
-        "plugin_skills_next", "sideload_locked", "start_line_without_plugin", "memory_without_plugin",
+        "plugin_skills_next", "sideload_locked", "hooks_locked", "start_line_without_plugin", "memory_without_plugin",
         "factory_plugin_enabled",
     ]
     assert list(contract.PluginSkill.model_fields) == ["name", "markdown", "files"]
@@ -1196,7 +1236,7 @@ def test_the_launch_bodies():
     assert contract.GoCheckAnswer.model_validate(_go_answer(**fallback)).model_dump(include=set(fallback)) == fallback
     assert contract.HostedTabSpawned.model_fields["cowork_tools"].is_required()
     assert list(contract.SideloadAnswer.model_fields) == ["sideload_locked", "factory_plugin_enabled", "project_folder"]
-    assert list(contract.HostedTabExit.model_fields) == ["quitting", "exit_code", "pid", "hung_up_at"]
+    assert list(contract.HostedTabExit.model_fields) == ["quitting", "exit_code", "pid", "hung_up_at", "relaunching"]
     assert list(contract.HostedTabVisibility.model_fields) == ["tab_open"]
     assert list(contract.SessionEndRequest.model_fields) == ["ask_ids", "close"]
     assert list(contract.SessionCloseEnd.model_fields) == ["work_item_id", "launch_seq"]
@@ -1281,7 +1321,7 @@ def test_the_relaunch_bodies():
         "worktree", "extra_dirs", "model", "effort", "ultracode", "resume_effort", "resume_model", "permission_pick",
         "permission_mode", "conversation_empty", "memory_md", "auto_memory_directory", "extra_folders", "claude_trust",
         "library_folders", "read_folders", "plugin_skills", "plugin_skills_next", "tab_open", "ports",
-        "sideload_locked", "memory_without_plugin", "factory_plugin_enabled", "start_line",
+        "sideload_locked", "hooks_locked", "memory_without_plugin", "factory_plugin_enabled", "start_line",
         "trust_step", "ask_first", "plan_approved", "pick_hint",
     ])
     # Only Claude Code has a plan mode a held approval leaves, so only its answer carries the held go. Auto
@@ -1542,7 +1582,7 @@ def _go_answer(**fields):
         "flow_agent": "coordinator", "work_item_id": None, "harness": "claude_code", "launch_mode": "own_login",
         "model": None, "effort": None, "ultracode": False, "mode": "manual", "permission_mode": "default",
         "start_line": "Coordinate.", "memory_md": "", "auto_memory_directory": None, "library_folders": [],
-        "plugin_skills": [], "sideload_locked": False, **fields,
+        "plugin_skills": [], "sideload_locked": False, "hooks_locked": False, **fields,
     }
 
 
@@ -1759,7 +1799,7 @@ def _answer_fields() -> dict:
         "session_id": "9e4a1b2c-0d3e-4f50-8a61-7b8c9d0e1f20", "launch_seq": 1, "name": "start", "flow_agent": "start_work",
         "work_item_id": "wi_1", "harness": "claude_code", "launch_mode": "own_login", "model": None, "effort": None,
         "ultracode": False, "mode": "manual", "permission_mode": None, "start_line": "Start", "memory_md": "",
-        "auto_memory_directory": None, "library_folders": [], "sideload_locked": False,
+        "auto_memory_directory": None, "library_folders": [], "sideload_locked": False, "hooks_locked": False,
     }
 
 
@@ -1814,7 +1854,6 @@ def test_the_coordinator_prepares_new_work_values():
     assert list(FactoryModelMenu.model_fields) == ["harness", "models"]
     assert list(ModelMenuEntry.model_fields) == ["id", "efforts"]
     assert MODEL_MENU_MAX_MODELS == 200
-    assert contract.NO_COORDINATOR == "no_coordinator"
     assert list(FactoryStartRequest.model_fields)[-2:] == ["coordinator_prepares", "own_picks"]
     assert FactoryStartRequest.model_fields["coordinator_prepares"].default is False
     assert FactoryStartRequest.model_fields["own_picks"].default is None
@@ -1835,7 +1874,7 @@ def test_the_coordinator_prepares_new_work_values():
     assert "create-waits-for-start" in factory_api_markers()
     assert (FACTORY_API_MARKERS_DIR / "create-waits-for-start.md").read_text(encoding="utf-8") == (
         "A Start with coordinator_prepares creates the work item with its first agent's card open and no go, for every "
-        "kind of work and with or without a coordinator, and any Start answers 422 repository_not_cloned while a "
+        "kind of work and with or without a coordinator, and a first agent's Start answers 422 repository_not_cloned while a "
         "repository its work item holds has no clone. A to-do's Start keeps the to-do's repositories, one with "
         "coordinator_prepares starts in the to-do's own mode, and work_item_suggest's repositories become a to-do's "
         "too.\n"

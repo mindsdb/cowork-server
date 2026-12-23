@@ -26,8 +26,11 @@ from cowork.factory.models import (
     FactoryClaudeHookState, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryPromptSubmission,
 )
 from cowork.factory.peer_sends import apply_delivery_notice, reads_as_peer_prompt, record_send
-from cowork.factory.prompt_origins import consume_terminal_spans, opens_with_start_line, start_line_spans, typed_in_window
+from cowork.factory.prompt_origins import (
+    consume_terminal_spans, move_receipt_past_turn, opens_with_start_line, start_line_spans, typed_in_window,
+)
 from cowork.factory.resume_effort import observe_stop_effort
+from cowork.factory.send_records import sent_from_cowork
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.session_rows import finish_managed_hook_gap
 from cowork.factory.session_wrap_up import text_typed
@@ -58,7 +61,7 @@ def _ended_restored(*, db: Session, session_id: str, launch_seq: int, turn_index
         FactoryEventRow.session_id == session_id, FactoryEventRow.seq > launch_seq,
         FactoryEventRow.kind == "turn.ended", FactoryEventRow.source == "sidecar",
         data["restored"].as_boolean().is_(True), data["historical"].as_boolean().is_not(True),
-        data["turn_index"].as_integer() == turn_index,
+        col(FactoryEventRow.turn_index) == turn_index,
     ).limit(1)).first() is not None
 
 
@@ -174,7 +177,7 @@ def _own_turn(*, db: Session, state: FactoryClaudeHookState) -> int:
     The agent list's turns raise ``state.turn_index`` (``_receipt``), so a
     prompt takes the index after them, but they open no turn of the writer's
     hooks (``tray_turns``)."""
-    newest = db.exec(select(func.max(col(FactoryEventRow.data)["turn_index"].as_integer())).where(
+    newest = db.exec(select(func.max(col(FactoryEventRow.turn_index))).where(
         FactoryEventRow.session_id == state.session_id, FactoryEventRow.seq > state.launch_seq,
         FactoryEventRow.kind == "turn.started", _writer_opener(),
     )).one()
@@ -193,7 +196,7 @@ def _historic(*, db: Session, state: FactoryClaudeHookState, turn_index: int, se
 
 def _openers(*, hook: ReceivedHook, state: FactoryClaudeHookState):
     """Each turn that the writer's own prompts opened in the hook's conversation, with the stream order of its newest."""
-    index = col(FactoryEventRow.data)["turn_index"].as_integer()
+    index = col(FactoryEventRow.turn_index)
     return select(index, func.max(FactoryEventRow.seq)).where(
         FactoryEventRow.session_id == state.session_id, FactoryEventRow.harness_session_id == hook.payload.session_id,
         FactoryEventRow.seq > state.launch_seq, col(FactoryEventRow.kind).in_(("turn.started", "mail.wake_observed")),
@@ -204,7 +207,7 @@ def _openers(*, hook: ReceivedHook, state: FactoryClaudeHookState):
 def _carrying_turn(*, db: Session, hook: ReceivedHook, state: FactoryClaudeHookState) -> tuple[int, int] | None:
     """The newest turn whose prompt carried the hook's prompt ID, with its newest opener's stream order."""
     return db.exec(_openers(hook=hook, state=state).where(FactoryEventRow.prompt_id == hook.payload.prompt_id).order_by(
-        col(FactoryEventRow.data)["turn_index"].as_integer().desc(),
+        col(FactoryEventRow.turn_index).desc(),
     ).limit(1)).first()
 
 
@@ -221,7 +224,7 @@ def _prompt_turn(*, db: Session, hook: ReceivedHook, state: FactoryClaudeHookSta
         return turn_index, _historic(db=db, state=state, turn_index=turn_index, seq=seq)
     # Older harnesses omit prompt_id on the opener. Preserve their existing attribution.
     known = db.exec(_openers(hook=hook, state=state).where(
-        col(FactoryEventRow.data)["turn_index"].as_integer() == state.turn_index, col(FactoryEventRow.prompt_id).is_not(None),
+        col(FactoryEventRow.turn_index) == state.turn_index, col(FactoryEventRow.prompt_id).is_not(None),
     )).first()
     return (state.turn_index, False) if known is None else (None, True)
 
@@ -235,7 +238,8 @@ def _joined_turn(
     step and fires its hook as it folds the message in, under the turn's
     prompt ID. A drained turn's ID is one no prompt carried, and so is the ID
     of a turn a mail wake opened when the wake left no receipt. A message
-    that comes after the turn's end gets a prompt ID of its own."""
+    that comes after the turn's end gets a prompt ID of its own. A
+    StopFailure ends a turn too, and so does an end only the agent list saw."""
     if hook.payload.prompt_id is None:
         return None
     carrying = _carrying_turn(db=db, hook=hook, state=state)
@@ -245,18 +249,26 @@ def _joined_turn(
     if drained is not None:
         return drained
     unidentified = db.exec(_openers(hook=hook, state=state).where(
-        col(FactoryEventRow.data)["turn_index"].as_integer() == state.turn_index,
+        col(FactoryEventRow.turn_index) == state.turn_index,
     ).having(func.count(col(FactoryEventRow.prompt_id)) == 0)).first()
-    if unidentified is None or _turn_end_recorded(db=db, session_id=state.session_id, turn_index=state.turn_index):
+    if unidentified is None:
         return None
-    return state.turn_index
+    turn_index, seq = unidentified
+    ended = (
+        _turn_end_recorded(db=db, session_id=state.session_id, turn_index=turn_index)
+        or _failed_after(db=db, session_id=state.session_id, seq=seq)
+        or _ended_by_agent_list(db=db, session_id=state.session_id, launch_seq=state.launch_seq, turn_index=turn_index)
+    )
+    return None if ended else turn_index
 
 
 def _opened_by(
-    *, db: Session, hook: ReceivedHook, state: FactoryClaudeHookState, payload: hook_inputs.UserPromptSubmit,
+    *, db: Session, hook: ReceivedHook, state: FactoryClaudeHookState, launch: FactoryEventRow,
+    payload: hook_inputs.UserPromptSubmit,
 ) -> events.TurnOpener:
     """Who opens the turn of the prompt ``payload``. A prompt that reads as another session's is the user's only when
-    the window's receipt shows that the user submitted it, since the user's turns can grant what no session's may."""
+    the window's receipt shows that the user submitted it, or Cowork's record shows that the user sent it from Chat or
+    the coordinator's panel, since the user's turns can grant what no session's may."""
     if opens_with_start_line(db=db, session_id=state.session_id, prompt=payload.prompt):
         return "start_line"
     if payload.prompt == WRAP_UP_TEXT and text_typed(db=db, session_id=state.session_id):
@@ -264,7 +276,7 @@ def _opened_by(
     if reads_as_peer_prompt(payload.prompt) and not typed_in_window(
         db=db, launch_seq=state.launch_seq, native_turn=f"{payload.session_id}:{state.turn_index + 1}",
         prompt=payload.prompt, at=hook.received_at,
-    ):
+    ) and not sent_from_cowork(session=db, launch=launch, prompt=payload.prompt, at=hook.received_at):
         return "peer_message"
     return "user"
 
@@ -273,8 +285,19 @@ def _turn_end_recorded(*, db: Session, session_id: str, turn_index: int) -> bool
     """Whether the writer's own hooks or Cowork's Stop ended ``turn_index``.
     The agent list's ``turn.ended`` ends no turn of the writer's hooks (``tray_turns``)."""
     return db.exec(select(FactoryEventRow.seq).where(
-        FactoryEventRow.session_id == session_id, col(FactoryEventRow.data)["turn_index"].as_integer() == turn_index,
+        FactoryEventRow.session_id == session_id, col(FactoryEventRow.turn_index) == turn_index,
         or_(and_(FactoryEventRow.kind == "turn.ended", FactoryEventRow.source == "hook"), FactoryEventRow.kind == "stopped"),
+    ).limit(1)).first() is not None
+
+
+def _failed_after(*, db: Session, session_id: str, seq: int) -> bool:
+    """Whether a StopFailure ended the turn whose newest opener is at ``seq``. Its ``failed`` or ``limit.reached``
+    names no turn, so its place in the stream says which turn it ended. A historical one ended an earlier turn. Claude
+    Code goes on after a usage limit in a turn of its own, so a limit that passed ended its turn too."""
+    return db.exec(select(FactoryEventRow.seq).where(
+        FactoryEventRow.session_id == session_id, FactoryEventRow.seq > seq, FactoryEventRow.source == "hook",
+        col(FactoryEventRow.kind).in_(("failed", "limit.reached")),
+        col(FactoryEventRow.data)["historical"].as_boolean().is_not(True),
     ).limit(1)).first() is not None
 
 
@@ -283,7 +306,7 @@ def _opener_seq(*, db: Session, state: FactoryClaudeHookState, turn_index: int) 
     return db.exec(select(func.max(FactoryEventRow.seq)).where(
         FactoryEventRow.session_id == state.session_id, FactoryEventRow.seq > state.launch_seq,
         FactoryEventRow.kind == "turn.started", _writer_opener(),
-        col(FactoryEventRow.data)["turn_index"].as_integer() == turn_index,
+        col(FactoryEventRow.turn_index) == turn_index,
     )).one() or state.launch_seq
 
 
@@ -554,10 +577,14 @@ def _store_in_transaction(
         observations = [HookObservation(feedback)]
     else:
         if isinstance(payload, hook_inputs.UserPromptSubmit):
-            opened_by = _opened_by(db=db, hook=hook, state=state, payload=payload)
+            opened_by = _opened_by(db=db, hook=hook, state=state, launch=latest[0], payload=payload)
             joined = _joined_turn(db=db, hook=hook, state=state, launch=latest[0]) if opened_by == "peer_message" else None
             if joined is None:
                 state.turn_index += 1
+                if opened_by == "peer_message":
+                    move_receipt_past_turn(
+                        db=db, launch_seq=scope.launch_seq, conversation=payload.session_id, turn_index=state.turn_index,
+                    )
             turn_index = state.turn_index if joined is None else joined
         mapped = map_observation(hook, turn_index=turn_index, opened_by=opened_by)
         event = None if mapped is None else mapped.event
@@ -580,7 +607,8 @@ def _store_in_transaction(
             # as restored: the writer settled at that end.
             stale_turn = True
         if isinstance(event, events.TurnStarted):
-            # Another session's message leaves the receipt of what the user submits next.
+            # Another session's message leaves the receipt of what the user submits next, which moved on by one turn if
+            # the message opened the turn it was bound to (``move_receipt_past_turn``).
             spans = [] if opened_by == "peer_message" else consume_terminal_spans(db=db, launch_seq=latest[0].seq, event=event)
             if payload.agent_id or payload.agent_type:
                 spans = []

@@ -446,6 +446,90 @@ def test_a_row_that_moves_on_closes_the_ask_a_waiting_row_showed(home, tool, kin
     assert projection(home).state == "working"
 
 
+def _held_message(home, *, seconds: float = 20) -> tuple[int, ClaudePermissions]:
+    """An idle agent whose Terminal holds another session's message for the user's approval. Claude Code sends no
+    PermissionRequest for that dialog, only the reminder of it, which opens a card for the Terminal."""
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", permissions=permissions, prompt="Ask the lead", prompt_id="p1")
+    hook(home, seq, 4, "Stop", permissions=permissions, prompt_id="p1")
+    poll(home, seq, 12, "idle")
+    hook(home, seq, seconds, "Notification", permissions=permissions, notification_type="permission_prompt",
+         message="A message from another session needs your approval", prompt_id="p1")
+    card, = asks(home)
+    assert (card.state, card.source, card.answerable_in) == ("open", "hook", ["tab"])
+    assert projection(home).state == "needs_you"
+    return seq, permissions
+
+
+@pytest.mark.parametrize("polled", [False, True], ids=["no-poll-saw-it", "a-poll-saw-it"])
+@pytest.mark.parametrize(("approved", "status", "state"), [(True, "busy", "working"), (False, "idle", "idle")])
+def test_the_card_of_a_held_message_closes_once_the_list_shows_no_dialog(home, approved, status, state, polled):
+    """An approved message comes as another session's prompt, which answers no card, and a denied one fires no hook."""
+    seq, permissions = _held_message(home)
+    if polled:
+        poll(home, seq, 21, "waiting", "permission prompt")
+        assert asks(home)[0].state == "open"
+    if approved:
+        hook(home, seq, 22, "UserPromptSubmit", permissions=permissions, prompt_id="p2",
+             prompt='<cross-session-message from="uds:/tmp/cc-socks/1.sock">\nhi\n</cross-session-message>')
+    assert asks(home)[0].state == "open"
+    poll(home, seq, 24, status)
+    card, = asks(home)
+    assert (card.state, card.answered_in, card.answered_at) == ("answered_in_tab", "tab", at(24))
+    assert projection(home).state == state
+
+
+@pytest.mark.parametrize("polled_at", [19, 20])
+@pytest.mark.parametrize("status", ["busy", "idle"])
+def test_a_held_messages_card_that_opened_after_the_poll_started_stays_until_the_next_one(home, status, polled_at):
+    seq, _ = _held_message(home, seconds=20)
+    poll(home, seq, polled_at, status, now=at(21))
+    assert asks(home)[0].state == "open"
+    poll(home, seq, 25, status)
+    assert asks(home)[0].state == "answered_in_tab"
+
+
+def test_a_held_messages_card_stays_while_the_list_waits_for_something_else(home):
+    """The row that changed what it waits for can show the held message's own dialog."""
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", permissions=permissions, prompt="Ship", prompt_id="p1")
+    poll(home, seq, 5, "waiting", "input needed")
+    hook(home, seq, 8, "Notification", permissions=permissions, notification_type="permission_prompt",
+         message="A message from another session needs your approval", prompt_id="p1")
+    for seconds in (10, 15):
+        poll(home, seq, seconds, "waiting", "permission prompt")
+        assert [ask.state for ask in asks(home)] == ["open"]
+    poll(home, seq, 20, "busy")
+    assert [ask.state for ask in asks(home)] == ["answered_in_tab"]
+
+
+@pytest.mark.parametrize("status", ["busy", "idle"])
+@pytest.mark.parametrize("reported", [
+    [("PermissionRequest", {"tool_name": "Bash", "tool_input": {"command": "make deploy"}})],
+    [("Elicitation", {"mcp_server_name": "tracker", "message": "Which team?", "mode": "form"})],
+    [("Notification", {"notification_type": "elicitation_dialog", "message": "Which team?"})],
+    [("Notification", {"notification_type": "worker_permission_prompt", "message": "Claude needs your permission"})],
+    # A detailed report takes the reminder's card over, and the card is then that request's.
+    [("Notification", {"notification_type": "permission_prompt", "message": "Claude needs your permission"}),
+     ("PermissionRequest", {"tool_name": "Bash", "tool_input": {"command": "make deploy"}})],
+], ids=["request", "elicitation", "elicitation-notice", "worker", "taken-over"])
+def test_a_row_that_never_waited_closes_no_ask_that_a_dialogs_own_hook_reported(home, reported, status):
+    """Such a hook fires as its dialog opens, so the list may not show the dialog yet."""
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", permissions=permissions, prompt="Ship", prompt_id="p1")
+    for number, (kind, fields) in enumerate(reported):
+        hook(home, seq, 20 + number / 10, kind, permissions=permissions, prompt_id="p1", **fields)
+    for seconds in (21, 21.5):
+        poll(home, seq, seconds, status)
+        assert [ask.state for ask in asks(home)] == ["open"]
+
+
 def _closed_dialog(home, seq: int, permissions: ClaudePermissions) -> None:
     """The writer's dialog that the list's waiting row showed, and its next row closed in the tab."""
     hook(home, seq, 1, "SessionStart", source="startup")
@@ -1983,7 +2067,7 @@ def test_the_screen_names_the_tool_on_a_card_the_reminder_opened_first_and_settl
     _reminder(home, seq, 6, permissions)
     card, = asks(home)
     assert (card.source, card.summary) == ("hook", "Permission")
-    poll(home, seq, 6.5, status)
+    poll(home, seq, 6.5, status, unread=True)
     poll(home, seq, 7, status, screen=DOCS_CREATE)
     assert asks(home)[0].summary == "Permission"
     reloads.clear()

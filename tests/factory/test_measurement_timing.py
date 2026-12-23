@@ -111,7 +111,9 @@ def test_a_codex_tabs_next_prompt_ends_the_turn_whose_stop_never_came(store, har
     assert store.rows(sql="SELECT turn_index, complete FROM factory_turn_records ORDER BY turn_index") == records
     if harness == "codex_tab":
         ((ended,),) = store.rows(sql="SELECT ended_at FROM factory_turn_records WHERE turn_index = 1")
-        assert datetime.fromisoformat(ended).replace(tzinfo=UTC) == when(first_stop or 30)
+        # SQLite returns the UTC time as text with no zone, and PostgreSQL returns an aware datetime.
+        moment = ended.astimezone(UTC) if isinstance(ended, datetime) else datetime.fromisoformat(ended).replace(tzinfo=UTC)
+        assert moment == when(first_stop or 30)
 
 
 def test_late_call_gets_only_previously_unassigned_time_even_when_the_worker_runs_late(store):
@@ -132,8 +134,9 @@ def test_a_tool_arriving_during_the_next_turn_counts_in_its_original_turn(store)
     emit(store, "turn.started", 20, turn_index=1, opened_by="user")
     emit(store, "tool.used", 5, tool_name="Read", success=True)
     emit(store, "turn.ended", 30, turn_index=1, reason="stop")
+    # ->> reads a key on both databases, and PostgreSQL answers it as text, so it is cast back to a count.
     assert store.rows(sql="""
-        SELECT turn_index, COALESCE(json_extract(tool_calls, '$.Read'), 0)
+        SELECT turn_index, COALESCE(CAST(tool_calls->>'Read' AS INTEGER), 0)
         FROM factory_turn_rollups ORDER BY turn_index
     """) == [(0, 1), (1, 0)]
 

@@ -148,7 +148,11 @@ def _unknown_session(*, scope: SessionScope, **details: object) -> MailError:
 def _listed_session_refusal(*, scope: SessionScope) -> MailError:
     """The refusal of a name that is no agent's and that the Project's list of Claude Code sessions covers."""
     if scope.harness == "claude_code":
-        action = "Use SendMessage to message that session."
+        # A wildcard can also cover the name of an agent that ended, or a mistyped one.
+        action = (
+            "If you mean a Claude Code session outside Cowork, use SendMessage. Otherwise, use one of the names in "
+            "this answer."
+        )
     else:
         action = "Only a Claude Code agent can message that session. Mail one of this project's agents instead."
     return _unknown_session(scope=scope, message=(
@@ -340,7 +344,7 @@ def wake_turn_ends(
     ``turn.ended`` yet, or that no mail-opened turn followed, is left out."""
     if not wakes:
         return {}
-    turn_index = col(FactoryEventRow.data)["turn_index"].as_integer()
+    turn_index = col(FactoryEventRow.turn_index)
     starts = session.exec(select(FactoryEventRow.session_id, FactoryEventRow.at, turn_index).where(
         FactoryEventRow.user_id == user_id, FactoryEventRow.project_id == project_id,
         col(FactoryEventRow.session_id).in_(sorted({recipient for recipient, _ in wakes})),

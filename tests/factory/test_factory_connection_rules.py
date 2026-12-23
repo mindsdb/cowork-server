@@ -157,6 +157,16 @@ ENGINE_SITES = {
     ("cowork/factory/connection_rules.py", "migration_engine", "create_engine"): 1,
     # APP_RULES for the factory's writer and readers.
     ("cowork/factory/write_path.py", "_engine", "create_engine"): 1,
+    # The factory's engines on a PostgreSQL URI in org mode: an advisory lock
+    # serializes the writer and the readers run REPEATABLE READ. No SQLite
+    # pragma applies there.
+    ("cowork/factory/write_path.py", "_postgresql_engine", "create_engine"): 1,
+    # Org mode's db-migrate step, which upgrades cowork's lineage and then the
+    # factory's in one transaction on PostgreSQL.
+    ("cowork/db/hosted_migrate.py", "migrate", "create_engine"): 1,
+    # The factory's PostgreSQL lineage on a postgresql:// URI; a SQLite URI
+    # goes through migration_engine instead.
+    ("cowork/factory/lineage.py", "run_factory_migrations", "create_engine"): 1,
     # The read-only look before migrations, which the cost queries' command
     # also opens: it can't set a pragma that writes, reads only, and closes
     # before the migrations run.

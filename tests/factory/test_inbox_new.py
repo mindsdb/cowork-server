@@ -41,6 +41,7 @@ from cowork.factory.models import (
     FactoryEventRow, FactoryInboxReadState, FactorySessionRow, FactoryWorkItemRow, MailMessage,
 )
 from cowork.factory.snapshot import read_factory_state
+from cowork.factory.stage_steps import StageStep
 from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import create_work_item, join_work_item, set_snooze
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -181,6 +182,21 @@ def test_each_other_ask_kind_sets_its_own_line(store, kind, fields, line):
     store.ask(kind=kind, **fields)
 
     assert store.unread() == {store.item_id: line}
+
+
+@pytest.mark.parametrize(("step_id", "label"), [("verify_design", "Design check"), ("due", "Due diligence")])
+def test_a_declared_stops_line_names_its_label_from_the_agents_launch(store, step_id, label):
+    store.append(ev.SessionLaunching(
+        **store.scope(), work_item_id=store.item_id, source="launcher", data=ev.SessionLaunchingData(
+            name="build-1", flow_agent="build", mode="manual", launch_mode="own_login", stage_steps=[
+                StageStep(id="verify_design", label="Design check", kind="stop"), StageStep(id="code", kind="work"),
+                StageStep(id="due", label="Due diligence", kind="stop"), StageStep(id="sign_off", kind="stop"),
+            ],
+        ),
+    ))
+    store.ask(kind="skill_stop", skill_step_id=step_id, source="sidecar", answerable_in=["inbox"])
+
+    assert store.unread() == {store.item_id: ("ask.skill_stop", {"agent": "build", "step": label})}
 
 
 def test_a_linear_cards_line_survives_a_description_longer_than_the_event_keeps(store):

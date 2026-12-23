@@ -84,6 +84,27 @@ def test_check_environment_keeps_proxies_only_without_credentials() -> None:
     assert environment["NODE_EXTRA_CA_CERTS"] == "/etc/corp-ca.pem"
 
 
+def test_packaged_checks_and_hooks_keep_the_system_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    selectors = {
+        "UV_TLS_CA_STORE": "system", "UV_SYSTEM_CERTS": "1", "UV_NATIVE_TLS": "1", "NODE_USE_SYSTEM_CA": "1",
+    }
+    parent = {
+        **selectors,
+        "HTTPS_PROXY": "http://proxy.corp:3128",
+        "HTTP_PROXY": "http://person:secret@proxy.corp:3128",
+        "UV_INDEX_URL": "https://person:secret@packages.test",
+    }
+    environment = check_environment(parent)
+    online = CheckPolicy.for_task(PermissionMode.workspace, network_access=True)
+    assert sandbox_environment(environment, online) == {**selectors, "HTTPS_PROXY": parent["HTTPS_PROXY"]}
+    assert check_environment(parent, variables={"UV_TLS_CA_STORE": "bundled"})["UV_TLS_CA_STORE"] == "bundled"
+
+    # Preserve the Windows offline rule even when the parent has a proxy.
+    monkeypatch.setattr(sys, "platform", "win32")
+    offline = CheckPolicy.for_task(PermissionMode.workspace, network_access=False)
+    assert sandbox_environment(environment, offline) == selectors
+
+
 @pytest.mark.skipif(os.name == "nt", reason="the hook under test is a POSIX shell script")
 def test_host_git_runs_no_repository_hook_while_staging_or_reading_status(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -471,6 +492,7 @@ def test_a_sandboxed_command_names_git_by_its_full_path_on_windows(
 
     executable = str((tmp_path / "AppData/Local/Programs/Git/cmd/git.exe").resolve())
     monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(check_sandbox.windows_setup, "required", lambda _: False)
     monkeypatch.setattr(shutil, "which", lambda name: executable if name == "git.exe" else None)
 
     def command(argv: list[str]) -> list[str]:
@@ -1208,6 +1230,7 @@ def test_windows_filtered_git_reads_reuse_the_cowork_sandbox_home(tmp_path: Path
     repo = repository(tmp_path / "repo")
     git(repo, "config", "filter.normalize.clean", "cat")
     pretend_windows(monkeypatch)
+    monkeypatch.setattr(check_sandbox.windows_setup, "required", lambda _: False)
     manager = WorkspaceManager(tmp_path / "coding")
     # Windows shutil.which needs _winapi, which this host lacks.
     monkeypatch.setattr(shutil, "which", lambda _name: "git")
@@ -1249,6 +1272,7 @@ def test_windows_filtered_git_reads_name_the_account_to_the_sandbox(tmp_path: Pa
     git(repo, "config", "filter.normalize.clean", "cat")
     manager = WorkspaceManager(tmp_path / "coding")
     pretend_windows(monkeypatch)
+    monkeypatch.setattr(check_sandbox.windows_setup, "required", lambda _: False)
     # Windows shutil.which needs _winapi, which this host lacks.
     monkeypatch.setattr(shutil, "which", lambda _name: "git")
     monkeypatch.setattr(check_sandbox, "sandbox_codex", lambda: Path("codex"))

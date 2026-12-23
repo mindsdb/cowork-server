@@ -1415,6 +1415,10 @@ def _watched(*, entries: int) -> Callable[[Scene], Seen]:
 
 # --- The table ---------------------------------------------------------------
 
+#: The marks of a row that needs desktop machinery: other stores on this Mac, or the running Library watcher. A
+#: PostgreSQL store reads no other stores and runs no watcher, so a PostgreSQL run leaves these rows out.
+SQLITE_ONLY = (pytest.mark.sqlite_only,)
+
 ROWS: list[tuple[Row, tuple[pytest.MarkDecorator, ...]]] = [
     # A link beside a folder whose parent is a link.
     (Row("a-link-to-the-notes", "library_folder_link", _save_row(_a_link_to_the_notes)), (POSIX_ONLY,)),
@@ -1509,7 +1513,7 @@ ROWS: list[tuple[Row, tuple[pytest.MarkDecorator, ...]]] = [
     (Row("this-projects-own-folder-inside-another-projects-folder", "library_folder_project_folder",
          _save_row(_this_projects_own_folder_inside_another_projects_folder)), ()),
     (Row("this-projects-own-folder-another-stores-project-uses", "library_folder_project_folder",
-         _save_row(_this_projects_own_folder_another_stores_project_uses)), ()),
+         _save_row(_this_projects_own_folder_another_stores_project_uses)), SQLITE_ONLY),
     (Row("this-projects-own-folder-another-project-lists", "library_folder_project_folder",
          _save_row(_this_projects_own_folder_another_project_lists)), ()),
     (Row("this-projects-own-folder-a-link-to-another-projects-folder", "library_folder_project_folder",
@@ -1538,7 +1542,7 @@ ROWS: list[tuple[Row, tuple[pytest.MarkDecorator, ...]]] = [
          _save_row(_a_folder_this_project_lists_as_an_extra_folder)), ()),
     # A folder a project in another organization's store on this Mac lists.
     (Row("a-folder-another-stores-project-lists", "library_folder_project_folder",
-         _save_row(_a_folder_another_stores_project_lists)), ()),
+         _save_row(_a_folder_another_stores_project_lists)), SQLITE_ONLY),
     # 10,001 Markdown files beside exactly 10,000.
     (Row("one-file-past-the-limit", "library_folder_too_large", _save_row(_one_file_past_the_limit)), ()),
     (Row("exactly-the-file-limit", "allow", _save_row(_exactly_the_file_limit)), ()),
@@ -1627,7 +1631,8 @@ ROWS: list[tuple[Row, tuple[pytest.MarkDecorator, ...]]] = [
     (Row("a-sibling-of-another-projects-library-folder", "allow",
          _save_row(_a_sibling_of_another_projects_library_folder)), ()),
     # Another organization's store on this Mac keeps its project's Library in Dropbox too.
-    (Row("another-stores-library-folder", "library_folder_in_use", _save_row(_another_stores_library_folder)), ()),
+    (Row("another-stores-library-folder", "library_folder_in_use", _save_row(_another_stores_library_folder)),
+     SQLITE_ONLY),
     (Row("a-sibling-of-another-stores-library-folder", "allow",
          _save_row(_a_sibling_of_another_stores_library_folder)), ()),
     # A worktrees folder whose worktrees would sit in another project's Library folder beside one whose
@@ -1743,9 +1748,10 @@ ROWS: list[tuple[Row, tuple[pytest.MarkDecorator, ...]]] = [
     (Row("delete-a-cowork-page-in-the-store", "remove", _delete_a_cowork_page_in_the_store), ()),
     (Row("delete-a-cowork-page-in-the-persons-folder", "remove", _delete_a_cowork_page_in_the_persons_folder), ()),
     # The watcher's per-folder limit, four levels down.
-    (Row("watch-a-deep-folder-at-the-entry-limit", "watched", _watched(entries=LIBRARY_WATCH_ENTRY_LIMIT)), ()),
+    (Row("watch-a-deep-folder-at-the-entry-limit", "watched", _watched(entries=LIBRARY_WATCH_ENTRY_LIMIT)),
+     SQLITE_ONLY),
     (Row("watch-a-deep-folder-past-the-entry-limit", "stop_one_folder",
-         _watched(entries=LIBRARY_WATCH_ENTRY_LIMIT + 1)), ()),
+         _watched(entries=LIBRARY_WATCH_ENTRY_LIMIT + 1)), SQLITE_ONLY),
 ]
 
 

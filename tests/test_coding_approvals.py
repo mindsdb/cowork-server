@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from cowork.coding import approvals
-from cowork.coding.approvals import GRANT_PATHS, PATCH_FILES, ApprovalBroker
+from cowork.coding.approvals import COMMAND_METHOD, GRANT_PATHS, PATCH_FILES, SITE_METHOD, ApprovalBroker, SiteRule
 from cowork.coding.command_approvals import command_warning
 from cowork.coding.contracts import ApprovalDecision, ApprovalGrant, ChangedFile, GrantedPath
 
@@ -449,3 +449,193 @@ def test_overlapping_requests_share_no_permission_and_leave_no_deadline_thread()
     assert not timer.is_alive()
     assert not broker._waiters
     assert len(closed) == 1 and first.future.result() == {"decision": "decline"}
+
+
+DECLINED, ACCEPTED = {"decision": "decline"}, {"decision": "accept"}
+ONE, TWO = (SITE_METHOD, {"site": "one.net"}), (SITE_METHOD, {"site": "two.net"})
+COMMAND, OTHER_COMMAND = (COMMAND_METHOD, {"command": "make"}), (COMMAND_METHOD, {"command": "make test"})
+
+
+def recording_broker(**options):
+    """A broker with what it opened, by the words on the card, and what it closed, by the outcome."""
+    opened, closed = [], []
+    grants = options.pop("grants", [])
+    broker = ApprovalBroker(
+        lambda _task, pending: opened.append(pending),
+        lambda _task, pending, outcome, grant: closed.append((pending.id, outcome, grant)),
+        lambda _task: grants, **options,
+    )
+    return broker, opened, closed
+
+
+@pytest.mark.parametrize(("first", "second"), [(ONE, COMMAND), (COMMAND, ONE), (ONE, TWO)])
+def test_a_request_that_meets_a_site_card_waits_its_turn_without_holding_its_caller(first, second) -> None:
+    broker, opened, closed = recording_broker()
+    ahead = broker.begin_request("task", *first)
+    # This returns while the first card is open: the caller is the engine's input worker, or its only reader.
+    behind = broker.begin_request("task", *second)
+    assert len(opened) == 1 and not behind.future.done()
+    assert broker.is_waiting(session_id="task", approval_id=opened[0].id)
+
+    broker.resolve("task", opened[0].id, ApprovalDecision.deny)
+    assert ahead.future.result(timeout=1) == DECLINED
+    assert len(opened) == 2 and opened[1].method == second[0] and not behind.future.done()
+    broker.resolve("task", opened[1].id, ApprovalDecision.approve_once)
+    assert behind.future.result(timeout=1) == ACCEPTED
+    assert [outcome for _, outcome, _ in closed] == [ApprovalDecision.deny, ApprovalDecision.approve_once]
+    assert not broker._waiters and not broker._lines
+
+
+def test_requests_open_in_the_order_they_came_and_none_is_refused_unseen() -> None:
+    broker, opened, _ = recording_broker()
+    requests = [broker.begin_request("task", *each) for each in (COMMAND, ONE, OTHER_COMMAND, TWO)]
+    for turn, request in enumerate(requests):
+        assert len(opened) == turn + 1
+        broker.resolve("task", opened[turn].id, ApprovalDecision.approve_once)
+        assert request.future.result(timeout=1) == ACCEPTED
+    assert [pending.detail.split(".")[0] for pending in opened] == [
+        "make", "A command wants to connect to one", "make test", "A command wants to connect to two",
+    ]
+
+
+def test_another_tasks_site_card_holds_nothing_up() -> None:
+    broker, opened, _ = recording_broker()
+    broker.begin_request("task", *ONE)
+    broker.begin_request("another-task", *COMMAND)
+    assert len(opened) == 2
+
+
+@pytest.mark.parametrize(("close", "outcome"), [
+    (lambda broker: broker.cancel_session("task"), "cancelled"),
+    (lambda broker: broker.cancel_session("task", shutdown=True), "withdrawn"),
+    (lambda broker: broker.end_turn("task"), "withdrawn"),
+])
+def test_closing_a_task_settles_its_line_and_shows_none_of_it(close, outcome) -> None:
+    broker, opened, closed = recording_broker()
+    requests = [broker.begin_request("task", *each) for each in (ONE, COMMAND, TWO)]
+    close(broker)
+    assert [request.future.result(timeout=1) for request in requests] == [DECLINED] * 3
+    # Only the card that was shown has a close to record.
+    assert len(opened) == 1 and closed == [(opened[0].id, outcome, None)]
+    assert not broker._waiters and not broker._lines
+
+
+def test_a_long_line_settles_at_once() -> None:
+    broker, opened, _ = recording_broker()
+    requests = [broker.begin_request("task", SITE_METHOD, {"site": f"{number}.net"}) for number in range(3_000)]
+    broker.cancel_session("task")
+    assert all(request.future.result(timeout=1) == DECLINED for request in requests) and len(opened) == 1
+
+
+def test_a_request_withdrawn_in_the_line_never_shows_its_card() -> None:
+    broker, opened, closed = recording_broker()
+    broker.begin_request("task", *ONE)
+    called_off, marked = broker.begin_request("task", *COMMAND), threading.Event()
+    late = broker.begin_request("task", *OTHER_COMMAND, withdrawn=marked)
+    last = broker.begin_request("task", *TWO)
+    called_off.withdraw()
+    assert called_off.future.result(timeout=1) == DECLINED
+    # The engine's reader sets this mark before its worker can withdraw the request.
+    marked.set()
+    broker.resolve("task", opened[0].id, ApprovalDecision.approve_once)
+    assert late.future.result(timeout=1) == DECLINED
+    assert [pending.session_rule for pending in opened] == ["one.net", "two.net"] and len(closed) == 1
+    late.withdraw()
+    assert not last.future.done()
+
+
+def test_allowing_a_site_for_the_task_answers_the_same_site_in_the_line() -> None:
+    grants: list[str] = []
+    broker, opened, _ = recording_broker(grants=grants)
+    broker.begin_request("task", *COMMAND)
+    same = broker.begin_request("task", *ONE)
+    other = broker.begin_request("task", *TWO)
+    grants.append(SiteRule("one.net").grant)
+    # A remembered site needs no card, so a new request for it doesn't wait for one.
+    assert broker.begin_request("task", *ONE).future.result(timeout=1) == ACCEPTED
+    broker.resolve("task", opened[0].id, ApprovalDecision.deny)
+    assert same.future.result(timeout=1) == ACCEPTED
+    assert opened[-1].session_rule == "two.net" and not other.future.done()
+
+
+def test_stop_declines_the_next_in_line_before_its_card_opens() -> None:
+    stopping = False
+    broker, opened, _ = recording_broker(is_stopping=lambda _task: stopping)
+    broker.begin_request("task", *ONE)
+    behind = broker.begin_request("task", *COMMAND)
+    stopping = True
+    broker.resolve("task", opened[0].id, ApprovalDecision.approve_once)
+    assert behind.future.result(timeout=1) == DECLINED and len(opened) == 1
+
+
+def test_a_card_that_cannot_open_in_its_turn_fails_its_own_request_only() -> None:
+    opened = []
+
+    def open_card(_task, pending) -> None:
+        if pending.detail == "make":
+            raise OSError("disk unavailable")
+        opened.append(pending)
+
+    broker = ApprovalBroker(open_card, lambda *_: None, lambda _task: [])
+    first = broker.begin_request("task", *ONE)
+    broken, last = broker.begin_request("task", *COMMAND), broker.begin_request("task", *TWO)
+    assert broker.resolve("task", opened[0].id, ApprovalDecision.approve_once) == opened[0]
+    assert first.future.result(timeout=1) == ACCEPTED
+    with pytest.raises(OSError, match="disk unavailable"):
+        broken.future.result(timeout=1)
+    assert opened[-1].session_rule == "two.net" and not last.future.done()
+
+
+def test_a_close_that_cannot_be_saved_still_opens_the_next_card() -> None:
+    opened = []
+
+    def fail_close(*_args) -> None:
+        raise OSError("disk unavailable")
+
+    broker = ApprovalBroker(lambda _task, pending: opened.append(pending), fail_close, lambda _task: [])
+    broker.begin_request("task", *ONE)
+    broker.begin_request("task", *COMMAND)
+    with pytest.raises(OSError, match="disk unavailable"):
+        broker.resolve("task", opened[0].id, ApprovalDecision.approve_once)
+    assert [pending.method for pending in opened] == [SITE_METHOD, COMMAND_METHOD]
+
+
+def test_the_next_card_opens_only_after_the_last_ones_close_is_saved() -> None:
+    order = []
+    broker = ApprovalBroker(
+        lambda _task, pending: order.append(("open", pending.method)),
+        lambda _task, pending, *_: order.append(("close", pending.method)), lambda _task: [],
+    )
+    broker.begin_request("task", *ONE)
+    broker.begin_request("task", *COMMAND)
+    broker.cancel_session("another-task")
+    broker.resolve("task", broker._waiters["task"].pending.id, ApprovalDecision.deny)
+    assert order == [("open", SITE_METHOD), ("close", SITE_METHOD), ("open", COMMAND_METHOD)]
+
+
+def test_a_requests_hour_starts_when_its_card_opens(monkeypatch) -> None:
+    now = 0.0
+    monkeypatch.setattr("cowork.coding.approvals.monotonic", lambda: now)
+    broker, opened, _ = recording_broker()
+    broker.begin_request("task", *ONE)
+    behind = broker.begin_request("task", *COMMAND)
+    now = 3_500.0
+    broker.resolve("task", opened[0].id, ApprovalDecision.approve_once)
+    now = 7_000.0
+    broker.resolve("task", opened[1].id, ApprovalDecision.approve_once)
+    assert behind.future.result(timeout=1) == ACCEPTED
+
+
+def test_site_and_command_requests_from_many_threads_each_get_a_card() -> None:
+    broker, opened, closed = recording_broker()
+    calls = [(SITE_METHOD, {"site": f"{number}.net"}) if number % 2 else COMMAND for number in range(1, 41)]
+    first = broker.begin_request("task", *ONE)
+    with ThreadPoolExecutor(max_workers=len(calls)) as executor:
+        answers = [executor.submit(broker.request, "task", *call) for call in calls]
+        deadline = time.monotonic() + 10
+        while len(broker._lines.get("task", ())) < len(calls) and time.monotonic() < deadline:
+            time.sleep(0.001)
+        for turn in range(len(calls) + 1):
+            broker.resolve("task", opened[turn].id, ApprovalDecision.approve_once)
+        assert [answer.result(timeout=5) for answer in answers] == [ACCEPTED] * len(calls)
+    assert first.future.result(timeout=1) == ACCEPTED and len(closed) == len(opened) == len(calls) + 1

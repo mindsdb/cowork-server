@@ -1587,6 +1587,8 @@ def test_the_closes_sandboxed_status_reuses_factorys_sandbox_home_on_windows(mak
     # Windows shutil.which needs _winapi, which this host lacks.
     monkeypatch.setattr(shutil, "which", lambda _name: "git")
     monkeypatch.setattr(check_sandbox, "sandbox_codex", lambda: Path("codex"))
+    # The sandbox is set up, so its commands show no administrator prompt.
+    monkeypatch.setattr(check_sandbox.windows_setup, "required", lambda _home: False)
     real_run = subprocess.run
     homes: list[Path] = []
 

@@ -14,6 +14,7 @@ from tests.factory.test_measurement_timing import when
 from tests.factory.test_otlp_store import boundary, launch, request
 
 
+@pytest.mark.sqlite_only  # It runs the SQLite lineage.
 def test_downgrade_waits_for_hosted_evidence_and_converts_personal_queues(priced_store, factory_work_item_project):
     store = priced_store
     personal = launch(store, factory_work_item_project, session_id="personal")

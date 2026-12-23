@@ -95,8 +95,6 @@ def test_only_codes_own_plan_task_sends_codex_plan_mode(tmp_path, monkeypatch, t
         params = client.turn_start.call_args.kwargs["params"]
         assert params["collaborationMode"]["mode"] == collaboration
         assert params["approvalPolicy"] == ("never" if task_mode == "plan" else "on-request")
-        # Only a thread that can ask sends the raw items that name a patch's files on its approval.
-        assert client.thread_start.call_args.args[0]["experimentalRawEvents"] is (task_mode != "plan")
     finally:
         session.close()
 
@@ -408,31 +406,67 @@ def test_codex_launch_policy_is_resolved_once_for_client_and_thread(monkeypatch)
     assert launch.thread_params["sandbox"] == "workspace-write"
 
 
-@pytest.mark.parametrize("task_mode", ["build", "plan"])
-def test_only_a_thread_that_can_ask_sends_raw_items(tmp_path, monkeypatch, task_mode) -> None:
+def test_a_tasks_gateway_asks_through_its_approval_broker_beside_the_factory_parts(tmp_path, monkeypatch) -> None:
+    import socket
+
     from openai_codex.client import CodexClient
 
-    client = Mock(spec=CodexClient)
+    from cowork.coding.approvals import ApprovalBroker
+    from cowork.coding.contracts import ApprovalDecision
+    from cowork.coding.service_questions import LocalEngineRequests
+
+    client, configs, opened = Mock(spec=CodexClient), [], []
     client._proc = None
     client.request.return_value = SimpleNamespace(data=[])
     client.thread_start.return_value.thread.id = "thread"
     client.next_notification.side_effect = OSError("end of test stream")
-    monkeypatch.setattr("cowork.coding.engines.codex_client.PatchFilesCodexClient", lambda **_: client)
+    monkeypatch.setattr(
+        "cowork.coding.engines.codex_client.LocalCodexClient", lambda *, config, **_: configs.append(config) or client,
+    )
     monkeypatch.setattr(codex_module, "model_catalog", lambda *_: contextlib.nullcontext(None))
+    monkeypatch.setattr(codex_module.CodexEngineSession, "_check_factory_mcp", lambda *_: None)
+    # Only a Mac's task uses the gateway. Its wiring is the same everywhere.
+    monkeypatch.setattr(codex_config, "uses_site_gateway", lambda _config: True)
+    disk_full = True
+
+    def open_card(_task, pending) -> None:
+        if disk_full:
+            raise OSError("disk unavailable")
+        opened.append(pending)
+        broker.resolve("task", pending.id, ApprovalDecision.approve_once)
+
+    broker = ApprovalBroker(open_card, lambda *_: None, lambda _task: [])
     session = codex_module.CodexEngineSession(
         cowork_root=tmp_path, workspace=tmp_path,
         config=EngineSessionConfig(
-            model="test-model", permission_mode=PermissionMode.supervised, task_mode=task_mode, session_id="task",
-            skill_roots=(), inference_api_key="capability", inference_base_url="http://127.0.0.1:1",
+            model="test-model", permission_mode=PermissionMode.supervised, session_id="task", skill_roots=(),
+            inference_api_key="capability", developer_instructions="Project rules.",
+            factory_mcp=EngineMcpServer(name="cowork", command="/usr/bin/true", args=()),
         ),
         credentials=EngineCredentials(minds_url="", minds_api_key="test-key"),
-        existing_session_id=None, approval_handler=lambda *_: {"decision": "decline"},
+        existing_session_id=None, approval_handler=LocalEngineRequests("task", broker, Mock()),
     )
+    gateway = session._gateway
+    address = gateway._server.server_address
     try:
-        # Only a thread that can ask sends the raw items that name a patch's files on its approval.
-        assert client.thread_start.call_args.args[0]["experimentalRawEvents"] is (task_mode != "plan")
+        environment = configs[0].env
+        assert environment["HTTPS_PROXY"] == f"http://127.0.0.1:{address[1]}"
+        assert environment["CODEX_HOME"] == str(tmp_path / "sessions" / "task" / "factory-codex-home")
+        instructions = client.thread_start.call_args.args[0]["developerInstructions"].split("\n\n")
+        assert instructions[0] == "Project rules." and "cowork MCP server" in instructions[1]
+        assert instructions[2] == codex_config._GATEWAY_INSTRUCTIONS
+
+        # A card that couldn't open refuses the connection, and the next one asks again: no one answered it.
+        assert gateway.allows("example.net", 443) is False
+        disk_full = False
+        assert gateway.allows("example.net", 443) is True
+        assert gateway.allows("example.net", 443) is True and len(opened) == 1
+        session.start_turn("Next")
+        assert gateway.allows("example.net", 443) is True and len(opened) == 2
     finally:
         session.close()
+    with pytest.raises(OSError):
+        socket.create_connection(address, timeout=2)
 
 
 def test_codex_integration_mcp_server_gets_this_installs_connector_storage(monkeypatch) -> None:
@@ -1019,7 +1053,7 @@ def _cancellable_session(client) -> codex_module.CodexEngineSession:
     engine_session = object.__new__(codex_module.CodexEngineSession)
     engine_session._client = client
     engine_session._session_id = "session-1"
-    engine_session._catalog_resources = contextlib.ExitStack()
+    engine_session._resources = contextlib.ExitStack()
     engine_session._cancel_watchdogs = {}
     engine_session._last_finished_turn = None
     engine_session._cancel_lock = codex_module.threading.Lock()
@@ -1093,7 +1127,7 @@ def test_idle_sdk_disconnect_closes_resources_then_notifies_runtime_owner() -> N
             closed.append("client")
 
     runtime = _cancellable_session(DisconnectedClient())
-    runtime._catalog_resources.callback(closed.append, "catalog")
+    runtime._resources.callback(closed.append, "catalog")
     runtime._on_closed = closed.append
     runtime._route_global_notifications()
     runtime.close()
@@ -1643,7 +1677,7 @@ def test_windows_setup_persists_to_the_operator_home(monkeypatch, tmp_path: Path
     session._close_lock = threading.Lock()
     session._workspace = tmp_path
     session.platform_status = Mock(return_value=SimpleNamespace())
-    with contextlib.ExitStack() as session._catalog_resources:
+    with contextlib.ExitStack() as session._resources:
         assert session.setup_windows_sandbox().setup_started
         assert session.setup_windows_sandbox().setup_started
         native.initialize.assert_called_once()

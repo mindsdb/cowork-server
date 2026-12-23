@@ -2,9 +2,9 @@
 
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import func
-from sqlmodel import select
+from sqlmodel import col, select
 
+from cowork.factory.dialect import json_type_of
 from cowork.factory.lifecycle_receipt import CleanupReceipt, LifecycleReceipt, ReceiptFolder, read_receipt, stored_receipt
 from cowork.factory.models import FactoryWorkItemRow
 from cowork.factory.work_item_close_ends import CLOSE_UNDO_GRACE, undo_toast_ends
@@ -53,7 +53,7 @@ def test_the_sql_that_reads_a_key_by_its_path_finds_it_whenever_the_receipt_hold
     with read_transaction(db_uri=uri) as db:
         def holding(key: str) -> set[str]:
             return {ids[i] for i in db.exec(select(FactoryWorkItemRow.id).where(
-                func.json_type(FactoryWorkItemRow.lifecycle_receipt, f"$.{key}") == "object")).all()}
+                json_type_of(db, col(FactoryWorkItemRow.lifecycle_receipt), key) == "object")).all()}
         assert holding("ends") == {"owes"}
         assert holding("cleanup_stops") == {"owes"}
 

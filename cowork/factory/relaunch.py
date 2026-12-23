@@ -157,6 +157,7 @@ from cowork.factory.session_launches import (
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.standards import desktop_library_folders, effective_memory_folder
 from cowork.factory.starter_skills import AGENT_SKILLS
+from cowork.factory.team_guidance import TeamGuidance, read_team_guidance, team_bindings
 from cowork.factory.tray import (
     TrayError, TrayStale, check_reopen_in_transaction, check_reopen_send, reopen_send_in_transaction,
 )
@@ -401,7 +402,7 @@ def _model_picked_since_turn(
     ended = aliased(FactoryEventRow)
     replied = select(ended.seq).where(
         ended.session_id == session_id, ended.kind == "turn.ended", ended.seq > started.seq,
-        col(ended.data)["turn_index"].as_integer() == col(started.data)["turn_index"].as_integer(),
+        ended.turn_index == started.turn_index,
         col(ended.data)["reason"].as_string() == "stop",
     ).exists()
     turn_since = session.exec(select(started.seq).where(
@@ -540,14 +541,14 @@ class _Relaunched(NamedTuple):
 
 def _relaunch_in_transaction(
     *, session: Session, owner: str, session_id: str, request: RelaunchRequest, expected_seq: int | None,
-    memory_md: str, extra_folders: list[str], library_folders: list[str], auto_memory_directory: str | None,
-    read_folders: list[str], rollback: ExitStack, reopen_send_id: str | None = None,
+    memory_md: str, team: TeamGuidance, extra_folders: list[str], library_folders: list[str],
+    auto_memory_directory: str | None, read_folders: list[str], rollback: ExitStack, reopen_send_id: str | None = None,
 ) -> _Relaunched | TrayStale:
     """The relaunch's write. ``auto_memory_directory`` is the Claude Code memory folder ``relaunch`` read and
     checked before the write, ``library_folders`` every saved Library folder of this build's stores, and
     ``read_folders`` the folders the tab reads and never writes (``launches.launch_read_folders``), which it read
-    then too. ``reopen_send_id`` names the Proposed tray send whose recorded go this reopen uses
-    (``tray_reopen.claim_reopen_go``)."""
+    then too, as it did ``team``, the team's files. ``reopen_send_id`` names the Proposed tray send whose recorded go
+    this reopen uses (``tray_reopen.claim_reopen_go``)."""
     launch, active = _owned_newest_launch(
         session=session, owner=owner, session_id=session_id, intent=request.intent, expected_seq=expected_seq,
     )
@@ -592,11 +593,14 @@ def _relaunch_in_transaction(
         if codex or request.intent == "start_again" or tab.launch_mode != "mindshub":
             raise RelaunchRefused(status_code=409, detail="relaunch_unsupported")
         launch_mode = request.launch_mode
-    # The go that launched the session: its start line starts the agent again, and its pick's Ask in the Inbox
-    # keeps a Codex tab's flags and a Claude Code tab's settings. A Claude Code agent's start line rides Start again,
+    # A Claude Code tab keeps the go's Ask in the Inbox setting. Its start line rides Start again,
     # and a restore or Resume whose chain's start line no process ran (``unrun_go``).
     go = launch_go(session=session, session_id=session_id)
-    ask_first = go_asked_first(go=go)
+    # On a Codex restore, omitting the sandbox lets the stored conversation
+    # keep folders the user removed. Use the current settings even for a
+    # missing or older go. Only this conversation's approved plan can
+    # restore write access (hosted_plan_approved below).
+    ask_first = codex or go_asked_first(go=go)
     go_pick = recorded_pick(go=go)
     # No process since the go or the newest Start again reached Claude Code, which runs the start line it got as its
     # launch prompt only once its folder-trust prompt clears, so a restore or Resume sends the go's line again. That
@@ -615,11 +619,9 @@ def _relaunch_in_transaction(
         start_line_without_plugin = None if codex else go.go_start_line_without_plugin
     if codex and request.intent in ("start_again", "reopen") and go is not None and go_pick is not None:
         # No process ran an agent that starts again, and the person reopens an ended one, so either starts as a new go
-        # does, though an older build recorded its go with Ask in the Inbox off. The go keeps it, and each later
-        # restore reads it there.
+        # does. Update the go for clients that still read its original Ask in the Inbox setting.
         go_pick = codex_asks_first(pick=go_pick)
         go.go_pick = go_pick.model_dump(mode="json")
-        ask_first = go_pick.ask_first
     # A Codex tab's restore, Resume or reopen of the trust step, or of a Start again no process registered on,
     # opens the trust step again, and Start again leaves it. A reopen with a tray send's notes is refused there
     # instead: the trust step runs in place of ``codex resume``, so the notes would reach no conversation. Claude Code
@@ -721,7 +723,9 @@ def _relaunch_in_transaction(
                 session=session, owner_user_id=launch.user_id, project_id=launch.project_id, project_label=label,
                 at=datetime.now(UTC),
             )
-    locked, plugin_enabled = skill_switches(session=session, user_id=launch.user_id)
+    locked, plugin_enabled, hooks_locked = skill_switches(
+        session=session, user_id=launch.user_id, launch_mode=launch_mode,
+    )
     files = []
     next_offset = None
     role = AGENT_SKILLS[started.flow_agent]
@@ -762,7 +766,7 @@ def _relaunch_in_transaction(
                 raise RelaunchRefused(status_code=error.status_code, detail=error.detail, headers=error.headers) from error
     answer_memory, memory_without_plugin = hosted_prompt_memory(
         session=session, project_id=launch.project_id, memory=memory_md, harness=launch.harness, item=item, flow_agent=started.flow_agent,
-        role=role, role_available=role_available, locked=locked, stage_steps=started.stage_steps,
+        role=role, role_available=role_available, locked=locked, team=team, stage_steps=started.stage_steps,
         part_label=launch_part_label(session=session, session_id=session_id) if not codex else None,
     )
     claude_trust = ClaudeTrust() if codex else launch_claude_trust(session=session, project_id=launch.project_id)
@@ -799,7 +803,8 @@ def _relaunch_in_transaction(
         read_folders=read_folders,
         plugin_skills=files, plugin_skills_next=next_offset,
         tab_open=tab.tab_open, ports=session_ports(session=session, session_id=session_id),
-        sideload_locked=locked, factory_plugin_enabled=plugin_enabled if not codex else None,
+        sideload_locked=locked, hooks_locked=hooks_locked and not codex,
+        factory_plugin_enabled=plugin_enabled if not codex else None,
     )
     if codex:
         conversation = None if start_line is not None else tab.harness_session_id
@@ -965,15 +970,15 @@ def _relaunch(
     or ``LaunchSequenceError`` and writes nothing. ``started`` is the
     ``time.monotonic()`` the budget counts from, now when None.
 
-    The shim, the memory, Claude Code's memory folder, the Project's extra
-    folders and every saved Library folder of this build's stores are
-    prepared before the writer lock, as the go check prepares them, since the
-    folders' checks read the disk. One read of the other stores' Library
-    folders serves the memory folder's check, the extra folders' check and the
-    answer. The memory, the memory folder and the
-    extra folders come from the launch's project, since End agent can clear
-    the go's ``launch_session_id``. The extra folders are the list as it
-    stands now, minus the tab's own folders, and one that fails its check
+    The shim, the memory, the team's files, Claude Code's memory folder, the
+    Project's extra folders and every saved Library folder of this build's
+    stores are prepared before the writer lock, as the go check prepares them,
+    since the folders' checks read the disk and the team's files come from git. One read
+    of the other stores' Library folders serves the memory folder's check, the
+    extra folders' check and the answer. The memory, the team's files, the
+    memory folder and the extra folders come from the launch's project, since
+    End agent can clear the go's ``launch_session_id``. The extra folders are
+    the list as it stands now, minus the tab's own folders, and one that fails its check
     raises ``ExtraFolderUnavailable`` before any write. A memory folder
     Cowork now refuses answers None (``effective_memory_folder``). A write
     that ends past ``GO_CHECK_BUDGET_SECONDS`` rolls back and answers 503,
@@ -991,6 +996,7 @@ def _relaunch(
         tiers = work_item_repository_tiers(
             session=db, owner_user_id=launch.user_id, project_id=launch.project_id, work_item_id=launch.work_item_id,
         )
+        bindings = team_bindings(session=db, project_id=launch.project_id)
         tab = db.get(FactoryHostedTab, session_id)
         own_folders = [tab.cwd, *tab.extra_dirs] if tab is not None else []
     try:
@@ -1000,6 +1006,7 @@ def _relaunch(
         # ``launch_routes.repair_mcp_shim`` answers it.
         raise RelaunchRefused(status_code=503, detail="mcp_shim_unavailable") from None
     memory_md = FactoryLaunchMemory().compose(project_path=project_path, repositories=tiers)
+    team = read_team_guidance(bindings=bindings)
     # One read of the other stores' Library folders serves the memory folder's check, the extra folders' check and the
     # answer, as at the go.
     others = other_stores_library_folders(db_uri=db_uri)
@@ -1020,7 +1027,7 @@ def _relaunch(
         with write_transaction(db_uri=db_uri) as db:
             relaunched = _relaunch_in_transaction(
                 session=db, owner=owner, session_id=session_id, request=request, expected_seq=expected_seq,
-                memory_md=memory_md, extra_folders=extra_folders,
+                memory_md=memory_md, team=team, extra_folders=extra_folders,
                 library_folders=[str(folder) for folder in library_folders],
                 auto_memory_directory=auto_memory_directory, read_folders=read_folders, rollback=rollback,
                 reopen_send_id=reopen_send_id,

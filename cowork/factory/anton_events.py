@@ -35,7 +35,6 @@ only for conversations a live observer follows.
 """
 
 import logging
-import sqlite3
 import threading
 from collections import Counter, deque
 from collections.abc import Callable
@@ -52,6 +51,7 @@ from sqlmodel import Session, col, select
 from cowork.capability_tokens import SessionScope
 from cowork.common.logger import log_context
 from cowork.factory import events, session_wrap_up
+from cowork.factory.dialect import SQLITE_BUSY_CODES, sqlite_code
 from cowork.factory.input_contracts import TrayInput
 from cowork.factory.anton_asks import OpenedQuestion, ask_user_tool_used, close_anton_ask, open_anton_ask, withdraw_asks
 from cowork.factory.anton_capture import (
@@ -510,7 +510,7 @@ class AntonEventWriter:
                 work()
                 return
             except OperationalError as exc:
-                if getattr(exc.orig, "sqlite_errorcode", 0) & 0xff not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                if sqlite_code(exc) not in SQLITE_BUSY_CODES:
                     raise
                 with self._ready:
                     if self._ready.wait_for(lambda: self._stopped, timeout=0.1):

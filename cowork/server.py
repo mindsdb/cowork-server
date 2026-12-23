@@ -36,7 +36,7 @@ from starlette.responses import JSONResponse
 
 from cowork import app_secret
 from cowork.agent_warmup import own_agent_warmup, wait_for_agent_runtime
-from cowork.launch_switches import dropped_env_names, ignored_env_lines
+from cowork.launch_switches import dropped_env_names, ignored_env_lines, launch_only_lines
 from cowork.auth_middleware import (
     BearerTokenMiddleware,
     ensure_auth_token,
@@ -89,6 +89,7 @@ from cowork.common.launch_environment import launch_value
 from cowork.common.paths import cowork_home
 from cowork.common.settings.app_settings import (
     TurnQueueSettings,
+    dotenv_may_set_auth_base,
     get_app_settings,
     get_export_pdf_settings,
 )
@@ -721,6 +722,25 @@ async def lifespan(app: FastAPI):
             "A .env line is ignored because the launch environment sets this security switch",
             extra={"event": "env_line_ignored", "env_file": line.file, "env_name": line.name, "env_value": line.value},
         )
+    # A .env line for a name the server doesn't read from that file has no
+    # effect either: a name it takes from its launch environment alone, such
+    # as the MindsHub auth base or a proxy, or a tenancy in a startup file
+    # outside the settings chain. A cowork-server start logged its lines when
+    # it found them. Reading the list here reads the settings chain again and
+    # logs, once, each line not logged yet: one written since, or one a
+    # settings read recorded before logging had a handler, as on a uvicorn
+    # start (cowork.common.env_lines.note). A URL shows its origin alone.
+    launch_only_lines()
+    # Settings that name org tenancy from a .env file, where the launch
+    # environment names none, get no auth base from a .env file
+    # (without_auth_base_lines): a developer's org-mode server started from a
+    # checkout's .env then reads MindsHub at the public host.
+    if get_app_settings().tenancy_mode == "org" and not dotenv_may_set_auth_base():
+        logger.warning(
+            "Org tenancy comes from a .env file, so no .env file sets the MindsHub auth base; "
+            "set COWORK_TENANCY_MODE=org in the launch environment to read it from one",
+            extra={"event": "org_tenancy_from_env_file"},
+        )
     # Names only: a dropped value can hold a credential, such as a proxy URL's
     # password.
     if dropped := dropped_env_names():
@@ -1007,7 +1027,9 @@ async def lifespan(app: FastAPI):
         await _cancel_and_wait(inbox_watch)
         await _cancel_and_wait(tray_checks)
         await _cancel_and_wait(mindshub_reads)
-        await _cancel_and_wait(findings_sync_task)
+        if findings_sync_task is not None:
+            # It ends at its next image, which can take a storage request's whole timeout. Waited for below.
+            findings_sync_task.cancel()
         await _cancel_and_wait(library_watch)
         await _cancel_and_wait(library_text_index)
         await _cancel_and_wait(library_folder_listing)
@@ -1053,6 +1075,7 @@ async def lifespan(app: FastAPI):
         else:
             _log_cancelled_turns(await registry.shutdown())
         await revoking_turn_keys
+        await _cancel_and_wait(findings_sync_task)
         from cowork.factory.anton_events import close_anton_hooks
 
         # After the turn drains above, whose endings each queued an Anton agent's turn end.

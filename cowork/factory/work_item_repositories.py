@@ -162,8 +162,8 @@ def uncloned_repositories(
     *, session: Session, project_id: str, repositories: Sequence[WorkItemRepository],
 ) -> list[str]:
     """The names of the Project's repositories among a work item's ``repositories`` that have no checkout on this
-    computer, in the work item's order. Leaves out one the Project no longer holds, which the launch refuses by name
-    (``worktrees.prepare_worktrees``)."""
+    computer, in the work item's order. Leaves out one the Project no longer holds, which a first agent's Start takes
+    off the work item (``work_items.leave_out_departed_repositories_in_transaction``)."""
     try:
         resources = project_repository_resources(session=session, project_id=project_id)
     except WorkItemProjectNotFound:

@@ -508,6 +508,23 @@ def test_answers_by_auto_and_asks_that_are_starts_or_unlisted(store, project):
     ]
 
 
+def test_continue_at_a_stop_the_skill_declares_counts_as_an_answer_with_its_wait(store, project):
+    work_item_id = _work_item(store=store, project=project)
+    _launch(store=store, project=project, session_id="tab", work_item_id=work_item_id)
+    get_ask_broker(db_uri=store.db_uri).open(
+        ask=Ask(ask_id="design", summary="Read the design.", kind="skill_stop", skill_step_id="design",
+                session_id="tab", harness="claude_code", work_item_id=work_item_id, answerable_in=["inbox"]),
+        user_id=OWNER, project_id=project, source="sidecar",
+    )
+    _append(store=store, event=ev.AskAnswered(
+        **_envelope(project=project, session_id="tab"), source="window",
+        data=ev.AskAnsweredData(ask_id="design", decision="continue_step", answered_in="inbox", waited_seconds=90),
+    ))
+
+    assert [(i.kind, i.actor, i.waited_seconds, i.ask_id)
+            for i in read_interventions(db_uri=store.db_uri, session_id="tab")] == [("answer", "user", 90, "design")]
+
+
 def test_a_redo_and_a_continuation_are_stored_as_sent(store, project):
     work_item_id = _work_item(store=store, project=project)
     _launch(store=store, project=project, session_id="first", work_item_id=work_item_id)
@@ -953,7 +970,7 @@ def test_one_stop_intervention_and_turn_boundary_at_the_harness_confirmation(sto
         ("stop", 1, START + timedelta(seconds=8)),
     ]
     assert store.rows(sql="SELECT working_seconds, interrupted FROM factory_turn_records WHERE turn_index=1") == [(8.0, 1)]
-    assert store.rows(sql="SELECT json_extract(projection, '$.line_code') FROM factory_session_rows") == [(line,)]
+    assert store.rows(sql="SELECT projection ->> 'line_code' FROM factory_session_rows") == [(line,)]
     assert store.rows(sql="SELECT COUNT(*) FROM factory_events WHERE kind='stopped'") == [(1,)]
 
 
@@ -984,7 +1001,7 @@ def test_late_engine_cancel_only_confirms_the_issued_stop_of_its_own_turn(store,
     if not receipt_first:
         emit("stop.updated", "window", 5, attempt_id="a", outcome="awaiting_confirmation")
     assert store.rows(sql="SELECT COUNT(*) FROM factory_events WHERE kind='stopped'") == [(1,)]
-    assert store.rows(sql="SELECT json_extract(projection, '$.line_code') FROM factory_session_rows") == [
+    assert store.rows(sql="SELECT projection ->> 'line_code' FROM factory_session_rows") == [
         ("working" if new_prompt else "stopped",),
     ]
     interventions = read_interventions(db_uri=store.db_uri, session_id="engine")
@@ -1033,7 +1050,7 @@ def test_confirmed_stop_opens_pending_rule_card(store, claude_stop_events, monke
         claude_stop_events("turn.ended", "hook", 5, turn_index=1, reason="stop")
     assert store.rows(sql="SELECT COUNT(*) FROM factory_events WHERE kind='ask.opened'") == [(0,)]
     claude_stop_events("stop.updated", "window", 6, attempt_id="a", outcome="idle_observed")
-    assert store.rows(sql="SELECT json_extract(data, '$.ask_id') FROM factory_events WHERE kind='ask.opened'") == [(ask_id,)]
+    assert store.rows(sql="SELECT data ->> 'ask_id' FROM factory_events WHERE kind='ask.opened'") == [(ask_id,)]
     with pytest.raises(rule_proposals.RuleRefusal, match="quote_not_typed"):
         rule_proposals.propose(scope=scope, session_id="tab", args=proposal)
     claude_stop_events("turn.ended", "hook", 7, turn_index=1, reason="stop")
@@ -1048,7 +1065,7 @@ def test_user_prompt_racing_the_delivery_receipt_uses_the_actual_key_time(store,
     emit("stop.updated", "window", 4 if written else 6, attempt_id="a", outcome="dispatched" if written else "unconfirmed")
     interventions = read_interventions(db_uri=store.db_uri, session_id="tab")
     assert [(entry.kind, entry.turn_index) for entry in interventions] == ([("stop", 1)] if written else [])
-    assert store.rows(sql="SELECT json_extract(projection, '$.line_code') FROM factory_session_rows") == [
+    assert store.rows(sql="SELECT projection ->> 'line_code' FROM factory_session_rows") == [
         ("stopped_then_sent" if written else "working",)
     ]
 
@@ -1062,7 +1079,7 @@ def test_unconfirmed_stop_releases_the_held_natural_end_at_its_original_time(sto
     emit("stop.updated", "window", 7, attempt_id="a", outcome=outcome)
     assert read_interventions(db_uri=store.db_uri, session_id="tab") == []
     assert store.rows(sql="SELECT working_seconds, interrupted FROM factory_turn_records WHERE turn_index=1") == [(5, 0)]
-    assert store.rows(sql="SELECT json_extract(projection, '$.state') FROM factory_session_rows") == [("idle",)]
+    assert store.rows(sql="SELECT projection ->> 'state' FROM factory_session_rows") == [("idle",)]
 
 
 def test_the_interrupt_hook_of_cowork_s_delivered_stop_counts_one_stop(store, claude_stop_events):
@@ -1088,7 +1105,7 @@ def test_the_users_own_esc_counts_an_interrupt(store, claude_stop_events):
     assert [(entry.kind, entry.turn_index) for entry in read_interventions(db_uri=store.db_uri, session_id="tab")] == [
         ("interrupt", 2),
     ]
-    assert store.rows(sql="SELECT json_extract(projection, '$.state') FROM factory_session_rows") == [("idle",)]
+    assert store.rows(sql="SELECT projection ->> 'state' FROM factory_session_rows") == [("idle",)]
 
 
 def test_a_delivered_key_survives_a_limit_and_settles_an_allowed_tool_at_turn_end(store, claude_stop_events):
@@ -1096,11 +1113,11 @@ def test_a_delivered_key_survives_a_limit_and_settles_an_allowed_tool_at_turn_en
     emit("stop.updated", "window", 4, attempt_id="a", outcome="dispatched")
     emit("limit.reached", "hook", 5)
     emit("limit.resumed", "hook", 6)
-    assert store.rows(sql="SELECT json_extract(projection, '$.stop_attempt.phase') FROM factory_session_rows") == [("dispatched",)]
+    assert store.rows(sql="SELECT (projection -> 'stop_attempt') ->> 'phase' FROM factory_session_rows") == [("dispatched",)]
     emit("ask.opened", "hook", 7, ask_id="perm", kind="permission", summary="Allow Bash?", answerable_in=["tab"])
     emit("ask.answered", "hook", 8, ask_id="perm", decision="allow_once", answered_in="tab")
     emit("turn.ended", "hook", 9, turn_index=1, reason="stop")
-    assert store.rows(sql="SELECT json_extract(projection, '$.state'), json_extract(projection, '$.stop_attempt') FROM factory_session_rows") == [
+    assert store.rows(sql="SELECT projection ->> 'state', projection ->> 'stop_attempt' FROM factory_session_rows") == [
         ("stopped", None)
     ]
     assert [(entry.kind, entry.turn_index) for entry in read_interventions(db_uri=store.db_uri, session_id="tab")] == [("stop", 1)]
@@ -1113,8 +1130,8 @@ def test_prompt_racing_a_force_key_only_attributes_the_key_that_was_written(stor
         emit("stop.updated", "window", time, attempt_id="a", outcome=outcome)
     emit("turn.started", "hook", 9, turn_index=2, opened_by="user")
     emit("stop.updated", "window", when, attempt_id="a", outcome=receipt)
-    assert store.rows(sql="SELECT json_extract(data, '$.how') FROM factory_events WHERE kind='stopped'") == [(how,)]
-    assert store.rows(sql="SELECT json_extract(projection, '$.line_code') FROM factory_session_rows") == [("stopped_then_sent",)]
+    assert store.rows(sql="SELECT data ->> 'how' FROM factory_events WHERE kind='stopped'") == [(how,)]
+    assert store.rows(sql="SELECT projection ->> 'line_code' FROM factory_session_rows") == [("stopped_then_sent",)]
 
 
 def test_an_interrupt_before_engine_cancel_transmission_remains_a_native_interrupt(store, project):

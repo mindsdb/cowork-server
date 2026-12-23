@@ -19,6 +19,8 @@ from cowork.factory.contract import LAUNCH_SEQ_HEADER
 from cowork.factory.credentials import HOOKS_PATH, HOOK_TOKEN_HEADER
 from cowork.factory.event_stream import append_event
 from cowork.factory.measurement_writer import flush_due_requests, settle_pending_requests
+from cowork.factory.otlp_store import last_received_managed_settings, skill_switches
+from cowork.factory.write_path import read_transaction
 from tests.factory.test_claude_hook_integration import CONVERSATION, payload
 from tests.factory.test_factory_hooks_transport import BEARER, SESSION, sidecar as desktop_sidecar
 from tests.factory.test_session_records import _launch, _turn_ended, _turn_started
@@ -152,6 +154,61 @@ async def test_telemetry_routes_authenticate_before_parsing_and_keep_only_allowe
     with closing(factory_home.connect()) as db:
         assert PRIVATE not in "\n".join(db.iterdump())
     _assert_private_fields_absent_from_logs(caplog)
+
+
+#: What Claude Code 2.1.355 sent at the start of a session with no managed settings, recorded on 2026-12-23.
+NO_MANAGED_SETTINGS = {
+    "managed_settings.trigger": {"stringValue": "startup"}, "managed_settings.sources": {"arrayValue": {"values": []}},
+    "managed_settings.source_behavior": {"stringValue": "first-wins"},
+    "managed_settings.helper.state": {"stringValue": "none"}, "managed_settings.helper.applied": {"stringValue": "none"},
+}
+
+
+@pytest.mark.parametrize(("changed", "locked"), [
+    ({}, False),
+    ({"managed_settings.trigger": {"stringValue": "change"}}, False),
+    # None of these says what the next launch runs under, so the last whole report stays.
+    ({"managed_settings.trigger": {"stringValue": "refused"}}, True),
+    ({"managed_settings.trigger": None}, True),
+    ({"managed_settings.sources": {"arrayValue": {"values": [{"stringValue": "file"}]}}}, True),
+    ({"managed_settings.sources": None}, True),
+    ({"managed_settings.helper.state": {"stringValue": "timed_out"}}, True),
+], ids=["startup", "change", "refused", "no trigger", "a source", "no sources", "failed helper"])
+async def test_a_session_under_no_managed_settings_clears_the_last_reports_locks(sidecar, factory_home, changed, locked):
+    when = datetime.now(UTC)
+    lock = _log(name="managed_settings_resolved", at=when, **{
+        "managed_settings.settings": json.dumps({"allowManagedHooksOnly": True, "disableSideloadFlags": True}),
+        "event.sequence": 1,
+    })
+    none = _log(name="managed_settings_resolved", at=when + timedelta(seconds=1), **{"event.sequence": 2})
+    none["attributes"] += [{"key": key, "value": value} for key, value in (NO_MANAGED_SETTINGS | changed).items() if value]
+    async with sidecar() as server:
+        await _register(server=server)
+        await _export(server=server, batch=_batch(lock))
+        await _export(server=server, batch=_batch(none))
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            assert skill_switches(session=db, user_id="owner", launch_mode="own_login") == (locked, None, locked)
+
+
+@pytest.mark.parametrize(("sources", "stored"), [
+    ([{"stringValue": "remote"}, {"stringValue": "plist"}], ["remote", "plist"]),
+    # A list Cowork can't read whole says nothing of where the settings come from.
+    ([{"stringValue": "remote"}, {"intValue": "1"}], None),
+    ([{"stringValue": "remote"}, "plist"], None),
+    ("remote", None),
+    ([], None),
+], ids=["two sources", "a number", "no value object", "no list", "no source"])
+async def test_a_managed_settings_report_keeps_the_sources_it_names(sidecar, factory_home, sources, stored):
+    log = _log(name="managed_settings_resolved", at=datetime.now(UTC), **{
+        "managed_settings.settings": json.dumps({"disableAllHooks": True}), "event.sequence": 1,
+    })
+    log["attributes"].append({"key": "managed_settings.sources", "value": {"arrayValue": {"values": sources}}})
+    async with sidecar() as server:
+        await _register(server=server)
+        await _export(server=server, batch=_batch(log))
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            report = last_received_managed_settings(session=db, user_id="owner")
+    assert report.settings == {"disableAllHooks": True, **({"managed_settings.sources": stored} if stored else {})}
 
 
 @pytest.mark.parametrize("newer_first", [False, True])

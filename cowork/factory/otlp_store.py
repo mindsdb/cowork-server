@@ -5,14 +5,16 @@ import json
 from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 from itertools import batched, groupby
+from typing import NamedTuple, get_args
 
 import sqlalchemy as sa
-from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import aliased
 from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import CapabilityRecord, SessionScope
 from cowork.factory.claude_proxy_usage import observed_models
+from cowork.factory.contract import LaunchMode
+from cowork.factory.dialect import bound_db_uri, insert_for, on_postgresql
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.measurement_contracts import SQLITE_MAX
 from cowork.factory.measurement_queue import next_due
@@ -23,7 +25,9 @@ from cowork.factory.models import (
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.claude_hook_watch import remember_policy
-from cowork.factory.otlp_observations import FACTORY_INLINE_PLUGIN, Observation
+from cowork.factory.otlp_observations import (
+    CLAUDE_AI_SOURCE, FACTORY_INLINE_PLUGIN, MANAGED_SOURCES, Observation, hook_lock_cause,
+)
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.write_path import write_transaction
 
@@ -39,7 +43,7 @@ def _turn(session: Session, session_id: str, launch_seq: int, observation: Obser
         FactoryEventRow,
         sa.and_(
             MeasurementClock.session_id == FactoryEventRow.session_id,
-            MeasurementClock.turn_index == col(FactoryEventRow.data)["turn_index"].as_integer(),
+            MeasurementClock.turn_index == FactoryEventRow.turn_index,
         ),
     ).where(
         MeasurementClock.session_id == session_id, col(FactoryEventRow.seq).between(launch_seq + 1, through_seq),
@@ -60,7 +64,7 @@ def _turn(session: Session, session_id: str, launch_seq: int, observation: Obser
     known_mail_prompt = sa.exists(select(receipt.seq).where(
         receipt.session_id == session_id, receipt.seq.between(launch_seq + 1, through_seq), receipt.kind == "mail.wake_observed",
         receipt.source == "hook", col(receipt.prompt_id).is_not(None),
-        col(receipt.data)["turn_index"].as_integer() == MeasurementClock.turn_index,
+        receipt.turn_index == MeasurementClock.turn_index,
     ).correlate(MeasurementClock))
     eligible = sa.or_(FactoryEventRow.source == "agent_view", sa.and_(mail_opener, ~known_mail_prompt),
                       sa.and_(FactoryEventRow.source == "hook", col(FactoryEventRow.prompt_id).is_(None)))
@@ -117,16 +121,22 @@ def _snapshot_proxy_models(*, session: Session, db_uri: str, session_id: str, st
 
 
 def last_received_managed_settings(
-    *, session: Session, user_id: str, whole_only: bool = False,
+    *, session: Session, user_id: str, whole_only: bool = False, launch_mode: LaunchMode | None = None,
 ) -> ClaudeManagedSettings | None:
     """The last accepted snapshot in this user's store, including an explicitly truncated one. With
-    ``whole_only``, the last one that carries its settings whole."""
+    ``whole_only``, the last one that carries its settings whole, and with ``launch_mode``, the last one from a launch
+    in that mode."""
     query = select(ClaudeManagedSettings).join(FactorySessionRecordRow).where(
         FactorySessionRecordRow.user_id == user_id,
     )
+    if launch_mode is not None:
+        launched = sa.func.coalesce(col(FactoryEventRow.data)["launch_mode"].as_string(), "own_login")
+        query = query.outerjoin(FactoryEventRow, col(FactoryEventRow.seq) == ClaudeManagedSettings.launch_seq).where(
+            launched == launch_mode,
+        )
     if whole_only:
         query = query.where(sa.not_(col(ClaudeManagedSettings.settings_truncated)))
-    candidates = session.exec(query.order_by(col(ClaudeManagedSettings.receipt_order).desc()).limit(2)).all()
+    candidates = session.exec(query.order_by(col(ClaudeManagedSettings.receipt_order).desc().nulls_last()).limit(2)).all()
     # A single legacy snapshot is unambiguous. Claude timestamps cannot order two legacy launches.
     if candidates and (candidates[0].receipt_order is not None or len(candidates) == 1):
         return candidates[0]
@@ -138,21 +148,57 @@ def sideload_locked(*, session: Session, user_id: str) -> bool:
     Claude Code exits on ``--plugin-dir`` and ``--mcp-config``. A truncated snapshot carries only part of the
     settings, so the read skips it, and a lock stays on through a later launch's truncated snapshot. With no whole
     snapshot the switch is unknown, and the answer is False, so the launch passes the flags as before."""
-    return skill_switches(session=session, user_id=user_id)[0]
-
-
-def skill_switches(*, session: Session, user_id: str) -> tuple[bool, bool | None]:
-    """Read the inline plugin and sideload switches from the same accepted whole settings report."""
     row = last_received_managed_settings(session=session, user_id=user_id, whole_only=True)
-    settings = row.settings if row is not None else {}
-    plugin = settings.get(FACTORY_INLINE_PLUGIN)
-    return settings.get("disableSideloadFlags") is True, plugin if isinstance(plugin, bool) else None
+    return row is not None and row.settings.get("disableSideloadFlags") is True
+
+
+class LaunchSwitches(NamedTuple):
+    """What the managed settings the user received whole say of the user's next Claude Code launch."""
+
+    sideload_locked: bool
+    #: None when the settings don't name Cowork's inline plugin.
+    factory_plugin_enabled: bool | None
+    #: Whether Claude Code drops the hooks a launch passes (``hook_lock_cause``).
+    hooks_locked: bool
+
+
+def _reports_for_launch(*, session: Session, user_id: str, launch_mode: LaunchMode) -> list[ClaudeManagedSettings]:
+    """The whole reports that a launch in ``launch_mode`` goes by.
+
+    A policy on the computer binds the launches of both modes, so the newest report counts, whichever mode it came
+    from. The settings that claude.ai serves bind only the user's own login. A newer report of the other mode with
+    no other source is passed over, and where either report may hold such settings, neither replaces the other."""
+    own, other = (
+        last_received_managed_settings(session=session, user_id=user_id, whole_only=True, launch_mode=mode)
+        for mode in sorted(get_args(LaunchMode), key=lambda mode: mode != launch_mode)
+    )
+    if own is None or other is None:
+        return [report for report in (own, other) if report is not None]
+    own_sources, other_sources = (report.settings.get(MANAGED_SOURCES) or [] for report in (own, other))
+    if (own.receipt_order or 0) >= (other.receipt_order or 0) or other_sources == [CLAUDE_AI_SOURCE]:
+        return [own]
+    # A report from before the sources were kept names none, so its settings may be claude.ai's.
+    if not own_sources or CLAUDE_AI_SOURCE in (*own_sources, *other_sources):
+        return [own, other]
+    return [other]
+
+
+def skill_switches(*, session: Session, user_id: str, launch_mode: LaunchMode) -> LaunchSwitches:
+    """The switches of the user's next launch in ``launch_mode``. A lock counts when any report the launch goes by
+    holds it (``_reports_for_launch``). With no such report, no lock is known."""
+    reports = [report.settings for report in _reports_for_launch(session=session, user_id=user_id, launch_mode=launch_mode)]
+    plugins = [plugin for settings in reports if isinstance(plugin := settings.get(FACTORY_INLINE_PLUGIN), bool)]
+    return LaunchSwitches(
+        sideload_locked=any(settings.get("disableSideloadFlags") is True for settings in reports),
+        factory_plugin_enabled=all(plugins) if plugins else None,
+        hooks_locked=any(hook_lock_cause(settings=settings) is not None for settings in reports),
+    )
 
 
 def _managed(*, session: Session, session_id: str, launch_seq: int, observation: Observation) -> None:
     # The SQLite write transaction serializes arrivals, even when two Claude clocks disagree.
     next_receipt = select(sa.func.coalesce(sa.func.max(ClaudeManagedSettings.receipt_order), 0) + 1).scalar_subquery()
-    statement = insert(ClaudeManagedSettings).values(
+    statement = insert_for(session, ClaudeManagedSettings).values(
         session_id=session_id, launch_seq=launch_seq, at=observation.at, settings=observation.attributes,
         event_sequence=observation.settings_sequence, settings_truncated=observation.settings_truncated,
         receipt_order=next_receipt,
@@ -221,27 +267,31 @@ def ingest_logs(*, capability: CapabilityRecord, observations: list[Observation]
         }
         if newest_settings is not None:
             _managed(session=session, session_id=capability.session_id, launch_seq=scope.launch_seq, observation=newest_settings)
+        corrected = False
         if changed:
             from cowork.factory.claude_agent_view import reconcile_managed_hook_settings
 
-            reconcile_managed_hook_settings(session=session, launch=launch, changed=changed, received_at=now)
+            corrected = reconcile_managed_hook_settings(session=session, launch=launch, changed=changed, received_at=now)
         table = PendingClaudeObservation.__table__
         if staged:
             if scope.launch_mode == "mindshub":
                 _snapshot_proxy_models(session=session, db_uri=scope.db_uri, session_id=capability.session_id, staged=staged)
-            statement = insert(table).values(replay_at=now, expires_at=expires_at)
+            statement = insert_for(session, table).values(replay_at=now, expires_at=expires_at)
+            # One row per digest: PostgreSQL refuses an upsert batch that names one key twice, and on
+            # SQLite the repeat changes nothing.
+            unique = list({item["digest"]: item for item in staged}.values())
             session.execute(statement.on_conflict_do_update(
                 index_elements=[table.c.session_id, table.c.launch_seq, table.c.digest],
                 set_={"replay_at": now}, where=sa.or_(table.c.replay_at.is_(None), table.c.replay_at > now),
-            ), staged)
+            ), unique)
         else:
             for observation in reports:
                 if not _write_if_matched(session, capability, observation, now):
                     values = _pending_values(capability.session_id, scope.launch_seq, observation)
-                    session.execute(insert(table).values(**values, expires_at=expires_at).on_conflict_do_nothing())
+                    session.execute(insert_for(session, table).values(**values, expires_at=expires_at).on_conflict_do_nothing())
         new_event = stream.last_seq != before_seq
         after_deadline = min_deadline(next_due(session=session), next_observation_deadline(session))
-    if changed and not new_event:
+    if corrected and not new_event:
         # An out-of-order unlock can correct a closed turn without changing the live Agents row.
         notifier_for(db_uri=scope.db_uri).publish_state_change()
     elif new_event:
@@ -284,7 +334,7 @@ def _identify_pending_requests(session: Session, row: FactoryEventRow) -> None:
     if latest is None:
         return
     # A new launch or another conversation may reuse the CLI's agent id.
-    turns = select(col(FactoryEventRow.data)["turn_index"].as_integer()).where(
+    turns = select(FactoryEventRow.turn_index).where(
         FactoryEventRow.session_id == row.session_id, FactoryEventRow.kind == "turn.started",
         FactoryEventRow.seq > latest[0].seq,
     )
@@ -301,7 +351,16 @@ def _identify_pending_requests(session: Session, row: FactoryEventRow) -> None:
         pending.c.session_id == row.session_id, pending.c.source == "otel", pending.c.turn_index.in_(turns),
         pending.c.payload["agent_id"].as_string() == agent_id, pending.c.payload["agent_type"].as_string() == "custom",
         pending.c.payload["harness_session_id"].as_string().is_not_distinct_from(row.harness_session_id),
-    ).values(payload=sa.func.json_set(pending.c.payload, "$.agent_type", agent_type), due_at=schedule))
+    ).values(payload=_with_agent_type(session, pending.c.payload, agent_type), due_at=schedule))
+
+
+def _with_agent_type(session: Session, payload: sa.ColumnElement, agent_type: str) -> sa.ColumnElement:
+    """``payload`` with its ``agent_type`` key set to ``agent_type``: ``json_set`` on
+    SQLite, and on PostgreSQL a merge of a one-key ``jsonb`` object, which adds
+    or replaces that key the same way."""
+    if on_postgresql(session):
+        return payload.op("||")(sa.func.jsonb_build_object("agent_type", agent_type))
+    return sa.func.json_set(payload, "$.agent_type", agent_type)
 
 
 def reconcile_turn(*, session: Session, row: FactoryEventRow) -> None:
@@ -386,7 +445,7 @@ def _drain_launch(session: Session, session_id: str, pending: Iterable[PendingCl
         return
     data = SessionLaunchingData.model_validate(launch.data)
     scope = SessionScope(
-        db_uri=str(session.get_bind().engine.url), user_id=launch.user_id, project_id=launch.project_id,
+        db_uri=bound_db_uri(session), user_id=launch.user_id, project_id=launch.project_id,
         work_item_id=launch.work_item_id, harness="claude_code", flow_agent=data.flow_agent,
         launch_mode=data.launch_mode, launch_seq=launch.seq,
     )
@@ -418,8 +477,10 @@ def drain_due_observations(session: Session, now: datetime) -> sa.Select | None:
     """Process one batch and identify sessions still waiting to reconcile their time claims."""
     pending = PendingClaudeObservation
     ready = sa.or_(col(pending.replay_at) <= now, col(pending.expires_at) <= now)
+    # SQLite sorts a NULL replay_at first. PostgreSQL sorts it last unless told.
+    replay_at = col(pending.replay_at).nulls_first() if on_postgresql(session) else pending.replay_at
     rows = session.exec(select(pending).where(ready).order_by(
-        pending.replay_at, pending.at, pending.digest,
+        replay_at, pending.at, pending.digest,
     ).limit(BATCH_SIZE)).all()
     if not rows:
         return None

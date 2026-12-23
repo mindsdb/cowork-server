@@ -652,15 +652,18 @@ async def test_start_again_sets_ask_in_the_inbox_on_an_older_go_and_a_restore_ke
     assert (restored.json()["trust_step"], restored.json()["ask_first"]) == (False, True)
 
 
-async def test_a_restore_of_a_codex_agent_that_ran_keeps_its_older_gos_setting(store):
+@pytest.mark.parametrize("intent", ["restore", "resume"])
+async def test_a_codex_return_asks_first_without_rewriting_an_older_go(store, intent):
     async with _client() as client:
         session_id, seq = await codex_launched(client, store)
         older = CODEX_PICK.model_copy(update={"ask_first": False})
         with write_transaction(db_uri=store.db_uri) as db:
             db.get(AskRow, ASK).go_pick = older.model_dump(mode="json")
-        restored = await relaunch(client=client, session_id=session_id, intent="restore", seq=seq)
+        if intent == "resume":
+            await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=1)
+        restored = await relaunch(client=client, session_id=session_id, intent=intent, seq=seq)
     assert restored.status_code == 200, restored.text
-    assert restored.json()["ask_first"] is False
+    assert (restored.json()["ask_first"], restored.json()["plan_approved"]) == (True, False)
     with read_transaction(db_uri=store.db_uri) as db:
         assert GoPick.model_validate(db.get(AskRow, ASK).go_pick) == older
 
@@ -1383,6 +1386,22 @@ async def test_the_coordinator_starts_in_a_codex_tab(api, factory_work_item_proj
         "coordinator", None, "codex_tab", None,
     )
     assert answer["plugin_skills"] == []
+
+
+async def test_a_codex_tab_in_a_plain_folder_keeps_the_steps_its_skill_declares(store):
+    """The work item has no repository, so the tab gets no copy of the skill. Its launch still records the skill's
+    steps, which hold the stage, and its memory tells the agent about them."""
+    test_launch_go._your_start_work(metadata='  cowork.steps: "design: Design (stop)"\n')
+    recorded_go(store, pick=CODEX_PICK)
+    async with _client() as client:
+        go = await codex_check(client, session_id=str(uuid4()))
+    assert go.status_code == 200, go.text
+    assert go.json()["plugin_skills"] == []
+    (launch,) = launches_of(store)
+    assert [step["id"] for step in launch.data["stage_steps"]] == [
+        "draft", "ticket_draft", "design", "sign_off", "create_ticket",
+    ]
+    assert "design (skill stop)" in go.json()["memory_md"]
 
 
 async def test_the_coordinator_never_starts_as_a_codex_engine_session(api, factory_home, factory_work_item_project):

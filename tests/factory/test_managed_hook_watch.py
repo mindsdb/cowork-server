@@ -67,6 +67,9 @@ def _turns(home):
     ({"disableAllHooks": True}, "all_hooks_off"),
     ({"allowManagedHooksOnly": True}, "managed_hooks_only"),
     ({"disableAllHooks": True, "allowManagedHooksOnly": True}, "all_hooks_off"),
+    # The launch answer's hooks lock counts these too (otlp_observations.hook_lock_cause).
+    ({"allowManagedHooksOnly": "true"}, "managed_hooks_only"),
+    ({"strictPluginOnlyCustomization": ["hooks"]}, "managed_hooks_only"),
 ])
 async def test_hookless_agent_follows_the_list_and_its_telemetry_still_prices_the_turn(sidecar, factory_home, switches, reason):
     async with sidecar() as server:
@@ -414,6 +417,7 @@ async def test_settings_delivery_preserves_idle_time(registered_tab, factory_hom
                                  parameters=(SESSION,)) == [(0, 1200)]
 
 
+@pytest.mark.sqlite_only  # It runs the SQLite lineage.
 async def test_upgrade_corrects_a_legacy_managed_gap_and_keeps_an_independent_outage(registered_tab, factory_home):
     tab, server = registered_tab
     await _export(server=server, session=SESSION, batch=_report(switches={"disableAllHooks": True}))

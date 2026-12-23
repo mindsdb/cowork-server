@@ -12,6 +12,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import event
 from sqlalchemy.dialects import sqlite
 
 from cowork.factory import library, library_folder_tree
@@ -27,7 +28,7 @@ from cowork.factory.library_contracts import FolderLevel, NameFolding, PageListI
 from cowork.factory.models import LibraryPageRow
 from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import create_work_item
-from cowork.factory.write_path import write_transaction
+from cowork.factory.write_path import _engines_for, write_transaction
 from tests.factory.conftest import _set_folder
 from tests.factory.test_library_own_folder_files import _pending
 from tests.factory.test_library_project_folder import OWNER, _list_file, _put, _row, _store_page
@@ -393,6 +394,7 @@ def _plan(factory_home, own: Own, *, key: str) -> list[str]:
     return [step for *_, step in factory_home.rows(sql=f"EXPLAIN QUERY PLAN {sql}")]
 
 
+@pytest.mark.sqlite_only
 def test_a_level_reads_its_subtree_as_a_range_on_the_projects_path_key_index(factory_home, own):
     _big_folder(own)
     for key in ("big", "big/below", ""):
@@ -497,22 +499,52 @@ def _notes_folder_paths() -> list[str]:
     return paths
 
 
+#: The most SQL statements one level read runs, whatever the level holds. A level read runs 6, so a read that asks
+#: once per page (200 more in the Inbox's first part) fails here even when it stays fast.
+LEVEL_READ_STATEMENTS_MAX = 10
+#: Each level's best read time. A level read takes 10 to 50 ms on a laptop and about 0.1 s on a loaded CI runner.
+LEVEL_READ_SECONDS_MAX = 1.5
+
+
 def test_a_notes_folder_of_thousands_of_pages_answers_each_level_quickly(own, library_api, capsys):
+    """Each level reads in a fixed number of statements and in well under the Library's one-second open.
+
+    Each level is read three times, and the time that counts is the fastest. One read on a CI runner can land in a
+    pause that has nothing to do with the read, such as a full garbage collection of a worker that has run thousands
+    of tests, and one such Inbox read took 1.6 s while the root read beside it took 0.12 s. A slower read path makes
+    every one of the three reads slower, so the fastest still catches it."""
     paths = _notes_folder_paths()
     _many(own, paths, at=lambda index: DAY + timedelta(seconds=index), unread=lambda index: index % 5 == 0)
     for path in paths[:4 + 618]:
         _put(folder=own.folder, path=path, body=b"# A note\n")
 
-    timings = {}
+    readers = _engines_for(db_uri=own.db_uri).readers
+    executed: list[str] = []
+
+    def record(connection, cursor, statement, parameters, context, executemany):
+        executed.append(statement)
+
+    timings: dict[str, float] = {}
+    statements: dict[str, int] = {}
     for level, own_files in (("", 4), ("Inbox", LIBRARY_FOLDER_LEVEL_PART)):
-        started = time.perf_counter()
-        answer = _level(library_api, own, dir=level)
-        timings[level or "root"] = time.perf_counter() - started
-        assert len(answer.pages) == own_files
+        for _ in range(3):
+            executed.clear()
+            event.listen(readers, "before_cursor_execute", record)
+            try:
+                started = time.perf_counter()
+                answer = _level(library_api, own, dir=level)
+                seconds = time.perf_counter() - started
+            finally:
+                event.remove(readers, "before_cursor_execute", record)
+            assert len(answer.pages) == own_files
+            name = level or "root"
+            timings[name] = min(timings.get(name, seconds), seconds)
+            statements[name] = max(statements.get(name, 0), len(executed))
     with capsys.disabled():
-        print(f"\nfolder tree level reads over {len(paths)} pages: " + ", ".join(
-            f"{level} {seconds * 1000:.0f} ms" for level, seconds in timings.items()
+        print(f"\nfolder tree level reads over {len(paths)} pages, best of three: " + ", ".join(
+            f"{level} {seconds * 1000:.0f} ms in {statements[level]} statements" for level, seconds in timings.items()
         ))
     root = _level(library_api, own)
     assert (root.total, len(root.folders)) == (8_900, 12)
-    assert all(seconds < 1.5 for seconds in timings.values()), timings
+    assert all(count <= LEVEL_READ_STATEMENTS_MAX for count in statements.values()), statements
+    assert all(seconds < LEVEL_READ_SECONDS_MAX for seconds in timings.values()), timings

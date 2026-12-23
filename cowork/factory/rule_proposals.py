@@ -16,6 +16,7 @@ from cowork.common.settings.user_settings import get_user_settings
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.factory.ask_answers import AskError, prepare_opening
 from cowork.factory.ask_records import Ask, MemorySlot, RuleItem
+from cowork.factory.dialect import json_array_length, on_postgresql
 from cowork.factory.events import NATIVE_SOURCES, EventSource, MemoryProposed, MemoryProposedData
 from cowork.factory.measurement_boundaries import turn_opener
 from cowork.factory.models import (
@@ -196,8 +197,12 @@ def _find_quote(*, db: Session, scope: SessionScope, turn: FactoryEventRow,
                 if typed_quote_start(prompt=steer.prompt, spans=[span.model_dump() for span in steer.spans], quote=quote) is not None:
                     return TypedQuote("steer:" + steer.id, steer.at)
                 return None
+    if on_postgresql(db) and "\x00" in quote:
+        # PostgreSQL's JSONB holds no NUL character, so no stored prompt holds this quote.
+        return None
+    position = func.strpos if on_postgresql(db) else func.instr
     candidates = boundaries.where(
-        FactoryEventRow.kind == "turn.started", func.instr(col(FactoryEventRow.data)["prompt"].as_string(), quote) > 0,
+        FactoryEventRow.kind == "turn.started", position(col(FactoryEventRow.data)["prompt"].as_string(), quote) > 0,
     ).order_by(col(FactoryEventRow.seq).desc())
     # The latest matching prompt supplies the quote, including its own origins.
     row = db.exec(candidates.limit(1)).first()
@@ -233,7 +238,7 @@ def open_native_turn(*, db: Session, scope: SessionScope, session_id: str, sourc
     turn = turn_opener(db, turn, after_seq=scope.launch_seq, source=source)
     ended = session_events.where(
         FactoryEventRow.seq > turn.seq,
-        col(FactoryEventRow.data)["turn_index"].as_integer() == turn.data["turn_index"],
+        col(FactoryEventRow.turn_index) == turn.data["turn_index"],
         ((FactoryEventRow.kind == "turn.ended") & (FactoryEventRow.source == source)) |
         ((FactoryEventRow.kind == "stopped") & col(FactoryEventRow.source).in_(("window", "sidecar"))),
     )
@@ -408,7 +413,7 @@ def _waiting_facts(*, db: Session, owner: str, path: str) -> list[RuleItem]:
         AskRow.user_id == owner, AskRow.kind == "rule_proposal", AskRow.state == "open",
     ).order_by(AskRow.opened_seq)).all()
     pending_cards = db.exec(select(FactoryRuleTurn.items).where(
-        FactoryRuleTurn.user_id == owner, func.json_array_length(FactoryRuleTurn.items) > 0,
+        FactoryRuleTurn.user_id == owner, json_array_length(db, FactoryRuleTurn.items) > 0,
     ).order_by(FactoryRuleTurn.turn_seq)).all()
     items = [RuleItem.model_validate(item) for card in [*open_cards, *pending_cards] for item in card]
     return [item for item in items if item.scope == "repository" and item.repo == path and item.decision != "drop"]
@@ -444,7 +449,7 @@ def _waiting_cards(*, db: Session, scope: SessionScope, session_id: str) -> list
     ).order_by(AskRow.opened_seq)).all()
     # A later turn can start before the previous end is delivered. Its predecessor already has a promised card.
     pending_cards = db.exec(select(FactoryRuleTurn.items).where(
-        FactoryRuleTurn.launch_seq == scope.launch_seq, func.json_array_length(FactoryRuleTurn.items) > 0,
+        FactoryRuleTurn.launch_seq == scope.launch_seq, json_array_length(db, FactoryRuleTurn.items) > 0,
     ).order_by(FactoryRuleTurn.turn_seq)).all()
     return [*open_cards, *pending_cards]
 
@@ -663,7 +668,7 @@ def completed_turns(*, session: Session, end: FactoryEventRow, native_source: Ev
         FactoryEventRow.project_id == end.project_id, FactoryEventRow.harness == end.harness,
         FactoryEventRow.kind == "turn.started", FactoryEventRow.source == native_source,
         FactoryEventRow.seq > launch.seq, FactoryEventRow.seq < end.seq,
-        col(FactoryEventRow.data)["turn_index"].as_integer() == end.data["turn_index"],
+        col(FactoryEventRow.turn_index) == end.data["turn_index"],
     )
     if confirmed_stop and end.harness_session_id:
         starts = starts.where(FactoryEventRow.harness_session_id == end.harness_session_id)
@@ -683,7 +688,7 @@ def open_completed_rule_cards(*, session: Session, end: FactoryEventRow) -> None
     # Deliver every card already promised by this launch in the same transaction.
     if completed.turn is None:
         drafts = session.exec(select(FactoryRuleTurn).where(
-            FactoryRuleTurn.launch_seq == launch.seq, func.json_array_length(FactoryRuleTurn.items) > 0,
+            FactoryRuleTurn.launch_seq == launch.seq, json_array_length(session, FactoryRuleTurn.items) > 0,
         ).order_by(FactoryRuleTurn.turn_seq)).all()
         for draft in drafts:
             _open_draft(session=session, draft=draft, launch=launch, at=end.at)

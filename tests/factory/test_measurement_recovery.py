@@ -35,6 +35,7 @@ def previous_measurement_schema(store, revision="aa09f73c815b"):
         engine.dispose()
 
 
+@pytest.mark.sqlite_only
 def test_anton_accounting_upgrade_keeps_older_settled_and_pending_data(measurement_store):
     store = measurement_store
     seed_prices(db_uri=store.db_uri)
@@ -71,6 +72,7 @@ def test_anton_accounting_upgrade_keeps_older_settled_and_pending_data(measureme
         """) == [(cycle + 2, 1)]
 
 
+@pytest.mark.sqlite_only
 def test_upgrade_restores_claimed_time_for_later_ask_correction(measurement_store):
     emit(measurement_store, "turn.started", 0, turn_index=0, opened_by="user")
     call(measurement_store, "settled", 0)
@@ -88,6 +90,7 @@ def test_upgrade_restores_claimed_time_for_later_ask_correction(measurement_stor
     assert credited(measurement_store) == [("pending", 20), ("settled", 100)]
 
 
+@pytest.mark.sqlite_only
 def test_upgrade_schedules_old_clockless_request_at_the_exact_stop_deadline(measurement_store):
     call(measurement_store, "orphan", 0)
     emit(measurement_store, "turn.ended", 10.999999, turn_index=0, reason="stop")

@@ -13,7 +13,11 @@ from cowork.factory.contract import STOP_ALL_NOW_PATH, STOP_NOW_PATH, STOP_OBSER
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.lineage import run_factory_migrations
+from cowork.factory.models import FactorySessionRow
 from cowork.factory.session_rows import read_session_state
+from cowork.factory.session_state import SessionProjection
+from cowork.factory.stop_commands import lifecycle_stop_capability
+from cowork.factory.write_path import read_transaction
 from cowork.server import create_app
 from tests._launch_handoff import GOOD, SECRET, TOKEN
 
@@ -125,8 +129,108 @@ def test_ready_poll_claims_only_after_limit_resumes(desktop, factory_home):
     command, = response.json()["commands"]
     assert command["session_id"] == "held"
     assert desktop.post(STOP_READY_PATH, headers=HEADERS).json() == {"commands": [], "pending": True, "watches": []}
+    # A reading from before the turn sent no key, so the next poll claims it again.
     assert observe(desktop, command, "no_row").status_code == 204
     assert observe(desktop, command, "dispatched").status_code == 409
+    again, = desktop.post(STOP_READY_PATH, headers=HEADERS).json()["commands"]
+    assert again == command
+    for outcome in ("authorized", "dispatched", "stopped"):
+        assert observe(desktop, again, outcome).status_code == 204
+    assert read_session_state(db_uri=uri, user_id="owner", project_id="project", session_id="held") == "stopped"
+
+
+def test_an_earlier_stops_late_receipt_confirms_it_while_a_second_one_waits_out_a_limit(desktop, factory_home):
+    uri = factory_home.db_uri
+    scope = agent(uri, "held")
+
+    def prompt(turn_index):
+        append_event(db_uri=uri, event=events.TurnStarted(
+            **scope, source="hook", harness_session_id="conversation",
+            data=events.TurnStartedData(turn_index=turn_index, prompt="more", opened_by="user"),
+        ))
+
+    first, = desktop.post(STOP_NOW_PATH, headers=HEADERS, json={"session_id": "held"}).json()["commands"]
+    assert observe(desktop, first, "authorized").status_code == 204
+    sent_at = datetime.now(UTC).isoformat()
+    prompt(2)
+    desktop.post(STOP_NOW_PATH, headers=HEADERS, json={"session_id": "held"})
+    append_event(db_uri=uri, event=events.LimitReached(**scope, source="hook", data=events.LimitReachedData()))
+    prompt(3)
+    assert observe(desktop, first, "dispatched", at=sent_at).status_code == 204
+    assert [(row.data["attempt_id"], row.data["turn_index"]) for row in events_after(db_uri=uri, after=0)
+            if row.kind == "stopped"] == [(first["attempt_id"], 1)]
+
+
+def test_the_users_own_turn_after_an_allowed_tool_and_a_limit_ends_the_waiting_stop(desktop, factory_home):
+    uri = factory_home.db_uri
+    scope = agent(uri, "held")
+    turn = dict(**scope, source="hook", harness_session_id="conversation")
+    append_event(db_uri=uri, event=events.AskOpened(
+        **turn, data=events.AskOpenedData(
+            kind="permission", ask_id="ask", tool_name="Bash", summary="Run a command", answerable_in=["tab"],
+        ),
+    ))
+    assert desktop.post(STOP_NOW_PATH, headers=HEADERS, json={"session_id": "held"}).json()["commands"] == []
+    append_event(db_uri=uri, event=events.AskAnswered(
+        **turn, data=events.AskAnsweredData(ask_id="ask", decision="allow_once", answered_in="tab"),
+    ))
+    append_event(db_uri=uri, event=events.LimitReached(**scope, source="hook", data=events.LimitReachedData()))
+    append_event(db_uri=uri, event=events.TurnStarted(
+        **turn, data=events.TurnStartedData(turn_index=2, prompt="more", opened_by="user"),
+    ))
+    append_event(db_uri=uri, event=events.TurnEnded(**turn, data=events.TurnEndedData(turn_index=2, reason="stop")))
+    assert read_session_state(db_uri=uri, user_id="owner", project_id="project", session_id="held") == "idle"
+
+
+@pytest.mark.parametrize("opened_by", ["user", "peer_message"])
+@pytest.mark.parametrize("path", [STOP_NOW_PATH, STOP_ALL_NOW_PATH])
+def test_a_turn_after_a_limit_gets_the_waiting_key_at_once_only_when_another_session_started_it(
+    desktop, factory_home, opened_by, path,
+):
+    uri = factory_home.db_uri
+    scope = agent(uri, "held")
+    append_event(db_uri=uri, event=events.LimitReached(**scope, source="hook", data=events.LimitReachedData()))
+    stop = {"session_id": "held"}
+    assert desktop.post(STOP_NOW_PATH, headers=HEADERS, json=stop).json()["commands"] == []
+    append_event(db_uri=uri, event=events.TurnStarted(
+        **scope, source="hook", harness_session_id="conversation",
+        data=events.TurnStartedData(turn_index=2, prompt="more", opened_by=opened_by),
+    ))
+    ready = desktop.post(STOP_READY_PATH, headers=HEADERS).json()
+    if opened_by == "user":
+        # Claude Code's own continuation reads as the user's prompt too, so desktop main keeps asking. The next Stop
+        # now is a stop of its own.
+        assert ready == {"commands": [], "pending": True, "watches": []}
+        ready = desktop.post(path, headers=HEADERS, json=stop if path == STOP_NOW_PATH else {}).json()
+    command, = ready["commands"]
+    assert (command["turn_index"], command["harness_session_id"]) == (2, "conversation")
+    for outcome in ("authorized", "dispatched", "stopped"):
+        assert observe(desktop, command, outcome).status_code == 204
+    assert read_session_state(db_uri=uri, user_id="owner", project_id="project", session_id="held") == "stopped"
+
+
+def test_an_agent_whose_own_turn_followed_a_limit_can_be_stopped_during_it_and_after_it(desktop, factory_home):
+    uri = factory_home.db_uri
+    scope = agent(uri, "held")
+
+    def row() -> SessionProjection:
+        with read_transaction(db_uri=uri) as db:
+            return SessionProjection.model_validate(db.get(FactorySessionRow, "held").projection)
+
+    append_event(db_uri=uri, event=events.LimitReached(**scope, source="hook", data=events.LimitReachedData()))
+    stop = {"session_id": "held"}
+    assert desktop.post(STOP_NOW_PATH, headers=HEADERS, json=stop).json()["commands"] == []
+    assert lifecycle_stop_capability(row()) is None
+    turn = dict(**scope, source="hook", harness_session_id="conversation")
+    append_event(db_uri=uri, event=events.TurnStarted(
+        **turn, data=events.TurnStartedData(turn_index=2, prompt="more", opened_by="user"),
+    ))
+    assert lifecycle_stop_capability(row()) == "graceful"
+    append_event(db_uri=uri, event=events.TurnEnded(**turn, data=events.TurnEndedData(turn_index=2, reason="stop")))
+    assert desktop.post(STOP_READY_PATH, headers=HEADERS).json() == {"commands": [], "pending": False, "watches": []}
+    assert desktop.post(STOP_NOW_PATH, headers=HEADERS, json=stop).json()["commands"] == []
+    assert row().state == "stopped"
+
 
 def test_lost_claim_expires_without_replaying_a_key(desktop, factory_home, monkeypatch):
     agent(factory_home.db_uri, "busy")

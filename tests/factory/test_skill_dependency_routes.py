@@ -9,7 +9,8 @@ import pytest
 from cowork.coding.project_models import RepositoryResource
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.factory.contract import (
-    ERROR_SKILL_CHAIN_HEADER, ERROR_SKILL_HEADER, FACTORY_WORK_ITEMS_PATH, HOSTED_TAB_PATH, PROJECT_SKILLS_OFF_HEADER,
+    ERROR_SKILL_CHAIN_HEADER, ERROR_SKILL_HEADER, FACTORY_WORK_ITEMS_PATH, GO_CHECK_PATH, HOSTED_TAB_PATH,
+    PROJECT_SKILLS_OFF_HEADER,
 )
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import events_after
@@ -20,7 +21,7 @@ from cowork.factory.skill_layer_contract import (
 from cowork.services.skills import SkillService
 from tests.factory.test_hosted_tab_relaunch import Agent, exited, relaunch, seq_headers, spawn_body, started
 from tests.factory.test_launch_go import (
-    BEARER, DESKTOP, OWNER, WINDOW, _client, _session, _your_start_work, assert_nothing_used,
+    ASK, BEARER, DESKTOP, HARNESS_VERSION, OWNER, WINDOW, _client, _session, _your_start_work, assert_nothing_used,
     check, recorded_go, store, stored_ask,
 )
 from tests.factory.test_start_box import START, api, body
@@ -60,6 +61,44 @@ async def test_start_and_go_reject_the_same_graph_and_leave_the_approval_unused(
         path = folder / "SKILL.md"
         path.write_text(path.read_text().replace(f'cowork.requires: "{child}"', 'cowork.requires: ""'))
         assert (await check(client, session_id=session_id)).status_code == 200
+
+
+@pytest.mark.parametrize(("declaration", "warning", "steps"), [
+    ("design: Design (stop), Risks: Risks",
+     {"code": "skill_step_invalid", "name": "start-work", "parent": None, "reason": "id"},
+     ["draft", "ticket_draft", "sign_off", "create_ticket"]),
+    ("draft: Draft it with me (stop), risks: Risks",
+     {"code": "skill_stop_reserved", "name": "start-work", "parent": "draft"},
+     ["draft", "ticket_draft", "risks", "sign_off", "create_ticket"]),
+])
+async def test_a_stop_the_launch_would_drop_holds_the_go_until_a_person_confirms(
+    store, monkeypatch, declaration, warning, steps,
+):
+    from cowork.factory.stage_steps import steps_for_session
+    from cowork.factory.write_path import read_transaction
+
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, OWNER)
+    _your_start_work(metadata=f'  cowork.steps: "{declaration}"\n')
+    recorded_go(store)
+    session_id = _session()
+    async with _client() as client:
+        query = dict(flow_agent="start_work", harness="claude_code", project_id=store.project_id)
+        preview = await client.get(FACTORY_SKILL_DEPENDENCIES_PATH, params=query, headers=BEARER)
+        assert preview.status_code == 200, preview.text
+        assert preview.json()["warnings"] == [warning]
+        # Auto and a one-click Start send no confirmation, so the go waits for a person.
+        held = await check(client, session_id=session_id)
+        assert (held.status_code, held.json()) == (409, {"detail": "skill_warnings_changed"})
+        assert_nothing_used(store)
+        confirmed = await client.post(GO_CHECK_PATH, headers=DESKTOP, json={
+            "ask_id": ASK, "session_id": session_id, "telemetry": "cowork", "harness_version": HARNESS_VERSION,
+            "skill_warning_revision": preview.json()["warning_revision"],
+        })
+        assert confirmed.status_code == 200, confirmed.text
+    with read_transaction(db_uri=store.db_uri) as db:
+        assert [step.id for step in steps_for_session(
+            session=db, session_id=session_id, flow_agent="start_work", work_kind=None,
+        )] == steps
 
 
 def _wide_start_work() -> list[str]:

@@ -211,11 +211,19 @@ async def test_anton_go_and_resumed_turn_use_the_approved_roles_original_helpers
         with anton_turn_workspace(**turn_context) as workspace:
             assert {"small-fix", "custom-start", "helper", "nested-helper"} <= dict(workspace.pinned_skills).keys()
             assert "design (skill stop)" in turn.input
+            # The frame lists the skill's stop after Factory's own, and never sends it to ask_user.
+            assert turn.input.index("(sign_off): ") < turn.input.index("- Skill stops: design. ")
+            assert "In a skill written for another tool, except at the skill stops above, an approval" in turn.input
             assert "Your job skill is custom-start." in turn.input
 
     monkeypatch.setattr(launch_routes, "start_anton_turn", send)
     async with api as client:
         receipt = await _opening(client, body, starts)
+        # No approved split names this label, so the agent still owns its stage and keeps its skill's stops.
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            row = db.get(AskRow, receipt["proposal_ask_id"])
+            row.proposal = {**row.proposal, "part_label": "api"}
+            db.add(row)
         await _prepare(client=client, receipt=receipt, session_id=session_id)
         answer = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt, session_id))
         assert answer.status_code == 200, answer.text

@@ -138,7 +138,8 @@ TrayReason = Literal[
     # The reasons of a ``needs_attention`` send (``TrayAttentionReason``),
     # with ``tab_gone``. No prompt held the typed message within
     # TRAY_SUBMIT_CHECK_SECONDS of its typing, or of the end of the turn it
-    # was typed under.
+    # was typed under. A send to a writer whose hooks can't confirm a prompt
+    # never carries it.
     "typed_not_sent",
     # The send waited in desktop main's queue TRAY_QUEUED_CHECK_SECONDS past
     # the later of its queuing and the writer's last turn end.
@@ -193,11 +194,17 @@ TRAY_REOPENABLE_KEPT = 10
 
 #: The reasons desktop main reports with a ``queued`` delivery. ``needs_you``
 #: and ``no_input_state`` come from the agent list's fresh read just before
-#: Cowork types: the writer waits on the user, or the list reads it busy while
-#: the sidecar's answer said idle. ``writer_paused`` comes from the tab's own
-#: state: Factory froze it, or a code writer's worktree authority is not
-#: authorized or did not answer. ``stopped`` comes with a new send that joins
-#: desktop main's queue behind a send the sidecar holds as ``stopped``.
+#: Cowork types, and only while the screen shows something over the input box:
+#: the writer waits on the user, or the list reads it busy while the
+#: sidecar's answer said idle. A box with nothing over it takes the message
+#: whatever the list says, and a send typed into a turn the list reads then
+#: carries ``TrayDelivery.writer_state``. ``no_input_state`` comes over such a
+#: box only from a Claude Code tab whose hooks don't reach Cowork, while a
+#: turn runs that the sidecar's answer missed. ``writer_paused`` comes from
+#: the tab's own state: Factory froze it, or a code writer's worktree
+#: authority is not authorized or did not answer. ``stopped`` comes with a
+#: new send that joins desktop main's queue behind a send the sidecar holds
+#: as ``stopped``.
 #: ``open_sends_limit`` holds a send that would take the tab past the open
 #: sends desktop main allows for one tab, counting only the sends in
 #: ``TRAY_OPEN_STATES``, which the Sent tab lists with Resolve and Back to
@@ -220,6 +227,10 @@ TrayQueuedReason = Literal[
 #: None) when the screen can't tell, as during a streamed reply in a vim
 #: launch, with a draft in the input, or under auto mode's footer.
 TrayScreenTurn = Literal["idle", "working"]
+
+#: What the writer's input box showed with nothing over it: ``clear`` while
+#: it was empty, or ``text`` while it held text (``TrayScreenRead.box``).
+TrayScreenBox = Literal["clear", "text"]
 
 #: What the screen showed at the user's take-back key (``TrayDelivery.evidence``).
 #: ``queued``: Cowork's message still showed queued under the running turn,
@@ -456,9 +467,11 @@ class TraySendNote(BaseModel):
 
 class TrayScreenRead(BaseModel):
     """What desktop main's mirror of one hosted tab read of its turn and its
-    input box. A writer whose own tab reads a clear box takes a send whatever
-    its ask state or watch level says, unless it is stopped, stopping,
-    limited, waiting on trust, approval or setup, or ended
+    input box. A writer whose own tab reads a box, clear or holding text,
+    takes a send whatever its ask state or watch level says, unless it is
+    stopped, stopping, ended, waiting on trust, approval or setup, at a
+    usage limit with no reset time or one still ahead, or a Claude Code
+    writer in a running turn whose hooks aren't known to reach the sidecar
     (``tray.writer_answer``).
 
     Mirrored by TrayScreenRead in cowork's src/shared/factory-contract.ts.
@@ -470,12 +483,14 @@ class TrayScreenRead(BaseModel):
     #: read of any session other than the writer it resolves for the page.
     session_id: str = Field(min_length=1)
     #: The tab's turn, or None when the screen can't tell, so a read can
-    #: carry a clear box under a turn it can't read.
+    #: carry a box under a turn it can't read.
     turn: TrayScreenTurn | None = None
-    #: ``clear`` when desktop main's screen verdict reads clear, so the input
-    #: box shows, holds nothing and nothing covers it; None when the screen
-    #: can't tell or shows anything else.
-    box: Literal["clear"] | None = None
+    #: ``clear`` when the input box shows, holds nothing and nothing covers
+    #: it. ``text`` when it shows and holds text and nothing covers it:
+    #: desktop main's own check of the box then holds the send
+    #: (``unsent_text``), or types it after the text for the user's Send
+    #: anyway. None when the screen can't tell or shows anything else.
+    box: TrayScreenBox | None = None
 
 
 class TrayThreadReply(BaseModel):
@@ -512,8 +527,8 @@ class TraySendRequest(BaseModel):
 
     notes: list[TraySendNote] = Field(max_length=TRAY_SEND_MAX_NOTES)
     thread_reply: TrayThreadReply | None = None
-    #: The writer's screen just before the send; None when the screen can't
-    #: tell, as with no mirror or an unrecognized screen.
+    #: The writer's screen just before the send; None when it reads neither a
+    #: turn nor an input box, as with no mirror or an unrecognized screen.
     screen: TrayScreenRead | None = None
 
     @model_validator(mode="before")
@@ -720,6 +735,11 @@ class TrayDelivery(BaseModel):
     #: the send's first move to ``typed`` or ``next_step``, whatever the
     #: writer's turn. Allowed only when ``result`` is ``written``.
     send_now: bool = False
+    #: ``working`` when desktop main typed the message into a turn that its
+    #: agent list or its screen read runs, while the sidecar's answer said
+    #: idle: the send then reads ``next_step``. Left out otherwise. Allowed
+    #: only when ``result`` is ``written``.
+    writer_state: Literal["working"] | None = None
     #: Cowork's typing stopped after its first key, so the writer's input may
     #: hold part of the message: the send returns with ``reason`` and its
     #: notes go back to the tray, whatever the reason, rather than wait in
@@ -736,6 +756,8 @@ class TrayDelivery(BaseModel):
             raise ValueError("a removed report gives the reason desktop main took the send out of its queue")
         if self.send_now and self.result != "written":
             raise ValueError("send_now comes only with a written report")
+        if self.writer_state is not None and self.result != "written":
+            raise ValueError("a writer state comes only with a written report")
         if self.after_keys and self.result != "queued":
             raise ValueError("after_keys comes only with a queued report")
         if (self.result in _TIMED_RESULTS) != (self.at is not None):
@@ -844,14 +866,16 @@ class TrayRelease(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    #: The writer's screen just before the check; None when it can't tell.
+    #: The writer's screen just before the check; None when it reads neither
+    #: a turn nor an input box.
     #: The sidecar ignores a read of any session other than the send's own.
     screen: TrayScreenRead | None = None
     #: Reject an earlier recipient's report after a transfer.
     recipient_session_id: str | None = None
-    #: The user's Send now: type whatever the writer's state, except while
-    #: it waits on the user (``needs_you``), waits for Resume (``stopped``)
-    #: or its terminal is gone.
+    #: The user's Send now, or Send anyway: type whatever the writer's state, except while
+    #: the sidecar answers that it waits on the user (``needs_you``), which a
+    #: box with nothing over it in ``screen`` overrules for an ask, waits
+    #: for Resume (``stopped``) or its terminal is gone.
     send_now: bool = False
     #: Desktop main's id for this try at releasing the send, which it keeps
     #: and sends again while it doesn't know the try's outcome, as after a
@@ -876,7 +900,8 @@ class TrayRetry(BaseModel):
     #: version the send carried it from.
     notes: list[TrayRetryNote] = Field(default_factory=list, max_length=TRAY_SEND_MAX_NOTES)
 
-    #: The writer's screen just before the try; None when it can't tell.
+    #: The writer's screen just before the try; None when it reads neither a
+    #: turn nor an input box.
     screen: TrayScreenRead | None = None
     #: Desktop main's id for this try, which it sends again while it doesn't
     #: know the try's outcome. A retry that names the attempt id that moved
