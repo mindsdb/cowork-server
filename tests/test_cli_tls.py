@@ -142,37 +142,41 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def _hosted_user_root(folder: Path, root: x509.Certificate) -> Iterator[None]:
-    """Trust only this test's new root in the disposable CI user's account."""
+def _hosted_machine_root(folder: Path, root: x509.Certificate) -> Iterator[None]:
+    """Trust only this test's new root in the disposable GitHub-hosted runner's machine store.
+
+    The user's own trust settings can't be written headless: ``security add-trusted-cert``
+    without ``-d`` asks for authorization, and ``certutil -user -addstore Root`` asks the user
+    to confirm, so either waits out its timeout. The runner's admin account writes the
+    machine stores (macOS admin trust settings and System keychain, the Windows LocalMachine
+    Root store) without a prompt, and native verification reads them too."""
     if os.environ.get("COWORK_TEST_NATIVE_TRUST") != "github-hosted" or os.environ.get("GITHUB_ACTIONS") != "true":
         raise RuntimeError("The native trust fixture requires a GitHub-hosted job")
 
     def run(*args: str | Path) -> None:
-        subprocess.run(args, check=True, timeout=15, stdin=subprocess.DEVNULL)
+        subprocess.run(args, check=True, timeout=60, stdin=subprocess.DEVNULL)
 
     cert = folder / "root.cer"
     cert.write_bytes(root.public_bytes(serialization.Encoding.DER))
+    # Address just the generated certificate by its SHA-1 thumbprint when removing it.
+    thumbprint = root.fingerprint(hashes.SHA1()).hex()
     if sys.platform == "darwin":
-        keychain = folder / "cli-test.keychain"
         security = "/usr/bin/security"
-        run(security, "create-keychain", "-p", "", keychain)
+        keychain = "/Library/Keychains/System.keychain"
+        run("sudo", "-n", security, "add-trusted-cert", "-d", "-r", "trustRoot", "-p", "ssl", "-k", keychain, cert)
         try:
-            run(security, "unlock-keychain", "-p", "", keychain)
-            try:
-                run(security, "add-trusted-cert", "-r", "trustRoot", "-p", "ssl", "-k", keychain, cert)
-                yield
-            finally:
-                run(security, "remove-trusted-cert", cert)
-        finally:
-            run(security, "delete-keychain", keychain)
-    elif sys.platform == "win32":
-        # Address just the generated certificate by its Windows thumbprint.
-        thumbprint = root.fingerprint(hashes.SHA1()).hex()
-        try:
-            run("certutil.exe", "-user", "-f", "-addstore", "Root", cert)
             yield
         finally:
-            run("certutil.exe", "-user", "-delstore", "Root", thumbprint)
+            try:
+                run("sudo", "-n", security, "remove-trusted-cert", "-d", cert)
+            finally:
+                run("sudo", "-n", security, "delete-certificate", "-Z", thumbprint.upper(), keychain)
+    elif sys.platform == "win32":
+        run("certutil.exe", "-f", "-addstore", "Root", cert)
+        try:
+            yield
+        finally:
+            run("certutil.exe", "-delstore", "Root", thumbprint)
     else:
         raise RuntimeError("The native trust fixture needs a desktop runner")
 
@@ -192,7 +196,7 @@ def test_cli_verifies_https_with_the_launch_roots(tmp_path: Path) -> None:
             _probe(tmp_path, origin.server_port, trusted=False, bundle=unrelated)
             _probe(tmp_path, origin.server_port, trusted=True, bundle=bundle)
             if "COWORK_TEST_NATIVE_TRUST" in os.environ:
-                with _hosted_user_root(tmp_path, root):
+                with _hosted_machine_root(tmp_path, root):
                     _probe(tmp_path, origin.server_port, trusted=True)
         finally:
             origin.shutdown()
