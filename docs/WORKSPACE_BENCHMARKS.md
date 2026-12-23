@@ -27,13 +27,15 @@ Each scenario runs three cycles. Creation includes preparation and a fake turn. 
 
 The initial budgets use [three passing trials on each hosted image](https://github.com/mindsdb/cowork-server/actions/runs/50882002894) at merge revision `f27ad98c5c86317f1e5dd613265b62b642fc8cd9`. Each range covers the largest value across the four scenarios in each trial. Disk figures use MiB. The disk limit applies independently to peak and cumulative residual.
 
-| Runner | Peak | Residual | Longest operation (ms) | Disk limit | Time limit (ms) |
+| Runner | Peak | Residual | Longest operation (ms) | Legacy disk limit | Time limit (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | macos-latest | 5.04–7.88 | 5.04–7.77 | 324–494 | 64 | 2,000 |
 | ubuntu-latest | 220.20 | 220.20 | 699–702 | 320 | 3,000 |
 | windows-latest | 146.61–170.19 | 146.61–170.19 | 4,610–4,861 | 256 | 15,000 |
 
-The legacy scenario intentionally keeps three seeds with their baselines and histories. The limits allow 56–100 MiB above observed maxima for unrelated writes and runner variation, including the 24 MiB spread on Windows. The timing limits allow roughly three to four times the observed maximum for cold starts. Preparation has a separate 120-second safety timeout. Time spent preparing still counts against the operation limit. A duplicate workspace and baseline always fails even if it fits inside those allowances.
+The three current workspace types each have a 16 MiB disk limit. Their observed peaks were 7.88 MiB on macOS, 0.43 MiB on Linux and 1.69 MiB on Windows. This leaves room for unrelated writes while catching a full 24 MiB dependency copy. Each scenario records its own limits in the report.
+
+The legacy scenario intentionally keeps three seeds with their baselines and histories. The legacy limits allow 56–100 MiB above observed maxima for unrelated writes and runner variation, including the 24 MiB spread on Windows. The timing limits allow roughly three to four times the observed maximum for cold starts. Preparation has a separate 120-second safety timeout. Time spent preparing still counts against the operation limit. A duplicate workspace and baseline always fails even if it fits inside those allowances.
 
 Run `uv run --locked python -m scripts.benchmark_workspaces --budgets scripts/workspace_budgets.json --output measurements.json` to enforce limits. The nightly job checks staging. The workflow must be on the default branch for schedules to start.
 

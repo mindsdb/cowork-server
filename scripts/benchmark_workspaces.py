@@ -188,6 +188,11 @@ def run_cycle(service, folder, report, cycle):
     cycle["histories"] = [t.id for t in tasks]
 
 
+def scenario_limits(budgets: dict, shape: str) -> dict:
+    disk = budgets["legacy_disk_bytes" if shape == "legacy" else "disk_bytes"]
+    return {"max_peak_bytes": disk, "max_residual_bytes": disk, "max_operation_ms": budgets["max_operation_ms"]}
+
+
 def summarize(report: dict, limits: dict | None):
     baseline = report["baseline"]
     rows = [row for cycle in report["cycles"] for row in cycle["operations"]]
@@ -252,7 +257,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--budgets", type=Path)
     args = parser.parse_args()
-    limits = json.loads(args.budgets.read_text(encoding="utf-8"))[sys.platform] if args.budgets else None
+    budgets = json.loads(args.budgets.read_text(encoding="utf-8"))[sys.platform] if args.budgets else None
     with tempfile.TemporaryDirectory(prefix="cw-bench-") as tmp:
         root = Path(tmp).resolve()
         os.environ.update(
@@ -267,9 +272,10 @@ def main() -> int:
             GIT_CONFIG_NOSYSTEM="1",
             GIT_CEILING_DIRECTORIES=str(root),
         )
-        data = dict(platform=sys.platform, filesystem=filesystem(root), cycles=CYCLES, limits=limits, results=[])
+        data = dict(platform=sys.platform, filesystem=filesystem(root), cycles=CYCLES, budgets=budgets, results=[])
         for shape in SHAPES:
-            report = dict(shape=shape, cycles=[], errors=[])
+            limits = scenario_limits(budgets, shape) if budgets is not None else None
+            report = dict(shape=shape, limits=limits, cycles=[], errors=[])
             data["results"].append(report)
             try:
                 benchmark(root / shape, report, limits)

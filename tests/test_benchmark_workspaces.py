@@ -1,5 +1,7 @@
 """Small, deterministic checks of the workspace benchmark and regression gates."""
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -56,6 +58,21 @@ def test_peak_and_residual_are_measured_against_original_baseline():
     assert report["task_count"] == 4
     bench.summarize(report, {key: value - 1 for key, value in limits.items()})
     assert len(report["errors"]) == 3
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux", "win32"])
+@pytest.mark.parametrize("shape", bench.SHAPES)
+def test_only_legacy_can_retain_a_dependency_copy(platform, shape):
+    path = Path(bench.__file__).with_name("workspace_budgets.json")
+    budgets = json.loads(path.read_text(encoding="utf-8"))[platform]
+    report = {
+        "baseline": 24 * 1024**2,
+        "cycles": [{"task_count": 1, "operations": [], "settled": 0}],
+        "errors": [],
+    }
+    bench.summarize(report, bench.scenario_limits(budgets, shape))
+    metrics = [error.split()[0] for error in report["errors"]]
+    assert metrics == ([] if shape == "legacy" else ["peak_bytes", "residual_bytes"])
 
 
 def test_cleanup_timeout_is_fatal_and_recorded(tmp_path, monkeypatch):
