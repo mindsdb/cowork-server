@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from cowork.api.v1.endpoints.guards import require_single_user
 from cowork.api.v1.permissions import WindowProof, require
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.factory.cloud import run_factory_work
 from cowork.factory.environment import require_factory_owner
 from cowork.factory.library import LibraryError
 from cowork.factory.start_routes import start_owner
@@ -19,6 +20,7 @@ from cowork.factory.work_item_contracts import (
 )
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound, WorkItemRepositoryError, refusal_detail
 from cowork.factory.work_items import WorkItemNotFound
+from cowork.services.project_access import ProjectRoleRefused
 
 #: The capture's path under ``/api/v1/factory``. Mirrored as FACTORY_TODOS_PATH in cowork's
 #: src/shared/factory-contract.ts.
@@ -38,15 +40,18 @@ def _db_uri() -> str:
 
 
 @router.post(TODO_CAPTURE_PATH, dependencies=_PROVED, response_model=WorkItem, status_code=201)
-def capture(*, body: TodoCapture, owner: Owner) -> WorkItem:
+async def capture(*, body: TodoCapture, owner: Owner) -> WorkItem:
     """Make a Draft to-do with its note. The first of ``ticket_refs`` that the Project's Linear team names links
-    its Linear issue when Linear answers within a few seconds; the to-do is made either way."""
+    its Linear issue when Linear answers within a few seconds; the to-do is made either way. In org mode it links
+    none, and a person who can only view the Project gets **403**."""
     try:
-        return capture_todo(db_uri=_db_uri(), owner=owner, capture=body)
+        return await run_factory_work(lambda: capture_todo(db_uri=_db_uri(), owner=owner, capture=body))
     except WorkItemProjectNotFound:
         raise HTTPException(status_code=404, detail="project_not_found") from None
     except WorkItemRepositoryError as error:
         raise HTTPException(status_code=422, detail=refusal_detail(error=error)) from None
+    except ProjectRoleRefused as error:
+        raise HTTPException(status_code=403, detail=str(error)) from None
     except OriginPageUnknown:
         raise HTTPException(status_code=422, detail="origin_page_unknown") from None
     except LibraryError as error:
@@ -55,11 +60,11 @@ def capture(*, body: TodoCapture, owner: Owner) -> WorkItem:
 
 
 @router.delete("/work-items/{work_item_id}", dependencies=_PROVED, status_code=204)
-def delete(work_item_id: str, owner: Owner) -> Response:
+async def delete(work_item_id: str, owner: Owner) -> Response:
     """Delete a to-do that never started, with its note. Any other work item, or a to-do with comments or a note
     the person changed, stays and answers 409 ``not_removable``."""
     try:
-        delete_todo(db_uri=_db_uri(), owner=owner, work_item_id=work_item_id)
+        await run_factory_work(lambda: delete_todo(db_uri=_db_uri(), owner=owner, work_item_id=work_item_id))
     except WorkItemNotFound:
         raise _NOT_FOUND from None
     except NotRemovable:

@@ -429,6 +429,7 @@ VIEWER_RUN_REFUSAL = "You can view this project but not run tasks in it. Ask its
 VIEWER_SCHEDULE_REFUSAL = (
     "You can view this project but not schedule tasks in it. Ask its owner to make you an editor."
 )
+VIEWER_WORK_ITEM_REFUSAL = "You can view this project but not add work to it. Ask its owner to make you an editor."
 VIEWER_WRITE_REFUSAL = "You can view this project but not change its files. Ask its owner to make you an editor."
 
 

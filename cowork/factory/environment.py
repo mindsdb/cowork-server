@@ -8,6 +8,7 @@ import os
 from fastapi import HTTPException, Request
 
 from cowork.common.launch_environment import launch_value
+from cowork.factory.caller import bound_caller, in_org_mode
 from cowork.factory.contract import (
     FACTORY_ASSERTION_REQUIRED, PROCESS_QUARANTINE_BUCKET_ENV, SIGNED_IN_ACCOUNT_REQUIRED,
 )
@@ -17,6 +18,11 @@ FACTORY_OWNER_USER_ID_VAR = "COWORK_FACTORY_OWNER_USER_ID"
 
 
 def factory_owner_user_id() -> str | None:
+    """The person the Factory works for: the account desktop main opened the window for, or in org mode the caller of
+    a Factory request. None with neither, as in a hosted chat's turn."""
+    if in_org_mode():
+        caller = bound_caller()
+        return caller.user_id if caller is not None else None
     return factory_desktop_owner() or None
 
 

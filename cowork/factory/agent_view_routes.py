@@ -1,6 +1,6 @@
 """Desktop main's report of Claude Code's agent list.
 
-The route sits on the factory's router, so it inherits ``LoopbackDesktopOnly``,
+The route sits on the factory's router, so it inherits ``FactoryCaller``,
 and ``BearerTokenMiddleware`` checks the bearer token. It approves nothing, so
 it takes no window proof.
 """

@@ -1,4 +1,4 @@
-"""Copy the selected repositories from the Project in the desktop's active store."""
+"""Copy the selected repositories from the Project in the active store."""
 
 import re
 from collections.abc import Sequence
@@ -10,7 +10,8 @@ from sqlmodel import Session
 
 from cowork.coding.git_transport import is_local_git_source, is_valid_branch_name
 from cowork.coding.project_models import LocalFolderResource, ProjectResource, RepositoryResource
-from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
+from cowork.db.scoped import ScopedSession
+from cowork.factory.caller import caller_scope
 from cowork.factory.contract import LibraryFolderClashKind, RepositoryWithoutRemoteDetail
 from cowork.factory.repository_memory import resource_tier
 from cowork.factory.work_item_contracts import RepositorySelection, WorkItemRepository
@@ -31,18 +32,19 @@ class WorkItemProjectNotFound(LookupError):
 
 
 def local_project_in_transaction(*, session: Session, project_id: str) -> Project:
-    """The Project in the desktop's active store, read in the caller's transaction.
+    """The Project in the active store, read in the caller's transaction.
 
-    Raises ``WorkItemProjectNotFound`` for an ID that isn't a UUID or names no Project there.
+    Raises ``WorkItemProjectNotFound`` for an ID that isn't a UUID or names no Project there, and in org mode for one
+    the caller can't see.
     """
     # The desktop selects a separate database for the signed-in account and
-    # organization. Its ordinary Project service uses the local tenant scope.
+    # organization, so its Project service filters by neither.
     try:
         project_uuid = UUID(project_id)
     except ValueError as error:
         raise WorkItemProjectNotFound("Project not found") from error
     try:
-        return ProjectService(ScopedSession(session, LOCAL_SCOPE)).get_project(project_uuid)
+        return ProjectService(ScopedSession(session, caller_scope())).get_project(project_uuid)
     except ProjectNotFoundError as error:
         raise WorkItemProjectNotFound("Project not found") from error
 
@@ -138,7 +140,7 @@ def project_repository_resources(*, session: Session, project_id: str) -> dict[s
     """The Project's repositories by resource id. Raises ``WorkItemProjectNotFound``."""
     project = local_project_in_transaction(session=session, project_id=project_id)
     return {
-        row.id: row for row in ProjectRepositoryService(ScopedSession(session, LOCAL_SCOPE)).list_resources(project)
+        row.id: row for row in ProjectRepositoryService(ScopedSession(session, caller_scope())).list_resources(project)
         if isinstance(row, RepositoryResource)
     }
 

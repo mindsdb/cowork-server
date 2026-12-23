@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal
+from uuid import UUID
 
 from dotenv import dotenv_values
 from pydantic import (
@@ -1213,6 +1214,24 @@ class AppSettings(Settings):
         validation_alias="COWORK_LIBRARY_DIR",
         description="Factory Library directory. Defaults to library/ beside the active SQLite database.",
     )
+    factory_cloud_org_ids: Annotated[frozenset[UUID], NoDecode] = Field(
+        default=frozenset(),
+        validation_alias=AliasChoices("COWORK_FACTORY_CLOUD_ORG_IDS"),
+        description=(
+            "Comma-separated ids of the organizations org mode serves the "
+            "Factory to (cowork.factory.cloud). Default and blank: none, so "
+            "every Factory route answers 404. An id that isn't a UUID fails "
+            "settings load. Ignored in local tenancy."
+        ),
+    )
+
+    @field_validator("factory_cloud_org_ids", mode="before")
+    @classmethod
+    def _split_factory_cloud_org_ids(cls, value: object) -> object:
+        if isinstance(value, str):
+            return frozenset(org_id.strip() for org_id in value.split(",") if org_id.strip())
+        return value
+
     deployment_brand_file: Path | None = Field(
         default=None,
         validation_alias=AliasChoices("COWORK_DEPLOYMENT_BRAND_FILE"),

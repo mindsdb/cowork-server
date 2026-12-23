@@ -39,6 +39,7 @@ from cowork.common.paths import (
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.migration_backup import failure_reason
 from cowork.db.session import sqlite_database_file
+from cowork.factory.caller import in_org_mode
 from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES, LIBRARY_MAX_FILE_BYTES
 from cowork.factory.dialect import bound_db_uri, sqlite_code
 from cowork.factory.event_stream import append_in_transaction
@@ -1455,10 +1456,18 @@ def page_file_sha256(*, session: Session, page: LibraryPageRow) -> str | None:
     return hashlib.sha256(read).hexdigest() if isinstance(read, bytes) else None
 
 
+def pages_have_files() -> bool:
+    """Whether a Library page has a file beside its rows. In org mode its rows are the whole page, since every
+    organization shares the server's disk."""
+    return not in_org_mode()
+
+
 def page_file_holds_what_cowork_wrote(*, session: Session, page: LibraryPageRow) -> bool:
     """Whether ``page``'s file holds no edit made outside Cowork, read as the check before a save reads it
     (``_keep_outside_edit_before_save``): no file, or a body Cowork wrote there. A file someone edited, replaced by a
     link, filled past the size limit or made unreadable answers False, since it may hold words no version keeps."""
+    if not pages_have_files():
+        return True
     try:
         read = _read_page_file(location=_location(session=session, page=page))
     except (OSError, PageLocationError):
@@ -1579,6 +1588,8 @@ def _defer_unavailable_publication(*, page_id: str) -> AbstractContextManager[No
 
 
 def publish_pending_page(*, db_uri: str, page_id: str, notify: bool = True) -> OutsideCheck | None:
+    if not pages_have_files():
+        return None
     outcome = None
     with _defer_unavailable_publication(page_id=page_id), write_transaction(db_uri=db_uri) as session:
         outcome = _publish_pending_page(session=session, db_uri=db_uri, page_id=page_id, at=datetime.now(UTC))

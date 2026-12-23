@@ -30,9 +30,10 @@ from cowork import app_secret
 from cowork.coding.skill_layers import BUNDLE_FILE, EXHAUSTED_ERRNOS, pinned_manifest, verified_plugin_page
 from cowork.agent_warmup import request_agent_warmup
 from cowork.api.v1.endpoints.guards import refuse_code_mode_in_sandbox, require_single_user
-from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
+from cowork.api.v1.permissions import WindowProof, require
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.ui_locale import UI_LOCALE_HEADER, normalize_ui_locale
+from cowork.factory.cloud import FactoryCaller
 from cowork.factory.contract import (
     EXTRA_FOLDER_UNAVAILABLE,
     GO_CHECK_BUDGET_SECONDS,
@@ -146,7 +147,7 @@ class LaunchRoute(APIRoute):
 
 
 router = APIRouter(route_class=LaunchRoute, dependencies=[
-    Depends(require(LoopbackDesktopOnly)), Depends(require_single_user), Depends(require_launch_app_secret),
+    Depends(require(FactoryCaller)), Depends(require_single_user), Depends(require_launch_app_secret),
 ])
 
 

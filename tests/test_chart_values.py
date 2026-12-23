@@ -314,6 +314,16 @@ def test_datasource_methods_are_offered_exactly_where_the_gate_passed(base):
         )
 
 
+def test_no_values_file_offers_the_factory_to_an_organization(base):
+    """An organization's id stays out of this public repository, so the
+    Factory's list is empty in every file and set at rollout."""
+    assert _deployment(BASE)["factoryCloudOrgIds"] == ""
+    assert _entry(base, "COWORK_FACTORY_CLOUD_ORG_IDS").value == "{{ $.Values.factoryCloudOrgIds }}"
+    for env_values in ENVIRONMENTS:
+        assert "factoryCloudOrgIds" not in _deployment(env_values), env_values.name
+        assert not [e for e in _env(env_values) if e.name == "COWORK_FACTORY_CLOUD_ORG_IDS"], env_values.name
+
+
 def test_the_gateway_address_is_the_service_name_and_is_set(base):
     """An address, not a permission: it does nothing while the feature is off,
     and without it a saved connection is never checked and waits forever. The

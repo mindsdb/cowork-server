@@ -1,7 +1,8 @@
 """The factory's API router, mounted at ``/api/v1/factory``.
 
-The router declares ``LoopbackDesktopOnly`` once, and every route added here
-inherits it. A loopback caller can be agent code on the same machine that holds
+The router declares ``FactoryCaller`` once, and every route added here inherits
+it: only this computer reaches a route on the desktop, and org mode answers 404
+unless ``cowork.factory.cloud`` opens the route. A loopback caller can be agent code on the same machine that holds
 the bearer token, so a route that approves, starts or changes what an agent may
 do also declares ``WindowProof`` (cowork.api.v1.permissions).
 ``BearerTokenMiddleware`` (cowork/auth_middleware.py) still checks the token,
@@ -18,7 +19,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from cowork import app_secret
 from cowork.api.v1.endpoints.guards import require_single_user
-from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
+from cowork.api.v1.permissions import WindowProof, require
 from cowork.coding.control_errors import EngineRecordsDeleted
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.agent_view_routes import router as agent_view_router
@@ -26,6 +27,7 @@ from cowork.factory.agents_preferences import router as agents_preferences_route
 from cowork.factory.ask_routes import router as ask_router
 from cowork.factory.branch_routes import router as branch_router
 from cowork.factory.checkout import read_checkout_revision
+from cowork.factory.cloud import FactoryCaller, run_factory_work
 from cowork.factory.contract import (
     CLAUDE_TRUST_SESSION_UNKNOWN,
     CONTINUE_NOT_DUE,
@@ -137,7 +139,7 @@ from cowork.factory.worktree_folder_routes import router as worktree_folder_rout
 from cowork.factory.worktree_routes import router as worktree_router
 from cowork.services.projects import ProjectNotFoundError
 
-router = APIRouter(dependencies=[Depends(require(LoopbackDesktopOnly))])
+router = APIRouter(dependencies=[Depends(require(FactoryCaller))])
 router.include_router(ask_router)
 router.include_router(start_router)
 router.include_router(lifecycle_router)
@@ -364,9 +366,9 @@ async def get_factory_state(*, include: list[FactoryStateInclude] = Query(defaul
     without ``include=repositories``, and dropped work items with no pending close are left out without
     ``include=dropped``. The parameter repeats, and an unknown value gets **422**. ``included`` names what was sent.
     """
-    return await asyncio.to_thread(
-        read_factory_state, db_uri=_db_uri(), owner_user_id=factory_owner_user_id(), include=frozenset(include),
-    )
+    return await run_factory_work(lambda: read_factory_state(
+        db_uri=_db_uri(), owner_user_id=factory_owner_user_id(), include=frozenset(include),
+    ))
 
 
 @router.get(

@@ -59,6 +59,7 @@ from cowork.factory.library import (
     _store_page_location,
     _warn_and_go_on,
     page_location,
+    pages_have_files,
     record_unlisted_file_in_transaction,
     store_file_holds_only,
     store_library_folder,
@@ -1200,7 +1201,10 @@ def settle_and_mark_in_transaction(
     rolls back and the page keeps that marker for the sidecar's next start,
     whose walk looks for the file. Then, without ``keep_file``, it marks the
     move (``_mark_the_move``), so the delete's write that deletes meets only
-    its own marker. Returns the marker it wrote, or None."""
+    its own marker. Returns the marker it wrote, or None, as for a page
+    with no file (``pages_have_files``)."""
+    if not pages_have_files():
+        return None
     return_set_aside_files_in_transaction(session=session, page=page, walk=False)
     return None if keep_file else _mark_the_move(session=session, page=page)
 
@@ -1406,6 +1410,9 @@ def delete_page(
     for a listed page whose file the folder's ignore files now name
     (``library_folder._remove_ignored_listed_pages``)."""
     digests = _stored_versions(session=session, page_id=page.page_id)
+    if not pages_have_files():
+        _delete_rows(session=session, page=page, digests=digests)
+        return
     written = _written_versions(session=session, page_id=page.page_id)
     location = _location(session=session, page=page)
     aside = _aside_for_the_move(page=page, location=location, marked=marked, stored=written)

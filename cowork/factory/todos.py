@@ -20,7 +20,9 @@ from cowork.coding.integrations import DeveloperIntegrationService
 from cowork.coding.project_models import CodeProject, SourceContextRequest, selected_linear_connection
 from cowork.coding.work_discovery import DeveloperItemNotFound
 from cowork.coding.workspace import WorkspaceError
-from cowork.db.scoped import LOCAL_SCOPE
+from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
+from cowork.db.session import get_engine
+from cowork.factory.caller import caller_scope, in_org_mode
 from cowork.factory.connector_reads import team_issue
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
@@ -50,9 +52,10 @@ from cowork.factory.source_text import quote_source_text, strip_hidden_character
 from cowork.factory.work_item_contracts import (
     SourceLink, TodoCapture, WorkItem, WorkItemComment, WorkItemComments, WorkItemCreate,
 )
-from cowork.factory.work_item_repositories import resolve_work_item_repositories
+from cowork.factory.work_item_repositories import local_project_in_transaction, resolve_work_item_repositories
 from cowork.factory.work_items import _owned_row, create_work_item_in_transaction
 from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.services.project_access import VIEWER_WORK_ITEM_REFUSAL, require_project_editor
 
 logger = logging.getLogger(__name__)
 
@@ -178,18 +181,31 @@ def _note_body(*, session: Session, owner: str, capture: TodoCapture) -> str:
     return "\n\n".join(parts)
 
 
+def _require_editor(*, db_uri: str, project_id: str) -> None:
+    """Refuse a caller in org mode who can't see the Project (``WorkItemProjectNotFound``) or can only view it
+    (``ProjectRoleRefused``). It runs before any Factory transaction, since a Project shared with teams asks MindsHub
+    for the caller's, and the answer holds for the rest of the request."""
+    with Session(get_engine(db_uri)) as session:
+        project = local_project_in_transaction(session=session, project_id=project_id)
+        require_project_editor(ScopedSession(session, caller_scope()), project.id, refusal=VIEWER_WORK_ITEM_REFUSAL)
+
+
 def capture_todo(*, db_uri: str, owner: str, capture: TodoCapture) -> WorkItem:
     """Make a Draft to-do with its note in one write, in the mode the Project's next work item starts in, which its
     page shows and its Start keeps. ``TodoCapture`` stores the title on one line with no hidden characters.
 
     Raises ``WorkItemProjectNotFound``, ``WorkItemRepositoryError`` and ``OriginPageUnknown``, each before anything
-    is written and before the ticket lookup calls Linear."""
+    is written and before the ticket lookup calls Linear. In org mode it looks up no ticket, since the lookup reads
+    the connections of a person's own computer, and raises ``ProjectRoleRefused`` for a caller who can only view the
+    Project."""
+    if in_org_mode():
+        _require_editor(db_uri=db_uri, project_id=capture.project_id)
     with read_transaction(db_uri=db_uri) as session:
         # The write checks the same again; a capture it will refuse never calls Linear.
         resolve_work_item_repositories(session=session, project_id=capture.project_id, selection=None)
         _origin_link(session=session, owner=owner, capture=capture)
     sources = []
-    if capture.ticket_refs:
+    if capture.ticket_refs and not in_org_mode():
         source = ticket_source(db_uri=db_uri, project_id=capture.project_id, ticket_refs=capture.ticket_refs)
         sources = [source] if source is not None else []
     with write_transaction(db_uri=db_uri) as session:
