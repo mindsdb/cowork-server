@@ -184,8 +184,10 @@ def test_a_save_reports_its_walk_then_its_listing_then_the_watches_then_what_it_
 def test_the_route_answers_the_saved_folder_and_its_run_before_the_listing_ends(
     folder_api, factory_home, factory_work_item_project, notes, monkeypatch,
 ):
-    """The PATCH answers the setting with ``run`` while the listing still goes, and the GET reports the run."""
+    """The PATCH answers the setting with ``run`` while the listing still goes, and the GET reports the run. Its
+    ``found`` and ``total`` count images as they count notes."""
     _put(folder=notes, path="a.md", body=b"# A\n")
+    _put(folder=notes, path="shot.png", body=b"A picture.")
     listing = _Hold()
     _hold_each_batch(monkeypatch, listing, after=0)
     path = _path(project_id=factory_work_item_project)
@@ -196,14 +198,15 @@ def test_the_route_answers_the_saved_folder_and_its_run_before_the_listing_ends(
         body = response.json()
         assert "listed" not in body
         assert (body["folder"], body["listed_at"], body["run"]["kind"]) == (_real(notes), None, "save")
+        assert (body["run"]["found"], body["run"]["total"]) == (2, 2)
         listing.until_reached()
         got = folder_api.get(path)
-        assert (got.status_code, got.json()["run"]["phase"], got.json()["run"]["total"]) == (200, "listing", 1)
+        assert (got.status_code, got.json()["run"]["phase"], got.json()["run"]["total"]) == (200, "listing", 2)
     finally:
         listing.go.set()
     wait_for_library_folder_run(db_uri=factory_home.db_uri, project_id=factory_work_item_project, timeout=WAIT)
     ended = folder_api.get(path).json()["run"]
-    assert (ended["phase"], ended["listed"]) == ("listed", 1)
+    assert (ended["phase"], ended["listed"]) == ("listed", 2)
 
 
 def test_other_requests_answer_while_a_saves_listing_holds_the_writer(

@@ -36,9 +36,10 @@ def test_the_mirrored_values():
     assert contract.FACTORY_REDIRECTS_PATH == "/api/v1/factory/sessions/{session_id}/redirects"
     assert contract.LIBRARY_MAX_BODY_BYTES == 2 * 1024 * 1024
     assert contract.LIBRARY_FOLDER_FILE_LIMIT == 50_000
+    assert contract.LIBRARY_FOLDER_IMAGE_LIMIT == 50_000
     assert contract.LIBRARY_FOLDER_WALK_ENTRY_LIMIT == 1_000_000
     assert get_args(contract.LibraryFolderLimit) == ("markdown_files", "entries")
-    assert get_args(contract.LibrarySkipReason) == ("too_large", "unreadable", "name")
+    assert get_args(contract.LibrarySkipReason) == ("too_large", "unreadable", "name", "too_many_images")
     assert contract.LIBRARY_SKIPPED_FILES_LIMIT == 1000
     assert get_args(contract.LibraryFolderRefusal) == (
         "library_folder_not_found", "library_folder_link", "library_folder_data_folder",

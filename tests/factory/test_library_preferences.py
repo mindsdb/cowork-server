@@ -51,6 +51,7 @@ def test_library_view_survives_restart_and_scopes_picks(
         assert first.get(URL, params=project).json() == DEFAULTS
         partial = {"kind_tab": "plans"}
         assert first.patch(URL, params=project, json=partial).json() == DEFAULTS | partial
+        assert first.patch(URL, params=project, json={"kind_tab": "images"}).json() == DEFAULTS | {"kind_tab": "images"}
         assert first.patch(URL, params=project, json=changed).json() == changed
     finally:
         first.close()

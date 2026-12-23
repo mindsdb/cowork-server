@@ -587,7 +587,7 @@ def test_a_file_gone_or_taken_after_the_walk_lists_and_its_first_read_answers_wh
         linked.unlink()
         linked.symlink_to(elsewhere)
         # Every file the walk found, the listed one too, as a listing that read the store before another listed it.
-        return list(walk.files)
+        return library_folder._NewFiles(files=list(walk.files), images_left_out=[])
 
     monkeypatch.setattr(library_folder, "_new_files", changed_after_the_walk)
 
@@ -4392,6 +4392,25 @@ def test_the_start_removes_what_a_killed_write_left_in_a_library_folder_and_noth
     start.after_public_migrations(db_uri=factory_home.db_uri)
 
     assert _tree(folder=notes) == {path: body for path, body in before.items() if Path(path) not in left}
+
+
+@pytest.mark.sqlite_only
+def test_the_start_removes_the_staged_copy_of_a_pasted_image_that_is_listed_as_a_page(
+    folder_api, factory_home, factory_work_item_project, notes,
+):
+    """A Save killed inside a pasted image's copy leaves a staged copy cut short, and a later Save copies the image,
+    which then lists as a page. The start still removes the staged copy, and never gives it a visible name as it
+    does a copy of a page's file that may hold the person's edit."""
+    scene = _killed_scene(
+        folder_api=folder_api, factory_home=factory_home, project_id=factory_work_item_project, notes=notes,
+    )
+    _put(folder=notes, path=f"images/{scene.image}", body=SHOT)
+    assert _look(folder_api, project_id=factory_work_item_project).json()["listed"] == 1
+    _put(folder=notes, path=f"images/{_staged(of=scene.image)}", body=SHOT[:100])
+
+    start.after_public_migrations(db_uri=factory_home.db_uri)
+
+    assert _tree(folder=notes / "images") == {scene.image: SHOT}
 
 
 @POSIX_ONLY

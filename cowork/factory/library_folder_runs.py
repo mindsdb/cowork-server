@@ -36,7 +36,7 @@ class LibraryFolderRun(BaseModel):
     id: int
     kind: LibraryFolderRunKind
     phase: LibraryFolderRunPhase
-    #: The Markdown files the walk has counted so far, ignored ones left out.
+    #: The Markdown and image files the walk has counted so far, ignored ones left out.
     found: int
     #: The files the listing lists, once the walk ends and the listing knows which are new.
     total: int | None
@@ -45,7 +45,7 @@ class LibraryFolderRun(BaseModel):
     done: int
     #: The pages the listing has written. A failed run answers only those its writes committed.
     listed: int
-    #: Markdown files the listing found but could not list, once it ends (``ProjectLibraryFolderListing``).
+    #: Files the listing found but could not list, once it ends (``ProjectLibraryFolderListing``).
     unlisted_files: int = 0
     #: Folders the walk could not open or read, once it ends.
     unread_folders: int = 0
@@ -68,6 +68,8 @@ class Run:
     count: _ListingCount
     #: The run this one replaced, which comes back when this one is dropped.
     previous: Run | None = None
+    #: Whether a Save's copy put a pasted image in the folder after the Save's walk, so its listing walks it again.
+    walk_again: bool = False
     #: Set by the sidecar's shutdown, which ends the run's walk, reads and writes at their next step.
     stop: threading.Event = field(default_factory=threading.Event)
     waiting_for_watches: bool = False
@@ -98,8 +100,8 @@ class Run:
         phase = self.phase()
         ended = self.ended
         return LibraryFolderRun(
-            id=self.id, kind=self.kind, phase=phase, found=self.walk.markdown_files, total=self.count.total,
-            done=self.count.prepared,
+            id=self.id, kind=self.kind, phase=phase, found=self.walk.markdown_files + self.walk.image_files,
+            total=self.count.total, done=self.count.prepared,
             listed=ended.listed if ended is not None else self.count.committed,
             unlisted_files=ended.unlisted_files if ended is not None else 0,
             unread_folders=ended.unread_folders if ended is not None else 0,

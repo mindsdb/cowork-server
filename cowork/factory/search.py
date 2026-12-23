@@ -14,7 +14,7 @@ from cowork.factory.ask_records import NONBLOCKING_ASK_KINDS, AskKind, Harness
 from cowork.factory.contract import LaunchMode
 from cowork.factory.findings_document import findings_page_id, latest_contributors
 from cowork.factory.library import page_writer_name, project_labels
-from cowork.factory.library_contracts import PageKind
+from cowork.factory.library_contracts import IMAGE_KIND, PageKind
 from cowork.factory.library_listing import listed
 from cowork.factory.dialect import json_seq, on_postgresql
 from cowork.factory.library_text_index import contains, folded_needle, page_text_matches
@@ -243,7 +243,8 @@ def _agents(*, session: Session, owner: str, needle: str) -> list[AgentHit]:
 
 def _pages(*, session: Session, owner: str, q: str) -> list[PageHit]:
     """The owner's listed pages that match ``q`` by their title or the words of their current text
-    (``page_text_matches``)."""
+    (``page_text_matches``), newest first, with every image after every note, so images never take a note's place
+    under the limit."""
     page = LibraryPageRow.__table__
     first_version = PageVersionRow.__table__.c
     user_authored = select(first_version.page_id).where(
@@ -260,7 +261,7 @@ def _pages(*, session: Session, owner: str, q: str) -> list[PageHit]:
     ))).where(
         page.c.owner_user_id == owner, listed(), page.c.kind.not_in(("note", "resume")),
         page_text_matches(session=session, q=q),
-    ).order_by(page.c.updated_at.desc(), page.c.page_id).limit(_GROUP_LIMIT)
+    ).order_by(page.c.kind == IMAGE_KIND, page.c.updated_at.desc(), page.c.page_id).limit(_GROUP_LIMIT)
     rows = session.execute(query).mappings().all()
     contributors = latest_contributors(session=session, page_ids=[
         row["id"] for row in rows if row["kind"] == "findings" and row["work_item_id"]

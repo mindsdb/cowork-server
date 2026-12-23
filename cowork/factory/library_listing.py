@@ -5,6 +5,7 @@
 from sqlalchemy import ColumnElement, and_
 from sqlmodel import col
 
+from cowork.factory.library_contracts import LISTED_FILE_KINDS
 from cowork.factory.models import LibraryPageRow
 
 
@@ -19,13 +20,13 @@ def listed() -> ColumnElement[bool]:
 
 def folder_tree_page() -> ColumnElement[bool]:
     """The pages the Library list shows in its folder group, one folder at a
-    time (``cowork.factory.library_folder_tree``): the listed Sources that a
-    listing found in the project's own Library folder, that belong to no
-    work item and that wait for no reminder. The list's ``folder_tree`` read
-    leaves these out (``cowork.factory.library.list_pages``). An archived
-    folder Source shows in Archived and a reminded one in Reminders, so the
+    time (``cowork.factory.library_folder_tree``): the listed Sources and
+    images that a listing found in the project's own Library folder, that
+    belong to no work item and that wait for no reminder. The list's
+    ``folder_tree`` read leaves these out (``cowork.factory.library.list_pages``). An archived
+    folder page shows in Archived and a reminded one in Reminders, so the
     list keeps both, and its moves, Restore and Delete reach them as before."""
     return and_(
-        listed(), LibraryPageRow.kind == "source", LibraryPageRow.file_origin == "folder",
+        listed(), col(LibraryPageRow.kind).in_(LISTED_FILE_KINDS), LibraryPageRow.file_origin == "folder",
         col(LibraryPageRow.work_item_id).is_(None), col(LibraryPageRow.remind_later).is_(None),
     )

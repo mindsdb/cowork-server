@@ -13,7 +13,7 @@ from sqlmodel import select
 from cowork import capability_tokens
 from cowork.capability_tokens import SessionScope
 from cowork.common.reference_data import PEER_SESSION_MESSAGE, UNTRUSTED_REFERENCE
-from cowork.factory import library, mcp_tools, shared_context_reads
+from cowork.factory import library, library_folder, mcp_tools, shared_context_reads
 from cowork.factory.credentials import MCP_PATH, MCP_TOKEN_HEADER
 from cowork.factory.library_contracts import SourcePageCreate, SourceText
 from cowork.factory.library_intake import create_source_page
@@ -28,7 +28,7 @@ from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import create_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_factory_mcp import agent_token, denials, end, library_call, rpc, started_from_the_box
-from tests.factory.test_library_project_folder import _put, save_handing_over
+from tests.factory.test_library_project_folder import PNG, _put, save_handing_over
 from tests.factory.test_project_notes_write_read import hooks
 from tests.factory.test_shared_context import turn
 from tests.factory.library_folder_saves import save_and_list
@@ -208,6 +208,28 @@ async def test_the_list_puts_the_top_of_the_folder_first(shared, tmp_path):
     })
     listed = (await shared.call("project_context"))["library"]["pages"]
     assert [page["path"] for page in listed] == ["README.md", "b.md", "z.md", "a/two.md", "a/deep/one.md"]
+
+
+async def test_an_image_in_the_folder_changes_nothing_an_agent_gets(shared, tmp_path):
+    """The same calls answer the same before and after the folder's listing adds an image as a page. The image's own
+    path opens nothing, and it is never named as a page near one."""
+    folder = shared.folder(path=tmp_path / "notes", files={"README.md": "# Notes\n", "design/plan.md": "# Plan\n"})
+
+    async def answers() -> list[dict | str]:
+        return [
+            await shared.call("project_context"),
+            *[await shared.call("library_read", address=address) for address in ("shot.png", "plan.png", "shot")],
+        ]
+
+    before = await answers()
+    assert [page["path"] for page in before[0]["library"]["pages"]] == ["README.md", "design/plan.md"]
+    _put(folder=folder, path="shot.png", body=PNG)
+    listed = library_folder.list_library_folder(
+        db_uri=shared.db_uri, project_id=UUID(shared.project_id), owner_user_id=OWNER,
+    )
+
+    assert listed.listed == 1
+    assert await answers() == before
 
 
 async def test_each_project_pages_marker_says_who_wrote_it_last(shared):

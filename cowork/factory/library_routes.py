@@ -29,8 +29,8 @@ from cowork.factory.environment import factory_owner_user_id, require_signed_in_
 from cowork.factory.library import (
     LibraryError,
     delete_archived,
-    get_page,
     get_page_version,
+    get_window_page,
     list_page_versions,
     list_pages,
     page_key,
@@ -45,6 +45,7 @@ from cowork.factory.library_action_contracts import LibraryActionRequest, Librar
 from cowork.factory.library_actions import apply_action, undo_action
 from cowork.factory.library_contracts import (
     FolderLevel,
+    ListedFileKind,
     PageDetail,
     PageKind,
     PageListItem,
@@ -90,7 +91,9 @@ class WindowPageDetail(PageDetail):
 
 
 class PageOpened(BaseModel):
-    version: int = Field(ge=1, strict=True)
+    """The version the window displayed: 0 for an image, whose page has none."""
+
+    version: int = Field(ge=0, strict=True)
 
 
 class PageSave(BaseModel):
@@ -165,7 +168,9 @@ def read_library_pages(
     """The Library list. ``folder_tree`` leaves out the pages the list's
     folder group reads a level at a time (``read_library_folder_level``),
     and ``path`` answers only the project's page at that path, which needs
-    ``project_id`` (422 ``project_required``)."""
+    ``project_id`` (422 ``project_required``). An image is in the list only
+    while it is archived or reminded, or when ``kind`` or ``path`` asks for
+    it."""
     db_uri = get_app_settings().database.uri
     owner = library_owner()
     try:
@@ -185,18 +190,20 @@ def read_library_pages(
 def read_library_folder_level(
     project_id: str, level: Annotated[str, Query(alias="dir")] = "",
     limit: Annotated[int, Query(ge=1, le=LIBRARY_FOLDER_LEVEL_MAX)] = LIBRARY_FOLDER_LEVEL_PART,
-    after: str | None = None,
+    after: str | None = None, kind: ListedFileKind = "source",
 ) -> FolderLevel:
     """One level of the project's own Library folder: ``dir`` is its path
     from the folder's root, ``""`` for the root, and ``after`` the ``next``
-    of the part before. A path with a leading or trailing ``/``, an empty
-    part, or a ``.`` or ``..`` part answers 422 ``invalid_dir``, and an
-    ``after`` that no part answered 422 ``invalid_cursor``."""
+    of the part before of the same ``kind``. ``kind`` picks the notes or the
+    images as the level's folders and files, and changes no count. A path
+    with a leading or trailing ``/``, an empty part, or a ``.`` or ``..``
+    part answers 422 ``invalid_dir``, and an ``after`` that no part answered
+    422 ``invalid_cursor``."""
     owner = library_owner()
     try:
         return read_folder_level(
             db_uri=get_app_settings().database.uri, owner_user_id=owner, project_id=project_id, level=level,
-            limit=limit, after=after,
+            limit=limit, after=after, kind=kind,
         )
     except LibraryError as error:
         raise HTTPException(status_code=422, detail=error.code) from None
@@ -235,12 +242,13 @@ def read_library_page(page_id: str, request: Request) -> WindowPageDetail:
     """The page as its file holds it. A page whose file its first read can't
     keep as version 1 answers 409 with the file's refusal and its details,
     and one whose first read the store refused answers as a save does: 503
-    ``store_busy`` with Retry-After, or 507 ``disk_full``."""
+    ``store_busy`` with Retry-After, or 507 ``disk_full``. An image answers
+    version 0 with no text, whatever its file holds."""
     db_uri = get_app_settings().database.uri
     owner = library_owner()
     try:
         with _page_or_404():
-            page = get_page(db_uri=db_uri, owner_user_id=owner, page_id=page_id)
+            page = get_window_page(db_uri=db_uri, owner_user_id=owner, page_id=page_id)
     except LibraryError as error:
         status_code = _FIRST_READ_REFUSALS.get(error.code)
         if status_code is None:
@@ -539,15 +547,17 @@ async def add_project_image(request: Request, project_id: str, file: Annotated[U
 
 @pages_router.get("/{page_id}/files/{path:path}")
 def read_library_page_file(page_id: str, path: str) -> Response:
-    """An image file the page names, by its path in the page's project Library folder."""
+    """An image file the page names, by its path in the page's project Library folder, or an image's own file, by
+    the image's own path. An image's own file over ``LIBRARY_MAX_FILE_BYTES`` answers 413, as any file does, and one
+    whose bytes are no PNG, JPEG, GIF or WebP 415 ``unsupported_image``."""
     try:
         with _page_or_404():
             image = read_page_image(
                 db_uri=get_app_settings().database.uri, owner_user_id=library_owner(), page_id=page_key(page_id), path=path,
             )
     except LibraryError as error:
-        if error.code == "too_large":
-            raise HTTPException(status_code=413, detail={"error": error.code, **error.details}) from None
+        if error.code in ("too_large", "unsupported_image"):
+            raise _refused(error=error, status_code=_PASTED_IMAGE_REFUSALS[error.code]) from None
         raise
     return Response(content=image.data, media_type=image.media_type, headers=PAGE_IMAGE_HEADERS)
 

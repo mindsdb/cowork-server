@@ -1,7 +1,7 @@
 """One level of a project's own Library folder, as the Library list's folder
-group reads it when a folder opens: how many of the group's pages the level
-holds at any depth, each folder in it with its own counts, and a part of the
-level's own files (``FolderLevel``). The group's pages are
+group reads it when a folder opens: how many of the group's notes and images
+the level holds at any depth, each folder in it with its own counts, and a
+part of the level's own files (``FolderLevel``). The group's pages are
 ``folder_tree_page``'s, and the main list leaves them out with its
 ``folder_tree`` read (``cowork.factory.library.list_pages``)."""
 
@@ -27,7 +27,7 @@ from cowork.factory.library import (
     page_names,
     publish_pending_page,
 )
-from cowork.factory.library_contracts import FolderLevel, FolderNode
+from cowork.factory.library_contracts import IMAGE_KIND, FolderLevel, FolderNode, ListedFileKind
 from cowork.factory.library_listing import folder_tree_page
 from cowork.factory.models import LibraryPageRow
 from cowork.factory.write_path import read_transaction
@@ -99,11 +99,14 @@ def _directly_in(*, session: Session, key: str) -> ColumnElement[bool]:
 
 
 def subtree_query(*, owner_user_id: str, project_id: str, key: str) -> Select:
-    """The path, the key and the unread mark of each folder group page of
-    the project below the level whose folded path is ``key``, in key order,
-    by bytes (``in_byte_order``). It reads no whole row, so a level over
-    thousands of pages stays cheap."""
-    return select(LibraryPageRow.path, LibraryPageRow.path_key, col(LibraryPageRow.read_at).is_(None)).where(
+    """The path, the key, the unread mark and whether it is an image of each
+    folder group page of the project below the level whose folded path is
+    ``key``, in key order, by bytes (``in_byte_order``). It reads no whole
+    row, so a level over thousands of pages stays cheap."""
+    return select(
+        LibraryPageRow.path, LibraryPageRow.path_key, col(LibraryPageRow.read_at).is_(None),
+        LibraryPageRow.kind == IMAGE_KIND,
+    ).where(
         LibraryPageRow.owner_user_id == owner_user_id, LibraryPageRow.project_id == project_id, folder_tree_page(),
         *_below(key=key),
     ).order_by(in_byte_order(LibraryPageRow.path_key))
@@ -111,15 +114,22 @@ def subtree_query(*, owner_user_id: str, project_id: str, key: str) -> Select:
 
 def read_folder_level(
     *, db_uri: str, owner_user_id: str, project_id: str, level: str, limit: int, after: str | None,
+    kind: ListedFileKind = "source",
 ) -> FolderLevel:
     """The level of the project's own Library folder at ``level``, its path
     from the folder's root (``""`` for the root), with up to ``limit`` of its
-    own files from ``after``, the ``next`` of the part before, on.
+    own files of ``kind`` from ``after``, the ``next`` of the part before of
+    that kind, on.
+
+    ``kind`` picks the files and the folders the level answers, and changes
+    no count: ``total`` and ``unread`` count the notes and ``images`` the
+    images whichever kind is asked for. A folder is answered while it holds a
+    page of ``kind`` at any depth.
 
     The level's path folds as its folder's volume compares names
     (``page_names``), so two spellings of a folder the volume opens as one
-    count as one folder, named as the first of its pages in key order spells
-    it on disk. A level that holds no page answers empty, as a folder whose
+    count as one folder, named as the first of its pages of ``kind`` in key
+    order spells it on disk. A level that holds no page answers empty, as a folder whose
     last page left does. Once the level is read, each answered page's
     pending write is published, except while the folder is away, as
     ``list_pages`` does. Raises ``LibraryError`` ``invalid_dir`` for a path
@@ -131,26 +141,36 @@ def read_folder_level(
         folder = own_folder_row(session=session, project_id=project_id)
         folder_name = Path(folder.folder).name if folder is not None else None
         key = page_names(folder=folder).key(path=level)
-        total = unread = 0
+        total = unread = images = 0
         folders: dict[str, FolderNode] = {}
         subtree = subtree_query(owner_user_id=owner_user_id, project_id=project_id, key=key)
-        for path, path_key, page_unread in session.exec(subtree):
-            total += 1
-            unread += page_unread
+        for path, path_key, page_unread, is_image in session.exec(subtree):
+            if is_image:
+                images += 1
+            else:
+                total += 1
+                unread += page_unread
             keys = path_key.split("/", len(parts) + 1)
             if len(keys) == len(parts) + 1:
                 continue
             node = folders.get(keys[len(parts)])
-            if node is None:
+            asked = is_image == (kind == IMAGE_KIND)
+            # The folder's first page of the asked kind names it, so an image never respells a folder of notes.
+            if node is None or (asked and not (node.images if is_image else node.total)):
                 name = path.split("/", len(parts) + 1)[len(parts)]
                 node = folders[keys[len(parts)]] = FolderNode(
-                    name=name, path="/".join((*parts, name)), total=0, unread=0,
+                    name=name, path="/".join((*parts, name)), total=node.total if node else 0,
+                    unread=node.unread if node else 0, images=node.images if node else 0,
                 )
-            node.total += 1
-            node.unread += page_unread
+            if is_image:
+                node.images += 1
+            else:
+                node.total += 1
+                node.unread += page_unread
         is_unread = col(LibraryPageRow.read_at).is_(None)
         query = _page_query(owner_user_id=owner_user_id, project_id=project_id).where(
-            folder_tree_page(), *_below(key=key), _directly_in(session=session, key=key),
+            folder_tree_page(), LibraryPageRow.kind == kind, *_below(key=key),
+            _directly_in(session=session, key=key),
         )
         if cursor is not None:
             query = query.where(
@@ -172,8 +192,9 @@ def read_folder_level(
         )
     for page_id in pending:
         publish_pending_page(db_uri=db_uri, page_id=page_id)
+    shown = [node for node in folders.values() if (node.images if kind == IMAGE_KIND else node.total)]
     return FolderLevel(
-        dir=level, folder_name=folder_name, total=total, unread=unread, away=away,
-        folders=sorted(folders.values(), key=lambda node: (node.name.casefold(), node.name)), pages=items,
+        dir=level, folder_name=folder_name, total=total, unread=unread, images=images, away=away,
+        folders=sorted(shown, key=lambda node: (node.name.casefold(), node.name)), pages=items,
         next=next_part,
     )

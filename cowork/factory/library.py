@@ -47,6 +47,7 @@ from cowork.factory.library_contracts import (
     ANALYSIS_KINDS,
     AUTO_LOG_VALUE_MAX_CHARS,
     DELETABLE_KINDS,
+    IMAGE_KIND,
     LOG_ENTRY_MAX_CHARS,
     LOG_HEADING,
     PAGE_KINDS,
@@ -66,6 +67,7 @@ from cowork.factory.library_contracts import (
     created_page_id,
     description_markdown,
     initial_path,
+    names_image_file,
     one_line_summary,
     summary_line,
 )
@@ -224,13 +226,21 @@ def store_file_stamp(*, session: Session, page: LibraryPageRow, stamp: FileStamp
     the word index, since they are the file's as that stamp named it, so
     the index's next pass reads the file again
     (``cowork.factory.library_text_index``). A page not yet written has
-    no words to delete."""
+    no words to delete.
+
+    An image has no version to date it, so its ``updated_at`` follows its
+    file: a kept stamp of a regular file dates the page by the file's
+    modification time."""
     if stamp is not None and not all(
         number in _SQLITE_INTEGERS for number in (stamp.links, stamp.mode, stamp.size, stamp.modified, stamp.changed)
     ):
         stamp = None
     if page.head_version == 0 and sa_inspect(page).has_identity and stamp != stored_file_stamp(page=page):
         drop_page_text(session=session, page_id=page.page_id)
+    if page.kind == IMAGE_KIND and stamp is not None and stat.S_ISREG(stamp.mode):
+        from cowork.factory.library_folder import _file_time
+
+        page.updated_at = _file_time(ns=stamp.modified)
     page.file_device = None if stamp is None else str(stamp.device)
     page.file_inode = None if stamp is None else str(stamp.inode)
     page.file_links = None if stamp is None else stamp.links
@@ -769,13 +779,14 @@ def folder_page_location(*, folder: Path, path: str) -> PageLocation:
     ``path`` is relative and ``/``-separated, with at most ``MAX_PATH_PARTS``
     parts, each a plain name that a Library walk would list: no empty, ``.``
     or ``..`` part, no part that starts with ``.``, no backslash or NUL, no
-    name Windows refuses, and a last part that ends with ``.md`` in any case.
+    name Windows refuses, and a last part that ends with ``.md`` or as an
+    image's name does (``names_image_file``), in any case.
     Anything else raises ``PageLocationError``. Every folder on the way is
     opened following no link (``named_folder``).
     """
     parts = tuple(path.split("/"))
     if (len(parts) > MAX_PATH_PARTS or "\\" in path or any(part.startswith(".") for part in parts)
-            or not parts[-1].lower().endswith(".md")):
+            or not (parts[-1].lower().endswith(".md") or names_image_file(path=parts[-1]))):
         raise PageLocationError("invalid Library file path in a project's folder")
     try:
         # Each part as its ``basename``, which Snyk counts as a sanitizer.
@@ -1140,19 +1151,26 @@ class _ListedFile(NamedTuple):
     location: PageLocation
 
 
-def _file_states(*, roots: LibraryRoots, pages: Sequence[LibraryPageRow]) -> dict[str, Literal["missing", "link"]]:
-    """List missing or linked page paths with one safe lookup per registered name.
+#: What one lookup of a page's file says is wrong with it (``_file_states``).
+_ListedFileState = Literal["missing", "link", "unreadable"]
+
+
+def _file_states(*, roots: LibraryRoots, pages: Sequence[LibraryPageRow]) -> dict[str, _ListedFileState]:
+    """List missing, linked or unreadable page paths with one safe lookup per registered name.
 
     Each folder that holds a page is opened once, following no link, and
     each name in it gets one ``lstat``. An error outside ``_ABSENT_ERRNOS``,
-    on the folder or on a name, leaves its pages unchecked rather than
-    missing, since their open reads the file and names what stopped it. One
-    warning counts the pages left unchecked.
+    on the folder or on a name, answers ``unreadable`` for its pages rather
+    than missing. A list shows nothing for it, since their open reads the
+    file and names what stopped it. One warning counts these pages. A page
+    whose stored path no Library folder holds is ``unreadable`` too, as at
+    its open (``_check_page_file_for_a_read``).
     """
     folders: dict[LibraryFolder, list[_ListedFile]] = {}
+    states: dict[str, _ListedFileState] = {page.page_id: "unreadable" for page in pages}
     for page, location in _placed_pages(roots=roots, pages=pages, event="factory_library_list_unplaced"):
+        del states[page.page_id]
         folders.setdefault(location.folder, []).append(_ListedFile(page_id=page.page_id, location=location))
-    states: dict[str, Literal["missing", "link"]] = {}
     unchecked = 0
     first_error: OSError | None = None
     for page_folder, files in folders.items():
@@ -1169,6 +1187,7 @@ def _file_states(*, roots: LibraryRoots, pages: Sequence[LibraryPageRow]) -> dic
                         if error.errno in _ABSENT_ERRNOS:
                             states[listed_file.page_id] = "missing"
                         else:
+                            states[listed_file.page_id] = "unreadable"
                             unchecked += 1
                             first_error = first_error or error
         except OSError as error:
@@ -1177,6 +1196,7 @@ def _file_states(*, roots: LibraryRoots, pages: Sequence[LibraryPageRow]) -> dic
                 for listed_file in files:
                     states[listed_file.page_id] = "link" if error.errno == errno.ELOOP else "missing"
             else:
+                states.update((listed_file.page_id, "unreadable") for listed_file in files)
                 unchecked += len(files)
                 first_error = first_error or error
     if first_error is not None:
@@ -1345,7 +1365,12 @@ def _keep_outside_edit(*, session: Session, location: PageLocation, page: Librar
 
     A file that holds the head, as the kept version or with nothing
     pending, keeps the stamp the read took (``_proven_stamp``).
+
+    An image never has a version, so it answers ``not_text`` before any
+    read here, whatever its file holds.
     """
+    if page.kind == IMAGE_KIND:
+        return "not_text"
     if read is None:
         read = _stamped_snapshot(location=location)
     if page.head_version == 0:
@@ -1847,6 +1872,9 @@ def check_page_file(*, db_uri: str, page_id: str, notify: bool = True, keep_unre
     (``_keep_first_read``). With ``keep_unread``, as the watcher checks, it
     stays unread instead: nothing reads the file, and the page's stamp
     follows the file (``_follow_unread_file``).
+
+    An image's file is never read either way: ``keep_unread`` follows it as
+    an unread page's, and any other check answers ``not_text``.
     """
     with read_transaction(db_uri=db_uri) as session:
         page = session.get(LibraryPageRow, page_id)
@@ -1861,11 +1889,15 @@ def check_page_file(*, db_uri: str, page_id: str, notify: bool = True, keep_unre
             return "missing"
         still_pending = page.pending_version is not None
         location = _location(session=session, page=page)
+        kind = page.kind
         head_version = page.head_version
         head_sha256 = _head_sha256(session=session, page=page)
         stored = stored_file_stamp(page=page)
     if head_version == 0 and keep_unread:
-        return _follow_unread_file(db_uri=db_uri, page_id=page_id, location=location, stored=stored)
+        return _follow_unread_file(db_uri=db_uri, page_id=page_id, kind=kind, location=location, stored=stored)
+    if kind == IMAGE_KIND:
+        # Nothing to keep, so no write that would wait for a busy writer (``_keep_outside_edit``).
+        return "not_text"
     if head_version != 0:
         snapshot, stamp = _stamped_snapshot(location=location)
         read = "missing" if snapshot.body == "not_regular" else snapshot.body
@@ -1943,7 +1975,7 @@ def _unread_file_state(*, stamp: FileStamp | None) -> OutsideCheck:
 
 
 def _follow_unread_file(
-    *, db_uri: str, page_id: str, location: PageLocation, stored: FileStamp | None,
+    *, db_uri: str, page_id: str, kind: str, location: PageLocation, stored: FileStamp | None,
 ) -> OutsideCheck:
     """For a page whose text Cowork hasn't read yet (``head_version`` 0),
     keep the file's stamp as the page's when it differs from ``stored``, in
@@ -1952,15 +1984,23 @@ def _follow_unread_file(
     page since takes no version: its version 1 is the file as its first
     read finds it. A new stamp deletes the page's words from the word
     index (``store_file_stamp``), and the index's next pass, which this
-    asks for, reads the file again."""
+    asks for, reads the file again.
+
+    An image has no words, so it asks for no pass. It has no size limit
+    here, and one whose stamp changed answers ``kept``, so the watcher tells
+    an open Library to show the new picture and its date."""
     stamp = _page_file_stamp(location=location)
     if stamp != stored:
         with write_transaction(db_uri=db_uri) as session:
             page = session.get(LibraryPageRow, page_id)
             if page is not None and page.trashed_at is None and page.head_version == 0:
                 store_file_stamp(session=session, page=page, stamp=stamp)
-        kick_text_index(db_uri=db_uri)
-    return _unread_file_state(stamp=stamp)
+        if kind != IMAGE_KIND:
+            kick_text_index(db_uri=db_uri)
+    state = _unread_file_state(stamp=stamp)
+    if kind != IMAGE_KIND or state in ("missing", "link"):
+        return state
+    return "unchanged" if stamp == stored else "kept"
 
 
 def _keep_outside_edit_before_save(*, session: Session, page: LibraryPageRow, at: datetime) -> NamedFileSnapshot:
@@ -2870,7 +2910,7 @@ def project_labels(*, session: Session, project_ids: set[str]) -> dict[str, str]
 
 def _list_items(
     *, session: Session, rows: Sequence[tuple[LibraryPageRow, str | None, datetime | None]],
-    owner_user_id: str, include_note_body: bool, file_states: dict[str, Literal["missing", "link"]],
+    owner_user_id: str, include_note_body: bool, file_states: dict[str, _ListedFileState],
     keeps_file: set[str],
 ) -> list[PageListItem]:
     # Fetch display names in batches for the whole project list. Keep the stable ids if
@@ -2968,7 +3008,11 @@ def list_pages(
     volume compares names (``page_names``), whatever ``folder_tree`` says,
     so the window finds the page a relative link names. It needs
     ``project_id``, and raises ``LibraryError`` ``project_required``
-    without one."""
+    without one.
+
+    An image shows here only in Archived and in Reminders, so one that is
+    neither archived nor reminded is left out, unless ``kinds`` or ``path``
+    asks for it."""
     if path is not None and project_id is None:
         raise LibraryError("project_required")
     with read_transaction(db_uri=db_uri) as session:
@@ -2981,6 +3025,11 @@ def list_pages(
             query = query.where(LibraryPageRow.path_key == names.key(path=path))
         elif folder_tree:
             query = query.where(~folder_tree_page())
+        if path is None and IMAGE_KIND not in kinds:
+            query = query.where(or_(
+                LibraryPageRow.kind != IMAGE_KIND, col(LibraryPageRow.trashed_at).is_not(None),
+                col(LibraryPageRow.remind_later).is_not(None),
+            ))
         # A reminder hides a page only in the Library. Its agent, work item,
         # file recovery and direct page links can still reach it.
         if not include_reminded:
@@ -3068,6 +3117,37 @@ def set_page_read_state(*, db_uri: str, owner_user_id: str, page_id: str, opened
 
 def get_page(*, db_uri: str, owner_user_id: str, page_id: str, project_id: str | None = None) -> PageDetail:
     return _read_page(db_uri=db_uri, page_id=page_id, query=_page_query(owner_user_id=owner_user_id, project_id=project_id))
+
+
+def get_window_page(*, db_uri: str, owner_user_id: str, page_id: str) -> PageDetail:
+    """The owner's listed page as the window opens it. An image answers version
+    0 with no text, and the state of its file from one ``lstat``
+    (``_file_states``), which reads nothing: ``unreadable`` where the
+    sidecar can't look the file up. That lookup doesn't tell whether the
+    file's own bits let the sidecar read it, so one it may not open answers
+    ``ok`` here and ``not_found`` at the image's own read
+    (``cowork.factory.library_files.read_page_image``). Every other page is
+    read with ``get_page``, which refuses an image, so nothing that needs a
+    page's text takes an image for an empty page."""
+    page_id = page_key(page_id)
+    if not page_id.isascii():
+        raise LibraryError("not_found")
+    with read_transaction(db_uri=db_uri) as session:
+        row = session.exec(_page_query(owner_user_id=owner_user_id, project_id=None).where(
+            LibraryPageRow.page_id == page_id, LibraryPageRow.kind == IMAGE_KIND,
+        )).one_or_none()
+        if row is not None:
+            states = _file_states(roots=library_roots(session=session, db_uri=db_uri), pages=[row[0]])
+            item, = _list_items(
+                session=session, rows=[row], owner_user_id=owner_user_id, include_note_body=False,
+                # A listed page, which Delete for good refuses, so no dialog reads ``delete_keeps_file``.
+                file_states=states, keeps_file=set(),
+            )
+            return PageDetail(
+                **item.model_dump(exclude={"body_markdown"}), version=0, body_markdown="",
+                file_state=states.get(page_id, "ok"),
+            )
+    return get_page(db_uri=db_uri, owner_user_id=owner_user_id, page_id=page_id)
 
 
 def get_agent_page(
@@ -3992,8 +4072,8 @@ def list_folder_file_in_transaction(
     *, session: Session, owner_user_id: str, project_id: str, path: str, kind: str, title: str, body: bytes | None,
     changed_at: datetime, at: datetime, stamp: FileStamp | None = None,
 ) -> LibraryPageRow:
-    """Add a page, in the caller's write, for a Markdown file a listing found
-    at ``path`` in the project's own Library folder.
+    """Add a page, in the caller's write, for a Markdown or an image file a
+    listing found at ``path`` in the project's own Library folder.
 
     The page has no writer, ``file_origin`` ``folder``, and ``path`` as its
     path. A listing reads no file: with no ``body``, the page has no version
@@ -4014,11 +4094,17 @@ def list_folder_file_in_transaction(
     context.md, state.md or log.md that is the project's Context, State or
     Log (``_write_project_page``).
 
+    An image (``IMAGE_KIND``) never has a version, so it stays at
+    ``head_version`` 0 and takes no ``body``.
+
     Refuses with ``LibraryError``: ``invalid_argument`` for a kind outside
-    ``PAGE_KINDS``, a project with no Library folder of its own, a path that
-    folder can't hold (``folder_page_location``) and a path or title that
-    isn't valid Unicode; ``page_file_too_large`` and ``page_file_not_text``
-    for a ``body`` no version keeps; and ``page_path_taken``, naming the path,
+    ``PAGE_KINDS`` and ``IMAGE_KIND``, an image with a ``body``, a project
+    with no Library folder of its own, a path that folder can't hold
+    (``folder_page_location``), an image's kind for a path that names no
+    image or any other kind for one that does (``names_image_file``), and a
+    path or title that isn't valid Unicode; ``page_file_too_large`` and
+    ``page_file_not_text`` for a ``body`` no version keeps; and
+    ``page_path_taken``, naming the path,
     when a page of the project, an archived one too, has the path's key,
     or a deleted listed page left the file unlisted
     (``record_unlisted_file_in_transaction``). The key is the path under the
@@ -4028,8 +4114,10 @@ def list_folder_file_in_transaction(
     opens as one file are one page where they differ only in the case or
     the normalization the key folds (``NameFolding.key``).
     """
-    if kind not in PAGE_KINDS:
-        raise LibraryError("invalid_argument", kinds=list(PAGE_KINDS))
+    if kind not in (*PAGE_KINDS, IMAGE_KIND):
+        raise LibraryError("invalid_argument", kinds=[*PAGE_KINDS, IMAGE_KIND])
+    if names_image_file(path=path) != (kind == IMAGE_KIND) or (kind == IMAGE_KIND and body is not None):
+        raise LibraryError("invalid_argument")
     try:
         # A name that isn't valid UTF-8 on disk reads back with lone surrogates, which the store can't hold.
         path.encode("utf-8")

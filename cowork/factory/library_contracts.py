@@ -17,9 +17,19 @@ from cowork.factory.work_item_contracts import FlowAgent
 
 PageKind = Literal[
     "findings", "plan", "design", "answer", "how_to", "learned", "explainer", "architecture",
-    "security", "bill_of_materials", "resume", "context", "state", "log", "source", "readme", "note",
+    "security", "bill_of_materials", "resume", "context", "state", "log", "source", "readme", "note", "image",
 ]
-PAGE_KINDS = get_args(PageKind)
+#: An image file a listing found in a project's own Library folder. Its page
+#: holds no text: it stays at ``head_version`` 0, and no version, blob or word
+#: index row is ever made for it.
+IMAGE_KIND: Literal["image"] = "image"
+#: The kinds whose page holds Markdown.
+PAGE_KINDS = tuple(kind for kind in get_args(PageKind) if kind != IMAGE_KIND)
+#: The kinds a listing gives the files it finds: a Markdown file's and an image's.
+ListedFileKind = Literal["source", "image"]
+LISTED_FILE_KINDS: tuple[ListedFileKind, ...] = get_args(ListedFileKind)
+#: How an image file's name ends, in lowercase.
+_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 #: cowork mirrors this as ``ANALYSIS_KINDS`` in
 #: src/renderer/cowork/factory/library/pages.ts.
 ANALYSIS_KINDS = frozenset({
@@ -31,11 +41,11 @@ PAGE_ID_PATTERN = r"^pg_[0-9a-f]{32}$"
 #: A page id that a request or an event carries, checked against ``PAGE_ID_PATTERN``.
 PageId = Annotated[str, StringConstraints(pattern=PAGE_ID_PATTERN)]
 #: The kinds the user may archive: every kind an agent writes as a
-#: report or an answer, and the user's own source pages. A work item's note,
+#: report or an answer, and the user's own source pages and images. A work item's note,
 #: the project's README, Context, State and Log pages, and a resume card stay.
 #: cowork mirrors this as ``DELETABLE_KINDS`` in
 #: src/renderer/cowork/factory/library/pages.ts.
-DELETABLE_KINDS = ANALYSIS_KINDS | {"answer", "source"}
+DELETABLE_KINDS = ANALYSIS_KINDS | {"answer", "source", IMAGE_KIND}
 
 #: The project's own pages, one of each kind per owner and project: the
 #: user's README, and the Context, State and Log that the project's current
@@ -109,6 +119,11 @@ def created_page_id(*, path: str) -> str | None:
     if match is None or len(match["slug"]) > _SLUG_MAX_CHARS:
         return None
     return match["page_id"]
+
+
+def names_image_file(*, path: str) -> bool:
+    """Whether ``path`` ends as the name of an image file the Library lists does, in any case."""
+    return path.lower().endswith(_IMAGE_SUFFIXES)
 
 
 #: The case pairs that every case-folding volume Cowork supports opens as one
@@ -248,7 +263,7 @@ def description_markdown(*, title: str, urls: Iterable[str]) -> str:
 
 
 class SkippedFile(BaseModel):
-    """A Markdown file a listing found but made no page for, and why."""
+    """A Markdown or an image file a listing found but made no page for, and why."""
 
     #: Its path in the folder, ``/``-separated, with each byte of a name that isn't valid UTF-8 shown as U+FFFD.
     path: str
@@ -261,7 +276,7 @@ class LibraryPreferences(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     unread_only: bool = False
-    kind_tab: Literal["all", "findings", "plans", "answers", "projectNotes", "sources"] = "all"
+    kind_tab: Literal["all", "findings", "plans", "answers", "projectNotes", "sources", "images"] = "all"
     work_item_id: Annotated[str, Field(min_length=1)] | None = None
 
 
@@ -511,25 +526,31 @@ class FolderNode(BaseModel):
     """A folder inside a level of a project's own Library folder, as the
     Library list's folder group shows it folded: its name as the disk spells
     it, its path from the Library folder's root, and how many of the folder
-    group's pages it holds at any depth, and how many of those are unread."""
+    group's notes it holds at any depth, how many of those are unread, and
+    how many images it holds at any depth."""
 
     name: str
     path: str
     total: int = Field(ge=0)
     unread: int = Field(ge=0)
+    images: int = Field(ge=0)
 
 
 class FolderLevel(BaseModel):
     """One level of a project's own Library folder, as the Library list's
     folder group reads it when the folder opens
     (``cowork.factory.library_folder_tree``). The group holds the folder's
-    listed Sources that belong to no work item and wait for no reminder: an
-    archived page shows in Archived and a reminded one in Reminders instead.
-    ``total`` and ``unread`` count the level's pages at any depth, so the
-    group's bar shows the whole folder's count before a row loads.
-    ``folders`` lists the level's folders by name, and ``pages`` holds a part
-    of the level's own files, unread first and then the newest change first.
-    ``next`` reads the part after it, and is None after the last part.
+    listed Sources, its notes, and its images that belong to no work item and
+    wait for no reminder: an archived page shows in Archived and a reminded
+    one in Reminders instead. ``total`` and ``unread`` count the level's
+    notes at any depth, and ``images`` its images, whichever kind the read
+    asked for, so the group's bar shows the whole folder's count before a row
+    loads, and the window can tell an empty folder from an empty filter.
+    ``folders`` lists by name the level's folders that hold a page of the
+    asked kind at any depth, and ``pages`` holds a part of the level's own
+    files of that kind, unread first and then the newest change first.
+    ``next`` reads the part after it, of the same kind, and is None after the
+    last part.
     ``folder_name`` is the Library folder's own name, which the group's bar
     shows, or None for a project whose pages live in Cowork's data folder.
     ``away`` says the Library folder isn't there, as on a drive the person
@@ -539,6 +560,7 @@ class FolderLevel(BaseModel):
     folder_name: str | None
     total: int = Field(ge=0)
     unread: int = Field(ge=0)
+    images: int = Field(ge=0)
     away: bool
     folders: list[FolderNode]
     pages: list[PageListItem]
