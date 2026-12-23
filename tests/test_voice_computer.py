@@ -252,6 +252,15 @@ async def test_return_in_a_terminal_or_a_filled_composer_and_a_send_button_are_a
     assert got.by == "guard" and got.reason == "terminal_return"
     assert got.call["tool"] == "ask" and got.call["args"]["question"] == 'Send "ship it" to the terminal?'
     assert got.call["args"]["confirm"] == {"tool": "key", "args": {"keys": "return"}}
+    # Reply with nothing written only opens the reply box; with a draft, or "Reply and send", it asks.
+    reply = slack(elements=[{"ref": "E20", "role": "button", "label": "Reply all", "actions": ["press"], "enabled": True},
+                            {"ref": "E21", "role": "button", "label": "Reply and send", "actions": ["press"], "enabled": True}])
+    press = {"tool": "press", "args": {"element": "E20"}}
+    assert vc.guarded(press, vc.Map.of(reply), []) == (press, "")
+    assert vc.guarded({"tool": "press", "args": {"element": "E21"}}, vc.Map.of(reply), [])[1] == "send"
+    reply["window"]["elements"][4]["value"] = "sounds good"  # the "Message #…" text area holds a draft
+    asked, reason = vc.guarded(press, vc.Map.of(reply), [])
+    assert (reason, asked["args"]["question"]) == ("send", 'Reply all "sounds good"?')
     searching = slack()
     searching["window"]["elements"][3].update(value="budget", focused=True)  # "Search Brightline"
     assert vc.guarded({"tool": "key", "args": {"keys": "return"}}, vc.Map.of(searching), [])[1] == ""

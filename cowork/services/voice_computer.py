@@ -119,6 +119,9 @@ def _guard_words(*kinds: str) -> re.Pattern[str]:
 
 _SENDS = _guard_words("sends")
 _DELETES = _guard_words("deletes", "spends")
+# Reply opens the reply box; it sends only a draft that has words (a whole-label match: "Reply and send" still asks).
+_OPENS_REPLY = re.compile(r"(?i)\W*(?:reply(?: all)?|responder(?: a todos)?)\W*")
+_DRAFT_FIELD = re.compile(r"(?i)message|reply|body|compose|chat|write")
 _COPY_LINK = re.compile(r"(?i)\bcopy\b.*\b(?:link|url|(?:page|web|site) address)\b|\bcopia\b.*\b(?:enlace|link|url)\b")
 _RETURN = frozenset({"return", "enter", "cmd+return", "cmd+enter", "ctrl+return", "ctrl+enter"})
 # Save/Done/Update/Create on an event or form that has guests or recipients sends them invites or the form.
@@ -914,8 +917,10 @@ def guarded(call: dict, m: Map, history: list[dict]) -> tuple[dict, str]:
         label = _s(e.get("label"))
         if _SENDS.match(label) or _DELETES.match(label):
             kind = "send" if _SENDS.match(label) else "delete"
-            draft = next((_s(x.get("value"), 200) for x in m.elements if x.get("focused") and _s(x.get("value"))), "") or \
-                _typed_before(history)
+            draft = next((_s(x.get("value"), 200) for x in m.elements if _role(x) in _TEXT_ROLES and _s(x.get("value")) and (
+                x.get("focused") or _DRAFT_FIELD.search(_s(x.get("label"))))), "") or _typed_before(history)
+            if _OPENS_REPLY.fullmatch(label) and not draft:
+                return call, ""  # nothing written: Reply only opens the reply box
             q = f'{label} "{draft}"?' if kind == "send" and draft else f"{label}?"
             return {"tool": "ask", "args": {"question": q, "confirm": call}, "why": f"a {kind} is asked first"}, kind
     return call, ""
