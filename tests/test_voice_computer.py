@@ -15,7 +15,7 @@ from cowork.server import create_app
 from cowork.services import tool_router, voice_computer as vc
 
 FIXTURES = Path(__file__).resolve().parents[1] / "evals/voice_agent/datasets/v2"
-API_SHA = "4b583336919af5e723318bfad120153cfecbcd9e154b43a39e7746ef07799108"
+API_SHA = "618cdd4cddccaefa4345857af9f67dd219405d759634461cf7dfa0f62318e3a1"
 MAP_SHA = "ddd5abd20a24c7ead9c507f606984f10fb6efd7dc728004cd245cca7c13e0572"
 JEV = "jev-1.13.0"
 ACCESS = tool_router.Access(target=object(), model=JEV)  # type: ignore[arg-type]
@@ -277,6 +277,54 @@ def test_each_decider_tool_is_a_computer_api_call(name, args, call):
     assert why == "" and got == call and got["tool"] in vc.API
 
 
+@pytest.mark.parametrize(("name", "args", "call"), [
+    ("system", {"op": "volume_set", "level": "50"}, {"tool": "system.volume", "args": {"level": 50}}),
+    ("system", {"op": "volume_up"}, {"tool": "system.volume", "args": {"step": "up"}}),
+    ("system", {"op": "mute"}, {"tool": "system.volume", "args": {"mute": True}}),
+    ("system", {"op": "dnd_on"}, {"tool": "system.do_not_disturb", "args": {"on": True}}),
+    ("system", {"op": "screenshot_clipboard"}, {"tool": "system.screenshot", "args": {"to": "clipboard"}}),
+    ("system", {"op": "dismiss_notification"}, {"tool": "notification.dismiss", "args": {}}),
+    ("go_window", {"op": "all_desktops_on", "window": "W1"}, {"tool": "window.all_desktops", "args": {"window": "W1", "on": True}}),
+    ("edit", {"op": "copy", "element": "E2"}, {"tool": "copy", "args": {"element": "E2"}}),
+    ("edit", {"op": "copy_link"}, {"tool": "copy_link", "args": {}}),
+    ("drag", {"element": "E3", "direction": "right", "amount": "some"},
+     {"tool": "drag", "args": {"element": "E3", "direction": "right", "amount": "some"}}),
+    ("ask", {"question": "Which one?", "options": ["budget_2026", "headcount_plan"]},
+     {"tool": "ask", "args": {"question": "Which one?", "options": ["budget_2026", "headcount_plan"]}}),
+])
+def test_the_added_tools_are_computer_api_calls(name, args, call):
+    m = vc.Map.of(slack())
+    got, why = vc.as_call(name, args, m, vc.build_tools(m, "g", [], [], choices=vc.PLAN_CHOICES))
+    assert why == "" and got == call and got["tool"] in vc.API
+
+
+def test_the_decisions_model_gets_a_small_choice_set_and_the_rare_tools_only_when_asked():
+    m = vc.Map.of(slack(elements=[_row(f"E{100 + i}", f"channel-{i}") for i in range(120)]))
+    routine = vc.build_tools(m, "open acmehub_daily_stats", [], [], choices=vc.DECIDE_CHOICES)
+    names = {t["function"]["name"] for t in routine.tools}
+    assert not names & {"system", "edit", "drag"}
+    press = next(t for t in routine.tools if t["function"]["name"] == "press")["function"]["parameters"]["properties"]["element"]
+    assert len(press["enum"]) == vc.DECIDE_ELEMENTS and press["enum"][0] == "E2"
+    asked = {t["function"]["name"] for t in vc.build_tools(m, "mute the sound and copy the link", [], [],
+                                                            choices=vc.DECIDE_CHOICES).tools}
+    assert {"system", "edit"} <= asked
+    planner = {t["function"]["name"] for t in vc.build_tools(m, "open acmehub", [], [], choices=vc.PLAN_CHOICES).tools}
+    assert {"system", "edit", "drag"} <= planner
+
+
+def test_a_run_sends_its_map_once_and_then_its_digest():
+    vc._MAPS.clear()
+    full = {**slack(), "digest": "abc123"}
+    assert vc.held_map("p:run1", full) is full
+    assert vc.held_map("p:run1", {"digest": "abc123"}) is full
+    for key, digest in (("p:run1", "other"), ("p:run2", "abc123"), ("p:run1", "")):
+        with pytest.raises(vc.MapResend):
+            vc.held_map(key, {"digest": digest})
+    vc._MAPS["p:run1"] = ("abc123", full, 0.0)  # expired
+    with pytest.raises(vc.MapResend):
+        vc.held_map("p:run1", {"digest": "abc123"})
+
+
 def test_a_dialog_is_dismissed_by_its_button_and_its_elements_come_first():
     m = vc.Map.of(slack(dialogs=[{"ref": "S9", "kind": "dialog", "label": "Leave channel?"}],
                         elements=[{"ref": "E50", "role": "button", "label": "Cancel", "in": "S9", "actions": ["press"]}]))
@@ -396,6 +444,11 @@ async def test_the_routes_serve_the_map_only_with_the_loop_on(loop_env):
     assert got.status_code == 200 and got.json()["by"] == "rule" and loop_env.asked == asked  # a named target asks no model
     got = await _post("vision", {"request": "x", "region": [0, 0, 10, 10], "image": "data:image/png;base64,AA", "image_size": [10, 10]})
     assert got.status_code == 200 and got.json()["merge"] is None and got.json()["reason"] == "no_planning_model"
+    got = await _post("next", {"goal": "open acmehub", "run_id": "r1", "map": {**slack(), "digest": "d1"}})
+    assert got.status_code == 200
+    assert (await _post("next", {"goal": "open acmehub", "run_id": "r1", "map": {"digest": "d1"}})).status_code == 200
+    got = await _post("next", {"goal": "open acmehub", "run_id": "r1", "map": {"digest": "d2"}})
+    assert got.status_code == 409 and got.json()["detail"]["code"] == "map_resend"
     loop_env.on = False
     for path, body in (("next", {"goal": "x", "map": {}}), ("resolve", {"command": "x"})):
         assert (await _post(path, body)).status_code == 404

@@ -855,7 +855,13 @@ async def voice_next_step(
     planning = _Planning(scope)
     try:
         if body.map is not None:
-            done: Any = await voice_computer.next_call(goal=body.goal, corrections=body.corrections, map_=body.map,
+            from cowork.services import voice_desktop
+
+            try:
+                map_ = voice_computer.held_map(f"{voice_desktop.owner_of(scope)}:{body.run_id}" if body.run_id else "", body.map)
+            except voice_computer.MapResend:
+                raise HTTPException(status_code=409, detail={"code": "map_resend", "message": "Send the whole map."}) from None
+            done: Any = await voice_computer.next_call(goal=body.goal, corrections=body.corrections, map_=map_,
                                                        history=body.history, access=access, planning=planning)
         else:
             done = await voice_loop.next_step(goal=body.goal, corrections=body.corrections, state=body.state,

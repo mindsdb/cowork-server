@@ -47,6 +47,9 @@ MAX_ELEMENTS = 200
 MAX_MENUS = 300
 #: What the decisions model chooses among per argument (the router's own cap) and what the planning model sees.
 DECIDE_CHOICES = tool_router.MAX_CHOICES
+#: Elements per question for the decisions model: fewer choices answer faster, and the ranking puts the likely ones
+#: first (the planning model sees PLAN_CHOICES).
+DECIDE_ELEMENTS = 32
 PLAN_CHOICES = 200
 LABEL = 80
 MAX_TEXT = 2_000
@@ -64,7 +67,8 @@ API: dict[str, tuple[str, ...]] = {
     "desktop.list": (), "desktop.create": (), "desktop.remove": ("desktop",), "desktop.switch": ("desktop",),
     "window.focus": ("window",), "window.minimize": ("window",), "window.restore": ("window",),
     "window.maximize": ("window",), "window.fullscreen": ("window",), "window.close": ("window",),
-    "window.move": ("window", "x", "y"), "window.resize": ("window", "w", "h"),
+    "window.move": ("window", "x", "y"), "window.resize": ("window", "w", "h", "by"),
+    "window.all_desktops": ("window", "on"),
     "window.move_to_desktop": ("window", "desktop"), "window.tile": ("window", "side"),
     "menu.select": ("menu", "path"), "tab.select": ("tab",), "pane.focus": ("pane",), "section.open": ("section",),
     "dialog.dismiss": ("dialog", "button"), "scroll": ("area", "direction", "amount"),
@@ -72,8 +76,11 @@ API: dict[str, tuple[str, ...]] = {
     "click": ("element", "how"), "press": ("element",), "type": ("element", "text"), "replace": ("element", "text"),
     "clear": ("element",), "select": ("element",), "choose": ("element", "option"), "toggle": ("element",),
     "set_value": ("element", "value"), "copy": ("element",), "cut": ("element",), "paste": ("element",),
-    "select_all": ("element",), "highlight": ("element",), "drag": ("element", "to"), "key": ("keys",),
-    "done": ("evidence", "say"), "ask": ("question", "confirm"), "fail": ("why",),
+    "select_all": ("element",), "copy_link": ("element",), "highlight": ("element",),
+    "drag": ("element", "to", "direction", "amount"), "key": ("keys",),
+    "system.volume": ("level", "step", "mute"), "system.do_not_disturb": ("on",), "system.screenshot": ("to", "window"),
+    "notification.dismiss": ("notification", "all"),
+    "done": ("evidence", "say"), "ask": ("question", "options", "confirm"), "fail": ("why",),
 }
 
 _TERMINALS = frozenset({"terminal", "iterm", "iterm2", "warp", "ghostty", "alacritty", "kitty", "wezterm", "hyper"})
@@ -90,6 +97,16 @@ _CHOOSE_ROLES = frozenset({"popup", "popupbutton", "combobox", "menubutton", "li
 _READ_ROLES = frozenset({"statictext", "divider", "image", "heading", "text"})
 #: Opening something: a highlight or a selection in a list is not evidence of it.
 _OPENS = re.compile(r"(?i)\b(?:open|go to|goto|show|switch to|take me|bring up|join|enter|abre|abrir|ve a|ir a|muestra)\b")
+#: The rarer tools the decisions model is offered only when the goal's words call for them (the planning model always).
+_WANTS = {
+    "drag": re.compile(r"(?i)\b(?:drag|drop|wider|narrower|bigger|smaller|resize|move\b.*\b(?:to|into|onto)\b|arrastra)"),
+    "edit": re.compile(r"(?i)\b(?:copy|cut|paste|select all|duplicate|link|copia|pega|corta|enlace)\b"),
+    "system": re.compile(r"(?i)\b(?:volume|mute|unmute|sound|louder|quieter|do not disturb|dnd|focus mode|screenshot|screen ?shot|"
+                         r"notification|volumen|silencia|captura|no molestar)\b"),
+    "highlight": re.compile(r"(?i)\b(?:highlight|point|show me where|resalta|señala)\b"),
+}
+
+
 #: Keys the decisions model picks among (the planning model may write any combo).
 KEYS = ("return", "escape", "tab", "shift+tab", "space", "delete", "up", "down", "left", "right", "page_up",
         "page_down", "home", "end", "cmd+a", "cmd+c", "cmd+v", "cmd+x", "cmd+z", "cmd+shift+z", "cmd+f", "cmd+k",
@@ -389,18 +406,23 @@ _SPARE = ("highlight", "drag", "set_value", "select", "go_desktop", "edit", "bro
 
 
 def build_tools(m: Map, goal: str, corrections: list[str], history: list[dict], *, choices: int) -> Tools:
-    said = _words(" ".join([goal, *corrections]))
+    full = choices > DECIDE_CHOICES  # the planning model's: every tool, more of each choice
+    words = " ".join([goal, *corrections])
+    wants = {k: full or bool(r.search(words)) for k, r in _WANTS.items()}
+    said = _words(words)
     acted = {str(v) for h in history for v in ((h.get("call") or {}).get("args") or {}).values() if isinstance(v, str)}
     live = [e for e in m.elements if e.get("enabled") is not False]
     ranked = _ranked(m, live, said, acted)
-    actable = [e for e in ranked if _role(e) not in _READ_ROLES or e.get("actions")][:choices]
-    pressable = [e for e in ranked if "press" in (e.get("actions") or [])][:choices]
+    each = choices if full else DECIDE_ELEMENTS
+    actable = [e for e in ranked if _role(e) not in _READ_ROLES or e.get("actions")][:each]
+    pressable = [e for e in ranked if "press" in (e.get("actions") or [])][:each]
     texts = [e for e in ranked if _role(e) in _TEXT_ROLES or "value" in (e.get("settable") or []) and _role(e) not in
-             _TOGGLE_ROLES and _role(e) != "slider"][:choices]
-    toggles = [e for e in ranked if _role(e) in _TOGGLE_ROLES][:choices]
-    choosers = [e for e in ranked if _role(e) in _CHOOSE_ROLES or e.get("options")][:choices]
-    sliders = [e for e in ranked if _role(e) == "slider" or ("value" in (e.get("settable") or []) and _role(e) not in _TEXT_ROLES)][:choices]
-    selectable = [e for e in ranked if "selected" in (e.get("settable") or [])][:choices]
+             _TOGGLE_ROLES and _role(e) != "slider"][:each]
+    toggles = [e for e in ranked if _role(e) in _TOGGLE_ROLES][:each]
+    choosers = [e for e in ranked if _role(e) in _CHOOSE_ROLES or e.get("options")][:each]
+    sliders = [e for e in ranked if _role(e) == "slider" or ("value" in (e.get("settable") or []) and _role(e) not in _TEXT_ROLES)][:each]
+    selectable = [e for e in ranked if "selected" in (e.get("settable") or [])][:each]
+    copyable = [e for e in ranked if _s(e.get("label")) or _s(e.get("value"))][:each]
     el = lambda es, about: _enum([(str(e["ref"]), _describe(m, e)) for e in es], about)  # noqa: E731
     apps = [(_s(a.get("name")), f"{_s(a.get('name'))} ({'running' if a.get('running', True) else 'not running'})"
              f"{': ' + _s(a.get('description'), 60) if a.get('description') else ''}") for a in m.apps]
@@ -435,7 +457,8 @@ def build_tools(m: Map, goal: str, corrections: list[str], history: list[dict], 
     if wins:
         add("go_window", "Act on one window.", {
             "op": _enum([(o, o.replace("_", " ")) for o in ("focus", "minimize", "restore", "maximize", "fullscreen", "close",
-                                                             "tile_left", "tile_right", "move_to_desktop")], "What to do."),
+                                                             "tile_left", "tile_right", "move_to_desktop", "all_desktops_on",
+                                                             "all_desktops_off")], "What to do."),
             "window": _enum(wins, "The window."),
             **({"desktop": _enum(desktops, "Only for move_to_desktop: the desktop.")} if len(desktops) > 1 else {})},
             ["op", "window"])
@@ -490,15 +513,34 @@ def build_tools(m: Map, goal: str, corrections: list[str], history: list[dict], 
             "element": el(sliders, "The control."), "value": _text("The value.")}, ["element", "value"])
     if selectable:
         add("select", "Select one item without opening it.", {"element": el(selectable, "The item.")}, ["element"])
-    add("edit", "Copy, cut, paste or select all.", {
-        "op": _enum([("copy", "copy"), ("cut", "cut"), ("paste", "paste"), ("select_all", "select all")], "What to do.")}, ["op"])
-    if actable:
-        add("drag", "Drag one element onto another.", {"element": el(actable, "What to drag."), "to": el(actable, "Where.")},
-            ["element", "to"])
+    if wants["edit"]:
+        add("edit", "Copy, cut, paste or select all; copy_link copies a link (an element's, or the page's).", {
+            "op": _enum([("copy", "copy (an element's text or link, or the selection)"), ("cut", "cut"), ("paste", "paste"),
+                         ("select_all", "select all"), ("copy_link", "copy a link: an element's, or the front page's")],
+                        "What to do."),
+            **({"element": el(copyable, "Optional: the element to copy or paste into; none for the selection or the page.")}
+               if copyable else {})}, ["op"])
+    if actable and wants["drag"]:
+        add("drag", "Drag one element onto another, or by an amount (a divider to make a pane wider).", {
+            "element": el(actable, "What to drag."), "to": el(actable, "Optional: where to drop it."),
+            "direction": _enum([(d, d) for d in ("left", "right", "up", "down")], "Optional, with no target: which way."),
+            "amount": _enum([("bit", "a little"), ("some", "some"), ("lot", "a lot")], "Optional, with no target: how far.")},
+            ["element"])
+    if wants["system"]:
+        add("system", "The computer's own controls: volume, do not disturb, a screenshot, a notification.", {
+            "op": _enum([("volume_up", "volume up"), ("volume_down", "volume down"), ("mute", "mute"), ("unmute", "unmute"),
+                         ("volume_set", "set the volume to a level"), ("dnd_on", "do not disturb on"),
+                         ("dnd_off", "do not disturb off"), ("screenshot_clipboard", "a screenshot to the clipboard"),
+                         ("screenshot_file", "a screenshot saved as a file"),
+                         ("dismiss_notification", "dismiss the notification")], "What to do."),
+            "level": _enum([(str(v), f"{v}%") for v in range(0, 101, 10)], "Only for volume_set: the level.")}, ["op"])
     add("key", "Press keys in the front window.", {"keys": _enum([(k, k) for k in KEYS], "The keys.")}, ["keys"])
     add("done", "The map shows the goal met: name the fact that shows it.", {
         "evidence": _enum(fs, "The fact in the map that shows the goal met.")}, ["evidence"])
-    add("ask", "Ask the person one short question, naming the choices.", {"question": _text("The question.")}, ["question"])
+    add("ask", "Ask the person one short question, naming the choices.", {
+        "question": _text("The question."),
+        "options": {"type": "array", "items": {"type": "string"}, "maxItems": 6,
+                    "description": "Optional: the choices the question names."}}, ["question"])
     add("fail", "The goal can't be done here.", {}, [])
     return Tools(tools=T, facts=dict(fs))
 
@@ -560,6 +602,8 @@ def as_call(name: str, args: dict, m: Map, tools: Tools) -> tuple[dict | None, s
         op = a["op"]
         if op.startswith("tile_"):
             call = {"tool": "window.tile", "args": {"window": a["window"], "side": op[5:]}}
+        elif op.startswith("all_desktops_"):
+            call = {"tool": "window.all_desktops", "args": {"window": a["window"], "on": op.endswith("_on")}}
         elif op == "move_to_desktop":
             if not a.get("desktop"):
                 return None, "no_desktop"
@@ -607,9 +651,30 @@ def as_call(name: str, args: dict, m: Map, tools: Tools) -> tuple[dict | None, s
     elif name == "set_value":
         call = {"tool": "set_value", "args": {"element": a["element"], "value": args.get("value")}}
     elif name == "edit":
-        call = {"tool": a["op"], "args": {}}
+        call = {"tool": a["op"], "args": {"element": a["element"]} if a.get("element") and a["op"] != "select_all" else {}}
     elif name == "drag":
-        call = {"tool": "drag", "args": {"element": a["element"], "to": a["to"]}}
+        if a.get("to"):
+            call = {"tool": "drag", "args": {"element": a["element"], "to": a["to"]}}
+        elif a.get("direction"):
+            call = {"tool": "drag", "args": {"element": a["element"], "direction": a["direction"], "amount": a.get("amount") or "some"}}
+        else:
+            return None, "no_to"
+    elif name == "system":
+        op = a["op"]
+        if op == "volume_set":
+            if not str(a.get("level") or "").isdigit():
+                return None, "no_level"
+            call = {"tool": "system.volume", "args": {"level": int(a["level"])}}
+        elif op in ("volume_up", "volume_down"):
+            call = {"tool": "system.volume", "args": {"step": op[7:]}}
+        elif op in ("mute", "unmute"):
+            call = {"tool": "system.volume", "args": {"mute": op == "mute"}}
+        elif op in ("dnd_on", "dnd_off"):
+            call = {"tool": "system.do_not_disturb", "args": {"on": op == "dnd_on"}}
+        elif op.startswith("screenshot_"):
+            call = {"tool": "system.screenshot", "args": {"to": op[11:]}}
+        else:
+            call = {"tool": "notification.dismiss", "args": {}}
     elif name == "key":
         keys = _s(a["keys"], 40).casefold()
         if not re.fullmatch(r"[a-z0-9_+\[\],.;'/\\`=-]+", keys):
@@ -618,7 +683,9 @@ def as_call(name: str, args: dict, m: Map, tools: Tools) -> tuple[dict | None, s
     elif name == "done":
         call = {"tool": "done", "args": {"evidence": a["evidence"]}}
     elif name == "ask":
-        call = {"tool": "ask", "args": {"question": _s(a["question"], 300)}}
+        options = [_s(o, 80) for o in (args.get("options") or [])[:6] if isinstance(o, str) and _s(o, 80)] \
+            if isinstance(args.get("options"), list) else []
+        call = {"tool": "ask", "args": {"question": _s(a["question"], 300), **({"options": options} if options else {})}}
     elif name == "fail":
         call = {"tool": "fail", "args": {}}
     else:
@@ -713,6 +780,38 @@ def stuck(history: list[dict]) -> str:
     if all((h.get("result") or {}).get("changed") is False for h in ran):
         return "no_change"
     return ""
+
+
+# -- the map digest cache -------------------------------------------------------------------------------------------
+
+#: A run's last full map, by its digest: a turn whose map didn't change sends ``{"digest": ...}`` alone.
+MAP_TTL_S = 600.0
+MAX_CACHED_MAPS = 256
+_MAPS: dict[str, tuple[str, dict, float]] = {}
+
+
+class MapResend(LookupError):
+    """The map named only by its digest isn't held here (expired, or another server): the client resends it."""
+
+
+def held_map(key: str, map_: dict) -> dict:
+    """The full map for this turn: *map_* itself, remembered under *key* (the person and the run) when it carries a
+    digest; or, when it is only ``{"digest": ...}``, the one remembered with that digest. Raises MapResend."""
+    now = time.monotonic()
+    for k in [k for k, (_, _, at) in _MAPS.items() if now - at > MAP_TTL_S]:
+        _MAPS.pop(k, None)
+    digest = str(map_.get("digest") or "")
+    if set(map_) <= {"digest", "version"}:
+        held = _MAPS.get(key)
+        if not digest or held is None or held[0] != digest:
+            raise MapResend(digest)
+        _MAPS[key] = (held[0], held[1], now)
+        return held[1]
+    if digest and key:
+        if len(_MAPS) >= MAX_CACHED_MAPS and key not in _MAPS:
+            _MAPS.pop(min(_MAPS, key=lambda k: _MAPS[k][2]), None)
+        _MAPS[key] = (digest, map_, now)
+    return map_
 
 
 # -- the turn --------------------------------------------------------------------------------------------------------
