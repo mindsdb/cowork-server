@@ -83,6 +83,7 @@ API: dict[str, tuple[str, ...]] = {
     "notification.dismiss": ("notification", "all"),
     "done": ("evidence", "say"), "ask": ("question", "options", "confirm"), "fail": ("why",),
     "read": ("ref", "direction", "until", "max_items", "max_ms"), "answer": ("text",), "note": ("text",),
+    "cowork": ("request", "page"),
 }
 
 _TERMINALS = frozenset({"terminal", "iterm", "iterm2", "warp", "ghostty", "alacritty", "kitty", "wezterm", "hyper",
@@ -1074,7 +1075,7 @@ class Next:
     reason: str = ""
     ms: int = 0
     p: float | None = None
-    branch: str = ""  # the simple decider's: bring_up, act or read
+    branch: str = ""  # the simple decider's: bring_up, act, read or cowork
     items_read: int = 0  # how many items the run's reads collected (a count only: items are never logged)
     target: dict = field(default_factory=dict)  # the call's target ref and its role, for the round log
 
@@ -1151,13 +1152,14 @@ def planning_filler(planning: Callable[[], Awaitable[Any]], full_state: str) -> 
 async def next_call(*, goal: str, corrections: list[str], map_: dict, history: list[dict],
                     access: tool_router.Access | None, planning: Callable[[], Awaitable[Any]] | None = None,
                     decide_timeout: float = DECIDE_TIMEOUT_S, plan_timeout: float = PLAN_TIMEOUT_S,
-                    decider: str = "default", screen: dict | None = None) -> Next:
+                    decider: str = "default", screen: dict | None = None, connectors: dict | None = None) -> Next:
     """The one next computer-api.1 call toward *goal*. *planning* returns the person's planning LLM (or None), asked
     for words the decisions model can't write and on the help path; it should cache what it opens. *decider*
     "simple" is the two-branch decider (simple_call)."""
     if decider == "simple":
         return await simple_call(goal=goal, corrections=corrections, map_=map_, history=history, access=access,
-                                 planning=planning, decide_timeout=decide_timeout, plan_timeout=plan_timeout, screen=screen)
+                                 planning=planning, decide_timeout=decide_timeout, plan_timeout=plan_timeout, screen=screen,
+                                 connectors=connectors)
     started = time.monotonic()
     history = [h for h in history if isinstance(h, dict)][-MAX_HISTORY:]
     out = Next()
@@ -1253,6 +1255,42 @@ Call exactly one tool: the next step.
 - Never type the person's instruction as text."""
 
 
+#: What the route reads about Cowork: it can make widgets, and Anton can call computer control back.
+COWORK_NOTE = ("Cowork (Anton) works through the person's connectors and its own tools, makes and changes widgets (small "
+               "live panels), and can call computer control back through its desktop tool, so handing work to Cowork "
+               "loses no screen work. The Cowork window itself is never driven by computer control.")
+#: A Cowork page the goal names: the handoff opens it.
+_COWORK_PAGES = (("connectors", re.compile(r"(?i)\b(?:connected apps(?: and data)?|connect(?:ed)? apps|apps and data|"
+                                          r"connectors?|conectores|aplicaciones conectadas)\b")),
+                 ("settings", re.compile(r"(?i)\bcowork(?:'s)? settings\b|\bsettings (?:in|on|of) (?:cowork|mindshub)\b|"
+                                        r"\bajustes de cowork\b")))
+#: Cowork itself named as the place to bring up: never asked "Which app or window?", the Cowork window isn't driven.
+_COWORK_APP = re.compile(r"(?i)\b(?:mindshub\s+cowork|cowork|anton|mindshub)\b")
+_ONLY_BRING_UP = re.compile(r"(?i)^\W*(?:(?:please|can you|could you)\s+)?(?:open|show(?: me)?|bring up|bring back|go to|"
+                            r"go back to|switch to|focus|abre|muestra|ve a)\s+(?:the\s+)?(?:mindshub\s+)?(?:cowork|anton|"
+                            r"mindshub)(?:\s+(?:app|window))?\W*$")
+#: Work only Cowork does, connector or not: connecting an account, widgets, Cowork's own pages.
+_COWORK_ONLY = re.compile(r"(?i)\b(?:connect|reconnect|disconnect|conecta|conectar)\b|\bwidgets?\b")
+
+
+def named_connectors(goal: str, connectors: dict | None) -> tuple[list[dict], list[dict]]:
+    """The connectors the goal names (by label or id words): the connected ones and those available to connect."""
+    said = f" {' '.join(_words(goal))} "
+
+    def named(c: dict) -> bool:
+        label = " ".join(_words(str(c.get("label") or "")))
+        return bool(label) and f" {label} " in said
+    got = connectors or {}
+    return [c for c in got.get("connected") or [] if named(c)], [c for c in got.get("available") or [] if named(c)]
+
+
+def cowork_handoff(goal: str, corrections: list[str]) -> dict:
+    """The cowork call: the request in the person's words (and what they said since), and the Cowork page it names."""
+    request = " ".join([goal, *(c for c in corrections if str(c).strip())])[:MAX_GOAL]
+    page = next((name for name, words in _COWORK_PAGES if words.search(request)), "")
+    return {"tool": "cowork", "args": {"request": request, **({"page": page} if page else {})}, "why": "work for Cowork"}
+
+
 def _route_tool(m: Map) -> dict:
     front = f"{m.front_app}: '{_s(m.title, 60)}'" if m.front_app else "the window in front"
     return {"type": "function", "function": {"name": "route", "description": "Where the next step happens.", "parameters": {
@@ -1260,7 +1298,10 @@ def _route_tool(m: Map) -> dict:
             ("bring_up", "bring up another app or window (open it, or switch to it)"),
             ("act", f"do something in the window in front ({front}): open, press, type, go to"),
             ("read", "read what's on screen to answer a question about it (what does it say, tell me, compare, "
-                     "summarise, how many); never for a command (press, type, send, click, open, scroll): that's act")],
+                     "summarise, how many); never for a command (press, type, send, click, open, scroll): that's act"),
+            ("cowork", "hand it to Cowork (Anton): connect an app or account, create or change a widget, anything a "
+                       "connected connector does (mail, calendar, chat, files by connector), research, writing, coding, "
+                       "files, or Cowork's own pages (Connected apps and data, settings)")],
             "Where the next step is.")}, "required": ["where"]}}}
 
 
@@ -1576,7 +1617,7 @@ async def _report_send(after: dict, planner: Any, goal: str, corrections: list[s
 async def simple_call(*, goal: str, corrections: list[str], map_: dict, history: list[dict],
                       access: tool_router.Access | None, planning: Callable[[], Awaitable[Any]] | None = None,
                       decide_timeout: float = DECIDE_TIMEOUT_S, plan_timeout: float = PLAN_TIMEOUT_S,
-                      screen: dict | None = None) -> Next:
+                      screen: dict | None = None, connectors: dict | None = None) -> Next:
     """The simple decider's next computer-api.1 call: route, then bring up (a pick) or act in the window (one tool
     call by the planning model, with the window's screenshot when the client sent one). A refused done, or an ask
     the person already answered, is planned once more without it."""
@@ -1601,11 +1642,34 @@ async def simple_call(*, goal: str, corrections: list[str], map_: dict, history:
             out.call, out.target = call, {}
             return _done(out, started, goal)
         short = prompt(goal, corrections, m, history, full=False)
+        if history:
+            short += ("\nIf the newest words ask for something the calls so far weren't about (another app, Cowork's "
+                      "work), route on the new words.")
         if history and _FOLLOW_UP.match(goal):
             short += ("\nThe goal reads like a reply: the objective is what the calls so far worked toward; the goal and "
                       "what was said since refine it.")
+        linked, can_link = named_connectors(goal, connectors)
+        if connectors is not None:
+            short += "\n" + json.dumps({"cowork": COWORK_NOTE, "widgets_on": connectors.get("widgets", True), "connectors": {
+                "connected": [_s(c.get("label"), 40) + (f" ({c['kind']})" if c.get("kind") else "")
+                              for c in (connectors.get("connected") or [])[:40]],
+                "named_in_goal": [{"label": c.get("label"), "connected": c in linked} for c in [*linked, *can_link]]}},
+                ensure_ascii=False)
         where, out.model, out.p = await _pick(_route_tool(m), short, access, llm, decide_timeout, plan_timeout)
-        out.branch = {"in_window": "act"}.get(where, where) if where in ("bring_up", "act", "read", "in_window") else "act"
+        out.branch = {"in_window": "act"}.get(where, where) if where in ("bring_up", "act", "read", "in_window", "cowork") \
+            else "act"
+        if out.branch == "cowork" and can_link and not linked and not _COWORK_ONLY.search(goal) \
+                and not any(words.search(goal) for _, words in _COWORK_PAGES):
+            # "Send an email via Gmail" with Gmail not connected: the person's own browser does it.
+            out.branch, out.reason = "act", "no_connector"
+        if out.branch == "bring_up" and _COWORK_APP.search(goal):
+            out.branch, out.reason = "cowork", "cowork_window"
+        if out.branch == "cowork":
+            out.by, call = "decisions", cowork_handoff(goal, corrections)
+            if _ONLY_BRING_UP.match(goal) and not corrections:
+                call["args"] = {"request": ""}  # nothing to ask Anton: the client brings Cowork to the front
+            out.call, out.target = call, {}
+            return _done(out, started, goal)
         latest = next((c for c in reversed(corrections) if str(c).strip()), goal)
         if out.branch == "read" and _IMPERATIVE.match(str(latest)):
             out.branch, out.reason = "act", "imperative_not_read"

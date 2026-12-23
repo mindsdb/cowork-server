@@ -17,7 +17,7 @@ from cowork.server import create_app
 from cowork.services import tool_router, voice_computer as vc
 
 FIXTURES = Path(__file__).resolve().parents[1] / "evals/voice_agent/datasets/v2"
-API_SHA = "5a984515d751c7eaf46bb89577fe34701252d16f5f1a33ef312e128a041b2ae9"
+API_SHA = "aa8f19b186dfd7d80ea07e889157272f98e0217c9069a43739ff07348bcfb7cf"
 MAP_SHA = "92d53b5df11f23757ef9bd87ac6a8ca02452602616fe0eb7784b27d763f1bd80"
 JEV = "jev-1.13.0"
 ACCESS = tool_router.Access(target=object(), model=JEV)  # type: ignore[arg-type]
@@ -910,7 +910,7 @@ def test_a_reads_until_and_sizes_are_clamped():
     assert call({"ref": "S2", "direction": "down"})["args"]["until"] == {"edge": True}
     assert "until" not in call({"ref": "S2", "direction": "here"})["args"]
     route = vc._route_tool(m)["function"]["parameters"]["properties"]["where"]["enum"]
-    assert route == ["bring_up", "act", "read"]
+    assert route == ["bring_up", "act", "read", "cowork"]
 
 
 def test_a_comparison_answer_may_carry_figures_computed_from_the_two_reports():
@@ -1033,3 +1033,110 @@ async def test_a_yes_said_before_the_question_confirms_it_and_an_ask_keeps_what_
     noted = {"call": {"tool": "note", "args": {"text": "the CLI chat is in front"}}, "by": "planning", "result": {"ok": True}}
     asked, _ = vc.guarded(ret, vc.Map.of(TERMINAL), [typed, corrected, noted])
     assert asked["args"]["question"] == 'Send "what\'s the build status?" to the terminal?'
+
+
+
+CONNECTORS = {"connected": [{"id": "slack", "label": "Slack", "kind": "communication"}],
+              "available": [{"id": "gmail", "label": "Gmail", "kind": "communication"},
+                            {"id": "google_calendar", "label": "Google Calendar", "kind": "productivity"}]}
+WITH_GMAIL = {"connected": [*CONNECTORS["connected"], CONNECTORS["available"][0]], "available": CONNECTORS["available"][1:]}
+
+
+async def _routed(monkeypatch, goal, pick, connectors=CONNECTORS, corrections=(), plans=(("press", {"element": "E2"}),)):
+    models = SimpleModels(monkeypatch, picks=[pick], plans=list(plans))
+    got = await vc.next_call(goal=goal, corrections=list(corrections), map_=slack(), history=[], access=ACCESS,
+                             planning=models.planning, decider="simple", connectors=connectors)
+    return got, models
+
+
+async def test_cowork_work_is_handed_to_cowork_with_the_page_it_names(monkeypatch):
+    # The smoke test: "create a widget that checks my email ... connected apps and data ... connect Gmail first" went to
+    # bring_up and asked "Which app or window should I bring up?" twice: the Cowork window isn't driven.
+    got, models = await _routed(monkeypatch, "connect Gmail", "cowork")
+    assert (got.branch, got.by, got.call) == ("cowork", "decisions", {"tool": "cowork", "args": {
+        "request": "connect Gmail"}, "why": "work for Cowork"})
+    assert not models.planned and models.offered == [["route"]]
+    got, _ = await _routed(monkeypatch, "create a widget that checks my email every morning", "cowork")
+    assert got.call["tool"] == "cowork" and "page" not in got.call["args"]
+    got, _ = await _routed(monkeypatch, "go to connected apps and data on MindsHub", "cowork", corrections=["connect Gmail first"])
+    assert got.call["args"] == {"request": "go to connected apps and data on MindsHub connect Gmail first", "page": "connectors"}
+    assert vc.cowork_handoff("open Cowork settings", [])["args"]["page"] == "settings"
+
+
+async def test_the_route_knows_the_connectors_and_mail_goes_by_connector_only_when_connected(monkeypatch):
+    seen = []
+    real = vc._pick
+
+    async def spy(tool, state, *rest):
+        seen.append((tool, state))
+        return await real(tool, state, *rest)
+    monkeypatch.setattr(vc, "_pick", spy)
+    got, _ = await _routed(monkeypatch, "send an email to Dana via Gmail", "cowork", connectors=WITH_GMAIL)
+    assert got.branch == "cowork" and got.call["args"]["request"] == "send an email to Dana via Gmail"
+    route, state = seen[0]
+    assert route["function"]["parameters"]["properties"]["where"]["enum"] == ["bring_up", "act", "read", "cowork"]
+    assert '"Gmail (communication)"' in state and '"named_in_goal": [{"label": "Gmail", "connected": true}]' in state
+    assert "call computer control back" in state
+    # Gmail not connected: the person's browser does it.
+    got, _ = await _routed(monkeypatch, "send an email to Dana via Gmail", "cowork")
+    assert (got.branch, got.reason) == ("act", "no_connector") and got.call == {"tool": "press", "args": {"element": "E2"}}
+    assert '"named_in_goal": [{"label": "Gmail", "connected": false}]' in seen[-1][1]
+    # Connecting it is Cowork's either way.
+    got, _ = await _routed(monkeypatch, "connect Gmail", "cowork")
+    assert got.branch == "cowork"
+
+
+async def test_plain_window_tasks_route_as_before_with_connectors_known(monkeypatch):
+    got, models = await _routed(monkeypatch, "open the acmehub_daily_stats channel", "act")
+    assert (got.branch, got.call) == ("act", {"tool": "press", "args": {"element": "E2"}})
+    models = SimpleModels(monkeypatch, picks=["bring_up", "W2"])
+    got = await vc.next_call(goal="go to the pebble terminal", corrections=[], map_=slack(), history=[], access=ACCESS,
+                             planning=models.planning, decider="simple", connectors=CONNECTORS)
+    assert (got.branch, got.call["tool"]) == ("bring_up", "window.focus")
+    # Without connectors (unread in time) the route still offers cowork, with no connector list.
+    got, _ = await _routed(monkeypatch, "connect Gmail", "cowork", connectors=None)
+    assert got.branch == "cowork"
+
+
+async def test_the_endpoint_reads_the_persons_connectors_for_the_simple_route(monkeypatch):
+    from cowork.api.v1.endpoints import voice as endpoint
+    from cowork.api.v1.endpoints.connectors import connections
+
+    async def listed(scope, request):
+        return [SimpleNamespace(engine="gmail", label="Gmail", name="me@example.com")]
+    monkeypatch.setattr(connections, "list_connections", listed)
+    got = await endpoint._voice_connectors(SimpleNamespace(), SimpleNamespace())
+    assert got["connected"] == [{"id": "gmail", "label": "Gmail", "kind": "communication"}]
+    assert all(c["id"] != "gmail" for c in got["available"]) and any(c["id"] == "slack" for c in got["available"])
+    assert "me@example.com" not in json.dumps(got)
+
+    async def slow(scope, request):
+        raise TimeoutError
+    monkeypatch.setattr(connections, "list_connections", slow)
+    assert await endpoint._voice_connectors(SimpleNamespace(), SimpleNamespace()) is None
+
+
+
+async def test_bringing_up_cowork_itself_is_never_asked_which_window(monkeypatch):
+    for goal, request in [("open MindsHub Cowork", ""), ("bring up anton", ""),
+                          ("open cowork and make a widget for my calendar", "open cowork and make a widget for my calendar")]:
+        got, models = await _routed(monkeypatch, goal, "bring_up")
+        assert (got.branch, got.reason, got.call["tool"], got.call["args"]["request"]) == (
+            "cowork", "cowork_window", "cowork", request), goal
+        assert models.offered == [["route"]]
+
+
+async def test_the_endpoint_merges_the_clients_cowork_context(monkeypatch):
+    from cowork.api.v1.endpoints import voice as endpoint
+    from cowork.api.v1.endpoints.connectors import connections
+
+    async def unread(scope, request):
+        raise TimeoutError
+    monkeypatch.setattr(connections, "list_connections", unread)
+    sent = {"connectors": [{"name": "Warehouse", "kind": "postgres", "connected": True},
+                           {"name": "Gmail", "kind": "gmail", "connected": False}], "widgets": False}
+    got = await endpoint._voice_connectors(SimpleNamespace(), SimpleNamespace(), sent)
+    assert [c["id"] for c in got["connected"]] == ["postgres"] and got["widgets"] is False
+    assert any(c["id"] == "gmail" for c in got["available"])
+    body = endpoint.VoiceNextRequest(goal="connect Gmail", map={}, decider="simple", cowork=sent)
+    assert body.cowork == sent

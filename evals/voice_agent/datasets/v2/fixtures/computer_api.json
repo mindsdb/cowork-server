@@ -361,6 +361,13 @@
    "args": {
     "text": "a fact to keep across steps; recorded in history with {ok: true}, nothing runs on screen"
    }
+  },
+  "cowork": {
+   "group": "end",
+   "args": {
+    "request": "the person's request in their words (with what they said since), for Cowork (Anton)",
+    "page": "optional: connectors|settings, the Cowork page the request names; the client opens it"
+   }
   }
  },
  "rules": [

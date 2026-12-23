@@ -809,6 +809,16 @@ class VoiceNextRequest(BaseModel):
     # The simple decider's front-window screenshot: {jpeg_b64, w, h, window_ref}. It goes to the person's planning
     # model only, and is never logged or kept.
     screen: dict | None = None
+    # The simple decider's Cowork context from the client: {connectors: [{name, kind, connected}], widgets: bool}.
+    # Names and kinds only; it goes to the route.
+    cowork: dict | None = None
+
+    @field_validator("cowork")
+    @classmethod
+    def _cowork_bounded(cls, value: Any) -> Any:
+        if value is not None and len(json.dumps(value, default=str)) > 20_000:
+            raise ValueError("cowork is at most 20 KB")
+        return value
 
     @field_validator("screen")
     @classmethod
@@ -874,10 +884,13 @@ async def voice_next_step(
                 map_ = voice_computer.held_map(f"{voice_desktop.owner_of(scope)}:{body.run_id}" if body.run_id else "", body.map)
             except voice_computer.MapResend:
                 raise HTTPException(status_code=409, detail={"code": "map_resend", "message": "Send the whole map."}) from None
+            simple = body.decider == "simple"
             done: Any = await voice_computer.next_call(goal=body.goal, corrections=body.corrections, map_=map_,
                                                        history=body.history, access=access, planning=planning,
-                                                       decider="simple" if body.decider == "simple" else "default",
-                                                       screen=body.screen if body.decider == "simple" else None)
+                                                       decider="simple" if simple else "default",
+                                                       screen=body.screen if simple else None,
+                                                       connectors=await _voice_connectors(scope, request, body.cowork)
+                                                       if simple else None)
             await asyncio.to_thread(voice_computer.record_round, done, "simple" if body.decider == "simple" else "default")
         else:
             done = await voice_loop.next_step(goal=body.goal, corrections=body.corrections, state=body.state,
@@ -886,6 +899,41 @@ async def voice_next_step(
         await planning.close()
     response.headers["X-Voice-Loop-Ms"] = str(done.ms)
     return done.as_response()
+
+
+#: How long the simple decider waits for the person's connections before routing without them.
+CONNECTORS_TIMEOUT_S = 2.0
+
+
+async def _voice_connectors(scope: TenantScope, request: Request, sent: dict | None = None) -> dict | None:
+    """The person's connectors for the simple decider's route: the connected ones (the Connected apps and data list,
+    local vault or org catalogue, plus what the client sent: verified databases, custom connections) and those
+    available to connect, by id, label and kind only. None when none can be read in time: the route then goes
+    without them."""
+    from cowork.api.v1.endpoints.connectors.connections import list_connections
+    from cowork.services.connectors.specs._registry import registry
+
+    specs = registry.get_connectors()
+
+    def kind(engine: str) -> str:
+        return str((specs.get(engine) or {}).get("category") or "")
+    client = [c for c in (sent or {}).get("connectors") or [] if isinstance(c, dict) and c.get("connected") is not False]
+    try:
+        mine = await asyncio.wait_for(list_connections(scope, request), CONNECTORS_TIMEOUT_S)
+    except Exception as exc:  # noqa: BLE001 -- the route goes without connectors
+        logger.info("voice next: connectors unread (%s)", type(exc).__name__)
+        if not client:
+            return None
+        mine = []
+    connected = {c.engine: {"id": c.engine, "label": c.label or c.engine, "kind": kind(c.engine)} for c in mine}
+    for c in client:
+        engine = str(c.get("kind") or c.get("name") or "")[:60]
+        if engine and engine not in connected:
+            label = str((specs.get(engine) or {}).get("label") or c.get("name") or engine)[:60]
+            connected[engine] = {"id": engine, "label": label, "kind": kind(engine)}
+    return {"connected": list(connected.values()), "widgets": (sent or {}).get("widgets") is not False,
+            "available": [{"id": cid, "label": str(spec.get("label") or cid), "kind": kind(cid)}
+                          for cid, spec in specs.items() if cid not in connected]}
 
 
 class VoiceResolveRequest(BaseModel):
