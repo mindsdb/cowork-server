@@ -266,6 +266,8 @@ def test_a_submodule_in_a_files_way_leaves_the_sources_other_files_readable(add_
     source = add_source()
     clone = _clone(source)
     git(clone, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},{submodule}")
+    git(clone, "config", "user.email", "cowork@example.invalid")
+    git(clone, "config", "user.name", "Cowork Test")
     git(clone, "commit", "-m", "Add a submodule")
     source.library.store.update(source.source_id, lambda saved: setattr(
         saved, "applied_revision", git(clone, "rev-parse", "HEAD")))
