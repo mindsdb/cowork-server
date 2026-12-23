@@ -39,7 +39,7 @@ from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.units import FilesystemBusy, run_efs
 from cowork.harnesses.memory.policy import memory_reads_off
 from cowork.principal import caller_bearer, hub_credential_for, mindshub_credential
-from cowork.services import computer_platform, tool_router, voice, voice_apps, voice_consult, voice_memory, voice_operator, voice_screen, voice_step, voice_tools, voice_v2
+from cowork.services import computer_platform, tool_router, voice, voice_apps, voice_consult, voice_loop, voice_memory, voice_operator, voice_screen, voice_step, voice_tools, voice_v2
 from cowork.services.memory import build_turn_memory
 from cowork.services.mindshub_zdr import ZdrState, zdr_state
 
@@ -790,6 +790,59 @@ async def voice_step_pick(
     done = await voice_step.pick(body.say, body.context, access=access)
     response.headers["X-Voice-Step-Ms"] = str(done.ms)
     return done.as_reply()
+
+
+class VoiceNextRequest(BaseModel):
+    """One turn of the voice loop (step-loop.1): the goal in the person's words, what they said during the run, the
+    window's state and the steps so far."""
+
+    goal: str = Field(min_length=1, max_length=voice_loop.MAX_GOAL)
+    corrections: list[Annotated[str, Field(max_length=500)]] = Field(default_factory=list, max_length=voice_loop.MAX_CORRECTIONS)
+    run_id: str = Field(default="", max_length=100)
+    state: dict = Field(default_factory=dict)
+    history: list[dict] = Field(default_factory=list, max_length=voice_loop.MAX_HISTORY)
+
+    @field_validator("state", "history")
+    @classmethod
+    def _bounded(cls, value: Any) -> Any:
+        if len(json.dumps(value, default=str)) > 160_000:
+            raise ValueError("state and history are at most 160 KB each")
+        return value
+
+
+@router.post("/next", dependencies=[Depends(require(AuthenticatedInOrgMode))])
+async def voice_next_step(
+    body: VoiceNextRequest, request: Request, response: Response, scope: TenantScope = Depends(get_tenant_scope),
+) -> dict:
+    """The voice loop's one next step (``voice_loop.next_step``): the person's decisions model, and their planning
+    model in the same call when the run stops making progress. ``{contract, step, by, model, escalated, reason, ms}``.
+    404 with ``voice_loop`` off or off the desktop; 403 under ZDR or with computer control off, as /voice/step."""
+    from cowork.services import computer
+
+    if not get_app_settings().voice_loop or not computer.on_desktop():
+        raise HTTPException(status_code=404, detail="Not Found")
+    if (zdr := await _zdr_state(request, scope)) is not ZdrState.OFF:
+        raise _refuse_under_zdr(zdr)
+    if not await _computer_usable(scope, zdr):
+        raise HTTPException(status_code=403, detail={"code": "computer_unavailable", "message": "Computer control is off."})
+    access = await tool_router.access_for(scope, bearer=mindshub_credential(request), org_bearer=caller_bearer(request))
+    backends: list[Any] = []
+
+    async def planning() -> Any:
+        backend = await _planning_backend(scope)
+        if backend is None:
+            return None
+        backends.append(backend)
+        return backend.llm
+
+    try:
+        done = await voice_loop.next_step(goal=body.goal, corrections=body.corrections, state=body.state,
+                                          history=body.history, access=access, planning=planning)
+    finally:
+        for backend in backends:
+            await backend.close()
+    response.headers["X-Voice-Loop-Ms"] = str(done.ms)
+    return done.as_response()
 
 
 class VoiceAntonEpoch(BaseModel):

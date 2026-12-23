@@ -676,6 +676,17 @@ def typed_goal(answer: dict[str, Any]) -> dict[str, Any]:
     return {**answer, "tool_calls": calls} if calls else answer
 
 
+def loop_goal(answer: dict[str, Any], messages: list[Any]) -> dict[str, Any]:
+    """With the voice loop on (``voice_loop``, step-loop.1), an operate_computer call's goal is the person's own words
+    for the request, verbatim: the loop reads the goal each turn and writes any text to type itself, so nothing here
+    paraphrases it. Off, the answer is unchanged."""
+    if not get_app_settings().voice_loop or not (said := _person_request(messages)):
+        return answer
+    calls = [{**c, "arguments": {**(c.get("arguments") or {}), "goal": said[:voice_tools.MAX_OBJECTIVE_CHARS]}}
+             if c.get("name") == OPERATE_COMPUTER else c for c in answer.get("tool_calls") or []]
+    return {**answer, "tool_calls": calls} if calls else answer
+
+
 #: What a round may still do once a computer task for the person's request came back done.
 _ACTING = frozenset({OPERATE_COMPUTER, "open_app", LOOK_AT_SCREEN})
 
@@ -2037,7 +2048,8 @@ async def run_round(
 
     def finish(status: str, answer: dict[str, Any] | None = None, route: str = LLM_ROUTE) -> OperatorRound:
         if answer:
-            answer = typed_goal(done_stays_done(answer, messages))
+            answer = done_stays_done(answer, messages)
+            answer = loop_goal(answer, messages) if get_app_settings().voice_loop else typed_goal(answer)
         done = OperatorRound(
             answer=answer or {}, model=decided.model if route == DECISION_ROUTE and decided else model,
             ms=_ms(started), route=route,

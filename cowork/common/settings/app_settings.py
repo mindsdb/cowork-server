@@ -1695,6 +1695,18 @@ class AppSettings(Settings):
         ),
     )
 
+    voice_loop: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("COWORK_VOICE_LOOP"),
+        description=(
+            "Serve voice computer control as a loop at /api/v1/voice/next (cowork.services.voice_loop, contract "
+            "step-loop.1): each turn the desktop client sends the goal in the person's words, the window's "
+            "accessibility state and the steps so far, and gets back one exact next step from the person's decisions "
+            "model, or their planning model when it stops making progress. Off (default): /api/v1/voice/next is 404 "
+            "and voice computer control is unchanged."
+        ),
+    )
+
     browser_scope_key_file: str = Field(
         default="",
         validation_alias=AliasChoices("COWORK_BROWSER_SCOPE_KEY_FILE"),
