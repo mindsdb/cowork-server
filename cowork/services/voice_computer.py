@@ -1386,19 +1386,47 @@ def _notes(history: list[dict]) -> list[str]:
             if (h.get("call") or {}).get("tool") == "note"][-30:]
 
 
-def _numbers(text: str) -> set[str]:
-    return {n.rstrip(".,").replace(",", "") for n in re.findall(r"\d[\d.,:%]*", text)}
+#: Clock times ("9:00") are labels, not figures: kept out of the number check.
+_CLOCK = re.compile(r"\b\d{1,2}:\d{2}(?::\d{2})?\b")
+#: The most distinct figures read that answers may be computed from (pairs of them: kept small so a check still refuses).
+MAX_SOURCE_FIGURES = 80
+
+
+def _figures(text: str) -> list[tuple[float, int]]:
+    """The figures in *text*, each with its decimal places: "1,388" → (1388.0, 0), "4.5%" → (4.5, 1)."""
+    out = []
+    for n in re.findall(r"\d[\d,]*(?:\.\d+)?", _CLOCK.sub(" ", text)):
+        n = n.rstrip(",").replace(",", "")
+        out.append((float(n), len(n.split(".")[1]) if "." in n else 0))
+    return out
+
+
+def _derivable(value: float, places: int, have: list[float]) -> bool:
+    """Whether *value* is a figure read, or one computed from two of them (a difference, sum, ratio or percentage,
+    as rounded to its places, within 1%)."""
+    def near(x: float) -> bool:
+        return abs(x - value) <= max(0.5 * 10 ** -places, 0.01 * abs(value)) + 1e-9
+    if any(near(h) for h in have):
+        return True
+    for i, a in enumerate(have):
+        for b in have[i + 1:]:
+            if near(abs(a - b)) or near(a + b):
+                return True
+            for x, y in ((a, b), (b, a)):
+                if y and (near(x / y) or near(x / y * 100) or near((x - y) / y * 100) or near((y - x) / y * 100)):
+                    return True
+    return False
 
 
 def grounded(text: str, items: list[dict], notes: list[str], m: Map, *, screen: bool) -> str:
     """Why *text* can't stand as the answer ("" when it can): it must come from what was read (and noted, or shown
-    in the map when acting): every number in it there, and some of its words."""
+    in the map when acting): every figure in it there or computed from two there, and some of its words."""
     source = " ".join([*(f"{i.get('author', '')} {i.get('time', '')} {i.get('text', '')} {i.get('divider', '')}" for i in items),
                        *notes, *((f"{e.get('label') or ''} {e.get('value') or ''}" for e in m.elements) if screen else ())])
     if not source.strip():
         return "nothing_read"
-    have = _numbers(source)
-    if any(n not in have for n in _numbers(text)):
+    have = list(dict.fromkeys(v for v, _ in _figures(source)))[-MAX_SOURCE_FIGURES:]
+    if any(not _derivable(v, places, have) for v, places in _figures(text)):
         return "not_grounded"
     return "" if _target_words(text) & _target_words(source) else "not_grounded"
 

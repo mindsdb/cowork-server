@@ -909,3 +909,16 @@ def test_a_reads_until_and_sizes_are_clamped():
     assert "until" not in call({"ref": "S2", "direction": "here"})["args"]
     route = vc._route_tool(m)["function"]["parameters"]["properties"]["where"]["enum"]
     assert route == ["bring_up", "act", "read"]
+
+
+def test_a_comparison_answer_may_carry_figures_computed_from_the_two_reports():
+    m = vc.Map.of(slack())
+    ok = ["Signups are up 184 today, 1,388 against 1,204, about 15% more; revenue rose $710 to $9,020.",
+          "Today's revenue is up 8.5% on yesterday's $8,310, and signups grew 15.3%.",
+          "Together the two days brought 2,592 signups."]
+    for answer in ok:
+        assert vc.grounded(answer, READ_ITEMS, [], m, screen=False) == "", answer
+    for invented in ["Signups are up 40% today.", "Revenue hit $12,500 today.", "Signups rose by 300."]:
+        assert vc.grounded(invented, READ_ITEMS, [], m, screen=False) == "not_grounded", invented
+    # The report's clock times aren't figures to compute from.
+    assert vc._figures("statsbot 9:00 Daily stats: 1,388 signups, 4.5% churn") == [(1388.0, 0), (4.5, 1)]
