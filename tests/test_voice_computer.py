@@ -1007,3 +1007,29 @@ async def test_a_command_routes_to_act_and_a_reply_goal_leans_on_history(monkeyp
     models.plans = [("key", {"keys": "return"})]
     await _simple(models, "yes, the enter key", TERMINAL, [typed])
     assert "The goal reads like a reply" in seen[0]
+
+
+
+async def test_the_send_report_is_one_short_sentence_and_a_terminal_that_moved_has_new_output(monkeypatch):
+    reply = [{"author": "assistant", "text": "Here are four experiments: A, B, C and D, each with a short plan."}]
+    models = SimpleModels(monkeypatch, plans=[("answer", {"text": "Sent. Claude replied with four experiments. A is first."})])
+    got = await _simple(models, "ask it for experiments", TERMINAL, _sent_history({"settled": True, "items": reply}))
+    assert got.call["args"]["text"] == "Sent. Claude replied with four experiments."
+    # Terminal's text area value is capped from its start: the window moved, and no new items came through.
+    got = await _simple(SimpleModels(monkeypatch), "ask it", TERMINAL, _sent_history({"settled": True, "moved": True, "items": []}))
+    assert got.call["args"]["text"] == "Sent. There's new output on screen."
+
+
+async def test_a_yes_said_before_the_question_confirms_it_and_an_ask_keeps_what_was_typed(monkeypatch):
+    ret = {"tool": "key", "args": {"keys": "return"}}
+    typed = _ran({"tool": "type", "args": {"element": "E1", "text": "what's the build status?"}}, by="planning")
+    early = {"call": {"tool": "ask", "args": {"question": "Send it?", "confirm": ret}}, "by": "guard",
+             "result": {"yes": True, "said_before": True, "answer": "and send it"}}
+    got = await _simple(SimpleModels(monkeypatch), "type it and send it", TERMINAL, [typed, early])
+    assert (got.by, got.call) == ("confirmed", ret)
+    # Smoke test 4, n3: an ask with a correction in between made the next question "Send that to the terminal?".
+    corrected = {"call": {"tool": "ask", "args": {"question": "Which window?"}}, "by": "planning",
+                 "result": {"ok": True, "answer": "this one"}}
+    noted = {"call": {"tool": "note", "args": {"text": "the CLI chat is in front"}}, "by": "planning", "result": {"ok": True}}
+    asked, _ = vc.guarded(ret, vc.Map.of(TERMINAL), [typed, corrected, noted])
+    assert asked["args"]["question"] == 'Send "what\'s the build status?" to the terminal?'

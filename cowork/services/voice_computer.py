@@ -850,7 +850,7 @@ def _typed_before(history: list[dict], m: Map) -> str:
         if call.get("tool") in ("type", "replace"):
             args = call.get("args") or {}
             return str(args.get("text") or "") if str(args.get("element") or "") in m.by_ref else ""
-        if call.get("tool") not in ("wait", "scroll"):
+        if call.get("tool") not in ("wait", "scroll", "ask", "note"):  # an ask or a note in between keeps it
             return ""
     return ""
 
@@ -1512,9 +1512,12 @@ _IMPERATIVE = re.compile(
 _FOLLOW_UP = re.compile(r"(?i)^\W*(?:yes|yeah|yep|no|nope|ok(?:ay)?|right|exactly|that's|thats|you need to|"
                         r"you have to|not that|sí|si|no,)\b")
 REPORT_SYSTEM = """A person asked you to type something into a window on their computer and send it; it was sent, and
-the window was watched until it settled (or the watch ran out). Tell them, in one or two short spoken sentences, what
-happened: that it was sent and what came back (a reply, new output, the input clearing), only from the items given. If
-it hadn't settled, say it's still running. Never make up output. Call answer."""
+the window was watched until it settled (or the watch ran out). Tell them in one short spoken sentence after "Sent."
+what changed: the gist of the reply or new output (as "Sent. Claude replied with four experiments."), only from the
+items given; details only if they ask. If it hadn't settled, say it's still running. Never make up output. Call
+answer."""
+#: The report's length: "Sent." and one short sentence.
+MAX_REPORT_CHARS = 160
 
 
 def _after_send(history: list[dict]) -> dict | None:
@@ -1538,7 +1541,7 @@ def sent_report(after: dict) -> str:
     """The plain report of a send when no model can say more: still running, new output, or sent."""
     if after.get("settled") is False:
         return "Sent; it's still running."
-    if any(isinstance(i, dict) and i.get("text") for i in after.get("items") or ()):
+    if after.get("moved") or any(isinstance(i, dict) and i.get("text") for i in after.get("items") or ()):
         return "Sent. There's new output on screen."
     return "Sent." if after.get("cleared") is not False else "Sent, but I don't see a change yet."
 
@@ -1558,6 +1561,11 @@ async def _report_send(after: dict, planner: Any, goal: str, corrections: list[s
     call, bad = as_call(name, args, m, tools) if name == "answer" else (None, "no_pick")
     if call is not None:
         bad = grounded(call["args"]["text"], items, [], m, screen=False)
+    if call is not None and not bad:
+        # Held to "Sent." and one sentence: more only if the person asks.
+        lead = re.match(r"\s*(?:Sent[.;,]\s*)?([^.!?]*[.!?]?)", call["args"]["text"])
+        short = f"Sent. {lead.group(1).strip()}" if lead and lead.group(1).strip() else "Sent."
+        call["args"]["text"] = short if len(short) <= MAX_REPORT_CHARS else short[:MAX_REPORT_CHARS - 1].rsplit(" ", 1)[0] + "…"
     if call is None or bad:
         return {"tool": "answer", "args": {"text": plain}, "why": "sent"}, model, f"sent_report; {bad}"
     if after.get("settled") is False and "running" not in call["args"]["text"].casefold():
