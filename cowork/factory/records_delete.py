@@ -134,6 +134,7 @@ from cowork.factory.contract import (
     PendingRecordsDelete,
     RecordsDeleteRefusal,
 )
+from cowork.factory.ask_broker import finish_in_transaction
 from cowork.factory.ask_records import Harness
 from cowork.factory.environment import process_quarantine_bucket
 from cowork.factory.measurement_rollups import (
@@ -150,6 +151,7 @@ from cowork.factory.migrated_copy import (
 from cowork.factory.mindshub_reads import number_past_deleted_mark
 from cowork.factory.models import (
     FACTORY_METADATA,
+    AskRow,
     ClaudeHookReceipt,
     ClaudeHookWindow,
     FactoryChangeTurn,
@@ -1824,11 +1826,19 @@ def _engine_files_removed(*, db_uri: str, session_id: str, other_store: OtherSto
         if stored is None or not _engine_files_due(stored=stored, other_store=other_store):
             return
         row = SessionProjection.model_validate(stored.projection)
+        # No answer can reach the agent any more, so its kept cards go with its task.
+        cards = session.exec(select(AskRow).where(
+            AskRow.session_id == session_id, AskRow.kind == "kept_ask", AskRow.state == "open",
+        )).all()
+        for card in cards:
+            finish_in_transaction(session=session, row=card, state="withdrawn", source="sidecar", reason="Records deleted")
         # With its task gone the agent runs no turn, so a Stop stops its row at once.
         stored.projection = row.model_copy(update={
             "engine_files_pending": False, "records_deleted": True, "deleted_turn_index": None,
         }).model_dump(mode="json", exclude_computed_fields=True)
         session.add(stored)
+    if cards and other_store is None:
+        notifier_for(db_uri=db_uri).publish()
 
 
 def _control_store(*, code_root: CodeRoot) -> ControlPlaneStore | None:

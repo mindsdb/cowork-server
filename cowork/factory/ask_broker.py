@@ -23,7 +23,9 @@ from cowork.factory.ask_answers import (
     AskError, KeptDismiss, PlanAnswer, QuestionAnswer, WindowAnswer, claude_dialog, hook_plan, invalid_answer,
     prepare_opening, validate_answer,
 )
-from cowork.factory.contract import HOSTED_HARNESSES, AnswerRefusal, EngineWithdrawal
+from cowork.factory.contract import (
+    ASK_USER_TIMEOUT_SECONDS, COWORK_TOOL_TIMEOUT_SECONDS, HOSTED_HARNESSES, AnswerRefusal, EngineWithdrawal,
+)
 from cowork.factory.ask_records import (
     NONBLOCKING_ASK_KINDS, Ask, AskOpenedData, Harness, HookMatch, OpenAsk, Proposal, ask_from_row, ask_row,
     opened_ahead,
@@ -34,7 +36,7 @@ from cowork.factory.events import (
     AskSentData, AskWithdrawn, AskWithdrawnData,
     END_AGENT_REASON, ENGINE_INTERRUPTION_REASONS, USER_END_REASONS, EventSource, FactoryEvent, HarnessPick,
 )
-from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab, FactorySessionRow
+from cowork.factory.models import AskRow, EngineAdapterCursor, FactoryEventRow, FactoryHostedTab, FactorySessionRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import session_boundary
 from cowork.factory.session_state import INACTIVE_SESSION_STATES, WAITING_ASK_KINDS, SessionProjection
@@ -77,6 +79,9 @@ SESSION_WITHDRAWALS: dict[str, EngineWithdrawal] = {"session.launching": RELAUNC
 #: How long past a Codex engine ask's deadline the Factory waits for the
 #: engine's own record of the close before it asks the engine's broker.
 ENGINE_RECORD_GRACE = timedelta(minutes=2)
+#: How long before its harness gives up on a held question's call the Factory ends the call itself. It covers the
+#: call's way to the sidecar, which the harness's clock counts and the ask's ``opened_at`` doesn't, and the way back.
+HOLD_LIMIT_RESERVE = timedelta(minutes=1)
 #: Why the answer route refuses an answer to an open ask with 409: one of the
 #: agent's moves (``AnswerRefusal``), or an older ask of the same agent that
 #: waits for its answer first.
@@ -259,7 +264,7 @@ def _discard_unconfirmed_answer(*, session: Session, row: AskRow) -> None:
 def finish_in_transaction(*, session: Session, row: AskRow, state: TerminalState, reason: str = "", source: EventSource,
             at: datetime | None = None, answered_in: Literal["inbox", "auto"] = "inbox", pick: HarnessPick | None = None,
             answer_chars_in_tab: int | None = None, decision_in_tab: str | None = None,
-            approved: bool | None = None, decision: str | None = None) -> None:
+            approved: bool | None = None, decision: str | None = None, starts_clocks: bool = True) -> None:
     """Store the final state with its one event, in the caller's transaction.
     ``answered_in`` names who answered an ``answered`` ask: the user, or Auto. A sent
     answer that Auto gave stays Auto's when the agent's harness confirms it.
@@ -267,7 +272,8 @@ def finish_in_transaction(*, session: Session, row: AskRow, state: TerminalState
     reports for an ``answered_in_tab`` close; a window's unsent answer never counts.
     ``decision_in_tab`` is the decision the harness itself reports for that
     close, such as an Anton option's label. ``approved`` is an Anton approval
-    card's outcome (``AskAnsweredData.approved``)."""
+    card's outcome (``AskAnsweredData.approved``). ``starts_clocks`` is False for a close that is about to close
+    the agent's other asks too, so none of them reads as answerable in between."""
     if answered_in == "auto" and state == "answered" and answers_in_chat(row=row) and row.expiry_effect == "deny":
         # Only Anton's human answer broker can grant a write or browser-step approval.
         raise _in_chat()
@@ -322,6 +328,9 @@ def finish_in_transaction(*, session: Session, row: AskRow, state: TerminalState
         event = AskExpired(**scope, source=source, at=at, data=AskExpiredData(**receipt))
     session.add(row)
     append_in_transaction(session=session, event=event)
+    if starts_clocks:
+        # The ask may have held a later question of its agent, whose ten minutes start now.
+        start_clocks_in_transaction(session=session, agent=row, stopped_waiting=lambda _: False)
 
 
 def tab_only_in_transaction(*, session: Session, row: AskRow) -> None:
@@ -524,6 +533,66 @@ def ask_holders(*, rows: Iterable[AskRow], stopped_waiting: Callable[[str], bool
         elif queues_inbox_answers(row=row) and not stopped_waiting(row.ask_id):
             heads[agent] = row.ask_id
     return holders
+
+
+def clock_waits(*, row: AskRow | OpenAsk) -> bool:
+    """Whether the ask is an open ``ask_user`` question whose ten minutes have not started, because an older ask of
+    its agent held it when it opened (``mcp_questions.QuestionCalls.open``). It has no ``expires_at`` yet."""
+    return (row.state == "open" and row.sent_at is None and row.expires_at is None and row.kind == "question"
+            and held_by_tool_call(row=row) and row.expiry_effect == "no_answer")
+
+
+def hold_ends_at(*, opened_at: datetime) -> datetime:
+    """When a question that opened held ends, whatever its clock says: before its harness gives up on the call, which
+    ``COWORK_TOOL_TIMEOUT_SECONDS`` bounds. ``opened_at`` is the opening of the call's first ask."""
+    return opened_at + timedelta(seconds=COWORK_TOOL_TIMEOUT_SECONDS) - HOLD_LIMIT_RESERVE
+
+
+def _engine_stopping(*, session: Session, session_id: str | None) -> bool:
+    """Whether the user's Stop was still stopping the Codex engine agent's turn when its log ended."""
+    cursor = session.get(EngineAdapterCursor, session_id) if session_id is not None else None
+    return cursor is not None and cursor.cancel_requested
+
+
+def _hold_ends_at(*, session: Session, row: AskRow) -> datetime:
+    # A restart retry's ask opens later than the call its harness has timed since the first ask.
+    from cowork.factory.mcp_questions import retried_ask_id
+
+    original_id = retried_ask_id(ask_id=row.ask_id)
+    original = session.get(AskRow, original_id) if original_id is not None else None
+    return hold_ends_at(opened_at=(original or row).opened_at)
+
+
+def _open_agent_asks(*, session: Session, agent: AskRow) -> list[AskRow]:
+    """The open asks of ``agent``'s agent, in the order ``ask_holders`` reads them."""
+    return list(session.exec(select(AskRow).where(
+        AskRow.session_id == agent.session_id, AskRow.user_id == agent.user_id,
+        AskRow.project_id == agent.project_id, AskRow.state == "open",
+    ).order_by(AskRow.opened_at, AskRow.opened_seq, AskRow.ask_id)).all())
+
+
+def start_clocks_in_transaction(
+    *, session: Session, agent: AskRow, stopped_waiting: Callable[[str], bool],
+) -> list[str]:
+    """Start the ten minutes of each question of ``agent``'s agent that waited for an older ask (``clock_waits``) and
+    that none holds any more, in the caller's write, and return their ids. A clock that runs never pauses.
+
+    ``finish_in_transaction`` calls it as an ask closes. An older ask can also stop holding while it stays open, as
+    when the agent's harness took its answer, so ``AskBroker.settle_deadlines`` calls it too."""
+    if agent.session_id is None:
+        return []
+    rows = _open_agent_asks(session=session, agent=agent)
+    if not any(clock_waits(row=row) for row in rows):
+        return []
+    holders = ask_holders(rows=rows, stopped_waiting=stopped_waiting)
+    now = datetime.now(UTC)
+    started = []
+    for row in rows:
+        if clock_waits(row=row) and row.ask_id not in holders:
+            row.expires_at = min(now + timedelta(seconds=ASK_USER_TIMEOUT_SECONDS), _hold_ends_at(session=session, row=row))
+            session.add(row)
+            started.append(row.ask_id)
+    return started
 
 
 def _can_expire(*, row: AskRow | OpenAsk) -> bool:
@@ -992,19 +1061,17 @@ class AskBroker:
         twin are refused: a next-agent card behind an older ask takes its answer, since its agent keeps working."""
         if row.session_id is None or not (queues_inbox_answers(row=row) or claude_permission_dialog(row=row)):
             return
-        agent_asks = session.exec(select(AskRow).where(
-            AskRow.session_id == row.session_id, AskRow.user_id == row.user_id,
-            AskRow.project_id == row.project_id, AskRow.state == "open",
-        ).order_by(AskRow.opened_at, AskRow.opened_seq, AskRow.ask_id)).all()
+        agent_asks = _open_agent_asks(session=session, agent=row)
         # An ask whose engine no longer waits holds nothing, though its record has yet to close it.
         holders = ask_holders(rows=agent_asks, stopped_waiting=lambda ask_id: self.stopped_waiting(ask_id=ask_id))
         if row.ask_id in holders:
             raise _refused(reason="older_ask_open")
 
     def _dismiss_kept(self, *, session: Session, row: AskRow, body: object) -> _Reservation:
-        """A kept card's Dismiss, the only answer the answer route takes for one: Ask again and Answer go through a
-        ``kept_ask`` send record (``cowork.factory.kept_asks.claim_kept_line``). A Dismiss after Ask again or Answer
-        queued the line closes the card withdrawn, and the record is refused at its next queued write."""
+        """A kept card's Dismiss, the only answer the broker takes for one: Ask again and Answer go through a
+        ``kept_ask`` send record, or for a Codex engine agent through ``cowork.factory.engine_kept_line``
+        (``cowork.factory.kept_asks.claim_kept_line``). A Dismiss after Ask again or Answer queued the line closes the
+        card withdrawn, and the record is refused at its next queued write."""
         if row.state != "open":
             raise window_conflict(row=row)
         try:
@@ -1247,21 +1314,30 @@ class AskBroker:
                 db.add(row)
 
     def settle_deadlines(self, *, ask_ids: list[str], now: datetime) -> None:
-        """Recheck the snapshot's candidates under the same lock as delivery and confirmation."""
+        """Recheck the snapshot's candidates under the same lock as delivery and confirmation. A question whose ten
+        minutes have not started (``clock_waits``) starts them once nothing holds it, and expires with the hold's own
+        limit (``hold_ends_at``) while something does."""
         changed = []
         tab_only = False
+        started = False
         with writer_lock(db_uri=self.db_uri):
             self._drain_stopped(ask_ids=ask_ids)
             with write_transaction(db_uri=self.db_uri) as db:
                 for ask_id in ask_ids:
                     row = db.get(AskRow, ask_id)
+                    if row is not None and clock_waits(row=row):
+                        started |= bool(start_clocks_in_transaction(
+                            session=db, agent=row, stopped_waiting=lambda held: self.stopped_waiting(ask_id=held),
+                        ))
+                        if row.expires_at is None and _hold_ends_at(session=db, row=row) <= now:
+                            row.expires_at = now
                     if row is not None and _apply_deadline(
                         session=db, row=row, now=now, stopped_waiting=self.stopped_waiting(ask_id=ask_id),
                     ) is not None:
                         changed.append(ask_id)
                         tab_only |= row.state == "open"
             self.release_closed(ask_ids=changed)
-        if tab_only:
+        if tab_only or started:
             notifier_for(db_uri=self.db_uri).publish_state_change()
         elif changed:
             notifier_for(db_uri=self.db_uri).publish()
@@ -1341,21 +1417,28 @@ class AskBroker:
         """Settle holds from the previous process before serving the first snapshot.
 
         A Codex engine's records close its asks first: the replay reads an
-        answer the agent's Chat or the Inbox gave before the quit, and the
-        quit's own marker. Only an engine ask the replay leaves open closes
+        answer the agent's Chat or the Inbox gave before the quit, the user's
+        Stop, and the quit's own marker. Only an ask the replay leaves open closes
         here as "Cowork restarted", as after a crash. An Anton agent's
         question waited in the previous process's memory, so it closes here
         the same way. A Codex tab's hook ask, a sent one included, turns
         tab-only, since its call ended with the previous process, unless the
         agent's hooks showed it moved past a sent one (``_lose_hold``). A
         hand-off's card and the sub-issues' card (``opened_ahead``) had no
-        hold in the previous process, so both stay open.
+        hold in the previous process, so both stay open. So does a kept card,
+        and a Codex engine agent's card whose line the previous process was
+        sending takes a new click, unless Code already queued the line, which
+        answers the card. Its question that closes here stays as a kept card,
+        since no relaunch of a tab keeps it later, unless the user was
+        stopping the agent.
         """
         from cowork.factory.engine_events import drain_engine_events
+        from cowork.factory.engine_kept_line import cards_with_queued_lines
+        from cowork.factory.kept_asks import clear_kept_sent, keep_in_transaction
 
         with read_transaction(db_uri=self.db_uri) as db:
             engine_sessions = db.exec(select(AskRow.session_id).where(
-                AskRow.state == "open", AskRow.source == "engine", AskRow.harness == "codex_engine",
+                AskRow.state == "open", AskRow.kind != "kept_ask", AskRow.harness == "codex_engine",
                 col(AskRow.session_id).is_not(None),
             ).distinct()).all()
         for session_id in engine_sessions:
@@ -1365,6 +1448,7 @@ class AskBroker:
                 logger.exception("Could not replay a Codex engine session before closing its asks", extra={
                     "event": "operation_failed", "operation": "recover_engine_asks", "session_id": session_id,
                 })
+        queued_cards = cards_with_queued_lines(db_uri=self.db_uri)
         with writer_lock(db_uri=self.db_uri):
             changed = []
             tab_only = False
@@ -1373,6 +1457,18 @@ class AskBroker:
                 for row in rows:
                     if (row.kind == "skill_stop" or _from_page(row=row) or row.handoff is not None
                             or opened_ahead(kind=row.kind, source=row.source)):
+                        continue
+                    if row.kind == "kept_ask":
+                        # A hosted tab's card stays Sent for its send record, which outlives this process.
+                        if row.harness != "codex_engine" or row.sent_at is None:
+                            continue
+                        if row.ask_id in queued_cards:
+                            finish_in_transaction(session=db, row=row, state="answered", source="window",
+                                                  answered_in="inbox")
+                        else:
+                            clear_kept_sent(row=row)
+                            db.add(row)
+                        changed.append(row.ask_id)
                         continue
                     if claude_dialog(row=row):
                         if row.answerable_in == ["tab"] or row.sent_at is not None:
@@ -1392,7 +1488,10 @@ class AskBroker:
                     elif held_by_tool_call(row=row) or awaits_draft_pr_call(row=row) or (
                         row.harness == "codex_engine" and withdrawable(row=row)
                     ) or (answers_in_chat(row=row) and withdrawable(row=row)):
-                        finish_in_transaction(session=db, row=row, state="withdrawn", reason=COWORK_RESTARTED, source="sidecar")
+                        finish_in_transaction(session=db, row=row, state="withdrawn", reason=COWORK_RESTARTED, source="sidecar",
+                                              starts_clocks=False)
+                        if row.harness == "codex_engine" and not _engine_stopping(session=db, session_id=row.session_id):
+                            keep_in_transaction(session=db, row=row, cut="quit", reason=COWORK_RESTARTED)
                     else:
                         continue
                     changed.append(row.ask_id)

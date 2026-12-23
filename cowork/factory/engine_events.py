@@ -21,6 +21,7 @@ from cowork.factory.dialect import bound_db_uri
 from cowork.factory.engine_capture import EngineAskData, ask_data, is_ask_opening, is_confirmed_steer
 from cowork.factory.engine_event_map import ConfirmedSteer, project_engine_event
 from cowork.factory.event_stream import append_in_transaction
+from cowork.factory.kept_asks import keep_engine_closes_in_transaction
 from cowork.factory.models import EngineAdapterCursor, EngineAdapterWindow, FactoryEventRow, FactorySessionRecordRow
 from cowork.factory.prompt_origins import apply_engine_input
 from cowork.factory.notifier import notifier_for
@@ -369,6 +370,8 @@ class EngineEventAdapter:
                         if writes.opened is not None and writes.hold is not None:
                             holds.append((writes.opened, writes.hold))
                         released.extend(writes.closed)
+                # The user's Stop was still stopping the turn, whose end clears the mark.
+                stopping = cursor.cancel_requested
                 try:
                     if is_confirmed_steer(raw):
                         receipt = ConfirmedSteer.model_validate(raw.data)
@@ -409,6 +412,8 @@ class EngineEventAdapter:
                                                      project_id=owner.project_id, work_item_id=owner.work_item_id)
                         if event.kind in {"turn.ended", "failed"}:
                             released.extend(withdraw_for_session_event(session=db, event=event))
+                        if event.kind == "turn.ended" and not stopping:
+                            keep_engine_closes_in_transaction(session=db, launch=owner, ended=event)
                 if "factory_tray_instruction" in raw.data:
                     from cowork.factory.tray_native import read_engine_receipt
 
