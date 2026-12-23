@@ -832,8 +832,8 @@
      selected states, the focus ring) drawn from those variables. Every rule
      is inside :where() and the sheet goes first in the head, so any style of
      the page's own wins. The root takes the theme's background only when the
-     page leaves its own transparent, and the color scheme only when the
-     page's text color follows the scheme (its own text color stays on the
+     page leaves its own transparent (the surface in dark), and the color
+     scheme only when the page's text follows the theme (its own text color stays on the
      browser's canvas, so dark text is never put on a dark background). */
   try {
     var THEMES = { light: 1, dark: 1 };
@@ -887,6 +887,43 @@
       sheet.textContent = BASE_CSS;
       head.insertBefore(sheet, head.firstChild);  // first: every style of the page's own comes after it
     };
+    /* Whether the page's text follows the theme, read from its own styles and never by flipping its attributes
+       (a page watching data-theme would redraw): its sheets key off data-theme, prefers-color-scheme or
+       light-dark(), or it sets no text color of its own on the root or body. Kept per load, read again when its
+       sheets change. A sheet from another origin can't be read and counts as nothing. */
+    var followsCache = null;
+    var followsKey = -1;
+    var THEMED_RULE = /data-theme|prefers-color-scheme|light-dark\s*\(/i;
+    var followsTheme = function () {
+      var sheets = document.styleSheets;
+      var n = sheets ? sheets.length : 0;
+      if (followsCache !== null && followsKey === n) return followsCache;
+      var root = document.documentElement;
+      var body = document.body;
+      var themed = false;
+      var own = !!((body && body.style && body.style.color) || (root && root.style && root.style.color));
+      var hits = function (sel) {
+        try { return !!((root && root.matches && root.matches(sel)) || (body && body.matches && body.matches(sel))); }
+        catch (inner) { return false; }
+      };
+      var walk = function (rules) {
+        for (var i = 0; rules && i < rules.length && !themed; i++) {
+          var rule = rules[i];
+          if (THEMED_RULE.test(String(rule.cssText || ''))) { themed = true; return; }
+          if (rule.cssRules) walk(rule.cssRules);
+          if (rule.selectorText && rule.style && rule.style.color && hits(rule.selectorText)) own = true;
+        }
+      };
+      for (var s = 0; s < n && !themed; s++) {
+        try {
+          if (sheets[s].ownerNode && sheets[s].ownerNode.id === BASE_ID) continue;
+          walk(sheets[s].cssRules);
+        } catch (inner) { /* another origin's sheet */ }
+      }
+      followsCache = themed || !own;
+      followsKey = n;
+      return followsCache;
+    };
     var computed = function (el, prop) {
       if (!el || typeof window.getComputedStyle !== 'function') return null;
       return String(window.getComputedStyle(el)[prop] || '');
@@ -897,16 +934,8 @@
     var applyTheme = function () {
       var root = document.documentElement;
       if (!theme || !root) return;
-      // The scheme only where the page's text follows the theme (by data-theme, as the skill styles it, or by the
-      // color scheme): its text the same under both is its own color.
-      root.dataset.theme = 'light';
-      root.style.colorScheme = 'light';
-      var light = computed(document.body || root, 'color');
-      root.dataset.theme = 'dark';
-      root.style.colorScheme = 'dark';
-      var dark = computed(document.body || root, 'color');
       root.dataset.theme = theme;
-      var own = light !== null && light === dark;
+      var own = !followsTheme();
       if (own) root.style.removeProperty ? root.style.removeProperty('color-scheme') : (root.style.colorScheme = '');
       else root.style.colorScheme = theme;
       if (!hostVars) return;
@@ -920,7 +949,9 @@
       if (paintedBg) root.style.removeProperty('background-color');
       paintedBg = false;
       if (!own && clear(computed(root, 'backgroundColor')) && clear(computed(document.body, 'backgroundColor'))) {
-        root.style.setProperty('background-color', 'var(--host-bg, Canvas)');
+        // In dark, the viewer's surface around it, so the page blends in.
+        root.style.setProperty('background-color', theme === 'dark' ? 'var(--host-surface, var(--host-bg, Canvas))'
+          : 'var(--host-bg, Canvas)');
         paintedBg = true;
       }
     };
