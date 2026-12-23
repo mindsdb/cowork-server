@@ -828,7 +828,8 @@ def test_a_title_change_that_is_only_a_count_is_no_evidence():
 
 
 def test_each_round_goes_to_the_round_log_by_ref_and_role_only(tmp_path, monkeypatch):
-    monkeypatch.setenv("LOG_DIR", str(tmp_path))
+    assert vc.round_log_path().parent.name == "logs"
+    monkeypatch.setattr(vc, "round_log_path", lambda: tmp_path / vc.ROUND_LOG)
     m = vc.Map.of(slack())
     out = vc.Next(call={"tool": "type", "args": {"element": "E4", "text": "secret words"}}, by="planning", branch="in_window",
                   ms=42, reason="evidence_unchanged")

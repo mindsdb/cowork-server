@@ -491,6 +491,8 @@ _APP_SETTINGS_PATH = "cowork/common/settings/app_settings.py"
 _ACCOUNT_LEVEL_COWORK_HOME_CALLS = Counter(
     _callsite(*spec)
     for spec in (
+        # The voice loop's round log sits beside the desktop's cowork-server.log: the install's, not an organization's.
+        ("cowork/services/voice_computer.py", "round_log_path", "cowork_home() / 'logs' / ROUND_LOG"),
         # The dotenv and provider config must survive organization switches.
         ("cowork/server.py", "create_app.env_path", "cowork_home() / '.env'"),
         ("cowork/migrations.py", "_ENV_PATH", "cowork_home() / '.env'"),

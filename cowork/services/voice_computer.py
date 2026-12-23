@@ -29,7 +29,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -1399,16 +1398,16 @@ async def simple_call(*, goal: str, corrections: list[str], map_: dict, history:
     return _done(out, started, goal)
 
 
-#: The round log beside the server's: one JSON line per round, no words and no images, rotated at this size.
+#: The round log in the install's logs folder: one JSON line per round, no words and no images, rotated at this size.
 ROUND_LOG = "voice-computer.jsonl"
 ROUND_LOG_MAX_BYTES = 5_000_000
 
 
 def round_log_path() -> Path:
+    """In the install's logs folder, beside the desktop's cowork-server.log (not per organization)."""
     from cowork.common.paths import cowork_home
 
-    configured = Path(os.getenv("LOG_DIR") or "")
-    return (configured if configured.is_absolute() else cowork_home() / "logs") / ROUND_LOG
+    return cowork_home() / "logs" / ROUND_LOG
 
 
 def record_round(out: Next, decider: str) -> None:
