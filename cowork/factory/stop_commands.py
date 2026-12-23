@@ -10,6 +10,7 @@ from sqlmodel import Session, col, select
 
 from cowork.factory import session_wrap_up, work_item_cleanup_stops, work_item_close_ends
 from cowork.factory.contract import STOP_SESSION_ID_MAX_CHARS, TRAY_RECENT_PROMPTS, StopHow
+from cowork.factory.deleted_projects import deleted_project_coordinators
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
     STREAM_SOURCES,
@@ -121,6 +122,9 @@ class StopBatch(BaseModel):
     ending_agents: list[work_item_close_ends.ClosingAgent] = Field(
         default_factory=list, exclude_if=lambda agents: not agents,
     )
+    #: The session ids of deleted projects' coordinators that haven't ended: desktop main ends each one through End
+    #: agent's path (``deleted_projects``). Not entries of ``ending_agents``, whose every entry names a work item.
+    ending_coordinators: list[str] = Field(default_factory=list, exclude_if=lambda session_ids: not session_ids)
 
 
 class NoSuchAgent(Exception):
@@ -197,8 +201,10 @@ def _batch(session: Session, owner: str, commands: list[StopCommand], *, ready_o
                 ))
     holders, retiring = work_item_cleanup_stops.stopped_holders(session, owner)
     ending, ends_later = work_item_close_ends.ending_agents(session=session, owner=owner, at=datetime.now(UTC))
-    return StopBatch(commands=commands, pending=pending or retiring or bool(ending) or ends_later, watches=watches,
-                     cleanup_holders=holders, ending_agents=ending)
+    coordinators = [row.session_id for row in deleted_project_coordinators(session=session, owner=owner)
+                    if row.projection["state"] != "done"]
+    return StopBatch(commands=commands, pending=pending or retiring or bool(ending) or ends_later or bool(coordinators),
+                     watches=watches, cleanup_holders=holders, ending_agents=ending, ending_coordinators=coordinators)
 
 
 def _append(session: Session, record: FactorySessionRow, data: StopRequestedData | StopUpdatedData | StoppedData,

@@ -10,6 +10,7 @@ from sqlmodel import Session, col, select
 
 from cowork.factory.contract import HOSTED_HARNESSES
 from cowork.factory.coordinator_successors import visible_coordinator
+from cowork.factory.deleted_projects import is_deleted_projects_coordinator, stored_projects
 from cowork.factory.events import Stopped
 from cowork.factory.claude_hook_watch import open_window
 from cowork.factory.models import ClaudeHookPolicy, FactoryEventRow, FactoryHostedTab, FactorySessionRow
@@ -221,13 +222,15 @@ def _public_rows(*, session: Session, stored: Iterable[FactorySessionRow]) -> li
 
 
 def read_session_rows(*, session: Session) -> list[SessionRow]:
-    """Read the agents at the caller's snapshot cursor, including ended agents, each with its last finding."""
+    """Read the agents at the caller's snapshot cursor, including ended agents, each with its last finding. A deleted
+    project's coordinator is left out."""
     from cowork.factory.findings_document import session_report_summaries
     from cowork.factory.library import page_summary_lines
 
-    stored = list(session.exec(select(FactorySessionRow).where(
+    projects = stored_projects(session=session)
+    stored = [row for row in session.exec(select(FactorySessionRow).where(
         visible_coordinator(col(FactorySessionRow.session_id)),
-    ).order_by(FactorySessionRow.session_id)))
+    ).order_by(FactorySessionRow.session_id)) if not is_deleted_projects_coordinator(row=row, projects=projects)]
     by_project: dict[tuple[str, str], list[str]] = {}
     for row in stored:
         by_project.setdefault((row.user_id, row.project_id), []).append(row.session_id)

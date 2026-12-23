@@ -22,6 +22,7 @@ import logging
 from collections import defaultdict
 from collections.abc import Callable, Collection
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import get_args
 
 from pydantic import ValidationError
@@ -48,6 +49,7 @@ from cowork.factory.change_decisions import current_work_items, undo_available
 from cowork.factory.contract import FIRST_AGENTS, AnswerHistoryWithdrawal
 from cowork.factory.coordinator_lifecycle import reviewing_replacement
 from cowork.factory.coordinator_suggestions import window_suggestions
+from cowork.factory.deleted_projects import StoredProjects, stored_projects
 from cowork.factory.dialect import json_type_of
 from cowork.factory.launch_frame import launch_part_labels
 from cowork.factory.library_contracts import ANALYSIS_KINDS
@@ -59,8 +61,8 @@ from cowork.factory.handoffs import (
 from cowork.factory.inbox_new import marked_seqs, read_unread
 from cowork.factory.kind_of_work import personal_kind_behind_override
 from cowork.factory.models import (
-    AskRow, FactoryEventRow, FactoryRuleTurn, FactorySendRecordRow, FactorySessionRecordRow, FactoryWorkItemMember,
-    FactoryWorkItemRow, LibraryPageRow,
+    AskRow, FactoryEventRow, FactoryRuleTurn, FactorySendRecordRow, FactorySessionRecordRow, FactorySessionRow,
+    FactoryWorkItemMember, FactoryWorkItemRow, LibraryPageRow,
 )
 from cowork.factory.memory_versions import blocked_rule_undos
 from cowork.factory.permission_contracts import AgentFolder, AntonWriteApproval, EnginePermission, engine_permission
@@ -596,6 +598,18 @@ def _open_asks(
     return result
 
 
+def _without_deleted_coordinators[A: OpenAsk](*, session: Session, projects: StoredProjects, asks: list[A]) -> list[A]:
+    """``asks`` without the ones a deleted project's coordinator asks. The project's other asks stay."""
+    gone = [ask for ask in asks if projects.deleted(ask.project_id)]
+    if not gone:
+        return asks
+    coordinators = set(session.exec(select(FactorySessionRow.session_id).where(
+        col(FactorySessionRow.session_id).in_({ask.session_id for ask in gone if ask.session_id is not None}),
+        col(FactorySessionRow.projection)["flow_agent"].as_string() == "coordinator",
+    )))
+    return [ask for ask in asks if ask.session_id not in coordinators]
+
+
 def with_members[Q: Select](query: Q) -> Q:
     """``query`` over ``factory_events`` with each event's session's work
     item membership outer-joined beside it, NULL for a session that joined
@@ -816,13 +830,14 @@ def _read_snapshot(
         )
         texts = texts_on_their_way(session=session, agents=[row for row in rows if row.state == "idle"])
         costs = read_session_costs(session=session, rows=rows, owner_user_id=owner_user_id, now=now)
+        shown = partial(_without_deleted_coordinators, session=session, projects=stored_projects(session=session))
         return FactoryState(
             as_of_seq=position.last_seq, epoch=position.epoch, included=sorted(set(include)),
-            open_asks=_open_asks(session=session, now=now, owner=owner_user_id, stopped_waiting=stopped_waiting),
-            recent_rule_saves=_recent_rule_saves(session=session, owner=owner_user_id, now=now),
-            recent_change_cards=_recent_change_cards(session=session, owner=owner_user_id, now=now),
-            recent_expired_asks=_recent_expired_asks(session=session, owner=owner_user_id),
-            recent_restarted_asks=_recent_restarted_asks(session=session, owner=owner_user_id),
+            open_asks=shown(asks=_open_asks(session=session, now=now, owner=owner_user_id, stopped_waiting=stopped_waiting)),
+            recent_rule_saves=shown(asks=_recent_rule_saves(session=session, owner=owner_user_id, now=now)),
+            recent_change_cards=shown(asks=_recent_change_cards(session=session, owner=owner_user_id, now=now)),
+            recent_expired_asks=shown(asks=_recent_expired_asks(session=session, owner=owner_user_id)),
+            recent_restarted_asks=shown(asks=_recent_restarted_asks(session=session, owner=owner_user_id)),
             sessions=[
                 SnapshotSessionRow(**dict(row), owes_start_line=row.session_id in owed,
                                    latest_page=pages.get(row.session_id), codex_telemetry_missing=row.session_id in missing,
@@ -875,9 +890,11 @@ def read_started_rows(*, db_uri: str, owner_user_id: str, work_item_id: str) -> 
             return FactoryStartedRows(
                 epoch=position.epoch, as_of_seq=position.last_seq,
                 work_items=_work_items(session=session, owner_user_id=owner_user_id, include=(), only=work_item_id),
-                open_asks=_open_asks(
-                    session=session, now=now, owner=owner_user_id, stopped_waiting=stopped_waiting,
-                    work_item_id=work_item_id,
+                open_asks=_without_deleted_coordinators(
+                    session=session, projects=stored_projects(session=session), asks=_open_asks(
+                        session=session, now=now, owner=owner_user_id, stopped_waiting=stopped_waiting,
+                        work_item_id=work_item_id,
+                    ),
                 ),
             )
 
