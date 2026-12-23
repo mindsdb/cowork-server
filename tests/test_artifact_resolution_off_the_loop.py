@@ -1012,8 +1012,11 @@ async def test_a_non_owner_is_refused_access_before_any_read(
 class _StuckFileStore:
     """Every call that names a path under COWORK_HOME, made on a worker
     thread, blocks until ``release``, as calls on a hard NFS mount do while
-    the file server doesn't answer. Counts the calls blocked now and at most.
-    A call on a descriptor alone goes through: its open already stuck."""
+    the file server doesn't answer. Counts the calls blocked now and at most
+    that a request through ``_marked`` made, so a thread an earlier test in
+    this process left running, which shares COWORK_HOME, blocks but isn't
+    counted. A call on a descriptor alone goes through: its open already
+    stuck."""
 
     def __init__(self) -> None:
         self.blocked = 0
@@ -1041,14 +1044,17 @@ class _StuckFileStore:
             if threading.current_thread() is not threading.main_thread() and self._names_the_store(
                 parameters=parameters, args=args, kwargs=kwargs
             ):
-                with self._lock:
-                    self.blocked += 1
-                    self.most = max(self.most, self.blocked)
+                counted = _request.get(None) is not None
+                if counted:
+                    with self._lock:
+                        self.blocked += 1
+                        self.most = max(self.most, self.blocked)
                 try:
                     self._released.wait(timeout=60)
                 finally:
-                    with self._lock:
-                        self.blocked -= 1
+                    if counted:
+                        with self._lock:
+                            self.blocked -= 1
             return real(*args, **kwargs)
 
         return call
@@ -1109,7 +1115,9 @@ async def test_with_every_file_store_call_stuck_the_projects_list_answers(
     monkeypatch.setattr(db_session.settings.database, "pool_timeout", 10)
     storage = db_session.settings.storage
     members = [f"5c0a1e5e-0000-4000-8000-0000000001{n:02d}" for n in range(storage.efs_slots // storage.efs_share + 1)]
-    transport = httpx.ASGITransport(app=create_app(), raise_app_exceptions=False)
+    # _marked: the stuck store counts the calls this test's requests make, not
+    # those of a thread another test left running under the same COWORK_HOME.
+    transport = httpx.ASGITransport(app=_marked(create_app()), raise_app_exceptions=False)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         warm = await client.get("/api/v1/projects/", headers=_as(FIRST_MEMBER))
         assert warm.status_code == 200, warm.text
