@@ -34,9 +34,10 @@ from alembic.script import ScriptDirectory
 from sqlmodel import Session, SQLModel
 
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.common.settings.user_settings import current_settings_scope
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
-from cowork.factory import connection_rules, launches, lineage, relaunch, write_path
+from cowork.factory import caller, connection_rules, launches, lineage, relaunch, write_path
 from cowork.factory.library_contracts import NameFolding
 from cowork.factory.models import FactoryWorkItemRow
 from cowork.factory.shared_context import SharedContextWrite, save_shared_context
@@ -79,6 +80,26 @@ def loopback_server():
 @pytest.fixture(autouse=True)
 def rules_on(monkeypatch):
     monkeypatch.setattr(connection_rules, "rules_enabled", True)
+
+
+_organization_id = caller.organization_id
+
+
+@pytest.fixture(autouse=True)
+def test_organization(monkeypatch):
+    """Give the Factory's transactions on PostgreSQL ``TEST_ORGANIZATION`` where the test binds no caller, in the
+    test's own threads too. A default can hide product code that lost its caller, so a test of the organization
+    itself takes ``no_default_organization``."""
+    def organization_or_default() -> str:
+        return postgres_databases.TEST_ORGANIZATION if current_settings_scope() is None else _organization_id()
+
+    monkeypatch.setattr(caller, "organization_id", organization_or_default)
+
+
+@pytest.fixture
+def no_default_organization(test_organization, monkeypatch) -> None:
+    """Read the organization from the caller alone, as the server does."""
+    monkeypatch.setattr(caller, "organization_id", _organization_id)
 
 
 #: The go check's budget in these tests, in seconds, for a go (``launches.use_go``) and a relaunch

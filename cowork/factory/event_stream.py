@@ -41,6 +41,7 @@ from cowork.coding.redaction import (
     sanitize_with_remaining_budget,
 )
 from cowork.factory.contract import SESSION_EVENT_KINDS
+from cowork.factory.dialect import on_postgresql
 from cowork.factory.environment import factory_desktop_owner
 from cowork.factory.events import (
     ENVELOPE_FIELDS, NOT_BACK_REASON, PROCESS_EXIT_REASON, FactoryEvent, MailSent, Stopped, ToolUsed, TurnEnded,
@@ -48,6 +49,7 @@ from cowork.factory.events import (
 )
 from cowork.factory.inbox_new import mark_new
 from cowork.factory.input_contracts import MAX_INPUT_SPANS
+from cowork.factory.epoch import writable_stream
 from cowork.factory.models import STREAM_ROW_ID, FactoryEventRow, FactorySessionRow, FactoryStreamState
 from cowork.factory.notifier import notifier_for
 from cowork.factory.records import update_session_records
@@ -320,9 +322,7 @@ def commit_work_item_change[T](
 def _store_event(
     *, session: Session, event: FactoryEvent, received_at: datetime, preview: _EventPreview
 ) -> FactoryEventRow:
-    stream = session.get(FactoryStreamState, STREAM_ROW_ID)
-    if stream is None:
-        raise RuntimeError("factory_stream has no row: the factory lineage hasn't run on this database")
+    stream = writable_stream(session=session)
     stream.last_seq += 1
     row = FactoryEventRow(
         seq=stream.last_seq,
@@ -527,8 +527,13 @@ def first_bytes(*, text: str, limit: int) -> str:
 
 
 def read_stream_position(*, session: Session) -> StreamPosition:
-    """The stream's position, read in ``session``'s transaction."""
+    """The stream's position, read in ``session``'s transaction. An
+    organization that has written nothing on PostgreSQL has no stream yet, and
+    its position is epoch 0, which no stream ever has. So a cursor from before
+    its first write is stale, and the client reads the state again."""
     stream = session.get(FactoryStreamState, STREAM_ROW_ID)
+    if stream is None and on_postgresql(session):
+        return StreamPosition(epoch=0, last_seq=0)
     if stream is None:
         raise RuntimeError("factory_stream has no row: the factory lineage hasn't run on this database")
     return StreamPosition(epoch=stream.epoch, last_seq=stream.last_seq)

@@ -46,6 +46,13 @@ ONLY``: every query in a batch sees one snapshot, and a write fails at once.
 Postgres keeps its own files, so ``delete_transaction`` and
 ``checkpoint_truncate`` run no ``VACUUM`` or checkpoint there.
 
+Every PostgreSQL transaction here also names its organization, which the
+policies on the Factory's tables compare with each row's ``org_id``
+(``cowork.factory.organization_schema``). A helper reads it from the caller
+(``caller.organization_id``) before it takes a lock or a connection, and
+raises when there is none. Code that reads a Factory table on another session,
+such as cowork's project delete, calls ``work_for_organization`` on it first.
+
 Usage::
 
     with write_transaction(db_uri=uri) as session:
@@ -64,11 +71,15 @@ from contextlib import contextmanager
 from typing import NamedTuple
 
 from sqlalchemy import create_engine, event
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 from sqlmodel import Session
 
+from cowork.common.settings.app_settings import get_app_settings
+from cowork.db.session import log_slow_statements, postgres_session_options
+from cowork.factory import caller
 from cowork.factory.connection_rules import APP_RULES, BUSY_TIMEOUT_MS, install_connection_rules
-from cowork.factory.dialect import is_postgresql_uri
+from cowork.factory.dialect import is_postgresql_uri, on_postgresql
+from cowork.factory.organization_schema import ORGANIZATION_SETTING
 from cowork.services.shared_resources import advisory_lock_key
 
 logger = logging.getLogger(__name__)
@@ -95,6 +106,9 @@ _POSTGRESQL_WRITER_BEGIN = (
     f"SELECT pg_advisory_xact_lock({FACTORY_WRITE_LOCK_KEY})",
 )
 _POSTGRESQL_READER_BEGIN = ("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",)
+#: The engine option, and the ``Session.info`` key, that hold a PostgreSQL
+#: transaction's organization.
+_ORGANIZATION = "factory_organization"
 
 
 class WalCheckpoint(NamedTuple):
@@ -124,6 +138,39 @@ class _FactoryEngines:
     def dispose(self) -> None:
         self.writer.dispose()
         self.readers.dispose()
+
+    def organization(self) -> str | None:
+        """The caller's organization, which a transaction on PostgreSQL works for; None on SQLite."""
+        return caller.organization_id() if self.postgresql else None
+
+
+def _session(*, engine: Engine, organization: str | None, expire_on_commit: bool = False) -> Session:
+    """A session on ``engine`` whose every transaction works for ``organization``."""
+    if organization is None:
+        return Session(engine, expire_on_commit=expire_on_commit)
+    session = Session(engine.execution_options(**{_ORGANIZATION: organization}), expire_on_commit=expire_on_commit)
+    session.info[_ORGANIZATION] = organization
+    return session
+
+
+def organization_of(*, session: Session) -> str | None:
+    """The organization a Factory ``session`` works for; None on SQLite. A
+    process-wide map keyed by a value one organization counts, such as an
+    event's ``seq``, adds this to its key."""
+    return session.info.get(_ORGANIZATION)
+
+
+def _set_organization(*, connection: Connection, organization: str) -> None:
+    # SET LOCAL takes no parameter. set_config's third argument gives it the same life, one transaction.
+    connection.exec_driver_sql("SELECT set_config(%s, %s, true)", (ORGANIZATION_SETTING, organization))
+
+
+def work_for_organization(*, session: Session, org_id: str | None) -> None:
+    """Let the open transaction of a session that isn't the Factory's read and
+    write the Factory's rows of the organization ``org_id``. It does nothing on
+    SQLite, whose rows name no organization, nor for a caller with none."""
+    if org_id is not None and on_postgresql(session):
+        _set_organization(connection=session.connection(), organization=org_id)
 
 
 def casefold(text: str) -> str:
@@ -168,15 +215,31 @@ def _engine(*, db_uri: str, begin: str, pool_size: int) -> Engine:
 
 
 def _postgresql_engine(*, db_uri: str, begin: tuple[str, ...], pool_size: int) -> Engine:
-    """A PostgreSQL engine whose transactions run ``begin`` first. The driver
-    opens each transaction at its first statement, so ``begin``'s statements
-    are that transaction's first."""
-    engine = create_engine(db_uri, pool_size=pool_size, max_overflow=0, pool_pre_ping=True, hide_parameters=True)
+    """A PostgreSQL engine whose transactions run ``begin`` first and then set
+    their organization. The driver opens each transaction at its first
+    statement, so ``begin``'s statements are that transaction's first, as
+    ``SET TRANSACTION`` must be. The operator's limits for the server's own
+    engine (``DatabaseSettings``) hold here too, except the pool's size."""
+    database = get_app_settings().database
+    options = postgres_session_options(database)
+    engine = create_engine(
+        db_uri,
+        connect_args={"options": options} if options else {},
+        pool_size=pool_size,
+        max_overflow=0,
+        pool_timeout=database.pool_timeout,
+        pool_recycle=database.pool_recycle,
+        pool_pre_ping=True,
+        hide_parameters=True,
+    )
+    if database.slow_statement_log_ms:
+        log_slow_statements(engine, threshold_ms=database.slow_statement_log_ms)
 
     @event.listens_for(engine, "begin")
     def _begin(connection) -> None:
         for statement in begin:
             connection.exec_driver_sql(statement)
+        _set_organization(connection=connection, organization=connection.get_execution_options()[_ORGANIZATION])
 
     return engine
 
@@ -225,8 +288,9 @@ def write_transaction(*, db_uri: str) -> Iterator[Session]:
     write, it waits ``busy_timeout`` and fails with "database is locked".
     """
     engines = _engines_for(db_uri=db_uri)
+    organization = engines.organization()
     with engines.write_lock:
-        with Session(engines.writer, expire_on_commit=False) as session:
+        with _session(engine=engines.writer, organization=organization) as session:
             with session.begin():
                 yield session
             pages = session.info.pop("library_pages_to_publish", ())
@@ -361,7 +425,7 @@ def read_transaction(*, db_uri: str) -> Iterator[Session]:
     here fails at once with "attempt to write a readonly database".
     """
     engines = _engines_for(db_uri=db_uri)
-    with Session(engines.readers, expire_on_commit=False) as session:
+    with _session(engine=engines.readers, organization=engines.organization()) as session:
         with session.begin():
             yield session
 
@@ -375,7 +439,11 @@ def startup_sessions(*, db_uri: str) -> Iterator[tuple[Session, Session]]:
     """
     engines = _FactoryEngines(db_uri=db_uri)
     try:
-        with Session(engines.readers) as reader, Session(engines.writer) as writer:
+        organization = engines.organization()
+        with (
+            _session(engine=engines.readers, organization=organization, expire_on_commit=True) as reader,
+            _session(engine=engines.writer, organization=organization, expire_on_commit=True) as writer,
+        ):
             yield reader, writer
     finally:
         engines.dispose()

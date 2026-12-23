@@ -14,14 +14,14 @@ from sqlmodel import Session, col, select
 from cowork.capability_tokens import CapabilityRecord, SessionScope
 from cowork.factory.claude_proxy_usage import observed_models
 from cowork.factory.contract import LaunchMode
-from cowork.factory.dialect import bound_db_uri, insert_for, on_postgresql
+from cowork.factory.dialect import bound_db_uri, conflict_target, insert_for, on_postgresql
+from cowork.factory.epoch import writable_stream
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.measurement_contracts import SQLITE_MAX
 from cowork.factory.measurement_queue import next_due
 from cowork.factory.measurement_timing import SETTLE_DELAY
 from cowork.factory.models import (
-    STREAM_ROW_ID, ClaudeManagedSettings, FactoryEventRow, FactorySessionRecordRow, FactorySessionRow, FactoryStreamState,
-    MeasurementClock, PendingClaudeObservation, PendingMeasurement,
+    ClaudeManagedSettings, FactoryEventRow, FactorySessionRecordRow, FactorySessionRow, MeasurementClock, PendingClaudeObservation, PendingMeasurement,
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.claude_hook_watch import remember_policy
@@ -73,7 +73,8 @@ def _turn(session: Session, session_id: str, launch_seq: int, observation: Obser
     matches = session.execute(clocks.add_columns(sa.func.max(sa.case((eligible, 1), else_=0))).where(
         candidate, MeasurementClock.began_at <= observation.at,
         sa.or_(col(MeasurementClock.ended_at).is_(None), col(MeasurementClock.ended_at) >= observation.at),
-    ).group_by(MeasurementClock.session_id, MeasurementClock.turn_index).limit(2)).all()
+    # Every column of the clock: the two that key it on SQLite aren't its whole key on PostgreSQL.
+    ).group_by(*MeasurementClock.__table__.columns).limit(2)).all()
     if len(matches) != 1 or not matches[0][1]:
         return None
     turn = matches[0][0]
@@ -206,7 +207,7 @@ def _managed(*, session: Session, session_id: str, launch_seq: int, observation:
     # Claude's event timestamps can tie. Its sequence orders changes within the launch.
     newer_sequence = statement.excluded.event_sequence > sa.func.coalesce(ClaudeManagedSettings.event_sequence, -1)
     accepted = statement.on_conflict_do_update(
-        index_elements=["session_id", "launch_seq"],
+        index_elements=conflict_target(session, "session_id", "launch_seq"),
         set_={key: statement.excluded[key] for key in (
             "at", "settings", "event_sequence", "settings_truncated", "receipt_order",
         )},
@@ -253,8 +254,7 @@ def ingest_logs(*, capability: CapabilityRecord, observations: list[Observation]
         )).first()
         if owner is None:
             return
-        stream = session.get(FactoryStreamState, STREAM_ROW_ID)
-        assert stream is not None
+        stream = writable_stream(session=session)
         before_seq = stream.last_seq
         before_deadline = min_deadline(next_due(session=session), next_observation_deadline(session))
         state = session.scalar(select(col(FactorySessionRow.projection)["state"].as_string()).where(
@@ -281,7 +281,7 @@ def ingest_logs(*, capability: CapabilityRecord, observations: list[Observation]
             # SQLite the repeat changes nothing.
             unique = list({item["digest"]: item for item in staged}.values())
             session.execute(statement.on_conflict_do_update(
-                index_elements=[table.c.session_id, table.c.launch_seq, table.c.digest],
+                index_elements=conflict_target(session, "session_id", "launch_seq", "digest"),
                 set_={"replay_at": now}, where=sa.or_(table.c.replay_at.is_(None), table.c.replay_at > now),
             ), unique)
         else:
@@ -312,7 +312,7 @@ def _drain_export_batch(capability: CapabilityRecord, scope: SessionScope, diges
         ).order_by(pending.at, pending.digest)).all()
         if not rows:
             return
-        stream = session.get(FactoryStreamState, STREAM_ROW_ID)
+        stream = writable_stream(session=session)
         before = stream.last_seq
         _drain(session, capability.session_id, rows, now=received_at)
         changed = stream.last_seq != before

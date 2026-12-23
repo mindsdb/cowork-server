@@ -1,0 +1,72 @@
+"""Who a Factory request acts for, in cowork-server's org mode.
+
+The desktop's Factory has one person and one organization per database, so its
+code asks nobody. In org mode one database holds every organization, and the
+gate (``cowork.factory.cloud.FactoryCaller``) binds the caller for the rest of
+the request (``bind_caller``), in context variables. A thread started with ``asyncio.to_thread`` or by FastAPI
+carries it. A bare ``threading.Thread``, a ``ThreadPoolExecutor`` and
+``loop.run_in_executor`` don't, so work on one of those runs through
+``contextvars.copy_context().run``.
+"""
+
+from __future__ import annotations
+
+import logging
+from contextvars import ContextVar
+
+from cowork.common.settings.app_settings import get_app_settings
+from cowork.common.settings.user_settings import bind_settings_scope, current_settings_scope
+from cowork.db.scoped import LOCAL_SCOPE, MissingTenantScopeError, TenantScope
+
+logger = logging.getLogger(__name__)
+
+
+#: The caller of an org-mode request the gate let into the Factory. A chat's turn binds a settings scope too, and it
+#: isn't the Factory's.
+_caller: ContextVar[TenantScope | None] = ContextVar("factory_caller", default=None)
+
+
+def in_org_mode() -> bool:
+    return get_app_settings().tenancy_mode == "org"
+
+
+def bind_caller(scope: TenantScope) -> None:
+    """Let the rest of the request work in the Factory for ``scope``'s person and organization, whose settings it
+    reads too. Call it from a coroutine dependency, since a plain one's context is lost."""
+    _caller.set(scope)
+    bind_settings_scope(scope)
+
+
+def bound_caller() -> TenantScope | None:
+    """The caller the gate let into the Factory in org mode. None on the desktop, and in org mode outside a Factory
+    request, such as in a chat's turn."""
+    return _caller.get()
+
+
+def caller_scope() -> TenantScope:
+    """The scope Factory code reads cowork's own tables under, such as
+    ``projects`` and ``settings``: the caller's in org mode, and LOCAL_SCOPE on
+    the desktop. The policies on the Factory's tables don't cover cowork's."""
+    if not in_org_mode():
+        return LOCAL_SCOPE
+    scope = bound_caller()
+    if scope is None or not scope.org_id or not scope.user_id:
+        raise MissingTenantScopeError("the Factory ran in org mode with no caller")
+    return scope
+
+
+def organization_id() -> str:
+    """The organization a transaction on PostgreSQL works for.
+
+    With none it raises, since the policies would answer a read with no rows
+    and a delete with success. It also logs, since many callers catch every
+    exception to keep a side task from failing its request."""
+    scope = current_settings_scope()
+    if scope is None or not scope.org_mode or not scope.org_id:
+        logger.error(
+            "A Factory transaction has no organization",
+            extra={"event": "factory_organization_missing"},
+            stack_info=True,
+        )
+        raise MissingTenantScopeError("a Factory transaction on PostgreSQL has no organization")
+    return scope.org_id

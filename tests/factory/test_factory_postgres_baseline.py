@@ -7,6 +7,10 @@ catalog back: every table, column, index and constraint the models describe
 is there with the same definition, the objects the baseline writes by hand
 are there too, a second run changes nothing, and two runs at once wait for
 each other. The baseline file matching the models runs without PostgreSQL.
+
+``unfenced`` reads the row-level security of every Factory table from the
+catalog. It names the tables that need none, and the policy's text, itself, so
+a mistake in ``cowork.factory.organization_schema`` can't hide from it.
 """
 
 from __future__ import annotations
@@ -22,9 +26,10 @@ import pytest
 import sqlalchemy as sa
 
 from cowork.db.hosted_migrate import migrate
+from cowork.db.migrations import _model_tables
 from cowork.factory import measurement_rollup_tables  # noqa: F401  (adds its tables to the metadata)
 from cowork.factory.models import FACTORY_METADATA
-from cowork.factory.postgres_lineage import FACTORY_VERSION_TABLE, PROJECT_CASCADE_TABLES
+from cowork.factory.postgres_lineage import FACTORY_VERSION_TABLE, PROJECT_CASCADE_TABLES, fenced_metadata
 from scripts import generate_factory_postgres_baseline as generator
 from tests.factory import postgres_databases
 
@@ -119,7 +124,7 @@ def test_the_baseline_builds_every_table_column_index_and_constraint_of_the_mode
     with postgres_databases.fresh_database(server_uri=server_uri) as models_uri:
         engine = sa.create_engine(models_uri, poolclass=sa.pool.NullPool)
         try:
-            FACTORY_METADATA.create_all(engine)
+            fenced_metadata().create_all(engine)
         finally:
             engine.dispose()
         from_models = _catalog(models_uri)
@@ -136,7 +141,7 @@ def test_the_baseline_builds_every_table_column_index_and_constraint_of_the_mode
 
 
 @pytest.mark.postgres_service
-def test_the_baseline_writes_the_views_the_cascades_and_the_stream_row(migrated):
+def test_the_baseline_writes_the_views_and_the_cascades_and_no_row(migrated):
     engine = sa.create_engine(migrated, poolclass=sa.pool.NullPool)
     try:
         with engine.connect() as connection:
@@ -145,7 +150,11 @@ def test_the_baseline_writes_the_views_the_cascades_and_the_stream_row(migrated)
                 "SELECT conrelid::regclass::text FROM pg_constraint "
                 "WHERE contype = 'f' AND confrelid = 'projects'::regclass AND confdeltype = 'c'"
             ).scalars())
-            stream = connection.exec_driver_sql("SELECT id, last_seq FROM factory_stream").all()
+            written = {
+                table for table in FACTORY_METADATA.tables
+                # A count of the table's pages needs no organization, and an empty table has none.
+                if connection.exec_driver_sql("SELECT pg_relation_size(%s::regclass)", (table,)).scalar_one()
+            }
             for view in views:
                 connection.exec_driver_sql(f"SELECT * FROM {view} LIMIT 1").all()
     finally:
@@ -153,7 +162,91 @@ def test_the_baseline_writes_the_views_the_cascades_and_the_stream_row(migrated)
 
     assert views == {"factory_turn_records", "factory_claude_managed_hook_gaps"}
     assert set(PROJECT_CASCADE_TABLES) <= cascades
-    assert stream == [(1, 0)]
+    assert written == set()
+
+
+#: The Factory tables that hold no organization's records, each with why.
+SHARED = {
+    "factory_price_catalog": "the prices of models are the same for everyone",
+    "factory_price_entries": "the prices of models are the same for everyone",
+    "factory_lineage_commits": "it holds the commits this lineage ran at",
+    "factory_code_project_aliases": "the desktop's Code import, which org mode never runs",
+    "factory_code_project_import_files": "the desktop's Code import, which org mode never runs",
+    "factory_code_project_import_state": "the desktop's Code import, which org mode never runs",
+}
+_THE_ORGANIZATION = "(org_id = (NULLIF(current_setting('cowork.org_id'::text, true), ''::text))::uuid)"
+
+
+def unfenced(connection: sa.Connection) -> dict[str, str]:
+    """Each table of the Factory's lineage that row-level security doesn't hold to one organization, with what is
+    wrong. A table is the Factory's when cowork's own lineage doesn't make it, so one that only a revision makes
+    counts too."""
+    ours = _model_tables()
+    tables = connection.exec_driver_sql("""
+        SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity, coalesce(a.attnotnull, false),
+               ARRAY(SELECT i.indexrelid::regclass::text FROM pg_index i
+                     WHERE i.indrelid = c.oid AND i.indisunique AND a.attnum <> ALL (i.indkey::int2[])),
+               ARRAY(SELECT k.confrelid::regclass::text FROM pg_constraint k
+                     WHERE k.conrelid = c.oid AND k.contype = 'f' AND a.attnum <> ALL (k.conkey))
+        FROM pg_class c LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = 'org_id'
+        WHERE c.relnamespace = 'public'::regnamespace AND c.relkind = 'r'""").all()
+    policies: dict[str, list[tuple]] = {}
+    for table, *policy in connection.exec_driver_sql(
+        "SELECT tablename, permissive, roles::text, cmd, qual, with_check FROM pg_policies WHERE schemaname = 'public'"
+    ):
+        policies.setdefault(table, []).append(tuple(policy))
+    wrong: dict[str, str] = {}
+    for name, enabled, forced, not_null, unique_keys, parents in tables:
+        if name in ours or name in SHARED or name.startswith("alembic_version"):
+            continue
+        if not not_null:
+            wrong[name] = "no org_id, or a nullable one"
+        elif unique_keys:
+            wrong[name] = f"unique without org_id: {unique_keys}"
+        elif set(parents) - ours:
+            wrong[name] = f"a foreign key without org_id to {parents}"
+        elif not (enabled and forced):
+            wrong[name] = "row-level security isn't enabled and forced"
+        elif policies.get(name) != [("PERMISSIVE", "{public}", "ALL", _THE_ORGANIZATION, _THE_ORGANIZATION)]:
+            wrong[name] = f"its policies are {policies.get(name, [])}"
+    return wrong
+
+
+@pytest.mark.postgres_service
+def test_every_factory_table_is_held_to_one_organization(migrated):
+    engine = sa.create_engine(migrated, poolclass=sa.pool.NullPool)
+    try:
+        with engine.connect() as connection:
+            assert unfenced(connection) == {}
+            names = set(connection.exec_driver_sql("SELECT tablename FROM pg_policies").scalars())
+    finally:
+        engine.dispose()
+
+    assert names == set(FACTORY_METADATA.tables) - set(SHARED)
+
+
+@pytest.mark.postgres_service
+@pytest.mark.parametrize(("break_it", "tables"), [
+    ("DROP POLICY organization ON asks", "asks"),
+    ("CREATE POLICY everyone ON asks USING (true)", "asks"),
+    ("ALTER POLICY organization ON asks WITH CHECK (true)", "asks"),
+    ("ALTER POLICY organization ON asks TO pg_monitor", "asks"),
+    ("ALTER TABLE asks NO FORCE ROW LEVEL SECURITY", "asks"),
+    ("ALTER TABLE asks DISABLE ROW LEVEL SECURITY", "asks"),
+    ("ALTER TABLE library_threads ADD UNIQUE (owner_user_id, request_id)", "library_threads"),
+    ("CREATE UNIQUE INDEX a_later_index ON library_threads (lower(owner_user_id), request_id)", "library_threads"),
+    ("CREATE UNIQUE INDEX one_page ON library_pages (page_id); "
+     "ALTER TABLE library_threads ADD FOREIGN KEY (page_id) REFERENCES library_pages (page_id)", "library_pages library_threads"),
+    ("CREATE TABLE factory_a_later_table (id INTEGER PRIMARY KEY)", "factory_a_later_table"),
+])
+def test_the_check_names_a_table_that_lost_its_fence(migrated, break_it, tables):
+    engine = sa.create_engine(migrated, poolclass=sa.pool.NullPool)
+    try:
+        with engine.connect() as connection:
+            connection.exec_driver_sql(break_it)
+            assert sorted(unfenced(connection)) == tables.split()
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.postgres_service
@@ -194,6 +287,7 @@ def test_two_pods_at_once_take_turns_and_record_one_revision(server_uri, tmp_pat
 
 
 def _insert_ask(connection: sa.Connection, *, ask_id: str, opened_seq: int) -> None:
+    postgres_databases.set_organization(connection=connection)
     connection.exec_driver_sql(
         "INSERT INTO asks (ask_id, user_id, project_id, source, kind, summary, state, opened_seq, opened_at, "
         "files, answerable_in, questions, parts, rules, changes, secret, messages_unchecked) "
@@ -218,6 +312,7 @@ def test_asks_share_opened_seq_zero_and_no_other(migrated):
 
 
 def _pick(connection: sa.Connection, *, pick_id: str, project_id: str | None) -> None:
+    postgres_databases.set_organization(connection=connection)
     connection.exec_driver_sql(
         "INSERT INTO factory_kind_of_work_picks (id, owner_user_id, project_id, work_kind, harness, mode, ultracode) "
         "VALUES (%s, 'u', %s, 'build', 'claude', 'auto', false)",

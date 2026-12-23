@@ -18,7 +18,8 @@ the session or connection it runs on. Everything else stays plain SQLAlchemy.
   as a JSON one does, since PostgreSQL's text refuses it too. A column a model
   declares as plain ``sa.JSON`` gets ``JSON_DOCUMENT``'s ``JSONB`` there too.
 - ``insert_for`` gives the dialect's ``insert``, whose ``on_conflict_do_*``
-  methods take the same arguments on both databases.
+  methods take the same arguments on both databases. ``conflict_target`` names
+  the key an upsert meets, which holds the organization on PostgreSQL.
 - ``folded`` folds a column for a case-insensitive match: SQLite's readers
   register ``casefold`` (NFC plus ``str.casefold``), and PostgreSQL uses
   ``normalize`` and ``lower()``, which folds fewer letters, such as German ß.
@@ -45,6 +46,8 @@ from sqlalchemy.sql.compiler import SQLCompiler
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.sql.functions import FunctionElement
 from sqlalchemy.sql.selectable import TableValuedAlias
+
+from cowork.factory.organization_schema import ORGANIZATION_COLUMN
 
 POSTGRESQL = "postgresql"
 SQLITE = "sqlite"
@@ -159,6 +162,13 @@ def insert_for(bind: Session | Connection | sa.Engine, table: Any):
     if on_postgresql(bind):
         return postgresql.insert(table)
     return sqlite.insert(table)
+
+
+def conflict_target(bind: Session | Connection | sa.Engine, *columns: str) -> list[str]:
+    """The key ``columns`` of a table's rows, for ``on_conflict_do_update``. On
+    PostgreSQL each key of a fenced table also holds the organization, which
+    the models don't declare (``organization_schema``)."""
+    return [ORGANIZATION_COLUMN, *columns] if on_postgresql(bind) else list(columns)
 
 
 def folded(bind: Session | Connection | sa.Engine, expression: ColumnElement) -> ColumnElement:

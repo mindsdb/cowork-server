@@ -1829,6 +1829,8 @@ class ProjectService:
             self._stage_default_fallback(project)
             if before_commit is not None:
                 before_commit()
+            # After before_commit, which can end a transaction, and with it the reach.
+            self.session.reach_factory_rows(org_id=project.org_id)
             self._republish_library_pages_in_the_store(project_id)
             self._forget_unlisted_library_files(project_id)
             self.session.delete(project)
