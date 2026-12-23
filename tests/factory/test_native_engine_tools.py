@@ -111,7 +111,8 @@ async def test_codex_start_work_calls_cowork_tools_and_edits_nothing(
                JOIN page_versions v ON v.page_id = json_extract(e.data, '$.page_id')
                                    AND v.version = json_extract(e.data, '$.version')
                JOIN page_blobs b ON b.sha256 = v.sha256
-               WHERE e.kind = 'report.written' AND e.session_id = ?""",
+               WHERE e.kind = 'report.written' AND e.session_id = ?
+                 AND json_extract(e.data, '$.report_kind') = 'findings'""",
         parameters=(session_id,),
     )
     asks = factory_home.rows(
