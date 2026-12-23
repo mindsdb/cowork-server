@@ -236,19 +236,27 @@ def test_allowing_a_site_for_the_task_covers_that_site_only() -> None:
 
 def _task_with(gateway, goal_status: str = "paused"):
     """A Codex task where only the gateway is real, so its turns start at once."""
-    task = MagicMock(spec=CodexEngineSession, _client=MagicMock(), _goal_states={}, _gateway=gateway, _session_id="s")
+    task = MagicMock(
+        spec=CodexEngineSession, _client=MagicMock(), _goal_states={}, _gateway=gateway, _session_id="s",
+        _skill_policy=MagicMock(),  # Only factory-m0's engine reads it.
+    )
     task._start_gateway_turn = partial(CodexEngineSession._start_gateway_turn, task)
     task.goal_status.return_value = {"status": goal_status}
     return task
 
 
-@pytest.mark.parametrize("start", [CodexEngineSession.start_review, CodexEngineSession.resume_goal])
+_STARTS = [CodexEngineSession.start_review, CodexEngineSession.resume_goal]
+if hasattr(CodexEngineSession, "compact"):  # factory-m0 runs a compaction as a turn: test_coding_codex_adapter.py.
+    _STARTS.append(CodexEngineSession.compact)
+
+
+@pytest.mark.parametrize("start", _STARTS)
 @pytest.mark.parametrize(("answer", "allowed", "cards"), [
     (ApprovalDecision.approve_once, True, 2),
     (ApprovalDecision.deny, False, 2),
     (ApprovalDecision.approve_session, True, 1),
 ])
-def test_a_review_or_a_resumed_goal_asks_again_unless_the_site_is_allowed_for_the_task(
+def test_what_starts_after_a_turn_asks_again_unless_the_site_is_allowed_for_the_task(
     start, answer, allowed, cards,
 ) -> None:
     opened: list = []

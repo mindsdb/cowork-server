@@ -661,6 +661,8 @@ class CodexEngineSession:
         watch.acknowledged.set()
 
     def compact(self) -> None:
+        # This can run hooks the person has trusted, and their connections go through the gateway.
+        self._start_gateway_turn()
         self._client.thread_compact(self._session_id)
 
     def goal_status(self) -> dict[str, Any] | None:
