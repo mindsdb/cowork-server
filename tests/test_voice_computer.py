@@ -261,6 +261,19 @@ async def test_return_in_a_terminal_or_a_filled_composer_and_a_send_button_are_a
     reply["window"]["elements"][4]["value"] = "sounds good"  # the "Message #…" text area holds a draft
     asked, reason = vc.guarded(press, vc.Map.of(reply), [])
     assert (reason, asked["args"]["question"]) == ("send", 'Reply all "sounds good"?')
+    # Text typed earlier counts as the draft only while the field it went into is on screen (APP-GMAIL-13).
+    reply["window"]["elements"][4]["value"] = ""
+    typed = _ran({"tool": "type", "args": {"element": "E5", "text": "sounds good see you there"}})
+    gone = _ran({"tool": "type", "args": {"element": "E99", "text": "sounds good see you there"}})
+    assert vc.guarded(press, vc.Map.of(reply), [typed])[0]["args"]["question"] == 'Reply all "sounds good see you there"?'
+    assert vc.guarded(press, vc.Map.of(reply), [gone]) == (press, "")
+    ret = {"tool": "key", "args": {"keys": "return"}}
+    blank = json.loads(json.dumps(TERMINAL))
+    blank["window"]["elements"][0]["value"] = ""
+    assert vc.guarded(ret, vc.Map.of(blank), [_ran({"tool": "type", "args": {"element": "E1", "text": "ls"}})])[0]["args"][
+        "question"] == 'Send "ls" to the terminal?'
+    assert vc.guarded(ret, vc.Map.of(blank), [_ran({"tool": "type", "args": {"element": "E7", "text": "ls"}})])[0]["args"][
+        "question"] == "Send that to the terminal?"
     searching = slack()
     searching["window"]["elements"][3].update(value="budget", focused=True)  # "Search Brightline"
     assert vc.guarded({"tool": "key", "args": {"keys": "return"}}, vc.Map.of(searching), [])[1] == ""
@@ -441,6 +454,15 @@ async def test_the_app_named_as_the_place_comes_to_the_front_first(monkeypatch):
         "tool": "app.open", "args": {"app": "Notes"}, "why": "Notes is where it's done"}
     assert vc.place_first("open it in slack", vc.Map.of(TERMINAL | {"apps": [*TERMINAL["apps"], *slack()["apps"][:1]]}),
                           [_ran({"tool": "window.focus", "args": {"window": "W1"}})]) is None
+
+
+def test_a_tab_named_by_the_words_is_the_one_whose_label_is_them():
+    # APP-GSEARCH-09: "go to the google tab" picked "Q3 plan – Google Docs" over "Google".
+    page = slack(dialogs=[{"ref": "T1", "kind": "tab", "label": "Q3 plan – Google Docs"},
+                          {"ref": "T2", "kind": "tab", "label": "Inbox"}, {"ref": "T3", "kind": "tab", "label": "Google"}])
+    tools = vc.build_tools(vc.Map.of(page), "go to the google tab", [], [], choices=vc.DECIDE_CHOICES)
+    tab = next(t for t in tools.tools if t["function"]["name"] == "tab_select")["function"]["parameters"]["properties"]["tab"]
+    assert tab["enum"][:3] == ["T3", "T1", "T2"]
 
 
 def test_replace_writes_over_only_a_one_line_field_that_holds_text():

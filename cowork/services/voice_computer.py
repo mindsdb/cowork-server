@@ -479,6 +479,12 @@ _SPARE = ("highlight", "drag", "set_value", "select", "go_desktop", "edit", "bro
           "choose", "menu_select", "clear", "replace", "right_click")
 
 
+def _tab_rank(label: Any, said: set[str]) -> tuple[int, int]:
+    words = _words(str(label or ""))
+    tier = 0 if words and words <= said else 1 if words & said else 2
+    return tier, len(str(label or "")) if tier < 2 else 0
+
+
 def build_tools(m: Map, goal: str, corrections: list[str], history: list[dict], *, choices: int) -> Tools:
     full = choices > DECIDE_CHOICES  # the planning model's: every tool, more of each choice
     words = " ".join([goal, *corrections])
@@ -506,7 +512,10 @@ def build_tools(m: Map, goal: str, corrections: list[str], history: list[dict], 
              f"{' (in front)' if w.get('focused') else ''}") for w in m.windows][:choices]
     by_kind = lambda *kinds: [(str(s["ref"]), f"{s.get('kind')} '{_s(s.get('label'))}'{' (selected)' if s.get('selected') else ''}")  # noqa: E731
                                for s in m.structure if s.get("kind") in kinds][:choices]
-    tabs = by_kind("tab") + [(str(e["ref"]), _describe(m, e)) for e in ranked if _role(e) == "tab"]
+    # A tab named by the words: the one whose label is them before one whose label holds them ("Google" before
+    # "Q3 plan – Google Docs"), then the rest in the map's order.
+    tabs = sorted(by_kind("tab"), key=lambda t: _tab_rank((m.by_ref.get(t[0]) or {}).get("label"), said)) + \
+        [(str(e["ref"]), _describe(m, e)) for e in ranked if _role(e) == "tab"]
     areas = [(str(s["ref"]), f"{m.where(s['ref'])} ({s.get('kind')}) showing '{_s((s.get('scroll') or {}).get('first'), 30)}' to "
               f"'{_s((s.get('scroll') or {}).get('last'), 30)}'") for s in m.structure if isinstance(s.get("scroll"), dict)
              or s.get("kind") in ("scroll_area", "list")][:choices]
@@ -794,11 +803,13 @@ def _instruction_echo(call: dict, goal: str) -> bool:
 
 # -- safety ----------------------------------------------------------------------------------------------------------
 
-def _typed_before(history: list[dict]) -> str:
+def _typed_before(history: list[dict], m: Map) -> str:
+    """The last type or replace's text, while the field it went into is still on screen (its ref in the map)."""
     for h in reversed(history):
         call = (h or {}).get("call") or {}
         if call.get("tool") in ("type", "replace"):
-            return str((call.get("args") or {}).get("text") or "")
+            args = call.get("args") or {}
+            return str(args.get("text") or "") if str(args.get("element") or "") in m.by_ref else ""
         if call.get("tool") not in ("wait", "scroll"):
             return ""
     return ""
@@ -901,7 +912,7 @@ def _return_asks(call: dict, m: Map, history: list[dict]) -> tuple[dict, str] | 
         return {"tool": "ask", "args": {"question": q, "confirm": call}, "why": why}, reason
 
     if m.terminal() or _TERMINAL_TITLE.search(m.title):
-        text = value or _typed_before(history)
+        text = value or _typed_before(history, m)
         what = f'"{text}"' if text else "that"
         # A web terminal is named by its page: the title without the browser's name the window adds.
         page = re.sub(rf"\s*[-—–]\s*{re.escape(app)}\s*$", "", m.title).strip() if app else m.title
@@ -935,7 +946,7 @@ def guarded(call: dict, m: Map, history: list[dict]) -> tuple[dict, str]:
         if _SENDS.match(label) or _DELETES.match(label):
             kind = "send" if _SENDS.match(label) else "delete"
             draft = next((_s(x.get("value"), 200) for x in m.elements if _role(x) in _TEXT_ROLES and _s(x.get("value")) and (
-                x.get("focused") or _DRAFT_FIELD.search(_s(x.get("label"))))), "") or _typed_before(history)
+                x.get("focused") or _DRAFT_FIELD.search(_s(x.get("label"))))), "") or _typed_before(history, m)
             if _OPENS_REPLY.fullmatch(label) and not draft:
                 return call, ""  # nothing written: Reply only opens the reply box
             q = f'{label} "{draft}"?' if kind == "send" and draft else f"{label}?"
