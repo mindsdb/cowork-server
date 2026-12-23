@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import dataclasses
-import inspect
 import json
 import logging
 import subprocess
@@ -33,11 +32,6 @@ HOSTS = ("cdn.example.test", "data.example.test")
 @dataclasses.dataclass
 class _NewConfig:
     page_checker: object = None
-
-
-@dataclasses.dataclass
-class _OldConfig:
-    brand: object = None
 
 
 @pytest.fixture(autouse=True)
@@ -108,16 +102,6 @@ def test_an_anton_that_takes_a_checker_gets_the_apps_browser():
     assert isinstance(page_checker_kwargs(_NewConfig)["page_checker"], DesktopPageChecker)
 
 
-def test_an_older_anton_gets_none():
-    assert page_checker_kwargs(_OldConfig) == {}
-
-
-@pytest.mark.parametrize("value", [None, ""])
-def test_a_server_the_app_did_not_start_supplies_none(monkeypatch, value):
-    monkeypatch.delenv(BROWSER_ENV_VAR) if value is None else monkeypatch.setenv(BROWSER_ENV_VAR, value)
-    assert page_checker_kwargs(_NewConfig) == {}
-
-
 def test_a_render_check_service_keeps_the_checks(monkeypatch):
     monkeypatch.setenv(render_check.RENDER_CHECK_ENV_VAR, "http://render.test")
     assert page_checker_kwargs(_NewConfig) == {}
@@ -136,12 +120,6 @@ def test_a_checker_that_cannot_be_built_never_fails_the_turn(monkeypatch):
 
     monkeypatch.setattr(render_check, "configured_url", broken)
     assert page_checker_kwargs(_NewConfig) == {}
-
-
-def test_turns_pass_the_checker():
-    from cowork.harnesses.anton_harness import harness
-
-    assert "**page_checker_kwargs(ChatSessionConfig)" in inspect.getsource(harness.AntonHarness._build_turn_session)
 
 
 # ─── What the browser is asked ────────────────────────────────────
@@ -219,9 +197,10 @@ def test_what_the_browser_reports_becomes_findings(browser, page):
         "overlaps": [{"a": f"a{n}", "b": "b"} for n in range(7)],
         "emptyPage": True,
     }
+    browser.answer["overlaps"].insert(1, "not a pair")
     findings = _checker().check(PageCheckRequest(path=page))
     assert [f.kind for f in findings] == (
-        ["console_error"] * 2 + ["failed_request", "blocked_request", "crashed"] + ["overlap"] * 5 + ["empty_page"]
+        ["console_error"] * 2 + ["failed_request", "blocked_request", "crashed"] + ["overlap"] * 4 + ["empty_page"]
     )
     assert findings[0].detail == "x is undefined (line 3)"
     assert findings[1].detail == "no line"

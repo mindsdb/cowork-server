@@ -246,7 +246,8 @@ def _findings(result: dict) -> list[HtmlFinding]:
     if result.get("crashed"):
         found.append(("crashed", "renderer process crashed while loading the page"))
     for pair in (result.get("overlaps") or [])[:_MAX_OVERLAPS]:
-        found.append(("overlap", f"\"{pair.get('a', '?')}\" and \"{pair.get('b', '?')}\""))
+        if isinstance(pair, dict):
+            found.append(("overlap", f"\"{pair.get('a', '?')}\" and \"{pair.get('b', '?')}\""))
     if result.get("emptyPage"):
         found.append((
             "empty_page",
