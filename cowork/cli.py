@@ -150,6 +150,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         folded=launch_switches.LAUNCH_ONLY_FOLDED_NAMES
         | {launch_switches.TENANCY_FOLDED_NAME, FACTORY_OWNER_USER_ID_VAR.lower()},
     )
+    # The launcher's Factory owner stands as it started, even had the load
+    # changed it, so no settings file can name the owner.
+    if FACTORY_OWNER_USER_ID_VAR in spawned:
+        os.environ[FACTORY_OWNER_USER_ID_VAR] = spawned[FACTORY_OWNER_USER_ID_VAR]
     # anton's own settings read some ANTON_* names from their own chain
     # (launch_switches.find_launch_only_lines). Imported here, as the server
     # imports it anyway, after the drops above.
