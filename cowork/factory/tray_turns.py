@@ -1042,6 +1042,34 @@ class LaunchTurns:
             turn.start < place and (turn.stop is None or place < turn.stop) for turn in self._turns.values()
         )
 
+    def runs_unlisted_at(self, *, place: Place) -> bool:
+        """Whether a turn of this launch ran at ``place`` that the agent list
+        had not ended before it. A list end alone leaves a turn running for
+        ``runs_at``, since its hook end may still come, and never does once
+        the tab's hooks stop."""
+        return any(
+            turn.start < place and (turn.stop is None or place < turn.stop)
+            and (turn.index not in self._list_ends or place < self._list_ends[turn.index])
+            for turn in self._turns.values()
+        )
+
+    def ran_to(self, *, place: Place, end: datetime) -> bool:
+        """Whether a turn of this launch that started before ``place`` had
+        no end before ``end``, from a hook or from the agent list."""
+        return any(
+            turn.start < place
+            and all(ended is None or ended.at >= end for ended in (turn.stop, self._list_ends.get(turn.index)))
+            for turn in self._turns.values()
+        )
+
+    def never_ended_from(self, *, place: Place) -> bool:
+        """Whether a turn of this launch that started before ``place`` has no
+        end, from a hook or from the agent list."""
+        return any(
+            turn.start < place and turn.stop is None and turn.index not in self._list_ends
+            for turn in self._turns.values()
+        )
+
     def waits_in_queue(self, *, turn_index: int) -> bool:
         """Whether the prompt of ``turn_index`` was queued and never left
         the queue to run: no turn end drained or ended it yet. A take-back

@@ -27,10 +27,12 @@ carried its text reads it (``read``), and that prompt's turn is its reading
 turn. A ``written`` record no prompt carried by its submit check
 (``TRAY_SUBMIT_CHECK_SECONDS`` after Cowork's Enter) needs attention as
 ``typed_not_sent``, and a prompt that carries it later still reads it. A
-``queued`` one that waits in desktop main's queue past its check
-(``TRAY_QUEUED_CHECK_SECONDS`` after the later of its queuing and the
-writer's last turn end) needs attention as ``queued_too_long``, unless it
-waits on the user's dialog (``needs_you``). The background worker settles
+record typed into a tab whose hooks can't confirm a prompt has no such check
+and stays ``written`` until the writer's launch ends, when it needs attention
+(``attend_records_at_launch_end``). A ``queued`` one that waits in desktop main's queue
+past its check (``TRAY_QUEUED_CHECK_SECONDS`` after the later of its queuing
+and the writer's last turn end) needs attention as ``queued_too_long``,
+unless it waits on the user's dialog (``needs_you``). The background worker settles
 both checks (``tray_checks``). A Stop that ends the reading turn answers a
 record with its reply, which Chat and the coordinator's panel both show, and
 a coordinator-panel record also when the writer sent the user a message in
@@ -107,11 +109,15 @@ from cowork.factory.tray_joins import (
     QUEUED_CHECK,
     SUBMIT_CHECK,
     attend,
+    beyond_confirming,
     end_outcome,
+    hook_turn_ran,
+    hooks_can_confirm,
     mailed_user,
+    prompt_check,
     queue_check,
     stop_reply,
-    submit_check,
+    turn_end_check,
 )
 from cowork.factory.tray_message import submitted_positions, submitted_text
 from cowork.factory.tray_turns import (
@@ -299,9 +305,10 @@ def write_send_record(
     ``retry`` it is desktop main's release check of an item still in its
     queue, which the record answers as it stands, with no ``delivered``. ``written`` keeps the SHA-256 and length
     of the text's comparison form (``_keep_digest``) beside the text, the
-    ``writer_state`` of the last answer, and Cowork's Enter as
+    ``writer_state`` of the last answer, or the write's own when desktop
+    main typed into a turn that answer missed, and Cowork's Enter as
     ``written_at``, a time from the future read as now, and sets the
-    record's submit check (``tray_joins.submit_check``); a record whose
+    record's submit check (``tray_joins.prompt_check``); a record whose
     prompt the hook already marked (``typed_record_labels``) is read at that
     prompt. With ``send_now`` it counts one ``redirect`` on the writer's
     latest turn, running or ended, after the write commits
@@ -467,8 +474,9 @@ def write_send_record(
                 _close(record=record, state="written", reason=None)
                 _acknowledge_written_mail(session=session, record=record)
             else:
-                _type(record=record, at=min(write.entered_at.astimezone(UTC), now))
-                if record.writer_state == "working" and _writer_works(session=session, record=record, at=now):
+                record.writer_state = write.writer_state or record.writer_state
+                _type(session=session, record=record, at=min(write.entered_at.astimezone(UTC), now))
+                if record.writer_state == "working" and hook_turn_ran(session=session, send=record, at=now):
                     # Typed at the next step of a running turn: its check starts at that turn's end.
                     record.check_due_at = None
             if write.send_now:
@@ -617,24 +625,19 @@ def _close(
             record.mail_ids = None
 
 
-def _type(*, record: FactorySendRecordRow, at: datetime) -> None:
+def _type(*, session: Session, record: FactorySendRecordRow, at: datetime) -> None:
     """Move the record to ``written`` at Cowork's Enter ``at``: it keeps its
     text for a later Retry, the digest the typed mark matches a prompt's end
     against, and the ``writer_state`` it was typed at, and waits for the
-    prompt that carries it until its submit check."""
+    prompt that carries it until its submit check, which a writer whose
+    hooks can't confirm a prompt has none of (``tray_joins.prompt_check``)."""
     _keep_digest(record=record)
     record.written_at = at
     record.state = "written"
     record.reason = None
     # A fixed line wants no answer, so nothing checks that a prompt carried it.
     if record.box not in _FIXED_LINE_BOXES:
-        submit_check(send=record, since=at)
-
-
-def _writer_works(*, session: Session, record: FactorySendRecordRow, at: datetime) -> bool:
-    """Whether a turn of the record's writer, in its newest launch, ran at ``at``."""
-    launch = launch_of(session=session, session_id=record.session_id, seq=UNSTORED_SEQ)
-    return launch is not None and LaunchTurns(session=session, launch=launch).runs_at(place=Place(at=at, seq=UNSTORED_SEQ))
+        prompt_check(session=session, send=record, since=at)
 
 
 def _read(*, record: FactorySendRecordRow, at: datetime) -> None:
@@ -713,7 +716,7 @@ def queued_sends(*, db_uri: str, owner_user_id: str) -> QueuedSends:
                 settle_kept_record_in_transaction(session=session, record=typed)
                 closed_at_typing = True
             else:
-                _type(record=typed, at=typed.typed_at)
+                _type(session=session, record=typed, at=typed.typed_at)
                 # A fixed line's prompt marks it, and it never reads.
                 if typed.box not in _FIXED_LINE_BOXES:
                     _read(record=typed, at=typed.typed_at)
@@ -765,7 +768,8 @@ def typed_record_labels(*, session: Session, started: TurnStarted, at: datetime)
     records of the session's newest launch placed at or before ``at`` and
     no more than ``TRAY_SENDING_TIMEOUT`` before it, where a record typed at
     the next step of a running turn counts from that turn's end, when its
-    submit check starts, and counts while the turn runs; and the
+    submit check starts, and counts while the turn runs, as a record with no
+    submit check always counts; and the
     ``needs_attention`` records no prompt carried by their submit check
     (``typed_not_sent``), however long before: the user may submit the text
     that waits in the input late. The longest text that matches marks the
@@ -896,10 +900,10 @@ def settle_records_at_turn_end(*, session: Session, end: FactoryEvent, row: Fact
     # A record typed at the next step of the turn this end ended, that no
     # prompt carried yet, gets its submit check from the end.
     for typed in writer_records(matching=and_(
-        record.state == "written", col(record.box).not_in(_FIXED_LINE_BOXES), col(record.check_due_at).is_(None),
-        col(record.written_at) <= row.at,
+        record.state == "written", record.writer_state == "working", col(record.box).not_in(_FIXED_LINE_BOXES),
+        col(record.check_due_at).is_(None), col(record.written_at) <= row.at,
     )):
-        submit_check(send=typed, since=row.at)
+        turn_end_check(session=session, send=typed, at=row.at)
         session.add(typed)
     outcome = end_outcome(end=end)
     if outcome is None:
@@ -990,20 +994,26 @@ def attend_records_at_launch_end(
     tray send moves (``tray_joins.return_undrainable_sends``). A ``queued``
     record that a prompt marked, whose written write never landed, is
     typed and read at that prompt first. A ``written`` record no prompt
-    carried waits for its submit check."""
+    carried waits for its submit check. One with no check moves the same way
+    where no hook could report that prompt
+    (``tray_joins.beyond_confirming``), and otherwise for
+    ``typed_not_sent``: it was typed under a turn that never ended, and it
+    went with the process that held it."""
     record = FactorySendRecordRow
     for found in _writer_records(
         session=session, session_id=session_id, user_id=user_id, project_id=project_id,
         matching=and_(col(record.launch_seq) < before, col(record.box).not_in(_FIXED_LINE_BOXES), or_(
             record.state == "read",
             and_(record.state == "queued", col(record.reading_turn_index).is_not(None)),
+            and_(record.state == "written", col(record.check_due_at).is_(None)),
         )),
     ):
+        lost = found.state == "written" and not beyond_confirming(session=session, send=found, before=before)
         if found.state == "queued":
             assert found.typed_at is not None
-            _type(record=found, at=found.typed_at)
+            _type(session=session, record=found, at=found.typed_at)
             _read(record=found, at=found.typed_at)
-        attend(send=found, reason=attention, at=at)
+        attend(send=found, reason="typed_not_sent" if lost else attention, at=at)
         session.add(found)
         append_in_transaction(session=session, event=record_changed(record=found, source="sidecar"))
 
@@ -1026,16 +1036,23 @@ def due_records(*, now: datetime) -> tuple[ColumnElement[bool], ...]:
 def settle_due_records(*, session: Session, now: datetime) -> int:
     """Move each record whose check fell due by ``now`` to
     ``needs_attention`` at ``now``, ``typed_not_sent`` or
-    ``queued_too_long``, with its change event; how many moved. Runs under
+    ``queued_too_long``, with its change event; how many moved. A
+    ``written`` record whose writer's hooks can no longer confirm a prompt
+    drops its check instead (``tray_joins.hooks_can_confirm``). Runs under
     the writer lock (``tray_checks.settle_due_sends``)."""
     record = FactorySendRecordRow
     due = session.exec(select(record).where(*due_records(now=now)).order_by(
         col(record.check_due_at), col(record.record_id),
     )).all()
+    moved: list[FactorySendRecordRow] = []
     for found in due:
-        attend(send=found, reason="queued_too_long" if found.state == "queued" else "typed_not_sent", at=now)
         session.add(found)
+        if found.state == "written" and not hooks_can_confirm(session=session, send=found):
+            found.check_due_at = None
+            continue
+        attend(send=found, reason="queued_too_long" if found.state == "queued" else "typed_not_sent", at=now)
+        moved.append(found)
     session.flush()
-    for found in due:
+    for found in moved:
         append_in_transaction(session=session, event=record_changed(record=found, source="sidecar"))
-    return len(due)
+    return len(moved)

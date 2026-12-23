@@ -575,7 +575,7 @@ def test_a_restored_codex_tab_whose_quit_cut_its_step_reads_idle_and_its_idle_sc
     assert (row.state, row.line_code, row.action_code, row.blocking_asks, row.awaits_continue) == (
         "idle", "interrupted_step", "resume", {}, True,
     )
-    assert writer_answer(projection=row, terminal_running=True, screen="idle") == "idle"
+    assert writer_answer(projection=row, terminal_running=True, screen="idle", now=datetime.now(UTC)) == "idle"
     row = agent.apply("turn.started", harness_id=THREAD, turn_index=2, opened_by="user")
     assert (row.state, row.interrupted_step_at, row.awaits_continue) == ("working", None, False)
 

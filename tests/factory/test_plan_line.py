@@ -162,11 +162,11 @@ async def test_an_approved_plans_decisions_carry_no_note(api, body, factory_home
         assert "note" not in decisions["plan_review"]
 
 
-@pytest.mark.parametrize("box", [None, "clear"])
+@pytest.mark.parametrize("box", [None, "clear", "text"])
 @pytest.mark.parametrize("send_now", [False, True])
 async def test_a_plans_line_never_joins_a_running_turn(api, body, factory_home, parser_checkout, send_now, box):
     """A chat message joins a running turn, as the design says. The approval's line waits for the turn to end, Send
-    now or not, and even while the screen reads a clear input box."""
+    now or not, and even while the screen reads an input box with nothing over it, clear or holding a draft."""
     async with api as client:
         writer = await hosted_codex_writer(client, body, factory_home)
         plan = report_plan(writer)
