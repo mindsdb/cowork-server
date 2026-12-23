@@ -30,7 +30,8 @@ from cowork.factory.ask_broker import (
 )
 from cowork.factory.ask_records import Ask, AskKind, AskQuestion, DraftPr, Grant, HookMatch, TerminalReason
 from cowork.factory.claude_agent_view import (
-    AskDialog, ScreenSeen, hook_ask_shows, hooks_hold_answers, open_agent_list_ask_in_transaction, screen_seen,
+    AskDialog, ScreenSeen, hook_ask_shows, hooks_hold_answers, moved_past_dialog, open_agent_list_ask_in_transaction,
+    screen_seen,
 )
 from cowork.factory.claude_hook_decisions import (
     DIALOG_TOOLS, QUESTION_TOOL, GoMode, HookAnswer, StopAnswer, ask_questions, plan_decision, plan_text, question_decision,
@@ -53,6 +54,7 @@ from cowork.factory.hook_inputs import (
     SessionEnd, Stop, StopFailure, SubagentStop, ToolHook, UserPromptSubmit, tool_key,
 )
 from cowork.factory.models import AskRow, ClaudeHookReceipt, FactoryEventRow, FactoryHostedTab
+from cowork.factory.library_contracts import one_line_summary
 from cowork.factory.linear_permission_hooks import LINEAR_HOOK_TOOLS, LinearHookWait, shows_linear_prompt
 from cowork.factory.notifier import notifier_for
 from cowork.factory.plan_estimates import plan_estimate_text
@@ -82,6 +84,10 @@ _ELICITATION_ORIGINS = {"Elicitation", *_ELICITATION_NOTICES}
 _IDLE_NOTICE = "idle_prompt"
 _PROMPT_GRACE = timedelta(seconds=DIALOG_PROMPT_GRACE_SECONDS)
 _PERMISSION_FLAG = TypeAdapter(PermissionModeFlag)
+# How long before Claude Code's ``permission_prompt`` reminder its dialog surely shows: Claude Code 2.1.355 sends the
+# reminder about 6 s after the dialog opens (fixtures/claude_2_1_355), so a screen reading a poll took within this
+# time before the reminder's shim started is of the reminder's dialog.
+_REMINDED_DIALOG_READ = timedelta(seconds=5)
 
 
 class ClaudePermissions:
@@ -980,6 +986,51 @@ def _remind_sent_allow(*, rows: list[AskRow], payload: Notification, began: date
     return True
 
 
+def _of_new_dialog(*, db: Session, cards: list[AskRow], payload: Notification, began: datetime,
+                   screen: ScreenSeen | None, launch_seq: int) -> bool:
+    """Whether a ``permission_prompt`` reminder whose shim started at ``began`` is of a new dialog, though it found
+    ``cards`` open for the dialog it can be. Claude Code sends one such reminder per dialog, about 6 s after the dialog
+    opens (fixtures/claude_2_1_355), so a card that a reminder of the same agent already opened or took over
+    (``HookMatch.reminder_began``) stood for an earlier dialog, which the Terminal answered. The agent list's card and
+    a hook's ask have had no reminder yet, so a reminder takes them over or counts as theirs. A reminder whose shim
+    started no later than the card's own reminder is that reminder relayed again, and so is one that comes while the
+    card's dialog surely still shows (``_still_shows``)."""
+    if not cards:
+        return False
+    for card in cards:
+        mark = HookMatch.model_validate(card.hook_match)
+        if mark.origin != "permission_prompt" or mark.reminder_began is None or began <= mark.reminder_began \
+                or not _owners(card, payload) or _still_shows(db=db, card=card, since=mark.reminder_began,
+                                                              screen=screen, launch_seq=launch_seq):
+            return False
+    return True
+
+
+def _still_shows(*, db: Session, card: AskRow, since: datetime, screen: ScreenSeen | None, launch_seq: int) -> bool:
+    """Whether the dialog of a reminder's card, whose reminder's shim started at ``since``, surely still shows: a poll
+    read the screen since then, every read since then found a permission dialog (``ScreenSeen.shows``) and none
+    missed, the dialog on screen never changed and never went, and no turn end or tool report says the agent moved
+    past it (``claude_agent_view.moved_past_dialog``). The recordings show one reminder per dialog, but none remounts
+    a dialog, so a second reminder of the dialog on screen can't be ruled out. Two dialogs of the same tool back to
+    back read the same, so the first one's tool report, or a read in the gap between them, tells them apart."""
+    if (screen is None or screen.missed or screen.since(since) is None
+            or (screen.changed_at is not None and screen.changed_at > since)
+            or (screen.gone_at is not None and screen.gone_at >= since)
+            or not screen.shows(AskDialog.of(card), since=since)):
+        return False
+    return not moved_past_dialog(db, session_id=card.session_id, launch_seq=launch_seq, after=since,
+                                 reading=screen.latest, agent=HookMatch.model_validate(card.hook_match).agent)
+
+
+def _reminded_summary(*, screen: ScreenSeen | None, began: datetime) -> str:
+    """The summary of a card a new dialog's reminder opens: "Permission", with the tool the tab's screen names when a
+    poll read the screen within ``_REMINDED_DIALOG_READ`` before the reminder's shim started (``began``), once the
+    reminder's dialog showed."""
+    reading = screen.since(began - _REMINDED_DIALOG_READ) if screen is not None else None
+    tool = reading.tool if reading is not None and reading.dialog == "permission" else None
+    return (one_line_summary(text=f"Permission: {tool}") if tool else None) or "Permission"
+
+
 def _reminds_of(*, row: AskRow, payload: Notification, began: datetime, screen: ScreenSeen | None,
                 holds_answers: bool) -> bool:
     """Whether a reminder whose shim started at ``began`` can be of ``row``'s dialog, which still showed then
@@ -1175,7 +1226,10 @@ def _observe_hook(
                 and not _writers_own(row)
                 and _reminds_of(row=row, payload=payload, began=began, screen=screen, holds_answers=holds_answers)
             ]
-        if matching:
+        new_dialog = origin == "permission_prompt" and _of_new_dialog(
+            db=db, cards=matching, payload=payload, began=began, screen=screen, launch_seq=scope.launch_seq,
+        )
+        if matching and not new_dialog:
             # Claude Code reminds the user of the dialog on screen about 6 s
             # after it opens, so a notification that finds a dialog's card open
             # is that dialog's reminder, as desktop main reads it, and changes
@@ -1184,8 +1238,15 @@ def _observe_hook(
             # (``_reminds_of``), so the reminder is of one no hook reported,
             # which gets its own card.
             return
+        if new_dialog:
+            # The cards' dialog got its one reminder already, so the Terminal answered it before this new dialog
+            # opened, though the screen may not have shown the change (``_of_new_dialog``).
+            for card in matching:
+                finish_in_transaction(session=db, row=card, state="answered_in_tab", source="hook", at=began)
+                changes.closed.append(card.ask_id)
         kind = "question" if origin in _ELICITATION_NOTICES else "permission"
-        summary = "Permission" if kind == "permission" else "MCP"
+        summary = _reminded_summary(screen=screen, began=began) if new_dialog else (
+            "Permission" if kind == "permission" else "MCP")
     elif isinstance(payload, (PostToolUse, PostToolUseFailure)) and unresolved_notice:
         origin, summary = "permission_prompt", "Permission"
         if any(row.hook_match["origin"] == origin and _dialog_match(row, payload) for row in rows):
@@ -1228,6 +1289,7 @@ def _observe_hook(
         form=id_digest(getattr(payload, "elicitation_id", None)),
         input=_input_key(payload) if isinstance(payload, PermissionRequest) else None, origin=origin, tool=tool,
         terminal_reason=terminal_reason, agent=payload.agent_id is not None, agent_id=id_digest(payload.agent_id),
+        reminder_began=began if isinstance(payload, Notification) and origin == "permission_prompt" else None,
     )
     if placeholder is not None:
         if placeholder.hook_match is not None:

@@ -2844,14 +2844,18 @@ def test_a_screen_card_whose_reads_time_out_after_its_tool_reported_closes_once_
 
 
 @pytest.mark.parametrize("status", ["busy", None])
-@pytest.mark.parametrize(("reporter", "tool"), [("writer", "Read"), ("subagent", "Read"), ("subagent", "Bash")])
-def test_a_lost_mirror_keeps_the_card_while_only_another_dialogs_tool_reports(home, status, reporter, tool):
-    """The mirror drops while the writer's Bash dialog shows, and a tool the dialog can't be reports: a tool its label
-    rules out, or any tool of a subagent running beside it. The agent hasn't moved past the dialog, so the card stays
-    until the dialog's own tool reports."""
+@pytest.mark.parametrize(("reporter", "tool", "screen"), [
+    ("writer", "Read", BASH_SCREEN), ("subagent", "Read", BASH_SCREEN),
+    ("subagent", "Bash", AgentViewScreen(dialog="permission", tool=None)),
+], ids=["writer-read", "subagent-read", "subagent-bash-unlabeled"])
+def test_a_lost_mirror_keeps_the_card_while_only_another_dialogs_tool_reports(home, status, reporter, tool, screen):
+    """The mirror drops while a Bash dialog no hook named an agent for shows, and a tool the dialog can't be reports:
+    a tool its label rules out, from the writer or a subagent running beside it, or a subagent's tool when no reading
+    named the dialog's tool. The agent hasn't moved past the dialog, so the card stays until the dialog's own tool
+    reports."""
     seq, permissions = _hooked(home)
     for seconds in (5, 10):
-        poll(home, seq, seconds, status, screen=BASH_SCREEN)
+        poll(home, seq, seconds, status, screen=screen)
     card, = asks(home)
     for seconds in (15, 20, 25):
         poll(home, seq, seconds, status, screen=None)
@@ -2865,20 +2869,122 @@ def test_a_lost_mirror_keeps_the_card_while_only_another_dialogs_tool_reports(ho
 
 
 @pytest.mark.parametrize("status", ["busy", None])
-def test_a_lost_mirror_card_closes_once_the_screen_held_no_dialog_for_the_settle_time(home, status):
-    """The Terminal answers the dialog and its tool runs long, so no report comes, and the row lags or the list fails.
-    A dropped mirror reads the same, so the card waits ``SCREEN_GONE_SETTLE`` from the first reading of no dialog,
-    and then closes as answered in the Terminal."""
-    seq, _ = _hooked(home)
+@pytest.mark.parametrize("opener", ["screen", "reminder"])
+def test_a_lost_mirror_card_no_hook_named_an_agent_for_closes_once_any_agent_reports_its_tool(home, status, opener):
+    """A teammate's Bash dialog shows, and its card names no agent: the list's own card, or one Claude Code's reminder
+    opened, which names no agent for a teammate's dialog on 2.1.355 (recording r09). The mirror drops, the Terminal
+    answers the dialog, and the teammate's Bash reports while the lead's turn runs on. The screen's label names the
+    reported tool, so the card closes as answered in the Terminal at the next poll, not when the lead's turn ends."""
+    seq, permissions = _hooked(home)
+    poll(home, seq, 5, status, screen=BASH_SCREEN)
+    if opener == "reminder":
+        _reminder(home, seq, 6, permissions)
+    poll(home, seq, 10, status, screen=BASH_SCREEN)
+    card, = asks(home)
+    for seconds in (15, 20, 25):
+        poll(home, seq, seconds, status, screen=None)
+    _tool_reports(home, seq, 27, tool="Bash", permissions=permissions, use_id="toolu_teammate",
+                  agent_id="aworker3-1", agent_type="worker")
+    poll(home, seq, 30, status, screen=None)
+    assert [(ask.ask_id, ask.state, ask.closed_at) for ask in asks(home)] == [
+        (card.ask_id, "answered_in_tab", at(30)),
+    ]
+
+
+@pytest.mark.parametrize("status", ["busy", None])
+@pytest.mark.parametrize("ends", ["stop", "esc"])
+def test_a_lost_mirror_card_stays_until_the_turn_ends(home, status, ends):
+    """The Terminal answers the dialog and its tool runs long, so no report comes, or the person rejects the dialog
+    with Esc, which reports no tool, while the row lags or the list fails. A dropped mirror reads the same as a dialog
+    that closed for as long as its pty host lasts, so the card stays however long the screen holds no dialog, and
+    closes as answered in the Terminal once the turn's Stop, or the Interrupt Claude Code fires for the Esc, ends the
+    turn."""
+    seq, permissions = _hooked(home)
     for seconds in (5, 10):
         poll(home, seq, seconds, status, screen=BASH_SCREEN)
     card, = asks(home)
-    gone = 15
-    for seconds in range(gone, gone + int(claude_agent_view.SCREEN_GONE_SETTLE.total_seconds()), 5):
+    for seconds in range(15, 120, 5):
         poll(home, seq, seconds, status, screen=None)
     assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")]
-    poll(home, seq, gone + claude_agent_view.SCREEN_GONE_SETTLE.total_seconds(), status, screen=None)
+    if ends == "stop":
+        hook(home, seq, 121, "Stop", permissions=permissions, prompt_id="p1", last_assistant_message="Done")
+    else:
+        hook(home, seq, 121, "Interrupt", permissions=permissions, prompt_id="p1", reason="permission_denied",
+             source="user")
+    poll(home, seq, 125, status, screen=None)
     assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "answered_in_tab")]
+
+
+@pytest.mark.parametrize("status", ["busy", None])
+def test_a_second_reminder_while_a_reminders_card_stays_open_opens_the_new_dialogs_card(home, status):
+    """Claude Code reminds the user of the Bash dialog at 6, and the screen holds it while the row lags or the list
+    fails. The Terminal answers it, the screen reads no dialog once, and the next Bash dialog shows from before 20, so
+    the screen holds Bash throughout. Claude Code sends one reminder per dialog, so the reminder at 24 is the new
+    dialog's: the first card closes as answered in the Terminal, and the new dialog gets its own card, named after
+    the screen's reading at 20."""
+    seq, permissions = _hooked(home)
+    poll(home, seq, 5, status, screen=BASH_SCREEN)
+    _reminder(home, seq, 6, permissions)
+    poll(home, seq, 10, status, screen=BASH_SCREEN)
+    first, = asks(home)
+    poll(home, seq, 15, status, screen=None)
+    poll(home, seq, 20, status, screen=BASH_SCREEN)
+    _reminder(home, seq, 24, permissions)
+    assert [(ask.ask_id == first.ask_id, ask.summary, ask.state, ask.closed_at) for ask in asks(home)] == [
+        (True, "Permission: Bash", "answered_in_tab", at(24)), (False, "Permission: Bash", "open", None),
+    ]
+
+
+@pytest.mark.parametrize("status", ["busy", None, "waiting"])
+def test_a_second_reminder_of_the_dialog_the_screen_still_holds_leaves_its_card(home, status):
+    """Claude Code reminds the user of the Bash dialog at 12 and again at 40, and every poll between reads the same
+    Bash dialog, with no read missed, no tool reported and the turn still open. Nothing says the dialog changed, so
+    the second reminder is the same dialog's: the card stays open, and no other opens."""
+    seq, permissions = _hooked(home)
+    waiting_for = "permission prompt" if status == "waiting" else None
+    for seconds in (5, 10):
+        poll(home, seq, seconds, status, waiting_for, screen=BASH_SCREEN)
+    _reminder(home, seq, 12, permissions)
+    for seconds in range(15, 40, 5):
+        poll(home, seq, seconds, status, waiting_for, screen=BASH_SCREEN)
+    card, = asks(home)
+    _reminder(home, seq, 40, permissions)
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")]
+
+
+@pytest.mark.parametrize("status", ["busy", None])
+def test_a_reminder_after_the_reminded_dialogs_tool_reported_opens_the_next_dialogs_card(home, status):
+    """Two Bash dialogs show back to back with their gap between two polls, so every poll reads Bash. The first
+    dialog's tool reports after the Terminal's answer, so the reminder at 29 is the next dialog's: the first card
+    closes as answered in the Terminal, and the new dialog gets its own card."""
+    seq, permissions = _hooked(home)
+    poll(home, seq, 5, status, screen=BASH_SCREEN)
+    _reminder(home, seq, 12, permissions)
+    poll(home, seq, 15, status, screen=BASH_SCREEN)
+    first, = asks(home)
+    _tool_reports(home, seq, 19.5, tool="Bash", permissions=permissions)
+    for seconds in (20, 25):
+        poll(home, seq, seconds, status, screen=BASH_SCREEN)
+    _reminder(home, seq, 29, permissions)
+    assert [(ask.ask_id == first.ask_id, ask.summary, ask.state, ask.closed_at) for ask in asks(home)] == [
+        (True, "Permission: Bash", "answered_in_tab", at(29)), (False, "Permission: Bash", "open", None),
+    ]
+
+
+@pytest.mark.parametrize("second", ["relayed_again", "subagents"])
+def test_a_reminder_of_the_same_dialog_or_another_agent_leaves_the_reminders_card(home, second):
+    """A reminder whose shim started with the card's own reminder is that reminder relayed again, and a subagent's
+    reminder is of the subagent's dialog, so neither is a new dialog of the writer's: the card stays, and no other
+    opens."""
+    seq, permissions = _hooked(home)
+    poll(home, seq, 5, "busy", screen=BASH_SCREEN)
+    _reminder(home, seq, 6, permissions)
+    card, = asks(home)
+    agent = {"agent_id": "subagent-1", "agent_type": "Explore"} if second == "subagents" else {}
+    hook(home, seq, 20, "Notification", permissions=permissions, prompt_id="p1", notification_type="permission_prompt",
+         message="Claude needs your permission", started_at=at(6 if second == "relayed_again" else 20).isoformat(),
+         **agent)
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")]
 
 
 @pytest.mark.parametrize("status", ["busy", None])

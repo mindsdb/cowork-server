@@ -74,12 +74,23 @@ launch when that comes later.
   dialog no longer, unless a waiting row says the agent still waits. Desktop
   main posts no dialog for a mirror it lost as for a dialog that closed, so a
   screen that holds none closes a card no waiting row showed only once a tool
-  its dialog's label allows reported from the card's agent, the turn ended, or
-  the screen held none for 30 seconds (``_Step._moved_past``,
-  ``SCREEN_GONE_SETTLE``). A hook's ask takes over
+  its dialog's label allows reported from the card's agent, or the turn ended,
+  as a Stop or the Interrupt of an Esc on the dialog says (``_Step._moved_past``).
+  A card whose hook named no agent can stand for a teammate's dialog, so another
+  agent's report closes it too when the label names the reported tool
+  (``moved_past_dialog``). A mirror desktop main lost stays lost for as long as
+  its pty host lasts, so no wait stands in for these. A hook's ask takes over
   neither card while the screen's label rules the hook's tool out: the card
   stays the dialog's on screen, and the hook opens its own ask
-  (``claude_permission_asks._screen_rules_out``).
+  (``claude_permission_asks._screen_rules_out``). Claude Code sends one
+  ``permission_prompt`` reminder per dialog, so a reminder that finds open only
+  cards an earlier reminder of the same agent opened or took over is of a new
+  dialog: those cards close as answered in the Terminal, and the reminder opens
+  its own card, named after the tool a screen reading taken just before it
+  shows (``claude_permission_asks._of_new_dialog``). A reminder still counts as
+  the card's own while every poll since the card's reminder read the same
+  dialog and nothing says the agent moved past it
+  (``claude_permission_asks._still_shows``).
 - On a release before Claude Code 2.1.350, a permission prompt that still
   shows 5 seconds after the window's allow of the oldest open wait, the one on
   screen, with no hook since but Claude Code's reminder of that prompt, sends
@@ -157,12 +168,6 @@ SEEN_TTL = timedelta(minutes=10)
 #: How many polls in a row may leave the screen out before the screen counts as unknown, as from a desktop that posts
 #: no screen, so the agent list's row decides alone again.
 SCREEN_MISSES_UNKNOWN = 2
-#: How long a screen that holds no dialog keeps a Terminal card no waiting row showed while no tool report and no
-#: turn end says the agent moved past the card's dialog (``_Step._moved_past``). Desktop main posts null for a mirror
-#: it dropped, which stays dropped as long as its pty host lasts, as for a dialog that closed, so the card can't wait
-#: for the screen to say which: past this, the reading of no dialog counts as the dialog gone, as after an Esc whose
-#: Interrupt never came or a Yes whose tool runs long.
-SCREEN_GONE_SETTLE = timedelta(seconds=30)
 #: The ``waiting_for`` of Claude Code's own permission dialog.
 PERMISSION_PROMPT = "permission prompt"
 #: The ``waiting_for`` Claude Code 2.1.355 gives only while a panel the user's own slash command opened shows, which
@@ -514,6 +519,39 @@ def _turn_open(*, db: Session, launch: FactoryEventRow, turn_index: int) -> bool
 def _reported(wait: AskRow) -> bool:
     """Whether the wait's tool already ran and reported, so its dialog is gone (``claude_permission_asks._settle``)."""
     return wait.hook_match is not None and HookMatch.model_validate(wait.hook_match).reported_tool_id is not None
+
+
+def moved_past_dialog(db: Session, *, session_id: str, launch_seq: int, after: datetime,
+                      reading: AgentViewScreen | None, agent: bool) -> bool:
+    """Whether a turn end or a tool report the launch ``launch_seq`` stored after ``after`` says the agent moved past
+    the permission dialog the screen read as ``reading``, whose label (``_label``) can be None. ``agent`` says a hook
+    named a subagent or a teammate as the dialog's agent (``_tab_card_agent``).
+
+    A stored turn end, such as a Stop or the Interrupt Claude Code fires for an Esc on the dialog
+    (``permission_denied``), is the writer's, so it moves past any dialog but a named agent's. A tool report moves
+    past the dialog when the dialog's label allows its tool (``label_can_be``), as the answered tool's does, and it
+    comes from the dialog's agent. A dialog no hook named an agent for can be the writer's, a subagent's or a
+    teammate's: Claude Code 2.1.355's reminder of a teammate's dialog names no agent (recording r09), and the agent
+    list's row names none. So the writer's report moves past it as for a named agent's dialog, and another agent's
+    only when the label names its tool, since a reading with no label can't tell another agent's tool from the one
+    beside the dialog. Another tool of the same agent's parallel calls, or another agent's tool the label rules out,
+    can run beside the dialog and moves past nothing."""
+    label = _label(reading)
+    reports = db.exec(select(FactoryEventRow).where(
+        FactoryEventRow.session_id == session_id, FactoryEventRow.seq > launch_seq,
+        col(FactoryEventRow.kind).in_(("tool.used", "turn.ended")), FactoryEventRow.at > after,
+    )).all()
+    for report in reports:
+        if report.kind == "turn.ended":
+            if not agent:
+                return True
+            continue
+        used = ToolUsedData.model_validate(report.data)
+        if label is not None and not label_can_be(label, used.tool_name):
+            continue
+        if used.from_agent == agent or (not agent and label is not None):
+            return True
+    return False
 
 
 def hook_ask_shows(wait: AskRow, *, at: datetime, held_on: ScreenSeen | None) -> bool:
@@ -949,25 +987,16 @@ class _Step:
 
     def _moved_past(self, card: AskRow) -> bool:
         """Whether the agent moved past the dialog ``card`` stands for, which the screen held until ``gone_at``
-        (``ScreenSeen.went``): the turn ended (``_turn_over``), the screen held no dialog for ``SCREEN_GONE_SETTLE``,
-        or a tool that can be the dialog's reported after the card opened, as the answered tool does. Such a tool is
-        one the dialog's label allows (``label_can_be``), reported by the card's own agent (``_tab_card_agent``). The
-        dialog's tool reports only once the dialog is answered, so a reading of no dialog with none of these can be a
-        mirror desktop main lost while the dialog still shows, beside which another agent's tool, or another tool of
-        the same agent's parallel calls, can run."""
-        gone_at = self.screen.gone_at
-        if self._turn_over or (gone_at is not None and self.polled_at - gone_at >= SCREEN_GONE_SETTLE):
+        (``ScreenSeen.went``): the turn ended, as an idle row says (``_turn_over``), or a turn end or a tool report
+        stored after the card opened says so (``moved_past_dialog``). The dialog's tool reports only once the dialog
+        is answered, so a reading of no dialog with none of these can be a mirror desktop main lost while the dialog
+        still shows, for as long as its pty host lasts."""
+        if self._turn_over:
             return True
-        label, agent = _label(self.screen.went), _tab_card_agent(card)
-        reports = self.db.exec(select(FactoryEventRow).where(
-            FactoryEventRow.session_id == self.session_id, FactoryEventRow.seq > self.launch.seq,
-            FactoryEventRow.kind == "tool.used", FactoryEventRow.at > card.opened_at,
-        )).all()
-        for report in reports:
-            used = ToolUsedData.model_validate(report.data)
-            if used.from_agent == agent and (label is None or label_can_be(label, used.tool_name)):
-                return True
-        return False
+        return moved_past_dialog(
+            self.db, session_id=self.session_id, launch_seq=self.launch.seq, after=card.opened_at,
+            reading=self.screen.went, agent=_tab_card_agent(card),
+        )
 
     def _name_screens_tool(self, *, waits: list[AskRow]) -> None:
         """Name the tool of the permission dialog the screen holds (``held_screen``) and still shows on each Terminal
