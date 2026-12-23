@@ -635,8 +635,9 @@ async def test_build_plans_and_builds_in_ask_for_approval_or_read_only(
 async def test_a_project_mode_changed_before_the_click_refuses_the_go(
     api, body, local_engine, factory_home, tmp_path, monkeypatch, add_work_item_project_resources,
 ):
-    """A click carries the mode its card showed. Once the Project's mode differs, Build's Start makes no branch
-    and Review's records no go, and each card stays open for a click on the current mode."""
+    """A click carries the mode its card showed. Once the Project turns Read only, or no longer is, Build's Start makes
+    no branch and Review's records no go, and each card stays open for a click on the current mode. A change between
+    two other modes starts the agent alike, so the click holds."""
     service, _ = local_engine
     original = _parser_repository(tmp_path, add_work_item_project_resources)
     made = []
@@ -651,13 +652,13 @@ async def test_a_project_mode_changed_before_the_click_refuses_the_go(
         item_id, _ = await _start_item(client, body, "feature")
         await _gate(client, item_id)
         build = _only_card(factory_home)
-        _project_mode(factory_home, body["project_id"], "full_access")
+        _project_mode(factory_home, body["project_id"], "read_only")
         stale = await _branch_start(client, build, pick={**ENGINE, "engine_permission_mode": "supervised"}, name=BRANCH)
         assert (stale.status_code, stale.json()) == (409, {"error": "ask_changed"})
         # The stale click is refused before Git makes anything.
         assert made == [] and BRANCH not in git(original, "branch", "--list", BRANCH)
         assert _only_card(factory_home).opened_seq == build.opened_seq
-        current = await _branch_start(client, build, pick={**ENGINE, "engine_permission_mode": "full_access"}, name=BRANCH)
+        current = await _branch_start(client, build, pick={**ENGINE, "engine_permission_mode": "read_only"}, name=BRANCH)
         assert current.status_code == 200, current.text
         assert made == [BRANCH]
         session_id, _, go = await _go(client, build)
@@ -668,10 +669,10 @@ async def test_a_project_mode_changed_before_the_click_refuses_the_go(
         review = _only_card(factory_home)
         assert review.proposal.flow_agent == "review"
         _project_mode(factory_home, body["project_id"], "workspace")
-        refused = await _answer(client, review, "start", pick={**ENGINE, "engine_permission_mode": "full_access"})
+        refused = await _answer(client, review, "start", pick={**ENGINE, "engine_permission_mode": "read_only"})
         assert (refused.status_code, refused.json()) == (409, {"reason": "go_changed"})
         assert _only_card(factory_home).opened_seq == review.opened_seq
-        accepted = await _answer(client, review, "start", pick={**ENGINE, "engine_permission_mode": "workspace"})
+        accepted = await _answer(client, review, "start", pick={**ENGINE, "engine_permission_mode": "full_access"})
         assert accepted.status_code == 200, accepted.text
 
 
@@ -701,8 +702,8 @@ async def test_ask_in_the_inbox_still_binds_the_project_mode_its_card_showed(
 async def test_a_project_mode_changed_as_code_mode_creates_the_task_reopens_the_card(
     api, body, local_engine, factory_home, tmp_path, monkeypatch, add_work_item_project_resources,
 ):
-    """Code mode reads the Project's mode again when it creates the task. A change since the go check's read
-    refuses the go as the go check does, so the card opens again on the current mode."""
+    """Code mode reads the Project's mode again when it creates the task. A Project turned Read only since the go
+    check's read refuses the go as the go check does, so the card opens again on the current mode."""
     _, engine = local_engine
     _parser_repository(tmp_path, add_work_item_project_resources)
     _project_mode(factory_home, body["project_id"], "full_access")
@@ -712,7 +713,7 @@ async def test_a_project_mode_changed_as_code_mode_creates_the_task_reopens_the_
         create = creator(db_uri=db_uri)
 
         def create_task(**fields):
-            _project_mode(factory_home, body["project_id"], "supervised")
+            _project_mode(factory_home, body["project_id"], "read_only")
             return create(**fields)
 
         return create_task
@@ -729,13 +730,13 @@ async def test_a_project_mode_changed_as_code_mode_creates_the_task_reopens_the_
     assert engine.configs == []
     reopened = _only_card(factory_home)
     assert (reopened.ask_id, reopened.state, reopened.launch_failure_reason) == (card.ask_id, "open", "permission_changed")
-    assert reopened.permission == EnginePermission(engine_mode=PermissionMode.supervised, skips_asks=False)
+    assert reopened.permission == EnginePermission(engine_mode=PermissionMode.read_only, skips_asks=False)
 
 
 async def test_a_project_mode_changed_after_the_click_refuses_the_launch_and_reopens_the_card(
     api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources,
 ):
-    """The go check reads the Project's mode again. A go whose mode the Project no longer holds launches nothing,
+    """The go check reads the Project's mode again. A go for a Project that turned Read only since launches nothing,
     and its card opens again for a click on the current mode, which launches in it."""
     service, engine = local_engine
     _parser_repository(tmp_path, add_work_item_project_resources)
@@ -745,7 +746,7 @@ async def test_a_project_mode_changed_after_the_click_refuses_the_launch_and_reo
         card = _only_card(factory_home)
         clicked = await _branch_start(client, card, pick={**ENGINE, "engine_permission_mode": "supervised"}, name=BRANCH)
         assert clicked.status_code == 200, clicked.text
-        _project_mode(factory_home, body["project_id"], "full_access")
+        _project_mode(factory_home, body["project_id"], "read_only")
         refused_session, _, refused = await _go(client, card)
         assert (refused.status_code, refused.json()) == (409, {"detail": "go_changed"})
         assert engine.configs == []
@@ -754,10 +755,29 @@ async def test_a_project_mode_changed_after_the_click_refuses_the_launch_and_reo
         reopened = _only_card(factory_home)
         assert (reopened.ask_id, reopened.state, reopened.launch_failure_reason) == (card.ask_id, "open", "permission_changed")
         assert reopened.opened_seq > card.opened_seq
-        assert reopened.permission == EnginePermission(engine_mode=PermissionMode.full_access, skips_asks=False)
-        again = await _branch_start(client, reopened, pick={**ENGINE, "engine_permission_mode": "full_access"}, name=BRANCH)
+        assert reopened.permission == EnginePermission(engine_mode=PermissionMode.read_only, skips_asks=False)
+        again = await _branch_start(client, reopened, pick={**ENGINE, "engine_permission_mode": "read_only"}, name=BRANCH)
         assert again.status_code == 200, again.text
         session_id, _, go = await _go(client, reopened)
+        assert go.status_code == 200, go.text
+        task = await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
+    assert (task.task_mode, task.permission_mode.value) == ("plan", "read_only")
+
+
+async def test_a_project_changed_between_two_writing_modes_after_the_click_keeps_the_go(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources,
+):
+    """Build starts in Ask for approval on every Project that isn't Read only, so the go needs no second click."""
+    service, _ = local_engine
+    _parser_repository(tmp_path, add_work_item_project_resources)
+    async with api as client:
+        item_id, _ = await _start_item(client, body, "feature")
+        await _gate(client, item_id)
+        card = _only_card(factory_home)
+        clicked = await _branch_start(client, card, pick={**ENGINE, "engine_permission_mode": "supervised"}, name=BRANCH)
+        assert clicked.status_code == 200, clicked.text
+        _project_mode(factory_home, body["project_id"], "full_access")
+        session_id, _, go = await _go(client, card)
         assert go.status_code == 200, go.text
         task = await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
     assert (task.task_mode, task.permission_mode.value) == ("plan", "supervised")

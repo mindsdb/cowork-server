@@ -194,7 +194,7 @@ class CodingCommandHandler:
                 f"Reasoning: {session.reasoning_effort or 'model default'}",
                 f"Fast: {'on' if session.service_tier == 'priority' else 'off'}",
                 f"Permissions: {PERMISSION_LABELS[session.permission_mode]}",
-                f"Network: {'on' if session.network_access else 'off'} · Web search: {'on' if session.web_search else 'off'}",
+                f"Network: {'on' if session.effective_network_access else 'off'} · Web search: {'on' if session.web_search else 'off'}",
                 f"Folder: {session.workspace_path}",
                 f"Additional folders: {len(session.additional_dirs)}",
                 f"Queued instructions: {len(session.queued_instructions)}",

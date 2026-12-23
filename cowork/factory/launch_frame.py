@@ -382,7 +382,7 @@ def agent_frame(
             lines.append(f"At Push fixes, after the fix plan approval and before the sign-off, {DRAFT_PR_CALL}")
         lines.append(_hand_off_text(item=item, flow_agent=flow_agent, harness=harness, served=served))
     if flow_agent == "start_work":
-        lines.append("Your ticket draft is your report. Submit it only for sign-off, without a separate findings page.")
+        lines.append("Submit the ticket draft for sign-off. Save Plan's findings on the work item's shared findings page.")
     if harness == "anton":
         asks = "an approval or a sign-off" if in_chat else "an approval"
         lines += [

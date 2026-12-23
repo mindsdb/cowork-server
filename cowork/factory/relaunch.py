@@ -614,12 +614,13 @@ def _relaunch_in_transaction(
             raise RelaunchRefused(status_code=409, detail="not_startable_again")
         start_line = go.go_start_line
         start_line_without_plugin = None if codex else go.go_start_line_without_plugin
-        if codex and go_pick is not None:
-            # No process ran this agent yet, so it starts as a new go does, though an older build recorded its go
-            # with Ask in the Inbox off. The go keeps it, and each later restore reads it there.
-            go_pick = codex_asks_first(pick=go_pick)
-            go.go_pick = go_pick.model_dump(mode="json")
-            ask_first = go_pick.ask_first
+    if codex and request.intent in ("start_again", "reopen") and go is not None and go_pick is not None:
+        # No process ran an agent that starts again, and the person reopens an ended one, so either starts as a new go
+        # does, though an older build recorded its go with Ask in the Inbox off. The go keeps it, and each later
+        # restore reads it there.
+        go_pick = codex_asks_first(pick=go_pick)
+        go.go_pick = go_pick.model_dump(mode="json")
+        ask_first = go_pick.ask_first
     # A Codex tab's restore, Resume or reopen of the trust step, or of a Start again no process registered on,
     # opens the trust step again, and Start again leaves it. A reopen with a tray send's notes is refused there
     # instead: the trust step runs in place of ``codex resume``, so the notes would reach no conversation. Claude Code

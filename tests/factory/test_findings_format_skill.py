@@ -21,8 +21,7 @@ KEY = re.compile(r"q[1-9][0-9]*")
 ANSWER = "  **Answer (user):**"
 CLOSING_LINE = "Each of these needs you in the Inbox, and your answer is written back here."
 SECTION_HEADINGS = (
-    "## What I found", "## Where it stands", "## What I recommend", "## Needs your word",
-    "## Replies to your notes", "## How I checked",
+    "## Signed plan", "## Decisions", "## Change log", "## Findings",
 )
 
 
@@ -107,20 +106,18 @@ def test_the_skill_states_the_parse_rule_once():
         assert rule in body, rule
 
 
-def test_the_skill_orders_the_sections_and_keeps_the_day_one_save():
+def test_all_stages_edit_the_same_findings_page_at_its_current_version():
     body = skill_body()
-    positions = [body.index(f"`{heading}`") for heading in SECTION_HEADINGS]
-    assert positions == sorted(positions)
-    assert "`library_write`" in body and "kind `findings`" in body
-    assert "Plan's report is its ticket draft" in body
-    assert "Plan writes a findings page only for its replies to the user's notes" in body
-    assert (
-        "Every other agent writes its report to the Library with `library_write` "
-        "before ending the turn that answers its start line."
-    ) in body
-    assert "step_done" not in body
-    assert "`# <title>`" not in body
-    assert "start the Markdown with the first section" in body
+    for heading in SECTION_HEADINGS:
+        assert f"`{heading}`" in body
+    assert "Plan, Build, Review and any other stage contribute to the same Library page" in body
+    assert "`library_write`, kind `findings`" in body
+    assert "`findings_page_id` from `work_item_get`" in body
+    assert "read the page with `library_read` immediately before saving" in body
+    assert "existing `page_id`, the `version` you read as `base_version`" in body
+    assert "the reasons for its decisions before hand-off" in body
+    assert "Keep earlier contributions" in body
+    assert "adds the change log entry for each completed hand-off" in body
 
 
 def test_the_skill_keeps_keys_and_never_writes_the_users_answer():
@@ -141,7 +138,7 @@ def test_the_skill_sends_blocking_questions_through_ask_user():
     assert "a follow-up work item, never goes here either" in body
 
 
-def test_replies_cite_the_passage_and_the_sends_thread_on_the_writers_own_page():
+def test_replies_cite_the_passage_and_the_sends_thread_on_the_shared_page():
     body = skill_body()
     replies = next(example for example in markdown_examples(body) if example.startswith("## Replies to your notes\n"))
     assert re.search(r"^\*\*Passage 1\*\* · \[the send's thread\]\(library:pg_\w+#snd_\w+\)$", replies, flags=re.M)
@@ -152,5 +149,5 @@ def test_replies_cite_the_passage_and_the_sends_thread_on_the_writers_own_page()
     assert "Quote the passage's text with `>` at the start of each line" in body
     assert "With `tray_read`, use each note's `number`" in body
     assert "the address on the message's `Thread:` line" in body
-    assert "Never write them on a page another agent wrote" in body
+    assert "append your answer to the work item's findings page" in body
     assert replies in page("answered_item.md")

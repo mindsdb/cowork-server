@@ -69,6 +69,7 @@ from cowork.factory.contract import (
 from cowork.factory.coordinator import project_coordinator_launch
 from cowork.factory.coordinator_lifecycle import superseded_coordinator
 from cowork.factory.event_stream import append_in_transaction
+from cowork.factory.findings_document import findings_writer, shared_findings
 from cowork.factory.library import LibraryError, OutsideCheck, PageLocationError, check_page_file, owned_page
 from cowork.factory.library_contracts import Anchor
 from cowork.factory.models import (
@@ -582,7 +583,9 @@ def _return_lost_sends(*, db_uri: str, owner_user_id: str, page_id: str | None) 
         notifier_for(db_uri=db_uri).publish()
 
 
-def _candidate(*, session: Session, page: LibraryPageRow, session_id: str | None) -> _PageWriter | None:
+def _candidate(
+    *, session: Session, page: LibraryPageRow, session_id: str | None, as_writer: bool = False,
+) -> _PageWriter | None:
     """Resolve the selected session only inside the page owner and project."""
     state = last_launch_state_in_transaction(session=session, session_id=session_id) if session_id else None
     if session_id is None or state is None or (state[0].user_id, state[0].project_id) != (
@@ -601,7 +604,7 @@ def _candidate(*, session: Session, page: LibraryPageRow, session_id: str | None
     if current in ("idle", "working") and projection.get("blocking_asks"):
         current = "needs_you"
     closed_item_state = None
-    if session_id == page.writer_session_id and current in {"done", "stopped"}:
+    if current in {"done", "stopped"} and (as_writer or session_id == page.writer_session_id):
         closed_item_state = closed_writer_item_state(session=session, launch=launch,
                                                     projection=SessionProjection.model_validate(projection))
     writer = TrayWriter(
@@ -612,15 +615,18 @@ def _candidate(*, session: Session, page: LibraryPageRow, session_id: str | None
     return _PageWriter(writer=writer, launch=launch, active=active, closed_item_state=closed_item_state)
 
 
-def _page_writer(*, session: Session, page: LibraryPageRow) -> _PageWriter | None:
-    return _candidate(session=session, page=page, session_id=page.writer_session_id)
+def _page_writer(*, session: Session, page: LibraryPageRow, anchors: Sequence[Anchor] = ()) -> _PageWriter | None:
+    writer = findings_writer(session=session, page=page, anchors=anchors)
+    return _candidate(session=session, page=page, session_id=writer, as_writer=True)
 
 
-def _current_page_writer(*, session: Session, page: LibraryPageRow) -> _PageWriter | None:
+def _current_page_writer(
+    *, session: Session, page: LibraryPageRow, anchors: Sequence[Anchor] = (),
+) -> _PageWriter | None:
     """The page's writer as a send names it: none for a coordinator that a later coordinator of the project took
     over from, whose reopen would run a second coordinator beside the current one. The Send menu then offers the
     project's coordinator."""
-    found = _page_writer(session=session, page=page)
+    found = _page_writer(session=session, page=page, anchors=anchors)
     if found is None or found.launch.data.get("flow_agent") != "coordinator":
         return found
     replaced = superseded_coordinator(session=session, owner=page.owner_user_id, project_id=page.project_id,
@@ -640,19 +646,20 @@ def _context_unavailable(*, page_id: str, error: OperationalError) -> TrayWriter
     return "unknown"
 
 
-def _writer_context(*, session: Session, page: LibraryPageRow) -> TrayWriterContext | None:
-    if not page.writer_session_id:
-        return None
+def _writer_context(*, session: Session, page: LibraryPageRow, writer_id: str | None = None) -> TrayWriterContext | None:
     try:
-        return _observed_context(session=session, page=page)
+        writer_id = writer_id or findings_writer(session=session, page=page)
+        if writer_id is None:
+            return None
+        return _observed_context(session=session, page=page, writer_id=writer_id)
     except OperationalError as error:
         return _context_unavailable(page_id=page.page_id, error=error)
 
 
-def _observed_context(*, session: Session, page: LibraryPageRow) -> TrayWriterContext:
-    writer = _page_writer(session=session, page=page)
+def _observed_context(*, session: Session, page: LibraryPageRow, writer_id: str) -> TrayWriterContext:
+    writer = _candidate(session=session, page=page, session_id=writer_id, as_writer=True)
     if writer is None:
-        retained = session.get(FactorySessionRow, page.writer_session_id)
+        retained = session.get(FactorySessionRow, writer_id)
         if (retained and (retained.user_id, retained.project_id) == (page.owner_user_id, page.project_id)
                 and retained.projection.get("records_deleted") and retained.projection.get("state") == "done"):
             return "ended"
@@ -667,14 +674,14 @@ def _observed_context(*, session: Session, page: LibraryPageRow) -> TrayWriterCo
     written = session.exec(select(PageVersionRow.created_at).where(
         PageVersionRow.page_id == page.page_id,
         col(PageVersionRow.actor)["kind"].as_string() == "session",
-        col(PageVersionRow.actor)["id"].as_string() == page.writer_session_id,
+        col(PageVersionRow.actor)["id"].as_string() == writer_id,
         col(PageVersionRow.restored_from).is_(None),
     ).order_by(col(PageVersionRow.version).desc()).limit(1)).first()
     if written is None:
         return "unknown"
     changed = session.exec(select(FactoryEventRow.seq).where(
         FactoryEventRow.user_id == page.owner_user_id, FactoryEventRow.project_id == page.project_id,
-        FactoryEventRow.session_id == page.writer_session_id,
+        FactoryEventRow.session_id == writer_id,
         col(FactoryEventRow.kind).in_(("compacted", "conversation.started")), FactoryEventRow.at > written,
     ).limit(1)).first()
     return "restarted" if changed is not None else "same"
@@ -722,7 +729,7 @@ def list_notes(*, db_uri: str, owner_user_id: str, page_id: str) -> TrayNoteList
         rows = session.exec(select(LibraryTrayNoteRow).where(
             LibraryTrayNoteRow.owner_user_id == owner_user_id, LibraryTrayNoteRow.page_id == page_id, ~_carried(),
         ).order_by(col(LibraryTrayNoteRow.created_at), col(LibraryTrayNoteRow.note_id))).all()
-        writer = _current_page_writer(session=session, page=page)
+        writer = _current_page_writer(session=session, page=page, anchors=[Anchor.model_validate(row.anchor) for row in rows])
         coordinator = _page_coordinator(session=session, page=page)
         return TrayNoteList(
             coordinator=coordinator.writer if coordinator else None,
@@ -825,12 +832,12 @@ def launch_writer_answer(
 
 def _recipient(
     *, session: Session, page: LibraryPageRow, to: TrayRecipient, screen: TrayScreenRead | None,
-    selected_session_id: str | None = None, preview: bool = False,
+    selected_session_id: str | None = None, preview: bool = False, anchors: Sequence[Anchor] = (),
 ) -> _Recipient:
     if selected_session_id is not None:
-        found = _candidate(session=session, page=page, session_id=selected_session_id)
+        found = _candidate(session=session, page=page, session_id=selected_session_id, as_writer=to == "writer")
     elif to == "writer":
-        found = _current_page_writer(session=session, page=page)
+        found = _current_page_writer(session=session, page=page, anchors=anchors)
     else:
         found = _page_coordinator(session=session, page=page)
     if found is None:
@@ -980,11 +987,13 @@ def preview_send(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -
         raise TrayError(code="invalid_argument")
     with read_transaction(db_uri=db_uri) as session:
         page = _owned_page(session=session, owner_user_id=owner_user_id, page_id=request.page_id)
-        recipient = _recipient(session=session, page=page, to=request.to, screen=None, preview=True)
+        passages = _tray_passages(session=session, page=page, request=request)
+        recipient = _recipient(session=session, page=page, to=request.to, screen=None, preview=True,
+                               anchors=[Anchor.model_validate(row.anchor) for _, row in passages])
         harness = recipient.launch.harness
         message = _request_message(
             page=page, send_id="snd_" + "0" * 32, request=request, harness=harness,
-            passages=_tray_passages(session=session, page=page, request=request),
+            passages=passages,
         )
         return TrayPreview(length=message.formatted_length, limit=_limit(harness=harness))
 
@@ -1061,10 +1070,11 @@ def send_notes(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> 
         snapshot = _reply_passage(session=session, page=page, reply=reply) if reply is not None else None
         if isinstance(snapshot, TraySendAnswer):
             return snapshot
-        recipient = _recipient(session=session, page=page, to=request.to, screen=request.screen)
+        passages = snapshot if snapshot is not None else _tray_passages(session=session, page=page, request=request)
+        recipient = _recipient(session=session, page=page, to=request.to, screen=request.screen,
+                               anchors=[Anchor.model_validate(row.anchor) for _, row in passages])
         send_id = f"snd_{uuid4().hex}"
         harness = recipient.launch.harness
-        passages = snapshot if snapshot is not None else _tray_passages(session=session, page=page, request=request)
         proposed = request.to == "writer" and recipient.ended
         message = _request_message(
             page=page, send_id=send_id, request=request, harness=harness, passages=passages,
@@ -1087,7 +1097,7 @@ def send_notes(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> 
             release_attempt_id=reply.handoff_attempt if reply and harness in ("claude_code", "codex_tab") else None,
             recipient_kind=request.to, recipient_reason="wrote_page" if request.to == "writer" else "project_coordinator",
             summary=typed_note(note=request.summary), intent=request.intent,
-            writer_context=_writer_context(session=session, page=page),
+            writer_context=_writer_context(session=session, page=page, writer_id=recipient.session_id if request.to == "writer" else None),
             work_item_id=page.work_item_id,
             state="sending" if to_type else "queued" if queued else "proposed" if proposed else "returned",
             reason=None if to_type or proposed else recipient.answer, writer_state=outcome.writer_state,
@@ -1986,7 +1996,7 @@ def retry_send(
                         reopened = True
                 recipient = _recipient(
                     session=session, page=page, to=to, screen=retry.screen,
-                    selected_session_id=send.session_id if to == "coordinator" and not to_coordinator else None,
+                    selected_session_id=send.session_id if not to_coordinator and (to == "coordinator" or shared_findings(page, session=session)) else None,
                 )
                 if to_coordinator and recipient.session_id == send.session_id:
                     raise TrayError(code="request_conflict")

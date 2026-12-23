@@ -11,10 +11,10 @@
   only Project. An ask opened again after a start that failed or that the person ended waits. An ask the person's
   own change of the work item's repositories or kind of work opened again is still Auto's;
 - Build's, Debug's and Review's own Claude Code plan (``plan_picks.plan_writer_launch``), a split Build plan and
-  a Codex · MindsHub writer's plan, except on a Read only Project, where it can't build: the approval, as written,
-  on the effort and Ultracode the agent runs at. Auto never applies the plan's suggestion, so it never restarts an
-  agent. While a click's approval holds the agent for a start again that has not happened yet, a plan it opens
-  waits on the user;
+  a Codex · MindsHub writer's plan that builds in Ask for approval, which the person's pick in the agent's Chat
+  decides, or with no pick any Project that isn't Read only: the approval, as written, on the effort and Ultracode
+  the agent runs at. Auto never applies the plan's suggestion, so it never restarts an agent. While a
+  click's approval holds the agent for a start again that has not happened yet, a plan it opens waits on the user;
 - Build's, Debug's and Review's Your sign-off: Sign off;
 - an ``ask_user`` question that names a suggested option: that option. An Anton agent asks with Anton's own
   ``ask_user`` instead, and only its chat's answer route answers that question or an Anton approval card
@@ -47,8 +47,8 @@ from cowork.factory.ask_answers import AskError, PlanAnswer, QuestionAnswer, Win
 from cowork.factory.ask_records import AskQuestion, AutoAnswer, AutoStartHold, Handoff, HookMatch, proposal_of
 from cowork.factory.contract import LaunchFailedReason, StartHarness
 from cowork.factory.events import Effort, SessionLaunchingData
+from cowork.factory.engine_plan_go import plan_builds_in
 from cowork.factory.first_start import FactoryStartPick
-from cowork.factory.go_records import engine_build_mode
 from cowork.factory.library import LibraryError, append_auto_decision, auto_log_value
 from cowork.factory.mcp_questions import retried_ask_id
 from cowork.factory.models import AskRow, FactoryEventRow
@@ -238,7 +238,7 @@ def _start_pick(
     ):
         return None
     # The pick is the one the card's Start sends for the ask as it opened. Only a Codex engine pick names the Code
-    # Project's mode its card showed, whose go the Project must still hold. An Anton card shows none and sends none.
+    # Project's mode its card showed, and its go holds until the Project turns to or from Read only. An Anton card shows none and sends none.
     shown_mode = None
     if proposal.harness == "claude_code":
         # A hosted Claude setting that skips asks, or one Cowork can't read, would leave Auto's agent unwatched.
@@ -305,10 +305,11 @@ def _plan(*, session: Session, row: AskRow, handoff: Handoff | None) -> AutoAnsw
         return None
     if row.harness == "codex_engine":
         # The plan's go sets the mode the engine's task builds in, and Auto approves only a plan that builds in Ask
-        # for approval. A writer on a Read only Project can't build, so its plan waits on the person.
+        # for approval. With no pick on a Read only Project the writer can't build, and one the person gave Full
+        # access or Approve for me in its Chat could write without asking, so either plan waits on the person.
         try:
-            builds_in = engine_build_mode(session=session, project_id=row.project_id, flow_agent=handoff.flow_agent)
-        except (ValidationError, OSError):
+            builds_in = plan_builds_in(session=session, ask=row, flow_agent=handoff.flow_agent)
+        except (ValueError, OSError):
             return None
         if builds_in != PermissionMode.supervised:
             return None
@@ -496,13 +497,8 @@ def _row_item(*, session: Session, row: AskRow) -> WorkItem:
 
 
 def _append_log_line(*, session: Session, item: WorkItem, line: str, summary: str) -> str:
-    """Add ``line`` to ``item``'s Auto decision log in the caller's write, with ``summary``, the line as text, as
-    its version's summary, under the log's title for the work item's title now. Answers the log's page id. Raises
-    ``LibraryError`` when the log takes no line."""
-    return append_auto_decision(
-        session=session, owner_user_id=item.owner_user_id, project_id=item.project_id, work_item_id=item.id,
-        title=f"Auto decision log: {item.title}", line=line, summary=summary, at=datetime.now(UTC),
-    )
+    """Record Auto's decision in the work item's shared findings document."""
+    return append_auto_decision(session=session, item=item, line=line, summary=summary, at=datetime.now(UTC))
 
 
 def log_auto_answer_in_transaction(*, session: Session, row: AskRow, answer: AutoAnswer) -> str:

@@ -271,10 +271,18 @@ class DeveloperIntegrationService:
         self, *, project: CodeProject, connection_name: str, query: str, variables: dict[str, Any],
     ) -> dict[str, Any]:
         """Run one project-scoped operation on Linear's fixed API origin with the selected credential."""
+        call = self.pin_project_linear_graphql(project=project, connection_name=connection_name)
+        return call(query=query, variables=variables)
+
+    def pin_project_linear_graphql(self, *, project: CodeProject, connection_name: str) -> Callable[..., dict[str, Any]]:
+        """Use one selected account for a bounded sequence of reads and writes, even if the name is reconnected."""
         _, fields = self._connection(project, "linear", connection_name, exact=True)
+        return partial(self._linear_graphql, authorization=self._linear_authorization(fields=fields))
+
+    def _linear_graphql(self, *, authorization: str, query: str, variables: dict[str, Any]) -> dict[str, Any]:
         response = self._request(
             "POST", "https://api.linear.app/graphql", allow_redirects=False, graphql_errors=True,
-            headers={"Authorization": self._linear_authorization(fields=fields)},
+            headers={"Authorization": authorization},
             json={"query": query, "variables": variables},
         )
         result = response.json()
