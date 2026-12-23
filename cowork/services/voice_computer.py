@@ -685,10 +685,12 @@ def _confirmed(history: list[dict]) -> dict | None:
     last = history[-1]
     call, result = last.get("call") or {}, last.get("result") or {}
     confirm = (call.get("args") or {}).get("confirm")
-    if call.get("tool") == "ask" and isinstance(confirm, dict) and re.match(
-            r"(?i)^\W*(?:yes|yeah|yep|sure|ok(?:ay)?|go ahead|do it|send it|s[ií]|dale)\b", str(result.get("answer") or "")):
-        return confirm
-    return None
+    if call.get("tool") != "ask" or not isinstance(confirm, dict):
+        return None
+    if isinstance(result.get("yes"), bool):  # the client's own reading of the answer
+        return confirm if result["yes"] else None
+    said = str(result.get("answer") or "")
+    return confirm if re.match(r"(?i)^\W*(?:yes|yeah|yep|sure|ok(?:ay)?|go ahead|do it|send it|s[ií]|dale)\b", said) else None
 
 
 # -- progress --------------------------------------------------------------------------------------------------------

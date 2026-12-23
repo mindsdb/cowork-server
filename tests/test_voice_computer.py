@@ -230,6 +230,15 @@ async def test_return_in_a_terminal_or_a_filled_composer_and_a_send_button_are_a
     yes = {"call": got.call, "result": {"ok": True, "answer": "yes, send it"}}
     got = await _next(models, "tell them I'm late", composing, [yes])
     assert (got.by, got.call) == ("confirmed", {"tool": "press", "args": {"element": "E6"}}) and models.decided == 3
+    # The client's yes flag wins over the words; the confirm call comes back exactly as asked.
+    no = {"call": yes["call"], "result": {"ok": True, "answer": "yes... actually no", "yes": False}}
+    models.decide.append(("ask", {"question": "What should I change?"}))
+    got = await _next(models, "tell them I'm late", composing, [no])
+    assert got.call["tool"] == "ask" and got.by == "decisions"
+    main_asked = {"call": {"tool": "ask", "args": {"question": "Send?", "confirm": {"tool": "key", "args": {"keys": "return"}}}},
+                  "result": {"ok": True, "answer": "sure", "yes": True}}
+    got = await _next(models, "tell them I'm late", composing, [main_asked])
+    assert got.by == "confirmed" and json.dumps(got.call) == json.dumps({"tool": "key", "args": {"keys": "return"}})
 
 
 async def test_the_same_failure_twice_or_a_planning_run_not_landing_skips_the_decider(monkeypatch):
