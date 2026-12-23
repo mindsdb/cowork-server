@@ -2994,9 +2994,15 @@ def test_a_turn_omits_an_entire_skill_if_a_nested_file_cannot_be_validated(tmp_p
     assert (skill / "SKILL.md").read_text() == "owned notes"
 
 
-#: A small program root owns, which a skill's link can lead to and a turn's
-#: copy can hold whole, below SKILL_COPY_FILE_MAX_BYTES, on macOS and Linux.
-_ROOTS_PROGRAM = Path("/usr/bin/env")
+def _small_root_program() -> Path:
+    # On Ubuntu 26.04 env can resolve to a multicall binary larger than
+    # the per-file limit. This turn needs a real program that fits.
+    for program in (Path("/usr/bin/env"), Path("/bin/dash"), Path("/usr/bin/which")):
+        if program.is_file():
+            seen = program.stat()
+            if seen.st_uid == 0 and seen.st_mode & stat.S_IXUSR and seen.st_size <= private_project.SKILL_COPY_FILE_MAX_BYTES:
+                return program
+    pytest.skip("needs a root-owned executable within the skill copy limit")
 
 
 def _harness_records(caplog, *, level: int) -> list[logging.LogRecord]:
@@ -3009,7 +3015,7 @@ def _harness_records(caplog, *, level: int) -> list[logging.LogRecord]:
 
 @posix_only
 @pytest.mark.skipif(
-    os.name == "nt" or os.geteuid() == 0 or not _ROOTS_PROGRAM.is_file() or _ROOTS_PROGRAM.stat().st_uid != 0,
+    os.name == "nt" or os.geteuid() == 0,
     reason="needs a file root owns, read by an account other than root",
 )
 @pytest.mark.usefixtures("desktop")
@@ -3022,11 +3028,13 @@ async def test_a_desktop_turn_copies_a_skills_link_to_a_program_root_owns_and_le
     # and a FIFO are left out alone.
     from tests._turns import built_turn
 
+    source_program = _small_root_program()
+
     def a_skill_with_a_tool(project: Path) -> None:
         skill = _plant_skill(project, "analysis")
         (skill / "notes.md").write_text("Read me.\n", encoding="utf-8")
         (skill / "tools").mkdir()
-        (skill / "tools" / "env").symlink_to(_ROOTS_PROGRAM)
+        (skill / "tools" / "env").symlink_to(source_program)
         (skill / "latest").symlink_to(skill / "build" / "out-missing")
         os.mkfifo(skill / "pipe")
 
@@ -3040,10 +3048,10 @@ async def test_a_desktop_turn_copies_a_skills_link_to_a_program_root_owns_and_le
         program = (copied / "tools" / "env").read_bytes()
 
     assert kept == ["SKILL.md", "notes.md", "tools", "tools/env"]
-    assert program == _ROOTS_PROGRAM.read_bytes()
+    assert program == source_program.read_bytes()
     assert _project_skill_warnings(caplog) == []
     said = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
-    assert not [line for line in said if "administrator" in line or str(_ROOTS_PROGRAM) in line]
+    assert not [line for line in said if "administrator" in line or str(source_program) in line]
     skill = project / "skills" / "analysis"
     [debug] = [
         record
@@ -3051,6 +3059,31 @@ async def test_a_desktop_turn_copies_a_skills_link_to_a_program_root_owns_and_le
         if getattr(record, "event", None) == "project_skill_entries_left_out"
     ]
     assert debug.args[:2] == (private_project.shown_from_home(skill), 2)
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_nested_skill_link_to_system_env_obeys_the_resolved_program_size(tmp_path, monkeypatch):
+    program = Path("/usr/bin/env")
+    if not program.is_file() or program.stat().st_uid != 0 or os.geteuid() == 0:
+        pytest.skip("needs a root-owned env read by an account other than root")
+    project = tmp_path / "project"
+    skill = _plant_skill(project, "analysis")
+    alias = tmp_path / "env-alias"
+    alias.symlink_to(program)
+    link = skill / "env"
+    link.symlink_to(alias)
+    size = program.stat().st_size
+    # Exercise the oversized case even on hosts where env is small. Never
+    # raise the production cap or read an oversized program into the test.
+    limit = min(private_project.SKILL_COPY_FILE_MAX_BYTES, size - 1)
+    monkeypatch.setattr(private_project, "SKILL_COPY_FILE_MAX_BYTES", limit)
+
+    [outcome] = private_project.copy_project_skills(project / "skills", tmp_path / "snapshot")
+
+    assert outcome.left_out is None
+    assert outcome.skipped == (SkippedSkillEntry(link, SkillCopySkip.OVER_SIZE_CAP),)
+    assert _copied(tmp_path / "snapshot") == ["analysis", "analysis/SKILL.md"]
 
 
 @posix_only

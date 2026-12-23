@@ -11,7 +11,7 @@
 # LOCAL SERVICE. A second process under the same standard account must
 # remove that extra grant and preserve the explicit deny.
 #
-# The account runs through a scheduled task, which logs it on with its own
+# The account runs in its own process with its own
 # profile and environment, as a standard user's own desktop would. Its
 # Python, the server's dependencies and a copy of the server's code sit under
 # a folder every local account can read, since the runner's own uv folders
@@ -59,47 +59,45 @@ from cowork.common.private_project import pinned_project, private_project_folder
 with pinned_project(Path(sys.argv[1])) as project, private_project_folder(project):
     pass
 '@
-# A separate task and result file per launch prevent a stale exit status
-# from satisfying the second check while the first task is shutting down.
+# The two runs use separate scripts and logs. Each returns its own process exit code.
 function Invoke-StandardAccount([string] $runName) {
-    $task = "cowork-ci-standard-user-$runName"
     $runner = Join-Path $root "run-$runName.cmd"
     $log = Join-Path $work "start-$runName.log"
-    $exitFile = Join-Path $work "start-$runName.exit"
 
-    # The redirection comes first, so cmd never reads the status as a handle number.
     Set-Content -LiteralPath $runner -Encoding ascii -Value @(
         '@echo off'
         "set `"PYTHONPATH=$source`""
         "`"$python`" `"$(Join-Path $root 'start.py')`" `"$project`" > `"$log`" 2>&1"
-        ">`"$exitFile`" echo %ERRORLEVEL%"
+        'exit /b %ERRORLEVEL%'
     )
 
-    schtasks /Create /TN $task /TR $runner /SC ONCE /ST 23:59 /RU "$env:COMPUTERNAME\$name" /RP $password /RL LIMITED /F | Out-Null
-    Assert-Exit 'schtasks /Create'
+    # A fresh local user can log on normally, but a hosted runner may
+    # withhold batch logon rights. Keep the user unprivileged and run
+    # directly with that user's profile. Leave the environment unset so
+    # Windows supplies the test user's paths instead of the runner's.
+    $start = [System.Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = Join-Path $env:SystemRoot 'System32\cmd.exe'
+    $start.Arguments = '/d /s /c ""{0}""' -f $runner
+    $start.WorkingDirectory = $work
+    $start.UseShellExecute = $false
+    $start.LoadUserProfile = $true
+    $start.UserName = $name
+    $start.Domain = $env:COMPUTERNAME
+    $start.Password = ConvertTo-SecureString $password -AsPlainText -Force
+    $process = [System.Diagnostics.Process]::Start($start)
     try {
-        schtasks /Run /TN $task | Out-Null
-        Assert-Exit 'schtasks /Run'
-
-        $deadline = (Get-Date).AddMinutes(3)
-        $status = ''
-        while (-not $status) {
-            if ((Get-Date) -gt $deadline) {
-                schtasks /Query /TN $task /V /FO LIST
-                throw "The standard account's run did not finish within 3 minutes"
-            }
-            Start-Sleep -Seconds 2
-            # The file can exist before cmd has written the status into it.
-            if (Test-Path -LiteralPath $exitFile) {
-                $written = Get-Content -LiteralPath $exitFile -Raw
-                if ($written) { $status = $written.Trim() }
-            }
+        if (-not $process.WaitForExit(180000)) {
+            $process.Kill()
+            throw "The standard account's run did not finish within 3 minutes"
         }
-        Get-Content -LiteralPath $log
-        if ($status -ne '0') { throw "The standard account's run exited with status $status" }
+        if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log }
+        if ($process.ExitCode -ne 0) {
+            throw "The standard account's run exited with status $($process.ExitCode)"
+        }
     }
     finally {
-        schtasks /Delete /TN $task /F 2>$null | Out-Null
+        $process.Dispose()
+        $start.Password.Dispose()
     }
 }
 
@@ -155,12 +153,13 @@ function Assert-PrivateList($expectedDeny) {
     Write-Host "Only SYSTEM, Administrators and $sid have grants on .anton and its $($entries.Count) entries"
 }
 
+Write-Output "::add-mask::$password"
 net user $name $password /add | Out-Null
 Assert-Exit 'net user /add'
 try {
     $sid = [System.Security.Principal.NTAccount]::new($env:COMPUTERNAME, $name).Translate(
         [System.Security.Principal.SecurityIdentifier]).Value
-    # The account makes the project's .anton, and writes its log and its exit status, here.
+    # The account makes the project's .anton, and writes its log, here.
     icacls $work /grant "*${sid}:(OI)(CI)M" | Out-Null
     Assert-Exit 'icacls /grant'
 
