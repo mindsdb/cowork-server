@@ -37,7 +37,7 @@ from cowork.factory.auto_mode import auto_offer
 from cowork.factory.codex_health import missing_telemetry
 from cowork.factory.plan_picks import held_approvals_in_transaction, launch_restart, plan_picks, suggests_picks
 from cowork.factory.ask_broker import (
-    COWORK_RESTARTED, TerminalState, ask_holders, deadline_action, event_session_id, get_ask_broker,
+    COWORK_RESTARTED, TerminalState, ask_holders, clock_waits, deadline_action, event_session_id, get_ask_broker,
 )
 from cowork.factory.ask_records import (
     NOT_IN_INBOX, AutoAnswer, Handoff, OpenAsk, Proposal, WorkItemChange, proposal_of, terminal_reason,
@@ -815,16 +815,19 @@ def _read_snapshot(
 def _read_settled[R: (FactoryState, FactoryStartedRows)](
     *, db_uri: str, now: datetime, read: Callable[[Callable[[str], bool]], R],
 ) -> R:
-    """``read`` with the ask broker's ``stopped_waiting``. When an open ask it read is past its deadline, the broker
-    settles each such ask and ``read`` runs again, so the answer shows those asks closed."""
+    """``read`` with the ask broker's ``stopped_waiting``. When an open ask it read is past its deadline, or
+    is a question whose ten minutes start now, the broker settles each such ask and ``read`` runs again, so the
+    answer shows those asks as they are."""
     broker = get_ask_broker(db_uri=db_uri)
 
     def stopped_waiting(ask_id: str) -> bool:
         return broker.stopped_waiting(ask_id=ask_id)
 
     result = read(stopped_waiting)
-    due = [ask.ask_id for ask in result.open_asks if (action := deadline_action(row=ask, now=now)) is not None
-           and (action != "engine_overdue" or stopped_waiting(ask.ask_id))]
+    due = [ask.ask_id for ask in result.open_asks if ((action := deadline_action(row=ask, now=now)) is not None
+           and (action != "engine_overdue" or stopped_waiting(ask.ask_id)))
+           # An older ask let go of this question, so its ten minutes start.
+           or (clock_waits(row=ask) and not ask.queue_blocked)]
     if not due:
         return result
     broker.settle_deadlines(ask_ids=due, now=now)
