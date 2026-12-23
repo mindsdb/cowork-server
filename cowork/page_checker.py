@@ -11,6 +11,9 @@ logger = logging.getLogger(__name__)
 
 # The desktop app sets it to its own binary.
 BROWSER_ENV_VAR = "ANTON_HTML_LINT_BROWSER"
+# The desktop app sets it when it runs from source: the app a bare Electron loads.
+# It becomes the browser's first argument, so cli.main takes no .env line for it.
+APP_ENV_VAR = "ANTON_HTML_LINT_APP"
 
 
 def page_checker_kwargs(target: Callable) -> dict:

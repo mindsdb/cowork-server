@@ -20,7 +20,7 @@ from anton.core.artifacts import render_check
 from anton.core.backends.seatbelt import SeatbeltSandbox
 
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.page_checker import BROWSER_ENV_VAR, page_checker_kwargs
+from cowork.page_checker import APP_ENV_VAR, BROWSER_ENV_VAR, page_checker_kwargs
 
 # Per test, not importorskip: a run of only the service tests fails when a whole file skips.
 _HAS_CHECKERS = importlib.util.find_spec("anton.core.artifacts.page_checker") is not None
@@ -46,7 +46,7 @@ def desktop(monkeypatch):
     monkeypatch.delenv("COWORK_TRUST_IDENTITY_HEADERS", raising=False)
     monkeypatch.delenv(render_check.RENDER_CHECK_ENV_VAR, raising=False)
     monkeypatch.setenv(BROWSER_ENV_VAR, sys.executable)
-    monkeypatch.delenv(desktop_page_checker.APP_ENV_VAR, raising=False)
+    monkeypatch.delenv(APP_ENV_VAR, raising=False)
     get_app_settings.cache_clear()
     yield
     get_app_settings.cache_clear()
@@ -145,7 +145,7 @@ def test_a_page_is_loaded_with_the_hosts_it_may_reach(browser, page, monkeypatch
 
 
 def test_an_app_run_from_source_loads_the_page_itself(browser, page, monkeypatch):
-    monkeypatch.setenv(desktop_page_checker.APP_ENV_VAR, "/src/cowork/dist/main/main/index.js")
+    monkeypatch.setenv(APP_ENV_VAR, "/src/cowork/dist/main/main/index.js")
     assert _checker().check(PageCheckRequest(path=page)) == []
     assert browser.commands[0][:2] == [sys.executable, "/src/cowork/dist/main/main/index.js"]
 

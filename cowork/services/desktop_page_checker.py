@@ -33,6 +33,7 @@ from anton.utils.datasources import scrub_output
 from anton.utils.nofollow import open_read_nofollow
 
 from cowork.common.logger import get_logger
+from cowork.page_checker import APP_ENV_VAR
 from cowork.services.artifacts import _org_mode
 
 logger = get_logger(__name__)
@@ -41,8 +42,6 @@ TIMEOUT_SECONDS = 8
 _MAX_OVERLAPS = 5
 _RESULT_START = "RESULT_JSON_START"
 _RESULT_END = "RESULT_JSON_END"
-# The desktop app sets it when it runs from source: the app a bare Electron loads.
-APP_ENV_VAR = "ANTON_HTML_LINT_APP"
 # What a bare Electron loads for a desktop app that names none. A packaged app loads only itself.
 _RUNNER_SCRIPT = Path(html_lint.__file__).with_name("_html_lint_runner.js")
 

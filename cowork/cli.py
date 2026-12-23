@@ -28,6 +28,7 @@ from cowork.common.settings.app_settings import (
     get_export_pdf_settings,
 )
 from cowork.dev_setup import run_dev_setup
+from cowork.page_checker import APP_ENV_VAR
 from cowork.realtime.limits import uvicorn_ws_options
 
 # Long enough for in-flight requests to finish, short enough that a supervisor
@@ -82,7 +83,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             app_secret.read_handoff_from_stdin()
         except app_secret.LaunchHandoffError as error:
             raise SystemExit(f"{app_secret.SERVER_REFUSAL_PREFIX}{error}") from None
-    started_with = {name: os.environ.get(name) for name in (EXPORT_PDF_ENGINE_VAR, EXPORT_RENDER_URL_VAR)}
+    started_with = {name: os.environ.get(name) for name in (EXPORT_PDF_ENGINE_VAR, EXPORT_RENDER_URL_VAR, APP_ENV_VAR)}
     # Found once, so the lines checked below come from the file loaded here.
     # No file found is "", which loads nothing.
     dotenv_path = find_dotenv()
@@ -99,8 +100,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     for name in dropped:
         del os.environ[name]
     launch_switches.record_dropped_names(names=dropped)
-    # Whatever reads these variables from here on sees the PDF settings the
-    # server started with, as does the copy the scrub below captures.
+    # Whatever reads these variables from here on sees the PDF settings and the
+    # page check app the server started with, as does the copy the scrub below captures.
     for name, value in started_with.items():
         if value is None:
             os.environ.pop(name, None)
