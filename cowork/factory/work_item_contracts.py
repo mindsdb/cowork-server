@@ -223,6 +223,9 @@ SUGGESTION_REASON_MAX_CHARS = 300
 #: What the coordinator read to pick a work item's repositories: the ticket, the user's Start text or the project's
 #: Context. Mirrored in cowork's src/shared/factory-contract.ts as REPOSITORIES_FROM.
 RepositoriesFrom = Literal["ticket", "start_text", "context"]
+#: What became of the repositories a coordinator's suggestion names: they are the work item's, or its list stays because
+#: the user changed it, because the user's Start stands on it, or because its branch or its PR fixes it.
+RepositoriesOutcome = Literal["applied", "user_changed", "started", "fixed"]
 
 
 class CoordinatorSuggestion(WorkItemFields):

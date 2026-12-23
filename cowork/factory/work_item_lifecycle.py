@@ -266,7 +266,7 @@ def _commit(db: Session, *, check: Check, action: Action, group: str | None, whe
                 row.lifecycle_receipt = stored_receipt(receipt=LifecycleReceipt(
                     selection=selection, confirmation_token=confirmed, operation_id=operation_id,
                     first_start=next((FirstStart(ask_id=a.ask_id, opened_seq=a.opened_seq) for a in check.asks
-                                      if action == "drop" and (a.start_request_digest or a.ask_id == row.first_launch_id)), None),
+                                      if a.start_request_digest or a.ask_id == row.first_launch_id), None),
                     folders=[ReceiptFolder(t.resource_id, t.branch, t.worktree_id)
                              for t in check.inventory.targets if t.worktree_id] if check.inventory else [],
                     launches={a.session_id: a.launch_seq for a in check.agents},
