@@ -998,9 +998,9 @@ def _meta(raw: str, t: str, low: str, spelled: str | None, context: dict, mem: d
         return _p("submit")
     if _RECHECK.search(low):
         return Pick("recheck", {}, rerun={"macro": last["macro"], "params": dict(last.get("params") or {})} if last else None)
-    if _UNDO.match(bare):
+    if _UNDO.match(bare) or _UNDO.match(re.sub(r"(?i)^(?:no|nope|oops|actually|wait|ugh)[,.!]?\s+", "", bare)):
         if not last or last.get("macro") in ("type_text", "replace_text", "edit_text", "clipboard", "search", "submit",
-                                             "find_on_page", "open_place", "drag", "list_rows"):
+                                             "find_on_page", "open_place", "drag", "list_rows", "press_keys"):
             return _p("edit_text", op="undo")
         return _p("undo")
     if (back := _scrolled_back(last, bare)) is not None:
@@ -1616,7 +1616,8 @@ def _r_browse(t, low, context, spelled):
         if "new tab" in low:
             return _p("click", label=name or "link", new_tab=True)
         return _p("click", label=name) if name else _p("browse", op="open_link")  # the link talked about last, by its text
-    if re.fullmatch(r"(?i)(?:go )?back(?: a page| one page)?|previous page|atrás", low) and browser:
+    if re.fullmatch(r"(?i)(?:go )?back(?: a page| one page| to (?:the )?(?:search )?results| to the previous page)?|previous page|"
+                    r"atrás|vuelve a los resultados", low) and browser:
         return _p("browse", op="back")
     return None
 
@@ -2208,6 +2209,10 @@ def _r_type(t, low, context, spelled):
     x = re.sub(r"(?i)^(?:(?:uh+|um+|er+|eh+|like|este|eh)[,.]?\s+)+", "", m.group("x").strip())
     if low.startswith("enter") and re.fullmatch(r"(?i)(?:key|the key)?", x):
         return None
+    if re.match(r"(?i)^(?:put|type|write|enter|pon|escribe)\s+(?:it\s+)?(?:in|into|en)\b", low) and re.fullmatch(
+            r"(?i)(?:the |el |la )?(?:body|title|subject|notes?|speaker notes|message|comment|description|search|"
+            r"[\w]+ (?:box|field)|cuerpo|título|asunto)", x):
+        return _p("none", LIKELY)  # "put in the body": the place, the words come next (never the field's name typed)
     x, submit = typed_payload(x)
     if submit:
         got = _r_type(f"type {x}", f"type {x}".casefold(), context, spelled)
@@ -2869,6 +2874,22 @@ def _cell(word: str) -> str:
     return re.sub(r"\s+", "", word).upper()
 
 
+def _column_sum(cell: str) -> str:
+    """=SUM of the column above *cell* from row 2 (row 1 is the header): "D6" -> "=SUM(D2:D5)"; "" when nothing is above."""
+    col, row = cell.rstrip("0123456789"), cell[len(cell.rstrip("0123456789")):]
+    return f"=SUM({col}2:{col}{int(row) - 1})" if col and row.isdigit() and int(row) > 2 else ""
+
+
+def _selected_cell(context: dict) -> str:
+    """The cell the person just went to (the last step typed it in the Name box), else the client's selected cell."""
+    last = _memory(context).get("last_macro") or {}
+    params = last.get("params") or {}
+    if last.get("macro") == "type_text" and params.get("field") == "Name box" and re.fullmatch(r"[A-Z]{1,2}\d{1,4}", str(params.get("text") or "")):
+        return str(params["text"])
+    cell = str(context.get("cell") or "")
+    return cell.upper() if re.fullmatch(r"(?i)[a-z]{1,2}\d{1,4}", cell) else ""
+
+
 _ORDWORD = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5, "last": -1, "primera": 1, "segunda": 2, "tercera": 3,
             "última": -1, "ultima": -1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "uno": 1, "dos": 2,
             "tres": 3, "cuatro": 4, "cinco": 5}
@@ -2886,7 +2907,8 @@ _APP_BUTTONS = (
     (("calendar",), r"(?:go to )?(?:the )?next week|(?:la )?semana (?:que viene|siguiente)", "Next week"),
     (("calendar",), r"(?:go to )?(?:the )?(?:previous|last) week|(?:la )?semana (?:pasada|anterior)", "Previous week"),
     (("calendar",), r"(?:go to )?today|hoy", "Today"),
-    (("slides",), r"(?:add |insert |make )?(?:a )?new slide|(?:añade|agrega) (?:una )?diapositiva(?: nueva)?", "New slide"),
+    (("slides",), r"(?:and )?(?:(?:add |insert |make )?(?:a )?new slide|(?:add|insert|make) (?:a )?new one)(?: after (?:it|this|that|this one))?"
+                  r"|(?:añade|agrega) (?:una )?diapositiva(?: nueva)?", "New slide"),
     (("slides",), r"(?:start|begin|play) (?:the )?(?:slideshow|presentation)|present(?: it)?|presenta", "Slideshow"),
     (("docs",), r"(?:make (?:it |this |a )?)?(?:a )?bullet(?:ed)? list|(?:haz )?una lista con viñetas|viñetas", "Bulleted list"),
     (("docs",), r"(?:make (?:it |this |a )?)?(?:a )?numbered list|(?:haz )?una lista numerada", "Numbered list"),
@@ -3088,6 +3110,14 @@ def _r_apps(t, low, context, spelled):
         m = re.fullmatch(r"(?i)(?:go to|jump to|select|ve a|ir a|vete a)(?: (?:the )?cell| la celda)? " + _CELL, low)
         if m:
             return _p("type_text", text=_cell(m.group("cell")), field="Name box", submit=True)
+        m = re.fullmatch(r"(?i)(?:sum|total|add up)(?: up)? (?:the |all the )?(?:[a-z]+ )?(?:in|into|at|en)(?: (?:cell|la celda))? " + _CELL, low)
+        if m and (formula := _column_sum(_cell(m.group("cell")))):
+            return _p("type_text", text=formula, field=f"cell {_cell(m.group('cell'))}", submit=True)  # the column above it
+        if re.fullmatch(r"(?i)(?:put|add|insert|write) (?:the )?(?:sum|total) of (?:the |this )?column(?: (?:there|here|in it))?", low):
+            at = _selected_cell(context)
+            if at and (formula := _column_sum(at)):
+                return _p("type_text", text=formula, field=f"cell {at}", submit=True)
+            return _p("ask", GUESS, question="Which cell should the sum go in?")
         m = re.fullmatch(r"(?i)(?:put|type|write|enter|escribe|pon)\s+(?P<v>.+?)\s+(?:in|into|en)(?: (?:cell|la celda))?\s+" + _CELL, low)
         if m:
             return _p("type_text", text=m.group("v").strip(), field=f"cell {_cell(m.group('cell'))}", submit=True)

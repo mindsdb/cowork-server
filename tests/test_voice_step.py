@@ -973,3 +973,23 @@ def test_right_after_a_scroll_too_far_and_back_a_little_scroll_the_other_way():
     # Not after a scroll, or a plain "go back": as before.
     assert voice_step.pick_rules("go back", after).macro != "scroll"
     assert voice_step.pick_rules("too far", {"front_app": "Slack", "memory": {}}).macro != "scroll"
+
+
+def test_live_apps_pass_rules():
+    docs = {"front_app": "Google Chrome", "front_window": "Q3 plan - Google Docs",
+            "memory": {"last_macro": {"macro": "press_keys", "params": {"combo": "cmd+b"}}}}
+    assert (voice_step.pick_rules("no, undo that", docs).macro, voice_step.pick_rules("no, undo that", docs).params) == (
+        "edit_text", {"op": "undo"})
+    slides = {"front_app": "Google Chrome", "front_window": "Launch review - Google Slides", "memory": {}}
+    assert voice_step.pick_rules("and add a new one after it", slides).params.get("label") == "New slide"
+    # The field named with no words: nothing typed yet (never the field's name as the text).
+    assert voice_step.pick_rules("can you put in the body", slides).macro == "none"
+    sheet = {"front_app": "Google Chrome", "front_window": "Budget 2026 - Google Sheets", "memory": {}}
+    got = voice_step.pick_rules("sum the totals in d6", sheet)
+    assert (got.macro, got.params) == ("type_text", {"text": "=SUM(D2:D5)", "field": "cell D6", "submit": True})
+    went = {**sheet, "memory": {"last_macro": {"macro": "type_text", "params": {"text": "D6", "field": "Name box", "submit": True}}}}
+    assert voice_step.pick_rules("put the sum of the column there", went).params == {
+        "text": "=SUM(D2:D5)", "field": "cell D6", "submit": True}
+    assert voice_step.pick_rules("put the sum of the column there", sheet).macro == "ask"  # no cell known: never typed as words
+    search = {"front_app": "Google Chrome", "front_window": "acme pricing - Google Search", "memory": {}}
+    assert voice_step.pick_rules("go back to the results", search).params.get("op") == "back"
