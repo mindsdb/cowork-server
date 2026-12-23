@@ -59,10 +59,13 @@ def moved_on_since(*, db: Session, row: AskRow, seq: int) -> bool:
     caller's transaction. Each such turn moves it on, as one the person typed in the tab or one an answer's line typed,
     unless a send of Cowork's that carries no answer typed its prompt, as the person's chat message or another agent's
     mail: the prompt's typed mark keeps that turn as the send's reading turn (``send_records.typed_record_labels``),
-    one turn per send. A turn seen without its prompt keeps no mark, so it moves the agent on."""
-    started = db.exec(select(col(FactoryEventRow.data)["turn_index"].as_integer()).where(
+    one turn per send. A turn that another Claude Code session's message opened doesn't move it on either. A turn seen
+    without its prompt keeps no mark, so it moves the agent on."""
+    data = col(FactoryEventRow.data)
+    started = db.exec(select(data["turn_index"].as_integer()).where(
         FactoryEventRow.user_id == row.user_id, FactoryEventRow.session_id == row.session_id,
         FactoryEventRow.kind == "turn.started", FactoryEventRow.seq > seq,
+        data["opened_by"].as_string().is_distinct_from("peer_message"),
     )).all()
     if not started or row.answered_at is None:
         return bool(started)
@@ -80,8 +83,8 @@ def _line_due(*, db: Session, row: AskRow) -> bool:
     its agent exists, its tab hasn't moved to another conversation, and nothing moved its agent on after the answer
     (moved_on_since)."""
     newest = db.exec(select(AskRow.ask_id).where(
-        AskRow.user_id == row.user_id, AskRow.session_id == row.session_id, AskRow.kind == "plan_review",
-        AskRow.source == "sidecar",
+        AskRow.user_id == row.user_id, AskRow.session_id == row.session_id,
+        col(AskRow.kind).in_(("plan_review", "skill_stop")), AskRow.source == "sidecar",
     ).order_by(col(AskRow.opened_seq).desc(), col(AskRow.opened_at).desc()).limit(1)).first()
     if newest != row.ask_id:
         return False

@@ -65,6 +65,8 @@ from cowork.factory.library_contracts import (
 )
 from cowork.factory.linear_contracts import LinearCreateInput, LinearRefusal, LinearUpdateInput
 from cowork.factory.mail import (
+    MAIL_BODY_MAX_CHARS,
+    MAIL_SUBJECT_MAX_CHARS,
     MAX_WAIT_SECONDS,
     UNREAD_LIMIT,
     USER_RECIPIENT,
@@ -482,10 +484,6 @@ class SessionCloseInput(ToolInput):
 class SearchWorkInput(ToolInput):
     query: str = Field(max_length=256, description="Search the Project's GitHub repositories and Linear team.")
     limit: int = Field(default=10, ge=1, le=50)
-
-
-MAIL_SUBJECT_MAX_CHARS = 200
-MAIL_BODY_MAX_CHARS = 32 * 1024
 
 
 class MailSendInput(ToolInput):
@@ -1422,7 +1420,8 @@ def _step_done(caller: Caller, args: StepDoneInput) -> dict:
 STEP_DONE = Tool(
     name="step_done", input_model=StepDoneInput,
     description=(
-        "Report progress with agent_step alone. For Sign-off, send agent_step='sign_off' and summary, "
+        "Report a work step with agent_step alone. For a declared stop, send its agent_step and summary only, "
+        "then end your turn. Read skill_stop with work_item_get for the person's answer. For Sign-off, send agent_step='sign_off' and summary, "
         "without next. The Plan agent submits the full draft this way and ends its turn. Keep the draft within "
         f"{START_DRAFT_MAX_CHARS:,} characters and leave credential-shaped name: value or name=value text out of it: "
         "Cowork opens only a draft it can show in full. When the person signs off, Cowork adds the draft to the work "

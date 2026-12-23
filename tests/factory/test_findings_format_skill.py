@@ -19,7 +19,7 @@ PAGES = ("open_items.md", "answered_item.md", "fenced_items.md")
 HEADER = re.compile(r"<!-- findings-fixture open: (?P<open>[^·]*?) · closed: (?P<closed>.*?) -->")
 KEY = re.compile(r"q[1-9][0-9]*")
 ANSWER = "  **Answer (user):**"
-CLOSING_LINE = "Each of these waits on you in the Inbox, and your answer is written back here."
+CLOSING_LINE = "Each of these needs you in the Inbox, and your answer is written back here."
 SECTION_HEADINGS = (
     "## What I found", "## Where it stands", "## What I recommend", "## Needs your word",
     "## Replies to your notes", "## How I checked",

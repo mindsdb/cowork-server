@@ -203,6 +203,8 @@ async def test_feature_build_reads_the_kind_mapping_and_resume_keeps_its_six_ori
         folder = root / name
         folder.mkdir(parents=True, exist_ok=True)
         metadata = f'  cowork.requires: "{requires}"\n'
+        if name == "build-lite":
+            metadata += '  cowork.steps: "design: Design (stop)"\n'
         if name == "feature":
             metadata += '  cowork.builtin: "feature"\n  cowork.agents: "build: build-lite"\n'
         (folder / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {name}.\nmetadata:\n{metadata}---\nOriginal {name}.\n")
@@ -225,6 +227,14 @@ async def test_feature_build_reads_the_kind_mapping_and_resume_keeps_its_six_ori
         assert set(files) == expected
         assert "cowork-factory:git-hygiene, cowork-factory:test-first" in files["build-lite"]
         assert files["build-lite"].endswith("Original build-lite.\n")
+        assert "design (skill stop)" in answer["memory_md"]
+        from cowork.factory.stage_steps import steps_for_session
+        from cowork.factory.write_path import read_transaction
+
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            assert [step.id for step in steps_for_session(
+                session=db, session_id=sid, flow_agent="build", work_kind="feature",
+            )] == ["plan", "code", "design", "sign_off"]
         assert "Your job skill is cowork-factory:build-lite." in answer["memory_md"]
         assert "Your job skill is" not in answer["memory_without_plugin"]
         assert (await client.get(url, headers=BEARER)).json() == before

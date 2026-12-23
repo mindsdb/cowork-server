@@ -159,6 +159,21 @@ def test_a_turn_that_ran_a_skill_keeps_the_resume_effort(store):
     assert resume_effort(capability=capability) is None
 
 
+@pytest.mark.parametrize(("prompt", "skill", "kept"), [
+    ("ultrathink: why does the retry loop stall?", False, "high"), ("review the parser", True, "high"),
+    ("go on", False, None),
+])
+def test_another_sessions_message_in_a_turn_hides_none_of_what_set_its_level(store, prompt, skill, kept):
+    capability, conversation = _launched(store=store, resume_effort="high")
+    send(capability=capability, kind="UserPromptSubmit", conversation=conversation, prompt=prompt, prompt_id="p1")
+    if skill:
+        _skill_used(capability=capability, conversation=conversation)
+    send(capability=capability, kind="UserPromptSubmit", conversation=conversation, prompt_id="p1",
+         prompt='<cross-session-message from="uds:/tmp/cc-socks/5426.sock">\nhi\n</cross-session-message>')
+    send(capability=capability, kind="Stop", conversation=conversation, prompt_id="p1", effort={"level": "max"})
+    assert resume_effort(capability=capability) == kept
+
+
 def _skill_used(*, capability: CapabilityRecord, conversation: str) -> None:
     send(capability=capability, kind="PostToolUse", conversation=conversation, tool_name="Skill",
          tool_input={"skill": "deep-review"}, tool_use_id="toolu_1", tool_response="Launching skill: deep-review")

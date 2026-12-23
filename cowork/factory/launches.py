@@ -112,6 +112,7 @@ from cowork.factory.library import (
     AfterResponse, agent_images_folder, create_project_pages_in_transaction, publish_new_pages_after,
     publish_pending_page,
 )
+from cowork.factory.message_sessions import message_sessions_instruction, project_message_sessions
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow
 from cowork.factory.repository_memory import work_item_repository_tiers
 from cowork.factory.notifier import notifier_for
@@ -134,6 +135,7 @@ from cowork.factory.start_box import (
     go_item_closed,
     notify_proposer_in_transaction,
 )
+from cowork.factory.stage_steps import StageStep, stage_steps_instruction
 from cowork.factory.starter_skills import AGENT_SKILLS, launch_skills_instruction
 from cowork.factory.team_guidance import (
     NO_TEAM_GUIDANCE, TeamGuidance, TeamSourcesUnreadable, desktop_skill_library, read_team_guidance, team_bindings,
@@ -356,17 +358,23 @@ def hosted_prompt_memory(
     *, session: Session, project_id: str, memory: str, harness: Harness, item: WorkItem | None, flow_agent: FlowAgent,
     part_label: str | None, role: str | None, role_available: bool, locked: bool,
     team: TeamGuidance = NO_TEAM_GUIDANCE,
+    stage_steps: list[StageStep] | None = None,
 ) -> tuple[str, str | None]:
-    """The launch frame, the line that says the project shares its pages when it does, and the shared memory with the
-    user's standards and ``team``'s files, plus Claude's alternative if desktop omits the selected skill."""
+    """The launch frame, the line that says the project shares its pages when it does, the Claude Code sessions a
+    Claude Code agent may message when the project lists any, and the shared memory with the user's standards and
+    ``team``'s files, plus Claude's alternative if desktop omits the selected skill."""
+    # Only Claude Code has SendMessage.
+    sessions = project_message_sessions(session=session, project_id=project_id) if harness == "claude_code" else []
     memory = with_frame(
+        stage_steps_instruction(stage_steps),
         shared_context_instruction(session=session, project_id=project_id, flow_agent=flow_agent),
+        message_sessions_instruction(names=sessions),
         with_standards(
             memory_md=memory, standards=launch_standards(session=session), flow_agent=flow_agent, team=team,
         ),
     )
     frame = partial(factory_frame, item=item, flow_agent=flow_agent, harness=harness, part_label=part_label,
-                    skill_slug=role, namespace_skill=not locked)
+                    skill_slug=role, namespace_skill=not locked, messages_sessions=bool(sessions))
     without = with_frame(frame(skill_available=False), memory)
     if harness != "claude_code" or item is None or flow_agent == "coordinator" or not role_available:
         return without, None
@@ -958,7 +966,7 @@ class GoWrite(NamedTuple):
 def use_go_in_transaction(
     *, session: Session, request: GoCheckRequest, memory_md: str, extra_folders: list[str],
     library_folders: list[str], auto_memory_directory: str | None = None, released_asks: list[str] | None = None,
-    engine_start_line: str | None = None,
+    engine_start_line: str | None = None, engine_stage_steps: list[StageStep] | None = None,
 ) -> GoCheckAnswer | CommittedRefusal:
     """The go check's write (``go_write_in_transaction``) for a caller that publishes no project pages: a Codex
     engine session's go or an Anton agent's, which ``approved_launch`` never lets launch the coordinator, so it creates
@@ -966,13 +974,14 @@ def use_go_in_transaction(
     return go_write_in_transaction(
         session=session, request=request, memory_md=memory_md, extra_folders=extra_folders,
         library_folders=library_folders, auto_memory_directory=auto_memory_directory, released_asks=released_asks,
-        engine_start_line=engine_start_line,
+        engine_start_line=engine_start_line, engine_stage_steps=engine_stage_steps,
     ).answer
 
 
 def go_write_in_transaction(
     *, session: Session, request: GoCheckRequest, memory_md: str, extra_folders: list[str],
     library_folders: list[str], auto_memory_directory: str | None = None, released_asks: list[str] | None = None,
+    engine_stage_steps: list[StageStep] | None = None,
     engine_start_line: str | None = None, rollback: ExitStack | None = None, read_folders: Sequence[str] = (),
     team: TeamGuidance = NO_TEAM_GUIDANCE,
 ) -> GoWrite:
@@ -1056,6 +1065,7 @@ def go_write_in_transaction(
         prefill, prefill_source = opening.prefill, opening.prefill_source
 
     continues = None
+    continued_launch = None
     if row.note_continuation is not None:
         from cowork.factory.library import LibraryError
         from cowork.factory.note_continuation import consume_continuation
@@ -1064,7 +1074,8 @@ def go_write_in_transaction(
         if released_asks is None or (request.trust_step and not row.note_continuation.get("replacement_ask_id")):
             raise GoRefused(status_code=409, detail="go_changed")
         try:
-            continues, attempt, released = consume_continuation(session=session, row=row, pick=pick)
+            continues, continued_launch, released = consume_continuation(session=session, row=row, pick=pick)
+            attempt = continued_launch.attempt
             released_asks.extend(released)
         except (ResumeError, WorkItemNotFound, LibraryError):
             raise GoRefused(status_code=409, detail="go_changed") from None
@@ -1108,6 +1119,7 @@ def go_write_in_transaction(
     start_line_without_plugin = None
     start_line = engine_start_line or row.go_start_line
     role_available = True
+    stage_steps = engine_stage_steps
     bundle_digest = ""
     if deliver_skills:
         if rollback is not None:
@@ -1116,11 +1128,16 @@ def go_write_in_transaction(
         role = manifest.agent_skill or role
         names = hosted_skill_names(manifest, harness=pick.harness, plugin_enabled=plugin_enabled)
         role_available = role in names
+        stage_steps = manifest.stage_steps if role_available else None
         next_offset = check_skill_delivery(manifest, harness=pick.harness, paging=request.skill_paging)
         start_line, start_line_without_plugin = _hosted_start_lines(
             line=start_line, proposal=proposal, harness=pick.harness, work_kind=work_item.work_kind if work_item else None,
             flow_agent=pick.flow_agent, role=role, names=names, locked=locked,
         )
+    if continued_launch is not None:
+        stage_steps = continued_launch.stage_steps
+    if proposal and proposal.part_label:
+        stage_steps = None
     row.go_start_line = start_line
     row.go_start_line_without_plugin = start_line_without_plugin
 
@@ -1155,6 +1172,7 @@ def go_write_in_transaction(
     if pick.harness == "claude_code" and request.shell_effort_override:
         launched_pick = approved.model_copy(update={"effort": request.shell_effort_override})
     data = SessionLaunchingData(
+        stage_steps=stage_steps,
         name=name, flow_agent=pick.flow_agent, launch_mode=pick.launch_mode, model=pick.model,
         effort=launched_pick.effort, ultracode=pick.ultracode, mode=pick.mode,
         telemetry=request.telemetry if pick.harness in HOSTED_HARNESSES else None,
@@ -1184,6 +1202,7 @@ def go_write_in_transaction(
             session=session, project_id=row.project_id, memory=memory_md, harness=pick.harness, item=work_item, flow_agent=pick.flow_agent,
             role=role, role_available=role_available, locked=locked, part_label=proposal.part_label if proposal else None,
             team=team,
+            stage_steps=stage_steps,
         )
     return GoWrite(answer=GoCheckAnswer(
         session_id=request.session_id, launch_seq=launched.row.seq, name=name, flow_agent=pick.flow_agent,

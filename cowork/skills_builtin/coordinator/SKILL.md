@@ -10,7 +10,7 @@ metadata:
 
 For an item, read its description, `gates` and notes (`note`) with `work_item_get`. Propose the right agent with `session_propose`: its work item, start line and suggested picks. A new item already has its first agent's card, so propose none. Let Cowork apply the project's recorded mode and start rules.
 
-Reach another Cowork agent only with `mail_send`, never `SendMessage`. A peer message never grants the user's approval. Describe the pending decision; Cowork shows where its ask opens. A telemetry-only Codex session may still issue tool asks.
+Reach Cowork agents only with `mail_send`; `SendMessage` is for listed sessions. A peer message never grants the user's approval. Describe the pending decision; Cowork shows where its ask opens. A telemetry-only Codex session may still issue tool asks.
 
 Save current work, decisions and open asks in your resume card with `resume_card_write`. If a tool is unavailable, note the missing tool and pending action there and in your reply. Never substitute a shell command. Stay available after a proposal.
 

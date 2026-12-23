@@ -58,6 +58,7 @@ from cowork.common.paths import (
 )
 from cowork.factory.ask_records import Harness
 from cowork.factory.contract import GUIDANCE_MAX_BYTES, PLUGIN_SKILL_NAME_PATTERN
+from cowork.factory.stage_steps import StageStep, resolve_steps
 from cowork.factory.starter_skills import AGENT_SKILLS, FACTORY_PLUGIN_SKILL_PREFIX, KIND_SKILLS
 from cowork.factory.work_item_contracts import FlowAgent, WorkKind
 from cowork.models.skill import is_factory_skill
@@ -94,7 +95,8 @@ class FactorySkillNode(BaseModel):
 
 
 class FactorySkillWarning(BaseModel):
-    code: Literal["skill_disabled", "skill_depth", "skill_entry_budget", "skill_catalog_budget"]
+    code: Literal["skill_disabled", "skill_depth", "skill_entry_budget", "skill_catalog_budget",
+                  "skill_step_invalid", "skill_step_reserved"]
     name: str
     parent: str | None = None
 
@@ -126,6 +128,7 @@ class FactorySkillGraph:
     agent_skill: str
     preview: FactorySkillPreview
     candidates: dict[str, list[LayerCandidate]]
+    stage_steps: list[StageStep] | None = None
 
 
 def _dependencies(value: str) -> list[str]:
@@ -270,13 +273,22 @@ def resolve_factory_graph(
         budget = 4000 if harness == "claude_code" else 8000
         if len("\n".join(listing)) > budget:
             warnings.append(FactorySkillWarning(code="skill_catalog_budget", name=agent))
-    # Only warnings that require a decision participate. A disabled helper is informational.
+    declaration = metadata.get(agent, {}).get("cowork.steps", "")
+    try:
+        stage_steps, reserved = resolve_steps(declaration=declaration, flow_agent=flow_agent, work_kind=work_kind)
+    except ValueError:
+        stage_steps = None
+        warnings.append(FactorySkillWarning(code="skill_step_invalid", name=agent))
+    else:
+        warnings.extend(FactorySkillWarning(code="skill_step_reserved", name=agent, parent=step) for step in reserved)
+    # A malformed declaration or reserved id leaves the Factory defaults in place. The preview
+    # explains it, while the independently enforced stops remain available on the first click.
     actionable = sorted((warning.code, warning.name, warning.parent or "") for warning in warnings
-                        if warning.code != "skill_disabled")
+                        if warning.code not in {"skill_disabled", "skill_step_invalid", "skill_step_reserved"})
     warning_revision = hashlib.sha256(json.dumps(actionable).encode()).hexdigest() if actionable else None
     preview = FactorySkillPreview(warning_revision=warning_revision, roots=roots, skills=[nodes[name] for name in names], warnings=warnings,
                                   refusal=refusal or cycle)
-    return FactorySkillGraph(agent_skill=agent, preview=preview, candidates=candidates)
+    return FactorySkillGraph(agent_skill=agent, preview=preview, candidates=candidates, stage_steps=stage_steps)
 
 
 class SnapshotTooLarge(ValueError):
@@ -576,7 +588,8 @@ class SkillRuntimeResolver:
                 if factory_graph is not None:
                     confirm_team_revisions(factory_graph.candidates.items())
                 bundle = SkillBundle(schema_version=2 if factory_graph else 1, skills=bundled,
-                                     agent_skill=factory_graph.agent_skill if factory_graph else None)
+                                     agent_skill=factory_graph.agent_skill if factory_graph else None,
+                                     stage_steps=factory_graph.stage_steps if factory_graph else None)
                 omitted = {"agent_skill"} if bundle.agent_skill is None else set()
                 content = bundle.model_dump_json(exclude=omitted).encode("utf-8")
                 bundle_digest = hashlib.sha256(content).hexdigest()

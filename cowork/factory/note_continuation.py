@@ -190,7 +190,7 @@ def _open(*, session: Session, db_uri: str, owner: str, session_id: str, body: C
                                flow_agent=pick.flow_agent, harness=pick.harness, expected_holder=expected_holder, part_label=part)
 
 
-def consume_continuation(*, session: Session, row: AskRow, pick: GoPick) -> tuple[str, int, list[str]]:
+def consume_continuation(*, session: Session, row: AskRow, pick: GoPick) -> tuple[str, SessionLaunchingData, list[str]]:
     """Recheck the exact reviewed version at go consumption, after desktop preflight."""
     binding = dict(row.note_continuation)
     subject = binding.pop("subject")
@@ -211,7 +211,7 @@ def consume_continuation(*, session: Session, row: AskRow, pick: GoPick) -> tupl
             session=session, owner=row.user_id, session_id=target.session_id,
             evidence=MissingTranscript(launch_seq=target.launch_seq, harness_session_id=target.harness_session_id),
         )
-    return target.session_id, SessionLaunchingData.model_validate(predecessor.data).attempt, released
+    return target.session_id, SessionLaunchingData.model_validate(predecessor.data), released
 
 
 router = APIRouter(route_class=LaunchRoute, dependencies=[Depends(require(WindowProof))])

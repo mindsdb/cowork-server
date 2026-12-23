@@ -389,6 +389,27 @@ async def test_an_answer_as_codexs_hold_ends_reaches_the_hook(caller, factory_wo
     assert [created["title"] for created in provider.created] == ["Just in time"]
 
 
+@pytest.mark.parametrize(("opener", "state"), [("user", "withdrawn"), ("peer_message", "open")])
+async def test_another_sessions_message_leaves_a_card_the_users_next_prompt_closes(
+    caller, factory_work_item_project, provider, monkeypatch, opener, state,
+):
+    client, scope, sid = await _launch(caller, factory_work_item_project, "claude_code")
+    monkeypatch.setattr(mcp_tools, "factory_owner_user_id", lambda: scope.user_id)
+    hook = asyncio.create_task(_native(client, scope=scope, sid=sid, name="linear_issue_create",
+                                       arguments=CREATE.model_dump(mode="json")))
+    card = await wait_for_ask(scope, hook)
+    with write_transaction(db_uri=scope.db_uri) as db:
+        db.get(AskRow, card.ask_id).opened_at = datetime.now(UTC) - timedelta(seconds=DIALOG_PROMPT_GRACE_SECONDS + 1)
+    append_event(db_uri=scope.db_uri, event=TurnStarted(
+        user_id=scope.user_id, project_id=scope.project_id, session_id=sid, work_item_id=scope.work_item_id,
+        harness="claude_code", source="hook", at=datetime.now(UTC), data=TurnStartedData(turn_index=1, opened_by=opener),
+    ))
+    with read_transaction(db_uri=scope.db_uri) as db:
+        assert db.get(AskRow, card.ask_id).state == state
+    hook.cancel()
+    await asyncio.gather(hook, return_exceptions=True)
+
+
 async def test_a_prompt_mid_turn_keeps_a_window_approval_whose_call_is_on_its_way(
     caller, factory_work_item_project, provider, monkeypatch,
 ):

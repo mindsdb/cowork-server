@@ -1857,3 +1857,39 @@ def test_33_skills_page_from_the_same_bundle(resolver, own):
     for _ in range(2):
         [last] = bundle_plugin_skills(snapshot=snapshot, bundle=bundle, offset=32, limit=32)
         assert last.name == names[-1] and "after-launch" not in last.markdown
+
+
+@pytest.mark.parametrize("own_declaration", [None, "", "checks: Checks (stop)"])
+def test_thin_role_uses_its_nearest_steps_and_pins_the_resolved_role(resolver, own, team_cache, own_declaration):
+    from cowork.factory.stage_steps import default_steps
+
+    write(team_cache / NAME, text=skill_md(name=NAME, metadata={"cowork.steps": "team_check: Team check"}))
+    metadata = dict(THIN_OF_TEAM)
+    if own_declaration is not None:
+        metadata["cowork.steps"] = own_declaration
+    write(own.root / NAME, text=skill_md(name=NAME, metadata=metadata))
+    graph = _graph(own, role="review", team=(team_of(team_cache, f"{NAME}/SKILL.md"),))
+    steps = graph.stage_steps or default_steps("review", "feature")
+    custom = [(step.id, step.kind) for step in steps if step.label is not None]
+    expected = {"": [], None: [("team_check", "work")], "checks: Checks (stop)": [("checks", "stop")]}
+    assert custom == expected[own_declaration]
+    resolver.resolve("review-stage", None, factory_graph=graph)
+    assert resolver.factory_bundle("review-stage").stage_steps == graph.stage_steps
+
+
+def test_kind_and_helper_steps_never_become_the_role_steps(own):
+    write(own.root / "feature", text=skill_md(name="feature", claims="feature", metadata={
+        "cowork.agents": "build: build-lite", "cowork.requires": "findings-format", "cowork.steps": "kind_only: Kind",
+    }))
+    for name, value in [("build-lite", "design: Design (stop), sign_off: Work"), ("findings-format", "wrong: Wrong")]:
+        write(own.root / name, text=skill_md(name=name, claims=name, metadata={"cowork.steps": value}))
+    graph = _graph(own)
+    assert [step.id for step in graph.stage_steps] == ["plan", "code", "design", "sign_off"]
+    assert [(w.code, w.name, w.parent) for w in graph.preview.warnings] == [
+        ("skill_step_reserved", "build-lite", "sign_off"),
+    ]
+    assert graph.preview.warning_revision is None
+    write(own.root / "build-lite", text=skill_md(name="build-lite", claims=None, metadata={"cowork.steps": "broken"}))
+    invalid = _graph(own)
+    assert invalid.stage_steps is None
+    assert [w.code for w in invalid.preview.warnings] == ["skill_step_invalid"]

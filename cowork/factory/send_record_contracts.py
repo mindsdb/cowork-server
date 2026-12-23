@@ -35,8 +35,8 @@ SendBox = Literal[
 COORDINATOR_LINE_BOXES = ("coordinator_prepare", "coordinator_suggest")
 #: Mirrors the fixed manual delivery text in the desktop send queue.
 FACTORY_MAIL_DELIVERY_TEXT = "Read your new messages with mail_read."
-#: The fixed line a Sign off sends an agent whose own work goes on after its sign-off. Mirrored in cowork's
-#: src/shared/factory-send-queue.ts.
+#: These same-stage continuation lines are mirrored in cowork's src/shared/factory-send-queue.ts.
+SKILL_STEP_LINE = "The person approved this skill step. Read skill_stop with work_item_get and continue the same stage."
 SIGN_OFF_LINE = "Sign off is recorded. Read sign_off with work_item_get and go on."
 #: The fixed line an approval of a Codex tab writer's plan types into its tab, box ``plan_delivery``
 #: (``cowork.factory.plan_line``). Mirrored in cowork's src/shared/factory-send-queue.ts.
@@ -249,7 +249,7 @@ class SendRecordWrite(BaseModel):
             raise ValueError("an ask comes with a queued sign-off, plan or kept line, and only with it")
         if (self.kept is not None) != ((self.state, self.box) == ("queued", "kept_ask")):
             raise ValueError("a kept card's click comes with a queued kept line, and only with it")
-        if self.box == "sign_off_delivery" and self.state == "queued" and self.text != SIGN_OFF_LINE:
+        if self.box == "sign_off_delivery" and self.state == "queued" and self.text not in (SIGN_OFF_LINE, SKILL_STEP_LINE):
             raise ValueError("a sign-off delivery requires its fixed line")
         if self.box == "plan_delivery" and self.state == "queued" and self.text not in PLAN_LINES.values():
             raise ValueError("a plan delivery requires one of its fixed lines")

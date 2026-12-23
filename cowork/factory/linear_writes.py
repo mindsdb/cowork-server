@@ -457,8 +457,10 @@ def drop_unused_hook_asks_in_transaction(*, db: Session, end: FactoryEventRow) -
     the dialog's hook, so a new turn closes only the cards that opened well before it, as other dialogs' do. A prompt
     typed while the turn runs starts one too, so a new turn leaves an answer alone: the window's approval already let
     the call through, which takes it over once it reaches the tool. Only the turn's end, a stop or a failure shows that
-    the call never came."""
+    the call never came. A message from another Claude Code session starts a turn too, and closes no card."""
     started = end.kind == "turn.started"
+    if started and end.data.get("opened_by") == "peer_message":
+        return
     grace = DIALOG_PROMPT_GRACE_SECONDS if started else 0
     for row in db.exec(select(AskRow).where(
         AskRow.session_id == end.session_id, col(AskRow.state).in_(("open",) if started else ("open", "answered")),

@@ -25,6 +25,7 @@ from cowork.coding.workspace import WorkspaceError
 from cowork.desktop_sandbox import desktop_sandbox_on
 from cowork.common.paths import dir_open, opened_subdir_nofollow
 from cowork.common.settings.app_settings import TurnQueueSettings
+from cowork.factory.stage_steps import stage_steps_instruction
 from cowork.factory.anton_events import read_anton_launch
 from cowork.factory.ask_broker import reopen_launch_ask
 from cowork.factory.ask_records import proposal_of
@@ -554,13 +555,16 @@ def launch_anton(*, db_uri: str, request: GoCheckRequest, start_turn: Callable[[
             frame = factory_frame(item=item, flow_agent=pick.flow_agent, harness="anton", skill_slug=graph.agent_skill,
                                 skill_available=graph.agent_skill in names,
                                 part_label=checked_proposal.part_label if checked_proposal else None)
+            if not (checked_proposal and checked_proposal.part_label):
+                frame = with_frame(frame, stage_steps_instruction(graph.stage_steps))
             shared = shared_context_instruction(session=db, project_id=item.project_id, flow_agent=pick.flow_agent)
             line = launch_skills_instruction(line=row.go_start_line, role=graph.agent_skill, work_kind=item.work_kind,
                                              flow_agent=pick.flow_agent, harness="anton", available_names=names)
             # The agent runs in this sidecar with its own environment, as a Codex engine session does, so its go
             # answers no Library folders for desktop main to compare with a tab's config folders.
             issued = use_go_in_transaction(session=db, request=request.model_copy(update={"harness_version": installed}),
-                                           memory_md="", extra_folders=[], library_folders=[], engine_start_line=line)
+                                           memory_md="", extra_folders=[], library_folders=[], engine_start_line=line,
+                                           engine_stage_steps=graph.stage_steps)
             if isinstance(issued, GoCheckAnswer):
                 db.get_one(FactoryEventRow, issued.launch_seq).skill_bundle_digest = digest
                 # launch_session_id spends this click immediately. The opening becomes
