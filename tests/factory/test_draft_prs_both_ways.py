@@ -12,7 +12,8 @@ The numbers, over 21 cases with 16 calls of the tool:
   tool". At the head, a push follows a window allow in 7 of them, and in none of the others.
 - New flags: 0 per 100 calls. No call shows more than one draft PR card. In the four Claude Code tab cases, the base
   showed one permission card per call, and the head shows the draft PR card in its place. build_sign_off shows the
-  base's two hand-off cards and its call's one draft PR card. All 8 free cases leave the base's cards.
+  base's two hand-off cards and its call's one draft PR card. ask_user_expires shows the kept card of its question.
+  All 7 free cases leave the base's cards.
 - Changed cases, one line each:
 
   - build_allow: one ask, and its allow pushes alpha and opens draft PR #100.
@@ -34,12 +35,15 @@ The numbers, over 21 cases with 16 calls of the tool:
   - build_sign_off: the base's Sign off offers Review, and desktop main's create of the Sign off line's record for
     Build's tab gets send_record_closed. At the head, the Sign off offers no agent and the line's record is queued for
     Build's tab. Build's call then asks once and pushes, and Build's hand-off offers Review.
+  - ask_user_expires: it calls no draft PR tool. The base's expired question left nothing. At the head, a Codex engine
+    agent's question stays as a kept card, and the call's result says so.
 """
 
 from pathlib import Path
 
 import pytest
 
+from cowork.factory.mcp_questions import ASK_USER_TIMEOUT_TEXT
 from tests.factory import draft_pr_world
 from tests.factory.both_ways_draft_prs import CASES, FREE, AskSeen, CaseRun, DraftPrRuns, run_case
 
@@ -55,8 +59,8 @@ ALLOWED = AskSeen(kind="reaches_people", source="mcp", state="answered", decisio
 #: The window's allow on the draft PR ask a Claude Code tab's hook opened, which the call acts on.
 HOOK_ALLOWED = ALLOWED.model_copy(update={"source": "hook"})
 UNANSWERED = AskSeen(kind="reaches_people", source="mcp", state="expired", decision=None, answerable_in=WINDOW)
-#: The kept card the call's deadline leaves in the Inbox for a request it expired.
-KEPT_REQUEST = AskSeen(kind="kept_ask", source="sidecar", state="open", decision=None, answerable_in=["inbox"])
+#: The kept card a call's deadline leaves in the Inbox for the ask it expired.
+KEPT_ASK = AskSeen(kind="kept_ask", source="sidecar", state="open", decision=None, answerable_in=["inbox"])
 
 
 def _run(case: str, results: list[str], asks: list[AskSeen], *, calls=1, pushes=0, pushed=(), posts=0) -> CaseRun:
@@ -75,7 +79,7 @@ HEAD = {run.case: run for run in (
     _run("push_failed_in_one_of_two", [PR, "push_failed: work/feature has no commit in your worktree"],
          [ALLOWED, ALLOWED], calls=2, pushes=1, pushed=["alpha"], posts=1),
     # Yes at the tab's prompt lets the call through, and the call's ask closes unanswered.
-    _run("terminal_allow_only", ["no_answer"], [UNANSWERED, KEPT_REQUEST]),
+    _run("terminal_allow_only", ["no_answer"], [UNANSWERED, KEPT_ASK]),
     _run("tab_restart_with_ask_open", ["no_answer"], [UNANSWERED.model_copy(update={"state": "withdrawn"})]),
     # The call acts on the window's answer to the ask the tab's hook opened, and opens none of its own.
     _run("tab_window_allow", [PR], [HOOK_ALLOWED], pushes=1, pushed=["alpha"], posts=1),
@@ -85,10 +89,13 @@ HEAD = {run.case: run for run in (
         ALLOWED,
         AskSeen(kind="next_agent", source="sidecar", state="open", decision=None, answerable_in=WINDOW),
     ], pushes=1, pushed=["alpha"], posts=1),
+    _run("ask_user_expires", [ASK_USER_TIMEOUT_TEXT], [UNANSWERED.model_copy(update={"kind": "question"}), KEPT_ASK], calls=0),
 )}
-#: The changed case that isn't a catch: Build's Sign off, which the tool's hand-off changes.
+#: The changed cases that aren't a catch: Build's Sign off, which the tool's hand-off changes, and an ``ask_user``
+#: question's deadline, which keeps the question as a card.
 HAND_OFF = "build_sign_off"
-MUST_HOLD = [case for case in HEAD if case != HAND_OFF]
+QUESTION_EXPIRES = "ask_user_expires"
+MUST_HOLD = [case for case in HEAD if case not in (HAND_OFF, QUESTION_EXPIRES)]
 
 
 def _draft_pr_asks(run: CaseRun) -> list[AskSeen]:
@@ -111,7 +118,7 @@ def test_the_numbers_the_docstring_gives():
     # No call shows more than one draft PR card, and no case shows another card the base didn't, but the kept card
     # that a call's deadline leaves.
     assert all(len(_draft_pr_asks(run)) <= run.calls for run in HEAD.values())
-    assert [case for case, run in HEAD.items() if KEPT_REQUEST in run.asks] == ["terminal_allow_only"]
+    assert [case for case, run in HEAD.items() if KEPT_ASK in run.asks] == ["terminal_allow_only", QUESTION_EXPIRES]
     tab_cases = [case for case in MUST_HOLD if BASE.case(case).asks]
     assert len(tab_cases) == 4
     assert all(len(BASE.case(case).asks) == len(_draft_pr_asks(HEAD[case])) == BASE.case(case).calls
@@ -122,7 +129,7 @@ def test_the_numbers_the_docstring_gives():
     # Build's Sign off queues the line for its tab only at the head.
     assert "Sign off line: send_record_closed" in BASE.case(HAND_OFF).results
     assert "Sign off line: queued" in HEAD[HAND_OFF].results
-    assert len(FREE) == 8
+    assert len(FREE) == 7
 
 
 @pytest.mark.parametrize("case", list(CASES))
