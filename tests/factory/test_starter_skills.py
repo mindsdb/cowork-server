@@ -175,6 +175,31 @@ def test_the_pr_shape_starts_with_the_ticket_and_ends_with_a_line_per_criterion(
              "leave out machine names, commits, times and raw test output", "in a public repository")
 
 
+def test_the_ticket_shape_holds_plans_sections_in_plans_order():
+    text = packaged("work-item-format").instructions
+    ticket = text[:text.index("## A PR")]
+    sections = [name for name in re.findall(r"^\d+\. \*\*(.+?)[:.]?\*\*", ticket, re.M)]
+    assert [name for name in sections if name in TICKET_SECTIONS] == list(TICKET_SECTIONS), sections
+
+
+def test_the_shared_review_runs_a_vulnerability_pass_over_the_diff():
+    body = prose("cowork-review")
+    section = body[body.index("## vulnerability pass"):]
+    in_order(section, "even when nothing mentions security", "build runs it before its sign-off",
+             "again on its own repairs before it pushes them", "removed lines as closely as the added ones",
+             "access:", "input:", "secrets:", "exposure:", "weakened guard:",
+             "only when you can show all four parts", "entry point", "attacker controls", "path from there to the harm",
+             "missing guard", "look outside the diff", "where it is mounted", "not settled",
+             "never copy its value", "it must be rotated", "these are not findings", "makes public on purpose",
+             "a claim to check against the diff", "is never an approval")
+
+
+def test_review_folds_the_passs_findings_into_its_fix_plan_and_reports_what_stays_open():
+    in_order(prose("review-own-pr"), "2. fix plan.", "its vulnerability pass included",
+             "repair of each high and medium finding", "sign-off", "send open_high_findings",
+             "name each one first in the summary")
+
+
 @pytest.mark.parametrize(("request_kind", "outcomes"), [
     ("Draft only", ("Sign-off", "findings page", "no tracker write")),
     ("File or update", ("Create the ticket", "returned issue")),
@@ -355,8 +380,8 @@ def test_start_work_opens_one_durable_sign_off_and_cowork_adds_the_draft_when_it
 
 
 #: The ticket's sections, as headings in the design's order, which Plan's draft holds and the tracker gets.
-TICKET_SECTIONS = ("Story", "Why this matters", "What happens today", "Scope", "Acceptance criteria", "How to test",
-                   "Definition of done", "Links")
+TICKET_SECTIONS = ("Story", "Why this matters", "What happens today", "Scope", "Security",
+                   "Acceptance criteria", "How to test", "Definition of done", "Links")
 
 
 def test_start_work_drafts_the_whole_ticket_within_its_bound():
@@ -364,11 +389,13 @@ def test_start_work_drafts_the_whole_ticket_within_its_bound():
     headings = ", ".join(TICKET_SECTIONS).lower()
     in_order(body, f"the whole ticket, not a short note, under these headings in this order: {headings}.",
              "story names the goal and who it is for", "what happens today also says what should happen",
-             "what is in scope and out of scope", "acceptance criteria are checks the work must pass",
+             "what is in scope and out of scope", "security says briefly what the change exposes or stops guarding, to whom, "
+             "and what in the code guards it", "with no guard, say so", "with nothing new exposed, say only that",
+             "acceptance criteria are checks the work must pass",
              "how to test says how to run them", "links lists the sources and any existing ticket",
              "text that goes to the tracker", "text the next agents work from", "keep hand-off remarks out of it",
              "under 65,536 characters")
-    # The step names the eight sections once, so no older list of what the ticket holds stays beside them.
+    # The step names the nine sections once, so no older list of what the ticket holds stays beside them.
     assert "the goal and who it is for, why it matters" not in body
 
 

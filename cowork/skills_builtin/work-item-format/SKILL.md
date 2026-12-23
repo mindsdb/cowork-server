@@ -2,7 +2,7 @@
 name: work-item-format
 description: The team's shape for a ticket and a PR. Fixed sections in a fixed order, acceptance criteria with a negative case, and what a ticket or a PR never carries.
 metadata:
-  version: "2"
+  version: "3"
   cowork.builtin: "work-item-format"
 ---
 
@@ -17,10 +17,11 @@ Title it as a verb and its object. Write these sections, each under its own `##`
 3. **What happens today:** the current behavior, with links to the code at a pinned commit.
 4. **What should happen:** the target behavior.
 5. **Scope:** an "In scope" list, then an "Out of scope" list where each line says why it is out.
-6. **Acceptance criteria:** one checkbox per observable pass or fail condition, with real thresholds. Include at least one negative case: what must not happen, or what must stay as it is. A bug's criteria include a test that fails without the fix.
-7. **How to test:** numbered steps from a stated user and state, each an action and the result to see. End with the check most likely to expose a partial fix.
-8. **Definition of done:** the shipping checklist, such as checks passing, docs changed with the behavior, PRs merged, and the ticket moved. Never repeat a criterion here.
-9. **Links:** the source of the rationale, and each ticket it depends on or blocks.
+6. **Security:** one or two sentences on what the change exposes or stops guarding and to whom, and what guards it, naming the guard in the code. Write it even when the request never mentions security. When nothing guards it, say so, and name the check its neighbors use if they have one. When the change exposes nothing new, say only that. Never list a risk you can't tie to this change. Use sentences such as “Nothing guards it”, since Cowork refuses a line such as `Authorization: none`.
+7. **Acceptance criteria:** one checkbox per observable pass or fail condition, with real thresholds. Include at least one negative case: what must not happen, or what must stay as it is. A bug's criteria include a test that fails without the fix.
+8. **How to test:** numbered steps from a stated user and state, each an action and the result to see. End with the check most likely to expose a partial fix.
+9. **Definition of done:** the shipping checklist, such as checks passing, docs changed with the behavior, PRs merged, and the ticket moved. Never repeat a criterion here.
+10. **Links:** the source of the rationale, and each ticket it depends on or blocks.
 
 Mark a claim you haven't checked against the code or a source with `[VERIFY]`. Never turn a guessed mechanism into an acceptance criterion. One ticket carries one behavior across every repository it touches; propose a split when its criteria cover unrelated behaviors.
 

@@ -99,6 +99,9 @@ class StepDoneInput(BaseModel):
     #: The repositories Start work's plan names that the work item lacks, by name or owner/name, sent with its
     #: sign-off. ``_take_repositories`` adds them, so Build and every later agent get folders there too.
     repositories: list[str] | None = Field(default=None, min_length=1, max_length=24)
+    #: How many high findings of its vulnerability pass Review leaves open, sent with its sign-off. ``_submit`` needs
+    #: it in Auto, where only a zero lets Auto sign off (``auto_mode._sign_off``).
+    open_high_findings: int | None = Field(default=None, ge=0)
 
     @field_validator("findings", mode="before")
     @classmethod
@@ -775,6 +778,7 @@ def _open(
     next_agent: FlowAgent | None, summary: str, source: EventSource = "sidecar", redo_of: str | None = None,
     note: str | None = None, report_digest: str | None = None, update_page_id: str | None = None,
     suggested: SuggestedPicks | None = None, signed_off: bool = False, sent_back: bool = False,
+    open_high_findings: int | None = None,
 ) -> Ask:
     """Open the subject's hand-off ask. ``update_page_id`` is the Library page the next agent may update, which
     only a run again of an agent started to update it carries. ``suggested`` is the picks the subject suggested
@@ -832,7 +836,7 @@ def _open(
                                 session=session, item=item, subject_session_id=subject_session_id,
                                 draft=summary if kind == "sign_off" else "",
                             ),
-                            suggested=kept, sent_back=sent_back_mark,
+                            suggested=kept, sent_back=sent_back_mark, open_high_findings=open_high_findings,
                             sent_back_at=datetime.now(UTC) if sent_back_mark is not None else None,
                             then=sign_off_then(session=session, item=item, flow_agent=item.flow_step, launch=launch,
                                                suggested=kept) if kind == "sign_off" else None),
@@ -1269,6 +1273,18 @@ def _check_final_note(*, session: Session, item: WorkItem, session_id: str) -> N
         ))
 
 
+def _check_open_high_findings(*, item: WorkItem, args: StepDoneInput) -> None:
+    """Review's sign-off alone carries the count, and in Auto it must, since Auto signs off without a person."""
+    review_signs_off = item.flow_step == "review" and args.agent_step == "sign_off"
+    if args.open_high_findings is not None and not review_signs_off:
+        raise HandoffError("invalid_argument", hint="Send open_high_findings only with Review's sign-off.")
+    if args.open_high_findings is None and review_signs_off and item.mode == "auto" and args.summary is not None:
+        raise HandoffError("invalid_argument", hint=(
+            "Send open_high_findings with your sign-off: how many high findings from the vulnerability pass are still "
+            "open, even when zero."
+        ))
+
+
 def _take_kind_pick(*, session: Session, item: WorkItem, args: StepDoneInput) -> WorkItem:
     """Apply Start work's pick of the kind, sent with its sign-off, and return the work item as the rest of the call
     reads it. The first kind to arrive stays: a pick on a work item that has a kind changes nothing. A sign-off on a
@@ -1365,6 +1381,7 @@ def _submit(
             "Send recommended_harness, recommended_model, recommended_effort and recommended_ultracode only with "
             "your sign-off or your hand-off: they suggest the next agent's picks."
         ))
+    _check_open_high_findings(item=item, args=args)
     item = _take_kind_pick(session=session, item=item, args=args)
     item = _take_repositories(session=session, item=item, args=args)
     if args.next and args.agent_step is None and args.next == following_agent(work_kind=item.work_kind, flow_agent=item.flow_step):
@@ -1464,6 +1481,7 @@ def _submit(
             if sign_off_digest:
                 handoff = handoff.model_copy(update={"report_digest": sign_off_digest})
             if kind == "sign_off":
+                handoff = handoff.model_copy(update={"open_high_findings": args.open_high_findings})
                 subject = last_launch_state_in_transaction(session=session, session_id=session_id)
                 assert subject is not None
                 kept = _sign_off_suggestion(session=session, item=item, launch=subject[0], suggested=suggested)
@@ -1508,7 +1526,8 @@ def _submit(
     if kind == "sign_off":
         report_agent_step(session=session, item=item, agent_step="sign_off")
     opened = _open(session=session, item=item, subject_session_id=session_id, kind=kind, next_agent=target,
-                   summary=args.summary, report_digest=sign_off_digest, suggested=suggested)
+                   summary=args.summary, report_digest=sign_off_digest, suggested=suggested,
+                   open_high_findings=args.open_high_findings)
     _notify_handoff(session=session, item=item, launch_name=launch_name, kind=kind, next_agent=target)
     if kind == "final":
         row = session.get(AskRow, opened.ask_id)

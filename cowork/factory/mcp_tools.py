@@ -1446,6 +1446,8 @@ STEP_DONE = Tool(
         "them, so Build and every later agent get folders there too. Build and Debug also end their turn at sign-off "
         "when no draft PR request is due. Terminal agents can read their decision with work_item_get. "
         "To hand off, send summary and next, using explicit null after the last agent. "
+        "With its Sign-off, Review also sends open_high_findings, how many high findings from the vulnerability pass are "
+        "still open, zero included: in Auto, Cowork signs off only at zero, and otherwise the person answers. "
         "Review and PR Review must also send findings with raised, confirmed and refuted counts, including zeros. "
         "For an Anton review that ends in chat, send findings alone to save the final counts. The person ends the agent. "
         "Only the user's Start can launch the proposed agent. "

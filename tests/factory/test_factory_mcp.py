@@ -68,7 +68,7 @@ TOOL_FIELDS = {
     # The four recommended_ fields are the picks an agent suggests for the next agent; the mode is not an agent's
     # to suggest, so no field names it. ``repositories`` goes only with Start work's sign-off.
     "step_done": {"agent_step", "summary", "next", "findings", "parts", "work_kind", "recommended_harness",
-                  "recommended_model", "recommended_effort", "recommended_ultracode", "repositories"},
+                  "open_high_findings", "recommended_model", "recommended_effort", "recommended_ultracode", "repositories"},
     "library_read": {"address", "from_page_id"},
     "project_context": set(),
     "session_findings": {"name"},
