@@ -64,6 +64,7 @@ from cowork.common.settings.app_settings import (
     AppSettings,
     dotenv_may_set_auth_base,
 )
+from cowork.page_checker import APP_ENV_VAR
 
 __all__ = [
     "LAUNCH_ONLY_FOLDED_NAMES",
@@ -142,6 +143,9 @@ LAUNCH_ONLY_NAMES = (
     # connection to Postgres, after the startup load.
     "OPENSSL_CONF",
     "OPENSSL_MODULES",
+    # The first argument of the desktop app's browser when it checks a page,
+    # so a name of the agent's would be a script or a switch.
+    APP_ENV_VAR,
 )
 LAUNCH_ONLY_FOLDED_NAMES = frozenset(name.lower() for name in LAUNCH_ONLY_NAMES)
 _LAUNCH_ONLY_BY_FOLDED_NAME = {name.lower(): name for name in LAUNCH_ONLY_NAMES}
