@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -211,6 +212,28 @@ def test_a_turn_that_ends_withdraws_the_site_card_it_left_and_the_line_behind_it
     with pytest.raises(RuntimeError, match="no longer accepting approvals"):
         service._requests_for_session(task.id).ask(SITE_METHOD, {"site": "example.net"})
     assert service.get_session(task.id).pending_approval is None
+
+
+def test_a_close_that_fails_at_the_turns_end_still_lets_the_queue_move_on(tmp_path, monkeypatch, caplog):
+    service, engine, task = make_task(tmp_path)
+    engine.block_until_release = True
+    engine.release_timeout = 30
+
+    def fail(_task):
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr(service.turns, "_close_approvals", fail)
+    turns = len(engine.prompts)
+    service.submit_turn(task.id, "Continue", CREDS)
+    service.queue_turn(task.id, "Then this")
+    engine.release_events.set()
+    deadline = time.monotonic() + 10
+    while len(engine.prompts) < turns + 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert engine.prompts[turns:] == ["Continue", "Then this"]
+    wait_for_status(service, task.id, SessionStatus.completed)
+    wait_for_turn_thread(task.id)
+    assert "Could not close the approvals" in caplog.text
 
 
 def test_always_allow_on_a_site_covers_that_site_until_the_permissions_change(tmp_path):

@@ -343,7 +343,7 @@ class TurnExecutor:
             try:
                 self._close_approvals(session_id)
             except Exception:  # noqa: BLE001 - the turn has ended, and the queue must still move on.
-                log.exception("Could not close the approvals of coding task %s", session_id)
+                logger.exception("Could not close the approvals of coding task %s", session_id)
             with branch_use:
                 if engine_session is not None:
                     self._runtimes.discard_if_closed(session_id, engine_session)
