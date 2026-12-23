@@ -350,9 +350,12 @@ def _tool(name: str, description: str, properties: dict, required: list[str]) ->
 
 # -- done's evidence -------------------------------------------------------------------------------------------------
 
-def facts(m: Map) -> list[tuple[str, str]]:
-    """What a done can name as its evidence: (id, words), from the map as it is now."""
+def facts(m: Map, history: list[dict] = ()) -> list[tuple[str, str]]:
+    """What a done can name as its evidence: (id, words), from the map as it is now and what the last step
+    brought on screen (its changes' content: search results, a reply)."""
     out: list[tuple[str, str]] = []
+    if contents := _contents(history):
+        out.append(("content", f"new on screen: '{_s(contents[0].get('first'), 80)}'"))
     if m.title:
         out.append(("title", f"the window title is '{_s(m.title, 120)}'"))
     if m.front_app:
@@ -390,9 +393,28 @@ def _changes(history: list[dict]) -> list[dict]:
     return [c for h in history if isinstance(c := ((h.get("result") or {}).get("changes")), dict)]
 
 
-def evidence_moved(fact: str, history: list[dict], m: Map) -> bool:
-    """Whether *fact* is something the run changed (its changes say so): a done's evidence must be."""
+def _contents(history: list[dict]) -> list[dict]:
+    """The run's content changes ({added, first}) that brought something on screen, latest first."""
+    out = [c["content"] for c in reversed(_changes(history)) if isinstance(c.get("content"), dict)]
+    return [c for c in out if isinstance(c.get("added"), int) and c["added"] > 0 and _s(c.get("first"))]
+
+
+_CONTENT_STOP = frozenset({"the", "and", "for", "with", "from", "into", "that", "this", "what", "search", "find", "look",
+                           "show", "open", "please", "can", "you", "about"})
+
+
+def _target_words(text: str) -> set[str]:
+    """A goal's target words, as the client's: runs of letters or digits, three or more, not a filler."""
+    return {w for w in re.findall(r"[^\W_]+", text.casefold()) if len(w) >= 3 and w not in _CONTENT_STOP}
+
+
+def evidence_moved(fact: str, history: list[dict], m: Map, goal: str = "") -> bool:
+    """Whether *fact* is something the run changed (its changes say so): a done's evidence must be. Content that
+    appeared counts only when it holds the goal's target words, never just because something appeared."""
     kind, _, ref = fact.partition(":")
+    if kind == "content":
+        said = _target_words(goal)
+        return bool(said) and any(_target_words(_s(c.get("first"), 80)) & said for c in _contents(history))
     for c in _changes(history):
         if kind == "title" and c.get("title"):
             return True
@@ -481,7 +503,7 @@ def build_tools(m: Map, goal: str, corrections: list[str], history: list[dict], 
     options = [(f"{e['ref']}::{_s(o, 60)}", f"{_describe(m, e)} -> '{_s(o, 60)}'") for e in choosers
                for o in (e.get("options") or [])[:20]][:choices]
     desktops = [(str(s["id"]), f"desktop {s.get('index')}{' (current)' if s.get('current') else ''}") for s in m.desktops]
-    fs = facts(m)
+    fs = facts(m, history)
     T: list[dict] = []
 
     def add(name: str, description: str, props: dict, required: list[str]) -> None:
@@ -1067,7 +1089,7 @@ async def next_call(*, goal: str, corrections: list[str], map_: dict, history: l
                     words = tools.facts.get(fact, "")
                     if not history:
                         why = "done_before_any_call"
-                    elif not evidence_moved(fact, history, m):
+                    elif not evidence_moved(fact, history, m, goal):
                         why = "evidence_unchanged"
                     else:
                         why = evidence_fits(fact, words, " ".join([goal, *corrections]), m)

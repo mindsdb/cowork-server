@@ -177,6 +177,25 @@ async def test_a_highlighted_row_is_not_an_open_channel(monkeypatch):
     assert got.reason == "done_before_any_call" and got.call["args"] == {"evidence": "title", "say": "It's open."}
 
 
+async def test_content_that_appeared_is_a_dones_evidence_only_when_it_holds_the_goals_words(monkeypatch):
+    searched = _ran({"tool": "key", "args": {"keys": "return"}},
+                    changes={"content": {"added": 3, "first": "Lisbon weather – Weather Example"}})
+    tools = vc.build_tools(vc.Map.of(slack()), "weather in lisbon", [], [searched], choices=vc.DECIDE_CHOICES)
+    assert tools.facts["content"] == "new on screen: 'Lisbon weather – Weather Example'"
+    m = vc.Map.of(slack())
+    assert vc.evidence_moved("content", [searched], m, "weather in lisbon")
+    assert not vc.evidence_moved("content", [searched], m, "find the pricing page")
+    assert not vc.evidence_moved("content", [searched], m)
+    # Any step's content counts, not only the last one's.
+    later = _ran({"tool": "scroll", "args": {"area": "S2", "direction": "up"}}, changes={})
+    assert vc.evidence_moved("content", [searched, later], m, "weather in lisbon")
+    models = Models(monkeypatch, decide=[("done", {"evidence": "content"})] * 2, plan=[("press", {"element": "E4"})])
+    got = await _next(models, "weather in lisbon", slack(), [searched])
+    assert got.by == "decisions" and got.call["args"]["evidence"] == "content"
+    got = await _next(models, "find the pricing page", slack(), [searched])
+    assert got.by == "planning" and "evidence_unchanged" in got.reason
+
+
 async def test_scroll_is_one_call_on_the_named_list_and_a_week_ago_reads_the_dividers(monkeypatch):
     # 11:08: "scroll up on the chat" went key, click, scroll, then "I'm not sure"; "go to a week ago" went unused.
     models = Models(monkeypatch, decide=[("scroll", {"area": "S2", "direction": "up", "amount": "page"})] * 2)
