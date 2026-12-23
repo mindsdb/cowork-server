@@ -1148,6 +1148,23 @@ async def test_normal_observational_hook_commits_without_ask_queries(sidecar, fa
 TEAMMATE = {"agent_id": "aworker-1", "agent_type": "worker"}
 
 
+#: A prompt whose relay started the moment its dialog opened: inside the grace however slowly the test runs.
+AT_OPENING = "at_opening"
+
+
+def _relayed_at_opening(body: dict, *, factory_home) -> dict:
+    """``body`` relayed with its shim started when the one open ask's dialog opened.
+
+    Without a start the sidecar counts the grace to the hook's receipt, so on a slow runner the prompt could
+    land past the grace and close the dialog the case means to leave open."""
+    (opened_at,), = factory_home.rows(sql="SELECT opened_at FROM asks WHERE state='open'")
+    # SQLite gives back the stored text; Postgres a datetime. Both are UTC.
+    started = opened_at if isinstance(opened_at, datetime) else datetime.fromisoformat(opened_at)
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=UTC)
+    return {**body, "started_at": started.isoformat()}
+
+
 def _relayed(body: dict, *, lead: float | None) -> dict:
     """``body`` as desktop main's relay posts it, its shim started ``lead``
     seconds before the sidecar receives it; with no ``lead``, no start."""
@@ -1158,7 +1175,7 @@ def _relayed(body: dict, *, lead: float | None) -> dict:
 
 @pytest.mark.parametrize(("dialog_agent", "prompt_agent", "on_screen", "relay_lead", "closes"), [
     (False, False, DIALOG_PROMPT_GRACE_SECONDS, None, True),
-    (False, False, 0, None, False),
+    (False, False, 0, AT_OPENING, False),
     (True, False, DIALOG_PROMPT_GRACE_SECONDS, None, False),
     (False, True, DIALOG_PROMPT_GRACE_SECONDS, None, False),
     (False, False, DIALOG_PROMPT_GRACE_SECONDS + 1, DIALOG_PROMPT_GRACE_SECONDS + 2, False),
@@ -1185,7 +1202,9 @@ async def test_a_later_prompt_closes_a_permission_dialog_of_the_writers_own_no_h
         _opened_earlier(factory_home=factory_home, seconds=on_screen)
         prompt = {**STOP, "hook_event_name": "UserPromptSubmit", "prompt": "Never mind.", "prompt_id": "next",
                   **(TEAMMATE if prompt_agent else {})}
-        assert (await server.hooks.post(HOOKS_PATH, json=_relayed(prompt, lead=relay_lead))).json() == {}
+        relayed = _relayed_at_opening(prompt, factory_home=factory_home) if relay_lead == AT_OPENING else _relayed(
+            prompt, lead=relay_lead)
+        assert (await server.hooks.post(HOOKS_PATH, json=relayed)).json() == {}
         await _open_asks(server, 0 if closes else 1)
     assert factory_home.rows(sql="SELECT state, answered_in FROM asks") == [
         ("answered_in_tab", "tab") if closes else ("open", None),
