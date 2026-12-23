@@ -145,7 +145,8 @@ def test_agent_save_preserves_the_persons_plan_notes_and_log_entry(store, writer
     plan = "## Signed plan\n\n> Edited by the user.\n\n### Notes\n\nKeep the heading."
     log = "## Change log\n\nUser added a column."
     library.save_page_version(
-        **scope, page_id=page_id, base_version=head.version, markdown=f"{plan}\n\n## Findings\n\n{log}\n",
+        **scope, page_id=page_id, base_version=head.version,
+        markdown=f"{plan}\n\n## Findings\n\n### Plan\n\nEarlier finding.\n\n{log}\n",
         summary=None, save_id=str(uuid4()),
     )
     current = library.get_page(**scope, page_id=page_id)
@@ -172,6 +173,8 @@ def test_agent_save_preserves_the_persons_plan_notes_and_log_entry(store, writer
     assert plan in text and log in text
     assert text.count("## Signed plan") == text.count("## Change log") == 1
     assert "Extra column exported." in text
+    if writer == "first-report":
+        assert "### Plan\n\nEarlier finding." in text
     assert "Agent draft." not in text and "Agent log." not in text
 
 
@@ -225,7 +228,7 @@ def test_plain_findings_appended_after_the_log_survive_without_an_agent_handoff(
 
     # Ignoring the only change must not count as a report for the hand-off.
     assert append(text=entry).version == head.version
-    finding = "    assert total == 42\n\nBuild · 42 tests passed.\n"
+    finding = "    assert total == 42\n\n**Build** · Tests: 42 passed.\n"
     append(text=entry + finding)
     result = library.get_page(**scope, page_id=page_id).body_markdown
     assert entry not in result

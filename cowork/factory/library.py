@@ -2174,7 +2174,7 @@ def _insert_findings_text(*, body: str, heading: str, text: str) -> str:
     return "".join(lines)
 
 
-_HANDOFF_LINE = re.compile(r"^[ \t]*\*\*[^*\r\n]+\*\* · [^:\r\n]+:")
+_HANDOFF_LINE = re.compile(r"^[ \t]*\*\*\d{4}-\d\d-\d\d [^*\r\n]+\*\* · [^:\r\n]+:")
 
 
 def _agent_findings_markdown(*, head: str, markdown: str) -> str:
@@ -2699,7 +2699,11 @@ def write_page(
                 # A legacy writer's first report contains only its own contribution.
                 # Append it without replacing the template or links from adoption.
                 head = _markdown(body=_head_body(session=session, page=page))
-                contribution = _appended_text(markdown=markdown)
+                # Strip copied sections before inserting the report. A copied log
+                # would otherwise include older findings below the insertion point.
+                contribution = _appended_text(markdown=_agent_findings_markdown(head="", markdown=markdown))
+                if not contribution.strip():
+                    return PageWriteResult(page_id=page.page_id, version=page.head_version, concurrent_with=None)
                 markdown = _insert_findings_text(
                     body=head, heading="## Findings", text=f"### {FLOW_AGENT_LABELS[flow_agent]}\n\n{contribution}",
                 )
