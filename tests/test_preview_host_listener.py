@@ -1,3 +1,4 @@
+import asyncio
 import errno
 import socket
 
@@ -138,7 +139,9 @@ async def test_only_the_preview_route_is_served(monkeypatch):
         async with httpx.AsyncClient(trust_env=False) as c:
             for path in ("/api/v1/health", "/api/v1/artifacts/", "/_t/", "/"):
                 assert (await c.get(base + path, headers={"Sec-Fetch-Site": "none"})).status_code == 404, path
-            assert (await c.post(base + "/_t/x/y", headers={"Sec-Fetch-Site": "none"})).status_code == 405
+            # Any method reaches the route, for the fullstack apps; nothing passes without a capability.
+            assert (await c.post(base + "/_t/x/y", headers={"Sec-Fetch-Site": "none"})).status_code == 401
+            assert (await c.request("TRACE", base + "/_t/x/y", headers={"Sec-Fetch-Site": "none"})).status_code == 405
     finally:
         await L.stop_preview_listener(listener)
 
@@ -197,3 +200,29 @@ def test_an_unreadable_preferred_port_means_any(monkeypatch):
         assert get_app_settings().preview_port == 0
     finally:
         get_app_settings.cache_clear()
+
+
+async def test_waits_for_a_preferred_port_that_frees_up():
+    holder = socket.socket()
+    holder.bind(("127.0.0.1", 0))
+    holder.listen()
+    port = holder.getsockname()[1]
+    asyncio.get_running_loop().call_later(0.2, holder.close)
+    socks = await L._bind_waiting_for(port)
+    try:
+        assert socks[0].getsockname()[1] == port
+    finally:
+        _close(socks)
+
+
+async def test_takes_another_port_when_the_preferred_one_stays_taken(monkeypatch):
+    monkeypatch.setattr(L, "_PREFERRED_PORT_SECONDS", 0.2)
+    with socket.socket() as holder:
+        holder.bind(("127.0.0.1", 0))
+        holder.listen()
+        port = holder.getsockname()[1]
+        socks = await L._bind_waiting_for(port)
+        try:
+            assert socks[0].getsockname()[1] != port
+        finally:
+            _close(socks)
