@@ -251,7 +251,7 @@ def read_library_page(page_id: str, request: Request) -> WindowPageDetail:
             raise
         raise _refused(error=error, status_code=status_code) from None
     worker = getattr(request.app.state, "findings_sync_worker", None)
-    if worker and page.is_findings_document:
+    if worker:
         worker.page_opened(owner=owner, page_id=page.page_id)
     stopped = watcher_status(db_uri=db_uri, owner=owner, project_id=page.project_id, page_id=page.page_id)
     context = page_writer_context(db_uri=db_uri, owner=owner, page_id=page.page_id) if page.writer_session_id else None

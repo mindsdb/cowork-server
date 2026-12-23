@@ -56,3 +56,10 @@ def linear_write_lock(*, work_item_id: str, target: str) -> Iterator[None]:
     person's clicks on it don't wait for Linear. A caller that also needs that lock takes it inside this one."""
     with _held(f"{_canonical(work_item_id)}:linear:{target}"):
         yield
+
+
+@contextmanager
+def library_linear_lock(*, page_id: str) -> Iterator[None]:
+    """Order a Library page's approvals, retries and worker without requiring a work item."""
+    with _held(f"library:linear:{page_id}"):
+        yield
