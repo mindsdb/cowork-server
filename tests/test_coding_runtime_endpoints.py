@@ -61,7 +61,10 @@ def test_lease_long_poll_does_not_block_other_requests(
         poller.join(timeout=5)
 
     assert health_response.status_code == 200
-    assert health_elapsed < 0.5
+    # A health check stuck behind the lease would wait out release's 2 s
+    # timeout, since release is only set after health returns. 1 s still
+    # catches that and leaves a loaded runner room.
+    assert health_elapsed < 1.0
     assert lease_statuses == [200]
 
 

@@ -250,7 +250,13 @@ async def test_the_settle_worker_checks_at_its_start_the_turns_whose_requests_a_
     """The checks live in memory, so a restart loses them: the worker reads at its start the Claude Code turns whose
     requests fall due later, and publishes the state once they are overdue."""
     _launch(store=store, project=project, session_id="agent", telemetry="cowork")
-    ended = datetime.now(UTC) - NOTHING_ARRIVING_AFTER + timedelta(seconds=2)
+    started = datetime.now(UTC)
+    ended = started - NOTHING_ARRIVING_AFTER + timedelta(seconds=2)
+    # The worker starts at ``started``, 2 s before the turn's requests are due. The seed reads its own clock, so a
+    # runner slower than 2 s to reach it would find the turn already due and skip it, and nothing would publish.
+    seed = measurement_writer._seed_silence_checks
+    monkeypatch.setattr(measurement_writer, "_seed_silence_checks",
+                        lambda *, db_uri, now: seed(db_uri=db_uri, now=started))
     async with notifier_for(db_uri=store.db_uri).subscribe() as wake:
         _turn(store=store, project=project, session_id="agent", index=0, began=ended - timedelta(seconds=20),
               requests=[])
