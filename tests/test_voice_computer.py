@@ -936,3 +936,74 @@ def test_a_terminal_return_quotes_what_the_run_typed_never_the_scrollback():
     assert (reason, asked["args"]["question"]) == ("terminal_return", 'Send "what changed since yesterday?" to the terminal?')
     asked, _ = vc.guarded(ret, vc.Map.of(term), [])
     assert asked["args"]["question"] == "Send that to the terminal?" and "Last login" not in json.dumps(asked)
+
+
+
+def _sent_history(after, text="what's the build status?"):
+    ret = {"tool": "key", "args": {"keys": "return"}}
+    typed = _ran({"tool": "type", "args": {"element": "E1", "text": text}}, by="planning")
+    asked = {"call": {"tool": "ask", "args": {"question": f'Send "{text}" to the terminal?', "confirm": ret}},
+             "by": "guard", "result": {"ok": True, "answer": "yes", "yes": True}}
+    sent = {"call": ret, "by": "confirmed", "result": {"ok": True, "verified": True, "changed": True, "after": after}}
+    return [typed, asked, sent]
+
+
+async def test_a_confirmed_send_is_followed_by_a_report_of_what_changed(monkeypatch, tmp_path, caplog):
+    # Smoke test 4: after the confirmed Return the run went to read (nothing_read) and asked "I'm not sure what to do".
+    goal = "type what's the build status? into the chat and send it"
+    reply = [{"author": "assistant", "text": "The last build passed in 4 minutes; 2 tests were skipped."}]
+    models = SimpleModels(monkeypatch, plans=[("answer", {"text": "Sent. It replied the last build passed in 4 minutes."})])
+    with caplog.at_level(logging.DEBUG):
+        got = await _simple(models, goal, TERMINAL, _sent_history({"settled": True, "cleared": True, "items": reply}))
+    assert (got.branch, got.by, got.call) == ("act", "planning", {"tool": "answer", "args": {
+        "text": "Sent. It replied the last build passed in 4 minutes."}})
+    assert not models.offered and models.planned[0][0] == ["answer"] and models.planned[0][2] == vc.REPORT_SYSTEM
+    assert models.planned[0][1]["after_send"]["items"][0]["text"].startswith("The last build passed")
+    monkeypatch.setattr(vc, "round_log_path", lambda: tmp_path / vc.ROUND_LOG)
+    vc.record_round(got, "simple")
+    assert "build passed" not in (tmp_path / vc.ROUND_LOG).read_text() + caplog.text
+    # An answer the output doesn't hold falls back to the plain report.
+    models = SimpleModels(monkeypatch, plans=[("answer", {"text": "Sent. It says 12 tests failed."})])
+    got = await _simple(models, goal, TERMINAL, _sent_history({"settled": True, "cleared": True, "items": reply}))
+    assert got.call["args"]["text"] == "Sent. There's new output on screen." and got.reason == "sent_report; not_grounded"
+
+
+async def test_a_send_still_streaming_says_so_and_a_send_with_nothing_back_is_plain(monkeypatch):
+    goal = "ask it what's the build status"
+    streaming = {"settled": False, "cleared": True, "items": [{"author": "assistant", "text": "Checking the build logs"}]}
+    models = SimpleModels(monkeypatch, plans=[("answer", {"text": "Sent. It's checking the build logs"})])
+    got = await _simple(models, goal, TERMINAL, _sent_history(streaming))
+    assert got.call["args"]["text"] == "Sent. It's checking the build logs. It's still running."
+    models = SimpleModels(monkeypatch)
+    for after, said in [({"settled": False}, "Sent; it's still running."), ({"settled": True, "cleared": True}, "Sent."),
+                        ({"settled": True, "cleared": False}, "Sent, but I don't see a change yet.")]:
+        got = await _simple(models, goal, TERMINAL, _sent_history(after))
+        assert (got.call, got.reason) == ({"tool": "answer", "args": {"text": said}, "why": "sent"}, "sent_report")
+    assert not models.planned and not models.offered
+    # Only a confirmed send reports: a Return the decider ran on its own doesn't.
+    plain = _ran({"tool": "key", "args": {"keys": "return"}})
+    assert vc._after_send([_ran({"tool": "type", "args": {"element": "E1", "text": "ls"}}), plain]) is None
+
+
+async def test_a_command_routes_to_act_and_a_reply_goal_leans_on_history(monkeypatch):
+    for said in ["Yes, you need to press enter… the enter key", "press enter", "ok so just type it again",
+                 "please send it", "you have to click Send"]:
+        assert vc._IMPERATIVE.match(said), said
+    for asked in ["tell me what it says", "how many messages are there", "what did it reply?"]:
+        assert not vc._IMPERATIVE.match(asked), asked
+    typed = _ran({"tool": "type", "args": {"element": "E1", "text": "what's the build status?"}}, by="planning")
+    models = SimpleModels(monkeypatch, picks=["read"], plans=[("key", {"keys": "return"})])
+    got = await vc.next_call(goal="ask it what's the build status", corrections=["Yes, you need to press enter… the enter key"],
+                             map_=TERMINAL, history=[typed], access=ACCESS, planning=models.planning, decider="simple")
+    assert (got.branch, got.reason) == ("act", "imperative_not_read; terminal_return") and models.planned[0][2] == vc.SIMPLE_SYSTEM
+    assert got.call["tool"] == "ask" and got.call["args"]["question"] == 'Send "what\'s the build status?" to the terminal?'
+    # A goal that arrives as a bare reply: the route is told the objective is what the calls so far worked toward.
+    seen = []
+
+    async def fake_pick(tool, state, *rest):
+        seen.append(state)
+        return "act", JEV, 0.9
+    monkeypatch.setattr(vc, "_pick", fake_pick)
+    models.plans = [("key", {"keys": "return"})]
+    await _simple(models, "yes, the enter key", TERMINAL, [typed])
+    assert "The goal reads like a reply" in seen[0]

@@ -1260,7 +1260,8 @@ def _route_tool(m: Map) -> dict:
             ("bring_up", "bring up another app or window (open it, or switch to it)"),
             ("act", f"do something in the window in front ({front}): open, press, type, go to"),
             ("read", "read what's on screen to answer a question about it (what does it say, tell me, compare, "
-                     "summarise, how many)")], "Where the next step is.")}, "required": ["where"]}}}
+                     "summarise, how many); never for a command (press, type, send, click, open, scroll): that's act")],
+            "Where the next step is.")}, "required": ["where"]}}}
 
 
 def _bring_up_tool(m: Map, goal: str) -> dict:
@@ -1376,7 +1377,9 @@ def _read_items(history: list[dict]) -> list[dict]:
     """The items the run's reads collected, in read order: {author, time, text, divider}."""
     out: list[dict] = []
     for h in history:
-        if (h.get("call") or {}).get("tool") == "read" and isinstance(items := (h.get("result") or {}).get("items"), list):
+        result = h.get("result") or {}
+        items = result.get("items") if (h.get("call") or {}).get("tool") == "read" else (result.get("after") or {}).get("items")
+        if isinstance(items, list):
             out += [{k: _s(i.get(k), 500 if k == "text" else 80) for k in ("author", "time", "text", "divider") if i.get(k)}
                     for i in items if isinstance(i, dict)]
     return out[-MAX_ITEMS_IN_STATE:]
@@ -1498,6 +1501,70 @@ async def _plan_round(branch: str, planner: Any, goal: str, corrections: list[st
     return call, model, reason
 
 
+#: A send: Return or Enter, or pressing a control (a send button), as a guard confirmed it.
+_SEND_KEYS = re.compile(r"(?i)^(?:return|enter|cmd\+return|cmd\+enter|ctrl\+return|ctrl\+enter)$")
+#: A follow-up that tells the computer what to do (after a yes, a please, "you need to"): it routes to act, never read.
+_IMPERATIVE = re.compile(
+    r"(?i)^\W*(?:(?:yes|yeah|yep|no|nope|ok(?:ay)?|so|well|please|now|then|just|and|actually|you need to|you have to|"
+    r"need to|go ahead and|try to|sí|si|ahora|tienes que)\W+)*(?:press|hit|type|write|send|click|tap|open|close|scroll|"
+    r"enter|submit|select|choose|pick|go\s+to|switch|run|paste|copy|presiona|pulsa|escribe|envía|envia|abre|haz clic)\b")
+#: A goal that reads like a reply rather than an objective (the client keeps the objective; this is the fallback).
+_FOLLOW_UP = re.compile(r"(?i)^\W*(?:yes|yeah|yep|no|nope|ok(?:ay)?|right|exactly|that's|thats|you need to|"
+                        r"you have to|not that|sí|si|no,)\b")
+REPORT_SYSTEM = """A person asked you to type something into a window on their computer and send it; it was sent, and
+the window was watched until it settled (or the watch ran out). Tell them, in one or two short spoken sentences, what
+happened: that it was sent and what came back (a reply, new output, the input clearing), only from the items given. If
+it hadn't settled, say it's still running. Never make up output. Call answer."""
+
+
+def _after_send(history: list[dict]) -> dict | None:
+    """What the client saw once a confirmed send settled ({settled, cleared, items, ...}), when the last call was one;
+    else None."""
+    if len(history) < 2:
+        return None
+    last, before = history[-1], history[-2]
+    call, result = last.get("call") or {}, last.get("result") or {}
+    asked = (before.get("call") or {}).get("args", {}).get("confirm") if (before.get("call") or {}).get("tool") == "ask" else None
+    if not (last.get("by") == "confirmed" or (asked and asked == call)) or not result.get("ok"):
+        return None
+    tool, args = call.get("tool"), call.get("args") or {}
+    if not (tool == "press" or (tool == "key" and _SEND_KEYS.match(str(args.get("keys") or "").replace(" ", "")))):
+        return None
+    after = result.get("after")
+    return after if isinstance(after, dict) else {}
+
+
+def sent_report(after: dict) -> str:
+    """The plain report of a send when no model can say more: still running, new output, or sent."""
+    if after.get("settled") is False:
+        return "Sent; it's still running."
+    if any(isinstance(i, dict) and i.get("text") for i in after.get("items") or ()):
+        return "Sent. There's new output on screen."
+    return "Sent." if after.get("cleared") is not False else "Sent, but I don't see a change yet."
+
+
+async def _report_send(after: dict, planner: Any, goal: str, corrections: list[str], m: Map, history: list[dict],
+                       timeout: float) -> tuple[dict, str, str]:
+    """The answer after a confirmed send: what changed, by the planning model from what the client saw, else plain."""
+    items = _read_items(history[-1:])
+    plain = sent_report(after)
+    if planner is None or not items:
+        return {"tool": "answer", "args": {"text": plain}, "why": "sent"}, "", "sent_report"
+    tools = Tools(tools=_simple_extras(m, "report")[:1], facts={}, goal=goal)
+    body = json.loads(prompt(goal, corrections, m, history, full=False))
+    body.update(after_send={"settled": after.get("settled"), "cleared": after.get("cleared"), "items": items})
+    name, args, model = await _plan(planner, planning_tools(tools.tools), json.dumps(body, ensure_ascii=False, default=str),
+                                    timeout, system=REPORT_SYSTEM)
+    call, bad = as_call(name, args, m, tools) if name == "answer" else (None, "no_pick")
+    if call is not None:
+        bad = grounded(call["args"]["text"], items, [], m, screen=False)
+    if call is None or bad:
+        return {"tool": "answer", "args": {"text": plain}, "why": "sent"}, model, f"sent_report; {bad}"
+    if after.get("settled") is False and "running" not in call["args"]["text"].casefold():
+        call["args"]["text"] = f"{call['args']['text'].rstrip('. ')}. It's still running."
+    return call, model, ""
+
+
 async def simple_call(*, goal: str, corrections: list[str], map_: dict, history: list[dict],
                       access: tool_router.Access | None, planning: Callable[[], Awaitable[Any]] | None = None,
                       decide_timeout: float = DECIDE_TIMEOUT_S, plan_timeout: float = PLAN_TIMEOUT_S,
@@ -1518,9 +1585,22 @@ async def simple_call(*, goal: str, corrections: list[str], map_: dict, history:
 
     call: dict | None = None
     try:
+        if (after := _after_send(history)) is not None:
+            # The owner: send it, wait to see what changed, and tell the person, so more work can continue.
+            out.branch, out.by = "act", "planning"
+            call, out.model, out.reason = await _report_send(after, await llm(), goal, corrections, m, history, plan_timeout)
+            out.items_read = len(_read_items(history))
+            out.call, out.target = call, {}
+            return _done(out, started, goal)
         short = prompt(goal, corrections, m, history, full=False)
+        if history and _FOLLOW_UP.match(goal):
+            short += ("\nThe goal reads like a reply: the objective is what the calls so far worked toward; the goal and "
+                      "what was said since refine it.")
         where, out.model, out.p = await _pick(_route_tool(m), short, access, llm, decide_timeout, plan_timeout)
         out.branch = {"in_window": "act"}.get(where, where) if where in ("bring_up", "act", "read", "in_window") else "act"
+        latest = next((c for c in reversed(corrections) if str(c).strip()), goal)
+        if out.branch == "read" and _IMPERATIVE.match(str(latest)):
+            out.branch, out.reason = "act", "imperative_not_read"
         if out.branch == "bring_up":
             out.by = "decisions"
             target, out.model, out.p = await _pick(_bring_up_tool(m, goal), short, access, llm, decide_timeout, plan_timeout)
@@ -1536,8 +1616,9 @@ async def simple_call(*, goal: str, corrections: list[str], map_: dict, history:
             if planner is None:
                 out.reason = "no_planning_model"
             else:
-                call, out.model, out.reason = await _plan_round(out.branch, planner, goal, corrections, m, history, screen,
-                                                                plan_timeout)
+                call, out.model, why = await _plan_round(out.branch, planner, goal, corrections, m, history, screen,
+                                                         plan_timeout)
+                out.reason = "; ".join(r for r in (out.reason, why) if r)
                 out.by = "planning"
                 out.items_read = len(_read_items(history))
     except Exception as exc:  # noqa: BLE001 -- an ask stands when no model can answer
