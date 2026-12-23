@@ -89,6 +89,10 @@ class MessageHit(_Hit):
     sender_id: str
     sender_name: str
     recipient_name: str | None
+    #: ``claude_session`` when ``recipient_name`` names a Claude Code session Cowork doesn't host, which can hold any
+    #: name, ``USER_RECIPIENT`` included. None for the user and for an agent, as in the message history's
+    #: ``to_fallback`` (``mail_history``).
+    recipient_fallback: Literal["claude_session"] | None = None
     work_item_title: str | None
     created_at: AwareDatetime
 
@@ -279,13 +283,14 @@ def _messages(*, session: Session, owner: str, needle: str) -> list[MessageHit]:
     # Only messages with an agent destination in the sender's own account and project
     # can open in Factory. Notices and messages from a Claude Code session Cowork doesn't host have no sending agent.
     # A message to such a session has one, and its recipient column holds that session's name.
+    outside = mail.c.to_session.startswith(OUTSIDE_RECIPIENT_PREFIX, autoescape=True)
     query = select(
         mail.c.id, mail.c.project_id, mail.c.subject.label("title"), mail.c.created_at, sender.c.session_id.label("sender_id"),
         sender.c.projection["name"].as_string().label("sender_name"),
         case((mail.c.to_session == USER_RECIPIENT, USER_RECIPIENT),
-             (mail.c.to_session.startswith(OUTSIDE_RECIPIENT_PREFIX, autoescape=True),
-              func.substr(mail.c.to_session, len(OUTSIDE_RECIPIENT_PREFIX) + 1)),
+             (outside, func.substr(mail.c.to_session, len(OUTSIDE_RECIPIENT_PREFIX) + 1)),
              else_=recipient.c.projection["name"].as_string()).label("recipient_name"),
+        case((outside, "claude_session"), else_=None).label("recipient_fallback"),
         _items.title.label("work_item_title"),
     ).select_from(mail.join(sender, and_(
         sender.c.session_id == mail.c.from_session, sender.c.user_id == owner, sender.c.project_id == mail.c.project_id,

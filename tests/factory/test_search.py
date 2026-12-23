@@ -111,6 +111,7 @@ def test_four_groups_match_only_their_fields_across_the_signed_in_accounts_proje
         _mail(db=db, owner="owner", project=project, sender="agent-c", recipient="user", subject="Login flake bad project", message_id="bad-project")
         _mail(db=db, owner="owner", project=project, sender="agent-a", recipient="agent-b", subject="Old recipient", message_id="unavailable")
         _mail(db=db, owner="owner", project=project, sender="agent-a", recipient="claude_session:Docs: site", subject="Ask the guide", message_id="outside")
+        _mail(db=db, owner="owner", project=project, sender="agent-a", recipient="claude_session:user", subject="Ask the namesake", message_id="namesake")
 
     hits = _search(client=library_api, q=" LOGIN FLAKE ")
     assert [(hit["type"], hit["id"]) for hit in hits] == [
@@ -136,8 +137,12 @@ def test_four_groups_match_only_their_fields_across_the_signed_in_accounts_proje
         assert [hit["id"] for hit in _search(client=library_api, q=needle)] == [item.id, "agent-a"]
     assert _search(client=library_api, q=short_work_item_id(foreign.id)) == []
     assert [hit["id"] for hit in _search(client=library_api, q="Start agent")] == ["agent-a"]
-    assert _search(client=library_api, q="Old recipient")[0]["recipient_name"] is None
-    assert _search(client=library_api, q="Ask the guide")[0]["recipient_name"] == "Docs: site"
+    # An outside session can hold any name, the user's own word included, so each such recipient is marked.
+    assert [(hit["recipient_name"], hit["recipient_fallback"])
+            for q in ("Login flake fixture", "Old recipient", "Ask the guide", "Ask the namesake")
+            for hit in _search(client=library_api, q=q)] == [
+        ("user", None), (None, None), ("Docs: site", "claude_session"), ("user", "claude_session"),
+    ]
     # The page's text holds the word, while a message's body never matches.
     assert [(hit["type"], hit["id"]) for hit in _search(client=library_api, q="zebra")] == [("page", page.page_id)]
     for negative in ("start_work", "in the Trash", "private", "%", "_", "  "):

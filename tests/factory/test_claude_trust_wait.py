@@ -31,6 +31,7 @@ from cowork.factory.event_stream import events_after
 from cowork.factory.first_start import FactoryStartPick, first_proposal
 from cowork.factory.go_records import record_go
 from cowork.factory.models import AskRow, FactoryHostedTab, FactoryWorktree
+from cowork.factory.otlp_store import LaunchSwitches
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.work_items import get_work_item
@@ -369,7 +370,9 @@ async def proposal_go(client: httpx.AsyncClient, store, monkeypatch) -> tuple[Ag
     """A Start work agent whose go keeps its proposal's generated head, with Cowork's skills on, so the go check
     answers a start line without Cowork's skills beside its start line, and the go check's answer. Its process
     registered and waits on Claude Code's folder-trust prompt."""
-    monkeypatch.setattr(launches, "skill_switches", lambda **_: (False, None))
+    monkeypatch.setattr(launches, "skill_switches", lambda **_: LaunchSwitches(
+        sideload_locked=False, factory_plugin_enabled=None, hooks_locked=False,
+    ))
     item = get_work_item(db_uri=store.db_uri, owner_user_id=OWNER, work_item_id=store.work_item_id)
     proposal = first_proposal(item=item, pick=FactoryStartPick(model=None, effort=None, ultracode=False), images=())
     get_ask_broker(db_uri=store.db_uri).open(

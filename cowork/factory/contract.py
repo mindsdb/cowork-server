@@ -2189,6 +2189,10 @@ class GoCheckAnswer(BaseModel):
     #: ``--plugin-dir`` and ``--mcp-config``
     #: (``cowork.factory.otlp_store.sideload_locked``).
     sideload_locked: bool
+    #: True when those same settings keep Claude Code from running the hooks a launch passes
+    #: (``cowork.factory.otlp_store.LaunchSwitches.hooks_locked``), the send gate among them, so desktop main
+    #: denies the tools that gate checks instead. Always False on Codex.
+    hooks_locked: bool
     #: A Claude start with no delivered skills uses these alternatives. Each omitted field keeps
     #: its ordinary value, including the full start line when the user wrote the opening.
     start_line_without_plugin: str | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -2599,6 +2603,8 @@ class RelaunchAnswerFields(BaseModel):
     ports: dict[str, int] = Field(default_factory=dict)
     #: As ``GoCheckAnswer.sideload_locked``, read when the relaunch writes.
     sideload_locked: bool
+    #: As ``GoCheckAnswer.hooks_locked``, read when the relaunch writes.
+    hooks_locked: bool
     #: Claude's instructions when desktop cannot deliver the plugin or its worktree copy.
     #: When omitted, memory_md already applies to this launch.
     memory_without_plugin: str | None = Field(default=None, exclude_if=lambda value: value is None)

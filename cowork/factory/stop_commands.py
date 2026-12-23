@@ -28,6 +28,7 @@ from cowork.factory.models import AskRow, FactorySessionRow, FactoryWorkItemRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import LaunchSequenceError, last_launch_state_in_transaction, launch_for_sequence
 from cowork.factory.session_state import SessionProjection
+from cowork.factory.session_stops import stop_in_doubt
 from cowork.factory.tray_contracts import TrayPrompt
 from cowork.factory.tray_turns import NO_TYPING_READS, TypingReads, typing_reads
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -147,7 +148,9 @@ _CLAIM_TIMEOUT = timedelta(minutes=1)
 
 def lifecycle_stop_capability(row: SessionProjection) -> StopCapability | None:
     """The default Stop this launch can currently accept from a Close dialog."""
-    if row.launch_seq is None or row.awaiting_engine_cancel or row.state not in _ELIGIBLE or row.stop_attempt:
+    if row.launch_seq is None or row.awaiting_engine_cancel or row.state not in _ELIGIBLE:
+        return None
+    if row.stop_attempt and not stop_in_doubt(row=row):
         return None
     return "graceful"
 
@@ -243,13 +246,14 @@ def claim_stop(session: Session, record: FactorySessionRow, *, request: StopRequ
             work_item_cleanup_stops.bind_attempt(closed_item, record, attempt.id)
         if row.state not in _ELIGIBLE and not (row.state == "stopping" and request and how == "now"):
             return None, False
-        # Stop now replaces a Stop's wrap-up; a second Stop, or a Stop over Stop now, changes nothing.
-        replaces_wrap_up = attempt is not None and attempt.how == "wrap_up" and how == "now"
-        if attempt is not None and not replaces_wrap_up and not (
+        # Stop now replaces a Stop's wrap-up, and either replaces a Stop now that the user's own prompt may have taken
+        # back. A second Stop, or a Stop over any other Stop now, changes nothing.
+        replaces = attempt is not None and ((attempt.how == "wrap_up" and how == "now") or stop_in_doubt(row=row))
+        if attempt is not None and not replaces and not (
             how == "now" and request and request.interrupt_pending and attempt.phase in {"pending_ask", "pending_tool"}
         ):
             return None, False
-        attempt_id = attempt.id if attempt and not replaces_wrap_up else str(uuid4())
+        attempt_id = attempt.id if attempt and not replaces else str(uuid4())
         row = _append(session, record, StopRequestedData(
             attempt_id=attempt_id, how=how,
             interrupt_pending=bool(request and request.interrupt_pending),

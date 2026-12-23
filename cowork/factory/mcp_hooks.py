@@ -21,7 +21,7 @@ from cowork.streaming.disconnect import DisconnectWatch
 
 router = APIRouter()
 
-#: The refusal a call gets when its token isn't a Codex tab's.
+#: The refusal a call gets when its token is another harness's.
 WRONG_AGENT = "wrong_agent"
 
 
