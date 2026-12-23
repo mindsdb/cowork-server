@@ -191,7 +191,7 @@ async def test_a_proposal_on_a_draft_whose_card_waits_opens_no_second_card(api, 
                 description="The export drops its last row.", source=None,
             ).id
         (own,) = _next_agent_asks(factory_home, item_id)
-        assert _propose_beside(factory_home, body, item_id, flow_agent, work_kind) == ProposedAgent(ask_id=own, already_open=True)
+        assert _propose_beside(factory_home, body, item_id, flow_agent, work_kind) == ProposedAgent(ask_id=own, waiting_agent="start_work")
         assert _next_agent_asks(factory_home, item_id) == [own]
         # Its allowed twin: once no card waits, the proposal opens its own.
         _set_ask_state(factory_home, own, "withdrawn")
@@ -212,7 +212,7 @@ async def test_a_proposal_after_the_users_start_and_before_its_launch_opens_no_s
         assert posted.status_code == 201, posted.text
         item_id, own = posted.json()["id"], posted.json()["proposal_ask_id"]
         assert (await _click_start(client, _ask(factory_home, own))).status_code == 200
-        assert _propose_beside(factory_home, body, item_id, agent) == ProposedAgent(ask_id=own, already_open=True)
+        assert _propose_beside(factory_home, body, item_id, agent) == ProposedAgent(ask_id=own, waiting_agent=agent)
         assert _next_agent_asks(factory_home, item_id) == []
         # The go the user gave still starts the agent, and only then does a proposal open a card.
         launch = await check(client, session_id=str(uuid4()), ask_id=own)
@@ -259,8 +259,11 @@ async def test_auto_leaves_the_first_agents_card_to_the_user(api, body, factory_
 
 
 @pytest.mark.parametrize("starts", ["own-card", "proposal"])
-@pytest.mark.parametrize("fails", ["before-the-drop", "while-dropped", "never"])
-async def test_a_drop_and_undo_around_a_failed_first_launch_keeps_one_start(api, body, factory_home, starts, fails):
+@pytest.mark.parametrize("fails", ["before-the-close", "while-closed", "never"])
+@pytest.mark.parametrize("action", ["drop", "done"])
+async def test_a_close_and_undo_around_a_failed_first_launch_keeps_one_start(
+    api, body, factory_home, starts, fails, action,
+):
     _launch_coordinator(factory_home.db_uri, body["project_id"])
     async with api as client:
         posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START,
@@ -276,16 +279,16 @@ async def test_a_drop_and_undo_around_a_failed_first_launch_keeps_one_start(api,
         def fail():
             fail_launch(db_uri=factory_home.db_uri, session_id=session_id, reason="spawn_failed")
 
-        if fails == "before-the-drop":
+        if fails == "before-the-close":
             fail()
-        root = f"{FACTORY_WORK_ITEMS_PATH}/{item_id}/drop"
-        dropped = (await client.post(root, headers=START)).json()
-        if not dropped["dropped"]:
-            dropped = (await client.post(root, headers=START, json={"confirm": True, "confirmation_token": dropped["confirmation_token"]})).json()
-        assert dropped["dropped"], dropped
-        if fails == "while-dropped":
+        root = f"{FACTORY_WORK_ITEMS_PATH}/{item_id}/{action}"
+        closed = (await client.post(root, headers=START)).json()
+        if closed["undo_token"] is None:
+            closed = (await client.post(root, headers=START, json={"confirm": True, "confirmation_token": closed["confirmation_token"]})).json()
+        assert _item(factory_home, item_id).state == ("dropped" if action == "drop" else "done"), closed
+        if fails == "while-closed":
             fail()
-        undone = await client.post(FACTORY_WORK_ITEMS_PATH + "/bulk/undo", headers=START, json={"undo_token": dropped["undo_token"]})
+        undone = await client.post(FACTORY_WORK_ITEMS_PATH + "/bulk/undo", headers=START, json={"undo_token": closed["undo_token"]})
         assert undone.json()["results"][0]["state"] == "in_progress"
         if fails == "never":
             assert _next_agent_asks(factory_home, item_id) == []
@@ -412,13 +415,91 @@ async def test_a_repository_the_work_item_does_not_hold_needs_no_clone(api, body
         await _start_the_card(client, factory_home, posted.json(), PICK)
 
 
-async def test_a_card_whose_repository_left_the_project_still_takes_its_start(api, body, factory_home, two_repositories):
-    """The launch names the repository that is gone, so the click refuses only a missing clone."""
+async def _failed_first_launch(client, home, request: dict) -> tuple[str, str]:
+    """Create a work item, click its Start and fail that launch: the work item is In progress and its card waits."""
+    posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**request, "coordinator_prepares": True})
+    assert posted.status_code == 201, posted.text
+    item_id, card = posted.json()["id"], posted.json()["proposal_ask_id"]
+    assert (await _click_start(client, _ask(home, card))).status_code == 200
+    session_id = str(uuid4())
+    assert (await check(client, session_id=session_id, ask_id=card)).status_code == 200
+    fail_launch(db_uri=home.db_uri, session_id=session_id, reason="worktree_failed")
+    assert (_item(home, item_id).state, _ask(home, card).state) == ("in_progress", "open")
+    return item_id, card
+
+
+def _card_repositories(home, card: str) -> list[str]:
+    return [repo["resource_id"] for repo in _ask(home, card).proposal["repositories"]]
+
+
+@pytest.mark.parametrize("launch", ["never-started", "failed"])
+async def test_a_start_leaves_out_a_repository_the_project_no_longer_holds(
+    api, body, factory_home, cloned_repositories, launch,
+):
+    async with api as client:
+        if launch == "failed":
+            item_id, card = await _failed_first_launch(client, factory_home, body)
+        else:
+            posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, "coordinator_prepares": True})
+            item_id, card = posted.json()["id"], posted.json()["proposal_ask_id"]
+        assert _held(factory_home, item_id) == [("alpha", "main"), ("beta", "main")]
+        _remove(factory_home, body["project_id"], "alpha")
+        shown = _ask(factory_home, card)
+        assert (await _click_start(client, shown)).status_code == 200
+        # The work item and its card name what the agent gets, and the click's go stands on the opening it answered.
+        assert (_held(factory_home, item_id), _card_repositories(factory_home, card)) == ([("beta", "main")], ["beta"])
+        clicked = _ask(factory_home, card)
+        assert (clicked.state, clicked.opened_seq) == ("answered", shown.opened_seq)
+        assert (await check(client, session_id=str(uuid4()), ask_id=card)).status_code == 200
+
+
+async def test_a_start_with_no_repository_left_asks_for_one(api, body, factory_home, cloned_repositories):
     async with api as client:
         posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, "coordinator_prepares": True})
-        assert posted.status_code == 201, posted.text
-        _remove(factory_home, body["project_id"], "remote")
-        assert (await _click_start(client, _ask(factory_home, posted.json()["proposal_ask_id"]))).status_code == 200
+        item_id, card = posted.json()["id"], posted.json()["proposal_ask_id"]
+        patched = await client.patch(f"{FACTORY_WORK_ITEMS_PATH}/{item_id}", headers=START,
+                                     json={"repositories": [{"resource_id": "alpha"}]})
+        assert patched.status_code == 200, patched.text
+        _remove(factory_home, body["project_id"], "alpha")
+        refused = await _click_start(client, _ask(factory_home, card))
+        assert (refused.status_code, refused.json()) == (422, {
+            "detail": "The project no longer has this work item's repositories. Select one to start an agent on it.",
+        })
+        assert (_ask(factory_home, card).state, _held(factory_home, item_id)) == ("open", [("alpha", "main")])
+        # The same card starts once the user picks one the project holds.
+        await client.patch(f"{FACTORY_WORK_ITEMS_PATH}/{item_id}", headers=START,
+                           json={"repositories": [{"resource_id": "beta"}]})
+        await _start_the_card(client, factory_home, posted.json(), PICK)
+
+
+@pytest.mark.parametrize("kind", [None, "small_fix"], ids=["kind-picked-after", "kind-from-create"])
+async def test_a_repository_change_after_a_failed_first_launch_reaches_the_card(
+    api, body, factory_home, cloned_repositories, kind,
+):
+    async with api as client:
+        item_id, card = await _failed_first_launch(client, factory_home, {**body, "work_kind": kind})
+        if kind is None:
+            picked = await client.patch(f"{FACTORY_WORK_ITEMS_PATH}/{item_id}", headers=START, json={"work_kind": "small_fix"})
+            assert picked.status_code == 200, picked.text
+        changed = await client.patch(f"{FACTORY_WORK_ITEMS_PATH}/{item_id}", headers=START,
+                                     json={"repositories": [{"resource_id": "beta"}]})
+        assert changed.status_code == 200, changed.text
+        assert _card_repositories(factory_home, card) == ["beta"]
+        assert (await _click_start(client, _ask(factory_home, card))).status_code == 200
+        assert (await check(client, session_id=str(uuid4()), ask_id=card)).status_code == 200
+
+
+async def test_a_repository_change_after_the_first_agent_started_opens_no_card(
+    api, body, factory_home, cloned_repositories,
+):
+    async with api as client:
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, "coordinator_prepares": True})
+        item_id, card = posted.json()["id"], posted.json()["proposal_ask_id"]
+        await _start_the_card(client, factory_home, posted.json(), PICK)
+        changed = await client.patch(f"{FACTORY_WORK_ITEMS_PATH}/{item_id}", headers=START,
+                                     json={"repositories": [{"resource_id": "beta"}]})
+        assert changed.status_code == 200, changed.text
+    assert (_held(factory_home, item_id), _ask(factory_home, card).state) == ([("beta", "main")], "answered")
 
 
 def test_a_project_that_is_gone_has_no_repository_to_clone(factory_home, factory_work_item_project):
