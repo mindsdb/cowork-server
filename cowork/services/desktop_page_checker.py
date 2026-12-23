@@ -33,6 +33,7 @@ from anton.utils.datasources import scrub_output
 from anton.utils.nofollow import open_read_nofollow
 
 from cowork.common.logger import get_logger
+from cowork.page_checker import APP_ENV_VAR
 from cowork.services.artifacts import _org_mode
 
 logger = get_logger(__name__)
@@ -41,7 +42,7 @@ TIMEOUT_SECONDS = 8
 _MAX_OVERLAPS = 5
 _RESULT_START = "RESULT_JSON_START"
 _RESULT_END = "RESULT_JSON_END"
-# A packaged app runs its bundled runner. A bare Electron, as in development, runs this script.
+# What a bare Electron loads for a desktop app that names none. A packaged app loads only itself.
 _RUNNER_SCRIPT = Path(html_lint.__file__).with_name("_html_lint_runner.js")
 
 
@@ -111,7 +112,8 @@ class DesktopPageChecker(PageChecker):
         if scope:
             env["ANTON_HTML_LINT_SCOPE"] = scope
         # The last switch keeps Electron off X11, whose cursor code crashes on a long HOME.
-        command = [browser, str(_RUNNER_SCRIPT), "--headless=new", "--disable-gpu", "--ozone-platform=headless"]
+        app = os.environ.get(APP_ENV_VAR) or str(_RUNNER_SCRIPT)
+        command = [browser, app, "--headless=new", "--disable-gpu", "--ozone-platform=headless"]
         started = time.monotonic()
         try:
             proc = subprocess.run(
