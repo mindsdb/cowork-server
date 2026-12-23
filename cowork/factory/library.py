@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import stat
 import time
+from collections import deque
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from datetime import UTC, datetime
@@ -39,6 +40,7 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.migration_backup import failure_reason
 from cowork.db.session import sqlite_database_file
 from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES, LIBRARY_MAX_FILE_BYTES
+from cowork.factory.dialect import bound_db_uri, sqlite_code
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import Harness, ReportWritten, ReportWrittenData, ResumeCardWritten, ResumeCardWrittenData
 from cowork.factory.library_contracts import (
@@ -67,7 +69,7 @@ from cowork.factory.library_contracts import (
 )
 from cowork.factory.findings_asks import sync_page_asks_in_transaction, withdraw_page_asks_in_transaction
 from cowork.factory.findings_document import contributed_lines, findings_page_id, item_findings_id, latest_contributors, shared_findings
-from cowork.factory.findings_section import read_needs_your_word, unclosed_block_end, with_answer
+from cowork.factory.findings_section import page_lines, read_needs_your_word, sections, unclosed_block_end, with_answer
 from cowork.factory.library_listing import folder_tree_page, listed
 from cowork.factory.library_text_index import drop_page_text, kick_text_index, page_text_matches, replace_page_text
 from cowork.factory.library_update import granted_page, granted_read
@@ -645,8 +647,12 @@ def _database_file(*, db_uri: str) -> Path:
 
 
 def _library_directory(*, db_uri: str) -> Path:
-    database = _database_file(db_uri=db_uri)
-    return get_app_settings().library_dir or database.parent / "library"
+    """``COWORK_LIBRARY_DIR``, or ``library/`` beside the SQLite file. A store
+    with no file, such as PostgreSQL, needs the setting."""
+    configured = get_app_settings().library_dir
+    if configured is not None:
+        return configured
+    return _database_file(db_uri=db_uri).parent / "library"
 
 
 def store_library_folder(*, db_uri: str) -> Path:
@@ -854,7 +860,7 @@ def kind_folders(*, roots: LibraryRoots, project_id: str) -> list["WatchedFolder
 def _location(*, session: Session, page: LibraryPageRow) -> PageLocation:
     """Where one page's file lives, read in the caller's transaction, for the
     store that supplied its rows: the store ``session`` is bound to."""
-    return page_location(roots=library_roots(session=session, db_uri=str(session.get_bind().url)), page=page)
+    return page_location(roots=library_roots(session=session, db_uri=bound_db_uri(session)), page=page)
 
 
 def warn_unplaced(*, event: str, count: int, join: str | None = None) -> None:
@@ -1526,17 +1532,12 @@ def _publish_pending_page(*, session: Session, db_uri: str, page_id: str, at: da
     return outside
 
 
-def _sqlite_code(*, error: OperationalError) -> int:
-    # Extended SQLite result codes carry the primary code in their low byte.
-    return getattr(error.orig, "sqlite_errorcode", 0) & 0xff
-
-
 #: The SQLite result codes that say another process holds the writer.
 _SQLITE_BUSY_CODES = frozenset({sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED})
 
 
 def _sqlite_busy(*, error: OperationalError) -> bool:
-    return _sqlite_code(error=error) in _SQLITE_BUSY_CODES
+    return sqlite_code(error) in _SQLITE_BUSY_CODES
 
 
 @contextmanager
@@ -1552,7 +1553,7 @@ def _warn_and_go_on(
     try:
         yield
     except (OSError, OperationalError, PageLocationError) as error:
-        if isinstance(error, OperationalError) and _sqlite_code(error=error) not in sqlite_codes:
+        if isinstance(error, OperationalError) and sqlite_code(error) not in sqlite_codes:
             raise
         cause = (error.orig or error) if isinstance(error, OperationalError) else error
         logger.warning(message, extra={
@@ -1750,7 +1751,7 @@ def _keep_start_stamps_or_go_on(*, session: Session, checks: Sequence[_StartChec
         with session.begin():
             _keep_start_stamps(session=session, checks=checks)
     except OperationalError as error:
-        if _sqlite_code(error=error) != sqlite3.SQLITE_FULL:
+        if sqlite_code(error) != sqlite3.SQLITE_FULL:
             raise
         logger.warning("Could not keep the Library start check's stamps", extra={
             "event": "factory_library_start_stamps_unkept", "pages": len(checks),
@@ -2171,6 +2172,56 @@ def _insert_findings_text(*, body: str, heading: str, text: str) -> str:
     newline = "\r\n" if "\r\n" in body else "\n"
     lines[anchor] = lines[anchor].rstrip("\r\n") + newline * 2 + text + newline * 2
     return "".join(lines)
+
+
+_HANDOFF_LINE = re.compile(r"^[ \t]*\*\*\d{4}-\d\d-\d\d [^*\r\n]+\*\* · [^:\r\n]+:")
+
+
+def _agent_findings_markdown(*, head: str, markdown: str) -> str:
+    """Take the signed plan and hand-off log from the same version the agent read.
+
+    A person can edit either section in the Library or Linear. Replaying the original
+    sign-offs here would undo those edits. Keep the current sections verbatim instead.
+    """
+    # Keep repeated sections already in the person's copy, but never add a second
+    # copy from an agent's report.
+    saved: dict[str, deque[str]] = {"## Signed plan": deque(), "## Change log": deque()}
+    for heading, text in sections(markdown=head):
+        if heading in saved:
+            saved[heading].append(text)
+    result = []
+    appended = ""
+    for heading, text in sections(markdown=markdown):
+        if heading not in saved:
+            result.append(text)
+            continue
+        if not saved[heading]:
+            continue
+        original = saved[heading].popleft()
+        # Older agents append plain findings to the end of the template, below its last heading.
+        if heading == "## Change log" and text != original and text.startswith(original) and markdown.startswith(head):
+            extra = text[len(original):].splitlines(keepends=True)
+            appended = "".join(line for line in extra if not _HANDOFF_LINE.match(line))
+        if not original.endswith(("\n", "\r")) and text.endswith(("\n", "\r")):
+            original += "\n\n"
+        result.append(original)
+
+    body = "".join(result)
+    # Before sign-off, an older writer can replace the blank template with a
+    # plain report. Restore only sections that already hold something.
+    missing = [
+        text for group in saved.values() for text in group
+        if any(line.strip() for line in page_lines(text)[1:])
+    ]
+    if missing:
+        # An omitted section must stay outside an unfinished example in the agent's report.
+        end = unclosed_block_end(body)
+        if end is not None:
+            body += "\n" + end
+        body += _line_ends_before_an_append(head=body) + "\n\n".join(missing)
+    if appended.strip():
+        body = _insert_findings_text(body=body, heading="## Findings", text=_appended_text(markdown=appended))
+    return body
 
 
 def _signed_block(body: str) -> tuple[int, int] | None:
@@ -2630,6 +2681,7 @@ def write_page(
             asked = None
         concurrent_with = None
         concurrent_actor = None
+        contribution_summary = None
         if page is None:
             if page_id is not None and session.exec(own_pages.where(LibraryPageRow.page_id == page_id)).first() is not None:
                 # The writer's own page, which the user archived. It
@@ -2653,26 +2705,33 @@ def write_page(
                 # A legacy writer's first report contains only its own contribution.
                 # Append it without replacing the template or links from adoption.
                 head = _markdown(body=_head_body(session=session, page=page))
-                contribution = _appended_text(markdown=markdown)
+                # Strip copied sections before inserting the report. A copied log
+                # would otherwise include older findings below the insertion point.
+                contribution = _appended_text(markdown=_agent_findings_markdown(head="", markdown=markdown))
+                if not contribution.strip():
+                    return PageWriteResult(page_id=page.page_id, version=page.head_version, concurrent_with=None)
                 markdown = _insert_findings_text(
                     body=head, heading="## Findings", text=f"### {FLOW_AGENT_LABELS[flow_agent]}\n\n{contribution}",
                 )
-                body = _body_bytes(markdown=markdown)
                 base_version = page.head_version
             if base_version is None:
                 raise LibraryError("base_version_required", head_version=page.head_version, page_id=page.page_id)
             if not 1 <= base_version <= page.head_version:
                 raise LibraryError("invalid_argument")
-            if base_version < page.head_version:
-                if shared is not None or shared_findings(page, session=session):
+            if shared is not None or shared_findings(page, session=session):
+                if base_version < page.head_version:
                     raise LibraryError("base_version_stale", head_version=page.head_version, page_id=page.page_id)
+                previous = _head_body(session=session, page=page)
+                markdown = _agent_findings_markdown(head=_markdown(body=previous), markdown=markdown)
+                body = _body_bytes(markdown=markdown)
+                if body == previous:
+                    # An edit only to the managed sections isn't a stage's report.
+                    return PageWriteResult(page_id=page.page_id, version=page.head_version, concurrent_with=None)
+                if shared is not None:
+                    contribution_summary = summary_line(markdown=contributed_lines(previous=previous, body=body), title=title)
+            elif base_version < page.head_version:
                 concurrent_with = page.head_version
                 concurrent_actor = _head_actor(session=session, page=page).kind
-        contribution_summary = None
-        if shared is not None:
-            contribution_summary = summary_line(
-                markdown=contributed_lines(previous=_head_body(session=session, page=shared), body=body), title=title,
-            )
         if asked is not None:
             page.asked = asked
         saved = _save_version(
@@ -2944,7 +3003,7 @@ def list_pages(
         if unread_only:
             query = query.where(col(LibraryPageRow.read_at).is_(None))
         if q.strip():
-            query = query.where(page_text_matches(q=q))
+            query = query.where(page_text_matches(session=session, q=q))
         rows = session.exec(query.order_by(col(LibraryPageRow.updated_at).desc(), LibraryPageRow.page_id)).all()
         roots = library_roots(session=session, db_uri=db_uri)
         # An archived page keeps its pending write until a Restore. Each waiting page's project, by its id.
@@ -3489,14 +3548,17 @@ def _refuse_a_file_the_save_cannot_write(*, session: Session, page: LibraryPageR
         raise LibraryError("page_file_link")
     if info is not None and not stat.S_ISREG(info.st_mode):
         raise LibraryError("page_file_unreadable")
-    store = _database_file(db_uri=str(session.get_bind().url)).parent
+    # The database's own folder needs room for the new version too, when the
+    # store is a SQLite file; a PostgreSQL store keeps it on another machine.
+    database = sqlite_database_file(db_uri=bound_db_uri(session))
     picked = location.folder.picked_folder()
     folder = path.parent
     while folder != picked and folder != folder.parent and not os.path.isdir(folder):
         folder = folder.parent
     if folder == picked and not os.path.isdir(folder):
         # The project's own Library folder is away, and the publish waits for it.
-        _refuse_without_room(folder=store, needed=size)
+        if database is not None:
+            _refuse_without_room(folder=database.parent, needed=size)
         return
     file_locked = info is not None and _unreplaceable(info=info)
     # An append-only folder takes a new file, so a folder the publish creates
@@ -3504,11 +3566,13 @@ def _refuse_a_file_the_save_cannot_write(*, session: Session, page: LibraryPageR
     folder_locked = folder == path.parent and bool(getattr(os.stat(folder), "st_flags", 0) & _UNREPLACEABLE_FLAGS)
     if file_locked or folder_locked or not os.access(folder, os.W_OK):
         raise LibraryError("page_file_read_only")
-    if _on_one_disk(first=folder, second=store):
+    if database is None:
+        _refuse_without_room(folder=folder, needed=size)
+    elif _on_one_disk(first=folder, second=database.parent):
         _refuse_without_room(folder=folder, needed=2 * size)
     else:
         _refuse_without_room(folder=folder, needed=size)
-        _refuse_without_room(folder=store, needed=size)
+        _refuse_without_room(folder=database.parent, needed=size)
 
 
 def _store_refusal(*, error: OperationalError, page_id: str) -> LibraryError | None:
@@ -3519,7 +3583,7 @@ def _store_refusal(*, error: OperationalError, page_id: str) -> LibraryError | N
     transaction never began. None for any other error. A busy store logs a
     warning that names SQLite's result code, since the request's own log
     line names only a 503."""
-    if _sqlite_code(error=error) == sqlite3.SQLITE_FULL:
+    if sqlite_code(error) == sqlite3.SQLITE_FULL:
         return LibraryError("disk_full")
     if _sqlite_busy(error=error):
         logger.warning(
@@ -4382,7 +4446,7 @@ def note_image_files(*, session: Session, page_id: str | None) -> tuple[Path, ..
     page = session.get(LibraryPageRow, page_id) if page_id is not None else None
     if page is None:
         return ()
-    roots = library_roots(session=session, db_uri=str(session.get_bind().url))
+    roots = library_roots(session=session, db_uri=bound_db_uri(session))
     return linked_image_files(
         roots=roots, project_id=page.project_id, page_path=_stored_path(page=page),
         markdown=_markdown(body=_head_body(session=session, page=page)),

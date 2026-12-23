@@ -29,6 +29,7 @@ from cowork.common.paths import (
     dir_unlink,
     opened_subdir_nofollow,
     pinned_dir,
+    cowork_home,
 )
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.personal_resources import PersonalResource
@@ -430,10 +431,11 @@ _KNOWN_STANDARD_FILENAMES = frozenset(spec.filename for spec in STANDARD_REGISTR
 def standards_folder() -> Path:
     """Beside the database that holds the standards' versions, as the Library's folder is: ``<Cowork home>/standards``
     on the desktop's own store, and in the organization's own store folder on a desktop that switches
-    organizations, so a file and its history never sit in different stores."""
+    organizations, so a file and its history never sit in different stores. A PostgreSQL store has no
+    folder of its own, so its standards sit in ``<Cowork home>/standards``."""
     database = sqlite_database_file(db_uri=get_app_settings().database.uri)
     if database is None:
-        raise ValueError("The standards need a SQLite database file")
+        return cowork_home() / STANDARDS_DIRNAME
     return database.parent / STANDARDS_DIRNAME
 
 

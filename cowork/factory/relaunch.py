@@ -157,6 +157,7 @@ from cowork.factory.session_launches import (
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.standards import desktop_library_folders, effective_memory_folder
 from cowork.factory.starter_skills import AGENT_SKILLS
+from cowork.factory.team_guidance import TeamGuidance, read_team_guidance, team_bindings
 from cowork.factory.tray import (
     TrayError, TrayStale, check_reopen_in_transaction, check_reopen_send, reopen_send_in_transaction,
 )
@@ -401,7 +402,7 @@ def _model_picked_since_turn(
     ended = aliased(FactoryEventRow)
     replied = select(ended.seq).where(
         ended.session_id == session_id, ended.kind == "turn.ended", ended.seq > started.seq,
-        col(ended.data)["turn_index"].as_integer() == col(started.data)["turn_index"].as_integer(),
+        ended.turn_index == started.turn_index,
         col(ended.data)["reason"].as_string() == "stop",
     ).exists()
     turn_since = session.exec(select(started.seq).where(
@@ -540,14 +541,14 @@ class _Relaunched(NamedTuple):
 
 def _relaunch_in_transaction(
     *, session: Session, owner: str, session_id: str, request: RelaunchRequest, expected_seq: int | None,
-    memory_md: str, extra_folders: list[str], library_folders: list[str], auto_memory_directory: str | None,
-    read_folders: list[str], rollback: ExitStack, reopen_send_id: str | None = None,
+    memory_md: str, team: TeamGuidance, extra_folders: list[str], library_folders: list[str],
+    auto_memory_directory: str | None, read_folders: list[str], rollback: ExitStack, reopen_send_id: str | None = None,
 ) -> _Relaunched | TrayStale:
     """The relaunch's write. ``auto_memory_directory`` is the Claude Code memory folder ``relaunch`` read and
     checked before the write, ``library_folders`` every saved Library folder of this build's stores, and
     ``read_folders`` the folders the tab reads and never writes (``launches.launch_read_folders``), which it read
-    then too. ``reopen_send_id`` names the Proposed tray send whose recorded go this reopen uses
-    (``tray_reopen.claim_reopen_go``)."""
+    then too, as it did ``team``, the team's files. ``reopen_send_id`` names the Proposed tray send whose recorded go
+    this reopen uses (``tray_reopen.claim_reopen_go``)."""
     launch, active = _owned_newest_launch(
         session=session, owner=owner, session_id=session_id, intent=request.intent, expected_seq=expected_seq,
     )
@@ -762,7 +763,7 @@ def _relaunch_in_transaction(
                 raise RelaunchRefused(status_code=error.status_code, detail=error.detail, headers=error.headers) from error
     answer_memory, memory_without_plugin = hosted_prompt_memory(
         session=session, project_id=launch.project_id, memory=memory_md, harness=launch.harness, item=item, flow_agent=started.flow_agent,
-        role=role, role_available=role_available, locked=locked, stage_steps=started.stage_steps,
+        role=role, role_available=role_available, locked=locked, team=team, stage_steps=started.stage_steps,
         part_label=launch_part_label(session=session, session_id=session_id) if not codex else None,
     )
     claude_trust = ClaudeTrust() if codex else launch_claude_trust(session=session, project_id=launch.project_id)
@@ -965,15 +966,15 @@ def _relaunch(
     or ``LaunchSequenceError`` and writes nothing. ``started`` is the
     ``time.monotonic()`` the budget counts from, now when None.
 
-    The shim, the memory, Claude Code's memory folder, the Project's extra
-    folders and every saved Library folder of this build's stores are
-    prepared before the writer lock, as the go check prepares them, since the
-    folders' checks read the disk. One read of the other stores' Library
-    folders serves the memory folder's check, the extra folders' check and the
-    answer. The memory, the memory folder and the
-    extra folders come from the launch's project, since End agent can clear
-    the go's ``launch_session_id``. The extra folders are the list as it
-    stands now, minus the tab's own folders, and one that fails its check
+    The shim, the memory, the team's files, Claude Code's memory folder, the
+    Project's extra folders and every saved Library folder of this build's
+    stores are prepared before the writer lock, as the go check prepares them,
+    since the folders' checks read the disk and the team's files come from git. One read
+    of the other stores' Library folders serves the memory folder's check, the
+    extra folders' check and the answer. The memory, the team's files, the
+    memory folder and the extra folders come from the launch's project, since
+    End agent can clear the go's ``launch_session_id``. The extra folders are
+    the list as it stands now, minus the tab's own folders, and one that fails its check
     raises ``ExtraFolderUnavailable`` before any write. A memory folder
     Cowork now refuses answers None (``effective_memory_folder``). A write
     that ends past ``GO_CHECK_BUDGET_SECONDS`` rolls back and answers 503,
@@ -991,6 +992,7 @@ def _relaunch(
         tiers = work_item_repository_tiers(
             session=db, owner_user_id=launch.user_id, project_id=launch.project_id, work_item_id=launch.work_item_id,
         )
+        bindings = team_bindings(session=db, project_id=launch.project_id)
         tab = db.get(FactoryHostedTab, session_id)
         own_folders = [tab.cwd, *tab.extra_dirs] if tab is not None else []
     try:
@@ -1000,6 +1002,7 @@ def _relaunch(
         # ``launch_routes.repair_mcp_shim`` answers it.
         raise RelaunchRefused(status_code=503, detail="mcp_shim_unavailable") from None
     memory_md = FactoryLaunchMemory().compose(project_path=project_path, repositories=tiers)
+    team = read_team_guidance(bindings=bindings)
     # One read of the other stores' Library folders serves the memory folder's check, the extra folders' check and the
     # answer, as at the go.
     others = other_stores_library_folders(db_uri=db_uri)
@@ -1020,7 +1023,7 @@ def _relaunch(
         with write_transaction(db_uri=db_uri) as db:
             relaunched = _relaunch_in_transaction(
                 session=db, owner=owner, session_id=session_id, request=request, expected_seq=expected_seq,
-                memory_md=memory_md, extra_folders=extra_folders,
+                memory_md=memory_md, team=team, extra_folders=extra_folders,
                 library_folders=[str(folder) for folder in library_folders],
                 auto_memory_directory=auto_memory_directory, read_folders=read_folders, rollback=rollback,
                 reopen_send_id=reopen_send_id,

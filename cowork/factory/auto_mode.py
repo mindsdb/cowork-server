@@ -13,8 +13,9 @@
 - Build's, Debug's and Review's own Claude Code plan (``plan_picks.plan_writer_launch``), a split Build plan and
   a Codex · MindsHub writer's plan that builds in Ask for approval, which the person's pick in the agent's Chat
   decides, or with no pick any Project that isn't Read only: the approval, as written, on the effort and Ultracode
-  the agent runs at. Auto never applies the plan's suggestion, so it never restarts an agent. While a
-  click's approval holds the agent for a start again that has not happened yet, a plan it opens waits on the user;
+  the agent runs at. Auto never applies the plan's suggestion, so it never restarts an agent. A plan that its agent
+  shows before a person answered a stop its skill puts ahead of the plan waits on the user too. While a click's
+  approval holds the agent for a start again that has not happened yet, a plan it opens waits on the user;
 - Build's, Debug's and Review's Your sign-off: Sign off;
 - an ``ask_user`` question that names a suggested option: that option. An Anton agent asks with Anton's own
   ``ask_user`` instead, and only its chat's answer route answers that question or an Anton approval card
@@ -42,7 +43,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from sqlmodel import Session, col, select
 
 from cowork.coding.contracts import PermissionMode
-from cowork.factory import handoffs
+from cowork.factory import handoffs, skill_stops
 from cowork.factory.ask_answers import AskError, PlanAnswer, QuestionAnswer, WindowAnswer, hook_plan
 from cowork.factory.ask_records import AskQuestion, AutoAnswer, AutoStartHold, Handoff, HookMatch, proposal_of
 from cowork.factory.contract import LaunchFailedReason, StartHarness
@@ -288,7 +289,20 @@ def _held_plans(*, session: Session, row: AskRow) -> list[AskRow]:
     return [plan for plan in others if plan_go_held(row=plan)]
 
 
-def _plan(*, session: Session, row: AskRow, handoff: Handoff | None) -> AutoAnswer | None:
+def _stop_owed_before_plan(*, session: Session, row: AskRow, item: WorkItem) -> bool:
+    """Whether the skill of the agent that shows the plan ``row`` puts a stop ahead of the plan that no person has
+    answered. A plan reported through ``step_done`` is refused then (``handoffs._submit``), and a Claude Code writer's
+    ExitPlanMode is not."""
+    assert row.session_id is not None and item.flow_step is not None
+    return skill_stops.owed(
+        db=session, item=item, session_id=row.session_id, before=handoffs.PLAN_STEPS.get(item.flow_step),
+        steps=skill_stops.stage_steps(db=session, item=item, session_id=row.session_id),
+    ) is not None
+
+
+def _plan(*, session: Session, row: AskRow, item: WorkItem, handoff: Handoff | None) -> AutoAnswer | None:
+    if _stop_owed_before_plan(session=session, row=row, item=item):
+        return None
     if hook_plan(row=row):
         # The plan of Build, Debug or Review itself, not its subagent's dialog and not another agent's plan mode.
         launch = plan_writer_launch(session=session, row=row)
@@ -381,7 +395,7 @@ def auto_offer(
     if row.kind == "sign_off":
         return _sign_off(row=row, handoff=handoff)
     if row.kind == "plan_review":
-        return _plan(session=session, row=row, handoff=handoff)
+        return _plan(session=session, row=row, item=item, handoff=handoff)
     if row.kind == "question":
         return _question(row=row)
     return None

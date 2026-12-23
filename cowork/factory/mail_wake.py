@@ -22,6 +22,7 @@ from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import CapabilityRecord, SessionScope, live_mail_registration, token_digest, watch_mail_registration
 from cowork.factory import events
+from cowork.factory.dialect import bound_db_uri
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.measurement_boundaries import last_turn_index
 from cowork.factory.models import FactoryEventRow, FactoryHostedTab, FactoryPromptSubmission, FactorySessionRow, MailMessage
@@ -67,7 +68,7 @@ _WAIT_LOCK = threading.RLock()
 
 
 def _key(*, db: Session, row: FactorySessionRow):
-    return (str(db.get_bind().url), row.user_id, row.project_id, row.session_id, row.projection.get("launch_seq"))
+    return (bound_db_uri(db), row.user_id, row.project_id, row.session_id, row.projection.get("launch_seq"))
 
 
 # Claude Code 2.1.337 submits the Stop feedback as a native task notification.
@@ -237,7 +238,7 @@ def refresh_mail(*, session: Session, session_id: str | None, user_id: str, proj
 
 
 def notify_mail_permission_change(session: Session, *, session_id: str) -> None:
-    store = str(session.get_bind().url)
+    store = bound_db_uri(session)
     with _WAIT_LOCK:
         for key, wait in _WAITS.items():
             if key[0] == store and (wait.session_id == session_id or session_id in wait.sender_ids):
@@ -447,7 +448,7 @@ def _withdraw_offer(db: Session, wait: _Wait) -> None:
 def _retire(*, wait: _Wait) -> bool:
     scope = wait.scope
     with write_transaction(db_uri=scope.db_uri) as db, _WAIT_LOCK:
-        key = (str(db.get_bind().url), scope.user_id, scope.project_id, wait.session_id, scope.launch_seq)
+        key = (bound_db_uri(db), scope.user_id, scope.project_id, wait.session_id, scope.launch_seq)
         owner = _WAITS.get(key) is wait
         if wait.offered_receipt is not None:
             pending = _offered(db, scope, wait.session_id, receipt=wait.offered_receipt)

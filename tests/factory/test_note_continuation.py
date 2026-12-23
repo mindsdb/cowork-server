@@ -98,6 +98,27 @@ async def test_missing_transcript_uses_reviewed_note_once_and_preserves_lineage(
             assert session.get(AskRow, opening["ask_id"]).state == "withdrawn"
 
 
+async def test_a_broken_declaration_never_holds_an_agent_that_keeps_its_stages_steps(store):
+    """The continued agent runs the steps its stage pinned, and its Resume shows no warning to confirm."""
+    from tests.factory.test_launch_go import _your_start_work
+
+    folder = _your_start_work(metadata='  cowork.steps: "design: Design (stop)"\n')
+    async with _client() as client:
+        old = await launched(client=client, store=store)
+        path = folder / "SKILL.md"
+        path.write_text(path.read_text().replace("design: Design (stop)", "design: Design [stop]"))
+        write_note(store=store, agent=old, text="First version")
+        await stop_now(client=client, agent=old)
+        await exited(client=client, agent=old, quitting=True)
+        shown = (await preview(client=client, session_id=old.session_id)).json()
+        opened = await open_note(client, old.session_id, old.session_id, shown["revision"], True)
+        assert opened.status_code == 200, opened.text
+        go = await check(client, session_id=str(uuid4()), ask_id=opened.json()["ask_id"],
+                         expected_opened_seq=opened.json()["opened_seq"])
+    assert go.status_code == 200, go.text
+    assert "design (skill stop)" in go.json()["memory_md"]
+
+
 async def test_note_changed_after_opening_holds_the_go_and_preserves_the_stopped_agent(store):
     async with _client() as client:
         old = await launched(client=client, store=store)

@@ -140,7 +140,8 @@ def add_repositories(*, db_uri: str, project_id: UUID, body: RepositoryImportSel
         raise RepositoryImportRefused(code="selection_changed", folder=body.folder)
     scan = _discover(db_uri=db_uri, project_id=project_id, folder=body.folder, selected=names)
     picked = _selection(rows=scan.rows, project_id=project_id, body=body)
-    # BEGIN IMMEDIATE serializes this snapshot and append with the project's ordinary settings saves.
+    # The write transaction (BEGIN IMMEDIATE on SQLite, the Factory's write lock on PostgreSQL) serializes this
+    # snapshot and append with the project's ordinary settings saves.
     with write_transaction(db_uri=db_uri) as session:
         scoped = ScopedSession(session, LOCAL_SCOPE)
         project = ProjectService(scoped).get_project(project_id)

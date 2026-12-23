@@ -109,6 +109,7 @@ def test_worker_expires_remaining_idle_spans_without_another_export(tab):
     check_totals(store, working=0, idle=1200)
 
 
+@pytest.mark.sqlite_only
 def test_corrected_times_survive_downgrade_and_reupgrade(tab, monkeypatch):
     store, cap = tab
     boundary(store, cap, 0, 1, open_turn=True, prompt="one")

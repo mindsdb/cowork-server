@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from sqlmodel import col, or_, select
 from sqlmodel.sql.expression import SelectOfScalar
 
+from cowork.factory.dialect import json_seq
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import SessionTrustPending
 from cowork.factory.models import FactoryEventRow, FactoryHostedTab, FactorySessionRow
@@ -32,7 +33,7 @@ def _quiet_processes() -> SelectOfScalar[FactoryHostedTab]:
         FactorySessionRow, col(FactorySessionRow.session_id) == FactoryHostedTab.tab_id,
     ).join(FactoryEventRow, col(FactoryEventRow.seq) == FactoryHostedTab.launch_seq).where(
         FactoryHostedTab.harness == "codex_tab", col(FactoryHostedTab.pid).is_not(None),
-        col(FactoryHostedTab.closed_at).is_(None), FactoryHostedTab.launch_seq == projection["launch_seq"].as_integer(),
+        col(FactoryHostedTab.closed_at).is_(None), FactoryHostedTab.launch_seq == json_seq(projection["launch_seq"]),
         projection["state"].as_string() == "starting", projection["watch_level"].as_string() == "none",
         or_(intent.is_(None), intent == "start_again", launch["trust_step"].as_boolean().is_(True),
             col(FactoryHostedTab.trust_step).is_(True)),

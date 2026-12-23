@@ -902,6 +902,7 @@ def test_the_hook_kinds_are_the_claude_code_and_codex_hook_events_names_and_othe
     assert _hook_event_names(ClaudeHook) | _hook_event_names(CodexHook) == set(get_args(HookKind)) - {"other"}
 
 
+@pytest.mark.sqlite_only
 def test_the_routes_cost_lines_equal_the_owners_work_items_and_cost_per_task_reads_the_zip(client, store, tmp_path,
                                                                                             capsys):
     item = store.item()

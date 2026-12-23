@@ -47,6 +47,25 @@ def saved(home, columns):
     return home.rows(sql=f"SELECT {columns} FROM factory_request_records ORDER BY began_at,attempt")
 
 
+def json_path(home, value, *keys):
+    """The value at ``keys`` in a JSON column's value, or None where a key is missing, as SQLite's json_extract
+    answers. The test reads it in Python because SQLite and PostgreSQL type a nested JSON value differently in SQL."""
+    found = home.stored_json(value)
+    for key in keys:
+        found = found.get(key) if isinstance(found, dict) else None
+    return found
+
+
+def all_rows_text(home):
+    """Every row of every table in the store as one text, to search for a value that must never be kept."""
+    if home.database is not None:
+        with home.connect() as connection:
+            return "\n".join(connection.iterdump())
+    tables = home.rows(sql="SELECT table_name FROM information_schema.tables "
+                       "WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' ORDER BY table_name")
+    return "\n".join(text for (name,) in tables for (text,) in home.rows(sql=f'SELECT t::text FROM "{name}" AS t'))
+
+
 async def test_distinct_compact_after_failed_retries_starts_its_own_clock(sidecar, factory_home):
     compact = next(h for h in HOOKS if h["hook_event_name"] == "PreCompact" and h["trigger"] == "manual")
     launch(factory_home, model=MODEL)
@@ -63,10 +82,9 @@ async def test_distinct_compact_after_failed_retries_starts_its_own_clock(sideca
     settle(factory_home)
     assert saved(factory_home, "turn_index,attempt,status") == [
         (1, 1, "error"), (1, 2, "error"), (2, 1, "error"), (2, 2, "ok")]
-    assert factory_home.rows(sql="""
-        SELECT turn_index, json_extract(compactions, '$.manual'), ended_at
-        FROM factory_turn_records ORDER BY turn_index
-    """) == [
+    assert [(turn_index, json_path(factory_home, compactions, "manual"), ended_at) for turn_index, compactions, ended_at
+            in factory_home.rows(sql="SELECT turn_index, compactions, ended_at FROM factory_turn_records ORDER BY turn_index")
+            ] == [
         (i, 1, at) for i, (at,) in enumerate(factory_home.rows(sql="""
             SELECT max(at) FROM factory_events WHERE kind = 'model_request.observed'
             AND prompt_id IN ('first', 'second') GROUP BY prompt_id ORDER BY prompt_id
@@ -138,8 +156,8 @@ async def test_recorded_retries_compaction_and_child_requests(sidecar, factory_h
     assert [(r[2], r[5]) for r in rows if r[4] == "subagent"] == [(2, "default")] * 3
     assert [(r[2], r[3]) for r in rows if r[3] == "foreground_compaction"] == [(3, "foreground_compaction")]
     assert factory_home.rows(sql="SELECT turns FROM factory_conversation_records") == [(2,)]
-    assert factory_home.rows(sql="SELECT opened_by,json_extract(compactions,'$.manual') FROM factory_turn_records "
-                             "WHERE turn_index=3") == [("compaction", 1)]
+    assert [(opened_by, json_path(factory_home, compactions, "manual")) for opened_by, compactions in factory_home.rows(
+        sql="SELECT opened_by,compactions FROM factory_turn_records WHERE turn_index=3")] == [("compaction", 1)]
 
 
 async def test_native_rust_callsite_keeps_semantic_event_names(sidecar, factory_home):
@@ -150,8 +168,11 @@ async def test_native_rust_callsite_keeps_semantic_event_names(sidecar, factory_
     async with sidecar() as server:
         await _register(server=server, session=SESSION)
         await _export(server=server, session=SESSION, batch=_batch(*records, conflict))
-    assert factory_home.rows(sql="SELECT source,json_extract(payload,'$.observation.usage.input_tokens'),"
-                             "json_extract(payload,'$.observation.speed') FROM factory_codex_observations ORDER BY at") == [
+    assert [
+        (source, json_path(factory_home, payload, "observation", "usage", "input_tokens"),
+         json_path(factory_home, payload, "observation", "speed"))
+        for source, payload in factory_home.rows(sql="SELECT source,payload FROM factory_codex_observations ORDER BY at")
+    ] == [
         ("start", None, None), ("completion", 2, "normal"), ("completion", 12966, "normal")]
 
 
@@ -170,12 +191,11 @@ async def test_hook_first_enrichment_and_wire_privacy(sidecar, factory_home, cap
     [row] = saved(factory_home, "provider,turn_index,effort,price_source,usd_list,tokens")
     # 40 cache reads at .01 + 60 writes at .125 + 10 outputs at .50 = 12.9 micro-USD, rounded once.
     assert row[:5] == ("openai", 1, "high", "mindshub_catalog", 13)
-    assert json.loads(row[5]) == {"input_uncached": 0, "cache_read": 40, "cache_write_unsplit": 60,
+    assert factory_home.stored_json(row[5]) == {"input_uncached": 0, "cache_read": 40, "cache_write_unsplit": 60,
                                   "cache_write_5m": 0, "cache_write_1h": 0, "output": 10, "reasoning_output": 2}
-    with factory_home.connect() as connection:
-        assert PRIVATE not in "\n".join(connection.iterdump())
-        for name in ("factory_request_records", "factory_turn_records", "factory_codex_observations", "factory_pending_requests"):
-            assert "distinct hook journal content" not in repr(connection.execute(f"SELECT * FROM {name}").fetchall())
+    assert PRIVATE not in all_rows_text(factory_home)
+    for name in ("factory_request_records", "factory_turn_records", "factory_codex_observations", "factory_pending_requests"):
+        assert "distinct hook journal content" not in repr(factory_home.rows(sql=f"SELECT * FROM {name}"))
     assert PRIVATE not in caplog.text
 
 
@@ -307,7 +327,7 @@ async def test_failed_attempt_waits_for_proof_and_ends_at_the_failed_hook(sideca
         await hook(server, "UserPromptSubmit", conversation=MAIN, turn_id="next-prompt", prompt="next")
     assert factory_home.rows(sql="""
         SELECT t.ended_at = e.at, t.complete FROM factory_turn_records t JOIN factory_events e
-        ON e.session_id=t.session_id AND e.kind='model_request.observed' AND json_extract(e.data,'$.phase')='failed'
+        ON e.session_id=t.session_id AND e.kind='model_request.observed' AND e.data ->> 'phase' = 'failed'
         WHERE t.turn_index=1""") == [(1, 1)]
 
 
@@ -470,6 +490,7 @@ async def test_counted_completion_without_model_hook_belongs_to_its_open_turn(si
     assert saved(factory_home, "turn_index,usd_list") == [(1, 13)]
 
 
+@pytest.mark.sqlite_only
 async def test_upgrade_recovers_only_unsettled_legacy_completions(sidecar, factory_home):
     from alembic import command
 
@@ -530,9 +551,10 @@ async def test_legacy_child_receipt_uses_its_own_launch_parent(sidecar, factory_
         await _register(server=server, session=SESSION, launch_seq=seq)
         await _export(server=server, session=SESSION, launch_seq=seq, batch=_batch(
             _log(name="codex.conversation_starts", **{"conversation.id": NEXT})))
-    with factory_home.connect() as db:
-        db.execute("UPDATE factory_codex_observations SET payload = json_remove(payload, '$.main', '$.agent_type') "
-                   "WHERE source = 'child'")
+    # SQLite removes JSON keys with json_remove, and PostgreSQL's JSONB with the - operator.
+    removed = ("json_remove(payload, '$.main', '$.agent_type')" if factory_home.database is not None
+               else "payload - 'main' - 'agent_type'")
+    factory_home.execute(sql=f"UPDATE factory_codex_observations SET payload = {removed} WHERE source = 'child'")
     settle(factory_home)
     assert saved(factory_home, "harness_session_id,turn_index,maker,agent_type") == [(MAIN, 1, "subagent", "default")]
 

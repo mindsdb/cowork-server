@@ -10,11 +10,14 @@ from hashlib import sha256
 from typing import NamedTuple
 
 import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
 
 from cowork.coding.project_models import CodeProject, RepositoryResource
 from cowork.factory import measurement_rollup_tables as totals
 from cowork.factory.connector_reads import FactoryConnectorRefusal, ProjectGitHubScope, project_github_repository
+from cowork.factory.dialect import json_array_elements, json_type_of, on_postgresql
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import CIState, CIStateData, PRState, PRStateData
 from cowork.factory.measurement_rollups import ensure_session_rollups, ensure_work_item_rollup, set_work_item_outcome
@@ -34,18 +37,54 @@ from cowork.factory.write_path import write_transaction
 from cowork.services.projects import ProjectNotFoundError
 
 
+def _repo_is(*, session: Session, column: ColumnElement, repo: str) -> ColumnElement:
+    """True where ``column`` names ``repo`` in any letter case. SQLite compares with the ``NOCASE`` collation, and
+    PostgreSQL, which has no ``NOCASE``, compares ``lower()`` of both sides, as its ``lower(repo)`` indexes do."""
+    if on_postgresql(session):
+        return sa.func.lower(column) == sa.func.lower(repo)
+    return col(column).collate("NOCASE") == repo
+
+
+def _pull_request_repo_is(*, session: Session, repo: str) -> ColumnElement:
+    """True where ``FactoryPullRequestRow.repo`` names ``repo`` in any letter case. The column is ``NOCASE`` on
+    SQLite, so a plain comparison folds case there; PostgreSQL compares ``lower()`` of both sides, which the
+    unique index on the PR key's ``lower(repo)`` reads."""
+    if on_postgresql(session):
+        return sa.func.lower(FactoryPullRequestRow.repo) == sa.func.lower(repo)
+    return FactoryPullRequestRow.repo == repo
+
+
+def _pull_request_row(
+    *, session: Session, owner_user_id: str, origin: str, repo: str, number: int,
+) -> FactoryPullRequestRow | None:
+    """The stored PR with this key, whose ``repo`` matches in any letter case. SQLite's ``NOCASE`` key column folds
+    case in ``Session.get``; PostgreSQL queries ``lower(repo)``, whose unique index keeps the match to one row."""
+    if not on_postgresql(session):
+        return session.get(FactoryPullRequestRow, (owner_user_id, origin, repo, number))
+    return session.exec(select(FactoryPullRequestRow).where(
+        FactoryPullRequestRow.owner_user_id == owner_user_id, FactoryPullRequestRow.origin == origin,
+        _pull_request_repo_is(session=session, repo=repo), FactoryPullRequestRow.number == number,
+    )).first()
+
+
 def _other_generations(*, session: Session, item: WorkItem, pr: PRSnapshot) -> list[datetime]:
     """A recreated branch belongs to its next item even before its Build confirms the checkout."""
-    part = sa.func.json_each(FactoryWorkItemRow.parts).table_valued("value")
-    part_match = select(1).select_from(part).where(sa.func.json_extract(part.c.value, "$.branch") == pr.branch)
+    part = json_array_elements(session, FactoryWorkItemRow.parts)
+    if on_postgresql(session):
+        part_branch = part.c.value["branch"].astext
+    else:
+        part_branch = sa.func.json_extract(part.c.value, "$.branch")
+    part_match = select(1).select_from(part).where(part_branch == pr.branch)
     legacy_match = select(1).where(
         FactorySessionRecordRow.work_item_id == FactoryWorkItemRow.id, FactorySessionRecordRow.user_id == item.owner_user_id,
         col(FactorySessionRecordRow.confirmed_worktrees).is_(None),
-        col(FactorySessionRecordRow.repo).collate("NOCASE") == pr.repo, FactorySessionRecordRow.branch == pr.branch,
+        _repo_is(session=session, column=FactorySessionRecordRow.repo, repo=pr.repo),
+        FactorySessionRecordRow.branch == pr.branch,
     )
     repo = FactoryWorkItemRepositoryRow
     peers = session.exec(select(FactoryWorkItemRow).join(repo, col(repo.work_item_id) == FactoryWorkItemRow.id).where(
-        col(repo.repo).collate("NOCASE") == pr.repo, FactoryWorkItemRow.owner_user_id == item.owner_user_id,
+        _repo_is(session=session, column=repo.repo, repo=pr.repo),
+        FactoryWorkItemRow.owner_user_id == item.owner_user_id,
         FactoryWorkItemRow.id != item.id,
         sa.or_(FactoryWorkItemRow.branch == pr.branch, part_match.exists(), legacy_match.exists()),
     )).unique().all()
@@ -80,17 +119,24 @@ def _other_generations(*, session: Session, item: WorkItem, pr: PRSnapshot) -> l
 
 def _reserved_elsewhere(*, session: Session, item: WorkItem, pr: PRSnapshot) -> bool:
     """Respect an explicit link even before its first successful poll creates a PR record."""
-    links = sa.func.json_each(FactoryWorkItemRow.prs).table_valued("value")
+    links = json_array_elements(session, FactoryWorkItemRow.prs)
+    if on_postgresql(session):
+        # A JSONB comparison matches a JSON number only, as SQLite's json_extract does.
+        link_repo = links.c.value["repo"].astext
+        same_number = links.c.value["number"] == sa.literal(pr.number, type_=postgresql.JSONB)
+    else:
+        link_repo = sa.func.json_extract(links.c.value, "$.repo")
+        same_number = sa.func.json_extract(links.c.value, "$.number") == pr.number
     others = (
         select(FactoryWorkItemRow.id, FactoryWorkItemRow.project_id).join(links, sa.true())
         .where(FactoryWorkItemRow.owner_user_id == item.owner_user_id,
                FactoryWorkItemRow.id != item.id,
-               sa.func.lower(sa.func.json_extract(links.c.value, "$.repo")) == pr.repo.lower(),
-               sa.func.json_extract(links.c.value, "$.number") == pr.number)
+               sa.func.lower(link_repo) == pr.repo.lower(),
+               same_number)
     )
     for other_id, project_id in session.exec(others):
         origin = session.scalar(select(FactoryPullRequestRow.origin).where(
-            FactoryPullRequestRow.work_item_id == other_id, FactoryPullRequestRow.repo == pr.repo,
+            FactoryPullRequestRow.work_item_id == other_id, _pull_request_repo_is(session=session, repo=pr.repo),
             FactoryPullRequestRow.number == pr.number,
         ))
         if origin is None:
@@ -268,10 +314,11 @@ def _superseded(*, session: Session, item: WorkItem, rows: Sequence[FactoryPullR
         for row in rows:
             row.superseded_by = None
         return
+    state_type = json_type_of(session, col(FactoryEventRow.data), "state")
     state_changes = session.exec(select(FactoryEventRow.at, FactoryEventRow.data).where(
         FactoryEventRow.user_id == item.owner_user_id, FactoryEventRow.project_id == item.project_id,
         FactoryEventRow.work_item_id == item.id, FactoryEventRow.kind == "work_item.changed",
-        sa.func.json_type(FactoryEventRow.data, "$.state") == "object",
+        state_type == "object",
     ).order_by(col(FactoryEventRow.at), col(FactoryEventRow.seq))).all()
     for group in groups.values():
         ordered = sorted(group, key=lambda r: (r.opened_at, r.number))
@@ -396,7 +443,8 @@ def apply_pr_observations(
             if record is not None and (record.origin != pr.origin or record.opened_at != pr.opened_at):
                 continue
             if record is None:
-                canonical = session.get(FactoryPullRequestRow, (item.owner_user_id, pr.origin, pr.repo, pr.number))
+                canonical = _pull_request_row(session=session, owner_user_id=item.owner_user_id, origin=pr.origin,
+                                              repo=pr.repo, number=pr.number)
                 if canonical is not None or _reserved_elsewhere(session=session, item=item, pr=pr):
                     continue
             if ref is None:

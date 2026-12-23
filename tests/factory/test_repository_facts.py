@@ -1214,6 +1214,7 @@ async def test_a_repository_read_cuts_at_newlines_and_whole_characters(agent, me
                    "truncated": True}
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
 async def test_an_outside_edit_to_a_repository_tier_opens_a_keep_or_revert_card(agent, memory_on, handoff_held):
     scope, token, client = agent
@@ -1237,6 +1238,7 @@ async def test_an_outside_edit_to_a_repository_tier_opens_a_keep_or_revert_card(
     assert path.read_text() == f"- {FACT}\n"
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.parametrize("agent", ["claude_code"], indirect=True)
 async def test_the_running_watcher_sees_a_tier_its_first_saved_fact_created(agent, memory_on, factory_home,
                                                                            handoff_held):

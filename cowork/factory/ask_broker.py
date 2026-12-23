@@ -911,7 +911,7 @@ def _current_opening(*, db: Session, ask: Ask, user_id: str, project_id: str, la
                 col(FactoryEventRow.data)["reason"].as_string().in_(_ENGINE_TURN_END_REASONS),
             )
             if started is not None:
-                terminal_turn = and_(terminal_turn, col(FactoryEventRow.data)["turn_index"].as_integer() == started.data["turn_index"])
+                terminal_turn = and_(terminal_turn, FactoryEventRow.turn_index == started.data["turn_index"])
             terminal = turns.where(FactoryEventRow.source == "engine", or_(
                 col(FactoryEventRow.kind).in_(("interrupted", "failed")), terminal_turn,
             ))

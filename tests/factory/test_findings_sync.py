@@ -18,7 +18,7 @@ from cowork.factory.findings_document import findings_page_id
 from cowork.factory.linear_contracts import LinearRefusal
 from cowork.factory.models import FactoryProjectLinearTeam, FactoryWorkItemRow
 from cowork.factory.work_item_contracts import SourceLink, WorkItemCreate
-from cowork.factory.work_items import create_work_item
+from cowork.factory.work_items import create_work_item, join_work_item
 from cowork.factory.write_path import write_transaction
 from cowork.models.project import Project
 from tests._launch_handoff import PROOF
@@ -129,6 +129,30 @@ def world(factory_home, factory_work_item_project, monkeypatch):
                                 SourceLink(provider="linear", ref=issue["identifier"], url=issue["url"]),
                             ]))
     return World(factory_home.db_uri, item.id, service)
+
+
+def test_stage_save_keeps_plan_and_log_edits_from_linear_and_the_library(world, factory_work_item_project):
+    world.allow()
+    doc, = world.service.documents.values()
+    doc["content"] = doc["content"].replace("## Signed plan", "## Signed plan\n\n> Confirmed in Linear.")
+    world.reconcile()
+    world.write(world.read().body_markdown + "\nAdded in the Library.\n")
+    world.reconcile()
+    current = world.read()
+    assert "Confirmed in Linear." in current.body_markdown and "Added in the Library." in current.body_markdown
+
+    join_work_item(**world.target, session_id="build")
+    library.write_page(
+        **world.target, project_id=factory_work_item_project, session_id="build", flow_agent="build",
+        harness="anton", kind="findings", title=current.title, page_id=world.page, base_version=current.version,
+        markdown="## Findings\n\n### Build\n\nVerified the export.\n",
+    )
+    world.reconcile()
+    assert world.service.creates == 1
+    assert doc["content"] == world.read().body_markdown
+    assert "Confirmed in Linear." in doc["content"]
+    assert "Added in the Library." in doc["content"]
+    assert "Verified the export." in doc["content"]
 
 
 def test_consent_lost_response_and_local_recovery(world):
@@ -352,6 +376,70 @@ def test_only_the_signed_in_desktop_can_grant_the_exact_destination(world, libra
     assert world.service.creates == 0
     assert library_api.put(url, headers=headers, json={"enabled": True, "destination": destination}).json()["state"] == "synced"
     assert world.service.creates == 1
+
+
+@pytest.mark.parametrize("failed", [False, True])
+async def test_open_during_a_sync_refreshes_again_after_the_inflight_read(world, monkeypatch, failed):
+    world.allow()
+    doc, = world.service.documents.values()
+    monkeypatch.setattr(workers, "SCAN_SECONDS", 60)
+    monkeypatch.setattr(workers, "factory_owner_user_id", lambda: "owner")
+    worker = workers.FindingsSyncWorker(db_uri=world.db_uri)
+    read = asyncio.Event()
+    scanned = asyncio.Event()
+    release = asyncio.Event()
+    deferred = asyncio.Event()
+    refreshed = asyncio.Event()
+    complete = workers.run_to_completion
+    wait = worker.wake.wait
+    reads = []
+
+    async def hold_first_read(work):
+        result = await complete(work)
+        reads.append(world.read().body_markdown)
+        if len(reads) == 1:
+            read.set()
+            await release.wait()
+            if failed:
+                raise OSError("Lost the reply after reading")
+        else:
+            refreshed.set()
+        return result
+
+    async def after_scan():
+        if release.is_set():
+            deferred.set()
+        elif read.is_set():
+            scanned.set()
+        return await wait()
+
+    monkeypatch.setattr(workers, "run_to_completion", hold_first_read)
+    monkeypatch.setattr(worker.wake, "wait", after_scan)
+    task = asyncio.create_task(worker.run())
+    try:
+        async with asyncio.timeout(5):
+            await read.wait()
+            doc["content"] = "Edited after the first read."
+            worker.page_opened(owner="owner", page_id=world.page)
+            worker.page_opened(owner="owner", page_id=world.page)
+            # Let the scanner handle both opens before the first pass can finish.
+            await scanned.wait()
+            assert len(reads) == 1
+            release.set()
+            if failed:
+                # A failed read waits for its retry time, even for a second open.
+                await deferred.wait()
+                assert len(reads) == 1 and world.page in worker.raised
+                worker.next_retry[world.page] = worker.loop.time() - 1
+                worker.wake.set()
+            await refreshed.wait()
+        assert len(reads) == 2 and reads[0] != reads[1] == doc["content"]
+        assert not worker.opened
+    finally:
+        release.set()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
 
 
 async def test_background_refreshes_on_open_and_sends_a_committed_local_edit(world, monkeypatch):

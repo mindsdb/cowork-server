@@ -32,25 +32,27 @@ def store(measurement_store, emit):
 
 
 def _state(store) -> str:
-    (state,), = store.rows(sql="SELECT json_extract(projection, '$.state') FROM factory_session_rows")
+    (state,), = store.rows(sql="SELECT projection ->> 'state' FROM factory_session_rows")
     return state
 
 
 def _turn_tools(store) -> list[tuple]:
-    return store.rows(sql="SELECT turn_index, tool_calls FROM factory_turn_rollups ORDER BY turn_index")
+    """Each turn's tool counts, read as Python on either database (``stored_json``)."""
+    rows = store.rows(sql="SELECT turn_index, tool_calls FROM factory_turn_rollups ORDER BY turn_index")
+    return [(turn_index, store.stored_json(tool_calls)) for turn_index, tool_calls in rows]
 
 
 @pytest.mark.parametrize("flag", ["after_process_exit", "after_conversation_end", "after_turn_end"])
 def test_a_late_step_leaves_the_row_idle_and_counts_in_the_turn_it_ran_in(store, emit, flag):
     emit("tool.used", 15, tool_name="Read", success=True, **{flag: True})
     assert _state(store) == "idle"
-    assert _turn_tools(store) == [(0, '{"Read": 1}')]
+    assert _turn_tools(store) == [(0, {"Read": 1})]
 
 
 def test_a_step_in_time_after_the_turn_opens_work_and_counts_in_no_ended_turn(store, emit):
     emit("tool.used", 15, tool_name="Read", success=True)
     assert _state(store) == "working"
-    assert _turn_tools(store) == [(0, "{}")]
+    assert _turn_tools(store) == [(0, {})]
 
 
 def test_every_reader_asks_ran_late(store, emit, monkeypatch):
@@ -60,4 +62,4 @@ def test_every_reader_asks_ran_late(store, emit, monkeypatch):
         monkeypatch.setattr(module, "ran_late", lambda data: True, raising=False)
     emit("tool.used", 15, tool_name="Read", success=True)
     assert _state(store) == "idle"
-    assert _turn_tools(store) == [(0, '{"Read": 1}')]
+    assert _turn_tools(store) == [(0, {"Read": 1})]

@@ -67,7 +67,13 @@ def test_startup_settles_overdue_pages_and_leaves_future_and_trashed_pages_alone
             page.reminder_action_id = str(uuid4())
             if label == "trashed":
                 page.trashed_at = now
-    start.after_public_migrations(db_uri=db_uri)
+    # On SQLite the desktop start runs the settle step. The desktop start skips a
+    # PostgreSQL store, where org mode's reminder watcher runs the same step, so the
+    # PostgreSQL run calls the step directly.
+    if factory_home.database is not None:
+        start.after_public_migrations(db_uri=db_uri)
+    else:
+        library_reminders.expire_reminders_at_start(db_uri=db_uri)
     with write_transaction(db_uri=db_uri) as session:
         overdue, future, trashed = [session.get(LibraryPageRow, page_id) for page_id in rows.values()]
         assert (overdue.remind_later, overdue.reminder_action_id, overdue.read_at) == (None, None, None)

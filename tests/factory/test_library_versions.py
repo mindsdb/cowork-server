@@ -698,6 +698,7 @@ MEBIBYTE = 1024 * 1024
 LARGE = "x" * (3 * MEBIBYTE // 2)
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.usefixtures("handoff_held")
 def test_a_save_is_507_when_the_disk_the_store_shares_lacks_room_for_two_copies_and_a_mebibyte(
     factory_home, write_report, library_api, monkeypatch,
@@ -742,6 +743,7 @@ def test_a_restore_is_507_and_adds_no_version_when_the_disk_lacks_room(
     assert path.read_bytes() == before
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.usefixtures("handoff_held")
 def test_a_save_on_two_disks_is_507_when_either_lacks_room_for_one_copy_and_a_mebibyte(
     factory_home, write_report, library_api, monkeypatch,
@@ -785,6 +787,7 @@ def _cap_store_growth(*, db_uri: str, pages: int) -> None:
         connection.exec_driver_sql(f"PRAGMA max_page_count = {count + pages}").fetchall()
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.usefixtures("handoff_held")
 def test_a_save_is_507_and_keeps_nothing_when_the_stores_disk_fills_as_it_writes_the_version(
     factory_home, write_report, library_api,
@@ -804,6 +807,7 @@ def test_a_save_is_507_and_keeps_nothing_when_the_stores_disk_fills_as_it_writes
     assert path.read_bytes() == LARGE.encode()
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.usefixtures("handoff_held")
 def test_a_save_or_restore_while_another_process_holds_the_writer_is_503_and_adds_no_version(
     factory_home, write_report, library_api, caplog,
@@ -906,6 +910,7 @@ def _library_warnings(*, caplog) -> list[logging.LogRecord]:
     return [record for record in caplog.records if record.name == library.__name__ and record.levelno == logging.WARNING]
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.usefixtures("handoff_held")
 def test_a_save_whose_publication_finds_the_store_full_is_201_and_leaves_its_marker(
     factory_home, write_report, library_api, monkeypatch, caplog,
@@ -945,6 +950,7 @@ def test_a_save_whose_publication_finds_the_store_full_is_201_and_leaves_its_mar
     assert path.read_bytes() == edited
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.usefixtures("handoff_held")
 def test_a_restore_is_507_and_keeps_nothing_when_the_stores_disk_fills_as_it_writes_the_version(
     factory_home, clock_test, library_api,

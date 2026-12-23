@@ -854,6 +854,10 @@ NextAgentRefusalCode = Literal[
     "draft_pr_due",
     # Plan signed off locally and awaits the separate Linear ticket approval.
     "linear_ticket_due",
+    # A stop that the current agent's skill declares has no answer from the
+    # person yet, whether or not the agent has reported it. The gate route
+    # answers the same code as its 409 ``detail``.
+    "skill_stop_due",
 ]
 
 #: The coordinator's panel: POST starts the Cowork project's coordinator from

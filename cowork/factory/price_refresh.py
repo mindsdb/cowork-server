@@ -12,9 +12,11 @@ from pydantic import SecretStr
 from sqlmodel import Session
 
 from cowork.db.session import get_engine
+from cowork.factory.connection_rules import BUSY_TIMEOUT_MS
+from cowork.factory.dialect import on_postgresql
 from cowork.factory.price_catalog import SNAPSHOT_DATE, load_snapshot, parse_specs
 from cowork.factory.price_store import import_prices, should_seed_snapshot
-from cowork.factory.write_path import write_transaction
+from cowork.factory.write_path import FACTORY_WRITE_LOCK_KEY, write_transaction
 
 logger = logging.getLogger(__name__)
 _REFRESH_INTERVAL = timedelta(days=1)
@@ -30,13 +32,27 @@ def seed_prices(*, db_uri: str) -> None:
         session.rollback()
         entries = load_snapshot()
         with session.begin():
-            # The app's SQLite engine uses legacy transaction control. Take
-            # the write lock before checking whether a concurrent start won.
-            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            _take_write_lock(session=session)
             if not should_seed_snapshot(session=session, snapshot_date=SNAPSHOT_DATE):
                 return
             added = import_prices(session=session, entries=entries, effective_from=SNAPSHOT_DATE)
     logger.info("Factory prices loaded from the %s snapshot (%d aliases)", SNAPSHOT_DATE.date(), added)
+
+
+def _take_write_lock(*, session: Session) -> None:
+    """Take the write lock before the seed checks whether a concurrent start won.
+
+    The app's SQLite engine uses legacy transaction control, so the seed opens
+    the transaction with ``BEGIN IMMEDIATE``. On PostgreSQL the transaction is
+    already open, and the seed takes the advisory lock every Factory writer
+    takes (``write_path.FACTORY_WRITE_LOCK_KEY``), with the writers' wait.
+    """
+    connection = session.connection()
+    if on_postgresql(session):
+        connection.exec_driver_sql(f"SET LOCAL lock_timeout = {BUSY_TIMEOUT_MS}")
+        connection.exec_driver_sql(f"SELECT pg_advisory_xact_lock({FACTORY_WRITE_LOCK_KEY})")
+        return
+    connection.exec_driver_sql("BEGIN IMMEDIATE")
 
 
 def _download(*, key: SecretStr) -> tuple[int, bytes]:

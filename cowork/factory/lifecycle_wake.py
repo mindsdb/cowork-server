@@ -5,6 +5,7 @@ from functools import lru_cache
 from sqlalchemy import event
 from sqlmodel import Session
 
+from cowork.factory.dialect import bound_db_uri
 from cowork.factory.notifier import StreamNotifier
 
 
@@ -15,7 +16,7 @@ def cleanup_wake(db_uri: str) -> StreamNotifier:
 
 def _after_commit(session: Session) -> None:
     if not session.in_nested_transaction() and session.info.pop("factory_cleanup_release", False):
-        cleanup_wake(str(session.get_bind().engine.url)).publish()
+        cleanup_wake(bound_db_uri(session)).publish()
 
 
 def notify_folder_release(session: Session) -> None:

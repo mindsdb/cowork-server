@@ -364,7 +364,8 @@ def test_a_migrated_work_item_combined_into_a_migrated_target_names_the_targets_
 
 def _rollup_write_sites() -> Counter:
     """Each write to ``factory_work_item_rollups`` in the app, by file and function."""
-    verbs = {"update", "insert", "delete", "_increment"}
+    # insert_for is the dialect helper that builds an INSERT for SQLite or PostgreSQL, so it counts as an insert.
+    verbs = {"update", "insert", "insert_for", "delete", "_increment"}
     found: Counter = Counter()
     for path in sorted((ROOT / "cowork").rglob("*.py")):
         relative = path.relative_to(ROOT).as_posix()
@@ -530,6 +531,7 @@ def test_a_line_holds_ids_and_no_title_branch_or_user(store):
         assert kept_out not in text
 
 
+@pytest.mark.sqlite_only
 def test_the_command_opens_the_store_read_only(store):
     with read_only_connection(database=store.path) as connection, Session(bind=connection) as session:
         assert read_cost_lines(session=session).lines == []
@@ -541,6 +543,7 @@ def test_the_command_opens_the_store_read_only(store):
     assert not absent.exists()
 
 
+@pytest.mark.sqlite_only
 def test_pooled_line_files_give_the_rows_the_store_gives(store, tmp_path, capsys):
     item = store.item()
     store.agent("build", item, "build", model="glm-flash-5-3")
@@ -583,6 +586,7 @@ def test_a_difference_that_rounds_to_zero_prints_unsigned():
     ]
 
 
+@pytest.mark.sqlite_only
 def test_the_command_refuses_a_store_at_another_factory_revision(store, capsys):
     with write_transaction(db_uri=store.db_uri) as session:
         session.execute(sa.text("DELETE FROM alembic_version_factory"))
@@ -621,6 +625,7 @@ def test_dropped_draft_keeps_tickets_and_its_first_session_sets_the_cost_window(
     assert store.line(item).started_at == START + timedelta(minutes=3)
 
 
+@pytest.mark.sqlite_only
 def test_upgrade_repairs_exported_cost_metadata_for_previously_dropped_drafts(store):
     from alembic import command
     from cowork.factory.connection_rules import migration_engine

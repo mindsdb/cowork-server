@@ -33,6 +33,7 @@ from cowork.factory.cost_line_contracts import (
     WorkItemCost,
     cost_line_key,
 )
+from cowork.factory.dialect import in_byte_order, on_postgresql
 from cowork.factory.events import LaunchPick, ModelEffort
 from cowork.factory.measurement_contracts import Tokens
 from cowork.factory.measurement_rollups import get_work_item_rollup
@@ -68,7 +69,7 @@ def _line_key(*, session: Session, records: list[FactorySessionRecordRow], work_
     if records:
         return cost_line_key(records[0].session_id)
     saved = session.scalar(
-        sa.select(sa.func.json_extract(tables.items.c.cost_line, "$.key"))
+        sa.select(tables.items.c.cost_line["key"].as_string())
         .where(tables.items.c.work_item_id == work_item_id)
     )
     if saved is not None:
@@ -177,11 +178,16 @@ def _mindshub(runs: list[sa.Row]) -> MindshubFigures:
 def _prs(session: Session, work_item_id: str) -> list[PullRequestRef]:
     """The work item's PRs. The save runs inside other writes, so a PR whose
     repo isn't a GitHub ``owner/name`` is left out rather than failing that
-    write. A Project's GitHub reads name no other repo."""
+    write. A Project's GitHub reads name no other repo.
+
+    SQLite orders ``repo`` by its NOCASE collation, which folds ASCII case and
+    compares bytes. PostgreSQL orders ``lower(repo)`` in the "C" collation,
+    which gives the same order for a GitHub name."""
+    repo = col(FactoryPullRequestRow.repo)
     rows = session.exec(
         select(FactoryPullRequestRow)
         .where(FactoryPullRequestRow.work_item_id == work_item_id, col(FactoryPullRequestRow.superseded_by).is_(None))
-        .order_by(FactoryPullRequestRow.repo, FactoryPullRequestRow.number)
+        .order_by(repo if not on_postgresql(session) else in_byte_order(sa.func.lower(repo)), FactoryPullRequestRow.number)
     )
     prs = []
     for row in rows:

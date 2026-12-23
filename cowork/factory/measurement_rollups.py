@@ -5,11 +5,12 @@ from typing import Any
 
 import sqlalchemy as sa
 from anton.core.mcp.names import parse_namespaced_tool_name
-from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.dialects.postgresql import aggregate_order_by
 from sqlalchemy.orm import defer
 from sqlmodel import Session, col
 
 from cowork.factory import measurement_rollup_tables as tables
+from cowork.factory.dialect import greatest, insert_for, inserted_rows, on_postgresql
 from cowork.factory.measurement_contracts import (
     Estimate,
     InterventionKind,
@@ -73,7 +74,7 @@ def ensure_work_item_rollup(*, session: Session, work_item_id: str, work_kind: s
 
     refs = [source_ref_without_title(source=source).model_dump() for source in sources or []]
     session.execute(
-        insert(tables.items).values(work_item_id=work_item_id, started_at=started_at, work_kind=work_kind,
+        insert_for(session, tables.items).values(work_item_id=work_item_id, started_at=started_at, work_kind=work_kind,
                                     source_refs=refs, awaiting_first_session=awaiting_first_session)
         .on_conflict_do_nothing()
     )
@@ -91,16 +92,17 @@ def ensure_session_rollups(*, session: Session, session_id: str) -> None:
             else _joined_work_item(session=session, session_id=session_id, work_item_id=record.work_item_id))
     if item is not None and (item.owner_user_id != record.user_id or item.project_id != record.project_id):
         item = None
-    created = session.execute(
-        insert(tables.runs)
+    created = inserted_rows(
+        session,
+        insert_for(session, tables.runs)
         .values(
             session_id=session_id,
             work_item_id=record.work_item_id if item is not None else None,
             work_kind=record.work_kind,
             interventions=record.interventions,
         )
-        .on_conflict_do_nothing()
-    ).rowcount
+        .on_conflict_do_nothing(),
+    )
     if not created or item is None:
         return
 
@@ -255,7 +257,7 @@ def attach_run_to_work_item(*, session: Session, session_id: str, item: FactoryW
     dimensions = ("maker", "model", "effort")
     source = sa.select(sa.literal("item"), sa.literal(item.id), slices.c.turn_index,
                        *(slices.c[name] for name in (*dimensions, *slice_counts))).filter_by(**_scope("run", session_id))
-    copied = insert(slices).from_select(["scope", "scope_id", "turn_index", *dimensions, *slice_counts], source)
+    copied = insert_for(session, slices).from_select(["scope", "scope_id", "turn_index", *dimensions, *slice_counts], source)
     session.execute(copied.on_conflict_do_update(
         index_elements=list(slices.primary_key.columns),
         set_={name: slices.c[name] + copied.excluded[name] for name in slice_counts},
@@ -291,7 +293,7 @@ def recover_unassigned_runs(*, db_uri: str) -> None:
 
 def _ensure_turn(session: Session, session_id: str, turn_index: int):
     key = {"session_id": session_id, "turn_index": turn_index}
-    session.execute(insert(tables.turns).values(**key).on_conflict_do_nothing())
+    session.execute(insert_for(session, tables.turns).values(**key).on_conflict_do_nothing())
     return _one(session, tables.turns, **key)
 
 
@@ -313,7 +315,7 @@ def _ratio(first: Estimate | None, took: float | None) -> float | None:
     return estimate_ratio(basis=first.basis, high_hours=first.high_hours, took_hours=took)
 
 
-def _measured_run_seconds():
+def _measured_run_seconds(session: Session):
     """Working time through the latest clock observation, including open turns."""
     runs, turns, clocks = tables.runs, tables.turns, MeasurementClock.__table__
     open_turns = clocks.outerjoin(turns, sa.and_(
@@ -326,12 +328,12 @@ def _measured_run_seconds():
         .select_from(open_turns).where(clocks.c.session_id == runs.c.session_id, clocks.c.ended_at.is_(None))
         .correlate(runs).scalar_subquery()
     )
-    return sa.func.max(0, runs.c.working_seconds + sa.func.coalesce(correction, 0))
+    return greatest(session, 0, runs.c.working_seconds + sa.func.coalesce(correction, 0))
 
 
 def _freeze_close_seconds(session: Session, work_item_id: str) -> float:
     runs = tables.runs
-    seconds = _measured_run_seconds()
+    seconds = _measured_run_seconds(session)
     frozen = session.scalars(sa.update(runs).where(runs.c.work_item_id == work_item_id)
                              .values(work_item_close_seconds=seconds).returning(runs.c.work_item_close_seconds))
     return sum(frozen, 0.0)
@@ -367,7 +369,7 @@ def record_session_took(*, session: Session, session_id: str, ended: bool) -> No
 
 def _accumulate_groups(session: Session, table, keys: list[dict], counters: dict):
     """Use the dimension's composite primary key for the same upsert on every request."""
-    statement = insert(table)
+    statement = insert_for(session, table)
     statement = statement.on_conflict_do_update(
         index_elements=list(table.primary_key.columns),
         set_={name: table.c[name] + statement.excluded[name] for name in counters},
@@ -408,14 +410,15 @@ def _add_slices(session: Session, request: RequestRecord, item_id: str | None, c
     )
     first = 0
     if request.agent_id is not None:
-        first = session.execute(
-            insert(tables.subagent_ids)
+        first = inserted_rows(
+            session,
+            insert_for(session, tables.subagent_ids)
             .values(
                 **group,
                 agent_id=request.agent_id,
             )
-            .on_conflict_do_nothing()
-        ).rowcount
+            .on_conflict_do_nothing(),
+        )
     _accumulate_groups(
         session,
         tables.subagents,
@@ -432,24 +435,16 @@ def _add_slices(session: Session, request: RequestRecord, item_id: str | None, c
 def _record_model_use(session: Session, record: FactorySessionRecordRow, request: RequestRecord) -> None:
     """Refresh the public model list only when a new pair or an earlier first use changes it."""
     pairs = tables.model_first_use
-    observe = insert(pairs).values(
+    observe = insert_for(session, pairs).values(
         session_id=request.session_id, model=request.model, effort=request.effort or "", began_at=request.began_at,
     )
     connection = session.connection()
-    changed = connection.execute(observe.on_conflict_do_update(
+    changed = inserted_rows(connection, observe.on_conflict_do_update(
         index_elements=list(pairs.primary_key.columns),
         set_={"began_at": observe.excluded.began_at},
         where=observe.excluded.began_at < pairs.c.began_at,
-    )).rowcount
-    ordered = (
-        sa.select(pairs.c.model, pairs.c.effort)
-        .where(pairs.c.session_id == request.session_id)
-        .order_by(pairs.c.began_at, sa.literal_column("rowid"))
-        .subquery()
-    )
-    models = sa.select(sa.func.json_group_array(sa.func.json_object(
-        "model", ordered.c.model, "effort", sa.func.nullif(ordered.c.effort, ""),
-    ))).scalar_subquery()
+    ))
+    models = _model_list(session, request.session_id)
     # A repeat skips the ordered subquery while the statement count stays fixed.
     records = FactorySessionRecordRow.__table__
     connection.execute(sa.update(records).where(
@@ -457,6 +452,31 @@ def _record_model_use(session: Session, record: FactorySessionRecordRow, request
     ).values(models=models))
     if changed:
         session.expire(record, ["models"])
+
+
+def _model_list(session: Session, session_id: str):
+    """The session's model and effort pairs as a JSON array, in first-use order.
+
+    SQLite breaks a tie on ``began_at`` by insertion order (``rowid``).
+    PostgreSQL has no ``rowid``, so it breaks the tie by model and effort, and
+    it orders inside ``jsonb_agg``, since a subquery's order does not reach an
+    aggregate there.
+    """
+    pairs = tables.model_first_use
+    if on_postgresql(session):
+        pair = sa.func.jsonb_build_object("model", pairs.c.model, "effort", sa.func.nullif(pairs.c.effort, ""))
+        aggregated = sa.func.jsonb_agg(aggregate_order_by(pair, pairs.c.began_at, pairs.c.model, pairs.c.effort))
+        return (sa.select(sa.func.coalesce(aggregated, sa.text("'[]'::jsonb")))
+                .where(pairs.c.session_id == session_id).scalar_subquery())
+    ordered = (
+        sa.select(pairs.c.model, pairs.c.effort)
+        .where(pairs.c.session_id == session_id)
+        .order_by(pairs.c.began_at, sa.literal_column("rowid"))
+        .subquery()
+    )
+    return sa.select(sa.func.json_group_array(sa.func.json_object(
+        "model", ordered.c.model, "effort", sa.func.nullif(ordered.c.effort, ""),
+    ))).scalar_subquery()
 
 
 def add_request(*, session: Session, request: RequestRecord) -> None:
@@ -755,7 +775,7 @@ def get_work_item_rollup(*, session: Session, work_item_id: str) -> WorkItemRoll
     else:
         # Close and the live cost line use the same clock. Leave provisional
         # request counters intact so settlement can replace them exactly once.
-        measured = session.execute(sessions.add_columns(_measured_run_seconds())).all()
+        measured = session.execute(sessions.add_columns(_measured_run_seconds(session))).all()
         values["working_hours"] = sum(seconds for _, seconds in measured) / 3600
         session_ids = [session_id for session_id, _ in measured]
     return WorkItemRollup(
