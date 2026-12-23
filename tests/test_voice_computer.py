@@ -368,6 +368,20 @@ def test_return_asks_by_default_unless_the_field_only_searches_or_moves_on():
         assert q(no_ask) is None, no_ask["window"]
 
 
+async def test_copy_the_link_is_copy_link_even_when_the_model_says_copy(monkeypatch):
+    # E33-03: "copy the link" copied the selection's text; copy_link is the page's link.
+    models = Models(monkeypatch, decide=[("edit", {"op": "copy"})] * 3 + [("edit", {"op": "copy", "element": "E2"})])
+    got = await _next(models, "copy the link", slack())
+    assert got.call == {"tool": "copy_link", "args": {}}
+    got = await _next(models, "copia el enlace", slack())
+    assert got.call == {"tool": "copy_link", "args": {}}
+    # Not a link: the copy stands, and so does a copy of a named element.
+    got = await _next(models, "copy the email address", slack())
+    assert got.call == {"tool": "copy", "args": {}}
+    got = await _next(models, "copy the link in that row", slack())
+    assert got.call == {"tool": "copy", "args": {"element": "E2"}}
+
+
 async def test_the_same_failure_twice_or_a_planning_run_not_landing_skips_the_decider(monkeypatch):
     miss = _ran({"tool": "click", "args": {"element": "E2", "how": "click"}}, verified=False, changed=False)
     models = Models(monkeypatch, plan=[("press", {"element": "E2"}), ("menu_select", {"menu": "M1"})])

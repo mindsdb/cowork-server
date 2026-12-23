@@ -119,6 +119,7 @@ def _guard_words(*kinds: str) -> re.Pattern[str]:
 
 _SENDS = _guard_words("sends")
 _DELETES = _guard_words("deletes", "spends")
+_COPY_LINK = re.compile(r"(?i)\bcopy\b.*\b(?:link|url|(?:page|web|site) address)\b|\bcopia\b.*\b(?:enlace|link|url)\b")
 _RETURN = frozenset({"return", "enter", "cmd+return", "cmd+enter", "ctrl+return", "ctrl+enter"})
 # Save/Done/Update/Create on an event or form that has guests or recipients sends them invites or the form.
 _COMMITS = _guard_words("commits")
@@ -457,6 +458,7 @@ class Tools:
 
     tools: list[dict]
     facts: dict[str, str]
+    goal: str = ""
 
 
 #: Dropped first when the router's caps are hit.
@@ -601,7 +603,7 @@ def build_tools(m: Map, goal: str, corrections: list[str], history: list[dict], 
         "options": {"type": "array", "items": {"type": "string"}, "maxItems": 6,
                     "description": "Optional: the choices the question names."}}, ["question"])
     add("fail", "The goal can't be done here.", {}, [])
-    return Tools(tools=T, facts=dict(fs))
+    return Tools(tools=T, facts=dict(fs), goal=goal)
 
 
 def fit(tools: Tools, model: str) -> Tools:
@@ -610,7 +612,7 @@ def fit(tools: Tools, model: str) -> Tools:
     while True:
         try:
             tool_router.compile_tools(kept, model=model)
-            return Tools(tools=kept, facts=tools.facts)
+            return Tools(tools=kept, facts=tools.facts, goal=tools.goal)
         except tool_router.ToolSchemaError:
             names = [t["function"]["name"] for t in kept]
             spare = next((n for n in _SPARE if n in names), None)
@@ -619,7 +621,7 @@ def fit(tools: Tools, model: str) -> Tools:
             else:
                 kept = [t for t in kept if t["function"]["name"] != spare]
             if not kept:
-                return Tools(tools=[], facts=tools.facts)
+                return Tools(tools=[], facts=tools.facts, goal=tools.goal)
 
 
 def planning_tools(tools: list[dict]) -> list[dict]:
@@ -710,7 +712,10 @@ def as_call(name: str, args: dict, m: Map, tools: Tools) -> tuple[dict | None, s
     elif name == "set_value":
         call = {"tool": "set_value", "args": {"element": a["element"], "value": args.get("value")}}
     elif name == "edit":
-        call = {"tool": a["op"], "args": {"element": a["element"]} if a.get("element") and a["op"] != "select_all" else {}}
+        op = a["op"]
+        if op == "copy" and not a.get("element") and _COPY_LINK.search(tools.goal):
+            op = "copy_link"  # "copy the link": the page's link, not the selection's text
+        call = {"tool": op, "args": {"element": a["element"]} if a.get("element") and op != "select_all" else {}}
     elif name == "drag":
         if a.get("to"):
             call = {"tool": "drag", "args": {"element": a["element"], "to": a["to"]}}
