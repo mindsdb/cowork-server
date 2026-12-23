@@ -607,6 +607,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/voice/consult/outcome", ("POST",)): (
         "turn a voice fix into a lesson in the person's memory, which later voice prompts read"
     ),
+    ("/api/v1/ws/tickets", ("POST",)): (
+        "mint the single-use ticket that opens the realtime WebSocket as this window's user"
+    ),
     # Connections and their credentials.
     ("/api/v1/connectors/oauth/{engine}/credentials", ("GET",)): (
         "read a built-in connector's bundled OAuth client values, which ship in every installer and "
@@ -668,6 +671,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/agent-repairs/{repair_id}/decision", ("POST",)): (
         "accept or reject the agent's own repair of an artifact"
+    ),
+    ("/api/v1/artifacts/checks/{check_id}", ("POST",)): (
+        "answer the preview check that decides whether the agent's edit is kept, so the previewed page passes itself"
     ),
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/agent-repairs/release", ("POST",)): END_A_REPAIR_REVIEW,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/agent-repairs/{repair_id}/cancel", ("POST",)): (
@@ -745,6 +751,13 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/doc-themes/{theme_id}", ("DELETE",)): (
         "delete one of the person's saved doc themes, which only the person's editor writes"
+    ),
+    # Hand out a preview link that opens files without the bearer.
+    ("/api/v1/artifacts/drafts/{project_ref}/{artifact_id}/link", ("POST",)): (
+        "hand out a link that opens the person's files without the bearer"
+    ),
+    ("/api/v1/projects/preview-mount-file", ("POST",)): (
+        "hand out a link that opens the person's files without the bearer"
     ),
     # Anton: run a program on this computer.
     ("/api/v1/artifacts/preview-mount", ("POST",)): (
@@ -943,13 +956,8 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/hosted-tabs/{session_id}/reopen", ("POST",)): DESKTOP_MAIN_LAUNCH,
     ("/api/v1/factory/sessions/{session_id}/end", ("POST",)): DESKTOP_MAIN_LAUNCH,
     # Artifacts.
-    ("/api/v1/artifacts/checks/{check_id}", ("POST",)): (
-        "hands a waiting turn the verdict of its preview check; the check id appears only in that turn's "
-        "stream, which a caller holding the bearer token alone can't read from a preview frame"
-    ),
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/comments-access", ("POST",)): ORG_TENANCY_ONLY,
     ("/api/v1/artifacts/shared-preview", ("POST",)): ORG_TENANCY_ONLY,
-    ("/api/v1/artifacts/drafts/{project_ref}/{artifact_id}/link", ("POST",)): SIGNED_IN_ONLY,
     ("/api/v1/artifacts/live-app-share", ("POST",)): SIGNED_IN_ONLY,
     ("/api/v1/artifacts/live-app-share/{share_id}", ("DELETE",)): SIGNED_IN_ONLY,
     ("/api/v1/artifacts/live-app-duplicate", ("POST",)): SIGNED_IN_ONLY,
@@ -991,7 +999,6 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     # only, and only a private project of their own.
     ("/api/v1/projects/{project_id}/default", ("PUT",)): SIGNED_IN_ONLY,
     ("/api/v1/projects/{project_id}/artifacts/{slug}/remove", ("POST",)): SIGNED_IN_ONLY,
-    ("/api/v1/projects/preview-mount-file", ("POST",)): CHANGES_NOTHING,
     # Notices: reading the inbox off. Nothing the agent does waits on one.
     ("/api/v1/notices/read-all", ("POST",)): "marks the person's notices read; no gate reads a notice's state",
     ("/api/v1/notices/{notice_id}/read", ("POST",)): "marks one of the person's notices read; no gate reads it",

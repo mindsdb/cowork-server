@@ -10,13 +10,20 @@ from cowork import app_secret
 from cowork.api.v1.permissions import OpenByDesign, require
 from cowork.code_sandbox import live_apps_on
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.preview_host.listener import current_preview_listener
 from cowork.common.settings.user_settings import (
     Provider,
     UserSettings,
     get_user_settings,
 )
+from cowork.realtime.availability import websocket_available
 
 router = APIRouter()
+
+
+def _preview_port() -> int | None:
+    listener = current_preview_listener()
+    return listener.port if listener is not None else None
 
 
 def package_version(name: str) -> str | None:
@@ -193,11 +200,18 @@ def health() -> dict:
         # GET /computer/status, `computer: true` on /responses and voice
         # mode "computer" (ENG-5748); listed only with an anton that has
         # the computer tool.
+        # websocket: the realtime WebSocket at /api/v1/ws and its ticket
+        # route; off with COWORK_WS_ENABLED=false or a launch without the
+        # hand-off.
         "capabilities": [
             "coding", "pending-credential-clear", "health-proof",
             app_secret.STDIN_WATCH_CAPABILITY, app_secret.CONNECTOR_SECRETS_CAPABILITY,
             *(["computer_control"] if _computer_tool_available() else []),
+            *(["websocket"] if websocket_available() else []),
         ],
+        # The desktop preview listener's port while it runs, else None: the
+        # app frames artifact previews there (cowork/preview_host).
+        "preview_port": _preview_port(),
         "anton_available": True,
         "mode": "anton",
         "server_version": package_version("cowork-server"),

@@ -144,6 +144,27 @@ class TestRefresh:
 
         http.post.assert_not_called()
 
+    def test_a_forced_refresh_replaces_even_a_fresh_key(self, http):
+        # A view-only refusal means the held key's workspace no longer serves turns.
+        runtime_credential.set_inference_key(_key(minutes_left=50))
+
+        inference_key.refresh_inference_key("jwt", ORG_A, force=True)
+
+        assert runtime_credential.get_inference_key().value == "mdb_new"
+
+    def test_a_view_only_refusal_remints_off_the_callers_thread(self, http):
+        with patch.object(inference_key, "threading") as threads:
+            inference_key.remint_after_view_only()
+        kwargs = threads.Thread.call_args.kwargs
+        assert kwargs["target"] is inference_key.refresh_inference_key
+        assert kwargs["args"] == ("jwt", ORG_A)
+        assert kwargs["kwargs"] == {"force": True}
+
+    def test_a_view_only_refusal_without_a_hand_over_mints_nothing(self):
+        with patch.object(inference_key, "threading") as threads:
+            inference_key.remint_after_view_only()
+        threads.Thread.assert_not_called()
+
     def test_an_ageing_key_is_replaced_but_not_revoked(self, http):
         runtime_credential.set_inference_key(_key(minutes_left=40))
 

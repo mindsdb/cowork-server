@@ -635,3 +635,20 @@ async def test_proxy_passes_a_spent_budgets_model_to_codex(monkeypatch: pytest.M
     response = await proxy_inference(request, "responses", EngineCredentials(minds_url="https://api.example", minds_api_key="mdb_key"))
 
     assert json.loads(response.body)["error"].get("budget_model") == model
+
+
+@pytest.mark.asyncio
+async def test_proxy_names_a_view_only_workspace_instead_of_asking_to_sign_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    _mock_upstream(
+        monkeypatch,
+        [httpx.Response(403, json={"error": {"message": "view only"}}, headers={"x-mindshub-deny-detail": "workspace_read_only"})],
+    )
+
+    reminted = []
+    monkeypatch.setattr("cowork.services.inference_key.remint_after_view_only", lambda: reminted.append(True))
+
+    response = await _proxy()
+
+    assert response.status_code == 400
+    assert response.headers["x-mindshub-error-code"] == "workspace_read_only"
+    assert reminted == [True]

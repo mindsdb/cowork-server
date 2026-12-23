@@ -99,7 +99,9 @@ from cowork.factory.events import (
     SuggestedModelEffort,
 )
 from cowork.factory.environment import factory_owner_user_id
-from cowork.factory.first_start import claude_permission, first_agent, is_original_opening, reopen_for_kind
+from cowork.factory.first_start import (
+    claude_permission, first_agent, first_start_row, is_original_opening, reopen_for_kind,
+)
 from cowork.factory.go_records import (
     CODEX_HARNESSES, GO_DECISION, GoPick, auto_may_start, auto_needs_click, codex_asks_first, engine_go_holds,
     recorded_pick,
@@ -614,6 +616,14 @@ def _join(*, session: Session, row: AskRow, work_item: WorkItem, pick: GoPick, s
         )
     except SessionAlreadyJoined:
         raise GoRefused(status_code=409, detail="session_launched") from None
+
+
+def _withdraw_own_card(*, session: Session, row: AskRow) -> None:
+    """Withdraw the work item's own open first agent's card once the go of ``row``, a coordinator's proposal, started
+    the Draft, since a Start on that card can start no agent (``first_agent_may_start``)."""
+    own = first_start_row(session=session, owner=row.user_id, work_item_id=row.work_item_id)
+    if own is not None and own.state == "open":
+        withdraw_in_transaction(session=session, row=own, reason="go_changed")
 
 
 def _started_by(*, row: AskRow, flow_agent: FlowAgent) -> StartedBy:
@@ -1177,6 +1187,8 @@ def go_write_in_transaction(
         row.go_used_at = datetime.now(UTC)
         if work_item is not None:
             _join(session=session, row=row, work_item=work_item, pick=pick, session_id=request.session_id)
+            if work_item.state == "draft":
+                _withdraw_own_card(session=session, row=row)
     session.add(row)
     created_page_ids: list[str] = []
     if work_item is None:

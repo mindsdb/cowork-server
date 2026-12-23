@@ -10,6 +10,7 @@ from collections.abc import Collection, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import NamedTuple
 from uuid import uuid4
 
 from sqlalchemy import or_
@@ -25,6 +26,7 @@ from cowork.factory.ask_records import draft_pr_of, linear_kind_of
 from cowork.factory.branch_worktrees import branch_operation_lock
 from cowork.factory.contract import SESSION_ID_PATTERN, SessionCloseEnd
 from cowork.factory.environment import factory_owner_user_id
+from cowork.factory.first_start import first_start_row
 from cowork.factory.handoffs import starts_on_their_way, wrote_closing_note
 from cowork.factory.inbox_new import read_waiting_line
 from cowork.factory.lifecycle_contracts import (
@@ -37,8 +39,8 @@ from cowork.factory.lifecycle_wake import cleanup_wake
 from cowork.factory.mail import notify_coordinator_in_transaction
 from cowork.factory.measurement_rollups import ensure_work_item_rollup, set_work_item_outcome
 from cowork.factory.models import (
-    AskRow, FactoryBranchWorktree, FactoryLifecycleOperation, FactorySendRecordRow, FactorySessionRecordRow,
-    FactorySessionRow, FactoryWorkItemRow,
+    AskRow, FactoryBranchWorktree, FactoryEventRow, FactoryLaunchCancellation, FactoryLifecycleOperation,
+    FactorySendRecordRow, FactorySessionRecordRow, FactorySessionRow, FactoryWorkItemRow,
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_state import INACTIVE_SESSION_STATES, SessionProjection
@@ -214,6 +216,46 @@ def _manual_outcome(db: Session, item: WorkItem, action: Action, when: datetime,
                           closed_as_done=action == "done")
 
 
+class _ReturnedCard(NamedTuple):
+    """The first agent's card a Reopen opens again, and why its last launch failed, if it did."""
+
+    ask: AskRow
+    reason: str | None
+
+
+def _first_agent_card(*, session: Session, row: FactoryWorkItemRow) -> _ReturnedCard | None:
+    """The first agent's card that ``row``, a work item a Reopen just moved to Draft or In progress, needs back so that
+    it has a Start, or None when it needs none."""
+    first = read_receipt(stored=row.lifecycle_receipt).first_start
+    failed = False
+    if first is not None:
+        ask = session.get(AskRow, first.ask_id)
+        waits = ask is not None and ask.opened_seq == first.opened_seq and ask.state == "withdrawn"
+    elif row.state == "draft":
+        # A Start clicked just before the drop left no open ask for the receipt to name, and its go check withdrew
+        # the ask, as the work item had closed.
+        ask = first_start_row(session=session, owner=row.owner_user_id, work_item_id=row.id)
+        waits = ask is not None and ask.state == "withdrawn"
+    else:
+        # A first launch that failed while the work item was closed left its go answered (``launches.fail_launch``).
+        ask = session.get(AskRow, row.first_launch_id) if row.first_launch_id else None
+        waits = failed = (ask is not None and ask.state == "answered" and ask.launch_session_id is not None
+                          and session.get(FactoryLaunchCancellation, ask.launch_session_id) is not None)
+    if (ask is None or not waits or not ask.proposal or ask.user_id != row.owner_user_id
+            or ask.project_id != row.project_id or ask.work_item_id != row.id):
+        return None
+    return _ReturnedCard(ask, _launch_end_reason(session=session, ask=ask) if failed else ask.launch_failure_reason)
+
+
+def _launch_end_reason(*, session: Session, ask: AskRow) -> str | None:
+    """Why the launch of ``ask``'s go ended, as its ``session.ended`` event says."""
+    ended = session.exec(select(FactoryEventRow).where(
+        FactoryEventRow.user_id == ask.user_id, FactoryEventRow.session_id == ask.launch_session_id,
+        FactoryEventRow.kind == "session.ended",
+    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+    return ended.data.get("reason") if ended is not None else None
+
+
 def _commit(db: Session, *, check: Check, action: Action, group: str | None, when: datetime, selection: str,
             confirmed: str | None, operation_id: str | None, keep_branches: bool) -> WorkItem:
     def change(session: Session, row: FactoryWorkItemRow) -> None:
@@ -225,14 +267,10 @@ def _commit(db: Session, *, check: Check, action: Action, group: str | None, whe
                     row.state = "draft"
                 else:
                     row.state = _dropped_from(row) or "in_progress"
-                first = read_receipt(stored=row.lifecycle_receipt).first_start
-                if first:
-                    ask = session.get(AskRow, first.ask_id)
-                    if (ask and ask.opened_seq == first.opened_seq and ask.state == "withdrawn"
-                            and ask.user_id == row.owner_user_id and ask.project_id == row.project_id and ask.work_item_id == row.id
-                            and ask.start_request_digest and ask.proposal):
-                        reopen_launch_ask(session=session, row=ask, reason=ask.launch_failure_reason,
-                                          folder=ask.launch_failure_folder)
+                returned = _first_agent_card(session=session, row=row)
+                if returned is not None:
+                    reopen_launch_ask(session=session, row=returned.ask, reason=returned.reason,
+                                      folder=returned.ask.launch_failure_folder)
                 row.closed_reason = row.undo_token = row.dropped_from = None
             else:
                 if action == "drop":
@@ -249,7 +287,7 @@ def _commit(db: Session, *, check: Check, action: Action, group: str | None, whe
                 row.lifecycle_receipt = stored_receipt(receipt=LifecycleReceipt(
                     selection=selection, confirmation_token=confirmed, operation_id=operation_id,
                     first_start=next((FirstStart(ask_id=a.ask_id, opened_seq=a.opened_seq) for a in check.asks
-                                      if action == "drop" and a.start_request_digest), None),
+                                      if action == "drop" and (a.start_request_digest or a.ask_id == row.first_launch_id)), None),
                     folders=[ReceiptFolder(t.resource_id, t.branch, t.worktree_id)
                              for t in check.inventory.targets if t.worktree_id] if check.inventory else [],
                     launches={a.session_id: a.launch_seq for a in check.agents},

@@ -41,7 +41,7 @@ from cowork.services.artifacts import (
     adopted_backend_port,
 )
 from cowork.services.artifact_metadata import ArtifactMetadata
-from cowork.services.comments_layer import ACTIVATION_PARAM
+from cowork.services.comments_layer import layer_version
 from cowork.services.preview_html import prepare_preview_html
 
 logger = logging.getLogger(__name__)
@@ -269,7 +269,7 @@ async def proxy_artifact_request(
         try:
             patched = prepare_preview_html(
                 patched.decode("utf-8"),
-                comments=ACTIVATION_PARAM in request.query_params,
+                comment_layer=layer_version(request.query_params),
             ).encode("utf-8")
         except UnicodeDecodeError:
             pass
