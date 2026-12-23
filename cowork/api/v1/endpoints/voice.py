@@ -803,6 +803,9 @@ class VoiceNextRequest(BaseModel):
     state: dict = Field(default_factory=dict)
     map: dict | None = None
     history: list[dict] = Field(default_factory=list, max_length=voice_loop.MAX_HISTORY)
+    # The computer-api.1 decider: "simple" routes, then brings up or acts in the window (voice_computer.simple_call);
+    # absent or anything else is the default decider.
+    decider: str = Field(default="", max_length=20)
 
     @field_validator("state", "map", "history")
     @classmethod
@@ -862,7 +865,8 @@ async def voice_next_step(
             except voice_computer.MapResend:
                 raise HTTPException(status_code=409, detail={"code": "map_resend", "message": "Send the whole map."}) from None
             done: Any = await voice_computer.next_call(goal=body.goal, corrections=body.corrections, map_=map_,
-                                                       history=body.history, access=access, planning=planning)
+                                                       history=body.history, access=access, planning=planning,
+                                                       decider="simple" if body.decider == "simple" else "default")
         else:
             done = await voice_loop.next_step(goal=body.goal, corrections=body.corrections, state=body.state,
                                               history=body.history, access=access, planning=planning)

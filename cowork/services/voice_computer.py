@@ -1033,10 +1033,11 @@ class Next:
     reason: str = ""
     ms: int = 0
     p: float | None = None
+    branch: str = ""  # the simple decider's: bring_up or in_window
 
     def as_response(self) -> dict:
         return {"contract": CONTRACT, "call": self.call, "by": self.by, "model": self.model, "escalated": self.escalated,
-                "reason": self.reason, "ms": self.ms}
+                "reason": self.reason, "ms": self.ms, **({"branch": self.branch} if self.branch else {})}
 
 
 def prompt(goal: str, corrections: list[str], m: Map, history: list[dict], *, full: bool) -> str:
@@ -1104,9 +1105,14 @@ def planning_filler(planning: Callable[[], Awaitable[Any]], full_state: str) -> 
 
 async def next_call(*, goal: str, corrections: list[str], map_: dict, history: list[dict],
                     access: tool_router.Access | None, planning: Callable[[], Awaitable[Any]] | None = None,
-                    decide_timeout: float = DECIDE_TIMEOUT_S, plan_timeout: float = PLAN_TIMEOUT_S) -> Next:
+                    decide_timeout: float = DECIDE_TIMEOUT_S, plan_timeout: float = PLAN_TIMEOUT_S,
+                    decider: str = "default") -> Next:
     """The one next computer-api.1 call toward *goal*. *planning* returns the person's planning LLM (or None), asked
-    for words the decisions model can't write and on the help path; it should cache what it opens."""
+    for words the decisions model can't write and on the help path; it should cache what it opens. *decider*
+    "simple" is the two-branch decider (simple_call)."""
+    if decider == "simple":
+        return await simple_call(goal=goal, corrections=corrections, map_=map_, history=history, access=access,
+                                 planning=planning, decide_timeout=decide_timeout, plan_timeout=plan_timeout)
     started = time.monotonic()
     history = [h for h in history if isinstance(h, dict)][-MAX_HISTORY:]
     out = Next()
@@ -1175,11 +1181,141 @@ async def next_call(*, goal: str, corrections: list[str], map_: dict, history: l
     return _done(out, started, goal)
 
 
+# -- the simple decider ----------------------------------------------------------------------------------------------
+#
+# Each round on the fresh map: the decisions model routes (bring up an app or window, or act in the front window);
+# bringing up is its pick of a window or an app; acting in the window is one plain tool call by the person's planning
+# model with the whole context. The guards, the done-needs-evidence check and the time budget stay as they are.
+
+#: The in-window tools the planning model gets: GO-TO inside the window, DO, and done/ask.
+IN_WINDOW = ("tab_select", "menu_select", "pane_focus", "section_open", "scroll", "dialog_dismiss", "browser", "browser_go",
+             "press", "click", "type", "replace", "clear", "choose", "toggle", "set_value", "select", "edit", "drag", "key",
+             "done", "ask")
+SIMPLE_SYSTEM = """You drive a person's computer one tool call at a time, inside the window in front, toward their goal.
+You get the goal, what they said since, every call so far with its verified result, and the window's map (its
+structure, menus and elements by ref). Call exactly one tool: the next step. Call done only when a result shows the
+goal is met, naming that evidence; ask when you need the person. Never type the person's instruction as text."""
+
+
+def _route_tool(m: Map) -> dict:
+    front = f"{m.front_app}: '{_s(m.title, 60)}'" if m.front_app else "the window in front"
+    return {"type": "function", "function": {"name": "route", "description": "Where the next step happens.", "parameters": {
+        "type": "object", "properties": {"where": _enum([
+            ("bring_up", "bring up another app or window (open it, or switch to it)"),
+            ("in_window", f"act in the window in front ({front})")], "Where the next step is.")}, "required": ["where"]}}}
+
+
+def _bring_up_tool(m: Map, goal: str) -> dict:
+    said = _words(goal)
+    wins = sorted(m.windows, key=lambda w: (-len(_words(f"{w['app']} {w.get('title') or ''}") & said), not w.get("focused")))
+    with_windows = {w["app"] for w in m.windows}
+    apps = [a for a in [_s(a.get("name")) for a in m.apps] + m.installed if a and a not in with_windows]
+    apps = sorted(dict.fromkeys(apps), key=lambda a: -len(_words(a) & said))
+    choices = [(str(w["ref"]), f"{w['app']}: '{_s(w.get('title'), 60)}'{' (minimized)' if w.get('minimized') else ''}")
+               for w in wins] + [(f"app:{a}", f"{a} (open it)") for a in apps]
+    choices = choices[:tool_router.MAX_CHOICES - 1] + [("ask", "none of these: ask the person which")]
+    return {"type": "function", "function": {"name": "bring_up", "description": "The app or window to bring up.", "parameters": {
+        "type": "object", "properties": {"target": _enum(choices, "Which one.")}, "required": ["target"]}}}
+
+
+async def _pick(tool: dict, state: str, access: tool_router.Access | None, llm: Callable[[], Awaitable[Any]],
+                decide_timeout: float, plan_timeout: float) -> tuple[str, str, float | None]:
+    """The one choice of *tool*: by the decisions model, else (none set up, unsure, or it failed) the planning
+    model, opened only then."""
+    name_ = tool["function"]["name"]
+    arg = next(iter(tool["function"]["parameters"]["properties"]))
+    if access is not None and access.target is not None:
+        try:
+            name, args, model, p = await _decide(access, [tool], state, None, decide_timeout)
+            if name == name_ and args.get(arg) and (p is None or p >= DECIDE_MIN_P):
+                return str(args[arg]), model, p
+        except Exception:  # noqa: BLE001 -- the planning model picks when the decisions call can't
+            logger.info("voice computer: the decisions model couldn't pick", extra={"event": "voice_computer_simple_pick_failed"})
+    planner = await llm()
+    if planner is None:
+        return "", "", None
+    name, args, model = await _plan(planner, planning_tools([tool]), state, plan_timeout)
+    return (str(args.get(arg) or "") if name == name_ else ""), model, None
+
+
+def _simple_state(goal: str, corrections: list[str], m: Map, history: list[dict]) -> str:
+    """The in-window request: the objective, corrections, every call with its result, and the front window's map."""
+    body = json.loads(prompt(goal, corrections, m, history, full=False))
+    for k in ("dialogs", "areas", "dividers"):
+        body.pop(k, None)
+    body["window"] = m.raw.get("window") or {}
+    return json.dumps(body, ensure_ascii=False, default=str)
+
+
+async def simple_call(*, goal: str, corrections: list[str], map_: dict, history: list[dict],
+                      access: tool_router.Access | None, planning: Callable[[], Awaitable[Any]] | None = None,
+                      decide_timeout: float = DECIDE_TIMEOUT_S, plan_timeout: float = PLAN_TIMEOUT_S) -> Next:
+    """The simple decider's next computer-api.1 call: route, then bring up (a pick) or act in the window (one tool
+    call by the planning model)."""
+    started = time.monotonic()
+    history = [h for h in history if isinstance(h, dict)][-MAX_HISTORY:]
+    out = Next()
+    if (yes := _confirmed(history)) is not None:
+        out.call, out.by = yes, "confirmed"
+        return _done(out, started, goal)
+    m = Map.of(map_)
+
+    async def llm() -> Any:
+        return await planning() if planning is not None else None
+
+    call: dict | None = None
+    try:
+        short = prompt(goal, corrections, m, history, full=False)
+        where, out.model, out.p = await _pick(_route_tool(m), short, access, llm, decide_timeout, plan_timeout)
+        out.branch = where if where in ("bring_up", "in_window") else "in_window"
+        if out.branch == "bring_up":
+            out.by = "decisions"
+            target, out.model, out.p = await _pick(_bring_up_tool(m, goal), short, access, llm, decide_timeout, plan_timeout)
+            if target.startswith("app:"):
+                call = {"tool": "app.open", "args": {"app": target[4:]}, "why": "bring it up"}
+            elif target and target != "ask" and target in m.by_ref:
+                call = {"tool": "window.focus", "args": {"window": target}, "why": "bring it up"}
+            else:
+                call = {"tool": "ask", "args": {"question": "Which app or window should I bring up?"}, "why": "none fits"}
+                out.reason = "bring_up: ask"
+        else:
+            planner = await llm()
+            if planner is None:
+                out.reason = "no_planning_model"
+            else:
+                tools = build_tools(m, goal, corrections, history, choices=PLAN_CHOICES)
+                tools = Tools(tools=[t for t in tools.tools if t["function"]["name"] in IN_WINDOW], facts=tools.facts, goal=goal)
+                name, args, out.model = await _plan(planner, planning_tools(tools.tools), _simple_state(goal, corrections, m, history),
+                                                    plan_timeout, system=SIMPLE_SYSTEM)
+                out.by = "planning"
+                call, bad = as_call(name, args, m, tools) if name else (None, "no_pick")
+                if call is not None and _instruction_echo(call, goal):
+                    call, bad = None, "text_is_instruction"
+                if call is not None and call["tool"] == "done":
+                    fact = str(call["args"].get("evidence") or "")
+                    bad = "done_before_any_call" if not history else "evidence_unchanged" \
+                        if not evidence_moved(fact, history, m, goal) else evidence_fits(fact, tools.facts.get(fact, ""), goal, m)
+                    if bad:
+                        call = {"tool": "ask", "args": {"question": "I can't see that it's done yet. Should I keep going?"},
+                                "why": "done needs evidence that changed"}
+                out.reason = bad
+    except Exception as exc:  # noqa: BLE001 -- an ask stands when no model can answer
+        out.reason, call = f"simple_failed: {type(exc).__name__}", None
+    if call is None:
+        call, out.by = {"tool": "ask", "args": {"question": "I'm not sure what to do next. What should I do?"},
+                        "why": "no model gave a usable call"}, "guard"
+    call, guard = guarded(call, m, history)
+    if guard:
+        out.by, out.reason = "guard", (f"{out.reason}; {guard}" if out.reason else guard)
+    out.call = call
+    return _done(out, started, goal)
+
+
 def _done(out: Next, started: float, goal: str) -> Next:
     out.ms = int((time.monotonic() - started) * 1000)
     logger.info("voice computer: next call", extra={
         "event": "voice_computer_next", "tool": out.call.get("tool"), "by": out.by, "model": out.model, "p": out.p,
-        "escalated": out.escalated, "reason": out.reason[:160], "ms": out.ms, "goal_chars": len(goal)})
+        "escalated": out.escalated, "reason": out.reason[:160], "ms": out.ms, "goal_chars": len(goal), "branch": out.branch})
     return out
 
 

@@ -688,3 +688,91 @@ async def test_the_routes_serve_the_map_only_with_the_loop_on(loop_env):
         assert (await _post(path, body)).status_code == 404
     loop_env.on, loop_env.usable = True, False
     assert (await _post("resolve", {"command": "x"})).status_code == 403
+
+
+class SimpleModels:
+    """The simple decider's two models: the decisions model's picks (route, bring_up) and the planning model's calls."""
+
+    def __init__(self, monkeypatch, picks=(), plans=()):
+        self.picks, self.plans = list(picks), list(plans)
+        self.offered: list[list[str]] = []
+        self.planned: list[tuple[list[str], dict, str]] = []
+
+        async def fake_decide(access, tools, state, fill, timeout):
+            self.offered.append([t["function"]["name"] for t in tools])
+            got = self.picks.pop(0)
+            if isinstance(got, Exception):
+                raise got
+            name = tools[0]["function"]["name"]
+            arg = next(iter(tools[0]["function"]["parameters"]["properties"]))
+            assert got in tools[0]["function"]["parameters"]["properties"][arg]["enum"]
+            return name, {arg: got}, JEV, 0.9
+
+        async def fake_plan(llm, tools, state, timeout, system=vc.SYSTEM):
+            self.planned.append(([t["function"]["name"] for t in tools], json.loads(state), system))
+            return (*self.plans.pop(0), "planner-y")
+
+        monkeypatch.setattr(vc, "_decide", fake_decide)
+        monkeypatch.setattr(vc, "_plan", fake_plan)
+
+    async def planning(self):
+        return SimpleNamespace()
+
+
+async def _simple(models, goal, map_, history=(), access=ACCESS):
+    return await vc.next_call(goal=goal, corrections=[], map_=map_, history=list(history), access=access,
+                              planning=models.planning, decider="simple")
+
+
+async def test_the_simple_decider_brings_up_a_window_or_an_app_by_the_decisions_models_pick(monkeypatch):
+    models = SimpleModels(monkeypatch, picks=["bring_up", "W2", "bring_up", "app:Notes", "bring_up", "ask"])
+    got = await _simple(models, "go to the pebble terminal", slack())
+    assert (got.branch, got.by, got.call["tool"], got.call["args"]) == ("bring_up", "decisions", "window.focus", {"window": "W2"})
+    assert models.offered == [["route"], ["bring_up"]] and not models.planned
+    got = await _simple(models, "open notes", slack())
+    assert got.call["tool"] == "app.open" and got.call["args"] == {"app": "Notes"}
+    got = await _simple(models, "bring up the other thing", slack())
+    assert got.call["tool"] == "ask" and got.as_response()["branch"] == "bring_up"
+    # The default decider is unchanged: no branch in its answer.
+    assert "branch" not in vc.Next(call={"tool": "ask", "args": {}}).as_response()
+
+
+async def test_the_simple_decider_acts_in_the_window_by_one_planning_call_with_the_whole_context(monkeypatch):
+    models = SimpleModels(monkeypatch, picks=["in_window"] * 3, plans=[
+        ("press", {"element": "E2"}), ("press", {"element": "E6"}), ("done", {"evidence": "title"})])
+    ran = [_ran({"tool": "press", "args": {"element": "E1"}}, changed=False)]
+    got = await _simple(models, "open acmehub_daily_stats", slack(), ran)
+    assert (got.branch, got.by, got.model, got.call) == ("in_window", "planning", "planner-y", {"tool": "press", "args": {"element": "E2"}})
+    names, state, system = models.planned[0]
+    assert set(names) <= set(vc.IN_WINDOW) and {"press", "type", "scroll", "menu_select", "done", "ask"} <= set(names)
+    assert not {"go_app", "go_window", "go_desktop", "system"} & set(names) and system == vc.SIMPLE_SYSTEM
+    assert state["goal"] == "open acmehub_daily_stats" and state["history"][0]["result"]["changed"] is False
+    assert state["window"]["elements"][1]["ref"] == "E2" and "apps" not in state
+    # The guards stand: a send is asked first; a done needs evidence that changed.
+    got = await _simple(models, "send it", slack())
+    assert (got.by, got.reason, got.call["tool"]) == ("guard", "send", "ask")
+    got = await _simple(models, "open acmehub_daily_stats", slack(), ran)
+    assert got.call["tool"] == "ask" and got.reason == "evidence_unchanged"
+
+
+async def test_the_simple_decider_routes_by_the_planning_model_without_a_decisions_model(monkeypatch):
+    models = SimpleModels(monkeypatch, plans=[("route", {"where": "in_window"}), ("scroll", {"area": "S2", "direction": "up",
+                                                                                             "amount": "page"})])
+    got = await _simple(models, "scroll up", slack(), access=tool_router.Access(error="no_model"))
+    assert got.branch == "in_window" and got.call == {"tool": "scroll", "args": {"area": "S2", "direction": "up", "amount": "page"}}
+    assert [p[0] for p in models.planned][0] == ["route"]
+
+
+async def test_the_route_takes_the_simple_decider_only_when_asked(loop_env, monkeypatch):
+    seen = []
+
+    async def simple(**kwargs):
+        seen.append("simple")
+        return vc.Next(call={"tool": "ask", "args": {"question": "?"}}, by="guard", branch="in_window")
+
+    monkeypatch.setattr(vc, "simple_call", simple)
+    got = await _post("next", {"goal": "open acmehub", "map": slack(), "decider": "simple"})
+    assert got.status_code == 200 and got.json()["branch"] == "in_window" and seen == ["simple"]
+    for other in ({}, {"decider": "fancy"}):
+        got = await _post("next", {"goal": "open acmehub", "map": slack(), **other})
+        assert got.status_code == 200 and "branch" not in got.json() and seen == ["simple"]
