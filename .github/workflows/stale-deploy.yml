@@ -16,3 +16,7 @@ jobs:
     uses: mindsdb/github-actions/.github/workflows/stale-deploy-label.yml@main
     with:
       target-repo: mindsdb/cowork-server
+    # The release-train App key, so the shared workflow can remove the label as
+    # the App. GitHub starts no workflow run for a label that GITHUB_TOKEN
+    # removes, so the PR comment would keep saying the environment is up.
+    secrets: inherit

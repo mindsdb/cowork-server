@@ -13,6 +13,7 @@ import asyncio
 import logging
 import os
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import NamedTuple
@@ -21,7 +22,7 @@ from uuid import UUID, uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Engine, create_engine, text
 from sqlmodel import Session, select
 
 from cowork import scheduler
@@ -439,9 +440,6 @@ async def test_a_run_reaped_after_its_check_never_links_or_starts_its_turn(sched
 async def test_a_run_another_replica_reaped_stops_renewing_and_says_so_once(schedule_id, turns, monkeypatch, caplog):
     started, release = turns
     monkeypatch.setattr(scheduler, "_LEASE_RENEW_SECONDS", 0.05)
-    # The migration tests' alembic env calls fileConfig, which disables every
-    # logger that existed before it for the rest of the session.
-    monkeypatch.setattr(scheduler.logger, "disabled", False)
     caplog.set_level(logging.WARNING, logger=scheduler.logger.name)
 
     run = asyncio.create_task(scheduler.execute_schedule(schedule_id, slot_at=SLOT))
@@ -623,6 +621,70 @@ def test_two_run_now_claims_at_once_on_postgres_start_one_run(postgres):
             )
         ).all()
     assert len(running) == 1
+
+
+@pytest.mark.postgres_service
+def test_a_run_now_and_a_cron_claim_at_once_on_postgres_do_not_deadlock(postgres, monkeypatch):
+    """Run now holds its organization's lock, and has yet to insert its run,
+    when the cron claim for the same schedule starts. The claim waits without
+    holding the schedule's row, which the insert needs, so Run now gets the
+    run and the claim finds the schedule busy."""
+    monkeypatch.setattr(scheduler, "_org_run_limit", lambda: 5)
+    with Session(postgres.engine) as session:
+        schedule = session.get(Schedule, postgres.schedule_id)
+        schedule.org_id = "org-a"
+        session.add(schedule)
+        session.commit()
+
+    count_runs = ScheduleRunService.org_runs_in_flight
+    run_now_holds_lock = threading.Event()
+    cron_waits = threading.Event()
+    outcomes: dict[str, str] = {}
+
+    def count_then_pause(self, org_id, *, lock=False):
+        count = count_runs(self, org_id, lock=lock)
+        if threading.current_thread().name == "run-now":
+            run_now_holds_lock.set()
+            cron_waits.wait(timeout=10)
+        return count
+
+    monkeypatch.setattr(ScheduleRunService, "org_runs_in_flight", count_then_pause)
+
+    def claim(name: str, start) -> None:
+        with Session(postgres.engine) as session:
+            try:
+                start(ScopedSession(session, SYSTEM_SCOPE))
+                outcomes[name] = "claimed"
+            except Exception as exc:  # A deadlock surfaces as OperationalError.
+                outcomes[name] = type(exc).__name__
+
+    run_now = threading.Thread(
+        name="run-now", args=("run-now", lambda scoped: scheduler.claim_manual_run(scoped, postgres.schedule_id)),
+        target=claim,
+    )
+    cron = threading.Thread(
+        name="cron", target=claim,
+        args=("cron", lambda scoped: scheduler._create_run(
+            scoped, schedule_id=postgres.schedule_id, is_manual=False, slot_at=SLOT,
+        )),
+    )
+    run_now.start()
+    assert run_now_holds_lock.wait(timeout=10)
+    cron.start()
+    waiting = False
+    deadline = time.monotonic() + 10
+    with postgres.engine.connect() as connection:
+        while not waiting and time.monotonic() < deadline:
+            waiting = connection.execute(
+                text("SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted)")
+            ).scalar_one()
+            time.sleep(0.02)
+    cron_waits.set()
+    run_now.join(timeout=30)
+    cron.join(timeout=30)
+
+    assert waiting
+    assert outcomes == {"run-now": "claimed", "cron": "ScheduleBusy"}
 
 
 @pytest.mark.postgres_service

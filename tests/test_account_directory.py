@@ -257,7 +257,14 @@ _STAFF_WITH_A_GUEST = AccountDirectory(
 
 
 @pytest.fixture
-def staff_with_a_guest(monkeypatch):
+def directory_user(monkeypatch):
+    # In the directory above "me" is 503. A Mac running the test can
+    # otherwise be 501 or 502, the administrator or guest in this fixture.
+    monkeypatch.setattr(os, "geteuid", lambda: 503)
+
+
+@pytest.fixture
+def staff_with_a_guest(monkeypatch, directory_user):
     monkeypatch.setattr(account_directory, "process_account_directory", lambda: _STAFF_WITH_A_GUEST)
 
 
@@ -301,7 +308,7 @@ def test_an_entry_is_exposed_only_when_another_account_can_write_it(tmp_path, mo
 
 
 @posix_only
-def test_a_directory_that_cant_be_read_counts_only_root_as_an_administrator(tmp_path, monkeypatch):
+def test_a_directory_that_cant_be_read_counts_only_root_as_an_administrator(tmp_path, monkeypatch, directory_user):
     monkeypatch.setattr(account_directory, "process_account_directory", lambda: None)
 
     assert exposure_of(_entry(tmp_path, 0o644, uid=0)) is None
@@ -310,10 +317,10 @@ def test_a_directory_that_cant_be_read_counts_only_root_as_an_administrator(tmp_
 
 
 @posix_only
-def test_a_links_own_mode_means_nothing(tmp_path, monkeypatch):
+def test_a_links_own_mode_means_nothing(tmp_path, monkeypatch, directory_user):
     monkeypatch.setattr(account_directory, "process_account_directory", lambda: None)
     (tmp_path / "link").symlink_to(tmp_path / "anywhere")
-    seen = os.lstat(tmp_path / "link")
+    seen = with_uid(os.lstat(tmp_path / "link"), os.geteuid())
     assert stat.S_ISLNK(seen.st_mode)
 
     assert exposure_of(with_gid(seen, 4242)) is None

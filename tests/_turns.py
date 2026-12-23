@@ -39,9 +39,9 @@ class BuiltTurn:
     learns: bool
 
 
-def stub_turn_settings(monkeypatch) -> None:
-    """Saved settings a turn can build with, and build_chat_session returning
-    the config instead of a session."""
+def stub_turn_settings(monkeypatch, settings: dict | None = None) -> None:
+    """Saved settings a turn can build with, with *settings* over them, and
+    build_chat_session returning the config instead of a session."""
     saved = UserSettings(
         _env_file=None,
         planning_provider=Provider.OPENAI,
@@ -50,6 +50,7 @@ def stub_turn_settings(monkeypatch) -> None:
         planning_model="p", coding_model="c", router_model="r",
         openai_api_key=SecretStr("test-only-key"),
         episodic_memory=False,
+        **(settings or {}),
     )
     monkeypatch.setattr("cowork.common.settings.user_settings.get_user_settings", lambda: saved)
     monkeypatch.setattr(harness, "build_chat_session", lambda config: config)
@@ -77,6 +78,7 @@ async def built_turn(
     project_org: str | None | ScopeOrg = ScopeOrg.FROM_SCOPE,
     before_build: Callable[[Path], None] | None = None,
     project: Project | None = None,
+    settings: dict | None = None,
 ) -> AsyncIterator[BuiltTurn]:
     """Build one turn under ``scope``, with build_chat_session returning the
     config instead of a session.
@@ -88,8 +90,9 @@ async def built_turn(
     files the turn must find there. The conversation carries ``scope``'s org
     id. Afterwards the turn's scratch folder is removed, as stream_response
     removes it, and every row made here is deleted, a failed build's included.
+    ``settings`` go over the stubbed saved settings (stub_turn_settings).
     """
-    stub_turn_settings(monkeypatch)
+    stub_turn_settings(monkeypatch, settings)
     org_id = scope.org_id if scope is not None and scope.personal else None
     user_id = scope.user_id if scope is not None else None
     made_project: Project | None = None

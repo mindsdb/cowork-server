@@ -6,11 +6,12 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 import httpx
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from cowork.common.settings.app_settings import TurnQueueSettings
 from cowork.db.scoped import TenantScope
 from cowork.services.artifact_identity import artifact_key
+from cowork.services.sharing_contract import SharedKind, audience_principals, checked_roles
 
 if TYPE_CHECKING:
     from cowork.services.artifact_audience import ShareNotice
@@ -48,12 +49,16 @@ FOREIGN_TEAM_REFUSAL = "Each team must be a team of your organization"
 
 class ArtifactAudience(BaseModel):
     """The org flag, teams and people of an artifact's rule, under MindsHub's
-    artifact rule names (cowork.services.sharing_contract.AudienceField), as
-    MindsHub echoes them after a write."""
+    artifact rule names (cowork.services.sharing_contract.AudienceField), and
+    each principal's role (``principal_roles``, by principal key), as
+    MindsHub echoes them after a write. An answer without roles leaves them
+    unset (a read of the rule then gives each principal the default,
+    ArtifactRule.roles)."""
 
     org_allowed: bool
     allowed_team_ids: list[str]
     allowed_user_ids: list[str]
+    principal_roles: dict[str, str] = Field(default_factory=dict)
 
 
 class ArtifactRule(ArtifactAudience):
@@ -77,6 +82,22 @@ class ArtifactRule(ArtifactAudience):
             self.org_allowed or self.allowed_team_ids or self.allowed_user_ids or self.allowed_emails
         )
 
+    def principals(self) -> list[str]:
+        """The principal keys this rule shares with."""
+        return audience_principals(
+            org_allowed=self.org_allowed,
+            team_ids=self.allowed_team_ids,
+            user_ids=self.allowed_user_ids,
+            emails=self.allowed_emails,
+        )
+
+    def roles(self) -> dict[str, str]:
+        """Each principal's role, by principal key: the one the rule holds,
+        ``viewer`` for one that isn't an artifact's role, and the default
+        (``commenter``) for one it holds none for, as MindsHub reads such a
+        principal (cowork.services.sharing_contract.checked_roles)."""
+        return checked_roles(SharedKind.ARTIFACT, None, principals=self.principals(), kept=self.principal_roles)
+
 
 class _ArtifactRuleKey(BaseModel):
     """Which rule a call to MindsHub's internal artifact-access routes is
@@ -96,6 +117,9 @@ class _ArtifactRuleWrite(_ArtifactRuleKey):
     access_version: int
     allowed_team_ids: list[str] | None = None
     allowed_user_ids: list[str] | None = None
+    # Every principal's role, by principal key: replaces what the rule holds.
+    # Only the owner's own save that sets roles sends it.
+    principal_roles: dict[str, str] | None = None
     # A person's save with "Notify people" chosen: MindsHub emails them.
     notify_recipients: bool | None = None
     notify_user_ids: list[str] | None = None
@@ -364,6 +388,7 @@ def sync_artifact_team_access(
     access_version: int,
     allowed_team_ids: list[str] | None = None,
     allowed_user_ids: list[str] | None = None,
+    principal_roles: dict[str, str] | None = None,
     notice: ShareNotice | None = None,
     settings: TurnQueueSettings | None = None,
     client: httpx.Client | None = None,
@@ -374,7 +399,11 @@ def sync_artifact_team_access(
     The publish lambda writes the rest of the rule (emails and the org flag,
     from the anton publisher's access block) and leaves the teams and people
     as they were, and so does this write for a list it is given as None:
-    MindsHub keeps a field the caller omits. So only a person's own save
+    MindsHub keeps a field the caller omits. ``principal_roles``, when given,
+    replaces every principal's role in the same write (MindsHub checks each
+    key names a principal of the rule, and gives one left out
+    ``commenter``); None keeps the roles, and MindsHub gives anyone the write
+    adds ``commenter``. So only a person's own save
     sends a list, the one it changed, under MindsHub's names
     ``allowed_team_ids`` and ``allowed_user_ids`` (user ids of people in the
     org), with the version the lambda wrote. MindsHub checks each team
@@ -408,6 +437,8 @@ def sync_artifact_team_access(
         write.allowed_team_ids = list(allowed_team_ids)
     if allowed_user_ids is not None:
         write.allowed_user_ids = list(allowed_user_ids)
+    if principal_roles is not None:
+        write.principal_roles = dict(principal_roles)
     if notice is not None and notice.recipients:
         write.notify_recipients = True
         write.notify_user_ids = list(notice.recipients.user_ids)

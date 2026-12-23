@@ -99,7 +99,14 @@ def test_decision_models_are_excluded_from_picker_and_cached_catalog(monkeypatch
 
     assert listing.ids == ["mindshub_air", "sonnet"]
     assert listing.enabled == {}
-    assert listing.labels == {}
+    # A decisions model is listed apart, with its label, for the decision-model
+    # picker (ENG-5770); a voice model not at all.
+    if kind == "decision":
+        assert dict(listing.decision_models) == {model_id: True}
+        assert listing.labels == {model_id: "Decision model"}
+    else:
+        assert dict(listing.decision_models) == {}
+        assert listing.labels == {}
     assert listing.providers == {}
     assert listing.families == {}
     assert providers.cached_minds_models("https://api.mindshub.ai", api_key="mdb_test") == listing

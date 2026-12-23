@@ -234,6 +234,6 @@ async def test_publish_changes_refuses_a_widget(as_widget_owner):
 async def test_sharing_refuses_a_widget(as_widget_owner):
     body = aw._AccessBody(access={"mode": "public"})
     with pytest.raises(HTTPException) as refused:
-        await aw.set_artifact_access("proj", ARTIFACT_ID, body, ORG_SCOPE, SimpleNamespace(), principal=None)
+        await aw.set_artifact_access("proj", ARTIFACT_ID, body, ORG_SCOPE, SimpleNamespace(headers={}), principal=None)
     assert refused.value.status_code == 400
     assert refused.value.detail == WIDGET_PUBLISH_REFUSAL

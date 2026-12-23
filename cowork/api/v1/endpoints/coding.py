@@ -94,11 +94,13 @@ from cowork.coding.project_models import (
     ProjectUpdateRequest,
     PublishRequest,
     PullRequestActionRequest,
+    ApplyReviewRequest,
     ReviewFileActionRequest,
     SourceActionRequest,
     SourceContextRequest,
     WorkItemSearchRequest,
     canonical_model_id,
+    refuse_router_model,
 )
 from cowork.coding.reasoning import advertised_levels, check_reasoning_effort
 from cowork.coding.repository_setup import RepositorySetupService
@@ -125,10 +127,11 @@ from cowork.coding.workspace_models import (
     WorkspaceSearchPage,
 )
 from cowork.common.private_project import PrivateFolderRefused
-from cowork.common.settings.user_settings import Provider, inference_api_key_str
+from cowork.common.settings.user_settings import Provider, inference_api_key_str, mindshub_url_configured
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.session import get_session
-from cowork.services.providers import cached_minds_models
+from cowork.services.mindshub_zdr import self_hosted_auth_host_unchosen, zdr_org_id
+from cowork.services.providers import cached_minds_models, router_model_ids
 from cowork.services.settings import SettingService
 from cowork.services.skills import CodeSkillService
 
@@ -179,10 +182,16 @@ def _settings(session: Session, scope: TenantScope):
     return SettingService(session, scope).load()
 
 
-def _credentials(settings) -> EngineCredentials:
+def _credentials(settings, scope: TenantScope) -> EngineCredentials:
+    # A self-hosted server without MINDS_URL gives Code mode no MindsHub key or URL, as it does the agent.
+    if not mindshub_url_configured(settings):
+        return EngineCredentials(minds_url="", minds_api_key="")
     return EngineCredentials(
         minds_url=settings.minds_url,
         minds_api_key=inference_api_key_str(settings, Provider.MINDS_CLOUD),
+        org_id=zdr_org_id(scope),
+        user_id=scope.user_id or "",
+        reads_zdr=not self_hosted_auth_host_unchosen(settings),
     )
 
 
@@ -190,6 +199,13 @@ def _model_levels(settings):
     """The cached MindsHub listing, fetched with the key turns bill with."""
     return cached_minds_models(
         settings.minds_url, api_key=inference_api_key_str(settings, Provider.MINDS_CLOUD)
+    )
+
+
+def _routers(settings, scope: TenantScope | None) -> frozenset[str]:
+    """The router ids (Auto) this caller can see; Code never runs on one."""
+    return router_model_ids(
+        settings, org_id=scope.org_id if scope else None, user_id=scope.user_id if scope else None
     )
 
 
@@ -323,10 +339,22 @@ def workspace_modes(
     return _call(_service().workspace_mode_options, project_id, computer_id, path)
 
 
+@router.post("/workspace/windows-local", response_model=WorkspaceModeOptions, dependencies=[Depends(require(WindowProof))])
+def setup_windows_local(body: InitializeGitRequest):
+    """Explicit desktop action. Listing modes must never start elevated setup."""
+    return _call(_service().setup_windows_local, body.path, body.project_id)
+
+
+@router.post("/workspace/windows-sandbox", response_model=WorkspaceModeOptions, dependencies=[Depends(require(WindowProof))])
+def setup_windows_worktrees(body: InitializeGitRequest):
+    """Show Windows' administrator prompt once, because the person asked for it."""
+    return _call(_service().setup_windows_worktrees, body.path, body.project_id)
+
+
 @router.get("/models")
 def models(session: SessionDep, scope: ScopeDep, engine_id: str = Query(default="codex", alias="engineId")):
     settings = _settings(session, scope)
-    return {"items": _call(_service().discover_models, engine_id, _credentials(settings))}
+    return {"items": _call(_service().discover_models, engine_id, _credentials(settings, scope))}
 
 
 @router.post("/runtime/prepare-shutdown", dependencies=[Depends(require(WindowProof))])
@@ -387,7 +415,7 @@ def issue_connector_capability(run_id: str, body: ConnectorCapabilityIssueReques
 @router.api_route("/inference/{path:path}", methods=["GET", "POST"])
 async def inference_proxy(path: str, request: Request, session: SessionDep, scope: ScopeDep):
     _require_inference_client(request)
-    credentials = _credentials(_settings(session, scope))
+    credentials = _credentials(_settings(session, scope), scope)
     return await proxy_inference(request, path, credentials)
 
 
@@ -492,6 +520,8 @@ def list_code_projects():
 
 @router.post("/projects", dependencies=[Depends(require(WindowProof))])
 def create_code_project(body: ProjectCreateRequest, session: SessionDep, scope: ScopeDep):
+    if body.default_model:
+        _call(refuse_router_model, canonical_model_id(body.default_model), _routers(_settings(session, scope), scope))
     if body.default_reasoning_effort is not None:
         settings = _settings(session, scope)
         model = canonical_model_id(body.default_model or settings.coding_agent_model)
@@ -506,6 +536,8 @@ def get_code_project(project_id: str):
 
 @router.patch("/projects/{project_id}", dependencies=[Depends(require(WindowProof))])
 def update_code_project(project_id: str, body: ProjectUpdateRequest, session: SessionDep, scope: ScopeDep):
+    if body.default_model:
+        _call(refuse_router_model, canonical_model_id(body.default_model), _routers(_settings(session, scope), scope))
     if body.default_reasoning_effort is not None:
         current = _call(_service().projects.get, project_id)
         model = canonical_model_id(body.default_model) if body.default_model else current.default_model
@@ -645,11 +677,12 @@ def create_session(body: SessionCreateRequest, session: SessionDep, scope: Scope
     return _call(
         _service().create_session,
         body,
-        _credentials(settings),
+        _credentials(settings, scope),
         default_engine=settings.coding_agent_engine,
         default_model=settings.coding_agent_model,
         code_skills=CodeSkillService(scope),
         model_levels=_model_levels(settings),
+        routers=_routers(settings, scope),
     )
 
 
@@ -726,7 +759,7 @@ def extensions(session_id: str, session: SessionDep, scope: ScopeDep):
     return _call(
         _service().extension_inventory,
         session_id,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
     )
 
 
@@ -735,7 +768,7 @@ def platform_status(session_id: str, session: SessionDep, scope: ScopeDep):
     return _call(
         _service().platform_status,
         session_id,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
     )
 
 
@@ -744,12 +777,14 @@ def setup_windows_sandbox(session_id: str, session: SessionDep, scope: ScopeDep)
     return _call(
         _service().setup_windows_sandbox,
         session_id,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
     )
 
 
 @router.patch("/sessions/{session_id}", dependencies=[Depends(require(WindowProof))])
 def update_session(session_id: str, body: SessionUpdateRequest, session: SessionDep, scope: ScopeDep):
+    if body.model:
+        _call(refuse_router_model, canonical_model_id(body.model), _routers(_settings(session, scope), scope))
     if body.model or body.reasoning_effort is not None:
         current = _call(_service().get_session, session_id)
         model = canonical_model_id(body.model) if body.model else current.model
@@ -807,7 +842,7 @@ def fork_session(session_id: str, session: SessionDep, scope: ScopeDep):
     return _call(
         _service().fork_session,
         session_id,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
     )
 
 
@@ -870,7 +905,7 @@ def submit_turn(session_id: str, body: TurnRequest, session: SessionDep, scope: 
         _service().submit_turn,
         session_id,
         body.prompt,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
         body.attachments,
     )
 
@@ -882,7 +917,7 @@ def steer(session_id: str, body: TurnRequest):
 
 @router.post("/sessions/{session_id}/mode-turns", dependencies=[Depends(require(WindowProof))])
 def submit_mode_turn(session_id: str, body: ModeTurnRequest, session: SessionDep, scope: ScopeDep):
-    return _call(_service().submit_mode_turn, session_id, body, _credentials(_settings(session, scope)))
+    return _call(_service().submit_mode_turn, session_id, body, _credentials(_settings(session, scope), scope))
 
 
 @router.post("/sessions/{session_id}/queue", dependencies=[Depends(require(WindowProof))])
@@ -910,8 +945,9 @@ def run_next_queued(
     return _call(
         _service().run_next_queued,
         session_id,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
         instruction_id=body.instruction_id if body is not None else None,
+        user_requested=body.user_requested if body is not None else False,
     )
 
 
@@ -961,7 +997,7 @@ def run_project_action(
         _service().run_project_action,
         session_id,
         body,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
     )
 
 
@@ -1023,7 +1059,7 @@ def start_terminal_tab(
         _service().start_terminal_tab,
         session_id,
         terminal_id,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
         body.cols,
         body.rows,
         body.shell,
@@ -1082,7 +1118,7 @@ def start_terminal(
     return _call(
         _service().start_terminal,
         session_id,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
         body.cols,
         body.rows,
         body.shell,
@@ -1189,6 +1225,7 @@ def review_file(session_id: str, body: ReviewFileActionRequest):
             body.folder_id,
             body.path,
             body.action,
+            body.review_version,
         )
     }
 
@@ -1216,8 +1253,8 @@ def set_git_identity(body: GitIdentityRequest):
 
 
 @router.post("/sessions/{session_id}/apply", dependencies=[Depends(require(WindowProof))])
-def apply_to_source(session_id: str):
-    return _call(_service().apply_to_source, session_id)
+def apply_to_source(session_id: str, body: ApplyReviewRequest | None = None):
+    return _call(_service().apply_to_source, session_id, body.review_versions if body else None)
 
 
 @router.post("/sessions/{session_id}/validate", dependencies=[Depends(require(WindowProof))])

@@ -16,7 +16,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-from cowork.coding.contracts import DiffFile
+from cowork.coding.contracts import DiffFile, patch_counts
 from cowork.coding.workspace_key import managed_key
 
 logger = logging.getLogger(__name__)
@@ -79,6 +79,9 @@ def force_remove(path: Path) -> None:
         parent = os.path.dirname(failed)
         with suppress(OSError):
             os.chmod(parent, stat.S_IMODE(os.lstat(parent).st_mode) | stat.S_IWUSR | stat.S_IXUSR)
+            # Windows also refuses to delete a read-only file, such as a Git object.
+            if sys.platform == "win32" and stat.S_ISREG(os.lstat(failed).st_mode):
+                os.chmod(failed, stat.S_IWRITE | stat.S_IREAD)
             function(failed)
 
     if path.exists() or path.is_symlink():
@@ -165,8 +168,7 @@ class LocalCopyManager:
             new = after.get(relative)
             status = "A" if old is None else "D" if new is None else "M"
             patch, binary = self._patch(baseline / relative, workspace / relative, relative)
-            additions = sum(1 for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++"))
-            deletions = sum(1 for line in patch.splitlines() if line.startswith("-") and not line.startswith("---"))
+            additions, deletions = patch_counts(patch)
             files.append(
                 DiffFile(
                     path=relative,
@@ -200,7 +202,7 @@ class LocalCopyManager:
         conflicts = [
             path
             for path in changed
-            if not self._same(path, baseline, before.get(path), source, current_source.get(path))
+            if not self._same(path, baseline, before.get(path), source, current_source.get(path), check_mode=True)
         ]
         if conflicts:
             preview = ", ".join(conflicts[:5])
@@ -209,12 +211,40 @@ class LocalCopyManager:
         return changed
 
     def apply_checked(self, source: Path, workspace: Path, changed: list[str]) -> list[str]:
+        # Other folders can take time to review and apply after preflight.
+        # Recheck just the planned files before replacing any of them.
+        baseline = self._baseline_for(workspace)
+        for path in changed:
+            try:
+                original = self._safe_child(baseline, path).lstat()
+                current = self._safe_child(source, path).lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError as exc:
+                raise LocalCopyError(f"Handoff stopped because permissions could not be checked: {path}") from exc
+            if stat.S_ISREG(original.st_mode) and original.st_mode != current.st_mode:
+                raise LocalCopyError(f"Handoff stopped before changing the source; permissions changed outside the task: {path}")
         self._replace_changed(source, workspace, changed)
         return changed
 
     def rollback_checked(self, source: Path, workspace: Path, changed: list[str]) -> None:
         """Restore the pre-task versions of a checked handoff's paths."""
-        self._replace_changed(source, self._baseline_for(workspace), changed)
+        baseline = self._baseline_for(workspace)
+        # On a partial apply an untouched file can still match the baseline.
+        # Never replace a file the user tightened after the handoff.
+        before, applied, current = self._manifests(baseline, workspace, source)
+        for path in changed:
+            entry = current.get(path)
+            if entry is None or entry.kind != "file":
+                continue
+            original = before.get(path)
+            task = applied.get(path)
+            if self._same(path, workspace, task, source, entry, check_mode=True):
+                continue
+            if original is not None and entry.mode == original.mode:
+                continue
+            raise LocalCopyError(f"Rollback stopped because permissions changed outside the task: {path}")
+        self._replace_changed(source, baseline, changed)
 
     def _replace_changed(self, source: Path, desired: Path, changed: list[str]) -> None:
         desired_manifest = self._manifest(desired)
@@ -407,14 +437,18 @@ class LocalCopyManager:
         left: _Entry | None,
         right_root: Path,
         right: _Entry | None,
+        *,
+        check_mode: bool = False,
     ) -> bool:
         if left is None or right is None:
             return left is right
-        # Only the owner's execute bit counts, as in git. Read and write bits
-        # change without an edit, such as when Cowork makes its home private.
+        # Changes to the task copy's permissions alone are not edits. At
+        # handoff the original's permissions belong to the user, and copy2
+        # would replace a concurrent chmod along with the edited contents.
+        mode_mask = 0o7777 if check_mode else stat.S_IXUSR
         if (
             left.kind != right.kind
-            or left.mode & stat.S_IXUSR != right.mode & stat.S_IXUSR
+            or left.mode & mode_mask != right.mode & mode_mask
             or left.target != right.target
         ):
             return False
@@ -477,7 +511,7 @@ class LocalCopyManager:
                         info = entry.stat(follow_symlinks=False)
                         result[relative] = _Entry(
                             "file",
-                            mode=info.st_mode & 0o777,
+                            mode=stat.S_IMODE(info.st_mode),
                             size=info.st_size,
                             mtime_ns=info.st_mtime_ns,
                         )

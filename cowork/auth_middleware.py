@@ -1,7 +1,7 @@
 """Bearer-token auth middleware for the Cowork server.
 
 When COWORK_REQUIRE_AUTH is true the server validates every request (except
-OPTIONS preflight and the /health endpoint) against a shared secret token
+the /health endpoint; CORS answers preflights before this layer) against a shared secret token
 stored in ~/.cowork/.env as COWORK_AUTH_TOKEN.  If no token is set, one is
 auto-generated at startup and written back to that file so a client started
 from a terminal, or a desktop app that predates the launch hand-off, can read
@@ -46,7 +46,7 @@ from cowork.common.settings.app_settings import (
 
 logger = logging.getLogger(__name__)
 
-# Paths that are always accessible without a token (health probe + CORS preflight).
+# Paths that are always accessible without a token (health probe).
 _EXEMPT_PATHS = frozenset({
     "/api/v1/health", "/api/v1/health/",
     "/api/v1/health/live",
@@ -70,19 +70,10 @@ class BearerTokenMiddleware(BaseHTTPMiddleware):
         self._exempt_paths = exempt_paths
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint):
-        # Let a CORS preflight through: the browser sends OPTIONS before the
-        # real request and never includes an Authorization header. Only a
-        # genuine one, carrying Origin and Access-Control-Request-Method
-        # together, as TrustedHeaderMiddleware requires: an OPTIONS without
-        # them is an ordinary request, and passing it here would let it name
-        # a person in the identity headers with no token.
-        if (
-            request.method == "OPTIONS"
-            and request.headers.get("origin")
-            and request.headers.get("access-control-request-method")
-        ):
-            return await call_next(request)
-
+        # No CORS preflight reaches this layer: CORSMiddleware sits outside it
+        # and answers every OPTIONS that carries Origin and
+        # Access-Control-Request-Method itself. So no request header, Origin
+        # included, decides whether a token is needed.
         if request.url.path in _EXEMPT_PATHS or request.url.path in self._exempt_paths:
             return await call_next(request)
 
@@ -146,7 +137,11 @@ def remove_auth_token(env_path: Path) -> bool:
     mount another account made, or one whose mount can't be checked, where
     the file is left as it is, with a warning (_warn_settings_not_written).
     """
-    existing = read_settings_text(env_path)
+    try:
+        existing = read_settings_text(env_path, for_update=True)
+    except PrivateFolderRefused as refused:
+        _warn_settings_not_written(env_path, refused)
+        return False
     if existing is None:
         return False
     kept = _TOKEN_LINE_RE.sub("", existing)
@@ -222,7 +217,11 @@ def _write_token(env_path: Path, token: str) -> bool:
     if not settings_file_may_be_read(env_path):
         return False
     env_path.parent.mkdir(parents=True, exist_ok=True)
-    existing = read_settings_text(env_path) or ""
+    try:
+        existing = read_settings_text(env_path, for_update=True) or ""
+    except PrivateFolderRefused as refused:
+        _warn_settings_not_written(env_path, refused)
+        return False
 
     if _TOKEN_RE.search(existing):
         # Replace the existing line instead of duplicating it.

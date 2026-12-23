@@ -53,14 +53,22 @@ class ConnectionExistsError(Exception):
 def own_vault_root(scope: "TenantScope | None" = None) -> Path:
     """The folder of the vault ``scope`` saves into (own_vault_for_scope), and
     the root its record locks are keyed by (vault_lock)."""
-    from cowork.db.scoped import scoped_storage_root
+    from cowork.db.scoped import scoped_storage_root, scoped_user_storage_root
 
-    # Org mode keys the persisted vault per org, the same as SkillService and
-    # FileService. Desktop passes no scope and gets vault_dir unchanged; on an
-    # org deployment a missing scope RAISES rather than falling back, because
-    # the fallback path is the shared namespace root and saved credentials
-    # must never land there.
-    return scoped_storage_root(Path(ConnectorSettings().vault_dir), scope, store="data-vault")
+    # Org mode keys a member's vault per (org, user), as it does memory, so a
+    # member never reads, replaces or edits another member's saved keys. The
+    # top-level files of the org folder are older org-wide records with no
+    # creator; members no longer see them. An org scope with no user (a
+    # channel turn registering secrets to scrub) still reads that folder:
+    # raising there would leave those older records unscrubbed in channel
+    # history. Desktop passes no scope and gets vault_dir unchanged; on an org
+    # deployment a missing scope RAISES rather than falling back, because the
+    # fallback path is the shared namespace root and saved credentials must
+    # never land there.
+    base = Path(ConnectorSettings().vault_dir)
+    if scope is not None and scope.org_mode and scope.user_id:
+        return scoped_user_storage_root(base, scope, store="data-vault")
+    return scoped_storage_root(base, scope, store="data-vault")
 
 
 def data_vault_at(root: Path) -> LocalDataVault:

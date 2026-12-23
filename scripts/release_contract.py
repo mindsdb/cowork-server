@@ -40,7 +40,7 @@ def allowed_prereleases(pyproject: str) -> dict[str, str]:
 
     Each entry names an exact version, so a newer candidate of the same project
     is still refused. The anton relock removes anton-agent's entry when it locks
-    a final.
+    a version the entry doesn't name.
     """
     table = tomllib.loads(pyproject)
     for key in ALLOWANCE_TABLE:

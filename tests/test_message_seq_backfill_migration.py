@@ -33,14 +33,10 @@ _ALEMBIC_DIR = Path(__file__).resolve().parent.parent / "cowork" / "db" / "alemb
 
 
 def _alembic_config() -> Config:
-    """Alembic config built without alembic.ini on purpose.
+    """Alembic config built without alembic.ini.
 
-    env.py calls `fileConfig(config.config_file_name)` whenever a file is
-    attached, and that tears down and re-creates the root logger's handlers,
-    disabling every logger configured before it. Any test relying on caplog
-    that happens to run after this file would then fail. Passing the options
-    directly leaves config_file_name None, so env.py skips the logging setup
-    and only the migration runs.
+    With no file, config_file_name stays None, so env.py leaves the logging
+    setup alone and only the migration runs.
     """
     cfg = Config()
     cfg.set_main_option("script_location", str(_ALEMBIC_DIR))

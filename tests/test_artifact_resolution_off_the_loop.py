@@ -829,7 +829,7 @@ def _on_efs_threads(monkeypatch, module, name: str) -> list[bool]:
     return calls
 
 
-@pytest.mark.parametrize(("user_id", "role"), [(tenancy.USER_A, "owner"), (tenancy.USER_A2, "reviewer")])
+@pytest.mark.parametrize(("user_id", "role"), [(tenancy.USER_A, "owner"), (tenancy.USER_A2, "commenter")])
 async def test_a_review_entry_reads_its_revision_in_the_lookups_file_store_call(
     owned, monkeypatch, user_id, role,
 ):
@@ -861,7 +861,7 @@ async def test_a_review_entry_with_no_readable_source_still_answers_without_a_re
     entry = await artifact_workspace.artifact_review_entry(project_id, artifact_id, _caller(tenancy.USER_A2))
 
     assert entry["currentRevision"] is None
-    assert entry["capabilities"]["role"] == "reviewer"
+    assert entry["capabilities"]["role"] == "commenter"
     assert hops == [*LOOKUP, "run_db"]
 
 

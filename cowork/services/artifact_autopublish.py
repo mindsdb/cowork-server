@@ -14,6 +14,7 @@ stable `artifact_autopublish` prefix, ready to be wired to a collector.
 from __future__ import annotations
 
 import asyncio
+import re
 import logging
 import time
 from collections.abc import Collection, Iterator, Mapping
@@ -23,12 +24,13 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
+from urllib.parse import urlparse
 from uuid import UUID
 
 from pydantic import ValidationError
 
 from cowork.common.logger import log_context
-from cowork.db.units import run_efs, run_efs_cleanup, run_on_unit_threads
+from cowork.db.units import FilesystemBusy, run_efs, run_efs_cleanup, run_on_unit_threads
 from cowork.schemas.artifact_access import OWNER_ONLY_ACCESS, ArtifactAccessRequest
 from cowork.services.artifact_locks import LOCKS_DIRNAME, acquire, refresh, release
 from cowork.services.artifact_publish_key import PublishKey
@@ -82,8 +84,11 @@ _MIN_START_BUDGET_S = 5.0
 #   - from the refresh: job_budget + PUBLISH_THREAD_SLACK_S + LOCK_HEADROOM_S
 #     == lock_ttl.
 # PUBLISH_THREAD_SLACK_S covers writing .published.json and the last poll
-# request running past the budget. Live sync holds its lock for the same
-# factor of its own timeout and uses these helpers too.
+# request running past the budget. The link title request that follows
+# .published.json when a rename landed during the upload
+# (publish._send_link_title, a 10 s timeout) is rare and not counted there:
+# it comes out of LOCK_HEADROOM_S, which still leaves 20 s. Live sync holds its
+# lock for the same factor of its own timeout and uses these helpers too.
 # Enforced by tests/test_autopublish_budgets.py. Defaults: 135 + 15 + 30 = 180.
 PUBLISH_THREAD_SLACK_S = 15.0
 LOCK_HEADROOM_S = 30.0
@@ -97,6 +102,13 @@ def lock_ttl_for(timeout_s: float) -> float:
 
 def job_budget_for(lock_ttl: float) -> float:
     return lock_ttl - PUBLISH_THREAD_SLACK_S - LOCK_HEADROOM_S
+
+
+# Live sync and the owner's publish routes wait this long for one publish.
+LIVE_PUBLISH_TIMEOUT_S = 60.0
+# Also the age past which another holder's lock counts as abandoned, so every
+# taker of a live publish lock leaves a slow live publish its lock.
+LIVE_PUBLISH_LOCK_TTL_S = lock_ttl_for(LIVE_PUBLISH_TIMEOUT_S)
 
 
 # Reasons a candidate is skipped. Kept distinct because a single None would make
@@ -116,7 +128,10 @@ REASON_WEBSITE_REFUSED = "website_refused"
 
 @dataclass(frozen=True)
 class PublishDecision:
-    action: Literal["new", "changed"] | None
+    # "link": unchanged content, published once more so its stored address,
+    # from before the artifact hosts, becomes the app's link where the
+    # upload service now hands one out (has_current_link).
+    action: Literal["new", "changed", "link"] | None
     reason: str | None = None
     is_fullstack: bool = False
     content_mtime: int = 0
@@ -143,6 +158,36 @@ def _access_for(decision: PublishDecision) -> ArtifactAccessRequest:
     if not decision.published_entry:
         return AUTOPUBLISH_ACCESS
     return kept_access(decision.published_entry, org_mode=True)
+
+
+# A link on the view host: /a/<link key>/ (artifact_hosts' 26-letter key).
+_LINK_PATH = re.compile(r"/a/[a-z2-7]{26}/?")
+# An address from before the artifact hosts: /a/<report id>/ (full-stack) or
+# /view/<user>/<report id>/ (static), on https.
+_OLD_ADDRESS_PATH = re.compile(r"/a/[A-Za-z0-9_-]{1,32}/?|/view/[^/]+/[^/]+/?")
+
+
+def has_current_link(entry: dict) -> bool:
+    """Whether a published entry's address is as current as the upload
+    service can make it: a link-key address, or one a publish since this
+    check began handed out (`link_checked`), which is the old kind only where
+    the service hands out no link (an environment without artifact hosts).
+    False for an address from before the artifact hosts that no publish has
+    checked, which one quiet republish turns into the app's link."""
+    if entry.get("link_checked"):
+        return True
+    url = entry.get("url")
+    if not isinstance(url, str) or not url:
+        return True
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return True
+    # Only an address recognisably from before is published again; anything
+    # else (another publisher's address, a website) is left as it is.
+    if parsed.scheme != "https" or _LINK_PATH.fullmatch(parsed.path):
+        return True
+    return not _OLD_ADDRESS_PATH.fullmatch(parsed.path)
 
 
 def needs_publish(folder: Path, artifacts_base: Path) -> PublishDecision:
@@ -198,6 +243,8 @@ def needs_publish(folder: Path, artifacts_base: Path) -> PublishDecision:
 
     published_mtime = entry.get("published_mtime")
     if isinstance(published_mtime, (int, float)) and current_mtime <= published_mtime:
+        if not has_current_link(entry):
+            return PublishDecision("link", None, is_fullstack, current_mtime, entry)
         return PublishDecision(None, REASON_UNCHANGED, is_fullstack, current_mtime)
 
     try:
@@ -206,6 +253,8 @@ def needs_publish(folder: Path, artifacts_base: Path) -> PublishDecision:
         return PublishDecision(None, REASON_CONVERSION_BUSY, is_fullstack, current_mtime)
     if digest is None or digest == entry.get("last_md5"):
         # None means "can't tell" — never republish on a guess.
+        if digest is not None and not has_current_link(entry):
+            return PublishDecision("link", None, is_fullstack, current_mtime, entry)
         return PublishDecision(None, REASON_UNCHANGED, is_fullstack, current_mtime)
     # `entry` rides along so the re-publish keeps the owner's access choice.
     return PublishDecision("changed", None, is_fullstack, current_mtime, entry)
@@ -233,6 +282,22 @@ def _active_workspace_id(scope) -> str | None:
     from cowork.common.settings.user_settings import get_user_settings
 
     return getattr(get_user_settings(scope), "hub_workspace_id", "") or None
+
+
+def org_publish_context(scope, *, lock_ttl_s: float) -> tuple[str, PublishKey]:
+    """The publish URL and an unminted PublishKey for an org-mode publish by
+    the scope's user, bound to their picked workspace. The key outlives the
+    lock TTL: an abandoned publish thread polls its job with it until the TTL
+    ends. Reads settings: run it off the loop."""
+    # Looked up per call, so a PublishKey replaced on its own module applies.
+    from cowork.services import artifact_publish_key
+
+    publish_url = _publish_url(scope)
+    key = artifact_publish_key.PublishKey(
+        str(scope.user_id), str(scope.org_id),
+        min_ttl_s=lock_ttl_s + 60.0, workspace_id=_active_workspace_id(scope),
+    )
+    return publish_url, key
 
 
 def _record(result: str, **fields: object) -> None:
@@ -398,9 +463,30 @@ async def _release(artifacts_base: Path, slug: str, *, scope) -> None:
     await run_efs_cleanup(partial(release, artifacts_base, slug), scope=scope)
 
 
-async def _acquire(artifacts_base: Path, slug: str, *, ttl_s: float, scope) -> bool:
+async def acquire_live_publish_lock(
+    folder: Path, scope, *, timeout_s: float = LIVE_PUBLISH_TIMEOUT_S
+) -> bool:
+    """Take *folder*'s publish lock, waiting up to *timeout_s* for its holder.
+    True when taken. A cancel during a take frees the lock it took, as in
+    _acquire."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    while True:
+        try:
+            if await _acquire(
+                folder.parent, folder.name, ttl_s=LIVE_PUBLISH_LOCK_TTL_S, scope=scope, deadline=True
+            ):
+                return True
+        except FilesystemBusy:
+            pass  # a busy file store is a busy lock: wait and try again
+        if loop.time() >= deadline:
+            return False
+        await asyncio.sleep(0.1)
+
+
+async def _acquire(artifacts_base: Path, slug: str, *, ttl_s: float, scope, deadline: bool = False) -> bool:
     """Take a slug's publish lock. True when taken. It waits for a file store
-    slot rather than failing.
+    slot rather than failing, unless *deadline* (run_efs's) is set.
 
     A cancel that lands while it waits for a slot leaves at once, and the
     lock is never taken. One that lands once the take runs waits for it, as
@@ -414,7 +500,7 @@ async def _acquire(artifacts_base: Path, slug: str, *, ttl_s: float, scope) -> b
         return taken
 
     try:
-        return await run_efs(take, scope=scope, deadline=False)
+        return await run_efs(take, scope=scope, deadline=deadline)
     except asyncio.CancelledError:
         if taken:
             await _release(artifacts_base, slug, scope=scope)
@@ -465,7 +551,7 @@ async def _publish_one(
                 publish_url=publish_url,
                 access=access or AUTOPUBLISH_ACCESS,
                 # Required, not optional, on this path: the publisher reads
-                # datasource secrets from the org-keyed connector vault, and
+                # datasource secrets from the scope's connector vault, and
                 # `vault_for_scope(None)` raises on an org deployment rather
                 # than falling back to the shared namespace root. We only ever
                 # get here with an org scope in hand (see the caller's guard).
@@ -733,7 +819,7 @@ async def autopublish_project_artifacts(
 # A remote turn whose pod named its artifacts opens and publishes only those
 # (`only_touched`), so this bounds how long the rest of the project waits for
 # a retry, such as an artifact whose publish failed, and how long a copy no
-# turn end claims waits for its id to be marked conflicted. A full listing
+# turn end claims waits to be logged as a duplicate. A full listing
 # that could not read a folder asks for the next location check alone, with
 # no publish (request_self_heal_for_unread_folders). Each replica keeps its
 # own requests and runs its own poll (scheduler._scheduler_loop calls
@@ -1078,10 +1164,10 @@ def _record_listing(
 
 
 async def _record_listed_locations(heal: SelfHeal) -> None:
-    """Read the id of every artifact folder in `heal`'s project, and mark an
-    id conflicted when its location row names another folder of the project,
-    unless the listing read the row's folder and found it gone or holding
-    another id, a stale row the id's next lookup moves
+    """Read the id of every artifact folder in `heal`'s project, and log a
+    folder as a duplicate when its id's location row names another folder
+    of the project, unless the listing read the row's folder and found it
+    gone or holding another id, a stale row the id's next lookup moves
     (artifact_locations.record_listed_folders). A turn end with the pod's
     list opens only the turn's own folders, so a copy no turn end claims,
     such as one a shell `cp -r` makes, is found here, at the first

@@ -140,6 +140,10 @@ MODEL_RESOURCE: dict[str, PersonalResource] = {
     "push_devices": PersonalResource.SETTINGS,
     # SettingService routes its own rows; ScopedSession leaves this table alone.
     "settings": PersonalResource.SETTINGS,
+    # A person's saved doc themes, kept with their appearance settings. The
+    # service also filters by the person, so a deployment that leaves settings
+    # shared still shows each person only their own.
+    "doc_theme": PersonalResource.SETTINGS,
 }
 
 # None keeps a store in each person's partition in every personal scope,

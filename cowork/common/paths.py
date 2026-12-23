@@ -10,22 +10,37 @@ entire install: preview/stable desktop builds set ``COWORK_HOME`` to
 Every default path in the codebase MUST derive from :func:`cowork_home` (via
 the settings classes or directly) — a path that hardcodes ``~/.cowork`` would
 silently leak across builds and defeat the isolation.
+
+With ``COWORK_HOME`` unset, the home depends on how the server was started. The
+desktop app always sets it except on prod, which runs an installed wheel, so a
+*source* run with it unset bypassed the app (a bare ``uv run cowork-server``,
+``cowork-dev-setup``, a ``.venv`` binary). Defaulting such a run to ``~/.cowork``
+migrated the production database ahead of the installed app more than once, so a
+source checkout defaults to ``~/.cowork-dev`` with a warning instead. An
+installed wheel keeps ``~/.cowork``.
 """
 
+import errno
+import logging
 import os
 import shutil
 import stat
 import time
+import tomllib
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from typing import BinaryIO
 
 from cowork.common.launch_environment import launch_value
 
+logger = logging.getLogger(__name__)
+
 _DEFAULT_HOME = Path.home() / ".cowork"
+_DEV_HOME = Path.home() / ".cowork-dev"
 
 _IS_WINDOWS = os.name == "nt"
 
@@ -47,6 +62,9 @@ O_BINARY = getattr(os, "O_BINARY", 0)
 # ``O_NONBLOCK`` is POSIX-only too. An open with it never waits on a FIFO at
 # the path; Windows has no FIFOs a path can name, so 0 there loses nothing.
 O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+# POSIX-only: an open of a terminal device never makes it the server's
+# controlling terminal. 0 on Windows, which has no such terminals.
+O_NOCTTY = getattr(os, "O_NOCTTY", 0)
 # Linux only: a descriptor that names a directory without opening it for
 # reading, so the open checks no permission. On NFS that is one ACCESS call
 # fewer per folder. 0 where the platform has none, and dir_child_stat then
@@ -59,6 +77,52 @@ _HELD_FILE_ATTEMPTS = 5
 _HELD_FILE_RETRY_S = 0.2
 
 
+def _is_source_checkout(root: Path) -> bool:
+    """True when *root* is a git checkout of cowork-server, not a built image.
+
+    A checkout has the repo's ``pyproject.toml`` (``name = "cowork-server"``) and
+    a ``.git`` entry (a directory, or a file in a worktree). The hosted Docker
+    image also runs from a copy of the repo but deletes ``.git`` while building,
+    and an installed wheel has neither, so both keep ``~/.cowork``.
+    """
+    pyproject = root / "pyproject.toml"
+    if not (root / ".git").exists() or not pyproject.is_file():
+        return False
+    try:
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return False
+    return data.get("project", {}).get("name") == "cowork-server"
+
+
+@cache
+def _running_from_source() -> bool:
+    # paths.py → common → cowork → repo root. Cached: fixed for the process.
+    return _is_source_checkout(Path(__file__).resolve().parents[2])
+
+
+@cache
+def _dev_home_fallback() -> Path:
+    """Return ``~/.cowork-dev`` and warn once that we steered off production.
+
+    Cached so a source run resolving paths many times logs the warning a single
+    time rather than on every ``cowork_home()`` call.
+    """
+    logger.warning(
+        "COWORK_HOME is unset while cowork-server runs from a source checkout; "
+        "defaulting to the isolated dev home %s instead of production "
+        "(~/.cowork). Set COWORK_HOME=~/.cowork to deliberately target "
+        "production, or COWORK_HOME=~/.cowork-dev to silence this warning.",
+        _DEV_HOME,
+    )
+    return _DEV_HOME
+
+
+def uses_default_production_home() -> bool:
+    """Only the implicit production fallback may inherit legacy Anton settings."""
+    return not launch_value("COWORK_HOME") and not _running_from_source()
+
+
 def cowork_home() -> Path:
     """Root directory for all cowork state (default ``~/.cowork``).
 
@@ -68,9 +132,16 @@ def cowork_home() -> Path:
     launch captured before it removed the variable from the environment
     (``cowork.common.launch_environment``). The desktop app sets it before the
     server process starts, so it is stable for the lifetime of a real run.
+
+    With ``COWORK_HOME`` unset, a source checkout gets ``~/.cowork-dev`` (with a
+    warning) and an installed wheel keeps ``~/.cowork``; see the module docstring.
     """
     raw = launch_value("COWORK_HOME")
-    return Path(raw).expanduser() if raw else _DEFAULT_HOME
+    if raw:
+        return Path(raw).expanduser()
+    if _running_from_source():
+        return _dev_home_fallback()
+    return _DEFAULT_HOME
 
 
 def pod_local_only(local_path: Path, name: str) -> Path:
@@ -265,7 +336,7 @@ def retry_while_file_is_held(*, operation: Callable[[], None]) -> None:
             time.sleep(_HELD_FILE_RETRY_S)
 
 
-def dir_mkdir(d: PinnedDir, name: str, *, mode: int = 0o777) -> None:
+def dir_mkdir(d: PinnedDir, name: str, mode: int = 0o777) -> None:
     if d.fd is not None:
         os.mkdir(name, mode, dir_fd=d.fd)
     else:
@@ -371,6 +442,7 @@ def dir_atomic_writer(
     *,
     mode: int | None = None,
     create_mode: int = 0o600,
+    require_mode: bool = False,
     temp_prefix: str = ".",
     replace: Callable[[PinnedDir, str, str], None] = dir_replace,
 ) -> Iterator[BinaryIO]:
@@ -381,7 +453,9 @@ def dir_atomic_writer(
     raises, *name* keeps its old file and the new one is removed. The new
     file is named ``<temp_prefix><name>.<hex>.tmp``. ``replace`` renames it
     over *name*; a caller passes its own only for a file ``dir_replace``
-    can't replace.
+    can't replace. Set *require_mode* when the volume is known to store
+    permissions. In that case a failed or ignored mode change aborts the
+    replacement before the caller copies any bytes.
     """
     if not is_child_name(name):
         raise ValueError("Write path must be a direct-child name")
@@ -394,9 +468,10 @@ def dir_atomic_writer(
                 try:
                     os.fchmod(stream.fileno(), mode)
                 except OSError:
-                    # A volume that keeps no modes, such as vfat, refuses the
-                    # change; the file is written all the same.
-                    pass
+                    if require_mode:
+                        raise
+                if require_mode and stat.S_IMODE(os.fstat(stream.fileno()).st_mode) != mode:
+                    raise OSError(errno.EIO, "The new file did not retain its requested permissions")
             yield stream
             stream.flush()
             os.fsync(stream.fileno())

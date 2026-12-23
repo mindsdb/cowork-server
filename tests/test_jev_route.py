@@ -321,6 +321,22 @@ _OWN = {"decision_model_url": "https://api.typesafe.ai/v1/systemone", "decision_
 
 
 @pytest.mark.parametrize(("fields", "model"), [
+    # MindsHub refuses Jev under ZDR, so it can't pick the browser's steps.
+    ({"planning_provider": "minds_cloud", "minds_api_key": "k"}, None),
+    # The organization's own model isn't on MindsHub, so it still does.
+    ({"planning_provider": "minds_cloud", "minds_api_key": "k", **_OWN}, "own"),
+])
+def test_under_zdr_only_the_organizations_own_model_picks_the_browsers_steps(fields, model, monkeypatch):
+    from cowork.services import browser
+
+    monkeypatch.setattr(browser, "own_model_reaches_browser", lambda: True)
+    settings = _user(**fields)
+    assert jev_route.decisions_model(settings, zdr_on=True) == model
+    assert jev_route.decisions_available(settings, zdr_on=True) is (model is not None)
+    assert jev_route.browser_needs_zdr(settings) is (model is None)
+
+
+@pytest.mark.parametrize(("fields", "model"), [
     # What the settings otherwise allow: Jev on MindsHub for an LLM on it...
     ({"planning_provider": "minds_cloud", "minds_api_key": "k", **_OWN}, "mindshub"),
     # ...and nothing when Jev is off or the LLM is elsewhere.
@@ -442,6 +458,31 @@ async def test_a_hosted_server_dials_an_own_endpoint_at_its_vetted_address(monke
 
     assert route.direct and not route.error
     assert seen == {"host": "93.184.216.34", "header": "decide.example.com", "sni": "decide.example.com"}
+
+
+@pytest.mark.asyncio
+async def test_an_international_host_is_resolved_and_named_in_its_ascii_form(monkeypatch):
+    # Python encodes a Unicode name with IDNA 2003, which turns straße.de into
+    # strasse.de, another domain.
+    seen, asked = {}, []
+
+    def handler(request):
+        seen.update(sni=request.extensions.get("sni_hostname"), header=request.headers["host"])
+        return httpx.Response(200, json=_body())
+
+    _hosted(monkeypatch, ["93.184.216.34"])
+    resolve = jev_route._RESOLVER
+    monkeypatch.setattr(jev_route, "_RESOLVER", lambda host, port, type=None: asked.append(host) or resolve(host, port))
+    monkeypatch.setattr(jev_route, "_PINNED_TRANSPORT", httpx.MockTransport(handler))
+
+    route = await jev_route.decide(
+        target=jev_route.JevTarget(url="https://xn--strae-oqa.de/v1/systemone", api_key="own"),
+        messages=MESSAGES, model="jev", timeout_seconds=1.0, min_p_direct=0.5,
+    )
+
+    assert route.direct and not route.error
+    assert asked == ["xn--strae-oqa.de"]
+    assert seen == {"sni": "xn--strae-oqa.de", "header": "xn--strae-oqa.de"}
 
 
 @pytest.mark.asyncio

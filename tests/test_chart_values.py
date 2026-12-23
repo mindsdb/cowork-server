@@ -70,7 +70,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from _hosted_command import graceful_shutdown_seconds, hosted_command, image_cmd
+from _hosted_command import graceful_shutdown_seconds, hosted_command, image_cmd, image_env
 from cowork.common.settings.app_settings import AppSettings, TurnQueueSettings
 from cowork.services.connectors.datasource_capabilities import DatasourceManifest, load_datasource_capabilities
 
@@ -92,6 +92,9 @@ CUSTOM_API_FLAG = "COWORK_TURN_CUSTOM_API_ENABLED"
 # API connections; the change that turns one on adds it here and to its values file.
 CUSTOM_API_ENVIRONMENTS: frozenset[str] = frozenset({"staging", "prod"})
 CUSTOM_MCP_FLAG = "COWORK_TURN_CUSTOM_MCP_ENABLED"
+# Environments whose turns carry custom MCP servers; the change that turns one on
+# adds it here and to its values file, after auth's and the gateway's switch.
+CUSTOM_MCP_ENVIRONMENTS: frozenset[str] = frozenset({"staging"})
 # The exact methods each enabled environment offers.
 OFFERED_METHODS: dict[str, frozenset[str]] = {
     "staging": frozenset({"mysql:host-password", "postgres:host-port"}),
@@ -241,16 +244,17 @@ def test_custom_api_turns_are_off_in_the_code_and_the_base_and_on_only_where_lis
         )
 
 
-def test_custom_mcp_turns_are_off_in_the_code_the_base_and_every_environment(base, monkeypatch):
-    """Merging turns nothing on: each environment's own change, after auth's and the gateway's, sets it."""
+def test_custom_mcp_turns_are_off_in_the_code_and_the_base_and_on_only_where_listed(base, monkeypatch):
+    """Each environment's own change, after auth's and the gateway's, turns it on; a PR
+    environment, which renders the base alone, stays off."""
     monkeypatch.delenv(CUSTOM_MCP_FLAG, raising=False)
     assert TurnQueueSettings().custom_mcp_enabled is False
     assert _deployment(BASE)["customMcpTurnsEnabled"] == "false"
     assert _entry(base, CUSTOM_MCP_FLAG).value == "{{ $.Values.customMcpTurnsEnabled }}"
     for env_values in ENVIRONMENTS:
-        assert _deployment(env_values).get("customMcpTurnsEnabled") in (None, "false"), (
-            f"{env_values.name} turns custom MCP turns on"
-        )
+        environment = env_values.stem.removeprefix("values-")
+        expected = "true" if environment in CUSTOM_MCP_ENVIRONMENTS else None
+        assert _deployment(env_values).get("customMcpTurnsEnabled") == expected, f"{env_values.name} flips custom MCP turns"
         assert not [e for e in _env(env_values) if e.name == CUSTOM_MCP_FLAG], (
             f"{env_values.name} declares {CUSTOM_MCP_FLAG}; set deployment.customMcpTurnsEnabled instead"
         )
@@ -456,6 +460,41 @@ def test_the_image_command_is_the_final_stages_last_cmd(monkeypatch, tmp_path):
     monkeypatch.setattr("_hosted_command.DOCKERFILE", dockerfile)
 
     assert image_cmd() == ["final", "--timeout-graceful-shutdown", "20"]
+
+
+def test_the_image_bounds_mallocs_arenas():
+    """Without a bound, glibc keeps up to 8 arenas per CPU the pod sees, each
+    holding the memory its threads freed, and a hosted pod climbs to its limit
+    between deploys (the Dockerfile's ENV comment has the prod numbers)."""
+    arenas = image_env().get("MALLOC_ARENA_MAX")
+    assert arenas is not None, "the image no longer sets MALLOC_ARENA_MAX"
+    assert arenas.isdigit() and 1 <= int(arenas) <= 4, f"MALLOC_ARENA_MAX={arenas!r} is not a small bound"
+
+
+@pytest.mark.parametrize("values", RENDERED, ids=lambda p: p.name)
+def test_no_values_file_replaces_the_images_arena_bound(values):
+    """A container env entry replaces the image's ENV, so a values file could
+    drop the bound with no change to the Dockerfile."""
+    assert "MALLOC_ARENA_MAX" not in [entry.name for entry in _env(values)], f"{values.name} sets MALLOC_ARENA_MAX"
+
+
+def test_the_image_env_is_the_final_stages_and_skips_comments(monkeypatch, tmp_path):
+    """Docker sets only the final stage's ENV, joins continuation lines and
+    drops comment lines inside them, so a comment naming the setting must
+    never count as setting it."""
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text(
+        "FROM python AS builder\n"
+        "ENV MALLOC_ARENA_MAX=9\n"
+        "FROM python AS final\n"
+        "# ENV MALLOC_ARENA_MAX=2\n"
+        'ENV PATH="/app/.venv/bin:$PATH" \\\n'
+        "    # MALLOC_ARENA_MAX=3 \\\n"
+        "    HOME=/home/app\n"
+    )
+    monkeypatch.setattr("_hosted_command.DOCKERFILE", dockerfile)
+
+    assert image_env() == {"PATH": "/app/.venv/bin:$PATH", "HOME": "/home/app"}
 
 
 @pytest.mark.parametrize("values", RENDERED, ids=lambda p: p.name)

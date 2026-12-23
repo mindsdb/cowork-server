@@ -158,7 +158,7 @@ SKILL_ARCHIVE_TOO_MANY_FILES = "This skill archive holds too many files."
 # Desktop seeding (unkeyed store, DB sentinel) lives in migrations.py and shares
 # this version; org seeding (per-org store, file marker) is a SkillService method.
 BUILTIN_SKILLS_DIR = Path(__file__).parent.parent / "skills_builtin"
-BUILTIN_SKILLS_VERSION = 3
+BUILTIN_SKILLS_VERSION = 10
 # Versioned identity manifest. Authorization must not depend on the packaged
 # directory being readable: an incomplete image must not make an existing
 # shared-volume copy mutable.
@@ -391,8 +391,9 @@ def _used_in(skill: Skill, *, project_name: str | None) -> bool:
         return not skill.projects
     if project_name in skill.projects:
         return True
-    # A person's own General answers to `general`, the default project's
-    # name (ENG-4943).
+    # A person's built-in "My workspace" answers to `general` (ENG-4943), as
+    # ProjectService.get_or_provision_by_name_or_none resolves it, whichever
+    # project they picked as their default (ENG-5823).
     from cowork.services.projects import GENERAL_PROJECT, is_own_general
 
     return is_own_general(project_name) and GENERAL_PROJECT in skill.projects
@@ -449,7 +450,7 @@ def _selected_turn_skills(
             # another org's store — reject it.
             logger.warning("turn skills: dropping %r (symlinked skill directory)", slug)
             continue
-        if not (skill_dir / SKILL_FILE).exists():
+        if not service._is_the_users_skill(skill_dir, recheck=True) or not (skill_dir / SKILL_FILE).exists():
             continue
         try:
             validate_name(slug)
@@ -1666,7 +1667,7 @@ class SkillService:
             if entry.is_dir() and (entry / SKILL_FILE).exists() and not self._is_the_users_skill(entry)
         )
 
-    def _is_the_users_skill(self, skill_dir: Path) -> bool:
+    def _is_the_users_skill(self, skill_dir: Path, *, recheck: bool = False) -> bool:
         """Whether the store's skill folder ``skill_dir`` counts as the user's own.
 
         On the desktop (protect_desktop_project_dirs) the store is a folder in
@@ -1676,10 +1677,10 @@ class SkillService:
         owns, would be listed as the user's, linked into every project and
         read by every turn, its scripts included. So it counts only while
         every entry in it is the user's (first_entry_not_the_users), and one
-        that isn't is left out with a warning. The verdict holds for the
-        folder for as long as this process runs (_SKILL_FOLDER_VERDICTS):
-        the desktop closed the home before it started the server, so no other
-        account can add an entry since. Elsewhere every folder counts.
+        that isn't is left out with a warning. Check again when selecting
+        a skill to use in place. An edit inside a nested directory can add
+        a link without changing the identity of the top folder. Elsewhere
+        every folder counts.
         """
         if not get_app_settings().protect_desktop_project_dirs:
             return True
@@ -1689,15 +1690,15 @@ class SkillService:
             return False
         key = (str(skill_dir), seen.st_dev, seen.st_ino)
         verdict = _SKILL_FOLDER_VERDICTS.get(key)
-        if verdict is None:
-            found = first_entry_not_the_users(skill_dir)
-            verdict = found is None
-            if found is not None:
+        if verdict is None or recheck:
+            found = first_entry_not_the_users(skill_dir, reject_links=True)
+            if found is not None and verdict is not False:
                 logger.warning(
-                    "Left a skill out: an entry in its folder isn't yours. Remove the skill's folder, or ask "
-                    "an administrator to, and restart Cowork",
+                    "Left a skill out because its folder contains an unchecked link or an entry that could "
+                    "not be verified as yours. Check the folder and restart Cowork",
                     extra={"event": "skill_left_out", "reason": found.refusal().reason},
                 )
+            verdict = found is None
             _SKILL_FOLDER_VERDICTS[key] = verdict
         return verdict
 

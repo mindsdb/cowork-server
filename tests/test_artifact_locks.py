@@ -11,6 +11,8 @@ import json
 import os
 import time
 
+import pytest
+
 from cowork.services import artifact_locks as locks
 from cowork.services.artifacts import _user_files, content_mtime
 
@@ -92,3 +94,28 @@ def test_unwritable_base_reports_not_acquired(tmp_path):
         assert locks.acquire(base, "dash", ttl_s=60) is False
     finally:
         base.chmod(0o700)
+
+
+# The slug comes from a folder an HTTP route resolved (quick edits, saves):
+# a lock is only ever a plain file inside the locks folder (Snyk path check).
+
+
+@pytest.mark.parametrize("slug", ["", ".", "..", "../outside", "a/b", "a\\b", "x\0y", "/etc/passwd"])
+def test_a_slug_that_could_name_another_place_takes_no_lock(tmp_path, slug):
+    from cowork.services import artifact_locks
+
+    assert artifact_locks.acquire(tmp_path, slug, ttl_s=60) is False
+    # Refresh and release do nothing, and never raise.
+    artifact_locks.refresh(tmp_path, slug)
+    artifact_locks.release(tmp_path, slug)
+    assert not (tmp_path.parent / "outside.lock").exists()
+    assert not any(tmp_path.rglob("*.lock"))
+
+
+def test_a_plain_slug_still_locks(tmp_path):
+    from cowork.services import artifact_locks
+
+    assert artifact_locks.acquire(tmp_path, "sales-dashboard_2", ttl_s=60) is True
+    assert (tmp_path / ".locks" / "sales-dashboard_2.lock").is_file()
+    artifact_locks.release(tmp_path, "sales-dashboard_2")
+    assert not (tmp_path / ".locks" / "sales-dashboard_2.lock").exists()

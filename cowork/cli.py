@@ -19,7 +19,7 @@ from uvicorn.main import STARTUP_FAILURE
 
 from cowork import app_secret, launch_switches
 from cowork.coding.processes import terminate_descendants
-from cowork.common.launch_environment import scrub_launch_environment
+from cowork.common.launch_environment import scrub_launch_environment, scrub_python_launch_environment
 from cowork.common.settings.app_settings import (
     EXPORT_PDF_ENGINE_VAR,
     EXPORT_RENDER_URL_VAR,
@@ -30,6 +30,7 @@ from cowork.common.settings.app_settings import (
     settings_env_files,
 )
 from cowork.dev_setup import run_dev_setup
+from cowork.realtime.limits import uvicorn_ws_options
 
 # Long enough for in-flight requests to finish, short enough that a supervisor
 # never has to escalate to SIGKILL.
@@ -73,6 +74,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     # Taken from the spawn environment only, before the .env file below joins
     # it: that file is writable by agent code.
     stdin_protocol = os.environ.get(app_secret.STDIN_FLAG)
+    app_secret.record_launch_protocol(stdin_protocol)
     # The launch hand-off comes first, before anything else could read stdin,
     # and whatever the settings say about tenancy: the .env file could
     # otherwise name org tenancy to skip it. A hand-off that is missing, late
@@ -149,9 +151,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     # Every process this server starts inherits its environment: git, project
     # commands, terminals, the Codex app-server and anton's cells. Move this
     # server's own COWORK_* and MINDSHUB_* variables out of it, now that the
-    # cached settings hold them; the server reads them from
-    # cowork.common.launch_environment from here on.
-    scrub_launch_environment()
+    # cached settings hold them. For older desktop launchers, capture any
+    # connector secrets that still arrived in the environment too.
+    scrub_launch_environment(desktop_handoff=app_secret.held_handoff() is not None)
+    scrub_python_launch_environment()
     port = settings.port
     host = settings.host
     # A SIGTERM from the desktop, a logout or a system shutdown must end the
@@ -171,6 +174,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         workers=1,
         log_config=str(Path(__file__).with_name("logging.json")),
         timeout_graceful_shutdown=SHUTDOWN_GRACE_SECONDS,
+        **uvicorn_ws_options(),
     )
     server = uvicorn.Server(config)
     stdin_closed = threading.Event()

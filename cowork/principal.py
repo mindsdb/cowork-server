@@ -121,19 +121,10 @@ class TrustedHeaderMiddleware(BaseHTTPMiddleware):
         self._personal_partitions = personal_partitions
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint):
-        # A genuine CORS preflight never carries identity headers — but
-        # OPTIONS alone doesn't prove that, and neither does
-        # Access-Control-Request-Method alone: it's caller-controlled, so an
-        # anonymous caller could set it on a bare OPTIONS request with no
-        # Origin to reopen the same bypass. A browser preflight always
-        # carries both together; require both.
-        if (
-            request.method == "OPTIONS"
-            and request.headers.get("origin")
-            and request.headers.get("access-control-request-method")
-        ):
-            return await call_next(request)
-
+        # No CORS preflight reaches this layer: CORSMiddleware sits outside it
+        # and answers every OPTIONS that carries Origin and
+        # Access-Control-Request-Method itself. So no request header, Origin
+        # included, decides whether identity is needed.
         if request.url.path in _EXEMPT_PATHS or request.url.path in self._exempt_paths:
             return await call_next(request)
 
@@ -141,10 +132,10 @@ class TrustedHeaderMiddleware(BaseHTTPMiddleware):
         # pass-through below: otherwise a path like ``/%2e%2e/api/...`` reads as
         # the page shell here, names no person, and then normalizes onto an API
         # route served as the operator view. The proxy already blocks this; this
-        # is the same guard on the server side.
-        if self._personal_partitions and any(
-            segment in (".", "..") for segment in request.url.path.split("/")
-        ):
+        # is the same guard on the server side. It applies in every mode: behind
+        # the cloud's no-auth WebSocket Ingress such a path could otherwise carry
+        # identity headers nobody verified onto a route.
+        if any(segment in (".", "..") for segment in request.url.path.split("/")):
             return JSONResponse({"detail": "Bad Request"}, status_code=400)
 
         # Every data route sits under /api/. The rest is the web UI's page
@@ -280,10 +271,28 @@ def hub_credential_for(request: Request | None, *, org_mode: bool, org_id: str |
     ``X-MindsHub-Authorization``, which may name another org of the caller's
     than the one the request is scoped to. Local server: that header, which
     the desktop app sends with its hub calls (``mindshub_credential``); this
-    server's own ``Authorization`` is never forwarded. Empty without one."""
+    server's own ``Authorization`` is never forwarded. Empty without one,
+    and always empty on a self-hosted server, which forwards nothing to MindsHub."""
+    return select_hub_credential(
+        org_mode=org_mode,
+        org_id=org_id,
+        org_bearer=caller_bearer(request),
+        local_credential=mindshub_credential(request),
+    )
+
+
+def select_hub_credential(*, org_mode: bool, org_id: str | None, org_bearer: str, local_credential: str) -> str:
+    """Which MindsHub credential this server acts as the caller with: in
+    hosted org mode ``org_bearer`` (the gateway-validated ``Authorization``),
+    and only with an org in scope; on a local server ``local_credential``,
+    whichever the surface has (``hub_credential_for``'s header, a turn's
+    held credential). Always empty on a self-hosted server, which forwards
+    nothing to MindsHub."""
+    if get_app_settings().deployment_kind == "self-hosted":
+        return ""
     if org_mode:
-        return caller_bearer(request) if org_id else ""
-    return mindshub_credential(request)
+        return org_bearer if org_id else ""
+    return local_credential
 
 
 def is_session_jwt(credential: str) -> bool:
@@ -360,8 +369,10 @@ def mindshub_credential(request: Request | None) -> str:
     origin so it can't leak elsewhere" is supposed to prevent. Empty is the right
     answer instead: the caller has no MindsHub credential, and the surfaces this
     feeds are all fail-closed.
+
+    A self-hosted server forwards no credential to MindsHub: always empty there.
     """
-    if request is None:
+    if request is None or get_app_settings().deployment_kind == "self-hosted":
         return ""
     explicit = request.headers.get(HEADER_HUB_CREDENTIAL, "")
     if explicit.lower().startswith("bearer "):

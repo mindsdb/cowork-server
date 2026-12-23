@@ -3,8 +3,9 @@
 The default is `LOG_LEVEL=WARNING`, `LOG_FORMAT=json`, `ACCESS_LOG_MODE=errors`.
 Dev/PR charts use errors-only access; staging/production retain ordinary successes
 with `ACCESS_LOG_MODE=all`. Access has its own handler, independent of LOG_LEVEL.
-Successful GET/HEAD probes at `/health`, `/api/v1/health`, `/api/v1/health/` and
-`/api/v1/health/live` are quiet in both modes. Failed probes remain visible.
+Successful GET/HEAD probes at `/health`, `/api/v1/health`, `/api/v1/health/`,
+`/api/v1/health/live` and `/api/v1/health/ready` are quiet in both modes. Failed
+probes remain visible.
 
 The HTTP boundary emits one final refusal for 4xx and a failure for 5xx or an
 escaping streamed exception. `x-request-id` accepts UUID/32-hex correlation IDs;

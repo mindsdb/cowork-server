@@ -303,6 +303,32 @@ def test_fully_drained_map_keeps_a_still_served_pin():
     assert s.resolved_coding_model == "haiku"
 
 
+# ENG-4707: balance use off with a window spent locks every chat row, so each role
+# keeps its stored model (stop card) rather than moving onto a balance-paid one.
+PLAN_STOPPED_MAP = json.dumps({
+    "mindshub_air": False,  # window_allowance_exhausted
+    "sonnet": False,  # window_allowance_exhausted
+    "haiku": False,  # window_allowance_exhausted
+    "opus": False,  # model_not_in_tier
+})
+
+
+def test_a_plan_stop_on_every_chat_row_keeps_every_stored_role_model():
+    s = _pinned(
+        minds_model_enabled=PLAN_STOPPED_MAP, planning_model="sonnet", coding_model="haiku", router_model="opus",
+    )
+    assert s.resolved_planning_model == "sonnet"
+    assert s.resolved_coding_model == "haiku"
+    assert s.resolved_router_model == "opus"
+
+
+def test_a_plan_stop_on_every_chat_row_keeps_the_unset_roles_default():
+    s = _pinned(minds_model_enabled=PLAN_STOPPED_MAP)
+    assert s.coding_model == "mindshub_air"
+    assert s.resolved_coding_model == "mindshub_air"
+    assert s.resolved_gate_model == "mindshub_air"
+
+
 def test_retired_pin_with_nothing_enabled_falls_back_to_first_served():
     # Hard-block: pin absent from a non-empty catalogue (retired/foreign)
     # and nothing enabled — the removed id 404s every turn, so fall back to a

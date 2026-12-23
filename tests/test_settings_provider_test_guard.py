@@ -28,17 +28,21 @@ real outbound request.
 from __future__ import annotations
 
 import asyncio
+import json
 
+import httpx
 import pytest
 
+import cowork.services.providers as providers_service
 from cowork import app_secret
 from cowork.api.v1.endpoints import settings as settings_endpoint
-from cowork.common.settings.app_settings import default_minds_api_host
+from cowork.common.settings.app_settings import default_minds_api_host, get_app_settings
 from cowork.common.settings.user_settings import UserSettings
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.handlers.turn_errors import GatewayDenial
 from cowork.services.providers import ProviderPingResults
 from tests._launch_handoff import GOOD
+from _self_hosted import enable_self_hosted
 
 STORED_KEY = "sk-stored-do-not-leak"
 STORED_MINDS_URL = "https://mdb.ai"
@@ -51,7 +55,7 @@ def pinged(monkeypatch):
     """Capture what would have been sent, instead of sending it."""
     seen: list[dict] = []
 
-    async def _fake_ping(providers):
+    async def _fake_ping(providers, *, minds_fallback_url=None):
         seen.extend(providers)
         return ProviderPingResults(
             statuses={p.get("type"): "ok" for p in providers},
@@ -467,7 +471,7 @@ def pinged_with_a_fuse_denial(monkeypatch):
     """ping_providers answers minds-cloud with the free-Air fuse, others ok."""
     seen: list[dict] = []
 
-    async def _fake_ping(providers):
+    async def _fake_ping(providers, *, minds_fallback_url=None):
         seen.extend(providers)
         denials = {
             p.get("type"): GatewayDenial(
@@ -543,3 +547,153 @@ def test_the_reasons_reach_the_wire_in_camel_case(monkeypatch, pinged_with_a_fus
         "minds-cloud": {"code": "free_air_daily_spend_fuse_exceeded", "resetAt": _FUSE_RESET_AT},
     }
     assert body["providerStatus"] == {"minds-cloud": "fail", "anthropic": "ok"}
+
+
+# ── A self-hosted server with no MindsHub URL ────────────────────────
+# No stored key and no typed key without a URL ever reaches a MindsHub host
+# the operator did not set. These leave ping_providers real and count the
+# HTTP requests the probes would make.
+
+OPERATOR_MINDS_URL = "https://hub.example.com/v1"
+RENDERER_CARD = {"type": "minds-cloud", "apiKey": "***", "mindsUrl": "https://api.mindshub.ai"}
+
+
+@pytest.fixture()
+def sent(monkeypatch):
+    urls: list[str] = []
+
+    class _Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, headers=None):
+            urls.append(url)
+            return httpx.Response(200)
+
+        async def post(self, url, headers=None, json=None):
+            urls.append(url)
+            return httpx.Response(200, json={})
+
+    monkeypatch.setattr(providers_service.httpx, "AsyncClient", _Client)
+    return urls
+
+
+@pytest.fixture(params=[False, True], ids=["no-minds-url", "minds-url"])
+def self_hosted(request, monkeypatch):
+    """A self-hosted server; the param says whether the operator set MINDS_URL."""
+    monkeypatch.delenv("MINDS_URL", raising=False)
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
+    enable_self_hosted(monkeypatch)
+    if request.param:
+        monkeypatch.setenv("MINDS_URL", OPERATOR_MINDS_URL)
+    get_app_settings.cache_clear()
+    yield request.param
+    get_app_settings.cache_clear()
+
+
+@pytest.fixture()
+def desktop(monkeypatch):
+    monkeypatch.delenv("MINDS_URL", raising=False)
+    monkeypatch.delenv("COWORK_DEPLOYMENT_KIND", raising=False)
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
+    get_app_settings.cache_clear()
+    yield
+    get_app_settings.cache_clear()
+
+
+def _validate(body: dict) -> dict:
+    return asyncio.run(
+        settings_endpoint.validate_provider_endpoint(settings_endpoint._ValidateProviderBody(**body), LOCAL_SCOPE)
+    )
+
+
+def test_self_hosted_typed_key_without_a_url_is_sent_only_to_a_set_minds_url(self_hosted, monkeypatch, sent):
+    _deployment(monkeypatch, minds_api_key=STORED_KEY)
+    result = _test_providers([{"type": "minds-cloud", "apiKey": "mdb_typed"}])
+    if self_hosted:
+        assert result["providerStatus"]["minds-cloud"] == "ok"
+        assert sent and all(url.startswith(OPERATOR_MINDS_URL) for url in sent)
+    else:
+        assert result["providerStatusDetails"]["minds-cloud"] == "missing MindsHub URL: set MINDS_URL"
+        assert sent == []
+
+
+def test_self_hosted_validate_minds_without_a_url_is_sent_only_with_a_set_minds_url(self_hosted, monkeypatch, sent):
+    _deployment(monkeypatch, minds_api_key=STORED_KEY)
+    result = _validate({"provider": "minds", "apiKey": "mdb_typed"})
+    if self_hosted:
+        assert sent and all(url.startswith(OPERATOR_MINDS_URL) for url in sent)
+    else:
+        assert result == {"ok": False, "error": "missing MindsHub URL: set MINDS_URL"}
+        assert sent == []
+
+
+@pytest.mark.parametrize("providers_json", [None, json.dumps([RENDERER_CARD])], ids=["no-card", "renderer-card"])
+def test_self_hosted_never_sends_the_stored_key_to_the_default_host(self_hosted, monkeypatch, sent, providers_json):
+    fields = {"minds_api_key": STORED_KEY}
+    if providers_json:
+        fields["providers_json"] = providers_json
+    _deployment(monkeypatch, **fields)
+    result = _test_providers([RENDERER_CARD])
+    assert REFUSAL in result["providerStatusDetails"]["minds-cloud"]
+    assert sent == []
+
+
+def test_self_hosted_with_no_body_pings_no_stored_minds_card(self_hosted, monkeypatch, sent):
+    _deployment(monkeypatch, minds_api_key=STORED_KEY)
+    result = asyncio.run(settings_endpoint.test_providers(scope=LOCAL_SCOPE, body=None))
+    assert ("minds-cloud" in result["providerStatus"]) is self_hosted
+    assert bool(sent) is self_hosted
+    assert all(url.startswith(OPERATOR_MINDS_URL) for url in sent)
+
+
+def test_self_hosted_stored_key_goes_to_the_minds_url_the_operator_set(monkeypatch, sent):
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
+    enable_self_hosted(monkeypatch)
+    monkeypatch.setenv("MINDS_URL", OPERATOR_MINDS_URL)
+    get_app_settings.cache_clear()
+    try:
+        _deployment(monkeypatch, minds_api_key=STORED_KEY)
+        result = _test_providers([{"type": "minds-cloud", "apiKey": "***", "mindsUrl": "https://hub.example.com"}])
+        assert result["providerStatus"]["minds-cloud"] == "ok"
+        assert sent and all(url.startswith("https://hub.example.com/") for url in sent)
+    finally:
+        get_app_settings.cache_clear()
+
+
+def test_self_hosted_typed_key_with_an_explicit_url_still_goes_out(self_hosted, monkeypatch, sent):
+    _deployment(monkeypatch, minds_api_key=STORED_KEY)
+    result = _test_providers([{"type": "minds-cloud", "apiKey": "mdb_typed", "mindsUrl": "https://api.mindshub.ai"}])
+    assert result["providerStatus"]["minds-cloud"] == "ok"
+    assert sent and all(url.startswith("https://api.mindshub.ai/") for url in sent)
+    sent.clear()
+    assert _validate({"provider": "minds", "apiKey": "mdb_typed", "baseUrl": "https://api.mindshub.ai"})["ok"] is True
+    assert sent
+
+
+def test_desktop_stored_key_and_no_url_still_reach_the_default_host(desktop, monkeypatch, sent):
+    host = default_minds_api_host()
+    _deployment(monkeypatch, minds_api_key=STORED_KEY, providers_json=json.dumps([{**RENDERER_CARD, "mindsUrl": host}]))
+    result = _test_providers([{"type": "minds-cloud", "apiKey": "***", "mindsUrl": host}])
+    assert result["providerStatus"]["minds-cloud"] == "ok"
+    sent.clear()
+    _test_providers([{"type": "minds-cloud", "apiKey": "mdb_typed"}])
+    assert sent and all(url.startswith(host) for url in sent)
+    sent.clear()
+    _validate({"provider": "minds", "apiKey": "mdb_typed"})
+    assert sent and all(url.startswith(host) for url in sent)
+
+
+def test_desktop_validate_minds_without_a_url_reads_no_stored_settings(desktop, monkeypatch, sent):
+    def unreadable(session):
+        raise AssertionError("read the stored settings")
+
+    monkeypatch.setattr(settings_endpoint, "unit_setting_service", unreadable)
+    _validate({"provider": "minds", "apiKey": "mdb_typed"})
+    assert sent and all(url.startswith(default_minds_api_host()) for url in sent)

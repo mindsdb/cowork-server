@@ -28,9 +28,6 @@ STATEMENT_LOGGER = "cowork.db.statements"
 
 @pytest.fixture
 def slow_lines(monkeypatch, caplog):
-    # The migration tests' alembic env calls fileConfig, which disables every
-    # logger that existed before it for the rest of the session.
-    monkeypatch.setattr(logging.getLogger(STATEMENT_LOGGER), "disabled", False)
     caplog.set_level(logging.WARNING, logger=STATEMENT_LOGGER)
 
     def lines() -> list[logging.LogRecord]:

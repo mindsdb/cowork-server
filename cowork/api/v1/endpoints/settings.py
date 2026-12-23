@@ -33,9 +33,10 @@ from cowork.api.v1.permissions import (
     WindowProof,
     require,
 )
+from cowork.coding.project_models import canonical_model_id, refuse_router_model
 from cowork.common.paths import cowork_home
 from cowork.common.private_project import PrivateFolderRefused, shown_from_home
-from cowork.db.scoped import ScopedSession, TenantScope, get_tenant_scope, unsafe_unscoped_session
+from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.session import get_session
 from cowork.db.units import run_db
 from cowork.handlers.jev_route import is_web_address
@@ -52,22 +53,21 @@ from cowork.schemas.settings import (
 from cowork.services.providers import (
     MODEL_RESTRICTED_REASON,
     MODEL_VALUE_SETTINGS,
-    MindsModelListing,
+    ZDR_RESTRICTED_REASON,
     check_config_status,
     fetch_minds_models,
     fetch_org_model_catalog,
     matches_desktop_origin,
     model_value_rejection,
-    persist_enabled_model_map,
-    persist_image_model_map,
-    persist_member_restrictions,
-    persist_org_model_availability,
-    persist_role_defaults_map,
     ping_providers,
     resolve_stored_key,
+    router_display,
+    router_model_ids,
     validate_provider as validate_provider_svc,
     warm_enabled_model_map,
+    zdr_blocked_ids,
 )
+from cowork.services.model_list_refresh import note_saved_model_list_refreshed, persist_catalog_maps
 from cowork.services.org_branding import remove_brand_skill
 from cowork.services.settings import SettingService, unit_setting_service
 
@@ -78,6 +78,7 @@ from cowork.common.settings.app_settings import (
     RECOMMENDED_MODELS,
     RECOMMENDED_PAIR,
     default_minds_api_host,
+    get_app_settings,
     read_settings_text,
     settings_file_may_be_read,
     write_settings_file,
@@ -87,6 +88,7 @@ from cowork.common.settings.user_settings import (
     UserSettings,
     inference_api_key_str,
     minds_role_start_models,
+    mindshub_url_configured,
     provider_api_key_str,
     setting_is_org_scoped,
 )
@@ -168,6 +170,71 @@ def _reject_malformed_role_defaults(updates: dict[str, Any]) -> None:
         )
 
 
+_ROLE_PROVIDER_KEYS = ("planning_provider", "coding_provider", "router_provider")
+_OWN_MODEL_CREDENTIAL_KEYS = (
+    "anthropic_api_key",
+    "openai_api_key",
+    "gemini_api_key",
+    "openai_compatible_api_key",
+    "openai_base_url",
+)
+
+
+def _is_mindshub(provider: object) -> bool:
+    """Whether a provider value names MindsHub, in any spelling a client sends.
+
+    The one place that decides this: the role fields arrive as ``minds_cloud``,
+    but the renderer's ``providers_json`` and ``model_overrides`` entries say
+    ``minds-cloud``, so dashes, capitals and surrounding spaces all count.
+    """
+    return str(provider or "").strip().lower().replace("-", "_") == Provider.MINDS_CLOUD.value
+
+
+def _reject_own_model_in_org(scope: TenantScope, updates: dict[str, Any]) -> None:
+    """400 on a write that would run an organization on its own model provider.
+
+    Org mode runs every turn on MindsHub with a key minted for the turn
+    (``turnqueue/producer.py``), so another provider, its endpoint or its key
+    is never used there. Accepting one only left Settings showing a provider
+    that cannot run. Clearing a value (an empty string or a DELETE) is still
+    allowed, so an organization holding such rows can remove them. Local mode,
+    which runs the person's own provider, is unaffected.
+    """
+    if not scope.org_mode:
+        return
+    refused: list[str] = []
+    for key, value in (updates or {}).items():
+        if value is None or value == "***":
+            continue
+        if key in _ROLE_PROVIDER_KEYS:
+            if str(value).strip() and not _is_mindshub(value):
+                refused.append(key)
+        elif key in _OWN_MODEL_CREDENTIAL_KEYS:
+            if str(value).strip():
+                refused.append(key)
+        elif key in ("providers_json", "model_overrides"):
+            try:
+                parsed = json.loads(value) if isinstance(value, str) and value.strip() else None
+            except ValueError:
+                continue  # malformed JSON is the field validation's to refuse
+            if key == "providers_json" and isinstance(parsed, list):
+                named = [c.get("type") for c in parsed if isinstance(c, dict)]
+            elif key == "model_overrides" and isinstance(parsed, dict):
+                named = [o.get("providerType") for o in parsed.values() if isinstance(o, dict)]
+            else:
+                named = []
+            if any(p and not _is_mindshub(p) for p in named):
+                refused.append(key)
+    if refused:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "This organization's agent runs on MindsHub, so it can't use another "
+                f"model provider, endpoint or key ({', '.join(sorted(refused))})."
+            ),
+        )
+
+
 async def _reject_unservable_models(
     scope: TenantScope,
     updates: dict[str, Any],
@@ -223,6 +290,19 @@ async def _reject_unservable_models(
             )
 
 
+async def _reject_router_for_code(scope: TenantScope, updates: dict[str, Any]) -> None:
+    """400 on a router model (Auto) as Code's model: Code runs one fixed model."""
+    value = (updates or {}).get("coding_agent_model")
+    if not isinstance(value, str) or value in ("", "***"):
+        return
+    settings = await run_db(lambda session: unit_setting_service(session).load_pending(updates), scope=scope)
+    routers = router_model_ids(settings, org_id=scope.org_id, user_id=scope.user_id)
+    try:
+        refuse_router_model(canonical_model_id(value), routers)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+
 def _reject_decision_model_url_without_host(*, updates: dict[str, Any]) -> None:
     """400 on saving a ``decision_model_url`` that isn't an http(s) URL with a
     host and no user, such as ``decisions.example.com/v1`` typed without its
@@ -257,7 +337,9 @@ def _turns_on(updates: dict[str, Any], key: str) -> bool:
     return isinstance(value, str) and value.strip().lower() in ("true", "1", "yes", "on")
 
 
-async def _reject_browser_that_cant_run(scope: TenantScope, updates: dict[str, Any]) -> None:
+async def _reject_browser_that_cant_run(
+    scope: TenantScope, updates: dict[str, Any], request: Request | None = None,
+) -> None:
     """400 on turning the browser on where it can't run: with no decisions
     model to pick its steps (`jev_route.decisions_available`), or on the web
     with an LLM other than MindsHub, whose browser router takes only a
@@ -277,7 +359,24 @@ async def _reject_browser_that_cant_run(scope: TenantScope, updates: dict[str, A
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="The browser needs MindsHub as the model provider.",
         )
+    from cowork.services.mindshub_zdr import ZdrState, browser_zdr_state
+
     if decisions_available(settings):
+        zdr = await browser_zdr_state(scope=scope, settings=settings, org_bearer=caller_bearer(request))
+        if zdr is ZdrState.ON:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "The browser can't use Jev on MindsHub while zero data retention is on. "
+                    "It needs a decision model of the organization's own."
+                ),
+            )
+        if zdr is ZdrState.UNKNOWN:
+            # Unknown still counts as on, without saying ZDR is on.
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="The browser can't be turned on right now. Try again shortly.",
+            )
         return
     if browser.own_decisions_unused(settings):
         # Set up, but this deployment's browser can't ask it, as status
@@ -305,6 +404,14 @@ async def _reject_browser_that_cant_run(scope: TenantScope, updates: dict[str, A
 # gating on org-scoped keys stays in _require_org_admin_for below — it's
 # conditional on which keys are in the request body, not a blanket per-route
 # check a declared dependency can express.
+def _forget_voice_computer(scope, keys) -> None:
+    """Turning computer control on or off takes effect on the next voice call."""
+    from cowork.services import computer
+
+    if computer.CALL_CACHE_SETTINGS.intersection(keys):
+        computer.forget_for_call(scope)
+
+
 @router.put("/", dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))])
 async def bulk_upsert_settings(
     body: SettingsBulkUpsertRequest,
@@ -321,19 +428,22 @@ async def bulk_upsert_settings(
     # Skipped values (None/"***") are never written — don't let them trip the gate.
     live_keys = [k for k, v in (body.values or {}).items() if v is not None and v != "***"]
     _require_org_admin_for(live_keys, scope, principal)
+    _reject_own_model_in_org(scope, body.values or {})
     # Before anything is staged, so a bad model id 400s with nothing written —
     # same all-or-nothing contract as the field validation below.
     _reject_approvals_off_stamp(keys=live_keys)
     _reject_malformed_role_defaults(body.values or {})
     _reject_decision_model_url_without_host(updates=body.values or {})
     await _reject_unservable_models(scope, body.values or {}, request)
-    await _reject_browser_that_cant_run(scope, body.values or {})
+    await _reject_router_for_code(scope, body.values or {})
+    await _reject_browser_that_cant_run(scope, body.values or {}, request)
     try:
         updated = await run_db(
             lambda session: unit_setting_service(session).save_all(body.values), scope=scope
         )
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    _forget_voice_computer(scope, live_keys)
     return {"updated": updated}
 
 
@@ -352,18 +462,22 @@ async def upsert_setting(
     request: Request = None,
 ) -> SettingResponse:
     _require_org_admin_for([key], scope, principal)
+    _reject_own_model_in_org(scope, {key: body.value})
     _reject_approvals_off_stamp(keys=[key])
     _reject_malformed_role_defaults({key: body.value})
     _reject_decision_model_url_without_host(updates={key: body.value})
     await _reject_unservable_models(scope, {key: body.value}, request)
-    await _reject_browser_that_cant_run(scope, {key: body.value})
+    await _reject_router_for_code(scope, {key: body.value})
+    await _reject_browser_that_cant_run(scope, {key: body.value}, request)
     try:
-        return await run_db(
+        saved = await run_db(
             lambda session: unit_setting_service(session).upsert_setting(key, body.value),
             scope=scope,
         )
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    _forget_voice_computer(scope, [key])
+    return saved
 
 
 # AuthenticatedInOrgMode, declared explicitly: same _require_writable
@@ -380,6 +494,7 @@ def delete_setting(key: str, session: SessionDep, scope: ScopeDep, principal: Pr
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Setting '{key}' is not set",
         )
+    _forget_voice_computer(scope, [key])
     return {"ok": True}
 
 
@@ -543,6 +658,15 @@ def _origin(url: object) -> str:
     return f"{parts.scheme.lower()}://{hostname}{suffix}"
 
 
+def _minds_fallback_url(settings: UserSettings) -> str | None:
+    """Where a minds-cloud probe with no URL goes: None keeps the default
+    MindsHub host. A self-hosted server uses only the ``minds_url`` its
+    operator set, and "" refuses when there is none."""
+    if get_app_settings().deployment_kind != "self-hosted":
+        return None
+    return settings.minds_url.strip() if mindshub_url_configured(settings) else ""
+
+
 def _stored_origins_for(settings: UserSettings, ptype: str) -> set[str]:
     """Every ping target this deployment has actually stored for ``ptype``.
 
@@ -551,7 +675,13 @@ def _stored_origins_for(settings: UserSettings, ptype: str) -> set[str]:
     hold several. The scalar ``openai_base_url``/``minds_url`` settings are
     included too, since a config written before the cards existed only has
     those.
+
+    On a self-hosted server minds-cloud has only the ``minds_url`` its operator
+    set: the renderer stores a card naming the default host there, which the
+    operator never chose.
     """
+    if ptype == "minds-cloud" and (fallback := _minds_fallback_url(settings)) is not None:
+        return {_origin(fallback)} - {""}
     origins = set()
     try:
         cards = json.loads(settings.providers_json or "[]")
@@ -620,6 +750,7 @@ async def test_providers(
     still subscript the result by its wire keys.
     """
     s = await run_db(lambda session: unit_setting_service(session).load(), scope=scope)
+    minds_fallback_url = _minds_fallback_url(s)
 
     if body and body.providers is not None:
         providers = list(body.providers)
@@ -630,7 +761,7 @@ async def test_providers(
             providers.append(ProviderProbeCard(type="anthropic", api_key=""))
         if s.openai_api_key is not None:
             providers.append(ProviderProbeCard(type="openai", api_key=""))
-        if s.minds_api_key is not None:
+        if s.minds_api_key is not None and minds_fallback_url != "":
             providers.append(ProviderProbeCard(type="minds-cloud", api_key="", minds_url=s.minds_url))
 
     pingable: list[ProviderProbeCard] = []
@@ -661,7 +792,9 @@ async def test_providers(
         pingable.append(card)
 
     # ping_provider still reads the card's wire keys from a plain dict.
-    results = await ping_providers([card.model_dump(by_alias=True) for card in pingable])
+    results = await ping_providers(
+        [card.model_dump(by_alias=True) for card in pingable], minds_fallback_url=minds_fallback_url
+    )
     statuses, details = results.statuses, results.details
     for ptype, reason in refused.items():
         # setdefault, not update: ping_providers keys by type, so two cards of
@@ -691,7 +824,9 @@ def _foreign_ping_url_field(settings: UserSettings, provider: ProviderProbeCard)
     sends working: ``ping_provider`` then sends a minds-cloud probe to the
     vendor host, and answers ``missing base URL`` for an openai-compatible one
     rather than reaching for the stored value. A URL that is present but names
-    no host is refused, since there is nothing to compare.
+    no host is refused, since there is nothing to compare. On a self-hosted
+    server a minds-cloud key has one host, the operator's ``minds_url``
+    (``_minds_fallback_url``): an omitted URL goes there, or is refused without it.
     """
     ptype = provider.type.replace("_", "-")
     field = _BODY_SUPPLIED_URL_FIELD.get(ptype)
@@ -770,16 +905,22 @@ class _ValidateProviderBody(CamelRequest):
     model: Optional[str] = None
 
 
-# AuthenticatedInOrgMode, not OpenByDesign: it is true that this reads no
-# stored value, but that answers the wrong question. The route makes the
+# AuthenticatedInOrgMode, not OpenByDesign: it reads no stored value beyond a
+# self-hosted server's `minds_url`, but that answers the wrong question. The route makes the
 # server issue a request to a caller-supplied base_url with a caller-supplied
 # Authorization header and returns the upstream status, so from inside an org
 # pod an anonymous caller could use it to probe cluster-internal addresses
 # they cannot reach directly. OpenByDesign's bar is "would this be a problem
 # with no layer in front of it", and this would.
 @router.post("/validate-provider", dependencies=[Depends(require(AuthenticatedInOrgMode))])
-async def validate_provider_endpoint(body: _ValidateProviderBody):
-    return await validate_provider_svc(body.provider, body.api_key, body.base_url, body.model)
+async def validate_provider_endpoint(body: _ValidateProviderBody, scope: ScopeDep):
+    minds_fallback_url = None
+    if body.provider == "minds" and not body.base_url and get_app_settings().deployment_kind == "self-hosted":
+        s = await run_db(lambda session: unit_setting_service(session).load(), scope=scope)
+        minds_fallback_url = _minds_fallback_url(s)
+    return await validate_provider_svc(
+        body.provider, body.api_key, body.base_url, body.model, minds_fallback_url=minds_fallback_url
+    )
 
 
 def _fill_missing(target: dict, extra: dict, *, skip: Optional[set[str]] = None) -> None:
@@ -794,44 +935,13 @@ def _fill_missing(target: dict, extra: dict, *, skip: Optional[set[str]] = None)
         target.setdefault(key, value)
 
 
-def _persist_catalog_maps(
-    session: ScopedSession, *, prior: UserSettings, listing: MindsModelListing, write_availability: bool
-) -> None:
-    """The catalog's writes from ``recommended_models``, as one unit: the
-    availability map when the listing named any model, then the role defaults.
-
-    Org mode splits the availability write. The listing is the caller's own
-    (auth applies the model rules for their org, workspace and team), and the
-    map is an org row every member's resolution reads, so the caller's
-    restricted models are stored for the caller alone. A desktop install has
-    one member and keeps them in the map. Both store the restricted ids in
-    ``minds_model_restricted`` (``persist_member_restrictions``), which a failed
-    listing reads to keep their ``model_restricted`` reason.
-    """
-    raw = unsafe_unscoped_session(session)
-    scope = session.scope
-    if write_availability:
-        if scope.org_mode:
-            persist_org_model_availability(raw, scope, prior=prior, listing=listing)
-        else:
-            persist_enabled_model_map(
-                raw, scope, prior.minds_model_enabled, listing.enabled, listing.ids
-            )
-            persist_image_model_map(raw, scope, prior.minds_image_model_enabled, listing)
-            persist_member_restrictions(raw, scope, prior=prior, listing=listing)
-    persist_role_defaults_map(raw, scope, prior.minds_role_defaults, listing.role_defaults)
-
-
 _REFRESH_SCOPES = ("all", "minds")
 
 
-# AuthenticatedInOrgMode, not OpenByDesign: the MindsHub overlay does need
-# the caller's own bearer, scope.org_id and scope.user_id
-# (fetch_org_model_catalog below),
-# but the openai-compatible overlay further down does not — it resolves the
-# stored key and fetches the stored baseUrl on any caller's behalf, and
-# `?refresh=true` (unless `refresh_scope=minds`) bypasses its cache. So this is not a static
-# catalog read for an anonymous caller, and it should not read as one.
+# AuthenticatedInOrgMode, not OpenByDesign: in org mode the MindsHub overlay
+# needs the caller's own bearer, scope.org_id and scope.user_id
+# (fetch_org_model_catalog below). So this is not a static catalog read for an
+# anonymous caller, and it should not read as one.
 @router.get("/recommended-models", dependencies=[Depends(require(AuthenticatedInOrgMode))])
 async def recommended_models(
     request: Request,
@@ -887,7 +997,7 @@ async def recommended_models(
 
     # `modelCoveredByTier` maps a model id to the cheapest subscription tier
     # whose included allowance covers it: "free", "plus" or "pro" (ENG-4186).
-    # Display-only, since the wallet pays for any model on any tier: the
+    # Display-only, since `modelEnabled` decides usability: the
     # picker shows the tier on covered rows and offers it as the upgrade on a
     # `model_not_in_tier` lock. Filled from the MindsHub listing only, like
     # `modelDisabledReasons`. A model absent from it has no tier to show.
@@ -931,6 +1041,18 @@ async def recommended_models(
     # key, or from a MindsHub that predates `kind`.
     image_models: list[str] = []
 
+    # `decisionModels` is MindsHub's decisions models (`kind: "decision"`: Jev,
+    # and Liquid's d1 models once the catalog publishes them), in its order: the
+    # decision-model picker's whole list. Never in `recommendedModels`: they
+    # can't chat. Lock state and labels ride `modelEnabled` / `modelLabels`.
+    # Empty with no MindsHub key, or from a MindsHub that lists none.
+    decision_models: list[str] = []
+
+    # `routerModels` is the `minds-cloud` ids that are routers (`kind: "router"`,
+    # such as `auto`): offered for every chat role and the composer, never as a
+    # default. Empty with no MindsHub key or no router.
+    router_models: list[str] = []
+
     # `mindsCatalog` says where the `minds-cloud` list came from, so the app can
     # keep retrying a stored one: "live" when the MindsHub listing listed chat
     # models, "stored" when it failed and the stored map filled the list. Left
@@ -951,7 +1073,7 @@ async def recommended_models(
                 org_id=scope.org_id, user_id=scope.user_id, bearer_token=token,
                 refresh=refresh,
             )
-    elif (minds_key := inference_api_key_str(s, Provider.MINDS_CLOUD)) and s.minds_url:
+    elif (minds_key := inference_api_key_str(s, Provider.MINDS_CLOUD)) and s.minds_url and mindshub_url_configured(s):
         # Desktop / BYOK: the key turns bill with (the pinned turn key on a
         # desktop), so the listing answers for the organization being billed.
         listing = await fetch_minds_models(s.minds_url, minds_key, force_refresh=refresh, mindshub=True)
@@ -961,8 +1083,16 @@ async def recommended_models(
         live_enabled = listing.enabled
         live_labels = listing.labels
         live_role_defaults = listing.role_defaults
+        # Routers are offered only when enabled for the caller: a locked one is hidden, not shown locked.
+        hidden_routers = {r for r in listing.router_models if live_enabled.get(r) is False}
+        # A failed router fetch says nothing: offer the stored routers this member may use.
+        stored_member_map = s._minds_enabled_map()
+        carried_routers = [] if listing.routers_known else [
+            r for r in stored_member_map if r in s._minds_router_ids() and stored_member_map[r] is True
+            and r not in (live or ())
+        ]
         if live:
-            recommended["minds-cloud"] = live
+            recommended["minds-cloud"] = [m for m in live if m not in hidden_routers] + carried_routers
             minds_catalog = "live"
             # Cache the availability map so model-default resolution
             # (UserSettings._minds_enabled_map) can avoid locked models without
@@ -981,7 +1111,7 @@ async def recommended_models(
             # Intentionally ungated by _require_org_admin_for: the value is
             # system-derived (MindsHub, via admin-set key/URL), so a member can
             # trigger this refresh but can't steer what's stored — and gating it
-            # would leave the map stale. _persist_catalog_maps writes it.
+            # would leave the map stale. persist_catalog_maps writes it.
         # Cache the catalog's declared per-role defaults, so a default moved in
         # the config reaches this install on its next settings load with no client
         # release (UserSettings._minds_role_default_map).
@@ -997,10 +1127,12 @@ async def recommended_models(
         # gateway.
         await run_db(
             partial(
-                _persist_catalog_maps, prior=s, listing=listing, write_availability=bool(live)
+                persist_catalog_maps, prior=s, listing=listing, write_availability=bool(live)
             ),
             scope=scope,
         )
+        if live:
+            note_saved_model_list_refreshed(scope)
         # The picker asks the server which model each role starts on, so it has to
         # be told the same answer resolution will give. Left on the compiled table,
         # the two disagree the moment a default moves in config and the user sees
@@ -1015,14 +1147,20 @@ async def recommended_models(
         # the compiled table would then contradict every turn.
         declared_roles = live_role_defaults or s._minds_role_default_map()
         if declared_roles:
+            # Routers never start a role, so they leave the walk.
+            routers = set(listing.router_models) | s._minds_router_ids()
+            start_map = live_enabled or s._minds_enabled_map()
             pair["minds-cloud"] = minds_role_start_models(
                 declared=declared_roles,
-                enabled_map=live_enabled or s._minds_enabled_map(),
+                enabled_map={k: v for k, v in start_map.items() if k not in routers},
+                blocked=zdr_blocked_ids(listing) if live_enabled else s._minds_zdr_blocked_ids(),
             )
         model_efforts.update(live_efforts)
-        model_enabled.update(live_enabled)
+        model_enabled.update({k: v for k, v in live_enabled.items() if k not in hidden_routers})
         model_enabled.update(listing.image_models)
-        model_disabled_reasons.update(listing.disabled_reasons)
+        model_disabled_reasons.update(
+            {k: v for k, v in listing.disabled_reasons.items() if k not in hidden_routers}
+        )
         model_covered_by_tier.update(listing.covered_by_tier)
         model_labels.update(live_labels)
         model_providers.update(listing.providers)
@@ -1030,6 +1168,19 @@ async def recommended_models(
         minds_ids.update(live or ())
         minds_ids.update(listing.image_models)
         image_models = list(listing.image_models)
+        model_enabled.update(listing.decision_models)
+        minds_ids.update(listing.decision_models)
+        decision_models = list(listing.decision_models)
+        if live:
+            router_models = [r for r in listing.router_models if r not in hidden_routers] + carried_routers
+            model_enabled.update(dict.fromkeys(carried_routers, True))
+            # A carried router keeps the label the last router fetch gave it ("Auto").
+            for r in carried_routers:
+                shown = router_display(r)
+                if "label" in shown:
+                    model_labels.setdefault(r, shown["label"])
+                if "provider" in shown:
+                    model_providers.setdefault(r, shown["provider"])
         if not live:
             # The listing failed: it timed out, answered an error, or listed no
             # chat model, which fetch_minds_models caches as a failure. Show the
@@ -1038,22 +1189,35 @@ async def recommended_models(
             # (wallet lock, or this member's restriction laid over the org map)
             # stays `False` here. Read only: the writes above took the failed
             # listing, never these stored maps, and nothing here writes.
-            stored_chat = s._minds_enabled_map()
+            stored_routers = s._minds_router_ids()
+            # A router this member may not use is hidden, as in the live path.
+            stored_chat = {
+                k: v for k, v in stored_member_map.items() if not (k in stored_routers and v is False)
+            }
             if stored_chat:
                 recommended["minds-cloud"] = list(stored_chat)
                 minds_catalog = "stored"
                 model_enabled.update(stored_chat)
                 minds_ids.update(stored_chat)
+                router_models = [mid for mid in stored_chat if mid in stored_routers]
             if not image_models:
                 stored_images = s._minds_image_enabled_map()
                 image_models = list(stored_images)
                 model_enabled.update(stored_images)
                 minds_ids.update(stored_images)
+            if not decision_models:
+                stored_decisions = s._minds_decision_enabled_map()
+                decision_models = list(stored_decisions)
+                model_enabled.update(stored_decisions)
+                minds_ids.update(stored_decisions)
             # This member's restrictions are stored on their own, so the picker
             # can still say "Restricted" rather than offer credits, which cannot
             # lift an admin's rule.
             restricted = {mid for mid in s._minds_restricted_ids() if model_enabled.get(mid) is False}
             model_disabled_reasons.update(dict.fromkeys(restricted, MODEL_RESTRICTED_REASON))
+            # Same for the ids zero data retention rules out, so credits aren't offered for them either.
+            zdr_blocked = {mid for mid in s._minds_zdr_blocked_ids() if model_enabled.get(mid) is False}
+            model_disabled_reasons.update(dict.fromkeys(zdr_blocked - restricted, ZDR_RESTRICTED_REASON))
 
     # Overlay a configured custom OpenAI-compatible endpoint the same way as
     # minds-cloud. The provider card's own baseUrl is authoritative — the
@@ -1061,6 +1225,9 @@ async def recommended_models(
     # it from providers_json. fetch_minds_models is just an OpenAI-compatible
     # /models fetch and returns None on failure, leaving the bucket empty so
     # the picker falls back to a free-text model input.
+    # Org mode skips the overlay. An organization can neither save nor run this
+    # provider (see _reject_own_model_in_org), and the hosted server must not
+    # fetch a URL an organization stored.
     try:
         provider_cards = json.loads(s.providers_json or "[]")
     except (ValueError, TypeError):
@@ -1074,7 +1241,7 @@ async def recommended_models(
         ),
         None,
     )
-    if oc_card:
+    if oc_card and not scope.org_mode:
         # Read the openai-compatible key via provider_api_key_str so a user who
         # set a dedicated openai_compatible_api_key is used (falls back to the
         # shared openai_api_key), matching how the provider is actually built.
@@ -1082,7 +1249,6 @@ async def recommended_models(
         oc_listing = await fetch_minds_models(
             oc_card["baseUrl"].strip(), oc_key,
             force_refresh=refresh and refresh_scope != "minds",
-            tenant_key=scope.org_id if scope.org_mode else None,
         )
         live = oc_listing.ids
         live_efforts = oc_listing.efforts
@@ -1155,7 +1321,8 @@ async def recommended_models(
     # use), so Settings can show the decision-model section and say what it
     # does. `gate` above stays for UIs that predate this; they ship OTA apart
     # from this server.
-    from cowork.handlers.jev_route import decisions_model, gate_mode
+    from cowork.common.settings.app_settings import TurnQueueSettings
+    from cowork.handlers.jev_route import decision_model_for, decisions_model, gate_mode
 
     # `decisions`: what picks the shared browser's steps ("mindshub", "own"),
     # or None, and the browser doesn't run. "own" only where the organization's
@@ -1165,11 +1332,36 @@ async def recommended_models(
     # the caller may edit the organization's own decision model, as for the
     # provider and its keys (`_require_org_admin_for`): an organization admin,
     # or anyone on a local server, where the person is the admin.
+    from cowork.services.mindshub_zdr import ZdrState, zdr_state_for
+
+    mode = gate_mode(gate_settings)
+    # Read once wherever something ZDR turns off could run: Jev gating turns or picking
+    # the browser's steps, or a role on MindsHub (Jev classify, voice calls).
+    on_mindshub = (
+        mode == "jev"
+        or decisions_model(gate_settings) == "mindshub"
+        or Provider.MINDS_CLOUD in (gate_settings.resolved_planning_provider, gate_settings.resolved_coding_provider)
+    )
+    zdr_state = (
+        await zdr_state_for(scope=scope, settings=gate_settings, org_bearer=caller_bearer(request))
+        if on_mindshub else ZdrState.OFF
+    )
+    zdr = zdr_state is not ZdrState.OFF
     routing = {
-        "mode": gate_mode(gate_settings), "routerProvider": gate["provider"],
-        "decisions": decisions_model(gate_settings),
+        "mode": mode, "routerProvider": gate["provider"],
+        # Under ZDR MindsHub refuses Jev, so the browser has no decisions model unless the org set its own.
+        "decisions": decisions_model(gate_settings, zdr_on=zdr),
         "canSetDecisionModel": not scope.org_mode or can_manage_org(principal),
+        # The decisions model every decision asks now (`jev_route.decision_model_for`):
+        # the one chosen (`decision_model`) while MindsHub lists it, else the default.
+        "decisionModel": decision_model_for(gate_settings),
     }
+
+    # Under ZDR Jev, classify and voice are off whatever their switches say, so Settings shows them off and disabled.
+    # `zdrState` tells an unreadable answer ("unknown") from ZDR being on, so Settings doesn't name ZDR for it.
+    if on_mindshub:
+        routing["zdr"] = zdr
+        routing["zdrState"] = zdr_state.value
 
     # No image picker where Anton's images won't go to MindsHub: a pick there does nothing.
     if not gate_settings._images_go_to_mindshub():
@@ -1179,11 +1371,16 @@ async def recommended_models(
         "recommendedModels": recommended,
         "recommendedPair": pair,
         "imageModels": image_models,
+        "routerModels": router_models,
         # What an unset `image_model` resolves to, from the same reload as the
         # gate below, so the picker's default is the model a turn would use.
         # Left out while MindsHub lists no image model (a gateway that has not
         # published them yet), so the picker has nothing to show.
         **({"imageModelDefault": gate_settings._image_model_default()} if image_models else {}),
+        "decisionModels": decision_models,
+        # What an unset or unlisted `decision_model` resolves to (Jev), left out
+        # while MindsHub lists no decisions model.
+        **({"decisionModelDefault": TurnQueueSettings().jev_route_model} if decision_models else {}),
         "modelEfforts": model_efforts,
         "modelEnabled": model_enabled,
         "modelDisabledReasons": model_disabled_reasons,
@@ -1196,6 +1393,14 @@ async def recommended_models(
         **({"mindsCatalog": minds_catalog} if minds_catalog else {}),
         "gate": gate,
         "routing": routing,
+        # The model each role runs on now, which differs from the saved pick while that model is unavailable.
+        "resolvedModels": {
+            "planning": gate_settings.resolved_planning_model,
+            "coding": gate_settings.resolved_coding_model,
+            "router": gate_settings.resolved_router_model,
+        },
+        # Whether the caller may change organization settings, so the UI shows them read-only otherwise.
+        "canManageOrg": not scope.org_mode or can_manage_org(principal),
     }
 
 
@@ -1215,11 +1420,13 @@ def _parse_dotenv_content(content: str) -> dict[str, str]:
     return result
 
 
-def _read_env_dict() -> dict[str, str]:
-    """The dotenv's keys, or none for a missing file or one the server may not read (read_settings_text)."""
+def _read_env_dict(*, for_update: bool = False) -> dict[str, str]:
+    """Return the settings for display, or require a successful read before a partial update."""
     try:
-        text = read_settings_text(_ENV_PATH)
-    except Exception:
+        text = read_settings_text(_ENV_PATH, for_update=for_update)
+    except (OSError, UnicodeError):
+        if for_update:
+            raise
         return {}
     return {} if text is None else _parse_dotenv_content(text)
 
@@ -1258,7 +1465,11 @@ def _merge_raw_settings(*, content: str, session: Session) -> None:
     from cowork.migrations import sync_env_vars_to_db
 
     with _RAW_SETTINGS_LOCK:
-        if not settings_file_may_be_read(_ENV_PATH):
+        try:
+            may_read = settings_file_may_be_read(_ENV_PATH)
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail="The existing settings could not be checked.") from exc
+        if not may_read:
             # Another account's file, or a link to one, that an older build let
             # it plant in the desktop's Cowork home. The merge would read its keys
             # into the database and write the file back as the user's own, which
@@ -1274,7 +1485,7 @@ def _merge_raw_settings(*, content: str, session: Session) -> None:
         incoming = _parse_dotenv_content(content)
 
         try:
-            existing = _read_env_dict()
+            existing = _read_env_dict(for_update=True)
             existing.update(incoming)
 
             # Sync recognised ANTON_* vars to the DB first. If validation fails,
@@ -1288,6 +1499,8 @@ def _merge_raw_settings(*, content: str, session: Session) -> None:
             # a managed server's file is written in place, as before
             # (write_settings_file).
             write_settings_file(_ENV_PATH, text="\n".join(lines) + "\n")
+        except UnicodeDecodeError as e:
+            raise HTTPException(status_code=500, detail="The existing settings could not be read.") from e
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         except PrivateFolderRefused as e:

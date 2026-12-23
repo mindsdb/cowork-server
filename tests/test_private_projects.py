@@ -27,6 +27,7 @@ from sqlmodel import Session, SQLModel, create_engine, select
 from _org_sharing import (
     ALICE,
     BOB,
+    DAVE,
     CAROL,
     MEMBER_BEARER,
     TEAM_ENG,
@@ -41,6 +42,7 @@ from cowork.models.project import Project
 from cowork.models.project_access import ProjectAccess, ProjectSelection
 from cowork.models.schedule import Schedule
 from cowork.models.shared_resource import SharedResourceAttribution
+from cowork.services.sharing_contract import SharedKind, audience_principals, checked_roles
 from cowork.services import project_access
 from cowork.services.project_access import (
     ProjectViewer,
@@ -83,10 +85,12 @@ def _scope(user: str | None) -> TenantScope:
 
 
 def _svc(engine, user: str | None) -> ProjectService:
-    return ProjectService(ScopedSession(Session(engine), _scope(user)))
+    return ProjectService(ScopedSession(Session(engine, expire_on_commit=False), _scope(user)))
 
 
-def _share(engine, project: Project, *, org=False, teams=(), users=()) -> None:
+def _share(engine, project: Project, *, org=False, teams=(), users=(), roles=None) -> None:
+    """Share ``project`` as its owner's save does: everyone it names an
+    editor unless ``roles`` says otherwise."""
     owner = _svc(engine, project.created_by)
     stage_audience(
         owner.session,
@@ -95,6 +99,11 @@ def _share(engine, project: Project, *, org=False, teams=(), users=()) -> None:
         org_allowed=org,
         team_ids=teams,
         user_ids=users,
+        roles=checked_roles(
+            SharedKind.PROJECT,
+            roles,
+            principals=audience_principals(org_allowed=org, team_ids=teams, user_ids=users),
+        ),
     )
     owner.session.commit()
 
@@ -198,15 +207,15 @@ def test_each_person_gets_their_own_private_general(db):
 
     assert mine.id != theirs.id
     assert mine.name.startswith(OWN_GENERAL_PREFIX) and theirs.name.startswith(OWN_GENERAL_PREFIX)
-    assert mine.display_name == theirs.display_name == "General"
+    assert mine.display_name == theirs.display_name == "My workspace"
     assert alice.ensure_default_for_caller().id == mine.id  # idempotent
     assert alice.default_project_id() == mine.id
     assert mine.name not in _names(bob)
     assert Path(mine.path).is_dir()
-    # Neither is renamed nor deleted.
-    with pytest.raises(ValueError, match="General"):
-        alice.update_project(mine.id, name="renamed")
-    with pytest.raises(ValueError, match="General"):
+    # Renamed by its label alone (ENG-5823); never deleted.
+    renamed = alice.update_project(mine.id, name="Scratch")
+    assert renamed.display_name == "Scratch" and renamed.name == mine.name and renamed.path == mine.path
+    with pytest.raises(ValueError, match="built-in"):
         alice.delete_project(mine.id)
 
 
@@ -223,7 +232,7 @@ def test_a_second_own_general_is_refused_by_the_database(db):
     assert alice.own_default_or_none().id == mine.id
 
 
-def test_the_orgs_general_stays_shared_with_everyone_as_org_general(db):
+def test_the_orgs_general_stays_shared_with_everyone(db):
     org_general = _svc(db, None).ensure_general_for_scope()
     assert org_general.name == GENERAL_PROJECT
     for user in (ALICE, BOB):
@@ -231,8 +240,133 @@ def test_the_orgs_general_stays_shared_with_everyone_as_org_general(db):
         assert GENERAL_PROJECT in _names(svc)
         audience = project_access.project_audience(svc.session, org_general)
         assert audience.org_allowed and audience.owner_user_id is None
-        assert project_access.display_label_for(org_general, audience) == "org-general"
-    assert _svc(db, ALICE).is_immutable_default(org_general)
+    with pytest.raises(ValueError, match="General"):
+        _svc(db, None).update_project(org_general.id, name="renamed")
+    with pytest.raises(ValueError, match="General"):
+        _svc(db, None).delete_project(org_general.id)
+
+
+def _default_access(engine, user: str) -> list[ProjectAccess]:
+    with Session(engine) as raw:
+        return raw.exec(
+            select(ProjectAccess).where(ProjectAccess.owner_user_id == user, ProjectAccess.is_default.is_(True))
+        ).all()
+
+
+def test_a_person_picks_a_private_default_and_new_work_lands_there(db):
+    """ENG-5823: a task, a conversation or a schedule started with no
+    project goes to the person's current default, never the org's General,
+    and the built-in project stays findable apart from it."""
+    from cowork.services.conversations import ConversationService
+    from cowork.services.schedules import ScheduleService
+
+    alice = _svc(db, ALICE)
+    builtin = alice.ensure_default_for_caller()
+    research = alice.create_project("research")
+
+    assert _svc(db, ALICE).set_default_project(research.id).id == research.id
+    alice = _svc(db, ALICE)
+    assert alice.default_project_id() == research.id
+    assert alice.builtin_personal_or_none().id == builtin.id
+    assert [row.project_id for row in _default_access(db, ALICE)] == [research.id]
+    # Asking again changes nothing, and nobody else's default moves.
+    assert _svc(db, ALICE).set_default_project(research.id).id == research.id
+    assert _svc(db, BOB).default_project_id() not in {research.id, builtin.id}
+
+    session = ScopedSession(Session(db), _scope(ALICE))
+    task = ConversationService(session).create_conversation(topic="voice: what's on today")
+    assert task.project_id == research.id
+    schedule = ScheduleService(session).create_schedule(
+        title="t", prompt="p", cadence="daily", next_run_at=datetime.now(timezone.utc), model="m",
+    )
+    assert schedule.project_id == research.id
+    # A listing's ensure_own_default leaves a picked default alone.
+    assert _svc(db, ALICE).ensure_own_default(make_dir=False).id == research.id
+
+
+def test_general_names_the_builtin_project_and_no_project_names_the_default(db):
+    """ENG-5823: a reference to `general` keeps its target, the person's
+    built-in "My workspace", whichever default they picked; only work naming
+    no project goes to the picked default."""
+    from cowork.services.conversations import ConversationService
+
+    builtin = _svc(db, ALICE).ensure_default_for_caller()
+    research = _svc(db, ALICE).create_project("Research")
+    _svc(db, ALICE).set_default_project(research.id)
+
+    alice = _svc(db, ALICE)
+    assert alice.get_or_provision_by_name(GENERAL_PROJECT).id == builtin.id
+    session = ScopedSession(Session(db), _scope(ALICE))
+    conversations = ConversationService(session)
+    named = conversations.create_conversation(topic="named", project_id=conversations.project_by_name("general").id)
+    assert named.project_id == builtin.id
+    assert conversations.create_conversation(topic="unnamed").project_id == research.id
+    # Someone with no built-in project yet gets one by that name.
+    assert _svc(db, BOB).get_or_provision_by_name(GENERAL_PROJECT).name.startswith(OWN_GENERAL_PREFIX)
+
+
+def test_a_racing_default_pick_reads_the_winner_instead_of_failing(db, monkeypatch):
+    """Two PUTs of one person's default at once: the one that loses on the
+    unique index rolls back and answers with the default that won."""
+    winner = _svc(db, ALICE).create_project("winner")
+    loser = _svc(db, ALICE).create_project("loser")
+    _svc(db, ALICE).set_default_project(winner.id)
+
+    def lost(*args, **kwargs):
+        raise sa.exc.IntegrityError("INSERT", {}, Exception("uq_project_access_default_per_owner"))
+
+    monkeypatch.setattr(project_access, "stage_default", lost)
+    assert _svc(db, ALICE).set_default_project(loser.id).id == winner.id
+    assert [row.project_id for row in _default_access(db, ALICE)] == [winner.id]
+
+
+def test_a_default_is_the_owners_private_project_only(db):
+    from cowork.services.project_access import DefaultProjectRefused
+
+    org_general = _svc(db, None).ensure_general_for_scope()
+    shared = _svc(db, ALICE).create_project("shared")
+    _share(db, shared, users=[BOB])
+    for user, project_id, status in (
+        (ALICE, org_general.id, 400),
+        (BOB, shared.id, 403),
+        (ALICE, shared.id, 409),
+    ):
+        with pytest.raises(DefaultProjectRefused) as refused:
+            _svc(db, user).set_default_project(project_id)
+        assert refused.value.status_code == status
+    # A project the caller can't see is not found.
+    hidden = _svc(db, ALICE).create_project("hidden")
+    with pytest.raises(ProjectNotFoundError):
+        _svc(db, BOB).set_default_project(hidden.id)
+
+
+def test_the_default_is_never_shared_and_its_delete_falls_back_to_the_builtin(db):
+    from cowork.services.project_access import DefaultProjectRefused
+
+    builtin = _svc(db, ALICE).ensure_default_for_caller()
+    notes = _svc(db, ALICE).create_project("notes")
+    _svc(db, ALICE).set_default_project(notes.id)
+    with pytest.raises(DefaultProjectRefused) as refused:
+        _share(db, notes, org=True)
+    assert refused.value.status_code == 409
+    _share(db, notes)  # keeping it private is fine
+
+    assert _svc(db, ALICE).delete_project(notes.id)
+    assert [row.project_id for row in _default_access(db, ALICE)] == [builtin.id]
+    assert _svc(db, ALICE).default_project_id() == builtin.id
+
+
+def test_a_lost_default_is_given_back_to_the_builtin_project(db):
+    """With no default row left (the default's row went with it some other
+    way), the next request makes the built-in project the default again."""
+    builtin = _svc(db, ALICE).ensure_default_for_caller()
+    with Session(db) as raw:
+        for row in raw.exec(select(ProjectAccess).where(ProjectAccess.owner_user_id == ALICE)).all():
+            row.is_default = False
+            raw.add(row)
+        raw.commit()
+    assert _svc(db, ALICE).default_project_id() == builtin.id
+    assert [row.project_id for row in _default_access(db, ALICE)] == [builtin.id]
 
 
 def test_display_names_may_repeat_across_owners(db):
@@ -535,9 +669,14 @@ def test_deleting_gives_other_peoples_schedules_back(db):
 def test_another_persons_private_project_memory_is_not_listed(db):
     from cowork.services.memory import MemoryService
 
-    project = _svc(db, ALICE).create_project("secret")
-    listed = MemoryService(ScopedSession(Session(db), _scope(BOB))).list_memory_sync()
-    assert str(project.id) not in {str(item.project_id) for item in listed if getattr(item, "project_id", None)}
+    with Session(db) as raw:
+        alice = ScopedSession(raw, _scope(ALICE))
+        project_id = ProjectService(alice).create_project("secret").id
+        assert project_id in {item.project_id for item in MemoryService(alice).list_memory_sync()}
+
+    with Session(db) as raw:
+        bob = MemoryService(ScopedSession(raw, _scope(BOB)))
+        assert project_id not in {item.project_id for item in bob.list_memory_sync()}
 
 
 # ── migration backfill ────────────────────────────────────────────────────
@@ -696,6 +835,11 @@ def _share_row(org: str, project_id: str, owner: str, **audience) -> None:
         row.org_allowed = audience.get("everyone", False)
         row.allowed_team_ids = list(audience.get("teams", ()))
         row.allowed_user_ids = list(audience.get("users", ()))
+        # Everyone it names an editor unless ``roles`` says otherwise.
+        roles = audience.get("roles", {})
+        row.org_role = roles.get("org", "editor")
+        row.team_roles = {t: roles.get(f"team:{t}", "editor") for t in row.allowed_team_ids}
+        row.user_roles = {u: roles.get(f"user:{u}", "editor") for u in row.allowed_user_ids}
         row.shared_notice = audience.get("notice", False)
         raw.add(row)
         raw.commit()
@@ -710,39 +854,58 @@ def test_the_listing_carries_access_display_label_and_the_own_general(client, or
         "mode": "private",
         "owner_user_id": ALICE,
         "is_owner": True,
+        "role": "owner",
         "org_allowed": False,
         "allowed_team_ids": [],
         "allowed_user_ids": [],
+        "roles": {},
         "shared_notice": False,
     }
     assert mine["display_label"] == "Plans"
     assert mine["is_default"] is False
     assert mine["capabilities"]["canShare"] is True
+    assert mine["is_personal"] is False
+    assert mine["capabilities"]["canSetDefault"] is True
     own = [p for p in listed.values() if p["is_default"]]
-    assert len(own) == 1 and own[0]["display_label"] == "General"
+    assert len(own) == 1 and own[0]["display_label"] == "My workspace"
+    assert own[0]["is_personal"] is True
     assert own[0]["capabilities"]["canShare"] is False
     assert own[0]["capabilities"]["canDelete"] is False
+    assert own[0]["capabilities"]["canRename"] is True
+    assert own[0]["capabilities"]["canSetDefault"] is True
+    org_general_id = str(_org_general(org).id)
+    org_general = next(p for p in _listed(client, org, ALICE) if p["id"] == org_general_id)
+    assert org_general["is_default"] is False and org_general["is_personal"] is False
+    assert org_general["capabilities"]["canRename"] is False
+    assert org_general["capabilities"]["canSetDefault"] is False
     # With nothing selected, the person's own General is their active project.
     assert own[0]["is_active"] is True
     assert created["access"]["mode"] == "private"
 
 
-def test_an_org_wide_project_reads_as_org_name_and_hides_its_audience_from_others(client, org):
+def test_an_org_wide_project_reads_as_its_name_and_hides_its_audience_from_others(client, org):
+    """ENG-5106: an org-wide project reads as its own name, with no `org-`
+    prefix; `access` says it is shared with everyone."""
     created = _create(client, org, ALICE, "Roadmap")
     _share_row(org, created["id"], ALICE, everyone=True, users=[CAROL], notice=True)
 
     alices = {p["id"]: p for p in _listed(client, org, ALICE)}[created["id"]]
     bobs = {p["id"]: p for p in _listed(client, org, BOB)}[created["id"]]
-    assert alices["display_label"] == bobs["display_label"] == "org-Roadmap"
+    assert alices["display_label"] == bobs["display_label"] == "Roadmap"
+    assert bobs["access"]["mode"] == "org"
     assert alices["access"]["allowed_user_ids"] == [CAROL]
     assert alices["access"]["shared_notice"] is True
+    assert alices["access"]["roles"] == {"org": "editor", f"user:{CAROL}": "editor"}
+    # Bob reads his own role, never anyone else's.
     assert bobs["access"] == {
         "mode": "org",
         "owner_user_id": ALICE,
         "is_owner": False,
+        "role": "editor",
         "org_allowed": True,
         "allowed_team_ids": [],
         "allowed_user_ids": [],
+        "roles": {},
         "shared_notice": False,
     }
     assert bobs["capabilities"]["canShare"] is False
@@ -816,9 +979,12 @@ def test_only_the_owner_reads_and_changes_the_sharing(client, org, monkeypatch):
             "mode": "specific",
             "owner_user_id": ALICE,
             "is_owner": True,
+            "role": "owner",
             "org_allowed": False,
             "allowed_team_ids": [TEAM_ENG],
             "allowed_user_ids": [CAROL],
+            # Everyone a save adds without a role is an editor.
+            "roles": {f"team:{TEAM_ENG}": "editor", f"user:{CAROL}": "editor"},
             "shared_notice": False,
         },
         "capabilities": {"canShare": True},
@@ -861,6 +1027,92 @@ def test_the_generals_sharing_cannot_change(client, org, monkeypatch):
     assert res.status_code == 403, res.text
 
 
+def test_a_person_sets_their_default_project(client, org, monkeypatch):
+    """ENG-5823: PUT .../default makes a private project the caller's
+    default; the old one stops being it in the same save."""
+    mindshub_sharing_answers(monkeypatch, permissions=("artifacts.share_org",))
+    builtin = next(p for p in _listed(client, org, ALICE) if p["is_personal"])
+    pid = _create(client, org, ALICE, "Research")["id"]
+
+    res = client.put(f"/api/v1/projects/{pid}/default", headers=_h(org, ALICE))
+    assert res.status_code == 200, res.text
+    assert res.json()["id"] == pid and res.json()["is_default"] is True and res.json()["is_personal"] is False
+    listed = {p["id"]: p for p in _listed(client, org, ALICE)}
+    assert [p for p, body in listed.items() if body["is_default"]] == [pid]
+    assert listed[builtin["id"]]["is_personal"] is True and listed[builtin["id"]]["is_default"] is False
+    # The default can't be shared, so its Share is off.
+    assert listed[pid]["capabilities"]["canShare"] is False
+    # A task started with no project lands in it.
+    task = client.post("/api/v1/conversations/", json={"topic": "voice task"}, headers=_h(org, ALICE))
+    assert task.status_code == 201, task.text
+    assert task.json()["projectId"] == pid
+
+    # Sharing it is refused; keeping it private is not.
+    shared = client.put(f"/api/v1/projects/{pid}/sharing", json={"org_allowed": True}, headers=_h(org, ALICE))
+    assert shared.status_code == 409, shared.text
+    assert "default" in shared.json()["detail"]
+    kept = client.put(f"/api/v1/projects/{pid}/sharing", json={"org_allowed": False}, headers=_h(org, ALICE))
+    assert kept.status_code == 200, kept.text
+
+    # Deleting it gives the default back to the built-in project.
+    gone = client.delete(f"/api/v1/projects/{pid}", headers=_h(org, ALICE))
+    assert gone.status_code in (200, 204), gone.text
+    assert [p["id"] for p in _listed(client, org, ALICE) if p["is_default"]] == [builtin["id"]]
+
+
+def test_a_default_project_is_refused_unless_it_is_ones_own_and_private(client, org):
+    res = client.put(f"/api/v1/projects/{_org_general(org).id}/default", headers=_h(org, ALICE))
+    assert res.status_code == 400, res.text
+
+    pid = _create(client, org, ALICE)["id"]
+    _share_row(org, pid, ALICE, users=[BOB])
+    res = client.put(f"/api/v1/projects/{pid}/default", headers=_h(org, BOB))
+    assert res.status_code == 403, res.text
+    res = client.put(f"/api/v1/projects/{pid}/default", headers=_h(org, ALICE))
+    assert res.status_code == 409, res.text
+    assert "only you can see" in res.json()["detail"]
+    hidden = _create(client, org, ALICE)["id"]
+    res = client.put(f"/api/v1/projects/{hidden}/default", headers=_h(org, BOB))
+    assert res.status_code == 404, res.text
+
+
+def test_the_builtin_project_is_renamed_and_the_orgs_general_is_not(client, org):
+    builtin = next(p for p in _listed(client, org, ALICE) if p["is_personal"])
+    res = client.patch(f"/api/v1/projects/{builtin['id']}", json={"name": "Scratchpad"}, headers=_h(org, ALICE))
+    assert res.status_code == 200, res.text
+    assert res.json()["display_label"] == "Scratchpad"
+    # Its slug and folder stay.
+    assert res.json()["name"] == builtin["name"] and res.json()["path"] == builtin["path"]
+    listed = {p["id"]: p for p in _listed(client, org, ALICE)}
+    assert listed[builtin["id"]]["display_label"] == "Scratchpad" and listed[builtin["id"]]["is_personal"] is True
+    # Never deleted.
+    res = client.delete(f"/api/v1/projects/{builtin['id']}", headers=_h(org, ALICE))
+    assert res.status_code == 403, res.text
+
+    general = _org_general(org)
+    res = client.patch(f"/api/v1/projects/{general.id}", json={"name": "Everyone"}, headers=_h(org, ALICE, admin=True))
+    assert res.status_code == 403, res.text
+
+
+def test_the_builtin_project_is_never_renamed_to_general_or_its_slug(client, org):
+    """ENG-5823: "General" names the team's project, and the slug is an id,
+    so renaming the built-in project to either is refused, not ignored. An
+    echo of its current label is still no rename, and so is a selection
+    (isActive) that echoes either (test_selecting_ones_general_...)."""
+    builtin = next(p for p in _listed(client, org, ALICE) if p["is_personal"])
+    path = f"/api/v1/projects/{builtin['id']}"
+    for name in ("General", "general"):
+        res = client.patch(path, json={"name": name}, headers=_h(org, ALICE))
+        assert res.status_code == 409, (name, res.text)
+        assert res.json()["detail"] == "General is your team's project name. Pick another name."
+    res = client.patch(path, json={"name": builtin["name"]}, headers=_h(org, ALICE))
+    assert res.status_code == 409, res.text
+    assert res.json()["detail"] == "That name is reserved. Pick another name."
+    echo = client.patch(path, json={"name": builtin["display_label"]}, headers=_h(org, ALICE))
+    assert echo.status_code == 200, echo.text
+    assert echo.json()["display_label"] == builtin["display_label"]
+
+
 def test_the_owner_dismisses_the_migrations_notice(client, org):
     pid = _create(client, org, ALICE)["id"]
     _share_row(org, pid, ALICE, everyone=True, notice=True)
@@ -886,7 +1138,8 @@ def test_selecting_a_project_changes_only_ones_own_selection(client, org):
 
 def test_selecting_ones_general_echoing_its_name_is_not_a_rename(client, org):
     own = next(p for p in _listed(client, org, ALICE) if p["is_default"])
-    for name in ("general", "General", own["name"]):
+    # Its label, or (clients from before ENG-5823) `general` or its slug.
+    for name in (own["display_label"], own["display_label"].upper(), "general", "General", own["name"]):
         res = client.patch(f"/api/v1/projects/{own['id']}", json={"name": name, "isActive": True}, headers=_h(org, ALICE))
         assert res.status_code == 200, res.text
         assert res.json()["name"] == own["name"]
@@ -1187,3 +1440,275 @@ def test_an_artifact_folder_move_refuses_a_name_that_is_not_one_folder(tmp_path)
         with pytest.raises(ValueError):
             service._move_artifact_folder(project, project, bad, suffix_id=None)
         assert service.give_back_artifact(project, project, bad) is None
+
+
+# ── Roles (ENG-5283) ──────────────────────────────────────────────────────
+
+
+def _bob_views_carol_edits(client, org) -> tuple[str, str]:
+    created = _create(client, org, ALICE)
+    _share_row(org, created["id"], ALICE, users=[BOB, CAROL], roles={f"user:{BOB}": "viewer"})
+    return created["id"], created["name"]
+
+
+def test_a_viewer_reads_a_project_and_its_capabilities_say_so(client, org):
+    pid, _name = _bob_views_carol_edits(client, org)
+
+    caps = {}
+    for user in (ALICE, BOB, CAROL):
+        project = {p["id"]: p for p in _listed(client, org, user)}[pid]
+        caps[user] = (
+            project["access"]["role"], project["capabilities"]["canRun"],
+            project["capabilities"]["canWriteFiles"], project["capabilities"]["canEditInstructions"],
+        )
+    assert caps == {
+        ALICE: ("owner", True, True, True),
+        BOB: ("viewer", False, False, False),
+        CAROL: ("editor", True, True, True),
+    }
+
+
+def test_a_viewer_starts_no_task_and_takes_no_turn(client, org, granted_product_permissions):
+    pid, _name = _bob_views_carol_edits(client, org)
+
+    refused = client.post("/api/v1/conversations/", json={"topic": "b", "projectId": pid}, headers=_h(org, BOB))
+    assert refused.status_code == 403, refused.text
+    for user in (CAROL, ALICE):
+        made = client.post("/api/v1/conversations/", json={"topic": "x", "projectId": pid}, headers=_h(org, user))
+        assert made.status_code == 201, made.text
+    started = client.post(
+        "/api/v1/responses/", json={"input": "hi", "project_id": pid, "stream": False}, headers=_h(org, BOB),
+    )
+    assert started.status_code == 403, started.text
+
+    # Carol's conversation from when she edited takes no turn once she views only.
+    carols = client.post("/api/v1/conversations/", json={"topic": "c", "projectId": pid}, headers=_h(org, CAROL))
+    _share_row(org, pid, ALICE, users=[BOB, CAROL], roles={f"user:{BOB}": "viewer", f"user:{CAROL}": "viewer"})
+    turn = client.post(
+        "/api/v1/responses/",
+        json={"input": "hello", "conversation": carols.json()["id"], "stream": False},
+        headers=_h(org, CAROL),
+    )
+    assert turn.status_code == 403, turn.text
+    assert "not run tasks" in turn.text
+
+
+def test_a_viewer_writes_uploads_and_deletes_no_project_file(client, org, granted_product_permissions):
+    _pid, name = _bob_views_carol_edits(client, org)
+    files = f"/api/v1/projects/{name}/files"
+
+    for user in (ALICE, CAROL):
+        written = client.put(f"{files}/{user[:4]}.md", json={"content": "hi"}, headers=_h(org, user))
+        assert written.status_code == 200, written.text
+    assert client.put(f"{files}/bob.md", json={"content": "hi"}, headers=_h(org, BOB)).status_code == 403
+    uploaded = client.post(f"{files}/upload", files={"files": ("b.txt", b"hi", "text/plain")}, headers=_h(org, BOB))
+    assert uploaded.status_code == 403, uploaded.text
+    assert client.delete(f"{files}/{CAROL[:4]}.md", headers=_h(org, BOB)).status_code == 403
+    assert client.get(f"{files}/{CAROL[:4]}.md", headers=_h(org, BOB)).status_code == 200
+    assert client.delete(f"{files}/{CAROL[:4]}.md", headers=_h(org, CAROL)).status_code == 200
+    assert client.delete(f"/api/v1/projects/{name}/skill_drafts/x", headers=_h(org, BOB)).status_code == 403
+
+
+def test_instructions_are_the_owners_and_editors_to_change(client, org, granted_product_permissions):
+    _pid, name = _bob_views_carol_edits(client, org)
+    instructions = f"/api/v1/projects/{name}/files/.anton/anton.md"
+
+    refused = client.put(instructions, json={"content": "Bob's rules"}, headers=_h(org, BOB))
+    assert refused.status_code == 403, refused.text
+    # An editor may, not only its creator (as before roles); and so may its owner after them.
+    for user in (CAROL, ALICE):
+        saved = client.put(instructions, json={"content": f"{user} rules"}, headers=_h(org, user))
+        assert saved.status_code == 200, saved.text
+    assert client.delete(instructions, headers=_h(org, BOB)).status_code == 403
+
+
+def test_the_sharing_save_sets_roles_checks_them_and_is_audited(client, org, monkeypatch):
+    from cowork.models.shared_resource import SharedResourceMutation
+
+    mindshub_sharing_answers(monkeypatch, teams=(TEAM_ENG,))
+    pid = _create(client, org, ALICE)["id"]
+    sharing = f"/api/v1/projects/{pid}/sharing"
+
+    saved = client.put(
+        sharing,
+        json={"allowedUserIds": [BOB, CAROL], "allowedTeamIds": [TEAM_ENG], "roles": {f"user:{BOB}": "viewer"}},
+        headers=_h(org, ALICE),
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["access"]["roles"] == {
+        f"team:{TEAM_ENG}": "editor", f"user:{BOB}": "viewer", f"user:{CAROL}": "editor",
+    }
+    # Leaving roles out keeps each one's.
+    kept = client.put(sharing, json={"allowedUserIds": [BOB, CAROL]}, headers=_h(org, ALICE))
+    assert kept.json()["access"]["roles"] == {f"user:{BOB}": "viewer", f"user:{CAROL}": "editor"}
+
+    for roles in (
+        {f"user:{BOB}": "commenter"},  # not a project's role
+        {f"user:{DAVE}": "viewer"},  # not shared with
+        {"org": "viewer"},  # not shared with everyone
+    ):
+        refused = client.put(sharing, json={"allowedUserIds": [BOB], "roles": roles}, headers=_h(org, ALICE))
+        assert refused.status_code == 400, refused.text
+    assert client.get(sharing, headers=_h(org, ALICE)).json()["access"]["roles"] == {
+        f"user:{BOB}": "viewer", f"user:{CAROL}": "editor",
+    }
+
+    with Session(_engine()) as raw:
+        actions = raw.exec(
+            select(SharedResourceMutation).where(
+                SharedResourceMutation.resource_kind == "project", SharedResourceMutation.resource_key == pid,
+                SharedResourceMutation.action == "share",
+            )
+        ).all()
+    assert [(row.action, row.actor_id) for row in actions] == [("share", ALICE), ("share", ALICE)]
+
+
+def test_only_the_owner_changes_roles_and_is_checked_before_mindshub_is_asked(client, org, monkeypatch):
+    asked: list = []
+    mindshub_sharing_answers(monkeypatch, teams=(TEAM_ENG,), asked=asked)
+    pid, _name = _bob_views_carol_edits(client, org)
+
+    for user in (BOB, CAROL):
+        refused = client.put(
+            f"/api/v1/projects/{pid}/sharing",
+            json={"allowedUserIds": [BOB, CAROL], "roles": {f"user:{BOB}": "editor"}},
+            headers=_h(org, user),
+        )
+        assert refused.status_code == 403, refused.text
+    assert asked == []
+
+
+def test_a_role_is_the_best_one_the_person_holds_and_fails_closed():
+    from cowork.services.project_access import ProjectAudience, ProjectViewer
+    from cowork.services.sharing_contract import ShareRole
+
+    pid = uuid4()
+    audience = ProjectAudience(
+        owner_user_id=ALICE, org_allowed=True, allowed_team_ids=(TEAM_ENG, TEAM_OPS), allowed_user_ids=(BOB,),
+        project_id=pid,
+        roles=(("org", "viewer"), (f"team:{TEAM_ENG}", "editor"), (f"team:{TEAM_OPS}", "viewer"),
+               (f"user:{BOB}", "bogus")),
+    )
+
+    def viewer(user, teams=None, **kwargs):
+        v = ProjectViewer(user_id=user, org_id="o", **kwargs)
+        if teams is not None:
+            v._team_ids, v._teams_known = frozenset(teams), True
+        return v
+
+    assert viewer(ALICE, ()).role(audience) is ShareRole.OWNER
+    # An unknown role reads as viewer; a team's editor role wins over it.
+    assert viewer(BOB, ()).role(audience) is ShareRole.VIEWER
+    assert viewer(BOB, (TEAM_ENG,)).role(audience) is ShareRole.EDITOR
+    assert viewer(CAROL, (TEAM_OPS,)).edits(audience) is False
+    # Background work whose teams can't be read gets the narrowest team role.
+    standing = ProjectAudience(
+        owner_user_id=ALICE, allowed_team_ids=(TEAM_ENG, TEAM_OPS), project_id=pid,
+        roles=((f"team:{TEAM_ENG}", "editor"), (f"team:{TEAM_OPS}", "viewer")),
+    )
+    assert viewer(CAROL, standing_project_ids=frozenset({pid})).role(standing) is ShareRole.VIEWER
+    # Not shared with them at all: no role.
+    assert viewer(DAVE, ()).role(standing) is None
+
+
+def test_a_viewer_schedules_no_task_in_the_project(client, org):
+    """ENG-5283: a schedule runs tasks in its project, so creating one,
+    editing one and turning one back on take its owner or an editor. Pausing
+    stays the schedule's owner's, and moving it to a project they edit is
+    allowed."""
+    from cowork.services.project_access import VIEWER_SCHEDULE_REFUSAL
+
+    pid, _name = _bob_views_carol_edits(client, org)
+    body = {"title": "daily", "prompt": "do it", "cadence": "daily", "nextRunAt": "2027-01-01T00:00:00Z",
+            "projectId": pid}
+
+    refused = client.post("/api/v1/schedules/", json=body, headers=_h(org, BOB))
+    assert (refused.status_code, refused.json()) == (403, {"detail": VIEWER_SCHEDULE_REFUSAL})
+    made = client.post("/api/v1/schedules/", json=body, headers=_h(org, CAROL))
+    assert made.status_code == 201, made.text
+    sid = made.json()["id"]
+    assert client.post(f"/api/v1/schedules/{sid}/pause", headers=_h(org, CAROL)).status_code == 200
+
+    # Carol now only views the project.
+    _share_row(org, pid, ALICE, users=[BOB, CAROL], roles={f"user:{BOB}": "viewer", f"user:{CAROL}": "viewer"})
+    for method, url, payload in (
+        ("patch", f"/api/v1/schedules/{sid}", {"title": "renamed"}),
+        ("put", f"/api/v1/schedules/{sid}", {"enabled": True}),
+        ("post", f"/api/v1/schedules/{sid}/resume", None),
+    ):
+        answer = getattr(client, method)(url, json=payload, headers=_h(org, CAROL)) if payload is not None \
+            else getattr(client, method)(url, headers=_h(org, CAROL))
+        assert (answer.status_code, answer.json()) == (403, {"detail": VIEWER_SCHEDULE_REFUSAL}), url
+    assert client.post(f"/api/v1/schedules/{sid}/pause", headers=_h(org, CAROL)).status_code == 200
+
+    own = _create(client, org, CAROL)["id"]
+    moved = client.patch(f"/api/v1/schedules/{sid}", json={"projectId": own}, headers=_h(org, CAROL))
+    assert moved.status_code == 200, moved.text
+
+
+def test_a_persons_own_general_gives_nobody_else_a_role(client, org):
+    """A person's own General is private and can't be shared: its owner is
+    its only member, whatever its row's role columns hold."""
+    from cowork.services.project_access import ProjectViewer, audience_for
+
+    own = next(p for p in _listed(client, org, ALICE) if p["is_default"])
+    assert (own["access"]["role"], own["access"]["roles"]) == ("owner", {})
+    refused = client.put(
+        f"/api/v1/projects/{own['id']}/sharing", json={"orgAllowed": True, "roles": {"org": "editor"}},
+        headers=_h(org, ALICE),
+    )
+    assert refused.status_code == 403, refused.text
+    with Session(_engine()) as raw:
+        project = raw.get(Project, UUID(own["id"]))
+        row = raw.exec(select(ProjectAccess).where(ProjectAccess.project_id == project.id)).one()
+        audience = audience_for(project, row)
+    assert row.is_default and audience.roles == ()
+    assert ProjectViewer(user_id=BOB, org_id=org).role(audience) is None
+
+
+def _org_general(org: str) -> Project:
+    with Session(_engine(), expire_on_commit=False) as raw:
+        return ProjectService(ScopedSession(raw, TenantScope(org_mode=True, org_id=org, user_id=ALICE))) \
+            .ensure_general_for_scope()
+
+
+def test_the_org_generals_instructions_are_an_admins_alone(client, org, granted_product_permissions):
+    """ENG-5283: every member edits the org's General (tasks and files), but
+    its instructions shape every member's tasks there, so only an org admin
+    changes them, its recorded creator included. The route and the listing's
+    canEditInstructions agree."""
+    from cowork.services.project_access import ORG_GENERAL_INSTRUCTIONS_REFUSAL
+
+    general = _org_general(org)
+    instructions = f"/api/v1/projects/{general.name}/files/.anton/anton.md"
+
+    for user in (ALICE, BOB):  # Alice recorded it, Bob is any member
+        refused = client.put(instructions, json={"content": "mine"}, headers=_h(org, user))
+        assert (refused.status_code, refused.json()) == (403, {"detail": ORG_GENERAL_INSTRUCTIONS_REFUSAL})
+        listed = {p["id"]: p for p in _listed(client, org, user)}[str(general.id)]
+        assert listed["capabilities"]["canEditInstructions"] is False
+        assert (listed["capabilities"]["canRun"], listed["capabilities"]["canWriteFiles"]) == (True, True)
+        assert client.delete(instructions, headers=_h(org, user)).status_code == 403
+    saved = client.put(instructions, json={"content": "org rules"}, headers=_h(org, ADMIN, admin=True))
+    assert saved.status_code == 200, saved.text
+    admins = {p["id"]: p for p in _listed(client, org, ADMIN, admin=True)}[str(general.id)]
+    assert admins["capabilities"]["canEditInstructions"] is True
+
+    # Members still run tasks and change files there.
+    written = client.put(f"/api/v1/projects/{general.name}/files/notes.md", json={"content": "hi"},
+                         headers=_h(org, BOB))
+    assert written.status_code == 200, written.text
+    made = client.post("/api/v1/conversations/", json={"topic": "b", "projectId": str(general.id)},
+                       headers=_h(org, BOB))
+    assert made.status_code == 201, made.text
+
+
+def test_an_org_wide_projects_editors_still_change_its_instructions(client, org, granted_product_permissions):
+    created = _create(client, org, ALICE)
+    _share_row(org, created["id"], ALICE, everyone=True)
+    instructions = f"/api/v1/projects/{created['name']}/files/.anton/anton.md"
+
+    saved = client.put(instructions, json={"content": "Bob's rules"}, headers=_h(org, BOB))
+    assert saved.status_code == 200, saved.text
+    bobs = {p["id"]: p for p in _listed(client, org, BOB)}[created["id"]]
+    assert bobs["capabilities"]["canEditInstructions"] is True

@@ -31,12 +31,8 @@ _RESERVED_VAULT_KEYS = frozenset({
     "scope", "expires_at", "account_email", "account_name",
 })
 
-# One lock for every store in the process, held across each read and each
-# read-change-save. A sign-in start and the status poll run on the event loop,
-# and the provider's callback runs on a file-store thread. Each change reads
-# the whole file and writes it back, so without the lock one change can drop
-# another's. On Windows, a read that holds the file open also makes the save's
-# rename over it fail.
+# File workers handle starts, callbacks and polls concurrently. Serialize
+# each whole-file update and terminal consume, including the Windows rename.
 _LOCK = threading.Lock()
 
 
@@ -95,6 +91,24 @@ def pending_sign_in(pending: dict[str, Any] | None, *, state: str) -> PendingSig
     return PendingSignIn(pending=pending, matches=bool(state) and state == str(pending.get("state", "")).strip())
 
 
+def _live_request(data: dict[str, Any], service: str, *, state: str, current: bool, now: datetime) -> bool:
+    """Check issuance before exchanging a code and again before storing its result.
+
+    Legacy files without an outcomes table identify a request by the
+    service's current pending record. Once the table exists, a missing
+    outcome means the request expired or was evicted.
+    """
+    if "_outcomes" not in data:
+        return current
+    issued = data["_outcomes"].get(state)
+    return bool(
+        issued
+        and issued.get("status") == "pending"
+        and not _expired(issued, now=now)
+        and issued.get("_service", service if current else None) == service
+    )
+
+
 class OAuthStateStore:
     def __init__(self, state_path: str):
         self._path = Path(state_path)
@@ -127,7 +141,11 @@ class OAuthStateStore:
         entries = {key: value for key, value in data.items() if isinstance(value, dict)}
         for key, entry in entries.items():
             if key == "_outcomes":
-                entries[key] = {state: outcome for state, outcome in entry.items() if isinstance(outcome, dict)}
+                entries[key] = {
+                    state: outcome
+                    for state, outcome in entry.items()
+                    if isinstance(outcome, dict) and outcome.get("status") in ("pending", "success", "error")
+                }
             elif not isinstance(entry.get("pending", {}), dict):
                 entry["pending"] = {}
         return entries
@@ -227,7 +245,9 @@ class OAuthStateStore:
             entry.setdefault("lastError", "")
             entry.setdefault("lastErrorAt", "")
             data[service] = entry
-            data.setdefault("_outcomes", {})[state] = {"status": "pending", "_ts": datetime.now(timezone.utc).isoformat()}
+            data.setdefault("_outcomes", {})[state] = {
+                "status": "pending", "_service": service, "_ts": datetime.now(timezone.utc).isoformat(),
+            }
             self._save(data=data)
 
     def get_pending(self, service: str) -> dict[str, Any] | None:
@@ -257,7 +277,7 @@ class OAuthStateStore:
             if consume_terminal and entry.get("status") in {"success", "error"}:
                 outcomes.pop(state)
                 self._save(data=data)
-        return {k: v for k, v in entry.items() if k != "_ts"}
+        return {k: v for k, v in entry.items() if k not in ("_ts", "_service")}
 
     def clear_outcome(self, state: str) -> None:
         with _LOCK:
@@ -265,38 +285,35 @@ class OAuthStateStore:
             data.get("_outcomes", {}).pop(state, None)
             self._save(data=data)
 
-    def fail_sign_in(self, service: str, *, state: str, error: str) -> bool:
-        """Record the provider's ``error`` for the sign-in this server started under ``state``, in one locked change.
+    def finish_sign_in(self, service: str, *, state: str, outcome: dict[str, Any]) -> bool:
+        """Finish only this service's live request, preserving a newer start.
 
-        The provider's callback route takes no credential, so any caller can
-        send an error with any state. Only a state this server issued and
-        still waits on changes anything. Its outcome, which set_pending made
-        and which is still pending and unexpired, becomes the error. The
-        service's sign-in in progress is cleared, with ``error`` as its last
-        error, only when it is the one started under ``state``, so a newer
-        sign-in stays. Any other state changes nothing, and nothing is saved.
-        Returns whether anything changed.
+        While the provider responds the user may start again. The old poll
+        still needs its result, but the current verifier belongs to the new
+        sign-in. Older releases only identify the service in its pending
+        record, so accept an untagged outcome only with that exact match.
         """
-        if not state:
+        if not state or outcome.get("status") not in ("success", "error"):
             return False
         with _LOCK:
             data = self._load()
+            entry = data.get(service) or {}
+            current = (entry.get("pending") or {}).get("state") == state
             now = datetime.now(timezone.utc)
-            changed = False
-            outcomes = data.get("_outcomes", {})
-            outcome = outcomes.get(state)
-            if outcome is not None and outcome.get("status") == "pending" and not _expired(outcome, now=now):
-                outcomes[state] = {"status": "error", "error": error, "_ts": now.isoformat()}
-                changed = True
-            entry = data.get(service)
-            if entry is not None and (entry.get("pending") or {}).get("state") == state:
+            if not _live_request(data, service, state=state, current=current, now=now):
+                return False
+            data.setdefault("_outcomes", {})[state] = {**outcome, "_ts": now.isoformat()}
+            if current:
                 entry["pending"] = {}
-                entry["lastError"] = error
-                entry["lastErrorAt"] = now.isoformat()
-                changed = True
-            if changed:
-                self._save(data=data)
-            return changed
+                if outcome["status"] == "error":
+                    entry["lastError"] = outcome["error"]
+                    entry["lastErrorAt"] = now.isoformat()
+                else:
+                    entry["lastSuccessAt"] = now.isoformat()
+                    entry["lastError"] = ""
+                    entry["lastErrorAt"] = ""
+            self._save(data=data)
+            return True
 
     def match_pending(self, service: str, *, state: str) -> PendingSignIn:
         """The service's sign-in in progress, and whether ``state`` is the one it was started under, in one locked read that saves nothing.
@@ -305,12 +322,16 @@ class OAuthStateStore:
         send any state. A state that isn't the sign-in's in progress changes
         nothing: the sign-in stays, and nothing is saved, so neither a state
         this server never issued nor an older sign-in's late callback can
-        clear a newer sign-in. fail_sign_in holds an error callback to the
+        clear a newer sign-in. finish_sign_in holds an error callback to the
         same rule.
         """
         with _LOCK:
-            entry = self._load().get(service) or {}
-        return pending_sign_in(entry.get("pending") or None, state=state)
+            data = self._load()
+            entry = data.get(service) or {}
+            found = pending_sign_in(entry.get("pending") or None, state=state)
+            if found.matches and not _live_request(data, service, state=state, current=True, now=datetime.now(timezone.utc)):
+                return PendingSignIn(pending=None, matches=False)
+            return found
 
     def clear_pending(self, service: str, *, error: str = "") -> None:
         with _LOCK:

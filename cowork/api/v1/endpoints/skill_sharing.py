@@ -43,8 +43,15 @@ from cowork.services.mindshub_client import (
     TEAMS_UNREACHABLE,
     MindsHubUnreachable,
 )
-from cowork.services.shared_resources import SKILL, SharedResourceAccess
-from cowork.services.sharing_contract import SKILLS_SHARE_ORG
+from cowork.services.shared_resources import SHARE_ACTION, SKILL, SharedResourceAccess
+from cowork.services.sharing_contract import (
+    ORG_PRINCIPAL,
+    SKILLS_SHARE_ORG,
+    SharedKind,
+    audience_principals,
+    checked_roles,
+    team_principal,
+)
 from cowork.services.skill_sharing import (
     OrgMemberLookup,
     SkillAccessRule,
@@ -264,6 +271,9 @@ async def set_skill_sharing(
             lambda scoped: _set_org_skill_sharing(skill_id, body, scoped, principal, viewer, verified_people),
             scope=scope,
         )
+    if body.roles is not None:
+        # One skill shared with everyone, read-only: there is no one to give a role.
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=SKILL_ROLES_UNAVAILABLE)
     if body.shared is None:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="shared is required."
@@ -274,6 +284,7 @@ async def set_skill_sharing(
     )
 
 
+SKILL_ROLES_UNAVAILABLE = "Roles are available in organizations only."
 SHARING_OWNER_REFUSAL = (
     "Only the skill's owner or an organization admin can change who it is shared with."
 )
@@ -287,8 +298,7 @@ ALWAYS_ON_ORG_REFUSAL = (
     f"{SKILLS_SHARE_ORG} permission or an organization admin."
 )
 ALWAYS_ON_TEAM_REFUSAL = (
-    "Only the skill's owner, a member of a team it's shared with, or an organization "
-    "admin can make it always on."
+    "Only the skill's owner, an editor of it, or an organization admin can make it always on."
 )
 
 
@@ -301,12 +311,14 @@ def _set_org_skill_sharing(
     verified_people: frozenset[str] = frozenset(),
 ) -> dict:
     """MindsHub mode: set a skill's access (its skill_access row):
-    ``org_allowed``, ``allowed_team_ids``, ``allowed_user_ids`` and
-    ``always_on``.
+    ``org_allowed``, ``allowed_team_ids``, ``allowed_user_ids``,
+    ``always_on`` and ``roles``.
 
-    A field the body leaves out keeps what the skill has. Teams, people and
-    taking a skill back from the org are the owner's or an admin's to
-    change; sharing it with everyone takes ``skills.share_org`` as well. A team
+    A field the body leaves out keeps what the skill has. Teams, people,
+    roles and taking a skill back from the org are the owner's or an admin's
+    to change; ``roles`` naming anyone the skill isn't shared with after this
+    change, or a role a skill doesn't give, is a 400, and someone it leaves
+    out is a ``viewer``; sharing it with everyone takes ``skills.share_org`` as well. A team
     added must be one the caller belongs to (admins exempt), checked against
     their listing from MindsHub, 400 for a team they aren't in. A
     kept team is kept unchecked: a deleted team's id grants nobody anything.
@@ -323,7 +335,7 @@ def _set_org_skill_sharing(
     ``always_on`` can be set only on a skill that, after this change, is
     shared with everyone or with a team (else 400). Changing it on a skill
     shared with everyone takes ``skills.share_org``; on a team skill, edit
-    rights (owner, a member of one of its teams, or admin); else 403. A
+    rights (owner, an editor, or admin); else 403. A
     change that leaves the skill shared with neither everyone nor a team
     clears it.
 
@@ -370,6 +382,26 @@ def _set_org_skill_sharing(
                 allowed_user_ids=current.allowed_user_ids if user_ids is None else user_ids,
                 always_on=current.always_on if body.always_on is None else body.always_on,
             ).with_default_team_as_org(viewer.default_team_id)
+            sent_roles = dict(body.roles) if body.roles is not None else None
+            if sent_roles is not None and viewer.default_team_id:
+                # A role given to the default team is everyone's, as the team is.
+                default_role = sent_roles.pop(team_principal(viewer.default_team_id), None)
+                if default_role is not None:
+                    sent_roles.setdefault(ORG_PRINCIPAL, default_role)
+            try:
+                roles = checked_roles(
+                    SharedKind.SKILL,
+                    sent_roles,
+                    principals=audience_principals(
+                        org_allowed=wanted.org_allowed,
+                        team_ids=wanted.allowed_team_ids,
+                        user_ids=wanted.allowed_user_ids,
+                    ),
+                    kept=dict(current.roles),
+                )
+            except ValueError as e:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+            wanted = replace(wanted, roles=tuple(roles.items()))
             if wanted.always_on and not wanted.broad:
                 if body.always_on:
                     raise HTTPException(
@@ -383,9 +415,7 @@ def _set_org_skill_sharing(
                     if not viewer.permissions_known:
                         raise MindsHubUnreachable(PERMISSIONS_UNREACHABLE)
                     raise PermissionError(ALWAYS_ON_ORG_REFUSAL)
-                if not wanted.org_allowed and not (
-                    viewer.is_admin or viewer.owns(owner_id) or viewer.in_team_of(wanted)
-                ):
+                if not wanted.org_allowed and not viewer.can_edit(wanted):
                     if not viewer.teams_known:
                         raise MindsHubUnreachable(TEAMS_UNREACHABLE)
                     raise PermissionError(ALWAYS_ON_TEAM_REFUSAL)
@@ -393,6 +423,7 @@ def _set_org_skill_sharing(
                 wanted.allowed_team_ids != current.allowed_team_ids
                 or wanted.allowed_user_ids != current.allowed_user_ids
                 or wanted.org_allowed != current.org_allowed
+                or dict(wanted.roles) != dict(current.roles)
             ) and not viewer.can_manage_sharing(stored):
                 raise PermissionError(SHARING_OWNER_REFUSAL)
             if wanted.org_allowed and not current.org_allowed and not viewer.can_share_skills_org:
@@ -415,7 +446,7 @@ def _set_org_skill_sharing(
             if service.stage_org_access(skill.name, wanted):
                 try:
                     access.record_update(
-                        SKILL, skill.name, action="share", fallback_creator_id=owner_id
+                        SKILL, skill.name, action=SHARE_ACTION, fallback_creator_id=owner_id
                     )
                     # record_update commits only in MindsHub mode, which this is;
                     # committed here too so the row never waits on it.

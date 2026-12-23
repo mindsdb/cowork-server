@@ -1,3 +1,4 @@
+import inspect
 import io
 import logging
 import os
@@ -7,9 +8,8 @@ from pydantic import Field
 
 from cowork.common.paths import cowork_home
 from cowork.common.private_project import (
+    OTHER_NAME_FIX,
     ROOTS_ANTON_HOME_FIX,
-    ROOTS_LINK_ELSEWHERE_FIX,
-    ROOTS_LINK_OUTSIDE_FIX,
     UsersFile,
     check_the_named_file,
     env_file_may_be_read,
@@ -132,10 +132,19 @@ def keep_anton_settings_to_the_users_files() -> None:
     no name outside the working folder in the chain, as the first call
     left it, keeps the files that call kept.
     """
-    from anton.config.settings import AntonSettings
+    from anton.config import settings as anton_settings
 
+    AntonSettings = anton_settings.AntonSettings
     files = AntonSettings.model_config.get("env_file")
     if not isinstance(files, list):
+        # Newer releases install a lazy chain instead of passing a list to
+        # Pydantic. Enable Anton's own checked reader before the first load.
+        enable_checked_reads = getattr(anton_settings, "leave_out_env_files_not_own", None)
+        if enable_checked_reads is not None:
+            if "refresh" in inspect.signature(enable_checked_reads).parameters:
+                enable_checked_reads(refresh=True)
+            else:
+                enable_checked_reads()
         return
     outside = [Path(name) for name in files if os.path.isabs(name)]
     if outside:
@@ -199,7 +208,7 @@ def _datasources_file_check() -> UsersFile:
     why one doesn't. A name in a ``~/.anton`` the user can't search, such as
     one root owns, which anton makes 0700, is no missing file
     (check_the_named_file): in root's it is ROOTS_ANTON_HOME, whose warning
-    gives the command that makes ``~/.anton`` the user's. On Linux a file on
+    asks an administrator to inspect the specific entry. On Linux a file on
     a FUSE mount another account made, or a link to one, is OTHERS_FUSE,
     whatever owner its program reports.
     """
@@ -212,19 +221,19 @@ def _datasources_file_check() -> UsersFile:
 _DATASOURCES_FILE_LEFT_OUT = {
     UsersFile.ROOTS_UNREADABLE: (
         "Left anton's datasources.md out of the data sources: root or an administrator left it, as running anton "
-        f"with sudo can, and it is no file you can read. To make it yours, run {ROOTS_ANTON_HOME_FIX}, and restart "
-        f"Cowork. {ROOTS_LINK_ELSEWHERE_FIX}"
+        "with sudo can, and it is no file you can read. "
+        f"{ROOTS_ANTON_HOME_FIX} Restart Cowork"
     ),
     UsersFile.ROOTS_WRITABLE: (
         "Left anton's datasources.md out of the data sources: root or an administrator left it, as running anton "
         "with sudo can, and its group or others can write it or the file it leads to. Another account may have "
-        "written it, so check what it holds before you make it yours: Cowork reads it once it is. To make it yours, "
-        f"run {ROOTS_ANTON_HOME_FIX}, and restart Cowork. {ROOTS_LINK_OUTSIDE_FIX}"
+        "written it. Verify its contents before use. "
+        f"{ROOTS_ANTON_HOME_FIX} Restart Cowork"
     ),
     UsersFile.ROOTS_LINK_REFUSED: (
         "Left anton's datasources.md out of the data sources: root or an administrator made it, and another "
-        f"account owns or can change what it leads to. Run {ROOTS_ANTON_HOME_FIX} to make it yours, then delete "
-        "it, and restart Cowork"
+        "account owns or can change what it leads to. "
+        f"{ROOTS_ANTON_HOME_FIX} Restart Cowork"
     ),
     UsersFile.UNCHECKED: (
         "Left anton's datasources.md out of the data sources: root or an administrator made it, and Cowork "
@@ -233,8 +242,8 @@ _DATASOURCES_FILE_LEFT_OUT = {
     UsersFile.ROOTS_ANTON_HOME: (
         "Left anton's datasources.md out of the data sources: root owns the ~/.anton that holds it, as running "
         "anton with sudo before ~/.anton existed can leave it, and Cowork takes root's entries only in a ~/.anton "
-        f"you own. To make ~/.anton and what it holds yours, run {ROOTS_ANTON_HOME_FIX}, and restart Cowork. "
-        f"{ROOTS_LINK_ELSEWHERE_FIX}"
+        "you own. "
+        f"{ROOTS_ANTON_HOME_FIX} Restart Cowork"
     ),
     UsersFile.UNSEARCHABLE_FOLDER: (
         "Left anton's datasources.md out of the data sources: Cowork can't look in the folder that holds it, so it "
@@ -243,15 +252,14 @@ _DATASOURCES_FILE_LEFT_OUT = {
     ),
     UsersFile.OTHER_NAME: (
         "Left anton's datasources.md out of the data sources: root or an administrator owns it, and it has "
-        "another name, which another account may have made. Delete it, with sudo if root owns the folder that "
-        "holds it, and restart Cowork. Don't change its owner, with sudo chown on ~/.anton or otherwise: that would "
-        "change it at every name"
+        "another name, which another account may have made. "
+        f"{OTHER_NAME_FIX} Restart Cowork"
     ),
     UsersFile.ADMINISTRATORS: (
         "Left anton's datasources.md out of the data sources: root or an administrator owns it, and Cowork takes "
         "such an entry as yours only in a ~/.anton you own, as a regular file root made there or a link root or "
-        "an administrator made there. Remove it, with sudo if root owns the folder that holds it, or make it yours, "
-        "and restart Cowork"
+        "an administrator made there. "
+        f"{ROOTS_ANTON_HOME_FIX} Restart Cowork"
     ),
     UsersFile.NOT_THE_USERS: (
         "Left anton's datasources.md out of the data sources: another account owns it, or it is a link to "
@@ -300,8 +308,8 @@ class _DatasourcesFileReadChecked(Path):
     user's own folder, FIFO or link to nothing at the name, are passed over
     without a word, as before. A name in a ``~/.anton`` the user can't
     search, where ``Path.is_file`` raises PermissionError, is read, so the
-    checked read names it: in one root owns, with the command that makes it
-    the user's (ROOTS_ANTON_HOME). A path made from this one, such as its
+    checked read names the folder root owns (ROOTS_ANTON_HOME). A
+    path made from this one, such as its
     folder, is a plain path.
     """
 
@@ -342,28 +350,28 @@ def _warn_datasources_file_left_out_once(reason: str, message: str) -> None:
 _DATASOURCES_FILE_NOT_REWRITTEN = {
     UsersFile.ROOTS_UNREADABLE: (
         "{shown} is an entry root or an administrator left, as running anton with sudo can, and it is no file you "
-        "can read, so Cowork won't add the {engine} engine to it. To make it yours, run "
-        f"{ROOTS_ANTON_HOME_FIX}, and try again. {ROOTS_LINK_ELSEWHERE_FIX}, and try again."
+        "can read, so Cowork won't add the {engine} engine to it. "
+        f"{ROOTS_ANTON_HOME_FIX} Try again."
     ),
     UsersFile.ROOTS_WRITABLE: (
         "{shown} is an entry root or an administrator left, as running anton with sudo can, and its group or "
         "others can write it or the file it leads to, so Cowork won't add the {engine} engine to it. Another "
-        "account may have written it, so check what it holds before you make it yours: Cowork reads it once it "
-        f"is. To make it yours, run {ROOTS_ANTON_HOME_FIX}, and try again. {ROOTS_LINK_OUTSIDE_FIX}, and try again."
+        "account may have written it. Verify its contents before use. "
+        f"{ROOTS_ANTON_HOME_FIX} Try again."
     ),
     UsersFile.ROOTS_LINK_REFUSED: (
         "{shown} is a link root or an administrator made, and another account owns or can change what it leads "
-        f"to, so Cowork won't add the {{engine}} engine to it. Run {ROOTS_ANTON_HOME_FIX} to make it yours, then "
-        "delete it, and try again."
+        "to, so Cowork won't add the {engine} engine to it. "
+        f"{ROOTS_ANTON_HOME_FIX} Try again."
     ),
     UsersFile.UNCHECKED: (
         "{shown} is a link root or an administrator made, and Cowork couldn't check what it leads to, so Cowork "
         "won't add the {engine} engine to it. Try again."
     ),
     UsersFile.ROOTS_ANTON_HOME: (
-        "{shown} is in a ~/.anton that root owns, as running anton with sudo before ~/.anton existed can leave it, "
-        "so Cowork won't add the {engine} engine to it. To make ~/.anton and what it holds yours, run "
-        f"{ROOTS_ANTON_HOME_FIX}, and try again. {ROOTS_LINK_ELSEWHERE_FIX}, and try again."
+        "{shown} is in a ~/.anton that root owns, as running anton with sudo before ~/.anton existed can leave "
+        "it, so Cowork won't add the {engine} engine to it. "
+        f"{ROOTS_ANTON_HOME_FIX} Try again."
     ),
     UsersFile.UNSEARCHABLE_FOLDER: (
         "{shown} is in a folder Cowork can't look in, so it can't tell whose file it is, and Cowork won't add the "
@@ -371,15 +379,14 @@ _DATASOURCES_FILE_NOT_REWRITTEN = {
     ),
     UsersFile.OTHER_NAME: (
         "{shown} belongs to root or an administrator and has another name, which another account may have made, "
-        "so Cowork won't add the {engine} engine to it. Delete it, with sudo if root owns the folder that holds "
-        "it, and try again. Don't change its owner, with sudo chown on ~/.anton or otherwise: that would change it "
-        "at every name."
+        "so Cowork won't add the {engine} engine to it. "
+        f"{OTHER_NAME_FIX} Try again."
     ),
     UsersFile.ADMINISTRATORS: (
         "{shown} belongs to root or an administrator, and Cowork takes such an entry as yours only in a ~/.anton "
         "you own, as a regular file root made there or a link root or an administrator made there, so Cowork "
-        "won't add the {engine} engine to it. Remove it, with sudo if root owns the folder that holds it, or make it "
-        "yours, and try again."
+        "won't add the {engine} engine to it. "
+        f"{ROOTS_ANTON_HOME_FIX} Try again."
     ),
     UsersFile.NOT_THE_USERS: (
         "{shown} belongs to another account on this computer, or is a link to a file "
@@ -411,7 +418,7 @@ def keep_anton_datasources_to_the_users_file() -> None:
     anton's registry reads its built-in engines alone. A file root made there
     counts when the user can read it and its group and others can't write
     it, as anton takes it, and the warning for an entry root left there that
-    doesn't count gives the command that makes it the user's
+    doesn't count asks for an administrator to verify the affected entry
     (ROOTS_ANTON_HOME_FIX), after asking the user to check what a file its
     group or others can write holds. On Linux a file on a FUSE mount another
     account made is left out too, by the mount table, whatever owner its
@@ -460,7 +467,7 @@ def refuse_rewriting_another_accounts_datasources(engine: str) -> str | None:
     next start would load it. A known engine writes nothing there, so it
     connects as usual. A file root left there that doesn't count, such as
     one the user can't read, isn't rewritten either, and its refusal says
-    why and gives the command that makes it the user's
+    why and how to ask for a targeted repair
     (_DATASOURCES_FILE_NOT_REWRITTEN, ROOTS_ANTON_HOME_FIX).
     """
     from anton.core.datasources.datasource_registry import DatasourceRegistry

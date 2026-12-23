@@ -102,14 +102,29 @@ WORKDIR /app
 
 COPY --from=builder --chown=app:app /app /app
 
+# Amazon RDS us-east-1 root CAs, from
+# https://truststore.pki.rds.amazonaws.com/us-east-1/us-east-1-bundle.pem.
+# The hosted environments' database_uri names this file with sslmode=verify-full,
+# so the client rejects any server certificate these CAs did not issue.
+COPY certs/rds-us-east-1-bundle.pem /etc/ssl/rds/us-east-1-bundle.pem
+
 # Put the venv on PATH; run the app directly from it.
+#
+# MALLOC_ARENA_MAX bounds glibc's malloc arenas. Without it, glibc gives each
+# new thread its own arena, up to 8 per CPU the process sees. A pod sees its
+# node's CPUs, not its CPU limit, so an 8-CPU node allows 64. FastAPI's worker
+# threads and asyncio.to_thread keep making threads, and each arena keeps the
+# memory its threads freed. A prod pod with 15 live threads held 619MB of its
+# 1Gi limit in 27 thread-arena heaps, climbing at each busy hour until the next
+# deploy. Two arenas keep the freed memory reusable by every thread.
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    MALLOC_ARENA_MAX=2 \
     HOME=/home/app
 
 USER app
 
 EXPOSE 9010
 
-CMD ["python", "-m", "uvicorn", "cowork.server:app", "--log-config", "/app/cowork/logging.json", "--host", "0.0.0.0", "--port", "9010", "--forwarded-allow-ips", "*", "--timeout-graceful-shutdown", "2"]
+CMD ["python", "-m", "uvicorn", "cowork.server:app", "--log-config", "/app/cowork/logging.json", "--host", "0.0.0.0", "--port", "9010", "--forwarded-allow-ips", "*", "--timeout-graceful-shutdown", "2", "--ws", "websockets-sansio", "--ws-ping-interval", "20", "--ws-ping-timeout", "20", "--ws-max-size", "1048576"]

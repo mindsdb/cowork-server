@@ -38,13 +38,14 @@ PEAK_LIMIT_BYTES = 16 * 1024 * 1024
 
 
 def _large_file(*, path: Path) -> str:
-    """Write UPLOAD_BYTES to ``path`` one chunk at a time, each chunk marked
-    with its index so a copy out of order differs, and return their SHA-256."""
+    """Write UPLOAD_BYTES of text, which uploads accept under any name, to
+    ``path`` one chunk at a time, each chunk marked with its index so a copy
+    out of order differs, and return their SHA-256."""
     digest = hashlib.sha256()
-    filler = os.urandom(UPLOAD_COPY_CHUNK_BYTES - 8)
+    filler = os.urandom((UPLOAD_COPY_CHUNK_BYTES - 8) // 2).hex().encode()
     with path.open("wb") as out:
         for index in range(UPLOAD_BYTES // UPLOAD_COPY_CHUNK_BYTES):
-            chunk = index.to_bytes(8, "big") + filler
+            chunk = f"{index:08d}".encode() + filler
             digest.update(chunk)
             out.write(chunk)
     return digest.hexdigest()

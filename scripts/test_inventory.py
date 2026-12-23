@@ -278,6 +278,10 @@ def main(argv: list[str] | None = None) -> int:
     check = subparsers.add_parser("check")
     check.add_argument("report", type=Path)
     check.add_argument("--junit", type=Path)
+    check.add_argument("--require-passed", action="append", default=[], metavar="NODEID",
+                       help="Require every pytest phase of this native case to pass without xfail.")
+    check.add_argument("--require-all-passed", action="store_true",
+                       help="Require at least one case, and every selected case to pass, as --require-passed does.")
     comparison = subparsers.add_parser("compare")
     comparison.add_argument("base", type=Path)
     comparison.add_argument("candidate", type=Path)
@@ -291,7 +295,16 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "check":
             report = read_report(args.report)
-            validate(report)
+            events = validate(report)
+            required = list(args.require_passed)
+            if args.require_all_passed:
+                # A selection by marker names no cases, so an empty or skipped one must fail here.
+                _require(bool(report.collection.items) and not report.collection.reports, "Selection collected nothing or skipped a module")
+                required += [case.nodeid for case in report.collection.items]
+            for nodeid in required:
+                phases = events.get(nodeid, [])
+                passed = {p.phase for p in phases if p.outcome == "passed" and not p.xfail}
+                _require(passed == {"setup", "call", "teardown"}, f"Required case did not pass: {nodeid}")
             if args.junit:
                 validate_junit(report, args.junit)
             print(summary(report))

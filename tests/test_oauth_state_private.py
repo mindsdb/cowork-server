@@ -684,11 +684,11 @@ def test_a_sign_in_start_racing_an_error_callback_for_an_older_sign_in_keeps_bot
 ):
     # The provider's error callback for an older Google Drive sign-in
     # arrives while a newer one starts, and the first of the two holds its
-    # save open. fail_sign_in records the older sign-in's error, and clears
+    # save open. finish_sign_in records the older sign-in's error, and clears
     # the sign-in in progress only when it is the older one, in one locked
     # change, and the start saves under the same lock, so either order ends
     # with the newer sign-in in progress and the older one's error recorded.
-    # Without fail_sign_in's lock or the start's, the second change reads
+    # Without finish_sign_in's lock or the start's, the second change reads
     # and saves meanwhile: a held start's save then puts the older outcome
     # back as pending, and a held callback's save clears the newer sign-in.
     path = tmp_path / "oauth_state.json"
@@ -857,3 +857,96 @@ def test_repeated_sign_in_starts_keep_at_most_the_cap_of_outcomes(tmp_path):
     outcomes = store.read_all()["_outcomes"]
     assert len(outcomes) == state_module._OUTCOMES_MAX
     assert "state-99" in outcomes
+
+
+@pytest.mark.parametrize("result", [{"status": "success", "name": "example"}, {"status": "error", "error": "failed"}])
+def test_finishing_a_provider_exchange_preserves_the_next_request(tmp_path, result):
+    store = OAuthStateStore(str(tmp_path / "oauth_state.json"))
+    _start_a_drive_sign_in(store, "a")
+    assert store.match_pending("google-drive", state="a").matches
+    _start_a_drive_sign_in(store, "b")
+    assert store.finish_sign_in("google-drive", state="a", outcome=result)
+    assert store.get_outcome("a", consume_terminal=True) == result
+    assert store.get_pending("google-drive")["state"] == "b"
+    assert store.get_outcome("b") == {"status": "pending"}
+
+
+def test_a_callback_without_code_finishes_the_poll(tmp_path):
+    path = tmp_path / "oauth_state.json"
+    store = OAuthStateStore(str(path))
+    _start_a_drive_sign_in(store, "issued")
+    _send_a_code_callback(path, state="issued", code="")
+    assert store.get_pending("google-drive") is None
+    assert store.get_outcome("issued", consume_terminal=True)["status"] == "error"
+    assert store.get_outcome("issued") is None
+
+
+def test_a_different_service_or_expired_callback_does_not_change_a_request(tmp_path):
+    path = tmp_path / "oauth_state.json"
+    store = OAuthStateStore(str(path))
+    _start_a_drive_sign_in(store, "issued")
+    before = path.read_bytes()
+    assert not store.finish_sign_in("gmail", state="issued", outcome={"status": "error", "error": "error"})
+    assert path.read_bytes() == before
+    data = json.loads(before)
+    data["_outcomes"]["issued"]["_ts"] = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    path.write_text(json.dumps(data), encoding="utf-8")
+    before = path.read_bytes()
+    _send_an_error_callback(path, state="issued")
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("status", [[], {}, None, "unexpected"])
+def test_poll_skips_an_invalid_outcome_without_losing_others(tmp_path, status):
+    path = tmp_path / "oauth_state.json"
+    store = OAuthStateStore(str(path))
+    path.write_text(json.dumps({"_outcomes": {"bad": {"status": status}, "good": {"status": "success"}}}))
+    assert store.get_outcome("bad", consume_terminal=True) is None
+    assert store.get_outcome("good", consume_terminal=True) == {"status": "success"}
+
+
+@pytest.mark.usefixtures("desktop")
+def test_owner_lookup_failure_preserves_pending_sign_ins(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from cowork.common import private_project
+
+    path = tmp_path / "oauth_state.json"
+    store = OAuthStateStore(str(path))
+    _start_sign_in(store)
+    before = path.read_bytes()
+    original = private_project._the_users_entry
+
+    def unavailable(path, *, link, strict=False):
+        if strict:
+            raise OSError(errno.EIO, "owner lookup unavailable")
+        return False
+
+    def windows_owner(folder, name, *, seen):
+        with monkeypatch.context() as patch:
+            patch.setattr(private_project, "os", SimpleNamespace(name="nt"))
+            patch.setattr(private_project, "_windows_file_is_the_users", unavailable)
+            return original(folder, name, seen=seen)
+
+    monkeypatch.setattr(private_project, "_the_users_entry", windows_owner)
+    with pytest.raises(OSError, match="owner lookup unavailable"):
+        store.clear_pending("google")
+    assert path.read_bytes() == before
+
+
+def test_an_evicted_sign_in_expires_for_both_poll_and_callback(tmp_path, monkeypatch):
+    from cowork.common.settings.app_settings import OAuthSettings
+    from cowork.services.connectors.oauth.google import OAuthService
+
+    monkeypatch.setattr(state_module, "_OUTCOMES_MAX", 1)
+    path = tmp_path / "oauth_state.json"
+    store = OAuthStateStore(str(path))
+    _start_a_drive_sign_in(store, "first")
+    _start_sign_in(store)
+    before = path.read_bytes()
+    service = OAuthService()
+    settings = OAuthSettings(state_path=str(path))
+    assert service.poll_status("first", settings) == {"status": "expired"}
+    assert "sign-in expired" in _send_a_code_callback(path, state="first")
+    assert service.poll_status("state-1", settings) == {"status": "pending"}
+    assert path.read_bytes() == before

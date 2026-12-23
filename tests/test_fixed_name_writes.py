@@ -216,6 +216,159 @@ def test_a_desktop_boot_seal_writes_nothing_through_a_second_name_on_a_turn_buff
     assert _replacements(caplog) == [("second_name", (shown_from_home(path),))]
 
 
+def _old_closed_buffer(streams, conversation):
+    from cowork.streaming.buffer import turn_buffer_path
+
+    path = turn_buffer_path(streams, str(conversation), 1)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"seq": 0, "ts": "now", "type": "Done", "data": {"reason": "completed"}}\n', encoding="utf-8")
+    os.utime(path, (1_600_000_000, 1_600_000_000))
+    return path
+
+
+def _link_directory(link, target):
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+@pytest.mark.usefixtures("desktop")
+@pytest.mark.parametrize("link_at", ["root", "conversation"])
+def test_desktop_boot_leaves_streams_behind_a_directory_link_untouched(tmp_path, link_at):
+    from sqlmodel import Session
+
+    from cowork.db.scoped import SYSTEM_SCOPE, ScopedSession
+    from cowork.db.session import get_engine
+    from cowork.services.conversations import ConversationService
+    from cowork.services.projects import GENERAL_PROJECT_ID
+    from cowork.streaming.recovery import gc_old_buffers, seal_orphan_buffers, seal_orphan_turns_in_history
+    from tests.test_turn_boot_recovery import DELTA, _write_orphan_buffer
+
+    root = tmp_path / "streams"
+    outside = tmp_path / "outside"
+    with Session(get_engine(get_app_settings().database.uri)) as session:
+        scoped = ScopedSession(session, SYSTEM_SCOPE)
+        service = ConversationService(scoped)
+        conv_id = service.create_conversation("topic", project_id=GENERAL_PROJECT_ID).id
+        service.save_user_message(conv_id, "question", pending=True)
+        orphan = _write_orphan_buffer(outside, conv_id, 0, [DELTA.format("outside")])
+        old = _old_closed_buffer(outside, conv_id)
+        before = orphan.read_bytes(), old.read_bytes()
+        if link_at == "root":
+            _link_directory(root, outside)
+        else:
+            root.mkdir()
+            _link_directory(root / str(conv_id), orphan.parent)
+
+        assert seal_orphan_turns_in_history(scoped, root) == 0
+        assert seal_orphan_buffers(root) == 0
+        assert gc_old_buffers(root, max_age_days=7) == 0
+        assert (orphan.read_bytes(), old.read_bytes()) == before
+        assert [m.role for m in service.get_ordered_messages(conv_id, include_pending=True)] == ["user"]
+
+
+@pytest.mark.usefixtures("desktop")
+def test_desktop_boot_recovers_real_buffers_and_prunes_only_old_known_names(tmp_path):
+    from uuid import uuid4
+
+    from cowork.streaming.recovery import gc_old_buffers, latest_terminal_reason, seal_orphan_buffers
+    from tests.test_turn_boot_recovery import CREATED, _write_orphan_buffer
+
+    root = tmp_path / "streams"
+    orphan = _write_orphan_buffer(root, uuid4(), 0, [CREATED])
+    old = _old_closed_buffer(root, uuid4())
+    junk = _old_closed_buffer(root, "unrelated")
+    malformed = orphan.with_name("turn_backup.jsonl")
+    malformed.write_bytes(orphan.read_bytes())
+    os.utime(malformed, (1_600_000_000, 1_600_000_000))
+    before = junk.read_bytes(), malformed.read_bytes()
+
+    assert seal_orphan_buffers(root) == 1
+    assert latest_terminal_reason(orphan) == "restart"
+    assert gc_old_buffers(root, max_age_days=7) == 1
+    assert not old.exists()
+    assert not old.parent.exists()
+    assert orphan.exists()
+    assert (junk.read_bytes(), malformed.read_bytes()) == before
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+def test_desktop_boot_skips_a_link_or_another_accounts_file_at_a_buffer_name(tmp_path, monkeypatch):
+    from uuid import uuid4
+
+    from cowork.streaming.recovery import gc_old_buffers, seal_orphan_buffers
+    from tests.test_turn_boot_recovery import CREATED, _write_orphan_buffer
+
+    root = tmp_path / "streams"
+    outside = _write_orphan_buffer(tmp_path / "outside", uuid4(), 0, [CREATED])
+    os.utime(outside, (1_600_000_000, 1_600_000_000))
+    old = _old_closed_buffer(root, uuid4())
+    link = old.with_name(outside.name)
+    link.symlink_to(outside)
+    before = old.read_bytes(), outside.read_bytes()
+    report_entries_as_another_accounts(monkeypatch, old.name)
+
+    assert seal_orphan_buffers(root) == 0
+    assert gc_old_buffers(root, max_age_days=7) == 0
+    assert link.is_symlink()
+    assert (old.read_bytes(), outside.read_bytes()) == before
+
+
+@posix_only
+@pytest.mark.usefixtures("desktop")
+@pytest.mark.parametrize("operation", ["seal", "gc"])
+def test_desktop_boot_keeps_the_original_streams_parent_pinned(tmp_path, monkeypatch, operation):
+    from uuid import uuid4
+
+    from cowork.streaming import recovery
+    from tests.test_turn_boot_recovery import CREATED, _write_orphan_buffer
+
+    root, moved, outside = (tmp_path / name for name in ("streams", "moved", "outside"))
+    conv = uuid4()
+    if operation == "seal":
+        path = _write_orphan_buffer(root, conv, 0, [CREATED])
+        target = _write_orphan_buffer(outside, conv, 0, [CREATED])
+    else:
+        path = _old_closed_buffer(root, conv)
+        target = _old_closed_buffer(outside, conv)
+    before = target.read_bytes()
+    original_folder = recovery.the_users_folder
+
+    def swap_parent(path, **kwargs):
+        if path.parent == root:
+            root.rename(moved)
+            root.symlink_to(outside, target_is_directory=True)
+        return original_folder(path, **kwargs)
+
+    monkeypatch.setattr(recovery, "the_users_folder", swap_parent)
+    original = moved / path.relative_to(root)
+    if operation == "seal":
+        assert recovery.seal_orphan_buffers(root) == 1
+        assert recovery.latest_terminal_reason(original) == "restart"
+    else:
+        assert recovery.gc_old_buffers(root, max_age_days=7) == 1
+        assert not original.exists()
+    assert target.read_bytes() == before
+
+
+@posix_only
+@pytest.mark.parametrize("launcher", ["managed"], indirect=True)
+def test_managed_boot_retains_operator_linked_buffer_cleanup(tmp_path, launcher):
+    from cowork.streaming.recovery import gc_old_buffers
+
+    root = tmp_path / "streams"
+    root.mkdir()
+    old = _old_closed_buffer(tmp_path / "outside", "operator-name")
+    _link_directory(root / old.parent.name, old.parent)
+
+    assert gc_old_buffers(root, max_age_days=7) == 1
+    assert not old.exists()
+
+
 # ── V2: the Code store ──────────────────────────────────────────────────────
 
 

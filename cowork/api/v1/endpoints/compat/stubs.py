@@ -19,12 +19,13 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, 
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from cowork.api.body_limits import UploadFormRoute
-from cowork.api.v1.permissions import AuthenticatedInOrgMode, OpenByDesign, require
+from cowork.api.v1.permissions import AuthenticatedInOrgMode, OpenByDesign, WindowProof, require
 from cowork.common.logger import log_context
 from cowork.db.scoped import MissingTenantScopeError, ScopedSession, ScopedSessionDep, TenantScopeDep
 from cowork.db.units import FilesystemBusy, run_db, run_efs_unit
 from cowork.schemas.files import AttachmentMoveResponse
 from cowork.services.artifact_roots import CONVERSATIONS_DIRNAME
+from cowork.services.upload_types import UnsupportedFileType
 
 logger = logging.getLogger(__name__)
 
@@ -101,7 +102,17 @@ def list_attachments(
     return [_to_attachment(r) for r in rows]
 
 
-@attachments_router.post("/{project_name}/{session_id}/upload")
+async def _delete_saved_attachments(saved: list[dict], *, scope) -> None:
+    from cowork.services.files import FileService
+    for attachment in saved:
+        file_id = UUID(attachment["id"])
+        try:
+            await run_efs_unit(lambda session, file_id=file_id: FileService(session).delete_file(file_id), scope=scope)
+        except Exception:
+            logger.exception("Could not remove attachment %s of a refused upload", file_id)
+
+
+@attachments_router.post("/{project_name}/{session_id}/upload", dependencies=[Depends(require(WindowProof))])
 async def upload_attachment(
     project_name: str,
     session_id: str,
@@ -124,6 +135,10 @@ async def upload_attachment(
         try:
             saved = await save_upload(f, purpose=purpose, scope=scope)
             results.append(_to_attachment(saved))
+        except UnsupportedFileType as exc:
+            # A refused request saves nothing, so drop the files it already saved.
+            await _delete_saved_attachments(results, scope=scope)
+            raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail=exc.detail) from exc
         except MissingTenantScopeError:
             raise  # auth problem — the app-level handler answers 401
         except (FilesystemBusy, PoolTimeoutError):
@@ -145,14 +160,14 @@ async def upload_attachment(
     return results
 
 
-@attachments_router.delete("/{attachment_id}")
+@attachments_router.delete("/{attachment_id}", dependencies=[Depends(require(WindowProof))])
 async def delete_attachment(attachment_id: UUID, scope: TenantScopeDep):
     from cowork.services.files import FileService
     await run_efs_unit(lambda session: FileService(session).delete_file(attachment_id), scope=scope)
     return {"ok": True}
 
 
-@attachments_router.delete("/{project_name}/{session_id}/{attachment_id}")
+@attachments_router.delete("/{project_name}/{session_id}/{attachment_id}", dependencies=[Depends(require(WindowProof))])
 async def delete_attachment_scoped(
     project_name: str,
     session_id: str,
@@ -219,7 +234,8 @@ def _unique_project_target(project_dir: Path, filename: str) -> Path:
 
 
 @attachments_router.post(
-    "/{project_name}/{session_id}/{attachment_id}/move-to-project", response_model=AttachmentMoveResponse
+    "/{project_name}/{session_id}/{attachment_id}/move-to-project", response_model=AttachmentMoveResponse,
+    dependencies=[Depends(require(WindowProof))],
 )
 async def move_attachment_to_project(
     project_name: str,

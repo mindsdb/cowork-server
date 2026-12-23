@@ -497,9 +497,6 @@ def test_a_run_for_a_deleted_schedule_is_refused_and_writes_nothing(schedules):
 async def test_a_due_slot_whose_schedule_was_deleted_logs_and_starts_nothing(schedules, monkeypatch, caplog):
     import logging
 
-    # The migration tests' alembic env calls fileConfig, which disables every
-    # logger that existed before it for the rest of the session.
-    monkeypatch.setattr(scheduler.logger, "disabled", False)
     caplog.set_level(logging.WARNING, logger=scheduler.logger.name)
     schedule_id = schedules()
     _delete_schedule(schedule_id)
@@ -681,7 +678,6 @@ async def test_deleting_task_stops_its_turn_and_logs_deletion(schedules, turns, 
     import logging
     schedule_id = schedules()
     monkeypatch.setattr(scheduler, "_LEASE_RENEW_SECONDS", 0.01)
-    monkeypatch.setattr(scheduler.logger, "disabled", False)
     caplog.set_level(logging.WARNING, logger=scheduler.logger.name)
     stopped = []
 

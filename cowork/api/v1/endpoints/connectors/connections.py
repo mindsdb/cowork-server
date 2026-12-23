@@ -41,8 +41,8 @@ from cowork.services.connectors.sharepoint import ENGINE as SHAREPOINT, generic_
 _log = logging.getLogger("cowork.connectors.connections")
 router = APIRouter()
 
-# Every route resolves the tenant scope: the vault is org-keyed, the same as
-# SkillService/skills.py, and must never be read/written through the unscoped
+# Every route resolves the tenant scope: in org mode the vault is per member
+# (own_vault_root), and must never be read/written through the unscoped
 # module-level `service` singleton on an org request.
 ScopeDep = Annotated[TenantScope, Depends(get_tenant_scope)]
 
@@ -482,7 +482,7 @@ _ORG_PICKED_FILE_REMOVAL_ENGINES = frozenset({"notion"})
 # stick for them yet (auth has no route for them).
 @router.delete(
     "/{engine}/{name}/picked-files/{file_id}",
-    dependencies=[Depends(require(AuthenticatedInOrgMode))],
+    dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))],
 )
 async def delete_picked_file(
     engine: str, name: str, file_id: str, project: str, scope: ScopeDep, request: Request = None,

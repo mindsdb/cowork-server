@@ -79,6 +79,9 @@ def undo_ops(before: Doc, after: Doc, result: dict[str, Any]) -> list[dict[str, 
     ops: list[dict[str, Any]] = []
     if before["title"] != after["title"]:
         ops.append({"op": "rename_doc", "title": before["title"]})
+    if before.get("theme") != after.get("theme"):
+        theme = before.get("theme")
+        ops.append({"op": "set_theme", "theme": dict(theme) if theme else None})
     was = {t["id"]: t for t in before["tabs"]}
     now = {t["id"]: t for t in after["tabs"]}
     for t in after["tabs"]:

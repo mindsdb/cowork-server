@@ -39,6 +39,7 @@ from cowork.common.private_project import new_file_mode, read_the_users_file
 # tests monkeypatch `publish.get_app_settings`, so removing it because a
 # linter sees no local call breaks them. noqa keeps that from recurring.
 from cowork.common.settings.app_settings import get_app_settings  # noqa: F401
+from cowork.services.artifact_bundle import multi_file_kwargs
 
 from cowork.models.artifact_owner_choice import AccessMode
 from cowork.schemas.artifact_access import (
@@ -79,6 +80,8 @@ from cowork.services.sharing_contract import (
     REPORT_ID_PATTERN,
     SHARE_ORG_REQUIRED_CODE,
     AudienceField,
+    SharedKind,
+    checked_roles,
     mindshub_artifact_id,
 )
 from cowork.services.providers import (
@@ -124,8 +127,16 @@ if TYPE_CHECKING:
     from cowork.db.scoped import TenantScope
     from cowork.services.artifact_access import ArtifactRule
     from cowork.services.artifact_owner_choice import Narrowing
+    from cowork.services.artifact_rename import AntonTitles
 
 logger = logging.getLogger(__name__)
+
+
+class PublishUrlMissing(ValueError):
+    """A self-hosted server names no publisher; it publishes only where the operator says."""
+
+    def __init__(self) -> None:
+        super().__init__("This self-hosted server has no publisher. Set ANTON_PUBLISH_URL.")
 
 
 class ComparisonPublishRefused(ValueError):
@@ -334,6 +345,11 @@ ARTIFACT_ORG_REFUSAL = (
     f"Sharing an artifact with everyone in the organization requires the {ARTIFACTS_SHARE_ORG} "
     "permission or an organization admin."
 )
+
+
+# Why a publish that names roles and isn't the owner's own save of the
+# Share dialog in MindsHub mode is refused.
+ROLES_OWNER_SAVE_ONLY = "Roles can only be set by the artifact's owner, from its Share dialog, in an organization."
 
 
 class ShareOrgRequired(PublishRejected):
@@ -722,8 +738,15 @@ def _state_path(*, scope: TenantScope | None) -> Path:
     return _cowork_state_dir(scope=scope) / "state.json"
 
 
+class _PublishStateReadError(OSError):
+    """The server could not read existing history and must not overwrite it."""
+
+
 def _load_state(*, scope: TenantScope | None) -> dict[str, Any]:
-    """The publish store's state.json, or {} when it is missing or unreadable.
+    """Read state.json for an update. A missing file starts a new history.
+
+    An I/O failure propagates before the caller can replace any history.
+    The listing and approval checks use _history_for_read instead.
 
     On the desktop (protect_desktop_project_dirs) the store is the Cowork
     home, which an older build left open to other accounts where the umask
@@ -733,8 +756,6 @@ def _load_state(*, scope: TenantScope | None) -> dict[str, Any]:
     {}, with a warning, and the next publish replaces it.
     """
     path = _state_path(scope=scope)
-    if not path.exists():
-        return {}
     try:
         if get_app_settings().protect_desktop_project_dirs:
             content = read_the_users_file(path)
@@ -746,8 +767,20 @@ def _load_state(*, scope: TenantScope | None) -> dict[str, Any]:
             text = path.read_text(encoding="utf-8")
         data = json.loads(text)
         return data if isinstance(data, dict) else {}
-    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+    except FileNotFoundError:
         return {}
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return {}
+    except OSError as exc:
+        raise _PublishStateReadError(exc.errno, "Could not read the existing publish history") from exc
+
+
+def _history_for_read(*, scope: TenantScope | None) -> list[dict[str, Any]]:
+    """Show no history and inherit no approvals while the history file is unavailable."""
+    try:
+        return _load_state(scope=scope).get("publish_history", [])
+    except _PublishStateReadError:
+        return []
 
 
 @functools.cache
@@ -765,6 +798,13 @@ def _save_state(state: dict[str, Any], *, scope: TenantScope | None) -> None:
     # A new 0600 file under a unique name, renamed over state.json, so a link
     # or a second name there is replaced, never written through.
     atomic_write_file(path, content=json.dumps(state, indent=2, sort_keys=True).encode("utf-8"))
+
+
+def _record_publish(history_item: dict[str, Any], *, scope: TenantScope | None) -> None:
+    """Prepend one publish to the history only after reading the existing entries."""
+    state = _load_state(scope=scope)
+    state["publish_history"] = [history_item, *state.get("publish_history", [])][:100]
+    _save_state(state, scope=scope)
 
 
 def _secret_str(val: SecretStr | str | None) -> str:
@@ -893,6 +933,8 @@ def desktop_artifact_and_base(
 def desktop_publish_credential() -> tuple[str, str]:
     """(api_key, publish_url) from the active provider, for the desktop path."""
     publish_url, api_key = _resolve_publish_endpoint(get_user_settings())
+    if not publish_url:
+        raise PublishUrlMissing()
     if not api_key:
         raise ValueError("Configure your provider API key in Settings before publishing")
     return api_key, publish_url
@@ -1011,12 +1053,19 @@ def _resolve_publish_endpoint(settings) -> tuple[str, str]:
 
     A result on the retired 4nton.ai host becomes the prod publish host
     (`normalize_publish_url`): a saved setting may still name it.
+
+    A self-hosted server never derives one: without 1. or 2. it answers
+    ``("", "")`` and callers refuse with ``PublishUrlMissing``, taking a page
+    down included: the link a publish record names is no opt-in.
     """
     desktop = desktop_minds_credentials(settings=settings)
     if desktop is not None:
         origin, key = desktop
         return publish_url_for_desktop_origin(origin=origin), key
 
+    env_publish_url = os.environ.get("ANTON_PUBLISH_URL", "").strip()
+    if not env_publish_url and not settings.publish_url and get_app_settings().deployment_kind == "self-hosted":
+        return "", ""
     oai_host = (urlparse(settings.openai_base_url or "").hostname or "").lower()
     if oai_host.startswith("api") and oai_host.endswith(".mindshub.ai"):
         endpoint = settings.openai_base_url
@@ -1024,7 +1073,6 @@ def _resolve_publish_endpoint(settings) -> tuple[str, str]:
     else:
         endpoint, api_key = settings.minds_url, _secret_str(settings.minds_api_key)
     api_key = _shared_publish_token() or api_key
-    env_publish_url = os.environ.get("ANTON_PUBLISH_URL", "").strip()
     publish_url = normalize_publish_url(
         env_publish_url or settings.publish_url or publish_url_for_endpoint(endpoint)
     )
@@ -1033,13 +1081,13 @@ def _resolve_publish_endpoint(settings) -> tuple[str, str]:
 
 def list_publishable(*, scope: TenantScope | None) -> dict:
     settings = get_user_settings()
-    state = _load_state(scope=scope)
+    history = _history_for_read(scope=scope)
     publish_url, api_key = _resolve_publish_endpoint(settings)
     return {
         "artifacts": html_artifacts(scope=scope),
         "publishReady": bool(api_key),
         "publishUrl": publish_url,
-        "history": state.get("publish_history", [])[:40],
+        "history": history[:40],
     }
 
 
@@ -1545,18 +1593,30 @@ def _plan_access(
             effective_access, pwd_version, access_version, owner_side, audience, AudienceChanges()
         )
     named = {field.value: [str(v) for v in getattr(access, field) or []] for field in ORG_AUDIENCE_FIELDS}
-    changes = AudienceChanges(**{
-        field: values for field, values in named.items() if set(values) != set(getattr(stored, field))
-    })
-    if changes and prev_restricted:
-        # A changed audience invalidates the viewer grants already issued, as
-        # a changed email list does.
-        access_version = max(access_version, (previous.get("access_version", 0) or 0) + 1)
     audience = ArtifactRule(
         org_allowed=bool(owner_side.get(AudienceField.ORG_ALLOWED)),
         allowed_emails=list(owner_side.get(PUBLISHER_EMAILS_FIELD) or []),
+        principal_roles=stored.principal_roles,
         **named,
     )
+    # Roles only the owner's save names (publish_artifact refuses them on any
+    # other publish), checked again against the audience this publish leaves,
+    # and written only when they differ from what the rule holds.
+    roles = (
+        checked_roles(SharedKind.ARTIFACT, access.roles, principals=audience.principals())
+        if access.roles is not None
+        else None
+    )
+    if roles is not None:
+        audience = audience.model_copy(update={"principal_roles": roles})
+    changes = AudienceChanges(
+        **{field: values for field, values in named.items() if set(values) != set(getattr(stored, field))},
+        principal_roles=roles if roles is not None and roles != stored.roles() else None,
+    )
+    if changes and prev_restricted:
+        # A changed audience or role invalidates the viewer grants already
+        # issued, as a changed email list does.
+        access_version = max(access_version, (previous.get("access_version", 0) or 0) + 1)
     owner_side = {
         **{k: v for k, v in owner_side.items() if k not in ENTRY_AUDIENCE_FIELDS},
         "access_version": access_version,
@@ -1825,7 +1885,7 @@ def _last_published_at(target: _ApprovalTarget) -> float | None:
     if not isinstance(report_id, str) or not report_id:
         return None
     artifact = str(target.publish_target)
-    for item in _load_state(scope=target.scope).get("publish_history", []):
+    for item in _history_for_read(scope=target.scope):
         if isinstance(item, dict) and item.get("artifact") == artifact and item.get("reportId") == report_id:
             if item.get(_APPROVAL_CHECKED):
                 return None
@@ -1978,6 +2038,40 @@ def _upload_access(effective_access: dict[str, Any], *, owner_save: bool) -> dic
     return access
 
 
+def _link_title_for_publish(
+    titles: AntonTitles, publish_target: Path, published_dir: Path, published_key: str, artifacts_base: Path, publish_url: str,
+) -> tuple[Path | None, str | None]:
+    """(artifact root, link title) to send with this publish; (None, None)
+    when no title goes out. The title is optional: a failed lookup never
+    fails the publish."""
+    from cowork.services.artifact_rename import artifact_link_title, artifact_root
+
+    if not titles.publish_takes_title or not is_mindshub_publish_url(publish_url):
+        return None, None
+    try:
+        root = artifact_root(publish_target, artifacts_base)
+        if root is None:
+            return None, None
+        return root, artifact_link_title(root, published_dir, published_key, artifacts_base)
+    except Exception:
+        logger.warning("Could not read the artifact's link title", exc_info=True)
+        return None, None
+
+
+def _send_link_title(titles: AntonTitles, report_id: str, title: str, **kwargs) -> bool:
+    """Best effort: the next rename, turn end or publish retries a failure.
+    Whether the title was sent."""
+    if titles.set_title is None:
+        return False
+    try:
+        # Runs holding the publication owner and the artifact lock: bound it.
+        titles.send(report_id, title, timeout=10, **kwargs)
+    except Exception:
+        logger.warning("Could not update the link title after a publish", exc_info=True)
+        return False
+    return True
+
+
 def publish_artifact(
     artifact: Path,
     *,
@@ -2014,8 +2108,8 @@ def publish_artifact(
     into the URL, so the key decides who owns the published artifact.
 
     `scope` selects the connector vault the publisher reads datasource secrets
-    from; it is org-keyed, so an unscoped lookup would resolve to the shared
-    namespace root. Optional because the loose-file and Markdown paths carry no
+    from; in org mode it is per member, so an unscoped lookup would resolve to
+    the shared namespace root. Optional because the loose-file and Markdown paths carry no
     datasources at all, and because `vault_for_scope` fail-closes on an org
     deployment when it is missing - a caller that forgets it gets an error, not
     another org's secrets.
@@ -2134,6 +2228,13 @@ def publish_artifact(
             )
 
     refuse_website(access)
+    # Roles are the owner's own save's to set, in MindsHub mode: no other
+    # publish (live sync, autopublish, Publish changes, the desktop) sends
+    # them, so none can raise a role.
+    if access is not None and access.roles is not None and (
+        not owner_save or scope is None or not scope.org_mode
+    ):
+        raise ValueError(ROLES_OWNER_SAVE_ONLY)
 
     try:
         from anton.publisher import ArtifactOwnedByOtherUserError, StatePublishBlocked, publish
@@ -2170,6 +2271,9 @@ def publish_artifact(
         # The link this publish replaces with a new one, when no owner record
         # names its page: that page stays live with the old content.
         replaced_link: str | None = None
+        # Whether MindsHub took the request to email the people this save
+        # added: None when it asked nobody.
+        notified: bool | None = None
         if ownership is not None:
             previous_url = previous.get("url", "") if isinstance(previous, dict) else ""
             claim = ownership.claim(report_id, url=previous_url)
@@ -2199,6 +2303,14 @@ def publish_artifact(
                 )
                 raise WebsiteRefused(WEBSITE_REQUIRES_OWNER_CODE, remembered=True)
         canonical_artifact_key = _authorization_key(published_dir, artifacts_base, project_id, scope)
+        from cowork.services.artifact_rename import anton_titles, artifact_name, link_title
+
+        # The artifact's name, sent once and compared after the upload: a
+        # rename while a long upload runs is sent right after it.
+        titles = anton_titles()
+        title_root, sent_title = _link_title_for_publish(
+            titles, publish_target, published_dir, published_key, artifacts_base, publish_url,
+        )
         datasource_vault = None
         if is_fullstack:
             if not canonical_artifact_key:
@@ -2313,6 +2425,8 @@ def publish_artifact(
                 md_tmp_dir.cleanup()
             raise
 
+        title_kwargs = {"title": sent_title} if titles.publish_takes_title else {}
+        title_kwargs |= multi_file_kwargs(publish)
         try:
             result = publish(
                 publish_source,
@@ -2328,7 +2442,7 @@ def publish_artifact(
                 # (`~/.cowork/data-vault`), not anton's default
                 # (`~/.anton/data_vault`) — otherwise secrets are missed and
                 # the published artifact has no DB connection in the cloud.
-                # Org-keyed: the persisted vault is per organization, and an
+                # Scoped: in org mode the vault is per member, and an
                 # unscoped lookup would resolve to the shared namespace root.
                 vault=datasource_vault
                 if datasource_vault is not None
@@ -2338,6 +2452,7 @@ def publish_artifact(
                 previous_access=previous if isinstance(previous, dict) else None,
                 job_budget_s=job_budget_s,
                 on_job_accepted=on_job_accepted,
+                **title_kwargs,
             )
         except ArtifactOwnedByOtherUserError as exc:
             # Not a failure to log or wrap: the upload service holds this
@@ -2389,7 +2504,7 @@ def publish_artifact(
                 headline, advice = describe_minds_connection_error(exc)
                 raise PublishRejected(f"Publishing failed. {headline} {advice}") from exc
             # These texts come from the upload service or anton, never local paths.
-            if isinstance(exc, (StatePublishBlocked, PublishJobFailed, PublishJobTimeout)):
+            if isinstance(exc, (StatePublishBlocked, PublishJobFailed, PublishJobTimeout)) or _is_bundle_refusal(exc):
                 raise PublishRejected(f"Publishing failed: {exc}") from exc
             raise RuntimeError(f"Publishing failed: {exc}") from exc
         finally:
@@ -2456,14 +2571,32 @@ def publish_artifact(
                 # folder with no editable source.
                 "published_revision_id": published_revision_id,
                 "published": True,
+                # The address above is the one the upload service hands out
+                # now: its link where it has one. An entry without this field
+                # predates the check, and autopublish publishes it once more
+                # so an address from before the artifact hosts becomes the
+                # app's link (artifact_autopublish.has_current_link).
+                "link_checked": True,
                 **owner_side,
             }
             if password_hash:
                 entry["password_hash"] = password_hash
             if app_secret.held_handoff() is not None:
                 entry["publisher_origin"] = publish_url
+            if sent_title is not None:
+                # The title the link was given, so a turn end skips an unchanged name.
+                entry["link_title"] = sent_title
             published_map[published_key] = entry
             _write_published_map(published_json, published_map)
+            if sent_title is not None:
+                # The page is known to be the artifact's own: re-read the name only.
+                current_title = link_title(artifact_name(title_root))
+                if current_title and current_title != sent_title and _send_link_title(
+                    titles, returned_report_id, current_title, artifact_key=canonical_artifact_key,
+                    api_key=api_key, publish_url=publish_url, ssl_verify=ssl_verify,
+                ):
+                    entry["link_title"] = current_title
+                    _write_published_map(published_json, published_map)
             if chosen is not None and owner_save:
                 record_owner_choice(
                     key=_rule_key(canonical_artifact_key, entry),
@@ -2487,6 +2620,7 @@ def publish_artifact(
                 if recipients
                 else None
             )
+            notified = None if notice is None else True
             if plan.changes:
                 # Only a restricted publish in MindsHub mode plans changes.
                 assert org_scope is not None and audience is not None
@@ -2494,7 +2628,8 @@ def publish_artifact(
                     artifact_id=_rule_key(canonical_artifact_key, entry), scope=org_scope,
                     access_version=plan.access_version, changes=plan.changes, notice=notice,
                 )
-                audience = audience.model_copy(update=echoed.model_dump())
+                # Roles an answer leaves out stay the plan's.
+                audience = audience.model_copy(update=echoed.model_dump(exclude_unset=True))
             elif notice is not None:
                 # No teams or people changed, so the lambda's write was the
                 # whole change; this one only asks MindsHub to email the
@@ -2506,17 +2641,17 @@ def publish_artifact(
                         artifact_id=_rule_key(canonical_artifact_key, entry), scope=org_scope,
                         access_version=plan.access_version, changes=AudienceChanges(), notice=notice,
                     )
-                    audience = audience.model_copy(update=echoed.model_dump())
+                    audience = audience.model_copy(update=echoed.model_dump(exclude_unset=True))
                 except Exception:
+                    notified = False
                     logger.warning(
                         "Could not ask MindsHub to notify the people an artifact was shared with",
                         exc_info=True,
                     )
-            if notice is not None and notices is not None:
+            # Only a request MindsHub took: the access route pushes the same people.
+            if notified and notices is not None:
                 notices.append(notice)
-            state = _load_state(scope=scope)
-            state["publish_history"] = [history_item, *state.get("publish_history", [])][:100]
-            _save_state(state, scope=scope)
+            _record_publish(history_item, scope=scope)
 
         if scope is not None and scope.org_mode:
             # Org comment routing never reads the record, so only the echo can
@@ -2537,9 +2672,21 @@ def publish_artifact(
             artifact_key=response_key or "",
             unapproved_datasources=unapproved,
             replaced_link=replaced_link,
+            notified=notified,
             result={k: v for k, v in result.items() if k != "file_payload"},
             **ArtifactAudienceView.of(audience).model_dump(),
         ).model_dump(by_alias=True, mode="json")
+
+
+def _is_bundle_refusal(exc: BaseException) -> bool:
+    """anton's refusal of a page whose bundle breaks a limit or rule
+    (``PublishBundleError``): its text is written for the person and names
+    no local path, so it is shown as is."""
+    try:
+        from anton.publisher import PublishBundleError
+    except ImportError:
+        return False
+    return isinstance(exc, PublishBundleError)
 
 
 def compute_publish_md5(artifact: Path, *, artifacts_base: Path) -> str | None:
@@ -2586,7 +2733,7 @@ def compute_publish_md5(artifact: Path, *, artifacts_base: Path) -> str | None:
         if is_fullstack:
             zipped, _included = _zip_fullstack(publish_source)
         else:
-            zipped = _zip_html(publish_source)
+            zipped = _zip_html(publish_source, **multi_file_kwargs(_zip_html))
     except MarkdownRenderBusy:
         raise
     except Exception:
@@ -2626,6 +2773,8 @@ def _verify_desktop_publication(entry: dict, *, identifier: str, publish_url: st
 
 def unpublish_identifier(identifier: str, entry: dict, *, api_key: str, publish_url: str) -> None:
     """Take down a recorded page before Stop sharing or deleting its local files."""
+    if not publish_url:
+        raise PublishUrlMissing()
     if not api_key:
         raise ValueError("Unpublishing requires an API key")
     desktop = app_secret.held_handoff() is not None
@@ -2681,14 +2830,26 @@ def unpublish_artifact(
     Desktop launches verify the publisher and distinguish a missing report
     from an unavailable route. Standalone servers retain their 404 handling.
     """
-    if not api_key:
-        raise ValueError("Unpublishing requires an API key")
-
     # Mirror publish: resolve the same .published.json location + key
     # (primary file name) whether a folder or a file was passed.
     _publish_target, published_dir, published_key, _is_fullstack = _resolve_publish_target(
         artifact, container_dirs=[artifacts_base]
     )
+    published_json = published_dir / ".published.json"
+    if not published_json.is_file():
+        raise FileNotFoundError("Artifact has no publish record")
+    if not publish_url:
+        # Nothing on file for this page answers 404, as a publisher without page ownership does;
+        # an unreadable record refuses.
+        try:
+            entry = json.loads(published_json.read_text(encoding="utf-8")).get(published_key)
+        except (OSError, ValueError, AttributeError):
+            raise PublishUrlMissing() from None
+        if not (isinstance(entry, dict) and (entry.get("report_id") or entry.get("last_md5"))):
+            raise FileNotFoundError("No published version on file")
+        raise PublishUrlMissing()
+    if not api_key:
+        raise ValueError("Unpublishing requires an API key")
     from cowork.services.published_page_ownership import PageClaim, publication_owner
 
     with publication_owner(
@@ -2829,6 +2990,8 @@ def list_versions(raw_path: str, *, scope: TenantScope | None) -> dict:
     """
     settings = get_user_settings()
     publish_url, api_key = _resolve_publish_endpoint(settings)
+    if not publish_url:
+        raise PublishUrlMissing()
     if not api_key:
         raise ValueError("Configure your provider API key in Settings to view versions")
 
@@ -2885,6 +3048,8 @@ def activate_version(raw_path: str, md5: str, *, scope: TenantScope | None) -> d
 
     settings = get_user_settings()
     publish_url, api_key = _resolve_publish_endpoint(settings)
+    if not publish_url:
+        raise PublishUrlMissing()
     if not api_key:
         raise ValueError("Configure your provider API key in Settings before rolling back")
 

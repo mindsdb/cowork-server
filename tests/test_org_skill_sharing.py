@@ -53,9 +53,10 @@ from cowork.db.scoped import (
     TenantScope,
     unsafe_unscoped_session,
 )
+from cowork.models.message import Message
 from cowork.models.skill import META_CREATED_BY, Skill
 from cowork.models.skill_access import SkillAccess
-from cowork.principal import ORG_MANAGE_ROLE, Principal
+from cowork.principal import ORG_MANAGE_ROLE, Principal, caller_bearer
 from cowork.models.skill_user_setting import LOCAL_PERSON_ID, SkillUserSetting
 from cowork.schemas.skills import (
     SkillCreateRequest,
@@ -75,7 +76,7 @@ from cowork.services.skill_access import (
     stage_only_owner,
     stage_rename,
 )
-from cowork.services.sharing_contract import MAX_PEOPLE_PER_RULE
+from cowork.services.sharing_contract import MAX_PEOPLE_PER_RULE, ShareRole
 from cowork.services.skill_sharing import (
     SkillAccessRule,
     SkillViewer,
@@ -123,7 +124,10 @@ ORG_ID = "33333333-3333-4333-8333-333333333333"
 MINDSHUB_UNREACHABLE = "mindshub_unreachable"
 OTHER_ORG_ID = "44444444-4444-4444-8444-444444444444"
 
-NOTHING_SHARED = {"orgAllowed": False, "allowedTeamIds": [], "allowedUserIds": [], "alwaysOn": False}
+# A team's members change a skill only as its editors: someone a share adds
+# without a role is a viewer (ENG-5283).
+TEAM_EDITS = {f"team:{TEAM_ENG}": "editor"}
+NOTHING_SHARED = {"orgAllowed": False, "allowedTeamIds": [], "allowedUserIds": [], "alwaysOn": False, "roles": {}}
 
 
 def _viewer(
@@ -336,7 +340,9 @@ def test_a_skill_with_no_row_is_its_recorded_creators_or_nobodys():
     assert access_rule_for(None) == SkillAccessRule()
     assert access_rule_for(None, ALICE) == SkillAccessRule(owner_user_id=ALICE)
     row = SkillAccess(org_id=ORG_ID, skill_slug="s", owner_user_id=BOB, org_allowed=True, always_on=True)
-    assert access_rule_for(row) == SkillAccessRule(org_allowed=True, always_on=True, owner_user_id=BOB)
+    assert access_rule_for(row) == SkillAccessRule(
+        org_allowed=True, always_on=True, owner_user_id=BOB, roles=(("org", "viewer"),)
+    )
     assert normalize_user_ids([f" {ALICE.upper()} ", ALICE, ""]) == (ALICE,)
     with pytest.raises(ValueError):
         normalize_user_ids(["a,b"])
@@ -352,7 +358,7 @@ def test_a_new_skill_is_only_its_creators(org):
     assert created["access"] == NOTHING_SHARED
     assert "sharing" not in created
     assert created["canEdit"] is True
-    assert created["owner"] == {"id": ALICE, "email": "alice@x.com"}
+    assert created["owner"] == {"id": ALICE, "email": "alice@x.com", "isOwner": True}
     row = _row(org, "alice-notes")
     assert (row.owner_user_id, row.org_allowed, row.allowed_team_ids, row.allowed_user_ids) == (UUID(ALICE), False, [], [])
     # Nothing about access or ownership is in SKILL.md: the owner is the
@@ -466,6 +472,8 @@ def test_an_uploaded_skill_from_before_sharing_stays_shared_with_everyone_and_it
     alice = _viewer(ALICE)
 
     carol = _listed(org, CAROL, _viewer(CAROL))["uploaded-guide"]
+    # Someone else's: listed by its owner's id, not as Carol's own (ENG-5106).
+    assert carol["owner"]["isOwner"] is False
     assert (carol["section"], carol["access"]["orgAllowed"], carol["owner"]["id"], carol["canEdit"]) == (
         "org", True, ALICE, False,
     )
@@ -789,7 +797,7 @@ def test_the_listing_reads_the_orgs_rows_in_one_query(org, monkeypatch):
 
 def test_each_member_sees_a_skill_in_their_own_section(org):
     _create(org, ALICE, "team-skill")
-    _share(org, ALICE, "team-skill", allowed_team_ids=[TEAM_ENG], allowed_user_ids=[CAROL])
+    _share(org, ALICE, "team-skill", allowed_team_ids=[TEAM_ENG], allowed_user_ids=[CAROL], roles=TEAM_EDITS)
 
     # Its owner lists it by its audience too: shared with a team.
     assert _listed(org, ALICE, _viewer(ALICE, teams=(TEAM_ENG,)))["team-skill"]["section"] == "team"
@@ -882,6 +890,8 @@ def test_sharing_normalizes_people_and_keeps_teams(org):
 
     assert out["access"] == {
         "orgAllowed": False, "allowedTeamIds": [TEAM_ENG], "allowedUserIds": [CAROL, BOB], "alwaysOn": False,
+        # Everyone a share adds without a role uses the skill only.
+        "roles": {f"team:{TEAM_ENG}": "viewer", f"user:{CAROL}": "viewer", f"user:{BOB}": "viewer"},
     }
     row = _row(org, "shared")
     assert (row.allowed_team_ids, row.allowed_user_ids) == ([TEAM_ENG], [CAROL, BOB])
@@ -1072,7 +1082,7 @@ def test_a_skill_the_caller_cannot_see_or_a_builtin_is_refused(org):
 
 def test_team_members_change_a_team_skill_and_recipients_only_read(org):
     _create(org, ALICE, "team-skill")
-    _share(org, ALICE, "team-skill", allowed_team_ids=[TEAM_ENG], allowed_user_ids=[CAROL])
+    _share(org, ALICE, "team-skill", allowed_team_ids=[TEAM_ENG], allowed_user_ids=[CAROL], roles=TEAM_EDITS)
 
     edited = _await(skills_ep.update_skill(
         "team-skill", SkillUpdateRequest(instructions="Bob's edit."), org.as_(BOB).scope, _principal(BOB),
@@ -1092,7 +1102,7 @@ def test_team_members_change_a_team_skill_and_recipients_only_read(org):
 
 def test_a_rename_moves_the_row_and_a_delete_removes_it(org):
     _create(org, ALICE, "team-skill")
-    _share(org, ALICE, "team-skill", allowed_team_ids=[TEAM_ENG], allowed_user_ids=[CAROL])
+    _share(org, ALICE, "team-skill", allowed_team_ids=[TEAM_ENG], allowed_user_ids=[CAROL], roles=TEAM_EDITS)
     bob = _viewer(BOB, teams=(TEAM_ENG,))
 
     renamed = _await(skills_ep.update_skill(
@@ -1423,7 +1433,7 @@ def test_a_skill_shared_with_everyone_takes_share_org_to_be_always_on(org):
 
 def test_a_team_skill_takes_edit_rights_to_be_always_on(org):
     _create(org, ALICE, "team-skill")
-    _share(org, ALICE, "team-skill", allowed_team_ids=[TEAM_ENG], allowed_user_ids=[CAROL])
+    _share(org, ALICE, "team-skill", allowed_team_ids=[TEAM_ENG], allowed_user_ids=[CAROL], roles=TEAM_EDITS)
 
     # Carol only reads it (shared with her by id).
     _refused(lambda: _share(org, CAROL, "team-skill", _viewer(CAROL), always_on=True), 403)
@@ -1577,7 +1587,10 @@ def _refuse_to_parse(*_args, **_kwargs):
     raise AssertionError("must not parse a SKILL.md")
 
 
-def _turn_start(org, user: str, viewer: SkillViewer, question: str, *, session: ScopedSession | None = None):
+def _turn_start(
+    org, user: str, viewer: SkillViewer, question: str, *,
+    session: ScopedSession | None = None, conversation: str | None = None, read_history: bool = True,
+):
     """The request's first unit, and the always-on read after it, as handle()
     runs them for ``user``, with the viewer handle() resolved before them."""
     from cowork.handlers.responses import ResponsesHandler
@@ -1587,19 +1600,21 @@ def _turn_start(org, user: str, viewer: SkillViewer, question: str, *, session: 
     handler.harness_name = "anton"
     handler._skill_viewer = viewer
     start = handler._read_turn_start(
-        session or org.as_(user), request=ResponsesRequest(input=question), has_disabled_connections=False,
+        session or org.as_(user),
+        request=ResponsesRequest(input=question, conversation=conversation),
+        has_disabled_connections=False,
     )
     if start.always_on_unread:
         # handle()'s next step: the SKILL.md read, in a unit of its own.
-        start = asyncio.run(handler._settle_always_on(start))
+        start = asyncio.run(handler._settle_always_on(start, read_history=read_history))
     return handler, start
 
 
 def test_a_plain_question_goes_to_the_agent_when_an_always_on_skill_reaches_the_caller(org, monkeypatch):
     """The routing gate answers some plain questions itself, without the
     agent, and its answer would not follow an always-on skill. So a turn an
-    always-on skill reaches goes to the agent with no gate call, and skips
-    the gate's history read; a caller it does not reach still meets the gate."""
+    always-on skill reaches goes to the agent with no gate call, though its
+    history is still read; a caller it does not reach still meets the gate."""
     import cowork.handlers.responses as responses
     from cowork.handlers.response_routing import DELEGATED_AGENTIC, RouteDecision
 
@@ -1629,11 +1644,23 @@ def test_a_plain_question_goes_to_the_agent_when_an_always_on_skill_reaches_the_
             has_always_on_skills=start.always_on_skills,
         )
 
-    handler, start = _turn_start(org, BOB, _viewer(BOB, teams=(TEAM_ENG,)), "What is 12 times 7?")
+    bob = _viewer(BOB, teams=(TEAM_ENG,))
+    _handler, earlier = _turn_start(org, BOB, bob, "Summarize last week")
+    session = org.as_(BOB)
+    session.add(Message(conversation_id=earlier.conversation_id, role="user", content="Summarize last week", seq=1))
+    session.add(Message(conversation_id=earlier.conversation_id, role="assistant", content="Sales rose 4%.", seq=2))
+    session.commit()
+    handler, start = _turn_start(org, BOB, bob, "What is 12 times 7?", conversation=str(earlier.conversation_id))
     decision, turn_llm = asyncio.run(route(handler, start))
-    assert (start.always_on_skills, start.gate_rows) == (True, [])
+    assert start.always_on_skills is True
+    assert [row.content for row in start.gate_rows] == ["Summarize last week", "Sales rose 4%."]
     assert (decision.route, decision.reason, turn_llm) == (DELEGATED_AGENTIC, "always_on_skills", None)
     assert gate_calls == []
+    # A turn that shows no first take has no use for the history.
+    _handler, unread = _turn_start(
+        org, BOB, bob, "What is 12 times 7?", conversation=str(earlier.conversation_id), read_history=False,
+    )
+    assert (unread.always_on_skills, unread.gate_rows) == (True, [])
 
     # Only the team skill is always on now; Carol is in no team, so it doesn't reach her.
     _share(org, ALICE, "house-style", _viewer(ALICE, share_org=True), always_on=False)
@@ -1644,12 +1671,12 @@ def test_a_plain_question_goes_to_the_agent_when_an_always_on_skill_reaches_the_
     assert len(gate_calls) == 1
 
 
-def test_handle_sends_a_plain_question_to_the_agent_without_the_gate_or_a_first_take(org, monkeypatch):
+def test_handle_sends_a_plain_question_to_the_agent_without_the_gate(org, monkeypatch):
     """The request's own path: handle() reads the caller's teams from
     MindsHub, its first unit finds the team's always-on skill in the
     conversation's project, and the plain question goes to the agent with no
-    gate call, no gate key minted and no first take. Scoped to another
-    project, the skill doesn't reach the turn, and the gate answers it."""
+    gate call, after the key is minted and the first take started. Scoped to
+    another project, the skill doesn't reach the turn, and the gate answers it."""
     import cowork.handlers.responses as responses
     from cowork.handlers.response_routing import DELEGATED_AGENTIC, DIRECT_CONTEXT, RouteDecision
     from cowork.handlers.responses import ResponsesHandler
@@ -1688,7 +1715,15 @@ def test_handle_sends_a_plain_question_to_the_agent_without_the_gate_or_a_first_
     monkeypatch.setattr(responses, "_start_first_take", first_take)
     # The LLM gate, whatever the org's provider: this test is about the skill,
     # not which gate decides.
-    monkeypatch.setattr(ResponsesHandler, "_jev_gate", lambda _self, _turn_llm: None)
+    async def llm_gate(_self, _turn_llm):
+        return None, None
+
+    monkeypatch.setattr(ResponsesHandler, "_turn_gate", llm_gate)
+
+    async def zdr_off(_self, *_args, **_kwargs):
+        return False
+
+    monkeypatch.setattr(ResponsesHandler, "zdr_on", zdr_off)
 
     def ask() -> None:
         handler = ResponsesHandler(principal=_principal(BOB), mindshub_bearer=MEMBER_BEARER)
@@ -1718,7 +1753,8 @@ def test_handle_sends_a_plain_question_to_the_agent_without_the_gate_or_a_first_
 
     ask()
     assert routes == [(DELEGATED_AGENTIC, "always_on_skills")]
-    assert calls == []
+    assert calls == ["mint", "first_take"]
+    calls.clear()
 
     SkillService(org.as_(ALICE).scope).update_skill("team-rules", projects=["other"])
     ask()
@@ -2810,6 +2846,31 @@ def test_the_team_and_people_audience_is_written_to_mindshub():
     # A list left out is left out of the write, for MindsHub to keep.
     _write(_echo(seen), allowed_user_ids=[CAROL])
     assert "allowed_team_ids" not in seen[-1]["body"]
+    # So are roles (ENG-5283): MindsHub keeps each one's, and gives anyone added commenter.
+    assert "principal_roles" not in seen[-1]["body"]
+
+
+def test_roles_go_in_the_same_write_as_the_teams_and_people():
+    """ENG-5283: an owner's save that sets roles carries ``principal_roles``
+    in the one write that carries the teams and people, never a second call;
+    MindsHub echoes them back."""
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append(body)
+        return httpx.Response(200, json={
+            "allowed_team_ids": body.get("allowed_team_ids", []), "allowed_user_ids": body.get("allowed_user_ids", []),
+            "org_allowed": True, "principal_roles": body.get("principal_roles", {}),
+        })
+
+    roles = {"org": "viewer", f"team:{TEAM_ENG}": "commenter", f"user:{BOB}": "viewer"}
+    held = _write(handler, allowed_team_ids=[TEAM_ENG], allowed_user_ids=[BOB], principal_roles=roles)
+    assert len(seen) == 1
+    assert (seen[0]["allowed_team_ids"], seen[0]["allowed_user_ids"], seen[0]["principal_roles"]) == (
+        [TEAM_ENG], [BOB], roles,
+    )
+    assert held.principal_roles == roles
 
 
 def test_the_rule_is_read_as_stored_and_no_rule_is_none():
@@ -3070,7 +3131,7 @@ def _check(access, *, principal=None, stored=None, scope=None, reads=None):
         raise HTTPException(status_code=400, detail=access_refusal(exc.errors(include_url=False))) from exc
     caller = principal or _principal(ALICE)
     return asyncio.run(aw._checked_team_audience(
-        parsed, request=member_request(caller), scope=scope or _ORG_SCOPE, principal=caller, stored_rule=stored_rule,
+        parsed, bearer_token=caller_bearer(member_request(caller)), scope=scope or _ORG_SCOPE, principal=caller, stored_rule=stored_rule,
     )).access.publisher_access()
 
 
@@ -3341,7 +3402,7 @@ def test_an_always_on_skill_off_for_me_leaves_my_turns_only(org):
 
 def test_disabling_for_everyone_still_takes_edit_rights(org):
     _create(org, ALICE, "team-skill")
-    _share(org, ALICE, "team-skill", allowed_team_ids=[TEAM_ENG], allowed_user_ids=[CAROL])
+    _share(org, ALICE, "team-skill", allowed_team_ids=[TEAM_ENG], allowed_user_ids=[CAROL], roles=TEAM_EDITS)
     _create(org, ALICE, "policy")
     _share(org, ALICE, "policy", _viewer(ALICE, share_org=True), org_allowed=True)
 
@@ -3390,7 +3451,7 @@ def test_a_private_skill_is_visible_to_nobody_else(org):
 
 def test_off_for_me_follows_a_rename_and_goes_with_a_delete(org):
     _create(org, ALICE, "team-skill")
-    _share(org, ALICE, "team-skill", allowed_team_ids=[TEAM_ENG], allowed_user_ids=[CAROL])
+    _share(org, ALICE, "team-skill", allowed_team_ids=[TEAM_ENG], allowed_user_ids=[CAROL], roles=TEAM_EDITS)
     bob = _viewer(BOB, teams=(TEAM_ENG,))
     _me(org, CAROL, "team-skill", False, _viewer(CAROL))
     _me(org, BOB, "team-skill", False, bob)
@@ -3485,3 +3546,77 @@ def test_off_for_me_on_the_desktop_keeps_one_row_and_on_clears_every_one(monkeyp
             assert scoped.exec(scoped.select(SkillUserSetting)).all() == []
     finally:
         get_app_settings.cache_clear()
+
+
+# ── Roles (ENG-5283) ──────────────────────────────────────────────────────
+
+
+def _rule(**kwargs) -> SkillAccessRule:
+    return SkillAccessRule(owner_user_id=ALICE, **kwargs)
+
+
+def test_who_may_change_a_skill_follows_their_role():
+    """A person or a team changes a skill as its editor and uses it as its
+    viewer; one shared with everyone is changed only with skills.write_org,
+    whatever everyone's role says; its owner and an admin always may."""
+    people = _rule(allowed_user_ids=(BOB, CAROL), roles=((f"user:{BOB}", "editor"), (f"user:{CAROL}", "viewer")))
+    assert _viewer(BOB).can_edit(people) and not _viewer(CAROL).can_edit(people)
+    team = _rule(allowed_team_ids=(TEAM_ENG,), roles=((f"team:{TEAM_ENG}", "viewer"),))
+    assert not _viewer(BOB, teams=(TEAM_ENG,)).can_edit(team)
+    assert _viewer(BOB, teams=(TEAM_ENG,)).can_edit(replace(team, roles=((f"team:{TEAM_ENG}", "editor"),)))
+    # A role that isn't one reads as viewer.
+    assert not _viewer(BOB, teams=(TEAM_ENG,)).can_edit(replace(team, roles=((f"team:{TEAM_ENG}", "boss"),)))
+    for org_role in ("viewer", "editor"):
+        everyone = _rule(org_allowed=True, roles=(("org", org_role),))
+        assert not _viewer(BOB).can_edit(everyone)
+        assert _viewer(BOB, write_org=True).can_edit(everyone)
+    # The best role wins: a team editor of a skill also shared with everyone.
+    both = _rule(org_allowed=True, allowed_team_ids=(TEAM_ENG,), roles=(("org", "viewer"), (f"team:{TEAM_ENG}", "editor")))
+    assert _viewer(BOB, teams=(TEAM_ENG,)).can_edit(both)
+    assert _viewer(ALICE).can_edit(_rule()) and _viewer(DAVE, admin=True).can_edit(_rule())
+    assert _viewer(BOB).role(people) is ShareRole.EDITOR and _viewer(DAVE).role(people) is None
+
+
+def test_the_sharing_save_sets_roles_and_only_the_owner_may(org):
+    _create(org, ALICE, "rules")
+    out = _share(
+        org, ALICE, "rules", allowed_team_ids=[TEAM_ENG], allowed_user_ids=[BOB, CAROL],
+        roles={f"user:{BOB}": "editor"},
+    )
+    assert out["access"]["roles"] == {
+        f"team:{TEAM_ENG}": "viewer", f"user:{BOB}": "editor", f"user:{CAROL}": "viewer",
+    }
+    row = _row(org, "rules")
+    assert (row.user_roles, row.team_roles, row.org_role) == ({BOB: "editor", CAROL: "viewer"}, {TEAM_ENG: "viewer"}, "viewer")
+    # The people and their roles are listed only to whoever may change them.
+    assert _listed(org, BOB, _viewer(BOB))["rules"]["access"]["roles"] == {}
+    assert _listed(org, BOB, _viewer(BOB))["rules"]["canEdit"] is True
+    assert _listed(org, CAROL, _viewer(CAROL))["rules"]["canEdit"] is False
+
+    # An editor changes the skill, never who has which role.
+    _refused(
+        lambda: _share(org, BOB, "rules", _viewer(BOB), roles={f"user:{CAROL}": "editor"}),
+        403, sharing_ep.SHARING_OWNER_REFUSAL,
+    )
+    for roles, refusal in (
+        ({f"user:{BOB}": "commenter"}, "roles are viewer, editor"),
+        ({f"user:{DAVE}": "viewer"}, "isn't shared with"),
+        ({"org": "editor"}, "isn't shared with"),
+    ):
+        _refused(lambda roles=roles: _share(org, ALICE, "rules", roles=roles), 400, refusal)
+    assert _row(org, "rules").user_roles == {BOB: "editor", CAROL: "viewer"}
+
+    # Each save is audited as a share.
+    check = org.as_(ALICE)
+    events = check.exec(check.select(SharedResourceMutation)).all()
+    assert [e.action for e in events if e.resource_key == "rules"].count("share") == 1
+
+
+def test_roles_are_refused_where_one_skill_is_shared_with_everyone_read_only(org):
+    """Outside MindsHub mode a skill is shared with everyone, read-only, or
+    not at all: no one to give a role."""
+    with pytest.raises(HTTPException) as caught:
+        _await(sharing_ep.set_skill_sharing(
+            "x", SkillSharingRequest(shared=True, roles={}), LOCAL_SCOPE, _principal(ALICE), None, frozenset(),
+        ))
+    assert (caught.value.status_code, caught.value.detail) == (400, sharing_ep.SKILL_ROLES_UNAVAILABLE)

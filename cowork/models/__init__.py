@@ -12,6 +12,7 @@ from cowork.models.code_control import CodeControlRecord  # noqa: F401
 from cowork.models.conversation_folder import ConversationFolder  # noqa: F401
 from cowork.models.held_artifact_root import HeldArtifactRoot  # noqa: F401
 from cowork.models.custom_connector import CustomConnector  # noqa: F401
+from cowork.models.doc_theme import DocTheme  # noqa: F401
 from cowork.models.project_repository import ProjectRepository  # noqa: F401
 from cowork.models.project_access import ProjectAccess, ProjectSelection  # noqa: F401
 from cowork.models.published_page import PublishedPageOwner  # noqa: F401
@@ -36,3 +37,4 @@ from cowork.models.task_object import TaskObject  # noqa: F401
 from cowork.models.live_app_preview import LiveAppPreview  # noqa: F401
 
 from cowork.models.content_report import ContentReport  # noqa: F401
+from cowork.models.teams_contact import TeamsContact  # noqa: F401

@@ -34,15 +34,19 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 
 from cowork.common.launch_environment import captured_environment, launch_value
-from cowork.common.paths import cowork_home, dir_atomic_write, open_fd, pinned_dir
+from cowork.common.paths import cowork_home, dir_atomic_write, open_fd, pinned_dir, uses_default_production_home
 from cowork.common.private_project import (
+    PrivateFolderRefused,
     StartGate,
     env_file_may_be_read,
+    read_checked_file,
     read_settings_file,
     read_the_start_gate,
     refuse_writing_on_others_fuse,
+    shown_from_home,
 )
 from cowork.common.settings.secret_files import SecretFileSettingsSource, require_process_secrets
+from cowork.db.data_store_refusal import UPGRADE_UNSTAMPED_STORE_ENV
 from cowork.db.personal_resources import ALL_PERSONAL_RESOURCES, PersonalResource
 from cowork.schemas.artifact_export import ExportPdfSettings
 
@@ -387,8 +391,8 @@ def _env_file_chain() -> list[str]:
 
     ``<COWORK_HOME>/.env`` is the current global config, with a local ``.env``
     highest for dev overrides. The legacy ``~/.anton/.env`` is a fallback for
-    un-migrated installs — but ONLY for the default (prod) home. An isolated
-    build (``COWORK_HOME`` set) must NOT inherit that prod-era file: a path var
+    un-migrated installs using the implicit production home. Explicit homes
+    and the source checkout's dev fallback must skip it because a path var
     living there (``DATABASE_URI``, ``MASTER_KEY_PATH``, ``COWORK_PROJECTS_DIR``,
     …) would resolve every build back onto the same DB/paths and defeat the
     isolation (the exact ENG-324 shared-DB failure this exists to prevent).
@@ -423,7 +427,7 @@ def _env_file_chain() -> list[str]:
     if launch_value("COWORK_TENANCY_MODE") == "org":
         return [".env"]
     files = [str(cowork_home() / ".env"), ".env"]
-    if not launch_value("COWORK_HOME"):
+    if uses_default_production_home():
         # Prod (default home) still consults the legacy file, ordered BEFORE
         # <COWORK_HOME>/.env so the migrated file wins (fresh over stale).
         files.insert(0, str(Path.home() / ".anton" / ".env"))
@@ -457,7 +461,7 @@ def settings_file_may_be_read(path: Path) -> bool:
     return not _launcher_keeps_folders_private() or env_file_may_be_read(path)
 
 
-def read_settings_text(path: Path) -> str | None:
+def read_settings_text(path: Path, *, for_update: bool = False) -> str | None:
     """The text of the settings file at ``path``, such as ``<COWORK_HOME>/.env``; None when it is missing or the server may not read it.
 
     On the desktop (_launcher_keeps_folders_private) the file is read
@@ -466,10 +470,26 @@ def read_settings_text(path: Path) -> str | None:
     never read; one that doesn't count is named once with why. A managed
     server reads the name as it is, as before. The text is decoded as UTF-8
     with its line ends made ``\\n``, as ``Path.read_text`` reads it.
+    A read before a partial update must distinguish an absent file from
+    a refusal or an unstable name. Only absence permits creating a new file
+    without merging any existing settings.
     """
     if not _launcher_keeps_folders_private():
-        return path.read_text(encoding="utf-8") if path.exists() else None
-    data = read_settings_file(path)
+        try:
+            return path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+    if for_update:
+        checked = read_checked_file(path)
+        if checked.found is not None or checked.changed:
+            raise PrivateFolderRefused(
+                f"Cowork could not verify {shown_from_home(path)}, so it left your settings unchanged. "
+                "Check the file's ownership and try again.",
+                reason=checked.found.value if checked.found is not None else "changed",
+            )
+        data = checked.data
+    else:
+        data = read_settings_file(path)
     if data is None:
         return None
     with io.TextIOWrapper(io.BytesIO(data), encoding="utf-8") as text:
@@ -999,17 +1019,27 @@ class ConnectorSettings(Settings):
     )
 
 
+def _desktop_connector_secrets() -> dict[str, str]:
+    from cowork.app_secret import held_handoff
+
+    handoff = held_handoff()
+    if handoff is None:
+        return {}
+    return {name: value.get_secret_value() for name, value in handoff.connector_secrets.items()}
+
+
 class OAuthSettings(Settings):
     @classmethod
     def settings_customise_sources(
         cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings
     ):
-        # Explicit values, process env (live, then as captured at launch), and
+        # Explicit values, the private desktop handoff, process env (live, then captured), and
         # the isolated COWORK_HOME dotenv all win. The fixed developer file is
         # a narrow fallback and returns only the validation aliases for the
         # two coding connectors.
         return (
             init_settings,
+            _desktop_connector_secrets,
             env_settings,
             LaunchEnvironmentSource(settings_cls),
             *dotenv_sources(settings_cls, dotenv_settings),
@@ -1302,6 +1332,16 @@ class TurnQueueSettings(Settings):
             "per-PR / non-standard envs whose host the slug logic cannot derive. Empty = derive."
         ),
     )  # COWORK_TURN_MINDS_BASE_URL
+    memory_compaction_enabled: bool = Field(
+        default=False,
+        description=(
+            "Compact a person's or a project's memory on the server after a remote turn "
+            "saved to it, once it holds more than 20 rules and lessons and grew by 10 since "
+            "the last attempt (cowork.services.memory_compaction). One coding-model call per "
+            "file (rules, lessons), on a turn key minted for that person. Off by default "
+            "while it rolls out: a compaction deletes entries for good."
+        ),
+    )  # COWORK_TURN_MEMORY_COMPACTION_ENABLED
     jev_route_model: str = Field(
         default="jev",
         description="MindsHub catalog alias of the Jev model the route gate asks ('/v1/decisions').",
@@ -1615,6 +1655,16 @@ class AppSettings(Settings):
         description="Versioned datasource capability manifest as JSON; empty means nothing is enabled.",
     )
 
+    upgrade_unstamped_store: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(UPGRADE_UNSTAMPED_STORE_ENV),
+        description=(
+            "Update, in place, a database that has tables past the first schema and no "
+            "migration version, which the server otherwise refuses to start on. The "
+            "desktop app sets it for the one start a person asks for."
+        ),
+    )
+
     require_auth: bool = Field(
         default=False,
         validation_alias=AliasChoices("COWORK_REQUIRE_AUTH"),
@@ -1701,6 +1751,48 @@ class AppSettings(Settings):
             "default. Turn it on only once the anton image and scratchpad-controller "
             "that relay host tools are deployed: before that the turn's input tells "
             "the agent to call doc tools its pod does not have."
+        ),
+    )
+    ws_enabled: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("COWORK_WS_ENABLED"),
+        description="Serve the realtime WebSocket: POST /api/v1/ws/tickets, /api/v1/ws and the "
+        "'websocket' health capability. Off is the rollback switch.",
+    )  # COWORK_WS_ENABLED
+    ws_max_lifetime_s: int = Field(
+        default=3600,
+        ge=60,
+        le=86400,
+        validation_alias=AliasChoices("COWORK_WS_MAX_LIFETIME_S"),
+        description="Lease of one realtime connection. The server closes it with 4401 and the client "
+        "mints a new ticket, which passes the HTTP auth again.",
+    )  # COWORK_WS_MAX_LIFETIME_S
+    ws_max_connections_per_user: int = Field(
+        default=16,
+        ge=1,
+        le=256,
+        validation_alias=AliasChoices("COWORK_WS_MAX_CONNECTIONS_PER_USER"),
+        description="Realtime connections one user may hold on this process; one more closes with 4429.",
+    )  # COWORK_WS_MAX_CONNECTIONS_PER_USER
+    ws_ticket_ttl_s: int = Field(
+        default=60,
+        ge=5,
+        le=300,
+        validation_alias=AliasChoices("COWORK_WS_TICKET_TTL_S"),
+        description="How long a realtime ticket can open a connection.",
+    )  # COWORK_WS_TICKET_TTL_S
+    multi_file_artifacts: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("COWORK_MULTI_FILE_ARTIFACTS"),
+        description=(
+            "Multi-file HTML artifacts (ENG-5509): copied onto anton's "
+            "`multi_file_artifacts` for every in-process turn and quick edit, so "
+            "the agent may build a page as a folder (assets/, data/, styles/ "
+            "files next to it) instead of one file. Off by default. What does "
+            "not depend on it: the bundle listing, zip download, versions of "
+            "the whole folder and the revision file route, which are inert for "
+            "single-file pages. Pod (remote) turns read ANTON_MULTI_FILE_ARTIFACTS "
+            "from the pod's own environment."
         ),
     )
     quick_edit_enabled: bool = Field(
@@ -1845,6 +1937,20 @@ class AppSettings(Settings):
             return None
         return value
 
+    desktop_sandbox: Literal["off", "on"] = Field(
+        default="off",
+        validation_alias=AliasChoices("COWORK_DESKTOP_SANDBOX"),
+        description=(
+            "Whether the agent's code runs under macOS Seatbelt on a single-user "
+            "desktop (cowork.desktop_sandbox). 'on' starts every cell, install, "
+            "health check, app backend and verifier check through sandbox-exec, "
+            "denied Cowork's data homes, Electron's user data, the login keychains "
+            "and ~/.anton, and writing only the project and a private folder. It "
+            "turns no feature off. Ignored off macOS, in org tenancy, and with "
+            "COWORK_CODE_SANDBOX=landlock. The desktop app sets it; 'off' is the "
+            "support switch."
+        ),
+    )
     code_sandbox: Literal["off", "landlock"] = Field(
         default="off",
         validation_alias=AliasChoices("COWORK_CODE_SANDBOX"),
@@ -1959,6 +2065,47 @@ class AppSettings(Settings):
         validation_alias=AliasChoices("COWORK_VOICE_OPERATOR_MODEL"),
         description="The MindsHub model that turns a voice call's requests into app actions (cowork.services.voice_operator).",
     )
+    voice_v2_enabled: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("COWORK_VOICE_V2_ENABLED"),
+        description=(
+            "Serve voice computer control v2's decisions at /api/v1/voice/v2/{job} "
+            "(cowork.services.voice_v2: resolve, plan, queue, route, recall, anchor, "
+            "form, method). Off (default): those routes are 404 and v1 runs as before."
+        ),
+    )
+    voice_v2_plan_path: Literal["v1", "v1+strategy", "v2"] = Field(
+        default="v1",
+        validation_alias=AliasChoices("COWORK_VOICE_V2_PLAN_PATH"),
+        description=(
+            "Which path answers v2's plan for a new goal: v1's step decision, under v2's two guards (default; "
+            "v2's planner scored below v1 on the blind P2 rows, ENG-5836 RESULTS.md blind-5); v1+strategy, the same "
+            "steps with the person's reasoning model's background strategy as an optional opinion "
+            "(cowork.services.voice_strategy); or v2's planner."
+        ),
+    )
+    voice_anton_computer: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("COWORK_VOICE_ANTON_COMPUTER"),
+        description=(
+            "A voice call's hand-off to Anton (a turn sent with origin \"voice\") asks for the computer as the "
+            "floating widget's turns do (computer: true), so Anton gets the computer while the person's computer "
+            "control is on and usable (cowork.services.computer.voice_handoff_computer). A stopgap while the "
+            "desktop tool (voice_anton_desktop_tool) is off by default. Off (default, ENG-5836 tiers): a voice hand-off "
+            "runs as any typed turn does; the computer stays with the voice call (the act tier), and Anton gets the "
+            "agent tier's work (connectors, web, files, code, widgets)."
+        ),
+    )
+    voice_anton_desktop_tool: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("COWORK_VOICE_ANTON_DESKTOP_TOOL"),
+        description=(
+            "Give a turn that asked for the computer Anton's `desktop` tool instead of anton's own `computer` "
+            "tool (one driver): look, do, tell, show and history, answered by the voice call on the desktop "
+            "app over its computer bridge (cowork.services.voice_desktop). Off (default): turns get the "
+            "`computer` tool as before and /api/v1/voice/anton/epoch is 404."
+        ),
+    )
 
     browser_scope_key_file: str = Field(
         default="",
@@ -2070,6 +2217,28 @@ class AppSettings(Settings):
         if isinstance(v, str) and not v.strip():
             return 0
         return v
+
+    preview_port: int = Field(
+        default=0,
+        ge=0,
+        le=65535,
+        validation_alias=AliasChoices("COWORK_PREVIEW_PORT"),
+        description=(
+            "Preferred port of the desktop preview listener; the desktop app "
+            "passes one per app run so a restarted server keeps its previews' "
+            "address. 0 (default) takes any free port."
+        ),
+    )  # COWORK_PREVIEW_PORT
+
+    @field_validator("preview_port", mode="before")
+    @classmethod
+    def _unreadable_preview_port_is_any(cls, v: object) -> object:
+        # Only a preference: a bad value must not keep the server from starting.
+        try:
+            port = int(str(v).strip()) if v not in (None, "") else 0
+        except ValueError:
+            return 0
+        return port if 0 <= port <= 65535 else 0
 
     def draft_host_names(self) -> frozenset[str]:
         """COWORK_DRAFT_HOSTS as lower-case host names, without a trailing dot."""

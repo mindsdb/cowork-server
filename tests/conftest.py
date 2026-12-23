@@ -19,6 +19,13 @@ from types import SimpleNamespace
 from typing import Literal
 from unittest.mock import AsyncMock
 
+# Before the environment below is set: a cowork module that already read the
+# settings keeps the database this process started with
+# (tests/_isolation_guard.py).
+import _isolation_guard
+
+_isolation_guard.refuse_settings_loaded_before_isolation()
+
 # Resolved: macOS links /var to /private/var, and a COWORK_HOME under that
 # link takes branches a Linux run doesn't, so the blocking guard
 # (tests/_blocking_guard.py) would find different sites on each.
@@ -96,6 +103,8 @@ def db_schema():
     from cowork.models.project import Project
     from cowork.services.projects import GENERAL_PROJECT, GENERAL_PROJECT_ID
 
+    # No table is created in a database outside this run's temp folder.
+    _isolation_guard.refuse_a_database_outside(test_folder=TMP)
     engine = get_engine(get_app_settings().database.uri)
     SQLModel.metadata.create_all(engine)
 
@@ -176,10 +185,11 @@ def anton_env_files_put_back():
     from cowork.harnesses.anton_harness import settings
 
     files = AntonSettings.model_config["env_file"]
-    before = list(files)
+    before = list(files) if isinstance(files, list) else None
     checked_before = list(settings._ANTON_FILES_READ_CHECKED)
     yield
-    files[:] = before
+    if before is not None:
+        files[:] = before
     settings._ANTON_FILES_READ_CHECKED[:] = checked_before
 
 
@@ -264,6 +274,16 @@ def anton_datasources_file_put_back():
     DatasourceRegistry._USER_PATH = path
     settings._DATASOURCES_FILE_WARNED.clear()
     settings._DATASOURCES_FILE_WARNED.update(warned)
+
+
+@pytest.fixture(autouse=True)
+def forget_org_zdr_answers():
+    """Read ZDR answers stand in for failed reads, so one test's answer must not reach the next."""
+    from cowork.services.mindshub_teams import _org_zdr_seen
+
+    _org_zdr_seen.clear()
+    yield
+    _org_zdr_seen.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -415,10 +435,10 @@ def launch_environment_restored(monkeypatch):
     every COWORK_* and MINDSHUB_* variable out of os.environ into
     cowork.common.launch_environment; afterwards this puts the variables and
     the captured values back, so later tests in this worker see the
-    environment conftest built. The ignored .env lines and dropped names the
-    launch records (cowork.launch_switches) are put back too. cowork.cli.main
-    parses sys.argv, which holds pytest's own arguments, so this sets it to a
-    bare cowork-server, as the desktop runs it."""
+    environment conftest built. Restore the worker's uv and Python environment
+    too, along with the ignored .env lines and dropped names the launch records
+    (cowork.launch_switches). cowork.cli.main parses sys.argv, which holds
+    pytest's own arguments, so this sets it to a bare cowork-server."""
     from cowork import launch_switches
     from cowork.common import launch_environment
 
@@ -426,14 +446,16 @@ def launch_environment_restored(monkeypatch):
     monkeypatch.setattr(launch_environment, "_captured", launch_environment._captured)
     monkeypatch.setattr(launch_switches, "_ignored", launch_switches._ignored)
     monkeypatch.setattr(launch_switches, "_dropped", launch_switches._dropped)
+    python_launch_names = ("PATH", "VIRTUAL_ENV", "UV_NO_SYNC", "UV_RUN_RECURSION_DEPTH")
     saved = {
         name: value
         for name, value in os.environ.items()
-        if name.startswith(launch_environment.SCRUBBED_PREFIXES)
+        if name in python_launch_names or name.startswith(launch_environment.SCRUBBED_PREFIXES)
     }
     yield
-    for name in [name for name in os.environ if name.startswith(launch_environment.SCRUBBED_PREFIXES)]:
-        del os.environ[name]
+    for name in tuple(os.environ):
+        if name in python_launch_names or name.startswith(launch_environment.SCRUBBED_PREFIXES):
+            del os.environ[name]
     os.environ.update(saved)
 
 
@@ -789,6 +811,22 @@ def anton_responses_ready(monkeypatch):
 
 
 @pytest.fixture
+def isolated_settings_database(monkeypatch, tmp_path):
+    """Give mounted settings routes a fresh database for their global and tenant rows."""
+    import cowork.db.session as db_session
+    from cowork.common.settings.user_settings import invalidate_user_settings_cache
+
+    engine = db_session._create_engine(db_uri=f"sqlite:///{tmp_path / 'settings.db'}")
+    SQLModel.metadata.create_all(engine)
+    monkeypatch.setitem(db_session._engines, db_session.settings.database.uri, engine)
+    invalidate_user_settings_cache()
+    yield
+    invalidate_user_settings_cache()
+    db_session._session_factories.pop(id(engine), None)
+    engine.dispose()
+
+
+@pytest.fixture
 def one_connection_pool(monkeypatch):
     """Point the app at a pool of one connection, and make POOL_TIMEOUT 2 s.
 
@@ -835,6 +873,23 @@ class OwnedLog:
 
 
 @pytest.fixture
+def duplicates(caplog):
+    """The duplicate artifact folders cowork.services.artifact_locations
+    logged, each as the name of the folder the id's location row names and
+    the name of the other folder holding the id."""
+    name = "cowork.services.artifact_locations"
+    caplog.set_level(logging.WARNING, logger=name)
+
+    def logged() -> list[tuple[str, ...]]:
+        return [
+            tuple(record.artifact_slugs) for record in caplog.records
+            if record.name == name and hasattr(record, "artifact_slugs")
+        ]
+
+    return logged
+
+
+@pytest.fixture
 def owned_logger(monkeypatch, caplog, tmp_path):
     """Route a logger through one production handler, then caplog.
 
@@ -863,7 +918,6 @@ def owned_logger(monkeypatch, caplog, tmp_path):
         logger = logging.getLogger(name)
         monkeypatch.setattr(logger, "handlers", [handler, caplog.handler])
         monkeypatch.setattr(logger, "propagate", False)
-        monkeypatch.setattr(logger, "disabled", False)
         # setLevel, not an attribute patch: it also clears the cached
         # isEnabledFor answers, which would otherwise keep the old level.
         levels.append((logger, logger.level))
@@ -1019,3 +1073,23 @@ def with_and_without_key_file(request, monkeypatch):
     yield request.param
     sealing_keys.cache_clear()
     get_fernet.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_link_title_sync(request):
+    """Turn-end tests don't reach the publisher for link titles; tests of the
+    sync itself opt out with the `link_title_sync` marker.
+
+    Uses its own MonkeyPatch: requesting the shared `monkeypatch` fixture here
+    would set it up before every other fixture and undo it last, after their
+    teardowns."""
+    if request.node.get_closest_marker("link_title_sync"):
+        yield
+        return
+
+    async def _noop(*_args, **_kwargs):
+        return None
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("cowork.services.artifact_rename.sync_turn_link_titles", _noop)
+        yield

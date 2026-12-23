@@ -14,20 +14,23 @@ from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.pool import StaticPool
+from sqlmodel import SQLModel
 
 from cowork.db.connection_rules import MIGRATION_RULES, apply_connection_rules, foreign_keys_off
+from cowork.db.data_store_refusal import DataStoreRefusal, DataStoreRefusedError, print_refusal
 from cowork.db.migration_backup import (
     back_up_before_migrating,
     failure_reason,
     remove_leftover_backup,
 )
+from cowork.db.model_built_store import MODEL_BUILT_STORE_ATTRIBUTE
 from cowork.db.session import sqlite_database_file
 from cowork.services.shared_resources import advisory_lock_key
 
 logger = logging.getLogger(__name__)
 
 
-class DatabaseSchemaAheadError(RuntimeError):
+class DatabaseSchemaAheadError(DataStoreRefusedError):
     """The database is stamped at a migration this build does not know about.
 
     This happens when a newer version of the app advanced the schema and an
@@ -37,6 +40,16 @@ class DatabaseSchemaAheadError(RuntimeError):
     to act on. We detect the condition up front and raise this instead, with a
     message that names the offending revision(s) and tells the user what to do.
     """
+
+    refusal = DataStoreRefusal.NEWER
+
+
+class UnstampedDataStoreError(DataStoreRefusedError):
+    """The database holds a table that a revision after the first one makes,
+    and no ``alembic_version`` table, so no migration made it and nothing
+    records which revisions it has had. Raised before anything is written."""
+
+    refusal = DataStoreRefusal.UNSTAMPED
 
 
 INITIAL_REVISION = "93375a6617f4"
@@ -92,6 +105,108 @@ def _stamp_existing_schema(config: Config, connection: sa.Connection) -> None:
 
     if INITIAL_SCHEMA_TABLES.issubset(table_names):
         command.stamp(config, INITIAL_REVISION)
+
+
+def _refuse_unstamped_schema(connection: sa.Connection, *, upgrade_unstamped_store: bool) -> bool:
+    """_refuse_unstamped_store for the tables *connection* lists."""
+    return _refuse_unstamped_store(
+        tables=frozenset(sa.inspect(connection).get_table_names()),
+        upgrade_unstamped_store=upgrade_unstamped_store,
+    )
+
+
+def _refuse_unstamped_store(*, tables: frozenset[str], upgrade_unstamped_store: bool) -> bool:
+    """Raise UnstampedDataStoreError when *tables* hold no ``alembic_version``
+    and a table that a revision after the first one makes.
+
+    Every build has made its tables through Alembic since the first schema,
+    so such a store was built some other way, straight from the models, and
+    the revision to stamp it at is unknown. The later tables are the ones
+    this build's models define outside the first schema (_model_tables). A
+    table of another application, or one a person added, is not one of them:
+    a pre-Alembic store that holds one is still stamped and upgraded
+    (_stamp_existing_schema), and a database that holds only such tables gets
+    its schema from the first revision on. *upgrade_unstamped_store* lets
+    the refused store through, and the answer is then True: the caller marks
+    the run (MODEL_BUILT_STORE_ATTRIBUTE), the store is stamped at the first
+    revision when it holds the first schema, and each revision adds only
+    what the store lacks. The answer is False for every other store.
+    """
+    if "alembic_version" in tables:
+        return False
+    other_tables = tables - INITIAL_SCHEMA_TABLES
+    if not other_tables:
+        return False
+    later_tables = other_tables & _model_tables()
+    if not later_tables:
+        return False
+    if upgrade_unstamped_store:
+        logger.warning(
+            "Upgrading a database that has tables past the first schema and no migration version",
+            extra={
+                "event": "data_store_unstamped_upgrade",
+                "table_count": len(tables),
+                "later_table_count": len(later_tables),
+            },
+        )
+        return True
+    logger.error(
+        "The database has tables past the first schema and no migration version",
+        extra={
+            "event": DataStoreRefusal.UNSTAMPED.value,
+            "table_count": len(tables),
+            "later_table_count": len(later_tables),
+        },
+    )
+    raise UnstampedDataStoreError(
+        "This database has tables past the first schema and no alembic_version table. Nothing was changed."
+    )
+
+
+def _model_tables() -> frozenset[str]:
+    """Every table this build's models define.
+
+    A table is in the metadata only once its module is imported, and no one
+    import loads them all, so each model module is named here. The data
+    store refusal tests fail when a module with a table is missing.
+    """
+    import cowork.models.artifact_datasource_approval  # noqa: F401
+    import cowork.models.artifact_identity  # noqa: F401
+    import cowork.models.artifact_location  # noqa: F401
+    import cowork.models.artifact_owner_choice  # noqa: F401
+    import cowork.models.artifact_sort_time  # noqa: F401
+    import cowork.models.channel  # noqa: F401
+    import cowork.models.code_control  # noqa: F401
+    import cowork.models.comparison  # noqa: F401
+    import cowork.models.content_report  # noqa: F401
+    import cowork.models.conversation  # noqa: F401
+    import cowork.models.conversation_folder  # noqa: F401
+    import cowork.models.custom_connector  # noqa: F401
+    import cowork.models.doc_theme  # noqa: F401
+    import cowork.models.file  # noqa: F401
+    import cowork.models.held_artifact_root  # noqa: F401
+    import cowork.models.live_app  # noqa: F401
+    import cowork.models.live_app_preview  # noqa: F401
+    import cowork.models.message  # noqa: F401
+    import cowork.models.message_event  # noqa: F401
+    import cowork.models.notice  # noqa: F401
+    import cowork.models.pin  # noqa: F401
+    import cowork.models.project  # noqa: F401
+    import cowork.models.project_access  # noqa: F401
+    import cowork.models.project_repository  # noqa: F401
+    import cowork.models.published_page  # noqa: F401
+    import cowork.models.push_device  # noqa: F401
+    import cowork.models.queued_agent_repair  # noqa: F401
+    import cowork.models.schedule  # noqa: F401
+    import cowork.models.setting  # noqa: F401
+    import cowork.models.shared_resource  # noqa: F401
+    import cowork.models.skill  # noqa: F401
+    import cowork.models.skill_access  # noqa: F401
+    import cowork.models.skill_user_setting  # noqa: F401
+    import cowork.models.task_object  # noqa: F401
+    import cowork.models.teams_contact  # noqa: F401
+
+    return frozenset(SQLModel.metadata.tables)
 
 
 def _assert_db_not_ahead(config: Config, connection: sa.Connection) -> None:
@@ -200,8 +315,16 @@ class _SqliteFileState(NamedTuple):
     heads: frozenset[str]
 
 
-def run_schema_migrations(engine: Engine, db_uri: str) -> None:
+def run_schema_migrations(engine: Engine, db_uri: str, *, upgrade_unstamped_store: bool = False) -> None:
     """Run schema migrations, baselining pre-Alembic local databases.
+
+    A database this build can't open stops the run after its refusal line
+    is printed on stderr (cowork.db.data_store_refusal.print_refusal). One
+    stamped at a revision this build doesn't ship, and one with tables past
+    the first schema and no stamp, unless *upgrade_unstamped_store* is set,
+    raise a DataStoreRefusedError before anything is written. A SQLite file
+    whose migration fails raises the migration's own error
+    (_migrate_sqlite_file).
 
     A SQLite file migrates on a connection of its own, in one transaction,
     after a copy of the file is taken (_migrate_sqlite_file); *engine* is not
@@ -222,27 +345,42 @@ def run_schema_migrations(engine: Engine, db_uri: str) -> None:
     and sets them back once the transaction ends: an in-memory engine hands
     that same connection to the app afterwards.
     """
+    try:
+        _migrate(engine=engine, db_uri=db_uri, upgrade_unstamped_store=upgrade_unstamped_store)
+    except DataStoreRefusedError as refused:
+        print_refusal(refusal=refused.refusal)
+        raise
+
+
+def _migrate(*, engine: Engine, db_uri: str, upgrade_unstamped_store: bool) -> None:
     config = _alembic_config(db_uri)
     database_file = _migrated_sqlite_file(db_uri=db_uri)
     if database_file is not None:
-        _migrate_sqlite_file(config=config, database_file=database_file)
+        _migrate_sqlite_file(
+            config=config, database_file=database_file, upgrade_unstamped_store=upgrade_unstamped_store
+        )
         return
     if make_url(db_uri).get_backend_name() == "sqlite":
         with engine.connect() as connection:
             with foreign_keys_off(connection.connection.driver_connection), connection.begin():
-                _upgrade_on(config=config, connection=connection)
+                _upgrade_on(
+                    config=config, connection=connection, upgrade_unstamped_store=upgrade_unstamped_store
+                )
         return
     with engine.begin() as connection:
         if connection.dialect.name == "postgresql":
             connection.exec_driver_sql("SET LOCAL statement_timeout = 0")
             connection.exec_driver_sql("SET LOCAL idle_in_transaction_session_timeout = 0")
-        _upgrade_on(config=config, connection=connection)
+        _upgrade_on(config=config, connection=connection, upgrade_unstamped_store=upgrade_unstamped_store)
 
 
-def _upgrade_on(*, config: Config, connection: sa.Connection) -> None:
-    """Stamp, guard, upgrade and rekey on *connection*, in the transaction
-    its caller holds."""
+def _upgrade_on(*, config: Config, connection: sa.Connection, upgrade_unstamped_store: bool) -> None:
+    """Refuse an unstamped store, then stamp, guard, upgrade and rekey on
+    *connection*, in the transaction its caller holds."""
     config.attributes["connection"] = connection
+    config.attributes[MODEL_BUILT_STORE_ATTRIBUTE] = _refuse_unstamped_schema(
+        connection, upgrade_unstamped_store=upgrade_unstamped_store
+    )
     _stamp_existing_schema(config, connection)
     _assert_db_not_ahead(config, connection)
     command.upgrade(config, "head")
@@ -258,7 +396,7 @@ def _migrated_sqlite_file(*, db_uri: str) -> Path | None:
     return sqlite_database_file(db_uri=db_uri)
 
 
-def _migrate_sqlite_file(*, config: Config, database_file: Path) -> None:
+def _migrate_sqlite_file(*, config: Config, database_file: Path, upgrade_unstamped_store: bool) -> None:
     """Migrate a SQLite file in one transaction, backing it up first when a
     migration is pending.
 
@@ -268,19 +406,28 @@ def _migrate_sqlite_file(*, config: Config, database_file: Path) -> None:
     file. This connection turns autocommit off instead, which opens a real
     transaction that holds the DDL too.
 
-    In order, on that one connection: the ahead guard, before any write, so a
-    database from a newer build never replaces a good backup; the backup, when
+    In order, on that one connection: the ahead guard and the unstamped-store
+    guard (_refuse_unstamped_store), before any write, so a database this
+    build refuses never replaces a good backup; the backup, when
     the file has tables and a revision to apply; the migration's connection
     rules (MIGRATION_RULES), whose foreign keys are off, so a rebuilt parent
     table doesn't cascade-delete its children; then the stamp, the upgrade and
     the rekey in one transaction. A start with nothing to migrate removes a
     backup an earlier process left (remove_leftover_backup).
+
+    A migration that raises has rolled back, so the file holds what it held
+    and the backup stays beside it. Its error is logged by type and short
+    reason, the failed-migration refusal line is printed, and the error is
+    raised again as it was.
     """
     connection = sqlite3.connect(database_file, autocommit=True)
     try:
         state = _read_sqlite_file_state(connection=connection)
         script = ScriptDirectory.from_config(config)
         _refuse_unknown_heads(script=script, current_heads=state.heads)
+        config.attributes[MODEL_BUILT_STORE_ATTRIBUTE] = _refuse_unstamped_store(
+            tables=state.tables, upgrade_unstamped_store=upgrade_unstamped_store
+        )
         target_heads = frozenset(script.get_heads())
         # An unstamped database has no heads, so a pre-Alembic one is pending too.
         pending = state.heads != target_heads
@@ -299,7 +446,21 @@ def _migrate_sqlite_file(*, config: Config, database_file: Path) -> None:
         # rules go on while autocommit is still on.
         apply_connection_rules(connection, rules=MIGRATION_RULES)
         connection.autocommit = False
-        _upgrade_in_one_transaction(config=config, connection=connection)
+        try:
+            _upgrade_in_one_transaction(config=config, connection=connection)
+        except Exception as error:
+            logger.error(
+                "The database's migration failed and rolled back",
+                extra={
+                    "event": DataStoreRefusal.MIGRATION_FAILED.value,
+                    "error_type": type(error).__name__,
+                    "reason": failure_reason(error=_driver_error(error=error)),
+                    "from_revision": ", ".join(sorted(state.heads)) or "unstamped",
+                    "to_revision": ", ".join(sorted(target_heads)),
+                },
+            )
+            print_refusal(refusal=DataStoreRefusal.MIGRATION_FAILED)
+            raise
     finally:
         connection.close()
     if not pending:
@@ -314,6 +475,12 @@ def _migrate_sqlite_file(*, config: Config, database_file: Path) -> None:
                     "reason": failure_reason(error=error),
                 },
             )
+
+
+def _driver_error(*, error: BaseException) -> BaseException:
+    """The SQLite error SQLAlchemy wrapped in *error*, or *error* itself."""
+    original = getattr(error, "orig", None)
+    return original if isinstance(original, sqlite3.Error) else error
 
 
 def _read_sqlite_file_state(*, connection: sqlite3.Connection) -> _SqliteFileState:

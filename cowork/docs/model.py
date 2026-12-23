@@ -15,12 +15,17 @@ silently overwriting each other.
 from __future__ import annotations
 
 import copy
+import logging
 import math
 import re
 import secrets
 import string
 from datetime import date
 from typing import Any
+
+from .theme import ThemeError, validate_theme
+
+logger = logging.getLogger(__name__)
 
 # A doc, a tab and a block are plain JSON objects (see the module docstring);
 # these name which one a function takes or returns.
@@ -512,6 +517,13 @@ def normalize_doc(raw: dict[str, Any]) -> dict[str, Any]:
     for k in ("created_at", "updated_at"):
         if raw.get(k):
             doc[k] = raw[k]
+    if raw.get("theme") is not None:
+        # A bad stored theme never stops the doc from opening; it reads as no theme.
+        # Debug, not a warning: every load of the doc and of each kept version reads it.
+        try:
+            doc["theme"] = validate_theme(raw["theme"])
+        except ThemeError as err:
+            logger.debug("dropped a doc's invalid theme: %s", err)
     tabs = raw.get("tabs") or []
     if not isinstance(tabs, list):
         raise DocError("bad_doc", "the doc's tabs are a list.")
@@ -620,6 +632,12 @@ def name_key(name: Any) -> str:
     return " ".join(str(name or "").split()).lower()
 
 
+def chart_columns(table: dict[str, Any], src: dict[str, Any]) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """The label column and the value columns of a chart's ``source`` that ``table`` has."""
+    cols = {name_key(c["name"]): c for c in table["columns"]}
+    return cols.get(name_key(src["x"])), [c for y in src["y"] if (c := cols.get(name_key(y))) is not None]
+
+
 def chart_source_table(tab: dict[str, Any], chart: dict[str, Any]) -> dict[str, Any] | None:
     """The table a chart draws from: its recorded id, else the table holding its columns.
 
@@ -634,9 +652,6 @@ def chart_source_table(tab: dict[str, Any], chart: dict[str, Any]) -> dict[str, 
         if b.get("id") == src.get("table") and b.get("type") == "table":
             return b
     wanted = [name_key(src.get("x"))] + [name_key(y) for y in src.get("y") or []]
-    wanted = [w for w in wanted if w]
-    if not wanted:
-        return None
     try:
         at = next(i for i, b in enumerate(blocks) if b.get("id") == chart.get("id"))
     except StopIteration:

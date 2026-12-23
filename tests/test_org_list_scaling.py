@@ -216,7 +216,7 @@ CAROL = "44444444-4444-4444-8444-444444444444"
 
 def _write_artifact(base: Path, slug: str) -> None:
     folder = base / slug
-    folder.mkdir(parents=True)
+    folder.mkdir(parents=True, exist_ok=True)
     (folder / "index.html").write_text("<html></html>")
     (folder / "metadata.json").write_text(
         '{"slug": "%s", "name": "%s", "type": "html-app"}' % (slug, slug)
@@ -265,6 +265,12 @@ def _project_root_artifact(org: str, project_path: Path, owner: str, slug: str) 
     """An artifact in the project root, with the attribution row its create
     records."""
     _write_artifact(project_path / ".anton" / "artifacts", slug)
+    _record_artifact_owner(org, project_path, owner, slug)
+
+
+def _record_artifact_owner(org: str, project_path: Path, owner: str, slug: str) -> None:
+    """The attribution row that records `owner` as the owner of the project
+    root's artifact `slug`."""
     with Session(_engine()) as raw:
         raw.add(
             SharedResourceAttribution(

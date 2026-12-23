@@ -35,19 +35,23 @@ class TestCatalogueSurvivesAnUnreadableStateFile:
         # The catalogue only shows that state, so it keeps the page.
         monkeypatch.setenv("COWORK_VAULT_DIR", str(tmp_path / "vault"))
         state_path = tmp_path / "oauth_state.json"
-        state_path.write_text("{}", encoding="utf-8")
-        real_read_text = Path.read_text
+        from cowork.services.connectors.oauth.state import OAuthStateStore
 
-        def read_text(self, *args, **kwargs):
-            if self == state_path:
-                raise OSError(errno.EIO, "Input/output error")
-            return real_read_text(self, *args, **kwargs)
+        store = OAuthStateStore(str(state_path))
+        store.set_pending("gmail", state="a", verifier="v", redirect_uri="callback", started_at="")
+        assert store.get_pending("gmail")["state"] == "a"
+        attempts = []
 
-        monkeypatch.setattr(Path, "read_text", read_text)
+        def fail_read(self):
+            attempts.append(self._path)
+            raise OSError(errno.EIO, "Input/output error")
+
+        monkeypatch.setattr(OAuthStateStore, "_read", fail_read)
 
         items = oauth_google.OAuthService().get_catalogue(
             ConnectorSettings(), OAuthSettings(state_path=str(state_path))
         )
 
         assert [item["engine"] for item in items] == [cfg.engine for cfg in OAUTH_SERVICES.values()]
+        assert attempts and set(attempts) == {state_path}
         assert not any(item["oauth"]["pending"] for item in items)

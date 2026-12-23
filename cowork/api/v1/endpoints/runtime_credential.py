@@ -1,5 +1,6 @@
-"""Runtime hand-overs from the desktop app: the MindsHub credential, and the
-address and launch key of the app's own browser.
+"""Runtime hand-overs from the desktop app: the MindsHub credential, the
+address and launch key of the app's own browser, and the address and bearer
+key of its computer bridge (ENG-5748).
 
 Write-only for the values themselves. The desktop app is the only caller and it
 already holds what it is sending, so no route reads them back. ``GET
@@ -13,7 +14,7 @@ import re
 from typing import Annotated, Self
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, ConfigDict, SecretStr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from sqlmodel import Session
 
 from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
@@ -23,11 +24,14 @@ from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.session import get_session
 from cowork.common.settings.runtime_credential import (
     LocalBrowserHost,
+    LocalComputerBridge,
     clear_browser_host,
+    clear_computer_bridge,
     clear_minds_credential,
     get_minds_credential,
     missing_minds_key_message,
     set_browser_host,
+    set_computer_bridge,
     set_minds_credential,
 )
 from cowork.services.inference_key import (
@@ -197,4 +201,94 @@ async def put_browser_host(body: BrowserHostBody) -> dict[str, bool]:
         await desktop_organization_off()
     else:
         clear_browser_host()
+    return {"ok": True}
+
+
+#: The computer bridge's per-launch bearer key: 32 random bytes, as hex (64
+#: characters) or base64url (43 to 44). Bounded both ways so a typo'd or
+#: padded value is refused rather than held.
+_COMPUTER_KEY = re.compile(r"[A-Za-z0-9_-]{43,128}")
+#: The bridge protocol versions this server speaks (tests/fixtures/computer_contract/README.md).
+COMPUTER_BRIDGE_VERSIONS = frozenset({1})
+
+
+class ComputerBridgeBody(BaseModel):
+    """The desktop app's computer bridge being handed over
+    (tests/fixtures/computer_contract/runtime-credential.json). A malformed
+    body answers 422 and the error never echoes the key. DELETE clears it."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    url: str
+    key: SecretStr
+    version: int
+    platform: str = Field(default="", max_length=32)
+    # The helper's computer (ENG-5822): "darwin" or "win32"
+    # (cowork.services.computer_platform; anything else reads as darwin).
+    # And what the OS said about screen recording, accessibility and the
+    # microphone, as the bridge's /healthz reports them.
+    permissions: dict[Annotated[str, Field(max_length=32)], bool] = Field(default_factory=dict, max_length=16)
+
+    @field_validator("url")
+    @classmethod
+    def _loopback_port(cls, value: str) -> str:
+        match = _BROWSER_URL.fullmatch(value)
+        if match is None or not 1 <= int(match["port"]) <= 65535:
+            raise ValueError("url must be http://127.0.0.1:<port>")
+        return value
+
+    @field_validator("key")
+    @classmethod
+    def _bearer_key(cls, value: SecretStr) -> SecretStr:
+        if not _COMPUTER_KEY.fullmatch(value.get_secret_value()):
+            raise ValueError("key must be 43 to 128 hex or base64url characters")
+        return value
+
+    @field_validator("version")
+    @classmethod
+    def _known_version(cls, value: int) -> int:
+        if value not in COMPUTER_BRIDGE_VERSIONS:
+            raise ValueError(f"version must be one of {sorted(COMPUTER_BRIDGE_VERSIONS)}")
+        return value
+
+
+def _forget_voice_computer() -> None:
+    """A bridge that comes or goes changes whether voice can operate the computer."""
+    from cowork.services.computer import forget_for_call
+
+    forget_for_call()
+
+
+@router.put("/computer", dependencies=[Depends(require(WindowProof))])
+def put_computer_bridge(body: ComputerBridgeBody) -> dict[str, bool]:
+    """Hold the bridge in memory. The desktop's main process sends it at
+    startup and again whenever this server restarts. Answers only ``ok``: the
+    key is never read back, and never logged.
+
+    Refused, 409 ``no_window_proof``, by a server that holds no launch
+    hand-off (one started from a terminal or by an older desktop app), where
+    WindowProof checks nothing: driving the computer is more than the browser,
+    so it doesn't take the bearer token alone."""
+    from cowork import app_secret
+
+    if app_secret.held_handoff() is None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "no_window_proof",
+                "message": "Computer control needs the desktop app's launch hand-off. Restart the app.",
+            },
+        )
+    _forget_voice_computer()
+    set_computer_bridge(LocalComputerBridge(
+        url=body.url, key=body.key, version=body.version, platform=body.platform, permissions=body.permissions,
+    ))
+    return {"ok": True}
+
+
+@router.delete("/computer", dependencies=[Depends(require(WindowProof))])
+def delete_computer_bridge() -> dict[str, bool]:
+    """Drop the held bridge: the app stopped it, so no turn may reach it."""
+    _forget_voice_computer()
+    clear_computer_bridge()
     return {"ok": True}

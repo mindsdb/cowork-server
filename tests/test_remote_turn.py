@@ -773,6 +773,58 @@ async def test_a_channel_turn_drops_its_checked_repair_rows_once_its_cards_are_o
     assert happened == [("card", "made"), ("drop", repairs, {"fixme"})]
 
 
+async def test_a_channel_turn_syncs_link_titles_after_its_cards_and_before_dropping_repairs(monkeypatch):
+    """A rename rewrites only metadata.json, so the sync takes the pod's own
+    list of touched artifacts, and runs once the cards are out."""
+    from unittest.mock import AsyncMock, Mock
+
+    from _artifact_cards import make_card
+    from cowork.harnesses.anton_harness.stream_formatter import ArtifactCreated
+    from cowork.services import queued_repairs, task_objects
+    from cowork.services.queued_repairs import QueuedRepairs
+
+    base = Path("/project/artifacts")
+    context = _RemoteArtifactsDir(base=base, project_id="project", project_name="Project", creator=None)
+    _fake_handler(monkeypatch, remote_artifacts_context=lambda *_: context)
+    monkeypatch.setattr(task_objects, "snapshot_artifact_state", lambda *_: (set(), {}))
+    repairs = QueuedRepairs(row_ids={})
+
+    async def queued(*, conversation_id, scope):
+        return repairs
+
+    monkeypatch.setattr(queued_repairs, "queued_repair_folders", queued)
+    monkeypatch.setattr(task_objects, "turn_artifact_changes", Mock(return_value=task_objects.ArtifactChanges(
+        created=[], touched={"renamed"},
+    )))
+    monkeypatch.setattr(
+        task_objects, "publish_and_card_turn_artifacts", AsyncMock(return_value=[make_card(slug="renamed")]),
+    )
+    happened: list[tuple] = []
+
+    async def record(artifacts_base, scope, *, project_id, tracked, **_kw):
+        happened.append(("sync", artifacts_base, project_id, set(tracked or ())))
+
+    async def drop(*, conversation_id, repairs, checked, scope):
+        happened.append(("drop",))
+
+    monkeypatch.setattr("cowork.services.artifact_rename.sync_turn_link_titles", record)
+    monkeypatch.setattr(queued_repairs, "forget_checked_repairs", drop)
+
+    async def replies(**kwargs):
+        yield "progress", {"phase": "workspace_authorized", "workspace_mode": "persistent"}
+        yield "turn_completed", {"artifacts_touched": ["renamed"]}
+
+    monkeypatch.setattr(remote_turn_mod, "stream_remote_replies", replies)
+    async for event in remote_turn_events(
+        scope=_FakeScope(), conv_id=uuid4(), org_id="org", user_id="user",
+        input_text="run", model="m", turn_rows=[],
+    ):
+        if isinstance(event, ArtifactCreated):
+            happened.append(("card", event.artifact.slug))
+
+    assert happened == [("card", "renamed"), ("sync", base, "project", {"renamed"}), ("drop",)]
+
+
 @pytest.fixture
 def controller_flags(monkeypatch):
     """The Redis the controller's cancel flags are written to."""
