@@ -307,6 +307,16 @@ def _writer_sends(
     ).order_by(col(LibraryTraySendRow.created_at), col(LibraryTraySendRow.send_id))).all()
 
 
+def notes_on_their_way(*, session: Session, owner: str, session_id: str) -> bool:
+    """Whether Library notes the user sent the writer will still start or join a turn of its own: a send in its queue,
+    on its way to it, or typed with no prompt that read it yet. A stalled send waits for the user's Retry
+    (``TRAY_RETRY_STATES``), and a ``proposed`` one for the go that reopens an ended writer."""
+    return session.exec(select(LibraryTraySendRow.send_id).where(
+        LibraryTraySendRow.session_id == session_id, LibraryTraySendRow.owner_user_id == owner,
+        col(LibraryTraySendRow.state).in_(("sending", "queued", *_TYPED_STATES)),
+    ).limit(1)).first() is not None
+
+
 def _recipient_sends(*, session: Session, event: FactoryEvent, states: Sequence[str]) -> Sequence[LibraryTraySendRow]:
     return _writer_sends(
         session=session, session_id=event.session_id, user_id=event.user_id, project_id=event.project_id,
