@@ -9,12 +9,12 @@ from cowork.factory.write_path import write_transaction
 
 
 def store_findings_page(*, db_uri: str, page_id: str, owner: str, project: str, keys: tuple[str, ...] = ("q1",),
-                        writer: str | None = None) -> str:
+                        question: str, writer: str | None = None) -> str:
     """A findings page at version 1 whose "Needs your word" holds an open item for each key.
 
     It goes in without ``_save_version``, so no ask opens for its items: the
     test opens its own, as the sidecar's read would. Returns its Markdown."""
-    markdown = "\n".join(["## Needs your word", "", *(f"- [{key}] Question {key}?" for key in keys), ""])
+    markdown = "\n".join(["## Needs your word", "", *(f"- [{key}] {question}" for key in keys), ""])
     at = datetime.now(UTC)
     with write_transaction(db_uri=db_uri) as session:
         session.add(LibraryPageRow(

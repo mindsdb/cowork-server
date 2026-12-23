@@ -266,6 +266,35 @@ async def test_a_long_context_and_state_fit_one_answer_cut_and_marked(shared):
 # session_findings.
 
 
+async def test_a_shared_report_links_its_latest_edit_to_the_marked_whole_page(shared):
+    from cowork.factory.work_items import join_work_item
+
+    scope = dict(db_uri=shared.db_uri, owner_user_id=OWNER)
+    item = create_work_item(**scope, project_id=shared.project_id, item=WorkItemCreate(title="Two stages"))
+    for name in ("writer", "reader"):
+        join_work_item(**scope, work_item_id=item.id, session_id=name)
+    writer = shared.agent("writer", work_item_id=item.id)
+    reader = shared.agent("reader", work_item_id=item.id, flow_agent="review")
+    page_id = item.findings_page_id
+
+    async def append(token, line):
+        head = await shared.call("library_read", token=token, address=page_id)
+        await shared.write(token=token, title=head["title"], page_id=page_id, base_version=head["version"],
+                           markdown=head["markdown"].replace("## Findings\n", f"## Findings\n\n{line}\n", 1))
+
+    await append(writer, "Checked all rows.")
+    await append(writer, "Finished Build.")
+    await append(reader, "Review agrees.")
+    peer, = (await shared.call("session_findings", token=reader, name="writer"))["agents"]
+    finding = peer["findings"]
+    assert finding["markdown"].strip() == "Finished Build."
+    assert finding["trust"] == PEER
+    shared.switch(enabled=False)
+    full = await shared.call("library_read", token=reader, address=finding["page_id"])
+    assert full["trust"] == PEER
+    assert all(text in full["markdown"] for text in ("Checked all rows.", "Finished Build.", "Review agrees."))
+
+
 async def test_session_findings_returns_each_other_agents_note_and_latest_findings(shared):
     peer, quiet, outside = shared.agent("peer"), shared.agent("quiet"), shared.agent("outside", project_id=str(uuid4()))
     for token, name in ((peer, "peer"), (outside, "outside"), (shared.build, "build")):
