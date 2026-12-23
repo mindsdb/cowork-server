@@ -2614,7 +2614,7 @@ def test_a_typing_goal_comes_from_inputs_text_never_the_goal():
     assert "never where typed words come from" in by_name["operate_computer"]["parameters"]["properties"]["inputs"]["description"]
 
 
-SLACK_UP = {"app": "Slack", "window_title": "all-eng_product - Brightline - Slack", "running": ["Slack", "Google Chrome"]}
+SLACK_UP = {"app": "Slack", "window_title": "all-team_general - Brightline - Slack", "running": ["Slack", "Google Chrome"]}
 
 
 async def test_an_app_the_quick_move_already_brought_up_is_said_without_a_look(inference, mac, no_server_work):

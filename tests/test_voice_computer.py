@@ -47,7 +47,7 @@ def _row(ref, label, area="S1", **more):
     return {"ref": ref, "role": "row", "label": label, "in": area, "actions": ["press"], "enabled": True, **more}
 
 
-def slack(title="all-eng_product - Brightline - Slack", elements=(), dialogs=()):
+def slack(title="all-team_general - Brightline - Slack", elements=(), dialogs=()):
     return {"version": "computer-map.1", "today": "2026-12-23",
             "displays": [{"id": "D1", "desktops": [{"id": "S0", "index": 1, "current": True}]}],
             "apps": [{"ref": "A1", "name": "Slack", "running": True, "front": True,
@@ -56,16 +56,16 @@ def slack(title="all-eng_product - Brightline - Slack", elements=(), dialogs=())
             "installed": ["Notes"], "focus": {"app": "A1", "window": "W1"},
             "window": {"ref": "W1", "structure": [
                 {"ref": "S1", "kind": "sidebar", "label": "Channels", "name": "sidebar",
-                 "scroll": {"first": "all-eng_product", "last": "random", "can_up": False, "can_down": True}},
+                 "scroll": {"first": "all-team_general", "last": "random", "can_up": False, "can_down": True}},
                 {"ref": "S2", "kind": "scroll_area", "label": "Messages", "name": "main",
                  "scroll": {"first": "Today", "last": "standup notes", "can_up": True, "can_down": False}},
                 *dialogs],
                 "menus": [{"ref": "M1", "path": ["File", "New Message"], "enabled": True}],
                 "elements": [
-                    _row("E1", "all-eng_product", selected=True), _row("E2", "acmehub_daily_stats"), _row("E3", "random"),
+                    _row("E1", "all-team_general", selected=True), _row("E2", "acmehub_daily_stats"), _row("E3", "random"),
                     {"ref": "E4", "role": "textfield", "label": "Search Brightline", "value": "", "actions": ["press"],
                      "settable": ["value"], "enabled": True},
-                    {"ref": "E5", "role": "textarea", "label": "Message #all-eng_product", "value": "", "settable": ["value"],
+                    {"ref": "E5", "role": "textarea", "label": "Message #all-team_general", "value": "", "settable": ["value"],
                      "enabled": True},
                     {"ref": "E6", "role": "button", "label": "Send now", "actions": ["press"], "enabled": True},
                     {"ref": "E7", "role": "divider", "label": "Today", "in": "S2", "date": "2026-12-23"},
@@ -155,7 +155,7 @@ async def test_no_pick_an_unsure_pick_or_an_unknown_ref_goes_to_the_planning_mod
 
 
 async def test_a_highlighted_row_is_not_an_open_channel(monkeypatch):
-    # 11:08 run 1: the row press was verified (it highlighted), the title stayed all-eng_product, and Jev said done.
+    # 11:08 run 1: the row press was verified (it highlighted), the title stayed all-team_general, and Jev said done.
     pressed = _ran({"tool": "press", "args": {"element": "E2"}}, changes={"selected": {"ref": "E2", "label": "acmehub_daily_stats"}})
     after = slack(elements=[])
     after["window"]["elements"][1]["selected"] = True
@@ -168,7 +168,7 @@ async def test_a_highlighted_row_is_not_an_open_channel(monkeypatch):
     # Once the title moved to the channel, Jev's done stands.
     opened = slack(title="acmehub_daily_stats - Brightline - Slack")
     moved = _ran({"tool": "press", "args": {"element": "E2"}},
-                 changes={"title": ["all-eng_product - Brightline - Slack", "acmehub_daily_stats - Brightline - Slack"]})
+                 changes={"title": ["all-team_general - Brightline - Slack", "acmehub_daily_stats - Brightline - Slack"]})
     models.decide.append(("done", {"evidence": "title"}))
     got = await _next(models, "open the acmehub_daily_stats channel", opened, [pressed, moved])
     assert got.by == "decisions" and got.call == {"tool": "done", "args": {"evidence": "title"}}
