@@ -25,6 +25,7 @@ from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import SessionScope
 from cowork.common.reference_data import PEER_SESSION_MESSAGE, UNTRUSTED_REFERENCE
+from cowork.factory.findings_document import contributed_lines, shared_findings
 from cowork.factory.library import (
     LibraryError, get_agent_page, get_page, is_current_coordinator, outside_edit_in_own_folder, project_page_ids,
 )
@@ -33,7 +34,9 @@ from cowork.factory.library_contracts import (
 )
 from cowork.factory.library_links import linked_path, names_markdown_file
 from cowork.factory.library_listing import listed
-from cowork.factory.models import FactoryProjectLibraryFolder, LibraryPageRow, PageVersionRow
+from cowork.factory.models import (
+    FactoryEventRow, FactoryProjectLibraryFolder, FactoryWorkItemMember, LibraryPageRow, PageBlobRow, PageVersionRow,
+)
 from cowork.factory.session_launches import latest_page_ids_in_transaction
 from cowork.factory.session_resume import shown_resume_cards
 from cowork.factory.session_rows import read_project_sessions_in_transaction
@@ -333,14 +336,58 @@ def _agent_pages(*, session: Session, scope: SessionScope, rows: Sequence[Sessio
         session=session, user_id=scope.user_id, project_id=scope.project_id,
         session_ids=[row.session_id for row in rows], kinds=("findings",), not_written_by=session_id,
     )
+    # Shared context opens standalone reports project-wide; a work item's shared document has its own audience.
+    if findings:
+        candidates = session.exec(select(LibraryPageRow).where(
+            col(LibraryPageRow.page_id).in_(set(findings.values())), LibraryPageRow.owner_user_id == scope.user_id,
+            LibraryPageRow.project_id == scope.project_id,
+        )).all()
+        shared = {page.page_id: page.work_item_id for page in candidates if shared_findings(page, session=session)}
+        if shared:
+            members = dict(session.exec(select(FactoryWorkItemMember.session_id, FactoryWorkItemMember.work_item_id).where(
+                col(FactoryWorkItemMember.session_id).in_([*findings, session_id]),
+            )).all())
+            coordinator = scope.flow_agent == "coordinator" and is_current_coordinator(
+                session=session, owner_user_id=scope.user_id, project_id=scope.project_id, session_id=session_id,
+            )
+            findings = {writer: page_id for writer, page_id in findings.items() if page_id not in shared or (
+                members.get(writer) == shared[page_id]
+                and (coordinator or scope.work_item_id == members.get(session_id) == shared[page_id])
+            )}
     notes = shown_resume_cards(session=session, owner=scope.user_id, project_id=scope.project_id, rows=rows)
     return [_AgentPages(row=row, note_id=notes.get(row.session_id), findings_id=findings.get(row.session_id))
             for row in rows]
 
 
+def _contribution(*, scope: SessionScope, read: _ReadPage, writer: str) -> _ReadPage | None:
+    """The new or changed lines in the peer's most recent report, even after another stage or person edits the page."""
+    with read_transaction(db_uri=scope.db_uri) as session:
+        number = session.exec(select(col(FactoryEventRow.data)["version"].as_integer()).where(
+            FactoryEventRow.user_id == scope.user_id, FactoryEventRow.project_id == scope.project_id,
+            FactoryEventRow.kind == "report.written", FactoryEventRow.session_id == writer,
+            col(FactoryEventRow.data)["page_id"].as_string() == read.page.page_id,
+        ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+        if not number:
+            return None
+        versions = session.exec(select(PageVersionRow, PageBlobRow.body).join(
+            PageBlobRow, col(PageBlobRow.sha256) == col(PageVersionRow.sha256),
+        ).where(PageVersionRow.page_id == read.page.page_id,
+                col(PageVersionRow.version).in_((number - 1, number))).order_by(PageVersionRow.version)).all()
+    if not versions:
+        return None
+    version, body = versions[-1]
+    if version.version != number or version.actor != {"kind": "session", "id": writer}:
+        return None
+    added = contributed_lines(previous=versions[0][1] if len(versions) == 2 else b"", body=body)
+    page = read.page.model_copy(update={"version": number, "body_markdown": added})
+    return _ReadPage(page=page, actor=PageActor.model_validate(version.actor), saved_at=version.created_at)
+
+
 def _agent_findings(*, scope: SessionScope, agent: _AgentPages) -> AgentFindings:
     def page(page_id: str | None) -> SharedPage | None:
         read = _read(scope=scope, page_id=page_id) if page_id is not None else None
+        if read is not None and read.page.is_findings_document:
+            read = _contribution(scope=scope, read=read, writer=agent.row.session_id)
         return _shared_page(read=read, marker=_peer_marker(scope=scope, read=read)) if read is not None else None
 
     row = agent.row

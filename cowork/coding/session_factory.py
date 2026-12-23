@@ -193,8 +193,8 @@ def _adopt_preparation(current: CodingSession, prepared: CodingSession) -> None:
 def _network_access(*, request: SessionCreateRequest, permission_mode: PermissionMode, factory: bool) -> bool:
     """Whether a new local task starts with network access: when its request asks for it, or on Full access.
 
-    A Factory task starts with its network off whatever its mode, so a writer reaches nothing while it plans, and its
-    plan's go turns the network off again (``CodingPlanningOperations.submit_mode_turn``).
+    A Factory task starts with it off whatever its mode, and its sandbox reaches the network only in a build in Full
+    access (``CodingSession.effective_network_access``).
     """
     return request.network_access or (permission_mode == PermissionMode.full_access and not factory)
 
@@ -323,9 +323,10 @@ class CodingSessionFactory:
             # Codex's plan mode instructions would keep it from calling Cowork's
             # tools. An agent that writes code plans first, in the mode its go gives
             # (cowork.factory.go_records.engine_task_mode): read only on a Read only
-            # Project, else supervised, and its plan's go sets the mode it builds in
-            # (cowork.factory.go_records.engine_build_mode). No go gives Approve for me
-            # or Full access, and one that did would need its Project to hold it.
+            # Project, else supervised, and it builds in that mode or in the one the
+            # person picks in its Chat (CodingPlanningOperations.submit_mode_turn).
+            # No go gives Approve for me or Full access, and one that did would need
+            # its Project to hold it.
             task_mode = "plan" if factory_workspace.writes_code else "build"
             if (project is None or request.engine_id != "codex" or request.task_mode != task_mode
                     or request.workspace_mode != WorkspaceMode.in_place

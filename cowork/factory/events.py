@@ -609,6 +609,8 @@ class ReportWrittenData(EventData):
     #: writer, an agent started to update the page; left out for the writer's
     #: own saves.
     actor_name: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The submitting stage's own change in the shared findings document.
+    contribution_summary: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class TraySendChangedData(EventData):

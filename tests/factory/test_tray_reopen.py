@@ -37,7 +37,7 @@ from cowork.factory.codex_hook_adapter import store_hook
 from cowork.factory.codex_hook_inputs import CODEX_HOOK_INPUT
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.hooks import ReceivedHook
-from cowork.factory.library import write_page
+from cowork.factory.library import get_page, write_page
 from cowork.factory.models import AskRow, FactoryHostedTab, FactorySessionRow, LibraryTraySendRow
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.tray_reopen import REOPEN_WITHDRAW_REASON, reopen_go_recorded, reopen_pending
@@ -78,7 +78,11 @@ async def ended_writer(*, client: httpx.AsyncClient, store: Store) -> tuple[Agen
 
 
 async def add_note(*, client: httpx.AsyncClient, page_id: str) -> dict:
-    added = await client.post(FACTORY_TRAY_NOTES_PATH, json=note_body(page_id=page_id), headers=TRAY)
+    page = await client.get(f"/api/v1/factory/library/pages/{page_id}", headers=TRAY)
+    assert page.status_code == 200, page.text
+    body = note_body(page_id=page_id, version=page.json()["version"])
+    body["anchor"]["block_line"] = page.json()["body_markdown"].splitlines().index(body["anchor"]["quote"]) + 1
+    added = await client.post(FACTORY_TRAY_NOTES_PATH, json=body, headers=TRAY)
     assert added.status_code == 201, added.text
     return added.json()
 
@@ -86,7 +90,8 @@ async def add_note(*, client: httpx.AsyncClient, page_id: str) -> dict:
 async def send_notes(*, client: httpx.AsyncClient, page_id: str, notes: list[dict]) -> httpx.Response:
     return await client.post(FACTORY_TRAY_SEND_PATH, headers=TRAY, json={
         "page_id": page_id, "to": "writer",
-        "notes": [{"note_id": note["note_id"], "resolved_version": 1, "line": 3, "number": number}
+        "notes": [{"note_id": note["note_id"], "resolved_version": note["anchor"]["version"],
+                   "line": note["anchor"]["block_line"], "number": number}
                   for number, note in enumerate(notes, start=1)],
     })
 
@@ -817,7 +822,7 @@ async def test_a_codex_tab_reopen_takes_the_notes_as_its_prompt_and_its_first_pr
         await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=None)
         if oversize:
             notes = [(await client.post(FACTORY_TRAY_NOTES_PATH, headers=TRAY, json=note_body(
-                page_id=page.page_id, note="字" * 4000,
+                page_id=page.page_id, note="字" * 4000, version=page.version,
             ))).json() for _ in range(100)]
         else:
             notes = [await add_note(client=client, page_id=page.page_id)]
@@ -1044,7 +1049,7 @@ async def test_hosted_reopen_checks_the_passages_before_spending_the_go(store, m
                 flow_agent="start_work", harness="claude_code", work_item_id=store.work_item_id, kind="findings",
                 title="Clock test", markdown=FIRST.replace("The clock drifts.", "A new line.\n\nThe clock drifts."
                                                           if case == "moved" else "The clock stopped."),
-                page_id=page_id, base_version=1,
+                page_id=page_id, base_version=notes[0]["anchor"]["version"],
             )
 
         if case == "during_take_back":
@@ -1058,7 +1063,7 @@ async def test_hosted_reopen_checks_the_passages_before_spending_the_go(store, m
         else:
             advance()
         ids = [note["note_id"] for note in notes]
-        found = [{"note_id": key, "resolved_version": 2, "line": 5} for key in ids] if case == "moved" else []
+        found = [{"note_id": key, "resolved_version": notes[0]["anchor"]["version"] + 1, "line": 5} for key in ids] if case == "moved" else []
         result = await client.post(HOSTED_TAB_REOPEN_PATH.format(session_id=agent.session_id),
                                    headers=seq_headers(seq=agent.launch_seq), json={
                                        "send_id": answer["send_id"], "harness_version": HARNESS_VERSION,
@@ -1182,7 +1187,9 @@ async def test_a_stale_composer_fallback_cannot_return_notes_without_an_unused_a
         write_page(db_uri=store.db_uri, owner_user_id=OWNER, project_id=store.project_id,
                    session_id=agent.session_id, flow_agent="start_work", harness="claude_code",
                    work_item_id=store.work_item_id, kind="findings", title="Clock test",
-                   markdown="The clock stopped.", page_id=page_id, base_version=1)
+                   markdown="The clock stopped.", page_id=page_id, base_version=get_page(
+                       db_uri=store.db_uri, owner_user_id=OWNER, page_id=page_id,
+                   ).version)
         response = await client.post(FACTORY_TRAY_REOPEN_PATH.format(send_id=answer["send_id"]), headers=TRAY,
                                      json={"attempt_id": "ra_" + "d" * 32})
         assert response.status_code == 409

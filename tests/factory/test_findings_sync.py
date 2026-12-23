@@ -1,0 +1,519 @@
+"""Follow an owned Library page through consent, edits on either side, a conflict, and a lost response."""
+
+import asyncio
+import json
+from dataclasses import dataclass
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+
+from cowork import app_secret
+from cowork.coding.integrations import DeveloperIntegrationService
+from cowork.factory import findings_sync as sync
+from cowork.factory import library, linear_provider
+from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER
+from cowork.factory import findings_sync_worker as workers
+from cowork.factory.findings_document import findings_page_id
+from cowork.factory.linear_contracts import LinearRefusal
+from cowork.factory.models import FactoryProjectLinearTeam, FactoryWorkItemRow
+from cowork.factory.work_item_contracts import SourceLink, WorkItemCreate
+from cowork.factory.work_items import create_work_item
+from cowork.factory.write_path import write_transaction
+from cowork.models.project import Project
+from tests._launch_handoff import PROOF
+from tests.factory.test_linear_provider import LinearService
+
+
+class DocumentService(LinearService):
+    def __init__(self):
+        super().__init__("Bearer local-test")
+        self.documents = {}
+        self.viewer = "reader"
+        self.creates = 0
+        self.writes = 0
+        self.drop_reply = False
+        self.hide_reserved = False
+        self.serialize = lambda body: body
+        self.after_write = lambda row: None
+        self.acknowledgement = dict.copy
+        self.issue(1)
+
+    def respond(self, request):
+        assert request.headers["Authorization"] == self.auth
+        call = json.loads(request.content)
+        op = call["query"].split()[1].split("(")[0]
+        fields = call["variables"]
+        if op == "FactoryDocumentViewer":
+            data = {"viewer": {"id": self.viewer, "organization": {"id": "workspace"}}}
+        elif op == "FactoryFindingsDocument":
+            row = self.documents.get(fields["filter"]["id"]["eq"])
+            data = {"documents": {"nodes": [row] if row and not self.hide_reserved else []}}
+        elif op == "FactoryFindingsCreate":
+            inp = fields["input"]
+            if self.hide_reserved and inp["id"] in self.documents:
+                return httpx.Response(200, json={"data": {"documentCreate": {"success": False}}})
+            assert inp["id"] not in self.documents
+            assert inp["issueId"] in self.issues
+            self.creates += 1
+            self.documents[inp["id"]] = {
+                "id": inp["id"], "issue": {"id": inp["issueId"]}, "url": "https://linear.app/example/doc/findings",
+                "trashed": False, "archivedAt": None, "content": self.serialize(inp["content"]),
+            }
+            row = self.documents[inp["id"]]
+            mutation = "documentCreate"
+        elif op == "FactoryFindingsUpdate":
+            self.writes += 1
+            row = self.documents[fields["id"]]
+            row["content"] = self.serialize(fields["input"]["content"])
+            mutation = "documentUpdate"
+        else:
+            return super().respond(request)
+        if op in {"FactoryFindingsCreate", "FactoryFindingsUpdate"}:
+            response = {"success": True}
+            if "document {" in call["query"]:
+                response["document"] = self.acknowledgement(row)
+            self.after_write(row)
+            if self.drop_reply:
+                self.drop_reply = False
+                return httpx.Response(502, text="Response lost")
+            data = {mutation: response}
+        return httpx.Response(200, json={"data": data})
+
+
+@dataclass
+class World:
+    db_uri: str
+    item_id: str
+    service: DocumentService
+
+    @property
+    def page(self):
+        return findings_page_id(self.item_id)
+
+    @property
+    def target(self):
+        return dict(db_uri=self.db_uri, owner_user_id="owner", work_item_id=self.item_id)
+
+    def read(self):
+        return library.get_page(db_uri=self.db_uri, owner_user_id="owner", page_id=self.page)
+
+    def write(self, body):
+        library.save_page_version(db_uri=self.db_uri, owner_user_id="owner", page_id=self.page,
+                                  base_version=self.read().version, save_id=str(uuid4()), markdown=body, summary=None)
+
+    def reconcile(self):
+        sync.reconcile_page(db_uri=self.db_uri, owner_user_id="owner", page_id=self.page)
+
+    def allow(self):
+        return sync.set_consent(**self.target, shown=sync.status(**self.target).destination, enabled=True)
+
+
+@pytest.fixture
+def world(factory_home, factory_work_item_project, monkeypatch):
+    project_id = UUID(factory_work_item_project)
+    with write_transaction(db_uri=factory_home.db_uri) as db:
+        db.get(Project, project_id).code_connections = [{"provider": "linear", "name": "tracker"}]
+        db.add(FactoryProjectLinearTeam(project_id=project_id, connection_name="tracker", team_key="ENG"))
+    service = DocumentService()
+
+    def adapter(scope):
+        integration = DeveloperIntegrationService(scope, transport=httpx.MockTransport(service.respond))
+        monkeypatch.setattr(integration.connections, "runtime_fields", lambda *_: {"access_token": "local-test"})
+        return integration
+
+    monkeypatch.setattr(linear_provider, "DeveloperIntegrationService", adapter)
+    issue = next(iter(service.issues.values()))
+    item = create_work_item(db_uri=factory_home.db_uri, owner_user_id="owner", project_id=str(project_id),
+                            item=WorkItemCreate(title="Sync", sources=[
+                                SourceLink(provider="linear", ref=issue["identifier"], url=issue["url"]),
+                            ]))
+    return World(factory_home.db_uri, item.id, service)
+
+
+def test_consent_lost_response_and_local_recovery(world):
+    assert sync.status(**world.target).state == "needs_consent"
+    world.reconcile()
+    assert world.service.creates == 0
+    world.service.drop_reply = True
+    assert world.allow().state == "unavailable"
+    for page_id in workers.due_pages(db_uri=world.db_uri, owner="owner", recover=True):
+        sync.reconcile_page(db_uri=world.db_uri, owner_user_id="owner", page_id=page_id)
+    assert sync.status(**world.target).state == "synced"
+    assert world.service.creates == 1
+    doc = next(iter(world.service.documents.values()))
+    world.write("A Library edit")
+    world.reconcile()
+    assert doc["content"] == "A Library edit"
+    doc["content"] = "A Linear edit"
+    world.reconcile()
+    assert world.read().body_markdown == "A Linear edit"
+    assert world.service.writes == 1
+    assert library.outside_edit_in_own_folder(db_uri=world.db_uri, page_id=world.page, version=world.read().version)
+    world.write("Explicit edit from the desktop")
+    assert not library.outside_edit_in_own_folder(db_uri=world.db_uri, page_id=world.page, version=world.read().version)
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_competing_edits_keep_a_recoverable_version_and_reject_stale_clicks(world, apply):
+    world.allow()
+    doc = next(iter(world.service.documents.values()))
+    world.write("local decision")
+    doc["content"] = "remote decision"
+    world.reconcile()
+    state = sync.status(**world.target)
+    assert state.state == "conflict"
+    assert world.read().body_markdown == "remote decision"
+    old = library.get_page_version(db_uri=world.db_uri, owner_user_id="owner", page_id=world.page,
+                                   version=state.conflict_version)
+    assert old.body_markdown == "local decision"
+    doc["content"] = "newer remote decision"
+    with pytest.raises(LinearRefusal, match="conflict_changed"):
+        sync.resolve_conflict(**world.target, local_version=state.conflict_version,
+                              common_version=state.common_version, apply=apply, shown=state.destination)
+    state = sync.status(**world.target)
+    settled = sync.resolve_conflict(**world.target, local_version=state.conflict_version,
+                                    common_version=state.common_version, apply=apply, shown=state.destination)
+    assert settled.state == "synced"
+    assert doc["content"] == ("local decision" if apply else "newer remote decision")
+    assert world.read().body_markdown == doc["content"]
+
+
+def test_applying_the_local_change_preserves_unrelated_linear_edits(world):
+    world.write("## Decisions\nUse one attempt.\n\n## Review\nReview pending.\n")
+    world.allow()
+    remote = next(iter(world.service.documents.values()))
+    world.write("## Decisions\nRetry twice.\n\n## Review\nReview pending.\n")
+    remote["content"] = "## Decisions\nRetry once.\n\n## Review\nReview complete.\n"
+    world.reconcile()
+    clash = sync.status(**world.target)
+    settled = sync.resolve_conflict(**world.target, local_version=clash.conflict_version,
+                                    common_version=clash.common_version, apply=True, shown=clash.destination)
+    assert settled.state == "synced"
+    assert remote["content"] == world.read().body_markdown == "## Decisions\nRetry twice.\n\n## Review\nReview complete.\n"
+
+
+def test_local_draft_from_before_a_linear_import_is_recoverable(world):
+    initial = world.allow()
+    doc = next(iter(world.service.documents.values()))
+    doc["content"] = "newer remote finding"
+    world.reconcile()
+    saved = library.save_page_version(
+        db_uri=world.db_uri, owner_user_id="owner", page_id=world.page, base_version=initial.common_version,
+        save_id=str(uuid4()), markdown="my open draft", summary=None,
+    )
+    world.reconcile()
+    state = sync.status(**world.target)
+    assert state.state == "conflict"
+    assert state.conflict_version == saved.version
+    assert state.last_synced_at is not None
+    assert world.read().body_markdown == doc["content"] == "newer remote finding"
+    assert world.service.writes == 0
+
+
+def test_two_open_editors_save_from_the_same_base_before_the_first_conflict(world, monkeypatch):
+    base = "Plan pending.\n\nBuild pending.\n\nReview pending.\n"
+    world.write(base)
+    initial = world.allow()
+    document = next(iter(world.service.documents.values()))
+    world.write(base.replace("Plan pending.", "Plan approved."))
+    library.save_page_version(
+        db_uri=world.db_uri, owner_user_id="owner", page_id=world.page, base_version=initial.common_version,
+        save_id=str(uuid4()), markdown=base.replace("Build pending.", "Build passed."), summary=None,
+    )
+    document["content"] = base.replace("Review pending.", "Reviewed.")
+    # Another save lands after the changes were composed and before the writer can install them.
+    compose = sync._ConflictHistory.compose
+
+    def save_again(history, db_uri, page_id):
+        candidate = compose(history, db_uri, page_id)
+        monkeypatch.setattr(sync._ConflictHistory, "compose", compose)
+        world.write(world.read().body_markdown.replace("Build passed.", "Build verified."))
+        return candidate
+
+    monkeypatch.setattr(sync._ConflictHistory, "compose", save_again)
+    world.reconcile()
+    clash = sync.status(**world.target)
+    assert clash.state == "conflict"
+    assert world.read().body_markdown == document["content"]
+    settled = sync.resolve_conflict(**world.target, local_version=clash.conflict_version,
+                                    common_version=clash.common_version, apply=True, shown=clash.destination)
+    assert settled.state == "synced"
+    assert world.read().body_markdown == document["content"] == "Plan approved.\n\nBuild verified.\n\nReviewed.\n"
+
+
+def test_two_local_saves_from_a_stale_editor_cannot_overwrite_an_imported_review(world):
+    base = "Plan pending.\n\nBuild pending.\n\nReview pending.\n"
+    world.write(base)
+    initial = world.allow()
+    document = next(iter(world.service.documents.values()))
+    document["content"] = base.replace("Review pending.", "Reviewed.")
+    world.reconcile()
+    library.save_page_version(
+        db_uri=world.db_uri, owner_user_id="owner", page_id=world.page, base_version=initial.common_version,
+        save_id=str(uuid4()), markdown=base.replace("Plan pending.", "Plan approved."), summary=None,
+    )
+    world.write(world.read().body_markdown.replace("Build pending.", "Build passed."))
+    world.reconcile()
+    assert world.service.writes == 0
+    assert document["content"] == world.read().body_markdown == base.replace("Review pending.", "Reviewed.")
+    clash = sync.status(**world.target)
+    assert clash.state == "conflict"
+    settled = sync.resolve_conflict(**world.target, local_version=clash.conflict_version,
+                                    common_version=clash.common_version, apply=True, shown=clash.destination)
+    assert settled.state == "synced"
+    assert document["content"] == "Plan approved.\n\nBuild passed.\n\nReviewed.\n"
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_an_open_conflict_retains_later_local_saves_and_new_linear_edits(world, apply):
+    base = "Decision pending.\n\nBuild pending.\n\nReview pending.\n\nEvidence pending.\n"
+    world.write(base)
+    initial = world.allow()
+    document = next(iter(world.service.documents.values()))
+    world.write(base.replace("Decision pending.", "Retry twice."))
+    document["content"] = base.replace("Review pending.", "Reviewed by Alex.")
+    world.reconcile()
+    first = sync.status(**world.target)
+    assert first.state == "conflict"
+
+    # A second editor still has the original open. A third save builds on that stale draft.
+    library.save_page_version(
+        db_uri=world.db_uri, owner_user_id="owner", page_id=world.page, base_version=initial.common_version,
+        save_id=str(uuid4()), markdown=base.replace("Build pending.", "Build passed."), summary=None,
+    )
+    world.write(world.read().body_markdown.replace("Build passed.", "Build passed on Mac."))
+    world.reconcile()
+    assert world.read().body_markdown == document["content"]
+    second = sync.status(**world.target)
+
+    # Save again from the visible Linear head while someone else updates Linear.
+    world.write(world.read().body_markdown.replace("Evidence pending.", "Log attached."))
+    document["content"] = document["content"].replace("Reviewed by Alex.", "Reviewed by Sam.")
+    world.reconcile()
+    current = sync.status(**world.target)
+    assert current.state == "conflict"
+    assert current.conflict_version != second.conflict_version != first.conflict_version
+    assert world.read().body_markdown == document["content"]
+    with pytest.raises(LinearRefusal, match="conflict_changed"):
+        sync.resolve_conflict(**world.target, local_version=second.conflict_version,
+                              common_version=second.common_version, apply=apply, shown=second.destination)
+    assert world.read().version == current.common_version
+    assert world.service.writes == 0
+
+    remote = document["content"]
+    result = sync.resolve_conflict(**world.target, local_version=current.conflict_version,
+                                   common_version=current.common_version, apply=apply, shown=current.destination)
+    assert result.state == "synced"
+    expected = "Retry twice.\n\nBuild passed on Mac.\n\nReviewed by Sam.\n\nLog attached.\n"
+    assert world.read().body_markdown == document["content"] == (expected if apply else remote)
+    assert world.service.writes == int(apply)
+
+
+def test_changed_account_and_changed_ticket_do_not_spend_consent(world):
+    original = world.allow().destination
+    world.write("private pending work")
+    world.service.viewer = "different person"
+    world.reconcile()
+    assert sync.status(**world.target).state == "needs_consent"
+    assert world.service.writes == 0
+    with pytest.raises(LinearRefusal, match="destination_changed"):
+        sync.set_consent(**world.target, enabled=True, shown=original)
+    with write_transaction(db_uri=world.db_uri) as db:
+        db.get(FactoryWorkItemRow, world.item_id).sources = []
+    assert sync.status(**world.target).state == "local"
+    world.reconcile()
+    assert world.service.writes == 0
+
+
+def test_stop_preserves_the_local_copy_and_its_remote_id(world):
+    first = world.allow()
+    assert sync.set_consent(**world.target, enabled=False, shown=None).state == "stopped"
+    world.write("while stopped")
+    world.reconcile()
+    assert world.service.writes == 0
+    assert world.allow().document_url == first.document_url
+    assert world.service.creates == 1
+    assert world.service.writes == 1
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_only_the_signed_in_desktop_can_grant_the_exact_destination(world, library_api):
+    url = f"/api/v1/factory/work-items/{world.item_id}/findings-sync"
+    assert library_api.get(url).status_code in (401, 403)
+    headers = {app_secret.WINDOW_PROOF_HEADER: PROOF, FACTORY_SIGNED_IN_HEADER: "1"}
+    shown = library_api.get(url, headers=headers)
+    assert shown.status_code == 200
+    destination = shown.json()["destination"]
+    assert library_api.put(url, json={"enabled": True, "destination": destination}).status_code in (401, 403)
+    assert world.service.creates == 0
+    wrong = {**destination, "project_id": str(uuid4())}
+    assert library_api.put(url, headers=headers, json={"enabled": True, "destination": wrong}).status_code == 409
+    assert world.service.creates == 0
+    assert library_api.put(url, headers=headers, json={"enabled": True, "destination": destination}).json()["state"] == "synced"
+    assert world.service.creates == 1
+
+
+async def test_background_refreshes_on_open_and_sends_a_committed_local_edit(world, monkeypatch):
+    world.allow()
+    doc = next(iter(world.service.documents.values()))
+    monkeypatch.setattr(workers, "SCAN_SECONDS", 0.02)
+    monkeypatch.setattr(workers, "factory_owner_user_id", lambda: "owner")
+    worker = workers.FindingsSyncWorker(db_uri=world.db_uri)
+    checks = []
+    original = workers.reconcile_page
+
+    def track(**kwargs):
+        original(**kwargs)
+        checks.append(kwargs["page_id"])
+
+    monkeypatch.setattr(workers, "reconcile_page", track)
+    task = asyncio.create_task(worker.run())
+
+    async def until(predicate):
+        async with asyncio.timeout(5):
+            while not predicate():
+                await asyncio.sleep(0.01)
+
+    try:
+        await until(lambda: len(checks) == 1)
+        assert workers.due_pages(db_uri=world.db_uri, owner="owner") == {}
+        doc["content"] = "changed in Linear"
+        worker.page_opened(owner="owner", page_id=world.page)
+        await until(lambda: len(checks) == 2)
+        assert world.read().body_markdown == "changed in Linear"
+        world.write("changed in the Library")
+        await until(lambda: len(checks) == 3)
+        assert doc["content"] == "changed in the Library"
+        assert workers.due_pages(db_uri=world.db_uri, owner="owner") == {}
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
+@pytest.mark.parametrize(("local", "canonical"), [
+    ("[click](https://example.com)\n", "[click](<https://example.com>)\n"),
+    ("| A | B |\n| --- | --- |\n| 1 | 2 |\n", "| A | B |\n| -- | -- |\n| 1 | 2 |\n"),
+    ("List\n- first\n", "List\n\n* first\n"),
+])
+def test_linear_acknowledges_its_markdown_and_the_library_keeps_its_spelling(world, local, canonical):
+    world.service.serialize = lambda body: body.replace(local, canonical)
+    world.write(local)
+    local_version = world.read().version
+    assert world.allow().state == "synced"
+    remote, = world.service.documents.values()
+    assert remote["content"] == canonical
+    assert (world.read().body_markdown, world.read().version) == (local, local_version)
+    world.write(local + "Second pass.\n")
+    world.reconcile()
+    for _ in range(3):
+        world.reconcile()
+    assert sync.status(**world.target).state == "synced"
+    assert remote["content"] == canonical + "Second pass.\n"
+    assert (world.read().body_markdown, world.read().version) == (local + "Second pass.\n", local_version + 1)
+    assert (world.service.creates, world.service.writes) == (1, 1)
+
+
+def test_an_edit_after_the_mutation_is_distinct_from_what_the_mutation_confirmed(world):
+    world.write("Local wording.")
+    world.service.serialize = lambda body: body + "\n"
+    world.service.after_write = lambda row: row.update(content=row["content"] + "Team change.")
+    assert world.allow().state == "synced"
+    assert world.read().body_markdown == "Local wording.\nTeam change."
+    assert (world.service.creates, world.service.writes) == (1, 0)
+
+
+@pytest.mark.parametrize("local_changed", [False, True])
+def test_a_lost_create_response_recovers_the_sent_version_before_a_teammates_edit(world, local_changed):
+    sent = "Decision A.\n\nReview pending.\n"
+    world.write(sent)
+    sent_version = world.read().version
+    world.service.drop_reply = True
+    assert world.allow().state == "unavailable"
+    remote, = world.service.documents.values()
+    remote["content"] += "\nTeam addition.\n"
+    if local_changed:
+        world.write(sent.replace("Decision A.", "Decision B."))
+    world.reconcile()
+    status = sync.status(**world.target)
+    if local_changed:
+        assert status.state == "conflict"
+        status = sync.resolve_conflict(**world.target, apply=True, shown=status.destination,
+                                       local_version=status.conflict_version, common_version=status.common_version)
+    assert status.state == "synced"
+    expected = ("Decision B." if local_changed else "Decision A.") + "\n\nReview pending.\n\nTeam addition.\n"
+    assert world.read().body_markdown == remote["content"] == expected
+    assert library.get_page_version(db_uri=world.db_uri, owner_user_id="owner", page_id=world.page,
+                                    version=sent_version).body_markdown == sent
+    assert (world.service.creates, world.service.writes) == (1, int(local_changed))
+
+
+def test_a_lost_update_response_preserves_an_already_sent_insertion_and_a_teammates_next_line(world):
+    original = "Plan.\n"
+    world.write(original)
+    world.allow()
+    world.write(original + "My insertion.\n")
+    world.service.drop_reply = True
+    world.reconcile()
+    assert sync.status(**world.target).state == "unavailable"
+    remote, = world.service.documents.values()
+    remote["content"] += "Their insertion.\n"
+    world.reconcile()
+    assert sync.status(**world.target).state == "synced"
+    assert world.read().body_markdown == original + "My insertion.\nTheir insertion.\n"
+    assert world.service.writes == 1
+
+
+@pytest.mark.parametrize(("receipt", "reason"), [
+    (lambda row: {**row, "content": None}, "write_unconfirmed"),
+    (lambda row: {**row, "issue": {"id": "different-issue"}}, "document_unavailable"),
+])
+def test_an_incomplete_or_unscoped_mutation_payload_cannot_confirm_the_write(world, receipt, reason):
+    world.service.acknowledgement = receipt
+    unavailable = world.allow()
+    assert (unavailable.state, unavailable.error, unavailable.common_version) == ("unavailable", reason, None)
+    remote, = world.service.documents.values()
+    remote["content"] = "Changed before recovery."
+    world.reconcile()
+    assert sync.status(**world.target).state == "synced"
+    assert world.read().body_markdown == remote["content"]
+    assert (world.service.creates, world.service.writes) == (1, 0)
+
+
+def test_an_unconfirmed_update_cannot_claim_an_independent_remote_edit_as_its_own(world):
+    world.write("Title.\n\nConclusion.\n")
+    world.allow()
+    world.write("Local title.\n\nConclusion.\n")
+    world.service.drop_reply = True
+    world.service.after_write = lambda row: row.update(content="Title.\n\nRemote conclusion.\n")
+    world.reconcile()
+    world.reconcile()
+    state = sync.status(**world.target)
+    assert state.state == "conflict"
+    assert world.read().body_markdown == "Title.\n\nRemote conclusion.\n"
+    retained = library.get_page_version(db_uri=world.db_uri, owner_user_id="owner", page_id=world.page,
+                                        version=state.conflict_version)
+    assert retained.body_markdown == "Local title.\n\nConclusion.\n"
+    assert (world.service.creates, world.service.writes) == (1, 1)
+
+
+def test_a_reserved_create_keeps_its_sent_version_while_the_new_document_is_not_yet_visible(world):
+    world.write("Original title.\n\nReview.\n")
+    world.service.drop_reply = True
+    assert world.allow().state == "unavailable"
+    remote, = world.service.documents.values()
+    remote["content"] += "Remote addition.\n"
+    world.write("Edited title.\n\nReview.\n")
+    world.service.hide_reserved = True
+    world.reconcile()
+    assert sync.status(**world.target).state == "unavailable"
+    world.service.hide_reserved = False
+    world.reconcile()
+    state = sync.status(**world.target)
+    assert state.state == "conflict"
+    result = sync.resolve_conflict(**world.target, apply=True, shown=state.destination,
+                                   local_version=state.conflict_version, common_version=state.common_version)
+    assert result.state == "synced"
+    assert world.read().body_markdown == remote["content"] == "Edited title.\n\nReview.\nRemote addition.\n"
+    assert (world.service.creates, world.service.writes) == (1, 1)

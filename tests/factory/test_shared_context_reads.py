@@ -336,7 +336,13 @@ async def test_an_agents_update_of_the_callers_page_is_not_that_agents_findings(
                     if agent["name"] == go.name]
         return agent["findings"]["page_id"]
 
-    assert await findings_of_the_updater(shared.build) == own["page_id"]
+    # The updater's own report belongs to its work item. A caller outside that item cannot see it.
+    assert go.name not in names(await shared.call("session_findings", token=shared.build))
+    from cowork.factory.work_items import join_work_item
+
+    join_work_item(db_uri=shared.db_uri, owner_user_id=OWNER, work_item_id=go.work_item_id, session_id="build")
+    member = shared.agent("build", work_item_id=go.work_item_id)
+    assert await findings_of_the_updater(member) == own["page_id"]
     assert await findings_of_the_updater(shared.coordinator) == mine["page_id"]
 
 

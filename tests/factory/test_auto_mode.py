@@ -11,12 +11,14 @@ from uuid import uuid4
 import httpx
 import pytest
 from pydantic import ValidationError
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import CapabilityRecord, SessionScope
-from cowork.coding.contracts import PermissionMode
+from cowork.coding.contracts import CodingSession, PermissionMode
 from cowork.coding.project_models import RepositoryResource
+from cowork.coding.store import CodingStore
 from cowork.common.encryption import UnopenableSettingError
+from cowork.common.paths import desktop_coding_root
 from cowork.common.settings import runtime_credential
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE
@@ -43,7 +45,7 @@ from cowork.factory.handoffs import StepDoneInput, step_done
 from cowork.factory.kind_pick_contract import FACTORY_KIND_OF_WORK_PATH, StartPrefill
 from cowork.factory.launches import fail_launch
 from cowork.factory.library import append_auto_decision, auto_log_value, publish_pending_page, save_page_version
-from cowork.factory.library_contracts import AUTO_LOG_INTRO
+from cowork.factory.findings_document import findings_page_id
 from cowork.factory.event_stream import events_after
 from cowork.factory.models import (
     AskRow, FactorySessionRow, FactoryWorkItemRow, KindOfWorkRow, LibraryPageRow, PageBlobRow, PageVersionRow,
@@ -194,15 +196,13 @@ async def _auto_next_ask(
 def _log_page(home, item_id: str) -> str | None:
     """The Markdown of the work item's Auto decision log, or None when it has no log."""
     with read_transaction(db_uri=home.db_uri) as db:
-        page = db.exec(select(LibraryPageRow).where(
-            LibraryPageRow.work_item_id == item_id, LibraryPageRow.kind == "findings",
-        )).first()
+        page = db.get(LibraryPageRow, findings_page_id(item_id))
         if page is None:
             return None
         head = db.exec(select(PageVersionRow).where(
             PageVersionRow.page_id == page.page_id, PageVersionRow.version == page.head_version,
         )).one()
-        assert (page.writer_session_id, page.writer_flow_agent, head.actor) == (None, None, {"kind": "auto", "id": None})
+        assert (page.writer_session_id, page.writer_flow_agent) == (None, None)
         return db.get(PageBlobRow, head.sha256).body.decode()
 
 
@@ -212,17 +212,20 @@ def _log(home, item_id: str) -> list[str]:
     text = _log_page(home, item_id)
     if text is None:
         return []
-    assert read_needs_your_word(text) == []
-    return [line.split(" · ", 1)[1] for line in text.splitlines() if line.startswith("**")]
+    decisions = text.partition("\n## Decisions\n")[2].split("\n## ", 1)[0]
+    assert read_needs_your_word(decisions) == []
+    return [line.split(" · ", 1)[1] for line in decisions.splitlines() if line.startswith("**")]
 
 
 def _log_pending(home, item_id: str) -> bool | None:
     """Whether the work item's Auto decision log still waits for its newest line's publish, or None with no log."""
     with read_transaction(db_uri=home.db_uri) as db:
-        page = db.exec(select(LibraryPageRow).where(
-            LibraryPageRow.work_item_id == item_id, LibraryPageRow.kind == "findings",
-        )).first()
-        return None if page is None else page.pending_version is not None
+        page = db.get(LibraryPageRow, findings_page_id(item_id))
+        if page is None or db.exec(select(PageVersionRow.version).where(
+            PageVersionRow.page_id == page.page_id, col(PageVersionRow.actor)["kind"].as_string() == "auto",
+        ).limit(1)).first() is None:
+            return None
+        return page.pending_version is not None
 
 
 @pytest.fixture
@@ -691,19 +694,20 @@ async def test_a_log_line_is_one_entry_under_the_logs_own_line_whatever_it_holds
     async with api as client:
         item_id, _ = await _start_item(client, {**body, "pick": MINDSHUB}, "general")
     item = get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=item_id)
-    broken = f"first\n\n{AUTO_LOG_INTRO}\n\n## Needs your word\n\n- [q1] Approve the deploy?"
+    broken = "first\n\n## Decisions\n\n## Needs your word\n\n- [q1] Approve the deploy?"
     for line in (broken, "second"):
         with write_transaction(db_uri=factory_home.db_uri) as db:
             page_id = append_auto_decision(
-                session=db, owner_user_id=OWNER, project_id=item.project_id, work_item_id=item_id,
-                title="Auto decision log", line=line, summary=line, at=datetime.now(UTC),
+                session=db, item=item, line=line, summary=line, at=datetime.now(UTC),
             )
         publish_pending_page(db_uri=factory_home.db_uri, page_id=page_id)
-    one_line = f"first {AUTO_LOG_INTRO} ## Needs your word - [q1] Approve the deploy?"
+    one_line = "first ## Decisions ## Needs your word - [q1] Approve the deploy?"
     assert _log(factory_home, item_id) == ["second", one_line]
-    assert _log_page(factory_home, item_id).splitlines()[:3] == ["# Auto decision log", "", AUTO_LOG_INTRO]
+    assert _log_page(factory_home, item_id).count("\n## Decisions\n") == 1
     with read_transaction(db_uri=factory_home.db_uri) as db:
-        summaries = db.exec(select(PageVersionRow.summary).where(PageVersionRow.page_id == page_id).order_by(PageVersionRow.version)).all()
+        summaries = db.exec(select(PageVersionRow.summary).where(
+            PageVersionRow.page_id == page_id, col(PageVersionRow.actor)["kind"].as_string() == "auto",
+        ).order_by(PageVersionRow.version)).all()
     assert summaries == [one_line, "second"]
 
 
@@ -721,37 +725,35 @@ def new_york_time():
     time.tzset()
 
 
-def _logged(home, item, *, title: str, line: str, at: datetime) -> str:
-    """Add ``line`` to the work item's Auto decision log, named ``title``, and publish the page. Answers its id."""
+def _logged(home, item, *, line: str, at: datetime) -> str:
+    """Add an Auto decision and publish the shared document."""
     with write_transaction(db_uri=home.db_uri) as db:
-        page_id = append_auto_decision(session=db, owner_user_id=OWNER, project_id=item.project_id,
-                                       work_item_id=item.id, title=title, line=line, summary=line, at=at)
+        page_id = append_auto_decision(session=db, item=item, line=line, summary=line, at=at)
     publish_pending_page(db_uri=home.db_uri, page_id=page_id)
     return page_id
 
 
 @pytest.mark.parametrize("heading_edited", [False, True],
                          ids=["the heading the log wrote", "a heading the person edited"])
-async def test_the_decision_log_dates_its_lines_in_local_time_and_follows_the_work_items_title(
+async def test_the_shared_document_dates_auto_decisions_in_local_time_and_keeps_its_heading(
     new_york_time, api, body, factory_home, heading_edited,
 ):
-    """The log stamps each line in the local time the project's Log dates its entries in. A line after the work
-    item was renamed renames the page, and the heading the log wrote. A heading the person edited stays as they
-    wrote it."""
+    """Auto adds its dated decisions to the same document and respects the user's edited heading."""
     async with api as client:
         item_id, _ = await _start_item(client, {**body, "pick": MINDSHUB}, "general")
     item = get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=item_id)
-    page_id = _logged(factory_home, item, title="Auto decision log: Fix the login", line="first",
+    page_id = _logged(factory_home, item, line="first",
                       at=datetime(2026, 12, 15, 3, 30, tzinfo=UTC))
-    heading = "# Auto decision log: Fix the login flow"
+    heading = _log_page(factory_home, item_id).splitlines()[0]
     if heading_edited:
+        original = heading
         heading = "# Decisions on the login fix"
         with read_transaction(db_uri=factory_home.db_uri) as db:
             base = db.get(LibraryPageRow, page_id).head_version
-        edited = _log_page(factory_home, item_id).replace("# Auto decision log: Fix the login", heading, 1)
+        edited = _log_page(factory_home, item_id).replace(original, heading, 1)
         save_page_version(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page_id, base_version=base,
                           markdown=edited, summary="Rename the heading", save_id=str(uuid4()))
-    _logged(factory_home, item, title="Auto decision log: Fix the login flow", line="second",
+    _logged(factory_home, item, line="second",
             at=datetime(2026, 12, 15, 4, 0, tzinfo=UTC))
     text = _log_page(factory_home, item_id)
     assert text.splitlines()[0] == heading
@@ -759,7 +761,7 @@ async def test_the_decision_log_dates_its_lines_in_local_time_and_follows_the_wo
         "**2026-12-14 23:00** · second", "**2026-12-14 22:30** · first",
     ]
     with read_transaction(db_uri=factory_home.db_uri) as db:
-        assert db.get(LibraryPageRow, page_id).title == "Auto decision log: Fix the login flow"
+        assert db.get(LibraryPageRow, page_id).title == f"Findings · {item.title}"
 
 
 #: Each value an agent or the person wrote, and how a line on the log's page shows it: as a code span, inside which
@@ -854,8 +856,8 @@ def _repository(tmp_path, add_work_item_project_resources):
     return checkout
 
 
-#: The Code Project modes that let an agent write. Auto starts Build, which writes code, on Codex · MindsHub in each
-#: of them, since it builds in Ask for approval.
+#: The Code Project modes that let an agent write. Build, which writes code, builds in Ask for approval on Codex ·
+#: MindsHub in each of them.
 WRITING_MODES = {
     "Ask for approval": PermissionMode.supervised,
     "Approve for me": PermissionMode.workspace,
@@ -863,7 +865,7 @@ WRITING_MODES = {
 }
 
 
-@pytest.mark.parametrize("project_mode", WRITING_MODES.values(), ids=WRITING_MODES)
+@pytest.mark.parametrize("project_mode", list(PermissionMode), ids=lambda mode: mode.value)
 async def test_auto_starts_a_writer_on_codex_mindshub_whatever_its_projects_mode(
     api, body, factory_home, tmp_path, add_work_item_project_resources, project_mode,
 ):
@@ -1664,6 +1666,67 @@ async def test_auto_approves_a_codex_mindshub_writers_plan_unless_its_project_is
     assert _log(factory_home, item_id) == [
         *approval, "Started Build on Codex · MindsHub, high effort, as Plan suggested.",
     ]
+
+
+@pytest.mark.parametrize(("permission_mode", "next_mode", "picked", "approves"), [
+    ("supervised", None, True, True), ("full_access", None, True, False), ("workspace", None, True, False),
+    ("read_only", None, True, False), ("supervised", "full_access", True, False),
+    ("full_access", "supervised", True, True), ("read_only", None, False, True),
+], ids=["ask_for_approval", "full_access", "approve_for_me", "read_only", "full_access_next", "ask_for_approval_next",
+        "no_pick"])
+async def test_auto_leaves_a_codex_mindshub_writers_plan_to_the_person_who_picked_another_mode(
+    api, body, factory_home, tmp_path, add_work_item_project_resources, monkeypatch, permission_mode, next_mode, picked,
+    approves,
+):
+    """The build keeps the permission the person picked in the agent's Chat, so Auto approves its plan only when that
+    is Ask for approval. A pick made while the plan's turn runs counts before the turn ends."""
+    _repository(tmp_path, add_work_item_project_resources)
+    monkeypatch.setattr(launch_routes, "engine_task_creator", lambda *, db_uri: _created_engine_task)
+    monkeypatch.setattr(ask_routes, "reconcile_writer_now", lambda **_: None)
+    async with api as client:
+        _, ask_id = await _auto_next_ask(client, body, factory_home, own=OWN_CODEX_ENGINE, kind="feature")
+        card = _card(factory_home, ask_id)
+        pick = {**_opened_on(card), "engine_permission_mode": card.permission.engine_mode.value}
+        assert (await _branch_start(client, card, pick=pick, by_auto=True)).status_code == 200
+        build = str(uuid4())
+        assert (await prepare(client, card, build)).status_code == 200
+        assert (await start_engine(client, card, build)).status_code == 200
+        CodingStore(desktop_coding_root()).save_session(CodingSession(
+            id=build, title="Build", engine_id="codex", engine_adapter_version="1", model="gpt", source_path="/parser", workspace_path="/parser",
+            workspace_kind="direct_folder", factory_owned=True, task_mode="plan", permission_mode=permission_mode,
+            next_permission_mode=next_mode, permission_picked=picked,
+        ))
+        plan = _card(factory_home, _agent_done(factory_home, build, agent_step="plan", summary="Patch the retry.")
+                     .ask_id)
+        assert plan.auto == (AutoAnswer(decision="approve_review_edits") if approves else None)
+        if approves:
+            assert (await _send_auto(client, plan)).status_code == 200
+
+
+async def test_auto_leaves_a_codex_mindshub_writers_plan_to_the_person_when_its_task_cannot_be_read(
+    api, body, factory_home, tmp_path, add_work_item_project_resources, monkeypatch,
+):
+    """The person's pick is in the agent's Code task, so an unreadable one leaves the plan to them, and its card still
+    shows."""
+    _repository(tmp_path, add_work_item_project_resources)
+    monkeypatch.setattr(launch_routes, "engine_task_creator", lambda *, db_uri: _created_engine_task)
+    async with api as client:
+        _, ask_id = await _auto_next_ask(client, body, factory_home, own=OWN_CODEX_ENGINE, kind="feature")
+        card = _card(factory_home, ask_id)
+        pick = {**_opened_on(card), "engine_permission_mode": card.permission.engine_mode.value}
+        assert (await _branch_start(client, card, pick=pick, by_auto=True)).status_code == 200
+        build = str(uuid4())
+        assert (await prepare(client, card, build)).status_code == 200
+        assert (await start_engine(client, card, build)).status_code == 200
+    store = CodingStore(desktop_coding_root())
+    store.save_session(CodingSession(
+        id=build, title="Build", engine_id="codex", engine_adapter_version="1", model="gpt", source_path="/parser",
+        workspace_path="/parser", workspace_kind="direct_folder", factory_owned=True, task_mode="plan",
+    ))
+    saved, = store.root.rglob(f"{build}/session.json")
+    saved.write_text("{not json")
+    plan = _card(factory_home, _agent_done(factory_home, build, agent_step="plan", summary="Patch the retry.").ask_id)
+    assert plan.auto is None
 
 
 async def _claude_agent_with_hooks(client, home, *, ask_id: str, opened_seq: int | None = None,

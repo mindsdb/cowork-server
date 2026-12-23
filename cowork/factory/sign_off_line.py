@@ -15,8 +15,8 @@ due a line of its own.
 Each send claims the ask's ``go_used_at`` first, as a compare-and-set, so one Sign off sends one line. A Codex engine
 send that fails clears its claim, so the line stays due: the answer route tries again after each of
 ``engine_plan_go.REFUSED_MOVE_WAITS``, and the sweep after the desktop's next MindsHub credential push sends it
-(send_due_sign_off_lines). A claim that a process which ended mid-send left is claimed again by the rule a plan go's
-send uses (``engine_plan_go.claim_stranded``). A Codex engine agent that ended, or that a Stop is stopping or stopped,
+(send_due_sign_off_lines). A claim that a process which ended mid-send left is claimed again
+(``engine_plan_go.claim_stranded``). A Codex engine agent that ended, or that a Stop is stopping or stopped,
 can't take the line, so its send sets the claim and sends nothing: no line fires late, after a Resume. Such a claim
 never reads as stranded, since an agent leaves Stopped only through a turn, which moves its task past the claim. Its
 frame tells it to read its sign-off first whatever starts its next turn (``cowork.factory.launch_frame``).

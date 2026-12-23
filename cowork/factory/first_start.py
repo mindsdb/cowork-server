@@ -45,8 +45,8 @@ class FactoryStartPick(BaseModel):
     #: reads it: a Claude Code go takes Ask in the Inbox from its work item's Mode (``claude_permission``), and every
     #: Codex go sets it (``go_records.codex_asks_first``).
     ask_first: StrictBool = Field(default=False, exclude_if=lambda value: not value)
-    #: Codex engine only: the permission mode the next-agent ask showed for the agent (its ``permission``'s
-    #: ``engine_mode``). None from a window that showed none.
+    #: Codex engine only: the Code Project's mode as the next-agent ask carried it (its ``permission``'s
+    #: ``engine_mode``), which the go compares with the Project's own. None from the Start box, which reads none.
     engine_permission_mode: PermissionMode | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
@@ -243,8 +243,9 @@ def first_proposal(
 
 def displayed_pick(fields: dict) -> FactoryStartPick:
     """The pick ``fields`` hold, as a window shows it. A Codex pick leaves out Ask in the Inbox, which every Codex go
-    sets: an older window compares it with the pick it clicked, which held none, and would refuse the start
-    (``samePick`` in cowork's src/renderer/cowork/factory/start/firstStart.ts)."""
+    sets: an older window compares it with the pick it clicked, which held it only with that window's "Ask in the
+    Inbox for this agent" on, and would refuse the start (``samePick`` in cowork's
+    src/renderer/cowork/factory/start/firstStart.ts)."""
     hidden = {"ask_first"} if fields.get("harness") in CODEX_HARNESSES else set()
     return FactoryStartPick.model_validate({
         key: fields[key] for key in FactoryStartPick.model_fields if key in fields and key not in hidden
