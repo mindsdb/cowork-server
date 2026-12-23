@@ -34,10 +34,11 @@ MAX_CUSTOM_MCP_TOOLS = 100
 MAX_CUSTOM_MCP_BLOCK_BYTES = 262144
 _CUSTOM_MCP_CONNECTION_KEYS = frozenset({"connection_id", "name", "label", "credential_version", "tools"})
 _REQUIRED_REF_KEYS = frozenset({"connection_id", "credential_version"})
-#: Names for the prompt only. anton's `anton/cloud_turn/contract.py` allows the
-#: same two, cleans each value for the prompt and drops what it cannot use, so
-#: this check enforces shape alone; the producer sends only values that pass it.
-_OPTIONAL_REF_KEYS = frozenset({"label", "engine"})
+#: For the prompt only. anton's `anton/cloud_turn/contract.py` allows the same
+#: three, cleans each name for the prompt and drops what it cannot use, so this
+#: check enforces shape alone; the producer sends only values that pass it.
+#: `shared` is JSON true or absent: anton refuses the block on any other value.
+_OPTIONAL_REF_KEYS = frozenset({"label", "engine", "shared"})
 #: Auth's cap on a connection's name.
 _MAX_CONNECTION_LABEL_CHARS = 128
 _CONNECTION_ENGINE_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,31}")
@@ -90,6 +91,8 @@ def _validate_datasource_block(value: object) -> None:
         if "label" in connection and not is_connection_label(connection["label"]):
             raise ValueError("datasource connection reference is invalid")
         if "engine" in connection and not is_connection_engine(connection["engine"]):
+            raise ValueError("datasource connection reference is invalid")
+        if "shared" in connection and connection["shared"] is not True:
             raise ValueError("datasource connection reference is invalid")
         connection_id = connection.get("connection_id")
         version = connection.get("credential_version")

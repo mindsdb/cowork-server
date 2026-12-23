@@ -197,6 +197,65 @@ def test_no_entitlements_wallet_leaves_wallet_can_consume_unknown(calls):
     assert _fetch().wallet_can_consume is None
 
 
+# A built-in member holds billing.read only; an owner or admin holds every wallet permission.
+MEMBER_PERMISSIONS = ["organization.billing.read", "organization.read", "product.execute"]
+ADMIN_PERMISSIONS = [
+    *MEMBER_PERMISSIONS,
+    "organization.billing.auto_recharge.manage",
+    "organization.billing.payment_methods.manage",
+    "organization.billing.topup",
+]
+
+
+@pytest.mark.parametrize(
+    ("org_role", "permissions", "access"),
+    [
+        ("member", MEMBER_PERMISSIONS, (False, False, False)),
+        ("admin", ADMIN_PERMISSIONS, (True, True, True)),
+        # A custom role that only buys credits: auth lets it top up, and nothing else.
+        ("member", ["organization.billing.topup", "product.execute"], (True, False, False)),
+    ],
+)
+def test_billing_access_follows_each_wallet_permission(calls, org_role, permissions, access):
+    calls.answers[svc.ENTITLEMENTS_PATH] = {
+        **ENTITLEMENTS, "is_billing_owner": org_role == "admin", "org_role": org_role, "permissions": permissions,
+    }
+
+    view = _fetch()
+
+    got = view.billing_access
+    assert (got.top_up, got.manage_payment_methods, got.manage_auto_top_up) == access
+    assert view.model_dump(by_alias=True)["billingAccess"] == {
+        "topUp": access[0], "managePaymentMethods": access[1], "manageAutoTopUp": access[2],
+    }
+
+
+@pytest.mark.parametrize(
+    "entitlements",
+    [
+        # An auth that predates the permissions list.
+        {**ENTITLEMENTS, "org_role": "member"},
+        # A caller who is not a member of the organization: auth sends org_role null and no permissions.
+        {**ENTITLEMENTS, "org_role": None, "permissions": []},
+        {**ENTITLEMENTS, "org_role": "member", "permissions": "organization.billing.topup"},
+    ],
+)
+def test_billing_access_is_unknown_when_entitlements_say_nothing_about_it(calls, entitlements):
+    calls.answers[svc.ENTITLEMENTS_PATH] = entitlements
+
+    assert _fetch().billing_access is None
+
+
+def test_billing_access_is_unknown_without_entitlements(calls):
+    """Only the wallet read answered: nothing says what the caller may do."""
+    calls.answers[svc.WALLET_PATH] = WALLET
+
+    view = _fetch()
+
+    assert view.reachable is True
+    assert view.billing_access is None
+
+
 def test_both_reads_failing_is_unreachable(calls):
     view = _fetch()
     assert view.reachable is False
@@ -750,6 +809,7 @@ def test_the_plan_wire_shape_is_camel_case_and_carries_no_dollars(monkeypatch):
             {"window": "5h", "percentUsed": 42, "resetsAt": "2026-11-19T18:00:00Z"},
             {"window": "7d", "percentUsed": 10, "resetsAt": "2026-11-24T09:00:00Z"},
         ],
+        "useBalanceBeyondPlan": None,
     }
     # The free allowance still reads beside it.
     assert body["freeTokens"]["percentRemaining"] == 64.0
@@ -762,6 +822,7 @@ def test_a_free_org_gets_the_free_plan_with_no_windows(calls):
 
     assert body["plan"] == {
         "tier": "free", "status": "active", "renewsAt": None, "cancelAtPeriodEnd": False, "windows": [],
+        "useBalanceBeyondPlan": None,
     }
 
 
@@ -786,6 +847,20 @@ def test_a_canceling_plan_and_a_null_reset_pass_through(calls):
 
     assert (view.tier, view.status, view.cancel_at_period_end) == ("pro", "past_due", True)
     assert view.windows[1].resets_at is None
+
+
+@pytest.mark.parametrize(("value", "expected"), [(True, True), (False, False), ("no", None), (_ABSENT, None)])
+def test_the_balance_beyond_plan_setting_passes_through(calls, value, expected):
+    # ENG-4707: absent (an older auth) or malformed reads as None, and never fails the block.
+    plan = copy.deepcopy(PLAN_ENTITLEMENTS["plan"])
+    if value is not _ABSENT:
+        plan["use_balance_beyond_plan"] = value
+    calls.answers[svc.ENTITLEMENTS_PATH] = _with_plan(plan)
+
+    view = _fetch()
+
+    assert view.plan.use_balance_beyond_plan is expected
+    assert view.model_dump(by_alias=True)["plan"]["useBalanceBeyondPlan"] is expected
 
 
 def _plan_with(**changes):

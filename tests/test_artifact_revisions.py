@@ -2013,3 +2013,73 @@ def test_the_turn_capture_never_takes_snapshot_json_for_the_page(inline_app):
     (folder / "index.html").write_text("<ul><li>Ana</li></ul>", encoding="utf-8")
 
     assert capture_agent_revision(folder, conversation_id="conversation-1")["path"] == "index.html"
+
+
+# A primary that names no file (metadata.primary is agent-written): the source
+# opens the page the card opens, so the viewer's source, revision bar and
+# quick edits work instead of answering "Artifact source not found".
+
+
+def _fullstack_folder(tmp_path):
+    (tmp_path / "static").mkdir()
+    (tmp_path / "static" / "index.html").write_text("<html>app</html>", encoding="utf-8")
+    (tmp_path / "backend.py").write_text("def handler(*a): return {}", encoding="utf-8")
+    (tmp_path / "requirements.txt").write_text("fastapi\n", encoding="utf-8")
+    return tmp_path
+
+
+def test_a_full_stack_app_whose_primary_names_nothing_opens_its_page(tmp_path):
+    folder = _fullstack_folder(tmp_path)
+    metadata = ArtifactMetadata.model_validate({"type": "fullstack-stateless-app", "primary": "index.html"})
+
+    target, rel = revision_service.resolve_source(folder, metadata)
+
+    assert rel == "static/index.html"
+    assert target == (folder / "static" / "index.html").resolve()
+
+
+def test_an_existing_primary_still_wins(tmp_path):
+    folder = _fullstack_folder(tmp_path)
+    (folder / "notes.html").write_text("<p>n</p>", encoding="utf-8")
+    metadata = ArtifactMetadata.model_validate({"type": "fullstack-stateless-app", "primary": "notes.html"})
+
+    _, rel = revision_service.resolve_source(folder, metadata)
+
+    assert rel == "notes.html"
+
+
+def test_a_missing_primary_prefers_the_shallowest_index_page(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "index.html").write_text("x", encoding="utf-8")
+    (tmp_path / "index.html").write_text("x", encoding="utf-8")
+    (tmp_path / "about.html").write_text("x", encoding="utf-8")
+    metadata = ArtifactMetadata.model_validate({"type": "html-app", "primary": "gone.html"})
+
+    _, rel = revision_service.resolve_source(tmp_path, metadata)
+
+    assert rel == "index.html"
+
+
+def test_a_missing_primary_without_a_page_takes_the_usual_pick(tmp_path):
+    (tmp_path / "report.md").write_text("x", encoding="utf-8")
+    metadata = ArtifactMetadata.model_validate({"type": "document", "primary": "report.html"})
+
+    _, rel = revision_service.resolve_source(tmp_path, metadata)
+
+    assert rel == "report.md"
+
+
+def test_an_explicit_missing_path_is_still_not_found(tmp_path):
+    folder = _fullstack_folder(tmp_path)
+    metadata = ArtifactMetadata.model_validate({"type": "fullstack-stateless-app", "primary": "index.html"})
+
+    with pytest.raises(FileNotFoundError):
+        revision_service.resolve_source(folder, metadata, "nope.html")
+
+
+def test_a_primary_outside_the_folder_is_still_refused(tmp_path):
+    folder = _fullstack_folder(tmp_path)
+    metadata = ArtifactMetadata.model_validate({"type": "fullstack-stateless-app", "primary": "../secret.html"})
+
+    with pytest.raises(revision_service.RevisionValidationError):
+        revision_service.resolve_source(folder, metadata)

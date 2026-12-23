@@ -11,6 +11,7 @@ from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, requi
 from cowork.common.settings.app_settings import OAuthSettings
 from cowork.db.scoped import ScopedSession, ScopedSessionDep, TenantScope, TenantScopeDep
 from cowork.db.units import run_db, run_efs_unit
+from cowork.schedule_lifecycle import ACCOUNT_MISSING, account_missing
 from cowork.schemas.connectors import DisabledConnection
 from cowork.schemas.schedules import (
     DEFAULT_MODEL_SENTINEL,
@@ -21,6 +22,7 @@ from cowork.schemas.schedules import (
 )
 from cowork.services.connectors.oauth import auth_proxy
 from cowork.services.connectors.persist import turn_vault_for_scope
+from cowork.services.project_access import ProjectRoleRefused
 from cowork.services.schedules import InvalidSchedule, ScheduleConflict, ScheduleRunService, ScheduleService
 
 logger = logging.getLogger(__name__)
@@ -80,21 +82,29 @@ async def _resolve_exclusions(
     shows no box for a missing connection, so refusing it would refuse every
     later edit. Kept rather than dropped, so a connection that comes back
     under the same name or id is still left out.
+
+    A connection shared with the member is found by id only, and its entry is
+    marked ``shared`` from the listing, never from the request, so an app
+    that drops the mark cannot unmark it. A name matches the member's own
+    connections only.
     """
     if not exclusions:
         return []
     kept = {(e.get("engine"), e.get("name"), e.get("datasource_id")): e for e in stored or [] if isinstance(e, dict)}
     if scope.org_mode:
         settings = OAuthSettings()
-        catalogue, datasources, custom = await asyncio.gather(
+        catalogue, overview, custom = await asyncio.gather(
             auth_proxy.proxy_catalogue(request, settings),
-            auth_proxy.proxy_datasource_list(request, settings),
+            auth_proxy.proxy_datasource_overview(request, settings),
             auth_proxy.proxy_custom_connection_list(request, settings),
         )
         known = {(c["engine"], c["name"]) for item in catalogue.get("items", []) for c in item.get("connections", [])}
         known.update((c["connector_id"], c["name"]) for c in custom)
-        by_id = {(c["connector_id"], c["id"]): c for c in datasources}
-        by_name = {(c["connector_id"], c["name"]): c for c in datasources}
+        own = [c for c in overview.get("items") or [] if isinstance(c, dict)]
+        shared = [c for c in overview.get("shared_with_you") or [] if isinstance(c, dict)]
+        by_id = {(c["connector_id"], c["id"]): (c, False) for c in own}
+        by_id.update({(c["connector_id"], c["id"]): (c, True) for c in shared})
+        by_name = {(c["connector_id"], c["name"]): (c, False) for c in own}
     else:
         rows = await run_efs_unit(lambda _: turn_vault_for_scope(scope).list_connections(), scope=scope)
         known = {(c["engine"], c["name"]) for c in rows}
@@ -110,7 +120,7 @@ async def _resolve_exclusions(
             if key in known:
                 if source is not None:
                     raise HTTPException(status_code=422, detail="Two connectors match this exclusion. Select it again.")
-                canonical.append(item.model_dump())
+                canonical.append(item.model_copy(update={"shared": None}).model_dump())
                 continue
         if source is None:
             already = kept.get((item.engine, item.name, item.datasource_id))
@@ -118,8 +128,9 @@ async def _resolve_exclusions(
                 canonical.append(already)
                 continue
             raise HTTPException(status_code=422, detail="An excluded connector could not be found in your connections.")
+        row, is_shared = source
         canonical.append(DisabledConnection(
-            engine=item.engine, name=source["name"], datasource_id=source["id"],
+            engine=item.engine, name=row["name"], datasource_id=row["id"], shared=is_shared or None,
         ).model_dump())
     return canonical
 
@@ -136,11 +147,14 @@ def _create_schedule(scoped: ScopedSession, *, body: ScheduleCreateRequest, excl
             timezone=body.timezone,
             project_id=body.project_id,
             enabled=body.enabled,
+            deliver_to_teams=body.deliver_to_teams,
             disabled_connections=exclusions,
         )
     except ValueError as e:
         # e.g. a project_id that isn't visible in this scope
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except ProjectRoleRefused as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
     return _serialize(schedule, scoped)
 
 
@@ -184,17 +198,19 @@ def _update_schedule(scoped: ScopedSession, *, schedule_id: UUID, changes: dict)
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except ProjectRoleRefused as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
     return _serialize(schedule, scoped)
 
 
-@router.delete("/{schedule_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{schedule_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require(WindowProof))])
 def delete_schedule(schedule_id: UUID, scoped: ScopedSessionDep):
     deleted = ScheduleService(scoped).delete_schedule(schedule_id)
     if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Schedule not found")
 
 
-@router.post("/{schedule_id}/pause", response_model=ScheduleResponse)
+@router.post("/{schedule_id}/pause", response_model=ScheduleResponse, dependencies=[Depends(require(WindowProof))])
 def pause_schedule(schedule_id: UUID, scoped: ScopedSessionDep):
     try:
         return _serialize(ScheduleService(scoped).pause_schedule(schedule_id), scoped)
@@ -212,6 +228,8 @@ def resume_schedule(schedule_id: UUID, scoped: ScopedSessionDep):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except ProjectRoleRefused as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
 
 
 @router.post("/{schedule_id}/run-now", status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(require(WindowProof))])
@@ -247,6 +265,8 @@ def run_schedule_now(
     # press Run again.
     if ScheduleRunService(scoped).has_active_run(schedule_id):
         raise already_running
+    if account_missing(schedule):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=ACCOUNT_MISSING)
     if org_runs_full(scoped, schedule):
         raise org_full
     if not reserve_run_place():
@@ -280,7 +300,7 @@ def run_schedule_now(
             topic=schedule_conversation_topic(schedule.title),
             project_id=schedule.project_id,
         )
-    except BaseException:
+    except BaseException as exc:
         release_run_place()
         try:
             scoped.rollback()
@@ -291,6 +311,9 @@ def run_schedule_now(
                 "Could not abandon a scheduled run after conversation creation failed",
                 extra={"event": "schedule_abandon_failed", "schedule_id": str(schedule_id)},
             )
+        if isinstance(exc, ProjectRoleRefused):
+            # A viewer of the schedule's project (ENG-5283) runs no task there.
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
         raise
     # FastAPI closes this session only after the background run ends, which
     # can take minutes. Give the request's connection back before it starts.

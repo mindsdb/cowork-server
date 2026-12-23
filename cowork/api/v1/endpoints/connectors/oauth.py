@@ -12,7 +12,7 @@ from cowork.api.v1.permissions import AuthenticatedInOrgMode, LoopbackDesktopOnl
 from cowork.common.settings.app_settings import ConnectorSettings, OAuthSettings, get_app_settings
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.units import run_efs
-from cowork.schemas.connectors import OAuthStartRequest, OAuthStartResponse, PickerTokenResponse
+from cowork.schemas.connectors import OAuthFinishRequest, OAuthStartRequest, OAuthStartResponse, PickerTokenResponse
 from cowork.services.connectors.notion_pages import is_token_rejection
 from cowork.services.connectors.oauth import auth_proxy
 from cowork.services.connectors.oauth.config import OAUTH_SERVICES
@@ -313,6 +313,16 @@ async def oauth_status(request: Request, scope: ScopeDep, state: str = Query(...
     if outcome.get("status") in {"success", "error"}:
         oauth_service.clear_outcome(state, settings)
     return outcome
+
+
+# AuthenticatedInOrgMode: forwards to auth_proxy.proxy_finish, which binds the
+# sign-in to the caller's own session; auth refuses anyone but its starter.
+@router.post("/finish", dependencies=[Depends(require(AuthenticatedInOrgMode))])
+async def finish_oauth(body: OAuthFinishRequest, request: Request, scope: ScopeDep):
+    """Finish a web sign-in for the member who started it. Org mode only: the desktop finishes on its own loopback."""
+    if not scope.org_mode:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="not available outside org deployments")
+    return await auth_proxy.proxy_finish(body.completion, request, OAuthSettings())
 
 
 # OpenByDesign, standalone reason: this is the OAuth provider's own redirect

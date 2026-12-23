@@ -106,6 +106,41 @@ def test_inference_body_preserves_non_json_and_unrelated_payloads() -> None:
     assert _inference_body(b'{"model":"fable"}') == b'{"model":"fable"}'
 
 
+@pytest.mark.parametrize(
+    ("model", "task_model", "sent"),
+    [
+        ("codex-auto-review", "fable", "fable"),
+        ("codex-auto-review", None, "codex-auto-review"),
+        ("opus", "fable", "opus"),
+    ],
+)
+def test_inference_body_reviews_approvals_on_the_tasks_model(model, task_model, sent) -> None:
+    body = json.dumps({"model": model, "input": "hi"}).encode()
+
+    assert json.loads(_inference_body(body, task_model)) == {"model": sent, "input": "hi"}
+
+
+@pytest.mark.asyncio
+async def test_proxy_takes_the_reviewers_model_from_a_header_it_does_not_forward(monkeypatch) -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        inference_proxy_module.httpx, "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    request = _request([(b"x-cowork-task-model", b"fable")], b'{"model":"codex-auto-review"}')
+
+    await proxy_inference(request, "responses", EngineCredentials(minds_url="https://api.example", minds_api_key="mdb_key"))
+
+    assert json.loads(seen[0].content) == {"model": "fable"}
+    assert "x-cowork-task-model" not in seen[0].headers
+
+
 @pytest.mark.asyncio
 async def test_inference_body_reader_accepts_a_bounded_payload() -> None:
     body = b'{"model":"fable"}'
@@ -384,6 +419,67 @@ async def test_proxy_keeps_a_model_outside_the_tier_apart_from_a_rejected_creden
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "upstream",
+    [
+        {"json": {"error": {"message": "ZDR", "code": "permission_denied", "deny_detail": "zdr_restricted"}}},
+        {"json": {"error": {"message": "ZDR"}}, "headers": {"x-mindshub-deny-detail": "zdr_restricted"}},
+    ],
+    ids=["body-detail", "header"],
+)
+async def test_proxy_names_a_zdr_refusal_instead_of_asking_to_sign_in(monkeypatch: pytest.MonkeyPatch, upstream) -> None:
+    _mock_upstream(monkeypatch, [httpx.Response(403, **upstream)])
+
+    response = await _proxy()
+
+    assert response.status_code == 400
+    assert response.headers["x-mindshub-error-code"] == "zdr_restricted"
+    assert json.loads(response.body)["error"]["code"] == "zdr_restricted"
+
+
+@pytest.mark.asyncio
+async def test_proxy_passes_balance_use_off_and_the_window_to_codex(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ENG-4707: the copy names the Billing setting and the pause, so the rewrite keeps both."""
+    upstream = httpx.Response(
+        429,
+        json={
+            "error": {"message": "Spent.", "code": "window_allowance_exhausted"},
+            "window": "5h", "balance_use": "off",
+        },
+        headers={"x-mindshub-reset-at": "2026-09-26T19:00:00Z"},
+    )
+    _mock_upstream(monkeypatch, [upstream])
+
+    error = json.loads((await _proxy()).body)["error"]
+
+    assert error["balance_use"] == "off"
+    assert error["window"] == "5h"
+    assert error["reset_at"] == "2026-09-26T19:00:00Z"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "body", "window"),
+    [
+        (429, {"error": {"message": "Spent.", "code": "window_allowance_exhausted"}, "window": "5h"}, "5h"),
+        (429, {"error": {"message": "Spent.", "code": "window_allowance_exhausted"}, "balance_use": "on"}, None),
+        (403, {"error": {"message": "No.", "code": "model_not_in_tier"}, "window": "5h", "balance_use": "on"}, None),
+        (402, {"error": {"message": "Spent.", "code": "budget_exceeded"}, "balance_use": "off"}, None),
+    ],
+    ids=["older-inference", "not-off", "not-in-tier", "other-code"],
+)
+async def test_proxy_sends_balance_use_only_when_off(
+    monkeypatch: pytest.MonkeyPatch, status: int, body: dict, window: str | None
+) -> None:
+    _mock_upstream(monkeypatch, [httpx.Response(status, json=body)])
+
+    error = json.loads((await _proxy()).body)["error"]
+
+    assert "balance_use" not in error
+    assert error.get("window") == window
+
+
+@pytest.mark.asyncio
 async def test_proxy_keeps_reading_an_unexplained_403_as_a_rejected_credential(monkeypatch: pytest.MonkeyPatch) -> None:
     _mock_upstream(monkeypatch, [httpx.Response(403, json={"error": {"message": "Forbidden", "code": "budget_exceeded"}})])
 
@@ -539,3 +635,20 @@ async def test_proxy_passes_a_spent_budgets_model_to_codex(monkeypatch: pytest.M
     response = await proxy_inference(request, "responses", EngineCredentials(minds_url="https://api.example", minds_api_key="mdb_key"))
 
     assert json.loads(response.body)["error"].get("budget_model") == model
+
+
+@pytest.mark.asyncio
+async def test_proxy_names_a_view_only_workspace_instead_of_asking_to_sign_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    _mock_upstream(
+        monkeypatch,
+        [httpx.Response(403, json={"error": {"message": "view only"}}, headers={"x-mindshub-deny-detail": "workspace_read_only"})],
+    )
+
+    reminted = []
+    monkeypatch.setattr("cowork.services.inference_key.remint_after_view_only", lambda: reminted.append(True))
+
+    response = await _proxy()
+
+    assert response.status_code == 400
+    assert response.headers["x-mindshub-error-code"] == "workspace_read_only"
+    assert reminted == [True]

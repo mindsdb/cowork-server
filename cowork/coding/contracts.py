@@ -4,9 +4,10 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Annotated, Any, Literal
 
-from pydantic import AliasChoices, BaseModel, Field, StringConstraints, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, Field, StringConstraints, computed_field, field_validator, model_validator
 
 from cowork.coding.redaction import redact_text, sanitize
+from cowork.coding.command_approvals import CommandWarning, command_warning
 from cowork.coding.questions import PendingQuestion
 from cowork.coding.repository_setup_models import TaskRepositorySetup
 
@@ -50,6 +51,8 @@ class WorkspaceMode(str, Enum):
 class WorkspaceReasonCode(str, Enum):
     """Why a workspace mode is refused, stable so a client can word it in its own language."""
 
+    git_unavailable = "git_unavailable"
+    windows_sandbox_setup = "windows_sandbox_setup"
     not_a_repository = "not_a_repository"
     no_commits = "no_commits"
     in_place_unsupported_platform = "in_place_unsupported_platform"
@@ -77,6 +80,8 @@ class WorkspaceModeOptions(BaseModel):
     worktree_unavailable_folder: str | None = None
     # The folder isn't a Git repository and could be made one here.
     can_initialize_git: bool = False
+    windows_local_setup: bool = False
+    windows_local_ready: bool = False
 
 
 class InitializeGitRequest(BaseModel):
@@ -109,6 +114,13 @@ ReasoningEffort = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_-]{0,
 ServiceTier = Literal["standard", "priority"]
 Personality = Literal["none", "friendly", "pragmatic"]
 TaskMode = Literal["build", "plan"]
+
+
+def effective_permission_mode(mode: PermissionMode, task_mode: TaskMode, writes_allowed: bool) -> PermissionMode:
+    """The permission actually granted to the agent and to task checks."""
+    if task_mode == "plan" or (not writes_allowed and mode != PermissionMode.full_access):
+        return PermissionMode.read_only
+    return mode
 
 
 class TaskCapability(str, Enum):
@@ -265,6 +277,34 @@ class CodingEvent(BaseModel):
         return bounded if isinstance(bounded, dict) else {}
 
 
+class GrantedPath(BaseModel):
+    """A path an access request asks for, and the access it asks: a glob pattern when Codex sent one."""
+
+    path: str
+    access: Literal["read", "write", "deny"]
+
+
+class ChangedFile(BaseModel):
+    """A file a patch writes, and how. A move deletes its source and creates its destination."""
+
+    path: str
+    kind: Literal["add", "update", "delete"]
+
+
+class ApprovalGrant(BaseModel):
+    """What a click on the card grants, from the request's structured fields (``approval_grant``)."""
+
+    #: The files a file change writes, from the patch's item, which Codex starts before it asks (``PATCH_FILES``).
+    files: list[ChangedFile] = Field(default_factory=list)
+    paths: list[GrantedPath] = Field(default_factory=list)
+    network: bool = False
+    #: The folder a file change asks to write under for the rest of the task (Codex's ``grantRoot``).
+    write_root: str | None = None
+    #: What the request grants that the card can't name field by field, as Codex sent it, so the card shows all of
+    #: what a click grants.
+    other: str | None = None
+
+
 class PendingApproval(BaseModel):
     id: str
     method: str
@@ -274,8 +314,19 @@ class PendingApproval(BaseModel):
     cwd: str | None = None
     risk: str
     scope: str
+    grant: ApprovalGrant | None = None
     allow_session: bool = False
+    #: What Always allow keeps allowing for the rest of the task: commands that start with these words, run in
+    #: ``cwd``, as ``command_rule`` remembers them, or on a ``site`` card the site. Set whenever ``allow_session`` is: a card shows what it keeps.
+    session_rule: str | None = None
     created_at: datetime = Field(default_factory=utc_now)
+
+    @computed_field
+    @property
+    def session_warning(self) -> CommandWarning | None:
+        """Why Always allow keeps more than its words say, as the Factory's card warns of the same rule: its program
+        runs any code it is handed, or scripts the agent can edit. A card asks a second click for it."""
+        return command_warning(self.session_rule) if self.session_rule else None
 
 
 class InputReference(BaseModel):
@@ -422,6 +473,9 @@ class CodingSession(BaseModel):
     engine_adapter_version: str
     model: str
     permission_mode: PermissionMode = PermissionMode.supervised
+    # Chosen while a turn was running, which keeps the mode it started with;
+    # the next turn takes this one.
+    next_permission_mode: PermissionMode | None = None
     task_mode: TaskMode = "build"
     reasoning_effort: ReasoningEffort | None = None
     service_tier: ServiceTier = "standard"
@@ -467,6 +521,7 @@ class CodingSession(BaseModel):
     # ``None`` identifies tasks created before the mode was recorded; they
     # were all isolated, so treat them as ``worktree``.
     workspace_mode: WorkspaceMode | None = None
+    windows_local_identity: tuple[int, int] | None = None
     workspaces: list[TaskWorkspace] = Field(default_factory=list)
     repository_root: str | None = None
     base_revision: str | None = None
@@ -507,6 +562,10 @@ class CodingSession(BaseModel):
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
 
+    @property
+    def effective_permission_mode(self) -> PermissionMode:
+        return effective_permission_mode(self.permission_mode, self.task_mode, self.writes_allowed)
+
 
 class WorkspaceInspection(BaseModel):
     path: str
@@ -520,7 +579,23 @@ class WorkspaceInspection(BaseModel):
     warning: str | None = None
 
 
+def patch_counts(patch: str) -> tuple[int, int]:
+    additions = deletions = 0
+    in_hunk = False
+    for line in patch.splitlines():
+        if line.startswith("diff --git "):
+            in_hunk = False
+        elif line.startswith("@@ "):
+            in_hunk = True
+        elif in_hunk and line.startswith("+"):
+            additions += 1
+        elif in_hunk and line.startswith("-"):
+            deletions += 1
+    return additions, deletions
+
+
 class DiffFile(BaseModel):
+    review_version: str | None = None
     folder_id: str | None = None
     folder_name: str | None = None
     path: str
@@ -550,6 +625,8 @@ class GitState(BaseModel):
     detached: bool = False
     dirty: bool = False
     status_lines: list[str] = Field(default_factory=list)
+    # False when Git could not be asked, so ``dirty`` is unknown, not clean.
+    status_checked: bool = True
     worktree_path: str
     source_path: str
 
@@ -601,7 +678,8 @@ class SessionCreateRequest(BaseModel):
     service_tier: ServiceTier = "standard"
     personality: Personality = "pragmatic"
     network_access: bool = False
-    web_search: bool = False
+    # On for new tasks. A stored task without the field predates the default and stays off.
+    web_search: bool = True
     additional_dirs: list[str] = Field(default_factory=list, max_length=16)
     attachments: list[InputReference] = Field(default_factory=list, max_length=20)
     # ``None`` lets the server choose from the project and the computer.
@@ -668,6 +746,7 @@ class ModeTurnRequest(TurnRequest):
 
 
 class QueueRunRequest(BaseModel):
+    user_requested: bool = Field(default=False, strict=True)
     instruction_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 

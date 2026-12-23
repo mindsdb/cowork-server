@@ -31,6 +31,13 @@ def _table(doc):
     return next(b for b in doc["tabs"][0]["blocks"] if b["type"] == "table")
 
 
+def _undoes_and_redoes(before, after, result):
+    undone, undo_result = apply_ops(after, undo_ops(before, after, result), by="user")
+    assert _reads(undone) == _reads(before)
+    redone, _ = apply_ops(undone, undo_ops(after, undone, undo_result), by="user")
+    assert _reads(redone) == _reads(after)
+
+
 EDITS = {
     "type": lambda d: [{"op": "update", "id": _ids(d, "paragraph")[0], "set": {"text": "Intro words here, more."}}],
     "empty a block": lambda d: [{"op": "update", "id": _ids(d, "paragraph")[1], "set": {"text": ""}}],
@@ -71,11 +78,25 @@ def test_an_edit_and_its_undo_leave_the_doc_as_it_was_and_redo_brings_it_back(na
     before = _doc()
     after, result = apply_ops(before, EDITS[name](before), by="user")
     assert _reads(after) != _reads(before)
-    undo = undo_ops(before, after, result)
-    undone, undo_result = apply_ops(after, undo, by="user")
-    assert _reads(undone) == _reads(before)
-    redone, _ = apply_ops(undone, undo_ops(after, undone, undo_result), by="user")
-    assert _reads(redone) == _reads(after)
+    _undoes_and_redoes(before, after, result)
+
+
+_CHART_MD = ("```chart\n" + '{"type":"bar","title":"Cost","source":{"table":"previous","x":"Vendor","y":["Price"]}}' + "\n```")
+
+
+@pytest.mark.parametrize("take", [
+    lambda t: {"op": "delete", "target": [t["id"]]},
+    lambda t: {"op": "delete_column", "table": t["id"], "col": t["columns"][0]["id"]},
+], ids=["its table", "its label column"])
+@pytest.mark.parametrize("chart_first", [True, False])
+def test_undo_links_a_chart_back_to_what_was_deleted(take, chart_first):
+    table_md = "| Vendor | Price |\n| --- | ---: |\n| Acme | 10 |"
+    before = build_new_doc("Plan", markdown=f"{table_md}\n\n{_CHART_MD}", by="user")
+    if chart_first:
+        before, _ = apply_ops(before, [{"op": "move", "ids": _ids(before, "chart"), "position": "start"}], by="user")
+    after, result = apply_ops(before, [take(_table(before))], by="user")
+    assert "source" not in next(b for b in after["tabs"][0]["blocks"] if b["type"] == "chart")
+    _undoes_and_redoes(before, after, result)
 
 
 def test_an_undo_leaves_what_someone_else_changed_meanwhile():

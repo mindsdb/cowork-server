@@ -144,6 +144,27 @@ class TestRefresh:
 
         http.post.assert_not_called()
 
+    def test_a_forced_refresh_replaces_even_a_fresh_key(self, http):
+        # A view-only refusal means the held key's workspace no longer serves turns.
+        runtime_credential.set_inference_key(_key(minutes_left=50))
+
+        inference_key.refresh_inference_key("jwt", ORG_A, force=True)
+
+        assert runtime_credential.get_inference_key().value == "mdb_new"
+
+    def test_a_view_only_refusal_remints_off_the_callers_thread(self, http):
+        with patch.object(inference_key, "threading") as threads:
+            inference_key.remint_after_view_only()
+        kwargs = threads.Thread.call_args.kwargs
+        assert kwargs["target"] is inference_key.refresh_inference_key
+        assert kwargs["args"] == ("jwt", ORG_A)
+        assert kwargs["kwargs"] == {"force": True}
+
+    def test_a_view_only_refusal_without_a_hand_over_mints_nothing(self):
+        with patch.object(inference_key, "threading") as threads:
+            inference_key.remint_after_view_only()
+        threads.Thread.assert_not_called()
+
     def test_an_ageing_key_is_replaced_but_not_revoked(self, http):
         runtime_credential.set_inference_key(_key(minutes_left=40))
 
@@ -603,9 +624,13 @@ class TestTimeBudget:
     def test_a_mint_that_lands_after_the_budget_is_revoked(self, http, monkeypatch):
         monkeypatch.setattr(inference_key, "_MINT_BUDGET_S", 0.1)
         landed = MagicMock(is_success=True)
-        http.post.side_effect = lambda *a, **k: time.sleep(0.3) or landed
+        # Held until the caller has given up, so the mint lands late however
+        # slowly the runner schedules either thread.
+        released = threading.Event()
+        http.post.side_effect = lambda *a, **k: released.wait(5) and landed
 
         inference_key.refresh_inference_key("jwt", ORG_A)
+        released.set()
         instance_id = http.post.call_args.kwargs["json"]["instance_id"]
         deadline = time.monotonic() + 2
         while not http.delete.called and time.monotonic() < deadline:
@@ -621,9 +646,11 @@ class TestTimeBudget:
         monkeypatch.setattr(inference_key, "_MINT_BUDGET_S", 0.1)
         landed = MagicMock(is_success=False, is_server_error=status >= 500, status_code=status)
         posted = threading.Event()
-        http.post.side_effect = lambda *a, **k: time.sleep(0.3) or posted.set() or landed
+        released = threading.Event()
+        http.post.side_effect = lambda *a, **k: released.wait(5) and (posted.set() or landed)
 
         inference_key.refresh_inference_key("jwt", ORG_A)
+        released.set()
         instance_id = http.post.call_args.kwargs["json"]["instance_id"]
         assert posted.wait(2)
         deadline = time.monotonic() + (2 if revoked else 0.3)

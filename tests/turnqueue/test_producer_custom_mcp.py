@@ -20,6 +20,8 @@ from anton.cloud_turn.custom_mcp import build_custom_mcp_tools
 import test_producer as base
 from cowork.common.settings import user_settings
 from cowork.common.settings.app_settings import TurnQueueSettings, get_app_settings
+from cowork.services import mindshub_zdr
+from cowork.services.mindshub_teams import ZdrState
 from cowork.turnqueue import auth_keys
 from cowork.turnqueue import producer as prod
 
@@ -118,6 +120,8 @@ def auth(monkeypatch):
     monkeypatch.setattr(prod, "get_redis", lambda: state["redis"])
     monkeypatch.setattr(prod, "_new_correlation_id", lambda: CORRELATION)
     monkeypatch.setattr(prod, "_mint_oauth_block", AsyncMock(return_value=None))
+    # The turn's ZDR read goes to entitlements, not the auth routes these tests count.
+    monkeypatch.setattr(mindshub_zdr, "zdr_state_for", AsyncMock(return_value=ZdrState.OFF))
     monkeypatch.setattr(user_settings, "get_user_settings",
                         lambda scope: SimpleNamespace(limits_enabled=False, resolved_planning_model="m",
                                                       hub_workspace_id=""))

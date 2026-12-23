@@ -22,6 +22,8 @@ REASONS = [
     "retry_exhausted",
     "content_filter",
     "question_unanswered",
+    "task_refused",
+    "partial_refusal",
 ]
 
 

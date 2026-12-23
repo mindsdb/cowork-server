@@ -11,9 +11,7 @@ import sys
 from cowork.coding.contracts import WorkspaceMode, WorkspaceModeOptions, WorkspaceReasonCode
 
 # An in-place task relies on Codex's sandbox to keep writes inside the user's
-# folder: Seatbelt on macOS and Landlock on Linux. Its Windows sandbox has not
-# been verified for a task in the user's own folder, so Windows keeps
-# worktrees until it is.
+# folder. Windows additionally needs explicit setup for the chosen folder.
 _IN_PLACE_PLATFORMS = frozenset({"darwin", "linux"})
 # Like Claude Code and the Codex app, a task works in the user's folder unless
 # it asks for a worktree; isolation is opt-in.
@@ -32,13 +30,15 @@ def supported_workspace_modes(
     runs_locally: bool,
     org_mode: bool,
     platform: str | None = None,
+    windows_ready: bool = False,
 ) -> tuple[WorkspaceMode, ...]:
     """Modes the computer running a task can prepare for it.
 
     A web runtime computer has no user checkout to work in, and on a local
     computer org mode refuses local workspaces altogether.
     """
-    if runs_locally and not org_mode and (platform or sys.platform) in _IN_PLACE_PLATFORMS:
+    system = platform or sys.platform
+    if runs_locally and not org_mode and (system in _IN_PLACE_PLATFORMS or (system == "win32" and windows_ready)):
         return (WorkspaceMode.worktree, WorkspaceMode.in_place)
     return (WorkspaceMode.worktree,)
 
@@ -50,6 +50,7 @@ def resolve_workspace_mode(
     runs_locally: bool,
     org_mode: bool,
     platform: str | None = None,
+    windows_ready: bool = False,
 ) -> WorkspaceMode:
     """Return the mode for a new task.
 
@@ -57,7 +58,7 @@ def resolve_workspace_mode(
     preference, so a computer that cannot honour it falls back to its own
     default.
     """
-    supported = supported_workspace_modes(runs_locally=runs_locally, org_mode=org_mode, platform=platform)
+    supported = supported_workspace_modes(runs_locally=runs_locally, org_mode=org_mode, platform=platform, windows_ready=windows_ready)
     if requested is not None:
         if requested not in supported:
             raise _unsupported(requested, runs_locally=runs_locally, org_mode=org_mode)
@@ -73,9 +74,10 @@ def workspace_mode_options(
     runs_locally: bool,
     org_mode: bool,
     platform: str | None = None,
+    windows_ready: bool = False,
 ) -> WorkspaceModeOptions:
     """What a client may offer for a new task, resolved the way creation resolves it."""
-    context = {"runs_locally": runs_locally, "org_mode": org_mode, "platform": platform}
+    context = {"runs_locally": runs_locally, "org_mode": org_mode, "platform": platform, "windows_ready": windows_ready}
     supported = supported_workspace_modes(**context)
     options = WorkspaceModeOptions(
         supported=list(supported),

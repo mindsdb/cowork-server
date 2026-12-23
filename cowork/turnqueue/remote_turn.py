@@ -284,6 +284,11 @@ async def remote_turn_events(
             only_touched=pod_touched is not None,
         ):
             yield ArtifactCreated(card)
+        from cowork.services.artifact_rename import sync_turn_link_titles
+
+        await sync_turn_link_titles(
+            artifacts.base, scope, project_id=artifacts.project_id, tracked=pod_touched,
+        )
         # Last, once the cards are out: the rows only spare the next turn end
         # a folder check, so a full pool delays nothing the person waits for.
         await forget_checked_repairs(

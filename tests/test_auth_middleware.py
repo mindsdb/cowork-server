@@ -106,6 +106,23 @@ def test_options_that_is_no_preflight_needs_the_token(headers):
     assert _client().options("/api/v1/projects/", headers=headers).status_code == 401
 
 
+def test_origin_never_waives_the_token_at_this_layer():
+    """Without CORS in front, a request shaped like a preflight is an ordinary
+    request: Origin and Access-Control-Request-Method do not skip the token."""
+    app = FastAPI()
+
+    @app.options("/api/v1/projects/")
+    def projects_options():
+        return {"ok": True}
+
+    app.add_middleware(BearerTokenMiddleware, token=TOKEN, exempt_paths=set())
+    res = TestClient(app).options(
+        "/api/v1/projects/",
+        headers={"Origin": ORIGIN, "Access-Control-Request-Method": "GET"},
+    )
+    assert res.status_code == 401
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes only")
 def test_generated_token_file_is_private(tmp_path):
     env = tmp_path / ".env"

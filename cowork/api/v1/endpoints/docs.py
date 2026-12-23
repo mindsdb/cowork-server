@@ -34,14 +34,14 @@ from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, requi
 from cowork.db.scoped import SYSTEM_SCOPE, ScopedSession, TenantScope, get_tenant_scope
 from cowork.db.units import FilesystemBusy, run_db, run_efs
 from cowork.docs import republish
-from cowork.docs.export import CONVERTED_FORMATS, MEDIA_TYPES, export_bytes, export_filename, offered_formats
+from cowork.docs.export import CONVERTED_FORMATS, MEDIA_TYPES, clipboard, export_bytes, export_filename, offered_formats
 from cowork.services.artifact_export import ExportRefusal, ExportRefused, export_slot, org_export_refused
 from cowork.services.artifact_identity import opened_artifact_folder
 from cowork.services.render_pdf_client import RenderPdfFailed
 from cowork.docs.history import LIST_LIMIT, LIST_MAX, list_versions, read_version, restore
 from cowork.docs.hub import NUDGE, conv_topic, doc_topic, hub
 from cowork.docs.images import MAX_IMAGE_BYTES, store_image
-from cowork.docs.model import DocError
+from cowork.docs.model import MAX_BLOCKS_PER_TAB, DocError
 from cowork.docs.ops import MAX_OPS
 from cowork.docs.service import apply, create_doc
 from cowork.docs.store import doc_file, is_doc_folder, load_doc
@@ -119,9 +119,22 @@ class _CreateBody(BaseModel):
     markdown: str | None = Field(default=None, max_length=2_000_000)
 
 
-def _project_plan(session: ScopedSession, *, project_ref: str):
-    """The plan of one request-selected project's roots, as a database unit."""
+def _project_plan(session: ScopedSession, *, project_ref: str, to_write: bool = False):
+    """The plan of one request-selected project's roots, as a database unit.
+    ``to_write``: a new doc goes into the project, which takes its owner or
+    an editor in MindsHub mode (403 for a viewer, ENG-5283)."""
+    from cowork.services.project_access import (
+        VIEWER_WRITE_REFUSAL,
+        ProjectRoleRefused,
+        require_project_editor,
+    )
+
     project_id = scoped_project_id_for_request(session, project_ref)
+    if to_write:
+        try:
+            require_project_editor(session, project_id, refusal=VIEWER_WRITE_REFUSAL)
+        except ProjectRoleRefused as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     try:
         return plan_project_roots(session, project_id)
     except ValueError as exc:
@@ -129,11 +142,13 @@ def _project_plan(session: ScopedSession, *, project_ref: str):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown project") from exc
 
 
-@router.post("/")
+@router.post("/", dependencies=[Depends(require(WindowProof))])
 async def create_blank_doc(body: _CreateBody, scope: TenantScope = Depends(get_tenant_scope)):
     """A doc the person starts themselves (the agent's own path is create_doc)."""
     await require_product_permission(scope, "artifact.manage")
-    plan = await run_db(partial(_project_plan, project_ref=str(body.projectId)), scope=scope)
+    plan = await run_db(
+        partial(_project_plan, project_ref=str(body.projectId), to_write=True), scope=scope
+    )
     sources = await run_efs(partial(readable_sources, plan), scope=scope)
     # A project in a folder the person chose (external) is as good a home as any: the
     # agent writes its artifacts there too.
@@ -222,7 +237,8 @@ async def get_doc(project_ref: str, artifact_id: ArtifactIdDep, scope: TenantSco
     capabilities = await current_capabilities(
         scope, await run_db(lambda unit: artifact_capabilities(unit, source, folder.name), scope=scope))
     # A doc's export is a download, a reader's as much as its owner's: what this deployment converts.
-    capabilities = {**capabilities, "exportFormats": offered_formats(org_mode=bool(scope.org_mode))}
+    # "themes": this server keeps a doc's theme and takes set_theme, so the editor may offer them.
+    capabilities = {**capabilities, "exportFormats": offered_formats(org_mode=bool(scope.org_mode)), "themes": True}
     # The card carries the share's access (its password, the invited emails): the owner's alone.
     card = await run_efs(partial(_card, scope, source, folder), scope=scope) if is_own else None
     return {
@@ -269,7 +285,7 @@ async def _body_within(request: Request, limit: int) -> bytes:
     return bytes(data)
 
 
-@router.post("/{project_ref}/{artifact_id}/images")
+@router.post("/{project_ref}/{artifact_id}/images", dependencies=[Depends(require(WindowProof))])
 async def add_doc_image(
     project_ref: str, artifact_id: ArtifactIdDep, request: Request, scope: TenantScope = Depends(get_tenant_scope)
 ):
@@ -370,6 +386,29 @@ async def export_doc(
         headers={"Content-Disposition": attachment_disposition(export_filename(doc, format)),
                  "Cache-Control": "no-store"},
     )
+
+
+class _ClipboardBody(BaseModel):
+    tab: str = Field(max_length=100)
+    blocks: list[dict[str, Any]] = Field(min_length=1, max_length=MAX_BLOCKS_PER_TAB)
+    # The version the editor shows, when it shows an earlier one.
+    rev: int | None = None
+
+
+@router.post("/{project_ref}/{artifact_id}/clipboard")
+async def doc_clipboard(
+    project_ref: str, artifact_id: ArtifactIdDep, body: _ClipboardBody, scope: TenantScope = Depends(get_tenant_scope)
+):
+    """Blocks the editor copies, as ``{markdown, html}``: the doc's one serializer
+    writes them, so the editor keeps no copy of the format. A reader may copy too,
+    but only the owner may name an earlier version, as the history routes allow."""
+    _source, folder, _metadata, _is_own = await _resolve(scope, project_ref, artifact_id, write=body.rev is not None)
+    try:
+        load = partial(read_version, folder, body.rev) if body.rev is not None else partial(load_doc, folder)
+        markdown, html = await run_efs(partial(clipboard, body.tab, body.blocks, load), scope=scope)
+    except DocError as err:
+        raise _doc_error(err) from err
+    return {"markdown": markdown, "html": html}
 
 
 # ---------------------------------------------------------------- history

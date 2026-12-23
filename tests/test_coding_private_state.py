@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import socket
 import subprocess
 import sys
+import threading
 import tomllib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from shlex import quote
 
 import pytest
 
-from cowork.coding.contracts import PermissionMode
+from cowork.coding import site_gateway
+from cowork.coding.approvals import ApprovalBroker
+from cowork.coding.contracts import ChangedFile, GrantedPath, PermissionMode
 from cowork.coding.engines import codex_config
 from cowork.coding.engines.base import EngineSessionConfig
 from cowork.coding.project_models import MAX_PROJECT_RESOURCES
@@ -19,6 +25,8 @@ from cowork.common.settings.app_settings import get_app_settings
 
 
 _TASK = "e6bb1ba5-27bb-4960-9e0b-e1416901d2fe"
+#: How long the sandboxed script may run before Codex ends it.
+COMMAND_TIMEOUT_MS = 120_000
 
 
 @pytest.fixture(autouse=True)
@@ -38,7 +46,10 @@ def _home(tmp_path: Path) -> Path:
     return home.resolve()
 
 
-def _launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: PermissionMode, *, resources=2, **config):
+def _launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: PermissionMode, *, resources=2,
+    endpoint="http://127.0.0.1:1/api/v1/coding/inference", site_gateway=False, **config,
+):
     home = _home(tmp_path)
     desktop_home = tmp_path / "desktop" if config.get("worker_storage_root") else home
     monkeypatch.setenv("COWORK_HOME", str(desktop_home))
@@ -67,8 +78,9 @@ def _launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: PermissionMod
             skill_roots=(str(skills),), additional_dirs=(*additional, *map(str, checkouts[1:])), **config,
         ),
         workspace,
-        "http://127.0.0.1:1/api/v1/coding/inference",
+        endpoint,
         platform="darwin",
+        site_gateway=site_gateway,
     )
     return home, workspace, launch
 
@@ -142,6 +154,9 @@ def test_codex_refuses_private_reads_and_keeps_the_workspace_working(
     sibling.mkdir(parents=True)
     other_repo = repo.with_name("other-repository")
     other_repo.mkdir()
+    # A cache differing only at the final digit must not expose Git metadata.
+    similar_repo = repo.with_name(repo.name[:-1] + "5")
+    (similar_repo / ".git").mkdir(parents=True)
     (relocated / "vault").mkdir(parents=True)
     run_secrets.mkdir(parents=True)
     denied = [
@@ -149,7 +164,7 @@ def test_codex_refuses_private_reads_and_keeps_the_workspace_working(
         run_secrets / "current.json", run_secrets / "another-run.json",
         home / ".master_key", home / "cowork.db", home / "coding/codex-home/config.toml",
         relocated / "key", relocated / "database-wal", relocated / "vault/secret", relocated / "pending",
-        sibling / "a.txt", other_repo / "data", repo / "checkout-data", home / "oauth_state.json", home / "new-state",
+        similar_repo / ".git/config", sibling / "a.txt", other_repo / "data", repo / "checkout-data", home / "oauth_state.json", home / "new-state",
     ]
     for path in denied:
         path.write_text("private")
@@ -182,8 +197,11 @@ def test_codex_refuses_private_reads_and_keeps_the_workspace_working(
     try:
         client.initialize()
         client.thread_start(launch.thread_params)
+        # On a busy Mac, Codex's default command timeout ends the 24-resource
+        # run with exit code 124 before it prints anything.
         result = client.request(
-            "command/exec", {"command": ["/bin/sh", "-c", script], "cwd": str(workspace)},
+            "command/exec",
+            {"command": ["/bin/sh", "-c", script], "cwd": str(workspace), "timeoutMs": COMMAND_TIMEOUT_MS},
             response_model=CommandExecResponse,
         )
     finally:
@@ -208,6 +226,7 @@ def test_relocated_private_stores_are_denied_before_creation(tmp_path, monkeypat
     filesystem = tomllib.loads("\n".join(launch.config_overrides))["permissions"]["cowork"]["filesystem"]
     for name in ("key", "vault", "database", "database-wal", "database-shm", "database-journal", "pending"):
         assert filesystem[str(store / name)] == "none"
+        assert filesystem[str(store / name / "**")] == "none"
 
 
 @pytest.mark.parametrize("selection", ["home", "vault", "sibling"])
@@ -216,3 +235,225 @@ def test_user_selected_private_directories_cannot_become_workspace_grants(tmp_pa
     private = {"home": home, "vault": home / "data-vault", "sibling": home / "coding/workspaces/another-task"}
     with pytest.raises(ValueError, match="private storage"):
         _launch(tmp_path, monkeypatch, PermissionMode.workspace, additional_dirs=(str(private[selection]),))
+
+
+def test_only_a_mac_task_that_can_ask_gets_per_command_permissions(tmp_path, monkeypatch):
+    flag = "features.exec_permission_approvals=true"
+    for name, mode, expected in (
+        ("ask", PermissionMode.supervised, True), ("review", PermissionMode.workspace, True),
+        ("read", PermissionMode.read_only, False), ("full", PermissionMode.full_access, False),
+    ):
+        (tmp_path / name).mkdir()
+        _, _, launch = _launch(tmp_path / name, monkeypatch, mode)
+        assert (flag in launch.config_overrides) is expected, name
+
+
+class _StandInModel(ThreadingHTTPServer):
+    """A model that asks to run one command, then ends the turn. It also answers GET, as a site the command calls."""
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), _StandInHandler)
+        self.arguments: dict = {}
+        self.tools: set[str] = set()
+        self.output: str | None = None
+        self.url = f"http://127.0.0.1:{self.server_port}"
+
+
+class _StandInHandler(BaseHTTPRequestHandler):
+    server: _StandInModel
+
+    def log_message(self, *_args) -> None:
+        pass
+
+    def do_GET(self) -> None:
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"reached\n")
+
+    def do_POST(self) -> None:
+        body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        self.server.tools = {tool.get("name") for tool in body["tools"]}
+        outputs = [item["output"] for item in body["input"] if item.get("type") == "function_call_output"]
+        if body["input"][-1].get("type") == "function_call_output":
+            self.server.output = outputs[-1]
+            item = {"type": "message", "id": "m1", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]}
+        else:
+            item = {"type": "function_call", "id": "f1", "call_id": "c1", "name": "exec_command",
+                    "arguments": json.dumps(self.server.arguments)}
+        usage = {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.end_headers()
+        for event in (
+            {"type": "response.created", "response": {"id": "r1"}},
+            {"type": "response.output_item.done", "output_index": 0, "item": item},
+            {"type": "response.completed", "response": {"id": "r1", "usage": usage}},
+        ):
+            self.wfile.write(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode())
+
+
+def _run_turn(tmp_path, workspace, launch, approve, environment=None) -> None:
+    from openai_codex.client import CodexClient, CodexConfig
+
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    client = CodexClient(
+        config=CodexConfig(
+            cwd=str(workspace),
+            env={"CODEX_HOME": str(codex_home), "MINDSHUB_CODEX_API_KEY": "x", **(environment or {})},
+            config_overrides=launch.config_overrides, client_name="test", client_title="test",
+        ),
+        approval_handler=approve,
+    )
+    client.start()
+    try:
+        client.initialize()
+        thread = client.thread_start(launch.thread_params).thread
+        client.wait_for_turn_completed(client.turn_start(thread.id, "go").turn.id)
+    finally:
+        client.close()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="The profile is applied on macOS only")
+@pytest.mark.parametrize("grant", ["none", "network", "private_read", "private_write"])
+def test_an_approved_command_gets_what_its_card_grants_and_never_a_private_file(tmp_path, monkeypatch, grant):
+    vault = tmp_path / "vault"
+    (vault / "nested").mkdir(parents=True)
+    secret = vault / "nested" / "secret"
+    secret.write_text("private\n")
+    monkeypatch.setenv("COWORK_VAULT_DIR", str(vault))
+    permissions = {
+        "none": None, "network": {"network": {"enabled": True}},
+        "private_read": {"file_system": {"read": [str(secret)]}},
+        "private_write": {"file_system": {"write": [str(secret)]}},
+    }[grant]
+    asked = []
+
+    def approve(method, params):
+        asked.append(ApprovalBroker.describe(method, params))
+        return {"decision": "accept"}
+
+    model = _StandInModel()
+    threading.Thread(target=model.serve_forever, daemon=True).start()
+    try:
+        _, workspace, launch = _launch(tmp_path, monkeypatch, PermissionMode.supervised, endpoint=model.url)
+        target = quote(str(secret))
+        probe = f"printf changed > {target}" if grant == "private_write" else f"cat {target}"
+        model.arguments = {
+            "cmd": f"curl -sS --noproxy '*' {model.url}/; {probe}", "yield_time_ms": 30_000,
+            **({"sandbox_permissions": "with_additional_permissions", "additional_permissions": permissions,
+                "justification": "Run it?"} if permissions else {}),
+        }
+        _run_turn(tmp_path, workspace, launch, approve)
+    finally:
+        model.shutdown()
+        model.server_close()
+
+    assert "update_plan" in model.tools
+    assert model.output is not None
+    assert ("reached" in model.output) is (grant == "network"), model.output
+    # Shell redirection reports the error before the path, cat after it.
+    assert any(str(secret) in line and "operation not permitted" in line.lower()
+               for line in model.output.splitlines()), model.output
+    assert secret.read_text() == "private\n"
+    if permissions is None:
+        assert not asked
+    else:
+        [card] = asked
+        assert card.kind == "command" and card.grant is not None and not card.allow_session
+        assert card.grant.network is (grant == "network")
+        access = {"private_read": "read", "private_write": "write"}.get(grant)
+        assert card.grant.paths == ([GrantedPath(path=str(secret), access=access)] if access else [])
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="The profile is applied on macOS only")
+def test_a_file_change_card_names_its_files_in_a_new_and_a_resumed_task(tmp_path, monkeypatch):
+    from openai_codex.client import CodexConfig
+
+    from cowork.coding.engines.codex_client import PatchFilesCodexClient
+
+    # Outside the workspace and the temporary folders, which a task may write without asking.
+    target = Path.home() / f".cowork-card-{tmp_path.name}.txt"
+    cards = []
+
+    def deny(method, params):
+        cards.append(ApprovalBroker.describe(method, params))
+        return {"decision": "decline"}
+
+    model = _StandInModel()
+    model.arguments = {
+        "cmd": f"apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: {target}\n+hi\n*** End Patch\nEOF\n",
+    }
+    threading.Thread(target=model.serve_forever, daemon=True).start()
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    try:
+        _, workspace, launch = _launch(tmp_path, monkeypatch, PermissionMode.supervised, endpoint=model.url)
+        thread_id = None
+        for _ in range(2):
+            client = PatchFilesCodexClient(
+                config=CodexConfig(
+                    cwd=str(workspace), env={"CODEX_HOME": str(codex_home), "MINDSHUB_CODEX_API_KEY": "x"},
+                    config_overrides=launch.config_overrides, client_name="test", client_title="test",
+                ),
+                approval_handler=deny,
+            )
+            client.start()
+            try:
+                client.initialize()
+                started = (client.thread_resume(thread_id, launch.thread_params) if thread_id
+                           else client.thread_start(launch.thread_params))
+                thread_id = started.thread.id
+                client.wait_for_turn_completed(client.turn_start(thread_id, "go").turn.id)
+            finally:
+                client.close()
+        assert [card.grant and card.grant.files for card in cards] == [[ChangedFile(path=str(target), kind="add")]] * 2
+        assert not target.exists()
+    finally:
+        model.shutdown()
+        model.server_close()
+        target.unlink(missing_ok=True)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="The profile is applied on macOS only")
+@pytest.mark.parametrize(("target", "answer", "reached", "asks"), [
+    ("http://github.com", "decline", True, []),
+    ("http://example.net", "accept", True, ["example.net"]),
+    ("http://example.net", "decline", False, ["example.net"]),
+    ("--noproxy '*' http://github.com", "accept", False, []),
+    ("--noproxy '*' http://93.184.216.34", "accept", False, []),
+    ("local", "decline", True, []),
+], ids=["listed", "allowed", "denied", "bypass", "bypass_address", "localhost"])
+def test_a_command_reaches_only_the_sites_the_gateway_opens(tmp_path, monkeypatch, target, answer, reached, asks):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    secret = vault / "secret"
+    secret.write_text("private\n")
+    monkeypatch.setenv("COWORK_VAULT_DIR", str(vault))
+    asked = []
+
+    def approve(_method, params):
+        asked.append(params.get("site"))
+        return {"decision": answer}
+
+    model = _StandInModel()
+    monkeypatch.setattr(site_gateway, "_public_addresses", lambda *_: [(socket.AF_INET, model.server_address)])
+    threading.Thread(target=model.serve_forever, daemon=True).start()
+    gateway = site_gateway.SiteGateway(approve)
+    gateway.start_turn()
+    try:
+        _, workspace, launch = _launch(
+            tmp_path, monkeypatch, PermissionMode.supervised, endpoint=model.url, site_gateway=True,
+        )
+        url = model.url if target == "local" else target
+        model.arguments = {"cmd": f"curl -sS -m 10 {url}/; cat {quote(str(secret))}", "yield_time_ms": 30_000}
+        _run_turn(tmp_path, workspace, launch, approve, gateway.environment)
+    finally:
+        gateway.close()
+        model.shutdown()
+        model.server_close()
+
+    assert model.output is not None
+    assert ("reached" in model.output) is reached, model.output
+    assert asked == asks
+    assert "operation not permitted" in model.output.lower() and secret.read_text() == "private\n"

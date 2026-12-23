@@ -72,10 +72,19 @@ async def test_a_run_leaves_out_the_connections_its_task_does(schedule_id, turns
 async def test_only_a_connector_excluded_from_this_run_can_be_reported():
     tool = build_blocked_connector_tool([GMAIL])
     accepted = await tool.handler(None, GMAIL)
-    assert json.loads(accepted) == {"blocked_connector": "Work mail (gmail)"}
+    assert json.loads(accepted) == {"blocked_connector": "Gmail"}
     assert await tool.handler(None, {"engine": "gmail", "name": "Personal mail"}) == (
         "Choose a connector that this task excludes."
     )
+
+
+def test_a_reported_connector_is_named_by_its_app_not_its_slug():
+    from cowork.harnesses.anton_harness.schedule_connector_reporting import reported_connector
+
+    hosted = {"engine": "linear", "name": "paul-mindsdb-com-ce246b94-2592-437e-a848-c9e25936b4db"}
+    assert reported_connector([hosted], hosted) == "Linear"
+    unknown = {"engine": "acme_crm", "name": "acme-1"}
+    assert reported_connector([unknown], unknown) == "Acme Crm"
 
 
 def test_chat_lists_the_task_exclusions(schedule_id):
@@ -136,7 +145,10 @@ async def test_a_stored_hosted_exclusion_survives_its_datasource_being_deleted(m
         return {"items": []}
 
     monkeypatch.setattr(schedules_api.auth_proxy, "proxy_catalogue", catalogue)
-    monkeypatch.setattr(schedules_api.auth_proxy, "proxy_datasource_list", none)
+    async def no_datasources(*_):
+        return {"items": []}
+
+    monkeypatch.setattr(schedules_api.auth_proxy, "proxy_datasource_overview", no_datasources)
     monkeypatch.setattr(schedules_api.auth_proxy, "proxy_custom_connection_list", none)
     stored = {"engine": "postgres", "name": "Primary", "datasource_id": 12}
     scope, request = TenantScope(org_mode=True), Request({"type": "http"})
@@ -156,13 +168,13 @@ async def test_a_hosted_datasource_exclusion_binds_the_visible_id(monkeypatch):
         return {"items": []}
 
     async def datasources(*_):
-        return [datasource]
+        return {"items": [datasource]}
 
     async def custom(*_):
         return []
 
     monkeypatch.setattr(schedules_api.auth_proxy, "proxy_catalogue", catalogue)
-    monkeypatch.setattr(schedules_api.auth_proxy, "proxy_datasource_list", datasources)
+    monkeypatch.setattr(schedules_api.auth_proxy, "proxy_datasource_overview", datasources)
     monkeypatch.setattr(schedules_api.auth_proxy, "proxy_custom_connection_list", custom)
     scope = TenantScope(org_mode=True)
     request = Request({"type": "http"})
@@ -265,3 +277,71 @@ def test_downgrade_pauses_only_tasks_with_connector_exclusions(dialect, monkeypa
             assert rows["empty"] == rows["json_null"] == rows["sql_null"] == (True, None)
     finally:
         engine.dispose()
+
+
+def _hosted_listing(monkeypatch, *, own, shared):
+    """Auth's list answer for the exclusion check: own rows and rows shared with the member."""
+
+    async def catalogue(*_):
+        return {"items": []}
+
+    async def overview(*_):
+        return {"items": list(own), "shared_with_you": list(shared)}
+
+    async def custom(*_):
+        return []
+
+    monkeypatch.setattr(schedules_api.auth_proxy, "proxy_catalogue", catalogue)
+    monkeypatch.setattr(schedules_api.auth_proxy, "proxy_datasource_overview", overview)
+    monkeypatch.setattr(schedules_api.auth_proxy, "proxy_custom_connection_list", custom)
+
+
+_SHARED_SALES = {"id": 69, "connector_id": "postgres", "name": "Sales", "editable": False}
+_OWN_SALES = {"id": 80, "connector_id": "postgres", "name": "Sales", "editable": True}
+_SHARED_ENTRY = {"engine": "postgres", "name": "Sales", "datasource_id": 69, "shared": True}
+
+
+async def test_the_shared_mark_survives_a_save_from_an_app_that_drops_it(monkeypatch):
+    """C excludes B's shared Sales, saves the task again from an app that sends no mark,
+    then B stops sharing: the entry keeps its mark and C's own Sales stays in every run."""
+    scope, request = TenantScope(org_mode=True), Request({"type": "http"})
+    _hosted_listing(monkeypatch, own=[_OWN_SALES], shared=[_SHARED_SALES])
+
+    first = await schedules_api._resolve_exclusions(
+        [DisabledConnection(engine="postgres", name="Sales", datasource_id=69)], scope, request,
+    )
+    resent = await schedules_api._resolve_exclusions(
+        [DisabledConnection(engine="postgres", name="Sales", datasource_id=69)], scope, request, stored=first,
+    )
+    _hosted_listing(monkeypatch, own=[_OWN_SALES], shared=[])
+    after_unshare = await schedules_api._resolve_exclusions(
+        [DisabledConnection(engine="postgres", name="Sales", datasource_id=69)], scope, request, stored=resent,
+    )
+
+    assert first == resent == after_unshare == [_SHARED_ENTRY]
+    granted = [ref["connection_id"] for ref in _datasource_connection_refs(
+        [{**_OWN_SALES, "status": "verified", "credential_version": 1}], after_unshare, scheduled=True,
+    )]
+    assert granted == [80]
+
+
+async def test_a_request_cannot_mark_an_own_connection_shared(monkeypatch):
+    scope, request = TenantScope(org_mode=True), Request({"type": "http"})
+    _hosted_listing(monkeypatch, own=[_OWN_SALES], shared=[_SHARED_SALES])
+
+    stored = await schedules_api._resolve_exclusions(
+        [DisabledConnection(engine="postgres", name="Sales", datasource_id=80, shared=True)], scope, request,
+    )
+
+    assert stored == [{"engine": "postgres", "name": "Sales", "datasource_id": 80}]
+
+
+async def test_an_old_name_only_exclusion_resolves_to_the_own_connection(monkeypatch):
+    scope, request = TenantScope(org_mode=True), Request({"type": "http"})
+    _hosted_listing(monkeypatch, own=[_OWN_SALES], shared=[_SHARED_SALES])
+
+    stored = await schedules_api._resolve_exclusions(
+        [DisabledConnection(engine="postgres", name="Sales")], scope, request,
+    )
+
+    assert stored == [{"engine": "postgres", "name": "Sales", "datasource_id": 80}]

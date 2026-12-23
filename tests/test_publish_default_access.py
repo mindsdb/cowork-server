@@ -186,3 +186,102 @@ def test_a_first_publish_through_a_shared_token_uploads_nothing(page, artifacts_
         _publish(page, artifacts_base)
     upload.assert_not_called()
     assert not (page / ".published.json").exists()
+
+
+# ── Roles (ENG-5283) ──────────────────────────────────────────────────────
+
+_BOB = "b2222222-2222-4222-8222-222222222222"
+_CAROL = "c3333333-3333-4333-8333-333333333333"
+_ORG = TenantScope(org_mode=True, org_id="0a0a0a0a-0000-4000-8000-000000000001", user_id=_BOB)
+
+
+def _with_roles(**roles) -> ArtifactAccessRequest:
+    return ArtifactAccessRequest(mode=AccessMode.RESTRICTED, allowed_user_ids=[_BOB], roles=roles or {})
+
+
+@pytest.mark.parametrize(
+    ("scope", "owner_save"),
+    [(None, True), (None, False), (_ORG, False)],
+    ids=["desktop-save", "desktop-republish", "org-republish"],
+)
+def test_only_the_owners_save_in_an_organization_sends_roles(page, artifacts_base, upload, scope, owner_save):
+    """A live sync, an autopublish, Publish changes or the desktop never
+    sends a role, so none of them can raise one: refused before anything is
+    uploaded."""
+    with pytest.raises(ValueError, match="Roles can only be set by the artifact's owner"):
+        publish.publish_artifact(
+            page, artifacts_base=artifacts_base, api_key="k", publish_url="https://api.mindshub.ai",
+            access=_with_roles(), scope=scope, owner_save=owner_save,
+            project_id="p" if scope is not None else None,
+        )
+    upload.assert_not_called()
+
+
+def test_an_entry_the_pod_wrote_roles_into_is_rebuilt_without_them():
+    """anton's shape has no roles: a .published.json entry an agent wrote
+    one into is kept without it, so a re-publish carries none."""
+    entry = {"mode": "restricted", "emails": ["a@example.com"], "roles": {"email:a@example.com": "commenter"}}
+    assert ArtifactAccessRequest.of_publisher(entry).roles is None
+    assert publish.kept_access(entry, org_mode=False).roles is None
+    assert "roles" not in _with_roles(**{f"user:{_BOB}": "viewer"}).publisher_access()
+
+
+def _stored(**roles):
+    from cowork.services.artifact_access import ArtifactRule
+
+    return ArtifactRule(
+        org_allowed=False, allowed_team_ids=[], allowed_user_ids=[_BOB], allowed_emails=[],
+        principal_roles=roles,
+    )
+
+
+def test_a_changed_role_is_written_and_invalidates_the_grants_already_issued():
+    previous = {"mode": "restricted", "access_version": 4}
+    plan = publish._plan_access(
+        None, _with_roles(**{f"user:{_BOB}": "viewer"}), previous, stored=_stored(**{f"user:{_BOB}": "commenter"}),
+    )
+    assert plan.changes.principal_roles == {f"user:{_BOB}": "viewer"}
+    assert (plan.changes.allowed_team_ids, plan.changes.allowed_user_ids) == (None, None)
+    assert plan.access_version == 5
+    assert plan.audience.principal_roles == {f"user:{_BOB}": "viewer"}
+
+    # The same roles write nothing, and a save that names none keeps the rule's.
+    same = publish._plan_access(
+        None, _with_roles(**{f"user:{_BOB}": "viewer"}), previous, stored=_stored(**{f"user:{_BOB}": "viewer"}),
+    )
+    assert not same.changes and same.access_version == 4
+    kept = publish._plan_access(
+        None, ArtifactAccessRequest(mode=AccessMode.RESTRICTED, allowed_user_ids=[_BOB]), previous,
+        stored=_stored(**{f"user:{_BOB}": "viewer"}),
+    )
+    assert kept.changes.principal_roles is None
+    assert kept.audience.roles() == {f"user:{_BOB}": "viewer"}
+
+
+def test_a_role_for_someone_the_publish_leaves_out_is_refused():
+    with pytest.raises(ValueError, match="isn't shared with"):
+        publish._plan_access(
+            None,
+            ArtifactAccessRequest(
+                mode=AccessMode.RESTRICTED, allowed_user_ids=[_BOB], roles={f"user:{_CAROL}": "viewer"},
+            ),
+            {"mode": "restricted"},
+            stored=_stored(),
+        )
+
+
+def test_the_post_publish_write_carries_the_changed_roles(monkeypatch):
+    from cowork.services.artifact_audience import AudienceChanges, sync_team_audience
+
+    sent: list = []
+    monkeypatch.setattr(
+        "cowork.services.artifact_access.sync_artifact_team_access", lambda **kwargs: sent.append(kwargs),
+    )
+    monkeypatch.setattr("cowork.services.artifact_autopublish._active_workspace_id", lambda scope: None)
+    roles = {f"user:{_BOB}": "viewer"}
+    sync_team_audience(
+        artifact_id="artifact/1", scope=_ORG, access_version=2, changes=AudienceChanges(principal_roles=roles),
+    )
+    (write,) = sent
+    assert (write["principal_roles"], write["allowed_team_ids"], write["allowed_user_ids"]) == (roles, None, None)
+    assert AudienceChanges(principal_roles=roles) and not AudienceChanges()

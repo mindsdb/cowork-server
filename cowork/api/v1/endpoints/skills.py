@@ -332,21 +332,23 @@ def _org_access_fields(
         return SkillAudienceFields(access=SkillAccessView(), section=SkillSection.MINE, owner=SkillOwner())
     effective = viewer.effective(rule)
     owner_id = rule.owner_user_id
+    manages = viewer.can_manage_sharing(rule)
     return SkillAudienceFields(
         access=SkillAccessView(
             org_allowed=effective.org_allowed,
             allowed_team_ids=list(effective.allowed_team_ids),
-            # The people only to whoever may change them.
-            allowed_user_ids=(
-                list(effective.allowed_user_ids) if viewer.can_manage_sharing(rule) else []
-            ),
+            # The people and the roles only to whoever may change them.
+            allowed_user_ids=list(effective.allowed_user_ids) if manages else [],
             always_on=effective.always_on and effective.broad,
+            roles=dict(effective.roles) if manages else {},
         ),
         section=viewer.section(rule),
         # Only the caller's own address is known here; the app names anyone
         # else's id through GET /hub/people/?ids=.
         owner=SkillOwner(
-            id=owner_id, email=viewer.email if viewer.owns(owner_id) and viewer.email else None
+            id=owner_id,
+            email=viewer.email if viewer.owns(owner_id) and viewer.email else None,
+            is_owner=viewer.owns(owner_id),
         ),
     )
 

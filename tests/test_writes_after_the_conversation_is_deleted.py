@@ -68,11 +68,8 @@ def _unique_refusal() -> IntegrityError:
 
 @pytest.fixture
 def dropped_lines(monkeypatch, caplog):
-    """The warning lines a logger here wrote. The migration tests' alembic env
-    calls fileConfig, which disables every logger that existed before it for
-    the rest of the session, so both loggers are turned back on first."""
+    """The warning lines a logger here wrote."""
     for logger in (responses_mod.logger, channel_runtime.log):
-        monkeypatch.setattr(logger, "disabled", False)
         caplog.set_level(logging.WARNING, logger=logger.name)
 
     def lines(logger: logging.Logger) -> list[logging.LogRecord]:

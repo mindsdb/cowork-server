@@ -43,7 +43,7 @@ from cowork.code_sandbox import PlantedLinkError
 from cowork.api.v1.endpoints.connectors import submissions as submissions_ep
 from cowork.common.record_files import MAX_RECORD_BYTES
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.common.settings.user_settings import use_settings_scope
+from cowork.common.settings.user_settings import UserSettings, use_settings_scope
 from cowork.db.personal_resources import ALL_PERSONAL_RESOURCES, PersonalResource
 from cowork.db.scoped import LOCAL_SCOPE, TenantScope, scope_from_principal, service_principal_for
 from cowork.db.session import get_open_session
@@ -383,6 +383,9 @@ def accepting_probe(monkeypatch):
             yield "verdict", ProbeOutcome(status="success", summary="Connection works.")
 
     monkeypatch.setattr(probe_handler, "CredentialProbe", AcceptingProbe)
+    # This probe uses a fake client. A different test may have saved provider
+    # settings under a different test key in the worker's shared database.
+    monkeypatch.setattr(probe_handler, "_read_probe_settings", lambda _session: UserSettings())
     monkeypatch.setattr(ProbeHandler, "_build_llm_client", staticmethod(lambda settings=None: object()))
     monkeypatch.setattr("anton.workspace.Workspace", lambda path: SimpleNamespace(path=path))
 
@@ -1033,14 +1036,14 @@ async def test_hosted_org_tenancy_keeps_every_connections_route(hosted, monkeypa
     assert refused.value.status_code == 501
 
     # Called directly: over HTTP, /save refuses org mode before this runs. The
-    # save and the picked-file untag still use the org's vault, unlayered and
-    # unstamped.
+    # save and the picked-file untag still use the member's own vault in the
+    # org, unlayered and unstamped.
     saved = connections_ep.save_connection_direct(
         DirectSaveRequest(connector_id="postgres", name="erp", values=dict(ERP)), ORG
     )
     vault = vault_for_scope(ORG)
     assert not isinstance(vault, LayeredDataVault)
-    assert Path(vault._dir) == hosted / "shared" / ORG_ID / "data-vault"
+    assert Path(vault._dir) == hosted / "shared" / ORG_ID / "data-vault" / "users" / "org-user"
     assert CREATED_BY_FIELD not in vault.read_record("postgres", saved["name"])["fields"]
     ConnectionsService(ORG).merge_picked_files("postgres", "erp", [{"id": "f1", "projects": ["p"]}])
     assert (await connections_ep.delete_picked_file("postgres", "erp", "f1", "p", ORG))["ok"] is True

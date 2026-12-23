@@ -19,6 +19,7 @@ import re
 import sys
 from contextlib import contextmanager
 from types import ModuleType
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pytest
@@ -347,7 +348,7 @@ def _handler_with_raising_formatter(exc: Exception) -> ResponsesHandler:
 
     async def _stream_response(
         *, conversation, input, model=None, reasoning_effort=None, disabled_connections=None,
-        trace_tags=None, trace_metadata=None, tool_messages=False, model_wait=None, interactive=True, ui_locale=None, schedule_id=None, docs=False,
+        trace_tags=None, trace_metadata=None, tool_messages=False, model_wait=None, interactive=True, ui_locale=None, schedule_id=None, docs=False, zdr=None, brand=None,
     ):
         if False:
             yield
@@ -503,13 +504,7 @@ def test_collect_raises_400_with_curated_message_for_image_error():
 
 @contextmanager
 def _records_from(name: str, level: int = logging.WARNING):
-    """Capture one logger's records, with that logger forced back on.
-
-    Not caplog: the alembic env used by the migration tests calls fileConfig,
-    which defaults to disable_existing_loggers=True and leaves every logger
-    built before it with disabled=True for the rest of the session. A log
-    assertion running after one of those silently captures nothing, so this
-    clears the flag for the duration and puts it back.
+    """Capture one logger's records through a handler on that logger itself.
     """
     captured: list[logging.LogRecord] = []
 
@@ -519,16 +514,15 @@ def _records_from(name: str, level: int = logging.WARNING):
 
     target = logging.getLogger(name)
     handler = _Capture(level)
-    restore = (target.level, target.propagate, target.disabled)
+    restore = (target.level, target.propagate)
     target.setLevel(level)
     target.propagate = False
-    target.disabled = False
     target.addHandler(handler)
     try:
         yield captured
     finally:
         target.removeHandler(handler)
-        target.level, target.propagate, target.disabled = restore
+        target.level, target.propagate = restore
 
 
 def test_collect_puts_the_same_id_on_the_body_and_the_log_line():
@@ -2696,6 +2690,9 @@ def test_wire_code_inventory_matches_the_renderer_contract():
         # another model is a way forward. The renderer branch lands in
         # mindsdb/cowork's ChatView.jsx + its turnFailureCards list.
         "model_restricted",
+        # Zero data retention rules the model out. Shares the model card; the
+        # renderer gives it ZDR copy instead of naming an admin.
+        "zdr_restricted",
         # ENG-1585 — a spent organization budget. Split off the credits card
         # because credits cannot lift it; an admin raises it in Budgets. The
         # renderer branch lands in mindsdb/cowork's ChatView.jsx.
@@ -3356,6 +3353,177 @@ def test_remote_model_restricted_error_keeps_its_own_code():
     )
 
 
+def _zdr_failure(*, url, carrier="header"):
+    """The gateway's ZDR 403 as an anton without ZdrRestrictedError surfaces it."""
+    exc = _restricted_failure(url=url, carrier=carrier)
+    inner = exc.__cause__
+    if carrier == "header":
+        inner.response.headers["X-MindsHub-Deny-Detail"] = "zdr_restricted"
+    else:
+        inner.body["deny_detail"] = "zdr_restricted"
+    return exc
+
+
+@pytest.mark.parametrize("carrier", ["header", "body"])
+def test_the_zdr_deny_detail_maps_to_zdr_restricted(carrier):
+    code, message = te.friendly_turn_error(_zdr_failure(url=_minds_gateway_url(), carrier=carrier))
+    assert code == te.ZDR_RESTRICTED_CODE
+    assert message == te.ZDR_RESTRICTED_USER_MESSAGE
+
+
+@pytest.mark.parametrize("carrier", ["header", "body"])
+def test_a_third_party_cannot_claim_zdr_ruled_out_the_model(carrier):
+    exc = _zdr_failure(url="https://openrouter.ai/api/v1/chat/completions", carrier=carrier)
+    result = te.friendly_turn_error(exc)
+    assert result is None or result[0] != te.ZDR_RESTRICTED_CODE
+
+
+@pytest.mark.parametrize("carrier", ["header", "body"])
+def test_a_view_only_workspace_names_itself_rather_than_an_unexpected_error(carrier):
+    exc = _restricted_failure(url=_minds_gateway_url(), carrier=carrier)
+    inner = exc.__cause__
+    if carrier == "header":
+        inner.response.headers["X-MindsHub-Deny-Detail"] = "workspace_read_only"
+    else:
+        inner.body["deny_detail"] = "workspace_read_only"
+    with patch("cowork.services.inference_key.remint_after_view_only") as remint:
+        code, message = te.friendly_turn_error(exc)
+    assert code == te.GENERIC_TURN_ERROR_CODE
+    assert message == te.WORKSPACE_READ_ONLY_USER_MESSAGE
+    remint.assert_called_once()
+
+
+def test_anton_zdr_error_keeps_its_copy_in_process():
+    copy = "Zero data retention is on for your organization, so the model 'sonnet' isn't available."
+    exc = _FakeModelErr(copy, "zdr_restricted", "sonnet")
+    assert te.model_unavailable_info(exc) == ("zdr_restricted", "sonnet")
+    assert te.friendly_turn_error(exc) == (te.ZDR_RESTRICTED_CODE, copy)
+
+
+async def test_an_in_process_zdr_refusal_refreshes_the_saved_model_list(monkeypatch):
+    # The desktop's next turn must not pick the refused model from a stale saved list.
+    from cowork.handlers import responses as responses_mod
+
+    scheduled = []
+    monkeypatch.setattr(
+        responses_mod.model_list_refresh, "schedule_refresh_after_zdr_refusal", scheduled.append,
+    )
+    frames = await _collect_produce_sse(_handler_with_raising_formatter(_zdr_failure(url=_minds_gateway_url())))
+    payload = json.loads([f for f in frames if "response.failed" in f][0].split("data: ", 1)[1].strip())
+    assert payload["code"] == te.ZDR_RESTRICTED_CODE
+    assert len(scheduled) == 1
+
+
+async def test_an_in_process_admin_restriction_does_not_refresh_the_saved_model_list(monkeypatch):
+    from cowork.handlers import responses as responses_mod
+
+    scheduled = []
+    monkeypatch.setattr(
+        responses_mod.model_list_refresh, "schedule_refresh_after_zdr_refusal", scheduled.append,
+    )
+    await _collect_produce_sse(_handler_with_raising_formatter(_restricted_failure(url=_minds_gateway_url())))
+    assert scheduled == []
+
+
+def test_a_non_streaming_zdr_refusal_refreshes_the_saved_model_list(monkeypatch):
+    # A desktop stream=false turn answers 400 and still refreshes the saved list.
+    from cowork.handlers import responses as responses_mod
+
+    scheduled = []
+    monkeypatch.setattr(
+        responses_mod.model_list_refresh, "schedule_refresh_after_zdr_refusal", scheduled.append,
+    )
+    handler = _handler_with_raising_formatter(_zdr_failure(url=_minds_gateway_url()))
+    handler.scope = object()
+    with pytest.raises(HTTPException) as err:
+        asyncio.run(handler._collect(stream=None, conversation_id=uuid4(), model="anton", original_content="hi"))
+    assert err.value.status_code == 400
+    assert err.value.detail["code"] == te.ZDR_RESTRICTED_CODE
+    assert scheduled == [handler.scope]
+
+
+@pytest.mark.parametrize(("zdr", "refreshes"), [(True, True), (False, False)])
+async def test_an_in_process_channel_zdr_refusal_refreshes_the_saved_model_list(monkeypatch, zdr, refreshes):
+    from cowork.channels import runtime as runtime_mod
+    from cowork.db.scoped import LOCAL_SCOPE
+
+    scheduled = []
+    monkeypatch.setattr(
+        runtime_mod.model_list_refresh, "schedule_refresh_after_zdr_refusal", scheduled.append,
+    )
+    failure = _zdr_failure if zdr else _restricted_failure
+    await runtime_mod._refresh_if_zdr_refusal(LOCAL_SCOPE, failure(url=_minds_gateway_url()))
+    assert scheduled == ([LOCAL_SCOPE] if refreshes else [])
+
+
+async def test_an_in_process_channel_turn_refused_for_zdr_refreshes_and_keeps_its_error(monkeypatch):
+    # The turn's own exception propagates unchanged, and the question is still saved.
+    from types import SimpleNamespace
+
+    from cowork.channels import runtime as runtime_mod
+    from cowork.common.settings.user_settings import UserSettings
+    from cowork.db.scoped import LOCAL_SCOPE
+    from _fakes import inline_run_db
+
+    refusal = _zdr_failure(url=_minds_gateway_url())
+    scheduled, saved = [], []
+    monkeypatch.setattr(
+        runtime_mod.model_list_refresh, "schedule_refresh_after_zdr_refusal", scheduled.append,
+    )
+    runtime = object.__new__(runtime_mod.AntonChannelRuntime)
+
+    class _Refused:
+        def stream_response(self, **_kwargs):
+            return None
+
+        async def formatter(self, stream, model, event_sink, **_kwargs):
+            raise refusal
+            yield  # pragma: no cover
+
+    class _Service:
+        def __init__(self, session):
+            pass
+
+        def save_user_message(self, conversation_id, content, created_at=None):
+            saved.append(content)
+
+    async def text_only(scoped, adapter, event, text):
+        return [{"type": "text", "text": text}]
+
+    monkeypatch.setattr(
+        runtime, "_read_turn_setup",
+        lambda scoped, conversation: runtime_mod._TurnSetup(harness_id="anton", settings=UserSettings()),
+        raising=False,
+    )
+    monkeypatch.setattr(runtime, "build_input_blocks", text_only, raising=False)
+    monkeypatch.setattr(runtime_mod, "get_harness", lambda harness_id: _Refused())
+    monkeypatch.setattr(runtime_mod, "ConversationService", _Service)
+    monkeypatch.setattr(runtime_mod, "run_db", inline_run_db(None))
+    event = SimpleNamespace(message=SimpleNamespace(content="hi", is_group=False, sender_name=None, attachments=[]))
+
+    with pytest.raises(type(refusal)) as raised:
+        await runtime._run_anton(LOCAL_SCOPE, SimpleNamespace(id=uuid4()), event)
+
+    assert raised.value is refusal
+    assert saved == ["hi"]
+    assert scheduled == [LOCAL_SCOPE]
+
+
+def test_remote_zdr_restricted_error_keeps_its_own_code():
+    code, message = te.remote_turn_error("ZdrRestrictedError: no 'sonnet' under ZDR")
+    assert (code, message) == (te.ZDR_RESTRICTED_CODE, "no 'sonnet' under ZDR")
+    assert te.remote_turn_error("ZdrRestrictedError: ") == (
+        te.ZDR_RESTRICTED_CODE, te.ZDR_RESTRICTED_USER_MESSAGE,
+    )
+
+
+def test_zdr_restricted_is_a_model_unavailable_code():
+    # The scheduler's default-model fallback and the switch-model card key on this set.
+    assert te.ZDR_RESTRICTED_CODE in te.MODEL_UNAVAILABLE_CODES
+    lowered = te.ZDR_RESTRICTED_USER_MESSAGE.lower()
+    assert "another model" in lowered and "credit" not in lowered and "admin" not in lowered
+
+
 def test_model_restricted_copy_offers_another_model_not_credits():
     lowered = te.MODEL_RESTRICTED_USER_MESSAGE.lower()
     assert "admin" in lowered
@@ -3590,3 +3758,14 @@ def test_gateway_error_attribution_uses_the_launch_origin_when_settings_are_unav
 
     monkeypatch.setattr(user_settings, "get_user_settings", unavailable)
     assert te._configured_minds_host() == urlsplit(private_inference_launch).hostname
+
+
+
+def test_a_hosted_view_only_refusal_shows_its_copy():
+    copy = "You can no longer use the MindsHub workspace this key belongs to, so it can't run models."
+    code, message = te.remote_turn_error(f"WorkspaceReadOnlyError: {copy}")
+    assert code == te.GENERIC_TURN_ERROR_CODE
+    assert message == copy
+    assert te.remote_turn_error("WorkspaceReadOnlyError: ") == (
+        te.GENERIC_TURN_ERROR_CODE, te.WORKSPACE_READ_ONLY_USER_MESSAGE,
+    )

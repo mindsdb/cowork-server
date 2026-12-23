@@ -518,7 +518,7 @@ def test_get_or_provision_by_name_provisions_general_before_first_list(db):
     general = a.get_or_provision_by_name(GENERAL_PROJECT)
 
     assert general.id == a.own_default_or_none().id
-    assert general.display_name == "General"
+    assert general.display_name == "My workspace"
     assert general.org_id == ORG_A and general.created_by == "user-1"
     assert Path(general.path).is_dir()
     # Background work with no person in scope still gets the org's General.
@@ -544,7 +544,7 @@ def test_conversation_project_by_name_provisions_general(db):
 
     # The person's own General in org mode (ENG-4943).
     assert project is not None
-    assert project.display_name == "General" and project.org_id == ORG_A
+    assert project.display_name == "My workspace" and project.org_id == ORG_A
     assert project.id == _svc(db, _scope(ORG_A)).own_default_or_none().id
 
 
@@ -561,13 +561,18 @@ def test_delete_project_cascades_all_members_conversations(db):
     # Shared with everyone, so Bob can work in it (ENG-4943).
     from cowork.services.project_access import stage_audience
 
-    stage_audience(alice.session, proj, owner_user_id="alice", org_allowed=True, team_ids=(), user_ids=())
+    stage_audience(
+        alice.session, proj, owner_user_id="alice", org_allowed=True, team_ids=(), user_ids=(),
+        roles={"org": "editor"},
+    )
     alice.session.commit()
 
-    a_conv = ConversationService(ScopedSession(Session(db), _scope(ORG_A, "alice"))).create_conversation(
-        topic="alice", project_id=proj.id)
-    b_conv = ConversationService(ScopedSession(Session(db), _scope(ORG_A, "bob"))).create_conversation(
-        topic="bob", project_id=proj.id)
+    # Close each session: every session shares one StaticPool connection, so a
+    # leaked one that the GC collects mid-delete rolls back Alice's delete.
+    for user in ("alice", "bob"):
+        with Session(db) as raw:
+            ConversationService(ScopedSession(raw, _scope(ORG_A, user))).create_conversation(
+                topic=user, project_id=proj.id)
 
     # Bob's conversation lives in Alice's project; deleting the project (as any
     # org member) must remove BOTH, leaving no orphaned conversation rows.

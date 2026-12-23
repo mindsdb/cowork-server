@@ -160,6 +160,23 @@ def test_an_edit_that_rewrites_a_block_names_the_words_it_took_out(tools):
     assert "took out" not in out
 
 
+def test_an_edit_that_takes_a_charts_table_says_the_chart_kept_its_numbers(tools):
+    defs, session, _ = tools
+    _call(defs, session, "create_doc", title="Costs", markdown=(
+        "| Vendor | Price |\n| --- | ---: |\n| Acme | 10 |\n\n"
+        '```chart\n{"type":"bar","title":"Cost","source":{"table":"previous","x":"Vendor","y":["Price"]}}\n```'))
+    full = _text(_call(defs, session, "read_doc", doc="Costs"))
+    table = re.search(r"\[(b_[a-z0-9]{8})\] table", full).group(1)
+    chart = re.search(r"\[(b_[a-z0-9]{8})\] chart", full).group(1)
+    out = _text(_call(defs, session, "edit_doc", doc="Costs", ops=[
+        {"op": "delete", "target": table}, {"op": "update", "id": chart, "set": {"chart": "line"}}]))
+    assert f"now keeping a copy of the last numbers: “Cost” [{chart}]" in out
+    # Said once, by the edit that did it.
+    out = _text(_call(defs, session, "edit_doc", doc="Costs", ops=[
+        {"op": "insert", "position": "start", "markdown": "| Vendor | Cost |\n| --- | ---: |\n| Acme | 12 |"}]))
+    assert "keeping a copy" not in out
+
+
 def test_an_edit_that_leaves_text_twice_says_so(tools):
     """Found in QA (MindsHub Air): asked to swap a sentence for a list, the agent
     added the list, then rewrote the paragraph with the list again."""

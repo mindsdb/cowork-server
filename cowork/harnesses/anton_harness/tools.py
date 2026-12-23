@@ -47,7 +47,12 @@ from cowork.services.connectors.custom_connectors import (
 )
 from cowork.services.connectors.persist import vault_for_scope
 from cowork.services.connectors.sharepoint import ENGINE as SHAREPOINT
-from cowork.services.connectors.specs._registry import ConnectorSpecRegistry, registry, served_form
+from cowork.services.connectors.specs._registry import (
+    TEAMS_BOT_CONNECTOR,
+    ConnectorSpecRegistry,
+    registry,
+    served_form,
+)
 
 
 if TYPE_CHECKING:
@@ -735,6 +740,26 @@ def _sharepoint_instruction() -> str:
     )
 
 
+_TEAMS_BOT_INSTRUCTION = (
+    "Microsoft Teams (Bot) holds no data and isn't connected from chat. "
+    "The person connects it themselves in Connect Apps and Data."
+)
+
+
+async def _names_the_listed_teams_bot(cid: str, query: str) -> bool:
+    """Whether the lookup names Microsoft Teams (Bot) by id or alias, on an install that lists it."""
+    asked = {_lookup_normalize(value) for value in (cid, query) if value}
+
+    def named(catalog) -> bool:
+        bot = catalog.get_connectors().get(TEAMS_BOT_CONNECTOR)
+        if bot is None:
+            return False
+        names = {bot.get("id", ""), bot.get("label", ""), *bot.get("aliases", [])}
+        return bool(asked & {_lookup_normalize(name) for name in names if name})
+
+    return await _read_scope_catalog(named)
+
+
 async def _cowork_lookup_connector(session: Any, tc_input: dict) -> str:
     """Tool handler for `lookup_connector`.
 
@@ -752,6 +777,8 @@ async def _cowork_lookup_connector(session: Any, tc_input: dict) -> str:
 
     if not cid and not query:
         return "lookup_connector: provide either `id` (a connector slug) or `query` (a natural-language name)."
+    if await _names_the_listed_teams_bot(cid, query):
+        return json.dumps({"id": None, "match": "none", "message": _TEAMS_BOT_INSTRUCTION})
 
     def _present(connector: dict, confidence: float, stage: str) -> str:
         if connector.get("id") == SHAREPOINT:
@@ -983,8 +1010,11 @@ async def _read_scope_catalog(read: Callable[[ConnectorSpecRegistry], T]) -> T:
 
 async def _scope_connectors() -> dict[str, dict]:
     """Return built-in and custom connector specs visible to this turn's scope,
-    as raw specs keyed by connector id."""
-    return await _read_scope_catalog(lambda catalog: dict(catalog.get_connectors()))
+    as raw specs keyed by connector id. Microsoft Teams (Bot) is never among them:
+    it holds no data, and only the person connects it, in Connect Apps and Data."""
+    return await _read_scope_catalog(lambda catalog: {
+        cid: c for cid, c in catalog.get_connectors().items() if cid != TEAMS_BOT_CONNECTOR
+    })
 
 
 async def scope_usage_notes(engines: Iterable[str]) -> dict[str, str]:
@@ -1100,6 +1130,8 @@ async def _cowork_request_credentials(session: Any, tc_input: dict) -> str:
         return f"request_credentials: {e}"
     if connector_id == SHAREPOINT:
         return f"request_credentials: {_sharepoint_instruction()}"
+    if connector_id == TEAMS_BOT_CONNECTOR:
+        return f"request_credentials: {_TEAMS_BOT_INSTRUCTION}"
     known = (await _scope_connectors()).get(connector_id)
     extends_name = spec.get("extends_connection")
     custom = bool(known and known.get("custom"))
@@ -1640,6 +1672,30 @@ async def _cowork_recall_history(load_archive, tc_input: dict) -> str:
     return format_turns(turns)
 
 
+_RECALL_HISTORY_DESCRIPTION = (
+    "Search the earlier turns of THIS conversation that were compacted "
+    "into the summary you were given. Use it when you need a specific "
+    "detail the summary dropped (an exact value, path, name, or what "
+    "was decided and why). Returns the matching turns verbatim, best "
+    "match first, truncated to fit. The archive is searched literally, "
+    "by word beginnings — it finds word forms, not synonyms, so query "
+    "with words that would actually appear in the turn. One call is "
+    "normally enough; if nothing matches, rephrase once, then move on. "
+    "Not for searching files or data in the workspace: use the scratchpad."
+)
+
+
+def remote_recall_history_spec(*, timeout_s: int = 30) -> dict:
+    """`recall_history` as a remote turn's ``host_tools`` entry, worded as on the desktop."""
+    return {
+        "name": "recall_history",
+        "description": _RECALL_HISTORY_DESCRIPTION,
+        "input_schema": _RECALL_HISTORY_SCHEMA,
+        "prompt": _RECALL_HISTORY_PROMPT,
+        "timeout_s": timeout_s,
+    }
+
+
 def build_cowork_recall_history_tool(load_archive):
     """`load_archive` is an async callable, awaited per tool call for the
     archived messages."""
@@ -1650,17 +1706,7 @@ def build_cowork_recall_history_tool(load_archive):
 
     return ToolDef(
         name="recall_history",
-        description=(
-            "Search the earlier turns of THIS conversation that were compacted "
-            "into the summary you were given. Use it when you need a specific "
-            "detail the summary dropped (an exact value, path, name, or what "
-            "was decided and why). Returns the matching turns verbatim, best "
-            "match first, truncated to fit. The archive is searched literally, "
-            "by word beginnings — it finds word forms, not synonyms, so query "
-            "with words that would actually appear in the turn. One call is "
-            "normally enough; if nothing matches, rephrase once, then move on. "
-            "Not for searching files or data in the workspace: use the scratchpad."
-        ),
+        description=_RECALL_HISTORY_DESCRIPTION,
         input_schema=_RECALL_HISTORY_SCHEMA,
         handler=handler,
         prompt=_RECALL_HISTORY_PROMPT,

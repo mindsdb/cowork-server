@@ -14,9 +14,9 @@ import base64
 import json
 import sys
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -27,6 +27,7 @@ from cowork.api.v1.endpoints import artifact_quick_edit as quick_ep
 from cowork.api.v1.endpoints import artifact_workspace as workspace_ep
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope
+from cowork.preview_policy import preview_policy
 from cowork.services import quick_edit as quick_edit_service
 from cowork.services.artifact_identity import ensure_full_id
 from cowork.services.artifact_metadata import ArtifactMetadata
@@ -130,8 +131,10 @@ class FakeAnton:
         self.answer_calls.append(dict(message=message, llm=llm, **context))
         return await self.answer(message)
 
-    async def run_quick_edit(self, folder, message, *, kind, llm, checker, history=None, on_progress=None, max_fix_rounds=2):
-        self.edit_calls.append(dict(folder=folder, message=message, kind=kind, llm=llm, history=history))
+    async def run_quick_edit(self, folder, message, *, kind, llm, checker, history=None, on_progress=None, max_fix_rounds=2,
+                             multi_file=None):
+        self.edit_calls.append(dict(folder=folder, message=message, kind=kind, llm=llm, history=history,
+                                    multi_file=multi_file))
         return await self.edit(folder, checker, on_progress)
 
     def api(self) -> AntonQuickEdit:
@@ -190,8 +193,13 @@ def artifact(tmp_path):
     return folder, metadata, artifact_id
 
 
+# The real ZDR check; the autouse fixture stubs it off for every other test.
+_REAL_ZDR_BLOCKS = quick_edit_service.zdr_blocks
+
+
 @pytest.fixture(autouse=True)
-def _clean():
+def _clean(monkeypatch):
+    monkeypatch.setattr(quick_edit_service, "zdr_blocks", awaitable(lambda *_a, **_k: False))
     yield
     preview_checks.reset()
     quick_edit_service.quick_edit_locks.reset()
@@ -312,6 +320,51 @@ def test_an_applied_edit_streams_route_progress_check_and_saves_one_revision(cli
     assert not preview_checks._pending
 
 
+@pytest.mark.parametrize("on", [False, True])
+def test_the_multi_file_switch_reaches_the_quick_editor(client, fake_anton, artifact, monkeypatch, on):
+    """COWORK_MULTI_FILE_ARTIFACTS (ENG-5509) goes to anton's run_quick_edit
+    as ``multi_file``; off, the keyword isn't sent at all."""
+    folder, metadata, artifact_id = artifact
+    initial = current_source(folder, metadata, artifact_id)["revision"]
+    monkeypatch.setenv("COWORK_MULTI_FILE_ARTIFACTS", "true" if on else "false")
+    get_app_settings.cache_clear()
+
+    async def edit(folder, checker, on_progress):
+        return QuickEditResult("no_change", [], "Nothing to change.")
+
+    fake_anton.edit = edit
+    response = post(client, artifact_id, expectedRevisionId=initial["id"])
+
+    assert response.status_code == 200, response.text
+    assert fake_anton.edit_calls[0]["multi_file"] is (True if on else None)
+
+
+def test_the_editor_and_its_checks_get_the_preview_policy(client, fake_anton, artifact, monkeypatch):
+    """An anton without the keyword gets none, which every other test here covers."""
+    _folder, _metadata, artifact_id = artifact
+    parser = ModuleType("anton.core.artifacts.preview_policy")
+    parser.parse_preview_policy = lambda value: ("parsed", value)
+    monkeypatch.setitem(sys.modules, "anton.core.artifacts.preview_policy", parser)
+    got = {}
+
+    async def run_quick_edit(folder, message, *, preview_policy=None, **_):
+        got["editor"] = preview_policy
+        return QuickEditResult("no_change", [], "Nothing to change.")
+
+    def select_checker(kind, *, slug, preview_checker, preview_policy=None):
+        got["checks"] = preview_policy
+        return FakePreviewChecker(preview_checker, slug)
+
+    api = replace(
+        fake_anton.api(), run_quick_edit=run_quick_edit, checkers=SimpleNamespace(select_checker=select_checker),
+    )
+    monkeypatch.setattr(quick_edit_service, "anton_quick_edit", lambda: api)
+    response = post(client, artifact_id)
+
+    assert response.status_code == 200, response.text
+    assert got == {"editor": ("parsed", preview_policy()), "checks": ("parsed", preview_policy())}
+
+
 def test_a_failed_preview_answer_reaches_done_with_its_findings(client, fake_anton, artifact):
     _folder, _metadata, artifact_id = artifact
 
@@ -371,7 +424,7 @@ def test_the_agent_route_ends_the_stream_without_editing(client, fake_anton, art
     assert events[0][1]["route"] == "agent"
     assert events[1][1] == {
         "status": "agent", "summary": "", "revisionId": None, "previousRevisionId": None,
-        "changed": [], "check": None, "editId": None, "undoable": False, "ms": events[1][1]["ms"],
+        "changed": [], "check": None, "editId": None, "undoable": False, "published": None, "ms": events[1][1]["ms"],
     }
     assert fake_anton.edit_calls == []
     assert (folder / "index.html").read_text(encoding="utf-8") == ORIGINAL
@@ -413,6 +466,72 @@ def test_no_decisions_model_goes_straight_to_the_chat(client, fake_anton, artifa
     assert events[1][1]["status"] == "agent"
     assert fake_anton.route_calls == [] and fake_anton.edit_calls == [] and backends == []
     assert (folder / "index.html").read_text(encoding="utf-8") == ORIGINAL
+
+
+def test_zdr_sends_the_message_to_the_chat_without_asking_jev(client, fake_anton, artifact, monkeypatch):
+    """Under ZDR MindsHub refuses Jev, so neither Jev nor the editor runs."""
+    folder, _metadata, artifact_id = artifact
+    asked = []
+
+    async def zdr_blocks(decisions, **kwargs):
+        asked.append(kwargs["org_bearer"])
+        return True
+
+    monkeypatch.setattr(quick_edit_service, "zdr_blocks", zdr_blocks)
+    fake_anton.edit = None
+
+    events = events_of(client.post(
+        f"/api/v1/artifacts/workspace/project/{artifact_id}/quick-edits",
+        json={"message": "Make the title blue"}, headers={"Authorization": "Bearer caller-token"},
+    ).text)
+
+    assert events[0] == ("route", {"route": "agent", "confidence": 1.0, "ms": 0, "reason": "zdr_on"})
+    assert [name for name, _ in events] == ["route", "done"]
+    assert fake_anton.route_calls == [] and fake_anton.edit_calls == []
+    assert asked == ["caller-token"]
+    assert (folder / "index.html").read_text(encoding="utf-8") == ORIGINAL
+
+
+@pytest.mark.parametrize(("decisions", "read", "blocked"), [
+    (Decisions(True, model="jev"), True, True),
+    (Decisions(True, model="jev", base_url="https://api.mindshub.ai/v1", api_key="k"), True, True),
+    (Decisions(True, model="jev", base_url="https://api.mindshub.ai/v1", api_key="k"), False, False),
+    (Decisions(True, model="jev", base_url="https://api.mindshub.ai/v1", api_key="k"), RuntimeError("down"), True),
+    (Decisions(True, model="own", base_url="https://own.example/v1", api_key="k"), True, False),
+    (Decisions(False), True, False),
+])
+async def test_zdr_blocks_only_jev_on_mindshub(monkeypatch, decisions, read, blocked):
+    from cowork.services import mindshub_zdr
+
+    async def zdr_on_for(**kwargs):
+        if isinstance(read, Exception):
+            raise read
+        return read
+
+    monkeypatch.setattr(mindshub_zdr, "zdr_on_for", zdr_on_for)
+    assert await _REAL_ZDR_BLOCKS(decisions, scope=LOCAL_SCOPE, user=None) is blocked
+
+
+@pytest.mark.parametrize(("decisions", "zdr_on", "reason"), [
+    (Decisions(False), False, "no_decisions_model"),
+    (Decisions(True, model="jev"), True, "zdr_on"),
+    (Decisions(True, model="jev"), False, None),
+])
+async def test_decisions_to_ask_says_why_the_decisions_model_cant_be_asked(monkeypatch, decisions, zdr_on, reason):
+    """The one resolution the bar and the voice call's operator share."""
+    seen = []
+
+    async def zdr_blocks(decisions, **kwargs):
+        seen.append(kwargs["org_bearer"])
+        return zdr_on
+
+    monkeypatch.setattr(quick_edit_service, "decisions_for_scope", awaitable(lambda a, s: ("user", decisions)))
+    monkeypatch.setattr(quick_edit_service, "zdr_blocks", zdr_blocks)
+
+    user, got, blocked = await quick_edit_service.decisions_to_ask(None, LOCAL_SCOPE, org_bearer="caller")
+
+    assert (user, got, blocked) == ("user", decisions, reason)
+    assert seen == ([] if not decisions.available else ["caller"])
 
 
 def test_an_organization_that_turned_jev_off_has_no_decisions():
@@ -585,11 +704,11 @@ async def test_the_capability_follows_the_agent_permissions_and_support(monkeypa
     monkeypatch.setattr(workspace_ep, "has_product_permission", allowed)
     caps = {"canEdit": True, "canAddressWithAgent": True, "canResolveComments": True}
     monkeypatch.setattr(workspace_ep, "quick_edit_available", lambda: True)
-    monkeypatch.setattr(workspace_ep, "direct_edit_available", awaitable(lambda scope: True))
+    monkeypatch.setattr(workspace_ep, "direct_edit_available", awaitable(lambda scope, **_: True))
     current = await workspace_ep._current_capabilities(LOCAL_SCOPE, caps)
     assert (current["canQuickEdit"], current["quickEditDirect"]) == (True, True)
     # No decisions model: the bar still shows, as a shortcut into the chat.
-    monkeypatch.setattr(workspace_ep, "direct_edit_available", awaitable(lambda scope: False))
+    monkeypatch.setattr(workspace_ep, "direct_edit_available", awaitable(lambda scope, **_: False))
     current = await workspace_ep._current_capabilities(LOCAL_SCOPE, caps)
     assert (current["canQuickEdit"], current["quickEditDirect"]) == (True, False)
     monkeypatch.setattr(workspace_ep, "quick_edit_available", lambda: False)
@@ -597,6 +716,44 @@ async def test_the_capability_follows_the_agent_permissions_and_support(monkeypa
     monkeypatch.setattr(workspace_ep, "quick_edit_available", lambda: True)
     reviewer = {"canEdit": False, "canAddressWithAgent": False, "canResolveComments": False}
     assert (await workspace_ep._current_capabilities(LOCAL_SCOPE, reviewer))["canQuickEdit"] is False
+
+
+@pytest.mark.parametrize(("blocked", "direct"), [(False, True), (True, False)])
+async def test_under_zdr_the_bar_does_not_offer_direct_edits(monkeypatch, blocked, direct):
+    """Under ZDR MindsHub refuses Jev, so the bar sends messages straight to the chat."""
+    monkeypatch.setattr(quick_edit_service, "anton_quick_edit", lambda: FakeAnton().api())
+    monkeypatch.setattr(
+        quick_edit_service, "decisions_for_scope",
+        awaitable(lambda anton, scope: ("the-user", Decisions(available=True, model="jev"))),
+    )
+    asked = []
+
+    async def zdr_blocks(decisions, **kwargs):
+        asked.append((kwargs["user"], kwargs["org_bearer"]))
+        return blocked
+
+    monkeypatch.setattr(quick_edit_service, "zdr_blocks", zdr_blocks)
+    assert await quick_edit_service.direct_edit_available(LOCAL_SCOPE, org_bearer="caller-token") is direct
+    assert asked == [("the-user", "caller-token")]
+
+
+async def test_the_capability_reads_zdr_as_the_caller(monkeypatch):
+    async def allowed(scope, permission):
+        return True
+
+    monkeypatch.setattr(workspace_ep, "has_product_permission", allowed)
+    monkeypatch.setattr(workspace_ep, "quick_edit_available", lambda: True)
+    asked = []
+
+    async def direct(scope, *, org_bearer=""):
+        asked.append(org_bearer)
+        return False
+
+    monkeypatch.setattr(workspace_ep, "direct_edit_available", direct)
+    caps = {"canEdit": True, "canAddressWithAgent": True, "canResolveComments": True}
+    current = await workspace_ep._current_capabilities(LOCAL_SCOPE, caps, org_bearer="caller-token")
+    assert current["quickEditDirect"] is False
+    assert asked == ["caller-token"]
 
 
 async def test_permissions_are_checked_in_the_agent_repair_order(monkeypatch):
@@ -995,7 +1152,12 @@ def test_undo_restores_every_file_and_removes_created_ones(client, fake_anton, f
     assert again.status_code == 409 and again.json()["detail"]["reason"] == "already_undone"
 
 
-def test_undo_of_an_edit_that_left_the_source_alone_records_no_revision(client, fake_anton, fullstack):
+def test_undo_of_an_edit_that_left_the_source_alone_records_no_revision(client, fake_anton, fullstack, monkeypatch):
+    """Without the bundle (an anton before ENG-5509) a script-only edit and
+    its undo leave the page's history alone."""
+    from cowork.services import artifact_bundle
+
+    monkeypatch.setattr(artifact_bundle, "bundle_api", lambda: None)
     folder, metadata, artifact_id = fullstack
 
     async def edit(f, checker, on_progress):
@@ -1015,12 +1177,41 @@ def test_undo_of_an_edit_that_left_the_source_alone_records_no_revision(client, 
     assert len(list_revisions(folder)) == revisions
 
 
+def test_a_script_only_edit_of_a_multi_file_page_and_its_undo_are_revisions(client, fake_anton, fullstack):
+    """ENG-5509: the page's bundle is versioned, so changing only its script
+    is a revision, and so is putting it back."""
+    from tests.support.anton_bundle import require_bundle
+
+    require_bundle()
+    folder, metadata, artifact_id = fullstack
+    initial = current_source(folder, metadata, artifact_id)["revision"]
+
+    async def edit(f, checker, on_progress):
+        (f / "app.js").write_text("render('blue');\n", encoding="utf-8")
+        return QuickEditResult("applied", ["app.js"], "Script only.")
+
+    fake_anton.edit = edit
+    done = events_of(post(client, artifact_id).text)[-1][1]
+    assert done["revisionId"] is not None and done["previousRevisionId"] == initial["id"]
+
+    response = undo(client, artifact_id, done["editId"], expectedRevisionId=done["revisionId"])
+
+    assert response.status_code == 200, response.text
+    restored = response.json()["revision"]
+    assert restored["summary"] == "Undid quick edit"
+    assert restored["bundleHash"] == initial["bundleHash"]
+    assert (folder / "app.js").read_text() == "render('black');\n"
+
+
 def test_undo_refuses_when_a_file_changed_since_and_changes_nothing(client, fake_anton, fullstack):
     folder, metadata, artifact_id = fullstack
     done = _apply(client, fake_anton, folder, artifact_id)
     (folder / "app.js").write_text("render('green');\n", encoding="utf-8")  # a later edit
+    # The head the viewer shows now: on a multi-file page (ENG-5509) the
+    # later script edit is a revision of its own.
+    head = current_source(folder, metadata, artifact_id)["revision"]
 
-    response = undo(client, artifact_id, done["editId"], expectedRevisionId=done["revisionId"])
+    response = undo(client, artifact_id, done["editId"], expectedRevisionId=head["id"])
 
     assert response.status_code == 409
     assert response.json()["detail"]["reason"] == "files_changed"
@@ -1555,7 +1746,7 @@ def test_a_reply_route_answers_in_the_bar_and_changes_nothing(client, fake_anton
     assert events[0][1]["route"] == "reply"
     assert events[1][1] == {
         "status": "reply", "summary": "It shows revenue by region.", "revisionId": None,
-        "previousRevisionId": None, "changed": [], "check": None, "editId": None, "undoable": False,
+        "previousRevisionId": None, "changed": [], "check": None, "editId": None, "undoable": False, "published": None,
         "ms": events[1][1]["ms"],
     }
     assert fake_anton.route_calls[0]["allow_reply"] is True
@@ -1656,3 +1847,150 @@ def test_the_quick_reply_is_detected_from_the_installed_anton(monkeypatch):
     monkeypatch.setattr(router, "route_request", route_request)
     api = quick_edit_service.anton_quick_edit()
     assert api.answer_request is answer_request and "allow_reply" in api.route_extras and api.can_reply
+
+
+def test_a_full_stack_app_whose_primary_names_nothing_can_be_edited(client, fake_anton, artifact):
+    # Registered as a page ("index.html"), built as a full-stack app: its page
+    # is static/index.html. The edit runs on that page, not "source not found".
+    folder, _metadata, artifact_id = artifact
+    (folder / "index.html").unlink()
+    (folder / "static").mkdir()
+    (folder / "static" / "index.html").write_text(ORIGINAL, encoding="utf-8")
+    (folder / "backend.py").write_text("def handler(*a): return {}\n", encoding="utf-8")
+
+    async def edit(f, checker, on_progress):
+        (f / "static" / "index.html").write_text(EDITED, encoding="utf-8")
+        return QuickEditResult("applied", ["static/index.html"], "Made it blue.")
+
+    fake_anton.edit = edit
+    response = post(client, artifact_id)
+    assert response.status_code == 200, response.text
+    assert events_of(response.text)[-1][1].get("revisionId")
+    assert (folder / "static" / "index.html").read_text() == EDITED
+
+
+# ── a published artifact's page follows the edit, as after a save ────────
+
+
+def _published(folder):
+    (folder / ".published.json").write_text(json.dumps({
+        "index.html": {"report_id": "rid", "url": "https://view.example/a/x/", "published": True},
+    }), encoding="utf-8")
+
+
+@pytest.fixture
+def org_mode(monkeypatch):
+    monkeypatch.setattr(quick_ep, "_follows_edits", lambda scope: True)
+
+
+def test_desktop_publishes_nothing_on_its_own(client, fake_anton, artifact, monkeypatch):
+    # The review of the change offers Publish this change (ENG-4409).
+    folder, _metadata, artifact_id = artifact
+    _published(folder)
+    synced = []
+    monkeypatch.setattr(workspace_ep, "_sync_live_artifact", awaitable(lambda *a, **k: synced.append(a) or True))
+
+    async def edit(f, checker, on_progress):
+        (f / "index.html").write_text(EDITED, encoding="utf-8")
+        return QuickEditResult("applied", ["index.html"], "Made it blue.")
+
+    fake_anton.edit = edit
+    done = events_of(post(client, artifact_id).text)[-1][1]
+    assert done["status"] == "applied" and done["published"] is None
+    assert synced == []
+
+
+def test_an_applied_edit_republishes_a_published_artifact(client, fake_anton, artifact, monkeypatch, org_mode):
+    folder, _metadata, artifact_id = artifact
+    _published(folder)
+    synced = []
+
+    async def sync(scope, f, *, project_id=None):
+        synced.append(f)
+        return True
+
+    monkeypatch.setattr(workspace_ep, "_sync_live_artifact", sync)
+
+    async def edit(f, checker, on_progress):
+        (f / "index.html").write_text(EDITED, encoding="utf-8")
+        return QuickEditResult("applied", ["index.html"], "Made it blue.")
+
+    fake_anton.edit = edit
+    events = events_of(post(client, artifact_id).text)
+    assert ("progress", {"stage": "publishing"}) in events
+    done = events[-1][1]
+    assert done["status"] == "applied" and done["published"] is True
+    assert synced == [folder]
+
+
+def test_an_edit_that_changed_nothing_publishes_nothing(client, fake_anton, artifact, monkeypatch, org_mode):
+    _folder, _metadata, artifact_id = artifact
+    synced = []
+    monkeypatch.setattr(workspace_ep, "_sync_live_artifact", awaitable(lambda *a, **k: synced.append(a) or True))
+
+    async def edit(f, checker, on_progress):
+        return QuickEditResult("noop", [], "Nothing to change.")
+
+    fake_anton.edit = edit
+    done = events_of(post(client, artifact_id).text)[-1][1]
+    assert done["published"] is None
+    assert synced == []
+
+
+def test_a_draft_reports_nothing_published_and_never_says_publishing(client, fake_anton, artifact, monkeypatch, org_mode):
+    _folder, _metadata, artifact_id = artifact
+    synced = []
+    monkeypatch.setattr(workspace_ep, "_sync_live_artifact", awaitable(lambda *a, **k: synced.append(a) or True))
+
+    async def edit(f, checker, on_progress):
+        (f / "index.html").write_text(EDITED, encoding="utf-8")
+        return QuickEditResult("applied", ["index.html"], "Made it blue.")
+
+    fake_anton.edit = edit
+    events = events_of(post(client, artifact_id).text)
+    assert ("progress", {"stage": "publishing"}) not in events
+    assert events[-1][1]["status"] == "applied" and events[-1][1]["published"] is None
+    assert synced == []
+
+
+def test_undo_republishes_the_published_page(client, fake_anton, fullstack, monkeypatch, org_mode):
+    folder, _metadata, artifact_id = fullstack
+    done = _apply(client, fake_anton, folder, artifact_id)
+    synced = []
+
+    async def sync(scope, f, *, project_id=None):
+        synced.append(f)
+        return True
+
+    monkeypatch.setattr(workspace_ep, "_sync_live_artifact", sync)
+    response = undo(client, artifact_id, done["editId"], expectedRevisionId=done["revisionId"])
+    assert response.status_code == 200, response.text
+    assert response.json()["published"] is True
+    assert synced == [folder]
+
+
+async def test_a_zdr_orgs_minted_quick_edit_runs_on_a_model_zdr_allows(monkeypatch):
+    from cowork.common.settings.app_settings import MINDS_FREE_MODEL, TurnQueueSettings
+    from cowork.common.settings.user_settings import Provider, UserSettings
+    from cowork.turnqueue import producer
+
+    mints = []
+
+    async def mint(**kwargs):
+        mints.append(kwargs)
+        return {"provider": "minds-cloud", "api_key": "k", "base_url": "http://minds", "coding_model": "kimi"}
+
+    monkeypatch.setattr(producer, "mint_llm_block", mint)
+    settings = UserSettings(
+        coding_provider=Provider.ANTHROPIC, coding_model="claude-haiku-4-5-20251001",
+        minds_model_enabled=json.dumps({MINDS_FREE_MODEL: False, "kimi": True}),
+        minds_model_zdr_blocked=json.dumps([MINDS_FREE_MODEL]),
+    )
+    scope = TenantScope(org_id="org-1", user_id="user-1")
+    backend = await quick_edit_service._minted_backend(
+        scope, settings, TurnQueueSettings(), SimpleNamespace(available=False),
+    )
+    await backend.close()
+
+    assert mints[0]["coding_model"] == "kimi"
+    assert mints[0]["zdr_blocked"] == {MINDS_FREE_MODEL}

@@ -2,6 +2,11 @@ name: Unit Tests
 
 on:
   workflow_call:
+    inputs:
+      reuse-staging:
+        description: The caller verified every broad, native, and service result on the same tree
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -12,6 +17,7 @@ defaults:
 
 jobs:
   collect-tests:
+    if: ${{ !inputs.reuse-staging }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -32,6 +38,12 @@ jobs:
 
       - name: Check exported release dependencies
         run: python scripts/release_contract.py --check
+
+      - name: Check the route walk on the newest FastAPI
+        # Lockless installs get a newer FastAPI than the lock, and 0.137 hid every route from the walk (ENG-3364).
+        run: >-
+          uv run --locked --with 'fastapi>=0.137' python -m pytest -n 0 -p no:cacheprovider
+          tests/test_route_walker.py tests/test_dump_routes.py
 
       - name: Collect the complete broad selection
         run: >-
@@ -70,6 +82,14 @@ jobs:
             number: 3
           - shard: 3
             number: 4
+          - shard: 4
+            number: 5
+          - shard: 5
+            number: 6
+          - shard: 6
+            number: 7
+          - shard: 7
+            number: 8
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -148,26 +168,35 @@ jobs:
     steps:
       - name: Require the complete broad execution
         env:
+          REUSE: ${{ inputs.reuse-staging }}
           COLLECTION_RESULT: ${{ needs.collect-tests.result }}
           SHARDS_RESULT: ${{ needs.unit-test-shards.result }}
           MANIFEST_RESULT: ${{ needs.builtin-skills-manifest.result }}
         run: |
-          test "$COLLECTION_RESULT" = success
-          test "$SHARDS_RESULT" = success
+          set -euo pipefail
           test "$MANIFEST_RESULT" = success
+          if [[ "$REUSE" == true ]]; then
+            [[ "$COLLECTION_RESULT" == skipped && "$SHARDS_RESULT" == skipped ]]
+          else
+            [[ "$COLLECTION_RESULT" == success && "$SHARDS_RESULT" == success ]]
+          fi
 
       - uses: actions/checkout@v5
+        if: ${{ !inputs.reuse-staging }}
 
       - name: Setup uv
+        if: ${{ !inputs.reuse-staging }}
         uses: astral-sh/setup-uv@v7
         with:
           version: "0.11.30"
           python-version: "3.12"
 
       - name: Install dependencies
+        if: ${{ !inputs.reuse-staging }}
         run: uv sync --locked --group dev
 
       - name: Download collection and shard evidence
+        if: ${{ !inputs.reuse-staging }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: test-inventory-broad-*-${{ github.run_id }}-*
@@ -175,13 +204,14 @@ jobs:
           merge-multiple: false
 
       - name: Verify broad union and report combined coverage
+        if: ${{ !inputs.reuse-staging }}
         run: >-
           uv run --locked python -m scripts.test_shards aggregate
           --inputs "$RUNNER_TEMP/test-inventory/inputs"
           --output "$RUNNER_TEMP/test-inventory/broad"
 
       - name: Upload combined evidence
-        if: failure()
+        if: failure() && !inputs.reuse-staging
         uses: actions/upload-artifact@v7.0.2
         with:
           name: test-inventory-broad-${{ github.run_id }}-${{ github.run_attempt }}
@@ -245,6 +275,8 @@ jobs:
           retention-days: 14
 
   export-tests-desktop:
+    name: export-tests-desktop (${{ matrix.os }})
+    if: ${{ !inputs.reuse-staging }}
     # The desktop app runs on Windows and macOS. On Windows a pinned folder has
     # no directory descriptor and the export's path-segment checks are the
     # only guard on which file it reads, and the Windows lxml wheel bundles a
@@ -257,7 +289,8 @@ jobs:
     # process behind. The job also runs the migration backup tests: on
     # Windows, the copy a SQLite migration takes first goes through a pinned
     # folder with no directory descriptor and through Windows' rename and
-    # fsync, which Linux never runs.
+    # fsync, which Linux never runs. On Windows it also runs tests/windows/,
+    # so a new Windows-only test goes in that folder, not in this file.
     strategy:
       fail-fast: false
       matrix:
@@ -272,8 +305,10 @@ jobs:
 
       - uses: actions/checkout@v5
 
-      - name: Choose test evidence directory
-        run: echo "TEST_REPORT_DIR=$RUNNER_TEMP/test-inventory/desktop-export" >> "$GITHUB_ENV"
+      - name: Choose test evidence directories
+        run: |
+          echo "TEST_REPORT_DIR=$RUNNER_TEMP/test-inventory/desktop-export" >> "$GITHUB_ENV"
+          echo "NATIVE_REPORT_DIR=$RUNNER_TEMP/test-inventory/windows" >> "$GITHUB_ENV"
 
       - name: Setup uv
         uses: astral-sh/setup-uv@v7
@@ -313,13 +348,29 @@ jobs:
           uv run python scripts/test_inventory.py check
           "$TEST_REPORT_DIR/inventory.json" --junit "$TEST_REPORT_DIR/junit.xml"
 
+      - name: Run the Windows tests
+        if: runner.os == 'Windows'
+        run: >-
+          uv run python -m pytest -rs tests/windows/
+          -p scripts.pytest_inventory --test-cohort=windows
+          --test-inventory="$NATIVE_REPORT_DIR/inventory.json"
+          --junitxml="$NATIVE_REPORT_DIR/junit.xml"
+
+      - name: Check the Windows test evidence
+        # A test in tests/windows/ that skips here, or an empty folder, fails the job.
+        if: always() && runner.os == 'Windows'
+        run: >-
+          uv run python scripts/test_inventory.py check
+          "$NATIVE_REPORT_DIR/inventory.json" --junit "$NATIVE_REPORT_DIR/junit.xml"
+          --require-all-passed
+
       - name: Upload test evidence
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@v7.0.2
         with:
           name: test-inventory-desktop-export-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            ${{ env.TEST_REPORT_DIR }}/inventory.json
-            ${{ env.TEST_REPORT_DIR }}/junit.xml
+            ${{ env.TEST_REPORT_DIR }}/
+            ${{ env.NATIVE_REPORT_DIR }}/
           if-no-files-found: error
           retention-days: 14

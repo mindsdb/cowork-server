@@ -315,3 +315,9 @@ def test_a_published_url_that_is_not_text_lists_as_unpublished(source):
     assert set(cards) == {"good", "odd-url"}
     assert cards["odd-url"]["publishedUrl"] == ""
     assert inline[0]["publishedUrl"] == ""
+
+
+def test_the_share_email_names_the_artifact_by_its_current_name(tmp_path):
+    (tmp_path / "metadata.json").write_text(json.dumps({"name": "Renamed", "title": "Legacy title"}))
+    notice = share_notice(tmp_path, "index.html", "https://view.example/r", recipients=ShareNotify())
+    assert notice.artifact_title == "Renamed"

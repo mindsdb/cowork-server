@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import shlex
 import threading
 import time
 
 import pytest
 
-from cowork.coding.approvals import ApprovalBroker
-from cowork.coding.contracts import ApprovalDecision
+from cowork.coding import approvals
+from cowork.coding.approvals import GRANT_PATHS, PATCH_FILES, ApprovalBroker
+from cowork.coding.command_approvals import command_warning
+from cowork.coding.contracts import ApprovalDecision, ApprovalGrant, ChangedFile, GrantedPath
 
 
 def request_in_thread(broker: ApprovalBroker, method: str, params: dict):
@@ -56,6 +59,164 @@ def test_session_approval_is_only_offered_for_narrow_policy_amendment() -> None:
     broker.resolve("session-1", pending.id, ApprovalDecision.approve_session)
     thread.join(timeout=1)
     assert result == [{"decision": "accept"}]
+
+
+@pytest.mark.parametrize(
+    ("amendment", "rule", "warning"),
+    [
+        (["python", "-m", "pytest"], "python -m pytest", "any_code"),
+        (["pnpm", "test"], "pnpm test", "editable_scripts"),
+        (["git", "status"], "git status", None),
+    ],
+)
+def test_always_allow_shows_the_rule_it_keeps_and_warns_of_an_interpreter(amendment, rule, warning) -> None:
+    pending = ApprovalBroker.describe(
+        "item/commandExecution/requestApproval",
+        {"command": shlex.join(["/bin/zsh", "-lc", shlex.join(amendment)]), "cwd": "/repo", "proposedExecpolicyAmendment": amendment},
+    )
+    assert (pending.allow_session, pending.session_rule, pending.model_dump(mode="json")["session_warning"]) == (
+        True, rule, warning,
+    )
+
+
+@pytest.mark.parametrize("amendment", [["psql", "postgres://u:pw@h/db"], ["curl", "-H", "Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123"]])
+def test_always_allow_is_not_offered_for_a_rule_the_card_would_show_redacted(amendment) -> None:
+    pending = ApprovalBroker.describe(
+        "item/commandExecution/requestApproval",
+        {"command": shlex.join(["/bin/zsh", "-lc", shlex.join(amendment)]), "cwd": "/repo", "proposedExecpolicyAmendment": amendment},
+    )
+    assert (pending.allow_session, pending.session_rule) == (False, None)
+
+
+def test_an_access_card_lists_each_path_and_the_network_its_click_grants() -> None:
+    pending = ApprovalBroker.describe("item/permissions/requestApproval", {
+        "itemId": "call-1", "cwd": "/repo", "reason": "Run the integration suite",
+        "permissions": {"network": {"enabled": True}, "fileSystem": {
+            "read": ["/etc/hosts"], "write": ["/repo/out"],
+            "entries": [
+                {"path": {"type": "special", "value": {"kind": "root"}}, "access": "read"},
+                {"path": {"type": "special", "value": {"kind": "project_roots", "subpath": "build"}}, "access": "write"},
+                {"path": {"type": "glob_pattern", "pattern": "/repo/**/*.env"}, "access": "deny"},
+                {"path": {"type": "path", "path": "/repo/cache"}, "access": "write"},
+            ],
+        }},
+    })
+    assert pending.detail == "Run the integration suite"
+    assert pending.grant == ApprovalGrant(network=True, paths=[
+        GrantedPath(path="/etc/hosts", access="read"), GrantedPath(path="/repo/out", access="write"),
+        GrantedPath(path="/", access="read"), GrantedPath(path="/repo/build", access="write"),
+        GrantedPath(path="/repo/**/*.env", access="deny"), GrantedPath(path="/repo/cache", access="write"),
+    ])
+
+
+def test_a_command_card_lists_what_the_command_asks_to_run_with() -> None:
+    command = {"command": "/bin/zsh -lc 'curl https://example.com'", "cwd": "/repo"}
+    pending = ApprovalBroker.describe("item/commandExecution/requestApproval", {
+        **command, "additionalPermissions": {"network": {"enabled": True}, "fileSystem": {
+            "read": None, "write": ["/out"], "entries": [{"path": {"type": "path", "path": "/out"}, "access": "write"}],
+        }},
+    })
+    assert pending.kind == "command" and not pending.allow_session
+    # Codex sends the path twice, and the card lists it once.
+    assert pending.grant == ApprovalGrant(network=True, paths=[GrantedPath(path="/out", access="write")])
+    assert ApprovalBroker.describe("item/commandExecution/requestApproval", command).grant is None
+
+
+@pytest.mark.parametrize(("permissions", "other"), [
+    # A special path that is no one folder, and a field this card doesn't know, show as Codex sent them.
+    ({"fileSystem": {"entries": [{"path": {"type": "special", "value": {"kind": "minimal"}}, "access": "read"}]}},
+     '{"fileSystem": {"entries": [{"access": "read", "path": {"type": "special", "value": {"kind": "minimal"}}}]}}'),
+    ({"network": {"enabled": True, "hosts": ["example.com"]}}, '{"network": {"enabled": true, "hosts": ["example.com"]}}'),
+    ({"macos": {"automation": True}}, '{"macos": {"automation": true}}'),
+])
+def test_an_access_card_shows_what_it_cant_name_as_codex_sent_it(permissions, other) -> None:
+    pending = ApprovalBroker.describe("item/permissions/requestApproval", {"permissions": permissions})
+    assert pending.grant is not None and pending.grant.other == other
+    assert not pending.grant.network
+    # The grant shows the request, so with no reason the detail doesn't repeat it.
+    assert pending.detail == "Codex asks for more access."
+
+
+def test_an_access_card_lists_its_first_paths_and_shows_the_rest_as_codex_sent_them() -> None:
+    write = [f"/repo/{index}" for index in range(GRANT_PATHS + 1)]
+    grant = ApprovalBroker.describe("item/permissions/requestApproval", {"permissions": {"fileSystem": {"write": write}}}).grant
+    assert grant is not None and [path.path for path in grant.paths] == write[:GRANT_PATHS]
+    assert grant.other == f'{{"morePaths": [{{"access": "write", "path": "/repo/{GRANT_PATHS}"}}]}}'
+
+
+def test_a_grant_shows_a_credential_in_a_path_or_in_what_it_cant_name_redacted() -> None:
+    access = ApprovalBroker.describe("item/permissions/requestApproval", {"permissions": {
+        "fileSystem": {"write": ["https://user:secret@example.com/x"]}, "auth": {"token": "Bearer abcdefghijklmnopqrstuvwxyz0123"},
+    }}).grant
+    assert access is not None and access.paths == [GrantedPath(path="https://user:[redacted]@example.com/x", access="write")]
+    assert access.other == '{"auth": {"token": "[redacted]"}}'
+    change = ApprovalBroker.describe("item/fileChange/requestApproval", {"grantRoot": "/mnt/postgres://u:pw@h/db"}).grant
+    assert change == ApprovalGrant(write_root="/mnt/postgres://u:[redacted]@h/db")
+
+
+def test_a_file_change_card_names_its_patchs_files_and_the_folder_it_asks_to_write_under() -> None:
+    pending = ApprovalBroker.describe("item/fileChange/requestApproval", {
+        "itemId": "call-9", "reason": "Edit the docs", "grantRoot": "/repo/docs",
+        PATCH_FILES: [{"path": "/repo/docs/a.md", "kind": "update"}, {"path": "/out/b.md", "kind": "add"},
+                      {"path": "/out/c.md", "kind": "rename"}, {"kind": "delete"}],
+    })
+    assert (pending.kind, pending.detail) == ("file_change", "Edit the docs")
+    assert pending.grant == ApprovalGrant(
+        files=[ChangedFile(path="/repo/docs/a.md", kind="update"), ChangedFile(path="/out/b.md", kind="add")],
+        write_root="/repo/docs",
+    )
+    files_only = ApprovalBroker.describe(
+        "item/fileChange/requestApproval", {PATCH_FILES: [{"path": "/out/b.md", "kind": "delete"}]},
+    )
+    assert files_only.grant == ApprovalGrant(files=[ChangedFile(path="/out/b.md", kind="delete")])
+    assert ApprovalBroker.describe("item/fileChange/requestApproval", {"itemId": "call-9"}).grant is None
+
+
+def test_a_patch_past_the_cards_limit_lists_its_other_files_under_other(monkeypatch) -> None:
+    monkeypatch.setattr(approvals, "GRANT_PATHS", 2)
+    files = [{"path": f"/out/{index}.md", "kind": "add"} for index in range(3)]
+    grant = ApprovalBroker.describe("item/fileChange/requestApproval", {PATCH_FILES: files}).grant
+    assert grant is not None and [file.path for file in grant.files] == ["/out/0.md", "/out/1.md"]
+    assert grant.other == '{"moreFiles": [{"path": "/out/2.md", "kind": "add"}]}'
+
+
+@pytest.mark.parametrize(
+    ("prefix", "warning"),
+    [
+        ("python3 -m pytest", "any_code"),
+        ("/usr/bin/python3.12 -c", "any_code"),
+        ("bash -lc", "any_code"),
+        ("NODE_ENV=test node", "any_code"),
+        ("NODE_ENV=test npm test", "editable_scripts"),
+        ("make", "editable_scripts"),
+        ("git status", None),
+        ("pythonic-tool run", None),
+        ("", None),
+    ],
+)
+def test_a_rules_warning_names_its_program_past_any_assignments(prefix, warning) -> None:
+    assert command_warning(prefix) == warning
+
+
+@pytest.mark.parametrize(
+    ("prefix", "warning"),
+    [
+        ("npm view *", None),
+        ("npm view left-pad version", None),
+        ("NODE_ENV=x pnpm ls", None),
+        ("cargo tree *", None),
+        ("go version", None),
+        ("npm run *", "editable_scripts"),
+        ("npm install *", "editable_scripts"),
+        ("npm *", "editable_scripts"),
+        ("npm --prefix x view", "editable_scripts"),
+        ("go list *", "editable_scripts"),
+        ("cargo build", "editable_scripts"),
+        ("make help", "editable_scripts"),
+    ],
+)
+def test_a_rule_for_a_subcommand_that_runs_no_script_warns_of_none(prefix, warning) -> None:
+    assert command_warning(prefix) == warning
 
 
 def test_cancel_and_wrong_session_fail_closed() -> None:

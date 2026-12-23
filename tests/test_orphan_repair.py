@@ -121,10 +121,7 @@ def _check(engine) -> list[tuple]:
 
 @pytest.fixture
 def repair_lines(monkeypatch, caplog):
-    """The warning lines the repair wrote. The migration tests' alembic env
-    calls fileConfig, which disables every logger that existed before it for
-    the rest of the session, so the repair's logger is turned back on first."""
-    monkeypatch.setattr(foreign_keys.logger, "disabled", False)
+    """The warning lines the repair wrote."""
     caplog.set_level(logging.DEBUG, logger=foreign_keys.logger.name)
 
     def lines() -> list[logging.LogRecord]:

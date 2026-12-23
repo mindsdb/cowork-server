@@ -96,7 +96,7 @@ from sqlalchemy import event
 from sqlalchemy.pool import Pool
 
 import cowork
-from scripts.blocking_guard_evidence import sidecar
+from scripts.blocking_guard_evidence import BROAD_COHORT, sidecar
 from scripts.pytest_inventory import _publish, source_identity
 from cowork.common import paths
 from cowork.common.settings.app_settings import get_app_settings
@@ -194,7 +194,6 @@ class Allowed(NamedTuple):
 
 
 ALLOWLIST: tuple[Allowed, ...] = (
-    Allowed('cowork/handlers/responses.py', 'ResponsesHandler._route_request', LOOP_POOL_CHECKOUT, ('cowork/services/settings.py:SettingService._fetch_all_rows',), "loads the caller's settings with get_user_settings, which checks out a connection on the loop"),
     Allowed('cowork/server.py', 'lifespan', LOOP_POOL_CHECKOUT, (ANY_LEAF,), 'startup work before uvicorn binds the port, when no request waits on the loop'),
     Allowed('cowork/api/v1/endpoints/coding.py', 'inference_proxy', LOOP_POOL_CHECKOUT, (ANY_LEAF,), 'desktop only (LoopbackDesktopOnly on the router)'),
     Allowed('cowork/api/v1/endpoints/publish.py', 'list_publishable_endpoint', LOOP_POOL_CHECKOUT, (ANY_LEAF,), 'desktop only (DesktopOnly on the publish router)'),
@@ -716,9 +715,7 @@ class StaleEntryCheck:
     def export(self, session: pytest.Session, *, exitstatus: int) -> None:
         """Publish an opted-in broad controller's declaration and normalized observations."""
         inventory = session.config.pluginmanager.getplugin("cowork-test-inventory")
-        if inventory is None or session.config.option.test_cohort not in (
-            "broad", "broad-shard-0", "broad-shard-1", "broad-shard-2", "broad-shard-3"
-        ):
+        if inventory is None or not BROAD_COHORT.fullmatch(session.config.option.test_cohort or ""):
             return
         path = sidecar(inventory.path)
         if path.resolve().is_relative_to(inventory.root) or path.exists() or path.is_symlink():

@@ -447,6 +447,30 @@ async def test_a_too_large_artifact_stops_live_sync_without_a_traceback(artifact
 
 
 @pytest.mark.asyncio
+async def test_a_server_with_no_publish_url_stops_live_sync_without_a_traceback(artifact, monkeypatch, caplog):
+    """A self-hosted server without ANTON_PUBLISH_URL refuses every save's publish, so no stack."""
+    import logging
+
+    from cowork.services.publish import PublishUrlMissing
+
+    folder, _metadata = artifact
+    _publish(folder, {"mode": "public"})
+
+    def no_publisher():
+        raise PublishUrlMissing()
+
+    monkeypatch.setattr("cowork.services.publish.desktop_publish_credential", no_publisher)
+
+    with caplog.at_level(logging.WARNING, logger=workspace.logger.name):
+        assert await workspace._sync_live_artifact(LOCAL_SCOPE, folder) is False
+
+    record = next(r for r in caplog.records if "Could not synchronize live artifact" in r.getMessage())
+    assert "no publish URL" in record.getMessage()
+    assert record.exc_info is None
+    assert artifact_locks.acquire(folder.parent, folder.name, ttl_s=60) is True
+
+
+@pytest.mark.asyncio
 async def test_a_refused_share_with_everyone_stops_live_sync_with_one_warning(artifact, monkeypatch, caplog):
     """A desktop entry still asks for everyone after the rule stopped sharing
     with everyone, and MindsHub refuses the re-publish. The edit stays saved,

@@ -26,6 +26,15 @@ from cowork.streaming import registry
 DOC_CONTEXT = {"artifactId": "a" * 32, "title": "Plan", "mode": "edit"}
 
 
+
+def _doc_tools_offered(sent: dict) -> list[str]:
+    """The doc tools among the host tools the pod was offered; the turn's other
+    host tools (scheduled tasks) come and go by their own rule."""
+    from cowork.docs.tools import DOC_TOOL_NAMES as names
+
+    return [spec["name"] for spec in sent.get("host_tools") or [] if spec["name"] in names]
+
+
 @pytest.fixture(autouse=True)
 def _remote_turns(monkeypatch):
     monkeypatch.setenv("COWORK_TURN_BACKEND", "remote")
@@ -115,9 +124,9 @@ async def test_the_pod_is_offered_the_doc_tools_exactly_when_its_input_carries_t
     sent = await _remote_turn(monkeypatch, flag=flag, may_manage=may_manage, doc_context=DOC_CONTEXT)
     assert (f"<{DOC_VIEW_TAG}>" in sent["input_text"]) is expected
     if expected:
-        assert [spec["name"] for spec in sent.get("host_tools") or []] == list(DOC_TOOL_NAMES)
+        assert _doc_tools_offered(sent) == list(DOC_TOOL_NAMES)
     else:
-        assert sent.get("host_tools") is None
+        assert _doc_tools_offered(sent) == []
     # The skill that unlocks them in the pod travels with them, and only with them.
     assert (DOC_SKILL_LABEL in (sent.get("skills") or {})) is expected
 
@@ -129,4 +138,4 @@ async def test_a_pod_left_without_the_doc_tools_gets_the_typed_text_alone(monkey
                         staticmethod(lambda session, conv_id: None))
     sent = await _remote_turn(monkeypatch, flag=True, may_manage=True, doc_context=DOC_CONTEXT, output="doc")
     assert sent["input_text"] == "Tighten the intro"
-    assert sent.get("host_tools") is None
+    assert _doc_tools_offered(sent) == []

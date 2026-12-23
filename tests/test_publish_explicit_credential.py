@@ -36,6 +36,14 @@ def test_installed_publisher_accepts_stable_artifact_key():
     assert "artifact_key" in inspect.signature(publish).parameters
 
 
+def test_installed_publisher_accepts_a_title_and_sets_one():
+    """Pin the contract the link title relies on (see the test above for why)."""
+    from anton import publisher
+
+    assert "title" in inspect.signature(publisher.publish).parameters
+    assert {"artifact_key", "api_key", "publish_url"} <= set(inspect.signature(publisher.set_title).parameters)
+
+
 def _make_artifact(base, slug, *, files: dict[str, str], meta: dict):
     folder = base / slug
     folder.mkdir(parents=True, exist_ok=True)

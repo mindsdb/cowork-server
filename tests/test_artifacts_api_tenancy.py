@@ -490,7 +490,7 @@ async def test_same_org_reviewer_can_preview_but_cannot_edit_source(
     with Session(session.get_bind()) as reviewer_session:
         reviewer = _scoped(reviewer_session, ORG_A, user_id=USER_A2)
         entry = await workspace_ep.artifact_review_entry(str(row.id), card["id"], reviewer.scope)
-        assert entry["capabilities"]["role"] == "reviewer"
+        assert entry["capabilities"]["role"] == "commenter"
         assert entry["capabilities"]["canEdit"] is False
 
         draft = await workspace_ep.serve_private_draft(
@@ -586,7 +586,7 @@ async def test_same_org_reviewer_receives_the_current_revision_for_comments(
             _scoped(reviewer_session, ORG_A, user_id=USER_A2).scope,
         )
 
-    assert result["capabilities"]["role"] == "reviewer"
+    assert result["capabilities"]["role"] == "commenter"
     assert result["capabilities"]["canEdit"] is False
     assert result["currentRevision"]["artifactId"] == card["id"]
     assert result["currentRevision"]["path"] == "index.html"

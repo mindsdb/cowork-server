@@ -108,7 +108,7 @@ def publish_calls(monkeypatch):
             "folder": artifact, "artifacts_base": artifacts_base, "api_key": api_key,
             "publish_url": publish_url, "access": access.publisher_access(), "scope": scope,
             "project_id": project_id, "notify": notify, "stored": stored,
-            "owner_save": owner_save,
+            "owner_save": owner_save, "roles": access.roles,
         })
         if notify and notices is not None:
             # What publish_artifact collects once it asked MindsHub to email them.
@@ -1148,7 +1148,30 @@ async def test_the_turn_key_is_kept_while_a_timed_out_publish_still_runs(
 
 
 @pytest.fixture
-def share_pushes(monkeypatch):
+def zdr_reads(monkeypatch):
+    """The bearers the share's ZDR read was made with; the org reads as ZDR off."""
+    from cowork.services.mindshub_teams import ZdrState
+
+    reads: list[str] = []
+
+    async def zdr_state_quietly(*, bearer_token, org_id, user_id):
+        reads.append(bearer_token)
+        return ZdrState.OFF
+
+    monkeypatch.setattr("cowork.services.mindshub_zdr.zdr_state_quietly", zdr_state_quietly)
+    monkeypatch.setattr("cowork.services.push.dispatch.push_enabled", lambda: True)
+    return reads
+
+
+async def _share_push_sent() -> None:
+    """Wait for the share's detached push task."""
+    from cowork.services.push import dispatch
+
+    await asyncio.gather(*list(dispatch._background_tasks))
+
+
+@pytest.fixture
+def share_pushes(monkeypatch, zdr_reads):
     """What the access route hands the push hook (cowork.services.push.hooks)."""
     pushes: list[dict] = []
     monkeypatch.setattr(
@@ -1158,13 +1181,15 @@ def share_pushes(monkeypatch):
 
 
 async def test_a_save_that_notifies_people_pushes_exactly_those_people(
-    as_owner, publish_calls, publish_context, share_pushes,
+    as_owner, publish_calls, publish_context, share_pushes, zdr_reads,
 ):
     from uuid import UUID
 
+    from cowork.services.mindshub_teams import ZdrState
+
     person = "aaaaaaaa-1111-1111-1111-111111111111"
     sharer = Principal(user_id=ORG_SCOPE.user_id, org_id=ORG_SCOPE.org_id, email="owner@example.com")
-    request = SimpleNamespace(headers={}, state=SimpleNamespace(principal=sharer))
+    request = SimpleNamespace(headers={"Authorization": "Bearer sharer-jwt"}, state=SimpleNamespace(principal=sharer))
     access = {
         "mode": "restricted", "allowed_emails": ["a@example.com"], "org_allowed": False,
         "notify": {"user_ids": [person], "emails": ["a@example.com"]},
@@ -1172,6 +1197,7 @@ async def test_a_save_that_notifies_people_pushes_exactly_those_people(
 
     artifact_id = await aw._artifact_id_from_path(UUID(ARTIFACT_ID))
     await aw.set_artifact_access("proj", artifact_id, aw._AccessBody(access=access), ORG_SCOPE, request, principal=sharer)
+    await _share_push_sent()
 
     assert share_pushes == [{
         "org_id": ORG_SCOPE.org_id,
@@ -1181,16 +1207,23 @@ async def test_a_save_that_notifies_people_pushes_exactly_those_people(
         "artifact_ref": f"proj-1/{artifact_id}",
         "artifact_title": "Q3 report",
         "url": "https://view.example/r/1",
+        "zdr": ZdrState.OFF,
     }]
+    # ZDR is read for the share itself, as the sharer.
+    assert zdr_reads == ["sharer-jwt"]
 
 
-async def test_a_save_without_notify_pushes_no_one(as_owner, publish_calls, publish_context, share_pushes):
+async def test_a_save_without_notify_pushes_no_one(
+    as_owner, publish_calls, publish_context, share_pushes, zdr_reads,
+):
     access = {"mode": "restricted", "allowed_emails": ["a@example.com"], "org_allowed": False}
     await aw.set_artifact_access("proj", ARTIFACT_ID, aw._AccessBody(access=access), ORG_SCOPE, _REQUEST, principal=None)
+    await _share_push_sent()
     assert share_pushes == []
+    assert zdr_reads == []
 
 
-async def test_a_failing_push_never_fails_the_save(as_owner, publish_calls, publish_context, monkeypatch):
+async def test_a_failing_push_never_fails_the_save(as_owner, publish_calls, publish_context, monkeypatch, zdr_reads):
     def broken(**_kwargs):
         raise RuntimeError("push down")
 
@@ -1200,7 +1233,42 @@ async def test_a_failing_push_never_fails_the_save(as_owner, publish_calls, publ
         "notify": {"user_ids": ["aaaaaaaa-1111-1111-1111-111111111111"]},
     }
     out = await aw.set_artifact_access("proj", ARTIFACT_ID, aw._AccessBody(access=access), ORG_SCOPE, _REQUEST, principal=None)
+    await _share_push_sent()
     assert out["url"] == "https://view.example/r/1"
+
+
+async def test_a_slow_zdr_read_neither_holds_the_share_nor_its_lock(
+    as_owner, publish_calls, publish_context, share_pushes, monkeypatch,
+):
+    """The push's ZDR read runs detached: the save answers, frees the lock and
+    revokes its key before the read ends."""
+    from cowork.services.mindshub_teams import ZdrState
+
+    read_started, read_may_end = asyncio.Event(), asyncio.Event()
+
+    async def slow_zdr(**_kwargs):
+        read_started.set()
+        await read_may_end.wait()
+        return ZdrState.ON
+
+    monkeypatch.setattr("cowork.services.mindshub_zdr.zdr_state_quietly", slow_zdr)
+    access = {
+        "mode": "restricted", "allowed_emails": ["a@example.com"], "org_allowed": False,
+        "notify": {"user_ids": ["aaaaaaaa-1111-1111-1111-111111111111"]},
+    }
+    out = await asyncio.wait_for(
+        aw.set_artifact_access("proj", ARTIFACT_ID, aw._AccessBody(access=access), ORG_SCOPE, _REQUEST, principal=None),
+        timeout=2,
+    )
+    assert out["url"] == "https://view.example/r/1"
+    assert _lock_is_free(as_owner)
+    assert publish_context == [True]
+    await asyncio.wait_for(read_started.wait(), timeout=2)
+    assert share_pushes == []
+
+    read_may_end.set()
+    await _share_push_sent()
+    assert [push["zdr"] for push in share_pushes] == [ZdrState.ON]
 
 
 # GET .../audience: who the artifact is shared with, for anyone who may
@@ -1245,12 +1313,18 @@ async def test_a_reviewer_reads_who_the_artifact_is_shared_with_as_the_owner_see
 ):
     _planted(folder)
     stored_rule.rule = artifact_rule(org=True, teams=[TEAM_ENG], people=[BOB], emails=["a@example.com"])
+    stored_rule.rule.principal_roles = {f"user:{BOB}": "viewer"}
 
     out = await _audience(REVIEWER_SCOPE, REVIEWER)
 
     assert out == {
         "accessMode": "restricted", "ownerOnly": False, "orgAllowed": True,
         "allowedTeamIds": [TEAM_ENG], "allowedUserIds": [BOB], "accessEmails": ["a@example.com"], "names": True,
+        # Each one's role: the rule's, and commenter for one it holds none for, as MindsHub reads it.
+        "roles": {
+            "org": "commenter", f"team:{TEAM_ENG}": "commenter", f"user:{BOB}": "viewer",
+            "email:a@example.com": "commenter",
+        },
     }
     # MindsHub binds the rule to its owner, so it is read as them, in the
     # reviewer's own organization.
@@ -1315,9 +1389,10 @@ async def test_a_caller_outside_the_artifacts_org_gets_how_it_is_shared_and_no_n
 
     out = await _audience(REVIEWER_SCOPE, principal)
 
+    # No names, so no one's role either.
     assert out == {
         "accessMode": "restricted", "ownerOnly": False, "orgAllowed": True,
-        "allowedTeamIds": [], "allowedUserIds": [], "accessEmails": [], "names": False,
+        "allowedTeamIds": [], "allowedUserIds": [], "accessEmails": [], "names": False, "roles": {},
     }
 
 
@@ -1433,3 +1508,142 @@ async def test_the_upload_services_website_refusal_of_a_save_is_a_409_with_its_c
     )
     assert not (as_owner / ".published.json").exists()
     assert _lock_is_free(as_owner)
+
+
+# ── Roles (ENG-5283) ──────────────────────────────────────────────────────
+
+
+async def _save(access, scope=ORG_SCOPE, request=_MEMBER_REQUEST):
+    return await aw.set_artifact_access(
+        "proj", ARTIFACT_ID, aw._AccessBody(access=access), scope, request, principal=request.state.principal,
+    )
+
+
+async def test_a_save_checks_each_role_and_gives_the_rest_commenter(
+    as_owner, publish_calls, publish_context, stored_rule, monkeypatch,
+):
+    """Roles are checked against the audience the save leaves (the stored
+    rule's for a field it leaves out), keyed as the contract keys them, and
+    every principal the save names no role for is a commenter."""
+    stored_rule.rule = artifact_rule(people=[BOB], emails=["kept@example.com"])
+    mindshub_sharing_answers(monkeypatch, members=(BOB, DAVE))
+    access = {
+        "mode": "restricted", "allowed_user_ids": [BOB, DAVE],
+        "roles": {f"user:{BOB}": "viewer", "email:KEPT@example.com": "viewer"},
+    }
+
+    await _save(access)
+
+    assert publish_calls[-1]["roles"] == {
+        f"user:{BOB}": "viewer", f"user:{DAVE}": "commenter", "email:kept@example.com": "viewer",
+    }
+    # anton's publisher never sees roles.
+    assert "roles" not in publish_calls[-1]["access"]
+
+
+@pytest.mark.parametrize(
+    ("access", "refusal"),
+    [
+        # Artifacts give viewer and commenter only.
+        ({"allowed_user_ids": [BOB], "roles": {f"user:{BOB}": "editor"}}, "roles are viewer, commenter"),
+        # Someone the save doesn't share with.
+        ({"allowed_user_ids": [BOB], "roles": {f"user:{DAVE}": "viewer"}}, "isn't shared with"),
+        ({"allowed_emails": ["a@example.com"], "roles": {"email:b@example.com": "viewer"}}, "isn't shared with"),
+        # Everyone, without org_allowed.
+        ({"allowed_user_ids": [BOB], "org_allowed": False, "roles": {"org": "viewer"}}, "isn't shared with"),
+    ],
+)
+async def test_a_bad_role_is_a_400_before_anything_is_published(
+    as_owner, publish_calls, publish_context, stored_rule, monkeypatch, access, refusal,
+):
+    mindshub_sharing_answers(monkeypatch, members=(BOB, DAVE))
+    with pytest.raises(HTTPException) as caught:
+        await _save({"mode": "restricted", **access})
+    assert caught.value.status_code == 400 and refusal in caught.value.detail
+    assert publish_calls == []
+
+
+async def test_a_role_for_the_default_team_is_everyones_and_one_for_someone_who_left_goes_with_them(
+    as_owner, publish_calls, publish_context, stored_rule, monkeypatch,
+):
+    default = "de000000-0000-4000-8000-0000000000d1"
+    stored_rule.rule = artifact_rule(org=True, people=[BOB, CAROL])
+    # Carol has left the org; adding Dave asks about everyone the save names.
+    mindshub_sharing_answers(monkeypatch, teams=(TEAM_ENG,), default=default, members=(BOB, DAVE))
+    access = {
+        "mode": "restricted", "allowed_team_ids": [default], "allowed_user_ids": [BOB, CAROL, DAVE],
+        "roles": {f"team:{default}": "viewer", f"user:{CAROL}": "viewer"},
+    }
+
+    await _save(access)
+
+    assert publish_calls[-1]["roles"] == {
+        "org": "viewer", f"user:{BOB}": "commenter", f"user:{DAVE}": "commenter",
+    }
+
+
+async def test_roles_are_refused_outside_an_organization(as_owner, publish_calls, publish_context):
+    """The desktop shares with people by address only, and offers no roles."""
+    access = {"mode": "restricted", "allowed_emails": ["a@example.com"], "roles": {"email:a@example.com": "viewer"}}
+    with pytest.raises(HTTPException) as caught:
+        await _save(access, scope=TenantScope(), request=_REQUEST)
+    assert (caught.value.status_code, caught.value.detail) == (400, aw.ROLES_UNAVAILABLE_REFUSAL)
+    assert publish_calls == []
+
+
+async def test_roles_on_a_share_that_isnt_restricted_are_a_400(as_owner, publish_calls, publish_context):
+    from cowork.schemas.artifact_access import ROLES_RESTRICTED_REFUSAL
+
+    for mode in ("public", "password"):
+        answer = await _put_access({"access": {"mode": mode, "roles": {"org": "viewer"}}})
+        assert (answer.status_code, answer.json()) == (400, {"detail": ROLES_RESTRICTED_REFUSAL})
+    answer = await _put_access({"access": {"mode": "website", "roles": {}}})
+    assert answer.status_code == 400
+    assert publish_calls == []
+
+
+async def test_the_owner_reads_back_each_ones_role(as_owner, stored_rule):
+    stored_rule.rule = artifact_rule(people=[BOB], emails=["a@example.com"])
+    stored_rule.rule.principal_roles = {f"user:{BOB}": "viewer", "email:a@example.com": "bogus"}
+    _planted(as_owner)
+
+    out = (await aw.artifact_access("proj", ARTIFACT_ID, ORG_SCOPE)).model_dump(by_alias=True)
+
+    # A stored value that isn't a role reads as a viewer.
+    assert out["roles"] == {f"user:{BOB}": "viewer", "email:a@example.com": "viewer"}
+
+
+async def test_a_save_is_recorded_as_a_share_in_the_audit_log(
+    as_owner, publish_calls, publish_context, stored_rule, monkeypatch,
+):
+    """A save of an artifact's sharing is audited as a skill's is, under the
+    artifact's attribution key, once it is live; a failed audit write never
+    fails the save, which already stands."""
+    recorded: list = []
+
+    class Recorder:
+        def __init__(self, unit, principal):
+            self.principal = principal
+
+        def stage_event(self, kind, key, *, action):
+            recorded.append((kind, key, action, self.principal))
+
+    async def unit_run(fn, *, scope):
+        return fn(SimpleNamespace(commit=lambda: None))
+
+    monkeypatch.setattr("cowork.services.shared_resources.SharedResourceAccess", Recorder)
+    monkeypatch.setattr(aw, "run_db", unit_run)
+    mindshub_sharing_answers(monkeypatch, members=(BOB,))
+
+    await _save({"mode": "restricted", "allowed_user_ids": [BOB]})
+
+    from cowork.services.artifact_ownership import artifact_resource_key
+
+    assert recorded == [("artifact", artifact_resource_key("proj-1", "rep"), "share", _MEMBER_REQUEST.state.principal)]
+
+    async def broken(fn, *, scope):
+        raise RuntimeError("database down")
+
+    monkeypatch.setattr(aw, "run_db", broken)
+    out = await _save({"mode": "restricted", "allowed_user_ids": [BOB]})
+    assert out["url"] == "https://view.example/r/1"

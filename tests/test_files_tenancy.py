@@ -12,7 +12,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from _project_sharing import projects_shared_with_the_org  # noqa: F401
+from _project_sharing import projects_shared_with_the_org, share_with_people  # noqa: F401
 from fastapi import UploadFile
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine, select
@@ -991,7 +991,9 @@ def test_peer_member_cannot_write_instructions_through_the_file_route(org_engine
     from cowork.api.v1.endpoints import project_files
     from fastapi import HTTPException
 
-    _creator, project = _instructions_project(org_engine)
+    creator, project = _instructions_project(org_engine)
+    # The peer views the project: an editor may change its instructions (ENG-5283).
+    share_with_people(creator, project, {ORG_PEER: "viewer"})
     (Path(project.path) / "link").symlink_to(
         Path(project.path) / ".anton", target_is_directory=True
     )

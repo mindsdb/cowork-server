@@ -19,7 +19,8 @@ from cowork.docs.model import (
     to_iso_date,
     to_number,
 )
-from cowork.docs.render import doc_html, inline_html
+from cowork.docs.ops import build_new_doc
+from cowork.docs.render import chart_rows, doc_html, inline_html
 
 from tests._doc_samples import PLAN
 
@@ -305,6 +306,16 @@ def test_a_pages_chart_says_which_colour_is_which_series():
         figure = _chart_figure(kind, TWO_SERIES)
         assert "class='legend'" in figure and ">2025</span>" in figure and ">2026</span>" in figure, kind
     assert "class='legend'" not in _chart_figure("bar", TWO_SERIES[:1])
+
+
+def test_a_chart_drawn_from_a_table_reads_its_labels_without_their_marks():
+    doc = build_new_doc("Plan", markdown=(
+        "| Vendor | Price |\n| --- | ---: |\n| **Acme** & Co | 10 |\n| [Beta](https://beta.example) `x<y` | 20 |\n| Q1 | 30 |\n\n"
+        '```chart\n{"type":"bar","title":"Cost","source":{"table":"previous","x":"Vendor","y":["Price"]}}\n```'))
+    tab = doc["tabs"][0]
+    cells = tab["blocks"][0]["rows"][2]["cells"]
+    cells[next(iter(cells))] = "Q1\n2026"
+    assert chart_rows(tab, tab["blocks"][-1])[0] == ["Acme & Co", "Beta x<y", "Q1 2026"]
 
 
 def test_a_pages_chart_is_drawn_as_its_kind():

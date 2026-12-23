@@ -337,3 +337,19 @@ async def test_a_stalled_handshake_gives_up_at_its_connect_limit_and_the_next_ad
     # Without a per-attempt connect limit the first handshake holds the whole deadline.
     assert len(accepted) == 2
     assert time.monotonic() - started < 3.0
+
+
+async def test_an_international_host_is_resolved_and_named_in_its_ascii_form(mocked, monkeypatch):
+    # Python encodes a Unicode name with IDNA 2003, which turns straße.de into
+    # strasse.de, another domain; httpx itself connects to the xn-- form.
+    requests = mocked()
+    asked: list[str] = []
+    resolve = _resolve_to("93.184.216.34")
+    monkeypatch.setattr(egress, "_RESOLVER", lambda host, *a, **k: asked.append(host) or resolve(host, *a, **k))
+
+    await pinned_get("https://xn--strae-oqa.de", "/v1/models", {}, total_seconds=2.0, max_body_bytes=64)
+
+    assert asked == ["xn--strae-oqa.de."]
+    (sent,) = requests
+    assert sent.extensions["sni_hostname"] == "xn--strae-oqa.de"
+    assert sent.headers["host"] == "xn--strae-oqa.de"

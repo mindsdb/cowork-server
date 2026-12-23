@@ -8,12 +8,14 @@ The modules depend in one direction, each on those above it:
 
 | Module | What it holds |
 | --- | --- |
+| `theme` | A doc's appearance theme: its values, the one validator and its colour scheme |
 | `model` | The doc shape, validation and limits |
 | `markdown` | The Markdown dialect the agent writes, both ways |
 | `ops` | The atomic edit operations |
 | `undo` | What puts back one of the person's writes |
 | `changes` | What changed between two versions, in one line |
 | `render` | The agent's outline and full views, the page (`doc.html`) and export markup |
+| `diagram` | Which blocks are Mermaid diagrams, and the script that draws them on the page |
 | `store` | The doc file in its artifact folder: the lock, atomic writes, one kept version per editing session |
 | `hub` | In-process fan-out of changes to the editors and chats watching, and the hand-off to `relay` |
 | `relay` | Hub events between replicas over Redis pub/sub (`cowork:docs:<topic>`), only on the `redis` stream backend |
@@ -39,12 +41,13 @@ Block types:
 | Group | Types |
 | --- | --- |
 | Text | `paragraph`, `heading` (`level` 1–3), `bullet`, `numbered`, `task` (`done`), `quote`, `callout` (`tone`, `title`) |
-| Code | `code` |
+| Code | `code` (a Mermaid diagram when its `language` is `mermaid`) |
 | Data | `table`, `chart`, `metrics` |
 | Other | `image`, `divider`, `pending` |
 
 - `table`: columns of kind `text`, `number`, `status` or `date`, and rows whose cells are keyed by column id. A date column's cells are ISO (`YYYY-MM-DD`): a whole date written out ("November 4, 2026") is stored as ISO wherever it comes from (`model.to_iso_date`, the editor's `toIsoDate`), so the column sorts by date and the editor's date picker reads it.
 - `chart`: `bar`, `hbar`, `stacked`, `line`, `area` or `donut`, drawn from a table `source` or from inline `x`/`series`.
+- `code` in the `mermaid` language shows as a diagram. The app draws it itself; the page fetches Mermaid from jsDelivr, pinned by version and hash, after its `load` event and only when the doc has a diagram, and runs it in a sandboxed frame of its own (no `allow-same-origin`, a policy that runs only that exact file and fetches nothing), one frame per drawing pass; it gets each SVG back as text and shows it as an image. Word, PDF and Markdown keep the source. The page and the app draw with the same settings (`cowork.docs.diagram` and cowork's `components/markdown/drawMermaid.js`); `tests/fixtures/docs_diagram/contract.json` pins both.
 - `image`: `src` is a web address, a `data:` image or a file beside the doc (`images/…`), never a path elsewhere on the machine.
 - `pending`: a placeholder the agent fills later.
 - Inline text is the Markdown subset the agent writes, plus the chips `{{date:YYYY-MM-DD}}` and `{{status:Label}}`.
@@ -60,12 +63,15 @@ Each block's `v` is the rev that last changed it, and `by` who changed it.
 | `insert`, `replace`, `update`, `edit_text`, `delete`, `move` | Blocks |
 | `update_cell`, `add_rows`, `delete_rows`, `add_column`, `update_column`, `delete_column`, `sort_rows` | Tables |
 | `add_tab`, `rename_tab`, `delete_tab`, `move_tab`, `rename_doc` | Tabs and the doc |
+| `set_theme` | The doc's appearance (`{theme}`, or `null` for the default look). The person's alone: an agent call is refused as an unknown op, and the agent's tool schema and refusals never name it |
 
 Positions are `start`, `end`, `{after}`, `{before}` and `{end_of_section: heading id}`.
 
 An edit that passes `if_rev` is refused as `stale` when a block it touches moved on after that rev, unless the change was made earlier in the same call. That rule lets an agent edit and a person's typing coexist without silent overwrites.
 
 The person's ops (`by: "user"`) are taken as sent: an empty text empties a block. The agent's are sifted for the blanks models fill into every field they are offered. A chart the agent writes with its own copy of a table's numbers is pointed at that table (`ops.link_inline_charts`), so the numbers live in one place.
+
+No write takes a chart's data away. When a write deletes the table a chart draws from, its label column or all its value columns, the chart keeps what it last drew as its own `x` and `series` and loses its `source` (`ops._repair_chart_sources`); undo links it back. It moves to another table with the same columns instead when that table is new in the write or holds the same data, and, for the agent's writes, whatever it holds.
 
 `undo.undo_ops` gives the ops that put back what one write changed, from the doc just before and after it, and nothing else: another writer's change in between is never part of them. An undo is a write like any other, so its own undo is the redo.
 
@@ -105,12 +111,14 @@ Everything is under `/api/v1/docs` and addressed like the artifact workspace rou
 | Method | Path | What |
 | --- | --- | --- |
 | POST | `/` | Create a doc the person starts: `{projectId, title, markdown?}` |
-| GET | `/{project}/{artifact}` | `{doc, card, capabilities, originConversationId}`; the card (with the share's access) for the owner only |
-| POST | `/{project}/{artifact}/ops` | `{ops, tab?, ifRev?, clientId?}` → `{doc, rev, results, touched, removed, undo}`; 409 for `stale`. The editor's Cmd+Z sends `undo` back. |
+| GET | `/{project}/{artifact}` | `{doc, card, capabilities, originConversationId}`; the card (with the share's access) for the owner only. `capabilities.themes` says this server keeps a doc's theme. |
+| POST | `/{project}/{artifact}/ops` | `{ops, tab?, ifRev?, clientId?}` → `{doc, rev, results, touched, removed, unlinked, undo}`; 409 for `stale`. `unlinked` lists the charts that kept their data without their table. The editor's Cmd+Z sends `undo` back. |
 | POST | `/{project}/{artifact}/images` | An image's bytes (PNG, JPEG, GIF or WebP, 10 MB at most), kept beside the doc as `images/<hash>.<ext>` → `{src}`, for the editor's next insert |
 | GET | `/{project}/{artifact}/events` | SSE `doc.updated` with the doc. Hears other replicas' writes through the relay, and catches writes no hub announced by watching the file. |
 | GET | `/{project}/{artifact}/export?format=md\|html\|docx\|pdf` | Download. Word and PDF are made as an artifact's export makes them (the fetch-free inliner, the Word writer, and for PDF the render service a deployment configures); the read's `capabilities.exportFormats` says which this deployment offers. They carry images beside the doc; a web image is left out, never fetched. |
 | GET | `/events?conversation_id=` | SSE `doc.created` / `doc.updated` for docs the agent touches in that conversation |
+
+A person's saved themes are under `/api/v1/doc-themes`, each person's own in every mode (`cowork/services/doc_themes.py`): `GET /` lists them oldest first; `POST /` saves `{name, font, text, background, pageWidth, tabs}` → 201; `PUT /{id}` overwrites one with the same body → 200; `DELETE /{id}` → 204. A refusal answers `detail: {code, message}`, and the editor translates `code`: `invalid_theme` (422, the validator's message), `name_reserved` (409, Default, Light, Dark or Custom, the name the editor gives a changed built-in theme), `name_taken` (409, a name another of the person's themes uses in any case), `limit_reached` (409, 50 themes), `not_found` (404, also for another person's theme) and `no_person` (403, a scope with no person, which also lists none). A body that is not a JSON object gets FastAPI's own 422. The writes need the window proof. A doc keeps its own copy of a theme's values, so overwriting or deleting a saved theme changes no doc.
 
 `POST /api/v1/responses` takes three optional fields:
 
@@ -124,7 +132,7 @@ Everything is under `/api/v1/docs` and addressed like the artifact workspace rou
 
 - when to write a doc;
 - the outline-then-fill workflow with `{{pending: …}}` blocks;
-- the Markdown dialect: tables, `chart` and `metrics` fences, callouts and chips;
+- the Markdown dialect: tables, `chart`, `metrics` and `mermaid` fences, callouts and chips;
 - how to shape content;
 - how to edit safely with `if_rev` and the doc view context.
 
@@ -165,6 +173,8 @@ Tests, in `tests/`:
 - `test_docs_tools.py`: the agent's tools.
 - `test_docs_sharing.py`: which docs are shared, catching them up at startup, and the debouncer.
 - `test_docs_history.py`: what changed between versions, the history listed, restoring and undoing.
+- `test_docs_theme.py`, `test_docs_theme_ops.py`, `test_docs_page_theme.py`: a doc's theme, `set_theme`, and the page drawn in it.
+- `test_doc_themes.py`: a person's saved themes.
 
 By hand: run the app against a server with a throwaway `COWORK_HOME` (never your own `~/.cowork`). The editor's tests sit beside it in the cowork repo, under `src/renderer/cowork/components/doc/`.
 

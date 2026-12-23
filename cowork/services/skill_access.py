@@ -24,6 +24,7 @@ from cowork.models.shared_resource import SharedResourceAttribution
 from cowork.models.skill_access import SkillAccess
 from cowork.services.mindshub_client import canonical_uuid
 from cowork.services.shared_resources import SKILL
+from cowork.services.sharing_contract import SharedKind, split_roles
 from cowork.services.skill_sharing import SkillAccessRule
 
 # The settings row that marks an org's skills from before sharing as given
@@ -63,15 +64,16 @@ def _owner_column(owner_user_id: str | None) -> UUID | None:
 
 
 def stage_access(session: ScopedSession, slug: str, rule: SkillAccessRule) -> SkillAccess:
-    """Write ``rule`` as ``slug``'s row, creating it when there is none.
-    ``always_on`` is dropped from a rule shared with neither everyone nor a
-    team."""
+    """Write ``rule`` as ``slug``'s row, creating it when there is none,
+    each principal's role included. ``always_on`` is dropped from a rule
+    shared with neither everyone nor a team."""
     rule = rule.normalized()
     row = access_row(session, slug) or SkillAccess(skill_slug=slug)
     row.owner_user_id = _owner_column(rule.owner_user_id)
     row.org_allowed = rule.org_allowed
     row.allowed_team_ids = list(rule.allowed_team_ids)
     row.allowed_user_ids = list(rule.allowed_user_ids)
+    row.org_role, row.team_roles, row.user_roles = split_roles(dict(rule.roles), kind=SharedKind.SKILL)
     row.always_on = rule.always_on
     session.add(row)
     session.flush()

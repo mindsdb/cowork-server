@@ -89,6 +89,8 @@ def _publisher() -> _Publisher:
         url, api_key = _resolve_publish_endpoint(get_user_settings())
     except Exception:
         raise OperatorCommandError("The deployment names no publisher.") from None
+    if not url:
+        raise OperatorCommandError("The deployment names no publisher.")
     if not protects_publisher(url):
         raise OperatorCommandError("This deployment publishes through MindsHub, which keeps its own owners.")
     if not api_key:

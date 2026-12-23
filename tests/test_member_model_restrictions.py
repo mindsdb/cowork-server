@@ -213,10 +213,12 @@ def test_the_desktop_warm_lifts_a_restriction_the_listing_lifted(session, monkey
         us.get_app_settings.cache_clear()
 
 
-@pytest.mark.parametrize("refresh_scope, overlay_forced", [("minds", False), ("all", True)])
-def test_org_refresh_scope_forces_the_catalog_and_scopes_the_custom_endpoint(
-    session, monkeypatch, refresh_scope, overlay_forced
+@pytest.mark.parametrize("refresh_scope", ["minds", "all"])
+def test_org_refresh_scope_forces_the_catalog_and_never_fetches_the_custom_endpoint(
+    session, monkeypatch, refresh_scope
 ):
+    # Org mode never fetches a stored custom endpoint: the organization can't
+    # run that provider, and the hosted server must not fetch a URL it stored.
     _mode(monkeypatch, "org")
     seen = {}
 
@@ -244,4 +246,4 @@ def test_org_refresh_scope_forces_the_catalog_and_scopes_the_custom_endpoint(
     finally:
         us.get_app_settings.cache_clear()
 
-    assert seen == {"catalog_refresh": True, "overlay": (overlay_forced, False)}
+    assert seen == {"catalog_refresh": True}

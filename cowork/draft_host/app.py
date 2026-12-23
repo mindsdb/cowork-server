@@ -28,7 +28,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, PlainTextResponse, Response
 from starlette.routing import Match, Route
 
-from cowork.api.v1.artifact_preview import wants_comment_layer
+from cowork.api.v1.artifact_preview import comment_layer_version
 from cowork.api.v1.artifact_scope import review_artifact_and_read
 from cowork.api.v1.endpoints.artifact_workspace import (
     _draft_file_response,
@@ -37,6 +37,7 @@ from cowork.api.v1.endpoints.artifact_workspace import (
 from cowork.common.request_logging import RequestLoggingMiddleware
 from cowork.common.settings.app_settings import default_draft_env_label, get_app_settings
 from cowork.db.scoped import scope_for_identity
+from cowork.preview_policy import connect_hosts
 from cowork.db.units import FilesystemBusy, busy_retry_seconds
 from cowork.services import pdf_viewer
 from cowork.draft_host.token import DraftTokenError, verify_draft_token
@@ -77,11 +78,12 @@ def draft_csp(frame_origin: str) -> str:
 
     ``frame_origin`` is the validated web origin (settings.draft_frame_origin);
     without one no page may frame a draft. The Cloudflare worker in front of
-    the host sets the same value at the edge. connect-src adds jsDelivr, where
-    anton's pages load data files such as map atlases; it accepts no data.
+    the host sets the same value at the edge. connect-src adds the preview
+    policy's data hosts, where anton's pages load data files such as map atlases.
     """
     ancestors = frame_origin or "'none'"
-    return f"{DRAFT_SANDBOX}; connect-src 'self' https://cdn.jsdelivr.net; frame-ancestors {ancestors}"
+    sources = " ".join(["'self'", *(f"https://{host}" for host in connect_hosts())])
+    return f"{DRAFT_SANDBOX}; connect-src {sources}; frame-ancestors {ancestors}"
 
 
 def draft_response_headers(frame_origin: str) -> dict[str, str]:
@@ -220,7 +222,7 @@ async def _draft_response(request: Request, grant: _DraftGrant) -> Response:
             _draft_file_response,
             rel_path=request.path_params["rel_path"],
             scope=scope,
-            comments=wants_comment_layer(request),
+            comment_layer=comment_layer_version(request),
             # Root-relative: the frame's origin is opaque, and the shim adds
             # location.origin, which still names this host.
             pdf_assets=f"/_t/{request.path_params['token']}/{pdf_viewer.ASSET_PREFIX}",
