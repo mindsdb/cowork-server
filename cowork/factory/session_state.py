@@ -276,6 +276,14 @@ class BlockingAsk(BaseModel):
     tool_use_id: str | None = None
 
 
+class HeldStop(BaseModel):
+    """What a Stopped row reads again once the start prompt its confirmed Resume met is past."""
+
+    since: AwareDatetime
+    line_code: LineCode
+    line_args: LineArguments
+
+
 class SessionProjection(SessionRow):
     """Internal bookkeeping persisted with the public row for subsequent events."""
 
@@ -321,6 +329,9 @@ class SessionProjection(SessionRow):
     #: The user's confirmed Resume launched this process, and the row keeps the agent's Stopped state until a turn
     #: starts (``SessionLaunchingData.prompt_follows``).
     prompt_follows: bool = False
+    #: The row waits on a start prompt of a confirmed Resume, such as folder trust, and this is the stop it goes
+    #: back to once the prompt is past or Cowork quits. Any other state change drops it.
+    held_stop: HeldStop | None = None
     conversation_had_turn: bool = False
     #: No turn runs while an ask holds the row in Needs you: the turn ended under the ask, as a sign-off's does,
     #: or the ask opened between turns. The ask's answer then leaves the row idle, not working.
@@ -451,6 +462,11 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
         return previous
     if previous and event.at < previous.launched_at:
         return previous
+    # A crash can leave the row on the start prompt of a confirmed Resume. The restore after it keeps the agent
+    # Stopped for the Resume that typed nothing.
+    held = previous.held_stop if previous else None
+    if previous is not None and held is not None:
+        previous = _stopped_again(previous, held, event.at)
     # The optional nested launch/metrics snapshot may be truncated in old
     # events. The launcher's stable identity and picks precede that payload.
     fields = ("name", "flow_agent", "stage_steps", "mode", "launch_mode", "model", "effort", "ultracode", "relaunch", "reopen_send_id", "trust_step",
@@ -483,11 +499,13 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
     )
     stopped = (previous is not None and previous.state == "stopped" and not previous.trust_step and not fresh
                and (launch.relaunch != "resume" or launch.prompt_follows) and not reopen_at_prompt)
+    prompt_follows = stopped and (launch.prompt_follows or held is not None)
     # A relaunch on the recorded conversation sends no start line, so its
     # first session.started leaves the agent at its prompt, as an
     # interrupted agent's restore does.
     resumed = previous is not None and not stopped and not fresh and launch.relaunch is not None
     interrupted_step_at = None
+    offers_continue = False
     if previous is not None and launch.relaunch in {"restore", "resume"} and not fresh:
         interrupted_step_at = previous.interrupted_step_at
         if launch.relaunch == "restore" and previous.interrupted_on_restore:
@@ -495,6 +513,7 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
         elif launch.prompt_follows and previous.state == "interrupted":
             # The confirmed Resume of an Interrupted agent keeps offering Continue until its prompt's turn starts.
             interrupted_step_at = interrupted_step_at or previous.state_since
+            offers_continue = True
     # The new process waits on the same usage limit until its reset, so the
     # relaunch keeps the limit and its reset time unless that time has passed.
     limit = previous.line_args if resumed and previous is not None and previous.state == "limit_reached" else None
@@ -503,13 +522,16 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
     # A relaunch names the agent as its row did, or a fresh name when another
     # open agent took that one (``cowork.factory.relaunch``); any other later
     # launch keeps the row's stable name.
+    line: LineCode = previous.line_code if previous is not None and stopped else (
+        "interrupted_step" if offers_continue else "starting"
+    )
     return SessionProjection(
         session_id=event.session_id, project_id=event.project_id, work_item_id=event.work_item_id,
         name=previous.name if previous is not None and launch.relaunch is None else launch.name,
         flow_agent=launch.flow_agent, stage_steps=launch.stage_steps,
         harness=event.harness, pick=pick, state="stopped" if stopped else "starting",
         state_since=previous.state_since if stopped else event.at, last_signal_at=event.at,
-        line_code=previous.line_code if stopped else "starting", action_code="resume" if stopped else None,
+        line_code=line, action_code="resume" if stopped or offers_continue else None,
         watch_level="none" if event.harness in HOSTED_HARNESSES else "full",
         conversation_count=previous.conversation_count if previous else 0,
         harness_session_id=previous.harness_session_id if previous else None,
@@ -520,9 +542,9 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
         mail_batch_id=previous.mail_batch_id if previous else None,
         mail_delivered_through=previous.mail_delivered_through if previous else None,
         relaunched=previous is not None, awaiting_relaunch_start=previous is not None and not fresh,
-        prompt_follows=stopped and launch.prompt_follows,
+        prompt_follows=prompt_follows,
         # The resume card of an agent whose records were deleted stays out of its prompt (``session_resume._note``).
-        records_deleted=previous.records_deleted if previous and stopped and launch.prompt_follows else False,
+        records_deleted=previous.records_deleted if previous and prompt_follows else False,
         conversation_had_turn=previous.conversation_had_turn if previous else False,
         restoring=resumed or (previous is not None and previous.state == "interrupted" and not fresh),
         interrupted_step_at=interrupted_step_at,
@@ -571,8 +593,14 @@ def _transition(row: SessionProjection, state: SessionState, line: LineCode, at:
     return row.model_copy(update={
         "state": state, "state_since": at if state != row.state else row.state_since,
         "line_code": line, "line_args": args or LineArguments(), "action_code": action,
-        "last_signal_at": max(row.last_signal_at, at),
+        "last_signal_at": max(row.last_signal_at, at), "held_stop": None,
     })
+
+
+def _stopped_again(row: SessionProjection, held: HeldStop, at: datetime) -> SessionProjection:
+    """The row back at the stop its confirmed Resume started from, whose time and line the user reviewed."""
+    row = _transition(row, "stopped", held.line_code, at, action="resume", args=held.line_args)
+    return row.model_copy(update={"state_since": held.since})
 
 
 def _activity(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
@@ -674,7 +702,11 @@ def _degraded(row: SessionProjection, event: FactoryEventRow) -> SessionProjecti
     row = row.model_copy(update={"watch_level": level, "watch_cause": cause, "seen_hook": False,
                                  "hook_before_restart": row.seen_hook or row.hook_before_restart,
                                  "managed_hook_gap_since": gap_since,
+                                 # The agent list shows the process, so its later exit is no failed start.
+                                 "prompt_follows": row.prompt_follows and event.source != "agent_view",
                                  "watch_checked_at": event.at if event.source == "agent_view" else row.watch_checked_at})
+    if event.source == "agent_view" and row.held_stop is not None:
+        return _stopped_again(row, row.held_stop, event.at)
     if event.source == "agent_view" and row.state in STARTING_SESSION_STATES:
         # Claude Code's agent list shows a process only once it is past its
         # start prompts. Its busy or waiting row follows as its own event.
@@ -684,7 +716,7 @@ def _degraded(row: SessionProjection, event: FactoryEventRow) -> SessionProjecti
 
 def _in_its_start(row: SessionProjection) -> bool:
     """Whether the row's process hasn't come up yet: the row reads a start state, or it stays Stopped through a
-    confirmed Resume (``prompt_follows``) whose process has sent no first start."""
+    confirmed Resume (``prompt_follows``) with no first start, no turn and no place in the agent list yet."""
     return row.state in STARTING_SESSION_STATES or (
         row.state == "stopped" and row.prompt_follows and row.awaiting_relaunch_start
     )
@@ -758,6 +790,8 @@ def _conversation(row: SessionProjection, event: FactoryEventRow, *, first: bool
 
 def _session_started(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
     row = _conversation(row, event, first=True)
+    if row.held_stop is not None:
+        return _stopped_again(row, row.held_stop, event.at)
     if row.restoring or row.state == "interrupted":
         limit = row.restoring_limit
         row = row.model_copy(update={"restoring": False, "restoring_limit": None})
@@ -831,7 +865,7 @@ def _turn(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
         if not row.awaiting_relaunch_start:
             row = _conversation(row, event, first=True)
         row = row.model_copy(update={"turn_index": index, "engine_turn_id": engine_id, "conversation_had_turn": True,
-                                     "idle_under_ask": False})
+                                     "idle_under_ask": False, "prompt_follows": False})
         if row.state == "needs_you" or row.blocking_asks:
             if event.source != "agent_view":
                 return _transition(row, "needs_you", "needs_you", event.at)
@@ -1034,7 +1068,7 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
             return row
     if kind == "adapter.degraded" and claude and source in {"agent_view", "sidecar", "launcher", "otel"}:
         return _degraded(row, event)
-    if kind == "session.trust_pending" and fallback and row.state in STARTING_SESSION_STATES and not row.seen_hook:
+    if kind == "session.trust_pending" and fallback and _in_its_start(row) and not row.seen_hook:
         # The observer emits this signal after seeing the process with no hook
         # for the trust timeout. Startup silence by itself proves no wait.
         prompt = data.get("prompt")
@@ -1045,12 +1079,16 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
             state = "waiting_on_setup"
         else:
             state = "waiting_on_trust"
+        held = row.held_stop
+        if row.state == "stopped":
+            held = HeldStop(since=row.state_since, line_code=row.line_code, line_args=row.line_args)
         row = row.model_copy(update={"watch_level": "agent_list"})
         # The folder a folder-trust prompt asks about, so the row can offer the Project's trust question for it.
         waiting = SessionTrustPendingData.model_validate(data)
         args = LineArguments(trust_folder=waiting.trust_folder, more_folders=waiting.more_folders,
                              answerable_any=waiting.answerable_any)
-        return _transition(row, state, state, event.at, action="open_terminal", args=args)
+        row = _transition(row, state, state, event.at, action="open_terminal", args=args)
+        return row.model_copy(update={"held_stop": held})
     if kind.startswith("ask.") and source in {harness_source, "agent_view", "window", "mcp", "sidecar"}:
         changed = _ask(row, event)
         if claude and source == "hook" and row.state not in INACTIVE_SESSION_STATES:
@@ -1071,6 +1109,9 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
     interrupt_source = "launcher" if row.harness in HOSTED_HARNESSES else harness_source
     if kind == "interrupted" and source == interrupt_source and row.state != "failed":
         row = row.model_copy(update={"blocking_asks": {}})
+        if row.held_stop is not None:
+            # Cowork quit at the start prompt of a confirmed Resume, which cut no work.
+            return _stopped_again(row, row.held_stop, event.at)
         return _transition(row, "interrupted", "interrupted", event.at, action="resume")
     if kind == "failed" and source == "hook" and data.get("reason") == "rate_limit" and row.pick.launch_mode == "own_login":
         kind = "limit.reached"
