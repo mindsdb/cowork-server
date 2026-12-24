@@ -151,7 +151,7 @@ async def test_the_pick_holds_over_the_transcripts_mode_only_once_an_approval_le
         writer = await auto_claude_writer(client, body, factory_home, conversation=conversation)
         switch(writer, item_mode)
         claude_plan(writer, conversation=conversation, approved="user" if holds else "auto")
-        response = await relaunch(client=client, session_id=writer.session_id, intent="resume", seq=writer.seq)
+        response = await relaunch(client=client, session_id=writer.session_id, intent="restore", seq=writer.seq)
         assert response.status_code == 200, response.text
         assert response.json().get("permission_pick_holds") == (True if holds else None)
 
