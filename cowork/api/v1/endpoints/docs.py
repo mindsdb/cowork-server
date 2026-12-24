@@ -5,8 +5,8 @@ A doc is addressed like every other artifact workspace route: the project
 access; every write needs ``artifact.manage`` and ownership, exactly as a
 source edit through the artifact workspace does.
 
-Writes from the editor and from the agent's tools share one path
-(``cowork.docs.service``), so the person typing and the agent writing are
+Writes from the editor and from the agent's tools go to the doc's writer
+(``cowork.docs.writer``), so the person typing and the agent writing are
 serialised on the same lock and announced on the same hub; ``/events`` streams
 those announcements to every open editor. ``/history`` lists the versions the
 doc's editing sessions left and restores one, for its owner alone.

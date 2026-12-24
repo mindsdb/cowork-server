@@ -456,6 +456,11 @@ def _turns(session: dict[str, Any] | None) -> list[str | None]:
     return [session.get("turn")] if session.get("by") == "agent" else []
 
 
+def _people(session: dict[str, Any]) -> list[str]:
+    people = session.get("people")
+    return people if isinstance(people, list) else []
+
+
 def _new_session(write: Write, stamp: str, turns: list[str | None]) -> dict[str, Any]:
     session: dict[str, Any] = {"by": write.by, "turn": write.turn, "started": stamp, "last": stamp, "turns": turns}
     if write.user_id and write.by != "agent":
@@ -521,8 +526,8 @@ class _Session:
             if session.get("by") != "agent" and not session.get("agent"):
                 session["agent"] = True
                 self._changed = True
-        elif write.user_id and write.user_id not in session.get("people", ()):
-            session["people"] = [*session.get("people", ()), write.user_id]
+        elif write.user_id and write.user_id not in _people(session):
+            session["people"] = [*_people(session), write.user_id]
             self._changed = True
         if self._changed or _seconds_since(session.get("last"), now) >= SESSION_SAVE_S:
             session["last"] = _stamp(now)
@@ -653,7 +658,7 @@ def doc_lock(folder: Path) -> _DocLock:
 
 def with_doc(folder: Path, fn: Callable[[Doc], T], *, give_up: Callable[[], bool] | None = None) -> T:
     """``fn`` of the doc as it is now, under the doc's lock, so no write lands in between.
-    ``give_up`` ends the wait for the lock early."""
+    ``give_up`` ends the wait for the lock file early."""
     with doc_lock(folder).unless(give_up):
         return fn(load_doc(folder))
 
@@ -694,10 +699,11 @@ def mutate_batch(
     that is a version of its own on, the rest are left for the caller to send
     again, so the answer may be shorter than ``writes`` (never empty): such a
     write starts a batch, because the version it replaces must be the file's.
-    ``give_up`` ends the wait for the lock early, as busy. Raises when nothing at all was written: the lock or the file
-    could not be had, or the lock was taken over meanwhile. ``after`` runs on the
-    new doc once it is written, still under the lock: the page rendered from it
-    can't be overtaken by an older one.
+    ``give_up`` ends the wait for the lock file early, as busy. Raises when nothing
+    at all was written: the lock or the file could not be had, or the lock was
+    taken over meanwhile. ``after`` runs on the new doc once it is written, still
+    under the lock: the page rendered from it can't be overtaken by an older one.
+    A lock found lost after the write leaves the history and ``after`` alone.
     """
     name = doc_file(folder).name
     lock = _lock_for(folder)
@@ -735,10 +741,15 @@ def mutate_batch(
             return out
         still_ours()
         write_child(folder, name, payload)
+        if not lock.held():
+            # Another replica took the lock over: the history and the page are its now.
+            logger.warning("doc lock lost during the write", extra={
+                "event": "doc_lock_lost", "artifact_slug": folder.name,
+                "duration_ms": int((time.monotonic() - started) * 1000)})
+            return out
         try:
             session.save()
-        except OSError:
-            # History is a safety net; the edits are saved.
+        except Exception:  # noqa: BLE001 - history is a safety net; the edits are saved
             logger.warning("could not record who wrote %s", folder, exc_info=True)
         # Against the metadata, not the previous doc: a doc renamed before this
         # sync existed catches up on its next write.

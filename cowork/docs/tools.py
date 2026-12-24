@@ -2,14 +2,13 @@
 
 One executor for both places the agent runs: a turn this server runs wraps it
 in anton ToolDefs (cowork.harnesses.anton_harness.doc_tools), and a remote
-turn's pod calls it as host tools (cowork.docs.remote). The doc goes through
-cowork.docs.service, the same write path the editor uses. Every read, write
-and render runs in a worker thread (``DocToolContext.run_in_thread``): a write
-fsyncs and waits for the doc's lock, which the person's typing may hold, and on
-the event loop it would hold every request and stream with it. The desktop
-uses ``asyncio.to_thread``; a remote turn uses the file store's threads
-(``run_efs``). Both copy the context, so the turn's settings scope still
-applies there.
+turn's pod calls it as host tools (cowork.docs.remote). An edit goes to the
+doc's writer (cowork.docs.writer), as the editor's do. Creating, reading and
+preparing an edit run in a worker thread (``DocToolContext.run_in_thread``):
+they touch the file store, and on the event loop they would hold every request
+and stream with it. The desktop uses ``asyncio.to_thread``; a remote turn uses
+the file store's threads (``run_efs``). Both copy the context, so the turn's
+settings scope still applies there.
 """
 
 from __future__ import annotations
@@ -100,7 +99,8 @@ class DocToolContext:
         run_in_thread: RunInThread | None = None,
     ) -> None:
         self.artifacts_base = Path(artifacts_base)
-        # Where every blocking step of a call runs, owner check and on_written included.
+        # Where a call's blocking steps run, the owner check and create_doc's on_written
+        # included. An edit's write and its on_written run in the doc writer's thread.
         self.run_in_thread: RunInThread = run_in_thread or asyncio.to_thread
         self.conversation_id = conversation_id
         self.project_id = project_id

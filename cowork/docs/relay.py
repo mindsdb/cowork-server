@@ -54,6 +54,7 @@ class DocRelay:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._queue: asyncio.Queue | None = None
         self._tasks: list[asyncio.Task] = []
+        self._publishing = False
         # Counters for logs and tests: messages read from Redis (this replica's own
         # included) and messages this replica never published.
         self.received = 0
@@ -70,9 +71,18 @@ class DocRelay:
         ]
         self._hub.attach(self.offer)
 
-    async def stop(self) -> None:
+    async def stop(self, *, flush_s: float = 1.0) -> None:
+        """Detach, send what is queued for at most ``flush_s``, and end both tasks."""
         self._hub.detach(self.offer)
         self._loop = None
+        if self._queue is not None and self._tasks:
+            # Events ``offer`` already handed to the loop reach the queue first.
+            await asyncio.sleep(0)
+            try:
+                await asyncio.wait_for(self._queue.join(), flush_s)
+            except asyncio.TimeoutError:
+                logger.warning("doc relay stopped with events unsent", extra={
+                    "event": "doc_relay_unflushed", "count": self._queue.qsize() + self._publishing})
         for task in self._tasks:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
@@ -101,6 +111,7 @@ class DocRelay:
         assert self._queue is not None
         while True:
             message = await self._queue.get()
+            self._publishing = True
             try:
                 payload = json.dumps(message, ensure_ascii=False)
                 with redis_deadline(budget_s=_PUBLISH_BUDGET_S):
@@ -110,6 +121,9 @@ class DocRelay:
             except Exception:
                 self.dropped += 1
                 logger.debug("doc event not published", exc_info=True)
+            finally:
+                self._publishing = False
+                self._queue.task_done()
 
     async def _subscribe_loop(self) -> None:
         delay = _BACKOFF_MIN_S

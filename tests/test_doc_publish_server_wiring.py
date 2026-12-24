@@ -22,17 +22,24 @@ def test_the_worker_starts_with_the_relay_and_stops_alongside_the_scratchpad_clo
 
 def test_queued_edits_are_written_before_what_carries_their_events_stops():
     source = inspect.getsource(server.lifespan)
-    steps = ["registry.shutdown()", "await stop_doc_writers()", "await stop_doc_relay(", "await stop_doc_publish_worker("]
-    at = [source.index(step) for step in steps]
-    assert at == sorted(at)
+    writers = source.index('step("writers", stop_doc_writers())')
+    relay = source.index('step("relay", stop_doc_relay(')
+    worker = source.index('step("publish_worker", stop_doc_publish_worker(')
+    assert source.index("registry.shutdown()") < writers < min(relay, worker)
+    # The relay's flush takes no time of its own, and neither step's failure stops the other.
+    gather = source.rindex("asyncio.gather(", 0, relay)
+    assert writers < gather and gather < worker
+    assert "return_exceptions=True" in source[gather:source.index("\n            )", worker)]
 
 
 def test_the_docs_stop_fits_in_the_scratchpad_closes_wait():
     from cowork.common.chat_session import drain_scratchpad_closes
     from cowork.docs import publish_queue, writer
+    from cowork.docs.relay import DocRelay
 
     timeout = inspect.signature(drain_scratchpad_closes).parameters["timeout"].default
-    assert writer.STOP_BUDGET_S + publish_queue.STOP_BUDGET_S <= timeout
+    flush_s = inspect.signature(DocRelay.stop).parameters["flush_s"].default
+    assert writer.STOP_BUDGET_S + max(flush_s, publish_queue.STOP_BUDGET_S) <= timeout
 
 
 def test_the_worker_stops_claiming_before_the_teardown_starts():
@@ -40,4 +47,4 @@ def test_the_worker_stops_claiming_before_the_teardown_starts():
     teardown = source.index("finally:", source.index("start_doc_publish_worker()"))
     pause = source.index("pause_doc_publish_worker(", teardown)
     assert pause < source.index("stop_draft_listener(", teardown)
-    assert pause < source.index("await stop_doc_publish_worker(", teardown)
+    assert pause < source.index("stop_doc_publish_worker(getattr", teardown)

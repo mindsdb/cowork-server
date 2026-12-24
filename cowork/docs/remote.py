@@ -217,7 +217,8 @@ def remote_doc_context(
     file work runs on the file store's threads (run_efs), with the slot limits
     and the per-person share the docs API's own calls have; ``deadline=False``,
     as the work is bookkeeping a refusal would lose. A cancel waits for a
-    started call to return, so the write and what follows it still land."""
+    started call to return. An edit is the doc writer's: a cancelled one
+    returns at once, and its write and ``on_written`` still land later."""
 
     async def on_file_store(fn):
         return await run_efs(fn, scope=scope, deadline=False)

@@ -13,7 +13,7 @@ import signal
 import stat
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
@@ -924,26 +924,40 @@ async def lifespan(app: FastAPI):
         # push, and the scheduled runs, which push when they finish.
         await drain_push_notifications()
 
+        def docs_stop_failed(operation: str, exc: Exception) -> None:
+            logger.warning("docs_stop", exc_info=exc, extra={
+                "event": "docs_stop", "outcome": "stop_failed", "operation": operation,
+                "error_type": type(exc).__name__})
+
+        async def step(operation: str, stopping: Awaitable[None]) -> None:
+            try:
+                await stopping
+            except Exception as exc:  # noqa: BLE001 - one failed step must not skip the others
+                docs_stop_failed(operation, exc)
+
         async def stop_docs() -> None:
             # The writers first: an ended turn's last edits may still be queued, and
             # their events and republishes go to the relay and the publish worker.
-            await stop_doc_writers()
-            shared_docs.stop()
-            await stop_doc_relay(getattr(app.state, "doc_relay", None))
-            await stop_doc_publish_worker(getattr(app.state, "doc_publish_worker", None))
+            await step("writers", stop_doc_writers())
+            try:
+                shared_docs.stop()
+            except Exception as exc:  # noqa: BLE001 - as above
+                docs_stop_failed("publish_worker", exc)
+            await asyncio.gather(
+                step("relay", stop_doc_relay(getattr(app.state, "doc_relay", None))),
+                step("publish_worker", stop_doc_publish_worker(getattr(app.state, "doc_publish_worker", None))),
+                return_exceptions=True,
+            )
 
         # After both turn drains above: each turn they unwound has queued the
         # close of its scratchpad processes, and its last doc writes their
         # pages. The docs' stop runs inside the closes' wait: the pod's
         # grace period has no room for a wait of its own.
-        closes, worker_stop = await asyncio.gather(
+        closes, _ = await asyncio.gather(
             drain_scratchpad_closes(),
             stop_docs(),
             return_exceptions=True,
         )
-        if isinstance(worker_stop, BaseException):
-            logger.warning("doc_publish", exc_info=worker_stop, extra={
-                "event": "doc_publish", "outcome": "stop_failed", "error_type": type(worker_stop).__name__})
         if isinstance(closes, BaseException):
             # As before the gather: a failed wait for the closes ends the teardown.
             raise closes

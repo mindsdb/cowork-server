@@ -1,6 +1,7 @@
 """Several edits of a doc written under one hold of its lock, and the versions they leave."""
 from __future__ import annotations
 
+import json
 import os
 import time
 
@@ -10,6 +11,7 @@ from cowork.docs import applied, store
 from cowork.docs.model import DocError
 from cowork.docs.service import create_doc, ops_change, refresh_page
 from cowork.docs.store import DOC_FILENAME, Write, list_history, load_doc, mutate_batch, open_session, read_version_bytes
+from cowork.services.artifact_lock import artifact_lock
 
 
 @pytest.fixture
@@ -227,3 +229,52 @@ def test_rendering_a_page_that_shows_the_doc_already_leaves_its_date(made):
     mutate_batch(made.folder, [_set(made.doc, 0, "New.")])
     refresh_page(made.folder)
     assert "New." in page.read_text() and not store.page_is_behind(made.folder)
+
+
+def test_a_damaged_history_index_does_not_fail_a_written_batch(made):
+    history = made.folder.joinpath(*store.HISTORY_DIR)
+    history.mkdir(parents=True, exist_ok=True)
+    (history / "index.json").write_text("[1]")
+    typed, agents = mutate_batch(made.folder, [_set(made.doc, 0, "Typed.", user_id="ann"),
+                                               _set(made.doc, 1, "Agent.", by="agent", turn="t1")])
+    assert (typed.doc["rev"], agents.doc["rev"]) == (2, 3) and _texts(made.folder) == ["Typed.", "Agent."]
+
+
+def test_a_lock_lost_during_the_write_leaves_the_history_and_the_page_alone(made, monkeypatch, caplog):
+    """The edits are on disk and answered; the history and the page are the other replica's by then."""
+    real = store.write_child
+
+    def then_taken_over(folder, name, payload, **kw):
+        real(folder, name, payload, **kw)
+        if name == DOC_FILENAME:
+            _taken_over(folder)
+
+    monkeypatch.setattr(store, "write_child", then_taken_over)
+    session, rendered = open_session(made.folder), []
+    [wrote] = mutate_batch(made.folder, [_set(made.doc, 0, "Agent.", by="agent", turn="t1")], after=rendered.append)
+    assert wrote.doc["rev"] == 2 and _texts(made.folder)[0] == "Agent."
+    assert rendered == [] and open_session(made.folder) == session
+    assert [r for r in caplog.records if getattr(r, "event", None) == "doc_lock_lost"]
+
+
+def test_people_that_are_not_a_list_read_as_none_named(made):
+    path = made.folder.joinpath(*store.HISTORY_DIR, "open.json")
+    mutate_batch(made.folder, [_set(made.doc, 0, "A.", user_id="ann")])
+    path.write_text(json.dumps({**open_session(made.folder), "people": None}))
+    [wrote] = mutate_batch(made.folder, [_set(made.doc, 0, "B.", user_id="bob")])
+    assert not isinstance(wrote, Exception) and open_session(made.folder)["people"] == ["bob"]
+
+
+def test_a_batch_that_gives_up_does_not_wait_for_another_replicas_lock(made):
+    (made.folder / ".revisions").mkdir(exist_ok=True)
+    with artifact_lock(made.folder):
+        started = time.monotonic()
+        with pytest.raises(DocError) as refused:
+            mutate_batch(made.folder, [_set(made.doc, 0, "A.")], give_up=lambda: True)
+    assert refused.value.code == "busy" and time.monotonic() - started < 1
+
+
+def test_a_session_keeps_the_last_replies_only(made):
+    turns = [f"t{n}" for n in range(store.TURNS_KEPT + 2)]
+    mutate_batch(made.folder, [_set(made.doc, 0, turn, by="agent", turn=turn) for turn in turns])
+    assert open_session(made.folder)["turns"] == turns[-store.TURNS_KEPT:]

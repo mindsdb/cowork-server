@@ -483,3 +483,15 @@ class doc_lock_held:
 
     def __exit__(self, *exc) -> None:
         self._release.set()
+
+
+async def test_edits_waiting_out_the_rest_are_answered_when_the_writer_is_cancelled(made, heard, monkeypatch):
+    monkeypatch.setattr(writer, "PAUSE_S", 30)
+    await submit(made.folder, _edit(made.doc, 0, "A."))
+    sent = asyncio.create_task(submit(made.folder, _edit(made.doc, 0, "B.")))
+    await asyncio.sleep(0.05)
+    (one,) = writer._writers[asyncio.get_running_loop()].values()
+    one._task.cancel()
+    with pytest.raises(DocError) as refused:
+        await asyncio.wait_for(sent, timeout=1)
+    assert refused.value.code == "busy" and _texts(made.folder)[0] == "A."

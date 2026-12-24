@@ -42,6 +42,7 @@ from cowork.services.artifact_publish_key import PublishKey
 from cowork.services.artifacts import load_published_map
 from cowork.services.product_permissions import ProductPermissionDenied
 from cowork.services.publish import (
+    DocBeingSaved,
     AccessModeChanged,
     ComparisonPublishRefused,
     MarkdownNotPublishable,
@@ -322,6 +323,9 @@ async def publish_doc_page(job: DocPublishJob, *, on_done: Callable[[], None]) -
         # callback would fire while the upload thread still runs.
         try:
             await asyncio.wait_for(asyncio.shield(future), timeout=PUBLISH_TIMEOUT_S)
+        except DocBeingSaved:
+            # The upload renders the page first and found the doc's lock held.
+            return PublishResult(Outcome.RETRY, "doc_busy")
         except (asyncio.TimeoutError, asyncio.CancelledError):
             abandoned = True
             raise

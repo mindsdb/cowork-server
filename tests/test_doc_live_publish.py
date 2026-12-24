@@ -501,3 +501,13 @@ def test_a_doc_being_saved_is_published_later(doc, monkeypatch):
     monkeypatch.setattr(lp, "publish_artifact", lambda *a, **k: pytest.fail("uploaded"))
     result, done = asyncio.run(_run(_job(doc)))
     assert result == lp.PublishResult(lp.Outcome.RETRY, "doc_busy") and done == [1]
+
+
+def test_a_doc_the_upload_finds_being_saved_is_published_later(doc, monkeypatch, released):
+    def busy(*_a, **_k):
+        raise publish.DocBeingSaved("held")
+
+    monkeypatch.setattr(lp, "publish_artifact", busy)
+    result, done = asyncio.run(_run(_job(doc)))
+    assert result == lp.PublishResult(lp.Outcome.RETRY, "doc_busy") and done == [1]
+    assert released == [doc.folder.name]

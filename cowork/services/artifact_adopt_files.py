@@ -14,6 +14,7 @@ import re
 import stat
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
@@ -559,7 +560,7 @@ def _drop_stale_new(root: PinnedDir) -> None:
             continue
 
 
-def _id_lock(root: PinnedDir, prefix: str) -> AbstractContextManager[None]:
+def _id_lock(root: PinnedDir, prefix: str) -> AbstractContextManager[Callable[[], bool]]:
     """Hold `.commit-id-<prefix>.lock` in the shared root. Raises
     TimeoutError when another create holds it past ID_LOCK_WAIT_S; takes
     over a lock older than ID_LOCK_STALE_S."""

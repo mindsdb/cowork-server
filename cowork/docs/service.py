@@ -28,7 +28,7 @@ def render_page(folder: Path, doc: Doc) -> None:
 
 
 def refresh_page(folder: Path, *, give_up: Callable[[], bool] | None = None) -> None:
-    """Re-render the page from the doc as it is now. ``give_up`` ends the wait for the doc's lock early."""
+    """Re-render the page from the doc as it is now. ``give_up`` ends the wait for the doc's lock file early."""
     with_doc(folder, lambda doc: render_page(folder, doc), give_up=give_up)
 
 
@@ -78,7 +78,8 @@ def apply(
     if_rev: int | None = None,
     turn: str | None = None,
 ) -> tuple[Doc, dict[str, Any]]:
-    """Apply ``ops`` at once and re-render the page; returns (new doc, ops_change's result)."""
+    """Apply ``ops`` at once and re-render the page; returns (new doc, ops_change's result).
+    For tests and scripts with no event loop: the server's edits go to the doc's writer."""
     return mutate_doc(folder, ops_change(ops, tab=tab, by=by, if_rev=if_rev), by=by, turn=turn,
                       after=lambda doc: render_page(folder, doc))
 

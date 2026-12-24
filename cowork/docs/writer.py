@@ -221,6 +221,14 @@ class DocWriter:
         self._page_due = min(now + PAGE_QUIET_S, self._page_since + PAGE_MAX_S)
 
     async def _run(self) -> None:
+        try:
+            await self._serve()
+        except BaseException:
+            # Cancelled or broken, wherever it was: nothing else would answer what is queued.
+            self._refuse_queued()
+            raise
+
+    async def _serve(self) -> None:
         idle_since = time.monotonic()
         while True:
             if self._stop_at is not None and (not self._queue or self._out_of_time()):
@@ -276,8 +284,6 @@ class DocWriter:
             for queued in batch:
                 if not queued.answer.done():
                     queued.answer.set_exception(RuntimeError("the doc's writer stopped; the edit may be saved"))
-            # The edits behind the batch were not saved, and nothing else would answer them.
-            self._refuse_queued()
             raise
         del self._queue[:len(outcomes)]
         written = [(q.edit, o) for q, o in zip(batch, outcomes, strict=False)
