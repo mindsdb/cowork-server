@@ -911,8 +911,11 @@ def test_the_upload_rollback_keeps_the_link_and_drops_only_its_own_columns(page_
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
             before = columns(connection)
+            # From the upload's last revision, so what a later one adds doesn't count.
+            command.downgrade(config, "e27d90b4c6f1")
+            with_upload = columns(connection)
             command.downgrade(config, "b3ad5f1726d4@14b7cf30182e")
-            assert before - columns(connection) == {("factory_findings_sync", name) for name in added}
+            assert with_upload - columns(connection) == {("factory_findings_sync", name) for name in added}
             # The earlier sidecar can't read a page's destination, so the link is kept but no longer runs.
             assert connection.exec_driver_sql("SELECT page_id, enabled FROM factory_findings_sync").fetchall() == [
                 (page_world[1], 0)]
