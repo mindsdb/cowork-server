@@ -90,12 +90,24 @@ launch when that comes later.
   dialog, and closes as answered in the Terminal once the screen holds another
   dialog, or holds none by a row that moved on or by readings of no dialog,
   unless a waiting row says the agent still waits. Two readings of no dialog in
-  a row close a card a waiting row showed, and one no waiting row showed needs
-  ``SCREEN_CLEARS_GONE``, since a view desktop main doesn't recognize can hide
-  the dialog from two reads. A card those readings alone closed opens again,
-  the same card, once the same dialog shows again within
-  ``SCREEN_REOPEN_POLLS`` polls, before a report, a turn end, an idle row,
-  another dialog or a newer card moved past it (``_Step._reopen_cleared``). A
+  a row close a card a waiting row showed. The list's own card, and a
+  reminder's card under a row that waits for nothing, need
+  ``SCREEN_CLEARS_GONE`` when no waiting row showed them, since a view desktop
+  main doesn't recognize can hide the dialog from two reads; a reminder's card
+  with no row needs ``SCREEN_CLEARS_FOR_GOOD``, more than a view usually hides.
+  A card those readings alone closed, after either count, opens again, the
+  same card with its first opened_at, once the same dialog shows again within
+  ``SCREEN_REOPEN_POLLS`` polls, and so does a card the base's rules closed
+  while the screen was lost once the screen is back. Either reopens only for
+  the writer's dialog read with its header, whose session file, noted from any
+  writer hook, holds no call of the label's tool made since the dialog hid, or
+  for a lost screen since the last read before the loss, and only before a
+  report, a turn end, an idle row, another dialog or a newer card moved past it
+  (``_Step._reopen_cleared``). A session file that isn't known, or a new call
+  in it, can't tell the dialog from the next one, as the agent's own retry after
+  a No, so the close stands and the next dialog gets its own card. A reading of
+  the dialog shown again also marks the screen (``ScreenSeen.reshown_at``), so
+  the readings of no dialog before it no longer say the dialog went. A
   screen that lost its held dialog only by turning unknown or lost
   (``ScreenSeen.went_unread``) says nothing of the dialog, so it closes a card
   no waiting row showed only once a tool its dialog's label allows reported
@@ -104,7 +116,9 @@ launch when that comes later.
   screen is lost, the card follows the base's rules: a reminder's card closes
   at a row that waits for nothing (``_Step._screen_saw_dialog``), and a card
   only the screen opened, which those rules never open, expires unless a
-  waiting row showed it (``_Step._drop_unbacked``). No time closes a card. The
+  waiting row showed it (``_Step._drop_unbacked``). Keeping that card until the
+  turn's end would leave it open for good after a command that never ends. No
+  time closes a card. The
   dialog is another agent's
   when its card's hook named one or a permission reading's header names one,
   and otherwise the writer's, so only that agent's reports count; a report's
@@ -117,13 +131,16 @@ launch when that comes later.
   (``claude_permission_asks._screen_rules_out``). Claude Code sends one
   ``permission_prompt`` reminder per dialog, and only of the dialog on screen,
   so a reminder that names another agent than a card an earlier reminder
-  opened or took over is of a new dialog at once, and one that finds open only
-  cards of its own agent is of a new dialog once something says the card's
-  dialog went since its reminder, or since the screen's readings opened the
-  card again: a read of no dialog, a reading of another dialog, a row that
-  moved on (``ScreenSeen.parted_at``), a row that waits for nothing while no
-  view may have covered the dialog (``ScreenSeen.unwaited_at``,
-  ``ScreenSeen.covered_at``), or a report or turn end that moved past it. Those
+  opened or took over is of a new dialog, unless the screen held one dialog
+  all along and the named agent's own file shows it made no call, and one
+  that finds open only cards of its own agent is of a new dialog once
+  something says the card's dialog went since its reminder, or since the
+  screen's readings opened the card again: a read of no dialog, a reading of
+  another dialog, a row that moved on (``ScreenSeen.parted_at``), a row that
+  waits for nothing while no view may have covered the dialog, or after the
+  read that followed the view for a reminder too late to be the dialog's sent
+  again (``ScreenSeen.unwaited_at``, ``ScreenSeen.covered_at``,
+  ``ScreenSeen.uncovered_at``), or a report or turn end that moved past it. Those
   cards close as answered in the Terminal, and the reminder opens its own card,
   named after the tool a screen reading taken just before it shows
   (``claude_permission_asks._of_new_dialog``). A failed read, an unknown screen
@@ -211,15 +228,22 @@ SEEN_TTL = timedelta(minutes=10)
 SCREEN_MISSES_UNKNOWN = 2
 #: How many polls in a row must read no dialog before the readings alone close a card no waiting row showed. Two polls
 #: already say the held dialog went, but a view over the dialog that desktop main doesn't recognize can hide it for
-#: two polls while it still waits, and a row that lags or a list that failed says nothing then. A card these readings
-#: closed opens again when its dialog shows again before anything moved past it (``_Step._reopen_cleared``).
+#: two polls while it still waits, and a row that lags or a list that failed says nothing then. They close the list's
+#: own card and a reminder's card under a row that waits for nothing; a reminder's card with no row waits for
+#: ``SCREEN_CLEARS_FOR_GOOD``. A card these readings closed opens again when its dialog shows again before anything moved
+#: past it (``_Step._reopen_cleared``).
 SCREEN_CLEARS_GONE = 3
-#: How many polls after readings of no dialog alone closed a card (``SCREEN_CLEARS_GONE``) its dialog may show again and
-#: open the same card again (``_Step._reopen_cleared``). A view over the dialog that hides it from four reads, the
-#: longest the grid holds, leaves one more read of no dialog after the close, and the dialog shows on the poll after
-#: it. A dialog of the same tool that shows later is the next one, as the agent's own retry after a No in the
+#: How many polls after readings of no dialog alone closed a card (``SCREEN_CLEARS_GONE``, or ``SCREEN_CLEARS_FOR_GOOD``
+#: for a reminder's card with no row) its dialog may show again and open the same card again (``_Step._reopen_cleared``).
+#: A view over the dialog that hides it from four reads, the longest the grid holds, leaves one more read of no dialog
+#: after the close, and the dialog shows on the poll after it. A dialog of the same tool that shows later is the next one, as the agent's own retry after a No in the
 #: Terminal, or the writer's after a teammate's.
 SCREEN_REOPEN_POLLS = 2
+#: How many readings of no dialog in a row say the dialog went for good: more than a view over it hides
+#: (``SCREEN_REOPEN_POLLS``). They close a reminder's card that no row speaks for, which the base's rules leave open for
+#: good when no Stop comes, as after a command the Terminal let through that never ends. A card they close opens again
+#: when its dialog shows again within ``SCREEN_REOPEN_POLLS`` polls, as after a view that hid it from five or six reads.
+SCREEN_CLEARS_FOR_GOOD = SCREEN_CLEARS_GONE + SCREEN_REOPEN_POLLS
 #: The ``waiting_for`` of Claude Code's own permission dialog.
 PERMISSION_PROMPT = "permission prompt"
 #: The ``waiting_for`` Claude Code 2.1.355 gives only while a panel the user's own slash command opened shows, which
@@ -467,9 +491,16 @@ class ScreenSeen:
     #: dialog only a reminder reported (``_Step._reminded_dialog_gone``).
     unwaited_at: datetime | None = None
     #: When a poll last left the screen out, as desktop main does under Claude Code's transcript view (Ctrl+O), or
-    #: found again the dialog of a card that readings of no dialog closed (``_Step._reopen_cleared``): a view may have
-    #: covered the dialog then, and Claude Code plausibly reminds of a dialog again once it draws again.
+    #: read again the dialog that readings of no dialog hid (``reshown_at``): a view may have covered the dialog then,
+    #: and Claude Code plausibly reminds of a dialog again once it draws again.
     covered_at: datetime | None = None
+    #: When the first poll after ``covered_at`` read the screen; None while no poll did since the newest cover. The
+    #: dialog drew again by that read, so a row that waits for nothing after it speaks for the dialog again, for a
+    #: reminder too late to be the dialog's sent again after the view (``claude_permission_asks._dialog_went``).
+    uncovered_at: datetime | None = None
+    #: When a poll last read again the writer's dialog that the readings of no dialog before it hid, with nothing that
+    #: moved past it (``_Step._shows_again``): those readings were a view over the dialog, so they say nothing of it.
+    reshown_at: datetime | None = None
     #: How many polls in a row read the screen and found no dialog, a failed read between them aside. A card no
     #: waiting row showed closes on readings alone only from ``SCREEN_CLEARS_GONE`` of them (``_Step._screen_moved``).
     clears: int = 0
@@ -486,6 +517,13 @@ class ScreenSeen:
         if self.latest is None or self.held is None or not same_dialog(self.held, self.latest):
             return self.latest
         return _fuller(self.held, self.latest)
+
+    def holds_since(self, at: datetime) -> bool:
+        """Whether the screen held one dialog all along since ``at``: it holds a dialog now (``held``), which showed
+        from ``at`` or before, and no read since found no dialog or another one (``cleared_at``, ``parted_at``)."""
+        return (self.held is not None and self.changed_at is not None and self.changed_at <= at
+                and (self.cleared_at is None or self.cleared_at < at)
+                and (self.parted_at is None or self.parted_at < at))
 
     def since(self, at: datetime) -> AgentViewScreen | None:
         """The newest reading when a poll took it at ``at`` or later; None when no poll read the screen since then, as
@@ -514,14 +552,24 @@ class ScreenSeen:
 
 @dataclass(frozen=True)
 class _ClearedCards:
-    """The Terminal cards that readings of no dialog alone closed (``SCREEN_CLEARS_GONE``), which a view over the
-    dialog can't be told from: the cards, the dialog they stood for, and when they closed."""
+    """The Terminal cards that closed while their dialog may still show: readings of no dialog alone closed them
+    (``SCREEN_CLEARS_GONE``), which a view over the dialog can't be told from, or they closed while desktop main had
+    lost the screen (``lost``), by the base's rules (``_Step._drop_unbacked``, ``_Step._moved_on``). It holds the cards,
+    the dialog they stood for, from when a new call or a report says the next dialog came, and when they closed."""
 
     ask_ids: frozenset[str]
     dialog: AgentViewScreen
+    #: From when a new call of the label's tool, or anything that moved past the dialog, says the dialog that shows
+    #: again is the next one (``_Step._shows_again``): the first of the readings of no dialog that closed the cards
+    #: (``ScreenSeen.gone_at``), or, for cards that closed while desktop main had lost the screen, the last poll that
+    #: read the screen before then (``ScreenSeen.read_at``). A call between that read and the poll that lost the
+    #: screen, as the agent's own retry after a No, opens a dialog no read saw.
+    since: datetime
     closed_at: datetime
     #: Whether a hook named a subagent or a teammate as the cards' dialog's agent (``_tab_card_agent``).
     agent: bool
+    #: Whether the cards closed while desktop main had lost the screen, rather than by readings of no dialog.
+    lost: bool = False
     #: How many polls came since the poll that closed the cards.
     polls: int = 0
 
@@ -710,6 +758,22 @@ def _writer_call_waits(path: str, *, made_by: datetime, label: str | None, repor
                and (label is None or label_can_be(label, use.name)) for use_id, use in calls.uses.items())
 
 
+def _writer_called_since(path: str, *, since: datetime, label: str | None) -> bool | None:
+    """Whether the writer's session file at ``path`` holds a call made after ``since`` of a tool the dialog's label
+    allows (``label_can_be``). Claude Code writes the model's call before it asks about it, so such a call is a dialog
+    that opened after ``since``. None when the file is missing, can't be read now or isn't a Claude Code session file,
+    which says nothing."""
+    if transcript_conversation(path) is None:
+        return None
+    try:
+        calls = read_transcript_calls(path)
+    except TranscriptUnreadable:
+        return None
+    if calls is None:
+        return None
+    return any(use.at > since and (label is None or label_can_be(label, use.name)) for use in calls.uses.values())
+
+
 def _turn_open(*, db: Session, launch: FactoryEventRow, turn_index: int) -> bool:
     """Whether this launch opened the turn and nothing stored its end."""
     assert launch.session_id is not None
@@ -820,6 +884,9 @@ class _Step:
     received_at: datetime
     #: The cards readings of no dialog alone closed at this poll (``_screen_moved``).
     cleared: list[str] = field(default_factory=list)
+    #: The cards the base's rules closed at this poll while desktop main had lost the screen (``_drop_unbacked``,
+    #: ``_moved_on``).
+    lost_closed: list[str] = field(default_factory=list)
 
     @property
     def session_id(self) -> str:
@@ -865,9 +932,13 @@ class _Step:
         parted_at = self.polled_at if self.row_moved else before.parted_at
         unwaited_at = self.polled_at if row is not None and row.status != "waiting" else before.unwaited_at
         covered_at = before.covered_at if self.read else self.polled_at
+        uncovered_at = None if not self.read else before.uncovered_at
+        if self.read and not self.lost and uncovered_at is None and before.covered_at is not None:
+            uncovered_at = self.polled_at
         read_none = self.read and not self.lost and self.observed.screen is None
         unwaited_clear = read_none and (row is None or row.status != "waiting")
         signals = {"parted_at": parted_at, "unwaited_at": unwaited_at, "covered_at": covered_at,
+                   "uncovered_at": uncovered_at, "reshown_at": before.reshown_at,
                    "unwaited_cleared_at": self.polled_at if unwaited_clear else before.unwaited_cleared_at}
         went_unread = True if before.held is not None else before.went_unread
         if self.released:
@@ -1170,13 +1241,16 @@ class _Step:
             if awaits_draft_pr_call(row=row):
                 # An answer at the Terminal's prompt never counts as the user's: the call takes the ask over.
                 continue
-            if (row.ask_id in waited or row.opened_at < self.tracker.started_at
-                    or (self._reminded_dialog_gone(ask=row) and not self._screen_saw_dialog(since=row.opened_at))):
+            row_said = row.ask_id in waited or row.opened_at < self.tracker.started_at
+            if row_said or (self._reminded_dialog_gone(ask=row) and not self._screen_saw_dialog(since=row.opened_at)):
                 finish_in_transaction(
                     session=self.db, row=row, state="answered_in_tab", source="agent_view", at=self.polled_at,
                 )
                 self.changes.released.append(row.ask_id)
                 self.changes.stored = True
+                if not row_said and self.screen.lost:
+                    # Only the base's rule for a reminder's card closed it, with nothing on the screen to read.
+                    self.lost_closed.append(row.ask_id)
 
     def _reminded_dialog_gone(self, *, ask: AskRow) -> bool:
         """Whether only Claude Code's reminder reported the ask's dialog, and this later row waits for nothing.
@@ -1231,10 +1305,12 @@ class _Step:
         as while the screen held none or counted as unknown.
 
         A screen whose held dialog went by a row that moved on closes the card at once, and so does one whose held
-        dialog went by two readings of no dialog for a card a waiting row showed. A card no waiting row showed needs
-        ``SCREEN_CLEARS_GONE`` readings of no dialog in a row, since a view over the dialog can hide it for two while
-        the row says nothing; this poll records each card those readings alone closed (``cleared``), which opens again
-        if its dialog shows again (``_reopen_cleared``). A screen whose dialog went unread
+        dialog went by two readings of no dialog for a card a waiting row showed. The list's own card, and a reminder's
+        card under a row that waits for nothing, need ``SCREEN_CLEARS_GONE`` readings of no dialog in a row when no
+        waiting row showed them, since a view over the dialog can hide it for two while the row says nothing; this poll
+        records each card those readings alone closed (``cleared``), which opens again if its dialog shows again
+        (``_reopen_cleared``). A reminder's card with no row stays for its hooks until ``SCREEN_CLEARS_FOR_GOOD``
+        readings say the dialog went for good. A screen whose dialog went unread
         (``ScreenSeen.went_unread``), as the screen turned unknown or lost, closes a card no waiting row showed only
         once the agent moved past the card's dialog (``_moved_past``). A launch whose screen no poll read leaves every
         card to the row."""
@@ -1259,8 +1335,14 @@ class _Step:
                 continue
             if confirmed or self.released or row.ask_id in previous.waited_asks or self._moved_past(row):
                 pass
-            elif cleared_out:
-                # Only readings of no dialog say this card's dialog went, which a view over it can't be told from.
+            elif cleared_out and (row.source == "agent_view" or status in ("busy", "idle")
+                                  or self.screen.clears >= SCREEN_CLEARS_FOR_GOOD):
+                # Only readings of no dialog say this card's dialog went, which a view over it can't be told from. They
+                # close it only where the base's rules can't: the list's own card, which no waiting row showed, and a
+                # reminder's card under a row that waits for nothing, which the base's rule closes at once
+                # (``_reminded_dialog_gone``). A reminder's card with no row stays for its hooks, the turn's end, the
+                # Interrupt or a new dialog's reminder, until more readings of no dialog than a view hides say the
+                # dialog went for good. Either close opens again if the dialog shows again (``_reopen_cleared``).
                 self.cleared.append(row.ask_id)
             else:
                 continue
@@ -1278,8 +1360,10 @@ class _Step:
 
         A lost screen says nothing of the dialog, so the card follows the base's rules, which open the list's card only
         for a waiting row: nothing but the screen backs this one, and nothing will close it once the Terminal's answer
-        runs a tool that never reports, so it expires instead of standing for good. A card a waiting row showed stays
-        for the row to settle (``_moved_on``), and a hook or reminder card stays for its own hooks."""
+        runs a tool that never reports, so it expires instead of standing for good. The poll records each card it
+        expires (``lost_closed``), which opens again once the screen is back and shows the same dialog
+        (``_reopen_cleared``). A card a waiting row showed stays for the row to settle (``_moved_on``), and a hook or
+        reminder card stays for its own hooks."""
         if not self.screen.lost or status == "waiting":
             return waits
         waited = self.previous.waited_asks if self.previous is not None else frozenset()
@@ -1289,6 +1373,7 @@ class _Step:
             finish_in_transaction(session=self.db, row=row, state="expired", source="agent_view", at=self.polled_at)
             self.changes.released.append(row.ask_id)
             self.changes.stored = True
+            self.lost_closed.append(row.ask_id)
         return [wait for wait in waits if wait.state == "open"]
 
     def _moved_past(self, card: AskRow) -> bool:
@@ -1305,46 +1390,105 @@ class _Step:
             transcript=_writer_transcript(db_uri=self.db_uri, session_id=self.session_id, launch_seq=self.launch.seq),
         )
 
+    def _shows_again(self, *, dialog: AgentViewScreen, since: datetime, agent: bool, waits: list[AskRow]) -> bool:
+        """Whether this poll's reading shows again the dialog ``dialog``, which the screen stopped showing by
+        ``since``, rather than the next dialog that reads the same (``same_dialog``). It counts only for the writer's
+        dialog (a permission reading whose header showed with no name, and no hook that named another agent), whose
+        calls the writer's session file holds: Claude Code writes the model's call before it asks about it, so a call of
+        a tool the label allows made after ``since`` (``_writer_called_since``) is the next dialog's. Nothing may have
+        moved past the dialog since then either: no read of another dialog or row that moved on
+        (``ScreenSeen.parted_at``), no idle row, no tool report from the writer or turn end (``moved_past_dialog``), and
+        no card that opened since, as a hook's for the dialog that shows. Another agent's dialog, or a writer's dialog
+        whose session file no hook named or that can't be read now, can't be told from the next one, so it never shows
+        again."""
+        now = self.observed.screen if self.read and not self.lost else None
+        if now is None or self.new_kind or agent or not same_dialog(dialog, now):
+            return False
+        if dialog.dialog != "permission" or dialog.agent is not None or not dialog.header_shown:
+            return False
+        parted = self.screen.parted_at
+        if (parted is not None and parted >= since) or self._turn_over or any(wait.opened_at > since for wait in waits):
+            return False
+        transcript = _writer_transcript(db_uri=self.db_uri, session_id=self.session_id, launch_seq=self.launch.seq)
+        if transcript is None or _writer_called_since(transcript, since=since, label=_raw_label(dialog)) is not False:
+            return False
+        return not moved_past_dialog(self.db, session_id=self.session_id, launch_seq=self.launch.seq, after=since,
+                                     reading=dialog, agent=False, transcript=transcript)
+
+    def _hidden(self) -> tuple[AgentViewScreen, datetime] | None:
+        """The dialog that the newest readings of no dialog, up to the poll before this one, took the place of, and the
+        poll of the first of them; None when the poll before read a dialog, or its held dialog went by a row that moved
+        on or by the screen turning unknown or lost, or when more readings of no dialog came than a view hides
+        (``SCREEN_CLEARS_FOR_GOOD``). One reading of no dialog leaves the held dialog held."""
+        before = self.previous.screen if self.previous is not None else None
+        if before is None or before.clears == 0 or before.went_unread or before.clears >= SCREEN_CLEARS_FOR_GOOD:
+            return None
+        if before.held is not None and before.cleared_at is not None:
+            return before.held, before.cleared_at
+        if before.went is not None and before.gone_at is not None:
+            return before.went, before.gone_at
+        return None
+
     def _reopen_cleared(self, *, waits: list[AskRow]) -> tuple[list[AskRow], _ClearedCards | None]:
-        """Open again the cards readings of no dialog alone closed (``_ClearedCards``) once a poll within
-        ``SCREEN_REOPEN_POLLS`` of the close reads their dialog again (``same_dialog``) while nothing moved past it
-        since they closed: no tool report from its agent and no turn end (``moved_past_dialog``), no idle row, and no
-        card that opened since, as a hook's or a reminder's for the dialog that shows. A view over the dialog, as one
-        desktop main doesn't recognize, read as no dialog for as long as it showed, so the dialog never went and the
-        same card stands for it, not a second one. Returns the open waits with the cards opened again, and the cards
-        still closed that a later reading can open again; a reading of another dialog, a later poll, or anything that
-        moved past the cards' dialog leaves the close as the Terminal's answer."""
-        cleared = self.previous.cleared if self.previous is not None else None
-        if self.cleared:
-            cleared = _ClearedCards(
-                ask_ids=frozenset(self.cleared), dialog=self.screen.went, closed_at=self.polled_at,
-                agent=any(_tab_card_agent(wait) for wait in waits if wait.ask_id in self.cleared),
-            ) if self.screen.went is not None else None
-            return waits, cleared
-        if cleared is None or cleared.polls >= SCREEN_REOPEN_POLLS or self._turn_over:
-            return waits, None
-        cleared = replace(cleared, polls=cleared.polls + 1)
-        if any(wait.opened_at > cleared.closed_at for wait in waits) or moved_past_dialog(
-                self.db, session_id=self.session_id, launch_seq=self.launch.seq, after=cleared.closed_at,
-                reading=cleared.dialog, agent=cleared.agent,
-                transcript=_writer_transcript(db_uri=self.db_uri, session_id=self.session_id,
-                                              launch_seq=self.launch.seq)):
+        """Open again the cards that closed while their dialog may still show (``_ClearedCards``) once a poll reads
+        their dialog again (``_shows_again``), and mark a reading of the writer's dialog that readings of no dialog hid
+        as shown again (``ScreenSeen.reshown_at``), whether or not a card closed.
+
+        A card readings of no dialog alone closed opens again only within ``SCREEN_REOPEN_POLLS`` polls of the close. A
+        view over the dialog, as one desktop main doesn't recognize, read as no dialog for as long as it showed, so the
+        dialog never went and the same card stands for it, not a second one. A card the base's rules closed while
+        desktop main had lost the screen, as an expired screen card (``_drop_unbacked``) or a reminder's card a row
+        that waits for nothing closed (``_moved_on``), opens again on the first reading once the screen is back, for
+        the dialog never went while nothing could be read. Returns the open waits with the cards opened again, and the
+        cards still closed that a later reading can open again; a reading of no dialog once a lost screen is back, a
+        reading of another dialog or of the next one, a later poll, or anything that moved past the cards' dialog leaves
+        the close as it stands, and the dialog that shows gets its own card."""
+        record = self.previous.cleared if self.previous is not None else None
+        closed = self.cleared or self.lost_closed
+        if closed:
+            went = self.screen.went
+            since = self.screen.gone_at if self.cleared else self.screen.read_at
+            if went is None or since is None:
+                return waits, None
+            return waits, _ClearedCards(
+                ask_ids=frozenset(closed), dialog=went, since=since, closed_at=self.polled_at,
+                agent=any(_tab_card_agent(wait) for wait in waits if wait.ask_id in closed),
+                lost=not self.cleared,
+            )
+        hidden = self._hidden()
+        if hidden is not None and self._shows_again(dialog=hidden[0], since=hidden[1], agent=False, waits=waits):
+            self._reshow()
+        if record is None:
             return waits, None
         now = self.observed.screen if self.read and not self.lost else None
-        if now is None:
-            return waits, cleared
-        if not same_dialog(cleared.dialog, now):
+        if record.lost:
+            if self.lost or not self.read:
+                # Desktop main still has nothing to read.
+                return waits, record
+            if now is None:
+                return waits, None
+        else:
+            if record.polls >= SCREEN_REOPEN_POLLS:
+                return waits, None
+            record = replace(record, polls=record.polls + 1)
+            if now is None:
+                return waits, record
+        if not self._shows_again(dialog=record.dialog, since=record.since, agent=record.agent, waits=waits):
             return waits, None
-        reopened = [row for row in self.db.exec(select(AskRow).where(col(AskRow.ask_id).in_(cleared.ask_ids))).all()
-                    if row.state == "answered_in_tab" and row.closed_at == cleared.closed_at]
+        reopened = [row for row in self.db.exec(select(AskRow).where(col(AskRow.ask_id).in_(record.ask_ids))).all()
+                    if row.state in ("answered_in_tab", "expired") and row.closed_at == record.closed_at]
         for row in reopened:
             reopen_tab_card_in_transaction(session=self.db, row=row, at=self.polled_at, source="agent_view")
             self.changes.state_changed = True
-        if reopened:
-            # A view covered the dialog for the readings of no dialog, so a reminder Claude Code sends once the dialog
-            # draws again is the same dialog's (``claude_permission_asks._dialog_went``).
-            self.screen = replace(self.screen, covered_at=self.polled_at)
+        self._reshow()
         return sorted([*waits, *reopened], key=lambda wait: wait.opened_seq), None
+
+    def _reshow(self) -> None:
+        """Mark this poll's reading as the dialog the screen showed before, shown again (``ScreenSeen.reshown_at``): a
+        view covered it until now, so a reminder Claude Code sends once the dialog draws again is the same dialog's
+        (``claude_permission_asks._dialog_went``)."""
+        self.screen = replace(self.screen, covered_at=self.polled_at, uncovered_at=self.polled_at,
+                              reshown_at=self.polled_at)
 
     def _name_screens_tool(self, *, waits: list[AskRow]) -> None:
         """Name the tool of the permission dialog the screen holds (``held_screen``) and still shows on each Terminal

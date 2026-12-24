@@ -1364,9 +1364,10 @@ class AgentViewScreen(BaseModel):
     agent: str | None = Field(default=None, max_length=AGENT_VIEW_SCREEN_TOOL_MAX_CHARS)
     #: Whether the dialog's header row, the tool's title line that carries " · from the <name> agent" for another
     #: agent, was on the screen with a name desktop main could read, so ``agent`` was read off it. False while a tall
-    #: dialog's header is off the top of a short window, or while the header shows " · from" with a name desktop main
-    #: couldn't read, where a null ``agent`` says the name is unknown, not that the dialog is the agent's own, and for
-    #: every ``unreadable`` reading. Desktop main sends it on every reading; a desktop that predates it sends
+    #: dialog's header is off the top of a short window, while the header shows " · from" with a name desktop main
+    #: couldn't read, or while the window cut the header with "…" before a whole " · from the <name> agent" could show,
+    #: as " Bash command · fr…" or " Bash comm…", where a null ``agent`` says the name is unknown, not that the dialog is
+    #: the agent's own, and for every ``unreadable`` reading. Desktop main sends it on every reading; a desktop that predates it sends
     #: none, which reads as a header on the screen.
     header_shown: bool = True
 

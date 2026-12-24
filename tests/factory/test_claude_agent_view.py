@@ -1771,13 +1771,33 @@ def test_a_late_stop_after_the_lists_end_with_nothing_queued_stores_no_second_en
 DOCS_CREATE = AgentViewScreen(dialog="permission", tool="Claude Docs — Create doc, tab, or comment")
 
 
-def _hooked(home, *, harness_version: str = VERSION) -> tuple[int, ClaudePermissions]:
-    """A hooked agent in its first turn."""
+def _hooked(home, *, harness_version: str = VERSION, transcript: Path | None = None) -> tuple[int, ClaudePermissions]:
+    """A hooked agent in its first turn. With ``transcript``, its hooks name the writer's session file there, which the
+    hook adapter notes for the polls (``claude_agent_view.note_transcript``)."""
     seq = launch(home, harness_version=harness_version)
     permissions = ClaudePermissions(home.db_uri)
-    hook(home, seq, 1, "SessionStart", source="startup")
-    hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1")
+    named = {"transcript_path": str(transcript), "permissions": permissions} if transcript is not None else {}
+    hook(home, seq, 1, "SessionStart", source="startup", **named)
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1", **named)
     return seq, permissions
+
+
+def _write_calls(path: Path, *calls: tuple[float, str], sidechain: bool = False) -> None:
+    """Claude Code's lines for the model's Bash calls, each made at its time with its tool_use id and none run yet, in
+    the writer's session file or, with ``sidechain``, in a subagent's own file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps({
+        "type": "assistant", "timestamp": _stamp(at(seconds)), "sessionId": CONVERSATION, "isSidechain": sidechain,
+        "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": use_id, "name": "Bash", "input": {"command": f"make {use_id}"}},
+        ]},
+    }) + "\n" for seconds, use_id in calls), encoding="utf-8")
+
+
+def _subagent_file(transcript: Path, agent: dict) -> Path:
+    """The subagent's own file beside the conversation's (``<session id>/subagents/agent-<agent id>.jsonl``), where
+    Claude Code writes its calls."""
+    return transcript.with_suffix("") / "subagents" / f"agent-{agent['agent_id']}.jsonl"
 
 
 def _open_beside(home, other: str) -> str:
@@ -3044,17 +3064,22 @@ def test_a_reminder_relayed_again_leaves_the_reminders_card(home):
 
 
 @pytest.mark.parametrize("first", [{}, SUBAGENT_A], ids=["writers_card", "subagents_card"])
-def test_another_agents_reminder_opens_its_own_card_beside_the_reminders_card(home, first):
+def test_another_agents_reminder_opens_its_own_card_beside_the_reminders_card(home, tmp_path, first):
     """The writer's reminder, or subagent A's, opens a card for its Bash dialog, and every poll reads a Bash dialog
-    with no read missed, no row and no tool report. Subagent B's reminder at 12 then names B's agent_id. Claude Code
-    shows one dialog at a time and reminds only of the one on screen, so B's dialog took the screen: the reminder
-    never joins the card, which closes as answered in the Terminal, and B's dialog gets a card of its own."""
+    with no read missed, no row and no tool report. Subagent B's reminder at 12 then names B's agent_id, and B's own
+    file (``<session id>/subagents/agent-<agent id>.jsonl``) holds its Bash call with no result, so B waits on a
+    dialog of its own. Claude Code shows one dialog at a time and reminds only of the one on screen, so B's dialog took
+    the screen: the reminder never joins the card, which closes as answered in the Terminal, and B's dialog gets a card
+    of its own."""
+    transcript = _transcript_path(tmp_path)
+    _write_calls(transcript.with_suffix("") / "subagents" / f"agent-{SUBAGENT_B['agent_id']}.jsonl",
+                 (11.9, "toolu_b"), sidechain=True)
     seq, permissions = _hooked(home)
     poll(home, seq, 5, None, screen=BASH_SCREEN)
-    _reminder(home, seq, 6, permissions, **first)
+    _reminder(home, seq, 6, permissions, transcript_path=str(transcript), **first)
     card, = asks(home)
     poll(home, seq, 10, None, screen=BASH_SCREEN)
-    _reminder(home, seq, 12, permissions, **SUBAGENT_B)
+    _reminder(home, seq, 12, permissions, transcript_path=str(transcript), **SUBAGENT_B)
     assert [(ask.ask_id == card.ask_id, ask.state, ask.closed_at) for ask in asks(home)] == [
         (True, "answered_in_tab", at(12)), (False, "open", None),
     ]
@@ -3116,30 +3141,39 @@ def test_a_card_closes_once_three_reads_find_no_dialog_though_no_tool_reports_an
     """The Terminal lets a Bash command through that never ends, as a dev server, so no tool reports and no Stop
     comes, while the row lags or the list fails. Desktop main still has the mirror, so its null screen with no
     ``screen_lost`` is a read that found no dialog: three of them in a row (``SCREEN_CLEARS_GONE``) say the dialog
-    went, and the card closes as answered in the Terminal at the third."""
+    went, and the list's card closes as answered in the Terminal at the third, as does a reminder's card under a row
+    that waits for nothing, which the base's rule closes at once. A reminder's card with no row waits for more reads
+    than a view hides (``SCREEN_CLEARS_FOR_GOOD``), since the turn's end would close it, and closes at the fifth."""
     seq, permissions = _hooked(home)
     poll(home, seq, 5, status, screen=BASH_SCREEN)
     if opener == "reminder":
         _reminder(home, seq, 6, permissions)
     poll(home, seq, 10, status, screen=BASH_SCREEN)
     card, = asks(home)
-    for seconds in (15, 20):
+    closes = 35 if opener == "reminder" and status is None else 25
+    for seconds in range(15, closes, 5):
         poll(home, seq, seconds, status, screen=None)
         assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")]
-    poll(home, seq, 25, status, screen=None)
-    assert [(ask.ask_id, ask.state, ask.closed_at) for ask in asks(home)] == [(card.ask_id, "answered_in_tab", at(25))]
+    poll(home, seq, closes, status, screen=None)
+    assert [(ask.ask_id, ask.state, ask.closed_at) for ask in asks(home)] == [
+        (card.ask_id, "answered_in_tab", at(closes)),
+    ]
 
 
 @pytest.mark.parametrize("status", ["busy", None])
 @pytest.mark.parametrize("opener", ["screen", "reminder"])
 @pytest.mark.parametrize("hidden", [3, 4])
-def test_a_card_three_reads_closed_opens_again_once_its_dialog_shows_again(home, status, opener, hidden):
-    """The writer's Bash dialog shows from before 5 to past 45 while the row lags or the list fails. A view over it
-    that desktop main doesn't recognize hides it from three or four reads from 15, which find no dialog, so the third
-    closes the card as answered in the Terminal (``SCREEN_CLEARS_GONE``). The dialog then shows again with nothing that
-    moved past it, no tool report and no turn end, so the same card opens again, with its first opened_at, and no
-    second card opens. It closes for good once the dialog's tool reports."""
-    seq, permissions = _hooked(home)
+def test_a_card_three_reads_closed_opens_again_once_its_dialog_shows_again(home, tmp_path, status, opener, hidden):
+    """The writer's Bash dialog shows from before 5 to past 45 while the row lags or the list fails, and its hooks name
+    the writer's session file, which holds its call. A view over it that desktop main doesn't recognize hides it from
+    three or four reads from 15, which find no dialog, so the third closes the list's card, or a reminder's card under
+    the lagging row, as answered in the Terminal (``SCREEN_CLEARS_GONE``); a reminder's card with no row stays open for
+    its hooks. The dialog then shows again with nothing that moved past it, no tool report, no turn end and no new call
+    in the session file, so the same card opens again, with its first opened_at, and no second card opens. It closes
+    for good once the dialog's tool reports."""
+    transcript = _transcript_path(tmp_path)
+    _write_calls(transcript, (2.9, "toolu_bash"))
+    seq, permissions = _hooked(home, transcript=transcript)
     poll(home, seq, 5, status, screen=BASH_SCREEN)
     if opener == "reminder":
         _reminder(home, seq, 6, permissions)
@@ -3148,11 +3182,14 @@ def test_a_card_three_reads_closed_opens_again_once_its_dialog_shows_again(home,
     hidden_until = 15 + 5 * hidden
     for seconds in range(15, hidden_until, 5):
         poll(home, seq, seconds, status, screen=None)
-    assert [(ask.ask_id, ask.state, ask.closed_at) for ask in asks(home)] == [(card.ask_id, "answered_in_tab", at(25))]
+    closes = not (opener == "reminder" and status is None)
+    assert [(ask.ask_id, ask.state, ask.closed_at) for ask in asks(home)] == [
+        (card.ask_id, "answered_in_tab", at(25)) if closes else (card.ask_id, "open", None),
+    ]
     for seconds in (hidden_until, hidden_until + 5):
         poll(home, seq, seconds, status, screen=BASH_SCREEN)
     assert [(ask.ask_id, ask.state, ask.opened_at) for ask in asks(home)] == [(card.ask_id, "open", card.opened_at)]
-    _tool_reports(home, seq, hidden_until + 7, tool="Bash", permissions=permissions)
+    _tool_reports(home, seq, hidden_until + 7, tool="Bash", permissions=permissions, use_id="toolu_bash")
     for seconds in (hidden_until + 10, hidden_until + 15):
         poll(home, seq, seconds, status, screen=None)
     assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "answered_in_tab")]
@@ -3260,15 +3297,18 @@ def test_the_writers_dialog_after_a_teammates_of_the_same_tool_gets_its_own_card
 
 @pytest.mark.parametrize("status", ["busy", None, "waiting"])
 @pytest.mark.parametrize("view", ["transcript_view", "unrecognized_view"])
-def test_a_reminder_sent_again_after_a_view_over_its_dialog_keeps_the_one_card(home, status, view):
+def test_a_reminder_sent_again_after_a_view_over_its_dialog_keeps_the_one_card(home, tmp_path, status, view):
     """The writer's Bash dialog shows from before 5 to past 45, and only Claude Code's reminder, at 12, reports it. A
     view covers it for the reads at 20, 25 and 30: Claude Code's transcript view, which desktop main recognizes by its
     banner (recording r01-transcript-prose) and leaves out, or a view it doesn't recognize, whose reads find no
     dialog. The dialog draws again once the view closes, and Claude Code plausibly sends its reminder again 6 s after
     that draw, at 39; no recording holds a view over a pending dialog. Neither a lagging row's wait for nothing nor a
     read of no dialog under a waiting row, both before the dialog drew again, tells that reminder from a new dialog's,
-    so it keeps the one card, open."""
-    seq, permissions = _hooked(home)
+    so it keeps the one card, open. The writer's session file holds no call since the dialog's, so the reading at 35
+    is the dialog shown again (``ScreenSeen.reshown_at``), not the next one."""
+    transcript = _transcript_path(tmp_path)
+    _write_calls(transcript, (2.9, "toolu_bash"))
+    seq, permissions = _hooked(home, transcript=transcript)
     waiting_for = "permission prompt" if status == "waiting" else None
     for seconds in (5, 10):
         poll(home, seq, seconds, status, waiting_for, screen=BASH_SCREEN)
@@ -3620,3 +3660,242 @@ def test_on_a_release_that_applies_the_allow_at_once_a_later_reminder_opens_its_
     allow, card = asks(home)
     assert HookMatch.model_validate(allow.hook_match).reminded_at is None
     assert (card.source, card.kind, card.state) == ("hook", "permission", "open")
+
+
+#: A general-purpose subagent's Bash dialog, as Claude Code 2.1.355 draws " Bash command · from the general-purpose
+#: agent" (recordings r03 and c06) and desktop main reads it.
+GENERAL_BASH = AgentViewScreen(dialog="permission", tool="Bash", agent="general-purpose")
+
+
+@pytest.mark.parametrize("subagents", [True, False], ids=["subagents", "writer"])
+@pytest.mark.parametrize("covered", [(20,), (20, 25)], ids=["read_fails", "transcript_view"])
+def test_a_busy_row_after_the_covered_reads_ended_parts_the_next_dialogs_reminder(home, subagents, covered):
+    """Two Bash dialogs back to back that only reminders announce, both general-purpose subagents' or both the
+    writer's: A from before 5 to 31, whose command runs on so nothing reports, and B from 31.2. Every reminder names no
+    agent, as Claude Code 2.1.355 sends it, and the row lags. The read at 20 times out, or the transcript view covers
+    the reads at 20 and 25, which desktop main leaves out. The read after the covered run shows the dialog again, and
+    the busy rows after that read came once A drew again, so they say A went as they do with no cover: B's reminder at
+    37.2 closes A's card as answered in the Terminal and opens B's own (critic finding 1)."""
+    seq, permissions = _hooked(home)
+    screen = GENERAL_BASH if subagents else BASH_SCREEN
+    for seconds in (5, 10):
+        poll(home, seq, seconds, "busy", screen=screen)
+    _reminder(home, seq, 12, permissions)
+    for seconds in (15, 20, 25, 30, 35):
+        poll(home, seq, seconds, "busy", **({"unread": True} if seconds in covered else {"screen": screen}))
+    a, = asks(home)
+    _reminder(home, seq, 37.2, permissions)
+    assert [(ask.ask_id == a.ask_id, ask.state, ask.closed_at) for ask in asks(home)] == [
+        (True, "answered_in_tab", at(37.2)), (False, "open", None),
+    ]
+
+
+@pytest.mark.parametrize("status", ["busy", None])
+@pytest.mark.parametrize("told_apart", ["new_call", "no_session_file"])
+def test_a_card_three_reads_closed_never_opens_again_for_a_dialog_it_cant_be_told_from(
+        home, tmp_path, status, told_apart):
+    """The writer's Bash dialog A shows from before 5 to 14 and the screen opens its card; the person answers No, so no
+    tool reports, while the row lags or the list fails. Three reads of no dialog close A's card at 25. The writer's next
+    Bash dialog B shows from 27, inside ``SCREEN_REOPEN_POLLS``, and reads the same as A. The writer's session file
+    holds B's call, made at 26.9 after A went, so B is the next dialog; or no hook named the session file, so B can't be
+    told from A. Either way A's card stays closed with its Terminal close and opened_at, and B gets its own card (critic
+    finding 2: a reopen never stands for another dialog)."""
+    transcript = _transcript_path(tmp_path)
+    if told_apart == "new_call":
+        _write_calls(transcript, (2.9, "toolu_a"), (26.9, "toolu_b"))
+    seq, _ = _hooked(home, transcript=transcript if told_apart == "new_call" else None)
+    for seconds in (5, 10):
+        poll(home, seq, seconds, status, screen=BASH_SCREEN)
+    a, = asks(home)
+    for seconds in (15, 20, 25):
+        poll(home, seq, seconds, status, screen=None)
+    for seconds in (30, 35):
+        poll(home, seq, seconds, status, screen=BASH_SCREEN)
+    found = [(ask.ask_id == a.ask_id, ask.state, ask.opened_at, ask.closed_at) for ask in asks(home)]
+    assert found == [(True, "answered_in_tab", a.opened_at, at(25)), (False, "open", at(35), None)]
+
+
+def test_a_reminders_card_with_no_row_stays_while_a_view_hides_its_dialog(home, tmp_path):
+    """The writer's Bash dialog shows from before 5 to past 45, only Claude Code's reminder at 6 reports it, and the
+    list fails. A view desktop main doesn't recognize hides the dialog from the reads at 15, 20, 25 and 30, which find
+    no dialog. With no row, the base's rules would close the reminder's card only on its hooks, so the readings alone
+    never close it while a view may hide the dialog: the card stays open all along, with no close while the dialog
+    shows (critic finding 2), and the dialog shows again at 35."""
+    transcript = _transcript_path(tmp_path)
+    _write_calls(transcript, (2.9, "toolu_bash"))
+    seq, permissions = _hooked(home, transcript=transcript)
+    poll(home, seq, 5, None, screen=BASH_SCREEN)
+    _reminder(home, seq, 6, permissions)
+    poll(home, seq, 10, None, screen=BASH_SCREEN)
+    card, = asks(home)
+    for seconds in (15, 20, 25, 30):
+        poll(home, seq, seconds, None, screen=None)
+        assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")]
+    for seconds in (35, 40):
+        poll(home, seq, seconds, None, screen=BASH_SCREEN)
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")]
+
+
+@pytest.mark.parametrize("opener", ["screen", "reminder"])
+@pytest.mark.parametrize("told_apart", ["same_call", "new_call"])
+def test_a_card_that_closed_while_the_screen_was_lost_opens_again_once_its_dialog_shows_again(
+        home, tmp_path, opener, told_apart):
+    """The writer's Bash dialog shows from before 5 to past 40 while the row lags, and only the screen or Claude Code's
+    reminder at 6 opens its card. Desktop main loses the mirror at 15 and has it back at 30. While the screen is lost,
+    the base's rules hold: the screen's card expires (``_drop_unbacked``), and the lagging row closes the reminder's
+    card (``_reminded_dialog_gone``). When the screen reads the same dialog again at 30, with no report, turn end, idle
+    row or newer card since and no new call in the writer's session file, the same card opens again and no second card
+    opens (critic finding 5). A Bash call the writer made at 22 is the next dialog's, so the closed card stays closed
+    and that dialog gets its own card."""
+    transcript = _transcript_path(tmp_path)
+    _write_calls(transcript, (2.9, "toolu_a"), *(((21.9, "toolu_b"),) if told_apart == "new_call" else ()))
+    seq, permissions = _hooked(home, transcript=transcript)
+    poll(home, seq, 5, "busy", screen=BASH_SCREEN)
+    if opener == "reminder":
+        _reminder(home, seq, 6, permissions)
+    poll(home, seq, 10, "busy", screen=BASH_SCREEN)
+    card, = asks(home)
+    for seconds in (15, 20, 25):
+        poll(home, seq, seconds, "busy", lost=True)
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [
+        (card.ask_id, "expired" if opener == "screen" else "answered_in_tab"),
+    ]
+    for seconds in (30, 35):
+        poll(home, seq, seconds, "busy", screen=BASH_SCREEN)
+    found = [(ask.ask_id == card.ask_id, ask.state, ask.opened_at) for ask in asks(home)]
+    if told_apart == "same_call":
+        assert found == [(True, "open", card.opened_at)]
+    else:
+        assert [(mine, state) for mine, state, _ in found] == [
+            (True, "expired" if opener == "screen" else "answered_in_tab"), (False, "open"),
+        ]
+
+
+@pytest.mark.parametrize("went", [None, "read_of_no_dialog", "tool_reported"])
+def test_a_repeat_reminder_that_names_another_agent_while_the_screen_holds_one_dialog_joins_its_card(
+        home, tmp_path, went):
+    """Subagent A's Bash dialog shows from before 5, every poll reads it with its header naming general-purpose and no
+    row, and A's reminder at 6 opens its card. A's own file in the conversation's subagents folder holds its call, as
+    Claude Code writes it before it asks. A reminder at 22 names another agent_id, which has no file there and so made
+    no call, as only a later release could send (critic finding 6). The screen held the one dialog all along since A's
+    reminder and nothing says A's dialog went, so the reminder is that dialog's sent again and joins the card. After a
+    read of no dialog at 15, or A's Bash report at 17, the reminder is of a new dialog: A's card closes as answered in
+    the Terminal and the reminder opens its own."""
+    transcript = _transcript_path(tmp_path)
+    _write_calls(_subagent_file(transcript, SUBAGENT_A), (2.9, "toolu_a"), sidechain=True)
+    seq, permissions = _hooked(home, transcript=transcript)
+    poll(home, seq, 5, None, screen=GENERAL_BASH)
+    _reminder(home, seq, 6, permissions, transcript_path=str(transcript), **SUBAGENT_A)
+    card, = asks(home)
+    poll(home, seq, 10, None, screen=GENERAL_BASH)
+    poll(home, seq, 15, None, screen=None if went == "read_of_no_dialog" else GENERAL_BASH)
+    if went == "tool_reported":
+        _tool_reports(home, seq, 17, tool="Bash", permissions=permissions, use_id="toolu_a", **SUBAGENT_A)
+    poll(home, seq, 20, None, screen=GENERAL_BASH)
+    other = {"agent_id": "c3e5a7b9d1f3a5c7", "agent_type": "general-purpose"}
+    _reminder(home, seq, 22, permissions, transcript_path=str(transcript), **other)
+    found = [(ask.ask_id == card.ask_id, ask.state) for ask in asks(home)]
+    assert found == ([(True, "open")] if went is None else [(True, "answered_in_tab"), (False, "open")])
+
+
+@pytest.mark.parametrize("view", ["transcript_view", "unrecognized_view"])
+def test_a_reminder_sent_again_after_a_view_that_closed_just_before_a_poll_keeps_the_one_card(home, tmp_path, view):
+    """The writer's Bash dialog shows from before 5 to past 45, only Claude Code's reminder at 12 reports it, and the
+    row lags. A view covers it for the reads at 20, 25 and 30, as Claude Code's transcript view, which desktop main
+    leaves out, or a view it doesn't recognize, whose reads find no dialog. The view closes at 34.6, so the dialog
+    draws again then, the read at 35 is the first after the view, and Claude Code plausibly sends the reminder again
+    6 s after the draw, at 40.6, after the busy row at 40. That reminder comes within ``_RESENT_REMINDER_WITHIN`` of
+    the read at 35, so it can be the same dialog's sent again, and the busy rows after that read, which lag behind the
+    dialog, never part it: the one card stays open (critic round 8, finding 1)."""
+    transcript = _transcript_path(tmp_path)
+    _write_calls(transcript, (2.9, "toolu_bash"))
+    seq, permissions = _hooked(home, transcript=transcript)
+    for seconds in (5, 10):
+        poll(home, seq, seconds, "busy", screen=BASH_SCREEN)
+    _reminder(home, seq, 12, permissions)
+    poll(home, seq, 15, "busy", screen=BASH_SCREEN)
+    card, = asks(home)
+    for seconds in (20, 25, 30):
+        poll(home, seq, seconds, "busy", **({"unread": True} if view == "transcript_view" else {"screen": None}))
+    for seconds in (35, 40):
+        poll(home, seq, seconds, "busy", screen=BASH_SCREEN)
+    _reminder(home, seq, 40.6, permissions)
+    poll(home, seq, 45, "busy", screen=BASH_SCREEN)
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "open")]
+
+
+@pytest.mark.parametrize("opener", ["screen", "reminder"])
+def test_a_retry_called_before_the_screen_was_lost_never_reopens_the_card_its_dialog_closed(home, tmp_path, opener):
+    """The writer's Bash dialog A shows from before 5 and the screen, or Claude Code's reminder at 6, opens its card.
+    The poll at 10 reads A last; the person answers No at 11, so nothing reports, and the writer's retry B, a Bash call
+    made at 12 that reads the same, shows from 12.1. Desktop main loses the mirror from the poll at 15 to the one at 25,
+    so A's card closes by the base's rules, and the screen is back at 30 showing B. B's call came after the last read
+    of A, though before the poll that lost the screen, so the screen shows the next dialog, not A again: A's card stays
+    closed and B gets its own (critic round 8, finding 2)."""
+    transcript = _transcript_path(tmp_path)
+    _write_calls(transcript, (2.9, "toolu_a"), (12.0, "toolu_b"))
+    seq, permissions = _hooked(home, transcript=transcript)
+    poll(home, seq, 5, "busy", screen=BASH_SCREEN)
+    if opener == "reminder":
+        _reminder(home, seq, 6, permissions)
+    poll(home, seq, 10, "busy", screen=BASH_SCREEN)
+    a, = asks(home)
+    for seconds in (15, 20, 25):
+        poll(home, seq, seconds, "busy", lost=True)
+    for seconds in (30, 35):
+        poll(home, seq, seconds, "busy", screen=BASH_SCREEN)
+    assert [(ask.ask_id == a.ask_id, ask.state, ask.opened_at) for ask in asks(home)] == [
+        (True, "expired" if opener == "screen" else "answered_in_tab", a.opened_at), (False, "open", at(35)),
+    ]
+
+
+@pytest.mark.parametrize("hidden", [5, 6])
+def test_a_reminders_card_with_no_row_opens_again_when_a_view_hid_its_dialog_for_good_reads(home, tmp_path, hidden):
+    """The writer's Bash dialog shows all along, only Claude Code's reminder at 6 reports it, and the list fails. A view
+    desktop main doesn't recognize hides the dialog from 5 or 6 reads in a row, so the fifth read of no dialog
+    (``SCREEN_CLEARS_FOR_GOOD``) closes the reminder's card, and the dialog shows again on the next poll or the one
+    after, within ``SCREEN_REOPEN_POLLS``. The writer's session file holds no call since the dialog's, so the same card
+    opens again with its first opened_at, and no second card opens, as the base keeps the one card (critic round 8,
+    finding 3)."""
+    transcript = _transcript_path(tmp_path)
+    _write_calls(transcript, (2.9, "toolu_bash"))
+    seq, permissions = _hooked(home, transcript=transcript)
+    poll(home, seq, 5, None, screen=BASH_SCREEN)
+    _reminder(home, seq, 6, permissions)
+    poll(home, seq, 10, None, screen=BASH_SCREEN)
+    card, = asks(home)
+    seconds = 10
+    for _ in range(hidden):
+        seconds += 5
+        poll(home, seq, seconds, None, screen=None)
+    assert [(ask.ask_id, ask.state) for ask in asks(home)] == [(card.ask_id, "answered_in_tab")]
+    for _ in range(3):
+        seconds += 5
+        poll(home, seq, seconds, None, screen=BASH_SCREEN)
+    assert [(ask.ask_id, ask.state, ask.opened_at) for ask in asks(home)] == [(card.ask_id, "open", card.opened_at)]
+
+
+@pytest.mark.parametrize("b_file", ["no_subagents_folder", "unreadable", "pending_call"])
+def test_another_agents_reminder_parts_one_reading_unless_its_file_shows_it_made_no_call(home, tmp_path, b_file):
+    """Subagents A and B, both general-purpose, each ask about Bash, and their dialogs read the same. A's dialog shows
+    from before 5 and A's reminder at 6 opens its card; the person answers Yes at 15.5 and A's command runs on, so
+    nothing reports, and B's dialog shows from 15.5, so the screen holds one reading all along. B's reminder at 21.5
+    names B. B's own file says nothing when no subagents folder is there or the file can't be read, and it shows B's
+    call with no result otherwise. Only a file that shows the agent made no call lets the reminder join the card, so
+    here B's reminder closes A's card as answered in the Terminal and opens B's own (critic round 8, finding 4)."""
+    transcript = _transcript_path(tmp_path)
+    b = {"agent_id": "b2b2b2b2b2b2b2b2", "agent_type": "general-purpose"}
+    if b_file != "no_subagents_folder":
+        _write_calls(_subagent_file(transcript, b), (15.4, "toolu_b"), sidechain=True)
+    if b_file == "unreadable":
+        _subagent_file(transcript, b).chmod(0)
+    seq, permissions = _hooked(home, transcript=transcript)
+    poll(home, seq, 5, None, screen=GENERAL_BASH)
+    _reminder(home, seq, 6, permissions, transcript_path=str(transcript), **SUBAGENT_A)
+    card, = asks(home)
+    for seconds in (10, 15, 20):
+        poll(home, seq, seconds, None, screen=GENERAL_BASH)
+    _reminder(home, seq, 21.5, permissions, transcript_path=str(transcript), **b)
+    assert [(ask.ask_id == card.ask_id, ask.state) for ask in asks(home)] == [
+        (True, "answered_in_tab"), (False, "open"),
+    ]
