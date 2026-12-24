@@ -1887,6 +1887,20 @@ def test_the_linear_write_values_the_window_reads():
     assert schemas.SnapshotWorkItem.model_fields["start_sign_off"].is_required()
 
 
+def test_the_unlinked_ticket_values():
+    """The names the window mirrors for a Start whose text holds ticket ids that link nothing."""
+    from cowork.factory.schemas import factory_api_markers
+    from cowork.factory.source_titles import UnlinkedTicket
+    from cowork.factory.start_box import FactoryStartRequest
+
+    assert contract.TICKETS_UNLINKED == "tickets_unlinked"
+    assert get_args(contract.TicketRefResult) == ("not_found", "could_not_check")
+    assert contract.SHOWN_TICKET_REFS_MAX == 10
+    assert list(UnlinkedTicket.model_fields) == ["ref", "result"]
+    assert FactoryStartRequest.model_fields["shown_ticket_refs"].default is None
+    assert "start-box-ticket-ids" in factory_api_markers()
+
+
 def test_the_coordinator_prepares_new_work_values():
     """The names the window mirrors for the coordinator's preparation of new work: Start's field and the refusals,
     the model menu's route and body, the suggestion's shape, the user's own picks and the API markers."""
@@ -1902,7 +1916,7 @@ def test_the_coordinator_prepares_new_work_values():
     assert list(FactoryModelMenu.model_fields) == ["harness", "models"]
     assert list(ModelMenuEntry.model_fields) == ["id", "efforts"]
     assert MODEL_MENU_MAX_MODELS == 200
-    assert list(FactoryStartRequest.model_fields)[-2:] == ["coordinator_prepares", "own_picks"]
+    assert list(FactoryStartRequest.model_fields)[-3:] == ["coordinator_prepares", "own_picks", "shown_ticket_refs"]
     assert FactoryStartRequest.model_fields["coordinator_prepares"].default is False
     assert FactoryStartRequest.model_fields["own_picks"].default is None
     assert list(StartOwnPicks.model_fields) == ["harness", "model", "effort"]

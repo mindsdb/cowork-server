@@ -7,7 +7,8 @@ sentence on the work item note's append, which the head's sidecar serves and the
 (both_ways_frame.with_head_note_append), and Start work's hand-off summary, which carries the ticket draft only
 (both_ways_frame.with_head_plan_hand_off). Start work's frame names no append, so it keeps the base's words there.
 Build's and Review's frames gained the sentence that has them load the shared review skill
-(both_ways_frame.with_head_shared_review).
+(both_ways_frame.with_head_shared_review). A title's own double quotes read as single ones inside the frame's
+(both_ways_frame.with_head_title_quotes).
 
 The fixture predates repository facts, so each base launch first gains their memory line and instruction
 (``_with_repository_facts``), and each Review launch gains its provisional findings line and typed findings hand-off
@@ -47,7 +48,7 @@ from tests.factory.both_ways_extra_folders import (
 from tests.factory.both_ways_frame import (
     with_default_factory_instructions,
     with_head_names, with_head_note_append, with_head_plan_hand_off, with_head_send_back, with_head_shared_review,
-    with_head_sign_off_and_ticket,
+    with_head_sign_off_and_ticket, with_head_title_quotes,
 )
 from tests.factory.test_standards_both_ways import with_review_findings
 from tests.factory.test_start_box import START
@@ -87,6 +88,7 @@ def _with_head_note_append(launch: EngineLaunch) -> EngineLaunch:
     """Add the note append instruction, the shared review skill's sentence and the shared safety rules to both copies of
     the launch instructions."""
     def updated(text: str) -> str:
+        text = with_head_title_quotes(text)
         text = with_head_shared_review(with_head_note_append(text, agent=launch.agent), agent=launch.agent)
         return with_default_factory_instructions(text, agent=launch.agent)
 

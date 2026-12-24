@@ -939,6 +939,18 @@ REPOSITORY_NOT_CLONED = "repository_not_cloned"
 #: ``mode`` names that Mode. Nothing is created. Mirrored in cowork's src/shared/factory-contract.ts.
 START_MODE_CHANGED = "mode_changed"
 
+#: The 409 ``reason`` of a Start whose text holds bare ticket ids that link nothing, when the request's
+#: ``shown_ticket_refs`` (``start_box.FactoryStartRequest``) leaves one of them out. The body's ``tickets`` holds each
+#: id's ``ref`` and ``result``. Nothing is created. Mirrored in cowork's src/shared/factory-contract.ts.
+TICKETS_UNLINKED = "tickets_unlinked"
+
+#: Why a bare ticket id links nothing: Linear has no such ticket in the project's team, or nobody could ask.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+TicketRefResult = Literal["not_found", "could_not_check"]
+
+#: The most ids a Start names in ``shown_ticket_refs``. Mirrored in cowork's src/shared/factory-contract.ts.
+SHOWN_TICKET_REFS_MAX = 10
+
 #: What the user's answer did with one row of a coordinator's change card: the
 #: row ran (``applied``), the sidecar refused it (``refused``), or the user
 #: left it unticked (``skipped``). Mirrored in cowork's

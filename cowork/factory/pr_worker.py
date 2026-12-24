@@ -22,6 +22,7 @@ from cowork.factory.pr_attribution import BranchTarget, branch_targets
 from cowork.factory.pr_provider import FactoryPRProvider, PRSnapshot
 from cowork.factory.pr_records import _pull_request_repo_is, apply_pr_observations, branch_owners
 from cowork.factory.project_connections import connector_read_scope_in_session
+from cowork.factory.source_titles import fill_source_titles_once
 from cowork.factory.work_item_contracts import WorkItem
 from cowork.factory.work_items import _read
 from cowork.factory.write_path import read_transaction
@@ -188,10 +189,28 @@ def _poll_item(*, db_uri: str, owner: str, work_item_id: str, stop: threading.Ev
         )
 
 
-def poll_prs_once(*, db_uri: str, stop: threading.Event | None = None) -> None:
-    """Poll the local store paired with the active vault, isolating items with unavailable Projects."""
+def _local_owner(*, db_uri: str) -> str | None:
+    """The owner of the local store paired with the active vault, or None for any other store."""
     owner = factory_owner_user_id()
     if not owner or tenant_scope_required() or db_uri != get_app_settings().database.uri:
+        return None
+    return owner
+
+
+def _follow_once(*, db_uri: str, stop: threading.Event) -> None:
+    """One pass: the PRs, then the titles of the sources nobody could read before."""
+    try:
+        poll_prs_once(db_uri=db_uri, stop=stop)
+    finally:
+        owner = _local_owner(db_uri=db_uri)
+        if owner is not None and not stop.is_set():
+            fill_source_titles_once(db_uri=db_uri, owner=owner, stop=stop)
+
+
+def poll_prs_once(*, db_uri: str, stop: threading.Event | None = None) -> None:
+    """Poll the local store paired with the active vault, isolating items with unavailable Projects."""
+    owner = _local_owner(db_uri=db_uri)
+    if owner is None:
         return
     if stop is None:
         stop = threading.Event()
@@ -217,7 +236,7 @@ async def follow_work_item_prs(*, db_uri: str) -> None:
     stop = threading.Event()
     while True:
         started = loop.time()
-        poll = asyncio.create_task(asyncio.to_thread(poll_prs_once, db_uri=db_uri, stop=stop))
+        poll = asyncio.create_task(asyncio.to_thread(_follow_once, db_uri=db_uri, stop=stop))
         try:
             await asyncio.shield(poll)
         except asyncio.CancelledError:

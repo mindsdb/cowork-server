@@ -786,6 +786,9 @@ class FactoryWorkItemRow(FactoryModel, table=True):
     parts: list[dict[str, Any]] = Field(sa_type=JSON_DOCUMENT)
     prs: list[dict[str, Any]] = Field(sa_type=JSON_DOCUMENT)
     combined_from: list[str] = Field(sa_type=JSON_DOCUMENT)
+    #: Who the title came from (``work_items.TitleFrom``), which decides what may replace it. A row from before the
+    #: column reads ``person``, so nothing renames it.
+    title_from: str = Field(default="person", sa_column_kwargs={"server_default": "person"})
     # The first start fixes only a user-picked kind. Start work picks an unpicked one with its sign-off, and that
     # pick stays open to the user's Change until the agent after Start work starts.
     work_kind_fixed: bool = False

@@ -2,6 +2,7 @@
 
 import asyncio
 import threading
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -146,6 +147,22 @@ def test_poll_contacts_no_provider_for_another_owner_or_store(pr_work, monkeypat
     get_app_settings.cache_clear()
     assert w.links() == {}
     assert not (tmp_path / "another.db").exists()
+
+
+@pytest.mark.parametrize("polled", [True, False])
+def test_a_pass_fills_in_source_titles_after_the_prs_even_when_the_prs_fail(pr_work, monkeypatch, polled):
+    ran = []
+
+    def poll(*, db_uri, stop):
+        ran.append("prs")
+        if not polled:
+            raise OSError("no store")
+
+    monkeypatch.setattr(pr_worker, "poll_prs_once", poll)
+    monkeypatch.setattr(pr_worker, "fill_source_titles_once", lambda *, db_uri, owner, stop: ran.append(owner))
+    with nullcontext() if polled else pytest.raises(OSError):
+        pr_worker._follow_once(db_uri=pr_work.db_uri, stop=threading.Event())
+    assert ran == ["prs", "owner"]
 
 
 async def test_worker_polls_at_startup_and_retries_on_the_ten_minute_schedule(monkeypatch):

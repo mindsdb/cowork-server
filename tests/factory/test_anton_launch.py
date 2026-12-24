@@ -278,6 +278,43 @@ async def test_anton_go_rechecks_the_graph_before_spending_the_approval(api, bod
         assert len(dispatched) == 1
 
 
+@pytest.mark.parametrize(("change", "answer"), [
+    ({"title": "Export drops empty rows"}, (200, None)), ({"priority": 1}, (409, "go_changed")),
+])
+async def test_a_title_that_lands_during_the_go_check_refuses_no_start(
+    api, body, factory_home, starts, monkeypatch, change, answer,
+):
+    """A source's title can fill in at any time. Any other change of the work item still refuses the go."""
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True, exist_ok=True)
+    session_id = str(uuid4())
+    check = anton_launch._workspace
+
+    async def send(*, turn, ui_locale):
+        pass
+
+    def write(work_item_id):
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            row = db.get_one(FactoryWorkItemRow, work_item_id)
+            for name, value in change.items():
+                setattr(row, name, value)
+            row.updated_at = datetime.now(UTC)
+
+    def changed_during_the_check(*, item, **kwargs):
+        writer = threading.Thread(target=write, args=(item.id,))
+        writer.start()
+        writer.join(5)
+        assert not writer.is_alive()
+        return check(item=item, **kwargs)
+
+    monkeypatch.setattr(launch_routes, "start_anton_turn", send)
+    monkeypatch.setattr(anton_launch, "_workspace", changed_during_the_check)
+    async with api as client:
+        receipt = await _opening(client, body, starts)
+        await _prepare(client=client, receipt=receipt, session_id=session_id)
+        response = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt, session_id))
+    assert (response.status_code, response.json().get("detail")) == answer, response.text
+
+
 @pytest.mark.parametrize("failure", ["old_anton", "dispatch", "missing_checkout"])
 async def test_an_unsuccessful_start_creates_no_orphan_chat(
     api, body, factory_home, starts, monkeypatch, failure,

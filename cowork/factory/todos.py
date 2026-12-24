@@ -6,11 +6,10 @@ Drop and Reopen move a to-do as ``work_item_lifecycle`` says, and Start makes it
 """
 
 import logging
-import threading
-from concurrent.futures import Future
 from concurrent.futures import TimeoutError as LookupTimeout
 from contextlib import closing
 from datetime import UTC, datetime
+from functools import partial
 from uuid import uuid4
 
 import httpx
@@ -22,6 +21,7 @@ from cowork.coding.work_discovery import DeveloperItemNotFound
 from cowork.coding.workspace import WorkspaceError
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.db.session import get_engine
+from cowork.factory.bounded_lookups import start_lookup
 from cowork.factory.caller import caller_scope, in_org_mode
 from cowork.factory.connector_reads import team_issue
 from cowork.factory.event_stream import append_in_transaction
@@ -100,26 +100,6 @@ def _look_up_tickets(
     return None
 
 
-def _look_up_in_a_daemon_thread(
-    *, project: CodeProject, team: str, connection: str, ticket_refs: list[str],
-) -> SourceLink | None:
-    """Run the lookup on a daemon thread and wait at most ``TICKET_LOOKUP_SECONDS`` for it. httpx's timeout bounds
-    each request's connect and read but not its DNS lookup, so a lookup the capture stops waiting for can run on.
-    A daemon thread can't hold up the sidecar's exit while it does."""
-    result: Future[SourceLink | None] = Future()
-
-    def look_up() -> None:
-        try:
-            result.set_result(
-                _look_up_tickets(project=project, team=team, connection=connection, ticket_refs=ticket_refs),
-            )
-        except Exception as error:
-            result.set_exception(error)
-
-    threading.Thread(target=look_up, name="todo-ticket", daemon=True).start()
-    return result.result(timeout=TICKET_LOOKUP_SECONDS)
-
-
 def ticket_source(*, db_uri: str, project_id: str, ticket_refs: list[str]) -> SourceLink | None:
     """The Linear issue that the first of ``ticket_refs`` Linear names in the Project's team, read through the
     Project's selected Linear connection outside any write. The canonical connector reader reads only the bound
@@ -135,7 +115,9 @@ def ticket_source(*, db_uri: str, project_id: str, ticket_refs: list[str]) -> So
         candidates = [ref for ref in ticket_refs if team_issue(identifier=ref, team=team)]
         if team is None or connection is None or not candidates:
             return None
-        return _look_up_in_a_daemon_thread(project=project, team=team, connection=connection, ticket_refs=candidates)
+        return start_lookup(look_up=partial(
+            _look_up_tickets, project=project, team=team, connection=connection, ticket_refs=candidates,
+        ), name="todo-ticket").result(timeout=TICKET_LOOKUP_SECONDS)
     except LookupTimeout:
         logger.warning("A to-do's ticket lookup timed out, so the to-do links no ticket",
                        extra={"event": "factory_todo_ticket_unlinked", "reason": "timeout"})

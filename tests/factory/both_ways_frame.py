@@ -5,6 +5,7 @@ here, never written into the fixture. Each substitution first asserts that the b
 """
 
 import json
+import re
 
 from cowork.factory.launch_frame import (
     CLAUDE_CODE_READS_APART, FACTORY_SAFETY_RULES, SIGN_OFF_STOP_TEXT, note_append_text,
@@ -81,6 +82,16 @@ def with_head_note_append(text: str, *, agent: str) -> str:
     plan_base, plan_head = PLAN_MODE_WORDS
     assert text.count(plan_base) <= 1, f"the base's frame holds the plan mode line more than once: {plan_base}"
     return text.replace(plan_base, plan_head)
+
+
+#: A frame's identity line up to its title, and what follows the title.
+IDENTITY_TITLE = re.compile(r"(^You are the [^\n]*? agent on work item [^\n]*?\), \")([^\n]*)(\"\.(?: Your job skill is |$))", re.M)
+
+
+def with_head_title_quotes(text: str) -> str:
+    """A frame ``text`` with the title's own double quotes as the head writes them, single, so that the title can't
+    close the quotes around it. A text that holds no frame stays as it is."""
+    return IDENTITY_TITLE.sub(lambda line: line[1] + line[2].replace('"', "'") + line[3], text)
 
 
 #: What Start work's hand-off summary carries, as the base's frame wrote it and as the head's frame writes it now that

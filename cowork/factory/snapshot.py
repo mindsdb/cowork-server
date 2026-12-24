@@ -643,7 +643,13 @@ def of_work_item(*, work_item_id: str) -> ColumnElement[bool]:
 
 def _changed_seqs(*, session: Session, owner_user_id: str, work_item_id: str | None = None) -> dict[str, int]:
     """Each work item's last seq that changes its Inbox entry, by the item's ID."""
-    user_change = or_(*(json_type_of(session, col(FactoryEventRow.data), field).is_not(None) for field in INBOX_USER_FIELDS))
+    def changes(field: str) -> ColumnElement[bool]:
+        return json_type_of(session, col(FactoryEventRow.data), field).is_not(None)
+
+    # A source's own title names ``title_from`` beside ``title``. No person made that change, so it moves nothing.
+    user_change = or_(
+        *(changes(field) for field in INBOX_USER_FIELDS if field != "title"), changes("title") & ~changes("title_from"),
+    )
     query = (
         with_members(
             select(FactoryEventRow.work_item_id, FactoryWorkItemMember.work_item_id, func.max(FactoryEventRow.seq))
