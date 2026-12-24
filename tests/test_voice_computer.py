@@ -1097,3 +1097,25 @@ async def test_the_operate_endpoint_merges_the_clients_cowork_context(monkeypatc
     endpoint._connectors_seen.clear()
     assert await endpoint._voice_connectors(SimpleNamespace(org_id="o", user_id="v"), SimpleNamespace()) is None
     assert endpoint.VoiceOperateRequest.model_fields["cowork"].default is None
+
+
+@pytest.mark.parametrize(("answer", "yes"), [
+    ("yes", True), ("Yeah, go ahead.", True), ("ok send it", True), ("Sí, dale", True), ("yes please", True),
+    ("yeah no", None), ("ok wait, don't send it", None), ("yes but not to Dana", None), ("sure, after lunch", None),
+    ("no", False), ("don't send it", False), ("hmm", False), ("", False),
+])
+def test_a_confirm_runs_only_on_a_whole_yes(answer, yes):
+    assert vc.said_yes({"answer": answer}) is yes
+    assert vc.said_yes({"answer": answer, "yes": False}) is False and vc.said_yes({"answer": "no", "yes": True}) is True
+
+
+async def test_an_answer_that_starts_like_a_yes_and_holds_is_asked_again():
+    send = {"tool": "press", "args": {"element": "e1"}}
+    ask = {"tool": "ask", "args": {"question": 'Send "hi"?', "confirm": send}}
+    for decider in ("", "simple"):
+        nxt = await vc.next_call(goal="send hi", corrections=[], access=None, map_={"elements": []}, decider=decider or "default",
+                                 history=[{"call": ask, "result": {"ok": True, "answer": "ok wait, don't send it"}}])
+        assert nxt.call["tool"] == "ask" and nxt.call["args"]["confirm"] == send and nxt.by == "guard"
+        nxt = await vc.next_call(goal="send hi", corrections=[], access=None, map_={"elements": []}, decider=decider or "default",
+                                 history=[{"call": ask, "result": {"ok": True, "answer": "yes"}}])
+        assert nxt.call == send and nxt.by == "confirmed"

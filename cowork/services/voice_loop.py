@@ -28,7 +28,7 @@ from typing import Any
 
 from cowork.services import tool_router
 # A control whose press sends, deletes or pays is asked first: computer-api.1's guard words, one list for both contracts.
-from cowork.services.voice_computer import _DELETES, _SENDS
+from cowork.services.voice_computer import _DELETES, _SENDS, said_yes
 
 logger = logging.getLogger(__name__)
 
@@ -320,10 +320,18 @@ def _confirmed(history: list[dict]) -> dict | None:
         return None
     last = history[-1] if isinstance(history[-1], dict) else {}
     step, result = last.get("step") or {}, last.get("result") or {}
-    if step.get("action") == "ask" and isinstance(step.get("confirm_step"), dict) and re.match(
-            r"(?i)^\W*(?:yes|yeah|yep|sure|ok(?:ay)?|go ahead|do it|send it|s[ií]|dale)\b", str(result.get("answer") or "")):
+    if step.get("action") == "ask" and isinstance(step.get("confirm_step"), dict) and said_yes(result) is True:
         return step["confirm_step"]
     return None
+
+
+def _ask_again(history: list[dict]) -> dict | None:
+    """Our confirm ask once more when the answer started like a yes but didn't stay one ("yeah no", "ok wait")."""
+    last = history[-1] if history and isinstance(history[-1], dict) else {}
+    step = last.get("step") or {}
+    if step.get("action") != "ask" or not isinstance(step.get("confirm_step"), dict):
+        return None
+    return dict(step) if said_yes(last.get("result") or {}) is None else None
 
 
 def _done_unverified(step: dict, history: list[dict]) -> bool:
@@ -391,8 +399,8 @@ async def next_step(*, goal: str, corrections: list[str], state: dict, history: 
     started = time.monotonic()
     history = [h for h in history if isinstance(h, dict)][-MAX_HISTORY:]
     out = Next()
-    if (yes := _confirmed(history)) is not None:
-        out.step, out.by = yes, "confirmed"
+    if (yes := _confirmed(history)) is not None or (yes := _ask_again(history)) is not None:
+        out.step, out.by = yes, "confirmed" if yes.get("action") != "ask" else "guard"
         out.ms = int((time.monotonic() - started) * 1000)
         _log(out, goal)
         return out

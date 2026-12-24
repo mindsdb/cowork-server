@@ -190,6 +190,11 @@ async def test_return_in_a_terminal_is_asked_with_the_exact_text_then_run_on_yes
     models.decide.append(("ask", {"question": "What should I change?"}))
     got = await _next(models, "type ship it in the backend terminal and run it", TERMINAL, [_ran(typed), no])
     assert got.step["action"] == "ask" and got.by == "decisions"
+    # "yeah no" and "ok wait" start like a yes: the same question again, nothing run and no model asked.
+    for held in ("yeah no", "ok wait, don't run it"):
+        again = {"step": asked["step"], "result": {"ok": True, "answer": held}}
+        got = await _next(models, "type ship it in the backend terminal and run it", TERMINAL, [_ran(typed), again])
+        assert got.by == "guard" and got.step == asked["step"] and models.decided == 2
 
 
 async def test_a_send_button_is_asked_with_the_draft(monkeypatch):

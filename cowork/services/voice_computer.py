@@ -998,18 +998,46 @@ def guarded(call: dict, m: Map, history: list[dict]) -> tuple[dict, str]:
     return call, ""
 
 
+#: The words of a whole yes: the answer is only these ("yes", "ok, send it", "sí, dale"), nothing more.
+_YES_WORDS = re.compile(
+    r"(?:yes|yeah|yep|yup|ya|sure|ok|okay|alright|right|correct|confirm(?:ed)?|go(?: ahead| for it)?|"
+    r"(?:do|send|post|delete|pay) (?:it|that)|please|now|thanks|thank you|s[ií]|dale|claro|vale|listo|that'?s right)")
+_WHOLE_YES = re.compile(rf"(?:{_YES_WORDS.pattern})(?: (?:{_YES_WORDS.pattern}))*")
+#: An answer that starts like a yes ("yeah no", "ok wait, don't send it", "yes but not to Dana"): asked again.
+_STARTS_YES = re.compile(rf"(?:{_YES_WORDS.pattern})\b")
+
+
+def said_yes(result: dict) -> bool | None:
+    """Whether the person's answer to a confirm ask is a yes: the client's own reading (result.yes) when it sent one,
+    else True only for an answer that is a yes and nothing else; None for one that starts like a yes and then holds,
+    negates or changes something (asked again); False otherwise."""
+    if isinstance(result.get("yes"), bool):
+        return result["yes"]
+    said = " ".join(re.sub(r"[^\w\s'’]", " ", str(result.get("answer") or "")[:500].lower()).replace("’", "'").split())
+    if _WHOLE_YES.fullmatch(said):
+        return True
+    return None if _STARTS_YES.match(said) else False
+
+
 def _confirmed(history: list[dict]) -> dict | None:
+    """The call the person just said a whole yes to (the last history entry is our ask with its confirm)."""
+    ask = _confirm_ask(history)
+    return ask["args"]["confirm"] if ask is not None and said_yes(history[-1].get("result") or {}) is True else None
+
+
+def _confirm_ask(history: list[dict]) -> dict | None:
     if not history:
         return None
-    last = history[-1]
-    call, result = last.get("call") or {}, last.get("result") or {}
-    confirm = (call.get("args") or {}).get("confirm")
-    if call.get("tool") != "ask" or not isinstance(confirm, dict):
+    call = history[-1].get("call") or {}
+    return call if call.get("tool") == "ask" and isinstance((call.get("args") or {}).get("confirm"), dict) else None
+
+
+def _ask_again(history: list[dict]) -> dict | None:
+    """Our confirm ask once more when the answer started like a yes but didn't stay one ("yeah no", "ok wait")."""
+    ask = _confirm_ask(history)
+    if ask is None or said_yes(history[-1].get("result") or {}) is not None:
         return None
-    if isinstance(result.get("yes"), bool):  # the client's own reading of the answer
-        return confirm if result["yes"] else None
-    said = str(result.get("answer") or "")
-    return confirm if re.match(r"(?i)^\W*(?:yes|yeah|yep|sure|ok(?:ay)?|go ahead|do it|send it|s[ií]|dale)\b", said) else None
+    return {"tool": "ask", "args": dict(ask["args"]), "why": "the answer wasn't a clear yes"}
 
 
 # -- progress --------------------------------------------------------------------------------------------------------
@@ -1167,6 +1195,9 @@ async def next_call(*, goal: str, corrections: list[str], map_: dict, history: l
     out = Next()
     if (yes := _confirmed(history)) is not None:
         out.call, out.by = yes, "confirmed"
+        return _done(out, started, goal)
+    if again := _ask_again(history):
+        out.call, out.by = again, "guard"
         return _done(out, started, goal)
     m = Map.of(map_)
     if place := place_first(goal, m, history):
@@ -1641,6 +1672,9 @@ async def simple_call(*, goal: str, corrections: list[str], map_: dict, history:
     out = Next()
     if (yes := _confirmed(history)) is not None:
         out.call, out.by = yes, "confirmed"
+        return _done(out, started, goal)
+    if again := _ask_again(history):
+        out.call, out.by = again, "guard"
         return _done(out, started, goal)
     m = Map.of(map_)
 
