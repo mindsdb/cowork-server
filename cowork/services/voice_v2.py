@@ -2703,7 +2703,7 @@ async def confirm_change(access: tool_router.Access, action: str, question: str,
             name, _ = _call(result)
             if result.error:
                 out["why"] = "timeout" if "timeout" in str(result.error) else "model_failed"
-            elif name == "proceed" and (result.p is None or result.p >= CONFIRM_PROCEED_P):
+            elif name == "proceed" and result.p is not None and result.p >= CONFIRM_PROCEED_P:  # no confidence: stop
                 out = {"choice": "proceed"}
             elif name in ("stop", "change"):
                 out = {"choice": name}

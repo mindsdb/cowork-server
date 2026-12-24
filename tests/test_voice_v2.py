@@ -2367,6 +2367,7 @@ def _confirm_router(monkeypatch, name="", p=0.9, error=None, raises=None):
 @pytest.mark.parametrize("name, p, want", [("proceed", 0.9, {"choice": "proceed"}), ("stop", 0.8, {"choice": "stop"}),
                                            ("change", 0.7, {"choice": "change"}),
                                            ("proceed", 0.4, {"choice": "stop", "why": "unsure"}),
+                                           ("proceed", None, {"choice": "stop", "why": "unsure"}),  # no confidence
                                            ("", None, {"choice": "stop", "why": "unsure"})])
 async def test_a_change_of_mind_after_a_yes_is_picked_and_fails_closed(monkeypatch, caplog, name, p, want):
     seen = _confirm_router(monkeypatch, name, p)
