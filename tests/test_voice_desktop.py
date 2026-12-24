@@ -403,8 +403,8 @@ def test_every_fixture_validates_and_the_file_is_byte_stable():
 # ── option 3: how's Anton doing ────────────────────────────────────────────
 
 
-def _sse(role: str, content: str) -> str:
-    data = {"type": "response.in_progress", "thought_role": role, "content": content}
+def _sse(role: str, content: str, **fields) -> str:
+    data = {"type": "response.in_progress", "thought_role": role, "content": content, **fields}
     return f"event: response.in_progress\ndata: {json.dumps(data)}\n\n"
 
 
@@ -417,6 +417,10 @@ def test_the_running_turns_latest_progress_event_is_its_step(monkeypatch, tmp_pa
         {"seq": 1, "type": "sse", "data": {"sse": _sse("thought.scratchpad.start", "scratchpad")}},
         {"seq": 2, "type": "sse", "data": {"sse": _sse("thought.tool_call.progress", "Charting Q3 by region")}},
         {"seq": 3, "type": "sse", "data": {"sse": "event: response.output_text.delta\ndata: {}\n\n"}},
+        # What a cell showed the user is output, not a step.
+        {"seq": 4, "type": "sse", "data": {
+            "sse": _sse("thought.tool_call.message", "```text\na/\n```", tool_name="print_to_user"),
+        }},
     ]
     path.write_text("".join(json.dumps(r) + "\n" for r in records))
     handle = SimpleNamespace(buffer=SimpleNamespace(path=path))

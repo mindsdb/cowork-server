@@ -556,7 +556,10 @@ def latest_progress(conversation_id: str) -> str:
             data = json.loads(next(line[6:] for line in sse.splitlines() if line.startswith("data: ")))
         except (ValueError, StopIteration, AttributeError):
             continue
-        if isinstance(data, dict) and data.get("thought_role") in _PROGRESS_ROLES and str(data.get("content") or "").strip():
+        if not isinstance(data, dict) or data.get("thought_role") not in _PROGRESS_ROLES:
+            continue
+        # The text a cell showed the user is output, not what Anton is doing.
+        if data.get("tool_name") != "print_to_user" and str(data.get("content") or "").strip():
             return _line(data["content"], MAX_WORK_CHARS)
     return ""
 
