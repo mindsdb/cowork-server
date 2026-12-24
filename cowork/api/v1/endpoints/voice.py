@@ -481,15 +481,26 @@ async def voice_consult_route(
     return done.as_response()
 
 
+#: How long opening the person's planning model may take (their settings and providers), at most.
+PLANNING_OPEN_TIMEOUT_S = 5.0
+
+
 async def _planning_backend(scope: TenantScope) -> Any:
     """The planning model the person selected, through their providers (``resolved_planning_model``, as their turns
-    plan); None when none is set or reachable, never another model."""
+    plan); None when none is set or reachable in time (PLANNING_OPEN_TIMEOUT_S, or what is left of a /voice/next
+    round), never another model."""
     from cowork.services import quick_edit
 
-    try:
+    async def opened() -> Any:
         settings = await quick_edit.load_user_settings(scope)
         planning = getattr(settings, "resolved_planning_model", None)
         return await quick_edit.resolve_backend(scope, settings) if planning else None
+
+    try:
+        return await asyncio.wait_for(opened(), voice_computer.left(PLANNING_OPEN_TIMEOUT_S))
+    except asyncio.TimeoutError:
+        logger.warning("voice step consult: the planning model didn't open in time")
+        return None
     except Exception:
         logger.warning("voice step consult: no planning model to ask", exc_info=True)
         return None
@@ -921,27 +932,34 @@ async def voice_next_step(
     access = await tool_router.access_for(scope, bearer=mindshub_credential(request), org_bearer=caller_bearer(request))
     planning = _Planning(scope)
     try:
-        if body.map is not None:
-            from cowork.services import voice_desktop
-
-            try:
-                map_ = voice_computer.held_map(f"{voice_desktop.owner_of(scope)}:{body.run_id}" if body.run_id else "", body.map)
-            except voice_computer.MapResend:
-                raise HTTPException(status_code=409, detail={"code": "map_resend", "message": "Send the whole map."}) from None
-            done: Any = await voice_computer.next_call(goal=body.goal, corrections=body.corrections, map_=map_,
-                                                       history=body.history, access=access, planning=planning,
-                                                       decider="simple" if body.decider == "simple" else "default",
-                                                       screen=body.screen if body.decider == "simple" else None,
-                                                       run_key=f"{voice_desktop.owner_of(scope)}:{body.run_id}" if body.run_id
-                                                       else "")
-            await asyncio.to_thread(voice_computer.record_round, done, "simple" if body.decider == "simple" else "default")
-        else:
-            done = await voice_loop.next_step(goal=body.goal, corrections=body.corrections, state=body.state,
-                                              history=body.history, access=access, planning=planning)
+        with voice_computer.round_deadline():  # one deadline for the whole round, every model call within it
+            done = await _next_in_round(body, scope, access, planning)
     finally:
         await planning.close()
     response.headers["X-Voice-Loop-Ms"] = str(done.ms)
     return done.as_response()
+
+
+async def _next_in_round(body: "VoiceNextRequest", scope: TenantScope, access: Any, planning: "_Planning") -> Any:
+    """One /voice/next round: a computer-api.1 call over a map, else a step-loop.1 step over a state."""
+    if body.map is not None:
+        from cowork.services import voice_desktop
+
+        try:
+            map_ = voice_computer.held_map(f"{voice_desktop.owner_of(scope)}:{body.run_id}" if body.run_id else "", body.map)
+        except voice_computer.MapResend:
+            raise HTTPException(status_code=409, detail={"code": "map_resend", "message": "Send the whole map."}) from None
+        done: Any = await voice_computer.next_call(goal=body.goal, corrections=body.corrections, map_=map_,
+                                                   history=body.history, access=access, planning=planning,
+                                                   decider="simple" if body.decider == "simple" else "default",
+                                                   screen=body.screen if body.decider == "simple" else None,
+                                                   run_key=f"{voice_desktop.owner_of(scope)}:{body.run_id}" if body.run_id
+                                                   else "")
+        await asyncio.to_thread(voice_computer.record_round, done, "simple" if body.decider == "simple" else "default")
+    else:
+        done = await voice_loop.next_step(goal=body.goal, corrections=body.corrections, state=body.state,
+                                          history=body.history, access=access, planning=planning)
+    return done
 
 
 #: How long a round waits for the person's connections, and how long a read is reused (they change rarely).

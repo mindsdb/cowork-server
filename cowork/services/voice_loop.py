@@ -387,7 +387,8 @@ async def _decide(access: tool_router.Access, prompt: str, timeout: float, *, to
     from cowork.services import voice_v2
 
     result = await tool_router.route(target=access.target, model=access.model, tools=tools or TOOLS, state=prompt,
-                                     threshold=0.0, timeout_seconds=timeout, purpose="voice_loop", instructions=SYSTEM,
+                                     threshold=0.0, timeout_seconds=voice_computer.left(timeout), purpose="voice_loop",
+                                     instructions=SYSTEM,
                                      none="None of these is the next step.", fill=fill)
     name, args = voice_v2._call(result)
     return name, args, str(result.model or access.model or "")
@@ -397,7 +398,7 @@ async def _plan(llm: Any, prompt: str, timeout: float) -> tuple[str, dict, str]:
     from cowork.services.voice_consult import anton_tools
 
     answer = await asyncio.wait_for(llm.plan(system=SYSTEM, messages=[{"role": "user", "content": [{"type": "text", "text": prompt}]}],
-                                             tools=anton_tools(TOOLS), max_tokens=MAX_TOKENS), timeout)
+                                             tools=anton_tools(TOOLS), max_tokens=MAX_TOKENS), voice_computer.left(timeout))
     calls = answer.tool_calls or []
     if not calls:
         return "", {}, str(getattr(answer, "model", "") or getattr(llm, "planning_model", "") or "")

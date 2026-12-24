@@ -27,6 +27,8 @@ call to run on yes. Contracts: ``evals/voice_agent/datasets/v2/fixtures/computer
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import json
 import logging
 import re
@@ -57,6 +59,25 @@ MAX_TEXT = 2_000
 DECIDE_TIMEOUT_S = 6.0
 PLAN_TIMEOUT_S = 12.0
 FILL_TIMEOUT_S = 6.0
+#: One /voice/next round, all of it: every model call after the first gets what is left (round_deadline, left).
+ROUND_DEADLINE_S = 15.0
+_round_ends: contextvars.ContextVar[float | None] = contextvars.ContextVar("voice_round_ends", default=None)
+
+
+@contextlib.contextmanager
+def round_deadline(seconds: float = ROUND_DEADLINE_S):
+    """One deadline for the round inside: each model call waits at most what is left of it."""
+    token = _round_ends.set(time.monotonic() + seconds)
+    try:
+        yield
+    finally:
+        _round_ends.reset(token)
+
+
+def left(timeout: float) -> float:
+    """*timeout*, cut to what is left of the round's deadline (a sliver once it has passed, so the call times out)."""
+    ends = _round_ends.get()
+    return timeout if ends is None else max(0.01, min(timeout, ends - time.monotonic()))
 VISION_TIMEOUT_S = 20.0
 MAX_TOKENS = 800
 #: A decisions-model pick below this is the planning model's to make.
@@ -1177,7 +1198,7 @@ async def _decide(access: tool_router.Access, tools: list[dict], state: str, fil
     from cowork.services import voice_v2
 
     result = await tool_router.route(target=access.target, model=access.model, tools=tools, state=state, threshold=0.0,
-                                     timeout_seconds=timeout, purpose="voice_computer", instructions=SYSTEM,
+                                     timeout_seconds=left(timeout), purpose="voice_computer", instructions=SYSTEM,
                                      none="None of these is the next step.", fill=fill)
     name, args = voice_v2._call(result)
     return name, args, str(result.model or access.model or ""), result.p
@@ -1189,7 +1210,7 @@ async def _plan(llm: Any, tools: list[dict], state: str, timeout: float, system:
 
     content = [*(images or []), {"type": "text", "text": state}]
     answer = await asyncio.wait_for(llm.plan(system=system, messages=[{"role": "user", "content": content}],
-                                             tools=anton_tools(tools), max_tokens=MAX_TOKENS), timeout)
+                                             tools=anton_tools(tools), max_tokens=MAX_TOKENS), left(timeout))
     calls = answer.tool_calls or []
     model = str(getattr(answer, "model", "") or getattr(llm, "planning_model", "") or "")
     if not calls:
@@ -1984,7 +2005,7 @@ async def resolve(command: str, map_: dict, *, access: tool_router.Access | None
 
             result = await tool_router.route(target=access.target, model=access.model, tools=[tool], state=json.dumps(
                 {"command": command[:500], "front_app": m.front_app}, ensure_ascii=False), threshold=DECIDE_MIN_P,
-                timeout_seconds=timeout, purpose="voice_computer_resolve",
+                timeout_seconds=left(timeout), purpose="voice_computer_resolve",
                 instructions="Pick what the person's command asks to bring up on their computer.",
                 none="The command names none of these.")
             name, args = voice_v2._call(result)

@@ -1166,3 +1166,33 @@ def test_a_line_break_typed_into_a_chat_composer_is_asked_as_a_send():
     mail = slack()
     mail["apps"][0]["name"], mail["window"]["title"] = "Mail", "New Message"
     assert vc.guarded(call, vc.Map.of(mail), []) == (call, "")  # a mail body takes new lines
+
+
+async def test_one_deadline_bounds_the_whole_round_and_every_later_call_gets_what_is_left(monkeypatch):
+    """A slow decisions model and a slow planner can't add up past the round's deadline (worst case was over 54 s)."""
+    import asyncio
+
+    asked: list[float] = []
+
+    async def slow_route(**kwargs):
+        asked.append(kwargs["timeout_seconds"])
+        await asyncio.sleep(kwargs["timeout_seconds"])
+        raise asyncio.TimeoutError
+
+    class SlowPlanner:
+        async def plan(self, **kwargs):
+            await asyncio.sleep(60)
+
+    async def planning():
+        return SlowPlanner()
+
+    monkeypatch.setattr(tool_router, "route", slow_route)
+    started = time.monotonic()
+    with vc.round_deadline(0.6):
+        got = await vc.next_call(goal="search for acmehub", corrections=[], map_=slack(), history=[], access=ACCESS,
+                                 planning=planning)
+    assert time.monotonic() - started < 1.5 and got.call is not None
+    assert asked and all(t <= 0.6 for t in asked)
+    assert vc.left(6.0) == 6.0  # outside a round: the call's own timeout
+    with vc.round_deadline(0.0):
+        assert vc.left(6.0) == 0.01
