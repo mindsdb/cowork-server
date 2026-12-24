@@ -365,6 +365,26 @@ def test_the_editor_and_its_checks_get_the_preview_policy(client, fake_anton, ar
     assert got == {"editor": ("parsed", preview_policy()), "checks": ("parsed", preview_policy())}
 
 
+def test_the_editors_checks_get_the_desktops_page_checker(client, fake_anton, artifact, monkeypatch):
+    _folder, _metadata, artifact_id = artifact
+    got = []
+
+    def select_checker(kind, *, slug, preview_checker, page_checker=None):
+        got.append(page_checker)
+        return FakePreviewChecker(preview_checker, slug)
+
+    monkeypatch.setattr(
+        quick_ep, "page_checker_kwargs",
+        lambda target: {"page_checker": "the app's browser"} if target is select_checker else {},
+    )
+    api = replace(fake_anton.api(), checkers=SimpleNamespace(select_checker=select_checker))
+    monkeypatch.setattr(quick_edit_service, "anton_quick_edit", lambda: api)
+    response = post(client, artifact_id)
+
+    assert response.status_code == 200, response.text
+    assert got == ["the app's browser"]
+
+
 def test_a_failed_preview_answer_reaches_done_with_its_findings(client, fake_anton, artifact):
     _folder, _metadata, artifact_id = artifact
 

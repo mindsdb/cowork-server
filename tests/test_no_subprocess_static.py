@@ -352,6 +352,18 @@ ALLOWLIST = (
         "input or an agent's file; the watched paths reach it as data on its standard input",
     ),
     (
+        "services/desktop_page_checker.py",
+        "<module>",
+        "subprocess",
+        "import backing the desktop page check below",
+    ),
+    (
+        "services/desktop_page_checker.py",
+        "DesktopPageChecker._run",
+        "subprocess.run",
+        "loads one artifact page in the desktop app's own browser; refused by _org_mode()",
+    ),
+    (
         "common/chat_session.py",
         "build_chat_session",
         "ChatSession",
