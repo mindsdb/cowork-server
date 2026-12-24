@@ -719,7 +719,7 @@ class Composed:
         return out
 
 
-def _echoed(text: str, instruction: str) -> bool:
+def echoed(text: str, instruction: str) -> bool:
     """The realtime model's text when it is only the instruction said back ("tell her I'm running late"), not text."""
     from cowork.services import voice_step
 
@@ -762,7 +762,7 @@ async def compose(
     said = voice_step.composition(say, context) or {"instruction": " ".join(str(say).split())}
     said = {**said, **{k: v for k, v in context.items() if k in ("to", "kind", "lang") and isinstance(v, str) and v.strip()}}
     out = Composed(id=f"compose_{uuid.uuid4().hex[:16]}")
-    if candidate.strip() and not _echoed(candidate, str(said.get("instruction") or say)):
+    if candidate.strip() and not echoed(candidate, str(said.get("instruction") or say)):
         out.text, out.by = candidate.strip()[:voice_v2.MAX_COMPOSED_CHARS], "realtime"
     elif llm is None:
         out.reason = "no_planning_model"

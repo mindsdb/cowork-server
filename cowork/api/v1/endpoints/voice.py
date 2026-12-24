@@ -510,7 +510,7 @@ async def _compose(body: VoiceComposeRequest, response: Response, scope: TenantS
     """A compose pick's text: the realtime model's own when it wrote it, else the person's planning model's."""
     candidate = body.candidate.strip()
     backend = None
-    if not candidate or voice_consult._echoed(candidate, body.say):
+    if not candidate or voice_consult.echoed(candidate, body.say):
         backend = await _planning_backend(scope)
         if backend is None:
             return voice_consult.Composed(reason="no_planning_model").as_response()
