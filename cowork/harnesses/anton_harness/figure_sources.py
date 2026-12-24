@@ -1002,7 +1002,7 @@ def _describe_steps(steps: Sequence[TurnStep]) -> list[_DescribedStep]:
             continue
         cell = step.cell if step.cell is not None else _cell_result(step.content)
         if step.shown:
-            # Only for matching figures: what the cell showed counts with what it printed.
+            # The matcher reads only stdout, so what the cell showed joins it.
             cell = cell or CellResult(stdout="")
             cell = cell.model_copy(update={"stdout": f"{cell.stdout}\n{step.shown}"})
         code = call.code or (cell.code if cell is not None else "")

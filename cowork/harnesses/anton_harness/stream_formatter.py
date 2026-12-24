@@ -1118,13 +1118,13 @@ async def format_responses_stream(
             # scratchpad schema allows it.
             and getattr(event, "name", "") != "scratchpad"
         ):
+            if getattr(event, "name", "") == PRINT_TO_USER and getattr(event, "id", None):
+                shown_texts.setdefault(event.id, []).append(shown_text(event.content))
             # A tool's message to the user (generate_artifact's brief when the
             # agent acts first). Its own role rather than the scratchpad
             # result's: a client that predates it ignores it instead of
             # patching it into the last scratchpad cell. Not answer text, so
             # it stays out of the persisted assistant message and the history.
-            if getattr(event, "name", "") == PRINT_TO_USER and getattr(event, "id", None):
-                shown_texts.setdefault(event.id, []).append(shown_text(event.content))
             seq += 1
             yield _event("response.in_progress", {
                 "type": "response.in_progress",
