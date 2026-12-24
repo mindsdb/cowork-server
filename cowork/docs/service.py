@@ -13,6 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .applied import without_applied
 from .hub import conv_topic, doc_topic, hub
 from .model import Doc, DocError
 from .ops import apply_ops, build_new_doc
@@ -27,9 +28,9 @@ def render_page(folder: Path, doc: Doc) -> None:
     write_html(folder, doc)
 
 
-def refresh_page(folder: Path) -> None:
-    """Re-render the page from the doc as it is now (for a change that wasn't a write)."""
-    with_doc(folder, lambda doc: render_page(folder, doc))
+def refresh_page(folder: Path, *, give_up: Callable[[], bool] | None = None) -> None:
+    """Re-render the page from the doc as it is now. ``give_up`` ends the wait for the doc's lock early."""
+    with_doc(folder, lambda doc: render_page(folder, doc), give_up=give_up)
 
 
 def create_doc(
@@ -138,4 +139,41 @@ def announce(
         logger.warning("could not announce doc change for %s", artifact_id, exc_info=True)
 
 
-__all__ = ["announce", "apply", "create_doc", "refresh_page", "render_page"]
+def announce_doc(folder: Path, doc: Doc, *, by: str, client_id: str | None = None,
+                 touched: dict[str, list[str]] | None = None, removed: dict[str, list[str]] | None = None) -> None:
+    """Tell the editors that have the doc open. ``client_id``: the one client that
+    made the change, which leaves its own event out."""
+    try:
+        hub.publish(doc_topic(folder), {
+            "type": "doc.updated",
+            "artifactId": doc["id"],
+            "rev": doc["rev"],
+            "by": by,
+            "clientId": client_id,
+            "touched": touched or {},
+            "removed": removed or {},
+            "doc": without_applied(doc),
+        })
+    except Exception:  # announcing is best-effort; the write already landed
+        logger.warning("could not announce doc change for %s", doc["id"], exc_info=True)
+
+
+def announce_in_chat(conversation_id: str, doc: Doc, *, by: str, created: bool = False,
+                     card: dict[str, Any] | None = None) -> None:
+    """Tell the conversation the change came from."""
+    try:
+        hub.publish(conv_topic(conversation_id), keep=True, event={
+            "type": "doc.created" if created else "doc.updated",
+            "artifactId": doc["id"],
+            "conversationId": conversation_id,
+            "title": doc["title"],
+            "rev": doc["rev"],
+            "by": by,
+            "card": card,
+        })
+    except Exception:  # announcing is best-effort; the write already landed
+        logger.warning("could not announce doc change for %s", doc["id"], exc_info=True)
+
+
+__all__ = ["announce", "announce_doc", "announce_in_chat", "apply", "create_doc", "ops_change", "refresh_page",
+           "render_page"]
