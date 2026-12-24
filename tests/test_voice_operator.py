@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 import re
 from datetime import datetime, timezone
@@ -1246,7 +1247,8 @@ def test_look_at_screen_is_offered_only_while_the_mac_can_be_operated():
     assert tool["description"] == (
         "Look at a window on the person's screen as a picture: by default the frontmost window that isn't Cowork on "
         "the display they're working on. Pass display (its id from <computer_screen>) or app (an app's name; 'Cowork' "
-        "for Cowork's own window) to look elsewhere."
+        "for Cowork's own window) to look elsewhere. Only to see or describe: a request to change the screen (open, "
+        "switch, go to, click, type, send) is operate_computer, never this."
     )
     props = tool["parameters"]["properties"]
     assert (props["display"]["type"], props["app"]["type"]) == ("integer", "string")
@@ -2681,3 +2683,104 @@ async def test_connectors_carry_their_own_name_and_whether_they_need_reconnectin
     assert got["connected"][0] == {"id": "gmail", "label": "Gmail", "kind": "communication", "reconnect": True}
     line = operator.connectors_line(got)
     assert "Gmail (communication, needs reconnecting)" in line and "Slack (communication)" in line
+
+
+# ── smoke test 24 Dec (anonymised): tabs, looks that claim actions, widget tools with none open ──
+
+
+async def test_a_look_reply_that_claims_it_chose_a_tab_never_speaks_and_the_change_goes_to_the_computer(
+        monkeypatch, inference, decisions_model, mac, no_server_work):
+    from cowork.services import voice_screen
+
+    async def answer_from_frame(scope, question, frame, right_now):
+        return voice_screen.VisionAnswer(
+            spoken="You're in Terminal now, and I took that as the second-to-last tab, the one beside the last.",
+            model="vision")
+
+    monkeypatch.setattr(voice_screen, "answer_from_frame", answer_from_frame)
+    body = (await _operate(_looked_for("Go to Terminal, open the tab second to last", app="Terminal"))).json()
+    [call] = body["tool_calls"]
+    assert call["name"] == "operate_computer" and call["arguments"]["goal"] == "Go to Terminal, open the tab second to last"
+    assert "took that" not in body["content"]
+    # A question whose reply is all claim says none of it: the round goes on without the look's words.
+    body = (await _operate(_looked_for("What tabs do I have in Terminal?", app="Terminal"))).json()
+    assert body["tool_calls"] == [] and "took that" not in body["content"], body
+    assert "never say you did" in voice_screen.VISION_SYSTEM
+
+
+def test_a_look_reply_keeps_only_what_it_describes():
+    from cowork.services import voice_screen
+
+    said = "There are four tabs. I took that as the third one. The last is a build log."
+    assert voice_screen.without_action_claims(said) == "There are four tabs. The last is a build log."
+    assert voice_screen.without_action_claims("The Send button is greyed out.") == "The Send button is greyed out."
+
+
+@pytest.mark.parametrize(("request_", "look_stays"), [
+    ("Go to Terminal, open the tab second to last", False), ("Can you switch tabs to the one second to last", False),
+    ("Can you click the Join button", False), ("What's on my screen?", True), ("What apps are open?", True),
+    ("Tell me what the open tab says", True),
+])
+async def test_a_look_picked_for_a_change_to_the_screen_goes_to_operate_computer(request_, look_stays):
+    look = {"content": "", "tool_calls": [{"id": "c1", "name": "look_at_screen", "arguments": {"app": "Terminal"}}]}
+    msgs = [operator.OperatorMessage(role="user", content=request_)]
+    got = operator.look_for_action(look, msgs, frozenset({"look_at_screen", "operate_computer"}))
+    assert (got is look) is look_stays
+    if not look_stays:
+        assert got["tool_calls"][0]["name"] == "operate_computer" and got["tool_calls"][0]["arguments"]["app"] == "Terminal"
+    assert operator.look_for_action(look, msgs, frozenset({"look_at_screen"})) is look  # nothing to act with
+
+
+def test_switching_tabs_is_never_a_widget_control_change():
+    offered = frozenset(operator.CAPABILITIES | {"operate_computer"})
+    for said in ("Can you switch tabs to the one second to last", "switch to the other window", "switch desktops"):
+        assert not operator.control_change(said, ["Terminal"]) and operator.widget_call(said, offered, ["Terminal"], []) is None
+    assert operator.control_change("turn the dark mode switch on", [])  # a switch control still is one
+    assert "second-to-last tab" in next(t["function"]["description"] for t in operator.DESKTOP_TOOLS
+                                        if t["function"]["name"] == "operate_computer")
+
+
+def test_widget_tools_are_offered_only_while_a_widget_is_open():
+    caps = ["open_app", "look_at_screen", "operate_computer", *sorted(operator.SCREEN_WIDGET_TOOLS)]
+    none_open = operator.without_closed_widget_tools(caps, {"widgets": []})
+    assert not set(none_open) & (operator.SCREEN_WIDGET_TOOLS - {operator.WIDGET_SHOW}) and operator.WIDGET_SHOW in none_open
+    assert not set(operator.without_closed_widget_tools(caps, {"widgets": False})) & operator.SCREEN_WIDGET_TOOLS
+    for kept in (None, {}, {"widgets": True}, {"widgets": [{"title": "Q3 chart"}]}):
+        assert operator.without_closed_widget_tools(caps, kept) == caps  # released builds and open widgets: unchanged
+
+
+async def test_the_operate_endpoint_drops_widget_tools_when_the_client_reports_none_open(monkeypatch):
+    from cowork.api.v1.endpoints import voice as endpoint
+
+    seen = []
+
+    async def run_round(*args, **kwargs):
+        seen.append(kwargs["capabilities"])
+        return SimpleNamespace(answer={"content": "", "tool_calls": []}, model="m", ms=1, route="llm")
+
+    async def connectors(scope, request, sent=None):
+        return None
+    monkeypatch.setattr(operator, "run_round", run_round)
+    monkeypatch.setattr(endpoint, "_voice_connectors", connectors)
+    caps = ["widget_change", "widget_close", "widget_show"]
+    await _operate({"messages": [{"role": "user", "content": "switch tabs"}], "capabilities": caps,
+                    "cowork": {"connectors": [], "widgets": []}})
+    assert "widget_change" not in seen[-1] and "widget_close" not in seen[-1]
+
+
+async def test_a_look_answers_within_its_one_bound_even_when_the_model_is_slow_to_open(monkeypatch):
+    """The look stays well under /voice/next's 15 s round: opening the person's model is cut at VISION_OPEN_TIMEOUT_S,
+    and the answer gets only what is left of VISION_TIMEOUT_S."""
+    import asyncio
+
+    from cowork.services import quick_edit, voice_screen
+
+    async def slow_open(scope):
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(quick_edit, "resolve_backend", slow_open)
+    monkeypatch.setattr(voice_screen, "VISION_OPEN_TIMEOUT_S", 0.1)
+    started = time.monotonic()
+    seen = await voice_screen.answer_from_frame(None, "what is this?", PICTURE, "")
+    assert seen.error == "timeout" and time.monotonic() - started < 1.0
+    assert voice_screen.VISION_OPEN_TIMEOUT_S < voice_screen.VISION_TIMEOUT_S < 15

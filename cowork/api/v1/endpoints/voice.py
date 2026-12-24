@@ -298,7 +298,8 @@ async def voice_operate(
     # there's no such tool and the LLM runs every round.
     access = await tool_router.access_for(scope, bearer=bearer, org_bearer=caller_bearer(request))
     usable = await _computer_usable(scope, zdr)
-    capabilities = voice_operator.usable_capabilities(body.capabilities, jev=access.target is not None, computer=usable)
+    capabilities = voice_operator.without_closed_widget_tools(
+        voice_operator.usable_capabilities(body.capabilities, jev=access.target is not None, computer=usable), body.cowork)
     if not usable:
         # The frontmost window and its picture are read only with computer
         # control on (the setting, a registered bridge, the organization's

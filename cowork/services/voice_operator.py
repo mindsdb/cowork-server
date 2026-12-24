@@ -348,7 +348,8 @@ DESKTOP_TOOLS.append(_tool(
     "and the goal and app are the act itself, so neither part is lost. Returns one line: what was done, or where "
     "it stopped and why. Don't ask before calling it: the app asks the person once, at the risky click. It "
     "also moves between the person's desktops (\"go to my other desktop\", \"desktop 2\") and checks them all "
-    "(\"scan my desktops\"), and reads or brings up a window on another desktop: never say it can't.",
+    "(\"scan my desktops\"), and reads or brings up a window on another desktop: never say it can't. Switching "
+    "tabs is it too (\"switch tabs\", \"go to tab 3\", \"the second-to-last tab\"), in the app in front or the one named.",
     {
         "goal": {"type": "string", "description": (
             "What to achieve in the app it acts in, in words: the act, not the reading (\"fill the signup form in "
@@ -403,7 +404,8 @@ DESKTOP_TOOLS.append(_tool(
     LOOK_AT_SCREEN,
     "Look at a window on the person's screen as a picture: by default the frontmost window that isn't Cowork on "
     "the display they're working on. Pass display (its id from <computer_screen>) or app (an app's name; 'Cowork' "
-    "for Cowork's own window) to look elsewhere.",
+    "for Cowork's own window) to look elsewhere. Only to see or describe: a request to change the screen (open, "
+    "switch, go to, click, type, send) is operate_computer, never this.",
     {
         "display": {"type": "integer", "description": "Optional: the display's id from <computer_screen>."},
         "app": {"type": "string", "description": "Optional: an app's name; 'Cowork' for Cowork's own window."},
@@ -600,6 +602,45 @@ def not_screen_twice(answer: dict[str, Any], messages: list[OperatorMessage]) ->
         return answer
     logger.info("voice operator: not screen work twice; asked", extra={"event": "voice_operator_not_screen_twice"})
     return {"content": NOT_SCREEN_ASK, "tool_calls": []}
+
+
+#: A request that changes the screen: a clause that starts with (or asks for) open, switch, go to, click, type, send
+#: ("Can you open the tab second to last", "go to Terminal and switch tabs"); "what's open?" is not one.
+_CHANGES_SCREEN = re.compile(
+    r"(?i)(?:^|[.,;!?]\s*|\band\s+(?:then\s+)?|\bthen\s+)\W*(?:(?:hey|ok(?:ay)?|so|hmm|um|please|now)\W+)*"
+    r"(?:(?:can|could|would|will) you\s+(?:please\s+)?|please\s+)?"
+    r"(?:open|switch|go to|go back to|click|tap|press|type|send|select|close|pick|choose|move to|scroll|abre|cambia|ve a)\b")
+
+
+def changes_screen(request: str) -> bool:
+    return bool(_CHANGES_SCREEN.search(str(request or "")[:MAX_MESSAGE_CHARS]))
+
+
+def look_for_action(answer: dict[str, Any], messages: list[OperatorMessage], offered: frozenset[str]) -> dict[str, Any]:
+    """A look_at_screen call for a request that changes the screen becomes operate_computer with the request as its
+    goal (in the app the look named): a look only describes, and the step would wait on a picture for nothing."""
+    calls = answer.get("tool_calls") or []
+    looks = [c for c in calls if c["name"] == LOOK_AT_SCREEN]
+    request = _person_request(messages)
+    if not looks or OPERATE_COMPUTER not in offered or not changes_screen(request):
+        return answer
+    app = str((looks[0].get("arguments") or {}).get("app") or "")
+    logger.info("voice operator: a look for a change to the screen became operate_computer",
+                extra={"event": "voice_operator_look_for_action"})
+    return {"content": "", "tool_calls": [{"id": "srv-0", "name": OPERATE_COMPUTER, "arguments": {
+        "goal": request[:voice_tools.MAX_OBJECTIVE_CHARS], **({"app": app} if app and app != "Cowork" else {})}}]}
+
+
+def without_closed_widget_tools(capabilities: list[str], cowork: dict | None) -> list[str]:
+    """The round's capabilities less the tools for widgets on screen when the client says none is open
+    (cowork.widgets an empty list) or that widgets are off (false, which also drops widget_show). A round without
+    cowork, or with widgets true (open ones not listed), keeps them all, as before."""
+    widgets = (cowork or {}).get("widgets") if isinstance(cowork, dict) else None
+    if widgets is False:
+        return [c for c in capabilities if c not in SCREEN_WIDGET_TOOLS]
+    if isinstance(widgets, list) and not widgets:
+        return [c for c in capabilities if c not in SCREEN_WIDGET_TOOLS - {WIDGET_SHOW}]
+    return capabilities
 
 
 def enforce_tiers(answer: dict[str, Any], messages: list[OperatorMessage], apps: list[str]) -> dict[str, Any]:
@@ -845,10 +886,16 @@ _CONTROL_CHANGE = re.compile(r"(?i)\b(?:move|set|slide|drag|change|turn|put|make
                              r"lower|increase|decrease|mueve|pon|cambia|sube|baja|activa|desactiva|marca)\b")
 
 
+#: A place on the computer a request moves between ("switch tabs", "switch to the other window"): never a control.
+_PLACE = re.compile(r"(?i)\b(?:tabs?|windows?|desktops?|spaces?|apps?|channels?|pages?|pestañas?|ventanas?)\b")
+
+
 def control_change(request: str, apps: list[str]) -> bool:
-    """Whether *request* changes a control (a slider, a toggle, an input) without naming an app it is in."""
+    """Whether *request* changes a control (a slider, a toggle, an input) without naming an app it is in, or a place
+    it moves between (tabs, windows, desktops)."""
     words = " ".join(str(request or "")[:MAX_MESSAGE_CHARS].split())
-    return bool(_CONTROL.search(words) and _CONTROL_CHANGE.search(words)) and not _named_app(words, apps)
+    return bool(_CONTROL.search(words) and _CONTROL_CHANGE.search(words)) and not _named_app(words, apps) \
+        and not _PLACE.search(words)
 
 
 _SAYS = re.compile(r"(?i)\b(?:the one (?:that )?(?:says|reads|is labell?ed|labell?ed|called|named|for)|labell?ed|called|named)\s+"
@@ -1548,6 +1595,8 @@ _SCREEN_RULES = (
     "look_at_screen with app set to that app, in front or not: never operate_computer or open_app for it, since "
     "nothing on screen changes. A request to fill, type or change something is operate_computer, even when it "
     "names an app to read.\n"
+    "- A request to change the screen (open, switch, go to, click, type, send: \"open the second-to-last tab\") is "
+    "operate_computer, never look_at_screen, even when it names the app to do it in.\n"
     "- With several displays, the active one is where they're working; say which display when it helps.\n"
     "- You click, type and open things on their {computer} through operate_computer: never say you can't. After a "
     "look that finds what they asked to click or open, call operate_computer with its label exactly as seen.\n"
@@ -2176,6 +2225,17 @@ async def run_round(
             return done
         if not seen.error and promised_target(seen.spoken):
             seen.spoken = without_promise(seen.spoken)  # no call follows it: never "I'll …"
+        if not seen.error and voice_screen.CLAIMS_ACTION.search(seen.spoken or ""):
+            # A look never acts: a reply that says it did or chose something is never said. A change they asked for
+            # goes to operate_computer; else only the description stays.
+            logger.info("voice operator: a look reply claimed an action", extra={"event": "voice_operator_look_claim"})
+            look_call = {"id": look_id, "name": LOOK_AT_SCREEN, "arguments": {}}
+            redo = look_for_action({"content": "", "tool_calls": [look_call]}, messages, offered)
+            if redo["tool_calls"][0]["name"] == OPERATE_COMPUTER:
+                done = finish("ok", redo, LOOK_ROUTE)
+                done.model = seen.model or done.model
+                return done
+            seen.spoken = voice_screen.without_action_claims(seen.spoken)
         if not seen.error and seen.spoken:
             if memory is not None:
                 memory.remember(voice_memory.Action(look_id, LOOK_AT_SCREEN, {}, seen.spoken))
@@ -2266,6 +2326,7 @@ async def run_round(
         message = await _ask(bearer, body)
         answer = _with_app(said_address_goals(named_goals(_turn(message, offered, widgets)), voice_screen.last_question(messages)),
                            app, installed)
+        answer = look_for_action(answer, messages, offered)
         if enforce:
             answer = enforce_tiers(answer, messages, installed)
         answer = with_produces(after_widget_tool(answer, messages))

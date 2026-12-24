@@ -36,6 +36,8 @@ MAC_SCREEN_RULES = (
     "look_at_screen with app set to that app, in front or not: never operate_computer or open_app for it, since "
     "nothing on screen changes. A request to fill, type or change something is operate_computer, even when it "
     "names an app to read.\n"
+    "- A request to change the screen (open, switch, go to, click, type, send: \"open the second-to-last tab\") is "
+    "operate_computer, never look_at_screen, even when it names the app to do it in.\n"
     "- With several displays, the active one is where they're working; say which display when it helps.\n"
     "- You click, type and open things on their Mac through operate_computer: never say you can't. After a "
     "look that finds what they asked to click or open, call operate_computer with its label exactly as seen.\n"
