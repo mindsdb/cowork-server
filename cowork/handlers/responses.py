@@ -784,11 +784,11 @@ def remote_turn_skills(
     session: ScopedSession, conv_id: UUID, *, viewer: SkillViewer | None = None
 ) -> TurnSkills:
     """The skills block for a cloud turn's request: every skill the pod's
-    agent may recall in it, and the always-on ones flagged and first
+    agent may recall in it, and the always-on ones flagged
     (cowork.services.skills.build_turn_skills). In MindsHub mode only the
     skills ``viewer`` sees; without one (a scheduled or channel turn, or one
     whose teams couldn't be read) the fail-closed viewer's. Always with
-    Cowork's own product skill (with_product_skill).
+    Cowork's own product skill, first (with_product_skill).
 
     Never None: the pod's anton recalls only what a block names, and falls
     back to whatever org skills tree its pod mounts for a request without
