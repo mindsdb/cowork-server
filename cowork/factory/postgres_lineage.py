@@ -169,8 +169,7 @@ def fenced_metadata() -> sa.MetaData:
 
 
 def metadata_statements() -> list[str]:
-    """``fenced_metadata``'s DDL for PostgreSQL, in ``create_all``'s order,
-    with each index made only for the dialect its ``ddl_if`` names."""
+    """``fenced_metadata``'s DDL for PostgreSQL, in ``create_all``'s order."""
     statements: list[str] = []
     engine = sa.create_mock_engine(
         "postgresql+psycopg2://", lambda ddl, *args, **kwargs: statements.append(str(ddl.compile(dialect=engine.dialect)).strip())

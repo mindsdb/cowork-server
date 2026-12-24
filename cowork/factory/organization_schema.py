@@ -68,7 +68,7 @@ def organization_metadata(metadata: sa.MetaData) -> sa.MetaData:
     derived = sa.MetaData()
     for table in metadata.sorted_tables:
         copy = table.to_metadata(derived)
-        _keep_each_index_on_its_dialect(source=table, copy=copy)
+        _drop_sqlites_indexes(source=table, copy=copy)
         if table.name not in SHARED_TABLES:
             _key_by_organization(table=copy, autoincrement=table.autoincrement_column)
         _write_constraints_in_one_order(copy)
@@ -88,12 +88,13 @@ def fence_statements(metadata: sa.MetaData) -> list[str]:
     return statements
 
 
-def _keep_each_index_on_its_dialect(*, source: sa.Table, copy: sa.Table) -> None:
-    """``Table.to_metadata`` drops an index's ``ddl_if``, which names the one dialect the index is made on. Two
-    indexes can share a name, one for each dialect, so each is found by its whole statement."""
-    conditions = {_statement(index): index._ddl_if for index in source.indexes}
-    for index in copy.indexes:
-        index._ddl_if = conditions[_statement(index)]
+def _drop_sqlites_indexes(*, source: sa.Table, copy: sa.Table) -> None:
+    """A model can declare two indexes of one name, one for each dialect (``ddl_if``). ``Table.to_metadata`` copies
+    both without that condition, and Alembic compares whichever of a name it meets last, so the copy keeps
+    PostgreSQL's alone. Each is found by its whole statement."""
+    sqlites = {_statement(index) for index in source.indexes if index._ddl_if and index._ddl_if.dialect == "sqlite"}
+    for index in [index for index in copy.indexes if _statement(index) in sqlites]:
+        copy.indexes.remove(index)
 
 
 def _write_constraints_in_one_order(table: sa.Table) -> None:
@@ -137,8 +138,7 @@ def _key_by_organization(*, table: sa.Table, autoincrement: sa.Column | None) ->
             _reference_by_organization(table=table, key=constraint)
     for index in [index for index in table.indexes if index.unique]:
         table.indexes.remove(index)
-        keyed = sa.Index(index.name, organization, *index.expressions, unique=True, **index.dialect_kwargs)
-        keyed._ddl_if = index._ddl_if
+        sa.Index(index.name, organization, *index.expressions, unique=True, **index.dialect_kwargs)
 
 
 def _options(key: sa.PrimaryKeyConstraint | sa.UniqueConstraint) -> dict[str, object]:

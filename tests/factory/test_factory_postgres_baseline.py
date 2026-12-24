@@ -349,6 +349,14 @@ def test_the_check_names_a_table_that_lost_its_fence(unchanged, break_it, tables
         engine.dispose()
 
 
+def test_the_tables_hold_one_index_of_each_name():
+    """The models declare some indexes twice, for SQLite and for PostgreSQL."""
+    names = [index.name for table in postgres_lineage.fenced_metadata().tables.values() for index in table.indexes]
+
+    assert sorted(names) == sorted(set(names))
+    assert "ix_library_reminder_due" in names
+
+
 @pytest.mark.postgres_service
 def test_a_second_run_changes_nothing(unchanged):
     before = _catalog(unchanged)
