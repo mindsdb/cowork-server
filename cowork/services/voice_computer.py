@@ -1459,7 +1459,11 @@ come from the map only.
 - If the list isn't in front yet, go to it first (a tab, a section, a pane).
 - When the items read hold what the question needs, call answer with the answer, short and spoken, from those items
   only. Never answer from items you haven't read.
+- When you compare or total, name the figures you used, briefly (e.g. 'signups up 184, from 1,204 to 1,388'):
+  a figure you work out stands only with the figures it comes from.
 - Ask only when you need the person; never ask again what they already answered."""
+#: The answer note: a computed figure stands only on figures the answer names (grounded).
+NAME_FIGURES = "When you compare or total, name the figures you used, briefly (e.g. 'signups up 184, from 1,204 to 1,388')."
 #: The most items the planning model reads back, newest calls first.
 MAX_ITEMS_IN_STATE = 300
 
@@ -1542,7 +1546,7 @@ def _simple_extras(m: Map, branch: str) -> list[dict]:
     def tool(name: str, about: str, props: dict, required: list[str]) -> dict:
         return {"type": "function", "function": {"name": name, "description": about, "parameters": {
             "type": "object", "properties": props, "required": required}}}
-    out = [tool("answer", "Answer the person, spoken: from what was read or noted only. Ends the run.",
+    out = [tool("answer", "Answer the person, spoken: from what was read or noted only. " + NAME_FIGURES + " Ends the run.",
                 {"text": _text("The answer, short and spoken.")}, ["text"]),
            tool("not_screen", "The goal isn't work on this screen (connecting an app or account, widgets, Cowork's own "
                 "pages, work Anton does through a connector): hand it back. Ends the run.",
@@ -1577,6 +1581,7 @@ async def _plan_round(branch: str, planner: Any, goal: str, corrections: list[st
     items, notes = _read_items(history), _notes(history)
     dropped: set[str] = set()
     note, reason, model, call = "", "", "", None
+    answer_retried = False
     for _ in range(3):
         tools = Tools(tools=[t for t in base if t["function"]["name"] not in dropped], facts=built.facts, goal=goal)
         state = _simple_state(goal, corrections, m, history, seen=seen, note=note, items=items, notes=notes)
@@ -1593,13 +1598,17 @@ async def _plan_round(branch: str, planner: Any, goal: str, corrections: list[st
         elif call is not None and call["tool"] == "answer":
             bad = grounded(call["args"]["text"], items, notes, m, screen=branch != "read")
             note = (f"Your answer was refused ({bad}): answer only from the items read" +
-                    (" (none yet: read first)." if not items else ", every number and name as they say it."))
+                    (" (none yet: read first)." if not items else
+                     f", every number and name as they say it. {NAME_FIGURES}"))
         elif call is not None and call["tool"] == "ask" and (answer := _answered(call, history)):
             bad = "asked_again"
             note = f'The person already answered that: "{answer}". Keep going with the next step.'
         reason = f"{reason}; {bad}" if reason and bad else (bad or reason)
         if not bad or bad in ("no_pick", "text_is_instruction"):
             break
+        if call is not None and call["tool"] == "answer" and items and not answer_retried:
+            answer_retried = True  # once more with the note (name the figures used), the answer still offered
+            continue
         dropped.add(call["tool"] if call is not None else "")
     if bad and call is not None and call["tool"] in ("done", "ask", "answer"):
         call = {"tool": "fail", "args": {}, "why": "no step left that meets the goal"}

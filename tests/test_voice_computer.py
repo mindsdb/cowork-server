@@ -848,6 +848,29 @@ READ_ITEMS = [{"divider": "Yesterday"}, {"author": "statsbot", "time": "9:00", "
               {"divider": "Today"}, {"author": "statsbot", "time": "9:00", "text": "Daily stats: 1,388 signups, revenue $9,020"}]
 
 
+async def test_a_total_that_doesnt_name_its_figures_is_asked_once_more_to_name_them(monkeypatch):
+    """The owner's today-vs-yesterday question: an answer computed from figures it doesn't name is refused, and the
+    planner gets one more try, the answer still offered, told to name the figures it used."""
+    goal = "how did today compare to yesterday"
+    done_read = {"call": {"tool": "read", "args": {"ref": "S2", "direction": "up"}}, "by": "planning",
+                 "result": {"ok": True, "verified": True, "items": READ_ITEMS, "reached": "divider"}}
+    assert "name the figures you used" in vc.READ_SYSTEM
+    models = SimpleModels(monkeypatch, picks=["read"], plans=[
+        ("answer", {"text": "Together the two days brought 2,592 signups."}),
+        ("answer", {"text": "Signups up 184, from 1,204 to 1,388; 2,592 over the two days."})])
+    got = await _simple(models, goal, slack(), [done_read])
+    assert got.call == {"tool": "answer", "args": {"text": "Signups up 184, from 1,204 to 1,388; 2,592 over the two days."}}
+    names, state, _ = models.planned[-1]
+    assert "answer" in names and vc.NAME_FIGURES in json.dumps(state) and got.reason == "not_grounded"
+    assert vc.NAME_FIGURES in next(t["function"]["description"] for t in vc._simple_extras(vc.Map.of(slack()), "read")
+                                   if t["function"]["name"] == "answer")
+    # Refused twice: the answer is no longer offered, so no made-up total is ever said.
+    models = SimpleModels(monkeypatch, picks=["read"], plans=[("answer", {"text": "Together 2,592 signups."})] * 2 + [
+        ("answer", {"text": "Together 2,592 signups."})])
+    got = await _simple(models, goal, slack(), [done_read])
+    assert got.call["tool"] != "answer" and len(models.planned) == 3 and "answer" not in models.planned[-1][0]
+
+
 async def test_a_question_about_the_screen_is_read_then_answered_from_the_items(monkeypatch, caplog, tmp_path):
     # Smoke test 2: "tell me about today's performance compared to yesterday" pressed pageup 12 times and kept nothing.
     goal = "tell me about today's performance compared to yesterday"
