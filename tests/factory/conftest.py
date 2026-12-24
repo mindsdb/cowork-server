@@ -34,7 +34,6 @@ from alembic.script import ScriptDirectory
 from sqlmodel import Session, SQLModel
 
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.common.settings.user_settings import current_settings_scope
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.factory import caller, connection_rules, launches, lineage, relaunch, write_path
@@ -88,24 +87,18 @@ _work_for_organization = write_path.work_for_organization
 
 @pytest.fixture(autouse=True)
 def test_organization(monkeypatch):
-    """Give the Factory's transactions on PostgreSQL ``TEST_ORGANIZATION`` where the test binds no caller, in the
-    test's own threads too, and give it to a session of cowork's own that reaches the Factory's rows. A default can
-    hide product code that lost its caller, so a test of the organization itself takes ``no_default_organization``."""
+    """Outside org mode, give the Factory's transactions on PostgreSQL ``TEST_ORGANIZATION``, in the test's own
+    threads too, and give it to a session of cowork's own that reaches the Factory's rows. In org mode a test gets
+    no default, as the server doesn't, since one would hide product code that lost its caller."""
     def organization_or_default() -> str:
-        return postgres_databases.TEST_ORGANIZATION if current_settings_scope() is None else _organization_id()
+        return _organization_id() if caller.in_org_mode() else postgres_databases.TEST_ORGANIZATION
 
     def work_for_organization_or_default(*, session: Session, org_id: str | None) -> None:
-        _work_for_organization(session=session, org_id=org_id or postgres_databases.TEST_ORGANIZATION)
+        default = None if caller.in_org_mode() else postgres_databases.TEST_ORGANIZATION
+        _work_for_organization(session=session, org_id=org_id or default)
 
     monkeypatch.setattr(caller, "organization_id", organization_or_default)
     monkeypatch.setattr(write_path, "work_for_organization", work_for_organization_or_default)
-
-
-@pytest.fixture
-def no_default_organization(test_organization, monkeypatch) -> None:
-    """Read the organization from the caller alone, as the server does."""
-    monkeypatch.setattr(caller, "organization_id", _organization_id)
-    monkeypatch.setattr(write_path, "work_for_organization", _work_for_organization)
 
 
 #: The go check's budget in these tests, in seconds, for a go (``launches.use_go``) and a relaunch

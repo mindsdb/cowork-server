@@ -7,7 +7,7 @@ PostgreSQL the lineage starts at one baseline revision in
 revisions reach at their head, and records itself in the same version table,
 ``alembic_version_factory``.
 
-The baseline's statements come from two places:
+The baseline's statements come from three places:
 
 - ``FACTORY_METADATA`` compiled for PostgreSQL: every table, column, key,
   CHECK and index the models declare, with each partial index's
@@ -16,7 +16,9 @@ The baseline's statements come from two places:
 - ``HAND_WRITTEN``: what only the SQLite revisions make, in PostgreSQL's form.
   That is the two views, the nine cascade keys to cowork's ``projects`` table
   and one CHECK. ``SQLITE_REVISION_ONLY_OBJECTS`` names their SQLite side, and
-  a test fails when the SQLite head gains an object that no entry here covers;
+  a test fails when the SQLite head gains an object that no entry here covers.
+  The indexes that serve those cascades exist on PostgreSQL alone
+  (``PROJECT_INDEXES``);
 - ``organization_schema.fence_statements``: row-level security on each table
   that has an ``org_id``. It comes last, since adding a key to a table reads
   the table, and a forced policy refuses that read.
@@ -84,6 +86,13 @@ PROJECT_CASCADE_TABLES = (
     "factory_project_worktree_folders",
 )
 
+#: The index each cascade from ``projects`` finds its rows by, as ``name: table``. The cascade names ``project_id``
+#: alone, and a fenced table's keys start with ``org_id``, so without one PostgreSQL reads the whole table, every
+#: organization's rows, for each deleted project. The aliases' model declares its own.
+PROJECT_INDEXES = {
+    f"ix_{table}_project_id": table for table in PROJECT_CASCADE_TABLES if table != "factory_code_project_aliases"
+}
+
 #: A ``timestamptz`` past every real one: the SQLite view's text sentinel
 #: ``'9999-12-31 23:59:59.999999'``, typed, so the view's columns keep their type.
 _OPEN_END = "TIMESTAMPTZ '9999-12-31 23:59:59.999999+00'"
@@ -116,8 +125,9 @@ _TURN_RECORDS_VIEW = """CREATE VIEW factory_turn_records WITH (security_invoker 
 FROM factory_turn_record_facts f LEFT JOIN factory_turn_clocks c
   ON c.session_id = f.session_id AND c.turn_index = f.turn_index AND c.ended_at = f.ended_at"""
 
-#: What only the SQLite revisions make, in PostgreSQL's form, in the order the
-#: baseline runs it, after the models' tables and indexes.
+#: What only the SQLite revisions make, in PostgreSQL's form, and
+#: ``PROJECT_INDEXES``, in the order the baseline runs them, after the models'
+#: tables and indexes.
 HAND_WRITTEN: tuple[str, ...] = (
     _MANAGED_HOOK_GAPS_VIEW,
     _TURN_RECORDS_VIEW,
@@ -126,6 +136,7 @@ HAND_WRITTEN: tuple[str, ...] = (
         "FOREIGN KEY (project_id) REFERENCES projects (id) ON DELETE CASCADE"
         for table in PROJECT_CASCADE_TABLES
     ),
+    *(f"CREATE INDEX {name} ON {table} (project_id)" for name, table in PROJECT_INDEXES.items()),
     "ALTER TABLE factory_project_modes ADD CONSTRAINT ck_factory_project_mode CHECK (mode IN ('manual', 'auto'))",
 )
 

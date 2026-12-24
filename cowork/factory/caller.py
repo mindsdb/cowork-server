@@ -15,7 +15,7 @@ import logging
 from contextvars import ContextVar
 
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.common.settings.user_settings import bind_settings_scope, current_settings_scope
+from cowork.common.settings.user_settings import bind_settings_scope
 from cowork.db.scoped import LOCAL_SCOPE, MissingTenantScopeError, TenantScope
 
 logger = logging.getLogger(__name__)
@@ -55,17 +55,25 @@ def caller_scope() -> TenantScope:
 
 
 def organization_id() -> str:
-    """The organization a transaction on PostgreSQL works for.
+    """The organization a transaction on PostgreSQL works for: the caller's
+    that the gate let into the Factory (``bound_caller``). A chat's turn has
+    an organization too, but nobody asked there whether the Factory serves it.
 
     With none it raises, since the policies would answer a read with no rows
-    and a delete with success. It also logs, since many callers catch every
-    exception to keep a side task from failing its request."""
-    scope = current_settings_scope()
+    and a delete with success."""
+    scope = bound_caller()
     if scope is None or not scope.org_mode or not scope.org_id:
-        logger.error(
-            "A Factory transaction has no organization",
-            extra={"event": "factory_organization_missing"},
-            stack_info=True,
-        )
-        raise MissingTenantScopeError("a Factory transaction on PostgreSQL has no organization")
+        raise no_organization()
     return scope.org_id
+
+
+def no_organization() -> MissingTenantScopeError:
+    """The error for work on the Factory's rows that names no organization.
+    It is logged here, since many callers catch every exception to keep a side
+    task from failing its request."""
+    logger.error(
+        "A Factory transaction has no organization",
+        extra={"event": "factory_organization_missing"},
+        stack_info=True,
+    )
+    return MissingTenantScopeError("a Factory transaction on PostgreSQL has no organization")

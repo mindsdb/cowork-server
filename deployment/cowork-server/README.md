@@ -72,6 +72,16 @@ The chart references these Secrets in the target namespace:
   the pod starts, logs `draft_host_misconfigured` at boot and keeps previews
   on srcdoc. The pod reads the key at start, so a change needs a rollout
   restart.
+- `mindsdb-secrets`, key `COWORK_FACTORY_CLOUD_ORG_IDS` — the ids of the
+  organizations the Factory is offered to, comma-separated UUIDs. They stay
+  out of the values files because this repository is public. The reference is
+  optional: without the key the Factory is offered to nobody. The pod reads
+  the key at start, so a change needs a rollout restart. A new pod refuses to
+  start on an entry that isn't a UUID, and the old pods serve on, so check the
+  rollout's status. Then `GET /api/v1/capabilities`, asked by a member of the
+  organization, answers `"factory_cloud": true`. To undo it, take the id out,
+  or delete the key, and restart the rollout. The Factory closes for the
+  organization once the last old pod has stopped, and its records stay.
 
 ## Draft-preview host
 

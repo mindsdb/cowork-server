@@ -27,7 +27,7 @@ from cowork.factory.agents_preferences import router as agents_preferences_route
 from cowork.factory.ask_routes import router as ask_router
 from cowork.factory.branch_routes import router as branch_router
 from cowork.factory.checkout import read_checkout_revision
-from cowork.factory.cloud import FactoryCaller, run_factory_work
+from cowork.factory.cloud import FactoryCaller, learn_callers_teams, run_factory_read
 from cowork.factory.contract import (
     CLAUDE_TRUST_SESSION_UNKNOWN,
     CONTINUE_NOT_DUE,
@@ -366,7 +366,9 @@ async def get_factory_state(*, include: list[FactoryStateInclude] = Query(defaul
     without ``include=repositories``, and dropped work items with no pending close are left out without
     ``include=dropped``. The parameter repeats, and an unknown value gets **422**. ``included`` names what was sent.
     """
-    return await run_factory_work(lambda: read_factory_state(
+    if "repositories" in include:
+        await learn_callers_teams()
+    return await run_factory_read(lambda: read_factory_state(
         db_uri=_db_uri(), owner_user_id=factory_owner_user_id(), include=frozenset(include),
     ))
 

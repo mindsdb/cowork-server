@@ -31,7 +31,7 @@ from cowork.factory.events import (
 from cowork.factory.kind_of_work import starting_mode
 from cowork.factory.library import (
     LibraryError, PageLocationError, delete_work_item_note_in_transaction, owned_page,
-    page_file_holds_what_cowork_wrote, publish_pending_page,
+    page_file_holds_what_cowork_wrote, pages_have_files, publish_pending_page,
 )
 from cowork.factory.library_purge import PageFileKept, clear_own_marker, settle_and_mark_in_transaction
 from cowork.factory.models import (
@@ -52,10 +52,16 @@ from cowork.factory.source_text import quote_source_text, strip_hidden_character
 from cowork.factory.work_item_contracts import (
     SourceLink, TodoCapture, WorkItem, WorkItemComment, WorkItemComments, WorkItemCreate,
 )
-from cowork.factory.work_item_repositories import local_project_in_transaction, resolve_work_item_repositories
+from cowork.factory.work_item_repositories import (
+    WorkItemProjectNotFound, local_project_in_transaction, resolve_work_item_repositories,
+)
 from cowork.factory.work_items import _owned_row, create_work_item_in_transaction
 from cowork.factory.write_path import read_transaction, write_transaction
-from cowork.services.project_access import VIEWER_WORK_ITEM_REFUSAL, require_project_editor
+from cowork.services.mindshub_client import MINDSHUB_TTL_FAIL_S, TEAMS_UNREACHABLE, MindsHubUnreachable
+from cowork.services.project_access import (
+    VIEWER_WORK_ITEM_REFUSAL, ProjectRoleRefused, current_viewer, project_audience, require_project_editor,
+)
+from cowork.services.projects import ProjectNotFoundError
 
 logger = logging.getLogger(__name__)
 
@@ -181,13 +187,32 @@ def _note_body(*, session: Session, owner: str, capture: TodoCapture) -> str:
     return "\n\n".join(parts)
 
 
-def _require_editor(*, db_uri: str, project_id: str) -> None:
+def _require_editor(*, session: Session, project_id: str) -> None:
     """Refuse a caller in org mode who can't see the Project (``WorkItemProjectNotFound``) or can only view it
-    (``ProjectRoleRefused``). It runs before any Factory transaction, since a Project shared with teams asks MindsHub
-    for the caller's, and the answer holds for the rest of the request."""
-    with Session(get_engine(db_uri)) as session:
+    (``ProjectRoleRefused``). While MindsHub can't say which teams the caller is in, a refusal that a team could turn
+    around is ``MindsHubUnreachable`` instead. A Project the caller can't see gets it whether or not it exists, so the
+    answer tells nobody that it does. The route reads the teams first (``cloud.learn_callers_teams``), so nothing here
+    waits for MindsHub."""
+    scoped = ScopedSession(session, caller_scope())
+    viewer = current_viewer(scoped.scope)
+    try:
         project = local_project_in_transaction(session=session, project_id=project_id)
-        require_project_editor(ScopedSession(session, caller_scope()), project.id, refusal=VIEWER_WORK_ITEM_REFUSAL)
+    except WorkItemProjectNotFound as missing:
+        # An id that isn't a UUID names no Project, whatever the teams are.
+        if isinstance(missing.__cause__, ProjectNotFoundError) and viewer.teams_unanswered():
+            raise _teams_unreachable() from None
+        raise
+    try:
+        require_project_editor(scoped, project.id, refusal=VIEWER_WORK_ITEM_REFUSAL)
+    except ProjectRoleRefused:
+        if viewer.may_edit_through_a_team(project_audience(scoped, project)):
+            raise _teams_unreachable() from None
+        raise
+
+
+def _teams_unreachable() -> MindsHubUnreachable:
+    # MindsHub isn't asked again for the caller's teams before that time passes.
+    return MindsHubUnreachable(TEAMS_UNREACHABLE, retry_after=int(MINDSHUB_TTL_FAIL_S))
 
 
 def capture_todo(*, db_uri: str, owner: str, capture: TodoCapture) -> WorkItem:
@@ -197,25 +222,33 @@ def capture_todo(*, db_uri: str, owner: str, capture: TodoCapture) -> WorkItem:
     Raises ``WorkItemProjectNotFound``, ``WorkItemRepositoryError`` and ``OriginPageUnknown``, each before anything
     is written and before the ticket lookup calls Linear. In org mode it looks up no ticket, since the lookup reads
     the connections of a person's own computer, and raises ``ProjectRoleRefused`` for a caller who can only view the
-    Project."""
+    Project and ``MindsHubUnreachable`` for one whose teams MindsHub couldn't name. There a repository a work item
+    can't take is left off the to-do, since its maker may not be allowed to fix it in the Project."""
     if in_org_mode():
-        _require_editor(db_uri=db_uri, project_id=capture.project_id)
+        # Before the write lock, so a refusal waits for no other write.
+        with Session(get_engine(db_uri)) as session:
+            _require_editor(session=session, project_id=capture.project_id)
     with read_transaction(db_uri=db_uri) as session:
         # The write checks the same again; a capture it will refuse never calls Linear.
-        resolve_work_item_repositories(session=session, project_id=capture.project_id, selection=None)
+        resolve_work_item_repositories(
+            session=session, project_id=capture.project_id, selection=None, leave_out_unusable=in_org_mode(),
+        )
         _origin_link(session=session, owner=owner, capture=capture)
     sources = []
     if capture.ticket_refs and not in_org_mode():
         source = ticket_source(db_uri=db_uri, project_id=capture.project_id, ticket_refs=capture.ticket_refs)
         sources = [source] if source is not None else []
     with write_transaction(db_uri=db_uri) as session:
+        if in_org_mode():
+            # The Project's sharing can change while the write waits for its lock.
+            _require_editor(session=session, project_id=capture.project_id)
         created = create_work_item_in_transaction(
             session=session, owner_user_id=owner, project_id=capture.project_id,
             item=WorkItemCreate(
                 title=capture.title, text=_note_body(session=session, owner=owner, capture=capture), sources=sources,
                 priority=capture.priority, due=capture.due,
             ),
-            item_type="todo", flow_step=None, origin=capture.origin,
+            item_type="todo", flow_step=None, origin=capture.origin, leave_out_unusable_repositories=in_org_mode(),
             mode=starting_mode(session=session, owner=owner, project_id=capture.project_id, work_kind=None),
         )
     notifier_for(db_uri=db_uri).publish()
@@ -269,21 +302,24 @@ def delete_todo(*, db_uri: str, owner: str, work_item_id: str) -> None:
     A note whose file the Save found keeps its file, even while the folder is away. The delete records its path
     so a later listing leaves it out.
 
+    Where a page has no file (``pages_have_files``) there is no move to record, so the delete is one write.
+
     Raises ``WorkItemNotFound``, ``NotRemovable``, also for the file of a note Cowork made that the delete keeps that
     way or can't reach as the folder is away, or ``LibraryError`` with ``page_file_unwritable`` when the note's file
     can't be removed, which keeps everything."""
     marked = None
     try:
-        with write_transaction(db_uri=db_uri) as session:
-            note = _removable(session=session, row=_owned_row(session=session, owner_user_id=owner,
-                                                              work_item_id=work_item_id))
-            if note is None:
-                raise NotRemovable
-            note_id = note.page_id
-            try:
-                marked = settle_and_mark_in_transaction(session=session, page=note, keep_file=False)
-            except (OSError, PageLocationError) as error:
-                raise LibraryError("page_file_unwritable") from error
+        if pages_have_files():
+            with write_transaction(db_uri=db_uri) as session:
+                note = _removable(session=session, row=_owned_row(session=session, owner_user_id=owner,
+                                                                  work_item_id=work_item_id))
+                if note is None:
+                    raise NotRemovable
+                note_id = note.page_id
+                try:
+                    marked = settle_and_mark_in_transaction(session=session, page=note, keep_file=False)
+                except (OSError, PageLocationError) as error:
+                    raise LibraryError("page_file_unwritable") from error
         with write_transaction(db_uri=db_uri) as session:
             row = _owned_row(session=session, owner_user_id=owner, work_item_id=work_item_id)
             note = _removable(session=session, row=row)

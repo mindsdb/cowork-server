@@ -1317,13 +1317,25 @@ def create_app() -> FastAPI:
 
     # No database connection freed within POOL_TIMEOUT. DatabaseBusy, a unit
     # that waited for its slot or its connection, subclasses the pool timeout,
-    # so this answers both. The web UI waits for Retry-After before it offers
-    # a retry, and the sentence names the wait for clients that don't read it.
+    # so this answers both, and so does a Factory request that waited too long
+    # for its place or the store's lock (cowork.factory.cloud). The web UI
+    # waits for Retry-After before it offers a retry, and the sentence names
+    # the wait for clients that don't read it.
     @app.exception_handler(PoolTimeoutError)
     async def _database_busy(request, exc):
         logger.warning(
-            "%s %s refused with 503: no database connection freed in time",
-            request.method, request.url.path,
+            "Request refused with 503: the database was busy",
+            extra={
+                "event": "database_busy",
+                "method": request.method,
+                "route": getattr(request.scope.get("route"), "path", None),
+                # Which wait ran out. DatabaseBusy's text is cowork's own;
+                # SQLAlchemy's stays out of the log, as every database error's does.
+                "reason": (
+                    str(exc) if isinstance(exc, DatabaseBusy)
+                    else "no database connection freed within POOL_TIMEOUT"
+                ),
+            },
         )
         return _server_busy(retry_after=busy_retry_seconds(), status_code=DatabaseBusy.status_code)
 

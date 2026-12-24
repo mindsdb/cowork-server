@@ -14,7 +14,8 @@ their URIs connect as it.
 
 The Factory's rows belong to an organization there. A test that names none
 works for ``TEST_ORGANIZATION``: ``rows`` and ``execute`` set it here, and the
-``test_organization`` fixture gives it to the Factory's own transactions.
+``test_organization`` fixture gives it to the Factory's own transactions,
+except in org mode.
 
 With ``COWORK_FACTORY_TEST_DATABASE=postgres``, ``factory_home`` hands each
 Factory test one of these databases instead of a SQLite file, so a test file

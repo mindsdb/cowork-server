@@ -158,11 +158,6 @@ deployment:
   # environment renders values.yaml alone.
   websocketEnabled: "true"
 
-  # The ids of the organizations the Factory is offered to, comma-separated
-  # (COWORK_FACTORY_CLOUD_ORG_IDS). Empty here and in every values file, since
-  # this repository is public: each environment gets its ids at rollout.
-  factoryCloudOrgIds: ""
-
   # The draft-preview host name and the one page allowed to frame a draft. The
   # draft Ingress and the COWORK_DRAFT_* variables below are templated from
   # these, so the host the links point at, the host the listener answers for
@@ -544,8 +539,15 @@ deployment:
       value: '{{ $.Values.customMcpTurnsEnabled }}'
     - name: COWORK_WS_ENABLED
       value: '{{ $.Values.websocketEnabled }}'
+    # The ids of the organizations the Factory is offered to, comma-separated.
+    # From a Secret because this repository is public, and none without the key.
+    # README.md, "Required cluster secrets", says how to set and undo it.
     - name: COWORK_FACTORY_CLOUD_ORG_IDS
-      value: '{{ $.Values.factoryCloudOrgIds }}'
+      valueFrom:
+        secretKeyRef:
+          name: mindsdb-secrets
+          key: COWORK_FACTORY_CLOUD_ORG_IDS
+          optional: true
     - name: COWORK_TURN_DATASOURCE_PRODUCER_KEY_ID
       valueFrom:
         secretKeyRef:

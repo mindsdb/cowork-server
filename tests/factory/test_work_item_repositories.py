@@ -24,9 +24,9 @@ from cowork.services.projects import ProjectService
 
 @pytest.fixture
 def project_resources(factory_work_item_project, factory_home, add_work_item_project_resources):
-    def resolve(selection=None, project_id=factory_work_item_project):
+    def resolve(selection=None, project_id=factory_work_item_project, **options):
         with read_transaction(db_uri=factory_home.db_uri) as session:
-            return resolve_work_item_repositories(session=session, project_id=project_id, selection=selection)
+            return resolve_work_item_repositories(session=session, project_id=project_id, selection=selection, **options)
 
     return add_work_item_project_resources, resolve
 
@@ -66,6 +66,10 @@ def test_only_selected_rows_require_a_remote_identity_and_a_default_branch(proje
             resolve(selection)
     assert [item.repo for item in resolve([RepositorySelection(resource_id="ok")])] == ["sample/ok"]
     assert resolve([]) == []
+    # A to-do in org mode leaves it out, and a selection that names it is refused there too.
+    assert [item.repo for item in resolve(None, leave_out_unusable=True)] == ["sample/ok"]
+    with pytest.raises(WorkItemRepositoryError, match=missing):
+        resolve([RepositorySelection(resource_id="old", base_branch="release")], leave_out_unusable=True)
 
 
 def test_a_checkout_with_no_remote_stays_a_folder_and_a_selection_of_it_names_the_missing_remote(project_resources):

@@ -16,7 +16,11 @@ Each fenced table differs from its model in four ways:
   when one person works in two organizations;
 - ``org_id`` in each foreign key to another fenced table. PostgreSQL checks a
   foreign key without the policy too, so a row could otherwise name another
-  organization's parent, and that parent's delete would remove it;
+  organization's parent, and that parent's delete would remove it. The nine
+  keys to cowork's ``projects`` (``postgres_lineage.PROJECT_CASCADE_TABLES``)
+  hold no organization, and PostgreSQL accepts another organization's project
+  there. So a route that writes one of those rows first reads the project
+  under ``caller.caller_scope``;
 - row-level security, enabled and forced, with one policy (``fence_statements``).
   FORCE holds the tables' owner to the policy, and the application's role is
   their owner. A superuser and a role with BYPASSRLS skip every policy
@@ -125,16 +129,21 @@ def _key_by_organization(*, table: sa.Table, autoincrement: sa.Column | None) ->
         table.c[autoincrement.name].autoincrement = True
     for constraint in list(table.constraints):
         if isinstance(constraint, sa.PrimaryKeyConstraint):
-            table.append_constraint(sa.PrimaryKeyConstraint(organization, *keyed_by, name=constraint.name))
+            table.append_constraint(sa.PrimaryKeyConstraint(organization, *keyed_by, **_options(constraint)))
         elif isinstance(constraint, sa.UniqueConstraint):
             table.constraints.remove(constraint)
-            table.append_constraint(sa.UniqueConstraint(organization, *constraint.columns, name=constraint.name))
+            table.append_constraint(sa.UniqueConstraint(organization, *constraint.columns, **_options(constraint)))
         elif isinstance(constraint, sa.ForeignKeyConstraint):
             _reference_by_organization(table=table, key=constraint)
     for index in [index for index in table.indexes if index.unique]:
         table.indexes.remove(index)
         keyed = sa.Index(index.name, organization, *index.expressions, unique=True, **index.dialect_kwargs)
         keyed._ddl_if = index._ddl_if
+
+
+def _options(key: sa.PrimaryKeyConstraint | sa.UniqueConstraint) -> dict[str, object]:
+    """What a key says besides its columns, such as ``deferrable`` and ``postgresql_nulls_not_distinct``."""
+    return {"name": key.name, "deferrable": key.deferrable, "initially": key.initially, **key.dialect_kwargs}
 
 
 def _reference_by_organization(*, table: sa.Table, key: sa.ForeignKeyConstraint) -> None:

@@ -289,8 +289,10 @@ def _save_version(
     A session's save marks the page unread, unless ``keep_read`` keeps its
     read mark as it was, as the coordinator's saves of the project's pages do.
 
-    The page's file stamp goes, since the file doesn't hold the new head
-    yet. A caller that knows the file holds it keeps the stamp again after.
+    The page waits for its publish (``pending_version``), unless pages have no
+    files (``pages_have_files``). Its file stamp goes, since the file doesn't
+    hold the new head yet. A caller that knows the file holds it keeps the
+    stamp again after.
     The new head's text replaces the page's words in the word index
     (``replace_page_text``).
     """
@@ -301,7 +303,7 @@ def _save_version(
     version = _append_version_to_history(session=session, page=page, body=body, actor=actor,
                                          base_version=base_version, at=at, restored_from=restored_from,
                                          summary=summary, save_id=save_id)
-    page.pending_version = version
+    page.pending_version = version if pages_have_files() else None
     markdown = _markdown(body=body)
     replace_page_text(session=session, page_id=page.page_id, text=markdown)
     synced = sync_page_asks_in_transaction(
@@ -1860,9 +1862,14 @@ def check_page_file(*, db_uri: str, page_id: str, notify: bool = True, keep_unre
     (``_keep_first_read``). With ``keep_unread``, as the watcher checks, it
     stays unread instead: nothing reads the file, and the page's stamp
     follows the file (``_follow_unread_file``).
+
+    Where pages have no files (``pages_have_files``) it reads no disk, and a
+    listed page is ``unchanged``.
     """
     with read_transaction(db_uri=db_uri) as session:
         page = session.get(LibraryPageRow, page_id)
+        if not pages_have_files():
+            return "missing" if page is None or page.trashed_at is not None else "unchanged"
         pending = page is not None and page.pending_version is not None
     published = None
     if pending:

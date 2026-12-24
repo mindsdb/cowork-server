@@ -7,7 +7,7 @@ module and run the script, never this file.
 
 from alembic import op
 
-revision = '590149f1efdc'
+revision = 'd28f072e7809'
 down_revision = None
 branch_labels = None
 depends_on = None
@@ -210,6 +210,14 @@ STATEMENTS = (
     'ALTER TABLE factory_project_modes ADD CONSTRAINT factory_project_modes_project_id_fkey FOREIGN KEY (project_id) REFERENCES projects (id) ON DELETE CASCADE',
     'ALTER TABLE factory_project_shared_contexts ADD CONSTRAINT factory_project_shared_contexts_project_id_fkey FOREIGN KEY (project_id) REFERENCES projects (id) ON DELETE CASCADE',
     'ALTER TABLE factory_project_worktree_folders ADD CONSTRAINT factory_project_worktree_folders_project_id_fkey FOREIGN KEY (project_id) REFERENCES projects (id) ON DELETE CASCADE',
+    'CREATE INDEX ix_factory_project_claude_trust_project_id ON factory_project_claude_trust (project_id)',
+    'CREATE INDEX ix_factory_project_extra_folders_project_id ON factory_project_extra_folders (project_id)',
+    'CREATE INDEX ix_factory_project_library_folders_project_id ON factory_project_library_folders (project_id)',
+    'CREATE INDEX ix_factory_project_linear_teams_project_id ON factory_project_linear_teams (project_id)',
+    'CREATE INDEX ix_factory_project_message_sessions_project_id ON factory_project_message_sessions (project_id)',
+    'CREATE INDEX ix_factory_project_modes_project_id ON factory_project_modes (project_id)',
+    'CREATE INDEX ix_factory_project_shared_contexts_project_id ON factory_project_shared_contexts (project_id)',
+    'CREATE INDEX ix_factory_project_worktree_folders_project_id ON factory_project_worktree_folders (project_id)',
     "ALTER TABLE factory_project_modes ADD CONSTRAINT ck_factory_project_mode CHECK (mode IN ('manual', 'auto'))",
     'ALTER TABLE asks ENABLE ROW LEVEL SECURITY',
     'ALTER TABLE asks FORCE ROW LEVEL SECURITY',

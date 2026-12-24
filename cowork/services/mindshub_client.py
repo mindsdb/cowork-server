@@ -224,14 +224,16 @@ class MindsHubUnreachable(HTTPException):
     """503 ``mindshub_unreachable``: a change needs an answer MindsHub
     couldn't give (the caller's teams, permissions or org members).
     Retryable, and never the 403 that would tell the caller they lack a
-    permission they may hold."""
+    permission they may hold. ``retry_after`` is the wait in seconds the
+    answer names, for a caller that tells its client one."""
 
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, *, retry_after: int | None = None) -> None:
         super().__init__(
             status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=MindsHubErrorDetail(code=MindsHubErrorCode.UNREACHABLE, message=message).model_dump(
                 mode="json"
             ),
+            headers=None if retry_after is None else {"Retry-After": str(retry_after)},
         )
 
 
