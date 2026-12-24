@@ -174,17 +174,9 @@ async def _take_the_only_connection(engine):
         pytest.fail("the turn held the pool's only connection while its model answered")
 
 
-def _logging_on(monkeypatch, logger: logging.Logger) -> None:
-    """Turn a module's logger back on for caplog. The migration tests' alembic
-    env calls fileConfig, which disables every logger that existed before it
-    for the rest of the session."""
-    monkeypatch.setattr(logger, "disabled", False)
-
-
 def _state_changes_logged(caplog) -> list[str]:
     """IllegalStateChangeError tracebacks logged so far: a session closed
-    while a worker thread still used it. Callers turn on the loggers that
-    would carry one (_logging_on)."""
+    while a worker thread still used it."""
     return [
         record.getMessage() for record in caplog.records
         if record.exc_info and type(record.exc_info[1]).__name__ == "IllegalStateChangeError"
@@ -528,8 +520,6 @@ async def test_a_stop_during_the_turn_end_save_leaves_the_stream_and_the_databas
     connection. The Stop waits for the save: the stream ends completed with
     the answer saved, or failed with nothing saved, and nothing closes a
     session a worker thread is using."""
-    _logging_on(monkeypatch, responses_mod.logger)
-    _logging_on(monkeypatch, units.logger)
     conversation_id = uuid4()
     model = PausedModel()
     monkeypatch.setattr(harness_mod, "build_chat_session", model.build)
@@ -574,8 +564,6 @@ async def test_a_cancel_during_the_turn_start_unit_waits_for_it_and_finalizes_th
     turn then ends as a cancel after its start does: the question is
     finalized rather than left pending for good, and the stream and the
     database agree."""
-    _logging_on(monkeypatch, responses_mod.logger)
-    _logging_on(monkeypatch, units.logger)
     conversation_id = uuid4()
     model = PausedModel()
     monkeypatch.setattr(harness_mod, "build_chat_session", model.build)
@@ -629,7 +617,6 @@ async def test_a_second_cancel_during_a_branchs_save_leaves_the_stream_and_the_d
     answer: a second Stop, say, or a shutdown after a Stop. It waits for the
     save, so the stream ends the way the turn did, with the frame that names
     the saved row, and no seal has to end it with a generic error."""
-    _logging_on(monkeypatch, responses_mod.logger)
     conversation_id = uuid4()
 
     async def model_fails(_session):
@@ -1330,7 +1317,6 @@ async def test_a_scheduler_poll_that_finds_the_pool_held_never_stalls_the_loop(
     """The scheduler's poll is a unit too. While the pool's only connection
     is held elsewhere, each poll is refused after POOL_TIMEOUT and says so,
     and the event loop keeps running meanwhile."""
-    _logging_on(monkeypatch, scheduler.logger)
     monkeypatch.setattr(scheduler, "_POLL_INTERVAL_SECONDS", 0)
     ticks = 0
 
@@ -1902,7 +1888,6 @@ async def test_a_connector_probe_that_finds_the_pool_full_tells_the_form_cowork_
     is busy, with the wait, the probe never starts, and the refusal is
     logged as a warning, without a traceback."""
     probe_handler = _probe_runs_against_a_stand_in_form(monkeypatch)
-    _logging_on(monkeypatch, probe_handler.logger)
 
     class _NeverStarts:
         def __init__(self, **_kwargs) -> None:
@@ -1937,7 +1922,6 @@ async def test_a_connector_probe_whose_conversation_read_is_refused_tells_the_fo
     Cowork is busy at that first refusal: no other unit is asked, and the
     probe never runs without the conversation its turn is saved into."""
     probe_handler = _probe_runs_against_a_stand_in_form(monkeypatch)
-    _logging_on(monkeypatch, probe_handler.logger)
 
     class _NeverStarts:
         def __init__(self, **_kwargs) -> None:
@@ -1987,7 +1971,6 @@ async def test_a_connector_probe_whose_settings_read_is_refused_ends_at_that_ref
     connection that frees afterwards does not put the busy text into the
     conversation's history."""
     probe_handler = _probe_runs_against_a_stand_in_form(monkeypatch)
-    _logging_on(monkeypatch, probe_handler.logger)
 
     class _NeverStarts:
         def __init__(self, **_kwargs) -> None:
@@ -2048,7 +2031,6 @@ async def test_a_connector_probe_whose_save_fails_still_ends_completed(monkeypat
     status, because the form holds the outcome, and the failed save is
     logged with its traceback."""
     probe_handler = _probe_runs_against_a_stand_in_form(monkeypatch)
-    _logging_on(monkeypatch, probe_handler.logger)
     release = asyncio.Event()
     release.set()
     monkeypatch.setattr(_PausedProbe, "probing", asyncio.Event())

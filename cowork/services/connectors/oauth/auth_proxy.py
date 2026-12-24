@@ -221,11 +221,28 @@ async def proxy_datasource_create(request: Request, settings: OAuthSettings, pay
     )
 
 
+async def proxy_datasource_overview(request: Request, settings: OAuthSettings) -> dict:
+    """auth's whole list answer: {"items": [...]}, plus "shared_with_you" and
+    "sharing" while datasource sharing is on (sharing absent when auth could
+    not read the caller's roles)."""
+    return await _relay("GET", "/v1/datasources", request=request, settings=settings, keep_code=True)
+
+
 async def proxy_datasource_list(request: Request, settings: OAuthSettings) -> list[dict]:
     """auth answers with {"items": [...]}; callers here want the rows."""
-    result = await _relay("GET", "/v1/datasources", request=request, settings=settings, keep_code=True)
-    items = result.get("items", [])
+    items = (await proxy_datasource_overview(request, settings)).get("items", [])
     return items if isinstance(items, list) else []
+
+
+async def proxy_datasource_share(
+    connection_id: int, request: Request, settings: OAuthSettings, payload: dict
+) -> dict:
+    """Replace who besides its managers may use the connection; auth decides
+    whether the caller may share, and answers 404 while sharing is off."""
+    return await _relay(
+        "PUT", f"/v1/datasources/{connection_id}/sharing",
+        request=request, settings=settings, json_body=payload, keep_code=True,
+    )
 
 
 async def proxy_datasource_detail(connection_id: int, request: Request, settings: OAuthSettings) -> dict:

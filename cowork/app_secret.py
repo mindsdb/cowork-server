@@ -168,6 +168,10 @@ class LaunchHandoffError(Exception):
 
 _handoff: LaunchHandoff | None = None
 
+# COWORK_APP_SECRET_STDIN as the spawn environment set it. Read once by cli.py before
+# load_dotenv, because .env is writable by agent code.
+_launch_protocol: str | None = None
+
 
 def get_app_secret() -> str | None:
     return _secret
@@ -191,6 +195,20 @@ def held_protocol() -> int | None:
     if _secret is not None:
         return SECRET_PROTOCOL
     return None
+
+
+def record_launch_protocol(value: str | None) -> None:
+    global _launch_protocol
+    _launch_protocol = value.strip() if value else None
+
+
+def launched_without_handoff() -> bool:
+    """Whether a desktop shell started this server with the app secret alone.
+
+    True even when that secret never arrived: such a server holds no window
+    proof either, which is what the callers care about.
+    """
+    return _launch_protocol == str(SECRET_PROTOCOL)
 
 
 def matches(given: str | None) -> bool:

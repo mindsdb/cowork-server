@@ -30,7 +30,7 @@ import logging
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from types import ModuleType
 from typing import Any
@@ -50,6 +50,7 @@ __all__ = [
     "Decisions",
     "decisions_for",
     "decisions_for_scope",
+    "decisions_to_ask",
     "direct_edit_available",
     "edits_in_place",
     "ooxml_edits_available",
@@ -312,6 +313,11 @@ class Decisions:
 
 NO_DECISIONS = Decisions(available=False)
 
+#: Why the caller's decisions model can't be asked (``decisions_to_ask``):
+#: none serves their provider, or it is Jev on MindsHub and the org has ZDR on.
+NO_DECISIONS_REASON = "no_decisions_model"
+ZDR_ON_REASON = "zdr_on"
+
 #: Stands in for the MindsHub key a hosted org's edit mints only once it runs
 #: (it keeps no stored key), so anton can say whether a model would serve it.
 _MINTED_KEY = "minted-for-this-edit"
@@ -344,7 +350,7 @@ def decisions_for(anton: AntonQuickEdit | None, user) -> Decisions:
             return NO_DECISIONS
         from cowork.harnesses.anton_harness.harness import anton_settings_for_user
 
-        from cowork.common.settings.user_settings import Provider, inference_api_key_str
+        from cowork.common.settings.user_settings import Provider, inference_api_key_str, mindshub_url_configured
 
         settings = anton_settings_for_user(user)
         # Only what the person configured decides. AntonSettings also reads
@@ -357,7 +363,10 @@ def decisions_for(anton: AntonQuickEdit | None, user) -> Decisions:
             settings.openai_base_url = getattr(user, "openai_base_url", None) or ""
         if hasattr(settings, "minds_api_key"):
             # The key turns bill with, so a desktop's decisions bill its pinned organization.
-            settings.minds_api_key = inference_api_key_str(user, Provider.MINDS_CLOUD) or ""
+            # A self-hosted server without MINDS_URL leaves it empty, as the turn's settings do.
+            settings.minds_api_key = (
+                inference_api_key_str(user, Provider.MINDS_CLOUD) if mindshub_url_configured(user) else ""
+            ) or ""
             if _hosted_minted(user):
                 settings.minds_api_key = _MINTED_KEY
         if not anton.decisions_available(settings):
@@ -374,7 +383,14 @@ def decisions_for(anton: AntonQuickEdit | None, user) -> Decisions:
     if api_key == _MINTED_KEY:
         # The edit's minted key and its base replace these (resolve_backend).
         base_url, api_key = None, None
-    return Decisions(available=True, model=model, base_url=base_url, api_key=api_key)
+    decisions = Decisions(available=True, model=model, base_url=base_url, api_key=api_key)
+    from cowork.handlers.jev_route import decision_model_for, gate_mode
+
+    if _decisions_on_mindshub(decisions) and gate_mode(user) == "jev":
+        # In MindsHub mode the decisions model is the one chosen in Settings
+        # while MindsHub lists it, else Jev: the model every other decision asks.
+        decisions = replace(decisions, model=decision_model_for(user))
+    return decisions
 
 
 async def load_user_settings(scope: TenantScope):
@@ -415,18 +431,32 @@ async def zdr_blocks(decisions: Decisions, *, scope: TenantScope, user, org_bear
         return True
 
 
+async def decisions_to_ask(
+    anton: AntonQuickEdit | None, scope: TenantScope, *, org_bearer: str = "",
+) -> tuple[Any, Decisions, str | None]:
+    """The caller's settings, their decisions model, and why it can't be
+    asked: ``NO_DECISIONS_REASON`` when none serves their provider,
+    ``ZDR_ON_REASON`` when it is Jev on MindsHub and the org has ZDR on
+    (``zdr_blocks``), None when it can. The quick-edit bar and the voice
+    call's operator both decide with it."""
+    user, decisions = await decisions_for_scope(anton, scope)
+    if not decisions.available:
+        return user, decisions, NO_DECISIONS_REASON
+    if await zdr_blocks(decisions, scope=scope, user=user, org_bearer=org_bearer):
+        return user, decisions, ZDR_ON_REASON
+    return user, decisions, None
+
+
 async def direct_edit_available(scope: TenantScope, *, org_bearer: str = "") -> bool:
     """``quickEditDirect``: whether the bar can edit directly for the caller,
     not only hand the message to the chat. False under ZDR when the decisions
     model is Jev on MindsHub (``zdr_blocks``). Never raises."""
     try:
-        user, decisions = await decisions_for_scope(anton_quick_edit(), scope)
+        _user, _decisions, blocked = await decisions_to_ask(anton_quick_edit(), scope, org_bearer=org_bearer)
     except Exception:
         logger.warning("Could not read whether quick edits can run directly", exc_info=True)
         return False
-    if not decisions.available:
-        return False
-    return not await zdr_blocks(decisions, scope=scope, user=user, org_bearer=org_bearer)
+    return blocked is None
 
 
 # ── the editor's LLM and the router's endpoint ───────────────────────────
@@ -505,30 +535,41 @@ async def _minted_backend(
     from anton.core.llm.openai import OpenAIProvider
 
     from cowork.common.settings.app_settings import MINDS_FREE_MODEL
-    from cowork.turnqueue.producer import mint_llm_block
+    from cowork.services.providers import router_model_ids
+    from cowork.turnqueue.producer import mint_llm_block, turn_coding_model, turn_zdr_blocked
 
     corr = f"quick-edit-{uuid4()}"
+    zdr_blocked = turn_zdr_blocked(settings, scope.org_id)
     block = await mint_llm_block(
         org_id=scope.org_id,
         user_id=scope.user_id,
         correlation_id=corr,
         settings=queue_settings,
         workspace_id=getattr(settings, "hub_workspace_id", "") or None,
+        coding_model=turn_coding_model(settings, scope.org_id, zdr_blocked),
+        zdr_blocked=zdr_blocked,
     )
     backend = QuickEditBackend(llm=None, minted_correlation_id=corr)
     try:
-        provider = OpenAIProvider(
-            api_key=block["api_key"],
-            base_url=block["base_url"],
-            flavor=OpenAIProvider.FLAVOR_MINDS_PASSTHROUGH,
-            **({"reasoning_effort": reasoning_effort} if reasoning_effort else {}),
-        )
+        routers = router_model_ids(settings, org_id=scope.org_id, user_id=scope.user_id)
+
+        def _provider(role_model: str) -> Any:
+            # A router takes no effort, so its role gets a provider without one.
+            effort = reasoning_effort if role_model not in routers else None
+            return OpenAIProvider(
+                api_key=block["api_key"],
+                base_url=block["base_url"],
+                flavor=OpenAIProvider.FLAVOR_MINDS_PASSTHROUGH,
+                **({"reasoning_effort": effort} if effort else {}),
+            )
+
         planning_model = model or settings.resolved_planning_model or MINDS_FREE_MODEL
+        coding_model = model or block.get("coding_model") or planning_model
         backend.llm = LLMClient(
-            planning_provider=provider,
+            planning_provider=_provider(planning_model),
             planning_model=planning_model,
-            coding_provider=provider,
-            coding_model=model or block.get("coding_model") or planning_model,
+            coding_provider=_provider(coding_model),
+            coding_model=coding_model,
         )
         if decisions.available:
             backend.route_base_url = block["base_url"]

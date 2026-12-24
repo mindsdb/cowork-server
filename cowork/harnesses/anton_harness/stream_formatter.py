@@ -395,10 +395,6 @@ _APPENDED_CONTEXT = re.compile(r"^\[[^\n]*Anton-only context[^\n]*\]$", re.MULTI
 # anton's session appends [artifact lint] after a cell that changed an
 # artifact, and [live app] after a cell that relaunched a running live app.
 _CELL_RESULT_PART = re.compile(r"^\[(?:output|logs|stderr|error|artifact lint|live app)\]\n", re.MULTILINE)
-# The note format_cell_result puts after printed output it cut short, with
-# the line breaks before the next part.
-# Newer anton follows it with a sentence on how to read files whole.
-_TRUNCATION_NOTE = re.compile(r"\n\n\.\.\. \(truncated, \d+ chars total\)[^\n]*\n*\Z")
 
 
 class _HistoryRow(BaseModel):
@@ -738,12 +734,12 @@ def _replayed_cell(result: str, *, arguments: _CellArguments) -> CellResult:
     """A cell's result as history rows hold it: its code and description
     from the call's arguments, and what it printed, the [output] part,
     without the logs, stderr, error, artifact lint and live-app lines the
-    model saw beside it, or the note on how long output cut short was."""
+    model saw beside it."""
     stdout = ""
     if result.startswith("[output]\n"):
         printed = result[len("[output]\n"):]
         next_part = _CELL_RESULT_PART.search(printed)
-        stdout = _TRUNCATION_NOTE.sub("", printed[:next_part.start()] if next_part else printed)
+        stdout = printed[:next_part.start()] if next_part else printed
     return CellResult(code=arguments.code, stdout=stdout, description=arguments.one_line_description)
 
 
@@ -838,6 +834,7 @@ async def format_responses_stream(
     event_sink: Optional[Callable[[str, dict], None]] = None,
     *,
     form_blocks: bool = False,
+    routers: frozenset[str] = frozenset(),
 ) -> AsyncIterator[str]:
     """Yield Responses-API SSE strings derived from ChatSession events.
 
@@ -852,6 +849,8 @@ async def format_responses_stream(
     left out is added to the end of the answer as one more text delta, so the
     side panel opens it and the saved answer keeps it. A channel or a
     non-streaming caller leaves it off: it has no side panel.
+
+    `routers` are the router ids (`auto`) whose replies get a served-model label.
     """
     from anton.core.llm.provider import (
         StreamAskUser,
@@ -884,10 +883,18 @@ async def format_responses_stream(
         class StreamReasoningDelta:  # type: ignore[no-redef]
             """Placeholder for pre-ENG-1109 anton; never instantiated."""
 
+    from cowork.harnesses.anton_harness.served_models import (
+        SERVED_MODEL_EVENTS,
+        served_models_event,
+        served_models_payload,
+    )
+
     resp_id = f"resp-{uuid.uuid4().hex[:12]}"
     msg_id = f"msg-{uuid.uuid4().hex[:12]}"
     seq = 0
     last_progress = 0.0
+    # Which model answered, for a router's reply label (ENG-5543).
+    served_models: dict | None = None
     collected_text: list[str] = []
     # Round-boundary paragraphing (ENG-887): armed when an LLM round
     # completes, consumed by the next text delta. `text_tail` keeps the
@@ -1493,6 +1500,9 @@ async def format_responses_stream(
         elif isinstance(event, StreamTurnEnded):
             ended_by = event.ended_by
 
+        elif isinstance(event, SERVED_MODEL_EVENTS):
+            served_models = served_models_payload(tuple(event.calls), routers)
+
     # Models that rank the system prompt's "summarize tool output" above the
     # tool's "paste this block" leave the form out of their answer.
     form = requested_form(tool_rows) if form_blocks and not failure_reply else None
@@ -1508,6 +1518,12 @@ async def format_responses_stream(
             "item_id": msg_id,
             "delta": added,
         })
+
+    if served_models is not None:
+        seq += 1
+        yield _event("response.served_models", served_models_event(
+            served_models, sequence_number=seq, item_id=msg_id,
+        ))
 
     full_text = "".join(collected_text)
     # A turn the user stops, or one that fails or stalls, never reaches this

@@ -408,6 +408,11 @@ class ComparisonService:
         destination = ProjectService(self.session).get_project(destination_project_id)
         if is_comparison_sandbox(destination.name):
             raise ValueError("Continue into a project, not into a comparison")
+        # Before anything is carried into it: a viewer of the project brings
+        # no task into it (ENG-5283, ProjectRoleRefused).
+        from cowork.services.project_access import VIEWER_RUN_REFUSAL, require_project_editor
+
+        require_project_editor(self.session, destination.id, refusal=VIEWER_RUN_REFUSAL)
         if _side_running(side, running_elsewhere):
             raise ComparisonConflictError("Wait for this side to finish its turn, or stop it, then continue")
 

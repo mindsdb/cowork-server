@@ -5,6 +5,7 @@ import uuid
 from collections.abc import Callable
 from functools import partial
 
+from cowork.coding.approvals import MCP_ELICITATION_METHOD, PERMISSIONS_METHOD, ApprovalBroker
 from cowork.coding.commands import CommandIntent
 from cowork.coding.connector_capabilities import ConnectorCapability
 from cowork.coding.context import (
@@ -531,21 +532,23 @@ class RemoteExecutionCoordinator:
 
     def _accept_turn_completed(self, run: TaskRun, event: RuntimeEvent) -> None:
         outcome = self._turn_outcome(event)
+        failed = outcome == "failed"
+        message = redact_text(str(event.payload.get("error") or "")).strip()[:4_000] or "The coding agent failed."
 
         def update(current: CodingSession) -> None:
-            current.status = SessionStatus.cancelled if outcome == "cancelled" else SessionStatus.completed
+            current.status = SessionStatus(outcome)
             current.active_turn_id = None
             current.pending_approval = None
             current.workspace_warning = None
-            current.last_error = None
+            current.last_error = message if failed else None
 
         self.store.append_event(
             run.task_id,
             CodingEvent(
-                type=EventType.session,
-                title="Stopped" if outcome == "cancelled" else "Completed",
-                text="The task workspace remains available for review and follow-up.",
-                phase="completed",
+                type=EventType.error if failed else EventType.session,
+                title={"cancelled": "Stopped", "failed": "Coding agent failed"}.get(outcome, "Completed"),
+                text=message if failed else "The task workspace remains available for review and follow-up.",
+                phase="failed" if failed else "completed",
                 source_event_id=event.id,
                 data={"computerId": run.computer_id, "runId": run.id},
             ),
@@ -554,10 +557,13 @@ class RemoteExecutionCoordinator:
 
     @staticmethod
     def _turn_outcome(event: RuntimeEvent) -> str:
-        outcome = str(event.payload.get("status") or "completed")
-        if outcome not in {"completed", "cancelled"}:
+        status = str(event.payload.get("status") or "completed")
+        if status not in {"completed", "cancelled"}:
             raise ValueError("Runtime turn completion status is invalid")
-        return outcome
+        # A worker that reports how the turn really ended puts it here. Older
+        # workers send only status, which never says failed.
+        outcome = event.payload.get("outcome")
+        return "failed" if status == "completed" and outcome == "failed" else status
 
     @staticmethod
     def _coding_event(run: TaskRun, event: RuntimeEvent) -> tuple[PendingApproval | None, CodingEvent]:
@@ -565,19 +571,31 @@ class RemoteExecutionCoordinator:
         if event.kind == "approval":
             parameters = event.payload.get("params")
             data = parameters if isinstance(parameters, dict) else {}
-            pending = PendingApproval(
-                id=str(event.payload.get("approvalId") or ""),
-                method=str(event.payload.get("method") or "runtime"),
-                kind=str(data.get("kind") or "command"),
-                title=redact_text(str(data.get("title") or "Approve agent action"))[:512],
-                detail=redact_text(str(
-                    data.get("reason") or data.get("command") or "The agent needs your approval."
-                ))[:8_192],
-                cwd=redact_text(str(data.get("cwd")))[:32_768] if data.get("cwd") else None,
-                risk=str(data.get("risk") or "review"),
-                scope=str(data.get("scope") or "once"),
-                allow_session=bool(data.get("allowSession")),
-            )
+            method = str(event.payload.get("method") or "runtime")
+            approval_id = str(event.payload.get("approvalId") or "")
+            if method in {MCP_ELICITATION_METHOD, PERMISSIONS_METHOD} or "fileChange" in method:
+                # An approved tool call runs the tool, an approved permission ask widens
+                # the sandbox, and a file change names its item and the folder it asks
+                # to write under, so the card says which, as a local card does.
+                pending = ApprovalBroker.describe(method, data).model_copy(update={"id": approval_id})
+            else:
+                # Always allow is offered only with the words it keeps, shown whole.
+                rule = data.get("sessionRule")
+                session_rule = rule if isinstance(rule, str) and rule.strip() and redact_text(rule) == rule else None
+                pending = PendingApproval(
+                    id=approval_id,
+                    method=method,
+                    kind=str(data.get("kind") or "command"),
+                    title=redact_text(str(data.get("title") or "Approve agent action"))[:512],
+                    detail=redact_text(str(
+                        data.get("reason") or data.get("command") or "The agent needs your approval."
+                    ))[:8_192],
+                    cwd=redact_text(str(data.get("cwd")))[:32_768] if data.get("cwd") else None,
+                    risk=str(data.get("risk") or "review"),
+                    scope=str(data.get("scope") or "once"),
+                    allow_session=bool(data.get("allowSession")) and session_rule is not None,
+                    session_rule=session_rule if data.get("allowSession") else None,
+                )
             return pending, CodingEvent(
                 type=EventType.approval,
                 title=pending.title,
@@ -590,6 +608,7 @@ class RemoteExecutionCoordinator:
                     "risk": pending.risk,
                     "scope": pending.scope,
                     "allowSession": pending.allow_session,
+                    "sessionRule": pending.session_rule,
                 },
             )
         if event.kind == "event":

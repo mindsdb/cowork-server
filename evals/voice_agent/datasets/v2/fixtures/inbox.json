@@ -1,0 +1,117 @@
+{
+ "id": "inbox-fixture",
+ "owner": "Alex Example",
+ "people": [
+  "Alex Example",
+  "Ana Vexler",
+  "Ben Ostrander",
+  "Cara Lindqvist",
+  "Dev Ramaswami",
+  "Eli Brandt",
+  "Fay Nakamura",
+  "Gus Petrov"
+ ],
+ "emails": [
+  {
+   "id": "m1",
+   "from": "Ana Vexler <ana@example.com>",
+   "to": [
+    "Alex Example <alex@example.com>"
+   ],
+   "cc": [
+    "Ben Ostrander <ben@example.com>",
+    "Cara Lindqvist <cara@example.com>"
+   ],
+   "subject": "Launch moved to Friday",
+   "body": "Hi all, the launch moves to Friday because QA found two blockers. Ben owns the release notes, Cara the announcement. Dev will confirm the servers by Thursday noon.",
+   "at": "2026-12-18 09:12"
+  },
+  {
+   "id": "m2",
+   "from": "Ben Ostrander <ben@example.com>",
+   "to": [
+    "Ana Vexler <ana@example.com>",
+    "Alex Example <alex@example.com>"
+   ],
+   "cc": [
+    "Cara Lindqvist <cara@example.com>"
+   ],
+   "subject": "Re: Launch moved to Friday",
+   "body": "Release notes draft is in the shared folder. Cara, can you review the second section?",
+   "at": "2026-12-18 11:40"
+  },
+  {
+   "id": "m3",
+   "from": "Fay Nakamura <fay@example.com>",
+   "to": [
+    "Alex Example <alex@example.com>"
+   ],
+   "cc": [],
+   "subject": "Invoice 0423",
+   "body": "Attached is invoice 0423 for November, due on the 30th.",
+   "at": "2026-12-17 16:05"
+  },
+  {
+   "id": "m4",
+   "from": "Gus Petrov <gus@example.com>",
+   "to": [
+    "Alex Example <alex@example.com>"
+   ],
+   "cc": [
+    "Eli Brandt <eli@example.com>"
+   ],
+   "subject": "Design review notes",
+   "body": "Eli presented the new onboarding. Two open questions: the color of the CTA and the copy on step 3.",
+   "at": "2026-12-16 14:22"
+  },
+  {
+   "id": "m5",
+   "from": "Ana Vexler <ana@example.com>",
+   "to": [
+    "Alex Example <alex@example.com>"
+   ],
+   "cc": [],
+   "subject": "Team lunch",
+   "body": "Lunch on Wednesday at 12:30, the Italian place. Reply if you can't come.",
+   "at": "2026-12-15 10:00"
+  },
+  {
+   "id": "m6",
+   "from": "Dev Ramaswami <dev@example.com>",
+   "to": [
+    "Ana Vexler <ana@example.com>",
+    "Alex Example <alex@example.com>"
+   ],
+   "cc": [
+    "Ben Ostrander <ben@example.com>"
+   ],
+   "subject": "Servers for launch",
+   "body": "Servers are ready. Load test passed at 2x expected traffic.",
+   "at": "2026-12-18 17:30"
+  },
+  {
+   "id": "m7",
+   "from": "Cara Lindqvist <cara@example.com>",
+   "to": [
+    "Alex Example <alex@example.com>"
+   ],
+   "cc": [
+    "Ana Vexler <ana@example.com>"
+   ],
+   "subject": "Announcement draft",
+   "body": "Here's the announcement draft. Ana asked for a shorter title.",
+   "at": "2026-12-18 18:02"
+  },
+  {
+   "id": "m8",
+   "from": "Eli Brandt <eli@example.com>",
+   "to": [
+    "Alex Example <alex@example.com>"
+   ],
+   "cc": [],
+   "subject": "Onboarding prototype",
+   "body": "The prototype link is in Figma. Feedback by Monday please.",
+   "at": "2026-12-14 09:30"
+  }
+ ]
+}

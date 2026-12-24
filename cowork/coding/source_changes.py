@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -14,7 +13,7 @@ def copy_source_changes(
     manager: WorkspaceManager, source: Path, target: Path, revision: str, *, source_head: str | None
 ) -> None:
     """Copy through a private index and object store; never stage the user's files."""
-    from cowork.coding.workspace import MAX_TOTAL_DIFF_BYTES, WorkspaceError
+    from cowork.coding.workspace import MAX_TOTAL_DIFF_BYTES, WorkspaceError, _shared_scratch
 
     if manager.git.run(source, "ls-files", "--unmerged").stdout:
         raise WorkspaceError("Resolve merge conflicts before including local changes")
@@ -30,8 +29,7 @@ def copy_source_changes(
         raise WorkspaceError(
             "Commit changes inside submodules before including local changes"
         )
-    with tempfile.TemporaryDirectory(prefix="cowork-source-changes-") as temporary:
-        root = Path(temporary)
+    with _shared_scratch(manager.scratch_root) as root:
         objects = root / "objects"
         objects.mkdir()
         source_objects = (source / manager.git.run(source, "rev-parse", "--git-path", "objects").stdout.strip()).resolve()

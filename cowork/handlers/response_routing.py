@@ -692,6 +692,8 @@ class RouteDecision:
     # Whether Jev expects the direct answer to need a web search; sets how
     # long the answer may take to start (`direct_answer.start_answer`).
     needs_search: bool = True
+    # The model the provider says wrote a direct answer, for a router's label (ENG-5543).
+    served_model: str | None = None
 
 
 def _condense_content(content) -> str | None:
@@ -846,6 +848,7 @@ def ineligible_reason(
     is_comparison_side: bool = False,
     is_pinned_schedule: bool = False,
     has_doc: bool = False,
+    is_computer: bool = False,
 ) -> str | None:
     """Return a deterministic delegation reason for unsupported turn shapes.
 
@@ -858,6 +861,10 @@ def ineligible_reason(
     which only the agent's doc tools can read and write; a direct reply would
     put the rewrite in the chat and leave the doc as it was. A doc that is
     merely open does not count: the gate decides, told by DOC_OPEN_MARKER.
+
+    `is_computer`: the floating widget asked for the computer (ENG-5748).
+    Only the agent has the `computer` tool, so a direct answer could only
+    say it can't act.
     """
     if is_comparison_side:
         return "comparison_side"
@@ -871,6 +878,8 @@ def ineligible_reason(
         return "connection_context_present"
     if has_doc:
         return "doc_context_present"
+    if is_computer:
+        return "computer_control"
     return None
 
 

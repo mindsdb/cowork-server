@@ -215,6 +215,12 @@ ALLOWLIST = (
     ),
     (
         "coding/check_sandbox.py",
+        "run_windows_read",
+        "subprocess.TimeoutExpired(git)",
+        "raise a timeout before starting Git if the Windows grant lookup consumed the deadline",
+    ),
+    (
+        "coding/check_sandbox.py",
         "git_metadata",
         "subprocess.run(git)",
         "read-only Git directory lookup for a local Code Project folder, refused by _org_mode()",
@@ -226,6 +232,12 @@ ALLOWLIST = (
         "shell-free commit hook inside the task's Codex sandbox, refused by _org_mode()",
     ),
     (
+        "coding/windows_setup.py",
+        "<module>",
+        "subprocess",
+        "import for its timeout error only; setup runs through check_sandbox.run_sandboxed, refused by _org_mode()",
+    ),
+    (
         "coding/workspace.py",
         "<module>",
         "subprocess",
@@ -233,7 +245,7 @@ ALLOWLIST = (
     ),
     (
         "coding/workspace.py",
-        "GitRunner.run",
+        "GitRunner.run.run_once",
         "subprocess.run",
         "fixed Git command, optionally wrapped by the bundled sandbox for filtered reads; refused in org mode",
     ),
@@ -299,6 +311,18 @@ ALLOWLIST = (
         "a conversion: a fixed command that runs cowork's own "
         "cowork.services.export_child module, never a name or path from input or "
         "an agent's file",
+    ),
+    (
+        "services/desktop_page_checker.py",
+        "<module>",
+        "subprocess",
+        "import backing the desktop page check below",
+    ),
+    (
+        "services/desktop_page_checker.py",
+        "DesktopPageChecker._run",
+        "subprocess.run",
+        "loads one artifact page in the desktop app's own browser; refused by _org_mode()",
     ),
     (
         "common/chat_session.py",

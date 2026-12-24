@@ -195,6 +195,33 @@ def own_decision_target(settings) -> "JevTarget | None":
     return JevTarget(url=url, api_key=key) if key and url else None
 
 
+def decision_model_for(settings, queue_settings=None) -> str:
+    """The decisions model this caller's decisions ask: the one chosen in
+    Settings (``decision_model``), else the deployment's default
+    (``jev_route_model``, Jev).
+
+    With the organization's own decision model ("own") the choice is the model
+    name its endpoint expects, taken as typed. On MindsHub the choice must be
+    one of the decisions models MindsHub last listed and the caller may use
+    (``minds_decision_model_enabled``, from /v1/models' ``kind: "decision"``
+    rows): one it doesn't list, or locks, falls back to the default, and so
+    does any choice before a listing was stored (such as a name typed for an
+    own model since removed). Every decision reads it: the chat route gate,
+    the add-on route, the browser, the quick-edit bar and voice."""
+    if queue_settings is None:
+        from cowork.common.settings.app_settings import TurnQueueSettings
+
+        queue_settings = TurnQueueSettings()
+    default = queue_settings.jev_route_model
+    chosen = (getattr(settings, "decision_model", "") or "").strip()
+    if not chosen:
+        return default
+    if gate_mode(settings) == "own":
+        return chosen
+    listed = settings._minds_decision_enabled_map() if hasattr(settings, "_minds_decision_enabled_map") else {}
+    return chosen if listed.get(chosen) is True else default
+
+
 def is_web_address(*, url: str) -> bool:
     """An http(s) URL with a host and no user: what a decision model's
     endpoint must be, as anton's ``DecisionsTarget`` takes it. Settings checks
@@ -374,6 +401,7 @@ async def _post_pinned(target: "JevTarget", *, headers: dict, payload: dict, tim
     from cowork.services.connectors.egress import (
         EgressHostNotPublic,
         EgressHostUnresolved,
+        ascii_host,
         connection_attempts,
         vetted_public_addresses,
     )
@@ -382,11 +410,11 @@ async def _post_pinned(target: "JevTarget", *, headers: dict, payload: dict, tim
     if url.scheme != "https" or not url.host:
         raise _EndpointRefused("not https")
     try:
-        addresses = await asyncio.to_thread(vetted_public_addresses, url.host, _RESOLVER)
+        addresses = await asyncio.to_thread(vetted_public_addresses, ascii_host(url), _RESOLVER)
     except (EgressHostUnresolved, EgressHostNotPublic) as exc:
         raise _EndpointRefused("not public") from exc
     headers = {**headers, "Host": url.netloc.decode("ascii")}
-    extensions = {"sni_hostname": url.host}
+    extensions = {"sni_hostname": ascii_host(url)}
     attempts = connection_attempts(addresses, total_seconds=timeout_seconds, fallback_seconds=1.0)
     async with httpx.AsyncClient(follow_redirects=False, trust_env=False, transport=_PINNED_TRANSPORT) as client:
         for index, (address, connect_seconds) in enumerate(attempts):

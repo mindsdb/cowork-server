@@ -248,7 +248,7 @@ def _fetch_mindshub(monkeypatch, by_query):
         async def get(self, url, **kw):
             query = url.partition("/models/")[2]
             asked.append(query)
-            status, rows = by_query[query]
+            status, rows = by_query.get(query, (200, []))
             return type("R", (), {"status_code": status, "json": staticmethod(lambda: {"data": rows})})()
 
     monkeypatch.setattr(providers.httpx, "AsyncClient", _Client)
@@ -263,7 +263,7 @@ def test_mindshub_image_models_are_asked_for_by_kind(monkeypatch):
         "": (200, [{"id": "sonnet", "kind": "chat"}]),
         "?kind=image": (200, [{"id": FLARE, "kind": "image", "enabled": True}, {"id": "stray", "kind": "chat"}]),
     })
-    assert sorted(asked) == ["", "?kind=image"]
+    assert sorted(asked) == ["", "?kind=image", "?kind=router"]
     assert listing.ids == ["sonnet"]
     assert listing.image_models == {FLARE: True}
 

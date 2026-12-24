@@ -307,7 +307,7 @@ def normalize_datasource_input(model: DatasourceCreateRequest) -> dict[str, Any]
     if not name:
         raise InvalidDatasourceInput("name is required")
 
-    return {
+    payload = {
         "connector_id": connector_id,
         "method": method,
         "name": name,
@@ -319,3 +319,8 @@ def normalize_datasource_input(model: DatasourceCreateRequest) -> dict[str, Any]
         "password": password,
         "tls": _canonical_tls(tls),
     }
+    # Sent only when given: auth refuses the budget while datasource sharing is off.
+    for budget in ("max_concurrent", "max_per_minute"):
+        if getattr(model, budget) is not None:
+            payload[budget] = getattr(model, budget)
+    return payload

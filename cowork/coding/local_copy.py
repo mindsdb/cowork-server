@@ -16,7 +16,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-from cowork.coding.contracts import DiffFile
+from cowork.coding.contracts import DiffFile, patch_counts
 from cowork.coding.workspace_key import managed_key
 
 logger = logging.getLogger(__name__)
@@ -79,6 +79,9 @@ def force_remove(path: Path) -> None:
         parent = os.path.dirname(failed)
         with suppress(OSError):
             os.chmod(parent, stat.S_IMODE(os.lstat(parent).st_mode) | stat.S_IWUSR | stat.S_IXUSR)
+            # Windows also refuses to delete a read-only file, such as a Git object.
+            if sys.platform == "win32" and stat.S_ISREG(os.lstat(failed).st_mode):
+                os.chmod(failed, stat.S_IWRITE | stat.S_IREAD)
             function(failed)
 
     if path.exists() or path.is_symlink():
@@ -165,8 +168,7 @@ class LocalCopyManager:
             new = after.get(relative)
             status = "A" if old is None else "D" if new is None else "M"
             patch, binary = self._patch(baseline / relative, workspace / relative, relative)
-            additions = sum(1 for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++"))
-            deletions = sum(1 for line in patch.splitlines() if line.startswith("-") and not line.startswith("---"))
+            additions, deletions = patch_counts(patch)
             files.append(
                 DiffFile(
                     path=relative,

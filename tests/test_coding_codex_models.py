@@ -14,7 +14,7 @@ import httpx
 import pytest
 
 from cowork.coding.contracts import PermissionMode
-from cowork.coding.engines import codex, codex_config, codex_models
+from cowork.coding.engines import codex, codex_client, codex_config, codex_models
 from cowork.coding.engines.base import EngineCredentials, EngineSessionConfig
 
 
@@ -178,6 +178,8 @@ def _install_fake_codex_sdk(*, monkeypatch, client: type) -> None:
     sdk.CodexConfig = _FakeCodexConfig
     sdk.CodexClient = client
     monkeypatch.setitem(sys.modules, "openai_codex.client", sdk)
+    # The engine builds its client from codex_client, which this module imports before the fake.
+    monkeypatch.setattr(codex_client, "PatchFilesCodexClient", client)
     monkeypatch.setattr(codex.CodexEngineSession, "_register_skill_roots", lambda self: None)
     monkeypatch.setattr(codex.CodexEngineSession, "_route_global_notifications", lambda self: None)
     monkeypatch.setattr(codex.CodexEngineSession, "_app_server_pid", lambda self: None)
@@ -313,35 +315,10 @@ def test_session_starts_on_fallback_metadata_for_unlisted_model(monkeypatch, tmp
     start = _start_fake_codex_session(monkeypatch=monkeypatch, tmp_path=tmp_path)
     assert "model_catalog_json" not in start.started[0]
     assert start.started[0]["model_auto_compact_token_limit"] == codex_config.FALLBACK_AUTO_COMPACT_TOKEN_LIMIT
-    # Only the catalog points the reviewer at a served model, so without it an
-    # Approve for me task asks the person rather than failing every review.
-    assert start.thread_params[0]["approvalsReviewer"] == "user"
-    assert start.session._approvals_reviewer == "user"
-    start.session.close()
-
-
-def test_session_tells_the_person_once_that_approvals_come_to_them(monkeypatch, tmp_path):
-    mock_catalog(monkeypatch, {"error": "upstream error"}, 500)
-    session = _start_fake_codex_session(monkeypatch=monkeypatch, tmp_path=tmp_path).session
-    monkeypatch.setattr(session._client, "next_turn_notification", lambda turn_id: SimpleNamespace(
-        method="turn/completed", payload={"turn": {"id": turn_id, "status": "completed"}},
-    ), raising=False)
-    monkeypatch.setattr(session._client, "unregister_turn_notifications", lambda turn_id: None, raising=False)
-    monkeypatch.setattr(session, "_reap_turn_commands", lambda: None)
-
-    def notices(turn_id):
-        return [event.turn_id for event in session.events(turn_id) if event.title == "Approvals will come to you"]
-
-    assert notices("turn-1") == ["turn-1"]
-    assert notices("turn-2") == []
-    session.close()
-
-
-def test_session_with_a_catalog_keeps_the_reviewer_without_a_notice(monkeypatch, tmp_path, catalog):
-    mock_catalog(monkeypatch, catalog)
-    start = _start_fake_codex_session(monkeypatch=monkeypatch, tmp_path=tmp_path)
+    # The reviewer still applies: the proxy sends its requests to the task's
+    # model, which Codex names in this header.
     assert start.thread_params[0]["approvalsReviewer"] == "auto_review"
-    assert not start.session._reviewer_notice_pending
+    assert start.started[0]["model_providers"]["mindshub"]["http_headers"] == {"x-cowork-task-model": "fable"}
     start.session.close()
 
 

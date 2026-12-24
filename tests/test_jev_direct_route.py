@@ -545,10 +545,12 @@ def _text(text):
     return StreamTextDelta(text=text)
 
 
-def _complete(tool_calls=(), stop_reason="end_turn"):
+def _complete(tool_calls=(), stop_reason="end_turn", model=None):
     from anton.core.llm.provider import StreamComplete
 
-    return StreamComplete(response=SimpleNamespace(content="", tool_calls=list(tool_calls), stop_reason=stop_reason))
+    return StreamComplete(response=SimpleNamespace(
+        content="", tool_calls=list(tool_calls), stop_reason=stop_reason, model=model,
+    ))
 
 
 def _tool_start():
@@ -669,8 +671,8 @@ async def test_the_answer_sees_more_history_than_the_gate():
 @pytest.mark.asyncio
 async def test_complete_answer_joins_the_text_or_delegates():
     assert await direct_answer.complete_answer(
-        _binding(_Provider([_text("Hi "), _text("there."), _complete()])), history=_RECALL,
-    ) == "Hi there."
+        _binding(_Provider([_text("Hi "), _text("there."), _complete(model="claude-opus-5-5")])), history=_RECALL,
+    ) == direct_answer.CompletedAnswer(text="Hi there.", served_model="claude-opus-5-5")
     # A failure part way, with nothing saved yet, still delegates.
     assert await direct_answer.complete_answer(
         _binding(_Provider([_text("Hi "), _text("there.")], raise_after=1)), history=_RECALL,
@@ -852,7 +854,7 @@ async def _answer_events(conversation_id):
     return await run_db(read, scope=LOCAL_SCOPE)
 
 
-async def _answer(chunks, *, raise_after=None, delay=0.0):
+async def _answer(chunks, *, raise_after=None, delay=0.0, served=None):
     async def events():
         for i, chunk in enumerate(chunks):
             if delay:
@@ -860,7 +862,7 @@ async def _answer(chunks, *, raise_after=None, delay=0.0):
             if raise_after is not None and i == raise_after:
                 raise RuntimeError("stream broke")
             yield _text(chunk)
-        yield _complete()
+        yield _complete(model=served)
 
     stream = events()
     first = await anext(stream)
@@ -869,7 +871,7 @@ async def _answer(chunks, *, raise_after=None, delay=0.0):
 
 async def _produce(
     monkeypatch, conversation_id, answer, *, delegate=None, lifecycle=None, started=None, first_take=None,
-    gate_key=None,
+    gate_key=None, model="opus-5-5",
 ):
     from cowork.streaming.registry import TurnLifecycle
 
@@ -892,7 +894,7 @@ async def _produce(
         original_content="what were those headline numbers again?",
         question="what were those headline numbers again?",
         route=RouteDecision(route=DIRECT_CONTEXT, reason="jev_direct", provider="jev", p_direct=0.99),
-        binding=_binding(_Provider()),
+        binding=_binding(_Provider(), model=model),
         history=_RECALL,
         trace_metadata={},
         buffer=buffer,
@@ -934,6 +936,27 @@ async def test_produce_answer_streams_then_saves_the_turn(monkeypatch):
         ("assistant", "Revenue was $4.81M, up 14.2%.", False, "cowork-direct"),
     ]
     assert created["user_message_id"]
+
+
+@pytest.mark.asyncio
+async def test_a_direct_answer_on_a_router_names_the_model_that_wrote_it(monkeypatch):
+    """ENG-5543: Auto's direct answers get the same label as its agent turns."""
+    conversation_id = await _conversation()
+    answer = await _answer(["Paris."], served="claude-sonnet-5-5")
+    handler, buffer, coro = await _produce(monkeypatch, conversation_id, answer, model="auto")
+    async def routers():
+        return frozenset({"auto"})
+
+    handler._router_ids = routers
+
+    await coro
+
+    names = _events(buffer)
+    assert names.index("response.served_models") < names.index("response.completed")
+    served = _payload(buffer.frames[names.index("response.served_models")])
+    assert (served["model"], served["served"], served["also"]) == ("auto", "claude-sonnet-5-5", [])
+    saved = [event["type"] for event in await _answer_events(conversation_id)]
+    assert "response.served_models" in saved, "saved, so a reload keeps the label"
 
 
 @pytest.mark.asyncio

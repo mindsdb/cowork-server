@@ -15,6 +15,10 @@ from cowork.coding.contracts import (
     TaskMode,
 )
 
+# Names the task's model on every inference request, for the proxy to review
+# approvals with.
+TASK_MODEL_HEADER = "x-cowork-task-model"
+
 # The SDK routes all server requests through this callback, including user input.
 ApprovalHandler = Callable[[str, dict[str, Any] | None], dict[str, Any]]
 TerminalOutputHandler = Callable[[str, str, bool], None]
@@ -25,6 +29,11 @@ TerminalExitHandler = Callable[[int | None, str | None], None]
 class EngineCredentials:
     minds_url: str
     minds_api_key: str
+    # Who the key acts for, so ZDR reads name the org (and fall back to its last answer).
+    org_id: str = ""
+    user_id: str = ""
+    # False where the key must not ask MindsHub for ZDR (a self-hosted server's unchosen auth host).
+    reads_zdr: bool = True
 
 
 @dataclass(frozen=True)
@@ -66,6 +75,7 @@ class EngineSessionConfig:
     mcp_servers: tuple[EngineMcpServer, ...] = ()
     # The connected worker keeps its identity and run credentials beside its coding tree.
     worker_storage_root: str | None = None
+    windows_local: bool = False
 
 
 @dataclass(frozen=True)

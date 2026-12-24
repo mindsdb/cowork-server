@@ -64,7 +64,7 @@ def run_dev_setup() -> None:
         database_file.parent.mkdir(parents=True, exist_ok=True)
 
     engine = get_engine(db_uri)
-    run_schema_migrations(engine, db_uri)
+    run_schema_migrations(engine, db_uri, upgrade_unstamped_store=settings.upgrade_unstamped_store)
 
     with SQLSession(engine) as session:
         if session.get(Project, GENERAL_PROJECT_ID) is None:

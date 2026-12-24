@@ -123,6 +123,15 @@ def provider_api_key_str(settings: "UserSettings", provider: "Provider") -> str:
     return val.get_secret_value() if isinstance(val, SecretStr) else ""
 
 
+def mindshub_url_configured(settings: "UserSettings") -> bool:
+    """Whether ``minds_url`` may be used as a MindsHub fallback. A self-hosted
+    server uses it only when the operator set it (``MINDS_URL`` or a stored row),
+    never the default MindsHub host."""
+    if get_app_settings().deployment_kind != "self-hosted":
+        return True
+    return "minds_url" in settings.model_fields_set and bool(settings.minds_url.strip())
+
+
 def inference_api_key_str(settings: "UserSettings", provider: "Provider") -> str:
     """The key an LLM call or model listing sends: on a desktop, the turn key pinned to its organization.
 
@@ -302,8 +311,11 @@ def _resolved_model(
     *,
     wallet_aware: bool = False,
     blocked: Collection[str] = frozenset(),
+    routers: Collection[str] = frozenset(),
 ) -> str | None:
     """Resolve a role's model given the readiness resolver's provider switch.
+
+    ``routers`` may be kept as a stored pin but are never a fallback or default.
 
     The single load-bearing rule, shared by every resolved_*_model property so
     it can't drift between the roles:
@@ -347,6 +359,7 @@ def _resolved_model(
     "Needs credits" lane is unaffected — it's a separate, still-visible
     per-model tag (``modelEnabled``) on the picker, not this resolution path.
     """
+    walk = {k: v for k, v in (enabled_map or {}).items() if k not in routers}
     if resolved_provider == preferred_provider and user_model:
         enabled = enabled_map or {}
         if wallet_aware and resolved_provider == Provider.MINDS_CLOUD and enabled:
@@ -375,7 +388,7 @@ def _resolved_model(
                 # by construction. Embedding rows never
                 # reach this map — filtered at construction in
                 # fetch_minds_models (_is_embedding_row).
-                fallback = next((mid for mid, en in enabled.items() if en), None)
+                fallback = next((mid for mid, en in walk.items() if en), None)
                 if fallback:
                     return fallback
                 # Nothing affordable. A still-served (locked) pin is kept below. But
@@ -383,12 +396,12 @@ def _resolved_model(
                 # 404s every turn with no recovery, so hand out a served model
                 # instead of a dead id. A blocked pin is refused for good too.
                 if bare not in enabled or bare in blocked:
-                    return _first_available_model(enabled, blocked) or user_model
+                    return _first_available_model(walk, blocked) or user_model
         return user_model
     # No explicit choice (or provider switched): the resolved provider's default,
     # availability-adjusted. openai-compatible has no default -> None, so the
     # "select a model" gate still fires for it.
-    return _enabled_aware_default(resolved_provider.value, defaults, enabled_map or {}, blocked)
+    return _enabled_aware_default(resolved_provider.value, defaults, walk, blocked)
 
 # Provider types as exposed to the UI (uses dashes, not underscores)
 UI_PROVIDER_TYPES = ("minds-cloud", "anthropic", "openai", "gemini", "openai-compatible")
@@ -879,6 +892,34 @@ class UserSettings(Settings):
         title="Show The Browser Only When Needed",
         description="Show the agent's browser only when it needs the person.",
     )
+    # Talk to your Mac or PC (ENG-5748, ENG-5822). Untagged like browser_enabled: whether the
+    # agent may drive this computer is the person's own choice. Off by default; once
+    # on, it only does something on the desktop, for a turn the floating widget
+    # sends with `computer: true`, while the app's computer bridge is
+    # registered (PUT /runtime-credential/computer; cowork.services.computer).
+    computer_control_enabled: bool = Field(
+        default=False,
+        title="Computer Control Enabled",
+        description="Let the agent see and control this computer from the floating voice widget (beta).",
+    )
+    # Which risky clicks the app's guard asks about, once, at the click (pill
+    # or voice), while computer control runs. The person's own, like
+    # computer_control_enabled; the server never asks itself.
+    computer_ask_before_delete: bool = Field(
+        default=True,
+        title="Ask Before Deleting",
+        description="Computer control asks before deleting anything.",
+    )
+    computer_ask_before_buy: bool = Field(
+        default=False,
+        title="Ask Before Buying",
+        description="Computer control asks before buying or paying for anything.",
+    )
+    computer_ask_before_send: bool = Field(
+        default=False,
+        title="Ask Before Sending",
+        description="Computer control asks before sending a message or email.",
+    )
     # `hub_workspace_id`, not `workspace_id`: in this repo `workspace` already
     # means a filesystem location (the per-conversation private directory, the
     # project tree, the paths on AntonSettings), and that meaning is load-bearing
@@ -1237,6 +1278,18 @@ class UserSettings(Settings):
         ),
     )
 
+    # Org-wide, like the availability map that also lists them.
+    minds_router_models: Annotated[str, ORG, PINNED] = Field(
+        default="[]",
+        title="MindsHub Router Models",
+        description=(
+            "JSON-encoded list of the MindsHub router model ids (such as auto), "
+            "which pick a model per request, cached from /v1/models whenever "
+            "recommended-models fetches it live. Any chat role may use one, but "
+            "defaults and fallbacks skip them."
+        ),
+    )
+
     minds_role_defaults: Annotated[str, ORG, PINNED] = Field(
         default="{}",
         title="MindsHub Role Defaults",
@@ -1265,6 +1318,20 @@ class UserSettings(Settings):
         ),
     )
 
+    # The decisions models' availability map (`kind: "decision"` rows: Jev, d1),
+    # apart from the chat and image maps: the chosen `decision_model` is checked
+    # against it (``jev_route.decision_model_for``). Org-wide like them.
+    minds_decision_model_enabled: Annotated[str, ORG, PINNED] = Field(
+        default="{}",
+        title="MindsHub Decision Model Availability",
+        description=(
+            "JSON-encoded map of MindsHub decisions model id → enabled flag, cached "
+            "from /v1/models whenever recommended-models fetches it live. Lets the "
+            "chosen decision model fall back to the default when MindsHub no longer "
+            "lists it, without a network call in the turn path."
+        ),
+    )
+
     # Memoized parse of `minds_model_enabled` (see `_minds_enabled_map`). Not a
     # settings field — never validated or serialized.
     _enabled_map_cache: dict[str, bool] | None = PrivateAttr(default=None)
@@ -1272,6 +1339,8 @@ class UserSettings(Settings):
     _image_enabled_map_cache: dict[str, bool] | None = PrivateAttr(default=None)
     # Same, for `minds_role_defaults` (see `_minds_role_default_map`).
     _role_default_cache: dict[str, str] | None = PrivateAttr(default=None)
+    # The role models apply_model_defaults filled in, which the operator never chose.
+    _prefilled_role_models: frozenset[str] = PrivateAttr(default=frozenset())
 
     @field_validator("harness", "channels_harness")
     @classmethod
@@ -1333,6 +1402,15 @@ class UserSettings(Settings):
             self._image_enabled_map_cache = self._parse_enabled_map(self.minds_image_model_enabled)
         return self._image_enabled_map_cache
 
+    def _minds_decision_enabled_map(self) -> dict[str, bool]:
+        """The decisions models MindsHub last listed: id → enabled, or {} when
+        none was stored (a gateway that never listed one, or no listing yet)."""
+        try:
+            parsed = json.loads(self.minds_decision_model_enabled or "{}")
+        except (TypeError, ValueError):
+            return {}
+        return {str(k): v is True for k, v in parsed.items()} if isinstance(parsed, dict) else {}
+
     def _parse_enabled_map(self, stored: str) -> dict[str, bool]:
         """A stored availability map, with this member's restricted ids as ``False``."""
         try:
@@ -1369,6 +1447,16 @@ class UserSettings(Settings):
     def _minds_zdr_blocked_ids(self) -> frozenset[str]:
         """The model ids zero data retention rules out, or an empty set."""
         return _id_set(self.minds_model_zdr_blocked)
+
+    def _minds_router_ids(self) -> frozenset[str]:
+        """The router model ids (``auto``) the last listing named, or an empty set."""
+        return _id_set(self.minds_router_models)
+
+    def _minds_fallback_map(self) -> dict[str, bool]:
+        """``_minds_enabled_map`` without routers: what defaults and fallbacks use."""
+        routers = self._minds_router_ids()
+        enabled = self._minds_enabled_map()
+        return {k: v for k, v in enabled.items() if k not in routers} if routers else enabled
 
     def _minds_role_default_map(self) -> dict[str, str]:
         """The cached agent-role -> model-id map MindsHub's catalog declares, or {}.
@@ -1437,7 +1525,8 @@ class UserSettings(Settings):
         # against router_provider — split-provider configs disagree between
         # the two. Tracked on ENG-1632 as a follow-up; changing it here would
         # alter resolution for existing split configs.
-        enabled_map = self._minds_enabled_map()
+        # Routers never start a role: a default names a specific model.
+        enabled_map = self._minds_fallback_map()
         blocked = self._minds_zdr_blocked_ids()
         if self.planning_model is None:
             self.planning_model = _enabled_aware_default(
@@ -1446,6 +1535,7 @@ class UserSettings(Settings):
                 enabled_map,
                 blocked,
             )
+        prefilled = {name for name in ("coding_model", "router_model") if getattr(self, name) is None}
         if self.coding_model is None:
             self.coding_model = _enabled_aware_default(
                 self.coding_provider.value,
@@ -1462,6 +1552,7 @@ class UserSettings(Settings):
             )
         if self.image_model is None:
             self.image_model = self._image_model_default()
+        self._prefilled_role_models = frozenset(prefilled)
         return self
 
     def _image_model_default(self) -> str:
@@ -1484,6 +1575,9 @@ class UserSettings(Settings):
         # stored; else a fresh org resolves to the pod's ambient ANTHROPIC key.
         if p is Provider.MINDS_CLOUD and get_app_settings().tenancy_mode == "org":
             return True
+        # A self-hosted server always holds a MindsHub key, so the key alone is no opt-in.
+        if p is Provider.MINDS_CLOUD and not mindshub_url_configured(self):
+            return False
         # An openai-compatible endpoint's credential is its base URL — a local
         # model server usually wants no key at all, and the Settings UI lets one
         # be saved that way. Judged keyless, the resolver below walks straight
@@ -1530,15 +1624,36 @@ class UserSettings(Settings):
         ):
             if self._has_key(p):
                 return p
+        # Unkeyed, MindsHub would still run on the default host; the local default fails closed instead.
+        if preferred is Provider.MINDS_CLOUD and not mindshub_url_configured(self):
+            return _default_provider()
         return preferred
 
     @property
     def resolved_planning_provider(self) -> Provider:
         return self._resolve_provider(self.planning_provider)
 
+    def _follows_planning(self, role_provider: Provider) -> bool:
+        """A self-hosted server runs a role with no key of its own on the planning role's
+        provider, so it never lands on another keyed provider, such as OpenAI with no base URL."""
+        return get_app_settings().deployment_kind == "self-hosted" and not self._has_key(role_provider)
+
+    def _role_provider(self, role_provider: Provider) -> Provider:
+        if self._follows_planning(role_provider):
+            return self.resolved_planning_provider
+        return self._resolve_provider(role_provider)
+
+    def _followed_role_model(self, role: str, provider_default: str | None) -> str | None:
+        """The model of a role that follows planning: the operator's own pick when they set none of
+        its provider, else the provider's default, else the planning model (an endpoint with no default)."""
+        own = getattr(self, f"{role}_model")
+        if own and f"{role}_provider" not in self.model_fields_set and f"{role}_model" not in self._prefilled_role_models:
+            return own
+        return provider_default or self.resolved_planning_model
+
     @property
     def resolved_coding_provider(self) -> Provider:
-        return self._resolve_provider(self.coding_provider)
+        return self._role_provider(self.coding_provider)
 
     @property
     def resolved_planning_model(self) -> str | None:
@@ -1564,6 +1679,7 @@ class UserSettings(Settings):
             self._minds_enabled_map(),
             wallet_aware=True,
             blocked=self._minds_zdr_blocked_ids(),
+            routers=self._minds_router_ids(),
         )
 
     @property
@@ -1571,7 +1687,7 @@ class UserSettings(Settings):
         # wallet_aware: the coding role (completion verifier, scratchpad) is
         # invisible in default mode — a wallet-locked pin here 402s every turn
         # with no way for the user to see or fix it (ENG-1632).
-        return _resolved_model(
+        model = _resolved_model(
             self.resolved_coding_provider,
             self.coding_provider,
             self.coding_model,
@@ -1579,18 +1695,22 @@ class UserSettings(Settings):
             self._minds_enabled_map(),
             wallet_aware=True,
             blocked=self._minds_zdr_blocked_ids(),
+            routers=self._minds_router_ids(),
         )
+        if self._follows_planning(self.coding_provider):
+            return self._followed_role_model("coding", model)
+        return model
 
     @property
     def resolved_router_provider(self) -> Provider:
-        return self._resolve_provider(self.router_provider)
+        return self._role_provider(self.router_provider)
 
     @property
     def resolved_router_model(self) -> str | None:
         # wallet_aware: same rationale as resolved_coding_model — the router
         # role (history summarization; the route gate resolves its own model,
         # see resolved_gate_model) is invisible in default mode (ENG-1632).
-        return _resolved_model(
+        model = _resolved_model(
             self.resolved_router_provider,
             self.router_provider,
             self.router_model,
@@ -1598,7 +1718,11 @@ class UserSettings(Settings):
             self._minds_enabled_map(),
             wallet_aware=True,
             blocked=self._minds_zdr_blocked_ids(),
+            routers=self._minds_router_ids(),
         )
+        if self._follows_planning(self.router_provider):
+            return self._followed_role_model("router", model)
+        return model
 
     @property
     def resolved_image_model(self) -> str:
@@ -1688,7 +1812,7 @@ class UserSettings(Settings):
         return _enabled_aware_default(
             provider.value,
             self._defaults_for_role("router", ROUTER_MODEL_DEFAULTS),
-            self._minds_enabled_map(),
+            self._minds_fallback_map(),
             self._minds_zdr_blocked_ids(),
         )
 
@@ -1720,7 +1844,9 @@ class UserSettings(Settings):
         needs_base = oc in (p, self.resolved_coding_provider)
         has_base = bool(self.openai_base_url) if needs_base else True
         label = p.label
-        if not has_key:
+        if not has_key and self.planning_provider is Provider.MINDS_CLOUD and not mindshub_url_configured(self):
+            error = "Set MINDS_URL to use MindsHub, or configure another provider."
+        elif not has_key:
             error = f"Configure an API key for {label}."
         elif not planning_model:
             error = f"Select a model for {label}."

@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from cowork.schemas.base import CamelRequest, CamelResponse
 from cowork.schemas.shared_resources import ProjectCapabilities, ResourceAttribution
+from cowork.services.sharing_contract import ShareRole
 
 
 class ProjectCreateRequest(CamelRequest):
@@ -71,8 +72,16 @@ class ProjectResponse(BaseModel):
     # What the person reads: the project's label. Who it is shared with is
     # `access` (the app shows "Everyone at <org>" for an org-wide one).
     display_label: str | None = None
-    # The caller's own General.
+    # The caller's current default project for new tasks (ENG-5823): where a
+    # task started with no project goes (voice, Home, channels, schedules).
+    # Their built-in project until they pick another private one (PUT
+    # /api/v1/projects/{id}/default). Always private, so it can't be shared
+    # while it is the default. Outside MindsHub mode, the one General.
     is_default: bool = False
+    # The caller's built-in private project, "My workspace" until they rename
+    # it (slug `_general-<id>`). Can be renamed, never deleted or shared.
+    # False outside MindsHub mode.
+    is_personal: bool = False
 
 
 class ProjectAccessView(BaseModel):
@@ -82,19 +91,29 @@ class ProjectAccessView(BaseModel):
     mode: Literal["private", "org", "specific"]
     owner_user_id: str | None = None
     is_owner: bool = False
+    # The caller's own role (ShareRole): owner, editor or viewer.
+    role: ShareRole | None = None
     org_allowed: bool = False
     allowed_team_ids: list[str] = Field(default_factory=list)
     allowed_user_ids: list[str] = Field(default_factory=list)
+    # Each principal's role by principal key (``org``, ``team:<id>``,
+    # ``user:<id>``); the owner's only.
+    roles: dict[str, str] = Field(default_factory=dict)
     shared_notice: bool = False
 
 
 class ProjectSharingRequest(CamelRequest):
     """A save of a project's Share dialog: its whole audience. ``notify`` asks
-    to tell the people the save adds."""
+    to tell the people the save adds. ``roles`` gives each principal its
+    role by principal key (``org``, ``team:<id>``, ``user:<id>``):
+    ``viewer`` or ``editor``, and ``editor`` for one it leaves out; None
+    keeps each one's role, and gives anyone the save adds ``editor``
+    (sharing_contract.checked_roles)."""
 
     org_allowed: bool = False
     allowed_team_ids: list[str] = Field(default_factory=list)
     allowed_user_ids: list[str] = Field(default_factory=list)
+    roles: dict[str, str] | None = None
     notify: bool = False
 
 

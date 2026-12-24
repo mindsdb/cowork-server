@@ -33,8 +33,10 @@ import uuid
 import httpx
 import pytest
 from sqlalchemy import create_engine
+from sqlmodel import SQLModel
 
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.db.data_store_refusal import UPGRADE_UNSTAMPED_STORE_ENV, DataStoreRefusal, refusal_line
 from test_migration_backup import BEFORE_NOTICES
 from test_schema_migrations import _downgrade_to, _upgrade_to
 
@@ -114,10 +116,20 @@ def _spawn_like_desktop(
     # we poll /health, so chatty startup logging could fill the pipe buffer
     # and block the child. The file doubles as failure diagnostics.
     log_path = tmp_path / "server.log"
+    # A working folder of its own: cowork.cli.main loads the .env file
+    # find_dotenv finds walking up from it, and settings read its .env, so a
+    # file in the checkout, or in a folder above the test's, would otherwise
+    # join the test. PYTHONPATH keeps the import on this checkout's cowork.
+    # The empty .env stops find_dotenv's walk up at the working folder.
+    work = tmp_path / "work"
+    work.mkdir(exist_ok=True)
+    (work / ".env").touch(exist_ok=True)
+    env["PYTHONPATH"] = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     with open(log_path, "wb") as log_file:
         proc = subprocess.Popen(
             [sys.executable, "-c", "from cowork.cli import main; main()"],
             env=env,
+            cwd=work,
             # Without a hand-off, stdin is the null device, as for a server
             # started by a supervisor.
             stdin=subprocess.PIPE if handoff_line is not None else subprocess.DEVNULL,
@@ -279,6 +291,15 @@ def test_desktop_spawn_with_the_launch_hand_off(tmp_path):
         payload = _wait_for_health(proc, port, log_path)
         assert payload["app_secret_protocol"] == 2
         assert "stdin-watch" in payload["capabilities"]
+
+        # A desktop launch with the hand-off also runs the preview listener on
+        # its own port; an unknown path there is a 404 under the strict CSP.
+        preview_port = payload["preview_port"]
+        assert isinstance(preview_port, int) and preview_port != port
+        with httpx.Client(trust_env=False, timeout=5.0) as client:
+            nothing = client.get(f"http://127.0.0.1:{preview_port}/nothing", headers={"Sec-Fetch-Site": "none"})
+        assert nothing.status_code == 404
+        assert nothing.headers["content-security-policy"] == "sandbox"
 
         # The proof names the process that answered, which is the one the
         # desktop spawned, so the desktop can require that it alone listens.
@@ -451,6 +472,70 @@ def test_desktop_spawn_backs_up_a_database_it_migrates(tmp_path, monkeypatch):
     second = os.lstat(backup)
     assert second.st_ino != first.st_ino, log
     assert _revisions(backup) == [(BEFORE_NOTICES,)]
+
+
+def _dump(database) -> list[str]:
+    """Every table, index and row of *database*, as SQL."""
+    with contextlib.closing(sqlite3.connect(database)) as connection:
+        return list(connection.iterdump())
+
+
+def _model_built_database(tmp_path) -> "os.PathLike[str]":
+    """The contract database with tables made straight from the models and no
+    migration stamp, as a ``create_all`` leaves it. The session's
+    ``db_schema`` fixture has imported every model module."""
+    database = tmp_path / "contract.db"
+    engine = create_engine(f"sqlite:///{database}")
+    try:
+        SQLModel.metadata.create_all(engine)
+    finally:
+        engine.dispose()
+    return database
+
+
+def test_desktop_spawn_refuses_an_unstamped_database_with_a_line_that_names_why(tmp_path):
+    """The desktop app shows the last ``cowork-server: `` line of a start that
+    exits, and reads the code in its brackets (src/shared/server-launch.ts in
+    the desktop repo). The start changes no table or row and writes no stamp
+    and no backup. The file's bytes still differ afterwards, since the app's
+    own connection sets the journal mode in the header before the migration
+    runs; tests/test_data_store_refusal.py pins that the migration itself
+    leaves every byte."""
+    database = _model_built_database(tmp_path)
+    before = _dump(database)
+    port = _free_port()
+
+    proc, log_path = _spawn_like_desktop(tmp_path, port, "owner-token", "COWORK_SERVER_PORT")
+    try:
+        exit_code = proc.wait(timeout=90)
+    finally:
+        _stop(proc)
+
+    log = _read_log(log_path)
+    refusals = [line for line in log_path.read_text(errors="replace").splitlines() if line.startswith("cowork-server: ")]
+    assert refusals == [refusal_line(refusal=DataStoreRefusal.UNSTAMPED)], log
+    assert exit_code == 3, log
+    assert _dump(database) == before
+    assert not (tmp_path / "contract.db.pre-migration").exists()
+
+
+def test_desktop_spawn_updates_an_unstamped_database_when_the_launch_asks(tmp_path):
+    """The desktop app sets the setting in the launch environment for the one
+    start a person asks for. The server moves ``COWORK_*`` names out of its
+    environment before it reads settings, and still reads this one."""
+    database = _model_built_database(tmp_path)
+    port = _free_port()
+
+    proc, log_path = _spawn_like_desktop(
+        tmp_path, port, "owner-token", "COWORK_SERVER_PORT", settings={UPGRADE_UNSTAMPED_STORE_ENV: "true"},
+    )
+    try:
+        _wait_for_health(proc, port, log_path)
+    finally:
+        _stop(proc)
+
+    assert len(_revisions(database)) == 1, _read_log(log_path)
+    assert (tmp_path / "contract.db.pre-migration").is_file()
 
 
 def test_desktop_spawn_ignores_env_lines_for_the_security_switches(tmp_path):

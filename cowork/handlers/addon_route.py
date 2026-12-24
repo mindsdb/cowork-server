@@ -135,18 +135,17 @@ def _jev_target(
     mode = jev_route.gate_mode(settings)
     if mode == "own":
         target = jev_route.own_decision_target(settings)
-        return (target, settings.decision_model or queue_settings.jev_route_model) if target else None
+        return (target, jev_route.decision_model_for(settings, queue_settings)) if target else None
     if mode != "jev":
         return None
+    # The decisions model chosen in Settings, while MindsHub lists it; else Jev.
+    model = jev_route.decision_model_for(settings, queue_settings)
     # The key turns bill with, so a desktop's decision bills its pinned organization.
     key = inference_api_key_str(settings, Provider.MINDS_CLOUD)
     if key:
-        return jev_route.JevTarget.mindshub(minds_chat_base_url(settings.minds_url), key), queue_settings.jev_route_model
+        return jev_route.JevTarget.mindshub(minds_chat_base_url(settings.minds_url), key), model
     if queue_settings.is_remote:
-        return _MintKey(
-            workspace_id=getattr(settings, "hub_workspace_id", "") or None,
-            model=queue_settings.jev_route_model,
-        )
+        return _MintKey(workspace_id=getattr(settings, "hub_workspace_id", "") or None, model=model)
     return None
 
 

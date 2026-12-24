@@ -19,6 +19,13 @@ from types import SimpleNamespace
 from typing import Literal
 from unittest.mock import AsyncMock
 
+# Before the environment below is set: a cowork module that already read the
+# settings keeps the database this process started with
+# (tests/_isolation_guard.py).
+import _isolation_guard
+
+_isolation_guard.refuse_settings_loaded_before_isolation()
+
 # Resolved: macOS links /var to /private/var, and a COWORK_HOME under that
 # link takes branches a Linux run doesn't, so the blocking guard
 # (tests/_blocking_guard.py) would find different sites on each.
@@ -96,6 +103,8 @@ def db_schema():
     from cowork.models.project import Project
     from cowork.services.projects import GENERAL_PROJECT, GENERAL_PROJECT_ID
 
+    # No table is created in a database outside this run's temp folder.
+    _isolation_guard.refuse_a_database_outside(test_folder=TMP)
     engine = get_engine(get_app_settings().database.uri)
     SQLModel.metadata.create_all(engine)
 
@@ -160,6 +169,21 @@ def app_settings_rebuilt_after_a_test_replaced_them():
     yield
     if get_app_settings.cache_info().currsize and get_app_settings() is not before:
         get_app_settings.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def fresh_env_line_record():
+    """Each test starts with no recorded .env lines: the settings filter
+    records each auth-base line it drops for the rest of the process
+    (cowork.common.env_lines).
+
+    Not through monkeypatch: an autouse fixture here that takes it sets
+    monkeypatch up before a test module's own autouse fixtures, so its undo
+    would run after their teardown, while a test's patches still stand
+    (tests/test_build_info.py clears caches on functions a test replaces)."""
+    from cowork.common import env_lines
+
+    env_lines._record = env_lines._Record()
 
 
 @pytest.fixture(autouse=True)
@@ -321,16 +345,30 @@ def launch_environment_restored(monkeypatch):
     every COWORK_* and MINDSHUB_* variable out of os.environ into
     cowork.common.launch_environment; afterwards this puts the variables and
     the captured values back, so later tests in this worker see the
-    environment conftest built. Restore the worker's uv and Python environment
-    too, along with the ignored .env lines and dropped names the launch records
-    (cowork.launch_switches). cowork.cli.main parses sys.argv, which holds
-    pytest's own arguments, so this sets it to a bare cowork-server."""
+    environment conftest built. Restore the worker's uv and Python environment,
+    ignored lines and dropped names, and the TLS contexts used before launch.
+    Run the CLI with the same bare argv as the desktop instead of pytest's
+    arguments."""
+    import ssl
+
     from cowork import launch_switches
     from cowork.common import launch_environment
 
     monkeypatch.setattr(sys, "argv", ["cowork-server"])
+    monkeypatch.setattr(ssl, "SSLContext", ssl.SSLContext)
+    for module_name, attribute in (
+        ("urllib3.util.ssl_", "SSLContext"),
+        ("requests.adapters", "_preloaded_ssl_context"),
+    ):
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        if hasattr(module, attribute):
+            monkeypatch.setattr(module, attribute, getattr(module, attribute))
     monkeypatch.setattr(launch_environment, "_captured", launch_environment._captured)
     monkeypatch.setattr(launch_switches, "_ignored", launch_switches._ignored)
+    monkeypatch.setattr(launch_switches, "_launch_only", launch_switches._launch_only)
     monkeypatch.setattr(launch_switches, "_dropped", launch_switches._dropped)
     python_launch_names = ("PATH", "VIRTUAL_ENV", "UV_NO_SYNC", "UV_RUN_RECURSION_DEPTH")
     saved = {
@@ -804,7 +842,6 @@ def owned_logger(monkeypatch, caplog, tmp_path):
         logger = logging.getLogger(name)
         monkeypatch.setattr(logger, "handlers", [handler, caplog.handler])
         monkeypatch.setattr(logger, "propagate", False)
-        monkeypatch.setattr(logger, "disabled", False)
         # setLevel, not an attribute patch: it also clears the cached
         # isEnabledFor answers, which would otherwise keep the old level.
         levels.append((logger, logger.level))

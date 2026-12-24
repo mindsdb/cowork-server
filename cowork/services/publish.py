@@ -37,6 +37,7 @@ from cowork.common.paths import cowork_home, pod_local_only
 # tests monkeypatch `publish.get_app_settings`, so removing it because a
 # linter sees no local call breaks them. noqa keeps that from recurring.
 from cowork.common.settings.app_settings import get_app_settings  # noqa: F401
+from cowork.services.artifact_bundle import multi_file_kwargs
 
 from cowork.models.artifact_owner_choice import AccessMode
 from cowork.schemas.artifact_access import (
@@ -77,6 +78,8 @@ from cowork.services.sharing_contract import (
     REPORT_ID_PATTERN,
     SHARE_ORG_REQUIRED_CODE,
     AudienceField,
+    SharedKind,
+    checked_roles,
     mindshub_artifact_id,
 )
 from cowork.services.providers import (
@@ -125,6 +128,13 @@ if TYPE_CHECKING:
     from cowork.services.artifact_rename import AntonTitles
 
 logger = logging.getLogger(__name__)
+
+
+class PublishUrlMissing(ValueError):
+    """A self-hosted server names no publisher; it publishes only where the operator says."""
+
+    def __init__(self) -> None:
+        super().__init__("This self-hosted server has no publisher. Set ANTON_PUBLISH_URL.")
 
 
 class ComparisonPublishRefused(ValueError):
@@ -333,6 +343,11 @@ ARTIFACT_ORG_REFUSAL = (
     f"Sharing an artifact with everyone in the organization requires the {ARTIFACTS_SHARE_ORG} "
     "permission or an organization admin."
 )
+
+
+# Why a publish that names roles and isn't the owner's own save of the
+# Share dialog in MindsHub mode is refused.
+ROLES_OWNER_SAVE_ONLY = "Roles can only be set by the artifact's owner, from its Share dialog, in an organization."
 
 
 class ShareOrgRequired(PublishRejected):
@@ -869,6 +884,8 @@ def desktop_artifact_and_base(
 def desktop_publish_credential() -> tuple[str, str]:
     """(api_key, publish_url) from the active provider, for the desktop path."""
     publish_url, api_key = _resolve_publish_endpoint(get_user_settings())
+    if not publish_url:
+        raise PublishUrlMissing()
     if not api_key:
         raise ValueError("Configure your provider API key in Settings before publishing")
     return api_key, publish_url
@@ -987,12 +1004,19 @@ def _resolve_publish_endpoint(settings) -> tuple[str, str]:
 
     A result on the retired 4nton.ai host becomes the prod publish host
     (`normalize_publish_url`): a saved setting may still name it.
+
+    A self-hosted server never derives one: without 1. or 2. it answers
+    ``("", "")`` and callers refuse with ``PublishUrlMissing``, taking a page
+    down included: the link a publish record names is no opt-in.
     """
     desktop = desktop_minds_credentials(settings=settings)
     if desktop is not None:
         origin, key = desktop
         return publish_url_for_desktop_origin(origin=origin), key
 
+    env_publish_url = os.environ.get("ANTON_PUBLISH_URL", "").strip()
+    if not env_publish_url and not settings.publish_url and get_app_settings().deployment_kind == "self-hosted":
+        return "", ""
     oai_host = (urlparse(settings.openai_base_url or "").hostname or "").lower()
     if oai_host.startswith("api") and oai_host.endswith(".mindshub.ai"):
         endpoint = settings.openai_base_url
@@ -1000,7 +1024,6 @@ def _resolve_publish_endpoint(settings) -> tuple[str, str]:
     else:
         endpoint, api_key = settings.minds_url, _secret_str(settings.minds_api_key)
     api_key = _shared_publish_token() or api_key
-    env_publish_url = os.environ.get("ANTON_PUBLISH_URL", "").strip()
     publish_url = normalize_publish_url(
         env_publish_url or settings.publish_url or publish_url_for_endpoint(endpoint)
     )
@@ -1521,18 +1544,30 @@ def _plan_access(
             effective_access, pwd_version, access_version, owner_side, audience, AudienceChanges()
         )
     named = {field.value: [str(v) for v in getattr(access, field) or []] for field in ORG_AUDIENCE_FIELDS}
-    changes = AudienceChanges(**{
-        field: values for field, values in named.items() if set(values) != set(getattr(stored, field))
-    })
-    if changes and prev_restricted:
-        # A changed audience invalidates the viewer grants already issued, as
-        # a changed email list does.
-        access_version = max(access_version, (previous.get("access_version", 0) or 0) + 1)
     audience = ArtifactRule(
         org_allowed=bool(owner_side.get(AudienceField.ORG_ALLOWED)),
         allowed_emails=list(owner_side.get(PUBLISHER_EMAILS_FIELD) or []),
+        principal_roles=stored.principal_roles,
         **named,
     )
+    # Roles only the owner's save names (publish_artifact refuses them on any
+    # other publish), checked again against the audience this publish leaves,
+    # and written only when they differ from what the rule holds.
+    roles = (
+        checked_roles(SharedKind.ARTIFACT, access.roles, principals=audience.principals())
+        if access.roles is not None
+        else None
+    )
+    if roles is not None:
+        audience = audience.model_copy(update={"principal_roles": roles})
+    changes = AudienceChanges(
+        **{field: values for field, values in named.items() if set(values) != set(getattr(stored, field))},
+        principal_roles=roles if roles is not None and roles != stored.roles() else None,
+    )
+    if changes and prev_restricted:
+        # A changed audience or role invalidates the viewer grants already
+        # issued, as a changed email list does.
+        access_version = max(access_version, (previous.get("access_version", 0) or 0) + 1)
     owner_side = {
         **{k: v for k, v in owner_side.items() if k not in ENTRY_AUDIENCE_FIELDS},
         "access_version": access_version,
@@ -2144,6 +2179,13 @@ def publish_artifact(
             )
 
     refuse_website(access)
+    # Roles are the owner's own save's to set, in MindsHub mode: no other
+    # publish (live sync, autopublish, Publish changes, the desktop) sends
+    # them, so none can raise a role.
+    if access is not None and access.roles is not None and (
+        not owner_save or scope is None or not scope.org_mode
+    ):
+        raise ValueError(ROLES_OWNER_SAVE_ONLY)
 
     try:
         from anton.publisher import ArtifactOwnedByOtherUserError, StatePublishBlocked, publish
@@ -2335,6 +2377,7 @@ def publish_artifact(
             raise
 
         title_kwargs = {"title": sent_title} if titles.publish_takes_title else {}
+        title_kwargs |= multi_file_kwargs(publish)
         try:
             result = publish(
                 publish_source,
@@ -2412,7 +2455,7 @@ def publish_artifact(
                 headline, advice = describe_minds_connection_error(exc)
                 raise PublishRejected(f"Publishing failed. {headline} {advice}") from exc
             # These texts come from the upload service or anton, never local paths.
-            if isinstance(exc, (StatePublishBlocked, PublishJobFailed, PublishJobTimeout)):
+            if isinstance(exc, (StatePublishBlocked, PublishJobFailed, PublishJobTimeout)) or _is_bundle_refusal(exc):
                 raise PublishRejected(f"Publishing failed: {exc}") from exc
             raise RuntimeError(f"Publishing failed: {exc}") from exc
         finally:
@@ -2536,7 +2579,8 @@ def publish_artifact(
                     artifact_id=_rule_key(canonical_artifact_key, entry), scope=org_scope,
                     access_version=plan.access_version, changes=plan.changes, notice=notice,
                 )
-                audience = audience.model_copy(update=echoed.model_dump())
+                # Roles an answer leaves out stay the plan's.
+                audience = audience.model_copy(update=echoed.model_dump(exclude_unset=True))
             elif notice is not None:
                 # No teams or people changed, so the lambda's write was the
                 # whole change; this one only asks MindsHub to email the
@@ -2548,7 +2592,7 @@ def publish_artifact(
                         artifact_id=_rule_key(canonical_artifact_key, entry), scope=org_scope,
                         access_version=plan.access_version, changes=AudienceChanges(), notice=notice,
                     )
-                    audience = audience.model_copy(update=echoed.model_dump())
+                    audience = audience.model_copy(update=echoed.model_dump(exclude_unset=True))
                 except Exception:
                     notified = False
                     logger.warning(
@@ -2585,6 +2629,17 @@ def publish_artifact(
             result={k: v for k, v in result.items() if k != "file_payload"},
             **ArtifactAudienceView.of(audience).model_dump(),
         ).model_dump(by_alias=True, mode="json")
+
+
+def _is_bundle_refusal(exc: BaseException) -> bool:
+    """anton's refusal of a page whose bundle breaks a limit or rule
+    (``PublishBundleError``): its text is written for the person and names
+    no local path, so it is shown as is."""
+    try:
+        from anton.publisher import PublishBundleError
+    except ImportError:
+        return False
+    return isinstance(exc, PublishBundleError)
 
 
 def compute_publish_md5(artifact: Path, *, artifacts_base: Path) -> str | None:
@@ -2631,7 +2686,7 @@ def compute_publish_md5(artifact: Path, *, artifacts_base: Path) -> str | None:
         if is_fullstack:
             zipped, _included = _zip_fullstack(publish_source)
         else:
-            zipped = _zip_html(publish_source)
+            zipped = _zip_html(publish_source, **multi_file_kwargs(_zip_html))
     except MarkdownRenderBusy:
         raise
     except Exception:
@@ -2671,6 +2726,8 @@ def _verify_desktop_publication(entry: dict, *, identifier: str, publish_url: st
 
 def unpublish_identifier(identifier: str, entry: dict, *, api_key: str, publish_url: str) -> None:
     """Take down a recorded page before Stop sharing or deleting its local files."""
+    if not publish_url:
+        raise PublishUrlMissing()
     if not api_key:
         raise ValueError("Unpublishing requires an API key")
     desktop = app_secret.held_handoff() is not None
@@ -2726,14 +2783,26 @@ def unpublish_artifact(
     Desktop launches verify the publisher and distinguish a missing report
     from an unavailable route. Standalone servers retain their 404 handling.
     """
-    if not api_key:
-        raise ValueError("Unpublishing requires an API key")
-
     # Mirror publish: resolve the same .published.json location + key
     # (primary file name) whether a folder or a file was passed.
     _publish_target, published_dir, published_key, _is_fullstack = _resolve_publish_target(
         artifact, container_dirs=[artifacts_base]
     )
+    published_json = published_dir / ".published.json"
+    if not published_json.is_file():
+        raise FileNotFoundError("Artifact has no publish record")
+    if not publish_url:
+        # Nothing on file for this page answers 404, as a publisher without page ownership does;
+        # an unreadable record refuses.
+        try:
+            entry = json.loads(published_json.read_text(encoding="utf-8")).get(published_key)
+        except (OSError, ValueError, AttributeError):
+            raise PublishUrlMissing() from None
+        if not (isinstance(entry, dict) and (entry.get("report_id") or entry.get("last_md5"))):
+            raise FileNotFoundError("No published version on file")
+        raise PublishUrlMissing()
+    if not api_key:
+        raise ValueError("Unpublishing requires an API key")
     from cowork.services.published_page_ownership import PageClaim, publication_owner
 
     with publication_owner(
@@ -2874,6 +2943,8 @@ def list_versions(raw_path: str, *, scope: TenantScope | None) -> dict:
     """
     settings = get_user_settings()
     publish_url, api_key = _resolve_publish_endpoint(settings)
+    if not publish_url:
+        raise PublishUrlMissing()
     if not api_key:
         raise ValueError("Configure your provider API key in Settings to view versions")
 
@@ -2930,6 +3001,8 @@ def activate_version(raw_path: str, md5: str, *, scope: TenantScope | None) -> d
 
     settings = get_user_settings()
     publish_url, api_key = _resolve_publish_endpoint(settings)
+    if not publish_url:
+        raise PublishUrlMissing()
     if not api_key:
         raise ValueError("Configure your provider API key in Settings before rolling back")
 

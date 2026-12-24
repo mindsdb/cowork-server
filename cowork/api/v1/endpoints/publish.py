@@ -19,9 +19,11 @@ from cowork.services.datasource_approval import DatasourceApprovalUnavailable, D
 from cowork.services import artifact_stats as _stats
 from cowork.services.publish import (
     PublisherUnavailable,
+    PublishUrlMissing,
     ShareOrgRequired,
     WebsiteRefused,
     activate_version as _activate_version,
+    desktop_artifact_and_base as _desktop_artifact,
     desktop_publish_context as _desktop_context,
     desktop_publish_credential as _desktop_credential,
     list_publishable,
@@ -184,13 +186,18 @@ def update_artifact(req: _UpdateBody, request: Request, scope: ScopeDep):
 
 # Plain `def`: it waits for the folder's publish lock, which a publish
 # running in the threadpool may hold.
-@router.delete("/")
+@router.delete("/", dependencies=[Depends(require(WindowProof))])
 def unpublish_artifact(
     scope: ScopeDep,
     path: str = Query(..., description="Absolute path to the published HTML artifact"),
 ):
     try:
-        artifact, artifacts_base, api_key, publish_url = _desktop_context(path, scope=scope)
+        try:
+            artifact, artifacts_base, api_key, publish_url = _desktop_context(path, scope=scope)
+        except PublishUrlMissing:
+            # No publisher: the unpublish still answers 404 for an artifact with no publish record.
+            found = _desktop_artifact(path, scope=scope)
+            artifact, artifacts_base, api_key, publish_url = found.artifact, found.artifacts_base, "", ""
         return _unpublish(
             artifact, artifacts_base=artifacts_base,
             api_key=api_key, publish_url=publish_url, scope=scope,
@@ -268,7 +275,7 @@ def artifact_stats_endpoint(
         raise _stats.stats_http_exception(e, desktop=True) from e
 
 
-@router.put("/stats/tracking")
+@router.put("/stats/tracking", dependencies=[Depends(require(WindowProof))])
 def set_stats_tracking_endpoint(req: _StatsTrackingBody, scope: ScopeDep):
     api_key, publish_url = _stats_credential()
     try:
@@ -298,7 +305,7 @@ def artifact_stats_viewer_endpoint(
         raise _stats.stats_http_exception(e, desktop=True) from e
 
 
-@router.delete("/stats", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/stats", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require(WindowProof))])
 def delete_artifact_stats_endpoint(
     scope: ScopeDep,
     path: str = Query(..., description="Absolute path to the published artifact"),

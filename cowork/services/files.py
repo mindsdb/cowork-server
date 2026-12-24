@@ -33,6 +33,7 @@ from cowork.db.scoped import ScopedSession, TenantScope, scoped_storage_root
 from cowork.db.units import run_db, run_efs
 from cowork.models.file import File
 from cowork.schemas.files import FileResponse, StoredFileContent
+from cowork.services.upload_types import checked_upload
 
 logger = logging.getLogger(__name__)
 
@@ -237,7 +238,7 @@ def attachment_purpose(session_id: str) -> str:
     return f"attachment:{session_id}"
 
 
-def _secure_attachments_dir(conv_dir: Path) -> PinnedDir | None:
+def _secure_attachments_dir(conv_dir: Path, dirname: str = "attachments") -> PinnedDir | None:
     """Return a symlink-safe handle for ``<conv_dir>/attachments``.
 
     The worker pod mounts the conversation dir read-write, so it can replace
@@ -263,17 +264,121 @@ def _secure_attachments_dir(conv_dir: Path) -> PinnedDir | None:
         # them is trusted. Only the `attachments` child below is agent-reachable.
         with pinned_dir(conv_dir, create=True, nofollow_base=True) as conv:
             try:
-                st = dir_lstat(conv, "attachments")
+                st = dir_lstat(conv, dirname)
                 if not stat.S_ISDIR(st.st_mode):
                     # A symlink (S_ISLNK, never S_ISDIR under lstat) or a plain
                     # file squatting the name: remove it and recreate a real dir.
-                    dir_unlink(conv, "attachments")
-                    dir_mkdir(conv, "attachments")
+                    dir_unlink(conv, dirname)
+                    dir_mkdir(conv, dirname)
             except FileNotFoundError:
-                dir_mkdir(conv, "attachments")
-            return open_pinned_child(conv, "attachments")
+                dir_mkdir(conv, dirname)
+            return open_pinned_child(conv, dirname)
     except OSError:
         return None
+
+
+# Web copies of a conversation's images, for a page (ENG-5493): a folder of
+# its own beside `attachments`, so a cloud pod, which shows every file under
+# `attachments/` to the model, never sees an image twice.
+WEB_IMAGES_DIRNAME = "attachments-web"
+# The longest side of a web copy: sharp on a full-width slide.
+WEB_IMAGE_MAX_SIDE = 1920
+# An image already this small (and no wider) is copied as it is.
+WEB_IMAGE_KEEP_BYTES = 600 * 1024
+_WEB_IMAGE_MAX_PIXELS = 60_000_000
+_WEB_IMAGE_FORMATS = {"PNG", "JPEG", "WEBP"}
+
+
+def web_image_name(file_id: UUID | str, name: str, *, converted: bool) -> str:
+    """The web copy's file name: the upload's stem and the start of its id, so
+    two pasted screenshots both called `image.png` never share a name once
+    anton's page builder copies them next to the page."""
+    leaf = Path(name).name or "image"
+    stem, suffix = Path(leaf).stem or "image", Path(leaf).suffix.lower() or ".png"
+    short = str(file_id).replace("-", "")[:8]
+    return f"{stem}-{short}{'.webp' if converted else suffix}"
+
+
+def _web_image_bytes(src: Path, size: int) -> tuple[bytes, bool] | None:
+    """The web copy of the image at *src* and whether it was converted, or None
+    when it isn't an image worth a copy (not PNG/JPEG/WebP, animated, unreadable).
+
+    Small images are kept byte for byte. Larger ones are scaled to
+    WEB_IMAGE_MAX_SIDE and saved as WebP: anton embeds a page's attached images
+    in the page, at most about 6 MB of text in all, and a retina screenshot
+    alone can pass that, so it was dropped ("NOT available").
+    """
+    from PIL import Image
+
+    try:
+        with Image.open(src) as im:
+            if im.format not in _WEB_IMAGE_FORMATS or getattr(im, "is_animated", False):
+                return None
+            if im.width * im.height > _WEB_IMAGE_MAX_PIXELS:
+                return None
+            if size <= WEB_IMAGE_KEEP_BYTES and max(im.size) <= WEB_IMAGE_MAX_SIDE:
+                return src.read_bytes(), False
+            im.load()
+            frame = im.convert("RGBA") if im.mode in ("P", "LA", "RGBA") else im.convert("RGB")
+            frame.thumbnail((WEB_IMAGE_MAX_SIDE, WEB_IMAGE_MAX_SIDE), Image.Resampling.LANCZOS)
+            out = io.BytesIO()
+            frame.save(out, format="WEBP", quality=88, method=4)
+            data = out.getvalue()
+    except Exception:
+        logger.warning("could not make a web copy of an attached image", exc_info=True)
+        return None
+    return data, True
+
+
+def _existing_web_copy(web: PinnedDir, file_id: str) -> str | None:
+    """The name of the web copy already in ``<web>/<file_id>/``, if one is."""
+    try:
+        st = dir_lstat(web, file_id)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(st.st_mode):
+        dir_unlink(web, file_id)
+        return None
+    id_dir = open_pinned_child(web, file_id)
+    try:
+        for entry in dir_scandir(id_dir):
+            if entry.is_file(follow_symlinks=False):
+                return entry.name
+    finally:
+        id_dir.close()
+    return None
+
+
+def _write_web_copy(web: PinnedDir, file_id: str, name: str, data: bytes) -> None:
+    """Write *data* to ``<web>/<file_id>/<name>`` without following a link."""
+    try:
+        dir_mkdir(web, file_id)
+    except FileExistsError:
+        pass
+    id_dir = open_pinned_child(web, file_id)
+    try:
+        fd = dir_open(id_dir, name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_NOFOLLOW, 0o600)
+        with open(fd, "wb") as dst:
+            dst.write(data)
+    finally:
+        id_dir.close()
+
+
+def staged_attachment_path(
+    project_path: str | Path, conversation_id: UUID | str, file_id: UUID | str, name: str
+) -> Path | None:
+    """Where ``FileService.stage_conversation_attachments`` puts an attachment
+    in the project: ``<project>/conversations/<conv>/attachments/<file_id>/<name>``.
+    None for an id that isn't one, so no segment can be ``..``."""
+    try:
+        conv_seg = str(UUID(str(conversation_id)))
+        file_seg = str(UUID(str(file_id)))
+    except (ValueError, TypeError):
+        return None
+    leaf = Path(name).name
+    if not leaf or leaf in {".", ".."}:
+        return None
+    return Path(project_path) / "conversations" / conv_seg / "attachments" / file_seg / leaf
 
 
 def _stage_attachment(
@@ -388,7 +493,13 @@ def _files_root(scope: TenantScope) -> Path:
 
 
 async def store_file(
-    *, scope: TenantScope, filename: str, content_type: str, source: BinaryIO, purpose: str
+    *,
+    scope: TenantScope,
+    filename: str,
+    content_type: str,
+    source: BinaryIO,
+    purpose: str,
+    check_type: bool = False,
 ) -> File:
     """Save what ``source`` holds, from where it stands to its end, as a new
     file named ``filename``, which the caller has already reduced to a safe
@@ -406,12 +517,17 @@ async def store_file(
     from ``source`` and checked (check_file_bytes refuses more than
     MAX_FILE_BYTES with 413), and the store gets exactly those checked bytes,
     never ``source`` again.
+
+    With ``check_type``, a file whose type is not allowed raises
+    UnsupportedFileType (cowork.services.upload_types) and nothing is stored.
     """
     from cowork.services.content_safety import ContentSafetySettings, MAX_FILE_BYTES, check_file_bytes
     if ContentSafetySettings().required:
         checked = source.read(MAX_FILE_BYTES + 1)
         await check_file_bytes(checked, content_type=content_type or '', purpose='input', scope=scope)
         source = io.BytesIO(checked)
+    if check_type:
+        source = checked_upload(source, filename)
     file = File(
         filename=filename,
         content_type=content_type or "application/octet-stream",
@@ -436,7 +552,8 @@ async def store_file(
 
 
 async def save_upload(upload: UploadFile, *, purpose: str, scope: TenantScope) -> File:
-    """Save an uploaded file in ``scope`` (store_file) and return its row.
+    """Save an uploaded file in ``scope`` (store_file) and return its row,
+    or raise UnsupportedFileType for a type users may not upload.
 
     store_file copies the upload in chunks straight from its spool, the
     temporary file Starlette's multipart parser wrote and rewound to its start
@@ -448,6 +565,7 @@ async def save_upload(upload: UploadFile, *, purpose: str, scope: TenantScope) -
         content_type=upload.content_type,
         source=upload.file,
         purpose=purpose,
+        check_type=True,
     )
 
 
@@ -681,3 +799,62 @@ class FileService:
         finally:
             attach.close()
         return staged
+
+    def stage_web_images(
+        self, conversation_id: UUID | str, project_path: str | Path
+    ) -> dict[str, Path]:
+        """Web copies of this conversation's images, for a page (ENG-5493):
+        ``<project>/conversations/<conv>/attachments-web/<file_id>/<web name>``,
+        each named uniquely (``web_image_name``) and scaled down when large
+        (``_web_image_bytes``). Returns file id -> the copy's path.
+
+        For a turn run in this server, which hands the agent these paths. Same
+        guards as stage_conversation_attachments: the folder pinned without
+        following a link, only bytes under this org's files root, a deleted
+        attachment's copy pruned. A copy already there is kept, since a file
+        id's bytes never change. Best-effort per file.
+        """
+        try:
+            conv_seg = str(UUID(str(conversation_id)))
+        except (ValueError, TypeError):
+            return {}
+        conv_dir = Path(project_path) / "conversations" / conv_seg
+        web = _secure_attachments_dir(conv_dir, WEB_IMAGES_DIRNAME)
+        if web is None:
+            logger.warning("could not secure the web images dir for conversation %s", conversation_id)
+            return {}
+        try:
+            files_root = self._root_dir().resolve()
+        except Exception:
+            files_root = None
+        out: dict[str, Path] = {}
+        kept: set[str] = set()
+        try:
+            for row in self.list_file_rows(attachment_purpose(str(conversation_id))):
+                if not (row.content_type or "").startswith("image/") or not row.path:
+                    continue
+                try:
+                    src = Path(row.path)
+                    if not src.is_file():
+                        continue
+                    if files_root is not None and files_root not in src.resolve().parents:
+                        continue
+                    file_id = str(row.id)
+                    existing = _existing_web_copy(web, file_id)
+                    if existing is None:
+                        made = _web_image_bytes(src, row.size or src.stat().st_size)
+                        if made is None:
+                            continue
+                        data, converted = made
+                        existing = web_image_name(file_id, src.name, converted=converted)
+                        _write_web_copy(web, file_id, existing, data)
+                    kept.add(file_id)
+                    out[file_id] = conv_dir / WEB_IMAGES_DIRNAME / file_id / existing
+                except (OSError, ValueError):
+                    logger.warning(
+                        "could not make a web copy of attachment %s", getattr(row, "id", "?"), exc_info=True,
+                    )
+            _prune_staged_attachments(web, kept)
+        finally:
+            web.close()
+        return out

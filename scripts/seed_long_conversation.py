@@ -21,7 +21,9 @@ Usage (run from cowork-server/, same DATABASE_URI the server itself uses):
 Prints the conversation id to open in the UI or hit
 `GET /api/v1/conversations/<id>/items` directly. Delete it afterward via
 `DELETE /api/v1/conversations/<id>` — these are throwaway fixtures, not
-meant to be reused across runs.
+meant to be reused across runs. Against a server the desktop app launched with
+the hand-off, that call also needs the window proof; a server started from a
+terminal doesn't.
 """
 from __future__ import annotations
 

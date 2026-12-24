@@ -154,6 +154,8 @@ class DirectAnswer:
     ended_early: str | None = None
     # A word cut off at the opening's end, sent first by `rest`.
     _tail: str = ""
+    # The model the provider says answered, once the stream completes (ENG-5543).
+    served_model: str | None = None
 
     async def rest(self, *, log: bool = True) -> AsyncIterator[str]:
         """The answer's remaining text. A tool call or a cut-off after the
@@ -172,6 +174,7 @@ class DirectAnswer:
                     return
                 if isinstance(event, StreamComplete):
                     response = event.response
+                    self.served_model = _served_model(response)
                     if getattr(response, "tool_calls", None):
                         self.ended_early = "tool_call"
                     elif response.stop_reason in {"max_tokens", "length"}:
@@ -189,6 +192,19 @@ class DirectAnswer:
 
     async def close(self) -> None:
         await _close(self._events)
+
+
+def _served_model(response) -> str | None:
+    served = getattr(response, "model", None)
+    return served.strip() if isinstance(served, str) and served.strip() else None
+
+
+@dataclass(frozen=True)
+class CompletedAnswer:
+    """A whole direct answer, and the model the provider says wrote it."""
+
+    text: str
+    served_model: str | None = None
 
 
 # A model's own vendor and family, which it may name when asked what is serving
@@ -292,6 +308,7 @@ async def start_answer(
     deadline = started + timeout_seconds
     text = ""
     complete = False
+    served_model: str | None = None
     try:
         while True:
             if text:
@@ -316,6 +333,7 @@ async def start_answer(
                     return await _delegated(events, "tool_call")
                 if response.stop_reason in {"max_tokens", "length"}:
                     return await _delegated(events, "cut_off")
+                served_model = _served_model(response)
                 complete = True
                 break
             if isinstance(event, StreamReasoningDelta) and not text:
@@ -353,7 +371,7 @@ async def start_answer(
     if rejection is not None:
         return await _delegated(events, rejection.reason)
     if complete:
-        return DirectAnswer(first_text=text, _events=events, complete=True)
+        return DirectAnswer(first_text=text, _events=events, complete=True, served_model=served_model)
     # Show whole words only: a word still arriving goes out with the rest.
     cut = max((m.end() for m in _BOUNDARY.finditer(text)), default=len(text))
     return DirectAnswer(first_text=text[:cut], _events=events, _tail=text[cut:])
@@ -372,7 +390,7 @@ def _delegating(why: str) -> None:
 
 async def complete_answer(
     binding: RouterBinding, *, history: list[dict], needs_search: bool = True,
-) -> str | None:
+) -> CompletedAnswer | None:
     """The whole direct answer, for a turn that does not stream, or None to
     delegate. Nothing is shown or saved before it returns, so everything the
     streamed answer can only log after its opening delegates here instead: a
@@ -398,4 +416,4 @@ async def complete_answer(
     rejection = answer_rejection(text, allowed_products=allowed_products(model=binding.model, history=history))
     if rejection is not None:
         return _delegating(rejection.reason)
-    return text
+    return CompletedAnswer(text=text, served_model=answer.served_model)

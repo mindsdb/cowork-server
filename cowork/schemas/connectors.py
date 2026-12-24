@@ -5,6 +5,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from cowork.services.connectors.custom_mcp import is_custom_mcp
+from cowork.services.sharing_contract import MAX_PEOPLE_PER_RULE, MAX_TEAMS_PER_RULE
 
 # Method ids are free-form per-connector strings (e.g. "personal-api-key",
 # "service-account", "browser_oauth_builtin") — over a hundred distinct
@@ -597,6 +598,9 @@ class DisabledConnection(BaseModel):
     # Hosted datasource names are editable. The schedule stores the credential's
     # stable id, while other connectors use their immutable engine and slug.
     datasource_id: int | None = Field(default=None, ge=1, strict=True, exclude_if=lambda value: value is None)
+    # A connection another member shared: matched by its id only, never a name.
+    # The server sets it from the person's listing; what a request sends is ignored.
+    shared: bool | None = Field(default=None, exclude_if=lambda value: value is not True)
 
 
 # Far above any person's connection count; bounds the work one request asks for.
@@ -661,6 +665,17 @@ class DatasourceTls(BaseModel):
     ca_pem: str | None = None
 
 
+class DatasourceAudience(BaseModel):
+    """Who besides its managers may use a connection. A manager sees all of
+    it; anyone else only org_allowed, their own teams and themselves."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    org_allowed: bool
+    allowed_team_ids: list[str]
+    allowed_user_ids: list[str]
+
+
 class DatasourceCreateRequest(BaseModel):
     """A cloud datasource connection as the client submits it.
 
@@ -684,6 +699,10 @@ class DatasourceCreateRequest(BaseModel):
     username: str | None = None
     password: str | None = None
     tls: DatasourceTls | None = None
+    # The connection's query budget; auth applies its defaults when left out,
+    # and accepts them only while datasource sharing is on.
+    max_concurrent: int | None = Field(default=None, ge=1)
+    max_per_minute: int | None = Field(default=None, ge=1, le=600)
 
 
 class DatasourceEditRequest(DatasourceCreateRequest):
@@ -726,6 +745,74 @@ class DatasourceConnectionResponse(BaseModel):
     validation_code: str | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    # Present only while datasource sharing is on.
+    description: str | None = None
+    managed_by: Literal["person", "org_admins"] | None = None
+    audience: DatasourceAudience | None = None
+    editable: bool | None = None
+    max_concurrent: int | None = None
+    max_per_minute: int | None = None
+
+
+class DatasourceSharedItem(BaseModel):
+    """A connection another member shared with the caller: no host, port,
+    database, username, credential or budget ever reaches this shape."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: int
+    connector_id: str
+    name: str
+    description: str = ""
+    status: str
+    audience: DatasourceAudience
+    editable: bool = False
+
+
+class DatasourceSharingAbility(BaseModel):
+    """What the app needs for the caller's Share button, as auth answers it."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    can_share: bool
+
+
+class DatasourceSharedResponse(BaseModel):
+    """The connections shared with the caller, and whether the caller may
+    share. Empty and null while datasource sharing is off, and ``sharing``
+    null when auth could not read the caller's roles."""
+
+    shared_with_you: list[DatasourceSharedItem] = Field(default_factory=list)
+    sharing: DatasourceSharingAbility | None = None
+
+
+class DatasourceSharingRequest(BaseModel):
+    """Who besides its managers may use a connection, replaced whole, and the
+    name and description they see. All three audience fields are required, as
+    auth requires them; an empty audience means its managers only."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    org_allowed: bool
+    allowed_team_ids: list[str] = Field(max_length=MAX_TEAMS_PER_RULE)
+    allowed_user_ids: list[str] = Field(max_length=MAX_PEOPLE_PER_RULE)
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    description: str | None = Field(default=None, max_length=500)
+
+
+class DatasourceSharingResponse(BaseModel):
+    """A connection's name, description, manager and audience after a share."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: int
+    name: str
+    description: str = ""
+    managed_by: Literal["person", "org_admins"]
+    revision: int
+    org_allowed: bool
+    allowed_team_ids: list[str]
+    allowed_user_ids: list[str]
 
 
 class ConnectorTestAnswer(BaseModel):

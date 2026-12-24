@@ -43,6 +43,53 @@ CONNECTION = {
     "updated_at": "2026-09-17T10:00:00Z",
 }
 
+NOBODY = {"org_allowed": False, "allowed_team_ids": [], "allowed_user_ids": []}
+EVERYONE = {"org_allowed": True, "allowed_team_ids": [], "allowed_user_ids": []}
+
+#: Shaped like auth's DatasourceSharingResponseSerializer.
+SHARE_ANSWER = {
+    "id": 7,
+    "name": "Sales warehouse",
+    "description": "",
+    "managed_by": "person",
+    "revision": 7,
+    "org_allowed": True,
+    "allowed_team_ids": [],
+    "allowed_user_ids": [],
+    "access_version": 2,
+}
+
+#: Shaped like auth's DatasourceSharedItemSerializer.
+SHARED_ITEM = {
+    "id": 69,
+    "connector_id": "postgres",
+    "name": "Sales warehouse",
+    "description": "the team's",
+    "status": "verified",
+    "audience": EVERYONE,
+    "editable": False,
+}
+
+ABILITY = {"can_share": True}
+
+
+def _session_jwt(subject: str) -> str:
+    """A credential shaped like a Keycloak session JWT (cowork.principal.is_session_jwt)."""
+    import base64
+
+    def part(value: dict) -> str:
+        return base64.urlsafe_b64encode(json.dumps(value).encode()).rstrip(b"=").decode()
+
+    return f"{part({'alg': 'RS256', 'typ': 'JWT'})}.{part({'sub': subject})}.c2lnbmF0dXJl"
+
+
+# The web app names the organization it expects beside a session.
+SESSION_HEADERS = {
+    **MEMBER_HEADERS,
+    "Authorization": f"Bearer {_session_jwt('member')}",
+    "X-Cowork-Expected-Organization-Id": MEMBER_HEADERS["X-Organization-Id"],
+}
+
 CREATE_BODY = {
     "connector_id": "postgres",
     "method": "host-port",
@@ -345,6 +392,8 @@ def test_an_org_request_without_identity_headers_never_reaches_auth(org_client, 
         ("patch", "/api/v1/connectors/datasources/7", {**CREATE_BODY, "expected_revision": 1}),
         ("delete", "/api/v1/connectors/datasources/7", None),
         ("post", "/api/v1/connectors/datasources/7/validation-retry", None),
+        ("get", "/api/v1/connectors/datasources/shared", None),
+        ("put", "/api/v1/connectors/datasources/7/sharing", NOBODY),
     ],
 )
 def test_every_route_is_absent_in_local_mode(local_client, relay, method, path, body):
@@ -389,6 +438,8 @@ def test_a_malformed_body_is_still_absent_in_local_mode(local_client, relay, met
         ("patch", "/api/v1/connectors/datasources/7", {**CREATE_BODY, "expected_revision": 1}),
         ("delete", "/api/v1/connectors/datasources/7", None),
         ("post", "/api/v1/connectors/datasources/7/validation-retry", None),
+        ("get", "/api/v1/connectors/datasources/shared", None),
+        ("put", "/api/v1/connectors/datasources/7/sharing", NOBODY),
     ],
 )
 def test_every_route_relays_the_callers_credential_and_no_substitute_identity(
@@ -403,8 +454,10 @@ def test_every_route_relays_the_callers_credential_and_no_substitute_identity(
     scripted["status"] = 201 if method == "post" and path.endswith("datasources/") else 200
     if method == "delete":
         scripted["status"] = 204
-    if path.endswith("datasources/") and method == "get":
+    if (path.endswith("datasources/") or path.endswith("/shared")) and method == "get":
         scripted["body"] = {"items": [CONNECTION]}
+    if path.endswith("/sharing"):
+        scripted["body"] = SHARE_ANSWER
 
     res = org_client.request(method.upper(), path, json=body, headers=AUTH_HEADERS)
 
@@ -419,7 +472,12 @@ def test_every_route_relays_the_callers_credential_and_no_substitute_identity(
     assert "x-organization-id" not in sent.headers
     for identity in ("user_id", "organization_id", "org_id"):
         assert identity not in str(sent.url)
-        assert identity not in sent.content.decode()
+    if path.endswith("/sharing"):
+        # The audience's own allowed_user_ids holds the text; the keys are exactly the audience.
+        assert set(json.loads(sent.content)) == set(NOBODY)
+    else:
+        for identity in ("user_id", "organization_id", "org_id"):
+            assert identity not in sent.content.decode()
 
 
 def test_capture_is_refused_when_the_deployment_has_not_enabled_the_method(default_org_client, relay):
@@ -536,3 +594,168 @@ def test_the_real_rds_spec_is_created_in_auth_as_postgres(org_client, relay):
     assert res.status_code == 201
     sent = json.loads(recorded[0].content)
     assert (sent["connector_id"], sent["method"]) == ("postgres", "host-port")
+
+
+# Sharing.
+
+
+def test_the_list_stays_an_array_today_s_app_reads(org_client, relay):
+    """Today's app keeps every field it reads; the sharing fields ride along."""
+    recorded, scripted = relay
+    managed = {
+        **CONNECTION,
+        "description": "ours",
+        "managed_by": "person",
+        "audience": EVERYONE,
+        "editable": True,
+        "max_concurrent": 2,
+        "max_per_minute": 60,
+    }
+    scripted["body"] = {"items": [managed], "shared_with_you": [SHARED_ITEM], "sharing": ABILITY}
+
+    res = org_client.get("/api/v1/connectors/datasources/", headers=AUTH_HEADERS)
+
+    assert res.status_code == 200
+    body = res.json()
+    assert isinstance(body, list) and len(body) == 1
+    assert {key: body[0][key] for key in CONNECTION} == CONNECTION
+    assert (body[0]["audience"], body[0]["editable"], body[0]["max_per_minute"]) == (EVERYONE, True, 60)
+
+
+def test_the_shared_route_lists_what_others_share_and_whether_the_caller_may_share(org_client, relay):
+    recorded, scripted = relay
+    leaky = {**SHARED_ITEM, "host_masked": "db***om", "username": "dbuser", "max_concurrent": 2}
+    scripted["body"] = {"items": [CONNECTION], "shared_with_you": [leaky], "sharing": ABILITY}
+
+    res = org_client.get("/api/v1/connectors/datasources/shared", headers=AUTH_HEADERS)
+
+    assert res.status_code == 200
+    assert res.json() == {"shared_with_you": [SHARED_ITEM], "sharing": ABILITY}
+    assert [f"{r.method} {r.url.path}" for r in recorded] == ["GET /v1/datasources"]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [{"items": [CONNECTION]}, {"items": [CONNECTION], "shared_with_you": [SHARED_ITEM]}],
+    ids=["sharing-off", "roles-unreadable"],
+)
+def test_the_shared_route_reads_an_answer_without_sharing(org_client, relay, answer):
+    """Sharing off: nothing shared and no Share button. Roles unreadable: no button."""
+    _, scripted = relay
+    scripted["body"] = answer
+
+    res = org_client.get("/api/v1/connectors/datasources/shared", headers=AUTH_HEADERS)
+
+    assert res.status_code == 200
+    assert res.json()["sharing"] is None
+    assert len(res.json()["shared_with_you"]) == len(answer.get("shared_with_you", []))
+
+
+def test_a_share_relays_the_whole_audience_with_canonical_ids(org_client, relay):
+    recorded, scripted = relay
+    scripted["body"] = SHARE_ANSWER
+    team = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"
+    person = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+
+    res = org_client.put(
+        "/api/v1/connectors/datasources/7/sharing",
+        json={
+            "org_allowed": False,
+            "allowed_team_ids": [team, team.lower()],
+            "allowed_user_ids": [person],
+            "name": "Sales warehouse",
+        },
+        headers=AUTH_HEADERS,
+    )
+
+    assert res.status_code == 200
+    assert res.json()["managed_by"] == "person"
+    assert "access_version" not in res.json()
+    assert f"{recorded[0].method} {recorded[0].url.path}" == "PUT /v1/datasources/7/sharing"
+    assert json.loads(recorded[0].content) == {
+        "org_allowed": False,
+        "allowed_team_ids": [team.lower()],
+        "allowed_user_ids": [person],
+        "name": "Sales warehouse",
+    }
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"org_allowed": True},
+        {"org_allowed": True, "allowed_team_ids": []},
+        {**NOBODY, "host": "db.example.com"},
+    ],
+    ids=["teams-and-people-missing", "people-missing", "unknown-field"],
+)
+def test_a_partial_audience_is_refused_before_auth(org_client, relay, body):
+    recorded, _ = relay
+
+    res = org_client.put("/api/v1/connectors/datasources/7/sharing", json=body, headers=AUTH_HEADERS)
+
+    assert res.status_code == 422
+    assert recorded == []
+
+
+def test_an_id_that_is_not_a_uuid_is_refused_before_auth(org_client, relay):
+    recorded, _ = relay
+
+    res = org_client.put(
+        "/api/v1/connectors/datasources/7/sharing",
+        json={**NOBODY, "allowed_user_ids": ["not-a-uuid"]},
+        headers=AUTH_HEADERS,
+    )
+
+    assert res.status_code == 400
+    assert recorded == []
+
+
+def test_sharing_off_answers_the_share_route_with_auths_404(org_client, relay):
+    _, scripted = relay
+    scripted["status"], scripted["body"] = 404, {"detail": "Not found."}
+
+    res = org_client.put("/api/v1/connectors/datasources/7/sharing", json=NOBODY, headers=AUTH_HEADERS)
+
+    assert res.status_code == 404
+
+
+@pytest.mark.parametrize("method", ["get", "put"])
+def test_there_is_no_org_switch_to_relay(org_client, relay, method):
+    recorded, _ = relay
+
+    res = org_client.request(
+        method.upper(),
+        "/api/v1/connectors/datasources/org-sharing",
+        json={"members_can_share_connections": False} if method == "put" else None,
+        headers=SESSION_HEADERS,
+    )
+
+    assert res.status_code in (404, 405, 422)
+    assert recorded == []
+
+
+def test_create_sends_the_budget_only_when_given(org_client, relay):
+    recorded, scripted = relay
+    scripted["status"] = 201
+
+    org_client.post("/api/v1/connectors/datasources/", json=CREATE_BODY, headers=AUTH_HEADERS)
+    org_client.post(
+        "/api/v1/connectors/datasources/",
+        json={**CREATE_BODY, "max_concurrent": 3, "max_per_minute": 600},
+        headers=AUTH_HEADERS,
+    )
+
+    first, second = (json.loads(r.content) for r in recorded if r.method == "POST" and r.url.path == "/v1/datasources")
+    assert not {"max_concurrent", "max_per_minute"} & set(first)
+    assert (second["max_concurrent"], second["max_per_minute"]) == (3, 600)
+
+
+@pytest.mark.parametrize("budget", [{"max_concurrent": 0}, {"max_per_minute": 601}])
+def test_a_budget_out_of_range_is_refused_before_auth(org_client, relay, budget):
+    recorded, _ = relay
+
+    res = org_client.post("/api/v1/connectors/datasources/", json={**CREATE_BODY, **budget}, headers=AUTH_HEADERS)
+
+    assert res.status_code == 422
+    assert recorded == []

@@ -199,7 +199,7 @@ def test_the_nightly_runs_the_whole_suite_against_staging_and_posts_a_failure():
 
     assert set(nightly[True]) == {"schedule", "workflow_dispatch"}
     assert len(nightly[True]["schedule"]) == 1
-    assert nightly["jobs"]["macos-unit"]["uses"] == "./.github/workflows/tests-macos.yml"
+    assert nightly["jobs"]["macos-unit"]["uses"] == "mindsdb/cowork-server/.github/workflows/tests-macos.yml@staging"
     assert nightly["jobs"]["macos-unit"]["with"] == {"ref": "staging"}
     notify = nightly["jobs"]["notify"]
     assert notify["needs"] == ["macos-unit"]

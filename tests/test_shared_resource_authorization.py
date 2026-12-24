@@ -8,7 +8,7 @@ from pathlib import Path
 import shutil
 from threading import Barrier, Event
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import HTTPException, UploadFile
@@ -39,7 +39,7 @@ from cowork.services import shared_resources as shared_resource_module
 from cowork.harnesses.memory.store import ProjectMemoryStore
 from cowork.services.conversations import ConversationService
 from _fakes import stored_file
-from _project_sharing import projects_shared_with_the_org  # noqa: F401
+from _project_sharing import projects_shared_with_the_org, share_with_people  # noqa: F401
 from cowork.services.files import FileService, attachment_purpose
 from cowork.services.projects import GENERAL_PROJECT, ProjectService
 from cowork.services.shared_resources import (
@@ -165,6 +165,7 @@ def test_pending_claims_hide_attribution_and_fail_capabilities_closed(org_engine
         "canWriteFiles": True,
         "directoryIsExternal": False,
         "canShare": False,
+        "canSetDefault": False,
     }
 
     instruction_claim, instruction_token = access.reserve_claim(
@@ -376,6 +377,7 @@ def test_project_creator_admin_and_general_policy(org_engine):
         "canWriteFiles",
         "directoryIsExternal",
         "canShare",
+        "canSetDefault",
     }
     assert encoded_project["capabilities"]["canRun"] is True
     assert encoded_project["capabilities"]["canWriteFiles"] is True
@@ -3335,6 +3337,8 @@ async def test_remote_peer_keeps_personal_memory_but_drops_shared_project_write(
 def test_instructions_gate_does_not_gate_ordinary_project_files(org_engine):
     alice = _scoped(org_engine, ALICE)
     project = ProjectService(alice).create_project("context-project")
+    # Bob views the project; the admin edits it (ENG-5283).
+    share_with_people(alice, project, {BOB: "viewer", ADMIN: "editor"})
     instructions_path = project_files._validated_project_path(".anton/anton.md")
     request = project_files._FileWriteRequest(content="Be concise")
 
@@ -3438,12 +3442,23 @@ def test_instructions_gate_does_not_gate_ordinary_project_files(org_engine):
     assert deleted["synthetic"] is True
     assert deleted["attribution"].created_by is None
 
+    # A viewer changes no ordinary file either; an editor does, and the
+    # instructions gate never stands in the way of one.
+    with pytest.raises(HTTPException) as viewer_denied:
+        project_files._write_project_file(
+            bob,
+            project_name=project.name,
+            path=project_files._validated_project_path("notes/member.txt"),
+            req=project_files._FileWriteRequest(content="Member-owned content"),
+            principal=_principal(BOB),
+        )
+    assert viewer_denied.value.status_code == 403
     ordinary = project_files._write_project_file(
-        bob,
+        admin,
         project_name=project.name,
         path=project_files._validated_project_path("notes/member.txt"),
         req=project_files._FileWriteRequest(content="Member-owned content"),
-        principal=_principal(BOB),
+        principal=_principal(ADMIN, admin=True),
     )
     assert ordinary["path"] == "notes/member.txt"
 
@@ -3717,6 +3732,8 @@ async def test_a_peer_member_reads_every_shared_resource_with_no_capabilities(
         body=ProjectCreateRequest(name="alice-owns-this"),
         principal=_principal(ALICE),
     )
+    # Bob views it: an editor changes its instructions (ENG-5283).
+    share_with_people(alice, alice.get(Project, UUID(str(project["id"]))), {BOB: "viewer"})
     skill = skills._create_skill(
         alice,
         body=SkillCreateRequest(label="alice skill", instructions="hers"),
@@ -3735,6 +3752,8 @@ async def test_a_peer_member_reads_every_shared_resource_with_no_capabilities(
     assert peer_project["capabilities"].can_rename is False
     assert peer_project["capabilities"].can_delete is False
     assert peer_project["capabilities"].can_edit_instructions is False
+    assert peer_project["capabilities"].can_run is False
+    assert peer_project["capabilities"].can_write_files is False
 
     peer_skill = skills._get_skill(bob, skill_id=skill["id"], principal=_principal(BOB), viewer=None)
     assert jsonable_encoder(peer_skill)["capabilities"] == {

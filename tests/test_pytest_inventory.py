@@ -166,6 +166,26 @@ def test_xpass(): pass
         assert main([*check, "--require-passed", f"test_sample.py::test_{case}"]) == 1
 
 
+def test_require_all_passed_fails_on_any_skip_or_an_empty_selection(inventory_suite):
+    _, run = inventory_suite
+    source = """
+import pytest
+
+@pytest.mark.feature
+def test_pass(): pass
+
+@pytest.mark.variant
+@pytest.mark.skip(reason="native prerequisite unavailable")
+def test_skip(): pass
+"""
+    _, _, selected = run("-m", "feature", source=source)
+    assert main(["check", str(selected), "--require-all-passed"]) == 0
+    _, _, everything = run(source=source)
+    assert main(["check", str(everything), "--require-all-passed"]) == 1
+    _, _, empty = run("-m", "not feature and not variant", source=source)
+    assert main(["check", str(empty), "--require-all-passed"]) == 1
+
+
 @pytest.mark.parametrize("args,source", [
     (["-x"], "def test_a():\n    assert False\ndef test_b():\n    pass\n"),
     (["-n", "2", "--max-worker-restart=0"], "def test_crash():\n    import os\n    os._exit(9)\n"),

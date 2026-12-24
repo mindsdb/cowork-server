@@ -9,6 +9,11 @@ from tests.integration.prereq import missing_prerequisite
 ROOT = Path(__file__).resolve().parents[1]
 NIGHTLY_WORKFLOW = ROOT / ".github/workflows/nightly-staging-integration.yml"
 INTEGRATION_SUITE = ROOT / ".github/workflows/tests-integration.yml"
+# A caller names the suite by `./` or by this repository's own path at a branch.
+SUITE_CALLS = {
+    "./.github/workflows/tests-integration.yml",
+    "mindsdb/cowork-server/.github/workflows/tests-integration.yml@staging",
+}
 
 
 def test_nightly_workflow_calls_staging_suite_and_reports_its_result():
@@ -25,7 +30,9 @@ def test_nightly_workflow_calls_staging_suite_and_reports_its_result():
   integration:
     permissions:
       contents: read
-    uses: ./.github/workflows/tests-integration.yml
+    # A scheduled run starts on the default branch, and a `./` workflow comes
+    # from that branch too. Naming staging runs its copy of the workflow.
+    uses: mindsdb/cowork-server/.github/workflows/tests-integration.yml@staging
     with:
       deploy-env: staging
       # A scheduled run starts on the default branch. Without this, the job
@@ -65,7 +72,7 @@ def test_integration_callers_supply_the_suite_input_contract():
     for path in sorted(INTEGRATION_SUITE.parent.glob("*.y*ml")):
         workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
         for job_id, job in workflow.get("jobs", {}).items():
-            if job.get("uses") != "./.github/workflows/tests-integration.yml":
+            if job.get("uses") not in SUITE_CALLS:
                 continue
             caller = f"{path.name}:{job_id}"
             callers.append(caller)
@@ -115,7 +122,7 @@ def test_every_scheduled_caller_pins_the_ref_matching_its_deploy_env():
             continue
 
         for job_id, job in workflow.get("jobs", {}).items():
-            if job.get("uses") != "./.github/workflows/tests-integration.yml":
+            if job.get("uses") not in SUITE_CALLS:
                 continue
 
             given = job.get("with", {})
@@ -129,6 +136,41 @@ def test_every_scheduled_caller_pins_the_ref_matching_its_deploy_env():
 
     # A parsing slip that finds no caller would otherwise pass this vacuously.
     assert "nightly-staging-integration.yml:integration" in checked
+
+
+def _own_commit_calls_that_pin_staging(workflow: dict) -> list[str]:
+    """Jobs that call a workflow with `./` and pass `ref: staging`."""
+    return [
+        job_id
+        for job_id, job in workflow.get("jobs", {}).items()
+        if job.get("uses", "").startswith("./.github/workflows/")
+        and job.get("with", {}).get("ref") == "staging"
+    ]
+
+
+def test_no_job_pins_staging_while_calling_a_workflow_from_its_own_commit():
+    """`uses: ./` takes the workflow file from the caller's commit, `ref` only moves the checkout.
+
+    A scheduled run starts on main, so a nightly that passes `ref: staging` to
+    a `./` workflow runs staging's code under main's copy of the workflow.
+    """
+    offenders = []
+    checked = []
+    for path in sorted(INTEGRATION_SUITE.parent.glob("*.y*ml")):
+        workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+        offenders += [f"{path.name}:{job_id}" for job_id in _own_commit_calls_that_pin_staging(workflow)]
+        checked.append(path.name)
+
+    assert offenders == []
+    # A scan that reads no workflow would pass vacuously.
+    assert "nightly-staging-integration.yml" in checked
+
+
+def test_the_check_flags_a_nightly_that_brings_the_dot_slash_call_back():
+    workflow = yaml.safe_load(NIGHTLY_WORKFLOW.read_text(encoding="utf-8"))
+    workflow["jobs"]["integration"]["uses"] = "./.github/workflows/tests-integration.yml"
+
+    assert _own_commit_calls_that_pin_staging(workflow) == ["integration"]
 
 
 def test_required_integration_prerequisite_fails_in_staging(monkeypatch):

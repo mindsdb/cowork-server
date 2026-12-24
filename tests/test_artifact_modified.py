@@ -209,6 +209,7 @@ class _FakeUserSettings:
 
 class _FakeAppSettings:
     publish_token = None
+    deployment_kind = None
 
     class connector:  # noqa: N801
         vault_dir = "/tmp/does-not-matter"

@@ -92,6 +92,11 @@ deployment:
     - name: COWORK_REMOTE_DOCS
       value: "true"
 
+    # Multi-file HTML artifacts (ENG-5509): the agent may build a page as a
+    # folder (its page plus assets/, data/, styles/ files). Staging first.
+    - name: COWORK_MULTI_FILE_ARTIFACTS
+      value: "true"
+
     # SLACK_CONNECTOR_ENABLED (Slack's In-Browser Connect through its MCP
     # server) stays unset everywhere while our Slack app is distributed
     # outside the Marketplace: Slack's MCP refuses such an app, so In-Browser

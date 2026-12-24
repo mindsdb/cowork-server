@@ -16,6 +16,9 @@ BEARER = "Bearer user-jwt"
 @pytest.fixture(autouse=True)
 def _fresh_status_cache():
     voice._status_cache.clear()
+    from cowork.services import computer
+
+    computer.forget_for_call()
     yield
     voice._status_cache.clear()
 
@@ -89,7 +92,7 @@ async def test_starts_a_gpt_live_session_as_the_caller_with_the_fixed_session(in
     assert body["session"] == {
         "model": "gpt-live-1",
         "delegation": {"type": "client"},
-        "audio": {"output": {"voice": "cinder"}},
+        "audio": {"output": {"voice": "marin"}},
     }
     # The fixed prompt, then the person's date and time (UTC with no zone sent).
     assert instructions.startswith(voice.VOICE_PROMPT + "\n\nIt is now ")
@@ -106,8 +109,8 @@ async def test_the_call_knows_the_persons_date_and_time_and_what_memory_holds_ab
     assert started.status_code == 200, started.text
     instructions = json.loads(inference.seen[0].content)["session"]["instructions"]
     assert "(America/Los_Angeles) where the user is" in instructions
-    assert "What you know about the user:\nJorge, founder; lives in SF." in instructions
-    assert "The user's standing preferences:\nAlways use metric." in instructions
+    assert "What you know about the user (background):\nJorge, founder; lives in SF." in instructions
+    assert "The user's standing preferences (background):\nAlways use metric." in instructions
 
 
 async def test_a_busy_file_store_starts_the_call_without_memory(inference, monkeypatch):
@@ -135,7 +138,7 @@ def test_local_now_reads_the_persons_zone_or_falls_back_to_utc():
     assert voice.voice_context(tz_name=None, memory={"profile": "x" * 5000}, now=at).count("x") == voice.MAX_MEMORY_CHARS
 
 
-@pytest.mark.parametrize(("asked", "sent"), [("willow", "willow"), ("cedar", "cedar"), ("not-a-voice", "cinder")])
+@pytest.mark.parametrize(("asked", "sent"), [("willow", "willow"), ("cedar", "cedar"), ("not-a-voice", "marin")])
 async def test_the_session_speaks_in_the_chosen_voice_or_the_default(inference, asked, sent):
     started = await _call("POST", "/session", json={"sdp": "offer-sdp", "voice": asked})
 
@@ -237,7 +240,7 @@ async def test_a_session_answer_that_isnt_json_is_a_bad_answer(inference):
 async def test_status_lists_the_voices_a_call_can_speak_in(inference):
     status = (await _call("GET", "/status")).json()
 
-    assert status["defaultVoice"] == voice.DEFAULT_VOICE
+    assert status["defaultVoice"] == voice.DEFAULT_VOICE == "marin"
     assert status["voices"][0] == {"name": "cinder", "style": voice.VOICE_STYLES["cinder"]}
     assert [v["name"] for v in status["voices"]] == list(voice.VOICE_STYLES)
 
@@ -309,6 +312,40 @@ async def test_dictation_only_listens_and_reads_no_memory(inference, monkeypatch
     assert "Never speak" in instructions
 
 
+async def test_computer_mode_only_listens_for_a_command_and_reads_no_memory(inference, monkeypatch):
+    """ENG-5748: the floating widget's push-to-talk transcribes like dictation,
+    told that the speech is a command for the computer."""
+    import cowork.api.v1.endpoints.voice as endpoint
+
+    def no_memory(scope):
+        raise AssertionError("computer mode reads no memory")
+
+    monkeypatch.setattr(endpoint, "_person_memory", no_memory)
+    started = await _call("POST", "/session", json={"sdp": "offer-sdp", "mode": "computer"})
+
+    assert started.status_code == 200, started.text
+    instructions = json.loads(inference.seen[0].content)["session"]["instructions"]
+    assert instructions == voice.COMPUTER_PROMPT
+    assert instructions.startswith(voice.DICTATION_PROMPT)
+    assert "command for their computer" in instructions
+    assert "computer" in voice.MODES
+
+
+@pytest.mark.parametrize(("on", "message"), [
+    (True, "Talking to your Mac isn't available while zero data retention is on."),
+    ("unknown", "Talking to your Mac is unavailable right now. Try again shortly."),
+    (RuntimeError("auth down"), "Talking to your Mac is unavailable right now. Try again shortly."),
+])
+async def test_under_zdr_computer_mode_is_refused(inference, zdr, on, message):
+    from cowork.services.mindshub_zdr import ZdrState
+
+    zdr.on = ZdrState.UNKNOWN if on == "unknown" else on
+    response = await _call("POST", "/session", json={"sdp": "v=0", "mode": "computer"})
+    assert response.status_code == 403
+    assert response.json()["detail"] == {"code": "zdr_restricted", "message": message}
+    assert inference.seen == []
+
+
 async def test_an_unknown_session_mode_is_refused(inference):
     refused = await _call("POST", "/session", json={"sdp": "offer-sdp", "mode": "karaoke"})
 
@@ -352,3 +389,124 @@ async def test_zdr_is_read_for_the_requests_own_org(zdr, org_mode, asked):
     await endpoint._zdr_state(request, scope)
 
     assert zdr.asked == [asked]
+
+
+async def test_a_call_reads_zdr_memory_and_the_computer_at_once_and_caches_the_computer(inference, monkeypatch):
+    """/voice/session's latency: the three reads overlap, and whether the Mac
+    can be operated is kept per person for computer.CALL_CACHE_S."""
+    import asyncio
+
+    import cowork.api.v1.endpoints.voice as endpoint
+
+    running: list[str] = []
+    overlap: list[int] = []
+    asked: list[int] = []
+
+    async def slow(name, value):
+        running.append(name)
+        overlap.append(len(running))
+        await asyncio.sleep(0.05)
+        running.remove(name)
+        return value
+
+    async def call_memory(scope):
+        return await slow("memory", {})
+
+    async def computer_usable(scope, zdr):
+        asked.append(1)
+        return await slow("computer", True)
+
+    monkeypatch.setattr(endpoint, "_call_memory", call_memory)
+    monkeypatch.setattr(endpoint, "_computer_usable", computer_usable)
+    for _ in range(2):
+        started = await _call("POST", "/session", json={"sdp": "offer-sdp"})
+        assert started.status_code == 200, started.text
+    assert max(overlap) == 2  # memory and the computer read at once
+    assert len(asked) == 1  # the second call took the cached answer
+    assert voice.COMPUTER_SCREEN in json.loads(inference.seen[-1].content)["session"]["instructions"]
+
+    from cowork.services import computer
+
+    monkeypatch.setattr(computer, "CALL_CACHE_S", 0.0)
+    await _call("POST", "/session", json={"sdp": "offer-sdp"})
+    assert len(asked) == 2
+
+
+async def test_a_call_under_zdr_is_refused_at_once_without_waiting_on_the_other_reads(inference, zdr, monkeypatch):
+    """The memory read never finishes here: the refusal can only come back
+    because it isn't awaited, and the read is cancelled."""
+    import asyncio
+
+    import cowork.api.v1.endpoints.voice as endpoint
+
+    outcome: list[str] = []
+
+    async def stuck_memory(scope):
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            outcome.append("cancelled")
+            raise
+        return {}
+
+    real_zdr_state = endpoint._zdr_state
+
+    async def zdr_after_the_others_start(*args, **kwargs):
+        # As a real read does: the other reads run while ZDR is fetched.
+        for _ in range(5):
+            await asyncio.sleep(0)
+        return await real_zdr_state(*args, **kwargs)
+
+    monkeypatch.setattr(endpoint, "_call_memory", stuck_memory)
+    monkeypatch.setattr(endpoint, "_zdr_state", zdr_after_the_others_start)
+    zdr.on = True
+    refused = await asyncio.wait_for(_call("POST", "/session", json={"sdp": "offer-sdp"}), 30)
+    assert refused.status_code == 403 and refused.json()["detail"]["code"] == "zdr_restricted"
+    for _ in range(10):
+        if outcome:
+            break
+        await asyncio.sleep(0)
+    assert outcome == ["cancelled"]
+    assert inference.seen == []
+
+
+def test_the_cached_answer_is_per_person_and_forgotten_when_the_setting_changes(monkeypatch):
+    from types import SimpleNamespace
+
+    from cowork.services import computer
+
+    ana, ben = SimpleNamespace(org_id="o", user_id="ana"), SimpleNamespace(org_id="o", user_id="ben")
+    computer.cache_for_call(ana, 100.0, True)
+    assert computer.cached_for_call(ana, 101.0) is True
+    assert computer.cached_for_call(ben, 101.0) is None
+    computer.forget_for_call(ben)
+    assert computer.cached_for_call(ana, 101.0) is True
+    computer.forget_for_call(ana)
+    assert computer.cached_for_call(ana, 101.0) is None
+
+
+async def test_turning_computer_control_on_reaches_the_next_call(inference, monkeypatch):
+    """The settings route forgets the person's cached answer."""
+    from cowork.services import computer
+
+    import cowork.api.v1.endpoints.voice as endpoint
+
+    answers = iter([False, True])
+
+    async def usable(scope, zdr):
+        return next(answers)
+
+    monkeypatch.setattr(endpoint, "_computer_usable", usable)
+    await _call("POST", "/session", json={"sdp": "offer-sdp"})
+    assert voice.COMPUTER_SCREEN not in json.loads(inference.seen[-1].content)["session"]["instructions"]
+    transport = httpx.ASGITransport(app=create_app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        try:
+            saved = await client.put("/api/v1/settings/computer_control_enabled", json={"value": "true"})
+            assert saved.status_code == 200, saved.text
+            await _call("POST", "/session", json={"sdp": "offer-sdp"})
+            assert voice.COMPUTER_SCREEN in json.loads(inference.seen[-1].content)["session"]["instructions"]
+        finally:
+            # The settings store outlives the test: put the switch back.
+            await client.delete("/api/v1/settings/computer_control_enabled")
+            computer.forget_for_call()

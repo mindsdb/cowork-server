@@ -14,6 +14,8 @@ from uuid import UUID
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from cowork.build_info import account_kwargs, supported_kwargs, surface_kwarg
+from cowork.page_checker import page_checker_kwargs
+from cowork.preview_policy import preview_policy_kwargs
 from cowork.desktop_sandbox import build_seatbelt_sandbox
 from cowork.code_sandbox import (
     build_cell_sandbox,
@@ -28,7 +30,12 @@ from cowork.common.history_scrub import scrub_credentials, scrubbed_openai_dump
 from cowork.common.logger import get_logger, log_context
 from cowork.common.paths import cowork_home, makedirs_below_nofollow, pod_local_only
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.common.settings.user_settings import Provider, current_settings_scope, effective_turn_limits
+from cowork.common.settings.user_settings import (
+    Provider,
+    current_settings_scope,
+    effective_turn_limits,
+    mindshub_url_configured,
+)
 from cowork.deployment_identity import identity_for_turn, learned_memory_scope
 from cowork.db.personal_resources import PersonalResource
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope, tenant_scope_required
@@ -285,6 +292,21 @@ def _overlay_user_settings(anton_settings, user, *, zdr: ZdrState = ZdrState.OFF
     if web_search_off and hasattr(anton_settings, "scratchpad_web_search"):
         anton_settings.scratchpad_web_search = "off"
         applied.append("scratchpad_web_search")
+    applied.extend(_apply_server_flags(anton_settings))
+    return applied
+
+
+def _apply_server_flags(anton_settings) -> list[str]:
+    """The deployment's switches for anton behaviour (not per person): today
+    COWORK_MULTI_FILE_ARTIFACTS onto ``multi_file_artifacts`` (ENG-5509).
+
+    Only ever turns a switch on, and only on an anton that has the field
+    (the skew guard above): off leaves anton's own default, which is off.
+    """
+    applied: list[str] = []
+    if getattr(get_app_settings(), "multi_file_artifacts", False) is True and hasattr(anton_settings, "multi_file_artifacts"):
+        anton_settings.multi_file_artifacts = True
+        applied.append("multi_file_artifacts")
     return applied
 
 
@@ -306,6 +328,12 @@ def _apply_user_credentials(anton_settings, user) -> None:
         db_val = getattr(user, attr, None)
         if db_val:
             setattr(anton_settings, attr, db_val)
+
+    # A self-hosted server without MINDS_URL gives anton no MindsHub key or URL: its mandatory
+    # MINDS_API_KEY and anton's own default host are no opt-in.
+    if not mindshub_url_configured(user):
+        anton_settings.minds_api_key = None
+        anton_settings.minds_url = ""
 
     # Routing & summarization role → anton's router_* fields. The LLM
     # client is actually built by build_llm_client (which reads the
@@ -987,17 +1015,80 @@ def _units_scope() -> TenantScope:
 
 @dataclass(frozen=True)
 class _AttachedFile:
-    """An attachment's stored path and file name, as a database unit read them."""
+    """An attachment's stored path and file name, as a database unit read them,
+    and its copy inside the project (``staged``, "" when there is none)."""
 
     path: str
     filename: str
+    staged: str = ""
+    # The file's id: the turn's `[image n]` labels name it (ENG-5498).
+    file_id: str = ""
+    # An image's web copy in the project, uniquely named and scaled for a page
+    # (FileService.stage_web_images), "" when there is none.
+    web: str = ""
+
+    @property
+    def usable_path(self) -> str:
+        """The path to hand the agent: the copy in the project when there is one.
+
+        The stored file sits in the files store, outside the project; on a
+        server whose store is partitioned (``<root>/<partition>/files/...``)
+        anton's generate_artifact refuses it as outside the workspace, so an
+        uploaded screenshot never reaches a page (ENG-5493). The project copy
+        is inside the workspace, where every anton tool takes it.
+        """
+        return self.web or self.staged or self.path
 
 
-def _attached_files(session: ScopedSession, *, conversation_id: UUID) -> list[_AttachedFile]:
-    from cowork.services.files import FileService, attachment_purpose
+def _attached_files(
+    session: ScopedSession, *, conversation_id: UUID, project_path: str | None = None,
+) -> list[_AttachedFile]:
+    from cowork.services.files import FileService, attachment_purpose, staged_attachment_path
 
-    rows = FileService(session).list_file_rows(purpose=attachment_purpose(str(conversation_id)))
-    return [_AttachedFile(path=row.path or "", filename=row.filename) for row in rows]
+    service = FileService(session)
+    if project_path:
+        # The same copy a cloud turn gets (responses._produce_remote), made for
+        # a turn run here too, every turn, so a file attached at message 4 is
+        # still in the project at message 40. Idempotent and best-effort.
+        try:
+            service.stage_conversation_attachments(conversation_id, project_path)
+        except Exception:
+            logger.warning(
+                "attachments: could not copy the conversation's files into its project",
+                exc_info=True, extra=log_context(conversation_id=conversation_id),
+            )
+    web: dict[str, Path] = {}
+    if project_path:
+        # Pasted screenshots all arrive as `image.png`, and anton's page builder
+        # copies an attached image next to the page by its name and embeds it,
+        # with a size budget a retina screenshot can pass alone: an image's
+        # web copy is uniquely named and scaled down (ENG-5493).
+        try:
+            web = service.stage_web_images(conversation_id, project_path)
+        except Exception:
+            logger.warning(
+                "attachments: could not make web copies of the conversation's images",
+                exc_info=True, extra=log_context(conversation_id=conversation_id),
+            )
+    out: list[_AttachedFile] = []
+    for row in service.list_file_rows(purpose=attachment_purpose(str(conversation_id))):
+        staged = ""
+        if project_path and row.path:
+            copy = staged_attachment_path(project_path, conversation_id, row.id, Path(row.path).name)
+            try:
+                if copy is not None and copy.is_file():
+                    staged = str(copy)
+            except OSError:
+                staged = ""
+        copy = web.get(str(row.id))
+        try:
+            web_path = str(copy) if copy is not None and copy.is_file() else ""
+        except OSError:
+            web_path = ""
+        out.append(_AttachedFile(
+            path=row.path or "", filename=row.filename, staged=staged, file_id=str(row.id), web=web_path,
+        ))
+    return out
 
 
 def _replay_history(session: ScopedSession, *, conversation_id: UUID) -> "ReplayHistory":
@@ -1038,7 +1129,9 @@ async def _turn_skills_off_for_me(scope: TenantScope | None) -> frozenset[str]:
         return frozenset()
 
 
-async def _read_attachments(conversation, *, scope: TenantScope | None) -> list[_AttachedFile] | None:
+async def _read_attachments(
+    conversation, *, scope: TenantScope | None, project_path: str | None = None,
+) -> list[_AttachedFile] | None:
     """The conversation's attachments, read in a database unit, or None when
     they could not be looked up.
 
@@ -1051,6 +1144,9 @@ async def _read_attachments(conversation, *, scope: TenantScope | None) -> list[
     are still filtered by the files partition in the read below. A failed read
     logs too. A wait for a connection that runs out is the turn's failure, not
     a missing listing, so it propagates.
+
+    With ``project_path`` (the turn's project folder), the attachments are
+    copied into it first and each row carries its copy (``_AttachedFile.staged``).
     """
     try:
         if scope is None:
@@ -1070,7 +1166,9 @@ async def _read_attachments(conversation, *, scope: TenantScope | None) -> list[
                 conversation.id, conversation.org_id, scope.org_id,
             )
             return None
-        return await run_db(partial(_attached_files, conversation_id=conversation.id), scope=scope)
+        return await run_db(
+            partial(_attached_files, conversation_id=conversation.id, project_path=project_path), scope=scope,
+        )
     except PoolTimeoutError:
         raise
     except Exception:
@@ -1129,8 +1227,9 @@ def _attachment_context_for(rows: list[_AttachedFile] | None, *, conversation) -
     attached: list[str] = []
     for row in rows:
         try:
-            if row.path and Path(row.path).exists():
-                attached.append(f"  - {row.path}  ({row.filename})")
+            if row.usable_path and Path(row.usable_path).exists():
+                named = f"{row.filename}, file id {row.file_id}" if row.file_id else row.filename
+                attached.append(f"  - {row.usable_path}  ({named})")
         except Exception:
             logger.warning(
                 "Skipping unresolvable attachment %r while building context for conversation %s",
@@ -1144,10 +1243,14 @@ def _attachment_context_for(rows: list[_AttachedFile] | None, *, conversation) -
         )
     return (
         " The user has attached the following files to THIS conversation. "
-        "They live OUTSIDE the project directory, so a project-only scan will "
-        "miss them — read them directly from these absolute paths whenever the "
-        "user refers to uploaded or reference materials, and never report them "
-        "missing just because they aren't in the project folder:\n"
+        "Read them directly from these absolute paths whenever the user refers "
+        "to uploaded or reference materials, and never report them missing just "
+        "because a scan of the project folder didn't list them. To put an "
+        "attached image (a screenshot, a logo) into an artifact, pass its path "
+        "below, exactly as written, in generate_artifact's `attachments`. When the "
+        "user writes [image 1], [image 2]…, the line before each image in their "
+        "message names its file id, and the file with that id below is the one "
+        "they mean:\n"
         + "\n".join(attached)
     )
 
@@ -1273,6 +1376,8 @@ class AntonHarness:
         docs: bool = False,
         # The handler's ZDR read for this turn; None reads it here (_turn_zdr_state).
         zdr: ZdrState | None = None,
+        # The org's brand (see HarnessProvider).
+        brand: dict | None = None,
     ) -> AsyncIterator[str]:
         if get_app_settings().tenancy_mode == "org":
             # Org-mode turns must run on the remote worker, never in this
@@ -1446,6 +1551,7 @@ class AntonHarness:
                 ui_locale=ui_locale,
                 docs=docs,
                 zdr=zdr,
+                brand=brand,
                 **({"scheduled": True} if schedule_id is not None else {}),
             )
             session, turn_scratch_dir, seed_info = built.session, built.turn_scratch_dir, built.seed_info
@@ -1802,6 +1908,7 @@ class AntonHarness:
         docs: bool = False,
         zdr: ZdrState | None = None,
         scheduled: bool = False,
+        brand: dict | None = None,
     ) -> BuiltChatSession:
         """Build the same core runtime the Anton CLI uses, scoped to one project
         (_build_turn_session). The live-app stops its prompt tells ride on the
@@ -1827,6 +1934,7 @@ class AntonHarness:
                 docs=docs,
                 zdr=zdr,
                 scheduled=scheduled,
+                brand=brand,
             )
         except BaseException:
             if notices:
@@ -1859,6 +1967,7 @@ class AntonHarness:
         docs: bool,
         zdr: ZdrState | None = None,
         scheduled: bool = False,
+        brand: dict | None = None,
     ) -> BuiltChatSession:
         """_build_chat_session's work. ``live_app_notices`` gets the launch
         records whose stop the turn's prompt tells, which the turn claimed
@@ -1886,6 +1995,8 @@ class AntonHarness:
         from .schedule_connector_reporting import build_blocked_connector_tool
         from .schedule_tools import build_schedule_tools
         from .share_tools import build_share_tool
+        from .view_tools import build_view_tool
+        from .images_tool import AttachedImages, build_images_tool
         CONNECT_DATASOURCE_TOOL = build_cowork_connect_datasource_tool()
         PUBLISH_TOOL = build_cowork_publish_tool()
         LOOKUP_CONNECTOR_TOOL = build_cowork_lookup_connector_tool()
@@ -1980,6 +2091,14 @@ class AntonHarness:
         # Sharing an artifact from chat waits on a card the same way (ENG-5386).
         if interactive and elicitor is not None and channel_context is None:
             schedule_tools.append(build_share_tool())
+        # Looking at an artifact as the preview shows it, and the word that
+        # online images are fine in Cowork (ENG-5493): for a turn in the app.
+        # The conversation's attached images, filled once they are read below
+        # (ENG-5493): add_images_to_artifact puts them in an existing artifact.
+        attached_images = AttachedImages()
+        if interactive and channel_context is None:
+            schedule_tools.append(build_view_tool())
+            schedule_tools.append(build_images_tool(attached_images))
         if scheduled and not interactive and disabled_connections:
             schedule_tools.append(build_blocked_connector_tool(disabled_connections))
 
@@ -2047,10 +2166,15 @@ class AntonHarness:
         # project root and wrongly reports "no files uploaded" (Cyberdeck bug).
         # Read once: the prompt lists them, and the code sandbox grants their
         # folders read-only.
-        attachment_rows = await _read_attachments(conversation, scope=current_settings_scope())
+        attachment_rows = await _read_attachments(
+            conversation, scope=current_settings_scope(), project_path=str(base),
+        )
+        attached_images.fill(attachment_rows)
         if doc_tool_ctx is not None:
             # An attached image may go in a doc (copied beside it).
-            doc_tool_ctx.attached_files = frozenset(Path(a.path) for a in attachment_rows or [] if a.path)
+            doc_tool_ctx.attached_files = frozenset(
+                Path(p) for a in attachment_rows or [] for p in (a.path, a.staged) if p
+            )
         attachment_context = _attachment_context_for(attachment_rows, conversation=conversation)
         # Canonical order (ConversationService._MESSAGE_ORDER: seq, role, id);
         # the bare `conversation.messages` relationship is unordered and would
@@ -2093,6 +2217,23 @@ class AntonHarness:
             user, channel_context=channel_context,
             conversation_id=str(conversation.id), project_id=conversation.project_id, zdr=zdr,
         )
+        # The desktop app's computer bridge, for a turn the floating widget
+        # sent with `computer: true` (ENG-5748): anton registers its
+        # `computer` tool only then. Dropped, with its prompt note, by an
+        # anton without the field.
+        # With voice_anton_desktop_tool on, such a turn gets the `desktop`
+        # tool instead (ENG-5836): one driver, so no `computer` tool beside it.
+        if await _desktop_tool_offered(user, channel_context=channel_context, interactive=interactive, zdr=zdr):
+            from .desktop_tools import build_desktop_tool
+            from cowork.services.voice_desktop import owner_of
+
+            schedule_tools.append(build_desktop_tool(conversation_id=str(conversation.id), owner=owner_of(_units_scope())))
+            turn_computer = None
+        else:
+            turn_computer = await _computer_config(user, channel_context=channel_context, zdr=zdr)
+        computer_kwargs = (
+            supported_kwargs(ChatSessionConfig, computer=turn_computer) if turn_computer is not None else {}
+        )
         project_context = (
             # Conversational only. The next line hands the agent the real path,
             # so the name here never has to resolve to anything (ENG-1676).
@@ -2104,7 +2245,7 @@ class AntonHarness:
             "You can perform operations on these files via the scratchpad. "
             + _project_file_actions_rule(anton_settings.act_first)
             + _file_access_rules(folder_paths, sandboxed=sandboxed)
-            + "Read text files with `read_text_file` (`end_line=-1` returns the whole file), several in one step. Read in the scratchpad only data that goes straight into scratchpad code or a file that needs special parsing: printed scratchpad output stops at 10,000 characters. Use the scratchpad for everything else you do with files. "
+            + "Read text files with `read_text_file` (`end_line=-1` returns the whole file), several in one step. Read in the scratchpad only data that goes straight into scratchpad code or a file that needs special parsing: printed scratchpad output over 12,000 characters is cut in the middle. Use the scratchpad for everything else you do with files. "
             f"Your scratchpad's working directory is {str(base)} — bare relative paths like `open('data.csv')` resolve from the project root."
             # Each turn's scratchpad processes are killed when the turn ends
             # (close_session_scratchpads), with their whole process group.
@@ -2481,6 +2622,7 @@ class AntonHarness:
                         + f"{output_context}"
                         + f"{skill_output_context}"
                         + f"{integration_guidance}"
+                        + (computer_widget_context() if computer_kwargs else "")
                     ),
                 ),
                 workspace=workspace,
@@ -2528,6 +2670,17 @@ class AntonHarness:
                 # Dropped by an anton without the field, which then answers
                 # in the user's language as it always has.
                 **supported_kwargs(ChatSessionConfig, ui_locale=ui_locale),
+                # The org's brand for anton's artifact builders (ENG-5738):
+                # colours, font, radius, the logo as data:, guidelines and
+                # styles. Dropped by an anton without the field, whose pages
+                # then follow only the Brand guidelines skill the agent reads.
+                **supported_kwargs(ChatSessionConfig, brand=brand),
+                # The hosts the turn's pages may load from. Dropped by an anton
+                # without the field, which then builds pages to its own default.
+                **preview_policy_kwargs(ChatSessionConfig),
+                # The desktop app's browser, which loads the pages anton checks. Dropped
+                # by an anton without the field, which starts that browser itself.
+                **page_checker_kwargs(ChatSessionConfig),
                 # The artifact editor's "does it run in the open preview?"
                 # check (ENG-4207). Dropped by an anton without the field,
                 # whose editor then has no preview check at all.
@@ -2535,6 +2688,9 @@ class AntonHarness:
                 # Read above, with the prompt line it brings. Passed directly:
                 # every anton the floor admits has the field.
                 browser=turn_browser,
+                # The Mac's computer bridge (ENG-5748), read above with the
+                # prompt note it brings; {} for most turns.
+                **computer_kwargs,
                 proactive_dashboards=anton_settings.proactive_dashboards,
                 act_first=anton_settings.act_first,
                 # Hosted web search stays off when COWORK_OPENAI_COMPATIBLE_API
@@ -2615,6 +2771,78 @@ class AntonHarness:
         return build_llm_client(effort_override=effort, model_override=model, settings=settings)
 
 
+#: What a turn with the `computer` tool hears about where it is (ENG-5748):
+#: the person spoke from the floating widget, and its answer card is small.
+#: ``{computer}`` is the registered helper's computer, "Mac" or "PC" (ENG-5822).
+_COMPUTER_WIDGET_CONTEXT_TEMPLATE = (
+    "\n\nThe user is talking to you from the floating voice widget on their {computer}. Act on the {computer} "
+    "with the `computer` tool. Keep every reply to one or two short sentences: it shows in a small answer card."
+)
+
+
+def computer_widget_context(platform: str | None = None) -> str:
+    """``_COMPUTER_WIDGET_CONTEXT_TEMPLATE`` for *platform*, the registered helper's when None."""
+    from cowork.services import computer_platform
+
+    return _COMPUTER_WIDGET_CONTEXT_TEMPLATE.format(computer=computer_platform.words(platform).computer)
+
+
+async def _computer_config(
+    user, *, channel_context: ChannelContext | None, zdr: ZdrState | None = None,
+):
+    """anton's computer for an in-process turn: the desktop app's bridge, or None.
+
+    None for a channel turn, whose chat people other than the Mac's owner can
+    write to; and whenever cowork.services.computer.computer_reason gives a
+    reason, the same check /computer/status answers with: an anton without
+    the tool, computer_control_enabled off (as it is for every turn that
+    didn't ask for the computer: the handler runs those on a copy with it
+    off), no bridge registered (always so where more than one person shares
+    this process), the organization's switch off, or zero data retention,
+    since the tool sends the screen to the model.
+    """
+    from cowork.services.computer import computer_decisions, computer_reason, desktop_computer_config
+
+    if channel_context is not None:
+        return None
+
+    async def read_zdr() -> ZdrState:
+        # The turn's read, when it has one; else read here.
+        return zdr if zdr is not None else await _turn_zdr_state(user)
+
+    reason, turn_zdr = await computer_reason(user, read_zdr=read_zdr)
+    if reason is not None:
+        return None
+    # The browser's decisions model scores the steps' risk; under ZDR only
+    # the organization's own. The fast planner is the session's coding model,
+    # from the same provider settings as every turn: nothing overrides it here.
+    return desktop_computer_config(
+        decisions=computer_decisions(user, zdr_on=turn_zdr is not ZdrState.OFF), user_settings=user,
+    )
+
+
+async def _desktop_tool_offered(
+    user, *, channel_context: ChannelContext | None, interactive: bool, zdr: ZdrState | None = None,
+) -> bool:
+    """Whether an in-process turn gets the `desktop` tool (ENG-5836):
+    ``voice_anton_desktop_tool`` on, a turn someone watches in the app (no
+    channel turn), and the computer usable by the same check as the
+    `computer` tool's (computer_reason), minus anton having that tool: so
+    only a turn that asked for the computer, since every other runs with
+    computer_control_enabled off."""
+    from cowork.services import voice_desktop
+    from cowork.services.computer import computer_reason
+
+    if not voice_desktop.enabled() or channel_context is not None or not interactive:
+        return False
+
+    async def read_zdr() -> ZdrState:
+        return zdr if zdr is not None else await _turn_zdr_state(user)
+
+    reason, _zdr = await computer_reason(user, read_zdr=read_zdr, agent=False)
+    return reason is None
+
+
 async def _browser_config(
     user, *, channel_context: ChannelContext | None, conversation_id: str, project_id,
     zdr: ZdrState | None = None,
@@ -2648,11 +2876,10 @@ async def _browser_config(
     # *zdr*: the turn's read, when it has one; else read here.
     if browser_needs_zdr(user) and (zdr is not ZdrState.OFF if zdr is not None else await _turn_zdr_on(user)):
         return None
-    from cowork.common.settings.app_settings import TurnQueueSettings
-    from cowork.handlers.jev_route import own_decision_target
+    from cowork.handlers.jev_route import decision_model_for, own_decision_target
 
     target = own_decision_target(user)
-    decisions = (target, user.decision_model or TurnQueueSettings().jev_route_model) if target else None
+    decisions = (target, decision_model_for(user)) if target else None
     config = desktop_browser_config(conversation_id=conversation_id, project_id=project_id, decisions=decisions)
     if config is None or await desktop_organization_off():
         return None

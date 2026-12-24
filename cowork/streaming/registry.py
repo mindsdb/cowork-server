@@ -238,6 +238,11 @@ class RunHandle:
     claim: TurnClaim | None = None
     # The loop time the task ended at, set by start() when it ends.
     ended_at_monotonic: float | None = None
+    # The datasource connections the producer granted the turn, as
+    # {id, name, connector_id, shared}:
+    # empty when auth listed nothing usable, None when the turn never learned.
+    # A scheduled run's report reads it (scheduler._run_evidence).
+    datasource_grants: list[dict] | None = None
 
     @property
     def run_id(self) -> str:

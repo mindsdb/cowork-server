@@ -76,15 +76,18 @@ from pydantic import BaseModel, Field
 
 from cowork.api.v1.endpoints import artifact_workspace
 from cowork.api.v1.endpoints.artifact_workspace import ArtifactIdDep, ScopeDep, _not_found_detail, _owner_workspace
-from cowork.api.v1.permissions import AuthenticatedInOrgMode, require
+from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, require
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import TenantScope
 from cowork.db.units import run_db, run_efs, run_to_completion
 from cowork.harnesses.anton_harness.preview_checker import ask_preview
+from cowork.page_checker import page_checker_kwargs
+from cowork.preview_policy import preview_policy_kwargs
 from cowork.principal import caller_bearer
 from cowork.services import artifact_quick_edits
 from cowork.services.artifact_metadata import ArtifactMetadata
 from cowork.services import quick_edit as quick_edit_service
+from cowork.services import artifact_bundle
 from cowork.services.artifact_revisions import (
     RepairAlreadyPending,
     RevisionConflict,
@@ -132,9 +135,9 @@ REPLY_TIMEOUT_S = 30.0
 _REPLY_GRACE_S = 5.0
 
 #: The route event's reason when no decisions model serves the caller.
-NO_DECISIONS_REASON = "no_decisions_model"
+NO_DECISIONS_REASON = quick_edit_service.NO_DECISIONS_REASON
 #: The route event's reason when the decisions model is Jev on MindsHub and the org has ZDR on.
-ZDR_ON_REASON = "zdr_on"
+ZDR_ON_REASON = quick_edit_service.ZDR_ON_REASON
 #: The route event's reason for a document the editor can't change itself.
 DOCUMENT_NOT_EDITABLE_REASON = "document_not_editable"
 
@@ -637,7 +640,11 @@ class QuickEditRun:
         checkers = self.anton.checkers
         slug = self.folder.name
         if checkers is not None and hasattr(checkers, "select_checker"):
-            return checkers.select_checker(self.kind, slug=slug, preview_checker=preview_checker)
+            return checkers.select_checker(
+                self.kind, slug=slug, preview_checker=preview_checker,
+                **preview_policy_kwargs(checkers.select_checker),
+                **page_checker_kwargs(checkers.select_checker),
+            )
         if checkers is not None and hasattr(checkers, "PreviewChecker"):
             return checkers.PreviewChecker(preview_checker, slug=slug)
         return None
@@ -686,18 +693,16 @@ class QuickEditRun:
                 }))
                 emit(_done(status_="agent", started=self.started))
                 return
-            user, decisions = await quick_edit_service.decisions_for_scope(self.anton, self.scope)
-            if not decisions.available:
+            user, decisions, blocked = await quick_edit_service.decisions_to_ask(
+                self.anton, self.scope, org_bearer=self.org_bearer,
+            )
+            if blocked is not None:
                 # No decisions model serves this person's provider (their own
-                # OpenAI or Anthropic keys, say): neither Jev nor the editor
-                # runs, not even when the app forces the edit, and the app
-                # sends the message to the chat.
-                emit(sse_frame("route", {"route": "agent", "confidence": 1.0, "ms": 0, "reason": NO_DECISIONS_REASON}))
-                emit(_done(status_="agent", started=self.started))
-                return
-            # Under ZDR MindsHub refuses Jev, so the message goes to the chat without asking it.
-            if await quick_edit_service.zdr_blocks(decisions, scope=self.scope, user=user, org_bearer=self.org_bearer):
-                emit(sse_frame("route", {"route": "agent", "confidence": 1.0, "ms": 0, "reason": ZDR_ON_REASON}))
+                # OpenAI or Anthropic keys, say), or it is Jev and MindsHub
+                # refuses it under ZDR: neither Jev nor the editor runs, not
+                # even when the app forces the edit, and the app sends the
+                # message to the chat.
+                emit(sse_frame("route", {"route": "agent", "confidence": 1.0, "ms": 0, "reason": blocked}))
                 emit(_done(status_="agent", started=self.started))
                 return
             backend = await (self.resolve_backend or quick_edit_service.resolve_backend)(
@@ -736,6 +741,8 @@ class QuickEditRun:
                         checker=self._checker(emit),
                         history=[entry.model_dump() for entry in self.body.history],
                         on_progress=on_progress,
+                        **artifact_bundle.multi_file_kwargs(self.anton.run_quick_edit),
+                        **preview_policy_kwargs(self.anton.run_quick_edit),
                     ),
                     timeout=timeout_s,
                 )
@@ -846,7 +853,7 @@ async def _drive(run: QuickEditRun, queue: asyncio.Queue) -> None:
         queue.put_nowait(None)
 
 
-@router.post("/workspace/{project_ref}/{artifact_id}/quick-edits")
+@router.post("/workspace/{project_ref}/{artifact_id}/quick-edits", dependencies=[Depends(require(WindowProof))])
 async def quick_edit_artifact(
     project_ref: str,
     artifact_id: ArtifactIdDep,
@@ -942,7 +949,10 @@ class _UndoBody(BaseModel):
     expectedRevisionId: str | None = Field(default=None, min_length=1, max_length=80)
 
 
-@router.post("/workspace/{project_ref}/{artifact_id}/quick-edits/{edit_id}/undo")
+@router.post(
+    "/workspace/{project_ref}/{artifact_id}/quick-edits/{edit_id}/undo",
+    dependencies=[Depends(require(WindowProof))],
+)
 async def undo_quick_edit(
     project_ref: str,
     artifact_id: ArtifactIdDep,

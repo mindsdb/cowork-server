@@ -495,7 +495,7 @@ def test_a_passing_probe_names_no_reason(monkeypatch):
 
 
 def test_ping_providers_reports_denials_only_for_the_types_that_have_one(monkeypatch):
-    async def _fake_ping(p):
+    async def _fake_ping(p, *, minds_fallback_url=None):
         if p["type"] == "minds-cloud":
             return ProviderPing(
                 status="fail", detail="HTTP 429",
@@ -524,7 +524,7 @@ def test_the_last_card_of_a_type_decides_its_denial_too(monkeypatch):
         ProviderPing(status="fail", detail="HTTP 500"),
     ])
 
-    async def _fake_ping(p):
+    async def _fake_ping(p, *, minds_fallback_url=None):
         return next(answers)
 
     monkeypatch.setattr(providers, "ping_provider", _fake_ping)
@@ -543,6 +543,22 @@ def test_the_probe_vocabulary_matches_the_wire_contract():
     from typing import get_args
 
     assert set(get_args(ProbeDenialCode)) == te.PROBE_DENIAL_REASONS
+
+
+def test_ping_minds_cloud_without_a_url_can_refuse_the_default_host(monkeypatch):
+    made = []
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda *a, **k: made.append(k))
+    ping = asyncio.run(ping_provider({"type": "minds-cloud", "apiKey": "mdb_x"}, minds_fallback_url=""))
+    assert (ping.status, ping.detail) == ("fail", "missing MindsHub URL: set MINDS_URL")
+    assert made == []
+
+
+def test_validate_minds_without_a_url_can_refuse_the_default_host(monkeypatch):
+    made = []
+    monkeypatch.setattr(providers.httpx, "AsyncClient", lambda *a, **k: made.append(k))
+    result = asyncio.run(validate_provider("minds", "mdb_x", None, None, minds_fallback_url=""))
+    assert result == {"ok": False, "error": "missing MindsHub URL: set MINDS_URL"}
+    assert made == []
 
 
 # ── Zero data retention ───────────────────────────────────────────────
@@ -579,3 +595,34 @@ def test_any_other_403_is_still_a_rejected_key(monkeypatch, detail):
     assert asyncio.run(validate_minds("mdb_x", _gateway_base())) == {"ok": False, "error": "Invalid API key"}
     ping = asyncio.run(ping_provider({"type": "minds-cloud", "apiKey": "mdb_x", "mindsUrl": _gateway_base()}))
     assert ping.status == "fail"
+
+
+def test_validate_minds_names_a_view_only_workspace_rather_than_an_invalid_key(monkeypatch):
+    class _Client(_CapturingClient):
+        async def post(self, url, headers=None, json=None):
+            return httpx.Response(
+                403,
+                headers={"X-MindsHub-Deny-Detail": "workspace_read_only"},
+                json={"error": {"message": "You can only view the workspace this API key belongs to."}},
+            )
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", _Client)
+    result = asyncio.run(validate_minds("mdb_x", "https://api.mindshub.ai"))
+
+    assert result["ok"] is False
+    assert result["error"] == "You can only view the workspace this API key belongs to."
+
+
+def test_openai_compatible_names_a_view_only_workspace_on_mindshub(monkeypatch):
+    class _Client(_CapturingClient):
+        async def post(self, url, headers=None, json=None):
+            return httpx.Response(
+                403,
+                headers={"X-MindsHub-Deny-Detail": "workspace_read_only"},
+                json={"error": {"message": "You can only view the workspace this API key belongs to."}},
+            )
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient", _Client)
+    result = asyncio.run(validate_provider("openai-compatible", "mdb_x", "https://api.mindshub.ai/v1", None))
+
+    assert result == {"ok": False, "error": "You can only view the workspace this API key belongs to."}

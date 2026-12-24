@@ -671,6 +671,9 @@ def test_generic_write_detaches_a_hardlink_to_a_protected_artifact(
 
     monkeypatch.setattr(project_files, "_opened_project_directory_inventory", inventory)
     monkeypatch.setattr(project_files, "_project_dir", lambda *args: base)
+    # No project row stands behind this folder: the caller is taken as one who
+    # may change its files (the owner or an editor, ENG-5283).
+    monkeypatch.setattr(project_files, "_require_project_editor", lambda *args: None)
     app = FastAPI()
     app.include_router(project_files.router)
     app.dependency_overrides[get_scoped_session] = lambda: SimpleNamespace(scope=ORG)

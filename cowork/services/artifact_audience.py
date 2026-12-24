@@ -122,16 +122,17 @@ def for_publisher(access: ArtifactAccessRequest | None) -> dict[str, Any] | None
 
 
 class AudienceChanges(NamedTuple):
-    """The team and people lists a restricted publish changes on the
-    artifact's rule (cowork.services.publish._plan_access), for
-    sync_team_audience to write. None leaves that list as MindsHub holds it;
-    false when neither changes."""
+    """The team and people lists, and the roles, a restricted publish changes
+    on the artifact's rule (cowork.services.publish._plan_access), for
+    sync_team_audience to write. None leaves that field as MindsHub holds
+    it; false when none changes."""
 
     allowed_team_ids: list[str] | None = None
     allowed_user_ids: list[str] | None = None
+    principal_roles: dict[str, str] | None = None
 
     def __bool__(self) -> bool:
-        return self.allowed_team_ids is not None or self.allowed_user_ids is not None
+        return any(field is not None for field in self)
 
 
 class ShareNotice(NamedTuple):
@@ -179,8 +180,8 @@ def sync_team_audience(
     changes: AudienceChanges,
     notice: ShareNotice | None = None,
 ) -> ArtifactAudience:
-    """Write the teams and people a person's save changed (``changes``) to
-    MindsHub, after the lambda wrote the rest of the rule, at the version it
+    """Write the teams, people and roles a person's save changed
+    (``changes``) to MindsHub, after the lambda wrote the rest of the rule, at the version it
     wrote (sync_artifact_team_access), and return the org flag, teams and
     people the rule holds now. A list ``changes`` leaves None is MindsHub's
     to keep. ``notice`` (a person's save with "Notify people" chosen) asks
@@ -198,5 +199,6 @@ def sync_team_audience(
         access_version=access_version or 1,
         allowed_team_ids=changes.allowed_team_ids,
         allowed_user_ids=changes.allowed_user_ids,
+        principal_roles=changes.principal_roles,
         notice=notice,
     )

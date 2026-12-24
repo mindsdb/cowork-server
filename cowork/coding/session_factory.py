@@ -2,18 +2,20 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
 from cowork.common.settings import runtime_credential
 from cowork.coding.context import message_attachments, validate_directories
+from cowork.coding.check_sandbox import refuse_excluded_folder
 from cowork.coding.contracts import (
     CodingEvent,
     CodingSession,
     EventType,
     PermissionMode,
+    effective_permission_mode,
     SessionCreateRequest,
     SessionStatus,
     SourceContext,
@@ -27,7 +29,13 @@ from cowork.coding.engines.base import EngineCredentials
 from cowork.coding.engines.registry import CodingEngineRegistry
 from cowork.coding.playbooks import PlaybookService
 from cowork.coding.integrations import code_provider_mcp_url
-from cowork.coding.project_models import CodeProject, ProjectCommand, ProjectConnection, canonical_model_id
+from cowork.coding.project_models import (
+    CodeProject,
+    ProjectCommand,
+    ProjectConnection,
+    canonical_model_id,
+    refuse_router_model,
+)
 from cowork.coding.project_service import CodeProjectService
 from cowork.coding.project_workspaces import CommandResult, ProjectWorkspaceManager
 from cowork.coding.repository_setup import task_project
@@ -43,6 +51,7 @@ from cowork.coding.workspace import (
     WorkspaceManager,
     _org_mode,
 )
+from cowork.coding import windows_local
 from cowork.coding.workspace_mode import resolve_workspace_mode
 from cowork.services.skills import CodeSkillService
 
@@ -100,6 +109,7 @@ class PendingLocalSession:
     reasoning_effort: str | None
     workspace_mode: WorkspaceMode
     control_snapshot: TaskControlSnapshot
+    windows_key: windows_local.FolderKey | None
     code_skills: CodeSkillService | None
 
 
@@ -107,6 +117,7 @@ class PendingLocalSession:
 # can produce. Everything else on a placeholder is owned by the user or the
 # turn lifecycle while the task prepares.
 _PREPARED_FIELDS = (
+    "windows_local_identity",
     "resource_ids",
     "source_path",
     "workspace_path",
@@ -224,6 +235,7 @@ class CodingSessionFactory:
         self.registry = registry
         self.store = store
         self.workspaces = workspaces
+        self.windows_local = windows_local.WindowsLocal(workspaces.root)
         self.projects = projects
         self.playbooks = playbooks
         self.skills = skills
@@ -242,6 +254,7 @@ class CodingSessionFactory:
         code_skills: CodeSkillService | None = None,
         model_levels: ModelLevels | None = None,
         folder_busy: Callable[[set[Path]], bool] | None = None,
+        routers: Collection[str] = (),
     ) -> CodingSession | PendingLocalSession:
         """Validate a new task and record it before any slow workspace work.
 
@@ -261,6 +274,7 @@ class CodingSessionFactory:
             project = self.control.runtime_project(project, TaskResourceScope(), self.control.local_computer.id)
         engine_id = request.engine_id or (project.default_engine_id if project else default_engine)
         model = canonical_model_id(request.model or (project.default_model if project else default_model))
+        refuse_router_model(model, routers)
         # A task chooses its own effort; otherwise it inherits the project's,
         # provided the model it runs on advertises that level.
         reasoning_effort = resolve_reasoning_effort(
@@ -274,6 +288,9 @@ class CodingSessionFactory:
             raise RuntimeError(capabilities.reason or f"{capabilities.label} is unavailable")
         if not credentials.minds_api_key:
             raise RuntimeError(runtime_credential.missing_minds_key_message())
+
+        if request.computer_id in {None, self.control.local_computer.id}:
+            self._refuse_sandbox_excluded_folders(project, request)
 
         session_id = str(uuid.uuid4())
         if request.task_mode == "plan" and request.computer_id not in {None, self.control.local_computer.id}:
@@ -292,6 +309,14 @@ class CodingSessionFactory:
             )
             runs_locally = control_snapshot.computer.id == self.control.local_computer.id
             explicit_mode = request.explicit_workspace_mode
+            windows_key = None
+            if runs_locally and windows_local.on_windows() and not _org_mode() and explicit_mode != WorkspaceMode.worktree:
+                try:
+                    folder = self.windows_folder(project, request.path)
+                    windows_key = self.windows_local.configured_key(folder)
+                except (OSError, WorkspaceError, ValueError):
+                    pass
+            windows_ready = windows_key is not None
             moved_from_busy_folder = False
             try:
                 workspace_mode = resolve_workspace_mode(
@@ -299,7 +324,7 @@ class CodingSessionFactory:
                     (request.workspace_mode if request.workspace_mode_is_default else None)
                     or (project.default_workspace_mode if project else None),
                     runs_locally=runs_locally,
-                    org_mode=_org_mode(),
+                    org_mode=_org_mode(), windows_ready=windows_ready,
                 )
                 if workspace_mode == WorkspaceMode.in_place and request.repository_setup is not None:
                     if explicit_mode is not None:
@@ -363,11 +388,19 @@ class CodingSessionFactory:
                     try:
                         workspace_mode = resolve_workspace_mode(
                             WorkspaceMode.in_place, None,
-                            runs_locally=runs_locally, org_mode=_org_mode(),
+                            runs_locally=runs_locally, org_mode=_org_mode(), windows_ready=windows_ready,
                         )
                         self.in_place_roots(project, request.resource_ids, request.path)
                     except (ValueError, WorkspaceError) as exc:
                         raise problem from exc
+            if workspace_mode == WorkspaceMode.in_place and windows_local.on_windows():
+                if engine_id != "codex" or not windows_ready:
+                    raise ValueError("Set up the Windows sandbox for this folder first.")
+                permission = (
+                    project.permission_mode if project and "permission_mode" not in request.model_fields_set
+                    else request.permission_mode
+                )
+                windows_local.check_controls(permission, request.network_access, request.additional_dirs)
             validate_directories(request.additional_dirs)
         except Exception:
             with suppress(KeyError, ValueError):
@@ -375,6 +408,7 @@ class CodingSessionFactory:
             raise
         self.control.set_run_status(control_snapshot.run.id, RunStatus.preparing)
         pending = PendingLocalSession(
+            windows_key=windows_key if workspace_mode == WorkspaceMode.in_place else None,
             session_id=session_id,
             request=request,
             project=project,
@@ -432,6 +466,19 @@ class CodingSessionFactory:
             raise
         return pending
 
+    def windows_folder(self, project: CodeProject | None, path: str | None) -> Path:
+        if project is not None:
+            if len(project.resources) != 1:
+                raise ValueError("Windows Local supports one folder per task.")
+            [(resource, folder)] = self.project_workspaces.in_place_roots(project)
+            path = resource.path
+        else:
+            folder = self.workspaces.in_place_root(path or "")
+        # Do not silently widen permission from a subdirectory to its repository.
+        if not path or windows_local.folder_key(Path(path).expanduser(), self.workspaces.root)[0] != folder:
+            raise ValueError("Choose the project root.")
+        return folder
+
     def in_place_roots(
         self,
         project: CodeProject | None,
@@ -457,12 +504,15 @@ class CodingSessionFactory:
         request = pending.request
         preparation: LocalSessionPreparation | None = None
         try:
+            if pending.windows_key and self.windows_local.consented_key(pending.windows_key[0]) != pending.windows_key:
+                raise ValueError("The Windows Local folder changed. Set up the folder again.")
             preparation = self._prepare_local_session(
                 session_id, request, pending.project, pending.workspace_mode, deleted=deleted,
             )
             contexts = list(request.source_contexts)
             skill_resolution = self.skills.resolve(session_id, preparation.project, pending.code_skills)
             session = self._build_local_session(
+                windows_key=pending.windows_key,
                 session_id=session_id,
                 request=request,
                 engine_id=pending.engine_id,
@@ -523,6 +573,7 @@ class CodingSessionFactory:
         snapshot = pending.control_snapshot
         return CodingSession(
             id=pending.session_id,
+            windows_local_identity=pending.windows_key[1:] if pending.windows_key else None,
             title=task_title(request.prompt),
             engine_id=pending.engine_id,
             engine_adapter_version=pending.adapter_version,
@@ -533,7 +584,8 @@ class CodingSessionFactory:
             service_tier=request.service_tier,
             personality=request.personality,
             network_access=request.network_access or permission_mode.value == "full_access",
-            web_search=request.web_search,
+            # Windows Local runs without web search, so its settings show it off.
+            web_search=request.web_search and pending.windows_key is None,
             task_id=snapshot.task.id,
             run_id=snapshot.run.id,
             computer_id=snapshot.computer.id,
@@ -681,6 +733,21 @@ class CodingSessionFactory:
             return exc
         return None
 
+    def _refuse_sandbox_excluded_folders(self, project: CodeProject | None, request: SessionCreateRequest) -> None:
+        """Refuse a sandboxed task in a folder the Windows sandbox may never read.
+
+        Full access runs the agent outside the sandbox, so it is left to try:
+        without a Git filter it can work there.
+        """
+        mode = request.permission_mode if "permission_mode" in request.model_fields_set or project is None else project.permission_mode
+        if effective_permission_mode(mode, request.task_mode, True) == PermissionMode.full_access:
+            return
+        if project is None:
+            refuse_excluded_folder(request.path)
+            return
+        selected = self._selected_project(project, request.resource_ids)
+        refuse_excluded_folder(*(getattr(resource, "local_path", None) for resource in selected.resources))
+
     @staticmethod
     def _selected_project(project: CodeProject, resource_ids: list[str] | None) -> CodeProject:
         if resource_ids is None:
@@ -691,8 +758,8 @@ class CodingSessionFactory:
             "resources": [resource for resource in project.resources if resource.id in selected],
         })
 
-    @staticmethod
     def _build_local_session(
+        self,
         *,
         session_id: str,
         request: SessionCreateRequest,
@@ -701,6 +768,7 @@ class CodingSessionFactory:
         model: str,
         control_snapshot: TaskControlSnapshot,
         preparation: LocalSessionPreparation,
+        windows_key: windows_local.FolderKey | None,
         skill_resolution: SkillResolution,
         contexts: list[SourceContext],
         reasoning_effort: str | None,
@@ -721,7 +789,14 @@ class CodingSessionFactory:
         untracked = workspace_mode == WorkspaceMode.in_place and any(
             not item.base_revision for item in (preparation.task_workspaces or (primary,))
         )
+        identity = None
+        if windows_local.on_windows() and workspace_mode == WorkspaceMode.in_place:
+            folder = Path(primary.workspace_path)
+            if windows_key is None or self.windows_local.consented_key(folder) != windows_key:
+                raise ValueError("The Windows Local folder changed. Set up the folder again.")
+            identity = windows_key[1:]
         return CodingSession(
+            windows_local_identity=identity,
             id=session_id,
             title=task_title(request.prompt),
             engine_id=engine_id,
@@ -733,7 +808,7 @@ class CodingSessionFactory:
             service_tier=request.service_tier,
             personality=request.personality,
             network_access=request.network_access or preparation.permission_mode.value == "full_access",
-            web_search=request.web_search,
+            web_search=request.web_search and identity is None,
             additional_dirs=list(dict.fromkeys(preparation.additional_dirs)),
             writes_allowed=not untracked,
             task_id=control_snapshot.task.id,

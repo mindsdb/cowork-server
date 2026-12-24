@@ -27,8 +27,10 @@ from cowork.schemas.channels import (
 )
 from cowork.channels.lifecycle import LifecycleError
 from cowork.channels.ingress import sync_channel_ingress
+from cowork.principal import Principal, can_manage_org, get_principal
 from cowork.services.channel_bindings import (
     BindingConflictError,
+    BindingForbiddenError,
     BindingNotFoundError,
     ChannelBindingService,
 )
@@ -50,6 +52,7 @@ router = APIRouter(dependencies=[Depends(require(AuthenticatedInOrgMode))])
 
 SessionDep = Annotated[Session, Depends(get_session)]
 ScopeDep = Annotated[TenantScope, Depends(get_tenant_scope)]
+PrincipalDep = Annotated[Principal | None, Depends(get_principal)]
 
 
 def _live_adapters(request: Request):
@@ -106,7 +109,11 @@ def get_channel_agent(scoped: ScopedSessionDep) -> ChannelAgentResponse:
     return ChannelAgentResponse(harness=current, options=available_harness_ids())
 
 
-@router.put("/agent", response_model=ChannelAgentResponse, dependencies=[Depends(require(AuthenticatedOrgAdmin))])
+@router.put(
+    "/agent",
+    response_model=ChannelAgentResponse,
+    dependencies=[Depends(require(AuthenticatedOrgAdmin)), Depends(require(WindowProof))],
+)
 def set_channel_agent(
     body: ChannelAgentUpdateRequest, session: SessionDep, scoped: ScopedSessionDep,
 ) -> ChannelAgentResponse:
@@ -240,8 +247,10 @@ async def test_connection(channel_type: str, scope: ScopeDep) -> ChannelTestConn
 
 
 @router.get("/bindings", response_model=list[BindingResponse])
-def list_bindings(scoped: ScopedSessionDep, channel_type: str | None = None) -> list[BindingResponse]:
-    return ChannelBindingService(scoped).list(channel_type=channel_type)
+def list_bindings(
+    scoped: ScopedSessionDep, principal: PrincipalDep, channel_type: str | None = None,
+) -> list[BindingResponse]:
+    return ChannelBindingService(scoped).list(channel_type=channel_type, org_admin=can_manage_org(principal))
 
 
 @router.post(
@@ -258,18 +267,30 @@ def create_binding(body: BindingCreateRequest, scoped: ScopedSessionDep) -> Bind
 
 
 @router.patch("/bindings/{binding_id}", response_model=BindingResponse, dependencies=[Depends(require(WindowProof))])
-def update_binding(binding_id: UUID, body: BindingUpdateRequest, scoped: ScopedSessionDep) -> BindingResponse:
+def update_binding(
+    binding_id: UUID, body: BindingUpdateRequest, scoped: ScopedSessionDep, principal: PrincipalDep,
+) -> BindingResponse:
     try:
-        return ChannelBindingService(scoped).update(binding_id, body)
+        return ChannelBindingService(scoped).update(binding_id, body, org_admin=can_manage_org(principal))
     except BindingNotFoundError:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"binding not found: {binding_id}")
+    except BindingForbiddenError as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
 
-@router.delete("/bindings/{binding_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_binding(binding_id: UUID, scoped: ScopedSessionDep) -> None:
-    if not ChannelBindingService(scoped).delete(binding_id):
+@router.delete(
+    "/bindings/{binding_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require(WindowProof))],
+)
+def delete_binding(binding_id: UUID, scoped: ScopedSessionDep, principal: PrincipalDep) -> None:
+    try:
+        deleted = ChannelBindingService(scoped).delete(binding_id, org_admin=can_manage_org(principal))
+    except BindingForbiddenError as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
+    if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"binding not found: {binding_id}")
 
 

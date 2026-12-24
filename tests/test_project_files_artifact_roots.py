@@ -322,7 +322,7 @@ def _sort_time_deletes_fail():
 
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["shared-root", "legacy-root"])
-def test_a_failed_hold_is_logged_and_leaves_the_written_file(client, org, caplog, legacy):  # noqa: F811
+def test_a_failed_hold_is_logged_and_leaves_the_written_file(client, org, caplog, owned_logger, legacy):  # noqa: F811
     """The file is on the store before the hold runs, so a failed hold fails
     no PUT: it is logged with the folder it left unheld. The PUT's unit
     commits once the PUT returns, so the PUT rolls the failed hold back
@@ -336,7 +336,9 @@ def test_a_failed_hold_is_logged_and_leaves_the_written_file(client, org, caplog
     project_id = _project_id(org, path)
     _write_artifact(path / root, "handmade")
 
-    with _held_root_inserts_fail(), caplog.at_level(logging.ERROR, logger=project_files.logger.name):
+    # The production handler adds error_type even when another test has replaced the root handlers.
+    owned_logger(project_files.logger.name, level=logging.ERROR)
+    with _held_root_inserts_fail():
         response = _put(client, org, ALICE, path, f"{root}/handmade/index.html", "<p>edited</p>")
 
     assert response.status_code == 200, response.text

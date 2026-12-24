@@ -141,6 +141,97 @@ def test_review_file_actions_reject_paths_outside_workspace(tmp_path: Path, path
         manager.review_file_action(str(prepared.workspace_path), path, "discard")
 
 
+def test_review_actions_treat_a_dynamic_route_as_one_literal_file(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    manager = WorkspaceManager(tmp_path / "coding")
+    route = repo / "pages" / "[id].tsx"
+    sibling = repo / "pages" / "i.tsx"
+    route.parent.mkdir()
+    for path in (route, sibling):
+        path.write_text("original\n", encoding="utf-8")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "add routes")
+    base = git(repo, "rev-parse", "HEAD")
+    route.write_text("dynamic\n", encoding="utf-8")
+    sibling.write_text("other\n", encoding="utf-8")
+    name = "pages/[id].tsx"
+    files = {item.path: item for item in manager.diff(str(repo), base)}
+    assert files[name].additions == 1
+    assert "pages/i.tsx" not in files[name].patch
+    manager.review_file_action(str(repo), name, "stage")
+    assert git(repo, "diff", "--cached", "--name-only") == name
+    git(repo, "add", ".")
+    manager.review_file_action(str(repo), name, "unstage")
+    assert git(repo, "diff", "--cached", "--name-only") == "pages/i.tsx"
+    manager.review_file_action(str(repo), name, "discard")
+    assert route.read_text(encoding="utf-8") == "original\n"
+    assert sibling.read_text(encoding="utf-8") == "other\n"
+    assert git(repo, "diff", "--cached", "--name-only") == "pages/i.tsx"
+
+
+@pytest.mark.parametrize("action", ["stage", "unstage", "discard"])
+def test_review_refuses_an_edit_after_display(tmp_path: Path, action: str) -> None:
+    repo = repository(tmp_path)
+    manager = WorkspaceManager(tmp_path / "coding")
+    base = git(repo, "rev-parse", "HEAD")
+    file = repo / "keep.txt"
+    file.write_text("first\n")
+    if action == "unstage":
+        git(repo, "add", "keep.txt")
+    version = manager.diff(str(repo), base)[0].review_version
+    assert version
+    file.write_text("later\n")
+    index = git(repo, "write-tree")
+    with pytest.raises(WorkspaceError, match="changed since review"):
+        manager.review_file_action(str(repo), "keep.txt", action, base_revision=base, expected_version=version)
+    assert git(repo, "write-tree") == index
+    assert file.read_text() == "later\n"
+
+
+def test_apply_refuses_an_unreviewed_new_file(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    manager = WorkspaceManager(tmp_path / "coding")
+    task = manager.prepare("review", str(repo))
+    root = task.workspace_path
+    (root / "keep.txt").write_text("change\n")
+    version = manager.diff(str(root), task.base_revision)[0].review_version
+    (root / "after.bin").write_bytes(b"\x00binary")
+    with pytest.raises(WorkspaceError, match="changed since review"):
+        manager.apply_to_source("review", str(repo), str(root), task.base_revision, expected_version=version)
+    assert git(repo, "status", "--porcelain") == ""
+    latest = manager.diff(str(root), task.base_revision)[0].review_version
+    manager.apply_to_source("review", str(repo), str(root), task.base_revision, expected_version=latest)
+    assert (repo / "after.bin").read_bytes() == b"\x00binary"
+
+
+@pytest.mark.parametrize("action", ["unstage", "discard"])
+def test_review_rename_handles_both_paths(tmp_path: Path, action: str) -> None:
+    repo = repository(tmp_path)
+    manager = WorkspaceManager(tmp_path / "coding")
+    git(repo, "mv", "keep.txt", "new.txt")
+    base = git(repo, "rev-parse", "HEAD")
+    row, = manager.diff(str(repo), base)
+    assert row.additions == row.deletions == 0
+    manager.review_file_action(str(repo), "new.txt", action, base_revision=base, expected_version=row.review_version)
+    assert git(repo, "diff", "--cached", "--name-only") == ""
+    assert (repo / "keep.txt").exists() == (action == "discard")
+    assert (repo / "new.txt").exists() == (action == "unstage")
+
+
+def test_review_keeps_index_edits_and_counts_increment_lines(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    manager = WorkspaceManager(tmp_path / "coding")
+    base = git(repo, "rev-parse", "HEAD")
+    (repo / "keep.txt").write_text("++count;\n")
+    git(repo, "add", "keep.txt")
+    (repo / "keep.txt").write_text("base\n")
+    git(repo, "rm", "remove.txt")
+    (repo / "remove.txt").write_text("replacement\n")
+    rows = {item.path: item for item in manager.diff(str(repo), base)}
+    assert rows["keep.txt"].additions == 1
+    assert all(rows[name].staged and rows[name].unstaged for name in ("keep.txt", "remove.txt"))
+
+
 def test_diff_bounds_large_tracked_file_content(tmp_path: Path) -> None:
     repo = repository(tmp_path)
     manager = WorkspaceManager(tmp_path / "coding")
@@ -268,6 +359,22 @@ def test_failed_snapshot_leaves_no_partial_patch_behind(tmp_path: Path) -> None:
 
     assert git(prepared.workspace_path, "status", "--porcelain") == before
     assert list((tmp_path / "coding" / "snapshots" / "session-snapshot-failure").iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs a folder its owner cannot change")
+def test_failed_scratch_cleanup_keeps_the_modes_it_found(tmp_path: Path) -> None:
+    locked = tmp_path / "scratch" / "locked"
+    locked.mkdir(parents=True)
+    kept = locked / "object"
+    kept.write_text("data", encoding="utf-8")
+    kept.chmod(0o444)
+    locked.chmod(0o500)
+    try:
+        workspace_module._remove_scratch(tmp_path / "scratch")
+
+        assert stat.S_IMODE(kept.stat().st_mode) == 0o644
+    finally:
+        locked.chmod(0o700)
 
 
 def test_apply_preflights_and_saves_recovery_patch(tmp_path: Path) -> None:
@@ -546,6 +653,7 @@ def test_git_runner_enables_long_paths_only_on_windows(
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
     monkeypatch.setattr(workspace_module.sys, "platform", platform)
+    monkeypatch.setattr(shutil, "which", lambda _name: "git")
     monkeypatch.setattr(subprocess, "run", record)
 
     GitRunner().run(tmp_path, "status")
@@ -1067,3 +1175,82 @@ def test_an_author_only_environment_is_still_a_missing_identity(monkeypatch: pyt
         WorkspaceManager(tmp_path / "coding").check_git_identity(str(repo))
 
     assert raised.value.missing == ["user.name", "user.email"]
+
+
+
+@pytest.mark.parametrize(("env_key", "relative"), [
+    ("ProgramFiles", "Git/cmd/git.exe"),
+    ("ProgramFiles(x86)", "Git/cmd/git.exe"),
+    ("LOCALAPPDATA", "Programs/Git/cmd/git.exe"),
+])
+def test_windows_finds_git_installed_after_the_server_started(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env_key: str, relative: str,
+) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(workspace_module, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    for key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv(env_key, str(tmp_path))
+    monkeypatch.setenv("PATH", "/stale")
+    assert workspace_module._git_executable() == "git"
+    assert os.environ["PATH"] == "/stale"
+
+    executable = tmp_path / relative
+    executable.parent.mkdir(parents=True)
+    executable.touch()
+
+    # Plain "git" calls and later child processes find it through PATH.
+    assert workspace_module._git_executable() == "git"
+    assert os.environ["PATH"] == os.pathsep.join([str(executable.parent), "/stale"])
+    # Once Git is on PATH, nothing is added again.
+    monkeypatch.setattr(shutil, "which", lambda _name: str(executable))
+    assert workspace_module._git_executable() == "git"
+    assert os.environ["PATH"] == os.pathsep.join([str(executable.parent), "/stale"])
+
+
+def test_git_installation_fallback_is_windows_only_and_ignores_relative_locations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    executable = tmp_path / "Git/cmd/git.exe"
+    executable.parent.mkdir(parents=True)
+    executable.touch()
+    monkeypatch.setenv("ProgramFiles", str(tmp_path))
+    monkeypatch.setenv("PATH", "/stale")
+    monkeypatch.setattr(workspace_module, "sys", SimpleNamespace(platform="darwin"))
+    assert workspace_module._git_executable() == "git"
+    monkeypatch.setattr(workspace_module, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setenv("ProgramFiles", ".")
+    monkeypatch.delenv("ProgramFiles(x86)", raising=False)
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    monkeypatch.chdir(tmp_path)
+    assert workspace_module._git_executable() == "git"
+    assert os.environ["PATH"] == "/stale"
+
+
+@pytest.mark.parametrize("collision", [True, False])
+def test_project_branch_failure_preserves_every_checkout(tmp_path: Path, collision: bool) -> None:
+    first = repository(tmp_path)
+    second = tmp_path / "second"
+    git(tmp_path, "clone", str(first), str(second))
+    manager = WorkspaceManager(tmp_path / "coding")
+    original = git(first, "branch", "--show-current")
+    (first / "keep.txt").write_text("local edit\n", encoding="utf-8")
+    if collision:
+        git(second, "branch", "feature")
+    else:
+        # A ref prefix blocks the second switch even after exact-name preflight.
+        git(second, "branch", "feature/other")
+        git(first, "switch", "--detach")
+    with pytest.raises(WorkspaceError):
+        manager.create_branches([str(first), str(second)], "feature")
+    assert git(first, "branch", "--show-current") == (original if collision else "")
+    assert git(first, "branch", "--list", "feature") == ""
+    assert (first / "keep.txt").read_text() == "local edit\n"
+    assert git(second, "branch", "--list", "feature*") == ("feature" if collision else "feature/other")
+    assert len(manager.create_branches([str(first), str(second)], "other")) == 2
+    assert all(git(folder, "branch", "--show-current") == "other" for folder in (first, second))

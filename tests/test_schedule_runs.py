@@ -377,8 +377,12 @@ def test_a_finished_runs_status_follows_from_its_outcome(outcome):
 
     finished = run_service.finish_run(run.id, outcome=outcome)
 
-    expected = {AttemptOutcome.cancelled: RunStatus.cancelled, AttemptOutcome.completed: RunStatus.success,
-                None: RunStatus.success}.get(outcome, RunStatus.failed)
+    expected = {
+        AttemptOutcome.cancelled: RunStatus.cancelled,
+        AttemptOutcome.completed: RunStatus.success,
+        AttemptOutcome.partial_refusal: RunStatus.success,
+        None: RunStatus.success,
+    }.get(outcome, RunStatus.failed)
     assert (finished.outcome, finished.status) == (outcome, expected)
 
 

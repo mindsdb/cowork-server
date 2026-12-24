@@ -126,6 +126,26 @@ def test_turn_job_carries_a_connection_label_and_engine():
     assert TurnJob.model_validate_json(job.model_dump_json()).params["datasource"] == datasource
 
 
+def test_turn_job_carries_a_shared_connection():
+    datasource = {"protocol_version": 1, "connections": [
+        {"connection_id": 69, "credential_version": 1, "shared": True},
+        {"connection_id": 80, "credential_version": 1},
+    ]}
+    job = TurnJob(op="anton_turn", conversation_id="c", correlation_id="r",
+                  reply_stream="scratchpad:reply:c", params={"input": "hi", "datasource": datasource})
+    assert TurnJob.model_validate_json(job.model_dump_json()).params["datasource"] == datasource
+
+
+@pytest.mark.parametrize("shared", [False, 1, "true", None])
+def test_turn_job_refuses_a_shared_value_anton_would_refuse(shared):
+    """anton refuses the whole block on any shared value but true."""
+    with pytest.raises(ValidationError, match="datasource"):
+        TurnJob(op="anton_turn", conversation_id="c", correlation_id="r", reply_stream="scratchpad:reply:c",
+                params={"input": "hi", "datasource": {"protocol_version": 1, "connections": [
+                    {"connection_id": 7, "credential_version": 3, "shared": shared},
+                ]}})
+
+
 @pytest.mark.parametrize(
     "reference",
     [

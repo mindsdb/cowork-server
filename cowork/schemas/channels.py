@@ -93,6 +93,8 @@ class BindingResponse(BaseModel):
     anton_conversation_id: UUID | None = None
     created_at: datetime | None = None
     modified_at: datetime | None = None
+    # Whether the caller may PATCH or DELETE it, so the client can lock the row.
+    can_edit: bool = False
 
 
 class ChannelSessionResponse(BaseModel):

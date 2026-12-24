@@ -11,7 +11,7 @@ import pytest
 from tests.support.coding.service_fakes import CREDS, FakeEngine, git, repository, service_with, wait_for_status, wait_for_workspace
 
 from cowork.coding.contracts import (
-    CodingSession, SessionCreateRequest, SessionStatus, WorkspaceKind, WorkspaceMode, WorkspaceReasonCode,
+    CodingSession, SessionCreateRequest, SessionStatus, SessionUpdateRequest, WorkspaceKind, WorkspaceMode, WorkspaceReasonCode,
 )
 from cowork.coding.workspace import WorkspaceError
 from cowork.coding.project_models import ProjectCreateRequest, ProjectFolder, ProjectUpdateRequest
@@ -79,6 +79,22 @@ def test_a_new_folder_task_records_its_resolved_mode(tmp_path: Path) -> None:
     prepared = wait_for_workspace(service, created.id)
     assert prepared.workspace_mode == WorkspaceMode.in_place
     assert prepared.workspace_kind == WorkspaceKind.direct_folder
+
+
+@pytest.mark.parametrize(("choice", "expected"), [({}, True), ({"web_search": False}, False)])
+def test_a_new_task_searches_the_web_unless_told_not_to_and_keeps_command_network_off(
+    tmp_path: Path, choice: dict, expected: bool,
+) -> None:
+    service = service_with(tmp_path, FakeEngine())
+    created = service.create_session(
+        SessionCreateRequest(path=str(repository(tmp_path)), prompt="Build it", **choice), CREDS, "fake", "fake-model",
+    )
+
+    prepared = wait_for_workspace(service, created.id)
+    assert (prepared.web_search, prepared.network_access) == (expected, False)
+    # A task saved before the default keeps web search off.
+    stored = prepared.model_dump(exclude={"web_search"})
+    assert not type(prepared).model_validate(stored).web_search
 
 
 def test_an_unsupported_in_place_task_is_refused_before_anything_is_prepared(
@@ -409,3 +425,377 @@ def test_a_mode_this_computer_cannot_prepare_is_refused_with_a_code() -> None:
     assert options.in_place_unavailable_code == WorkspaceReasonCode.in_place_other_computer
     # Older clients still read the sentence.
     assert "another computer" in (options.in_place_unavailable_reason or "")
+
+
+
+@pytest.mark.parametrize("in_project", [False, True])
+def test_windows_missing_git_is_detected_and_rechecked_before_initialization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_project: bool,
+) -> None:
+    from types import SimpleNamespace
+    from cowork.coding import service as service_module, workspace as workspace_module
+
+    _windows_like(monkeypatch)
+    monkeypatch.setattr(service_module, "sys", SimpleNamespace(platform="win32"))
+    folder = tmp_path / "new folder"
+    folder.mkdir()
+    service = service_with(tmp_path, FakeEngine())
+    project = service.projects.create(ProjectCreateRequest(
+        name="New project", folders=[ProjectFolder(id="app", name="App", path=str(folder))],
+        default_engine_id="fake", default_model="fake-model",
+    )) if in_project else None
+    project_id = project.id if project else None
+    real_executable = workspace_module._git_executable
+    monkeypatch.setattr(workspace_module, "_git_executable", lambda: str(tmp_path / "missing-git"))
+
+    for _ in range(2):
+        options = service.workspace_mode_options(project_id, None, str(folder) if not project else None)
+        assert options.supported == []
+        assert options.default is None
+        assert options.worktree_unavailable_code == WorkspaceReasonCode.git_unavailable
+        assert "not installed" in options.worktree_unavailable_reason
+        assert options.can_initialize_git is False
+    assert not (folder / ".git").exists()
+    assert service.list_sessions().items == []
+    # A fresh check discovers Git, but does not initialize or start anything.
+    monkeypatch.setattr(workspace_module, "_git_executable", real_executable)
+    options = service.workspace_mode_options(project_id, None, str(folder) if not project else None)
+    assert options.worktree_unavailable_code == WorkspaceReasonCode.not_a_repository
+    assert options.can_initialize_git is True
+    assert not (folder / ".git").exists()
+    assert service.list_sessions().items == []
+    options = service.initialize_git(str(folder) if not project else None, project_id)
+    assert options.supported == [WorkspaceMode.worktree]
+    created = service.create_session(SessionCreateRequest(
+        project_id=project_id, path=str(folder) if not project else None, prompt="Create a README",
+    ), CREDS, "fake", "fake-model")
+    assert wait_for_workspace(service, created.id).workspace_kind == WorkspaceKind.git_worktree
+
+
+def test_missing_git_does_not_remove_local_mode_on_mac(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from cowork.coding import service as service_module, workspace as workspace_module
+
+    monkeypatch.setattr(service_module, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr("cowork.coding.workspace_mode._IN_PLACE_PLATFORMS", frozenset({sys.platform}))
+    monkeypatch.setattr(workspace_module, "_git_executable", lambda: str(tmp_path / "missing-git"))
+    folder = tmp_path / "plain"
+    folder.mkdir()
+    service = service_with(tmp_path, FakeEngine())
+
+    options = service.workspace_mode_options(None, None, str(folder))
+
+    assert options.supported == [WorkspaceMode.in_place]
+    assert options.default == WorkspaceMode.in_place
+    assert options.worktree_unavailable_code == WorkspaceReasonCode.not_a_repository
+
+
+@pytest.mark.parametrize("in_project", [False, True])
+def test_windows_local_consent_is_bound_to_one_folder_and_retries_safely(tmp_path, monkeypatch, in_project):
+    from types import SimpleNamespace
+    from cowork.coding import service as service_module, windows_local, workspace, workspace_mode
+
+    windows = SimpleNamespace(platform="win32")
+    for module in (service_module, windows_local, workspace_mode):
+        monkeypatch.setattr(module, "sys", windows)
+    folder = tmp_path / "new folder"
+    folder.mkdir()
+    service = service_with(tmp_path, FakeEngine())
+    project = service.projects.create(ProjectCreateRequest(
+        name="New project", folders=[ProjectFolder(id="app", name="App", path=str(folder))],
+        default_engine_id="fake", default_model="fake-model",
+    )) if in_project else None
+    project_id = project.id if project else None
+    path = None if project else str(folder)
+    monkeypatch.setattr(workspace, "_git_executable", lambda: str(tmp_path / "missing-git"))
+    calls = []
+
+    def setup(root):
+        calls.append(root)
+        if len(calls) == 1:
+            raise RuntimeError("Cancelled")
+
+    monkeypatch.setattr(windows_local, "_setup", setup)
+    monkeypatch.setattr(windows_local.WindowsLocal, "status", lambda self: "ready")
+    before = service.workspace_mode_options(project_id, None, path)
+    assert before.windows_local_setup and not before.supported and not calls
+    with pytest.raises(RuntimeError, match="did not complete"):
+        service.setup_windows_local(path, project_id)
+    assert not service.workspace_mode_options(project_id, None, path).supported
+    options = service.setup_windows_local(path, project_id)
+    assert options.windows_local_ready and not options.windows_local_setup
+    assert options.supported == [WorkspaceMode.in_place]
+    assert options.default == WorkspaceMode.in_place
+    assert not service.workspace_mode_options(project_id, "another-machine", path).windows_local_ready
+    assert not (folder / ".git").exists()
+    assert not service.list_sessions().items
+    folder.rename(tmp_path / "old")
+    folder.mkdir()
+    assert service.workspace_mode_options(project_id, None, path).windows_local_setup
+
+
+def test_windows_parent_grants_are_shared_and_released_after_failure(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from cowork.coding import windows_ancestors as acl
+
+    calls = []
+
+    @contextmanager
+    def grant(path):
+        calls.append(("grant", path))
+        try:
+            yield
+        finally:
+            calls.append(("restore", path))
+
+    monkeypatch.setattr(acl, "_grant", grant)
+    with pytest.raises(RuntimeError, match="cancel"):
+        with acl._shared(tmp_path):
+            with acl._shared(tmp_path):
+                assert calls == [("grant", tmp_path)]
+            assert calls == [("grant", tmp_path)]
+            raise RuntimeError("cancel")
+    assert calls == [("grant", tmp_path), ("restore", tmp_path)]
+
+
+def test_windows_local_consent_survives_restart_and_not_a_replaced_folder(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from cowork.coding import windows_local
+
+    monkeypatch.setattr(windows_local, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(windows_local, "_setup", lambda root: None)
+    root, folder = tmp_path / "root", tmp_path / "project"
+    folder.mkdir()
+    windows_local.WindowsLocal(root).enable(folder)
+    restarted = windows_local.WindowsLocal(root)
+    assert restarted.has_consent(folder)
+    monkeypatch.setattr(restarted, "status", lambda: "ready")
+    assert restarted.configured(folder)
+    identity = windows_local.folder_key(folder, root)[1:]
+    folder.rename(tmp_path / "old")
+    folder.mkdir()
+    assert not restarted.configured(folder)
+    with pytest.raises(ValueError, match="folder has changed"):
+        restarted.enable(folder, expected_identity=identity)
+
+
+def test_a_refused_restore_moves_its_journal_aside_and_does_not_block_later_grants(tmp_path, monkeypatch):
+    import sys
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from cowork.coding import windows_ancestors as acl
+
+    sid, other = "S-1-5-21-sandbox", "S-1-5-21-user"
+    win = SimpleNamespace(ACCESS_ALLOWED_ACE_TYPE=0, LookupAccountName=lambda *_: (sid,))
+    monkeypatch.setitem(sys.modules, "win32security", win)
+    monkeypatch.setitem(sys.modules, "ntsecuritycon", SimpleNamespace(FILE_READ_ATTRIBUTES=0x80))
+    monkeypatch.setenv("COMPUTERNAME", "PC")
+    record = tmp_path / "lease.json"
+    record.write_text(json.dumps({"path": str(tmp_path), "identity": acl._identity(tmp_path), "before": "x"}))
+
+    @contextmanager
+    def exclusive(path):
+        yield record
+
+    # Someone else's rule now sits beside ours, so restoring would overwrite it.
+    state = ("owner", 0, [((0, 0), 0x80, sid), ((0, 0), 0x1F01FF, other)])
+    monkeypatch.setattr(acl, "_exclusive", exclusive)
+    monkeypatch.setattr(acl, "_state", lambda path: state)
+    monkeypatch.setattr(acl, "_replace", lambda *_: pytest.fail("must not rewrite the ACL"))
+    with acl._grant(tmp_path):
+        pass
+    assert not record.exists() and record.with_suffix(".refused").exists()
+    with acl._grant(tmp_path):
+        pass
+
+
+@pytest.mark.parametrize("rules", [
+    [(0, 0x1F01FF)], [(3, 0x1F01FF)], [(0x10, 0x80)], [(0x0B, 0x80)],
+    [(0, 0x80), (0, 0x80)], [(0, 0x80), (0, 0x1F01FF)],
+])
+def test_windows_local_rejects_custom_sandbox_rules(tmp_path, monkeypatch, rules):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from cowork.coding import windows_ancestors as acl
+
+    sid = "offline"
+    win = SimpleNamespace(ACCESS_ALLOWED_ACE_TYPE=0, LookupAccountName=lambda *_: (sid,))
+    monkeypatch.setitem(sys.modules, "win32security", win)
+    monkeypatch.setitem(sys.modules, "ntsecuritycon", SimpleNamespace(FILE_READ_ATTRIBUTES=0x80))
+    monkeypatch.setenv("COMPUTERNAME", "PC")
+    monkeypatch.setattr(acl, "_exclusive", lambda path: nullcontext(tmp_path / "lease.json"))
+    entries = [((0, flags), mask, sid) for flags, mask in rules]
+    monkeypatch.setattr(acl, "_state", lambda path: ("owner", 0, entries))
+    monkeypatch.setattr(acl, "_replace", lambda *_: pytest.fail("must not change existing rules"))
+    with pytest.raises(RuntimeError, match="custom Windows sandbox rule"):
+        with acl._grant(tmp_path):
+            pytest.fail("must not borrow custom rules")
+
+
+@pytest.mark.parametrize("status", ["notConfigured", "updateRequired", "error"])
+def test_windows_local_reoffers_setup_when_provisioning_is_lost(tmp_path, monkeypatch, status):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from cowork.coding import service as service_module, windows_local, workspace, workspace_mode
+
+    for module in (service_module, windows_local, workspace_mode):
+        monkeypatch.setattr(module, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(workspace, "_git_executable", lambda: str(tmp_path / "missing-git"))
+    folder = tmp_path / "project"
+    folder.mkdir()
+    service = service_with(tmp_path, FakeEngine())
+    root = service.workspaces.root
+    setup = []
+    monkeypatch.setattr(windows_local, "_setup", lambda root: setup.append(root))
+    windows_local.WindowsLocal(root).enable(folder)
+    service.session_factory.windows_local = windows_local.WindowsLocal(root)
+
+    def probe(root, *, timeout):
+        if status == "error":
+            raise OSError("sandbox unavailable")
+        return nullcontext((status, None))
+
+    monkeypatch.setattr(windows_local, "_client", probe)
+    monkeypatch.setattr(windows_local, "_readiness", lambda client: client)
+    options = service.workspace_mode_options(None, None, str(folder))
+    assert options.windows_local_setup and not options.windows_local_ready
+    assert not options.supported and setup == [root]
+    status = "ready"
+    repaired = service.setup_windows_local(str(folder), None)
+    assert setup == [root, root]
+    assert repaired.windows_local_ready and repaired.supported == [WorkspaceMode.in_place]
+    assert not repaired.windows_local_setup
+
+
+
+def test_windows_local_repairs_existing_session_without_opening_runtime(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from cowork.coding import windows_local
+
+    monkeypatch.setattr(windows_local, "sys", SimpleNamespace(platform="win32"))
+    service = service_with(tmp_path, FakeEngine())
+    folder = tmp_path / "project"
+    folder.mkdir()
+    local = service.session_factory.windows_local
+    session = SimpleNamespace(
+        workspace_path=str(folder), windows_local_identity=windows_local.folder_key(folder, local.root)[1:],
+        task_capabilities=SimpleNamespace(platform_settings=True),
+    )
+    monkeypatch.setattr(service, "_prepared_session", lambda sid: session)
+    monkeypatch.setattr(service, "_is_remote", lambda session: False)
+    monkeypatch.setattr(service.runtimes, "open", lambda *_: pytest.fail("cannot open a broken runtime"))
+    monkeypatch.setattr(local, "status", lambda: "notConfigured")
+    calls = []
+    monkeypatch.setattr(windows_local, "_setup", lambda root: calls.append(root))
+    assert service.platform_status("task", CREDS).windows_sandbox == "notConfigured"
+    assert not calls
+    assert service.setup_windows_sandbox("task", CREDS).windows_sandbox == "ready"
+    assert calls == [local.root] and local.has_consent(folder)
+    folder.rename(tmp_path / "old")
+    folder.mkdir()
+    with pytest.raises(ValueError, match="folder has changed"):
+        service.setup_windows_sandbox("task", CREDS)
+    assert calls == [local.root]
+
+
+@pytest.fixture
+def windows_local_task(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from cowork.coding import windows_local, workspace_mode
+
+    for module in (windows_local, workspace_mode):
+        monkeypatch.setattr(module, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(windows_local, "_setup", lambda root: None)
+    monkeypatch.setattr(windows_local.WindowsLocal, "status", lambda self: "ready")
+    engine = FakeEngine()
+    engine.id = "codex"
+    service = service_with(tmp_path, engine)
+    folder = tmp_path / "project"
+    folder.mkdir()
+    service.session_factory.windows_local.enable(folder)
+    return service, folder
+
+
+def test_windows_local_failed_consent_save_never_enables_folder(windows_local_task, monkeypatch):
+    import os
+
+    service, folder = windows_local_task
+    local = service.session_factory.windows_local
+    other = folder.parent / "other"
+    other.mkdir()
+
+    def denied(*args):
+        raise PermissionError("cannot save")
+
+    monkeypatch.setattr(os, "replace", denied)
+    with pytest.raises((PermissionError, RuntimeError), match="save"):
+        local.enable(other)
+    assert not local.has_consent(other)
+    assert local.has_consent(folder)
+
+
+def test_windows_local_rejects_inherited_full_access_before_preparing(windows_local_task):
+    service, folder = windows_local_task
+    project = service.projects.create(ProjectCreateRequest(
+        name="Local", folders=[ProjectFolder(id="app", name="App", path=str(folder))],
+        default_engine_id="codex", default_model="fake-model", permission_mode="full_access",
+    ))
+    with pytest.raises(ValueError, match="Windows Local"):
+        service.session_factory.begin(SessionCreateRequest(
+            project_id=project.id, prompt="Build", workspace_mode="in_place",
+        ), CREDS, "codex", "fake-model")
+    assert not service.list_sessions().items
+
+
+def test_windows_local_cannot_switch_to_reapproved_replacement_during_preparation(windows_local_task):
+    service, folder = windows_local_task
+    factory = service.session_factory
+    pending = factory.begin(SessionCreateRequest(
+        path=str(folder), prompt="Build", workspace_mode="in_place",
+    ), CREDS, "codex", "fake-model")
+    folder.rename(folder.parent / "original")
+    folder.mkdir()
+    factory.windows_local.enable(folder)
+    with pytest.raises(ValueError, match="folder changed"):
+        factory.complete(pending, lambda: False, deleted=lambda: False)
+
+
+def test_a_windows_local_task_shows_web_search_off(windows_local_task):
+    service, folder = windows_local_task
+    created = service.create_session(
+        SessionCreateRequest(path=str(folder), prompt="Build", workspace_mode="in_place"), CREDS, "codex", "fake-model",
+    )
+    assert created.windows_local_identity is not None and not created.web_search
+    assert not wait_for_workspace(service, created.id).web_search
+    with pytest.raises(ValueError, match="Web search is unavailable"):
+        service.update_session_config(created.id, SessionUpdateRequest(web_search=True, network_access=False))
+    assert not service.get_session(created.id).web_search
+
+
+def test_windows_local_rechecks_identity_after_pinning_before_any_grant(windows_local_task, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from cowork.coding import windows_ancestors, windows_local
+    from cowork.coding.contracts import PermissionMode
+
+    service, folder = windows_local_task
+    session = SimpleNamespace(
+        workspace_path=str(folder), windows_local_identity=windows_local.folder_key(folder, service.root)[1:],
+        workspace_mode=WorkspaceMode.in_place, permission_mode=PermissionMode.workspace, engine_id="codex",
+        network_access=False, additional_dirs=[],
+    )
+
+    @contextmanager
+    def pin(path):
+        path.rename(path.parent / "original")
+        path.mkdir()
+        yield
+
+    monkeypatch.setattr(windows_ancestors, "_pin", pin)
+    monkeypatch.setattr(windows_ancestors, "_parents", lambda path: [path.parent])
+    monkeypatch.setattr(windows_ancestors, "_grant", lambda path: pytest.fail("granted a replacement folder"))
+    with pytest.raises(RuntimeError, match="folder.*changed"):
+        with service.runtimes.turn_access(session):
+            pytest.fail("opened a replacement folder")

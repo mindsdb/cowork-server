@@ -16,10 +16,15 @@ from cowork.coding.context import (
     BUDGET_PERIOD_ADJECTIVES,
     BUDGET_SCOPE_PATTERN,
 )
-from cowork.coding.engines.base import EngineCredentials
+from cowork.coding.engines.base import TASK_MODEL_HEADER, EngineCredentials
 from cowork.coding.inference_trace import trace_headers
 
 INFERENCE_PATHS = {"models", "responses", "responses/compact"}
+# Codex reviews approvals with this model unless its catalog names another, and
+# MindsHub doesn't serve it. A session that started without the catalog would
+# have every review fail, so the proxy sends those to the task's own model,
+# which Codex names in TASK_MODEL_HEADER.
+CODEX_REVIEWER_MODEL = "codex-auto-review"
 MAX_INFERENCE_BODY_BYTES = 16 * 1024 * 1024
 MAX_REJECTION_BODY_BYTES = 64 * 1024
 
@@ -53,6 +58,9 @@ KEPT_UPSTREAM_CODES = {402: frozenset({"budget_exceeded"}), 403: frozenset({"mod
 # A 403 whose deny detail says zero data retention rules the model out: the
 # credential is fine, so it must not read as a sign-in failure.
 ZDR_RESTRICTED_DETAIL = "zdr_restricted"
+# Same for a key whose owner may now only view its MindsHub workspace.
+WORKSPACE_READ_ONLY_DETAIL = "workspace_read_only"
+KEPT_DENY_DETAILS = frozenset({ZDR_RESTRICTED_DETAIL, WORKSPACE_READ_ONLY_DETAIL})
 RATE_LIMIT_RETRIES = 3
 RATE_LIMIT_DEFAULT_WAIT_SECONDS = 2.0
 # Codex holds the request open while the proxy waits, so the total wait stays
@@ -93,15 +101,20 @@ def inference_url(minds_url: str, path: str, query: str = "") -> str:
     return f"{url}?{query}" if query else url
 
 
-def inference_body(body: bytes) -> bytes:
-    """Remove Codex transport metadata rejected by MindsHub Inference."""
+def inference_body(body: bytes, task_model: str | None = None) -> bytes:
+    """Drop Codex metadata MindsHub Inference rejects, and review on the task's model."""
     try:
         payload = json.loads(body)
     except (json.JSONDecodeError, UnicodeDecodeError):
         return body
-    if not isinstance(payload, dict) or "client_metadata" not in payload:
+    if not isinstance(payload, dict):
         return body
-    payload.pop("client_metadata")
+    reviewing = bool(task_model) and payload.get("model") == CODEX_REVIEWER_MODEL
+    if "client_metadata" not in payload and not reviewing:
+        return body
+    payload.pop("client_metadata", None)
+    if reviewing:
+        payload["model"] = task_model
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
 
 
@@ -286,7 +299,7 @@ async def proxy_inference(request: Request, path: str, credentials: EngineCreden
     if not credentials.minds_api_key:
         raise HTTPException(status_code=409, detail="MindsHub is not connected")
 
-    body = inference_body(await read_inference_body(request))
+    body = inference_body(await read_inference_body(request), request.headers.get(TASK_MODEL_HEADER))
     headers = {**inference_headers(request, credentials.minds_api_key), **trace_headers(request)}
     url = inference_url(credentials.minds_url, path, request.url.query)
     upstream = await _send_through_rate_limits(_inference_client(), request.method, url, headers, body)
@@ -305,8 +318,13 @@ async def proxy_inference(request: Request, path: str, credentials: EngineCreden
         )
         if upstream.status_code == 403 and code is None:
             detail = upstream_deny_detail(raw, upstream.headers.get("x-mindshub-deny-detail"))
-            if detail == ZDR_RESTRICTED_DETAIL:
-                code = ZDR_RESTRICTED_DETAIL
+            if detail in KEPT_DENY_DETAILS:
+                code = detail
+            if detail == WORKSPACE_READ_ONLY_DETAIL:
+                # The coding task's key is view-only now; on a desktop, replace it.
+                from cowork.services.inference_key import remint_after_view_only
+
+                remint_after_view_only()
         return _terminal_response(upstream, raw, code)
     return _UpstreamStreamingResponse(upstream)
 
