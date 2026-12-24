@@ -495,6 +495,18 @@ def test_another_decision_with_the_same_text_is_not_the_applied_decision():
     assert sync._apply_local_edits("one\ntwo\n", "three\ntwo\n", "four\nthree\n") == "three\nthree\n"
 
 
+def test_an_emptied_document_is_refused_before_it_counts_as_sent(world):
+    world.allow()
+    world.reconcile()
+    writes = world.service.writes
+    world.write("")
+    world.reconcile()
+    state = sync.status(**world.target)
+    assert (state.state, state.error, world.service.writes) == ("unavailable", "empty_document", writes)
+    with write_transaction(db_uri=world.db_uri) as db:
+        assert sync.enabled_row(db, world.page).pending_version is None
+
+
 def test_local_draft_from_before_a_linear_import_is_recoverable(world):
     initial = world.allow()
     doc = next(iter(world.service.documents.values()))

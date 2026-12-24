@@ -62,8 +62,10 @@ def status(*, db_uri: str, owner: str, page_id: str) -> LibrarySyncState:
         try:
             sync.check_target(db, target)
         except LinearRefusal as error:
-            return LibrarySyncState(page_id=scope.page.page_id, state="unavailable", error=sync.sync_error_code(error),
-                                    destination=target, document_url=row.document_url)
+            # An unsettled conflict stays in the state, so Stop still asks about it.
+            state = sync.sync_state(target, scope, row)
+            state.state, state.error, state.error_image = "unavailable", sync.sync_error_code(error), None
+            return state
         return sync.sync_state(target, scope, row)
 
 

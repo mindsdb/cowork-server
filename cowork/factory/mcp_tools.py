@@ -1730,7 +1730,7 @@ _LINEAR_REFUSALS = (
     " it and call again. Text that Cowork would hide as a credential is refused this way, because the card must show"
     " the whole change. Returns out_of_scope when the issue isn't in the Project's Linear team or the Project has no"
     " team, and connection_ambiguous when the Project selects more than one Linear connection: tell the person, since"
-    " both need a change in Project settings."
+    " both are changed on the project's page in Cowork, under Connections."
 )
 #: Each call changes an outside system, so neither tool declares destructiveHint or openWorldHint false.
 LINEAR_WRITES = (

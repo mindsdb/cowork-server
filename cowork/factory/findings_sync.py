@@ -11,6 +11,7 @@ from hashlib import sha256
 from typing import NamedTuple
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
+import httpx
 from markdown_it import MarkdownIt
 from sqlalchemy import func
 from sqlmodel import Session, col, select
@@ -748,12 +749,11 @@ def _card_state(row: FindingsSyncRow | None) -> tuple[int | None, int | None, in
 def run_sync(db_uri: str, target: Target, provider: DocumentProvider, *,
              stopping: Callable[[], bool] = lambda: False) -> bool:
     """Bring both copies in step. True when a replaced image still has to go, since a teammate edited meanwhile."""
-    before = None
-    reserved_version = None
+    before = earlier_error = reserved_version = None
     try:
         with read_transaction(db_uri=db_uri) as db:
             scope, row = granted(db, target)
-            doc_id = row.document_id
+            doc_id, earlier_error = row.document_id, row.last_error
             unconfirmed = row.common_version is None
             pending_version = row.pending_version
             before = scope.page.head_version
@@ -833,6 +833,9 @@ def run_sync(db_uri: str, target: Target, provider: DocumentProvider, *,
                 if scope.page.head_version != push.version and (
                         isinstance(target, SyncTarget) or row.pending_version != push.version):
                     return False
+                if remote is not None and not body:
+                    # Linear ignores an empty content string on update. Refuse before the version counts as sent.
+                    raise LinearRefusal("empty_document")
                 # Retry a missing findings document with the current text at the same ID. A
                 # previous unanswered create may be hidden. Keep its version until proof
                 # of the new create, even if this retry receives an explicit rejection.
@@ -860,7 +863,8 @@ def run_sync(db_uri: str, target: Target, provider: DocumentProvider, *,
                 raise projection.problem
     except (LinearRefusal, library.LibraryError) as error:
         rejected = isinstance(error, (LinearMutationRejected, LinearConnectionUnusable))
-        _remember_error(db_uri, target, error, rejected_version=reserved_version if rejected else None)
+        _remember_error(db_uri, target, error, earlier=earlier_error,
+                        rejected_version=reserved_version if rejected else None)
     finally:
         library.publish_pending_page(db_uri=db_uri, page_id=target.page_id)
         with read_transaction(db_uri=db_uri) as db:
@@ -879,17 +883,36 @@ def _shows_other_images(db_uri: str, target: PageSyncTarget, projection: Project
         return projection.images != (row.sent_images or {})
 
 
-def _remember_error(db_uri: str, target: Target, error: Exception, *, rejected_version: int | None = None) -> bool:
-    """Return whether the card changed, including failures before the first document read."""
+def _failure_class(error: BaseException) -> str:
+    """The HTTP client's own error behind a refusal, such as ReadTimeout, or else the first cause."""
+    while not isinstance(error, httpx.HTTPError):
+        cause = error.__cause__ or error.__context__
+        if cause is None:
+            break
+        error = cause
+    return type(error).__name__
+
+
+def _remember_error(db_uri: str, target: Target, error: Exception, *, earlier: str | None,
+                    rejected_version: int | None = None) -> bool:
+    """Keep the failure for the page's line, and return whether the card changed, including failures before the first
+    document read. ``earlier`` is the failure of the pass before, which this one may have cleared on its way."""
+    code = sync_error_code(error)
     changed = False
     with write_transaction(db_uri=db_uri) as db:
         row = enabled_row(db, target.page_id)
         if row and is_approved(row, target):
+            if code != earlier:
+                # Once, not on every retry. Linear's own text stays out, since it can quote the document.
+                logger.warning("Linear sync failed", extra={
+                    "event": "factory_linear_sync_failed", "page_id": target.page_id, "reason": code,
+                    "error_class": _failure_class(error),
+                })
             previous = row.last_error
             if isinstance(target, SyncTarget) and rejected_version is not None and row.pending_version == rejected_version:
                 # A refused write is no evidence of shared history. Keep the document ID.
                 row.pending_version = None
-            row.last_error = sync_error_code(error)
+            row.last_error = code
             row.error_image = error.image if isinstance(error, ImageRefusal) else None
             if row.last_error == "preview_changed" or (
                     row.last_error == "destination_changed" and isinstance(target, SyncTarget)):
@@ -908,6 +931,7 @@ def reconcile_page(*, db_uri: str, owner_user_id: str, page_id: str,
             return False
         target = (PageSyncTarget.model_validate(row.destination) if "kind" in row.destination
                   else SyncTarget.model_validate(row.destination))
+        earlier_error = row.last_error
     lock = (library_linear_lock(page_id=target.page_id) if isinstance(target, PageSyncTarget)
             else linear_write_lock(work_item_id=target.work_item_id, target="findings"))
     with lock:
@@ -917,7 +941,8 @@ def reconcile_page(*, db_uri: str, owner_user_id: str, page_id: str,
             with current_destination(db_uri=db_uri, target=target) as provider:
                 return run_sync(db_uri, target, provider, stopping=stopping)
         except (LinearRefusal, library.LibraryError, WorkItemNotFound) as error:
-            if _remember_error(db_uri, target, error) and isinstance(target, SyncTarget):
+            if (_remember_error(db_uri, target, error, earlier=earlier_error)
+                    and isinstance(target, SyncTarget)):
                 notifier_for(db_uri=db_uri).publish_state_change()
         except SyncStopped:
             pass

@@ -419,7 +419,7 @@ async def test_connector_read_uses_the_launch_project_and_named_account(
     guidance = missing["content"][0]["text"]
     assert guidance.startswith("linear_connection_missing:")
     assert "Connect Apps and Data" in guidance
-    assert "Project settings, under Connections" in guidance
+    assert "on the project's page in Cowork, under Connections" in guidance
     # The account is selected again, and picking it cleared the team key.
     update_connections(db_uri=scope.db_uri, project_id=UUID(scope.project_id), patch=ProjectConnectionsPatch(
         connections=[SelectedConnection(provider="github", name="work"), SelectedConnection(provider="linear", name="tracker")],

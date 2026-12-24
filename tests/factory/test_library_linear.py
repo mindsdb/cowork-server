@@ -623,6 +623,87 @@ def test_one_failed_upload_leaves_the_text_and_goes_on_a_retry(page_world, facto
     assert provider.updates[-1] == f"New text ![Chart](<{ASSET}1>)"
 
 
+def test_a_conflict_stays_in_the_state_when_the_project_loses_its_connection(page_world, factory_work_item_project):
+    uri, page, provider = page_world
+    _link(page_world)
+    (doc,) = provider.documents
+    _save(db_uri=uri, page_id=page, text="Mine")
+    provider.documents[doc] = "Theirs"
+    conflict = _sync(page_world)
+    assert conflict.state == "conflict"
+    with write_transaction(db_uri=uri) as db:
+        db.get(Project, UUID(factory_work_item_project)).code_connections = []
+    broken = library_linear.status(**_args(page_world))
+    assert (broken.state, broken.error) == ("unavailable", "linear_connection_missing")
+    kept = {"conflict_version", "common_version", "last_synced_at", "document_url", "destination"}
+    assert broken.model_dump(include=kept) == conflict.model_dump(include=kept)
+
+
+def test_a_cleared_page_that_never_went_keeps_the_images_of_a_teammates_edit(page_world):
+    uri, page, provider = page_world
+    text = "Some text\n\n![x](https://o.example/a.png)\n\nEnd"
+    _link(page_world, text=text)
+    (doc,) = provider.documents
+    _save(db_uri=uri, page_id=page, text="")
+    assert _sync(page_world).error == "empty_document"
+    assert not provider.updates
+    provider.documents[doc] = provider.documents[doc].replace("End", "End, theirs")
+    assert _resolve(page_world, _sync(page_world), "discard").state == "synced"
+    assert _body(page_world) == text.replace("End", "End, theirs")
+
+
+def test_text_typed_while_an_emptied_page_syncs_is_not_refused_as_empty(page_world, monkeypatch):
+    uri, page, provider = page_world
+    _link(page_world)
+    _save(db_uri=uri, page_id=page, text="")
+    read, reads = provider.read_document, []
+
+    def typed(**document):
+        reads.append(document)
+        if len(reads) == 2:
+            # The sync has chosen the empty version, and reads Linear once more before it sends.
+            _save(db_uri=uri, page_id=page, text="Typed again")
+        return read(**document)
+
+    monkeypatch.setattr(provider, "read_document", typed)
+    assert (state := _sync(page_world)).state == "pending" and state.error is None
+    assert _sync(page_world).state == "synced"
+    assert list(provider.documents.values()) == ["Typed again"]
+
+
+def test_an_image_that_stays_missing_is_logged_once(page_world, factory_home, uploads, caplog):
+    from tests.factory.test_library_pasted_images import PNG
+
+    uri, page, provider = page_world
+    image, file = _picture(page_world, factory_home, PNG)
+    _link(page_world)
+    file.unlink()
+    _save(db_uri=uri, page_id=page, text=f"New text ![Chart]({image.link})")
+    for _ in range(3):
+        assert _sync(page_world).error == "image_unavailable"
+    assert len([r for r in caplog.records if getattr(r, "event", None) == "factory_linear_sync_failed"]) == 1
+
+
+def test_a_failed_sync_logs_its_cause_once_and_none_of_linears_text(page_world, monkeypatch, caplog):
+    import httpx
+
+    uri, page, provider = page_world
+    _link(page_world)
+
+    def read(**_):
+        try:
+            raise httpx.ReadTimeout("no answer about Starting notes")
+        except httpx.ReadTimeout:
+            raise LinearRefusal("linear_failed: no answer about Starting notes") from None
+
+    monkeypatch.setattr(provider, "read_document", read)
+    for _ in range(2):
+        assert _sync(page_world).error == "linear_failed"
+    (record,) = [r for r in caplog.records if getattr(r, "event", None) == "factory_linear_sync_failed"]
+    assert (record.page_id, record.reason, record.error_class) == (page, "linear_failed", "ReadTimeout")
+    assert "Starting notes" not in str(record.__dict__)
+
+
 def test_an_external_image_survives_every_edit_in_linear(page_world):
     provider = page_world[2]
     text = "Intro\n\n![](https://o.example/a.png)\n\n![b](https://o.example/b.png) ![b](https://o.example/c.png)"
