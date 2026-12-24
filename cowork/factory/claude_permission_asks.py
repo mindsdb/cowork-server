@@ -32,8 +32,8 @@ from cowork.factory.ask_broker import (
 )
 from cowork.factory.ask_records import Ask, AskKind, AskQuestion, DraftPr, Grant, HookMatch, TerminalReason
 from cowork.factory.claude_agent_view import (
-    AskDialog, ScreenSeen, hook_ask_shows, hooks_hold_answers, label_can_be, moved_past_dialog, note_transcript,
-    open_agent_list_ask_in_transaction, screen_seen,
+    AskDialog, ScreenSeen, call_files, call_waits_since, hook_ask_shows, hooks_hold_answers, label_can_be,
+    moved_past_dialog, note_transcript, open_agent_list_ask_in_transaction, screen_seen,
 )
 from cowork.factory.claude_hook_decisions import (
     DIALOG_TOOLS, QUESTION_TOOL, GoMode, HookAnswer, StopAnswer, ask_questions, plan_decision, plan_text, question_decision,
@@ -1080,9 +1080,17 @@ def _dialog_went(*, db: Session, card: AskRow, since: datetime, began: datetime,
     Code plausibly sends a dialog's reminder again once it draws the dialog after a view, and a row that lags says the
     agent waits for nothing all the while. The dialog drew again by the first read after the covered reads
     (``ScreenSeen.uncovered_at``), so the re-send's reminder, whose shim starts at ``began``, comes within
-    ``_RESENT_REMINDER_WITHIN`` of that read, and a row that waits for nothing still says nothing of the dialog then. A
-    reminder that comes later is of a dialog that drew after that read, so a row that waits for nothing after the read
-    says the dialog went, as with no view at all, and the next dialog's reminder parts. Readings of no dialog before a
+    ``_RESENT_REMINDER_WITHIN`` of that read, and a row that waits for nothing still says nothing of the dialog then,
+    unless the file of the agent whose dialog the screen reads holds a call of the label's tool that has no result yet,
+    made after the view's last covered poll and at least ``_REMINDED_DIALOG_READ`` before the reminder
+    (``claude_agent_view.call_waits_since``): that call waits on a dialog that opened after the view and showed for the
+    reminder's 6 s, so the reminder is the next dialog's, and the row that waits for nothing says the view's dialog
+    went. The screen's header picks the file (``claude_agent_view.call_files``): the writer's session file for a header
+    that showed with no name, the subagents' own files for one that names an agent, and both for a header off the
+    screen or cut. So a background subagent's command that still runs parts nothing from the writer's dialog, and a
+    call made in the seconds before the reminder is no dialog it reminds of. A reminder that comes later is of a dialog
+    that drew after that read, so a row that waits for nothing after the read says the dialog went, as with no view at
+    all, and the next dialog's reminder parts. Readings of no dialog before a
     poll that read the writer's dialog shown again (``ScreenSeen.reshown_at``) were a view over it, so only readings of
     no dialog after it count. A failed read, an unknown screen and a lost one say nothing, so a missed read never parts
     one dialog in two. Two dialogs of the same tool and agent back to back, with no poll in the gap
@@ -1102,6 +1110,13 @@ def _dialog_went(*, db: Session, card: AskRow, since: datetime, began: datetime,
         drawn_after_view = (screen.uncovered_at is not None and began > screen.uncovered_at + _RESENT_REMINDER_WITHIN
                             and screen.unwaited_at is not None and screen.unwaited_at > screen.uncovered_at)
         if not covered or drawn_after_view:
+            signals.append(screen.unwaited_at)
+        elif (screen.unwaited_at is not None and screen.unwaited_at >= since and screen.covered_at is not None
+              and call_waits_since(transcript, since=screen.covered_at, until=began - _REMINDED_DIALOG_READ,
+                                   label=_label_of(screen.last_drawn), files=call_files(screen.last_drawn))):
+            # Inside the window, a call that waits and that the dialog's agent made after the view's last covered poll,
+            # and before the reminder's dialog surely showed, is of a dialog that opened after the view, so the
+            # reminder is that dialog's, not the view's dialog's sent again.
             signals.append(screen.unwaited_at)
         if any(at is not None and at >= since for at in signals):
             return True

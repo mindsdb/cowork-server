@@ -99,10 +99,18 @@ launch when that comes later.
   same card with its first opened_at, once the same dialog shows again within
   ``SCREEN_REOPEN_POLLS`` polls, and so does a card the base's rules closed
   while the screen was lost once the screen is back. Either reopens only for
-  the writer's dialog read with its header, whose session file, noted from any
-  writer hook, holds no call of the label's tool made since the dialog hid, or
-  for a lost screen since the last read before the loss, and only before a
-  report, a turn end, an idle row, another dialog or a newer card moved past it
+  a permission dialog that names no agent and draws its header as it did
+  before it hid (``ScreenSeen.drawn``): a header that showed then and is off
+  the screen or cut now, or the reverse, is another agent's dialog, as a
+  subagent's tall one after the writer's, whose call never reaches the
+  writer's session file. That file, noted from any writer hook, must hold no
+  call of the label's tool made since the dialog hid, or for a lost screen
+  since the last read before the loss, and must still hold the dialog's own
+  call with no result, since Claude Code writes the rejection of a No at once;
+  a dialog with no header reopens only while no subagent's own file holds a
+  call of the label's tool made since with no result (``_Step._shows_again``);
+  and nothing may have moved past the dialog: a
+  report, a turn end, an idle row, another dialog or a newer card
   (``_Step._reopen_cleared``). A session file that isn't known, or a new call
   in it, can't tell the dialog from the next one, as the agent's own retry after
   a No, so the close stands and the next dialog gets its own card. A reading of
@@ -139,7 +147,10 @@ launch when that comes later.
   another dialog, a row that moved on (``ScreenSeen.parted_at``), a row that
   waits for nothing while no view may have covered the dialog, or after the
   read that followed the view for a reminder too late to be the dialog's sent
-  again (``ScreenSeen.unwaited_at``, ``ScreenSeen.covered_at``,
+  again, or for one that the file of the agent whose dialog the screen reads
+  shows waits on a call made after the view's last covered poll and before the
+  reminder's dialog surely showed (``claude_permission_asks._call_files``,
+  ``ScreenSeen.unwaited_at``, ``ScreenSeen.covered_at``,
   ``ScreenSeen.uncovered_at``), or a report or turn end that moved past it. Those
   cards close as answered in the Terminal, and the reminder opens its own card,
   named after the tool a screen reading taken just before it shows
@@ -171,11 +182,14 @@ the source ``agent_view``. A repeated poll adds no new event.
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import cached_property
+from pathlib import Path
 from threading import Lock
+from typing import NamedTuple
 from uuid import uuid4
 
 import sqlalchemy as sa
@@ -509,6 +523,26 @@ class ScreenSeen:
     #: dialog. Such a reading can't tell another agent's dialog from the one before it, so when a reading that shows
     #: the header names another agent, its dialog showed from the run's first reading (``changed_at``).
     headless_from: datetime | None = None
+    #: Whether the held reading's header, or while none is held that of the dialog that went (``went``), shows only
+    #: because a read of no dialog ended its run of headless readings and marked it shown (``held``), with no reading
+    #: since that drew it. Claude Code drew no header for that dialog (``drawn``).
+    header_marked: bool = False
+
+    def drawn(self, reading: AgentViewScreen) -> AgentViewScreen:
+        """The held reading, or the dialog that went (``went``), with its header as Claude Code drew it: not shown when
+        only a read of no dialog marked it shown (``header_marked``)."""
+        if not self.header_marked or reading.dialog != "permission" or not reading.header_shown:
+            return reading
+        return reading.model_copy(update={"header_shown": False})
+
+    @property
+    def last_drawn(self) -> AgentViewScreen | None:
+        """The dialog the screen holds, else the newest reading, else the dialog it held last (``went``), with its
+        header as Claude Code drew it (``drawn``); None when the screen showed no dialog yet."""
+        if self.held is None and self.latest is not None:
+            return self.latest
+        reading = self.held or self.went
+        return None if reading is None else self.drawn(reading)
 
     @property
     def shown(self) -> AgentViewScreen | None:
@@ -558,6 +592,7 @@ class _ClearedCards:
     the dialog they stood for, from when a new call or a report says the next dialog came, and when they closed."""
 
     ask_ids: frozenset[str]
+    #: The dialog, with its header as Claude Code drew it (``ScreenSeen.drawn``).
     dialog: AgentViewScreen
     #: From when a new call of the label's tool, or anything that moved past the dialog, says the dialog that shows
     #: again is the next one (``_Step._shows_again``): the first of the readings of no dialog that closed the cards
@@ -774,6 +809,57 @@ def _writer_called_since(path: str, *, since: datetime, label: str | None) -> bo
     return any(use.at > since and (label is None or label_can_be(label, use.name)) for use in calls.uses.values())
 
 
+class CallFiles(NamedTuple):
+    """Which files can hold the model's call of the dialog a screen reads: the writer's session file, and the subagents'
+    own files in the conversation's subagents folder (``claude_transcript.subagent_transcript``)."""
+
+    writer: bool
+    subagents: bool
+
+
+def call_files(reading: AgentViewScreen | None) -> CallFiles:
+    """Which files can hold the call of the dialog ``reading`` shows, its header as Claude Code drew it
+    (``ScreenSeen.last_drawn``). A header that names an agent is a subagent's or a teammate's dialog, whose call never
+    reaches the writer's file, and a header that showed and names none is the writer's, whose call no subagent's file
+    holds. A header off the screen or cut before " · from", or any other reading, says nothing of whose dialog it
+    is."""
+    if reading is None or reading.dialog != "permission":
+        return CallFiles(writer=True, subagents=True)
+    if reading.agent is not None:
+        return CallFiles(writer=False, subagents=True)
+    return CallFiles(writer=True, subagents=not reading.header_shown)
+
+
+def call_waits_since(transcript: str | None, *, since: datetime, until: datetime, label: str | None,
+                     files: CallFiles) -> bool:
+    """Whether the writer's session file at ``transcript``, or a subagent's own file in the conversation's subagents
+    folder beside it (``claude_transcript.subagent_transcript``), as ``files`` lets them, holds a call made after
+    ``since`` and by ``until`` of a tool the label allows (``label_can_be``) that has no result yet. Claude Code writes
+    each call before it asks about it and its result only once the call ran, so such a call waits on a dialog that
+    opened after ``since``, or still runs. A file that is missing or can't be read now, and a folder that can't be
+    listed, say nothing."""
+    if transcript is None or transcript_conversation(transcript) is None:
+        return False
+    paths = [(transcript, False)] if files.writer else []
+    if files.subagents:
+        try:
+            with os.scandir(Path(transcript).with_suffix("") / "subagents") as entries:
+                paths += [(entry.path, True) for entry in entries
+                          if entry.name.startswith("agent-") and entry.name.endswith(".jsonl")]
+        except OSError:
+            pass
+    for path, subagent in paths:
+        try:
+            calls = read_transcript_calls(path, subagent=subagent)
+        except TranscriptUnreadable:
+            continue
+        if calls is not None and any(
+                since < use.at <= until and use_id not in calls.results
+                and (label is None or label_can_be(label, use.name)) for use_id, use in calls.uses.items()):
+            return True
+    return False
+
+
 def _turn_open(*, db: Session, launch: FactoryEventRow, turn_index: int) -> bool:
     """Whether this launch opened the turn and nothing stored its end."""
     assert launch.session_id is not None
@@ -947,7 +1033,8 @@ class _Step:
                 cleared_at=self.polled_at if cleared else before.cleared_at, changed_at=self.polled_at,
                 read_at=self.polled_at if cleared else before.read_at, missed=0 if self.read else before.missed + 1,
                 went=before.held or before.went, gone_at=self.polled_at if before.held is not None else before.gone_at,
-                lost=self.lost, clears=before.clears + 1 if cleared else 0, **signals,
+                lost=self.lost, clears=before.clears + 1 if cleared else 0, header_marked=before.header_marked,
+                **signals,
             )
         if not self.read:
             missed = before.missed + 1
@@ -955,29 +1042,33 @@ class _Step:
                 return replace(before, missed=missed, lost=False, **signals)
             return ScreenSeen(cleared_at=before.cleared_at, read_at=before.read_at, missed=missed,
                               went=before.held or before.went, went_unread=went_unread,
-                              gone_at=self.polled_at if before.held is not None else before.gone_at, **signals)
+                              gone_at=self.polled_at if before.held is not None else before.gone_at,
+                              header_marked=before.header_marked, **signals)
         if self.lost:
             return ScreenSeen(cleared_at=before.cleared_at, read_at=before.read_at, lost=True,
                               changed_at=self.polled_at if before.latest is not None else before.changed_at,
                               went=before.held or before.went, went_unread=went_unread,
-                              gone_at=self.polled_at if before.held is not None else before.gone_at, **signals)
+                              gone_at=self.polled_at if before.held is not None else before.gone_at,
+                              header_marked=before.header_marked, **signals)
         now = self.observed.screen
         if self.new_kind:
             # The row's wait says the dialog changed, which no two polls need to confirm.
             return ScreenSeen(latest=now, cleared_at=before.cleared_at, changed_at=self.polled_at,
                               read_at=self.polled_at, gone_at=before.gone_at,
                               **{**signals, "parted_at": self.polled_at})
-        held = before.held
+        held, header_marked = before.held, before.header_marked
         same = self.previous is not None and _same_reading(before.shown, now)
         if held is not None and now is not None and same_dialog(held, now):
             held = _fuller(held, now)
+            header_marked = header_marked and not (now.dialog == "permission" and now.header_shown)
         elif same:
             held = None if now is None else _fuller(before.latest, now)
+            header_marked = header_marked if held is None else False
         elif (now is None and held is not None and held.dialog == "permission" and held.agent is None
               and not held.header_shown):
             # A read of no dialog ends a run of headless readings: a name after it is another agent's dialog, so the
             # held dialog takes no name from then on, as a writer's whose header showed.
-            held = held.model_copy(update={"header_shown": True})
+            held, header_marked = held.model_copy(update={"header_shown": True}), True
         # A reading that names another agent than the dialog before, after readings of its dialog with the header off
         # the screen, shows a dialog that showed from the first of those readings.
         unheaded = (before.headless_from is not None and before.latest is not None and now is not None
@@ -1000,7 +1091,8 @@ class _Step:
             went=None if held is not None else before.held or before.went,
             gone_at=changed_at if before.held is not None and held is None else before.gone_at,
             went_unread=False if read_out else before.went_unread,
-            clears=before.clears + 1 if now is None else 0, headless_from=headless_from, **signals,
+            clears=before.clears + 1 if now is None else 0, headless_from=headless_from, header_marked=header_marked,
+            **signals,
         )
 
     @cached_property
@@ -1392,11 +1484,18 @@ class _Step:
 
     def _shows_again(self, *, dialog: AgentViewScreen, since: datetime, agent: bool, waits: list[AskRow]) -> bool:
         """Whether this poll's reading shows again the dialog ``dialog``, which the screen stopped showing by
-        ``since``, rather than the next dialog that reads the same (``same_dialog``). It counts only for the writer's
-        dialog (a permission reading whose header showed with no name, and no hook that named another agent), whose
-        calls the writer's session file holds: Claude Code writes the model's call before it asks about it, so a call of
-        a tool the label allows made after ``since`` (``_writer_called_since``) is the next dialog's. Nothing may have
-        moved past the dialog since then either: no read of another dialog or row that moved on
+        ``since``, rather than the next dialog that reads the same (``same_dialog``). ``dialog`` carries its header as
+        Claude Code drew it (``ScreenSeen.drawn``). It counts only for a permission dialog that names no agent, with no
+        hook that named another agent, whose header this reading draws as the readings before the dialog hid drew it:
+        a header that showed then and not now, or the reverse, is another agent's dialog, as a subagent's tall one
+        whose header is off the screen after the writer's, and that agent's call never reaches the writer's session
+        file. The dialog's calls are the writer's, which its session file holds: Claude Code writes the model's call
+        before it asks about it, so a call of a tool the label allows made after ``since`` (``_writer_called_since``)
+        is the next dialog's, and the dialog's own call still waits on it with no result (``_writer_call_waits``),
+        since Claude Code writes the call's result once it ran and the rejection once the person answered No. A
+        reading with no header can be a subagent's dialog as well, so a subagent's own file that holds a call of the
+        label's tool made since then with no result (``call_waits_since``) says the reading is that dialog. Nothing
+        may have moved past the dialog since then either: no read of another dialog or row that moved on
         (``ScreenSeen.parted_at``), no idle row, no tool report from the writer or turn end (``moved_past_dialog``), and
         no card that opened since, as a hook's for the dialog that shows. Another agent's dialog, or a writer's dialog
         whose session file no hook named or that can't be read now, can't be told from the next one, so it never shows
@@ -1404,13 +1503,25 @@ class _Step:
         now = self.observed.screen if self.read and not self.lost else None
         if now is None or self.new_kind or agent or not same_dialog(dialog, now):
             return False
-        if dialog.dialog != "permission" or dialog.agent is not None or not dialog.header_shown:
+        if dialog.dialog != "permission" or now.dialog != "permission":
+            return False
+        if dialog.agent is not None or now.agent is not None:
+            return False
+        if dialog.header_shown != now.header_shown:
             return False
         parted = self.screen.parted_at
         if (parted is not None and parted >= since) or self._turn_over or any(wait.opened_at > since for wait in waits):
             return False
         transcript = _writer_transcript(db_uri=self.db_uri, session_id=self.session_id, launch_seq=self.launch.seq)
-        if transcript is None or _writer_called_since(transcript, since=since, label=_raw_label(dialog)) is not False:
+        label = _raw_label(dialog)
+        if transcript is None or _writer_called_since(transcript, since=since, label=label) is not False:
+            return False
+        if not _writer_call_waits(transcript, made_by=since, label=label, reported=None):
+            return False
+        if not now.header_shown and call_waits_since(transcript, since=since, until=self.polled_at, label=label,
+                                                     files=CallFiles(writer=False, subagents=True)):
+            # A reading with no header can be a subagent's dialog, and that subagent's call of the label's tool made
+            # since the dialog hid waits on it.
             return False
         return not moved_past_dialog(self.db, session_id=self.session_id, launch_seq=self.launch.seq, after=since,
                                      reading=dialog, agent=False, transcript=transcript)
@@ -1419,14 +1530,15 @@ class _Step:
         """The dialog that the newest readings of no dialog, up to the poll before this one, took the place of, and the
         poll of the first of them; None when the poll before read a dialog, or its held dialog went by a row that moved
         on or by the screen turning unknown or lost, or when more readings of no dialog came than a view hides
-        (``SCREEN_CLEARS_FOR_GOOD``). One reading of no dialog leaves the held dialog held."""
+        (``SCREEN_CLEARS_FOR_GOOD``). One reading of no dialog leaves the held dialog held. The dialog keeps its header
+        as Claude Code drew it (``ScreenSeen.drawn``)."""
         before = self.previous.screen if self.previous is not None else None
         if before is None or before.clears == 0 or before.went_unread or before.clears >= SCREEN_CLEARS_FOR_GOOD:
             return None
         if before.held is not None and before.cleared_at is not None:
-            return before.held, before.cleared_at
+            return before.drawn(before.held), before.cleared_at
         if before.went is not None and before.gone_at is not None:
-            return before.went, before.gone_at
+            return before.drawn(before.went), before.gone_at
         return None
 
     def _reopen_cleared(self, *, waits: list[AskRow]) -> tuple[list[AskRow], _ClearedCards | None]:
@@ -1451,7 +1563,7 @@ class _Step:
             if went is None or since is None:
                 return waits, None
             return waits, _ClearedCards(
-                ask_ids=frozenset(closed), dialog=went, since=since, closed_at=self.polled_at,
+                ask_ids=frozenset(closed), dialog=self.screen.drawn(went), since=since, closed_at=self.polled_at,
                 agent=any(_tab_card_agent(wait) for wait in waits if wait.ask_id in closed),
                 lost=not self.cleared,
             )
