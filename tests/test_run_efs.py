@@ -86,6 +86,17 @@ async def test_one_person_holding_their_share_leaves_slots_for_everyone_else():
         assert await asyncio.wait_for(run_efs(lambda: "bob", scope=BOB), timeout=0.5) == "bob"
 
 
+async def test_work_under_another_name_takes_no_slot_of_its_callers_share():
+    async with holding(db_session.settings.storage.efs_share, ALICE):
+        done = run_efs(lambda: "doc", scope=ALICE, share_as="doc:plan")
+        assert await asyncio.wait_for(done, timeout=0.5) == "doc"
+    async with holding(db_session.settings.storage.efs_slots, LOCAL_SCOPE):
+        # On the desktop there are no shares, whatever the name.
+        with pytest.raises(FilesystemBusy) as refused:
+            await run_efs(lambda: "doc", scope=LOCAL_SCOPE, share_as="doc:plan")
+    assert refused.value.share is None
+
+
 async def test_a_refusal_names_the_full_share_and_whose_it_is():
     async with holding(db_session.settings.storage.efs_share, ALICE):
         with pytest.raises(FilesystemBusy) as refused:
