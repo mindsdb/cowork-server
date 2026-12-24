@@ -47,7 +47,7 @@ def _row(ref, label, area="S1", **more):
     return {"ref": ref, "role": "row", "label": label, "in": area, "actions": ["press"], "enabled": True, **more}
 
 
-def slack(title="all-team_general - Brightline - Slack", elements=(), dialogs=()):
+def slack(title="all-team_general - Acme - Slack", elements=(), dialogs=()):
     return {"version": "computer-map.1", "today": "2026-12-23",
             "displays": [{"id": "D1", "desktops": [{"id": "S0", "index": 1, "current": True}]}],
             "apps": [{"ref": "A1", "name": "Slack", "running": True, "front": True,
@@ -63,7 +63,7 @@ def slack(title="all-team_general - Brightline - Slack", elements=(), dialogs=()
                 "menus": [{"ref": "M1", "path": ["File", "New Message"], "enabled": True}],
                 "elements": [
                     _row("E1", "all-team_general", selected=True), _row("E2", "acmehub_daily_stats"), _row("E3", "random"),
-                    {"ref": "E4", "role": "textfield", "label": "Search Brightline", "value": "", "actions": ["press"],
+                    {"ref": "E4", "role": "textfield", "label": "Search Acme", "value": "", "actions": ["press"],
                      "settable": ["value"], "enabled": True},
                     {"ref": "E5", "role": "textarea", "label": "Message #all-team_general", "value": "", "settable": ["value"],
                      "enabled": True},
@@ -166,9 +166,9 @@ async def test_a_highlighted_row_is_not_an_open_channel(monkeypatch):
     got = await _next(models, "open the acmehub_daily_stats channel", after, [pressed])
     assert got.reason == "selection_is_not_open" and got.by == "planning"
     # Once the title moved to the channel, Jev's done stands.
-    opened = slack(title="acmehub_daily_stats - Brightline - Slack")
+    opened = slack(title="acmehub_daily_stats - Acme - Slack")
     moved = _ran({"tool": "press", "args": {"element": "E2"}},
-                 changes={"title": ["all-team_general - Brightline - Slack", "acmehub_daily_stats - Brightline - Slack"]})
+                 changes={"title": ["all-team_general - Acme - Slack", "acmehub_daily_stats - Acme - Slack"]})
     models.decide.append(("done", {"evidence": "title"}))
     got = await _next(models, "open the acmehub_daily_stats channel", opened, [pressed, moved])
     assert got.by == "decisions" and got.call == {"tool": "done", "args": {"evidence": "title"}}
@@ -276,7 +276,7 @@ async def test_return_in_a_terminal_or_a_filled_composer_and_a_send_button_are_a
     assert vc.guarded(ret, vc.Map.of(blank), [_ran({"tool": "type", "args": {"element": "E7", "text": "ls"}})])[0]["args"][
         "question"] == "Send that to the terminal?"
     searching = slack()
-    searching["window"]["elements"][3].update(value="budget", focused=True)  # "Search Brightline"
+    searching["window"]["elements"][3].update(value="budget", focused=True)  # "Search Acme"
     assert vc.guarded({"tool": "key", "args": {"keys": "return"}}, vc.Map.of(searching), [])[1] == ""
     composing = slack()
     composing["window"]["elements"][4].update(value="running 5 min late", focused=True)

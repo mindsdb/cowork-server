@@ -32,16 +32,16 @@ def _el(id_, role, label, value="", frame=(0, 0, 10, 10), **more):
     return {"id": id_, "role": role, "label": label, "value": value, "frame": list(frame), "enabled": True, **more}
 
 
-SLACK = {"front_app": "Slack", "window": "acmehub daily stats - Brightline - Slack", "screen": {"w": 1512, "h": 982},
+SLACK = {"front_app": "Slack", "window": "acmehub daily stats - Acme - Slack", "screen": {"w": 1512, "h": 982},
          "elements": [
-             _el("w1", "AXStaticText", "acmehub daily stats - Brightline - Slack", frame=(400, 0, 600, 24)),
+             _el("w1", "AXStaticText", "acmehub daily stats - Acme - Slack", frame=(400, 0, 600, 24)),
              _el("sb", "AXScrollArea", "Channels", frame=(70, 120, 260, 700), name="sidebar",
                  scroll={"visible": [0, 12], "total": 40, "axis": "vertical"}),
              _el("r1", "AXRow", "acmehub daily stats", frame=(80, 300, 240, 28), area="sb"),
              _el("r2", "AXRow", "general", frame=(80, 330, 240, 28), area="sb"),
              _el("mn", "AXScrollArea", "Messages", frame=(340, 120, 1100, 700), name="main",
                  scroll={"visible": [0, 20], "total": 300, "axis": "vertical"}),
-             _el("sf", "AXTextField", "Search Brightline", frame=(500, 30, 500, 28)),
+             _el("sf", "AXTextField", "Search Acme", frame=(500, 30, 500, 28)),
              _el("cp", "AXTextArea", "Message #general", frame=(340, 860, 1100, 60)),
              _el("sn", "AXButton", "Send now", frame=(1400, 880, 30, 30)),
              _el("off", "AXButton", "Archive", frame=(10, 10, 10, 10), enabled=False),

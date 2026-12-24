@@ -39,7 +39,7 @@
      "windows": [
       {
        "ref": "W1",
-       "title": "acmehub-daily - Brightline - Slack",
+       "title": "acmehub-daily - Acme - Slack",
        "desktop": "S1",
        "focused": true
       }
@@ -202,7 +202,7 @@
      "windows": [
       {
        "ref": "W1",
-       "title": "general - Brightline - Slack",
+       "title": "general - Acme - Slack",
        "desktop": "S1"
       }
      ]
