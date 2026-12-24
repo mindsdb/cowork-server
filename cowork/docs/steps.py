@@ -111,6 +111,58 @@ def _fits(ok: bool) -> None:
         raise DocError("reload", "this edit does not fit the text; read the doc again.")
 
 
+# ---------------------------------------------------------------- as operations
+
+
+def _count(op: dict[str, Any], name: str) -> int:
+    n = op.get(name)
+    if not isinstance(n, int) or isinstance(n, bool) or n < 0:
+        raise DocError("bad_op", f"{op['op']} needs \"{name}\": a number of characters.")
+    return n
+
+
+def _id(op: dict[str, Any], name: str) -> str:
+    block_id = op.get(name)
+    if not isinstance(block_id, str) or not block_id:
+        raise DocError("bad_op", f"{op['op']} needs \"{name}\": a block id.")
+    return block_id
+
+
+def from_op(op: dict[str, Any]) -> Step:
+    """The step a ``text``, ``split`` or ``merge`` operation asks for."""
+    if op["op"] == "text":
+        if op.get("field") not in EDIT_FIELDS:
+            raise DocError("bad_op", f"text needs \"field\": one of {', '.join(EDIT_FIELDS)}.")
+        return {"edit": _id(op, "id"), "field": op["field"], "ops": text_ot.check(op.get("edit"))}
+    if op["op"] == "split":
+        block = op.get("block")
+        if not isinstance(block, dict):
+            raise DocError("bad_op", "split needs \"block\": the new block, {id, type, …}.")
+        _id({"op": "split", **block}, "id")
+        return {"split": _id(op, "id"), "at": _count(op, "at"), "block": block}
+    return {"merge": _id(op, "from"), "to": _id(op, "to"), "at": _count(op, "at"), "len": _count(op, "len"),
+            "tail": _count(op, "tail") if "tail" in op else 0}
+
+
+def to_op(step: Step) -> dict[str, Any]:
+    """The operation that asks for ``step`` (from_op)."""
+    what = kind(step)
+    if what == "edit":
+        return {"op": "text", "id": step["edit"], "field": step["field"], "edit": step["ops"]}
+    if what == "split":
+        return {"op": "split", "id": step["split"], "at": step["at"], "block": step["block"]}
+    if what == "merge":
+        return {"op": "merge", "from": step["merge"], **{k: step[k] for k in ("to", "at", "len", "tail")}}
+    if what == "rm":
+        return {"op": "delete", "target": [step["rm"]]}
+    return {"op": "insert", "position": put_after(step["after"]), "blocks": [step["block"]]}
+
+
+def put_after(after: str | None) -> Any:
+    """The operations' ``position`` for "after this block, or first"."""
+    return "start" if after is None else {"after": after}
+
+
 # ---------------------------------------------------------------- carrying over
 
 
@@ -256,4 +308,5 @@ def _merge(step: Step, other: Step, by: str, first: bool) -> list[Step]:
     return [step]
 
 
-__all__ = ["EDIT_FIELDS", "Step", "has_field", "kind", "run", "shift", "touched", "with_field"]
+__all__ = ["EDIT_FIELDS", "Step", "from_op", "has_field", "kind", "put_after", "run", "shift", "to_op", "touched",
+           "with_field"]
