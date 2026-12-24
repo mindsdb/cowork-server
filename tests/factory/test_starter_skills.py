@@ -385,7 +385,46 @@ def test_start_work_opens_one_durable_sign_off_and_cowork_adds_the_draft_when_it
              "adds the draft to the work item's description when they sign off", "send back",
              "after the sign-off continuation", "linear_issue_create", "the full signed draft", "parent", "part_label",
              "user can edit the copy", "separate create the ticket card", "records the source and offers the next agent")
-    assert "ask_user" not in body
+    # The draft's decision is the sign-off, never a question. Only the comparison before the draft asks one.
+    assert "ask_user" not in body[body.index("ticket_draft."):]
+
+
+def test_plan_compares_approaches_only_when_asked_and_waits_for_the_persons_choice():
+    body = prose("start-work")
+    in_order(body, "compare approaches only when the person asks", "or when the kind's skill says so",
+             "on debug, leave it to debug's fix plan",
+             # A new attempt after Send back keeps the choice the person already made.
+             "skip it when sent_back_draft names the choice, unless the note reopens it", "read the code first",
+             "two or three that meet the request",
+             "could each be right", "the smallest change among them",
+             "the same change with a test or cleanup isn't another",
+             # Before the question, so a request with one sensible way isn't padded to fill it.
+             "when only one holds up, don't ask: say why in the draft",
+             "one ask_user question with an option per approach", "gains and costs", "unverified",
+             "the acceptance criteria it changes", "recommend one",
+             # Auto answers a question that names a suggested option (cowork.factory.auto_mode._question).
+             "leave out suggested: auto would answer with it", "until they choose",
+             "on no_answer, end your turn",
+             # The choice comes before the draft that carries it.
+             "ticket_draft.", "scope says what is in scope and out of scope", "when the person chose an approach",
+             "name it in scope", "each other one out, with the reason", "recheck every acceptance criterion")
+
+
+def test_build_keeps_the_approach_the_person_chose_and_architecture_has_plan_compare():
+    # Without a suggested option, Auto can't answer for the person whose choice it is.
+    in_order(prose("kickoff-ticket"), "when scope names an approach, keep it or ask first, without suggested",
+             "exitplanmode")
+    body = prose("architecture")
+    in_order(body, "plan compares the feasible approaches", "when more than one holds up, the person chooses before the draft",
+             "build starts from the approach in scope")
+    assert "build compares" not in body
+
+
+def test_debug_compares_fixes_only_when_the_person_asked():
+    # Plan leaves a comparison on Debug to this step, since the cause comes first.
+    in_order(prose("find-and-fix"), "find_cause.", "when the person asked to compare fixes, first ask one ask_user question",
+             "an option per fix that would work", "recommend one, without suggested", "on no_answer, end your turn",
+             "write a plan page")
 
 
 #: The ticket's sections, as headings in the design's order, which Plan's draft holds and the tracker gets.
