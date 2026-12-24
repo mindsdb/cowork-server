@@ -28,6 +28,7 @@ from typing import Any
 
 from cowork.services import tool_router
 # A control whose press sends, deletes or pays is asked first: computer-api.1's guard words, one list for both contracts.
+from cowork.services import voice_computer
 from cowork.services.voice_computer import _DELETES, _SENDS, said_yes
 
 logger = logging.getLogger(__name__)
@@ -48,8 +49,6 @@ ACTIONS = ("click", "double_click", "right_click", "type", "replace", "key", "sc
            "go_to_window", "browse", "wait", "ask", "done", "fail")
 #: Steps that act on one element of the state.
 _TARGETED = frozenset({"click", "double_click", "right_click", "type", "replace", "drag"})
-_TERMINALS = frozenset({"terminal", "iterm", "iterm2", "warp", "ghostty", "alacritty", "kitty", "wezterm", "hyper"})
-_RETURN = frozenset({"return", "enter", "cmd+return", "cmd+enter", "ctrl+return", "ctrl+enter", "shift+return"})
 #: Typed text that starts as an instruction does ("type Minds into the search"): the goal's words, not the field's.
 _INSTRUCTION = re.compile(r"(?i)^(?:type|write|enter|put|search for|look for|replace|escribe|busca)\s")
 
@@ -295,16 +294,28 @@ def _typed_before(history: list[dict]) -> str:
     return ""
 
 
+def _as_computer(step: dict, state: dict, history: list[dict]) -> tuple[dict, voice_computer.Map, list[dict]]:
+    """A key step, its state and the run so far in computer-api.1's shape, for that decider's key guard."""
+    elements = [{**e, "ref": i} for i, e in _elements(state).items()]
+    m = voice_computer.Map.of({"apps": [{"name": str(state.get("front_app") or ""), "front": True}],
+                               "window": {"title": str(state.get("window") or ""), "elements": elements}})
+    calls = [{"call": {"tool": (h.get("step") or {}).get("action"), "args": {
+        "text": (h.get("step") or {}).get("text"), "element": str(((h.get("step") or {}).get("target") or {}).get("id") or ""),
+    }}} for h in history if isinstance(h, dict)]
+    return {"tool": "key", "args": {"keys": step.get("keys")}}, m, calls
+
+
 def guarded(step: dict, state: dict, history: list[dict]) -> tuple[dict, str]:
-    """A send, a delete or Return in a terminal as ``ask`` with its exact words and the step to run on yes."""
+    """A send, a delete or Return where it may send or run (a terminal, a chat with words, a field that isn't
+    plainly one-line) as ``ask`` with its exact words and the step to run on yes: computer-api.1's key guard."""
     action = step.get("action")
-    app = str(state.get("front_app") or "").strip()
-    terminal = app.casefold() in _TERMINALS
     label = str((step.get("target") or {}).get("label") or "")
-    if action == "key" and terminal and step.get("keys") in _RETURN:
-        text = _typed_before(history)
-        q = f'Send "{text}" to the terminal?' if text else "Press Return in the terminal?"
-        return {"action": "ask", "question": q, "confirm_step": step, "why": "Return in a terminal runs what is typed"}, "terminal_return"
+    if action == "key":
+        call, m, calls = _as_computer(step, state, history)
+        asked, kind = voice_computer.guarded(call, m, calls)
+        if kind:
+            return {"action": "ask", "question": asked["args"]["question"], "confirm_step": step,
+                    "why": asked.get("why") or ""}, kind
     if action in ("click", "double_click") and (_SENDS.match(label) or _DELETES.match(label)):
         kind = "send" if _SENDS.match(label) else "delete"
         draft = next((str(e.get("value") or "") for e in _elements(state).values()

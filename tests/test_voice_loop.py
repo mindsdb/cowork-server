@@ -283,3 +283,18 @@ async def test_the_next_route_only_with_the_loop_on_and_on_the_desktop(loop_env)
     loop_env.usable = True
     assert (await _post({"goal": "x", "state": {"blob": "x" * 250_000}})).status_code == 422
     assert (await _post({"goal": ""})).status_code == 422
+
+
+@pytest.mark.parametrize(("app", "keys", "kind"), [
+    ("Slack", "return", "send"), ("Slack", "cmd+backspace", "delete"), ("Mail", "cmd+shift+d", "send"),
+    ("Slack", "cmd+k", ""), ("Terminal", "return", "terminal_return"),
+])
+def test_step_loop_keys_take_the_computer_deciders_guard(app, keys, kind):
+    state = {"front_app": app, "window": "general", "elements": [
+        _el("c1", "AXTextArea", "Message #general", value="lunch at noon", frame=(0, 800, 900, 60), focused=True)]}
+    step = {"action": "key", "keys": keys}
+    got, why = voice_loop.guarded(step, state, [])
+    assert why == kind
+    assert (got["action"] == "ask" and got["confirm_step"] == step) if kind else got == step
+    if kind == "send" and keys == "return":
+        assert '"lunch at noon"' in got["question"]
