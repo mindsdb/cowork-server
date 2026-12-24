@@ -41,7 +41,7 @@ from cowork.factory.events import END_AGENT_REASON, SessionLaunchingData
 from cowork.factory.findings_section import read_needs_your_word
 from cowork.factory.go_records import AutoGoNeedsClick
 from cowork.factory.handoff_answers import FactoryPlanAnswer, HandoffAnswer, HandoffStart
-from cowork.factory.handoffs import StepDoneInput, step_done
+from cowork.factory.handoffs import HandoffError, StepDoneInput, step_done
 from cowork.factory.kind_pick_contract import FACTORY_KIND_OF_WORK_PATH, StartPrefill
 from cowork.factory.launches import fail_launch
 from cowork.factory.library import append_auto_decision, auto_log_value, publish_pending_page, save_page_version
@@ -62,7 +62,7 @@ from cowork.factory.work_items import create_work_item_in_transaction, get_work_
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.services.settings import SettingService
 from tests.factory import test_anton_launch, test_start_box
-from tests.factory.both_ways_auto import Bench, _propose
+from tests.factory.both_ways_auto import Bench, _propose, plant
 from tests.factory.both_ways_engine import set_project_mode
 from tests.factory.claude_hook_driver import LaunchedAgent
 from tests.factory.test_factory_mcp import caller, library_call  # noqa: F401 - the agent's MCP fixture.
@@ -670,13 +670,65 @@ async def test_auto_never_signs_off_start_works_draft(api, body, factory_home):
     ("build", True), ("debug", True), ("review", True), ("start_work", False), ("pr_review", False), ("answer", False),
 ])
 async def test_auto_signs_off_build_debug_and_review_only(api, body, factory_home, flow_agent, signs):
-    """The same open sign-off, as each agent's: Auto gives Your sign-off for the three writers alone."""
+    """The same open sign-off, as each agent's: Auto gives Your sign-off for the three writers alone, Review's with
+    no high finding open."""
     async with api as client:
         item_id, first = await _start_item(client, {**body, "pick": MINDSHUB}, "general")
         await _set_mode(client, item_id, "auto")
         sign_off = _sign_off_ask(factory_home, item_id, first)
-        _edit(factory_home, sign_off.ask_id, _handoff(flow_agent=flow_agent))
+        _edit(factory_home, sign_off.ask_id, _handoff(flow_agent=flow_agent, open_high_findings=0))
         assert (_offer(factory_home, sign_off.ask_id) == AutoAnswer(decision="sign_off")) is signs
+
+
+@pytest.mark.parametrize(("open_high", "signs"), [(0, True), (1, False), (None, False)])
+async def test_auto_signs_off_review_only_with_no_high_finding_open(
+    api, body, factory_home, tmp_path, open_high, signs,
+):
+    """Review's report through its own ``step_done``. With a high finding open the person answers, and so they do on
+    a sign-off stored with no count, as a sidecar from before the count stored it."""
+    async with api as client:
+        bench = Bench(web=client, db_uri=factory_home.db_uri, project_id=body["project_id"], folder=tmp_path)
+        review = plant(bench, kind="feature", flow_agent="review", asker="claude_mindshub")
+        await _set_mode(client, review.item_id, "auto")
+        receipt = step_done(session_id=review.session_id, scope=review.scope, args=StepDoneInput(
+            agent_step="sign_off", summary="Reviewed.", open_high_findings=open_high or 0,
+        ))
+        if open_high is None:
+            _edit(factory_home, receipt["gate_ask_id"], _handoff(open_high_findings=None))
+        card = _card(factory_home, receipt["gate_ask_id"])
+        assert card.handoff.open_high_findings == open_high
+        assert card.auto == (AutoAnswer(decision="sign_off") if signs else None)
+        by_auto = await _answer(client, card, "sign_off", by_auto=True)
+        assert by_auto.status_code == (200 if signs else 409), by_auto.text
+        if not signs:
+            assert by_auto.json() == {"reason": "auto_declined"}
+            assert (await _answer(client, card, "sign_off")).status_code == 200
+
+
+async def test_auto_refuses_a_review_sign_off_that_leaves_out_the_count(api, body, factory_home, tmp_path):
+    async with api as client:
+        bench = Bench(web=client, db_uri=factory_home.db_uri, project_id=body["project_id"], folder=tmp_path)
+        review = plant(bench, kind="feature", flow_agent="review", asker="claude_mindshub")
+        await _set_mode(client, review.item_id, "auto")
+        report = StepDoneInput(agent_step="sign_off", summary="Reviewed.")
+        with pytest.raises(HandoffError) as refused:
+            step_done(session_id=review.session_id, scope=review.scope, args=report)
+        assert str(refused.value) == "invalid_argument" and "open_high_findings" in refused.value.hint
+        # The step alone is progress, not a report, and the same report with its count opens the sign-off.
+        step_done(session_id=review.session_id, scope=review.scope, args=StepDoneInput(agent_step="sign_off"))
+        sent = report.model_copy(update={"open_high_findings": 0})
+        assert step_done(session_id=review.session_id, scope=review.scope, args=sent)["gate_ask_id"]
+
+
+async def test_only_reviews_sign_off_carries_the_count(api, body, factory_home, tmp_path):
+    async with api as client:
+        bench = Bench(web=client, db_uri=factory_home.db_uri, project_id=body["project_id"], folder=tmp_path)
+        for agent, step in (("build", "sign_off"), ("review", "fix_plan")):
+            planted = plant(bench, kind="feature", flow_agent=agent, asker="claude_mindshub")
+            with pytest.raises(HandoffError) as refused:
+                step_done(session_id=planted.session_id, scope=planted.scope,
+                          args=StepDoneInput(agent_step=step, summary="Done.", open_high_findings=0))
+            assert "only with Review's sign-off" in refused.value.hint
 
 
 async def test_a_by_auto_mark_is_refused_on_every_other_decision(api, body, factory_home):
@@ -1557,7 +1609,7 @@ async def test_auto_runs_the_tickets_chain_from_start_work_to_reviews_sign_off(
         fix_plan = _card(factory_home, wait.ask_id)
         assert (await _send_auto(client, fix_plan)).status_code == 200
         review_sign_off = _card(factory_home, _agent_done(factory_home, review, agent_step="sign_off",
-                                                          summary="Reviewed.").ask_id)
+                                                          summary="Reviewed.", open_high_findings=0).ask_id)
         assert (await _send_auto(client, review_sign_off)).status_code == 200
     for session_id, flow_agent in ((build, "build"), (review, "review")):
         record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
