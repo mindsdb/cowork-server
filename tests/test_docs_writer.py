@@ -144,6 +144,20 @@ async def test_a_failing_follow_up_does_not_undo_the_edit(made, heard):
     assert done.rev == 2 and _texts(made.folder)[0] == "Agent."
 
 
+async def test_people_do_not_wait_for_what_follows_the_agents_edit(made, heard):
+    follow_up = threading.Event()
+    agents = asyncio.create_task(submit(made.folder, _edit(
+        made.doc, 0, "Agent.", by="agent", on_written=lambda: follow_up.wait(5))))
+    anns = asyncio.create_task(submit(made.folder, _edit(made.doc, 1, "Ann.", scope=ANN)))
+    try:
+        assert (await asyncio.wait_for(anns, 2)).rev == 3 and heard["doc"][0]["rev"] == 3
+        # The agent's turn must know of the write by the time its tool answers.
+        assert not agents.done()
+    finally:
+        follow_up.set()
+    assert (await agents).rev == 2
+
+
 async def test_a_full_queue_answers_busy(made, heard, monkeypatch):
     monkeypatch.setattr(writer, "MAX_QUEUED", 1)
     first = asyncio.create_task(submit(made.folder, _edit(made.doc, 0, "A.")))

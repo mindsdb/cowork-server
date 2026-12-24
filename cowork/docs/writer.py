@@ -22,7 +22,7 @@ import contextvars
 import logging
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -61,8 +61,10 @@ class Edit:
     """One edit as its sender gives it. ``change`` is what ``store.Write`` takes.
 
     ``client_id`` and ``seq`` number a client's edits, so one sent twice lands
-    once. ``base_rev`` is the doc the client made it on. ``on_written`` runs in
-    the worker thread right after the write, in the sender's context.
+    once. Only the last number is kept: a client sends its next edit once this
+    one is answered, or an edit refused as busy would later pass for a saved one.
+    ``base_rev`` is the doc the client made it on. ``on_written`` runs in a worker
+    thread after the write and before this edit's answer, in the sender's context.
     """
 
     change: Callable[[Doc], tuple[Doc, dict[str, Any] | None]]
@@ -303,7 +305,17 @@ class DocWriter:
             except Exception:  # noqa: BLE001 - the edits are saved
                 logger.warning("could not announce a doc's edits", exc_info=True,
                                extra={"artifact_slug": self._folder.name})
-        self._answer(batch, outcomes, written, latest)
+        follow_ups = [q for q, o in zip(batch, outcomes, strict=False)
+                      if isinstance(o, Wrote) and q.edit.on_written is not None]
+        self._answer(batch, outcomes, written, latest, but=follow_ups)
+        if follow_ups:
+            # Apart from the write: recording an agent's turn takes the doc's lock again,
+            # and the people in its batch don't wait for that.
+            try:
+                await run_efs(partial(self._follow_up, follow_ups), scope=follow_ups[0].edit.scope, deadline=False,
+                              share_as=self._share)
+            finally:
+                self._answer(batch, outcomes, written, latest)
         refused = [o.code if isinstance(o, DocError) else type(o).__name__ for o in outcomes
                    if isinstance(o, Exception) and not isinstance(o, _AlreadyApplied)]
         # A batch refused whole as busy saved nothing, so it shows where logs start at WARNING.
@@ -316,22 +328,25 @@ class DocWriter:
     def _write_in_thread(self, batch: list[_Queued]) -> list[Wrote | Exception]:
         writes = [Write(_once(q.edit), q.edit.by, q.edit.turn, q.edit.scope.user_id, q.edit.own_version)
                   for q in batch]
-        outcomes = mutate_batch(self._folder, writes, budget_s=BATCH_BUDGET_S, give_up=self._out_of_time)
-        for queued, outcome in zip(batch, outcomes, strict=False):
-            if isinstance(outcome, Wrote) and queued.edit.on_written is not None:
-                try:
-                    queued.context.run(queued.edit.on_written)
-                except Exception:  # noqa: BLE001 - the write already landed
-                    logger.warning("what follows a doc edit failed", exc_info=True,
-                                   extra={"artifact_slug": self._folder.name})
-        return outcomes
+        return mutate_batch(self._folder, writes, budget_s=BATCH_BUDGET_S, give_up=self._out_of_time)
+
+    def _follow_up(self, written: list[_Queued]) -> None:
+        for queued in written:
+            if queued.edit.on_written is None:
+                continue
+            try:
+                queued.context.run(queued.edit.on_written)
+            except Exception:  # noqa: BLE001 - the write already landed
+                logger.warning("what follows a doc edit failed", exc_info=True,
+                               extra={"artifact_slug": self._folder.name})
 
     @staticmethod
     def _answer(batch: list[_Queued], outcomes: list[Any], written: list[tuple[Edit, Wrote]],
-                latest: Doc | None) -> None:
+                latest: Doc | None, *, but: Sequence[_Queued] = ()) -> None:
+        """Answer each of ``batch`` that has no answer yet, except ``but``."""
         position = {id(edit): n for n, (edit, _wrote) in enumerate(written)}
         for queued, outcome in zip(batch, outcomes, strict=False):
-            if queued.answer.done():
+            if queued.answer.done() or queued in but:
                 continue
             if isinstance(outcome, _AlreadyApplied):
                 doc = latest or outcome.doc
