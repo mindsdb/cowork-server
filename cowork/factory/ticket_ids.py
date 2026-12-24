@@ -80,15 +80,22 @@ def ticket_ids(*, text: str, team: str | None, linked: list[str]) -> TicketIds:
     holds the ticket references the text's pasted links already name, which no bare id repeats.
 
     An id of the project's team counts when it stands alone on its line, in any case. Inside a sentence it counts in
-    upper case, when it is the only ticket of that team the text names, so a pasted log links nothing."""
+    upper case, when it is the only ticket of that team the text's sentences name, so a pasted log links nothing. Beside
+    ids alone on their lines, it counts only above them, as in "Fix ENG-1234." over a list of related tickets, and it
+    comes first, so the work item takes its title."""
     alone: dict[str, None] = {}
     in_sentences: dict[str, None] = {}
+    first_seen: dict[str, None] = {}
     for line in _readable_lines(text):
         if (only := _ID_LINE.fullmatch(line)) is not None:
-            alone.setdefault(only[1].upper() if team_of(only[1].upper()) == team else only[1])
+            ref = only[1].upper() if team_of(only[1].upper()) == team else only[1]
+            alone.setdefault(ref)
+            first_seen.setdefault(ref)
             continue
         for match in _WRITTEN_ID.finditer(line):
             in_sentences.setdefault(match[1])
+            first_seen.setdefault(match[1])
+    written = list(first_seen)
     named = {ref.upper() for ref in linked}
     own_alone = [ref for ref in alone if team is not None and team_of(ref) == team and ref not in named]
     own_in_sentences = [
@@ -96,7 +103,11 @@ def ticket_ids(*, text: str, team: str | None, linked: list[str]) -> TicketIds:
         if team is not None and team_of(ref) == team and ref not in named and ref not in alone
     ]
     links_the_team = any(team_of(ref) == team for ref in named)
-    own = own_alone or (own_in_sentences if len(own_in_sentences) == 1 and not links_the_team else [])
+    own = own_alone
+    if len(own_in_sentences) == 1 and not links_the_team:
+        (mentioned,) = own_in_sentences
+        if not own_alone or written.index(mentioned) < written.index(own_alone[0]):
+            own = [mentioned, *own_alone]
     others = [ref for ref in alone if team_of(ref) not in (None, team) and ref not in named]
     return TicketIds(
         own=tuple(own[:TICKET_IDS_MAX]),

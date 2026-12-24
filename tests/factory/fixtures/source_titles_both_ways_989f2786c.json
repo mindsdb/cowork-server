@@ -203,6 +203,20 @@
    "title": "Decode UTF-8 and UTF-16 the same way for ENG-1234"
   },
   {
+   "text": "Fix ENG-1234.\n\nRelated:\n- ENG-9",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "Fix ENG-1234."
+  },
+  {
+   "text": "ENG-1234\n\nIt broke when ENG-9 landed.",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "ENG-1234"
+  },
+  {
    "text": "ENG-99999",
    "kind": "small_fix",
    "stopped_on": [],
@@ -329,6 +343,13 @@
     "ENG-1234"
    ],
    "title": "It broke when ENG-9 landed."
+  },
+  {
+   "text": "Build the CSV export. Out of scope: ENG-9",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "Build the CSV export."
   },
   {
    "text": "The export drops empty rows. It started on Monday.",

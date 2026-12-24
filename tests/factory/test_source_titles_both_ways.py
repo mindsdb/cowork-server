@@ -7,8 +7,9 @@ commit the branch started from. There only a pasted link makes a source, and eve
 - Must link: each ticket, issue and PR a person would say the text is about, except the forms in ``STILL_UNLINKED``.
 - Must stay: every link the base made, in its order. A text with no source keeps the base's title.
 - Must not cry wolf: Create stops only on an id that a person would call wrong, never on a word such as UTF-8.
-- New wrong links: a sentence that names a ticket only in passing links it. Each is in ``MENTIONS``, by its text. The
-  person sees the ticket on the work item and its title, and can rename it.
+- New wrong links: a sentence that names a ticket only in passing links it. Each is in ``MENTIONS``, by its text. But
+  for the related list, the work item also loses the title its own words gave it at the base. The person sees both on
+  the work item and can rename it.
 
 The texts are written for this table, since no measured rates of these forms exist, so the counts weigh each text the
 same.
@@ -29,7 +30,7 @@ BASE_COMMIT = "989f2786c04f32b30dab7da346c17e3478daebb8"
 FIXTURE = Path(__file__).parent / "fixtures" / f"source_titles_both_ways_{BASE_COMMIT[:9]}.json"
 BASE = CellOutcomes.model_validate_json(FIXTURE.read_text(encoding="utf-8"))
 
-#: Texts whose tickets stay unlinked, and why.
+#: Texts whose tickets stay unlinked, and why. The person gets no message about it.
 STILL_UNLINKED = {
     "Fix ENG-1234 and ENG-1235": "several ids in sentences read as a pasted log",
     "work on eng-1234": "a lower-case word in a sentence is no id",
@@ -39,6 +40,8 @@ MENTIONS = {
     "Add CSV export, the same way ENG-9 did it for JSON": "ENG-9",
     "Follow-up to ENG-9: the export also needs a header row": "ENG-9",
     "Revert what ENG-1235 changed in the retry loop": "ENG-1235",
+    "Build the CSV export. Out of scope: ENG-9": "ENG-9",
+    "Fix ENG-1234.\n\nRelated:\n- ENG-9": "ENG-9",
 }
 
 
@@ -58,6 +61,7 @@ async def test_the_head_against_the_base(api, body, factory_home, factory_work_i
         assert now.title == (own_titles[now.links[0]] if now.links else base.title), cell.text
         if set(cell.links) - set(now.links):
             unlinked.add(cell.text)
+            assert now.links == [], cell.text
         else:
             assert now.links[:len(cell.links)] == list(cell.links), cell.text
         if extra := set(now.links) - set(cell.links):

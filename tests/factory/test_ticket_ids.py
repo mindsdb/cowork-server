@@ -22,6 +22,9 @@ def read(text: str, *, team: str | None = "ENG", linked: tuple[str, ...] = ()):
     ("The export fails.\n\nENG-1234", ("ENG-1234",)),
     ("- ENG-1\n- ENG-2\n- ENG-3\n- ENG-4", ("ENG-1", "ENG-2", "ENG-3")),
     ("ENG-2\nIt is like ENG-9", ("ENG-2",)),
+    # The ticket a sentence names above a list of others is the one the text is about.
+    ("Fix ENG-1234.\n\nRelated:\n- ENG-9", ("ENG-1234", "ENG-9")),
+    ("Fix ENG-1234 and ENG-1235.\n\nENG-9", ("ENG-9",)),
     ("Fix ENG-1234, then check ENG-1234 again", ("ENG-1234",)),
     # Several in sentences read as a pasted log.
     ("Fix ENG-1234 and ENG-1235", ()),
@@ -68,6 +71,7 @@ def test_a_pasted_link_already_names_its_id():
     assert not read(text, linked=("OPS-77",)).holds_ids
     # Beside a pasted ticket of the team, an id in a sentence is a mention.
     assert read("Fix this, like ENG-9 did", linked=("ENG-1234",)).own == ()
+    assert read("Fix this, like ENG-9 did\nENG-7", linked=("ENG-1234",)).own == ("ENG-7",)
     assert read("ENG-9", linked=("ENG-1234",)).own == ("ENG-9",)
 
 

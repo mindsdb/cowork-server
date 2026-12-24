@@ -69,6 +69,8 @@ CELLS = (
     Cell(text="work on eng-1234", links=("ENG-1234",)),
     Cell(text=f"ENG-1234 {TICKET}", links=("ENG-1234",)),
     Cell(text="Decode UTF-8 and UTF-16 the same way for ENG-1234", links=("ENG-1234",)),
+    Cell(text="Fix ENG-1234.\n\nRelated:\n- ENG-9", links=("ENG-1234",)),
+    Cell(text="ENG-1234\n\nIt broke when ENG-9 landed.", links=("ENG-1234",)),
     # Ids that name no ticket.
     Cell(text="ENG-99999", wrong_ids=("ENG-99999",)),
     Cell(text="Fix ENG-99999 before the release", wrong_ids=("ENG-99999",)),
@@ -90,6 +92,7 @@ CELLS = (
     Cell(text="Follow-up to ENG-9: the export also needs a header row"),
     Cell(text="Revert what ENG-1235 changed in the retry loop"),
     Cell(text=f"{TICKET}\nIt broke when ENG-9 landed.", links=("ENG-1234",)),
+    Cell(text="Build the CSV export. Out of scope: ENG-9"),
     # No source at all.
     Cell(text="The export drops empty rows. It started on Monday."),
     Cell(text="Add a dark mode toggle to Settings"),
