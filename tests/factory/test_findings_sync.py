@@ -975,3 +975,92 @@ def test_a_merge_of_the_findings_document_leaves_a_named_image_as_it_is_written(
     sync.resolve_conflict(**world.target, apply=True, shown=state.destination,
                           local_version=state.conflict_version, common_version=state.common_version)
     assert remote["content"] == text.replace("Middle.", "Mine 2.").replace("End.", "Theirs.")
+
+
+def _listed(world: World):
+    items = library.list_pages(db_uri=world.db_uri, owner_user_id="owner")
+    item, = (item for item in items if item.page_id == world.page)
+    assert world.read().linear_sync == item.linear_sync
+    return item.linear_sync
+
+
+def _name_ticket(world: World, number: int | None) -> None:
+    """Point the work item at another ticket, or at none."""
+    sources = []
+    if number is not None:
+        issue = next((issue for issue in world.service.issues.values() if issue["identifier"] == f"ENG-{number}"),
+                     None) or world.service.issue(number)
+        sources = [SourceLink(provider="linear", ref=issue["identifier"], url=issue["url"]).model_dump(mode="json")]
+    with write_transaction(db_uri=world.db_uri) as db:
+        db.get(FactoryWorkItemRow, world.item_id).sources = sources
+
+
+def _connect(world: World, *, connected: bool) -> None:
+    with write_transaction(db_uri=world.db_uri) as db:
+        project = db.get(Project, UUID(db.get(FactoryWorkItemRow, world.item_id).project_id))
+        project.code_connections = [{"provider": "linear", "name": "tracker"}] if connected else []
+
+
+def test_a_stopped_findings_document_says_so_while_linear_cannot_be_read(world):
+    linked = world.allow()
+    _connect(world, connected=False)
+    offline = sync.status(**world.target)
+    assert (offline.state, offline.document_url) == ("unavailable", linked.document_url) and offline.error
+    stopped = sync.set_consent(**world.target, enabled=False, shown=None)
+    assert sync.status(**world.target) == stopped
+    assert (stopped.state, stopped.document_url, stopped.error) == ("stopped", linked.document_url, None)
+    assert (_listed(world).state, _listed(world).last_synced_at) == ("stopped", stopped.last_synced_at)
+
+    # The document went to the ticket the work item named before, so this one has none.
+    _name_ticket(world, 2)
+    other = sync.status(**world.target)
+    assert (other.state, other.destination) == ("unavailable", None) and other.error
+    assert _listed(world) is None
+
+    # Nor does a sync approved in another project speak for the same ticket here.
+    _name_ticket(world, 1)
+    assert _listed(world).state == sync.status(**world.target).state == "stopped"
+    with write_transaction(db_uri=world.db_uri) as db:
+        row = db.get(FindingsSyncRow, (world.page, linked.destination.issue_id))
+        row.destination = {**row.destination, "project_id": str(uuid4())}
+    assert sync.status(**world.target).state == "unavailable" and _listed(world) is None
+
+
+@pytest.mark.parametrize("declined", [False, True])
+def test_a_findings_document_never_shared_stays_unavailable_while_linear_cannot_be_read(world, declined):
+    if declined:
+        shown = sync.status(**world.target).destination
+        assert sync.set_consent(**world.target, enabled=False, shown=shown).state == "stopped"
+    _connect(world, connected=False)
+    state = sync.status(**world.target)
+    assert (state.state, state.destination) == ("unavailable", None) and state.error
+    assert _listed(world) is None
+
+
+def test_the_present_tickets_stopped_sync_shows_past_a_running_one_for_another_ticket(world):
+    linked = world.allow()
+    sync.set_consent(**world.target, enabled=False, shown=None)
+    _name_ticket(world, 2)
+    assert world.allow().state == "synced"
+    _name_ticket(world, 1)
+    _connect(world, connected=False)
+    state = sync.status(**world.target)
+    assert (state.state, state.destination) == ("stopped", linked.destination)
+    # The list reads the running row until the next pass ends it.
+    assert _listed(world).state == "synced"
+    _connect(world, connected=True)
+    world.reconcile()
+    assert _listed(world).state == sync.status(**world.target).state == "stopped"
+
+
+def test_the_list_shows_a_findings_documents_sync_while_its_work_item_names_a_ticket(world):
+    assert _listed(world) is None
+    linked = world.allow()
+    shown = _listed(world)
+    assert (shown.state, shown.last_synced_at, shown.error, shown.error_image) == (
+        "synced", linked.last_synced_at, None, None)
+    world.write("Changed here.")
+    assert _listed(world).state == sync.status(**world.target).state == "pending"
+    _name_ticket(world, None)
+    assert sync.status(**world.target).state == "local"
+    assert _listed(world) is None
