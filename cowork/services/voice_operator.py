@@ -632,10 +632,14 @@ def look_for_action(answer: dict[str, Any], messages: list[OperatorMessage], off
 
 
 def without_closed_widget_tools(capabilities: list[str], cowork: dict | None) -> list[str]:
-    """The round's capabilities less the tools for widgets on screen when the client says none is open:
-    cowork.widgets, the open widgets as a list ([{title}]), is empty. widget_show stays (it opens one). Anything
-    else is unknown and keeps them all, as before: no cowork, no widgets key, or the older boolean."""
-    widgets = cowork.get("widgets") if isinstance(cowork, dict) else None
+    """The round's capabilities less the tools for widgets on screen: all of them, widget_show included, when the
+    client says floating widgets are off (cowork.floating_widgets false); all but widget_show when it says none is
+    open (cowork.widgets, the open widgets as [{title}], empty). Anything else is unknown and keeps them all, as
+    before: no cowork, no floating_widgets, or the older boolean widgets."""
+    cowork = cowork if isinstance(cowork, dict) else {}
+    if cowork.get("floating_widgets") is False:
+        return [c for c in capabilities if c not in SCREEN_WIDGET_TOOLS]
+    widgets = cowork.get("widgets")
     if isinstance(widgets, list) and not widgets:
         return [c for c in capabilities if c not in SCREEN_WIDGET_TOOLS - {WIDGET_SHOW}]
     return capabilities

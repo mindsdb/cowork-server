@@ -2683,6 +2683,11 @@ async def test_connectors_carry_their_own_name_and_whether_they_need_reconnectin
     assert got["connected"][0] == {"id": "gmail", "label": "Gmail", "kind": "communication", "reconnect": True}
     line = operator.connectors_line(got)
     assert "Gmail (communication, needs reconnecting)" in line and "Slack (communication)" in line
+    assert got["widgets"] is True
+    for off in ({"floating_widgets": False, "widgets": False}, {"widgets": False}):
+        endpoint._connectors_seen.clear()
+        assert (await endpoint._voice_connectors(SimpleNamespace(org_id="o", user_id="w"), SimpleNamespace(), off))[
+            "widgets"] is False
 
 
 # ── smoke test 24 Dec (anonymised): tabs, looks that claim actions, widget tools with none open ──
@@ -2747,6 +2752,10 @@ def test_widget_tools_are_offered_only_while_a_widget_is_open():
     # Unknown keeps every tool, as today: no cowork (released builds), no widgets key, or the older boolean either way.
     for unknown in (None, {}, {"connectors": []}, {"widgets": True}, {"widgets": False}):
         assert operator.without_closed_widget_tools(caps, unknown) == caps, unknown
+    # Floating widgets off: none of them, widget_show included, whatever widgets says.
+    for off in ({"floating_widgets": False, "widgets": False}, {"floating_widgets": False, "widgets": [{"title": "x"}]}):
+        assert not set(operator.without_closed_widget_tools(caps, off)) & operator.SCREEN_WIDGET_TOOLS
+    assert operator.without_closed_widget_tools(caps, {"floating_widgets": True, "widgets": True}) == caps  # list unread
     # One open: all of them.
     assert operator.without_closed_widget_tools(caps, {"widgets": [{"title": "Q3 chart"}]}) == caps
 

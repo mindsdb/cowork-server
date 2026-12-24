@@ -156,7 +156,7 @@ class VoiceOperateRequest(BaseModel):
     # The desktop's Cowork context: {connectors: [{name, kind, connected}], widgets}, names and engine ids only. It
     # joins the server's own list of the person's connections in the operator's context. widgets is the open
     # floating widgets, [{title}] ([] when none is open: the widget tools aren't offered); an older client's boolean
-    # says nothing about which are open.
+    # says nothing about which are open. floating_widgets false: floating widgets are off (no widget tool at all).
     cowork: dict | None = None
 
     @field_validator("cowork")
@@ -1009,7 +1009,9 @@ async def _voice_connectors(scope: TenantScope, request: Request, sent: dict | N
             connected[engine] = {"id": engine, "label": label(engine), "kind": kind(engine)}
     if not connected and not sent:
         return None
-    return {"connected": list(connected.values()), "widgets": (sent or {}).get("widgets") is not False}
+    sent = sent if isinstance(sent, dict) else {}
+    off = sent.get("floating_widgets") is False or sent.get("widgets") is False
+    return {"connected": list(connected.values()), "widgets": not off}
 
 
 class VoiceResolveRequest(BaseModel):
