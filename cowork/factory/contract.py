@@ -1006,9 +1006,9 @@ SESSION_EVENTS_MAX_LIMIT = 500
 #: src/shared/factory-contract.ts.
 SESSION_EVENT_KINDS = ("turn.started", "turn.ended", "tool.used", "compacted", "conversation.started")
 
-#: Where a hosted Claude Code agent's composer saves its model and effort
+#: Where the window saves a hosted Claude Code agent's model and effort
 #: picks, as ``cowork.factory.schemas.SessionPicksWrite``, for the agent
-#: to take at its next resume as ``--model`` and ``--effort``, with Ultracode
+#: to take when its process next starts, as ``--model`` and ``--effort``, with Ultracode
 #: beside the effort. The composer sends its whole pick: a null ``model``
 #: keeps the agent's model, and a null ``effort`` picks Default effort, which
 #: passes no ``--effort``. A ``PUT`` answers the saved picks
