@@ -153,8 +153,10 @@ class VoiceOperateRequest(BaseModel):
     # opens any of them, running or not, and the server picks the one a
     # request is for ("set an alarm" -> Clock).
     installed_apps: list[str] = Field(default_factory=list, max_length=voice_apps.MAX_INSTALLED * 2)
-    # The desktop's Cowork context: {connectors: [{name, kind, connected}], widgets: bool}, names and engine ids
-    # only. It joins the server's own list of the person's connections in the operator's context.
+    # The desktop's Cowork context: {connectors: [{name, kind, connected}], widgets}, names and engine ids only. It
+    # joins the server's own list of the person's connections in the operator's context. widgets is the open
+    # floating widgets, [{title}] ([] when none is open: the widget tools aren't offered); an older client's boolean
+    # says nothing about which are open.
     cowork: dict | None = None
 
     @field_validator("cowork")

@@ -2744,9 +2744,11 @@ def test_widget_tools_are_offered_only_while_a_widget_is_open():
     caps = ["open_app", "look_at_screen", "operate_computer", *sorted(operator.SCREEN_WIDGET_TOOLS)]
     none_open = operator.without_closed_widget_tools(caps, {"widgets": []})
     assert not set(none_open) & (operator.SCREEN_WIDGET_TOOLS - {operator.WIDGET_SHOW}) and operator.WIDGET_SHOW in none_open
-    assert not set(operator.without_closed_widget_tools(caps, {"widgets": False})) & operator.SCREEN_WIDGET_TOOLS
-    for kept in (None, {}, {"widgets": True}, {"widgets": [{"title": "Q3 chart"}]}):
-        assert operator.without_closed_widget_tools(caps, kept) == caps  # released builds and open widgets: unchanged
+    # Unknown keeps every tool, as today: no cowork (released builds), no widgets key, or the older boolean either way.
+    for unknown in (None, {}, {"connectors": []}, {"widgets": True}, {"widgets": False}):
+        assert operator.without_closed_widget_tools(caps, unknown) == caps, unknown
+    # One open: all of them.
+    assert operator.without_closed_widget_tools(caps, {"widgets": [{"title": "Q3 chart"}]}) == caps
 
 
 async def test_the_operate_endpoint_drops_widget_tools_when_the_client_reports_none_open(monkeypatch):
@@ -2765,7 +2767,14 @@ async def test_the_operate_endpoint_drops_widget_tools_when_the_client_reports_n
     caps = ["widget_change", "widget_close", "widget_show"]
     await _operate({"messages": [{"role": "user", "content": "switch tabs"}], "capabilities": caps,
                     "cowork": {"connectors": [], "widgets": []}})
-    assert "widget_change" not in seen[-1] and "widget_close" not in seen[-1]
+    assert "widget_change" not in seen[-1] and "widget_close" not in seen[-1] and "widget_show" in seen[-1]
+    for unknown in ({"connectors": [], "widgets": True}, {"connectors": [], "widgets": False}, {"connectors": []}, None):
+        await _operate({"messages": [{"role": "user", "content": "switch tabs"}], "capabilities": caps,
+                        **({"cowork": unknown} if unknown is not None else {})})
+        assert seen[-1] == caps, unknown
+    await _operate({"messages": [{"role": "user", "content": "make it red"}], "capabilities": caps,
+                    "cowork": {"connectors": [], "widgets": [{"title": "Q3 chart"}]}})
+    assert seen[-1] == caps
 
 
 async def test_a_look_answers_within_its_one_bound_even_when_the_model_is_slow_to_open(monkeypatch):
