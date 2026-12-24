@@ -14,12 +14,15 @@ import pytest
 from cowork.db.scoped import LOCAL_SCOPE, TenantScope
 from cowork.db.units import FilesystemBusy, run_efs
 from cowork.docs import applied, sync, writer
+from cowork.docs.changelog import MemoryChangeLog, State
 from cowork.docs.history import read_version, restore_change
 from cowork.docs.model import DocError
+from cowork.docs.redis_changelog import RedisChangeLog
 from cowork.docs.service import create_doc, ops_change
-from cowork.docs.store import DOC_FILENAME, DOC_HTML, doc_lock, load_doc
+from cowork.docs.store import DOC_FILENAME, DOC_HTML, doc_lock, load_doc, read_doc
 from cowork.docs.writer import Edit, page_behind, submit
 from cowork.services.artifact_lock import artifact_lock
+from cowork.turnqueue.redis_client import build_sync_redis
 
 ANN = TenantScope(org_mode=False, user_id="ann")
 BOB = TenantScope(org_mode=False, user_id="bob")
@@ -109,12 +112,12 @@ async def test_an_edit_sent_twice_lands_once(made, heard):
 
 async def test_a_client_let_go_of_is_told_the_outcome_is_unknown(made, heard, monkeypatch):
     monkeypatch.setattr(applied, "KEPT_CLIENTS", 1)
-    await submit(made.folder, _edit(made.doc, 0, "A.", client_id="t1", seq=1, base_rev=1))
-    await submit(made.folder, _edit(made.doc, 0, "B.", client_id="t2", seq=1, base_rev=2))
+    await submit(made.folder, _edit(made.doc, 0, "A.", client_id="t1", seq=1, base=State(1, "")))
+    await submit(made.folder, _edit(made.doc, 0, "B.", client_id="t2", seq=1, base=State(2, "")))
     with pytest.raises(DocError) as unknown:
-        await submit(made.folder, _edit(made.doc, 0, "A.", client_id="t1", seq=1, base_rev=1))
+        await submit(made.folder, _edit(made.doc, 0, "A.", client_id="t1", seq=1, base=State(1, "")))
     assert unknown.value.code == "unknown" and _texts(made.folder)[0] == "B."
-    fresh = await submit(made.folder, _edit(made.doc, 0, "C.", client_id="t3", seq=1, base_rev=3))
+    fresh = await submit(made.folder, _edit(made.doc, 0, "C.", client_id="t3", seq=1, base=State(3, "")))
     assert not fresh.again
 
 
@@ -240,7 +243,9 @@ async def test_stopping_writes_what_is_queued(made, heard):
 async def test_the_file_keeps_each_clients_number_and_readers_do_not_see_it(made, heard):
     done = await submit(made.folder, _edit(made.doc, 0, "A.", scope=ANN, client_id="t1", seq=5))
     raw = json.loads((made.folder / DOC_FILENAME).read_text())
-    assert raw[applied.FIELD]["clients"] == [["ann", "t1", 5, 2]]
+    ((client, *number),) = raw[applied.FIELD]["clients"]
+    # Whoever may read the doc may read its file: no one's id is in it.
+    assert number == [5, 2] and "ann" not in client and "t1" not in client
     assert applied.FIELD in done.doc and applied.FIELD not in applied.without_applied(done.doc)
 
 
@@ -297,9 +302,9 @@ async def test_the_writer_does_not_carry_its_first_authors_context(made, heard):
     seen = []
     edit = _edit(made.doc, 0, "A.")
 
-    def change(current):
+    def change(current, trail):
         seen.append(turn_id.get())
-        return edit.change(current)
+        return edit.change(current, trail)
 
     await submit(made.folder, replace(edit, change=change))
     assert seen == [None]
@@ -433,8 +438,36 @@ async def test_an_agents_edit_is_announced_before_the_person_in_its_batch_is_ans
     assert order[0] == "event" and sorted(order[1:]) == ["agent", "person"]
 
 
+async def test_an_editor_that_names_its_base_always_gets_its_undo(made, heard, monkeypatch):
+    """It carries the undo over the later edit itself."""
+    log = MemoryChangeLog()
+    monkeypatch.setattr(writer, "get_changelog", lambda: log)
+    base = read_doc(made.folder)[1]
+
+    def mine(scope, client_id):
+        ops = [{"op": "text", "id": made.doc["tabs"][0]["blocks"][0]["id"], "field": "text", "edit": ["X"]}]
+        return Edit(ops_change(ops, by="user", base=base), "user", scope, client_id=client_id, seq=1, base=base)
+
+    first, second = await asyncio.gather(submit(made.folder, mine(ANN, "a")), submit(made.folder, mine(BOB, "b")))
+    assert first.result["undo"] and second.result["undo"] and _texts(made.folder)[0] == "XXLead."
+
+
+async def test_a_log_that_does_not_answer_holds_neither_the_lock_nor_the_stop(made, heard, monkeypatch):
+    # A port nothing listens on: every call retries until its deadline.
+    monkeypatch.setattr(writer, "get_changelog", lambda: RedisChangeLog(build_sync_redis(url="redis://127.0.0.1:1/0")))
+    monkeypatch.setattr(writer, "MAX_BATCH", 1)
+    started = time.monotonic()
+    first = asyncio.create_task(submit(made.folder, _edit(made.doc, 0, "A.")))
+    second = asyncio.create_task(submit(made.folder, _edit(made.doc, 1, "B.")))
+    await first
+    assert time.monotonic() - started < writer.LOG_BUDGET_S + 0.5
+    await writer.stop()
+    assert time.monotonic() - started < writer.LOG_BUDGET_S + 0.5 + writer.STOP_BUDGET_S
+    assert second.done() and _texts(made.folder) == ["A.", "B."]
+
+
 async def test_undo_is_left_out_after_an_edit_that_does_not_say_what_it_changed(made, heard):
-    def whole(current):
+    def whole(current, trail):
         return {**current, "rev": current["rev"] + 1}, None
 
     mine, _ = await asyncio.gather(submit(made.folder, _edit(made.doc, 0, "Mine.")),

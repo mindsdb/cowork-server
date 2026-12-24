@@ -8,18 +8,25 @@ same change written at once, for a caller with no event loop.
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
+from . import doc_diff
 from .applied import without_applied
+from .changelog import Batch, ChangeLog, LogUnavailable, State, chain
 from .hub import conv_topic, doc_topic, hub
 from .model import Doc, DocError
 from .ops import apply_ops, build_new_doc
-from .store import NewDoc, create_doc_folder, mutate_doc, with_doc, write_html
-from .undo import undo_ops
+from .rebase import Trail, check_unseen, late_ops
+from .store import LOG_BUDGET_S, NewDoc, create_doc_folder, mutate_doc, read_doc, with_doc, write_html
+from .undo import undo_changes, undo_ops
 
 logger = logging.getLogger(__name__)
+
+# A larger undo isn't answered: the edit then can't be undone, only the version brought back.
+MAX_UNDO_BYTES = 256 * 1024
 
 
 def render_page(folder: Path, doc: Doc) -> None:
@@ -54,19 +61,72 @@ def create_doc(
 
 def ops_change(
     ops: list[dict[str, Any]], *, tab: str | None = None, by: str, if_rev: int | None = None,
-) -> Callable[[Doc], tuple[Doc, dict[str, Any]]]:
+    base: State | None = None, user_id: str | None = None, client_id: str | None = None,
+) -> Callable[[Doc, Trail], tuple[Doc, dict[str, Any]]]:
     """The change ``ops`` make, all or none. It answers what apply_ops does; the
     person's (``by="user"``) also answers ``undo``: the ops that put back what
-    this one changed."""
+    this one changed.
 
-    def change(current: Doc) -> tuple[Doc, dict[str, Any]]:
-        new, result = apply_ops(current, ops, tab=tab, by=by, if_rev=if_rev)
+    ``base``: the doc the ops were made on. They are carried over what was applied
+    since, and ``undo`` is one its client can carry over later edits itself. Without
+    it the person's ops land on the doc as it is, unless ``check_unseen`` finds that
+    ``client_id`` of ``user_id`` would overwrite what someone has just written.
+    """
+
+    def change(current: Doc, trail: Trail) -> tuple[Doc, dict[str, Any]]:
+        fitting = ops
+        if base is not None:
+            fitting = late_ops(ops, trail.since(base), current, tab)
+            if not fitting:
+                return _nothing_left(current)
+        elif by == "user":
+            check_unseen(ops, trail, user_id=user_id, client_id=client_id)
+        new, result = apply_ops(current, fitting, tab=tab, by=by, if_rev=if_rev)
+        steps = result.pop("steps")
+        if base is not None or trail.recording:
+            result["changes"] = doc_diff.changes(current, new, steps)
         if by == "user":
             # Worked out here, against the doc this write replaced (undo.py).
-            result["undo"] = undo_ops(current, new, result)
+            undo = undo_ops(current, new, result) if base is None else undo_changes(current, new, result["changes"])
+            if base is None or doc_diff.size(undo) <= MAX_UNDO_BYTES:
+                result["undo"] = undo
         return new, result
 
     return change
+
+
+def _nothing_left(current: Doc) -> tuple[Doc, dict[str, Any]]:
+    """Others already did what the edit asks. It still becomes a rev, so that its client
+    finds it among the applied ones and sends its next."""
+    new = {**current, "rev": current["rev"] + 1}
+    return new, {"rev": new["rev"], "results": [], "touched": {}, "removed": {}, "unlinked": [], "undo": [],
+                 "changes": {"doc": None, "tabs": {}}}
+
+
+class Changes(NamedTuple):
+    """The doc now, which state it is, and the batches that led to it from an older one:
+    None when they can't be told, so that one is read again."""
+
+    doc: Doc
+    state: State
+    batches: list[Batch] | None
+
+
+def changes_since(folder: Path, base: State, log: ChangeLog) -> Changes:
+    """What was applied to the doc after ``base``, and perhaps past the doc read here."""
+    doc, state = read_doc(folder)
+    if state == base:
+        return Changes(doc, state, [])
+    try:
+        with log.within(LOG_BUDGET_S):
+            for wait_s in (0, 0.02, 0.05):  # a batch may be on its way between the file and the log
+                time.sleep(wait_s)
+                batches = chain(log.after(doc_topic(folder), base.rev), base, state.hash)
+                if batches is not None:
+                    return Changes(doc, state, batches)
+    except LogUnavailable:
+        pass
+    return Changes(doc, state, None)
 
 
 def apply(
@@ -123,4 +183,5 @@ def announce_in_chat(conversation_id: str, doc: Doc, *, by: str, created: bool =
         logger.warning("could not announce doc change for %s", doc["id"], exc_info=True)
 
 
-__all__ = ["announce_doc", "announce_in_chat", "apply", "create_doc", "ops_change", "refresh_page", "render_page"]
+__all__ = ["Changes", "announce_doc", "announce_in_chat", "apply", "changes_since", "create_doc", "ops_change",
+           "refresh_page", "render_page"]

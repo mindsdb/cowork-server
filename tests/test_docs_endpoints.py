@@ -465,8 +465,7 @@ def test_a_doc_stream_sends_announced_writes_and_ones_only_the_file_shows(monkey
     from cowork.db.scoped import LOCAL_SCOPE
     from cowork.docs import store
     from cowork.docs.hub import doc_topic
-    from cowork.docs.ops import apply_ops
-    from cowork.docs.service import announce_doc, apply, create_doc
+    from cowork.docs.service import announce_doc, apply, create_doc, ops_change
 
     monkeypatch.setattr(docs, "_POLL_S", 0.02)
     made = create_doc(tmp_path, title="Plan", markdown="Hi.", by="user")
@@ -486,8 +485,8 @@ def test_a_doc_stream_sends_announced_writes_and_ones_only_the_file_shows(monkey
         doc, result = apply(made.folder, [{"op": "edit_text", "find": "Hi", "replace": "Hello"}], by="user")
         announce_doc(made.folder, doc, by="user", client_id="tab-1", touched=result["touched"])
         frames.append(frame(await asyncio.wait_for(anext(stream), 2)))
-        store.mutate_doc(made.folder, lambda d: apply_ops(d, [{"op": "update", "id": lead, "set": {"text": "Remote."}}],
-                                                          by="agent"), by="agent")
+        store.mutate_doc(made.folder, ops_change([{"op": "update", "id": lead, "set": {"text": "Remote."}}], by="agent"),
+                         by="agent")
         frames.append(frame(await asyncio.wait_for(anext(stream), 2)))
         await stream.aclose()
         return frames
@@ -1585,7 +1584,7 @@ def test_the_api_never_sends_who_sent_which_edit(client, doc, monkeypatch):
     sent = []
     monkeypatch.setattr(service.hub, "publish", lambda topic, event, **kw: sent.append(event))
 
-    def note(current):
+    def note(current, trail):
         new = {**current, "rev": current["rev"] + 1}
         applied.record(new, "ann", "tab-1", seq=1, rev=new["rev"])
         return new, None

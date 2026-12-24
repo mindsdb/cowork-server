@@ -32,10 +32,12 @@ from cowork.db.scoped import TenantScope
 from cowork.db.units import FilesystemBusy, run_efs
 
 from . import applied, sync
+from .changelog import State, get_changelog
 from .hub import doc_topic
 from .model import Doc, DocError
+from .rebase import Trail
 from .service import refresh_page
-from .store import Write, Wrote, mutate_batch
+from .store import LOG_BUDGET_S, Write, Wrote, mutate_batch
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +54,8 @@ IDLE_S = 60.0
 STOP_BUDGET_S = 2.0
 # Of that, what a batch already holding the lock has to finish in.
 STOP_MARGIN_S = 0.5
+# And what of that the log may take.
+STOP_LOG_BUDGET_S = 0.25
 
 _BUSY = "the doc couldn't be saved right now; try again in a moment."
 
@@ -63,16 +67,16 @@ class Edit:
     ``client_id`` and ``seq`` number a client's edits, so one sent twice lands
     once. Only the last number is kept: a client sends its next edit once this
     one is answered, or an edit refused as busy would later pass for a saved one.
-    ``base_rev`` is the doc the client made it on. ``on_written`` runs in a worker
+    ``base`` is the doc the client made it on. ``on_written`` runs in a worker
     thread after the write and before this edit's answer, in the sender's context.
     """
 
-    change: Callable[[Doc], tuple[Doc, dict[str, Any] | None]]
+    change: Callable[[Doc, Trail], tuple[Doc, dict[str, Any] | None]]
     by: str
     scope: TenantScope
     client_id: str | None = None
     seq: int | None = None
-    base_rev: int | None = None
+    base: State | None = None
     turn: str | None = None
     own_version: dict[str, Any] | None = None
     conversation_id: str | None = None
@@ -107,19 +111,19 @@ class _Queued:
     context: contextvars.Context = field(default_factory=contextvars.copy_context)
 
 
-def _once(edit: Edit) -> Callable[[Doc], tuple[Doc, dict[str, Any] | None]]:
+def _once(edit: Edit) -> Callable[[Doc, Trail], tuple[Doc, dict[str, Any] | None]]:
     """``edit.change``, passed over when the doc already holds this edit."""
     seq, client_id = edit.seq, edit.client_id
     if seq is None or client_id is None:
         return edit.change
 
-    def change(current: Doc) -> tuple[Doc, dict[str, Any] | None]:
+    def change(current: Doc, trail: Trail) -> tuple[Doc, dict[str, Any] | None]:
         held = applied.last(current, edit.scope.user_id, client_id)
         if held is not None and seq <= held.seq:
             raise _AlreadyApplied(current, held.rev)
-        if held is None and edit.base_rev is not None and edit.base_rev < applied.evicted_rev(current):
+        if held is None and edit.base is not None and edit.base.rev < applied.evicted_rev(current):
             raise DocError("unknown", "this edit may already be in the doc; read the doc again.")
-        new_doc, result = edit.change(current)
+        new_doc, result = edit.change(current, trail)
         if new_doc is not current:
             applied.record(new_doc, edit.scope.user_id, client_id, seq=seq, rev=new_doc["rev"])
         return new_doc, result
@@ -326,9 +330,12 @@ class DocWriter:
             "duration_ms": int((time.monotonic() - started) * 1000)})
 
     def _write_in_thread(self, batch: list[_Queued]) -> list[Wrote | Exception]:
-        writes = [Write(_once(q.edit), q.edit.by, q.edit.turn, q.edit.scope.user_id, q.edit.own_version)
+        writes = [Write(_once(q.edit), q.edit.by, q.edit.turn, q.edit.scope.user_id, q.edit.own_version,
+                        q.edit.client_id, q.edit.seq)
                   for q in batch]
-        return mutate_batch(self._folder, writes, budget_s=BATCH_BUDGET_S, give_up=self._out_of_time)
+        return mutate_batch(self._folder, writes, budget_s=BATCH_BUDGET_S, give_up=self._out_of_time,
+                            log=get_changelog(),
+                            log_budget_s=LOG_BUDGET_S if self._stop_at is None else STOP_LOG_BUDGET_S)
 
     def _follow_up(self, written: list[_Queued]) -> None:
         for queued in written:
@@ -356,9 +363,11 @@ class DocWriter:
             else:
                 result = outcome.result
                 n = position.get(id(queued.edit))
-                if n is not None and result and "undo" in result and _changed_after(n, written):
+                if (n is not None and result and "undo" in result and queued.edit.base is None
+                        and _changed_after(n, written)):
                     # The sender would take the batch's doc for its own edit's, and
-                    # undoing would take the later change with it.
+                    # undoing would take the later change with it. One that names its
+                    # base carries the undo over later edits instead.
                     result = {k: v for k, v in result.items() if k != "undo"}
                 queued.answer.set_result(
                     Written(outcome.before, outcome.doc, latest or outcome.doc, result, outcome.doc["rev"]))
