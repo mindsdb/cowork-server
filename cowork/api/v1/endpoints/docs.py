@@ -19,13 +19,13 @@ import json
 import logging
 from functools import partial
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from cowork.api.v1.artifact_scope import review_artifact_for_request, scoped_project_id_for_request
 from cowork.api.v1.content_disposition import attachment_disposition
@@ -38,14 +38,16 @@ from cowork.docs.export import CONVERTED_FORMATS, MEDIA_TYPES, clipboard, export
 from cowork.services.artifact_export import ExportRefusal, ExportRefused, export_slot, org_export_refused
 from cowork.services.artifact_identity import opened_artifact_folder
 from cowork.services.render_pdf_client import RenderPdfFailed
+from cowork.docs import applied
 from cowork.docs.applied import without_applied
+from cowork.docs.changelog import Batch, State, get_changelog
 from cowork.docs.history import LIST_LIMIT, LIST_MAX, list_versions, read_version, restore_change
 from cowork.docs.hub import NUDGE, conv_topic, doc_topic, hub
 from cowork.docs.images import MAX_IMAGE_BYTES, store_image
 from cowork.docs.model import MAX_BLOCKS_PER_TAB, DocError
 from cowork.docs.ops import MAX_OPS
-from cowork.docs.service import create_doc, ops_change
-from cowork.docs.store import doc_file, is_doc_folder, load_doc, page_is_behind
+from cowork.docs.service import changes_since, create_doc, ops_change
+from cowork.docs.store import doc_file, is_doc_folder, load_doc, page_is_behind, read_doc
 from cowork.docs.writer import Edit, page_behind, submit
 from cowork.models.conversation import Conversation
 from cowork.services.artifact_ownership import record_artifact_owner
@@ -69,6 +71,11 @@ _PENDING_REREADS = 4
 
 _STATUS_FOR_CODE = {
     "stale": status.HTTP_409_CONFLICT,
+    # An edit made on an older doc (cowork.docs.rebase) that can't be carried over to this one.
+    "gone": status.HTTP_409_CONFLICT,
+    "changed": status.HTTP_409_CONFLICT,
+    "reload": status.HTTP_409_CONFLICT,
+    "unknown": status.HTTP_409_CONFLICT,
     "no_doc": status.HTTP_404_NOT_FOUND,
     "no_version": status.HTTP_404_NOT_FOUND,
     "too_big": status.HTTP_413_CONTENT_TOO_LARGE,
@@ -229,10 +236,18 @@ async def conversation_doc_events(
 
 
 @router.get("/{project_ref}/{artifact_id}")
-async def get_doc(project_ref: str, artifact_id: ArtifactIdDep, scope: TenantScope = Depends(get_tenant_scope)):
+async def get_doc(
+    project_ref: str,
+    artifact_id: ArtifactIdDep,
+    scope: TenantScope = Depends(get_tenant_scope),
+    clientId: Annotated[str | None, Query(max_length=100)] = None,
+):
+    """The doc. With ``clientId`` also what that client needs to go on editing it: the
+    file's ``hash``, the ``lastSeq`` of its edits the doc holds, and the newest rev among
+    the clients no longer kept track of (``evictedRev``)."""
     source, folder, metadata, is_own = await _resolve(scope, project_ref, artifact_id, write=False)
     try:
-        doc, behind = await run_efs(lambda: (load_doc(folder), page_is_behind(folder)), scope=scope)
+        (doc, state), behind = await run_efs(lambda: (read_doc(folder), page_is_behind(folder)), scope=scope)
     except DocError as err:
         raise _doc_error(err) from err
     if behind:
@@ -251,7 +266,42 @@ async def get_doc(project_ref: str, artifact_id: ArtifactIdDep, scope: TenantSco
         "card": card,
         "capabilities": capabilities,
         "originConversationId": origin_conversation_id(metadata),
+        **({"hash": state.hash, "lastSeq": _last_seq(doc, scope, clientId), "evictedRev": applied.evicted_rev(doc)}
+           if clientId else {}),
     }
+
+
+def _last_seq(doc: dict[str, Any], scope: TenantScope, client_id: str) -> int | None:
+    held = applied.last(doc, scope.user_id, client_id)
+    return held.seq if held is not None else None
+
+
+def _for_reader(batches: list[Batch], scope: TenantScope, client_id: str) -> list[Batch]:
+    """The log's batches as one client gets them: its own edits marked and numbered, and
+    nobody else's ids."""
+    def shown(edit: dict[str, Any]) -> dict[str, Any]:
+        rest = {k: v for k, v in edit.items() if k not in ("userId", "clientId", "seq")}
+        own = edit["clientId"] == client_id and edit["userId"] == scope.user_id
+        return {**rest, "own": True, "seq": edit["seq"]} if own else rest
+
+    return [{**batch, "edits": [shown(e) for e in batch["edits"]]} for batch in batches]
+
+
+async def _changes(folder: Path, base: State, scope: TenantScope, client_id: str) -> dict[str, Any]:
+    """What was applied after ``base``: {coedit, lastSeq, batches}, with ``reload`` in place of
+    the batches when the doc has to be read again. ``coedit`` is whether editing together is
+    on; while it is off there is no log, so every answer is a reload."""
+    log = get_changelog()
+    if log is None:
+        return {"coedit": False, "reload": True}
+    now = await run_efs(partial(changes_since, folder, base, log), scope=scope)
+    last_seq = _last_seq(now.doc, scope, client_id)
+    if now.batches is None:
+        return {"coedit": True, "lastSeq": last_seq, "reload": True}
+    batches = _for_reader(now.batches, scope, client_id)
+    # The log may already be past the doc read here.
+    own = [e["seq"] for b in batches for e in b["edits"] if e.get("own") and e["seq"] is not None]
+    return {"coedit": True, "lastSeq": max([*own, last_seq or 0]) or None, "batches": batches}
 
 
 class _OpsBody(BaseModel):
@@ -259,22 +309,64 @@ class _OpsBody(BaseModel):
     tab: str | None = Field(default=None, max_length=100)
     ifRev: int | None = None
     clientId: str | None = Field(default=None, max_length=100)
+    # An editor that edits together with others numbers its edits and names the doc each
+    # was made on; it sends all three or none.
+    seq: int | None = Field(default=None, ge=1)
+    baseRev: int | None = Field(default=None, ge=0)
+    baseHash: str | None = Field(default=None, min_length=1, max_length=64)
+
+    @model_validator(mode="after")
+    def _numbered_whole(self) -> _OpsBody:
+        numbered = [self.seq is not None, self.baseRev is not None, self.baseHash is not None]
+        if any(numbered) and not (all(numbered) and self.clientId):
+            raise ValueError("seq, baseRev and baseHash go together, with a clientId")
+        return self
+
+    def base(self) -> State | None:
+        return State(self.baseRev, self.baseHash) if self.baseRev is not None and self.baseHash is not None else None
 
 
 @router.post("/{project_ref}/{artifact_id}/ops", dependencies=[Depends(require(WindowProof))])
 async def edit_doc(
     project_ref: str, artifact_id: ArtifactIdDep, body: _OpsBody, scope: TenantScope = Depends(get_tenant_scope)
 ):
+    """Apply the person's ops. Answers the doc and ``undo``; to a numbered edit, what was
+    applied since the doc it was made on instead, itself included (``_changes``)."""
     await require_product_permission(scope, "artifact.manage")
     source, folder, _metadata, _is_own = await _resolve(scope, project_ref, artifact_id, write=True)
+    base = body.base()
     try:
         written = await submit(folder, Edit(
-            ops_change(body.ops, tab=body.tab, by="user", if_rev=body.ifRev), by="user", scope=scope,
-            client_id=body.clientId, project_id=_project_id(source),
+            ops_change(body.ops, tab=body.tab, by="user", if_rev=body.ifRev, base=base,
+                       user_id=scope.user_id, client_id=body.clientId),
+            by="user", scope=scope, client_id=body.clientId, seq=body.seq, base=base, project_id=_project_id(source),
         ))
+        if base is not None and body.clientId:
+            told = await _changes(folder, base, scope, body.clientId)
+            return {**told, "undo": (written.result or {}).get("undo")}
     except DocError as err:
         raise _doc_error(err) from err
     return {"doc": without_applied(written.latest), **(written.result or {})}
+
+
+@router.get("/{project_ref}/{artifact_id}/changes")
+async def doc_changes(
+    project_ref: str,
+    artifact_id: ArtifactIdDep,
+    clientId: str = Query(min_length=1, max_length=100),
+    rev: int = Query(ge=0),
+    hash: str = Query(min_length=1, max_length=64),
+    scope: TenantScope = Depends(get_tenant_scope),
+):
+    """What was applied to the doc after the state (``rev``, ``hash``) the client has."""
+    source, folder, _metadata, _is_own = await _resolve(scope, project_ref, artifact_id, write=False)
+    try:
+        told = await _changes(folder, State(rev, hash), scope, clientId)
+    except DocError as err:
+        raise _doc_error(err) from err
+    capabilities = await current_capabilities(
+        scope, await run_db(lambda unit: artifact_capabilities(unit, source, folder.name), scope=scope))
+    return {**told, "canEdit": capabilities["canEdit"]}
 
 
 async def _body_within(request: Request, limit: int) -> bytes:
@@ -499,9 +591,10 @@ def _latest_write(doc: dict[str, Any]) -> tuple[dict[str, list[str]], str]:
     return touched, by
 
 
-def _updated_frame(doc: dict[str, Any], *, client_id: str | None = None) -> str:
-    """``doc.updated`` for a write this stream learned of from the file, not from its own hub."""
-    touched, by = _latest_write(doc)
+def _updated_frame(doc: dict[str, Any], *, client_id: str | None = None, wrote: dict[str, Any] | None = None) -> str:
+    """``doc.updated`` for a write this stream learned of from the file, not from its own hub.
+    ``wrote``: whose it was and which blocks, when the replica that wrote it said so."""
+    touched, by = (wrote["touched"], wrote["by"]) if wrote else _latest_write(doc)
     data = {"type": "doc.updated", "rev": doc["rev"], "by": by, "doc": without_applied(doc), "touched": touched, "removed": {}}
     if client_id:
         data["clientId"] = client_id
@@ -534,7 +627,7 @@ async def _nudged(
         return None, last_rev, last_mtime, pending_rev
     if doc["rev"] <= last_rev:
         return None, last_rev, mtime, pending_rev
-    return _updated_frame(doc, client_id=event.get("clientId")), doc["rev"], mtime, pending_rev
+    return _updated_frame(doc, client_id=event.get("clientId"), wrote=event.get("wrote")), doc["rev"], mtime, pending_rev
 
 
 def _sse(

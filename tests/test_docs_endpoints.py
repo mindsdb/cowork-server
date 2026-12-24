@@ -465,8 +465,7 @@ def test_a_doc_stream_sends_announced_writes_and_ones_only_the_file_shows(monkey
     from cowork.db.scoped import LOCAL_SCOPE
     from cowork.docs import store
     from cowork.docs.hub import doc_topic
-    from cowork.docs.ops import apply_ops
-    from cowork.docs.service import announce_doc, apply, create_doc
+    from cowork.docs.service import announce_doc, apply, create_doc, ops_change
 
     monkeypatch.setattr(docs, "_POLL_S", 0.02)
     made = create_doc(tmp_path, title="Plan", markdown="Hi.", by="user")
@@ -486,8 +485,8 @@ def test_a_doc_stream_sends_announced_writes_and_ones_only_the_file_shows(monkey
         doc, result = apply(made.folder, [{"op": "edit_text", "find": "Hi", "replace": "Hello"}], by="user")
         announce_doc(made.folder, doc, by="user", client_id="tab-1", touched=result["touched"])
         frames.append(frame(await asyncio.wait_for(anext(stream), 2)))
-        store.mutate_doc(made.folder, lambda d: apply_ops(d, [{"op": "update", "id": lead, "set": {"text": "Remote."}}],
-                                                          by="agent"), by="agent")
+        store.mutate_doc(made.folder, ops_change([{"op": "update", "id": lead, "set": {"text": "Remote."}}], by="agent"),
+                         by="agent")
         frames.append(frame(await asyncio.wait_for(anext(stream), 2)))
         await stream.aclose()
         return frames
@@ -945,6 +944,32 @@ def test_a_nudge_for_the_write_on_disk_sends_the_doc_with_the_writers_client_id(
     assert name == "doc.updated" and f["rev"] == 2 and f["clientId"] == "tab-1"
     assert f["by"] == "agent" and f["touched"] == {made.doc["tabs"][0]["id"]: [lead]}
     assert f["doc"]["tabs"][0]["blocks"][0]["text"] == "Agent."
+
+
+def test_a_nudge_names_the_agents_blocks_when_a_person_wrote_last_in_its_batch(tmp_path):
+    import asyncio
+
+    from cowork.api.v1.endpoints import docs
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.docs.hub import NUDGE
+    from cowork.docs.service import create_doc, ops_change
+    from cowork.docs.store import Write, mutate_batch
+
+    made = create_doc(tmp_path, title="Plan", markdown="One.\n\nTwo.", by="user")
+    first, second = (b["id"] for b in made.doc["tabs"][0]["blocks"])
+    mutate_batch(made.folder, [Write(ops_change([{"op": "update", "id": i, "set": {"text": by}}], by=by), by)
+                               for i, by in ((first, "agent"), (second, "user"))])
+    wrote = {"by": "agent", "touched": {made.doc["tabs"][0]["id"]: [first]}}
+
+    def frame(event):
+        sent, *_marks = asyncio.run(docs._nudged(made.folder, event, last_rev=0, last_mtime=0, pending_rev=-1,
+                                                 scope=LOCAL_SCOPE))
+        return _sse_frame(sent)[1]
+
+    told = frame({"type": NUDGE, "rev": 3, "wrote": wrote})
+    assert (told["by"], told["touched"]) == ("agent", wrote["touched"])
+    # An older replica doesn't say: the file's last write is shown.
+    assert frame({"type": NUDGE, "rev": 3})["by"] == "user"
 
 
 def test_two_nudges_after_both_writes_send_one_frame_without_the_first_writers_client_id(monkeypatch, tmp_path):
@@ -1585,7 +1610,7 @@ def test_the_api_never_sends_who_sent_which_edit(client, doc, monkeypatch):
     sent = []
     monkeypatch.setattr(service.hub, "publish", lambda topic, event, **kw: sent.append(event))
 
-    def note(current):
+    def note(current, trail):
         new = {**current, "rev": current["rev"] + 1}
         applied.record(new, "ann", "tab-1", seq=1, rev=new["rev"])
         return new, None

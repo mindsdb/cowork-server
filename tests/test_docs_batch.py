@@ -82,9 +82,9 @@ def test_a_writer_whose_lock_was_taken_over_writes_nothing(made):
     before = (made.folder / DOC_FILENAME).read_bytes()
     session = open_session(made.folder)
 
-    def slow(current):
+    def slow(current, trail):
         _taken_over(made.folder)
-        return ops_change([{"op": "rename_doc", "title": "Mine"}], by="agent")(current)
+        return ops_change([{"op": "rename_doc", "title": "Mine"}], by="agent")(current, trail)
 
     with pytest.raises(DocError) as refused:
         mutate_batch(made.folder, [_set(made.doc, 0, "Typed."), Write(slow, "agent", "t1")])
@@ -94,9 +94,9 @@ def test_a_writer_whose_lock_was_taken_over_writes_nothing(made):
 
 def test_a_writer_whose_lock_was_taken_over_keeps_no_version_of_the_doc_on_disk(made):
     """The version before a reply's first edit goes to the history before the doc is written."""
-    def slow(current):
+    def slow(current, trail):
         _taken_over(made.folder)
-        return ops_change([{"op": "rename_doc", "title": "Mine"}], by="agent")(current)
+        return ops_change([{"op": "rename_doc", "title": "Mine"}], by="agent")(current, trail)
 
     [refused] = mutate_batch(made.folder, [Write(slow, "agent", "t1")])
     assert isinstance(refused, DocError) and refused.code == "busy"
@@ -208,7 +208,7 @@ def test_the_person_whose_agent_wrote_is_not_named_as_typing(made):
 
 
 def test_kept_versions_do_not_hold_who_sent_which_edit(made):
-    def note(current):
+    def note(current, trail):
         new = {**current, "rev": current["rev"] + 1}
         applied.record(new, "ann", "tab-1", seq=1, rev=new["rev"])
         return new, None

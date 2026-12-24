@@ -38,7 +38,7 @@ def test_the_field_survives_a_load_and_a_damaged_one_reads_as_none():
     doc = build_new_doc("Plan", markdown="Lead.")
     applied.record(doc, "ann", "tab-1", seq=3, rev=7)
     assert applied.last(normalize_doc(doc), "ann", "tab-1") == (3, 7)
-    for bad in ("x", [], {"clients": "x"}, {"clients": [["ann", "tab-1", "3", 7], ["ann"], None]}, {"evicted": True}):
+    for bad in ("x", [], {"clients": "x"}, {"clients": [["c1", "3", 7], ["c1"], None]}, {"evicted": True}):
         assert applied.FIELD not in normalize_doc({**doc, applied.FIELD: bad})
 
 
@@ -56,13 +56,19 @@ def test_the_newest_rev_let_go_survives_a_load():
 
 def test_entries_that_are_sound_survive_beside_damaged_ones():
     doc = build_new_doc("Plan", markdown="Lead.")
-    stored = {"clients": [["ann"], ["ann", "tab-1", 3, 7], None, ["bob", "tab-2", "1", 2]], "evicted": "x"}
+    stored = {"clients": [["c1"], ["c1", 3, 7], None, ["c2", "1", 2]], "evicted": "x"}
     loaded = normalize_doc({**doc, applied.FIELD: stored})
-    assert loaded[applied.FIELD] == {"clients": [["ann", "tab-1", 3, 7]], "evicted": 0}
+    assert loaded[applied.FIELD] == {"clients": [["c1", 3, 7]], "evicted": 0}
 
 
 def test_an_overlong_list_is_cut_and_the_revs_let_go_are_known():
     doc = build_new_doc("Plan", markdown="Lead.")
-    clients = [["ann", f"tab-{n}", 1, n + 2] for n in range(applied.KEPT_CLIENTS + 2)]
+    clients = [[f"c{n}", 1, n + 2] for n in range(applied.KEPT_CLIENTS + 2)]
     loaded = normalize_doc({**doc, applied.FIELD: {"clients": clients, "evicted": 1}})
     assert loaded[applied.FIELD]["clients"] == clients[2:] and applied.evicted_rev(loaded) == 3
+
+
+def test_the_field_names_neither_the_person_nor_the_client():
+    doc = build_new_doc("Plan", markdown="Lead.")
+    applied.record(doc, "ann", "tab-1", seq=3, rev=7)
+    assert "ann" not in str(doc[applied.FIELD]) and "tab-1" not in str(doc[applied.FIELD])
