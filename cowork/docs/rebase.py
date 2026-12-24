@@ -24,11 +24,12 @@ RECENT_S = 10.0
 # How many revs back the log is read for that.
 _RECENT_REVS = 200
 
-# Operations times steps to carry them over: about a second, all of it under the doc's lock.
+# How much carrying one message may take (_work): about a second, all of it under the doc's lock.
 MAX_WORK = 300_000
 
 _BY_STEP = frozenset({"text", "split", "merge"})
 _TEXT_PROPS = frozenset({"text", "title", "code"})
+_LONG = ("edit", "target", "ids")
 
 
 class Trail:
@@ -147,7 +148,7 @@ class _Since:
         """Whether a cell was written in one of the table's rows (``part`` 1) or columns (2).
         A row or column not named by its id may be any of them."""
         written = {cell[part] for cell in self._cells if cell[0] == table}
-        return bool(written) and any(ref in written or ref not in known for ref in refs)
+        return bool(written) and any(not isinstance(r, str) or r in written or r not in known for r in refs)
 
     def carry(self, tab: str, mine: list[Step]) -> list[Step]:
         """``mine`` carried over what others did, which is then carried over ``mine``."""
@@ -177,7 +178,7 @@ def late_ops(ops: list[dict[str, Any]], entries: list[dict[str, Any]], doc: Doc,
     "changed" or "reload"; the message is refused whole."""
     if not entries:
         return ops
-    if len(ops) * sum(len(made["steps"]) for e in entries for made in e["tabs"].values()) > MAX_WORK:
+    if _work(ops, entries) > MAX_WORK:
         raise _reload()
     since = _Since(entries)
     out: list[dict[str, Any]] = []
@@ -188,21 +189,36 @@ def late_ops(ops: list[dict[str, Any]], entries: list[dict[str, Any]], doc: Doc,
     return out
 
 
+def _work(ops: list[Any], entries: list[dict[str, Any]]) -> int:
+    """Each step of ``ops`` meets each step of ``entries``, and a pair takes as long as the two
+    have parts: pieces of a text edit, or blocks of a delete."""
+    named = [max([1, *(len(op[n]) for n in _LONG if isinstance(op.get(n), list))]) for op in ops if isinstance(op, dict)]
+    steps = [len(s.get("ops", ())) or 1 for e in entries for made in e["tabs"].values() for s in made["steps"]]
+    return sum(named) * len(steps) + len(named) * sum(steps)
+
+
+def _tab_id(doc: Doc, ref: Any) -> str:
+    if ref is not None and not isinstance(ref, str):
+        raise DocError("bad_op", "\"tab\" is a tab's id or title.")
+    return find_tab(doc, ref)["id"]
+
+
 def _late(op: dict[str, Any], since: _Since, doc: Doc, default_tab: str | None) -> list[dict[str, Any]]:
     name = op.get("op")
     if name == "delete_tab":
-        if since.written(str(op.get("tab"))):
+        if since.written(_tab_id(doc, op.get("tab"))):
             raise _changed("this tab")
         return [op]
     if name in ("add_tab", "rename_tab", "move_tab", "rename_doc", "set_theme"):
         return [op]
-    tab = find_tab(doc, op.get("tab") or default_tab)["id"]
+    tab = _tab_id(doc, op.get("tab") or default_tab)
     if name in _BY_STEP:
         return [{**to_op(s), "tab": tab} for s in since.carry(tab, [from_op(op)])]
     if name == "delete":
         # ``after`` is unknown here and only orders blocks put beside this one later in the message.
-        targets = _ids(op, "target", "ids", "id")
-        if since.written(tab) & set(targets) - since.deleted(tab):
+        gone = since.deleted(tab) - {b["id"] for b in find_tab(doc, tab)["blocks"]}
+        targets = [i for i in _ids(op, "target", "ids", "id") if i not in gone]
+        if since.written(tab) & set(targets):
             raise _changed("the block this edit deletes")
         late = since.carry(tab, [{"rm": i, "after": i} for i in targets])
         return [{"op": "delete", "tab": tab, "target": [s["rm"] for s in late]}] if late else []
@@ -215,6 +231,8 @@ def _late(op: dict[str, Any], since: _Since, doc: Doc, default_tab: str | None) 
         position = _position(op.get("position"), since, tab)
         if isinstance(position, dict) and position.get("after") in moved:
             # The block it went beside is gone, and what stands there is what moves.
+            if len(moved) == 1:
+                return []
             position = put_after(_before(doc, tab, position["after"], set(moved)))
         return [{**op, "tab": tab, "position": position}]
     if name == "replace":
@@ -227,32 +245,45 @@ def _late(op: dict[str, Any], since: _Since, doc: Doc, default_tab: str | None) 
     block_id = _ids(op, "table", "id")[0]
     _still_there(block_id, since, tab)
     if name == "update":
-        _check_props(op.get("set"), block_id, since, tab)
+        _check_props(op.get("set"), block_id, since, doc, tab)
     elif name in ("delete_rows", "delete_column"):
         _check_grid(op, block_id, since, doc, tab)
     return [{**op, "tab": tab}]
 
 
-def _check_props(given: Any, block_id: str, since: _Since, tab: str) -> None:
+def _check_props(given: Any, block_id: str, since: _Since, doc: Doc, tab: str) -> None:
     """Refuse an update that would take away what others wrote and its author didn't see."""
     if not isinstance(given, dict):
         return
     if _TEXT_PROPS & given.keys() and block_id in since.written(tab):
         raise _changed("this block's text")
-    # Another type may have no title or code.
-    if "type" in given and since.typed_in(tab, block_id, "title", "code"):
-        raise _changed("this block's text")
+    if "type" in given:
+        # Another type may have no title or code. One that is gone already can't be lost.
+        block = _block(doc, tab, block_id)
+        if any(block.get(f) and (since.typed_in(tab, block_id, f) or since.set_since(block_id, f)) for f in ("title", "code")):
+            raise _changed("this block's text")
     if {"columns", "rows"} & given.keys() and since.set_since(block_id, "columns", "rows"):
         raise _changed("this table")
     if "rows" in given and since.cells_in(block_id, 1, [None], set()):
         raise _changed("this table")
+    if "columns" in given:
+        left = given["columns"] if isinstance(given["columns"], list) else []
+        kept = {c["id"] for c in left if isinstance(c, dict) and isinstance(c.get("id"), str)}
+        dropped = [c["id"] for c in _block(doc, tab, block_id).get("columns", []) if c["id"] not in kept]
+        if since.cells_in(block_id, 2, dropped, set(dropped)):
+            raise _changed("this table")
+
+
+def _block(doc: Doc, tab: str, block_id: str) -> dict[str, Any]:
+    """The block as it is now; {} for one made earlier in the message."""
+    return next((b for b in find_tab(doc, tab)["blocks"] if b["id"] == block_id), {})
 
 
 def _check_grid(op: dict[str, Any], table_id: str, since: _Since, doc: Doc, tab: str) -> None:
     """Refuse deleting rows or a column with a cell someone has written since."""
     if since.set_since(table_id, "rows"):
         raise _changed("this table")  # the log has the new rows whole, not which cells are new
-    table = next((b for b in find_tab(doc, tab)["blocks"] if b["id"] == table_id), {})
+    table = _block(doc, tab, table_id)
     if op["op"] == "delete_rows":
         refs, part, known = op.get("rows"), 1, table.get("rows", [])
     else:
@@ -266,10 +297,10 @@ def _before(doc: Doc, tab: str, block_id: str, but: set[str]) -> str | None:
     found = None
     for b in find_tab(doc, tab)["blocks"]:
         if b["id"] == block_id:
-            break
+            return found
         if b["id"] not in but:
             found = b["id"]
-    return found
+    raise _reload()  # made earlier in the message: its place isn't known here
 
 
 def _ids(op: dict[str, Any], *names: str) -> list[str]:

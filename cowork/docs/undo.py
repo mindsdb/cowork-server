@@ -120,13 +120,18 @@ def undo_changes(before: Doc, after: Doc, made: dict[str, Any]) -> list[dict[str
     for tid, tab in made["tabs"].items():
         if tid not in was:
             continue  # its tab goes as a whole
-        old = {b["id"]: b for b in was[tid]["blocks"]}
+        # The steps are taken back last, so a property goes back to what it was after them.
+        # A block they made goes as a whole.
+        stepped = {**was[tid], "blocks": list(was[tid]["blocks"])}
+        run(stepped, tab["steps"])
+        fresh = {i for s in tab["steps"] for i in (s.get("add"), s["block"]["id"] if "split" in s else None)}
+        old = {b["id"]: b for b in stepped["blocks"] if b["id"] not in fresh}
         with_cells = {c["table"] for c in tab["cells"]}
         for props in reversed(tab["set"]):
-            # A block this edit made goes as a whole. A status typed into a cell became a
-            # choice of its column: taking the cell back leaves the choice.
-            if props["id"] in old and not (props["id"] in with_cells and list(props["set"]) == ["columns"]):
-                ops.append({**_undo_set(old[props["id"]], props), "tab": tid})
+            block = old.get(props["id"])
+            # A status typed into a cell became a choice of its column: taking the cell back leaves the choice.
+            if block and not (props["id"] in with_cells and _only_choices(block, props)):
+                ops.append({**_undo_set(block, props), "tab": tid})
         for cell in reversed(tab["cells"]):
             if cell["table"] not in old:
                 continue
@@ -135,6 +140,13 @@ def undo_changes(before: Doc, after: Doc, made: dict[str, Any]) -> list[dict[str
                         "value": row["cells"].get(cell["col"], "")})
         ops += [{**to_op(s), "tab": tid} for s in undo_steps(was[tid], tab["steps"])]
     return ops
+
+
+def _only_choices(table: Block, props: dict[str, Any]) -> bool:
+    """Whether all that changed about the columns is which choices they offer."""
+    def bare(columns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [{k: v for k, v in c.items() if k != "options"} for c in columns]
+    return list(props["set"]) == ["columns"] and bare(props["set"]["columns"]) == bare(table["columns"])
 
 
 def _undo_set(block: Block, props: dict[str, Any]) -> dict[str, Any]:

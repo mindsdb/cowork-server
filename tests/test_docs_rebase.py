@@ -190,7 +190,9 @@ def _delete_row(grid: dict, row: int | str) -> dict:
     lambda g: {"op": "delete_column", "table": g["id"], "col": g["columns"][0]["id"]},
     lambda g: {"op": "delete_column", "table": g["id"], "col": "A"},
     lambda g: {"op": "update", "id": g["id"], "set": {"rows": g["rows"]}},
-], ids=["row", "row by its place", "column", "column by its name", "all rows"])
+    lambda g: {"op": "update", "id": g["id"], "set": {"columns": g["columns"][1:]}},
+    lambda g: {"op": "delete_rows", "table": g["id"], "rows": [["r_1"]]},
+], ids=["row", "row by its place", "column", "column by its name", "all rows", "the columns without it", "not a row"])
 def test_a_cell_someone_filled_is_not_deleted_with_its_row_or_column(room, grid, op):
     base = room.now()
     room.edit(_cell(grid, 0, 0), who="bob", base=base)
@@ -200,6 +202,7 @@ def test_a_cell_someone_filled_is_not_deleted_with_its_row_or_column(room, grid,
 def test_the_other_rows_and_columns_can_still_be_deleted(room, grid):
     base = room.now()
     room.edit(_cell(grid, 0, 0), who="bob", base=base)
+    room.edit({"op": "update", "id": grid["id"], "set": {"columns": grid["columns"]}}, base=base)
     room.edit(_delete_row(grid, 1), {"op": "delete_column", "table": grid["id"], "col": grid["columns"][1]["id"]}, base=base)
     table = load_doc(room.folder)["tabs"][0]["blocks"][-1]
     assert [list(r["cells"].values()) for r in table["rows"]] == [["BOB"]]
@@ -221,6 +224,47 @@ def test_a_callouts_title_someone_wrote_is_not_dropped_with_its_type(room):
     assert room.refused({"op": "update", "id": note["id"], "set": {"type": "paragraph"}}, base=base) == "changed"
 
 
+def test_a_title_the_agent_gave_a_block_is_not_dropped_with_its_type(room):
+    a, base = room.ids()[0], room.now()
+    titled = {"id": a, "type": "callout", "title": "Agent's", "text": "one two"}
+    room.edit({"op": "replace", "target": a, "blocks": [titled]}, by="agent")
+    assert room.refused({"op": "update", "id": a, "set": {"type": "heading"}}, base=base) == "changed"
+    base = room.now()
+    room.edit({"op": "update", "id": a, "set": {"type": "paragraph"}}, who="bob", base=base)
+    room.edit({"op": "update", "id": a, "set": {"type": "heading"}}, base=base)
+
+
+def test_a_tab_someone_typed_in_is_not_deleted_by_its_title_either(room):
+    room.edit({"op": "add_tab", "id": "t_notes001", "title": "Notes", "blocks": [{**_NEW, "text": "n"}]})
+    base = room.now()
+    room.edit({**_type(_NEW["id"], "BOB "), "tab": "t_notes001"}, who="bob", base=base)
+    assert room.refused({"op": "delete_tab", "tab": "Notes"}, base=base) == "changed"
+    assert room.refused({"op": "delete_tab", "tab": ["Notes"]}, base=base) == "bad_op"
+
+
+def test_blocks_deleted_with_one_someone_changed_and_deleted_go(room):
+    a, b, _c = room.ids()
+    base = room.now()
+    room.edit(_type(b, "X"), {"op": "delete", "target": b}, who="bob", base=base)
+    room.edit({"op": "delete", "target": [a, b]}, base=base)
+    assert room.texts() == ["four"]
+
+
+def test_a_block_someone_deleted_and_brought_back_is_not_deleted_unseen(room):
+    b, base = room.ids()[1], room.now()
+    undo = room.edit({"op": "delete", "target": b}, who="bob", base=base).result["undo"]
+    room.edit(*undo, who="bob", base=room.now())
+    assert room.refused({"op": "delete", "target": b}, base=base) == "changed"
+
+
+def test_a_block_split_off_and_moved_beside_a_deleted_one_stays_in_its_place(room):
+    a, b, _c = room.ids()
+    base = room.now()
+    room.edit({"op": "delete", "target": b}, who="bob", base=base)
+    room.edit({**_SPLIT, "id": a}, {"op": "move", "ids": [_NEW["id"]], "position": {"after": b}}, base=base)
+    assert room.texts() == ["one ", "two", "four"]
+
+
 def test_a_block_moved_beside_a_deleted_one_that_stood_next_to_it_stays(room):
     a, b, _c = room.ids()
     base = room.now()
@@ -230,10 +274,12 @@ def test_a_block_moved_beside_a_deleted_one_that_stood_next_to_it_stays(room):
 
 
 def test_an_edit_too_far_behind_to_carry_in_time_reads_the_doc_again(room, monkeypatch):
-    monkeypatch.setattr(rebase, "MAX_WORK", 3)
+    monkeypatch.setattr(rebase, "MAX_WORK", 4)
     a, base = room.ids()[0], room.now()
     room.edit(_type(a, "X"), _type(a, "Y"), who="bob", base=base)
     assert room.refused(_type(a, "1"), _type(a, "2"), base=base) == "reload"
+    assert room.refused(_type(a, 1, "1", 1, "2"), base=base) == "reload"
+    assert room.refused({"op": "delete", "target": room.ids()[1:]}, base=base) == "reload"
     room.edit(_type(a, "1"), base=base)
 
 

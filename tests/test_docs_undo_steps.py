@@ -45,10 +45,23 @@ def test_undo_brings_the_doc_back(message):
     [{"op": "replace", "target": "b_lead0001", "blocks": [{"id": "b_new00001", "type": "paragraph", "text": "New."},
                                                          {"id": "b_new00003", "type": "paragraph", "text": "Newer."}]},
      {"op": "delete", "target": "b_next0001"}],
-], ids=["merge into the middle", "a block made and changed", "a table made and filled", "a block replaced, the next deleted"])
+    [{"op": "update_cell", "table": "b_table001", "row": "r_1", "col": "c_name", "value": "Mate"},
+     {"op": "update_column", "table": "b_table001", "col": "c_name", "name": "Renamed"}],
+    [{"op": "delete", "target": "b_table001"}, {"op": "insert", "position": "start", "blocks": [{**_TABLE, "id": "b_table001"}]},
+     {"op": "update_cell", "table": "b_table001", "row": "r_new", "col": "c_new", "value": "y"}],
+], ids=["merge into the middle", "a block made and changed", "a table made and filled", "a block replaced, the next deleted",
+        "a cell and its column's name", "a table made again and filled"])
 def test_undo_of_what_an_editor_seldom_sends_brings_the_doc_back(message):
     before = doc()
     after, undo = _edit(before, *message)
+    assert _reads(_edit(after, *undo)[0]) == _reads(before)
+
+
+def test_undo_of_a_title_typed_and_then_dropped_brings_the_title_back():
+    note = {"id": "b_note0001", "type": "callout", "title": "Title", "text": "Body"}
+    before, _ = _edit(doc(), {"op": "insert", "position": "end", "blocks": [note]})
+    after, undo = _edit(before, {"op": "text", "id": note["id"], "field": "title", "edit": [2, "x"]},
+                        {"op": "update", "id": note["id"], "set": {"type": "paragraph"}})
     assert _reads(_edit(after, *undo)[0]) == _reads(before)
 
 
