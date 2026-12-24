@@ -9,6 +9,7 @@ does that and the rest of what follows a write).
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +52,23 @@ def create_doc(
     return made
 
 
+def ops_change(
+    ops: list[dict[str, Any]], *, tab: str | None = None, by: str, if_rev: int | None = None,
+) -> Callable[[Doc], tuple[Doc, dict[str, Any]]]:
+    """The change ``ops`` make, all or none. It answers what apply_ops does; the
+    person's (``by="user"``) also answers ``undo``: the ops that put back what
+    this one changed."""
+
+    def change(current: Doc) -> tuple[Doc, dict[str, Any]]:
+        new, result = apply_ops(current, ops, tab=tab, by=by, if_rev=if_rev)
+        if by == "user":
+            # Worked out here, against the doc this write replaced (undo.py).
+            result["undo"] = undo_ops(current, new, result)
+        return new, result
+
+    return change
+
+
 def apply(
     folder: Path,
     ops: list[dict[str, Any]],
@@ -69,14 +87,12 @@ def apply(
     were applied to, as read under the doc's lock.
     """
 
+    ops_applied = ops_change(ops, tab=tab, by=by, if_rev=if_rev)
+
     def change(current: Doc) -> tuple[Doc, dict[str, Any]]:
         if replaced is not None:
             replaced.append(current)
-        new, result = apply_ops(current, ops, tab=tab, by=by, if_rev=if_rev)
-        if by == "user":
-            # Worked out here, against the doc this write replaced (undo.py).
-            result["undo"] = undo_ops(current, new, result)
-        return new, result
+        return ops_applied(current)
 
     return mutate_doc(folder, change, by=by, turn=turn, after=lambda doc: render_page(folder, doc))
 

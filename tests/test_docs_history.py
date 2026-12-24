@@ -536,7 +536,7 @@ def test_a_restore_whose_replaced_version_cant_be_kept_writes_nothing(made, monk
     def unwritable(*_a, **_kw):
         raise OSError("read-only file system")
 
-    monkeypatch.setattr(store, "_record_write", unwritable)
+    monkeypatch.setattr(store, "_keep_version", unwritable)
     with pytest.raises(DocError) as refused:
         history.restore(made.folder, 1)
     assert refused.value.code == "busy"

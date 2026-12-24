@@ -5,10 +5,10 @@ A doc is an ordinary anton artifact (``metadata.json`` with ``type:
 cards, provenance and deletion all work on it unchanged. What this module
 adds is the doc's own write path:
 
-- every write goes through :func:`mutate_doc`, which serialises writers of one
+- every write goes through :func:`mutate_batch`, which serialises writers of one
   doc (the agent's tool calls and the person typing in the editor) on the
-  doc's lock, applies the change to a fresh read, and replaces the file
-  atomically. The lock holds across processes too: hosted, two replicas
+  doc's lock, applies the changes to a fresh read, and replaces the file
+  once, atomically. The lock holds across processes too: hosted, two replicas
   serve one shared tree, and each would otherwise write its own rev N+1 over
   the other's;
 - every write belongs to an editing session: one reply of the agent's, or a
@@ -34,7 +34,7 @@ import os
 import stat
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -67,6 +67,7 @@ from cowork.services.artifact_journal import (
 from cowork.services.artifact_lock import artifact_lock
 from cowork.services.artifact_metadata import ArtifactMetadata
 
+from .applied import without_applied
 from .model import Doc, DocError, normalize_doc
 from .render import doc_html
 
@@ -90,6 +91,11 @@ HISTORY_MAX_BYTES = 50 * 1024 * 1024
 # versions, not one, and not one every few seconds.
 SESSION_PAUSE_S = 5 * 60
 SESSION_MAX_S = 30 * 60
+# A write that only continues a session records its time at most this often.
+SESSION_SAVE_S = 10
+# Agent replies whose doc-before is already kept. Two agents may take turns, so
+# the last one alone is not enough.
+TURNS_KEPT = 50
 MAX_DOC_BYTES = 8 * 1024 * 1024
 _MAX_DOC_MB = MAX_DOC_BYTES // (1024 * 1024)
 _MAX_METADATA_BYTES = 1024 * 1024
@@ -107,6 +113,27 @@ class NewDoc(NamedTuple):
     doc: Doc
 
 
+class Write(NamedTuple):
+    """One change to a doc. ``change`` returns (new doc, result), or the doc it was
+    given when there is nothing to write. ``turn`` names the agent reply it is
+    part of. ``own_version``: a version of its own (a restore), kept with these
+    fields."""
+
+    change: Callable[[Doc], tuple[Doc, Any]]
+    by: str
+    turn: str | None = None
+    user_id: str | None = None
+    own_version: dict[str, Any] | None = None
+
+
+class Wrote(NamedTuple):
+    """What one change of a batch did: the doc just before it and just after it."""
+
+    before: Doc
+    doc: Doc
+    result: Any
+
+
 class _DocLock:
     """One doc's write lock: re-entrant in this process, and held across processes.
 
@@ -122,18 +149,31 @@ class _DocLock:
         self._local = threading.RLock()
         self._depth = 0  # changed only by the thread holding _local
         self._file = ExitStack()
+        self._file_held: Callable[[], bool] = lambda: False
 
     def __enter__(self) -> None:
+        self._enter(None)
+
+    @contextmanager
+    def unless(self, give_up: Callable[[], bool] | None) -> Iterator[None]:
+        """The same hold, its wait for the lock file ended early once ``give_up`` answers true."""
+        self._enter(give_up)
+        try:
+            yield
+        finally:
+            self.__exit__()
+
+    def _enter(self, give_up: Callable[[], bool] | None) -> None:
         self._local.acquire()
         try:
             if self._depth == 0:
-                self._lock_file()
+                self._lock_file(give_up)
         except BaseException:
             self._local.release()
             raise
         self._depth += 1
 
-    def _lock_file(self) -> None:
+    def _lock_file(self, give_up: Callable[[], bool] | None) -> None:
         if self._folder.is_symlink():
             # Never followed: the lock's folder would be made wherever it points.
             raise DocError("no_doc", "this doc no longer exists.")
@@ -141,11 +181,19 @@ class _DocLock:
             # Made here, without its parents: artifact_lock makes them, and a
             # write racing the doc's deletion would bring its folder back.
             (self._folder / ".revisions").mkdir(exist_ok=True)
-            self._file.enter_context(artifact_lock(self._folder))
+            self._file_held = self._file.enter_context(artifact_lock(self._folder, give_up=give_up))
         except FileNotFoundError as exc:
             raise DocError("no_doc", "this doc no longer exists.") from exc
         except TimeoutError as exc:
             raise DocError("busy", "this doc is being saved elsewhere; try again in a moment.") from exc
+
+    def held(self) -> bool:
+        """Whether the lock file is still this process's. A holder paused past the
+        lock's 30 seconds may find another replica took it over and wrote."""
+        try:
+            return self._file_held()
+        except OSError:
+            return False
 
     def __exit__(self, *exc_info: object) -> None:
         self._depth -= 1
@@ -396,21 +444,98 @@ def _seconds_since(stamp: Any, now: float) -> float:
         return float("inf")
 
 
-def _new_session(by: str, turn: str | None, stamp: str, own: dict[str, Any] | None = None) -> dict[str, Any]:
-    session: dict[str, Any] = {"by": by, "turn": turn, "started": stamp, "last": stamp}
-    if own is not None:
-        session["own"] = own
+def _turns(session: dict[str, Any] | None) -> list[str | None]:
+    """The agent replies whose doc-before is kept."""
+    if session is None:
+        return []
+    turns = session.get("turns")
+    if isinstance(turns, list):
+        return turns
+    # A session recorded before the list was: the one reply it named.
+    return [session.get("turn")] if session.get("by") == "agent" else []
+
+
+def _new_session(write: Write, stamp: str, turns: list[str | None]) -> dict[str, Any]:
+    session: dict[str, Any] = {"by": write.by, "turn": write.turn, "started": stamp, "last": stamp, "turns": turns}
+    if write.user_id and write.by != "agent":
+        session["people"] = [write.user_id]
+    if write.own_version is not None:
+        session["own"] = write.own_version
     return session
 
 
 def _session_ends(session: dict[str, Any] | None, *, by: str, turn: str | None, now: float) -> bool:
-    """Whether a write by ``by`` (in agent reply ``turn``) starts a session rather than continuing ``session``."""
-    if session is None or session.get("by") != by or "own" in session:
+    """Whether a write by ``by`` (in agent reply ``turn``) starts a session rather than continuing ``session``.
+
+    An agent reply starts one with its first write only. After that its writes
+    join whatever session is open, so a person typing while the agent makes
+    fifty edits leaves two versions, not a hundred.
+    """
+    if session is None or "own" in session:
         return True
     if by == "agent":
-        return session.get("turn") != turn
-    return (_seconds_since(session.get("last"), now) >= SESSION_PAUSE_S
+        return turn not in _turns(session)
+    return (session.get("by") == "agent"
+            or _seconds_since(session.get("last"), now) >= SESSION_PAUSE_S
             or _seconds_since(session.get("started"), now) >= SESSION_MAX_S)
+
+
+class _Session:
+    """The doc's open editing session, for as long as one batch holds the lock."""
+
+    def __init__(self, folder: Path, on_disk: Doc, still_ours: Callable[[], None]) -> None:
+        self._folder = folder
+        self._on_disk = on_disk
+        self._still_ours = still_ours
+        self._session = open_session(folder)
+        self._changed = False
+        self._later: list[tuple[Doc, dict[str, Any] | None]] = []
+
+    def record(self, current: Doc, write: Write) -> None:
+        """Continue the session for a write that replaces ``current``, or start one.
+
+        Starting one keeps ``current`` as the version the previous session left:
+        at once when that is the doc the file holds, else once this batch is
+        saved, so a write that fails leaves no version of a doc nobody ever saw.
+        A write that is a version of its own always starts one, and the next
+        write after it does too.
+        """
+        now = time.time()
+        turns = _turns(self._session)
+        if write.by == "agent" and write.turn not in turns:
+            turns = [*turns, write.turn][-TURNS_KEPT:]
+        if write.own_version is not None or _session_ends(self._session, by=write.by, turn=write.turn, now=now):
+            if current is self._on_disk:
+                if current["rev"] > 0:
+                    self._still_ours()
+                    _keep_version(self._folder, current, self._session)
+            else:
+                self._later.append((current, self._session))
+            self._session = _new_session(write, _stamp(now), turns)
+            self._changed = True
+            return
+        session = self._session
+        assert session is not None
+        if write.by == "agent":
+            if session.get("by") != "agent" and not session.get("agent"):
+                session["agent"] = True
+                self._changed = True
+        elif write.user_id and write.user_id not in session.get("people", ()):
+            session["people"] = [*session.get("people", ()), write.user_id]
+            self._changed = True
+        if self._changed or _seconds_since(session.get("last"), now) >= SESSION_SAVE_S:
+            session["last"] = _stamp(now)
+            self._changed = True
+
+    def save(self) -> None:
+        """Keep what this batch left behind. After the doc is written: a reply whose
+        first edit failed must not count as one whose doc-before is kept."""
+        for doc, session in self._later:
+            _keep_version(self._folder, doc, session)
+        self._later = []
+        if self._changed and self._session is not None:
+            _write_session(self._folder, self._session)
+            self._changed = False
 
 
 def _keep_version(folder: Path, doc: Doc, session: dict[str, Any] | None) -> None:
@@ -418,12 +543,15 @@ def _keep_version(folder: Path, doc: Doc, session: dict[str, Any] | None) -> Non
     index = _read_index(folder)
     if index and index[-1].get("rev") == doc["rev"]:
         return
-    payload = _encode(doc)
+    payload = _encode(without_applied(doc))
     write_journal_file(folder, _HISTORY, version_name(doc["rev"]), content=payload)
     made = session or {}  # a doc written before sessions were recorded: when, but not who
     entry: dict[str, Any] = {"rev": doc["rev"], "at": made.get("last") or doc.get("updated_at") or now_iso(),
                              "started": made.get("started"), "by": made.get("by"),
                              "title": doc.get("title", ""), "bytes": len(payload)}
+    for field in ("people", "agent"):
+        if made.get(field):
+            entry[field] = made[field]
     if made.get("first"):
         entry["first"] = True  # the doc as first written, not what's left once older versions are let go
     entry.update(made.get("own") or {})
@@ -435,25 +563,6 @@ def _keep_version(folder: Path, doc: Doc, session: dict[str, Any] | None) -> Non
         except (OSError, KeyError, ValueError, TypeError):
             pass
     write_journal_file(folder, _HISTORY, "index.json", content=json.dumps(index[dropped:]).encode("utf-8"))
-
-
-def _record_write(folder: Path, current: Doc, *, by: str, turn: str | None,
-                  own: dict[str, Any] | None) -> None:
-    """Continue the editing session for a write that replaces ``current``, or start one.
-
-    Starting one first keeps ``current`` as the version the previous session
-    left. A write that is a version of its own (``own``) always starts one,
-    and the next write after it does too.
-    """
-    now = time.time()
-    session = open_session(folder)
-    if own is not None or _session_ends(session, by=by, turn=turn, now=now):
-        if current["rev"] > 0:
-            _keep_version(folder, current, session)
-        session = _new_session(by, turn, _stamp(now), own)
-    else:
-        session["last"] = _stamp(now)
-    _write_session(folder, session)
 
 
 def _versions_kept(folder: Path, index: list[dict[str, Any]]) -> int:
@@ -485,11 +594,36 @@ def list_history(folder: Path) -> list[dict[str, Any]]:
 
 
 def write_html(folder: Path, doc: Doc) -> None:
-    """Refresh doc.html from the doc. Best-effort: the doc file is the truth."""
+    """Refresh doc.html from the doc. Best-effort: the doc file is the truth.
+    A page that already shows the doc is left alone: a card's date is its files'."""
     try:
-        write_child(folder, DOC_HTML, doc_html(doc).encode("utf-8"))
+        page = doc_html(doc).encode("utf-8")
+        if not page_is_behind(folder) and _page_bytes(folder, len(page)) == page:
+            return
+        write_child(folder, DOC_HTML, page)
     except Exception:  # noqa: BLE001 - a page that failed to render must not fail the edit
         logger.warning("could not render %s", folder / DOC_HTML, exc_info=True)
+
+
+def _page_bytes(folder: Path, most: int) -> bytes | None:
+    try:
+        with doc_subfolder(folder) as d:
+            return read_child(d, DOC_HTML, max_bytes=most)
+    except (DocError, OSError):
+        return None
+
+
+def page_is_behind(folder: Path) -> bool:
+    """Whether doc.html is missing or older than the doc it was rendered from."""
+    try:
+        with doc_subfolder(folder) as d:
+            written = dir_lstat(d, _doc_file(folder, _meta_in(d)).name).st_mtime_ns
+            try:
+                return dir_lstat(d, DOC_HTML).st_mtime_ns < written
+            except FileNotFoundError:
+                return True
+    except (DocError, OSError):
+        return False
 
 
 def _sync_card_title(folder: Path, title: str) -> None:
@@ -516,10 +650,101 @@ def doc_lock(folder: Path) -> _DocLock:
     return _lock_for(folder)
 
 
-def with_doc(folder: Path, fn: Callable[[Doc], T]) -> T:
-    """``fn`` of the doc as it is now, under the doc's lock, so no write lands in between."""
-    with doc_lock(folder):
+def with_doc(folder: Path, fn: Callable[[Doc], T], *, give_up: Callable[[], bool] | None = None) -> T:
+    """``fn`` of the doc as it is now, under the doc's lock, so no write lands in between.
+    ``give_up`` ends the wait for the lock early."""
+    with doc_lock(folder).unless(give_up):
         return fn(load_doc(folder))
+
+
+def _apply_one(current: Doc, write: Write, session: _Session, folder: Path) -> tuple[Wrote, bytes | None]:
+    """Run one change on ``current``; the doc file's new bytes, or None when nothing changed."""
+    new_doc, result = write.change(current)
+    if new_doc is current:
+        return Wrote(current, current, result), None
+    new_doc["updated_at"] = now_iso()
+    normalize_doc(new_doc)  # refuses a change that would write a doc that no longer loads
+    payload = _encode(new_doc)
+    try:
+        session.record(current, write)
+    except OSError as exc:
+        if write.own_version is not None:
+            # A restore replaces the whole doc: without the version it
+            # replaces kept, it couldn't be undone, so it doesn't go ahead.
+            raise DocError("busy", "the doc's version history couldn't be saved, so it wasn't restored; "
+                           "try again in a moment.") from exc
+        # History is a safety net; never fail the edit over it.
+        logger.warning("could not keep a version of %s", folder, exc_info=True)
+    return Wrote(current, new_doc, result), payload
+
+
+def mutate_batch(
+    folder: Path,
+    writes: Sequence[Write],
+    *,
+    budget_s: float | None = None,
+    give_up: Callable[[], bool] | None = None,
+    after: Callable[[Doc], None] | None = None,
+) -> list[Wrote | Exception]:
+    """Apply ``writes`` in order under one hold of the doc's lock and write the file once.
+
+    Answers each write in order: what it did, or the error that refused it; one
+    refused leaves the others as they are. Past ``budget_s``, and from a write
+    that is a version of its own on, the rest are left for the caller to send
+    again, so the answer may be shorter than ``writes`` (never empty): such a
+    write starts a batch, because the version it replaces must be the file's.
+    ``give_up`` ends the wait for the lock early, as busy. Raises when nothing at all was written: the lock or the file
+    could not be had, or the lock was taken over meanwhile. ``after`` runs on the
+    new doc once it is written, still under the lock: the page rendered from it
+    can't be overtaken by an older one.
+    """
+    name = doc_file(folder).name
+    lock = _lock_for(folder)
+    with lock.unless(give_up):
+        started = time.monotonic()
+        current = load_doc(folder)
+
+        def still_ours() -> None:
+            if lock.held():
+                return
+            if not child_exists(folder, name):
+                raise DocError("no_doc", "this doc no longer exists.")
+            logger.warning("doc lock lost before the write", extra={
+                "event": "doc_lock_lost", "artifact_slug": folder.name,
+                "duration_ms": int((time.monotonic() - started) * 1000)})
+            raise DocError("busy", "this doc is being saved elsewhere; try again in a moment.")
+
+        session = _Session(folder, current, still_ours)
+        payload: bytes | None = None
+        out: list[Wrote | Exception] = []
+        for write in writes:
+            if out and budget_s is not None and time.monotonic() - started >= budget_s:
+                break
+            if payload is not None and write.own_version is not None:
+                break
+            try:
+                wrote, written = _apply_one(current, write, session, folder)
+            except Exception as exc:  # noqa: BLE001 - this write's answer; the others stand
+                out.append(exc)
+                continue
+            out.append(wrote)
+            if written is not None:
+                current, payload = wrote.doc, written
+        if payload is None:
+            return out
+        still_ours()
+        write_child(folder, name, payload)
+        try:
+            session.save()
+        except OSError:
+            # History is a safety net; the edits are saved.
+            logger.warning("could not record who wrote %s", folder, exc_info=True)
+        # Against the metadata, not the previous doc: a doc renamed before this
+        # sync existed catches up on its next write.
+        _sync_card_title(folder, current["title"])
+        if after is not None:
+            after(current)
+        return out
 
 
 def mutate_doc(
@@ -531,41 +756,11 @@ def mutate_doc(
     own_version: dict[str, Any] | None = None,
     after: Callable[[Doc], None] | None = None,
 ) -> tuple[Doc, T]:
-    """Read, change, write — under the doc's lock. ``change`` returns (new doc, result).
-
-    Each write continues its editing session or starts the next, which keeps
-    the doc as the last session left it (``_record_write``); ``turn`` names
-    the agent reply a write is part of. ``own_version``: this write is a
-    version of its own (a restore), kept with these fields. ``after`` runs on
-    the new doc once it is written, still under the lock: the page rendered
-    from it can't be overtaken by an older one.
-    """
-    path = doc_file(folder)
-    with _lock_for(folder):
-        current = load_doc(folder)
-        new_doc, result = change(current)
-        if new_doc is current:
-            return current, result
-        new_doc["updated_at"] = now_iso()
-        normalize_doc(new_doc)  # refuses a change that would write a doc that no longer loads
-        payload = _encode(new_doc)
-        try:
-            _record_write(folder, current, by=by, turn=turn, own=own_version)
-        except OSError as exc:
-            if own_version is not None:
-                # A restore replaces the whole doc: without the version it
-                # replaces kept, it couldn't be undone, so it doesn't go ahead.
-                raise DocError("busy", "the doc's version history couldn't be saved, so it wasn't restored; "
-                               "try again in a moment.") from exc
-            # History is a safety net; never fail the edit over it.
-            logger.warning("could not keep a version of %s", folder, exc_info=True)
-        write_child(folder, path.name, payload)
-        # Against the metadata, not the previous doc: a doc renamed before this
-        # sync existed catches up on its next write.
-        _sync_card_title(folder, new_doc["title"])
-        if after is not None:
-            after(new_doc)
-        return new_doc, result
+    """One write on its own (mutate_batch). Returns the new doc and ``change``'s result."""
+    [out] = mutate_batch(folder, [Write(change, by, turn, own_version=own_version)], after=after)
+    if isinstance(out, Exception):
+        raise out
+    return out.doc, out.result
 
 
 def create_doc_folder(artifacts_dir: Path, *, title: str, description: str, doc: Doc,
@@ -588,7 +783,8 @@ def create_doc_folder(artifacts_dir: Path, *, title: str, description: str, doc:
         _remove_folder(Path(artifacts_dir), artifact.slug)
         raise
     try:
-        _write_session(folder, {**_new_session(by, turn, stamp), "first": True})
+        turns = [turn] if by == "agent" else []
+        _write_session(folder, {**_new_session(Write(lambda d: (d, None), by, turn), stamp, turns), "first": True})
     except OSError:
         logger.warning("could not record who wrote %s", folder, exc_info=True)
     return NewDoc(folder, artifact.slug, artifact.id, written)
