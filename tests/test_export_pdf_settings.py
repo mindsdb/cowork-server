@@ -21,6 +21,7 @@ from cowork.common.settings.app_settings import (
     get_export_pdf_settings,
     load_export_pdf_settings,
 )
+from cowork.page_checker import APP_ENV_VAR
 from cowork.schemas.artifact_export import ExportPdfSettings
 from cowork.server import create_app
 
@@ -196,6 +197,24 @@ def test_pdf_settings_written_through_settings_raw_offer_no_pdf_after_a_restart(
     assert EXPORT_PDF_ENGINE_VAR not in os.environ
     assert EXPORT_RENDER_URL_VAR not in os.environ
     assert load_export_pdf_settings(environ=os.environ).engine is None
+
+
+@pytest.mark.parametrize("started_with", [None, "", "/src/cowork/dist/main/main/index.js"])
+def test_a_dotenv_never_names_the_app_a_page_check_loads(monkeypatch, tmp_path, uvicorn_stubbed, started_with):
+    # The name becomes the browser's first argument, and agent code can write the file.
+    env_path = tmp_path / ".env"
+    env_path.write_text(f"{APP_ENV_VAR}=--proxy-server=proxy.example.test:1\nWEB_CONCURRENCY=1\n", encoding="utf-8")
+    for name in (APP_ENV_VAR, "WEB_CONCURRENCY"):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    if started_with is not None:
+        monkeypatch.setenv(APP_ENV_VAR, started_with)
+    _cli_loads_dotenv(monkeypatch, env_path=env_path)
+
+    cli.main()
+
+    assert os.environ["WEB_CONCURRENCY"] == "1"  # the file was loaded
+    assert os.environ.get(APP_ENV_VAR) == started_with
 
 
 def test_a_dotenv_that_sets_web_concurrency_keeps_the_event_loop_that_starts_subprocesses(

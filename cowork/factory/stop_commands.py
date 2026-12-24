@@ -45,7 +45,8 @@ StopRequester = Literal["window", "sidecar"]
 class StopRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     session_id: SessionId
-    #: ``wrap_up`` is Stop: the agent writes its note, then stops. It takes neither ``force`` nor ``interrupt_pending``.
+    #: ``now`` is Stop. ``wrap_up`` is Pause: the agent writes its note, then stops. A Pause takes neither ``force`` nor
+    #: ``interrupt_pending``.
     how: StopHow = "now"
     force: bool = False
     interrupt_pending: bool = False
@@ -63,7 +64,7 @@ class StopRequest(BaseModel):
 
 
 class StopAllRequest(BaseModel):
-    """Stop all's body. An empty body is Stop now's stop-everyone-now call."""
+    """Pause all's body. An empty body is the call of its dialog's Stop, which stops everyone now."""
     model_config = ConfigDict(extra="forbid", strict=True)
     how: StopHow = "now"
 
