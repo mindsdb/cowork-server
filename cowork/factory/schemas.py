@@ -122,6 +122,14 @@ INBOX_ORDER_ONLY_KINDS = frozenset({"ask.answered", "waiting.cleared"})
 INBOX_USER_FIELDS = ("title", "priority", "due", "work_kind", "repositories", "state", "mode", "pending_close")
 
 
+class DeniedDraftPr(BaseModel):
+    """A current writer's settled Deny. The next-agent request echoes its ask ID and opening sequence."""
+
+    session_id: str
+    ask_id: str
+    opened_seq: int = Field(gt=0)
+
+
 class StartSignOff(BaseModel):
     """The Sign off that counts for a work item's current Plan, as the next-agent route reads it: the Plan's own, or
     the one an earlier Plan's draft left it (``handoffs.approved_start_draft``). cowork mirrors it as
@@ -168,6 +176,8 @@ class SnapshotWorkItem(WorkItem):
     #: The Sign off that counts for the item's current Plan (``StartSignOff``), or None while the item is in progress
     #: at Plan and its Plan isn't signed off, and on every other item.
     start_sign_off: StartSignOff | None
+    #: Present only while the person can choose Review without a PR or Send back with a note.
+    denied_draft_pr: DeniedDraftPr | None = Field(default=None, exclude_if=lambda value: value is None)
     #: Whether a hand-off on the open item is on its way to an agent: a Start whose launch hasn't used its go yet
     #: (``handoffs.starts_on_their_way``), or a Sign off whose line hasn't started the agent's next turn yet
     #: (``sign_off_line.lines_on_their_way``). The Inbox keeps such an item In progress through the hand-off, when no

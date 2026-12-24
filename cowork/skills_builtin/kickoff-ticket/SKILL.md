@@ -2,7 +2,7 @@
 name: kickoff-ticket
 description: Plan, implement and verify an approved Factory work item on its branch, then hand the result to Review.
 metadata:
-  version: "18"
+  version: "19"
   cowork.builtin: "kickoff-ticket"
   cowork.requires: "cowork-review, findings-format, work-item-format"
 ---
@@ -31,4 +31,4 @@ Once every part is done or explicitly dropped, merge every completed part into t
 
 Run checks on the combined result in each repository. Even if parts passed separately, a failing combined check blocks the sign-off, draft PR requests and hand-off to Review. Fix the failure on the work item's branch or call `ask_user` with the repository and failing command. Repeat the checks until they pass in every repository. Check unsplit commits too. Load and use `cowork-review`. Record Build's findings, checks and decision reasons on the shared findings page.
 
-When a draft PR request is due after the sign-off, request one draft PR per changed repository through `pr_create_draft` with `head` set to the work item's branch, `base`, `merge_after`, and a `title` and `body` in `work-item-format`'s PR shape with no diff narration, and wait for Allow once on each. Keep already-open PRs if a later call fails. If the call is refused because the GitHub connection is missing or can't write, tell the user what the refusal names. Run no `git push` or `gh` except the commands a refusal names in that repository. After a deny or no answer, push nothing. If the tool is missing, run no `git push` or `gh`, and say in the summary that no draft PR opened.
+When a draft PR request is due after the sign-off, request one draft PR per changed repository through `pr_create_draft` with `head` set to the work item's branch, `base`, `merge_after`, and a `title` and `body` in `work-item-format`'s PR shape with no diff narration, and wait for Allow once on each. Include `test_result` for this repository's final changes. Set `status` to `passed` if the tests passed, `not_run` if none ran, or `failed`. Only for `failed`, include the number of failing tests as a positive integer in `failed_count`. Omit `test_result` if the outcome or the required count is unknown. Keep already-open PRs if a later call fails. If the call is refused because the GitHub connection is missing or can't write, tell the user what the refusal names. Run no `git push` or `gh` except the commands a refusal names in that repository. After a deny or no answer, push nothing. If the tool is missing, run no `git push` or `gh`, and say in the summary that no draft PR opened.

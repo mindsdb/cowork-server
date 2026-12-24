@@ -42,7 +42,9 @@ from cowork.coding.workspace import GitRunner, WorkspaceError
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.factory.ask_answers import ReachesPeopleAnswer, WindowAnswer, prepare_opening
 from cowork.factory.ask_broker import AskHold, HoldLost, call_cancel_reason, finish_in_transaction, get_ask_broker
-from cowork.factory.ask_records import Ask, DraftPr, DraftPrFailure, DraftPrMissing, Grant, draft_pr_of
+from cowork.factory.ask_records import (
+    Ask, DraftPr, DraftPrFailure, DraftPrMissing, DraftPrTestResult, Grant, draft_pr_of,
+)
 from cowork.factory.branch_worktrees import branch_leases
 from cowork.factory.claude_hook_decisions import HookAnswer, PermissionDecision
 from cowork.factory.connector_reads import (
@@ -125,7 +127,7 @@ class DraftPrRefusal(Exception):
 
 class DraftPrNoAsk(DraftPrRefusal):
     """A refusal that no answer could change, such as a repository on a host that isn't GitHub. A Claude Code or Codex
-    tab's PermissionRequest hook answers it with a deny in place of a card (``hook_refusal``)."""
+    tab's PermissionRequest hook answers it with a deny in place of a card (``check_draft_hook``)."""
 
 
 class DraftPrAccessRefusal(DraftPrNoAsk):
@@ -138,6 +140,12 @@ class DraftPrAccessRefusal(DraftPrNoAsk):
 
     def failure(self) -> DraftPrFailure:
         return DraftPrFailure(missing=self.missing, reason=self.shown)
+
+
+_TEST_RESULT_SHAPE = (
+    "test_result needs status passed, not_run or failed. For failed, include a positive integer failed_count."
+    " Otherwise omit failed_count"
+)
 
 
 class DraftPrInput(BaseModel):
@@ -161,6 +169,10 @@ class DraftPrInput(BaseModel):
         default_factory=list,
         description="The work item's PRs that must merge before this one, in order, as owner/name#number.",
     )
+    test_result: DraftPrTestResult | None = Field(
+        default=None,
+        description=f"Report the tests on this repository's proposed changes. {_TEST_RESULT_SHAPE}.",
+    )
 
     @field_validator("title")
     @classmethod
@@ -173,7 +185,8 @@ class DraftPrInput(BaseModel):
         """The draft PR this call asks for. A ``DraftPr`` takes only ``DRAFT_PR_AGENTS``, so another agent raises
         ``ValidationError``."""
         return DraftPr(repo=self.repo, head=self.head, base=self.base, title=self.title, body=self.body,
-                       merge_after=self.merge_after, agent=agent, published_body_tail=published_body_tail)
+                       merge_after=self.merge_after, agent=agent, test_result=self.test_result,
+                       published_body_tail=published_body_tail)
 
 
 #: A field name an agent may give in place of one of ``DraftPrInput``'s, and the field it means.
@@ -192,7 +205,10 @@ def input_refusal(*, error: ValidationError) -> str:
     problems: list[str] = []
     for detail in error.errors():
         field = detail["loc"][0] if detail["loc"] else None
-        if detail["type"] == "extra_forbidden":
+        if field == "test_result":
+            # A union validation error can quote the caller's own status. Show the accepted shape instead.
+            problems.append(_TEST_RESULT_SHAPE)
+        elif detail["type"] == "extra_forbidden":
             if isinstance(field, str) and _FIELD_NAME.fullmatch(field):
                 meant = _FIELD_MEANT.get(field.lower())
                 problems.append(f"no field {field}" + (f" (use {meant})" if meant else ""))
@@ -245,34 +261,43 @@ def ask_summary(*, draft: DraftPr) -> str:
     return f"Push {draft.head} and open a draft PR on {draft.repo} into {draft.base}?"
 
 
-def hook_refusal(*, session_id: str, scope: SessionScope, fields: dict[str, JsonValue]) -> HookAnswer | None:
-    """A tab's PermissionRequest hook's deny for a call that no answer could let push, or None for any other call: the
-    call's fields don't fit the tool (``input_refusal``), the Project has no usable GitHub connection for the
-    repository, as its saved records and connections tell, or the repository's host isn't GitHub. No card opens, and
-    the agent reads the refusal the tool itself would give, so it can retry without asking anyone. Every other check
-    stays the tool's, and so does a call from an agent the tool refuses."""
+class DraftPrHookCheck(NamedTuple):
+    """The hook's decision, or the exact revision a window answer could cover."""
+
+    refused: HookAnswer | None = None
+    revision: str | None = None
+
+
+def check_draft_hook(*, session_id: str, scope: SessionScope, fields: dict[str, JsonValue]) -> DraftPrHookCheck:
+    """Run before a tab asks for permission. No Git or GitHub read runs in the shared hook queue or writer."""
+    def deny(message: str) -> DraftPrHookCheck:
+        return DraftPrHookCheck(refused=HookAnswer.of(PermissionDecision(behavior="deny", message=message)))
+
     if scope.work_item_id is None or scope.flow_agent not in DRAFT_PR_AGENTS:
-        return None
+        return DraftPrHookCheck()
     try:
         args = DraftPrInput.model_validate(fields)
     except ValidationError as error:
-        return HookAnswer.of(PermissionDecision(behavior="deny", message=input_refusal(error=error)))
+        return deny(input_refusal(error=error))
     try:
         item = get_agent_work_item(
             db_uri=scope.db_uri, owner_user_id=scope.user_id, project_id=scope.project_id,
             work_item_id=scope.work_item_id, session_id=session_id, coordinator=False,
         )
-        _place(session_id=session_id, scope=scope, item=item, args=args)
-    except DraftPrNoAsk as refusal:
-        return HookAnswer.of(PermissionDecision(behavior="deny", message=str(refusal)))
-    except (ValidationError, WorkItemNotFound, DraftPrRefusal):
-        return None
+        place = _place(session_id=session_id, scope=scope, item=item, args=args)
+        revision = _tip(folder=place.folder, head=args.head)
+        if len(item.repositories) > 1:
+            with closing(DeveloperIntegrationService(LOCAL_SCOPE)) as integrations:
+                provider = FactoryPRProvider(project=place.project, integrations=integrations)
+                publication = _publication(item=item, place=place, args=args, provider=provider,
+                                           own=provider.visibility(repo=place.binding))
+                publication.check_history(place=place, revision=revision, integrations=integrations)
+        return DraftPrHookCheck(revision=revision)
+    except DraftPrRefusal as refusal:
+        return deny(str(refusal))
     except Exception:
-        # Such as a saved connection whose record can't be opened. The hook then opens its card, as it would with no
-        # such check, and the tool meets the same error after the answer.
-        logger.exception("Couldn't check a draft PR call before its ask", extra={"session_id": session_id})
-        return None
-    return None
+        # Never include Git output, credentials or commit text in a hook answer.
+        return deny(_SCAN_FAILED)
 
 
 def hook_decision(*, answer: ReachesPeopleAnswer) -> HookAnswer:
@@ -390,7 +415,7 @@ def _plain(*, text: str) -> str:
 
 @dataclass(frozen=True)
 class _Readings:
-    """A call's title and body, each read as written, as GitHub shows it, and as plain text."""
+    """Text read as written, as GitHub shows it, and as plain text."""
 
     #: As written and as GitHub shows them (``_shown``).
     exact: tuple[str, ...]
@@ -399,8 +424,12 @@ class _Readings:
 
     @classmethod
     def of(cls, *, title: str, body: str) -> _Readings:
-        return cls(exact=(title, body, _shown(text=title), _shown(text=body)),
-                   plain=(_plain(text=title), _plain(text=body)))
+        return cls.texts(title, body)
+
+    @classmethod
+    def texts(cls, *values: str) -> _Readings:
+        return cls(exact=(*values, *(_shown(text=value) for value in values)),
+                   plain=tuple(_plain(text=value) for value in values))
 
     def name(self, *, repo: str) -> bool:
         """Whether any reading names ``repo``. The plain reading only adds matches, and it also matches a name that
@@ -466,8 +495,8 @@ def _github_hosts(*, integrations: DeveloperIntegrationService) -> set[str]:
 def _place(*, session_id: str, scope: SessionScope, item: WorkItem, args: DraftPrInput) -> _Place:
     """The checks that read only Cowork's own records and the saved connections in the vault: the caller, the
     arguments, the calling session's worktree, the repository's host and binding, and the saved state and host of the
-    binding's connection. The call runs them before its ask opens and again after the allow. A Claude Code tab's hook
-    runs them inside its write transaction, so they make no network call and start no Git process."""
+    binding's connection. The call runs them before its ask opens and again after the allow. A tab's hook runs
+    these checks before reading the repository or the outgoing history."""
     with read_transaction(db_uri=scope.db_uri) as db:
         part_agent = builds_a_part(session=db, session_id=session_id, item=item)
         leases = branch_leases(session=db, session_id=session_id)
@@ -594,12 +623,86 @@ def _place(*, session_id: str, scope: SessionScope, item: WorkItem, args: DraftP
                   connection=connection, folder=folder, asks_hold=not dropped)
 
 
+_SCAN_FAILED = (
+    "invalid_argument: Cowork could not check all outgoing commit messages."
+    " Check the connection and refresh the local checkout before retrying."
+)
+
+
+@dataclass(frozen=True)
+class _Publication:
+    """Names a public push must keep private, and the public PRs it can link."""
+
+    private: tuple[str, ...]
+    depends_on: list[str]
+
+    def check_message(self, oid: str, message: str) -> None:
+        readings = _Readings.texts(message)
+        if any(readings.name(repo=name) for name in self.private):
+            raise DraftPrNoAsk(
+                f"invalid_argument: the message of commit {oid[:12]} names a private repository",
+                shown=f"Commit {oid[:12]} named a private repository in its message, so Cowork pushed nothing.",
+            )
+
+    def check_history(self, *, place: _Place, revision: str | None, integrations: DeveloperIntegrationService) -> None:
+        if not self.private or revision is None:
+            return
+        try:
+            credentials = integrations.git_push_credentials(
+                place.project, f"{place.binding.origin}/{place.binding.repo}", place.connection,
+            )
+            ProjectDeliveryService(git=GitRunner()).check_outgoing_messages(
+                workspace_path=place.folder, revision=revision, remote_url=credentials.remote_url,
+                environment=credentials.environment, check_message=self.check_message,
+            )
+        except DraftPrNoAsk:
+            raise
+        except Exception:
+            raise DraftPrNoAsk(
+                _SCAN_FAILED, shown="Cowork couldn't check all outgoing commit messages, so it pushed nothing.",
+            ) from None
+
+
+def _publication(*, item: WorkItem, place: _Place, args: DraftPrInput, provider: FactoryPRProvider,
+                 own: str) -> _Publication:
+    """Unless the destination is known to be private, only names known to be public may be published."""
+    if own == "private":
+        return _Publication(private=(), depends_on=[])
+    github = ProjectGitHubScope(project=place.project)
+    names = {row.repo.casefold(): row.repo for row in item.repositories
+             if row.repo.casefold() != place.repository.repo.casefold()}
+    for ref in place.merge_after:
+        names.setdefault(ref.repo.casefold(), ref.repo)
+    others = {key: _other(github=github, provider=provider, repo=name) for key, name in names.items()}
+    private = tuple(name for key, name in names.items() if others[key].visibility != "public")
+    if private:
+        readings = _Readings.of(title=args.title, body=args.body)
+        branch = _Readings.texts(args.head)
+        for name in private:
+            if readings.name(repo=name):
+                raise DraftPrNoAsk(
+                    f"invalid_argument: a public PR's title and body can't name the private repository {name}",
+                    shown=(f"The PR's title or body named {name}, a private repository that a public PR may"
+                           " not name, so Cowork pushed nothing."),
+                )
+            if branch.name(repo=name):
+                raise DraftPrNoAsk(
+                    "invalid_argument: the branch name contains a private repository's name",
+                    shown="The branch name included a private repository's name, so Cowork pushed nothing.",
+                )
+    depends_on: list[str] = []
+    if own == "public":
+        for ref in place.merge_after:
+            other = others[ref.repo.casefold()]
+            if other.binding is not None and other.visibility == "public":
+                depends_on.append(f"{other.binding.origin}/{other.binding.repo}/pull/{ref.number}")
+    return _Publication(private=private, depends_on=depends_on)
+
+
 def _check(*, session_id: str, scope: SessionScope, item: WorkItem, args: DraftPrInput) -> _Target:
     """Refuse a call the tool can't carry out, before it opens or reuses any ask."""
     place = _place(session_id=session_id, scope=scope, item=item, args=args)
-    repository, merge_after, project, binding = place.repository, place.merge_after, place.project, place.binding
-    github = ProjectGitHubScope(project=project)
-    depends_on: list[str] = []
+    repository, project, binding = place.repository, place.project, place.binding
     with closing(DeveloperIntegrationService(LOCAL_SCOPE)) as integrations:
         provider = FactoryPRProvider(project=project, integrations=integrations)
         access = provider.access(repo=binding)
@@ -610,30 +713,9 @@ def _check(*, session_id: str, scope: SessionScope, item: WorkItem, args: DraftP
                 reason=missing_reason(missing="sign_in", repo=repository.repo),
                 own=_own_git(scope=scope, item=item, args=args, origin=binding.origin, asks_hold=place.asks_hold),
             )
-        own = access.visibility
-        if own != "private":
-            # Only a repository GitHub reads as public may be named, so one whose read fails counts as private.
-            names = {row.repo.casefold(): row.repo for row in item.repositories
-                     if row.repo.casefold() != repository.repo.casefold()}
-            for ref in merge_after:
-                names.setdefault(ref.repo.casefold(), ref.repo)
-            others = {key: _other(github=github, provider=provider, repo=name) for key, name in names.items()}
-            readings = _Readings.of(title=args.title, body=args.body)
-            for row in item.repositories:
-                other = others.get(row.repo.casefold())
-                if other is not None and other.visibility != "public" and readings.name(repo=row.repo):
-                    raise DraftPrRefusal(
-                        f"invalid_argument: a public PR's title and body can't name the private repository {row.repo}",
-                        shown=(f"The PR's title or body named {row.repo}, a private repository that a public PR may"
-                               " not name, so Cowork pushed nothing."),
-                    )
-            if own == "public":
-                for ref in merge_after:
-                    other = others[ref.repo.casefold()]
-                    if other.binding is not None and other.visibility == "public":
-                        depends_on.append(f"{other.binding.origin}/{other.binding.repo}/pull/{ref.number}")
-    draft = args.draft(agent=scope.flow_agent,
-                       published_body_tail=_published_body_tail(body=args.body, depends_on=depends_on))
+        publication = _publication(item=item, place=place, args=args, provider=provider, own=access.visibility)
+    tail = _published_body_tail(body=args.body, depends_on=publication.depends_on)
+    draft = args.draft(agent=scope.flow_agent, published_body_tail=tail)
     if access.push is False:
         # GitHub's read says the connection's account can't push, so no ask opens on the Codex harnesses. A Claude
         # Code tab's hook opened its card before the call, and ``create`` records this refusal on the allowed card. An
@@ -661,6 +743,9 @@ def _check(*, session_id: str, scope: SessionScope, item: WorkItem, args: DraftP
             shown=(f"Cowork couldn't read the agent's worktree of {repository.repo} on {args.head}, so it pushed"
                    " nothing."),
         ) from None
+    if publication.private:
+        with closing(DeveloperIntegrationService(LOCAL_SCOPE)) as integrations:
+            publication.check_history(place=place, revision=revision, integrations=integrations)
     return _Target(item=item, args=args, place=place, draft=draft, revision=revision)
 
 
@@ -767,7 +852,7 @@ class DraftPrCalls:
             notifier_for(db_uri=self.db_uri).publish()
 
     def _admit(self, *, session_id: str, scope: SessionScope, request: QuestionRequest, draft: DraftPr,
-               call_id: str) -> _Wait:
+               call_id: str, revision: str | None) -> _Wait:
         with writer_lock(db_uri=self.db_uri):
             if self._checking.pop(call_id, False):
                 raise DraftPrRefusal("no_answer", shown=_CALL_ENDED)
@@ -787,19 +872,18 @@ class DraftPrCalls:
                                           reason=_SUPERSEDED)
                     closed.append(older.ask_id)
                 decided: DraftPrDecision | None = None
+                changed = row is not None and (draft.published_body_tail != "" or
+                                               row.hook_match.get("draft_revision") != revision)
                 if row is not None and row.sent_at is not None:
                     # The window answered the hook's ask, whose hook may or may not have carried it.
                     decided = _decision(value=row.decision)
                     finish_in_transaction(session=db, row=row, state="answered", source="window", at=row.sent_at)
                     closed.append(row.ask_id)
-                    if decided == "allow_once" and draft.published_body_tail:
-                        # The card the user allowed came before the call and showed none of the Depends-On lines
-                        # the call adds, so that allow publishes nothing, and the call asks again with them.
+                    if decided == "allow_once" and changed:
+                        # The allow covers only the checked tip and the links the card showed.
                         row, decided = None, None
-                elif row is not None and draft.published_body_tail:
-                    # Only the tab's own prompt let the call through, and the hook's card shows none of the
-                    # Depends-On lines the call adds. A click on that card can land after the call would take it
-                    # over, so the call withdraws it and asks under a new id, which such a click can't answer.
+                elif row is not None and changed:
+                    # A late click on the old card must not answer the changed call.
                     finish_in_transaction(session=db, row=row, state="withdrawn", source="sidecar", reason=_SUPERSEDED)
                     closed.append(row.ask_id)
                     row = None
@@ -870,6 +954,7 @@ class DraftPrCalls:
             target = await asyncio.to_thread(_check, session_id=session_id, scope=scope, item=item, args=args)
             wait = await asyncio.to_thread(
                 self._admit, session_id=session_id, scope=scope, request=request, draft=target.draft, call_id=call_id,
+                revision=target.revision,
             )
         except DraftPrRefusal as refusal:
             await self._close_hook_asks(session_id=session_id, scope=scope, args=args, failure=refusal.failure())
@@ -1029,12 +1114,21 @@ def _push_and_open(*, session_id: str, scope: SessionScope, target: _Target) -> 
             f"{draft.head} has no commit in the agent's worktree, so Cowork pushed nothing."
         ))
     with closing(DeveloperIntegrationService(LOCAL_SCOPE)) as integrations:
+        provider = FactoryPRProvider(project=project, integrations=integrations)
+        publication = _publication(item=target.item, place=place, args=target.args, provider=provider,
+                                   own=provider.visibility(repo=binding))
+        if _published_body_tail(body=draft.body, depends_on=publication.depends_on) != draft.published_body_tail:
+            raise DraftPrRefusal(
+                "push_failed: the public PR dependencies changed while the ask was open",
+                shown="The PR links changed while the ask was open, so Cowork pushed nothing.",
+            )
         try:
             credentials = integrations.git_push_credentials(
                 project, f"{binding.origin}/{binding.repo}", place.connection,
             )
             ProjectDeliveryService(git=GitRunner()).push_commit(
                 place.folder, revision, draft.head, credentials.remote_url, credentials.environment,
+                check_message=publication.check_message if publication.private else None,
             )
         except LfsRefused:
             # Code mode's text tells the user to push the branch, and this refusal lets no agent push it.
@@ -1053,7 +1147,6 @@ def _push_and_open(*, session_id: str, scope: SessionScope, target: _Target) -> 
             )) from None
         # Only the branch's PR list and create calls after this successful push can establish the settings warning.
         integrations.record_draft_pr_refusals = True
-        provider = FactoryPRProvider(project=project, integrations=integrations)
         # Whether GitHub was opening the PR when it failed, as opposed to listing the branch's PRs.
         opening = False
         try:
