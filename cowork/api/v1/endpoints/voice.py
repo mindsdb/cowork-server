@@ -710,6 +710,8 @@ async def voice_v2_confirm(
     return done
 
 
+# Deprecated jobs: queue, recall, anchor, form and method. No current desktop client calls them (only its renderer's
+# allowlist names them); kept, unchanged, for released builds that may. Remove once no supported build names them.
 @router.post("/v2/{job}", dependencies=[Depends(require(AuthenticatedInOrgMode))])
 async def voice_v2_decide(
     job: Literal["resolve", "plan", "queue", "route", "recall", "anchor", "form", "method", "answer", "next", "turn", "think"],

@@ -1768,8 +1768,9 @@ class AppSettings(Settings):
             "Serve voice computer control v2's decisions at /api/v1/voice/v2/{job} "
             "(cowork.services.voice_v2: resolve, plan, queue, route, recall, anchor, "
             "form, method). On by default (ENG-5836: the hybrid path, v1's steps under v2's guards, see "
-            "voice_v2_plan_path). Off (COWORK_VOICE_V2_ENABLED=false): those routes are 404 and v1 runs as before; "
-            "web voice mode never calls them."
+            "voice_v2_plan_path), and only on the desktop runtime. Off (COWORK_VOICE_V2_ENABLED=false) is an "
+            "emergency stop, not a way back to v1: those routes are 404 and the client's older steps answer; web "
+            "voice mode never calls them."
         ),
     )
     voice_v2_plan_path: Literal["v1", "v1+strategy", "v2"] = Field(
