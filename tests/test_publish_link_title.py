@@ -162,3 +162,35 @@ def test_a_doc_is_published_under_its_name(tmp_path, monkeypatch):
     p.publish_artifact(folder, artifacts_base=base, api_key="k", publish_url=MINDSHUB, access=ACCESS)
     assert calls[0]["file"].name == "doc.html"
     assert calls[0]["title"] == "Plan"
+
+
+def test_publishing_a_doc_sends_the_edits_its_page_had_not_caught_up_with(tmp_path, monkeypatch):
+    from cowork.docs.service import create_doc, ops_change
+    from cowork.docs.store import DOC_HTML, Write, mutate_batch
+
+    base = tmp_path / "org-1" / "proj" / ".anton" / "artifacts"
+    made = create_doc(base, title="Plan", markdown="Lead.", by="user")
+    lead = made.doc["tabs"][0]["blocks"][0]["id"]
+    mutate_batch(made.folder, [Write(ops_change([{"op": "update", "id": lead, "set": {"text": "Later."}}], by="user"),
+                                     "user")])
+    _capture(monkeypatch)
+    p.publish_artifact(made.folder, artifacts_base=base, api_key="k", publish_url=MINDSHUB, access=ACCESS)
+    assert "Later." in (made.folder / DOC_HTML).read_text()
+
+
+def test_a_doc_being_saved_is_not_published_with_an_old_page(tmp_path, monkeypatch):
+    from cowork.common.minds_tls import PublisherUnavailable
+    from cowork.docs.model import DocError
+    from cowork.docs.service import create_doc
+
+    base = tmp_path / "org-1" / "proj" / ".anton" / "artifacts"
+    made = create_doc(base, title="Plan", markdown="Lead.", by="user")
+    calls = _capture(monkeypatch)
+
+    def busy(folder):
+        raise DocError("busy", "held")
+
+    monkeypatch.setattr(p, "refresh_page", busy)
+    with pytest.raises(PublisherUnavailable):
+        p.publish_artifact(made.folder, artifacts_base=base, api_key="k", publish_url=MINDSHUB, access=ACCESS)
+    assert calls == []

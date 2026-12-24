@@ -1,7 +1,7 @@
 """A shared doc's page follows its edits, the way a shared Google Doc does.
 
-Every write re-renders ``doc.html``; when that page is shared, this republishes
-it a few seconds after the last write, keeping its URL and access. There is no
+When a doc's page (``doc.html``) is shared, this republishes it
+a few seconds after the last write, keeping its URL and access. There is no
 "update the shared copy" step for a person to take. Bursts (a person typing, the
 agent filling sections) collapse into one republish.
 
@@ -16,7 +16,7 @@ from pathlib import Path
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import TenantScope
 from cowork.services.artifacts import load_published_map
-from cowork.services.publish import compute_publish_md5, desktop_publish_credential, update_artifact
+from cowork.services.publish import DocBeingSaved, compute_publish_md5, desktop_publish_credential, update_artifact
 from cowork.services.published_page_ownership import publication_owner
 
 from .debounce import Debouncer
@@ -59,8 +59,12 @@ def schedule(
         # up. The lock is re-entrant, so the publish inside takes it too.
         _api_key, publish_url = desktop_publish_credential()
         with publication_owner(folder / DOC_HTML, published_dir=folder, publish_url=publish_url, scope=scope):
-            if is_shared(folder):
+            if not is_shared(folder):
+                return
+            try:
                 update_artifact(page, scope=scope)
+            except DocBeingSaved:
+                _republishes.schedule(page, republish)
 
     _republishes.schedule(page, republish)
     return True
