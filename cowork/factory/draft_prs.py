@@ -296,7 +296,8 @@ def check_draft_hook(*, session_id: str, scope: SessionScope, fields: dict[str, 
     except DraftPrRefusal as refusal:
         return deny(str(refusal))
     except Exception:
-        # Never include Git output, credentials or commit text in a hook answer.
+        # Never include Git output, credentials or commit text in the log or the hook answer.
+        logger.error("Couldn't check a draft PR call before its ask", extra={"session_id": session_id})
         return deny(_SCAN_FAILED)
 
 

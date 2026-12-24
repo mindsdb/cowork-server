@@ -319,9 +319,8 @@ def test_only_a_host_cowork_doesnt_know_may_be_a_github_enterprise_server():
 
 
 @pytest.mark.parametrize("harness", ["claude_code", "codex_tab"])
-async def test_a_saved_connection_that_cant_be_opened_leaves_the_hook_its_card(world, monkeypatch, caplog, harness):
-    """The hook reads the saved connection inside its write transaction. An error there must not fail the hook, which
-    then opens the card as it would with no such check."""
+async def test_an_unreadable_saved_connection_stops_the_hook_before_a_card(world, monkeypatch, caplog, harness):
+    """The tab cannot ask for approval of a request whose outgoing commits Cowork cannot check."""
     def integrations(scope):
         service = world.github.integrations(scope)
 
@@ -333,11 +332,13 @@ async def test_a_saved_connection_that_cant_be_opened_leaves_the_hook_its_card(w
     scope = launch(world, "build-1", harness=harness, harness_version="0.173.0" if harness == "codex_tab" else None)
     with caplog.at_level(logging.ERROR, logger="cowork.factory.draft_prs"):
         if harness == "claude_code":
-            assert await hook_deny(world, scope) is None
-            row, = asks(world)
-            assert row.kind == "reaches_people"
+            assert await hook_deny(world, scope) == draft_prs._SCAN_FAILED
         else:
-            assert await codex_hook(world, scope) == NO_DECISION
+            result = await codex_hook(world, scope)
+            assert json.loads(result["content"][0]["text"])["hookSpecificOutput"]["decision"] == {
+                "behavior": "deny", "message": draft_prs._SCAN_FAILED,
+            }
+    assert asks(world) == [] and world.github.pushes == []
     logged = [(record.levelno, record.getMessage()) for record in caplog.records
               if record.name == "cowork.factory.draft_prs"]
     assert logged == [(logging.ERROR, "Couldn't check a draft PR call before its ask")]
@@ -353,9 +354,14 @@ async def test_a_saved_connection_that_cant_be_opened_spends_the_cards_allow_onc
             raise SealedRecordError(connection=f"{provider}/{name}", cause="its access_token field isn't sealed")
         service.connections.runtime_fields = unopenable
         return service
+    scope = launch(world, "build-1", harness="claude_code")
+    _, wait = permission_request(world, scope, "build-1", 3)
+    row, = asks(world)
+    await answer(world, row, ALLOW)
+    assert (await wait.wait()).body()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
     monkeypatch.setattr(draft_prs, "DeveloperIntegrationService", integrations)
     with pytest.raises(SealedRecordError):
-        await allowed_call(world, launch(world, "build-1", harness="claude_code"))
+        await call(world, token(scope, "build-1"))
     assert failure(world) == DraftPrFailure(reason=draft_prs._UNEXPECTED)
     assert [row.state for row in asks(world)] == ["answered"] and world.github.pushes == []
 
@@ -383,7 +389,7 @@ async def test_a_repository_read_that_says_the_account_cant_push_is_refused_befo
 
 
 async def test_in_a_claude_code_tab_the_card_the_hook_opened_keeps_that_refusal(world):
-    """The hook can't wait on GitHub, so the card opens, and the Allow once keeps the call's refusal."""
+    """The hook checks privacy. The tool checks push access and records its refusal on the allowed card."""
     world.github.can_push["alpha"] = False
     refused = await allowed_call(world, launch(world, "build-1", harness="claude_code"))
     assert refused == Refused(f"no_write_access: {NO_CONTENTS} {own_git('claude_code')}")
