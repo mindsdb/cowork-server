@@ -2636,8 +2636,8 @@ async def test_an_app_the_quick_move_already_brought_up_is_said_without_a_look(i
 
 
 async def test_only_desktop_v2_rounds_read_the_persons_connectors_and_turn_tiers_on(monkeypatch):
-    """Web voice never waits on the connectors or gets the tiers: only a desktop round with the client's tier, or
-    its cowork context, does."""
+    """A round without the client's tier or cowork context (a released build) never waits on the connectors or
+    gets the tiers; a current desktop client's round, with either, gets both."""
     from cowork.api.v1.endpoints import voice as endpoint
     from cowork.services import computer
 
@@ -2659,7 +2659,10 @@ async def test_only_desktop_v2_rounds_read_the_persons_connectors_and_turn_tiers
     await _operate({"messages": msgs, "tier": "act"})
     assert read == [None] and seen[-1]["connectors"]["connected"][0]["label"] == "Gmail" and seen[-1]["tiers"] is True
     await _operate({"messages": msgs, "cowork": {"connectors": [{"name": "Warehouse", "kind": "postgres", "connected": True}]}})
-    assert read[-1]["connectors"][0]["kind"] == "postgres" and "tiers" not in seen[-1]
+    assert read[-1]["connectors"][0]["kind"] == "postgres" and seen[-1]["tiers"] is True
+    monkeypatch.setattr(computer, "on_desktop", lambda: False)  # the cloud's web voice sends cowork too: no tiers
+    await _operate({"messages": msgs, "cowork": {"connectors": []}})
+    assert "tiers" not in seen[-1]
 
 
 async def test_connectors_carry_their_own_name_and_whether_they_need_reconnecting(monkeypatch):

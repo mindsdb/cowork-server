@@ -322,9 +322,9 @@ async def voice_operate(
             connectors=await _voice_connectors(scope, request, body.cowork)
             if body.cowork is not None or voice_tier(body.tier) else None,
             **({"tier": tier} if (tier := voice_tier(body.tier)) else {}),
-            # Desktop v2 (draft.13): with the client's tier, Anton and look calls for things on this computer go through
-            # the tiers first.
-            **({"tiers": True} if voice_tier(body.tier) else {}),
+            # Desktop v2 (draft.13): a current client's round (its tier, or its cowork context, which released builds
+            # never send) puts Anton and look calls for things on this computer through the tiers first.
+            **({"tiers": True} if voice_tier(body.tier or ("act" if body.cowork is not None else None)) else {}),
         )
     except voice_operator.OperatorError as exc:
         raise HTTPException(
