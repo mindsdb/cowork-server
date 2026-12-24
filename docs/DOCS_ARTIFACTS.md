@@ -19,12 +19,14 @@ The modules depend in one direction, each on those above it:
 | `store` | The doc file in its artifact folder: the lock, atomic writes, one kept version per editing session |
 | `hub` | In-process fan-out of changes to the editors and chats watching, and the hand-off to `relay` |
 | `relay` | Hub events between replicas over Redis pub/sub (`cowork:docs:<topic>`), only on the `redis` stream backend |
+| `writer` | One writer per doc and process: edits gathered into batches, the page rendered once they pause |
+| `applied` | Which edit of each client the doc file already holds |
 | `images` | Images on this computer, kept beside the doc |
 | `sharing` | Which docs are shared |
-| `service` | Create and apply (rendering the page under the doc's lock), and `announce` |
+| `service` | Create, the change a set of ops makes, the page, and the events (`announce_doc`, `announce_in_chat`) |
 | `history` | The versions listed and described, and restoring one |
 | `republish` | A shared page following its edits |
-| `sync` | What follows a write (announce, republish), and catching shared docs up at startup |
+| `sync` | What follows a batch of writes (announce, republish), and catching shared docs up at startup |
 | `prompt`, `export` | What the agent is told; downloads |
 
 The package uses the services; they never import its behaviour, and know a doc only by its files (`store`'s names).
@@ -83,7 +85,7 @@ A doc is an ordinary anton artifact folder:
 <project>/.anton/artifacts/<slug>/
   metadata.json            type "document", primary "doc.cdoc.json"
   doc.cdoc.json            the doc (schema cowork.doc/1)
-  doc.html                 its page, rendered after every write (what sharing publishes)
+  doc.html                 its page, rendered once the edits pause (what sharing publishes)
   .revisions/doc-history/  kept versions, index.json, and open.json (the session writing now)
 ```
 
@@ -91,14 +93,19 @@ The artifacts library, cards, provenance and delete therefore work unchanged. `c
 
 ## One write path
 
-Both the agent and the editor apply the same ops through `cowork.docs.service.apply`. That function:
+Both the agent and the editor send their edits to the doc's writer, `cowork.docs.writer.submit`: one per doc and process. It takes what has gathered, up to 100 edits and one second of work, applies it in order through `cowork.docs.store.mutate_batch`, writes the file once and answers each edit. Each edit gets its own rev, and a refused one leaves the others as they are. Then it rests 75 ms if more is waiting, so another replica can take the lock. An edit taken is written even when its sender goes away; more than 500 waiting answers `busy`. A shutdown writes what is queued within two seconds and answers the rest `busy`.
+
+The write path:
 
 - serialises writers of one doc on its lock, which holds across processes too (the artifact's `.revisions/.lock`), so two replicas serving one shared tree never write the same rev;
-- keeps one version per editing session: when a session ends, the doc as it left it is kept. A session is one reply of the agent's (`turn`, which the doc tools name per turn), or a stretch of a person's typing that ends after a five-minute pause, after thirty minutes, or when the agent writes. The newest 100 are kept, and only as many as fit in 50 MB, always at least one;
-- re-renders `doc.html`, the page a doc is shared as, still under the lock;
-- for the person's writes, answers `undo`, the ops that put that write back, worked out under the same lock.
+- keeps one version per editing session: when a session ends, the doc as it left it is kept. A session is one reply of the agent's (`turn`, which the doc tools name per turn), or a stretch of people's typing that ends after a five-minute pause, after thirty minutes, or when a new reply of the agent's writes. A reply starts a session with its first write only: when people type while the agent works, its later writes join their session, which then has `agent: true`. `people` lists the ids of those who typed, never the person whose agent wrote. The newest 100 are kept, and only as many as fit in 50 MB, always at least one;
+- writes nothing when the lock was taken over meanwhile (a pause past its 30 seconds): the edits answer `busy`;
+- keeps, in the doc file's `applied` field, the number of the last edit of the 50 newest clients, so an edit sent twice lands once. Readers never get the field;
+- for the person's writes, answers `undo`, the ops that put that write back, worked out under the same lock. It is left out when a later edit of someone else in the same batch changed the same blocks.
 
-Then `cowork.docs.sync.after_write` announces the change on the in-process hub (`cowork.docs.hub`) to the editors and chats watching, and for a shared doc schedules its republish.
+Then `cowork.docs.sync.after_batch` announces the batch on the in-process hub (`cowork.docs.hub`), one event to the editors and one per edit to the chats, and for a shared doc schedules its republish. The editors' event names a `clientId` only when the whole batch is that client's.
+
+`doc.html`, the page a doc is shared as, is rendered a second after the last edit and at least every five seconds while they go on. Every publish renders it first, and opening a doc whose page is older than its file has it rendered again.
 
 Where replicas share Redis (`COWORK_STREAM_BACKEND=redis`), `cowork.docs.relay` also carries each event to the other replicas, without the doc. There an editor's stream reads the doc from the file and sends it as `doc.updated`, with the writer's `clientId`, only when the doc read is exactly that write's rev; a newer or older read is left to the nudge of that rev or to the mtime poll. A conversation's event reaches its chat and the replay as it is. A message lost to Redis costs latency only: a doc stream also polls the file's mtime every 2 s.
 
@@ -156,7 +163,7 @@ The editor's clock button lists the doc's versions, newest first and the doc as 
 
 `summary` is what changed since the version before it, worked out by `changes.describe` from the two docs, block by block: "Budget: Paid search 72 → 80, and 2 more cells", "Added the Risks tab", "3 changes across Budget and Risks". The first version reads "First draft". A version whose predecessor was let go has none. Kept versions never change, so a summary is worked out once per pair of revs.
 
-A restore is an ordinary write through `store.mutate_doc`: the doc as it was is kept first, and the restore is a version of its own, so restoring `replacedRev` undoes it. Every block takes the new rev, so an edit made against the doc before the restore (the agent mid-reply) is refused as stale rather than written over it. It then follows every write: announced, and a shared page republishes.
+A restore is an ordinary write through the doc's writer (`history.restore_change`): the doc as it was is kept first, and the restore is a version of its own, so restoring `replacedRev` undoes it. Every block takes the new rev, so an edit made against the doc before the restore (the agent mid-reply) is refused as stale rather than written over it. It then follows every write: announced, and a shared page republishes.
 
 ## Working on it
 
@@ -166,6 +173,7 @@ Tests, in `tests/`:
 - `test_docs_ops.py`: the edit operations and the stale guard.
 - `test_docs_undo.py`: undoing and redoing each kind of edit.
 - `test_docs_store.py`: the write path, editing sessions and their versions, and the hub.
+- `test_docs_batch.py`, `test_docs_writer.py` and `test_docs_applied.py`: edits written together, the doc's writer, and an edit sent twice.
 - `test_docs_hub.py`: what the hub hands the relay, and what it does with another replica's message.
 - `test_docs_relay.py`: the relay on fakeredis, and an editor on one replica hearing a write made on another.
 - `test_docs_endpoints.py`: the HTTP API.

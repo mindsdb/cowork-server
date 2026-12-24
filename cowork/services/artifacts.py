@@ -1650,8 +1650,8 @@ def _prepare_artifact_card(
 
     from cowork.services.artifact_identity import artifact_key
 
-    # A doc is shared as its rendered page (doc.html, rewritten on every
-    # write), so its publish state, access and "modified" badge are the page's,
+    # A doc is shared as its rendered page (doc.html, which
+    # follows the doc's edits), so its publish state, access and "modified" badge are the page's,
     # not the JSON's.
     doc_html = io_folder / DOC_HTML if is_doc else None
     shared_page = doc_html if doc_html is not None else primary

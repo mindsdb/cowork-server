@@ -814,6 +814,7 @@ async def lifespan(app: FastAPI):
 
     shared_docs.start()
     from cowork.docs.relay import start_doc_relay, stop_doc_relay
+    from cowork.docs.writer import stop as stop_doc_writers
     from cowork.docs.publish_queue import (
         pause_doc_publish_worker,
         start_doc_publish_worker,
@@ -922,15 +923,22 @@ async def lifespan(app: FastAPI):
         # After the turn drains above, whose endings may each have started a
         # push, and the scheduled runs, which push when they finish.
         await drain_push_notifications()
-        shared_docs.stop()
-        await stop_doc_relay(getattr(app.state, "doc_relay", None))
+
+        async def stop_docs() -> None:
+            # The writers first: an ended turn's last edits may still be queued, and
+            # their events and republishes go to the relay and the publish worker.
+            await stop_doc_writers()
+            shared_docs.stop()
+            await stop_doc_relay(getattr(app.state, "doc_relay", None))
+            await stop_doc_publish_worker(getattr(app.state, "doc_publish_worker", None))
+
         # After both turn drains above: each turn they unwound has queued the
         # close of its scratchpad processes, and its last doc writes their
-        # pages. The worker's stop runs inside the closes' wait: the pod's
+        # pages. The docs' stop runs inside the closes' wait: the pod's
         # grace period has no room for a wait of its own.
         closes, worker_stop = await asyncio.gather(
             drain_scratchpad_closes(),
-            stop_doc_publish_worker(getattr(app.state, "doc_publish_worker", None)),
+            stop_docs(),
             return_exceptions=True,
         )
         if isinstance(worker_stop, BaseException):

@@ -77,7 +77,8 @@ DOC_FILENAME = "doc.cdoc.json"
 DOC_SUFFIX = ".cdoc.json"
 # The doc rendered as a standalone page: what "Open in browser" shows and what
 # sharing publishes (through the same publish flow, and access, as any HTML
-# artifact). Rewritten after every write, so it never lags the doc.
+# artifact). Rendered once a doc's edits pause (cowork.docs.writer), and by
+# whoever is about to publish it.
 DOC_HTML = "doc.html"
 HISTORY_DIR = (".revisions", "doc-history")
 # The history's folder in the artifact's journal (.revisions).

@@ -9,23 +9,30 @@ def test_the_worker_starts_with_the_relay_and_stops_alongside_the_scratchpad_clo
     source = inspect.getsource(server.lifespan)
     start = source.index("start_doc_publish_worker()")
     assert source.index("start_doc_relay()") < start
-    stop = source.index("stop_doc_publish_worker(")
+    stop = source.index("stop_docs(),")
     # After every turn drain, and in the same gather as the scratchpad closes:
     # the pod's grace period has no room for a wait of its own.
     assert source.index("drain_push_notifications()") < stop
     gather = source.rindex("asyncio.gather(", 0, stop)
     block = source[gather:source.index("\n        )", stop)]
-    assert "drain_scratchpad_closes()" in block and "stop_doc_publish_worker(" in block
+    assert "drain_scratchpad_closes()" in block and "stop_docs()" in block
     # A failing worker stop must not cut the rest of the teardown short.
     assert "return_exceptions=True" in block
 
 
-def test_the_worker_stop_fits_in_the_scratchpad_closes_wait():
+def test_queued_edits_are_written_before_what_carries_their_events_stops():
+    source = inspect.getsource(server.lifespan)
+    steps = ["registry.shutdown()", "await stop_doc_writers()", "await stop_doc_relay(", "await stop_doc_publish_worker("]
+    at = [source.index(step) for step in steps]
+    assert at == sorted(at)
+
+
+def test_the_docs_stop_fits_in_the_scratchpad_closes_wait():
     from cowork.common.chat_session import drain_scratchpad_closes
-    from cowork.docs.publish_queue import STOP_BUDGET_S
+    from cowork.docs import publish_queue, writer
 
     timeout = inspect.signature(drain_scratchpad_closes).parameters["timeout"].default
-    assert STOP_BUDGET_S <= timeout
+    assert writer.STOP_BUDGET_S + publish_queue.STOP_BUDGET_S <= timeout
 
 
 def test_the_worker_stops_claiming_before_the_teardown_starts():
@@ -33,4 +40,4 @@ def test_the_worker_stops_claiming_before_the_teardown_starts():
     teardown = source.index("finally:", source.index("start_doc_publish_worker()"))
     pause = source.index("pause_doc_publish_worker(", teardown)
     assert pause < source.index("stop_draft_listener(", teardown)
-    assert pause < source.index("stop_doc_publish_worker(", teardown)
+    assert pause < source.index("await stop_doc_publish_worker(", teardown)

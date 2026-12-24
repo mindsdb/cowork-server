@@ -226,6 +226,8 @@ def test_a_doc_is_shared_as_its_rendered_page(client, doc):
     """doc.html is kept beside the doc, and the card's publish state is the page's."""
     from pathlib import Path
 
+    from cowork.docs.service import refresh_page
+
     card = client.get(_url(doc)).json()["card"]
     page = Path(card["htmlPath"])
     assert page.name == "doc.html" and page.is_file()
@@ -234,6 +236,8 @@ def test_a_doc_is_shared_as_its_rendered_page(client, doc):
     assert card["format"] == "doc" and card["publishedUrl"] == ""
     lead = doc["doc"]["tabs"][0]["blocks"][0]
     client.post(_url(doc, "/ops"), json={"ops": [{"op": "update", "id": lead["id"], "set": {"text": "Five engineers."}}]})
+    # The page follows once the edits pause; whoever publishes it renders it first.
+    refresh_page(page.parent)
     assert "Five engineers." in page.read_text()
 
 
@@ -462,7 +466,7 @@ def test_a_doc_stream_sends_announced_writes_and_ones_only_the_file_shows(monkey
     from cowork.docs import store
     from cowork.docs.hub import doc_topic
     from cowork.docs.ops import apply_ops
-    from cowork.docs.service import announce, apply, create_doc
+    from cowork.docs.service import announce_doc, apply, create_doc
 
     monkeypatch.setattr(docs, "_POLL_S", 0.02)
     made = create_doc(tmp_path, title="Plan", markdown="Hi.", by="user")
@@ -480,7 +484,7 @@ def test_a_doc_stream_sends_announced_writes_and_ones_only_the_file_shows(monkey
         stream = docs._sse(Open(), doc_topic(made.folder), initial=made.folder, scope=LOCAL_SCOPE).body_iterator
         frames = [frame(await anext(stream))]
         doc, result = apply(made.folder, [{"op": "edit_text", "find": "Hi", "replace": "Hello"}], by="user")
-        announce(made.artifact_id, doc, result, folder=made.folder, by="user", client_id="tab-1")
+        announce_doc(made.folder, doc, by="user", client_id="tab-1", touched=result["touched"])
         frames.append(frame(await asyncio.wait_for(anext(stream), 2)))
         store.mutate_doc(made.folder, lambda d: apply_ops(d, [{"op": "update", "id": lead, "set": {"text": "Remote."}}],
                                                           by="agent"), by="agent")
@@ -505,7 +509,7 @@ def test_a_doc_whose_files_claim_another_docs_id_never_reaches_that_docs_editor(
     from cowork.api.v1.endpoints import docs
     from cowork.db.scoped import LOCAL_SCOPE
     from cowork.docs.hub import doc_topic
-    from cowork.docs.service import announce, apply, create_doc
+    from cowork.docs.service import announce_doc, apply, create_doc
     from cowork.docs.store import DOC_FILENAME
 
     monkeypatch.setattr(docs, "_POLL_S", 0.02)
@@ -523,7 +527,7 @@ def test_a_doc_whose_files_claim_another_docs_id_never_reaches_that_docs_editor(
         stream = docs._sse(Open(), doc_topic(victim.folder), initial=victim.folder, scope=LOCAL_SCOPE).body_iterator
         await anext(stream)  # doc.ready
         doc, result = apply(forger.folder, [{"op": "edit_text", "find": "Hi", "replace": "Injected"}], by="user")
-        announce(doc["id"], doc, result, folder=forger.folder, by="user")
+        announce_doc(forger.folder, doc, by="user", touched=result["touched"])
         try:
             frame = await asyncio.wait_for(anext(stream), 0.3)
         except asyncio.TimeoutError:
@@ -1495,3 +1499,111 @@ def test_an_invalid_theme_is_a_422_and_changes_nothing(client, doc):
     assert res.json()["detail"]["code"] == "bad_op"
     got = client.get(_url(doc)).json()["doc"]
     assert "theme" not in got and got["rev"] == 1
+
+
+# ---------------------------------------------------------------- edits sent at the same moment
+
+
+def _doc_folder(client, doc):
+    from pathlib import Path
+
+    return Path(client.get(_url(doc)).json()["card"]["htmlPath"]).parent
+
+
+def test_two_windows_editing_at_once_each_get_the_doc_with_both_edits(client, doc):
+    """One batch: each answer is the doc after it, and an edit someone changed after comes without its undo."""
+    import asyncio
+    import threading
+
+    import httpx
+
+    from cowork.docs import writer
+    from cowork.docs.store import doc_lock
+
+    lead = doc["doc"]["tabs"][0]["blocks"][0]["id"]
+    folder = _doc_folder(client, doc)
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with doc_lock(folder):
+            held.set()
+            release.wait(5)
+
+    async def both():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app), base_url="http://testserver") as http:
+            async def send(name, ops):
+                return await http.post(_url(doc, "/ops"), json={"clientId": name, "ops": ops})
+
+            # The first edit waits for the lock in a batch of its own; the two after it gather into one.
+            first = asyncio.create_task(send("tab-0", [{"op": "rename_doc", "title": "Plan B"}]))
+            queued = lambda: sum(len(w._queue) for w in writer._writers.get(asyncio.get_running_loop(), {}).values())  # noqa: E731
+            while queued() < 1:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+            pair = [asyncio.create_task(send(f"tab-{n}", [{"op": "update", "id": lead, "set": {"text": f"From {n}."}}]))
+                    for n in (1, 2)]
+            while queued() < 3:
+                await asyncio.sleep(0.01)
+            release.set()
+            await first
+            return [r.json() for r in await asyncio.gather(*pair)]
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    held.wait(5)
+    try:
+        one, two = sorted(asyncio.run(asyncio.wait_for(both(), 10)), key=lambda a: a["rev"])
+    finally:
+        release.set()
+        holder.join()
+    assert (one["rev"], two["rev"]) == (3, 4)
+    assert one["doc"] == two["doc"] and one["doc"]["rev"] == 4
+    assert one["doc"]["tabs"][0]["blocks"][0]["text"] in ("From 1.", "From 2.")
+    assert "undo" not in one and "undo" in two
+
+
+def test_a_doc_opened_with_an_old_page_gets_a_new_one(client, doc, monkeypatch):
+    from pathlib import Path
+
+    from cowork.api.v1.endpoints import docs
+
+    asked = []
+    monkeypatch.setattr(docs, "page_behind", lambda folder, *, scope: asked.append(folder))
+    card = client.get(_url(doc)).json()["card"]
+    assert asked == []
+    Path(card["htmlPath"]).unlink()
+    client.get(_url(doc))
+    assert len(asked) == 1
+
+
+def test_the_api_never_sends_who_sent_which_edit(client, doc, monkeypatch):
+    from cowork.api.v1.endpoints import docs
+    from cowork.docs import applied, service
+    from cowork.docs.store import load_doc, mutate_doc
+
+    folder = _doc_folder(client, doc)
+    sent = []
+    monkeypatch.setattr(service.hub, "publish", lambda topic, event, **kw: sent.append(event))
+
+    def note(current):
+        new = {**current, "rev": current["rev"] + 1}
+        applied.record(new, "ann", "tab-1", seq=1, rev=new["rev"])
+        return new, None
+
+    mutate_doc(folder, note, by="user")
+    lead = doc["doc"]["tabs"][0]["blocks"][0]["id"]
+    edited = client.post(_url(doc, "/ops"), json={"ops": [{"op": "update", "id": lead, "set": {"text": "x"}}]})
+    # The agent's edit keeps the doc before it as version 3.
+    mutate_doc(folder, service.ops_change([{"op": "update", "id": lead, "set": {"text": "y"}}], by="agent"),
+               by="agent", turn="t1")
+    restored = client.post(_url(doc, "/history/3/restore"))
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["doc"]["tabs"][0]["blocks"][0]["text"] == "x"
+    # Still known after the restore, so an old edit sent again is still passed over.
+    now = load_doc(folder)
+    assert applied.last(now, "ann", "tab-1") == (1, 2)
+    read, version = client.get(_url(doc)), client.get(_url(doc, "/history/3"))
+    assert version.status_code == 200
+    for text in (edited.text, restored.text, read.text, version.text, docs._updated_frame(now), str(sent)):
+        assert "tab-1" not in text and "applied" not in text
+    assert [e["type"] for e in sent] == ["doc.updated", "doc.updated"]

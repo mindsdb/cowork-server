@@ -175,11 +175,11 @@ async def test_a_stale_edit_is_refused_even_when_the_doc_cannot_be_read_again(ct
             raise DocError("not_found", "gone")
         return real_load(folder)
 
-    def stale(*_args, **_kwargs):
+    async def stale(*_args, **_kwargs):
         raise DocError("stale", "the doc changed", ids=[])
 
     monkeypatch.setattr(doc_tools, "load_doc", load)
-    monkeypatch.setattr(doc_tools, "apply", stale)
+    monkeypatch.setattr(doc_tools, "submit", stale)
     _steps, result = await _run(ctx, "edit_doc", doc="Board memo", ops=[
         {"op": "replace", "target": {"find": "Intro"}, "markdown": "New intro."}])
     assert not result.ok and result.text.startswith("Refused (stale): the doc changed")

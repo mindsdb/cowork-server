@@ -448,12 +448,11 @@ def test_list_read_restore_and_undo_over_http(client, doc, later):
 
 
 def test_a_restore_is_announced_to_the_open_editors(client, doc, monkeypatch, later):
-    from cowork.api.v1.endpoints import docs
+    from cowork.docs import sync
 
     later()
     heard = []
-    monkeypatch.setattr(docs, "after_write", lambda folder, d, result, **kw: heard.append((d["rev"], kw["by"],
-                                                                                         kw["client_id"])))
+    monkeypatch.setattr(sync, "announce_doc", lambda folder, d, **kw: heard.append((d["rev"], kw["by"], kw["client_id"])))
     lead = doc["doc"]["tabs"][0]["blocks"][0]
     client.post(_url(doc, "/ops"), json={"ops": [{"op": "update", "id": lead["id"], "set": {"text": "Typed."}}]})
     client.post(_url(doc, "/history/1/restore"), json={"clientId": "tab-1"})

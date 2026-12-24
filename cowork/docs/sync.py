@@ -10,13 +10,13 @@ from __future__ import annotations
 import logging
 import threading
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
-from cowork.db.scoped import LOCAL_SCOPE, TenantScope, tenant_scope_required
+from cowork.db.scoped import LOCAL_SCOPE, tenant_scope_required
 
 from . import republish
 from .model import Doc
-from .service import announce, announce_doc, announce_in_chat
+from .service import announce_doc, announce_in_chat
 from .sharing import shared_doc_folders
 
 if TYPE_CHECKING:
@@ -24,21 +24,6 @@ if TYPE_CHECKING:
     from .writer import Edit
 
 logger = logging.getLogger(__name__)
-
-
-def after_write(
-    folder: Path,
-    doc: Doc,
-    result: dict[str, Any] | None,
-    *,
-    by: str,
-    scope: TenantScope | None,
-    client_id: str | None = None,
-    conversation_id: str | None = None,
-    project_id: str | None = None,
-) -> None:
-    announce(doc["id"], doc, result, folder=folder, by=by, client_id=client_id, conversation_id=conversation_id)
-    republish.schedule(folder, scope=scope, project_id=project_id, artifact_id=doc["id"])
 
 
 def _merged(batch: list[tuple[Edit, Wrote]], part: str) -> dict[str, list[str]]:

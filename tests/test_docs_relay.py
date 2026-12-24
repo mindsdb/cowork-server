@@ -257,7 +257,7 @@ def two_replicas(monkeypatch, server):
 def test_an_edit_announced_on_one_replica_reaches_the_editor_on_the_other(two_replicas, server, tmp_path):
     from cowork.api.v1.endpoints import docs
     from cowork.db.scoped import LOCAL_SCOPE
-    from cowork.docs.service import announce, apply, create_doc
+    from cowork.docs.service import announce_doc, apply, create_doc
 
     relay_a, relay_b = two_replicas
     made = create_doc(tmp_path, title="Plan", markdown="Hi.", by="user")
@@ -271,7 +271,7 @@ def test_an_edit_announced_on_one_replica_reaches_the_editor_on_the_other(two_re
             stream = docs._sse(_Open(), doc_topic(made.folder), initial=made.folder, scope=LOCAL_SCOPE).body_iterator
             ready = _sse_frame(await anext(stream))
             doc, result = apply(made.folder, [{"op": "update", "id": lead, "set": {"text": "Agent."}}], by="agent")
-            announce(made.artifact_id, doc, result, folder=made.folder, by="agent", client_id="tab-1")
+            announce_doc(made.folder, doc, by="agent", client_id="tab-1", touched=result["touched"])
             updated = _sse_frame(await asyncio.wait_for(anext(stream), 3))
             await stream.aclose()
             return ready, updated
@@ -292,7 +292,7 @@ def test_the_editors_write_and_the_agents_through_the_other_replica_arrive_as_on
     """Both writes land on replica A before replica B reads the doc."""
     from cowork.api.v1.endpoints import docs
     from cowork.db.scoped import LOCAL_SCOPE
-    from cowork.docs.service import announce, apply, create_doc
+    from cowork.docs.service import announce_doc, apply, create_doc
 
     relay_a, relay_b = two_replicas
     made = create_doc(tmp_path, title="Plan", markdown="Hi.", by="user")
@@ -306,9 +306,9 @@ def test_the_editors_write_and_the_agents_through_the_other_replica_arrive_as_on
             stream = docs._sse(_Open(), doc_topic(made.folder), initial=made.folder, scope=LOCAL_SCOPE).body_iterator
             await anext(stream)  # doc.ready
             own, result = apply(made.folder, [{"op": "edit_text", "find": "Hi", "replace": "Hello"}], by="user")
-            announce(made.artifact_id, own, result, folder=made.folder, by="user", client_id="tab-1")
+            announce_doc(made.folder, own, by="user", client_id="tab-1", touched=result["touched"])
             agent, result = apply(made.folder, [{"op": "update", "id": lead, "set": {"text": "Agent."}}], by="agent")
-            announce(made.artifact_id, agent, result, folder=made.folder, by="agent")
+            announce_doc(made.folder, agent, by="agent", touched=result["touched"])
             frame = _sse_frame(await asyncio.wait_for(anext(stream), 3))
             try:
                 extra = await asyncio.wait_for(anext(stream), 0.5)
