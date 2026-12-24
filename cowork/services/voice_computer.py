@@ -93,6 +93,8 @@ _CHATS = frozenset({"slack", "messages", "microsoft teams", "teams", "discord", 
 # The same apps in a browser tab, by the window's title (the --via-api live run sent Return in a web terminal and a
 # web chat unasked: the front app was the browser). As the client's computer-api.1 guard.
 _TERMINAL_TITLE = re.compile(r"(?i)(?:^|[\s—–-])(?:zsh|bash|fish|pwsh|powershell|cmd)(?:[\s—–-]|$)|\bterminal\b|\bshell\b")
+#: A mail window: a line break in its body is a new line, never a send.
+_MAIL_TITLE = re.compile(r"(?i)\b(?:gmail|outlook|inbox|mail)\b")
 _CHAT_TITLE = re.compile(r"(?i)\b(?:slack|teams|discord|whatsapp|telegram|signal|messenger|gmail|outlook|mail|chat|inbox)\b")
 # Where Return only searches or moves on, and controls where it presses the control.
 _SEARCHY = re.compile(r"(?i)^(?:search|find)\b|\b(?:search|find)$")
@@ -996,6 +998,15 @@ def guarded(call: dict, m: Map, history: list[dict]) -> tuple[dict, str]:
             return asked
     if invite := _sends_invites(call, m):
         return invite, "send_invites"
+    if tool in ("type", "replace") and "\n" in str(args.get("text") or "").strip("\n"):
+        # A line break typed into a chat's composer is Return there: it sends the words before it.
+        e = m.by_ref.get(str(args.get("element") or "")) or next((x for x in m.elements if x.get("focused")), {})
+        mail = m.front_app.casefold() in ("mail", "outlook", "microsoft outlook") or _MAIL_TITLE.search(m.title)
+        if (m.front_app.casefold() in _CHATS or _CHAT_TITLE.search(m.title)) and not mail and not _searches(e) \
+                and _role(e) in _TEXT_ROLES:
+            text = _s(" ".join(str(args.get("text")).split()), 200)
+            return {"tool": "ask", "args": {"question": f'Send "{text}" in {m.front_app or _s(m.title, 60)}?', "confirm": call},
+                    "why": "a line break in a chat sends it"}, "send"
     if tool == "key" and (kind := next((k for k, combos in _SHORTCUTS.items() if _combo(args.get("keys")) in combos), "")):
         return {"tool": "ask", "args": {"question": f"{kind.capitalize()} with {args.get('keys')}?", "confirm": call},
                 "why": f"a {kind} is asked first"}, kind

@@ -295,13 +295,16 @@ def _typed_before(history: list[dict]) -> str:
 
 
 def _as_computer(step: dict, state: dict, history: list[dict]) -> tuple[dict, voice_computer.Map, list[dict]]:
-    """A key step, its state and the run so far in computer-api.1's shape, for that decider's key guard."""
+    """A key or type step, its state and the run so far in computer-api.1's shape, for that decider's guard."""
     elements = [{**e, "ref": i} for i, e in _elements(state).items()]
     m = voice_computer.Map.of({"apps": [{"name": str(state.get("front_app") or ""), "front": True}],
                                "window": {"title": str(state.get("window") or ""), "elements": elements}})
     calls = [{"call": {"tool": (h.get("step") or {}).get("action"), "args": {
         "text": (h.get("step") or {}).get("text"), "element": str(((h.get("step") or {}).get("target") or {}).get("id") or ""),
     }}} for h in history if isinstance(h, dict)]
+    if step.get("action") in ("type", "replace"):
+        target = str((step.get("target") or {}).get("id") or "")
+        return {"tool": step["action"], "args": {"element": target, "text": step.get("text")}}, m, calls
     return {"tool": "key", "args": {"keys": step.get("keys")}}, m, calls
 
 
@@ -310,7 +313,7 @@ def guarded(step: dict, state: dict, history: list[dict]) -> tuple[dict, str]:
     plainly one-line) as ``ask`` with its exact words and the step to run on yes: computer-api.1's key guard."""
     action = step.get("action")
     label = str((step.get("target") or {}).get("label") or "")
-    if action == "key":
+    if action in ("key", "type", "replace"):
         call, m, calls = _as_computer(step, state, history)
         asked, kind = voice_computer.guarded(call, m, calls)
         if kind:

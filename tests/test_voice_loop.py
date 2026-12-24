@@ -298,3 +298,11 @@ def test_step_loop_keys_take_the_computer_deciders_guard(app, keys, kind):
     assert (got["action"] == "ask" and got["confirm_step"] == step) if kind else got == step
     if kind == "send" and keys == "return":
         assert '"lunch at noon"' in got["question"]
+
+
+def test_step_loop_typing_a_line_break_into_a_chat_is_asked():
+    state = {"front_app": "Slack", "window": "general", "elements": [
+        _el("c1", "AXTextArea", "Message #general", frame=(0, 800, 900, 60), focused=True)]}
+    step = {"action": "type", "target": {"id": "c1", "label": "Message #general"}, "text": "hi\nall"}
+    got, why = voice_loop.guarded(step, state, [])
+    assert why == "send" and got["confirm_step"] == step

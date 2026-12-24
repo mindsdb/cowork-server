@@ -1143,3 +1143,16 @@ def test_menu_paths_choices_and_shortcuts_that_send_or_delete_are_asked_first(ca
     got, why = vc.guarded(call, m, [])
     assert why == kind
     assert (got["tool"] == "ask" and got["args"]["confirm"] == call) if kind else got == call
+
+
+def test_a_line_break_typed_into_a_chat_composer_is_asked_as_a_send():
+    m = vc.Map.of(slack())
+    composer = next(e["ref"] for e in m.elements if "Message" in str(e.get("label")))
+    call = {"tool": "type", "args": {"element": composer, "text": "lunch at noon\nsee you there"}}
+    asked, why = vc.guarded(call, m, [])
+    assert why == "send" and asked["args"]["confirm"] == call and '"lunch at noon see you there"' in asked["args"]["question"]
+    one_line = {"tool": "type", "args": {"element": composer, "text": "lunch at noon\n"}}  # a trailing break: Return's guard
+    assert vc.guarded(one_line, m, []) == (one_line, "")
+    mail = slack()
+    mail["apps"][0]["name"], mail["window"]["title"] = "Mail", "New Message"
+    assert vc.guarded(call, vc.Map.of(mail), []) == (call, "")  # a mail body takes new lines
