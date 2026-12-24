@@ -2039,6 +2039,10 @@ def get_user_settings(scope: "TenantScope | None" = None) -> UserSettings:
         settings = turn.settings.model_copy()
         live_minds_key = get_minds_credential()
         if live_minds_key:
+            if not settings._runtime_minds_credential:
+                # Signed in since the turn loaded: mark the copy, so a sign-out falls back to the stored key.
+                settings._stored_minds_api_key = settings.minds_api_key
+                settings._runtime_minds_credential = True
             settings.minds_api_key = SecretStr(live_minds_key)
         elif turn.settings._runtime_minds_credential:
             settings.minds_api_key = turn.settings._stored_minds_api_key

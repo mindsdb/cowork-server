@@ -32,14 +32,15 @@ over and held the same way: its loopback address, bearer key and protocol
 version reach anton only as the in-process turn's computer config
 (cowork.services.computer.desktop_computer_config).
 
-Held in a module global with no lock. Uvicorn runs sync endpoints on a thread
-pool, so the write and the reads land on different threads, but rebinding a
-single name is atomic under the GIL and there is no read-modify-write here to
-tear.
+Held in module globals. Uvicorn runs sync endpoints on a thread pool, so the
+writes and reads land on different threads. Rebinding one name is atomic under
+the GIL, but the credential and its organization change together: a reader that
+needs both goes through ``get_hand_over`` or ``get_inference_credential``.
 """
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pydantic import BaseModel, ConfigDict, SecretStr
@@ -50,6 +51,8 @@ _minds_credential: str | None = None
 # The organization the desktop has mounted, and the turn key pinned to it.
 # Set only by a desktop that sends its organization; older ones leave both None.
 _organization_id: str | None = None
+# Held while the credential and organization change or are read together.
+_pair_lock = threading.Lock()
 _inference_key: InferenceKey | None = None
 
 
@@ -84,9 +87,24 @@ def set_minds_credential(value: str) -> None:
 def clear_minds_credential() -> None:
     """Drop the held credential. Sign-out and a failed hand-over both land here."""
     global _minds_credential, _organization_id, _inference_key
-    _minds_credential = None
-    _organization_id = None
-    _inference_key = None
+    with _pair_lock:
+        _minds_credential = None
+        _organization_id = None
+        _inference_key = None
+
+
+def hand_over(value: str, organization_id: str | None) -> None:
+    """Hold the credential and its organization in one step: a session token seen
+    without its organization would bill whatever organization Keycloak has active."""
+    with _pair_lock:
+        set_minds_credential(value)
+        set_organization(organization_id)
+
+
+def get_hand_over() -> tuple[str | None, str | None]:
+    """The held credential and its organization, read in one step."""
+    with _pair_lock:
+        return get_minds_credential(), get_organization()
 
 
 def set_organization(organization_id: str | None) -> None:
@@ -117,12 +135,14 @@ def get_inference_credential() -> str | None:
     """
     if _org_mode():
         return None
-    if _organization_id is None:
-        return get_minds_credential()
-    key = _inference_key
+    with _pair_lock:
+        organization_id = _organization_id
+        if organization_id is None:
+            return get_minds_credential()
+        key = _inference_key
     if (
         key
-        and key.organization_id == _organization_id
+        and key.organization_id == organization_id
         and key.expires_at > datetime.now(timezone.utc)
     ):
         return key.value
