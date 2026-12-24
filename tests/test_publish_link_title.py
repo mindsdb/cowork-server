@@ -218,3 +218,6 @@ def test_a_doc_being_saved_is_not_published_with_an_old_page(tmp_path, monkeypat
     with pytest.raises(PublisherUnavailable):
         p.publish_artifact(made.folder, artifacts_base=base, api_key="k", publish_url=MINDSHUB, access=ACCESS)
     assert calls == []
+    # Its owner's change of the access can't wait: it may be closing the link.
+    p.publish_artifact(made.folder, artifacts_base=base, api_key="k", publish_url=MINDSHUB, access=ACCESS, owner_save=True)
+    assert len(calls) == 1

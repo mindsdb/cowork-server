@@ -2163,9 +2163,10 @@ def publish_artifact(
         try:
             refresh_page(published_dir)
         except DocError as exc:
-            if exc.code == "busy":
+            if exc.code == "busy" and not owner_save:
                 raise DocBeingSaved("This doc is being saved; try again in a moment.") from exc
-            # A doc that no longer loads is shared as its last page.
+            # A doc that no longer loads is shared as its last page, and so is a busy one
+            # its owner saves the access of: that must not wait, it may be closing the link.
             logger.warning("could not refresh a doc's page before publishing it (%s)", exc.code,
                            extra={"artifact_slug": published_dir.name})
     # Every publish path ends here, so this is the one place a widget is kept

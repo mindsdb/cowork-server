@@ -105,7 +105,7 @@ The write path:
 
 Then `cowork.docs.sync.after_batch` announces the batch on the in-process hub (`cowork.docs.hub`), one event to the editors and one per edit to the chats, and for a shared doc schedules its republish. The editors' event names a `clientId` only when the whole batch is that client's.
 
-`doc.html`, the page a doc is shared as, is rendered a second after the last edit and at least every five seconds while they go on. Every publish renders it first, and opening a doc whose page is older than its file has it rendered again.
+`doc.html`, the page a doc is shared as, is rendered a second after the last edit and at least every five seconds while they go on. Every publish renders it first (only the owner's change of who may open the link goes out with the page as it is when the doc's lock stays busy), and opening a doc whose page is older than its file has it rendered again.
 
 Where replicas share Redis (`COWORK_STREAM_BACKEND=redis`), `cowork.docs.relay` also carries each event to the other replicas, without the doc. There an editor's stream reads the doc from the file and sends it as `doc.updated`, with the writer's `clientId`, only when the doc read is exactly that write's rev; a newer or older read is left to the nudge of that rev or to the mtime poll. A conversation's event reaches its chat and the replay as it is. A message lost to Redis costs latency only: a doc stream also polls the file's mtime every 2 s.
 

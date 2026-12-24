@@ -23,7 +23,7 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Collection, Iterable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from functools import partial
@@ -34,7 +34,7 @@ from urllib.parse import quote
 
 from cowork.desktop_sandbox import build_seatbelt_sandbox
 from cowork.code_sandbox import backends_off_message, build_cell_sandbox, code_sandbox_on
-from cowork.docs.store import DOC_HTML, is_doc_primary
+from cowork.docs.store import DOC_HTML, is_doc_folder, is_doc_primary
 from cowork.common.paths import (
     O_NOFOLLOW,
     PinnedDir,
@@ -389,8 +389,9 @@ def _user_files_with_mtimes(folder: Path) -> list[tuple[Path, int]]:
     return out
 
 
-def _content_clock_ns(folder: Path) -> int:
-    """Newest mtime (ns) across the files that make up the artifact's page.
+def _content_clock_ns(folder: Path, *, but: Collection[str] = ()) -> int:
+    """Newest mtime (ns) across the files that make up the artifact's page,
+    except the top-level files named in ``but``.
 
     An inline html-app's top-level `state.json` and `snapshot.json`
     (INLINE_PAGE_FILES) are left out: they are the viewer's picks (ENG-4684),
@@ -398,7 +399,7 @@ def _content_clock_ns(folder: Path) -> int:
     the card's cache-bust token on each save, so every open frame of the
     artifact reloads, saves its state again and reloads again.
     """
-    own = {folder / name for name in INLINE_PAGE_FILES}
+    own = {folder / name for name in (*INLINE_PAGE_FILES, *but)}
     return max((ns for path, ns in _user_files_with_mtimes(folder) if path not in own), default=0)
 
 
@@ -539,9 +540,13 @@ def content_mtime_ns(folder: Path) -> int:
     This uses the same user-file set as :func:`content_mtime` but preserves the
     filesystem's full timestamp precision, avoiding whole-file hashing merely
     to notice two edits that landed in the same second.
+
+    A doc's rendered page is left out: it is written seconds after the edit it
+    shows, perhaps inside a turn that never touched the doc.
     """
     try:
-        return _content_clock_ns(folder)
+        page = (DOC_HTML,) if (folder / DOC_HTML).is_file() and is_doc_folder(folder) else ()
+        return _content_clock_ns(folder, but=page)
     except OSError:
         return 0
 
@@ -1299,7 +1304,19 @@ def delete_artifact(
         folder, artifacts_base=artifacts_base, api_key=api_key, publish_url=publish_url,
         scope=scope,
     )
-    shutil.rmtree(folder)
+    _remove_folder(partial(shutil.rmtree, folder))
+
+
+def _remove_folder(remove: Callable[[], None]) -> None:
+    """Run ``remove``, a folder's rmtree, again when the first run failed: a doc's
+    page rendered meanwhile can add a file to it or take its lock file away, once,
+    as the next render finds no doc."""
+    for wait_s in (0.05, 0.2):
+        try:
+            return remove()
+        except OSError:
+            time.sleep(wait_s)
+    remove()
 
 
 def artifact_id_for_folder(source: ProjectArtifacts, folder_name: str) -> str:
@@ -1443,7 +1460,7 @@ def _finish_delete(*, pinned: _PinnedDelete, remove: bool) -> None:
         # POSIX ``shutil.rmtree(..., dir_fd=...)`` performs its own fd/stat
         # symlink-attack checks while walking. The root descriptor also keeps
         # this operation in the authorized container if its lexical path moves.
-        dir_rmtree(pinned.root, pinned.folder_name)
+        _remove_folder(partial(dir_rmtree, pinned.root, pinned.folder_name))
 
 
 async def delete_artifact_from_source(
