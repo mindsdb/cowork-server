@@ -7,7 +7,7 @@ module and run the script, never this file.
 
 from alembic import op
 
-revision = '590149f1efdc'
+revision = 'b7d217c49a73'
 down_revision = None
 branch_labels = None
 depends_on = None
@@ -23,6 +23,8 @@ STATEMENTS = (
     "CREATE TABLE engine_adapter_windows (\n\tlaunch_seq BIGINT NOT NULL, \n\tsession_id VARCHAR NOT NULL, \n\tafter_seq BIGINT NOT NULL, \n\tthrough_seq BIGINT, \n\torg_id UUID DEFAULT NULLIF(current_setting('cowork.org_id', true), '')::uuid NOT NULL, \n\tPRIMARY KEY (org_id, launch_seq)\n)",
     'CREATE INDEX ix_engine_adapter_windows_session_id ON engine_adapter_windows (session_id)',
     "CREATE TABLE factory_agents_views (\n\towner_user_id VARCHAR NOT NULL, \n\twork_item_id VARCHAR, \n\tharness VARCHAR, \n\tshow_cost BOOLEAN NOT NULL, \n\torg_id UUID DEFAULT NULLIF(current_setting('cowork.org_id', true), '')::uuid NOT NULL, \n\tPRIMARY KEY (org_id, owner_user_id)\n)",
+    "CREATE TABLE factory_branch_volumes (\n\tid VARCHAR NOT NULL, \n\towner_user_id VARCHAR NOT NULL, \n\tproject_id VARCHAR NOT NULL, \n\twork_item_id VARCHAR NOT NULL, \n\tbranch VARCHAR NOT NULL, \n\tgeneration BIGINT NOT NULL, \n\tname VARCHAR NOT NULL, \n\tstate VARCHAR NOT NULL, \n\tfirst_started_at TIMESTAMP WITH TIME ZONE, \n\tzone VARCHAR, \n\tholder_agent_id VARCHAR, \n\tholder_organization_id VARCHAR, \n\tholder_user_id VARCHAR, \n\tholder_project_id VARCHAR, \n\tincoming_agent_id VARCHAR, \n\tincoming_organization_id VARCHAR, \n\tincoming_user_id VARCHAR, \n\tincoming_project_id VARCHAR, \n\thandoff_phase VARCHAR, \n\thandoff_started_at TIMESTAMP WITH TIME ZONE, \n\tdelete_after TIMESTAMP WITH TIME ZONE, \n\tcreated_at TIMESTAMP WITH TIME ZONE NOT NULL, \n\tupdated_at TIMESTAMP WITH TIME ZONE NOT NULL, \n\torg_id UUID DEFAULT NULLIF(current_setting('cowork.org_id', true), '')::uuid NOT NULL, \n\tPRIMARY KEY (org_id, id), \n\tCONSTRAINT ck_factory_branch_volume_handoff CHECK ((handoff_phase IS NULL AND handoff_started_at IS NULL) OR (handoff_phase IS NOT NULL AND handoff_phase IN ('stopping', 'starting') AND handoff_started_at IS NOT NULL)), \n\tCONSTRAINT ck_factory_branch_volume_state CHECK (state IN ('kept', 'deleting', 'deleted')), \n\tUNIQUE (org_id, work_item_id, branch, generation)\n)",
+    "CREATE UNIQUE INDEX ux_factory_branch_volumes_kept ON factory_branch_volumes (org_id, work_item_id, branch) WHERE state = 'kept'",
     "CREATE TABLE factory_claude_hook_state (\n\tsession_id VARCHAR NOT NULL, \n\tlaunch_seq BIGINT NOT NULL, \n\tharness_session_id VARCHAR, \n\tturn_index BIGINT NOT NULL, \n\tpending_end_reason VARCHAR, \n\texpected_restore_id VARCHAR, \n\tlast_received_at TIMESTAMP WITH TIME ZONE NOT NULL, \n\tlast_accepted_at TIMESTAMP WITH TIME ZONE, \n\torg_id UUID DEFAULT NULLIF(current_setting('cowork.org_id', true), '')::uuid NOT NULL, \n\tPRIMARY KEY (org_id, session_id)\n)",
     'CREATE TABLE factory_code_project_aliases (\n\tlegacy_id VARCHAR NOT NULL, \n\tlegacy_uuid UUID, \n\tproject_id UUID NOT NULL, \n\tresource_ids JSONB NOT NULL, \n\tpreferred BOOLEAN NOT NULL, \n\tcollision BOOLEAN NOT NULL, \n\timported_at TIMESTAMP WITH TIME ZONE NOT NULL, \n\tPRIMARY KEY (legacy_id)\n)',
     'CREATE INDEX ix_factory_code_project_aliases_legacy_uuid ON factory_code_project_aliases (legacy_uuid)',
@@ -229,6 +231,9 @@ STATEMENTS = (
     'ALTER TABLE factory_branch_leases ENABLE ROW LEVEL SECURITY',
     'ALTER TABLE factory_branch_leases FORCE ROW LEVEL SECURITY',
     "CREATE POLICY organization ON factory_branch_leases USING (org_id = NULLIF(current_setting('cowork.org_id', true), '')::uuid) WITH CHECK (org_id = NULLIF(current_setting('cowork.org_id', true), '')::uuid)",
+    'ALTER TABLE factory_branch_volumes ENABLE ROW LEVEL SECURITY',
+    'ALTER TABLE factory_branch_volumes FORCE ROW LEVEL SECURITY',
+    "CREATE POLICY organization ON factory_branch_volumes USING (org_id = NULLIF(current_setting('cowork.org_id', true), '')::uuid) WITH CHECK (org_id = NULLIF(current_setting('cowork.org_id', true), '')::uuid)",
     'ALTER TABLE factory_branch_worktrees ENABLE ROW LEVEL SECURITY',
     'ALTER TABLE factory_branch_worktrees FORCE ROW LEVEL SECURITY',
     "CREATE POLICY organization ON factory_branch_worktrees USING (org_id = NULLIF(current_setting('cowork.org_id', true), '')::uuid) WITH CHECK (org_id = NULLIF(current_setting('cowork.org_id', true), '')::uuid)",

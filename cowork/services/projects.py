@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 import logging
@@ -1836,7 +1837,7 @@ class ProjectService:
             self._republish_library_pages_in_the_store(project_id)
             self._forget_unlisted_library_files(project_id)
             self.session.delete(project)
-            from cowork.factory.models import KindOfWorkRow, MemoryFolderRow
+            from cowork.factory.models import FactoryBranchVolume, KindOfWorkRow, MemoryFolderRow
 
             if self.session.has_table(KindOfWorkRow):
                 # Flush the deletion before reading overrides. A concurrent Factory
@@ -1850,6 +1851,17 @@ class ProjectService:
                 folders = self.session.select(MemoryFolderRow).where(MemoryFolderRow.project_key == str(project_id))
                 for folder in self.session.exec(folders).all():
                     self.session.delete(folder)
+            if self.session.has_table(FactoryBranchVolume):
+                # The project's work items stay open, so no close would ever date their branches' volumes.
+                from cowork.factory.branch_volumes import KEEP_FOR
+
+                now = datetime.now(UTC)
+                volumes = self.session.select(FactoryBranchVolume).where(
+                    FactoryBranchVolume.project_id == str(project_id), FactoryBranchVolume.state == "kept",
+                    FactoryBranchVolume.delete_after.is_(None))
+                for volume in self.session.exec(volumes).all():
+                    volume.delete_after, volume.updated_at = now + KEEP_FOR, now
+                    self.session.add(volume)
             self.session.commit()
         except Exception:
             self.session.rollback()

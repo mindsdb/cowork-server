@@ -481,6 +481,11 @@ def _changed(
         from cowork.factory.mindshub_reads import mark_work_item_reads_due
 
         mark_work_item_reads_due(session=session, work_item_id=work_item_id)
+    if (before.state in CLOSED_WORK_ITEM_STATES) != (after.state in CLOSED_WORK_ITEM_STATES):
+        # A close starts the days its branches' cloud volumes stay, and a reopen or Undo clears the date.
+        from cowork.factory.branch_volumes import update_delete_dates
+
+        update_delete_dates(session=session, work_item_id=work_item_id, now=row.updated_at)
     old, new = before.model_dump(mode="json"), after.model_dump(mode="json")
     changes = {field: {"old": old[field], "new": value} for field, value in new.items() if old[field] != value}
     return after, WorkItemChanged(

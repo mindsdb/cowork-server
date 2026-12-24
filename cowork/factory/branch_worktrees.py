@@ -199,15 +199,24 @@ def _holder(*, session: Session, db_uri: str | None, trees: Sequence[FactoryBran
     ids = sorted({t.holder_session_id for t in trees if t.holder_session_id and t.holder_session_id != incoming})
     if not ids:
         return Holder()
-    projections = [_projection(session, key) for key in ids]
-    known = [projection for projection in projections if projection is not None]
     preparing = session.exec(select(FactoryBranchLease.session_id).where(
         col(FactoryBranchLease.session_id).in_(ids),
         col(FactoryBranchLease.confirmed).is_(False),
         col(FactoryBranchLease.worktree_id).in_([tree.worktree_id for tree in trees]),
     ).limit(1)).first()
-    busy = preparing is not None or len(ids) > 1 or len(known) < len(ids) or any(
-        (projection.state not in _TRANSFERABLE and not (
+    return agents_as_holder(session=session, db_uri=db_uri, ids=ids, preparing=preparing is not None, continues=continues)
+
+
+def agents_as_holder(*, session: Session, db_uri: str | None, ids: Sequence[str], preparing: bool = False,
+                     continues: str | None = None, transferable: frozenset[str] = _TRANSFERABLE) -> Holder:
+    """The agents ``ids`` as one holder, which is busy while any of them isn't in a ``transferable`` state, is unknown
+    or is still ``preparing``, or when there are several."""
+    if not ids:
+        return Holder()
+    projections = [_projection(session, key) for key in ids]
+    known = [projection for projection in projections if projection is not None]
+    busy = preparing or len(ids) > 1 or len(known) < len(ids) or any(
+        (projection.state not in transferable and not (
             projection.session_id == continues and projection.state == "done" and projection.line_code == "transcript_missing"
         ))
         or (db_uri is not None and projection.harness in ("codex_engine", "anton")
@@ -215,7 +224,7 @@ def _holder(*, session: Session, db_uri: str | None, trees: Sequence[FactoryBran
         for projection in known
     )
     # A Codex tab with no hooks reaching Cowork never reads idle, so only its End agent frees the folder.
-    codex_terminal = busy and preparing is None and len(ids) == len(known) == 1 and (
+    codex_terminal = busy and not preparing and len(ids) == len(known) == 1 and (
         known[0].harness == "codex_tab" and known[0].watch_level != "full" and known[0].state != "done"
     )
     return Holder(
@@ -261,16 +270,22 @@ def _stop_and_transfer(*, session: Session, db_uri: str, trees: Sequence[Factory
         if all(tree.holder_session_id == incoming for tree in trees) and trees:
             return
         raise _held(holder, "holder_changed")
-    if holder.holder_session_id:
-        current = session.get(FactorySessionRow, holder.holder_session_id)
-        if current and current.projection["state"] == "idle":
-            # The incoming agent's go takes the folders, so the sidecar asks for this Stop, not the user.
-            claim_stop(session, current, request=StopRequest(session_id=current.session_id), ready_only=False,
-                       at=datetime.now(UTC), requested_by="sidecar")
-            if current.projection["state"] != "stopped":
-                raise _held(holder, "holder_changed")
+    stop_idle_holder(session=session, holder=holder)
     for tree in trees:
         tree.holder_session_id = incoming
+
+
+def stop_idle_holder(*, session: Session, holder: Holder) -> None:
+    """Record the Stop of an idle holder whose branch another agent takes, so it accepts no more work."""
+    if not holder.holder_session_id:
+        return
+    current = session.get(FactorySessionRow, holder.holder_session_id)
+    if current and current.projection["state"] == "idle":
+        # The incoming agent's go takes the folders, so the sidecar asks for this Stop, not the user.
+        claim_stop(session, current, request=StopRequest(session_id=current.session_id), ready_only=False,
+                   at=datetime.now(UTC), requested_by="sidecar")
+        if current.projection["state"] != "stopped":
+            raise _held(holder, "holder_changed")
 
 
 def authority(*, session: Session, db_uri: str, owner: str, session_id: str) -> Authority:

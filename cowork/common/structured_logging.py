@@ -89,6 +89,9 @@ EVENT_FIELDS = frozenset(
         # (cowork.services.artifact_heal_sweep.run_heal_sweep).
         "failed_count",
         "retried_count",
+        # The branch volumes the daily task gave a date to go
+        # (cowork.factory.branch_volume_tasks.run_daily_delete).
+        "dated_count",
         # A turn request's size and the cap it was shed to fit
         # (cowork.turnqueue.producer._fit_request).
         "request_bytes",

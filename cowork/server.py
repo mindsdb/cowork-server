@@ -95,6 +95,7 @@ from cowork.common.settings.app_settings import (
 )
 from cowork.common.settings.secret_files import file_variable, process_secret
 from cowork.dev_setup import run_dev_setup
+from cowork.factory.branch_volume_tasks import cancel_volume_tasks
 from cowork.factory.hook_listener import start_hook_listener, stop_hook_listener
 from cowork.factory.start import refuse_newer_data_at_start
 from cowork.scheduler import start_scheduler, stop_scheduler, wait_for_scheduled_notices, wait_for_scheduled_runs
@@ -271,11 +272,11 @@ async def _end_remote_turns() -> None:
     """End this replica's turns for a shutdown, where turns run remotely.
 
     Refuses new turns and cancels the scheduler's poll loop and the artifact
-    self-heals and heal sweep it started, then ends every turn in flight:
+    self-heals, heal sweep and branch volume tasks it started, then ends every turn in flight:
     RunRegistry.shutdown writes each remote turn's controller cancel flag, and
     the turn's relay saves it as interrupted and writes response.failed to its
     stream. Only then does it wait for the poll loop, which finishes a database
-    read it was in before it stops, for the self-heals and the sweep to unwind,
+    read it was in before it stops, for those tasks to unwind,
     and for the scheduled runs those turns belonged to, so each run's record
     lands.
     TURN_SHUTDOWN_GRACE_SECONDS bounds all of it. Each step does nothing for
@@ -291,8 +292,9 @@ async def _end_remote_turns() -> None:
     poll_loop = stop_scheduler()
     self_heals = cancel_self_heals()
     heal_sweep = cancel_heal_sweep()
+    volume_tasks = cancel_volume_tasks()
     _log_cancelled_turns(await registry.shutdown(timeout_seconds=remaining()))
-    stopping = [task for task in (poll_loop, heal_sweep, *self_heals) if task is not None]
+    stopping = [task for task in (poll_loop, heal_sweep, *self_heals, *volume_tasks) if task is not None]
     if stopping:
         await asyncio.wait(stopping, timeout=remaining())
     # A run waiting on a ZDR refusal's model list refresh stops waiting; its fallback would be refused anyway.

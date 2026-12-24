@@ -1282,7 +1282,7 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
                                "factory_memory_sources", "factory_project_library_folders", "library_unlisted_files",
                                "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
                                "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings",
-                               "factory_coordinator_suggestions", "factory_linear_writes",
+                               "factory_coordinator_suggestions", "factory_linear_writes", "factory_branch_volumes",
                                "factory_project_shared_contexts", "factory_project_modes",
                                "factory_project_claude_trust"} | {"factory_work_item_counters"})
             assert send_columns(connection) == head_send_columns - {
@@ -1649,7 +1649,8 @@ def test_the_trust_folders_revision_gives_each_hosted_tab_an_empty_list_and_each
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
             before = {
-                (table, column) for table, column in all_columns(connection) if table not in MESSAGE_SESSION_TABLES | FINDINGS_TABLES
+                (table, column) for table, column in all_columns(connection)
+                if table not in MESSAGE_SESSION_TABLES | FINDINGS_TABLES | {"factory_branch_volumes"}
             } - MESSAGE_SESSION_MAIL_COLUMNS | {("factory_session_rows", "coordinator_first_started_at")}
             command.downgrade(config, f"{CLAUDE_TRUST_REVISION}@f9385735928f")
             assert all_columns(connection) == before - {
@@ -1716,7 +1717,7 @@ def test_the_claude_trust_rollback_drops_its_branch_alone_and_leaves_factory_m0s
             assert "factory_project_claude_trust" not in inspect(connection).get_table_names()
             assert all_columns(connection) == {
                 (table, column) for table, column in head_columns
-                if table not in {"factory_project_claude_trust", *MESSAGE_SESSION_TABLES, *FINDINGS_TABLES}
+                if table not in {"factory_project_claude_trust", "factory_branch_volumes", *MESSAGE_SESSION_TABLES, *FINDINGS_TABLES}
             } - MESSAGE_SESSION_MAIL_COLUMNS - {
                 ("factory_hosted_tabs", "trust_folders"), ("asks", "go_start_line_without_plugin"),
                 ("asks", "launch_failure_folder"), ("asks", "skill_step_id"), ("factory_events", "turn_index"),
@@ -1758,9 +1759,11 @@ def test_the_message_sessions_rollback_drops_its_tables_and_columns_alone_and_ke
             head_columns = all_columns(connection)
             command.downgrade(config, rollback)
             before = all_columns(connection)
-            # The turn index's revision sits above this one, so its column goes and comes back with it.
+            # The turn index's and the branch volumes' revisions sit above this one, so what they add goes and comes back
+            # with it.
             dropped = MESSAGE_SESSION_MAIL_COLUMNS | {("factory_events", "turn_index")}
-            assert before == {col for col in head_columns if col[0] not in MESSAGE_SESSION_TABLES} - dropped
+            assert before == {col for col in head_columns
+                              if col[0] not in MESSAGE_SESSION_TABLES | {"factory_branch_volumes"}} - dropped
             connection.exec_driver_sql(
                 "INSERT INTO factory_mail (id, user_id, project_id, to_session, kind, chain_id, subject, body,"
                 " created_at) VALUES ('mail_1', 'owner', 'project', 'writer', 'notice', 'c', 's', 'b',"
@@ -1771,7 +1774,7 @@ def test_the_message_sessions_rollback_drops_its_tables_and_columns_alone_and_ke
                 ("mail_1", None, None),
             ]
             assert {(table, column) for table, column in all_columns(connection) - before
-                    if table not in MESSAGE_SESSION_TABLES} == dropped
+                    if table not in MESSAGE_SESSION_TABLES | {"factory_branch_volumes"}} == dropped
             connection.exec_driver_sql(
                 "INSERT INTO factory_project_message_sessions (project_id, names) VALUES (?, '[\"lead-*\"]')",
                 (UUID(factory_work_item_project).hex,),
@@ -1851,7 +1854,7 @@ def test_factory_tables_stay_out_of_the_apps_metadata():
         *THREAD_TABLES,
         "library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_send_records",
         "factory_project_library_folders", "library_unlisted_files",
-        "factory_branch_worktrees", "factory_branch_leases", "factory_worktree_ports", "factory_lifecycle_operations",
+        "factory_branch_worktrees", "factory_branch_leases", "factory_branch_volumes", "factory_worktree_ports", "factory_lifecycle_operations",
         "factory_inbox_read_state",
         "factory_session_rows", "factory_mail", "engine_adapter_cursor", "engine_adapter_windows",
         "factory_library_views", "factory_library_work_item_filters", "factory_agents_views",
@@ -2374,7 +2377,7 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
                 "factory_claude_usage_periods",
                 "factory_mindshub_reads", "factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
                 "factory_memory_sources", "factory_inbox_read_state", "factory_change_turns", "factory_plan_estimates", "factory_work_item_comments",
-                "factory_hook_timings", "factory_coordinator_suggestions", "factory_linear_writes",
+                "factory_hook_timings", "factory_coordinator_suggestions", "factory_linear_writes", "factory_branch_volumes",
             } - later_tables | {"factory_work_item_counters"}
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
@@ -2432,7 +2435,7 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
                 head_tables - FINDINGS_TABLES - HARNESS_MEASUREMENT_TABLES - THREAD_TABLES - TEXT_INDEX_TABLES - {"factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
                                "factory_memory_sources", "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
                                "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings",
-                               "factory_coordinator_suggestions", "factory_linear_writes"} - tray_tables
+                               "factory_coordinator_suggestions", "factory_linear_writes", "factory_branch_volumes"} - tray_tables
                 | {"factory_work_item_counters"}
             )
 
@@ -2684,7 +2687,7 @@ def test_the_project_modes_rollback_drops_only_the_kept_picks_and_leaves_the_sib
 
             assert lineage.factory_heads(connection=connection) == PROJECT_MODES_ROLLBACK_HEADS
             assert set(inspect(connection).get_table_names()) == (
-                head_tables - {"factory_project_modes"} - MESSAGE_SESSION_TABLES - FINDINGS_TABLES
+                head_tables - {"factory_project_modes", "factory_branch_volumes"} - MESSAGE_SESSION_TABLES - FINDINGS_TABLES
             )
             assert "repository_add" in columns(connection, "asks")
             assert {"repositories", "repositories_from"} <= columns(connection, "factory_coordinator_suggestions")

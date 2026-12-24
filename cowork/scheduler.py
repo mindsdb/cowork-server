@@ -2132,6 +2132,7 @@ def _poll(
 
 
 async def _scheduler_loop(*, agent_warmup: asyncio.Task | None = None) -> None:
+    from cowork.factory.branch_volume_tasks import start_volume_tasks
     from cowork.services.artifact_autopublish import start_due_self_heals
     from cowork.services.artifact_heal_sweep import start_heal_sweep
 
@@ -2179,6 +2180,9 @@ async def _scheduler_loop(*, agent_warmup: asyncio.Task | None = None) -> None:
         # no request: one replica of the cluster claims it once per
         # self-heal interval, in a task of its own.
         start_heal_sweep()
+        # The hand-offs of branch volumes whose server died, the pods of
+        # closed work items, and once a day the volumes whose time is over.
+        start_volume_tasks()
 
 
 def start_scheduler(*, agent_warmup: asyncio.Task | None = None) -> None:
