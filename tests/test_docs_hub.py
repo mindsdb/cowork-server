@@ -21,7 +21,8 @@ def test_publish_hands_the_relay_a_doc_message_without_the_doc(tmp_path):
     topic = doc_topic(tmp_path)
     hub.publish(topic, {"type": "doc.updated", "artifactId": "a-1", "rev": 4, "by": "user",
                         "clientId": "tab-1", "touched": {"t": ["b"]}, "removed": {}, "doc": {"rev": 4}})
-    assert sent == [{"type": "doc.updated", "rev": 4, "clientId": "tab-1", "origin": hub.origin, "topic": topic}]
+    assert sent == [{"type": "doc.updated", "rev": 4, "clientId": "tab-1", "origin": hub.origin, "topic": topic,
+                     "wrote": {"by": "user", "touched": {"t": ["b"]}}}]
 
 
 def test_publish_hands_the_relay_a_conversation_event_whole():

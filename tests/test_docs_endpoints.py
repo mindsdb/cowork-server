@@ -946,6 +946,32 @@ def test_a_nudge_for_the_write_on_disk_sends_the_doc_with_the_writers_client_id(
     assert f["doc"]["tabs"][0]["blocks"][0]["text"] == "Agent."
 
 
+def test_a_nudge_names_the_agents_blocks_when_a_person_wrote_last_in_its_batch(tmp_path):
+    import asyncio
+
+    from cowork.api.v1.endpoints import docs
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.docs.hub import NUDGE
+    from cowork.docs.service import create_doc, ops_change
+    from cowork.docs.store import Write, mutate_batch
+
+    made = create_doc(tmp_path, title="Plan", markdown="One.\n\nTwo.", by="user")
+    first, second = (b["id"] for b in made.doc["tabs"][0]["blocks"])
+    mutate_batch(made.folder, [Write(ops_change([{"op": "update", "id": i, "set": {"text": by}}], by=by), by)
+                               for i, by in ((first, "agent"), (second, "user"))])
+    wrote = {"by": "agent", "touched": {made.doc["tabs"][0]["id"]: [first]}}
+
+    def frame(event):
+        sent, *_marks = asyncio.run(docs._nudged(made.folder, event, last_rev=0, last_mtime=0, pending_rev=-1,
+                                                 scope=LOCAL_SCOPE))
+        return _sse_frame(sent)[1]
+
+    told = frame({"type": NUDGE, "rev": 3, "wrote": wrote})
+    assert (told["by"], told["touched"]) == ("agent", wrote["touched"])
+    # An older replica doesn't say: the file's last write is shown.
+    assert frame({"type": NUDGE, "rev": 3})["by"] == "user"
+
+
 def test_two_nudges_after_both_writes_send_one_frame_without_the_first_writers_client_id(monkeypatch, tmp_path):
     """The client's own write N went through another replica, then the agent wrote
     N+1. The nudge for N already reads N+1 and sends nothing (with the client's

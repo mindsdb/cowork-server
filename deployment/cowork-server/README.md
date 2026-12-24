@@ -389,6 +389,12 @@ tools its pod does not have. It also needs `COWORK_ASK_USER_ENABLED` on (the
 default), because doc tools answer the pod over the stdin only an interactive
 turn keeps open.
 
+`COWORK_DOC_COEDIT` lets several people edit one doc at once: the server keeps
+an hour of applied edits per doc in Redis and carries a late edit over them.
+Every environment keeps the code default `false`. Turn it on only once every
+replica runs a server with this setting: one without it writes no log, so the
+editors read the doc again after each of its edits. No text is lost either way.
+
 Deploy this server only with the capability-aware Cowork client image. An older
 client does not send the expected-organization header and receives 426. The
 current client also sends no header until its access token carries a readable

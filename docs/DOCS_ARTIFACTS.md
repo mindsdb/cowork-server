@@ -100,8 +100,18 @@ The write path:
 - serialises writers of one doc on its lock, which holds across processes too (the artifact's `.revisions/.lock`), so two replicas serving one shared tree never write the same rev;
 - keeps one version per editing session: when a session ends, the doc as it left it is kept. A session is one reply of the agent's (`turn`, which the doc tools name per turn), or a stretch of people's typing that ends after a five-minute pause, after thirty minutes, or when a new reply of the agent's writes. A reply starts a session with its first write only: when people type while the agent works, its later writes join their session, which then has `agent: true`. `people` lists the ids of those who typed, never the person whose agent wrote. The newest 100 are kept, and only as many as fit in 50 MB, always at least one;
 - writes nothing when the lock was taken over meanwhile (a pause past its 30 seconds): the edits answer `busy`;
-- keeps, in the doc file's `applied` field, the number of the last edit of the 50 newest clients, so an edit sent twice lands once. The docs API, its events, the kept versions, exports and the agent's reads leave the field out; the artifact routes that serve `doc.cdoc.json` as a file do not;
+- keeps, in the doc file's `applied` field, the number of the last edit of the 50 newest clients, so an edit sent twice lands once. A client is kept there as a digest, so the file names no one, and the docs API, its events, the kept versions, exports and the agent's reads leave the field out;
 - for the person's writes, answers `undo`, the ops that put that write back, worked out under the same lock. It is left out when a later edit of someone else in the same batch changed the same blocks.
+
+With `COWORK_DOC_COEDIT` on, several people edit one doc at once:
+
+- An editor numbers its edits (`seq`) and names the doc each was made on: its rev and its file's hash. Text is sent as what was typed (`text`, `split`, `merge`), not as whole blocks.
+- `cowork.docs.changelog` keeps the edits of the last hour per doc, 2000 batches and 4 MB at most: in Redis (`cowork:doclog:<topic>`) where replicas share it, otherwise in memory. Each batch names the file's hash before and after it, so batches form a chain, and a chain that doesn't end at the file is not used.
+- An edit made on an older doc is carried over the edits applied since (`cowork.docs.rebase`, `cowork.docs.steps`). Two people's text in one block both stay. An edit that would lose someone's text is refused: `gone` (the block was deleted), `changed` (someone changed the block it deletes or replaces) or `reload` (the log doesn't reach back that far).
+- An editor that names no base is an older one, and its whole-block write is refused as `stale` when someone else changed that block in the last ten seconds.
+- Losing the log loses no text. While Redis doesn't answer, edits of the newest doc are saved and older ones answer `busy`; the log takes at most a second of one hold of the lock.
+
+With it off there is no log, and an edit that names its base is taken only when that base is the newest doc.
 
 Then `cowork.docs.sync.after_batch` announces the batch on the in-process hub (`cowork.docs.hub`), one event to the editors and one per edit to the chats, and for a shared doc schedules its republish. The editors' event names a `clientId` only when the whole batch is that client's.
 
@@ -118,8 +128,10 @@ Everything is under `/api/v1/docs` and addressed like the artifact workspace rou
 | Method | Path | What |
 | --- | --- | --- |
 | POST | `/` | Create a doc the person starts: `{projectId, title, markdown?}` |
-| GET | `/{project}/{artifact}` | `{doc, card, capabilities, originConversationId}`; the card (with the share's access) for the owner only. `capabilities.themes` says this server keeps a doc's theme. |
+| GET | `/{project}/{artifact}?clientId=` | `{doc, card, capabilities, originConversationId}`; the card (with the share's access) for the owner only. `capabilities.themes` says this server keeps a doc's theme. With `clientId` also `hash`, `lastSeq` (that client's last edit in the doc) and `evictedRev`. |
 | POST | `/{project}/{artifact}/ops` | `{ops, tab?, ifRev?, clientId?}` → `{doc, rev, results, touched, removed, unlinked, undo}`; 409 for `stale`. `unlinked` lists the charts that kept their data without their table. The editor's Cmd+Z sends `undo` back. |
+| POST | `/{project}/{artifact}/ops` | The same with `seq`, `baseRev`, `baseHash` and `clientId`: `{coedit, lastSeq, batches, undo}`, the batches applied since that base with this edit in them, or `reload: true` in place of `batches`; 409 for `gone`, `changed`, `reload`, `stale` and `unknown` |
+| GET | `/{project}/{artifact}/changes?clientId=&rev=&hash=` | What was applied since that state: `{coedit, canEdit, lastSeq, batches}`, or `reload: true` in place of `batches`. The caller's own edits carry `own` and `seq`; nobody else's ids are in it. |
 | POST | `/{project}/{artifact}/images` | An image's bytes (PNG, JPEG, GIF or WebP, 10 MB at most), kept beside the doc as `images/<hash>.<ext>` → `{src}`, for the editor's next insert |
 | GET | `/{project}/{artifact}/events` | SSE `doc.updated` with the doc. Hears other replicas' writes through the relay, and catches writes no hub announced by watching the file. |
 | GET | `/{project}/{artifact}/export?format=md\|html\|docx\|pdf` | Download. Word and PDF are made as an artifact's export makes them (the fetch-free inliner, the Word writer, and for PDF the render service a deployment configures); the read's `capabilities.exportFormats` says which this deployment offers. They carry images beside the doc; a web image is left out, never fetched. |
