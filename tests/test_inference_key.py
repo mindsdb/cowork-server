@@ -83,6 +83,31 @@ class TestInferenceCredential:
         assert runtime_credential.get_minds_credential() is None
         assert inference_api_key_str(settings, Provider.MINDS_CLOUD) == expected
 
+    @pytest.mark.parametrize("stored, expected", [(None, ""), ("mdb_stored", "mdb_stored")])
+    def test_a_sign_in_and_out_during_a_turn_never_bills_the_login_token(self, stored, expected):
+        from pydantic import SecretStr
+
+        from cowork.common.settings.user_settings import (
+            Provider,
+            UserSettings,
+            get_user_settings,
+            inference_api_key_str,
+            use_turn_settings,
+        )
+        from cowork.db.scoped import LOCAL_SCOPE
+
+        # The turn loads signed out; the sign-in and sign-out both land while it runs.
+        turn = UserSettings(minds_api_key=SecretStr(stored) if stored else None)
+        with use_turn_settings(LOCAL_SCOPE, turn):
+            runtime_credential.hand_over("jwt", ORG_A)
+            settings = get_user_settings(LOCAL_SCOPE)
+            # Only the copy is marked, never the turn's shared snapshot.
+            assert (settings._runtime_minds_credential, turn._runtime_minds_credential) == (True, False)
+            runtime_credential.clear_minds_credential()
+
+            assert inference_api_key_str(settings, Provider.MINDS_CLOUD) == expected
+            assert inference_api_key_str(get_user_settings(LOCAL_SCOPE), Provider.MINDS_CLOUD) == expected
+
     def test_a_stored_key_with_no_desktop_login_still_bills(self):
         from pydantic import SecretStr
 
@@ -400,6 +425,53 @@ class TestRoute:
         assert response.status_code == 200
         refresh.assert_called_once_with("jwt", ORG_A)
         assert runtime_credential.get_organization() == ORG_A
+
+    def test_a_read_during_sign_in_never_gets_the_login_token(self, client, monkeypatch):
+        seen = []
+        reader = threading.Thread(target=lambda: seen.append(runtime_credential.get_inference_credential()))
+        pin = runtime_credential.set_organization
+
+        def read_before_the_pin(organization_id):
+            # Another thread bills between the token landing and its organization.
+            reader.start()
+            reader.join(0.2)
+            pin(organization_id)
+
+        monkeypatch.setattr(runtime_credential, "set_organization", read_before_the_pin)
+        with patch("cowork.api.v1.endpoints.runtime_credential.refresh_inference_key"):
+            client.put("/api/v1/runtime-credential/minds", json={"value": "jwt", "organization_id": ORG_A})
+        reader.join(5)
+
+        assert seen == [None]
+
+    def test_a_sign_out_waits_for_a_hand_over_in_progress(self):
+        # Interleaved, it could clear the token before the hand-over and the organization after it.
+        runtime_credential.hand_over("jwt", ORG_A)
+        sign_out = threading.Thread(target=runtime_credential.clear_minds_credential)
+        with runtime_credential._pair_lock:
+            sign_out.start()
+            sign_out.join(0.2)
+            held = (runtime_credential.get_minds_credential(), runtime_credential.get_organization())
+        sign_out.join(5)
+
+        assert held == ("jwt", ORG_A)
+        assert runtime_credential.get_hand_over() == (None, None)
+
+    def test_the_organization_read_waits_for_the_pin(self, monkeypatch):
+        seen = []
+        reader = threading.Thread(target=lambda: seen.append(runtime_credential.get_hand_over()))
+        pin = runtime_credential.set_organization
+
+        def read_before_the_pin(organization_id):
+            reader.start()
+            reader.join(0.2)
+            pin(organization_id)
+
+        monkeypatch.setattr(runtime_credential, "set_organization", read_before_the_pin)
+        runtime_credential.hand_over("jwt", ORG_A)
+        reader.join(5)
+
+        assert seen == [("jwt", ORG_A)]
 
     def test_a_token_without_an_org_keeps_the_pin(self, client):
         runtime_credential.set_organization(ORG_A)

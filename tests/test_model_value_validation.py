@@ -512,6 +512,76 @@ def test_load_pending_skips_write_diff_sentinels(catalog):
         session.close()
 
 
+@pytest.fixture
+def desktop_login():
+    """Signed in on Desktop with an organization mounted; nothing stored before or after."""
+    from datetime import datetime, timedelta, timezone
+
+    from cowork.common.settings import runtime_credential
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.db.session import get_open_session
+    from cowork.services.settings import SettingService
+
+    session = get_open_session()
+    svc = SettingService(session, LOCAL_SCOPE)
+
+    def _clear():
+        runtime_credential.clear_minds_credential()
+        for key in ("minds_api_key", "minds_url", "planning_provider"):
+            try:
+                svc.delete_setting(key)
+            except ValueError:
+                pass
+
+    try:
+        _clear()
+        svc.save_all({"minds_url": "https://api.mindshub.ai", "planning_provider": "minds_cloud"})
+        runtime_credential.set_minds_credential("login-token")
+        runtime_credential.set_organization("org-a")
+        runtime_credential.set_inference_key(runtime_credential.InferenceKey(
+            value="mdb_turn", organization_id="org-a", instance_id="desktop",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=30),
+        ))
+        yield svc
+    finally:
+        _clear()
+        session.close()
+
+
+@pytest.mark.parametrize(
+    "stored, saved, sent",
+    [
+        (None, {}, None),
+        ("mdb_stored", {}, "mdb_stored"),
+        ("mdb_stored", {"minds_api_key": "***"}, "mdb_stored"),
+        ("mdb_stored", {"minds_api_key": "mdb_new"}, "mdb_new"),
+        ("mdb_stored", {"minds_api_key": ""}, None),
+    ],
+    ids=["no-key", "stored-key", "masked-key", "key-in-this-save", "key-cleared-in-this-save"],
+)
+def test_a_sign_out_mid_save_never_sends_the_login_token(catalog, desktop_login, stored, saved, sent):
+    from cowork.common.settings import runtime_credential
+
+    if stored:
+        desktop_login.upsert_setting("minds_api_key", stored)
+    pending = desktop_login.load_pending({**saved, "planning_model": "not-a-model"})
+    runtime_credential.clear_minds_credential()
+
+    reason = _reject(pending, "planning_model", "not-a-model")
+
+    assert [key for _url, key in catalog] == ([sent] if sent else [])
+    assert (reason is not None) == bool(sent)
+
+
+@pytest.mark.parametrize("saved", [{}, {"minds_api_key": ""}], ids=["model-only", "key-cleared-in-this-save"])
+def test_a_signed_in_save_is_checked_with_the_mounted_organizations_key(catalog, desktop_login, saved):
+    desktop_login.upsert_setting("minds_api_key", "mdb_stored")
+    pending = desktop_login.load_pending({**saved, "planning_model": "not-a-model"})
+
+    assert _reject(pending, "planning_model", "not-a-model") is not None
+    assert [key for _url, key in catalog] == ["mdb_turn"]
+
+
 # ── The deprecated-but-live `latest:` namespace ──────────────────────
 
 
