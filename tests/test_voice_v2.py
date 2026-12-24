@@ -297,7 +297,10 @@ def route_env(monkeypatch):
     from cowork.api.v1.endpoints import voice as voice_ep
     from cowork.services.mindshub_zdr import ZdrState
 
-    state = SimpleNamespace(enabled=True, usable=True, access=tool_router.Access(error="no_model"))
+    from cowork.services import computer
+
+    state = SimpleNamespace(enabled=True, usable=True, desktop=True, access=tool_router.Access(error="no_model"))
+    monkeypatch.setattr(computer, "on_desktop", lambda: state.desktop)
 
     async def zdr(request, scope):
         return ZdrState.OFF
@@ -324,6 +327,17 @@ async def _post(job: str, body: dict) -> httpx.Response:
 async def test_the_route_is_404_with_the_flag_off(route_env):
     route_env.enabled = False
     assert (await _post("resolve", {"say": "minimize this", "given": FORM})).status_code == 404
+
+
+async def test_the_v2_routes_are_the_desktops_only(route_env):
+    # On by default since ENG-5836, desktop only: cloud and web voice never reach them.
+    route_env.desktop = False
+    assert (await _post("resolve", {"say": "minimize this", "given": FORM})).status_code == 404
+    assert (await _post("confirm", {"action": "send", "heard": ["wait"]})).status_code == 404
+    route_env.desktop = True
+    got = await _post("confirm", {"action": "send", "question": "Send it?", "yes": "yes", "said": "OK.", "heard": ["wait"]})
+    assert got.status_code == 200 and got.json() == {"choice": "stop", "why": "no_model"}
+    assert (await _post("confirm", {"action": "send", "heard": []})).json() == {"choice": "proceed"}
 
 
 async def test_the_route_answers_from_the_rules_with_no_decisions_model(route_env):

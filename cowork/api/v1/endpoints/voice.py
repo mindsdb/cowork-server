@@ -655,6 +655,15 @@ def _gathered_within_bounds(given: dict) -> dict:
     return {**given, "attempts": out[::-1]}
 
 
+def _v2_gate() -> None:
+    """Voice v2's routes are the desktop's: 404 with ``voice_v2_enabled`` off or off the desktop runtime, so cloud
+    and web voice never reach them."""
+    from cowork.services import computer
+
+    if not get_app_settings().voice_v2_enabled or not computer.on_desktop():
+        raise HTTPException(status_code=404, detail="Not Found")
+
+
 class VoiceConfirmRequest(BaseModel):
     """A change of mind after a yes: the action asked about, the question, their yes, what was said back, and what
     they said while it played (``heard``)."""
@@ -674,8 +683,7 @@ async def voice_v2_confirm(
 ) -> dict:
     """Whether the person changed their mind while their yes was confirmed (``voice_v2.confirm_change``):
     ``{choice: proceed | stop | change, why?}`` by their decisions model, failing closed. Gated as the v2 jobs."""
-    if not get_app_settings().voice_v2_enabled:
-        raise HTTPException(status_code=404, detail="Not Found")
+    _v2_gate()
     if (zdr := await _zdr_state(request, scope)) is not ZdrState.OFF:
         raise _refuse_under_zdr(zdr)
     if not await _computer_usable(scope, zdr):
@@ -699,12 +707,11 @@ async def voice_v2_decide(
     which request group the words join, ``next`` the backlog question; ``turn``
     is one utterance's route, group and single action in one decisions call,
     and turn and plan answers carry ``slow`` and ``expected_ms``. 404 with
-    ``voice_v2_enabled`` off; 403 under ZDR or with computer control off, as
+    ``voice_v2_enabled`` off or off the desktop; 403 under ZDR or with computer control off, as
     /consult. Any job's failure is a 200 with a fallback (an escalate where actions go). With no
     decisions model, the jobs that need one answer ``error: no_model`` (the
     rules still answer what they can)."""
-    if not get_app_settings().voice_v2_enabled:
-        raise HTTPException(status_code=404, detail="Not Found")
+    _v2_gate()
     if (zdr := await _zdr_state(request, scope)) is not ZdrState.OFF:
         raise _refuse_under_zdr(zdr)
     if not await _computer_usable(scope, zdr):
