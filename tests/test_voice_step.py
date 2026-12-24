@@ -229,7 +229,9 @@ def test_the_batch_cli_reads_requests_and_writes_replies(monkeypatch, capsys):
              {"id": "c2", "say": "no, M I N U R A", "context": {"memory": {"last_macro": {"macro": "search", "params": {
                  "text": "Menorah"}}}}}]
     monkeypatch.setattr("sys.stdin", io.StringIO("\n".join(json.dumps(x) for x in lines) + "\n"))
-    assert voice_step._main(["pick", "--rules-only"]) == 0
+    from evals.voice_agent import step_cli
+
+    assert step_cli._main(["pick", "--rules-only"]) == 0
     out = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
     assert [(o["id"], o["macro"]) for o in out] == [("c1", "app_open"), ("c2", "correct")]
     assert out[1]["rerun"] == {"macro": "search", "params": {"text": "MINURA"}} and out[1]["spelled"] == "MINURA"

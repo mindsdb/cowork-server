@@ -9,20 +9,15 @@ The call's memory (last place, object, value, candidates, last macro, an offer, 
 call) comes with each request; corrections ("no, M I N U R A", "the other one", "okay" after an offer, "no" after an
 either/or) answer from it and carry ``rerun``, the last macro with its params changed.
 
-Batch, offline (the client's eval runner)::
-
-    uv run python -m cowork.services.voice_step pick [--rules-only | --model NAME] < requests.jsonl > replies.jsonl
+Batch, offline (the client's eval runner): ``evals/voice_agent/step_cli.py``.
 """
 
 from __future__ import annotations
 
-import argparse
-import asyncio
 import difflib
 import json
 import logging
 import re
-import sys
 import time
 import unicodedata
 from dataclasses import dataclass, field
@@ -3741,43 +3736,3 @@ def _log(out: Pick, model_said: str = "") -> None:
     logger.info("voice step: %s by %s in %d ms", out.macro, out.by, out.ms,
                 extra={"event": "voice_step_pick", "macro": out.macro, "by": out.by, "asked": out.asked,
                        "model_said": model_said, "model": out.model, "error": out.error, "ms": out.ms})
-
-
-# ── batch CLI (the client's offline eval runner) ──
-
-def _main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m cowork.services.voice_step")
-    sub = parser.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("pick", help="one reply line per request line (stdin -> stdout)")
-    mode = p.add_mutually_exclusive_group()
-    mode.add_argument("--rules-only", action="store_true", help="the rules alone, offline (the default)")
-    mode.add_argument("--model", default="", help="also ask this decisions model when the rules are unsure")
-    p.add_argument("--provider", choices=("mindshub", "liquid"), default="mindshub")
-    p.add_argument("--env-file", default="~/.anton/.env")
-    args = parser.parse_args(argv)
-    access = None
-    if args.model:
-        from evals.voice_agent.run import target_for
-
-        target, _url = target_for(args.provider, args.env_file)
-        access = tool_router.Access(target=target, model=args.model)
-
-    async def run() -> None:
-        for line in sys.stdin:
-            if not line.strip():
-                continue
-            try:
-                req = json.loads(line)
-            except ValueError:
-                continue
-            out = await pick(str(req.get("say") or ""), req.get("context") or {}, access=access)
-            sys.stdout.write(json.dumps({"id": req.get("id"), **out.as_reply(), "place": out.place or None},
-                                        ensure_ascii=False) + "\n")
-            sys.stdout.flush()
-
-    asyncio.run(run())
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(_main())
