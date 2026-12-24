@@ -396,8 +396,8 @@ _APPENDED_CONTEXT = re.compile(r"^\[[^\n]*Anton-only context[^\n]*\]$", re.MULTI
 
 # anton hands the model a cell's result in labeled parts (format_cell_result):
 # what the cell printed under [output], then [logs], [stderr] and [error].
-# [shown to user] tells the model what print_to_user() showed, starting with
-# the text itself.
+# [shown to user] is a note to the model with an excerpt of what
+# print_to_user() showed, not what the cell printed.
 # anton's session appends [artifact lint] after a cell that changed an
 # artifact, and [live app] after a cell that relaunched a running live app.
 _CELL_RESULT_PART = re.compile(r"^\[(?:output|logs|stderr|shown to user|error|artifact lint|live app)\]\n", re.MULTILINE)
