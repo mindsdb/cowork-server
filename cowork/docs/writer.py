@@ -2,8 +2,8 @@
 
 Everyone who edits a doc, the person's editor and the agent alike, awaits
 ``submit``. The doc's writer takes what has gathered, applies it under the
-doc's lock with one file write (``store.mutate_batch``), answers each edit and
-then tells the editors, the chat and the publisher (``sync.after_batch``). It
+doc's lock with one file write (``store.mutate_batch``), tells the editors, the
+chat and the publisher (``sync.after_batch``) and then answers each edit. It
 rests between batches so that another replica gets the lock.
 
 The queue is in memory on purpose: whoever sent an edit keeps it until it is
@@ -134,16 +134,25 @@ def _frame(doc: Doc) -> Any:
     return doc["title"], doc.get("theme"), [(t["id"], t["title"]) for t in doc["tabs"]]
 
 
+def _client(edit: Edit) -> tuple[str | None, str | None]:
+    """A client is a person's: two people's clients may share a name."""
+    return edit.scope.user_id, edit.client_id
+
+
 def _changed_after(n: int, batch: list[tuple[Edit, Wrote]]) -> bool:
     """Whether a later edit of someone else in the batch changed what edit ``n`` did."""
     edit, wrote = batch[n]
     mine = _blocks(wrote.result)
+    added = {t["id"] for t in wrote.doc["tabs"]} - {t["id"] for t in wrote.before["tabs"]}
     for later, theirs in batch[n + 1:]:
-        if later.client_id is not None and later.client_id == edit.client_id:
+        if later.client_id is not None and _client(later) == _client(edit):
             continue
         # An edit that names no block (a restore, say) may have changed anything.
         blocks = _blocks(theirs.result)
         if not blocks or blocks & mine or _frame(theirs.before) != _frame(theirs.doc):
+            return True
+        # Undoing an added tab deletes it, with whatever was written into it since.
+        if any(added & (theirs.result or {}).get(part, {}).keys() for part in ("touched", "removed")):
             return True
     return False
 
@@ -159,6 +168,7 @@ class DocWriter:
         self._scope: TenantScope | None = None
         self._page_since: float | None = None  # when the page first fell behind the doc
         self._page_due = 0.0
+        self._batch_ended: float | None = None
         self._stop_at: float | None = None
 
     async def submit(self, edit: Edit) -> Written:
@@ -189,7 +199,7 @@ class DocWriter:
     def _refuse_queued(self) -> None:
         left, self._queue = self._queue, []
         if left:
-            logger.warning("doc edits left unwritten at shutdown", extra={
+            logger.warning("doc edits left unwritten", extra={
                 "event": "doc_edits_dropped", "artifact_slug": self._folder.name, "count": len(left)})
         for queued in left:
             if not queued.answer.done():
@@ -219,10 +229,12 @@ class DocWriter:
             if self._stop_at is None and self._page_since is not None and time.monotonic() >= self._page_due:
                 await self._render_page()
             if self._queue:
+                # Senders that wait for each answer leave the queue empty between their
+                # edits, so the rest is counted from the last batch, not from the queue.
+                if self._stop_at is None and self._batch_ended is not None:
+                    await asyncio.sleep(max(0.0, self._batch_ended + PAUSE_S - time.monotonic()))
                 await self._write(self._queue[:MAX_BATCH])
-                idle_since = time.monotonic()
-                if self._queue:
-                    await asyncio.sleep(PAUSE_S)
+                self._batch_ended = idle_since = time.monotonic()
                 continue
             if self._stop_at is not None:
                 continue
@@ -264,6 +276,8 @@ class DocWriter:
             for queued in batch:
                 if not queued.answer.done():
                     queued.answer.set_exception(RuntimeError("the doc's writer stopped; the edit may be saved"))
+            # The edits behind the batch were not saved, and nothing else would answer them.
+            self._refuse_queued()
             raise
         del self._queue[:len(outcomes)]
         written = [(q.edit, o) for q, o in zip(batch, outcomes, strict=False)

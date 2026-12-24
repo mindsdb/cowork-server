@@ -52,18 +52,20 @@ def _merged(batch: list[tuple[Edit, Wrote]], part: str) -> dict[str, list[str]]:
 def after_batch(folder: Path, doc: Doc, batch: list[tuple[Edit, Wrote]]) -> None:
     """The writer saved ``batch``, leaving ``doc``: one event for the editors, one per
     edit for the chats, and one republish."""
-    clients = {edit.client_id for edit, _wrote in batch}
+    # A client is a person's: two people's clients may share a name.
+    clients = {(edit.scope.user_id, edit.client_id) for edit, _wrote in batch}
     by_agent = [(edit, wrote) for edit, wrote in batch if edit.by == "agent"]
     # An editor lights up the blocks the agent wrote, so an event with any of its
     # edits names those alone.
     told = by_agent or batch
     announce_doc(folder, doc, by="agent" if by_agent else "user",
-                 client_id=clients.pop() if len(clients) == 1 else None,
+                 client_id=clients.pop()[1] if len(clients) == 1 else None,
                  touched=_merged(told, "touched"), removed=_merged(told, "removed"))
     for edit, wrote in batch:
         if edit.conversation_id:
             announce_in_chat(edit.conversation_id, wrote.doc, by=edit.by)
-    last = batch[-1][0]
+    # An org deployment republishes only with a project, which the agent's edits may not name.
+    last = next((edit for edit, _wrote in reversed(batch) if edit.project_id), batch[-1][0])
     republish.schedule(folder, scope=last.scope, project_id=last.project_id, artifact_id=doc["id"])
 
 

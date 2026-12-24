@@ -12,6 +12,7 @@ import pytest
 from cowork.db.scoped import LOCAL_SCOPE, TenantScope
 from cowork.db.units import FilesystemBusy, run_efs
 from cowork.docs import applied, sync, writer
+from cowork.docs.history import read_version, restore_change
 from cowork.docs.model import DocError
 from cowork.docs.service import create_doc, ops_change
 from cowork.docs.store import DOC_FILENAME, DOC_HTML, doc_lock, load_doc
@@ -347,10 +348,10 @@ async def test_a_writer_cancelled_mid_write_never_writes_its_batch_again(made, h
         await asyncio.sleep(0.05)
         (one,) = writer._writers[asyncio.get_running_loop()].values()
         one._task.cancel()
-        with pytest.raises(RuntimeError):
-            await sent
+    with pytest.raises(RuntimeError):
+        await sent
     await submit(made.folder, _edit(made.doc, 0, "After."))
-    assert _texts(made.folder).count("Once.") <= 1
+    assert _texts(made.folder).count("Once.") == 1
 
 
 async def test_an_agents_edit_is_announced_before_the_person_in_its_batch_is_answered(made, monkeypatch):
@@ -389,6 +390,69 @@ async def test_an_edit_after_a_stop_gets_a_writer_of_its_own(made, heard):
     await submit(made.folder, _edit(made.doc, 0, "A."))
     await writer.stop(timeout=0)
     assert (await submit(made.folder, _edit(made.doc, 0, "B."))).rev == 3
+
+
+async def test_undoing_an_added_tab_is_left_out_when_someone_else_wrote_into_it(made, heard):
+    tab = "t_abcd1234"
+    add = [{"op": "add_tab", "id": tab, "title": "New", "blocks": [{"type": "paragraph", "text": ""}]}]
+    insert = [{"op": "insert", "tab": tab, "position": "end", "markdown": "Agent's."}]
+    mine, _ = await asyncio.gather(
+        submit(made.folder, Edit(ops_change(add, by="user"), "user", LOCAL_SCOPE, client_id="t1")),
+        submit(made.folder, Edit(ops_change(insert, by="agent"), "agent", LOCAL_SCOPE)))
+    assert "undo" not in mine.result
+
+
+async def test_edits_queued_behind_a_cancelled_write_are_answered(made, heard, monkeypatch):
+    monkeypatch.setattr(writer, "MAX_BATCH", 1)
+    with doc_lock_held(made.folder):
+        sent = [asyncio.create_task(submit(made.folder, _edit(made.doc, n, "A."))) for n in (0, 1)]
+        await asyncio.sleep(0.05)
+        (one,) = writer._writers[asyncio.get_running_loop()].values()
+        one._task.cancel()
+    first, second = await asyncio.wait_for(asyncio.gather(*sent, return_exceptions=True), timeout=2)
+    assert isinstance(first, RuntimeError) and isinstance(second, DocError) and second.code == "busy"
+
+
+async def test_the_republish_takes_the_project_of_the_last_edit_that_names_one(made, heard):
+    await asyncio.gather(submit(made.folder, _edit(made.doc, 0, "Typed.", project_id="p1")),
+                         submit(made.folder, _edit(made.doc, 1, "Agent.", by="agent")))
+    (asked,) = heard["republish"]
+    assert asked["project_id"] == "p1"
+
+
+async def test_the_rest_holds_for_a_sender_that_waits_for_each_answer(made, heard, monkeypatch):
+    monkeypatch.setattr(writer, "PAUSE_S", 0.3)
+    clock = asyncio.get_running_loop().time
+    await submit(made.folder, _edit(made.doc, 0, "A."))
+    first = clock()
+    await submit(made.folder, _edit(made.doc, 0, "B."))
+    assert clock() - first >= 0.3
+    await asyncio.sleep(0.4)
+    quiet = clock()
+    await submit(made.folder, _edit(made.doc, 0, "C."))
+    assert clock() - quiet < 0.25
+
+
+async def test_two_peoples_clients_of_one_name_are_two_clients(made, heard):
+    mine, _ = await asyncio.gather(
+        submit(made.folder, _edit(made.doc, 0, "Mine.", scope=ANN, client_id="t1")),
+        submit(made.folder, _edit(made.doc, 0, "Theirs.", scope=BOB, client_id="t1")))
+    assert "undo" not in mine.result and heard["doc"][0]["client_id"] is None
+
+
+async def test_a_restore_queued_behind_an_edit_keeps_that_edit_in_the_version_it_replaces(made, heard, batches):
+    await submit(made.folder, _edit(made.doc, 1, "Agent.", by="agent"))
+    write = restore_change(made.folder, 1)
+    restore = Edit(write.change, "user", LOCAL_SCOPE, own_version=write.own_version)
+    batches.clear()
+    with doc_lock_held(made.folder):
+        sent = [asyncio.create_task(submit(made.folder, edit))
+                for edit in (_edit(made.doc, 0, "Person."), restore)]
+        await asyncio.sleep(0.05)
+    person, restored = await asyncio.gather(*sent)
+    assert batches == [2, 1] and (person.rev, restored.rev) == (3, 4)
+    assert _texts(made.folder) == ["Lead.", "Second."]
+    assert read_version(made.folder, person.rev)["tabs"][0]["blocks"][0]["text"] == "Person."
 
 
 async def until(ready, timeout: float = 3.0) -> None:
