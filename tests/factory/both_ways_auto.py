@@ -1060,7 +1060,9 @@ async def _auto_sign_off_opens_review(bench: Bench, cell: AutoCell) -> Opened:
 async def _agent_sign_off(bench: Bench, cell: AutoCell, kind: WorkKind, agent: FlowAgent) -> Opened:
     planted = plant(bench, kind=kind, flow_agent=agent, asker=_asker(cell))
     set_mode(bench, planted.item_id, _opening_mode(cell))
-    ask_id = _done(planted, StepDoneInput(agent_step="sign_off", summary=DRAFT))
+    # Review reports no high finding open, which Auto needs to sign it off. The base's ``step_done`` took no count.
+    count = {"open_high_findings": 0} if agent == "review" and "open_high_findings" in StepDoneInput.model_fields else {}
+    ask_id = _done(planted, StepDoneInput(agent_step="sign_off", summary=DRAFT, **count))
     if cell.variant == "send_back":
         # Auto's send says Send back, which only a click may answer.
         def answer(row: AskRow, by_auto: bool) -> Send:
