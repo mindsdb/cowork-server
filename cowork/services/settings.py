@@ -205,8 +205,9 @@ class SettingService:
             raise ValueError(f"Unknown setting: '{key}'")
 
     @staticmethod
-    def _raw_data(rows: list[Setting], *, include_runtime: bool = True) -> dict[str, str]:
+    def _raw_data(rows: list[Setting]) -> dict[str, str]:
         """Decrypted field → value map for ``rows``, before model validation.
+        Stored values only: ``_with_runtime_key`` adds the desktop login.
 
         Split out of ``_load`` so ``load_pending`` can overlay in-flight values
         on the same footing as stored ones (both plaintext at this point).
@@ -237,15 +238,6 @@ class SettingService:
                 data[row.key] = decrypted
             else:
                 data[row.key] = row.value
-        # The desktop app hands its MindsHub credential over at runtime instead
-        # of storing it, so overlay it here — the one point every reader of
-        # get_user_settings() goes through. It beats a stored row deliberately:
-        # an install upgrading from a build that persisted its key still has
-        # that row until the migration clears it, and a stale key must never
-        # shadow the live credential. Returns None outside local mode.
-        runtime_minds_key = get_minds_credential() if include_runtime else None
-        if runtime_minds_key:
-            data["minds_api_key"] = runtime_minds_key
         return data
 
     @staticmethod
@@ -264,17 +256,25 @@ class SettingService:
         return UserSettings(**data)
 
     @staticmethod
-    def _load(rows: list[Setting]) -> UserSettings:
-        data = SettingService._raw_data(rows, include_runtime=False)
+    def _with_runtime_key(data: dict[str, Any]) -> UserSettings:
+        """Settings from stored values, with the desktop's live login over any stored MindsHub key.
+
+        Both are recorded, so a sign-out after this falls back to the stored key, never the login token.
+        """
         stored_minds_key = data.get("minds_api_key")
+        # The live login wins: an upgraded install may still hold a stale stored key. None outside local mode.
         runtime_minds_key = get_minds_credential()
         if runtime_minds_key:
-            data["minds_api_key"] = runtime_minds_key
+            data = {**data, "minds_api_key": runtime_minds_key}
         settings = SettingService._effective_settings(data)
         if runtime_minds_key:
             settings._stored_minds_api_key = SecretStr(stored_minds_key) if stored_minds_key else None
             settings._runtime_minds_credential = True
         return settings
+
+    @staticmethod
+    def _load(rows: list[Setting]) -> UserSettings:
+        return SettingService._with_runtime_key(SettingService._raw_data(rows))
 
     @staticmethod
     def _is_set(key: str, settings: UserSettings, set_keys: set[str]) -> bool:
@@ -327,7 +327,7 @@ class SettingService:
         writers do, and treats a blank credential as unset, matching ``_load``.
         Read-only: nothing here touches the session.
         """
-        data = self._raw_data(self._fetch_all_rows())
+        data: dict[str, Any] = self._raw_data(self._fetch_all_rows())
         for key, value in (updates or {}).items():
             if key not in UserSettings.model_fields:
                 continue
@@ -337,7 +337,8 @@ class SettingService:
                 data.pop(key, None)  # clearing a key = unset, not empty-string
                 continue
             data[key] = value
-        return self._effective_settings(data)
+        # After the updates: a MindsHub key in this save is the stored key a sign-out falls back to.
+        return self._with_runtime_key(data)
 
     def list_settings(self) -> list[SettingResponse]:
         rows = self._fetch_all_rows()

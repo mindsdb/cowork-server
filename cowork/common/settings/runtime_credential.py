@@ -7,7 +7,7 @@ minutes must not outlive the process on disk, and a user-supplied API key is
 kept out of the settings table for the same reason the desktop keeps it out of
 ``.env``.
 
-``SettingService._raw_data`` overlays whatever is held here onto the stored
+``SettingService._with_runtime_key`` overlays whatever is held here onto the stored
 rows, so every reader of ``get_user_settings()`` picks it up with no further
 wiring: both harnesses, the publish and comments proxies, and the readiness
 gate behind ``/health``'s ``config_ready``.
