@@ -10,6 +10,9 @@ from cowork.factory.launch_frame import (
     CLAUDE_CODE_READS_APART, FACTORY_SAFETY_RULES, SIGN_OFF_STOP_TEXT, note_append_text,
 )
 from cowork.factory.shared_context import PLAN_SHARED_CONTEXT_INSTRUCTION, SHARED_CONTEXT_INSTRUCTION
+from cowork.factory.starter_skills import (
+    AGENT_SKILLS, FACTORY_PLUGIN_SKILL_PREFIX, SHARED_REVIEW_AGENTS, SHARED_REVIEW_SKILL,
+)
 
 #: Review's and PR review's sign-off stop as the base's frame wrote it, before Sign off sent its agent a line.
 BASE_SIGN_OFF_STOP_TEXT = (
@@ -98,6 +101,19 @@ def with_head_reads_apart(text: str) -> str:
     before the frame's last lines. Codex and the engine get no such line."""
     assert text.count(REACH_OTHER_AGENTS) == 1
     return text.replace(REACH_OTHER_AGENTS, f"{CLAUDE_CODE_READS_APART}\n{REACH_OTHER_AGENTS}")
+
+
+def with_head_shared_review(text: str, *, agent: str) -> str:
+    """A Build or Review frame ``text`` with the head's sentence that names the shared review skill, right after the
+    job skill's name. Claude Code's frame names both skills with the plugin's prefix."""
+    if agent not in SHARED_REVIEW_AGENTS:
+        return text
+    for prefix in (FACTORY_PLUGIN_SKILL_PREFIX, ""):
+        job = f" Your job skill is {prefix}{AGENT_SKILLS[agent]}."
+        if job in text:
+            assert text.count(job) == 1
+            return text.replace(job, f"{job} Load {prefix}{SHARED_REVIEW_SKILL} with it.")
+    return text
 
 
 def with_head_plan_hand_off(fixture: str) -> str:

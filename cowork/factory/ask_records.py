@@ -351,6 +351,9 @@ class Handoff(BaseModel):
     report_written: bool
     redo_of: str | None = None
     report_digest: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: How many high findings Review reported open with its sign-off (``handoffs.StepDoneInput.open_high_findings``).
+    #: Auto signs off Review only at zero (``auto_mode._sign_off``).
+    open_high_findings: int | None = Field(default=None, exclude_if=lambda value: value is None)
     #: The picks the agent suggested for the next agent with this sign-off, kept until the person's Sign off opens
     #: that agent's ask on them (``cowork.factory.handoffs``). None with no suggestion, and while "Suggest each
     #: agent's picks" is off.

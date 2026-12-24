@@ -16,7 +16,8 @@
   the agent runs at. Auto never applies the plan's suggestion, so it never restarts an agent. A plan that its agent
   shows before a person answered a stop its skill puts ahead of the plan waits on the user too. While a click's
   approval holds the agent for a start again that has not happened yet, a plan it opens waits on the user;
-- Build's, Debug's and Review's Your sign-off: Sign off;
+- Build's, Debug's and Review's Your sign-off: Sign off. Review's waits on the user unless it reports that no high
+  finding of its vulnerability pass is open (``open_high_findings``);
 - an ``ask_user`` question that names a suggested option: that option. An Anton agent asks with Anton's own
   ``ask_user`` instead, and only its chat's answer route answers that question or an Anton approval card
   (``ask_broker.answers_in_chat``), so each waits on the user.
@@ -276,6 +277,9 @@ def _sign_off(*, row: AskRow, handoff: Handoff | None) -> AutoAnswer | None:
     # The agent's own report opened the sign-off. One the user opened from the work item's page waits on them.
     if (handoff is None or handoff.kind != "sign_off" or handoff.flow_agent not in AUTO_SIGN_OFF_AGENTS
             or row.source != "sidecar"):
+        return None
+    # A security hole Review left open is the person's to accept, and so is a Review that reported no count.
+    if handoff.flow_agent == "review" and handoff.open_high_findings != 0:
         return None
     return AutoAnswer(decision="sign_off")
 
