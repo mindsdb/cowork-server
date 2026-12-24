@@ -307,7 +307,10 @@ def observe_event(*, session: Session, event: FactoryEventRow) -> None:
             stop_now or state == "stopped" and not reviewing_replacement(session=session, ask_id=ask.ask_id, **scope)
         ):
             withdraw_in_transaction(session=session, row=ask, reason="coordinator_stopped")
-        elif abandoned or state in ("done", "failed") or ask.kind == "coordinator_restart" and state != "stopped":
+        elif abandoned or state in ("done", "failed") or (
+            # A coordinator at the start prompt of its confirmed Resume goes back to the stop this card offers.
+            ask.kind == "coordinator_restart" and state != "stopped" and not record.projection.get("held_stop")
+        ):
             withdraw_in_transaction(session=session, row=ask, reason="coordinator_state_changed")
         else:
             return

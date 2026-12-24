@@ -42,6 +42,7 @@ from cowork.factory.library_linear_markdown import ImageRefusal, inline_referenc
 from cowork.factory.linear_contracts import LinearRefusal
 from cowork.factory.linear_documents import DocumentBody, DocumentIdentity, DocumentProvider
 from cowork.factory.linear_library_provider import LibraryDocumentProvider, TargetKind
+from cowork.factory.linear_provider import LinearConnectionUnusable, LinearMutationRejected
 from cowork.factory.linear_writes import _connection
 from cowork.factory.models import FindingsSyncRow, LibraryPageRow, PageVersionRow
 from cowork.factory.notifier import notifier_for
@@ -273,6 +274,7 @@ def set_consent(*, db_uri: str, owner_user_id: str, work_item_id: str, enabled: 
     with linear_write_lock(work_item_id=work_item_id, target="findings"):
         # Stopping an active publication must work even when the old connection has gone offline.
         if not enabled:
+            stopped = None
             with write_transaction(db_uri=db_uri) as db:
                 scope = _scope(db, owner_user_id, work_item_id)
                 row = enabled_row(db, scope.page.page_id)
@@ -282,7 +284,10 @@ def set_consent(*, db_uri: str, owner_user_id: str, work_item_id: str, enabled: 
                     row.enabled = False
                     row.last_error = None
                     db.add(row)
-                    return sync_state(SyncTarget.model_validate(row.destination), scope, row)
+                    stopped = sync_state(SyncTarget.model_validate(row.destination), scope, row)
+            if stopped is not None:
+                notifier_for(db_uri=db_uri).publish_state_change()
+                return stopped
         if shown is None:
             raise LinearRefusal("destination_changed")
         with _destination(db_uri, owner_user_id, work_item_id) as (target, provider):
@@ -303,6 +308,7 @@ def set_consent(*, db_uri: str, owner_user_id: str, work_item_id: str, enabled: 
                 row.last_error = None
                 db.add(row)
                 state = sync_state(target, scope, row)
+            notifier_for(db_uri=db_uri).publish_state_change()
             if enabled:
                 run_sync(db_uri, target, provider)
                 with read_transaction(db_uri=db_uri) as db:
@@ -499,6 +505,25 @@ def _compare(db_uri: str, target: Target, remote: DocumentBody | None,
         prepared = result, result.compose(db_uri, target)
 
 
+def _stale_base(db: Session, target: Target, common: int) -> int | None:
+    """The oldest editor base that missed a change protected by this document's sync."""
+    # A dirty editor can miss a signed plan, a hand-off or a peer's save just as it can
+    # miss a Linear import. Keep all intervening findings, even between two local saves.
+    limit = col(PageVersionRow.version) - 1 if isinstance(target, SyncTarget) else common
+    earliest = db.exec(select(func.min(PageVersionRow.base_version)).where(
+        PageVersionRow.page_id == target.page_id, PageVersionRow.version > common,
+        col(PageVersionRow.base_version) < limit,
+    )).one()
+    if earliest is None or isinstance(target, SyncTarget):
+        return earliest
+    # Ordinary pages keep their local version policy unless the editor missed a Linear import.
+    imported = db.exec(select(PageVersionRow.version).where(
+        PageVersionRow.page_id == target.page_id, PageVersionRow.version > earliest,
+        PageVersionRow.version <= common, col(PageVersionRow.actor)["provider"].as_string() == "linear",
+    ).limit(1)).first()
+    return earliest if imported is not None else None
+
+
 def _compare_heads(db_uri: str, target: Target, remote: DocumentBody | None, *, incoming: _Incoming | None,
                    included_update: tuple[int, int] | None,
                    prepared: tuple[_ConflictHistory, bytes] | None) -> Push | _ConflictHistory | None:
@@ -513,9 +538,8 @@ def _compare_heads(db_uri: str, target: Target, remote: DocumentBody | None, *, 
         if remote is None:
             if row.common_version is not None:
                 raise LinearRefusal("document_unavailable")
-            if row.pending_version is not None:
-                # A lost create may still be hidden by the provider. Retry its original version at
-                # the reserved ID so a newer local draft cannot be mistaken for the version already sent.
+            if isinstance(target, PageSyncTarget) and row.pending_version is not None:
+                # Ordinary pages have a separate first-upload approval for text and images.
                 return Push(_version(db, page.page_id, row.pending_version), page.title, row.pending_version)
         else:
             text = remote.content if incoming is None else incoming.page.text
@@ -529,8 +553,8 @@ def _compare_heads(db_uri: str, target: Target, remote: DocumentBody | None, *, 
                 _confirmed(row, version=landed, remote=remote)
             elif row.pending_version is not None:
                 if row.common_version is None:
-                    # This ID was absent immediately before the reserved create. The document now at that
-                    # ID descends from the sent version even when a teammate edited it before the restart.
+                    # Only a create whose outcome is still unknown can remain pending here.
+                    # Explicit refusals never establish a common version for a re-adopted ID.
                     row.common_version = row.pending_version
                     row.pending_version = None
                 elif included_update == (row.common_version, row.pending_version) or (
@@ -556,26 +580,20 @@ def _compare_heads(db_uri: str, target: Target, remote: DocumentBody | None, *, 
                 return None
             # The unchanged document reads differently only when an image Linear stores has a file now.
             stored = incoming is not None and landed is None and text != base
-            if local == text or (local == base and digest == row.remote_digest and not stored):
+            same = local == text or (local == base and digest == row.remote_digest and not stored)
+            stale_base = None
+            if row.common_version is not None and page.head_version > row.common_version:
+                if not same or (isinstance(target, SyncTarget) and page.head_version > row.common_version + 1):
+                    stale_base = _stale_base(db, target, row.common_version)
+            if same and stale_base is None:
                 _confirmed(row, version=page.head_version, remote=remote)
                 db.add(row)
                 return None
-            # The editor can stay dirty while a remote read installs a new common head. Its later
-            # save still names the older edit base; do not send that draft over the remote edit.
-            stale_base = None
-            if row.common_version is not None and page.head_version > row.common_version:
-                earliest_base = db.exec(select(func.min(PageVersionRow.base_version)).where(
-                    PageVersionRow.page_id == target.page_id, PageVersionRow.version > row.common_version,
-                    col(PageVersionRow.base_version) < row.common_version,
-                )).one()
-                if earliest_base is not None and db.exec(select(PageVersionRow.version).where(
-                    PageVersionRow.page_id == target.page_id, PageVersionRow.version > earliest_base,
-                    PageVersionRow.version <= row.common_version,
-                    col(PageVersionRow.actor)["provider"].as_string() == "linear",
-                ).limit(1)).first() is not None:
-                    stale_base = earliest_base
-            if base is None or digest != row.remote_digest or local == base or stale_base is not None:
-                if base is None or local != base:
+            # The document API has no conditional update. After a lost reply a matching old
+            # digest could also mean a teammate reverted the write. Ask before replaying it.
+            uncertain_update = isinstance(target, SyncTarget) and row.pending_version is not None
+            if base is None or digest != row.remote_digest or local == base or stale_base is not None or uncertain_update:
+                if base is None or local != base or stale_base is not None:
                     edit_base = stale_base if stale_base is not None else row.common_version
                     history = _keep_conflict(db, page, row, edit_base, prepared)
                     if history is not None:
@@ -714,14 +732,24 @@ def _missing_findings_document(db_uri: str, target: SyncTarget, provider: Docume
         row.document_id = selected
         # A sent version belongs to its ID. It cannot confirm a write to the new one.
         row.pending_version = None
+        row.last_error = None
         db.add(row)
     return _DocumentRead(selected, remote)
+
+
+def _card_state(row: FindingsSyncRow | None) -> tuple[int | None, int | None, int | None, str | None, str | None] | None:
+    # A successful read also updates last_synced_at. Ignore that timestamp so refreshing
+    # the card in response to an event cannot turn into a loop of reads and events.
+    if row is None:
+        return None
+    return row.common_version, row.pending_version, row.conflict_version, row.document_url, row.last_error
 
 
 def run_sync(db_uri: str, target: Target, provider: DocumentProvider, *,
              stopping: Callable[[], bool] = lambda: False) -> bool:
     """Bring both copies in step. True when a replaced image still has to go, since a teammate edited meanwhile."""
     before = None
+    reserved_version = None
     try:
         with read_transaction(db_uri=db_uri) as db:
             scope, row = granted(db, target)
@@ -729,6 +757,7 @@ def run_sync(db_uri: str, target: Target, provider: DocumentProvider, *,
             unconfirmed = row.common_version is None
             pending_version = row.pending_version
             before = scope.page.head_version
+            card = _card_state(row)
             pending_update = None
             if isinstance(target, SyncTarget) and row.common_version is not None and row.pending_version is not None:
                 pending_update = (row.common_version, row.pending_version, row.remote_digest,
@@ -755,7 +784,12 @@ def run_sync(db_uri: str, target: Target, provider: DocumentProvider, *,
 
         remote = read()
         if remote is None and unconfirmed and isinstance(target, SyncTarget):
+            reserved = doc_id
             doc_id, remote = _missing_findings_document(db_uri, target, provider, reserved=doc_id, pending=pending_version)
+            if remote is None and doc_id != reserved and pending_version is not None:
+                # Both lookups can miss an older client's document during one outage. Leave
+                # the new reservation queued. A fresh pass checks both IDs again before creating.
+                return False
         push = compare(remote)
         images_only = push is None and isinstance(target, PageSyncTarget)
         if images_only:
@@ -785,6 +819,8 @@ def run_sync(db_uri: str, target: Target, provider: DocumentProvider, *,
                 if remote is not None and read() != remote:
                     return images_only
             else:
+                if remote is not None and not body:
+                    raise LinearRefusal("empty_document")
                 identity = provider.identify(target.ticket)
                 if (identity.issue_id, identity.workspace_id, identity.viewer_id) != (
                     target.issue_id, target.workspace_id, target.viewer_id,
@@ -794,10 +830,16 @@ def run_sync(db_uri: str, target: Target, provider: DocumentProvider, *,
                 raise SyncStopped
             with write_transaction(db_uri=db_uri) as db:
                 scope, row = granted(db, target)
-                if scope.page.head_version != push.version and row.pending_version != push.version:
+                if scope.page.head_version != push.version and (
+                        isinstance(target, SyncTarget) or row.pending_version != push.version):
                     return False
-                row.pending_version = push.version
-                db.add(row)
+                # Retry a missing findings document with the current text at the same ID. A
+                # previous unanswered create may be hidden. Keep its version until proof
+                # of the new create, even if this retry receives an explicit rejection.
+                if row.pending_version is None or isinstance(target, PageSyncTarget):
+                    row.pending_version = push.version
+                    reserved_version = push.version
+                    db.add(row)
             if remote is None:
                 ack = provider.create_document(document_id=doc_id, issue_id=container_id, title=push.title, body=body)
             else:
@@ -817,12 +859,15 @@ def run_sync(db_uri: str, target: Target, provider: DocumentProvider, *,
             if projection is not None and projection.problem is not None:
                 raise projection.problem
     except (LinearRefusal, library.LibraryError) as error:
-        _remember_error(db_uri, target, error)
+        rejected = isinstance(error, (LinearMutationRejected, LinearConnectionUnusable))
+        _remember_error(db_uri, target, error, rejected_version=reserved_version if rejected else None)
     finally:
         library.publish_pending_page(db_uri=db_uri, page_id=target.page_id)
         with read_transaction(db_uri=db_uri) as db:
             page = db.get(LibraryPageRow, target.page_id)
             changed = before is not None and page is not None and page.head_version != before
+            if before is not None and isinstance(target, SyncTarget) and not changed:
+                changed = card != _card_state(enabled_row(db, target.page_id))
         if changed:
             notifier_for(db_uri=db_uri).publish_state_change()
     return False
@@ -834,16 +879,24 @@ def _shows_other_images(db_uri: str, target: PageSyncTarget, projection: Project
         return projection.images != (row.sent_images or {})
 
 
-def _remember_error(db_uri: str, target: Target, error: Exception) -> None:
+def _remember_error(db_uri: str, target: Target, error: Exception, *, rejected_version: int | None = None) -> bool:
+    """Return whether the card changed, including failures before the first document read."""
+    changed = False
     with write_transaction(db_uri=db_uri) as db:
         row = enabled_row(db, target.page_id)
         if row and is_approved(row, target):
+            previous = row.last_error
+            if isinstance(target, SyncTarget) and rejected_version is not None and row.pending_version == rejected_version:
+                # A refused write is no evidence of shared history. Keep the document ID.
+                row.pending_version = None
             row.last_error = sync_error_code(error)
             row.error_image = error.image if isinstance(error, ImageRefusal) else None
             if row.last_error == "preview_changed" or (
                     row.last_error == "destination_changed" and isinstance(target, SyncTarget)):
                 row.enabled = False
             db.add(row)
+            changed = previous != row.last_error or not row.enabled
+    return changed
 
 
 def reconcile_page(*, db_uri: str, owner_user_id: str, page_id: str,
@@ -864,7 +917,8 @@ def reconcile_page(*, db_uri: str, owner_user_id: str, page_id: str,
             with current_destination(db_uri=db_uri, target=target) as provider:
                 return run_sync(db_uri, target, provider, stopping=stopping)
         except (LinearRefusal, library.LibraryError, WorkItemNotFound) as error:
-            _remember_error(db_uri, target, error)
+            if _remember_error(db_uri, target, error) and isinstance(target, SyncTarget):
+                notifier_for(db_uri=db_uri).publish_state_change()
         except SyncStopped:
             pass
     return False
@@ -876,6 +930,14 @@ class _Edit:
     end: int
     replacement: list[str]
     local: bool
+
+    def parts(self) -> Iterator["_Edit"]:
+        """Adjacent line replacements can be resolved independently. Keep insertions and deletions intact."""
+        if self.end - self.start == len(self.replacement) > 1:
+            for index, line in enumerate(self.replacement, self.start):
+                yield _Edit(index, index + 1, [line], self.local)
+        else:
+            yield self
 
 
 def _neutral(line: str) -> str:
@@ -1008,6 +1070,9 @@ def _holds(edit: _Edit, change: _Edit, original: list[str]) -> bool:
         del added[-1]
     held = [key(line) for line in edit.replacement]
     if added:
+        if start < end and len(held) == edit.end - edit.start:
+            # In aligned replacements, identical text in a neighboring row is not our edit.
+            held = held[start - edit.start:end - edit.start]
         return any(held[n:n + len(added)] == added for n in range(len(held) - len(added) + 1))
     removed = [key(line) for line in original[start:end] if line.strip()]
     left = sum(bool(line.strip()) for line in original[edit.start:edit.end]) - len(removed)
@@ -1038,7 +1103,9 @@ def _apply_local_edits(base: str, local: str, remote: str) -> str:
         # Linear may already hold it, when the answer to an earlier update was lost.
         if not any(_holds(edit, change, original) for edit in edits if not edit.local):
             edits.append(change)
-    edits.sort(key=lambda edit: (edit.start, edit.end))
+    # Check for already-applied edits in the full hunks above, then choose the winning
+    # side per aligned row so changing one decision cannot roll back its neighbor.
+    edits = sorted((part for edit in edits for part in edit.parts()), key=lambda edit: (edit.start, edit.end))
     merged: list[str] = []
     cursor = 0
     index = 0
@@ -1119,6 +1186,8 @@ def settle_conflict(*, db_uri: str, target: Target, provider: DocumentProvider, 
         row.conflict_version = None
         row.conflict_base_version = None
         db.add(row)
+    if isinstance(target, SyncTarget):
+        notifier_for(db_uri=db_uri).publish_state_change()
     if apply:
         run_sync(db_uri, target, provider)
     with read_transaction(db_uri=db_uri) as db:

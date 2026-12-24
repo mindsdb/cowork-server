@@ -1200,11 +1200,14 @@ async def test_a_stale_composer_fallback_cannot_return_notes_without_an_unused_a
 
 async def test_a_page_keeps_its_reopen_until_permanent_deletion(store):
     from cowork.factory.library import move_to_trash
-    from cowork.factory.models import LibraryPageRow
+    from cowork.factory.models import FactoryWorkItemRow, LibraryPageRow
 
     async with _client() as client:
         agent, page_id, answer = await proposed_send(client=client, store=store)
         with write_transaction(db_uri=store.db_uri) as session:
-            assert move_to_trash(session=session, page=session.get(LibraryPageRow, page_id), at=datetime.now(UTC))
+            page = session.get(LibraryPageRow, page_id)
+            assert not move_to_trash(session=session, page=page, at=datetime.now(UTC))
+            session.get(FactoryWorkItemRow, store.work_item_id).state = "done"
+            assert move_to_trash(session=session, page=page, at=datetime.now(UTC))
         await reopened_with_go(client=client, store=store, agent=agent, answer=answer)
         assert _ask(store=store, ask_id=answer["reopen"]["ask_id"]).go_used_at is not None
