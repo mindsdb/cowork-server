@@ -113,6 +113,10 @@ jobs:
       - name: Run broad shard
         env:
           SHARD_INDEX: ${{ matrix.shard }}
+          # Measure lines through Python's sys.monitoring. It records the same
+          # lines as coverage.py's default tracer for far less CPU. It can't
+          # measure branches on Python 3.12, and this suite doesn't.
+          COVERAGE_CORE: sysmon
         run: >-
           uv run --locked python -m scripts.test_shards run --index "$SHARD_INDEX"
           --inputs "$RUNNER_TEMP/test-inventory/inputs"
