@@ -34,7 +34,7 @@ class StopAttempt(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     id: str
-    #: ``now`` is Stop now; ``wrap_up`` is Stop, which waits for the turn's end and types WRAP_UP_TEXT.
+    #: ``now`` is Stop; ``wrap_up`` is Pause, which waits for the turn's end and types WRAP_UP_TEXT.
     how: StopHow = "now"
     phase: StopPhase
     requested_at: AwareDatetime
