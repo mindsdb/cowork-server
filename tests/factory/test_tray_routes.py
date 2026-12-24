@@ -1087,13 +1087,10 @@ def test_a_claude_code_writer_with_no_tab_for_its_open_launch_holds_the_send_whi
     assert (released["delivered"], released["writer_state"]) == ("to_type", "idle")
 
 
-@pytest.mark.parametrize(("state", "reason"), [
-    # A Resume's launch, so the send waits behind its prompt.
-    ("stopped", "stopped"), ("waiting_on_trust", "no_input_state"), ("limit_reached", "no_input_state"),
-])
+@pytest.mark.parametrize("state", ["stopped", "waiting_on_trust", "limit_reached"])
 @pytest.mark.parametrize("box", ["clear", "text"])
 def test_a_writer_with_no_tab_for_its_open_launch_holds_the_send_in_a_held_state(
-    *, factory_home, library_api, page, state, reason, box,
+    *, factory_home, library_api, page, state, box,
 ):
     launch(db_uri=factory_home.db_uri)
     spawn(db_uri=factory_home.db_uri)
@@ -1103,7 +1100,7 @@ def test_a_writer_with_no_tab_for_its_open_launch_holds_the_send_in_a_held_state
     set_state(db_uri=factory_home.db_uri, state=state)
     answer = send(client=library_api, page_id=page, notes=[add_note(client=library_api, page_id=page)],
                   screen_turn="idle", screen_box=box).json()
-    assert (answer["delivered"], answer["reason"]) == ("queued", reason)
+    assert (answer["delivered"], answer["reason"]) == ("queued", "no_input_state")
 
 
 @pytest.mark.parametrize(("row", "held", "writer_state"), [
