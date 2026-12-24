@@ -2264,7 +2264,8 @@ async def run_round(
         if enforce:
             answer = enforce_tiers(answer, messages, installed)
         answer = with_produces(after_widget_tool(answer, messages))
-        answer = no_unbacked_done(answer, messages)
+        if OPERATE_COMPUTER in offered:  # a "done" with nothing behind it matters where the voice acts on the computer
+            answer = no_unbacked_done(answer, messages)
         if repeats_itself(answer["content"], messages):
             repeated = True
             answer = {**answer, "content": ""}

@@ -2289,8 +2289,11 @@ def test_no_tool_call_means_no_done_line(monkeypatch, content):
 
     monkeypatch.setattr(vo, "_ask", fake_ask)
     msgs = [vo.OperatorMessage(role="user", content="set the zoom dial to 4")]
-    done = __import__("asyncio").run(vo.run_round("tok", msgs, "", capabilities=["show_cowork"]))
+    done = __import__("asyncio").run(vo.run_round("tok", msgs, "", capabilities=["show_cowork", "operate_computer"]))
     assert done.answer["tool_calls"] == [] and done.answer["content"] == vo.CANT_DO_LINE
+    # Web voice (no computer to act on) keeps the model's own line.
+    web = __import__("asyncio").run(vo.run_round("tok", msgs, "", capabilities=["show_cowork"]))
+    assert web.answer["content"] == content.strip() or (not content and web.answer["content"] == "")
 
 
 def test_answers_and_silence_that_claim_nothing_stay():
