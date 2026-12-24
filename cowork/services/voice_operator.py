@@ -581,8 +581,10 @@ def connectors_line(connectors: dict | None) -> str:
     connected through Anton. "" without any."""
     if not connectors:
         return ""
-    connected = [f"{c.get('label') or c.get('id')}" + (f" ({c['kind']})" if c.get("kind") else "")
-                 for c in (connectors.get("connected") or [])[:MAX_CONNECTORS]]
+    def named(c: dict) -> str:
+        about = ", ".join(x for x in (c.get("kind"), "needs reconnecting" if c.get("reconnect") else "") if x)
+        return f"{c.get('label') or c.get('id')}" + (f" ({about})" if about else "")
+    connected = [named(c) for c in (connectors.get("connected") or [])[:MAX_CONNECTORS]]
     line = (f"Connectors: connected: {', '.join(connected) if connected else 'none'}. Others can be connected; "
             "connecting one, widgets, and work a connector does go to Anton (ask_anton)." +
             ("" if connectors.get("widgets", True) else " Widgets are off."))
@@ -2014,6 +2016,7 @@ async def decide(
     earlier: list[str] | None = None,
     open_apps: list[str] | None = None,
     hidden: frozenset[str] = frozenset(),
+    linked: str = "",
 ) -> tool_router.RouterResult | None:
     """The decisions model's pick among this round's own tools
     (``offered_tools``: the ones the LLM would get) for the person's latest
@@ -2027,7 +2030,8 @@ async def decide(
         return await tool_router.route(
             target=access.target, model=access.model, tools=decision_tools(capabilities, hidden, request),
             state=voice_tools.route_state(
-                request=request, recent=recent, screen=_screen(snapshot), task=task_state, earlier=earlier,
+                request=request, recent=recent, screen="\n".join(x for x in (_screen(snapshot), linked) if x),
+                task=task_state, earlier=earlier,
                 open_apps=open_apps,
             ),
             # operate_computer's inputs always come from the fill: it starts
@@ -2084,8 +2088,7 @@ async def run_round(
     the model and time on an OperatorError it raises."""
     if not bearer:
         raise OperatorError(401, "unauthorized", "Sign in to MindsHub.")
-    if line := connectors_line(connectors):
-        snapshot = f"{line}\n{snapshot}" if snapshot else line  # first: the snapshot is cut at its end
+    linked = connectors_line(connectors)  # beside the snapshot, never in it: the snapshot keeps its whole budget
     started = time.monotonic()
     model = get_app_settings().voice_operator_model
     # A desktop v2 turn's tier (draft.12): act or think never offers Anton's tools; none (the web) changes nothing.
@@ -2197,7 +2200,7 @@ async def run_round(
             decided = await decide(
                 decisions, messages, snapshot, task_state=task_state, fill=llm_filler(bearer),
                 capabilities=[c for c in capabilities or () if c != LOOK_AT_SCREEN], earlier=earlier,
-                open_apps=running, **({"hidden": hidden} if hidden else {}),
+                open_apps=running, **({"hidden": hidden} if hidden else {}), **({"linked": linked} if linked else {}),
             )
             if decided is not None and decided.tool_calls:
                 # The same checks as the LLM's calls: declared arguments only, a
@@ -2254,6 +2257,8 @@ async def run_round(
             right_now += "\n\n" + WIDGET_RULE
         if after_decided:
             right_now += "\n\n" + AFTER_DECIDED
+        if linked:
+            right_now += "\n\n" + linked
         body = request_body(
             messages, snapshot, tz_name, widgets, capabilities=capabilities, task_state=task_state, memory=remembered,
             right_now=right_now.strip(), **({"hidden": hidden} if hidden else {}),

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 import re
 from datetime import datetime, timezone
 
@@ -2631,3 +2632,49 @@ async def test_an_app_the_quick_move_already_brought_up_is_said_without_a_look(i
         await _operate({"messages": [{"role": "user", "content": said}], "capabilities": ["look_at_screen", "open_app"],
                         "screen": screen})
     assert len(inference.seen) >= 4
+
+
+
+async def test_only_desktop_v2_rounds_read_the_persons_connectors_and_turn_tiers_on(monkeypatch):
+    """Web voice never waits on the connectors or gets the tiers: only a desktop round with the client's tier, or
+    its cowork context, does."""
+    from cowork.api.v1.endpoints import voice as endpoint
+    from cowork.services import computer
+
+    seen, read = [], []
+
+    async def run_round(*args, **kwargs):
+        seen.append(kwargs)
+        return SimpleNamespace(answer={"content": "", "tool_calls": []}, model="m", ms=1, route="llm")
+
+    async def connectors(scope, request, sent=None):
+        read.append(sent)
+        return {"connected": [{"id": "gmail", "label": "Gmail", "kind": "communication"}]}
+    monkeypatch.setattr(operator, "run_round", run_round)
+    monkeypatch.setattr(endpoint, "_voice_connectors", connectors)
+    monkeypatch.setattr(computer, "on_desktop", lambda: True)
+    msgs = [{"role": "user", "content": "connect Gmail"}]
+    assert (await _operate({"messages": msgs})).status_code == 200
+    assert not read and seen[-1]["connectors"] is None and "tiers" not in seen[-1]
+    await _operate({"messages": msgs, "tier": "act"})
+    assert read == [None] and seen[-1]["connectors"]["connected"][0]["label"] == "Gmail" and seen[-1]["tiers"] is True
+    await _operate({"messages": msgs, "cowork": {"connectors": [{"name": "Warehouse", "kind": "postgres", "connected": True}]}})
+    assert read[-1]["connectors"][0]["kind"] == "postgres" and "tiers" not in seen[-1]
+
+
+async def test_connectors_carry_their_own_name_and_whether_they_need_reconnecting(monkeypatch):
+    from cowork.api.v1.endpoints import voice as endpoint
+    from cowork.api.v1.endpoints.connectors import connections
+
+    endpoint._connectors_seen.clear()
+
+    async def listed(scope, request):
+        return [SimpleNamespace(engine="gmail", label="dana@example.com", status="needs_reconnect", name="dana@example.com"),
+                SimpleNamespace(engine="slack", label=None, status=None, name="acme")]
+    monkeypatch.setattr(connections, "list_connections", listed)
+    got = await endpoint._voice_connectors(SimpleNamespace(org_id="o", user_id="w"), SimpleNamespace(),
+                                           {"connectors": [{"name": "ola@example.com", "kind": "outlook", "connected": True}]})
+    assert "@" not in json.dumps(got)
+    assert got["connected"][0] == {"id": "gmail", "label": "Gmail", "kind": "communication", "reconnect": True}
+    line = operator.connectors_line(got)
+    assert "Gmail (communication, needs reconnecting)" in line and "Slack (communication)" in line

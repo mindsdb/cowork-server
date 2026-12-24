@@ -318,10 +318,13 @@ async def voice_operate(
             screen=_screen_round(scope, body),
             installed_apps=voice_apps.clean_installed(body.installed_apps),
             client_caps=body.client_caps,
-            connectors=await _voice_connectors(scope, request, body.cowork),
+            # The person's connectors: desktop v2's rounds only (a client tier, or its cowork context), never web voice.
+            connectors=await _voice_connectors(scope, request, body.cowork)
+            if body.cowork is not None or voice_tier(body.tier) else None,
             **({"tier": tier} if (tier := voice_tier(body.tier)) else {}),
-            # Desktop v2 (draft.13): Anton and look calls for things on this computer go through the tiers first.
-            **({"tiers": True} if voice_tier("act") else {}),
+            # Desktop v2 (draft.13): with the client's tier, Anton and look calls for things on this computer go through
+            # the tiers first.
+            **({"tiers": True} if voice_tier(body.tier) else {}),
         )
     except voice_operator.OperatorError as exc:
         raise HTTPException(
@@ -959,13 +962,18 @@ async def _voice_connectors(scope: TenantScope, request: Request, sent: dict | N
 
     def kind(engine: str) -> str:
         return str((specs.get(engine) or {}).get("category") or "")
+
+    def label(engine: str) -> str:
+        # The connector's own name (Gmail), never the connection's (an email address or the person's label).
+        return str((specs.get(engine) or {}).get("label") or engine)[:60]
     key = (getattr(scope, "org_id", None), getattr(scope, "user_id", None))
     if (seen := _connectors_seen.get(key)) and time.monotonic() - seen[0] < CONNECTORS_TTL_S:
         connected = dict(seen[1])
     else:
         try:
             mine = await asyncio.wait_for(list_connections(scope, request), CONNECTORS_TIMEOUT_S)
-            connected = {c.engine: {"id": c.engine, "label": c.label or c.engine, "kind": kind(c.engine)} for c in mine}
+            connected = {c.engine: {"id": c.engine, "label": label(c.engine), "kind": kind(c.engine),
+                                    **({"reconnect": True} if getattr(c, "status", None) == "needs_reconnect" else {})} for c in mine}
             if len(_connectors_seen) > 1000:
                 _connectors_seen.clear()
             _connectors_seen[key] = (time.monotonic(), dict(connected))
@@ -973,10 +981,9 @@ async def _voice_connectors(scope: TenantScope, request: Request, sent: dict | N
             logger.info("voice: connectors unread (%s)", type(exc).__name__)
             connected = {}
     for c in (sent or {}).get("connectors") or []:
-        engine = str(c.get("kind") or c.get("name") or "")[:60] if isinstance(c, dict) and c.get("connected") is not False else ""
+        engine = str(c.get("kind") or "")[:60] if isinstance(c, dict) and c.get("connected") is not False else ""
         if engine and engine not in connected:
-            label = str((specs.get(engine) or {}).get("label") or c.get("name") or engine)[:60]
-            connected[engine] = {"id": engine, "label": label, "kind": kind(engine)}
+            connected[engine] = {"id": engine, "label": label(engine), "kind": kind(engine)}
     if not connected and not sent:
         return None
     return {"connected": list(connected.values()), "widgets": (sent or {}).get("widgets") is not False}
