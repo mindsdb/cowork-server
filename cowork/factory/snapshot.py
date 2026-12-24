@@ -37,7 +37,7 @@ from cowork.factory.ask_answers import hook_plan
 from cowork.factory.auto_mode import auto_offer
 from cowork.factory.codex_health import missing_telemetry
 from cowork.factory.plan_picks import held_approvals_in_transaction, launch_restart, plan_picks, suggests_picks
-from cowork.factory.agent_rest import texts_on_their_way
+from cowork.factory.agent_rest import picks_restart_due, texts_on_their_way
 from cowork.factory.ask_broker import (
     COWORK_RESTARTED, TerminalState, ask_holders, clock_waits, deadline_action, event_session_id, get_ask_broker,
 )
@@ -59,7 +59,7 @@ from cowork.factory.handoffs import (
 from cowork.factory.inbox_new import marked_seqs, read_unread
 from cowork.factory.kind_of_work import personal_kind_behind_override
 from cowork.factory.models import (
-    AskRow, FactoryEventRow, FactoryRuleTurn, FactorySendRecordRow, FactorySessionRecordRow, FactoryWorkItemMember,
+    AskRow, FactoryEventRow, FactoryRuleTurn, FactorySendRecordRow, FactorySessionRecordRow, FactorySessionRow, FactoryWorkItemMember,
     FactoryWorkItemRow, LibraryPageRow,
 )
 from cowork.factory.memory_versions import blocked_rule_undos
@@ -74,7 +74,7 @@ from cowork.factory.schemas import (
 )
 from cowork.factory.session_launches import latest_page_ids_in_transaction, start_lines_owed_in_transaction
 from cowork.factory.session_rows import agents_row_name, read_session_rows
-from cowork.factory.session_state import SessionRow
+from cowork.factory.session_state import SessionProjection, SessionRow
 from cowork.factory.sign_off_line import lines_on_their_way
 from cowork.factory.suggested_picks import read_anton_on_mindshub
 from cowork.factory.work_item_contracts import CLOSED_WORK_ITEM_STATES, PR_FIX, CloseHandoff, FlowAgent, WorkItem, WorkKind
@@ -795,6 +795,20 @@ def _approved_stops(*, session: Session, rows: list[SessionRow]) -> dict[str, li
             for session_id, answered in answers.items()}
 
 
+def _picks_restarts_due(*, session: Session, owner_user_id: str | None, rows: Collection[SessionRow]) -> set[str]:
+    """The owner's agents among ``rows`` that the window may start again now for the picks it saved
+    (``SnapshotSessionRow.picks_restart_due``). It reads nothing while no saved pick waits; none with no owner."""
+    waiting = [row.session_id for row in rows if row.runs_on is not None and row.state == "idle"]
+    if owner_user_id is None or not waiting:
+        return set()
+    stored = session.exec(select(FactorySessionRow).where(
+        col(FactorySessionRow.session_id).in_(waiting), FactorySessionRow.user_id == owner_user_id,
+    )).all()
+    return {row.session_id for row in stored if picks_restart_due(
+        session=session, owner=owner_user_id, agent=SessionProjection.model_validate(row.projection),
+    )}
+
+
 def _read_snapshot(
     *, db_uri: str, now: datetime, owner_user_id: str | None,
     include: Collection[FactoryStateInclude] = FACTORY_STATE_INCLUDES,
@@ -815,6 +829,7 @@ def _read_snapshot(
             session=session, now=now, launches={row.session_id: row.launch_seq for row in rows if row.harness == "codex_tab"},
         )
         texts = texts_on_their_way(session=session, agents=[row for row in rows if row.state == "idle"])
+        restarts = _picks_restarts_due(session=session, owner_user_id=owner_user_id, rows=rows)
         costs = read_session_costs(session=session, rows=rows, owner_user_id=owner_user_id, now=now)
         return FactoryState(
             as_of_seq=position.last_seq, epoch=position.epoch, included=sorted(set(include)),
@@ -829,6 +844,7 @@ def _read_snapshot(
                                    plan_restart=launch_restart(session=session, held=held_gos.get(row.session_id),
                                                                launch_seq=row.launch_seq),
                                    part_label=part_labels.get(row.session_id), text_on_its_way=row.session_id in texts,
+                                   picks_restart_due=row.session_id in restarts,
                                    approved_stops=approved_stops.get(row.session_id, []))
                 for row in rows
             ],

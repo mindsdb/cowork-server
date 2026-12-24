@@ -199,6 +199,8 @@ class SessionLaunchingData(EventData):
     #: process is ready, so a Stopped agent stays Stopped until a turn starts (``session_state._launch``). Left out
     #: of the stored data when False, as ``trust_step`` is.
     prompt_follows: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: The window ended the agent's process to start it again on the picks it saved (``RelaunchRequest.for_picks``).
+    for_picks: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def _only_a_library_update_names_its_page(self) -> SessionLaunchingData:

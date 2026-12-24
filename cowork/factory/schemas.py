@@ -265,6 +265,11 @@ class SnapshotSessionRow(SessionRow):
     #: Text of Cowork's still starts the Idle agent's next turn (``agent_rest.texts_on_their_way``), as a close counts
     #: it, so the window reads the agent Working. False on an agent that isn't Idle.
     text_on_its_way: bool = False
+    #: The window may start this agent again now for the picks it saved, which ``runs_on`` says the agent's process
+    #: doesn't run on yet: nothing the end of that process would cut is left (``agent_rest.picks_restart_due``). The
+    #: window then asks desktop main, which checks the Terminal for unsent text first. Left out when false.
+    #: Mirrored in cowork's ``InboxAgent`` (src/renderer/cowork/factory/inbox/inboxModel.ts).
+    picks_restart_due: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class SessionCost(BaseModel):

@@ -17,9 +17,10 @@ The agent's composer saves a pick for the next resume
 (``cowork.factory.session_picks``) and never changes the running process's
 level, so that process's Stops go on reporting the level it ran at. A Stop at
 that level clears no composer pick; a Stop at another level means a
-``/effort`` since, which clears it, and the sidecar's ``effort.changed`` then
-moves the agent's pick to the Stop's level, so the row shows what the resume
-passes.
+``/effort`` since, which clears it. The sidecar's ``effort.changed`` then
+moves the agent's pick to the Stop's level, so the row shows the level the
+agent runs at. An agent on Default effort carries no resume effort, so a Stop
+at another level than the one its process ran at moves its pick the same way.
 
 Each Stop's level stays on its own ``turn.ended`` (``TurnEndedData.effort``).
 """
@@ -175,8 +176,7 @@ def _level_at_pick(*, db: Session, tab: FactoryHostedTab, launch_seq: int, picke
 
 def _pick_moved_to_stop_level(*, db: Session, session_id: str, level: str) -> None:
     """Store the sidecar's ``effort.changed`` that moves the agent's pick to
-    ``level``, the level its Stop reported, after the user's ``/effort``
-    cleared a composer pick. The resume then passes no ``--effort``, and so no
+    ``level``, the level its Stop reported, after the user's ``/effort``. The resume then passes no ``--effort``, and so no
     Ultracode, which desktop main passes only beside it, so the event turns
     the pick's Ultracode off too."""
     stored = db.get(FactorySessionRow, session_id)
@@ -200,12 +200,21 @@ def observe_stop_effort(
     A composer pick saved during the launch stays while the Stop reports the
     level the process ran at when the pick was saved, since Cowork never
     changes a running process's level. When no record said that level, the
-    launch's first Stop after the pick sets it. A Stop that clears a composer
-    pick also moves the agent's pick to the Stop's level
+    launch's first Stop after the pick sets it. A Stop after a ``/effort``
+    also moves the agent's pick to the Stop's level
     (``_pick_moved_to_stop_level``), since the row would go on showing a pick
-    the resume no longer passes."""
+    the agent no longer runs on. A process launched with no level names its
+    own only in its first Stop, so a ``/effort`` before that Stop moves nothing."""
     level = stop_effort_level(payload=payload)
-    if tab.resume_effort is None or level is None or level == tab.resume_effort:
+    if level is None or level == tab.resume_effort:
+        return
+    if tab.resume_effort is None:
+        running = running_level(db=db, tab=tab, launch_seq=launch_seq)
+        if running is None or level == running or may_run_at_its_own_level(
+            db=db, session_id=tab.tab_id, launch_seq=launch_seq, turn_index=turn_index,
+        ):
+            return
+        _pick_moved_to_stop_level(db=db, session_id=tab.tab_id, level=level)
         return
     picked = window_pick(db=db, session_id=tab.tab_id, launch_seq=launch_seq)
     if picked is not None:
@@ -215,7 +224,6 @@ def observe_stop_effort(
     if may_run_at_its_own_level(db=db, session_id=tab.tab_id, launch_seq=launch_seq, turn_index=turn_index):
         return
     tab.resume_effort = None
-    if picked is not None:
-        tab.ultracode = False
-        _pick_moved_to_stop_level(db=db, session_id=tab.tab_id, level=level)
+    tab.ultracode = False
+    _pick_moved_to_stop_level(db=db, session_id=tab.tab_id, level=level)
     db.add(tab)

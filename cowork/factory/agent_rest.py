@@ -10,7 +10,7 @@ one and keeps no copy: the answer lines (``sign_off_line.line_hold``), a Codex e
 from collections.abc import Collection
 from datetime import UTC, datetime
 
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, false, or_
 from sqlmodel import Session, col, select
 
 from cowork.factory.anton_ticket_line import line_due
@@ -45,9 +45,29 @@ def agent_hold(*, session: Session, owner: str, agent: SessionProjection) -> Age
     return line_hold(db=session, owner=owner, session_id=agent.session_id)
 
 
-def texts_on_their_way(*, session: Session, agents: Collection[SessionRow]) -> set[str]:
+def picks_restart_due(*, session: Session, owner: str, agent: SessionProjection) -> bool:
+    """Whether the window may start ``owner``'s Claude Code ``agent`` again now for the picks it saved while the
+    agent's process ran on others (``SessionRow.runs_on``), read in the caller's transaction.
+
+    The start again ends that process, so it waits for whatever the end would cut: a turn, an open ask, a wakeup,
+    background task or cron, a Stop under way, and text or notes that Cowork typed and no turn took yet. What still
+    waits in desktop main's queue doesn't hold it, since the queue keeps that for the next process, whose picks it
+    should run on. Neither does an offered Continue, which the relaunch keeps. Text the user left unsent in the
+    Terminal is desktop main's to check."""
+    return (
+        agent.runs_on is not None and agent.state == "idle"
+        and not (agent.pending_wakeups or agent.background_tasks or agent.recurring_crons)
+        and agent.deleted_turn_index is None and agent.stop_attempt is None
+        and not open_waits(session=session, session_id=agent.session_id)
+        and not texts_on_their_way(session=session, agents=[agent], queued=False)
+        and not notes_on_their_way(session=session, owner=owner, session_id=agent.session_id, queued=False)
+    )
+
+
+def texts_on_their_way(*, session: Session, agents: Collection[SessionRow], queued: bool = True) -> set[str]:
     """The session ids of the ``agents`` whose latest launch still gets a turn from text of Cowork's: desktop main holds
-    the text in its queue, or typed it less than ``SUBMIT_CHECK`` ago and no turn started since. One read for all."""
+    the text in its queue, unless ``queued`` leaves that out, or typed it less than ``SUBMIT_CHECK`` ago and no turn
+    started since. One read for all."""
     launches = {agent.session_id: agent.launch_seq for agent in agents}
     if not launches:
         return set()
@@ -57,7 +77,7 @@ def texts_on_their_way(*, session: Session, agents: Collection[SessionRow]) -> s
         col(FactoryEventRow.at) >= col(record.written_at),
     ).correlate(record).exists()
     found = session.exec(select(record.session_id, record.launch_seq).where(
-        col(record.session_id).in_(launches), or_(record.state == "queued", and_(
+        col(record.session_id).in_(launches), or_(record.state == "queued" if queued else false(), and_(
             record.state == "written", col(record.written_at) >= datetime.now(UTC) - SUBMIT_CHECK, ~turn_since)),
     )).all()
     return {session_id for session_id, launch_seq in found if launches[session_id] == launch_seq}

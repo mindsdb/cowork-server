@@ -684,6 +684,7 @@ def _relaunch_in_transaction(
             telemetry=request.telemetry, relaunch=request.intent, trust_step=trust_step, reopen_send_id=reopen_send_id,
             first_run_setup=request.first_run_setup and not codex,
             prompt_follows=request.prompt_follows and not codex,
+            for_picks=request.for_picks and not codex,
             replaces=started.replaces if go is not None and go.go_used_at is None else None,
         ),
     )
@@ -833,6 +834,7 @@ def _relaunch_in_transaction(
                 session=session, session_id=session_id, harness_session_id=tab.harness_session_id, model=pick.model,
             )),
             permission_pick="default" if left_auto else _known(adapter=_PERMISSION_FLAG, value=tab.permission_pick),
+            permission_pick_holds=left_auto,
             ask_first=ask_first, plan_approved=plan_approved,
             permission_mode=_known(adapter=_PERMISSION_FLAG, value=tab.permission_mode),
             held_plan_go=held, start_line=start_line, start_line_without_plugin=start_line_without_plugin,
