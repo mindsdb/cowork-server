@@ -4,7 +4,9 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import json
+import logging
 import threading
+import time
 from dataclasses import replace
 
 import pytest
@@ -61,6 +63,11 @@ def batches(monkeypatch):
 def _edit(doc, n: int, text: str, *, by: str = "user", scope: TenantScope = LOCAL_SCOPE, **fields) -> Edit:
     block = doc["tabs"][0]["blocks"][n]["id"]
     return Edit(ops_change([{"op": "update", "id": block, "set": {"text": text}}], by=by), by, scope, **fields)
+
+
+def _logged(caplog, event: str) -> logging.LogRecord:
+    (record,) = [r for r in caplog.records if getattr(r, "event", None) == event]
+    return record
 
 
 def _texts(folder) -> list[str]:
@@ -282,6 +289,51 @@ async def test_the_writer_does_not_carry_its_first_authors_context(made, heard):
 
     await submit(made.folder, replace(edit, change=change))
     assert seen == [None]
+
+
+async def test_a_batch_refused_for_want_of_a_slot_is_logged_at_warning(made, heard, monkeypatch, caplog):
+    async def full(fn, *, scope, share_as=None):
+        raise FilesystemBusy(limiter="efs_share", share=share_as)
+
+    monkeypatch.setattr(writer, "run_efs", full)
+    caplog.set_level(logging.INFO, logger=writer.__name__)
+    with pytest.raises(DocError):
+        await submit(made.folder, _edit(made.doc, 0, "A."))
+    busy, batch = _logged(caplog, "filesystem_busy"), _logged(caplog, "doc_batch")
+    slug = made.folder.name
+    assert (busy.levelno, busy.limiter, busy.share) == (logging.WARNING, "efs_share", f"doc:{slug}")
+    assert (busy.artifact_slug, busy.count) == (slug, 1)
+    assert (batch.levelno, batch.reason, batch.failed_count) == (logging.WARNING, "busy", 1)
+
+
+async def test_a_batch_that_lands_is_logged_at_info(made, heard, caplog):
+    caplog.set_level(logging.INFO, logger=writer.__name__)
+    await submit(made.folder, _edit(made.doc, 0, "A."))
+    assert _logged(caplog, "doc_batch").levelno == logging.INFO
+
+
+async def test_the_writer_rests_after_a_page_render_too(made, heard, monkeypatch):
+    """The render holds the doc's lock, so another replica gets its turn after it as after a batch."""
+    monkeypatch.setattr(writer, "PAUSE_S", 0.3)
+    real_render, real_write = writer.refresh_page, writer.mutate_batch
+    rendering, ended, started = threading.Event(), [], []
+
+    def slow_render(folder, **kw):
+        rendering.set()
+        time.sleep(0.2)
+        real_render(folder, **kw)
+        ended.append(time.monotonic())
+
+    def timed_write(folder, writes, **kw):
+        started.append(time.monotonic())
+        return real_write(folder, writes, **kw)
+
+    monkeypatch.setattr(writer, "refresh_page", slow_render)
+    monkeypatch.setattr(writer, "mutate_batch", timed_write)
+    page_behind(made.folder, scope=LOCAL_SCOPE)
+    await until(rendering.is_set)
+    await submit(made.folder, _edit(made.doc, 0, "A."))
+    assert started[0] - ended[0] >= 0.29
 
 
 async def test_a_page_the_lock_kept_waiting_is_rendered_later(made, heard, monkeypatch):

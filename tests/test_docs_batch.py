@@ -263,6 +263,10 @@ def test_people_that_are_not_a_list_read_as_none_named(made):
     path.write_text(json.dumps({**open_session(made.folder), "people": None}))
     [wrote] = mutate_batch(made.folder, [_set(made.doc, 0, "B.", user_id="bob")])
     assert not isinstance(wrote, Exception) and open_session(made.folder)["people"] == ["bob"]
+    # Nor does a damaged list reach the version the session leaves behind.
+    path.write_text(json.dumps({**open_session(made.folder), "people": "bob"}))
+    mutate_batch(made.folder, [_set(made.doc, 0, "Agent.", by="agent", turn="t1")])
+    assert "people" not in list_history(made.folder)[0]
 
 
 def test_a_batch_that_gives_up_does_not_wait_for_another_replicas_lock(made):

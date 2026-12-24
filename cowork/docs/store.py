@@ -555,9 +555,9 @@ def _keep_version(folder: Path, doc: Doc, session: dict[str, Any] | None) -> Non
     entry: dict[str, Any] = {"rev": doc["rev"], "at": made.get("last") or doc.get("updated_at") or now_iso(),
                              "started": made.get("started"), "by": made.get("by"),
                              "title": doc.get("title", ""), "bytes": len(payload)}
-    for field in ("people", "agent"):
-        if made.get(field):
-            entry[field] = made[field]
+    for field, value in (("people", _people(made)), ("agent", made.get("agent"))):
+        if value:
+            entry[field] = value
     if made.get("first"):
         entry["first"] = True  # the doc as first written, not what's left once older versions are let go
     entry.update(made.get("own") or {})

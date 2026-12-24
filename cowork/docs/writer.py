@@ -53,7 +53,7 @@ STOP_BUDGET_S = 2.0
 # Of that, what a batch already holding the lock has to finish in.
 STOP_MARGIN_S = 0.5
 
-_BUSY = "this doc is being saved elsewhere; try again in a moment."
+_BUSY = "the doc couldn't be saved right now; try again in a moment."
 
 
 @dataclass(eq=False)
@@ -168,7 +168,7 @@ class DocWriter:
         self._scope: TenantScope | None = None
         self._page_since: float | None = None  # when the page first fell behind the doc
         self._page_due = 0.0
-        self._batch_ended: float | None = None
+        self._lock_released: float | None = None  # when a batch or a page render last let the lock go
         self._stop_at: float | None = None
 
     async def submit(self, edit: Edit) -> Written:
@@ -238,11 +238,11 @@ class DocWriter:
                 await self._render_page()
             if self._queue:
                 # Senders that wait for each answer leave the queue empty between their
-                # edits, so the rest is counted from the last batch, not from the queue.
-                if self._stop_at is None and self._batch_ended is not None:
-                    await asyncio.sleep(max(0.0, self._batch_ended + PAUSE_S - time.monotonic()))
+                # edits, so the rest is counted from the last hold of the lock, not from the queue.
+                if self._stop_at is None and self._lock_released is not None:
+                    await asyncio.sleep(max(0.0, self._lock_released + PAUSE_S - time.monotonic()))
                 await self._write(self._queue[:MAX_BATCH])
-                self._batch_ended = idle_since = time.monotonic()
+                self._lock_released = idle_since = time.monotonic()
                 continue
             if self._stop_at is not None:
                 continue
@@ -266,6 +266,8 @@ class DocWriter:
                 self._mark_page()
         except Exception:  # noqa: BLE001 - the page is made again after the next edit or open
             logger.warning("could not render a doc's page", exc_info=True, extra={"artifact_slug": self._folder.name})
+        finally:
+            self._lock_released = time.monotonic()
 
     async def _write(self, batch: list[_Queued]) -> None:
         """Write one batch, take what had time off the queue, and answer it."""
@@ -274,7 +276,10 @@ class DocWriter:
         try:
             outcomes = await run_efs(partial(self._write_in_thread, batch), scope=batch[0].edit.scope,
                                      share_as=self._share)
-        except FilesystemBusy:
+        except FilesystemBusy as exc:
+            logger.warning("Doc edits refused: no shared file store slot freed in time", extra={
+                "event": "filesystem_busy", "limiter": exc.limiter, "share": exc.share,
+                "artifact_slug": self._folder.name, "count": len(batch)})
             outcomes = [DocError("busy", _BUSY) for _ in batch]
         except Exception as exc:  # noqa: BLE001 - nothing was written; every sender hears why
             outcomes = [exc] * len(batch)
@@ -301,7 +306,9 @@ class DocWriter:
         self._answer(batch, outcomes, written, latest)
         refused = [o.code if isinstance(o, DocError) else type(o).__name__ for o in outcomes
                    if isinstance(o, Exception) and not isinstance(o, _AlreadyApplied)]
-        logger.info("doc batch", extra={
+        # A batch refused whole as busy saved nothing, so it shows where logs start at WARNING.
+        all_busy = len(refused) == len(outcomes) and set(refused) == {"busy"}
+        logger.log(logging.WARNING if all_busy else logging.INFO, "doc batch", extra={
             "event": "doc_batch", "artifact_slug": self._folder.name, "count": len(outcomes),
             "failed_count": len(refused), "reason": ",".join(sorted(set(refused))) or None,
             "duration_ms": int((time.monotonic() - started) * 1000)})

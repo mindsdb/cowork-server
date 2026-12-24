@@ -42,9 +42,9 @@ from cowork.services.artifact_publish_key import PublishKey
 from cowork.services.artifacts import load_published_map
 from cowork.services.product_permissions import ProductPermissionDenied
 from cowork.services.publish import (
-    DocBeingSaved,
     AccessModeChanged,
     ComparisonPublishRefused,
+    DocBeingSaved,
     MarkdownNotPublishable,
     PublishOwnedByOtherUser,
     PublishTooLarge,
