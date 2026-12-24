@@ -2844,6 +2844,8 @@ async def _desktop_tool_offered(
 
     if not voice_desktop.enabled() or channel_context is not None or not interactive:
         return False
+    if not voice_desktop.bridge_serves():
+        return False  # an app without the desktop tool's bridge keeps the `computer` tool
 
     async def read_zdr() -> ZdrState:
         return zdr if zdr is not None else await _turn_zdr_state(user)

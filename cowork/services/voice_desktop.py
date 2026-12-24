@@ -90,6 +90,18 @@ def enabled() -> bool:
     return bool(get_app_settings().voice_anton_desktop_tool)
 
 
+#: The bridge feature an app sends when it answers Anton's desktop tool (/voice/anton).
+BRIDGE_FEATURE = "voice_anton"
+
+
+def bridge_serves() -> bool:
+    """Whether the registered bridge answers Anton's desktop tool: an app that doesn't keeps the `computer` tool."""
+    from cowork.common.settings.runtime_credential import get_computer_bridge
+
+    bridge = get_computer_bridge()
+    return bridge is not None and BRIDGE_FEATURE in bridge.features
+
+
 #: The server's own words for the errors it answers itself.
 MESSAGES = {
     "no_desktop": "The desktop app isn't connected.",

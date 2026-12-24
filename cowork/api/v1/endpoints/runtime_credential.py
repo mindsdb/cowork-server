@@ -228,6 +228,9 @@ class ComputerBridgeBody(BaseModel):
     # And what the OS said about screen recording, accessibility and the
     # microphone, as the bridge's /healthz reports them.
     permissions: dict[Annotated[str, Field(max_length=32)], bool] = Field(default_factory=dict, max_length=16)
+    # What the app serves over the bridge beyond the computer itself: "voice_anton" when it answers Anton's desktop
+    # tool (/voice/anton). Older apps send none, and their turns keep the `computer` tool.
+    features: list[Annotated[str, Field(max_length=32)]] = Field(default_factory=list, max_length=16)
 
     @field_validator("url")
     @classmethod
@@ -282,6 +285,7 @@ def put_computer_bridge(body: ComputerBridgeBody) -> dict[str, bool]:
     _forget_voice_computer()
     set_computer_bridge(LocalComputerBridge(
         url=body.url, key=body.key, version=body.version, platform=body.platform, permissions=body.permissions,
+        features=tuple(body.features),
     ))
     return {"ok": True}
 
