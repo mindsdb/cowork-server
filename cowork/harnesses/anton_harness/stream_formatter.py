@@ -43,6 +43,7 @@ from cowork.harnesses.anton_harness.figure_sources import (
     is_evidence_tool,
     mark_repeated_figures,
     ran_cell,
+    shown_text,
 )
 from cowork.schemas.figure_sources import EarlierAnswer, FigureOrigin
 from cowork.schemas.responses import (
@@ -195,6 +196,8 @@ class StreamedResult:
     action: str
     tool_input: str
     content: str
+    # What the call showed the user with print_to_user().
+    shown: str = ""
 
     def step(self) -> TurnStep:
         """The result as a step the figure matcher reads."""
@@ -204,6 +207,7 @@ class StreamedResult:
             action=self.action,
             tool_input=ToolInput.from_text(text=self.tool_input),
             content=self.content,
+            shown=self.shown,
         )
 
 
@@ -392,9 +396,11 @@ _APPENDED_CONTEXT = re.compile(r"^\[[^\n]*Anton-only context[^\n]*\]$", re.MULTI
 
 # anton hands the model a cell's result in labeled parts (format_cell_result):
 # what the cell printed under [output], then [logs], [stderr] and [error].
+# [shown to user] tells the model what print_to_user() showed, starting with
+# the text itself.
 # anton's session appends [artifact lint] after a cell that changed an
 # artifact, and [live app] after a cell that relaunched a running live app.
-_CELL_RESULT_PART = re.compile(r"^\[(?:output|logs|stderr|error|artifact lint|live app)\]\n", re.MULTILINE)
+_CELL_RESULT_PART = re.compile(r"^\[(?:output|logs|stderr|shown to user|error|artifact lint|live app)\]\n", re.MULTILINE)
 
 
 class _HistoryRow(BaseModel):
@@ -746,6 +752,8 @@ def _replayed_cell(result: str, *, arguments: _CellArguments) -> CellResult:
 # anton's image tool. Its result names the file it wrote by path, never by its
 # bytes.
 GENERATE_IMAGE_TOOL = "generate_image"
+# The name anton gives the message of the scratchpad's print_to_user().
+PRINT_TO_USER = "print_to_user"
 _IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".gif")
 # Well past the per-turn image cap, so a result is never cut short by this.
 _MAX_IMAGES_PER_RESULT = 16
@@ -955,6 +963,8 @@ async def format_responses_stream(
     # answer's figures came from once the answer is final.
     tool_inputs: dict[str, str] = {}
     turn_results: list[StreamedResult] = []
+    # What each cell showed the user with print_to_user(), by tool_use_id.
+    shown_texts: dict[str, list[str]] = {}
     turn_context = TurnContext(question="")
     user_answers: list[str] = []
     tool_rows: Sequence[object] = ()
@@ -1113,6 +1123,8 @@ async def format_responses_stream(
             # result's: a client that predates it ignores it instead of
             # patching it into the last scratchpad cell. Not answer text, so
             # it stays out of the persisted assistant message and the history.
+            if getattr(event, "name", "") == PRINT_TO_USER and getattr(event, "id", None):
+                shown_texts.setdefault(event.id, []).append(shown_text(event.content))
             seq += 1
             yield _event("response.in_progress", {
                 "type": "response.in_progress",
@@ -1534,7 +1546,9 @@ async def format_responses_stream(
         answer=full_text,
         question=turn_context.question,
         answers=tuple(user_answers),
-        steps=tuple(turn_results),
+        steps=tuple(
+            replace(result, shown="\n".join(shown_texts.get(result.tool_use_id, ()))) for result in turn_results
+        ),
         tool_rows=tool_rows,
         history=turn_context.history,
         files=turn_context.files,

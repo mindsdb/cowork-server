@@ -145,8 +145,8 @@ _BASE_URL_CLIENTS = frozenset({"Client", "AsyncClient"})
 # Calls that join a path from their positional arguments.
 _PATH_JOINS = frozenset({"os.path.join", "path.join", "posixpath.join"})
 _PATH_TYPES = frozenset({"Path", "PurePath", "PurePosixPath"})
-# Calls whose string arguments are printed or drawn as a label, not run.
-_LABEL_CALLS = frozenset({"print", "title", "suptitle", "set_title"})
+# Calls whose string arguments are printed, shown or drawn as a label, not run.
+_LABEL_CALLS = frozenset({"print", "print_to_user", "title", "suptitle", "set_title"})
 # Calls that write the file one argument names, with that argument's position
 # and keyword: pandas, matplotlib and numpy saves, an openpyxl, python-docx or
 # PIL save, a pandas ExcelWriter or xlsxwriter Workbook, and pyarrow's

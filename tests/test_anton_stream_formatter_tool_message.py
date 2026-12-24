@@ -62,3 +62,20 @@ async def test_a_scratchpad_result_with_a_message_action_stays_a_cell_result():
     roles = [e.get("thought_role") for e in events if e.get("type") == "response.in_progress"]
     assert "thought.scratchpad.result" in roles
     assert "thought.tool_call.message" not in roles
+
+
+async def test_the_text_a_cell_shows_the_user_is_a_message_beside_its_result():
+    events = await _format(
+        StreamToolUseStart(id="t1", name="scratchpad"),
+        StreamToolUseEnd(id="t1"),
+        StreamToolResult(name="scratchpad", action="exec", content='{"code": "x", "stdout": "", "error": null}', id="t1"),
+        StreamToolResult(name="print_to_user", action="message", content="```text\na/\n```", id="t1"),
+    )
+    shown = [
+        (e.get("thought_role"), e.get("tool_name"), e.get("content")) for e in events
+        if e.get("thought_role") in ("thought.scratchpad.result", "thought.tool_call.message")
+    ]
+    assert shown == [
+        ("thought.scratchpad.result", "scratchpad", '{"code": "x", "stdout": "", "error": null}'),
+        ("thought.tool_call.message", "print_to_user", "```text\na/\n```"),
+    ]

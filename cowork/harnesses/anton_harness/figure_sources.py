@@ -211,6 +211,15 @@ def _without_truncation_notes(stdout: str) -> str:
     return _TRUNCATION_NOTES.sub("\n", stdout)
 
 
+# What anton puts before a print_to_user() text it cut (anton.core.backends.user_text).
+_SHOWN_CUT_NOTE = re.compile(r"\AShowing the first [\d,]+ of [\d,]+ characters\.\n\n")
+
+
+def shown_text(message: str) -> str:
+    """The text of a print_to_user() message, without the note that it was cut."""
+    return _SHOWN_CUT_NOTE.sub("", message)
+
+
 class CellResult(BaseModel):
     """A scratchpad cell's result as anton sends it, json.dumps(asdict(Cell)),
     or as the formatter rebuilds it from a replayed history row. What the cell
@@ -317,6 +326,9 @@ class TurnStep:
     # from data such a cell read names it. Only the last MAX_EARLIER_CELLS
     # such cells are read.
     earlier_turn: bool = False
+    # What the cell showed the user with print_to_user(). Anton sends it as a
+    # message of its own, so it is not in the cell's stdout.
+    shown: str = ""
 
 
 @dataclass(frozen=True)
@@ -989,6 +1001,9 @@ def _describe_steps(steps: Sequence[TurnStep]) -> list[_DescribedStep]:
         if not ran_cell(step):
             continue
         cell = step.cell if step.cell is not None else _cell_result(step.content)
+        if step.shown:
+            cell = cell or CellResult(stdout="")
+            cell = cell.model_copy(update={"stdout": f"{cell.stdout}\n{step.shown}"})
         code = call.code or (cell.code if cell is not None else "")
         pad = pads.setdefault(call.name, _Pad())
         reading = read_cell(code, names=pad.names, functions=pad.functions, clients=pad.clients)
