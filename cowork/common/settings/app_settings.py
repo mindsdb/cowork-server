@@ -1449,6 +1449,12 @@ class AppSettings(Settings):
             "the agent to call doc tools its pod does not have."
         ),
     )
+    doc_coedit: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("COWORK_DOC_COEDIT"),
+        description="Several people edit one doc at once: the server keeps a log of applied edits and "
+        "carries a late edit over them. Off, a client's text edits are taken only on the newest doc.",
+    )  # COWORK_DOC_COEDIT
     ws_enabled: bool = Field(
         default=True,
         validation_alias=AliasChoices("COWORK_WS_ENABLED"),
