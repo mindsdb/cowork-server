@@ -915,13 +915,23 @@ def test_a_reads_until_and_sizes_are_clamped():
 
 def test_a_comparison_answer_may_carry_figures_computed_from_the_two_reports():
     m = vc.Map.of(slack())
-    ok = ["Signups are up 184 today, 1,388 against 1,204, about 15% more; revenue rose $710 to $9,020.",
-          "Today's revenue is up 8.5% on yesterday's $8,310, and signups grew 15.3%.",
-          "Together the two days brought 2,592 signups."]
+    # A computed figure stands with the figures it comes from named in the answer.
+    ok = ["Signups are up 184 today, 1,388 against 1,204, about 15% more; revenue rose $710 from $8,310 to $9,020.",
+          "Today's revenue of $9,020 is up 8.5% on yesterday's $8,310.",
+          "Together the two days brought 2,592 signups: 1,388 today and 1,204 yesterday."]
     for answer in ok:
         assert vc.grounded(answer, READ_ITEMS, [], m, screen=False) == "", answer
-    for invented in ["Signups are up 40% today.", "Revenue hit $12,500 today.", "Signups rose by 300."]:
+    for invented in ["Signups are up 40% today.", "Revenue hit $12,500 today.", "Signups rose by 300.",
+                     "Together the two days brought 2,592 signups."]:  # computed from figures it doesn't name
         assert vc.grounded(invented, READ_ITEMS, [], m, screen=False) == "not_grounded", invented
+    # A made-up figure in a sentence about what was read is refused (the review: 98% of them passed).
+    rng = __import__("random").Random(7)
+    made_up = [rng.choice([rng.randint(2, 999), round(rng.uniform(1, 99), 1)]) for _ in range(300)]
+    passed = sum(vc.grounded(f"Signups are {f} today.", READ_ITEMS, [], m, screen=False) == "" for f in made_up)
+    assert passed / len(made_up) < 0.05
+    # One shared word isn't enough to stand on what was read.
+    assert vc.grounded("Signups.", READ_ITEMS, [], m, screen=False) == ""
+    assert vc.grounded("Signups vanished overnight completely.", READ_ITEMS, [], m, screen=False) == "not_grounded"
     # The report's clock times aren't figures to compute from.
     assert vc._figures("statsbot 9:00 Daily stats: 1,388 signups, 4.5% churn") == [(1388.0, 0), (4.5, 1)]
 

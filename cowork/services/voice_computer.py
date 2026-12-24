@@ -1462,8 +1462,13 @@ def _notes(history: list[dict]) -> list[str]:
 
 #: Clock times ("9:00") are labels, not figures: kept out of the number check.
 _CLOCK = re.compile(r"\b\d{1,2}:\d{2}(?::\d{2})?\b")
-#: The most distinct figures read that answers may be computed from (pairs of them: kept small so a check still refuses).
+#: The most distinct figures read that an answer's own figures are checked against.
 MAX_SOURCE_FIGURES = 80
+#: The most figures an answer computes from: its own figures that were read (pairs of them, kept small so a made-up
+#: figure is still refused).
+MAX_OPERANDS = 10
+#: Content words an answer shares with what was read, at least.
+MIN_SHARED_WORDS = 2
 
 
 def _figures(text: str) -> list[tuple[float, int]]:
@@ -1475,15 +1480,16 @@ def _figures(text: str) -> list[tuple[float, int]]:
     return out
 
 
-def _derivable(value: float, places: int, have: list[float]) -> bool:
-    """Whether *value* is a figure read, or one computed from two of them (a difference, sum, ratio or percentage,
-    as rounded to its places, within 1%)."""
+def _derivable(value: float, places: int, have: list[float], operands: list[float] | None = None) -> bool:
+    """Whether *value* is a figure read (in *have*), or one computed from two of *operands* (a difference, sum, ratio
+    or percentage, as rounded to its places, within 1%): the figures read that the answer itself names."""
     def near(x: float) -> bool:
         return abs(x - value) <= max(0.5 * 10 ** -places, 0.01 * abs(value)) + 1e-9
     if any(near(h) for h in have):
         return True
-    for i, a in enumerate(have):
-        for b in have[i + 1:]:
+    operands = have if operands is None else operands
+    for i, a in enumerate(operands):
+        for b in operands[i + 1:]:
             if near(abs(a - b)) or near(a + b):
                 return True
             for x, y in ((a, b), (b, a)):
@@ -1500,9 +1506,14 @@ def grounded(text: str, items: list[dict], notes: list[str], m: Map, *, screen: 
     if not source.strip():
         return "nothing_read"
     have = list(dict.fromkeys(v for v, _ in _figures(source)))[-MAX_SOURCE_FIGURES:]
-    if any(not _derivable(v, places, have) for v, places in _figures(text)):
+    said = _figures(text)
+    # A computed figure only from figures the answer names itself ("from 120 to 150, up 25%"), so a figure made up
+    # can't pass as some pair's difference among everything read.
+    operands = list(dict.fromkeys(v for v, places in said if _derivable(v, places, have, [])))[:MAX_OPERANDS]
+    if any(not _derivable(v, places, have, operands) for v, places in said):
         return "not_grounded"
-    return "" if _target_words(text) & _target_words(source) else "not_grounded"
+    shared = _target_words(text) & _target_words(source)
+    return "" if len(shared) >= min(MIN_SHARED_WORDS, len(_target_words(text))) and shared else "not_grounded"
 
 
 def _simple_extras(m: Map, branch: str) -> list[dict]:
