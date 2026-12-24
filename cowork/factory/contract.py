@@ -1362,6 +1362,13 @@ class AgentViewScreen(BaseModel):
     #: "worker3" in Claude Code 2.1.355's " Edit file · from the worker3 agent", cut to the bound; None for the
     #: agent's own dialog and for ``unreadable``.
     agent: str | None = Field(default=None, max_length=AGENT_VIEW_SCREEN_TOOL_MAX_CHARS)
+    #: Whether the dialog's header row, the tool's title line that carries " · from the <name> agent" for another
+    #: agent, was on the screen with a name desktop main could read, so ``agent`` was read off it. False while a tall
+    #: dialog's header is off the top of a short window, or while the header shows " · from" with a name desktop main
+    #: couldn't read, where a null ``agent`` says the name is unknown, not that the dialog is the agent's own, and for
+    #: every ``unreadable`` reading. Desktop main sends it on every reading; a desktop that predates it sends
+    #: none, which reads as a header on the screen.
+    header_shown: bool = True
 
 
 class AgentViewSession(BaseModel):
@@ -1382,9 +1389,11 @@ class AgentViewSession(BaseModel):
     row: AgentViewRow | None
     #: The dialog that blocks the agent on its tab's screen. Desktop main sends null when it read the screen and found
     #: no such dialog, and null with ``screen_lost`` when the tab has no screen to read (no mirror, a dropped mirror or
-    #: a host that is gone). It leaves the key out when one read timed out or threw, so the sidecar keeps the last
-    #: reading (``"screen" in model_fields_set``). It sends ``unreadable`` only while the row reads ``waiting`` for
-    #: something other than ``dialog open``.
+    #: a host that is gone). It leaves the key out when one read timed out or threw, or when a view Claude Code draws
+    #: over the dialog, such as the transcript view, hides it, so the sidecar keeps the last reading
+    #: (``"screen" in model_fields_set``). It sends ``unreadable`` only while the row reads ``waiting`` for something
+    #: other than ``dialog open``, or while the row doesn't read ``waiting`` for ``dialog open`` and the last screen the
+    #: sidecar accepted for the session in its launch was a dialog of the same shape.
     screen: AgentViewScreen | None = None
     #: Whether the tab had no screen to read at the poll (no mirror, a dropped mirror or a host that is gone), so a
     #: null ``screen`` says nothing of the dialog. False for a read that found no dialog, and left out with ``screen``

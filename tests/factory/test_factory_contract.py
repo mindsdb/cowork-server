@@ -1702,7 +1702,7 @@ def test_the_agent_list_route_and_bodies():
     assert list(contract.AgentViewRow.model_fields) == ["status", "waiting_for"]
     assert contract.AGENT_VIEW_SCREEN_TOOL_MAX_CHARS == 200
     assert get_args(contract.AgentViewScreenDialog) == ("permission", "unreadable")
-    assert list(contract.AgentViewScreen.model_fields) == ["dialog", "tool", "agent"]
+    assert list(contract.AgentViewScreen.model_fields) == ["dialog", "tool", "agent", "header_shown"]
     for name in ("tool", "agent"):
         assert contract.AgentViewScreen.model_fields[name].metadata[-1].max_length == \
             contract.AGENT_VIEW_SCREEN_TOOL_MAX_CHARS
@@ -1742,6 +1742,14 @@ def test_the_agent_list_route_and_bodies():
     assert [(session.screen, session.screen_lost) for session in named.sessions] == [
         (contract.AgentViewScreen(dialog="permission", tool="Edit", agent="worker3"), False), (None, True),
     ]
+    # A reading says whether its header row was on the screen; an older desktop's says nothing, which reads as shown.
+    headed = contract.AgentViewPoll.model_validate_json(
+        '{"polled_at":"2026-12-06T09:00:00.000Z","sessions":[{"session_id":"s","launch_seq":3,"pid":42,'
+        '"spawned_at":"2026-12-06T08:59:30.000Z","row":null,"screen":{"dialog":"permission","tool":"Bash",'
+        '"agent":null,"header_shown":false}}]}'
+    )
+    assert headed.sessions[0].screen.header_shown is False
+    assert all(session.screen.header_shown for session in named.sessions[:1] + screens.sessions[:2])
     assert poll.sessions[0].spawned_at == poll.polled_at - timedelta(seconds=30)
     for spawned_at in ('', ',"spawned_at":"2026-12-06T08:59:30"'):
         with pytest.raises(ValidationError):

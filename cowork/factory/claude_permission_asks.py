@@ -993,21 +993,28 @@ def _of_new_dialog(*, db: Session, cards: list[AskRow], payload: Notification, b
                    screen: ScreenSeen | None, launch_seq: int) -> bool:
     """Whether a ``permission_prompt`` reminder whose shim started at ``began`` is of a new dialog, though it found
     ``cards`` open for the dialog it can be. Claude Code sends one such reminder per dialog, about 6 s after the dialog
-    opens (fixtures/claude_2_1_355), so a card that a reminder of the same agent already opened or took over
-    (``HookMatch.reminder_began``) stood for an earlier dialog, once something says that dialog went since that
-    reminder (``_dialog_went``): those cards close as answered in the Terminal. The agent list's card and a hook's ask
-    have had no reminder yet, so a reminder takes them over or counts as theirs. A reminder whose shim started no
-    later than the card's own reminder is that reminder relayed again. With nothing that says the card's dialog went,
-    the reminder joins the card: a teammate's reminder names no agent, and a dialog that Claude Code draws anew can be
-    reminded of twice."""
+    opens (fixtures/claude_2_1_355), so a card that a reminder already opened or took over
+    (``HookMatch.reminder_began``) stood for an earlier dialog when the new reminder names another agent than the
+    card's: Claude Code shows one dialog at a time and reminds only of the one on screen. No reminder recorded on
+    Claude Code 2.1.355 names an agent (r04, r05, r06, r09 and m3), so that rule waits for a release whose reminders
+    carry ``agent_id``, and no recording queues two dialogs with two reminders to back it. A card of the same agent
+    stood for an earlier dialog once something says that dialog went since its reminder (``_dialog_went``). Those
+    cards close as answered in the Terminal. The agent list's card and a hook's ask have had no reminder yet, so a
+    reminder takes them over or counts as theirs. A reminder whose shim started no later than the card's own reminder
+    is that reminder relayed again. With nothing that says the card's dialog went, the reminder joins the card: no
+    recorded reminder of Claude Code 2.1.355 carries an ``agent_id``, a teammate's included (r09, m3), so a reminder
+    that names no agent can be the card's agent's."""
     if not cards:
         return False
     for card in cards:
         mark = HookMatch.model_validate(card.hook_match)
-        if mark.origin != "permission_prompt" or mark.reminder_began is None or began <= mark.reminder_began \
-                or not _owners(card, payload) or not _dialog_went(db=db, card=card, since=mark.reminder_began,
-                                                                  screen=screen, launch_seq=launch_seq,
-                                                                  transcript=payload.transcript_path):
+        if mark.origin != "permission_prompt" or mark.reminder_began is None or began <= mark.reminder_began:
+            return False
+        if payload.agent_id is not None and not _owners(card, payload):
+            # The reminder names its agent, and the card's dialog is another agent's or the writer's.
+            continue
+        if not _owners(card, payload) or not _dialog_went(db=db, card=card, since=mark.reminder_began, screen=screen,
+                                                          launch_seq=launch_seq, transcript=payload.transcript_path):
             return False
     return True
 
@@ -1015,14 +1022,30 @@ def _of_new_dialog(*, db: Session, cards: list[AskRow], payload: Notification, b
 def _dialog_went(*, db: Session, card: AskRow, since: datetime, screen: ScreenSeen | None, launch_seq: int,
                  transcript: str | None) -> bool:
     """Whether something says the dialog of a reminder's card, whose reminder's shim started at ``since``, went since
-    then: a poll read the screen and found no dialog (``ScreenSeen.cleared_at``), read another dialog, or saw the row
-    move on from the wait (``ScreenSeen.parted_at``), or a turn end or a tool report from the dialog's agent says the
-    agent moved past it (``claude_agent_view.moved_past_dialog``). A failed read, an unknown screen and a lost one say
-    nothing, so a missed read never parts one dialog in two. Two dialogs of the same tool and agent back to back, with
-    no poll in the gap between them and no tool report, read as one, so the second one's reminder joins the first
-    one's card, which then stands for both. ``transcript`` is the writer's session file the reminder names."""
-    if screen is not None and any(at is not None and at >= since for at in (screen.cleared_at, screen.parted_at)):
-        return True
+    then, or since the card last opened when the screen's readings opened it again (``_Step._reopen_cleared``), since
+    the readings of no dialog before then were a view over its dialog: a poll read the screen and found no dialog while
+    no row said the agent waits (``ScreenSeen.unwaited_cleared_at``), read another dialog, or saw the row move on from
+    the wait (``ScreenSeen.parted_at``), or a turn end or a tool report from the dialog's agent says the agent moved
+    past it (``claude_agent_view.moved_past_dialog``). A read of no dialog under a waiting row is a view over the
+    dialog, since the agent still waits on one.
+
+    A row that waits for nothing while a reminder's card is open is upstream's sign that the Terminal answered the
+    dialog (``_Step._reminded_dialog_gone``), so after one a reminder of the same tool and agent is of the next dialog
+    (``ScreenSeen.unwaited_at``), unless a view may have covered the dialog since (``ScreenSeen.covered_at``). Claude
+    Code plausibly sends a dialog's reminder again once it draws the dialog after a view, and a row that lags says the
+    agent waits for nothing all the while. A failed read, an unknown screen and a lost one say nothing, so a missed
+    read never parts one dialog in two. Two dialogs of the same tool and agent back to back, with no poll in the gap
+    between them, no row and no tool report, read as one, so the second one's reminder joins the first one's card,
+    which then stands for both. ``transcript`` is the writer's session file the reminder names."""
+    opened = db.get(FactoryEventRow, card.opened_seq)
+    if opened is not None and opened.at > since:
+        since = opened.at
+    if screen is not None:
+        signals = [screen.unwaited_cleared_at, screen.parted_at]
+        if screen.covered_at is None or screen.covered_at < since:
+            signals.append(screen.unwaited_at)
+        if any(at is not None and at >= since for at in signals):
+            return True
     reading = (screen.held or screen.latest or screen.went) if screen is not None else None
     return moved_past_dialog(db, session_id=card.session_id, launch_seq=launch_seq, after=since, reading=reading,
                              agent=HookMatch.model_validate(card.hook_match).agent, transcript=transcript)
