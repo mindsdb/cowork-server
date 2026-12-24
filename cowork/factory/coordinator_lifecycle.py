@@ -130,7 +130,10 @@ def left_stopped(session: Session, record: FactorySessionRow) -> bool:
 def _restart_offered(session: Session, record: FactorySessionRow) -> bool:
     """Whether the stopped coordinator ``record`` gets a Restart card: it has a note to start again from, and the
     person didn't close this stop's card with Leave it stopped (``left_stopped``). A later stop offers Restart
-    again, and the Start box resumes a coordinator left stopped with no card."""
+    again, and the Start box resumes a coordinator left stopped with no card. While desktop main still ends its
+    process, the card waits, and the event that says it is done opens it (``observe_event``)."""
+    if record.projection.get("ending_process") is not None:
+        return False
     if record.projection.get("line_code") == "stopped_no_note" or not _resume_page(
         session, record.user_id, record.project_id, record.session_id,
     ):

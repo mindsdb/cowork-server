@@ -16,7 +16,7 @@ from cowork.factory.models import ClaudeHookPolicy, FactoryEventRow, FactoryHost
 from cowork.factory.session_launches import (
     continued_predecessors, latest_page_ids_in_transaction, open_session_ids_in_transaction,
 )
-from cowork.factory.session_state import SessionProjection, SessionRow, SessionState, reduce_session
+from cowork.factory.session_state import LineArguments, SessionProjection, SessionRow, SessionState, reduce_session
 from cowork.factory.session_stops import confirmation, forget_stop, signal_attempt
 from cowork.factory.session_wrap_up import confirmation as wrap_up_confirmation
 from cowork.factory.work_item_contracts import FlowAgent
@@ -136,6 +136,13 @@ def finish_managed_hook_gap(*, session: Session, session_id: str, until: datetim
     return False
 
 
+def _process_runs(*, session: Session, row: SessionProjection) -> bool:
+    """Whether the process of ``row``'s latest launch still runs, as its tab's row says."""
+    tab = session.get(FactoryHostedTab, row.session_id)
+    return (tab is not None and tab.launch_seq == row.launch_seq
+            and tab.pid is not None and tab.closed_at is None)
+
+
 def project_session_event(*, session: Session, row: FactoryEventRow) -> SessionEffects:
     """Apply one stored event. Only an authoritative launcher event can create a row."""
     # A quiet receipt has an explicit null decision, including when the
@@ -164,6 +171,11 @@ def project_session_event(*, session: Session, row: FactoryEventRow) -> SessionE
             and row.source == "launcher" and row.kind in {"session.ended", "session.launching"}):
         finish_managed_hook_gap(session=session, session_id=row.session_id, until=row.at)
         current = current.model_copy(update={"managed_hook_gap_since": None})
+    if (row.kind == "stopped" and current is not None and current.flow_agent == "coordinator"
+            and current.harness == "claude_code" and _process_runs(session=session, row=current)):
+        # The row is reduced from its events alone, so the event says what the tab's row says now. A Codex tab keeps
+        # its process: its Resume after an exit opens the conversation with nothing typed.
+        row.data = {**row.data, "ends_process": True}
     updated = reduce_session(current, row)
     effects = SessionEffects()
     if current is not None and updated is not None and (current.stop_attempt or current.past_stops):
@@ -201,6 +213,11 @@ def _public_row(*, session: Session, stored: FactorySessionRow) -> SessionRow:
     # Rows persisted before idle wakes have no counts. Use the snapshot's transaction
     # to read their existing mail without marking it read or appending retrospective events.
     row = SessionRow.model_validate(stored.projection)
+    if stored.projection.get("ending_process") is not None:
+        # The coordinator stopped and its process still ends, so the row doesn't read Stopped or offer Resume yet.
+        row = row.model_copy(update={
+            "state": "stopping", "line_code": "stopping_now", "line_args": LineArguments(), "action_code": None,
+        })
     if "unread_mail" not in stored.projection:
         from cowork.factory.mail_wake import legacy_mail_fields
 
