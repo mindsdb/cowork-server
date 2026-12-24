@@ -409,3 +409,11 @@ def test_the_open_apps_route_rows_carry_the_running_apps():
     assert "Slack" in cases["oa_02"].open_apps
     state = voice_tools.route_state(request="Switch to Slack.", recent=[], screen="", open_apps=list(cases["oa_02"].open_apps))
     assert state["apps open on their computer, front first"][1] == "Slack"
+
+
+def test_the_desktop_v2_route_set_has_the_smoke_tests_tab_cases():
+    """The 24 Dec smoke test, anonymised: tab changes are operate_computer with the look and widget tools offered."""
+    cases = datasets.load_routes(datasets.HERE / "route_desktop_v2.jsonl")
+    assert {c.capabilities for c in cases} == {"desktop_v2"}
+    tabs = [c for c in cases if "tab" in c.utterance.lower() and not c.utterance.startswith("What")]
+    assert len(tabs) >= 5 and {c.tool for c in tabs} == {"operate_computer"}
