@@ -10,7 +10,7 @@ from sqlmodel import Session, col, select
 
 from cowork.factory.contract import HOSTED_HARNESSES
 from cowork.factory.coordinator_successors import visible_coordinator
-from cowork.factory.deleted_projects import is_deleted_projects_coordinator, stored_projects
+from cowork.factory.deleted_projects import StoredProjects, is_deleted_projects_coordinator, stored_projects
 from cowork.factory.events import Stopped
 from cowork.factory.claude_hook_watch import open_window
 from cowork.factory.models import ClaudeHookPolicy, FactoryEventRow, FactoryHostedTab, FactorySessionRow
@@ -247,6 +247,14 @@ def read_session_rows(*, session: Session) -> list[SessionRow]:
         if row.session_id in pages else row
         for row in _public_rows(session=session, stored=stored)
     ]
+
+
+def read_deleted_projects_coordinators(*, session: Session, projects: StoredProjects) -> list[SessionRow]:
+    """The deleted projects' coordinators that ``read_session_rows`` leaves out. Today's total still holds their spend."""
+    return [SessionRow.model_validate(row.projection) for row in session.exec(select(FactorySessionRow).where(
+        visible_coordinator(col(FactorySessionRow.session_id)),
+        col(FactorySessionRow.projection)["flow_agent"].as_string() == "coordinator",
+    ).order_by(FactorySessionRow.session_id)) if is_deleted_projects_coordinator(row=row, projects=projects)]
 
 
 def read_project_sessions_in_transaction(*, session: Session, user_id: str, project_id: str) -> list[SessionProjection]:

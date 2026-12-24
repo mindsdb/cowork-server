@@ -75,7 +75,7 @@ from cowork.factory.schemas import (
     SnapshotSessionRow, SnapshotWorkItem, StartSignOff,
 )
 from cowork.factory.session_launches import latest_page_ids_in_transaction, start_lines_owed_in_transaction
-from cowork.factory.session_rows import agents_row_name, read_session_rows
+from cowork.factory.session_rows import agents_row_name, read_deleted_projects_coordinators, read_session_rows
 from cowork.factory.session_state import SessionRow
 from cowork.factory.sign_off_line import lines_on_their_way
 from cowork.factory.suggested_picks import read_anton_on_mindshub
@@ -829,8 +829,13 @@ def _read_snapshot(
             session=session, now=now, launches={row.session_id: row.launch_seq for row in rows if row.harness == "codex_tab"},
         )
         texts = texts_on_their_way(session=session, agents=[row for row in rows if row.state == "idle"])
-        costs = read_session_costs(session=session, rows=rows, owner_user_id=owner_user_id, now=now)
-        shown = partial(_without_deleted_coordinators, session=session, projects=stored_projects(session=session))
+        projects = stored_projects(session=session)
+        listed = {row.session_id for row in rows}
+        costs = read_session_costs(
+            session=session, rows=[*rows, *read_deleted_projects_coordinators(session=session, projects=projects)],
+            owner_user_id=owner_user_id, now=now,
+        )
+        shown = partial(_without_deleted_coordinators, session=session, projects=projects)
         return FactoryState(
             as_of_seq=position.last_seq, epoch=position.epoch, included=sorted(set(include)),
             open_asks=shown(asks=_open_asks(session=session, now=now, owner=owner_user_id, stopped_waiting=stopped_waiting)),
@@ -849,7 +854,7 @@ def _read_snapshot(
             ],
             work_items=_work_items(session=session, owner_user_id=owner_user_id, include=include),
             unread=read_unread(session=session, user_id=owner_user_id) if owner_user_id is not None else [],
-            session_costs=costs,
+            session_costs=[cost for cost in costs if cost.session_id in listed],
             today=read_today(
                 session=session, owner_user_id=owner_user_id, since=local_midnight(now=now),
                 unavailable=[cost.session_id for cost in costs if cost.cost_unavailable],

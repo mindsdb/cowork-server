@@ -1,5 +1,6 @@
 """A deleted project's coordinator leaves the Agents list, the Inbox and search, never comes back, and is owed its end."""
 
+from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 import pytest
@@ -13,6 +14,7 @@ from cowork.factory.ask_records import Ask, Grant
 from cowork.factory.contract import (
     FACTORY_COORDINATOR_PATH, FACTORY_SIGNED_IN_HEADER, SESSION_END_PATH, STOP_READY_PATH,
 )
+from cowork.factory.coverage import NOTHING_ARRIVING_AFTER
 from cowork.factory.deleted_projects import deleted_project_coordinators
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event, events_after
@@ -21,7 +23,10 @@ from cowork.factory.models import AskRow, FactorySessionRow
 from cowork.factory.notifier import StreamNotifier
 from cowork.factory.search import FACTORY_SEARCH_PATH
 from cowork.factory.session_rows import read_session_state
-from cowork.factory.snapshot import read_factory_state
+from cowork.factory.snapshot import _read_snapshot, read_factory_state
+from cowork.factory.start_box import AgentProposal, propose_agent
+from cowork.factory.work_item_contracts import WorkItemCreate
+from cowork.factory.work_items import create_work_item
 from cowork.factory.write_path import read_transaction
 from cowork.models.project import Project
 from tests.factory.test_coordinator import _start
@@ -50,7 +55,8 @@ def state_changes(monkeypatch) -> list[StreamNotifier]:
     return published
 
 
-async def coordinator(client, store, *, project_id: str) -> Agent:
+async def starting(client, *, project_id: str) -> Agent:
+    """A coordinator whose process registered and ran no turn yet, so it still owes its start line."""
     opening = await client.post(FACTORY_COORDINATOR_PATH, headers=START_HEADERS, json=_start(project_id))
     assert opening.status_code == 201, opening.text
     session_id = str(uuid4())
@@ -58,7 +64,12 @@ async def coordinator(client, store, *, project_id: str) -> Agent:
     assert go.status_code == 200, go.text
     agent = Agent(session_id=session_id, launch_seq=go.json()["launch_seq"], conversation=str(uuid4()))
     await spawned(client=client, agent=agent)
-    scope = dict(user_id=OWNER, project_id=project_id, session_id=session_id, harness="claude_code", source="hook",
+    return agent
+
+
+async def coordinator(client, store, *, project_id: str) -> Agent:
+    agent = await starting(client, project_id=project_id)
+    scope = dict(user_id=OWNER, project_id=project_id, session_id=agent.session_id, harness="claude_code", source="hook",
                  harness_session_id=agent.conversation)
     append_event(db_uri=store.db_uri, event=TurnStarted(**scope, data=TurnStartedData(turn_index=1, opened_by="user")))
     append_event(db_uri=store.db_uri, event=TurnEnded(**scope, data=TurnEndedData(turn_index=1, reason="stop")))
@@ -145,9 +156,17 @@ async def test_only_the_coordinators_cards_leave_the_inbox(window, store):
     gone = await coordinator(window, store, project_id=store.project_id)
     coordinators_own = permission(store, session_id=gone.session_id, project_id=store.project_id)
     workers_own = open_permission(store=store, agent=worker)
-    assert open_asks(store) == {coordinators_own, workers_own}
+    item = create_work_item(db_uri=store.db_uri, owner_user_id=OWNER, project_id=store.project_id,
+                            item=WorkItemCreate(title="Fix the login test", work_kind="tests"))
+    next_agent = propose_agent(
+        db_uri=store.db_uri, owner=OWNER, project_id=store.project_id, proposed_by_session_id=gone.session_id,
+        proposed_by_name="coord",
+        proposal=AgentProposal(flow_agent="start_work", work_item_id=item.id, start_line="Work on the login test."),
+    ).ask_id
+    assert open_asks(store) == {coordinators_own, workers_own, next_agent}
     assert (await delete_project(window, store.project_id)).status_code == 204
-    assert open_asks(store) == {workers_own}
+    # The next-agent card it proposed belongs to the work item, which stays.
+    assert open_asks(store) == {workers_own, next_agent}
     assert listed(store) == {worker.session_id}
 
 
@@ -177,6 +196,29 @@ async def test_no_click_brings_a_deleted_projects_coordinator_back(window, store
     assert (await delete_project(window, store.project_id)).status_code == 204
     refused = await relaunch(client=window, session_id=agent.session_id, intent=intent, seq=agent.launch_seq)
     assert (refused.status_code, refused.json()["detail"]) == (409, refusal)
+
+
+@pytest.mark.parametrize("deleted, answer", [(False, (200, None)), (True, (409, "not_startable_again"))])
+async def test_start_again_refuses_only_a_deleted_projects_coordinator(window, store, deleted, answer):
+    agent = await starting(window, project_id=store.project_id)
+    await exited(client=window, agent=agent, quitting=True)
+    if deleted:
+        assert (await delete_project(window, store.project_id)).status_code == 204
+    again = await relaunch(client=window, session_id=agent.session_id, intent="start_again", seq=agent.launch_seq)
+    assert (again.status_code, again.json().get("detail")) == answer
+
+
+async def test_today_still_counts_a_deleted_projects_coordinator_whose_cost_is_unavailable(window, store):
+    gone = await coordinator(window, store, project_id=store.project_id)
+    # Its turn sent no request, so its cost reads unavailable once the turn ended that long ago.
+    now = datetime.now(UTC) + 2 * NOTHING_ARRIVING_AFTER
+    before = _read_snapshot(db_uri=store.db_uri, now=now, owner_user_id=OWNER)
+    assert [(cost.session_id, cost.cost_unavailable) for cost in before.session_costs] == [(gone.session_id, True)]
+    assert before.today.agents_without_cost == 1
+    assert (await delete_project(window, store.project_id)).status_code == 204
+    after = _read_snapshot(db_uri=store.db_uri, now=now, owner_user_id=OWNER)
+    assert after.session_costs == []
+    assert after.today.agents_without_cost == 1
 
 
 async def test_an_agent_of_a_deleted_project_resumes_without_its_coordinator(window, store):

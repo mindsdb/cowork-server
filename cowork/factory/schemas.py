@@ -312,7 +312,8 @@ class TodayTotals(BaseModel):
     unpriced_requests: NonNegativeInt = 0
     #: The working time of the owner's turns that began at or after ``since``.
     working_seconds: float = 0
-    #: The owner's listed agents whose cost is unavailable (``SessionCost.cost_unavailable``) and that were
+    #: The owner's agents whose cost is unavailable (``SessionCost.cost_unavailable``), a deleted project's
+    #: coordinator included though ``session_costs`` leaves it out, and that were
     #: active from ``since`` on: a first launch then, a turn that ended then or is still running, or a request
     #: that began then. The total leaves their spend out; an agent that ended before ``since`` spent nothing since.
     agents_without_cost: NonNegativeInt = 0
