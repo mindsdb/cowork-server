@@ -1119,3 +1119,27 @@ async def test_an_answer_that_starts_like_a_yes_and_holds_is_asked_again():
         nxt = await vc.next_call(goal="send hi", corrections=[], access=None, map_={"elements": []}, decider=decider or "default",
                                  history=[{"call": ask, "result": {"ok": True, "answer": "yes"}}])
         assert nxt.call == send and nxt.by == "confirmed"
+
+
+@pytest.mark.parametrize(("call", "kind"), [
+    ({"tool": "menu.select", "args": {"menu": "M1", "path": ["File", "Move to Trash"]}}, "delete"),
+    ({"tool": "menu.select", "args": {"menu": "M1", "path": ["Message", "Send"]}}, "send"),
+    ({"tool": "menu.select", "args": {"menu": "M2"}}, "delete"),
+    ({"tool": "menu.select", "args": {"menu": "M1", "path": ["File", "Save"]}}, ""),
+    ({"tool": "choose", "args": {"element": "E30", "option": "Delete"}}, "delete"),
+    ({"tool": "choose", "args": {"element": "E30", "option": "Mark as read"}}, ""),
+    ({"tool": "select", "args": {"element": "E31"}}, "delete"),
+    ({"tool": "key", "args": {"keys": "cmd+backspace"}}, "delete"),
+    ({"tool": "key", "args": {"keys": "Command + Delete"}}, "delete"),
+    ({"tool": "key", "args": {"keys": "cmd+shift+d"}}, "send"),
+    ({"tool": "key", "args": {"keys": "cmd+k"}}, ""),
+])
+def test_menu_paths_choices_and_shortcuts_that_send_or_delete_are_asked_first(call, kind):
+    m = vc.Map.of(slack(elements=[
+        {"ref": "M1", "role": "menu", "label": "File", "actions": ["select"], "enabled": True},
+        {"ref": "M2", "role": "menuitem", "label": "Delete Conversation", "actions": ["select"], "enabled": True},
+        {"ref": "E30", "role": "combobox", "label": "Action", "actions": ["choose"], "enabled": True},
+        {"ref": "E31", "role": "menuitem", "label": "Delete", "actions": ["select"], "enabled": True}]))
+    got, why = vc.guarded(call, m, [])
+    assert why == kind
+    assert (got["tool"] == "ask" and got["args"]["confirm"] == call) if kind else got == call

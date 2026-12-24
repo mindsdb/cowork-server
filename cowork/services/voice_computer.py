@@ -129,6 +129,18 @@ _SUGGESTION = re.compile(r"(?i)\bsuggest(?:ion|ed)s?\b|\bsugerencia")
 _SUGGESTION_ROLES = frozenset({"option", "menuitem", "listitem", "menu item", "list item"})
 _COPY_LINK = re.compile(r"(?i)\bcopy\b.*\b(?:link|url|(?:page|web|site) address)\b|\bcopia\b.*\b(?:enlace|link|url)\b")
 _RETURN = frozenset({"return", "enter", "cmd+return", "cmd+enter", "ctrl+return", "ctrl+enter"})
+#: Shortcuts that send or delete wherever they work (Mail's send, Finder's move to trash, delete a line or a message).
+_SHORTCUTS = {
+    "send": frozenset({"cmd+shift+d", "ctrl+shift+d"}),
+    "delete": frozenset({"cmd+backspace", "cmd+delete", "cmd+alt+backspace", "cmd+option+backspace", "shift+delete",
+                         "cmd+shift+backspace", "cmd+shift+delete"}),
+}
+
+
+def _combo(keys: Any) -> str:
+    """A key combo in one spelling: lower case, no spaces, "command"/"option"/"control" as cmd/alt/ctrl."""
+    words = {"command": "cmd", "meta": "cmd", "super": "cmd", "option": "alt", "opt": "alt", "control": "ctrl"}
+    return "+".join(words.get(k, k) for k in re.split(r"\s*\+\s*", str(keys or "").strip().lower()) if k)
 # Save/Done/Update/Create on an event or form that has guests or recipients sends them invites or the form.
 _COMMITS = _guard_words("commits")
 # "Add guests" and "Guests" both name the field; a bare "to" only leads one.
@@ -984,6 +996,18 @@ def guarded(call: dict, m: Map, history: list[dict]) -> tuple[dict, str]:
             return asked
     if invite := _sends_invites(call, m):
         return invite, "send_invites"
+    if tool == "key" and (kind := next((k for k, combos in _SHORTCUTS.items() if _combo(args.get("keys")) in combos), "")):
+        return {"tool": "ask", "args": {"question": f"{kind.capitalize()} with {args.get('keys')}?", "confirm": call},
+                "why": f"a {kind} is asked first"}, kind
+    if tool in ("menu.select", "choose", "select"):
+        # The item it lands on: a menu path's last name (File > Move to Trash), the option chosen, or the element.
+        path = args.get("path") if isinstance(args.get("path"), list) else []
+        ref = m.by_ref.get(str(args.get("menu") or args.get("element") or "")) or {}
+        label = _s(path[-1]) if path else _s(args.get("option")) if tool == "choose" else _s(ref.get("label"))
+        label = label or _s(ref.get("label"))
+        if _SENDS.match(label) or _DELETES.match(label):
+            kind = "send" if _SENDS.match(label) else "delete"
+            return {"tool": "ask", "args": {"question": f"{label}?", "confirm": call}, "why": f"a {kind} is asked first"}, kind
     if tool in ("press", "click") and (args.get("how") in (None, "click", "double")) or tool == "dialog.dismiss" and args.get("button"):
         e = m.by_ref.get(str(args.get("element") or args.get("button") or "")) or {}
         label = _s(e.get("label"))
