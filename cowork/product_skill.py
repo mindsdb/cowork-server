@@ -1,7 +1,7 @@
 """The `cowork-product` skill: what the agent and the direct answer know about Cowork itself.
 
 A turn on this server reads it from the harness's own skills (HOST_SKILLS_DIR).
-The direct answer inlines it.
+A cloud turn carries it in its skills block, and the direct answer inlines it.
 """
 
 from __future__ import annotations
@@ -9,7 +9,22 @@ from __future__ import annotations
 from functools import cache
 from pathlib import Path
 
+from cowork.schemas.turn_skills import TurnSkillEntry, TurnSkills
+
 PRODUCT_SKILL = "cowork-product"
+
+
+@cache
+def _entry() -> TurnSkillEntry:
+    from cowork.harnesses.anton_harness.harness import HOST_SKILLS_DIR
+
+    return TurnSkillEntry(files={"SKILL.md": (HOST_SKILLS_DIR / PRODUCT_SKILL / "SKILL.md").read_text(encoding="utf-8")})
+
+
+def with_product_skill(skills: TurnSkills) -> TurnSkills:
+    """A cloud turn's skills plus the product skill, which replaces a person's of the same name.
+    First in the block, so an oversized request drops it after every other on-demand skill."""
+    return {PRODUCT_SKILL: _entry(), **{slug: entry for slug, entry in skills.items() if slug != PRODUCT_SKILL}}
 
 
 @cache

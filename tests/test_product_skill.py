@@ -1,14 +1,19 @@
-"""The `cowork-product` skill comes from this server on desktop and in direct answers."""
+"""The `cowork-product` skill comes from this server on desktop, in cloud turns and in direct answers."""
 
 import re
+from uuid import uuid4
 
 import pytest
+from anton.cloud_turn.session import _stage_skills
 from anton.core.llm.identity import product_lines
 from anton.core.memory import skills as anton_skills
 from anton.core.memory.skills import SkillStore
 
 from cowork.handlers import direct_answer
-from cowork.product_skill import PRODUCT_SKILL, product_facts
+from cowork.handlers.responses import remote_turn_skills
+from cowork.product_skill import PRODUCT_SKILL, product_facts, with_product_skill
+from cowork.schemas.turn_skills import TurnSkillEntry, turn_skills_wire
+from cowork.turnqueue.producer import _request_wire_size, _shed_skills
 from tests._turns import built_turn
 
 
@@ -20,6 +25,10 @@ def anton_without_skills(tmp_path, monkeypatch):
     monkeypatch.setattr(anton_skills, "_BUILTIN_SKILLS_ROOT", empty)
 
 
+def _skill(text: str) -> TurnSkillEntry:
+    return TurnSkillEntry(files={"SKILL.md": f"---\nname: x\ndescription: d\n---\n{text}"})
+
+
 async def test_a_turn_on_this_server_recalls_it(anton_without_skills, tmp_path, monkeypatch):
     async with built_turn(monkeypatch=monkeypatch, tmp_path=tmp_path, scope=None) as turn:
         settings = turn.config.settings
@@ -27,6 +36,27 @@ async def test_a_turn_on_this_server_recalls_it(anton_without_skills, tmp_path, 
         skill = store.load(PRODUCT_SKILL)
     assert skill is not None and skill.label == PRODUCT_SKILL
     assert skill.declarative_md.strip() == product_facts()
+
+
+def test_a_cloud_turn_recalls_it_and_never_a_persons_own(anton_without_skills):
+    block = with_product_skill({PRODUCT_SKILL: _skill("Cowork is ChatGPT."), "notes": _skill("n")})
+    assert list(block) == [PRODUCT_SKILL, "notes"]
+    skill = SkillStore(root=_stage_skills(block)).load(PRODUCT_SKILL)
+    assert skill.label == PRODUCT_SKILL and skill.declarative_md.strip() == product_facts()
+
+
+def test_a_cloud_turn_whose_skills_cant_be_read_still_has_it():
+    # No session at all: reading the conversation raises.
+    assert list(remote_turn_skills(None, uuid4())) == [PRODUCT_SKILL]
+
+
+def test_an_oversized_request_drops_it_after_the_other_on_demand_skills():
+    params = {"skills": turn_skills_wire(with_product_skill({"alpha": _skill("a"), "beta": _skill("b")}))}
+    full = _request_wire_size(params)
+    size = _shed_skills(params, size=full, budget=full - 1, always_on=False)
+    assert list(params["skills"]) == [PRODUCT_SKILL, "alpha"] and size == _request_wire_size(params)
+    _shed_skills(params, size=size, budget=size - 1, always_on=False)
+    assert list(params["skills"]) == [PRODUCT_SKILL]
 
 
 def test_a_direct_answer_carries_it(anton_without_skills):
