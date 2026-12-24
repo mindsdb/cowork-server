@@ -15,7 +15,7 @@ from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-from cowork.factory.contract import EXTRA_FOLDER_MAX_CHARS, LAUNCH_EXTRA_FOLDERS_MAX
+from cowork.factory.contract import EXTRA_FOLDER_MAX_CHARS, EXTRA_FOLDERS_MAX
 
 #: An id as every job carries it. The controller refuses any other spelling.
 CanonicalUuid = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")]
@@ -96,7 +96,8 @@ class AgentPodParams(_JobPart):
 
     pod_kind: Literal["runtime", "cli"]
     image_digest: ImageDigest
-    extra_folders: tuple[ExtraFolderMount, ...] = Field(default=(), max_length=LAUNCH_EXTRA_FOLDERS_MAX)
+    #: The folders the project saved. Its Library folder is not one of them: a launch leaves it out here.
+    extra_folders: tuple[ExtraFolderMount, ...] = Field(default=(), max_length=EXTRA_FOLDERS_MAX)
     #: None sends no field at all, which an older controller takes.
     branch_volume: BranchVolumeMount | None = None
 

@@ -103,9 +103,9 @@ STARTED = {**CELL, "result": "created", "pod_name": "sp-agent-1", "pod_kind": "r
 @pytest.mark.parametrize("folders", [
     [("notes", "/Users/ana/notes"), ("specs", "/Volumes/Work Disk/specs"), ("other", "/folders/other")],
     [("a", "/Users/ana/note"), ("b", "/Users/ana/notes")],  # one name begins the other, neither holds it
-    [(f"f{n}", f"/Users/ana/f{n}") for n in range(17)],  # a project's 16 folders and its Library folder
+    [(f"f{n}", f"/Users/ana/f{n}") for n in range(16)],
 ])
-def test_a_launchs_folders_fit_a_start(folders):
+def test_the_folders_a_project_saves_fit_a_start(folders):
     mounts = [ExtraFolderMount(name=name, mount_path=path) for name, path in folders]
     assert len(AgentPodParams(pod_kind="cli", image_digest=DIGEST, extra_folders=mounts).extra_folders) == len(folders)
 
@@ -116,7 +116,7 @@ def test_a_launchs_folders_fit_a_start(folders):
     [("n", "//Users/ana")], [("n", "Users/ana/n")], [("n", "/Users/ana/a:b")], [("n", "/Users" + ("/" + "a" * 200) * 6)],
     [("same", "/Users/ana/a"), ("same", "/Users/ana/b")],
     [("a", "/Users/ana/n"), ("b", "/Users/ana/n-old"), ("c", "/Users/ana/n/sub")],
-    [(f"f{n}", f"/Users/ana/f{n}") for n in range(18)],
+    [(f"f{n}", f"/Users/ana/f{n}") for n in range(17)],
 ])
 def test_folders_the_controller_would_refuse_never_reach_a_job(folders):
     """A hand-off stops the holder's pod before it sends the start, so a start that can't work must fail sooner."""
