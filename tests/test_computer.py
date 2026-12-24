@@ -285,17 +285,16 @@ def test_a_windows_helper_registers_as_win32(handoff_held):
     assert computer_platform.current() == "win32" and computer_platform.words().computer == "PC"
 
 
-def test_a_bridge_says_what_it_serves_beyond_the_computer(handoff_held):
-    """An app that answers Anton's desktop tool sends features ["voice_anton"]; the contract fixture (an older app's
-    body) sends none and is held with none."""
+def test_a_bridge_says_it_serves_the_desktop_tool_in_a_body_every_server_takes(handoff_held):
+    """An app that answers Anton's desktop tool sets permissions.voice_anton; the contract fixture (an older app's
+    body) doesn't. No new field: an older server refuses unknown ones, and a newer app must still register there."""
     from cowork.services import voice_desktop
 
     client = _loopback_client(headers=_proof_headers())
-    assert client.put(ROUTE, json=REGISTRATION).status_code == 200
-    assert runtime_credential.get_computer_bridge().features == () and not voice_desktop.bridge_serves()
-    assert client.put(ROUTE, json={**REGISTRATION, "features": ["voice_anton"]}).status_code == 200
-    assert runtime_credential.get_computer_bridge().features == ("voice_anton",) and voice_desktop.bridge_serves()
-    assert client.put(ROUTE, json={**REGISTRATION, "features": ["x" * 33]}).status_code == 422
+    assert client.put(ROUTE, json=REGISTRATION).status_code == 200 and not voice_desktop.bridge_serves()
+    serving = {**REGISTRATION, "permissions": {**REGISTRATION["permissions"], "voice_anton": True}}
+    assert client.put(ROUTE, json=serving).status_code == 200 and voice_desktop.bridge_serves()
+    assert client.put(ROUTE, json={**REGISTRATION, "features": ["voice_anton"]}).status_code == 422  # body is closed
 
 
 def test_the_key_is_never_logged(handoff_held, caplog):

@@ -90,7 +90,8 @@ def enabled() -> bool:
     return bool(get_app_settings().voice_anton_desktop_tool)
 
 
-#: The bridge feature an app sends when it answers Anton's desktop tool (/voice/anton).
+#: The key an app sets true in its bridge hand-over's permissions when it answers Anton's desktop tool
+#: (/voice/anton): a permissions key, since every server takes any there and a new field would be refused by an older one.
 BRIDGE_FEATURE = "voice_anton"
 
 
@@ -99,7 +100,7 @@ def bridge_serves() -> bool:
     from cowork.common.settings.runtime_credential import get_computer_bridge
 
     bridge = get_computer_bridge()
-    return bridge is not None and BRIDGE_FEATURE in bridge.features
+    return bridge is not None and bridge.permissions.get(BRIDGE_FEATURE) is True
 
 
 #: The server's own words for the errors it answers itself.

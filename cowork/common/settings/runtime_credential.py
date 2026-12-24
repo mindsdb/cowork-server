@@ -207,8 +207,6 @@ class LocalComputerBridge(BaseModel):
     version: int
     platform: str = ""
     permissions: dict[str, bool] = {}
-    #: What the app serves over the bridge beyond the computer (``voice_anton``: Anton's desktop tool).
-    features: tuple[str, ...] = ()
 
 
 _computer_bridge: LocalComputerBridge | None = None

@@ -24,7 +24,7 @@ from cowork.services import computer, voice_desktop, voice_screen
 from tests.test_computer import BRIDGE, _AntonComputerConfig, _chat_session_config_with_computer, _install_anton_computer
 
 #: An app that answers Anton's desktop tool over its bridge says so; BRIDGE is an older app's.
-VOICE_BRIDGE = BRIDGE.model_copy(update={"features": (voice_desktop.BRIDGE_FEATURE,)})
+VOICE_BRIDGE = BRIDGE.model_copy(update={"permissions": {**BRIDGE.permissions, voice_desktop.BRIDGE_FEATURE: True}})
 
 V2 = Path(__file__).resolve().parents[1] / "evals/voice_agent/datasets/v2"
 SCHEMA = json.loads((V2 / "desktop_bridge.schema.json").read_text())
