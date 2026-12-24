@@ -931,10 +931,29 @@
     var clear = function (color) {
       return color === null || color === '' || color === 'transparent' || /^rgba\((\s*\d+\s*,){3}\s*0\s*\)$/.test(color);
     };
+    var CONTROL_VARS = ['accentSolid', 'accentInk', 'control', 'borderStrong', 'ring', 'hover', 'track', 'selected'];
+    /* The controls' look (the base sheet, the theme's background, the scheme read from the page) only for a host
+       that sends the controls' tokens; a host that sends the first eight variables only gets them as before. */
+    var styledHost = function () {
+      for (var i = 0; hostVars && i < CONTROL_VARS.length; i++) if (hostVars[CONTROL_VARS[i]]) return true;
+      return false;
+    };
     var applyTheme = function () {
       var root = document.documentElement;
       if (!theme || !root) return;
       root.dataset.theme = theme;
+      if (!styledHost()) {
+        root.style.colorScheme = theme;
+        baseSheet(false);
+        if (paintedBg) root.style.removeProperty('background-color');
+        paintedBg = false;
+        for (var j = 0; j < HOST_VARS.length; j++) {
+          var key = HOST_VARS[j];
+          if (hostVars && hostVars[key]) root.style.setProperty(cssName(key), hostVars[key]);
+          else root.style.removeProperty(cssName(key));
+        }
+        return;
+      }
       var own = !followsTheme();
       if (own) root.style.removeProperty ? root.style.removeProperty('color-scheme') : (root.style.colorScheme = '');
       else root.style.colorScheme = theme;

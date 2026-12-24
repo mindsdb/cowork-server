@@ -1638,6 +1638,20 @@ def test_a_page_styled_from_data_theme_as_the_skill_says_takes_the_theme_without
     assert _run_styled(media + _vars(_CONTROL_VARS, "light"))["scheme"] == "light"
 
 
+@pytest.mark.parametrize("mode", ["light", "dark"])
+def test_a_host_that_sends_only_the_first_variables_gets_them_as_before(mode):
+    # A web or older host's theme (no controls' tokens): its variables and scheme only, no base sheet, no background,
+    # even on a page with its own text color.
+    out = _run_styled(_vars(_HOST_VARS, mode))
+    assert out["sheets"] == 0 and out["bg"] is None and out["scheme"] == mode
+    assert out["vars"] == {f"--host-{k}": v for k, v in _HOST_VARS.items()}
+    own = "sheet({ cssText: 'body { color: #222 }', selectorText: 'body', style: { color: '#222' } });"
+    assert _run_styled(own + _vars(_HOST_VARS, mode))["scheme"] == mode
+    # A host that adds the tokens later gets the controls' look; one that drops them goes back.
+    out = _run_styled(_vars(_HOST_VARS, mode) + _vars({**_HOST_VARS, **_CONTROL_VARS}, mode) + _vars(_HOST_VARS, mode))
+    assert out["sheets"] == 0 and out["bg"] is None
+
+
 def test_a_pressed_toggle_shows_the_accent_in_either_theme():
     css = _run_styled(_vars(_CONTROL_VARS, "light"))["css"]
     pressed = css[css.index(":where([aria-pressed=true])"):]
