@@ -353,6 +353,23 @@ def test_a_push_cancels_every_label_group_of_the_previous_head():
         assert stop_group == label_group, job_id
 
 
+def test_a_push_into_factory_m0_builds_an_image_only_with_a_deploy_label():
+    caller = jobs("dev-build-deploy.yml")
+    # Another PR's preview can use the image, so a PR into any other branch builds without a label.
+    assert ("((github.event.action == 'opened' || github.event.action == 'reopened' || "
+            "github.event.action == 'synchronize') && "
+            "(github.base_ref != 'factory-m0' || "
+            "contains(github.event.pull_request.labels.*.name, 'deploy') || "
+            "contains(github.event.pull_request.labels.*.name, 'deploy-to-dev')) || "
+            "(github.event.action == 'labeled' && (github.event.label.name == 'deploy' || "
+            "github.event.label.name == 'deploy-to-dev' || github.event.label.name == 'redeploy' && "
+            ) in " ".join(caller["build-deploy"]["if"].split())
+    # A skipped build must not skip the comment that says the environment is gone.
+    assert "!cancelled()" in caller["pr-env-status"]["if"]
+    assert caller["pr-env-comment"]["if"] == (
+        "${{ !cancelled() && needs.pr-env-status.result == 'success' && needs.pr-env-status.outputs.status != '' }}")
+
+
 def test_redeploy_rebuilds_and_redeploys_the_preview():
     caller = jobs("dev-build-deploy.yml")
     assert ("github.event.label.name == 'redeploy' && contains(github.event.pull_request.labels.*.name, 'deploy')"
