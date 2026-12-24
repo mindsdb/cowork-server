@@ -522,8 +522,8 @@ def stop_agent(body: StopRequest, request: Request, db_uri: RegistrationStore,
 
 @router.post(factory_route(STOP_ALL_NOW_PATH))
 def stop_all_agents(request: Request, db_uri: RegistrationStore, body: StopAllRequest | None = None) -> StopBatch:
-    """Stop all. An empty body is Stop now's stop-everyone-now call; ``{"how": "wrap_up"}`` is the dialog's main
-    button, which has every listed agent write its note, then stop."""
+    """Pause all. ``{"how": "wrap_up"}`` is its dialog's Pause all, which has every listed agent write its note, then
+    stop; an empty body is the dialog's Stop, which stops everyone now."""
     return request_stops(db_uri=db_uri, owner=_owner(), how=body.how if body is not None else "now",
                          agent_warmup=request_agent_warmup(request=request))
 

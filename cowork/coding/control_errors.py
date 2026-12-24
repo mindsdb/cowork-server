@@ -59,11 +59,12 @@ class NoActiveTurn(RuntimeError):
 
 
 class WrapUpInstruction(StateConflict):
-    """Code's refusal to remove or steer the queued text of a Factory Stop's wrap-up: only Factory withdraws it
+    """Code's refusal to remove or steer the queued text of a Factory Pause's wrap-up: only Factory withdraws it
     (``cowork.coding.service_turns.CodingTurnOperations.withdraw_wrap_up``)."""
 
-    #: Its only message, which points the person to Stop now.
-    message = "This is the agent's Stop. Use Stop now to stop it without its note."
+    #: Its only message, in the words of Factory's buttons: Pause asks for the note (``how: wrap_up``), and Stop
+    #: ends the agent without it (``how: now``).
+    message = "This is the agent's Pause. Use Stop to end it without its note."
 
     def __init__(self, message: str = message) -> None:
         super().__init__(message)
