@@ -55,11 +55,12 @@ _TRANSFERABLE = frozenset({"idle", "stopped", "interrupted", "failed"})
 UNCOMMITTED_LIMIT = 20
 
 #: Why a branch's folder is unavailable. ``worktree_held`` names the agents that hold it, or the one to start when it is
-#: in a turn itself. ``hand_off_under_way`` names the agent whose pod is starting or stopping with a cloud branch's
-#: volume, or the one to start while it is on its way to another branch (``branch_hand_off``). No route answers it yet.
-HeldCode = Literal[
-    "worktree_held", "holder_changed", "opening_changed", "worktree_not_acquired", "worktree_not_available", "hand_off_under_way",
-]
+#: in a turn itself. Mirrored in cowork's src/shared/factory-worktree.ts, which can't read any other code.
+HeldCode = Literal["worktree_held", "holder_changed", "opening_changed", "worktree_not_acquired", "worktree_not_available"]
+#: Why a cloud branch's volume is unavailable (``branch_hand_off``): it names the agent whose pod is starting or stopping
+#: with the volume, or the one to start while it is on its way to another branch. No route answers it, so the desktop
+#: doesn't know it. The first route that does adds it to ``HeldCode`` and to cowork's list.
+HandOffCode = Literal["hand_off_under_way"]
 #: Why a busy holder never turns idle on its own. ``holder_codex_terminal``: the one holder is a Codex tab whose
 #: turns Cowork can't see, so it reads busy until the user ends it. Mirrored in cowork's src/shared/factory-worktree.ts.
 HolderReason = Literal["holder_codex_terminal"]
@@ -79,7 +80,7 @@ class Holder(BaseModel):
 
 
 class WorktreeHeld(Exception):
-    def __init__(self, code: HeldCode, holder: Holder | None = None):
+    def __init__(self, code: HeldCode | HandOffCode, holder: Holder | None = None):
         super().__init__(code)
         self.code = code
         self.holder = holder or Holder()
