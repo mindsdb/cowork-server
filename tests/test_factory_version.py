@@ -1,7 +1,8 @@
 """GET /api/v1/factory/version through the real app with the bearer token on.
 
-The route declares LoopbackDesktopOnly and is not on the auth middleware's
-exempt list, so a caller needs both the token and a loopback address.
+The route declares FactoryCaller, which on the desktop asks for a loopback
+address, and is not on the auth middleware's exempt list, so a caller needs
+the token too.
 """
 
 from __future__ import annotations

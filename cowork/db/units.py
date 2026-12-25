@@ -676,11 +676,14 @@ async def run_efs_unit(
 def loop_limiters() -> dict[str, anyio.CapacityLimiter]:
     """The limiters a request can queue on, by name, for this event loop.
     Call it on the loop: each one is per loop."""
+    from cowork.factory.cloud import request_limiters
+
     return {
         "anyio_default": anyio.to_thread.current_default_thread_limiter(),
         "run_db": _slots(_engine()),
         "run_efs": _efs_slots(),
         "run_efs_unit": _efs_unit_slots(),
+        **request_limiters(),
     }
 
 

@@ -273,16 +273,18 @@ def _add_repositories(
 def create_work_item_in_transaction(
     *, session: Session, owner_user_id: str, project_id: str, item: WorkItemCreate, branch: str | None = None,
     item_type: ItemType = "work_item", flow_step: FlowAgent | None = "start_work", origin: Origin | None = None,
-    mode: WorkItemMode = "manual",
+    mode: WorkItemMode = "manual", leave_out_unusable_repositories: bool = False,
 ) -> WorkItem:
     """``branch`` names an existing branch the work item takes at its first writer's start, as Fix my PR's PR head.
     A Fix my PR item needs it, and its kind is fixed from the start. A to-do is a Draft with no flow step, which
     keeps where it came from in ``origin``. ``mode`` is the mode the work item or the to-do starts in
-    (``kind_of_work.starting_mode``)."""
+    (``kind_of_work.starting_mode``). ``leave_out_unusable_repositories`` makes the item without a repository it
+    can't take rather than refuse (``resolve_work_item_repositories``)."""
     if (item.work_kind == PR_FIX) != (branch is not None):
         raise PrFixNeedsStart
     repositories = resolve_work_item_repositories(
         session=session, project_id=project_id, selection=item.repositories,
+        leave_out_unusable=leave_out_unusable_repositories,
     )
     # The Project resolver accepts UUID spellings the renderer can normalize.
     # Store its canonical id, as the launch scope does.

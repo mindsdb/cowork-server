@@ -24,10 +24,11 @@ from cowork.factory.anton_launch import (
 )
 from cowork.factory.branch_names import is_factory_branch_key
 from cowork.factory import branch_worktrees, work_item_cleanup_stops
+from cowork.factory.cloud import FactoryCaller
 from cowork.factory.contract import ERROR_CODE_HEADER
 from cowork.factory.write_path import read_transaction
 from cowork.api.v1.endpoints.guards import require_single_user
-from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
+from cowork.api.v1.permissions import WindowProof, require
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.session_launches import LaunchSequenceError
 from cowork.factory.setup_threads import off_the_shared_threads
@@ -60,7 +61,7 @@ EnvironmentName = Annotated[str, StringConstraints(min_length=1, pattern=r"^[^=\
 EnvironmentValue = Annotated[str, StringConstraints(pattern=r"^[^\x00]*$")]
 
 router = APIRouter(
-    dependencies=[Depends(require(LoopbackDesktopOnly)), Depends(require(WindowProof)), Depends(require_single_user)],
+    dependencies=[Depends(require(FactoryCaller)), Depends(require(WindowProof)), Depends(require_single_user)],
 )
 
 

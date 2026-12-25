@@ -170,6 +170,7 @@ from cowork.factory.dialect import bound_db_uri
 from cowork.factory.models import AskRow, FactoryEventRow, LibraryTraySendRow
 from cowork.factory.tray_contracts import TRAY_OPEN_STATES, TrayPrompt
 from cowork.factory.tray_message import prompt_digest
+from cowork.factory.write_path import organization_of
 
 #: The stream order of an event not stored yet, which follows every stored
 #: event: SQLite's largest row id.
@@ -436,28 +437,35 @@ def _items(*, rows: list[_Row]) -> list[_Start | _End | _TakeBack | _ListEnd | _
     return items
 
 
+class _LaunchKey(NamedTuple):
+    db_uri: str
+    #: Each organization on PostgreSQL counts its events from 1, so two of them have a launch with one ``seq``.
+    organization: str | None
+    seq: int
+
+
 #: Each launch's replay of its stored events, by store and launch, so a
 #: hook replays only the events stored since the last one: a writer's
 #: launch can hold hundreds of turns, and the hooks wait on the writer lock.
 #: It keeps only replays of committed events (``_keep_replay``).
-_REPLAYS: OrderedDict[tuple[str, int], _Replay] = OrderedDict()
+_REPLAYS: OrderedDict[_LaunchKey, _Replay] = OrderedDict()
 _REPLAYS_LOCK = Lock()
 #: The ``Session.info`` key of the replays a session's open transaction
 #: built, which ``_REPLAYS`` takes when that transaction commits.
 _PENDING_REPLAYS = "tray_turns.pending_replays"
 
 
-def _kept_replay(*, session: Session, key: tuple[str, int]) -> _Replay | None:
+def _kept_replay(*, session: Session, key: _LaunchKey) -> _Replay | None:
     """The newest replay of the launch ``key`` names that ``session`` may
     start from: its own transaction's, or else a committed one."""
-    pending: dict[tuple[str, int], _Replay] | None = session.info.get(_PENDING_REPLAYS)
+    pending: dict[_LaunchKey, _Replay] | None = session.info.get(_PENDING_REPLAYS)
     if pending is not None and key in pending:
         return pending[key]
     with _REPLAYS_LOCK:
         return _REPLAYS.get(key)
 
 
-def _keep_replay(*, session: Session, key: tuple[str, int], replay: _Replay) -> None:
+def _keep_replay(*, session: Session, key: _LaunchKey, replay: _Replay) -> None:
     """Keep ``replay`` for the rest of the session's transaction, and for
     every later one once that transaction commits. A replay may hold events
     its own transaction stored, and a rollback must take them with it:
@@ -472,7 +480,7 @@ def _keep_replay(*, session: Session, key: tuple[str, int], replay: _Replay) -> 
 
 
 def _publish_replays(session: Session) -> None:
-    pending: dict[tuple[str, int], _Replay] = session.info[_PENDING_REPLAYS]
+    pending: dict[_LaunchKey, _Replay] = session.info[_PENDING_REPLAYS]
     with _REPLAYS_LOCK:
         for key, replay in pending.items():
             _REPLAYS[key] = replay
@@ -510,7 +518,7 @@ class LaunchTurns:
             pending.append(_End(
                 place=end.place, kind="hook", turn_index=end.turn_index, prompt_id=end.prompt_id, user_stop=end.user_stop,
             ))
-        key = (bound_db_uri(session), launch.seq)
+        key = _LaunchKey(db_uri=bound_db_uri(session), organization=organization_of(session=session), seq=launch.seq)
         cached = _kept_replay(session=session, key=key)
         rows = self._rows_since(replay=cached) if cached is not None else None
         stored = [] if rows is None or cached is None or cached.last is None else [cached.last]

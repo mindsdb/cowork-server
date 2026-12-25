@@ -362,6 +362,23 @@ def return_to_tab_in_transaction(*, session: Session, row: AskRow, at: datetime,
     ))
 
 
+def reopen_tab_card_in_transaction(*, session: Session, row: AskRow, at: datetime, source: EventSource) -> None:
+    """Open again, in the caller's write, a Terminal card that closed as answered in the Terminal, or expired, while its
+    dialog still showed, so the same card stands for that dialog again rather than a second one. The card keeps its
+    ``opened_at``, since it still stands for the dialog that opened then, and its new ``ask.opened`` at ``at`` gives it
+    a new ``opened_seq``, so its next close settles the reopened wait. Its earlier close no longer counts as the
+    answer: the answer fields it set are cleared, and the next close sets them again."""
+    if row.state not in ("answered_in_tab", "expired") or row.answerable_in != ["tab"]:
+        raise ValueError("Only a Terminal card that closed as answered in the Terminal or expired opens again")
+    row.state = "open"
+    row.closed_at = row.answered_at = row.answered_in = row.waited_seconds = row.answer_chars = row.decision = None
+    reopened = append_in_transaction(session=session, event=AskOpened(
+        **_scope(row=row), source=source, at=at, data=AskOpenedData(**ask_from_row(row=row).model_dump()),
+    ))
+    row.opened_seq = reopened.row.seq
+    session.add(row)
+
+
 def call_cancel_reason(*, engine: bool, disconnected: bool) -> EngineWithdrawal:
     """Why a cancel of an agent's ``pr_create_draft`` or Linear call withdraws the ask the call holds. A Codex engine
     (``engine``) withdrew its own request. On any other harness, the bridge's exit or the end of the call's own task
@@ -964,6 +981,10 @@ def record_opening_in_transaction(
     if ask.session_id is not None and not sidecar_owned and not _current_opening(
         db=db, ask=ask, user_id=user_id, project_id=project_id, launch_seq=launch_seq, turn_seq=turn_seq,
     ):
+        logger.warning("An ask's opening was refused", extra={
+            "event": "ask_opening_refused", "session_id": ask.session_id, "source": source, "kind": ask.kind,
+            "reason": "not_current_launch_or_turn",
+        })
         return None, False
     row = ask_row(ask=ask, user_id=user_id, project_id=project_id, source=source)
     row.hook_match = hook_match

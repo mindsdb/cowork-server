@@ -18,16 +18,15 @@ from cowork.factory import measurement_queue as queue
 from cowork.factory import measurement_rollups as rollups
 from cowork.factory import measurement_timing as timing
 from cowork.factory.dialect import bound_db_uri
+from cowork.factory.epoch import writable_stream
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import FactoryEvent, UsageRequest
 from cowork.factory.measurement_contracts import Effort, RequestInput, RequestSpeed, TurnRecord
 from cowork.factory.measurement_tools import observe_tool
 from cowork.factory.models import (
-    STREAM_ROW_ID,
     FactoryEventRow,
     FactoryRequestRecordRow,
     FactorySessionRecordRow,
-    FactoryStreamState,
     FactoryTurnRecordDataRow,
     MeasurementClock,
     PendingMeasurement,
@@ -271,7 +270,7 @@ def flush_due_requests(*, db_uri: str, now: datetime | None = None, raise_on_fai
 
     through = now or datetime.now(UTC)
     with write_transaction(db_uri=db_uri) as session:
-        stream = session.get(FactoryStreamState, STREAM_ROW_ID)
+        stream = writable_stream(session=session)
         before_seq = stream.last_seq
         # A backlog delays only its own tab's settlement and idle-span expiry.
         deferred = drain_due_observations(session, through)

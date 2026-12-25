@@ -1338,6 +1338,40 @@ class AgentViewRow(BaseModel):
     waiting_for: str | None = Field(default=None, max_length=AGENT_VIEW_WAITING_FOR_MAX_CHARS)
 
 
+#: The longest ``tool`` one screen read carries. Mirrored in cowork's src/shared/factory-contract.ts.
+AGENT_VIEW_SCREEN_TOOL_MAX_CHARS = 200
+
+#: The dialog that blocks the agent on its tab's screen: Claude Code's tool permission dialog (``permission``), or a
+#: dialog that is neither that nor one Factory handles or leaves alone on purpose (``unreadable``). Mirrored in cowork's
+#: src/shared/factory-contract.ts (``AGENT_VIEW_SCREEN_DIALOGS``).
+AgentViewScreenDialog = Literal["permission", "unreadable"]
+
+
+class AgentViewScreen(BaseModel):
+    """What desktop main read off a Claude Code tab's screen mirror at the poll. Mirrored in cowork's
+    src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    dialog: AgentViewScreenDialog
+    #: The label Claude Code draws for the tool a permission dialog asks about, such as ``Bash``, or a connector's name
+    #: and its tool's title for an MCP tool, cut to the bound; None when the screen didn't show one desktop main could
+    #: read.
+    tool: str | None = Field(default=None, max_length=AGENT_VIEW_SCREEN_TOOL_MAX_CHARS)
+    #: The name Claude Code draws in a permission dialog's header for the teammate or subagent that asks, as
+    #: "worker3" in Claude Code 2.1.355's " Edit file · from the worker3 agent", cut to the bound; None for the
+    #: agent's own dialog and for ``unreadable``.
+    agent: str | None = Field(default=None, max_length=AGENT_VIEW_SCREEN_TOOL_MAX_CHARS)
+    #: Whether the dialog's header row, the tool's title line that carries " · from the <name> agent" for another
+    #: agent, was on the screen with a name desktop main could read, so ``agent`` was read off it. False while a tall
+    #: dialog's header is off the top of a short window, while the header shows " · from" with a name desktop main
+    #: couldn't read, or while the window cut the header with "…" before a whole " · from the <name> agent" could show,
+    #: as " Bash command · fr…" or " Bash comm…", where a null ``agent`` says the name is unknown, not that the dialog is
+    #: the agent's own, and for every ``unreadable`` reading. Desktop main sends it on every reading; a desktop that predates it sends
+    #: none, which reads as a header on the screen.
+    header_shown: bool = True
+
+
 class AgentViewSession(BaseModel):
     """One running Claude Code process desktop main launched, and its row.
     Mirrored in cowork's src/shared/factory-contract.ts."""
@@ -1354,6 +1388,18 @@ class AgentViewSession(BaseModel):
     #: None when the agent list had no row with this pid, as while Claude
     #: Code shows its folder-trust prompt.
     row: AgentViewRow | None
+    #: The dialog that blocks the agent on its tab's screen. Desktop main sends null when it read the screen and found
+    #: no such dialog, and null with ``screen_lost`` when the tab has no screen to read (no mirror, a dropped mirror or
+    #: a host that is gone). It leaves the key out when one read timed out or threw, or when a view Claude Code draws
+    #: over the dialog, such as the transcript view, hides it, so the sidecar keeps the last reading
+    #: (``"screen" in model_fields_set``). It sends ``unreadable`` only while the row reads ``waiting`` for something
+    #: other than ``dialog open``, or while the row doesn't read ``waiting`` for ``dialog open`` and the last screen the
+    #: sidecar accepted for the session in its launch was a dialog of the same shape.
+    screen: AgentViewScreen | None = None
+    #: Whether the tab had no screen to read at the poll (no mirror, a dropped mirror or a host that is gone), so a
+    #: null ``screen`` says nothing of the dialog. False for a read that found no dialog, and left out with ``screen``
+    #: when the read timed out or threw.
+    screen_lost: bool = False
 
 
 class AgentViewPoll(BaseModel):
@@ -1955,6 +2001,14 @@ GO_CHECK_TIMEOUT_SECONDS = 15
 #: changes the hook's behavior, after the checks run on it. Desktop main warns at
 #: launch below it. Mirrored in cowork's src/shared/factory-contract.ts.
 CLAUDE_CODE_INBOX_ANSWERS_VERSION = "2.1.337"
+
+_RELEASE = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)")
+
+
+def parse_release(version: str | None) -> tuple[int, int, int] | None:
+    """A bare release's numbers, such as ``(2, 1, 337)`` for "2.1.337", or None for any other reading."""
+    parts = _RELEASE.fullmatch(version or "")
+    return None if parts is None else (int(parts[1]), int(parts[2]), int(parts[3]))
 
 #: The oldest Codex release whose permission asks the Inbox answers. On it, a
 #: ``permission_request`` reply's allow or deny decides the ask, an empty reply
