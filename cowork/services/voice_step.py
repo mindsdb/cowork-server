@@ -1,30 +1,24 @@
-"""Step-by-step voice (ENG-5770): one spoken instruction -> exactly one named macro and its params.
-
-The contract is ``evals/voice_agent/datasets/v2/fixtures/step_macros.json`` (step-macros.12), shared with the desktop
-client, which runs the macro (bring the place up, act visibly, check, say what the check saw). The server only
-picks, by the rules (``pick_rules``); the voice operator, voice v2 and the voice loop share its name rules. Nothing
-here plans several steps: a request that is more than one step is ``anton``.
+"""Step-by-step voice's rules (ENG-5770): one spoken instruction -> one named macro and its params, with no model
+(``pick_rules``), in the macro names of ``evals/voice_agent/datasets/v2/fixtures/step_macros.json``. The voice
+operator reads them to tell a request whose place is already up, and voice v2 and the voice loop share their name
+rules (``same_name``, ``name_key``, addresses, windows).
 
 The call's memory (last place, object, value, candidates, last macro, an offer, a question, names confirmed in the
 call) comes with each request; corrections ("no, M I N U R A", "the other one", "okay" after an offer, "no" after an
 either/or) answer from it and carry ``rerun``, the last macro with its params changed.
-
 """
 
 from __future__ import annotations
 
 import difflib
-import json
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
-from cowork.services import tool_router, voice_v2
+from cowork.services import voice_v2
 
 
-CONTRACT_PATH = Path(__file__).resolve().parents[2] / "evals/voice_agent/datasets/v2/fixtures/step_macros.json"
 #: The most of an utterance read.
 MAX_SAY = 600
 #: The rules' confidence: a sure pick, a likely one, and a guess the model should check.
@@ -62,10 +56,6 @@ class Pick:
         if self.asked:
             out["asked"] = self.asked
         return out
-
-
-def contract() -> dict:
-    return json.loads(CONTRACT_PATH.read_text())
 
 
 # ── words ──
@@ -586,7 +576,7 @@ def pointed_pick(t: str, context: dict) -> Pick | None:
 
 
 def pick_rules(say: str, context: dict | None = None) -> Pick | None:
-    """The rules' pick for one instruction, or None when they don't know."""
+    """The rules' pick for one instruction, or None when they don't know (``pick`` then asks the model)."""
     context = context if isinstance(context, dict) else {}
     mem = _memory(context)
     raw = " ".join(str(say or "")[:MAX_SAY].split())
@@ -2302,7 +2292,7 @@ _PRONOUN_TO = re.compile(r"(?i)^(?:her|him|them|everyone|everybody|le|les)$")
 def composition(say: str, context: dict | None = None) -> dict | None:
     """``{instruction, to?, kind?, lang?}`` when *say* describes the text to write instead of being it ("tell her I'm
     running late", "write a nice reply thanking her"), else None (dictation: typed as said). The text then comes
-    from the person's model (``/voice/consult`` kind "compose"), never from the decisions model or these rules."""
+    from the person's model, never from the decisions model or these rules."""
     from cowork.services import voice_v2
 
     context = context if isinstance(context, dict) else {}
@@ -3480,80 +3470,5 @@ _RULES = [
 
 
 # ── the model tier: one call to the person's decisions model when the rules are unsure ──
-
-_TYPE = {"string": {"type": "string"}, "int": {"type": "integer"}, "number": {"type": "number"}, "bool": {"type": "boolean"},
-         "string[]": {"type": "array", "items": {"type": "string"}}}
-
-
-def _param_schema(spec: str) -> dict:
-    s = str(spec).split(" (")[0].strip()
-    s = s.rstrip("?")
-    if "|" in s and not any(s.startswith(k) for k in _TYPE):
-        return {"type": "string", "enum": [v for v in s.split("|") if v and ":" not in v] or None} if ":" not in s else {"type": "string"}
-    return dict(_TYPE.get(s, {"type": "string"}))
-
-
-#: The meta macros the model is always offered: answers, corrections, repeats and the two ways out (ask, anton).
-_MODEL_META = ("ask", "anton", "yes", "no", "correct", "repeat", "undo", "recheck", "stop", "go_on", "scope")
-
-
-def _shortlist(say: str, guess: Pick | None, limit: int) -> list[str]:
-    """At most *limit* contract macros for the model, most likely first: the rules' guess and its alternatives, then
-    the macros whose name, meaning or values share the most words with what was said (the router asks about at most
-    ``tool_router.MAX_TOOLS`` tools; the contract has more)."""
-    doc = contract()
-    said = {w for w in re.findall(r"[a-záéíóúñ]+", _fold(say)) if len(w) > 2}
-    first = [m for m in ([guess.macro] if guess else []) + [a.get("macro") for a in (guess.alternatives if guess else [])
-                                                              if isinstance(a, dict)] if m in doc["macros"]]
-    def overlap(name: str) -> int:
-        spec = doc["macros"][name]
-        words = set(re.findall(r"[a-z]+", " ".join([name.replace("_", " "), str(spec.get("means") or ""),
-                                                     json.dumps(spec.get("params") or {})]).casefold()))
-        return len(said & words)
-    rest = sorted((m for m in doc["macros"] if m not in first), key=lambda m: -overlap(m))  # stable: contract order on ties
-    # The router's own "none" answer stands for the "none" macro: a tool can't take that name.
-    return [m for m in dict.fromkeys(first + rest) if m != tool_router.NO_TOOL][:limit]
-
-
-def model_tools(say: str = "", guess: Pick | None = None, meta_macros: tuple[str, ...] = _MODEL_META) -> list[dict]:
-    """The contract's macros (and the meta macros) as the decisions model's tools: every meta macro the model needs
-    (*meta_macros*) and a shortlist of the step macros, so the list stays within what the router can ask about."""
-    doc = contract()
-    meta = [k for k in meta_macros if k in doc.get("meta", {})]
-    names = _shortlist(say, guess, tool_router.MAX_TOOLS - len(meta)) if say or guess else list(doc["macros"])
-    tools = []
-    for name, spec in [*((k, doc["macros"][k]) for k in names), *((k, doc["meta"][k]) for k in meta)]:
-        params = spec.get("params") or {}
-        params = {k: v for k, v in params.items() if k != "compose"}  # composed text is never the decisions model's
-        props = {k: _param_schema(v) for k, v in params.items()}
-        required = [k for k, v in params.items() if not str(v).split(" (")[0].strip().endswith("?") and k not in (
-            "label", "option", "text") and name not in ("click", "replace_text", "look", "pick_option", "find_on_page")]
-        about = spec.get("means") or f"{spec.get('cat', '')}: {name.replace('_', ' ')}"
-        tools.append({"type": "function", "function": {"name": name, "description": about[:300], "parameters": {
-            "type": "object", "properties": props, "required": required, "additionalProperties": False}}})
-    return tools
-
-
-#: Params that name something to find on the screen.
-_NAME_PARAMS = ("target", "label", "item", "match", "name", "to", "control", "option", "title", "heard", "window")
-
-
-def _off_screen(value: str, context: dict) -> bool:
-    shown = {_compact(n) for n in [*_name_pool(context), *(context.get("apps") or []),
-                                   *(w.get("title", "") for w in (context.get("windows") or []) if isinstance(w, dict))]
-             if isinstance(n, str)}
-    return _compact(value) not in shown
-
-
-def _on_screen_names(out: Pick, context: dict) -> None:
-    """A name the model gave takes the screen's spelling when it is that name up to case or spelling (never a longer
-    name that only contains it)."""
-    pool = [n for n in [*_name_pool(context), *(context.get("apps") or [])] if isinstance(n, str)]
-    for k in _NAME_PARAMS:
-        v = out.params.get(k)
-        if isinstance(v, str) and v.strip():
-            same = next((n for n in pool if _compact(n) == _compact(v)), "")
-            if same:
-                out.params[k] = same
 
 
