@@ -835,6 +835,23 @@ def _decisions_block(decisions: Any) -> dict:
         return {}
 
 
+_lessons_missing_logged = False
+
+
+def site_lessons_config_class() -> Any | None:
+    """anton's ``SiteLessonsConfig``, or None on an anton that predates it.
+    Logged once, at debug: turns then run without site lessons."""
+    global _lessons_missing_logged
+    try:
+        from anton.core.browser.config import SiteLessonsConfig
+    except ImportError:
+        if not _lessons_missing_logged:
+            _lessons_missing_logged = True
+            logger.debug("installed anton has no site lessons; turns run without them")
+        return None
+    return SiteLessonsConfig
+
+
 def desktop_browser_config(
     *, conversation_id: str, project_id: Any, decisions: "tuple[Any, str] | None" = None,
 ) -> BrowserConfig | None:
