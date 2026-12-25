@@ -17,6 +17,7 @@ from cowork.factory.ask_broker import get_ask_broker, withdraw_for_session_event
 from cowork.factory.contract import HOSTED_HARNESSES, TRAY_RECENT_PROMPTS, CodexConversationIdText, LaunchMode
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.coordinator_successors import visible_coordinator
+from cowork.factory.deleted_projects import stored_projects
 from cowork.factory.events import STREAM_SOURCES, ReasonData, Resumed, ResumedData, SessionEnded
 from cowork.factory.go_records import GoPickInvalid, valid_start_line
 from cowork.factory.library_contracts import PageActor, PageActorKind
@@ -343,7 +344,7 @@ def _target(*, session: Session, owner: str, row: SessionProjection, allow_ended
 
 
 def _coordinator(*, session: Session, owner: str, row: SessionProjection) -> SessionProjection | None:
-    if row.flow_agent == "coordinator":
+    if row.flow_agent == "coordinator" or stored_projects(session=session).deleted(row.project_id):
         return None
     current = active_agent_launch_in_transaction(session=session, user_id=owner, project_id=row.project_id,
                                                 flow_agent="coordinator")
