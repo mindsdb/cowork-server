@@ -114,7 +114,7 @@ With `COWORK_DOC_COEDIT` on, several people edit one doc at once:
 Editors that edit together do it over the realtime WebSocket (`cowork.docs.live`), one connection for all their docs:
 
 - `POST …/live` checks the caller's rights and answers a token. It opens this doc, once, within 60 seconds, on a connection of the same person.
-- The connection sends `doc.open` `{doc, clientId, rev, hash, token}` with the state the editor has and hears `doc.opened` `{projectId, clientId, canEdit, expiresIn, lastSeq, batches}`, or `reload: true` in place of `batches`. A subscription lasts five minutes, and `doc.open` with a new token renews it. A right taken away may so work for six minutes more: the token's one and these five. An edit is sent only after `doc.opened`; before it there is no subscription.
+- The connection sends `doc.open` `{doc, clientId, rev, hash, token}` with the state the editor has and hears `doc.opened` `{projectId, clientId, canEdit, expiresIn, lastSeq, batches}`, or `reload: true` in place of `batches`. A subscription lasts two minutes, and `doc.open` with a new token renews it. A right taken away may so work for three minutes more: the token's one and these two. Edits go to the doc's owner and, in an organization, to whoever its sharing gives the `editor` role, as long as they see its project (`cowork.docs.access`); the history stays the owner's. An edit is sent only after `doc.opened`; before it there is no subscription.
 - An edit is `doc.ops` `{doc, seq, baseRev, baseHash, tab, ops}`. A saved one comes back in `doc.changes` `{batches}` with `own`, `seq` and `undo`; a refused one as `doc.refused` `{seq, code, message}`; besides the codes below, `forbidden`, `rate_limited` and `failed` (the server's own trouble: send it again). One that was taken is saved even when the connection ends before the answer: the next `doc.opened` names it in `lastSeq`.
 - Each subscription reads the log on from the state its editor has, so everyone hears every batch once and in order, whichever replica wrote it. The hub and the relay only say that there is something new; the file's mtime, looked at every 2 s, makes up for a signal that was lost. A file that two looks in a row find elsewhere than where the log ends is the doc: the log's batches count no more until a new one comes.
 - A client that reads slowly holds up its own subscription only: `cowork.realtime.protocol` makes a send wait for it, and the subscription reads the log on afterwards.
@@ -135,7 +135,7 @@ Every write lands at once, like a Google Doc's: there is no save step and no ver
 
 ## HTTP API
 
-Everything is under `/api/v1/docs` and addressed like the artifact workspace routes. Reads need review access; writes need `artifact.manage` and ownership.
+Everything is under `/api/v1/docs` and addressed like the artifact workspace routes. Reads need review access. Edits and images need `artifact.manage` and the doc to be yours or shared with you as an editor.
 
 | Method | Path | What |
 | --- | --- | --- |
@@ -180,7 +180,7 @@ Sharing a doc publishes its page (`doc.html`) through the normal publish flow an
 
 ## Version history
 
-The editor's clock button lists the doc's versions, newest first and the doc as it is now on top, and restores one. All three routes are the owner's alone, like writing, because a version can hold what was later taken out:
+The editor's clock button lists the doc's versions, newest first and the doc as it is now on top, and restores one. All three routes are the owner's alone, an editor's not, because a version can hold what was later taken out:
 
 - `GET /{project}/{artifact}/history?limit=30` returns `current` and `versions`, each with `rev`, `at` (the session's last write), `by` (`agent` or `user`), `summary` and, for a restore, `restoredFrom` (`{rev, at}`).
 - `GET /{project}/{artifact}/history/{rev}` returns that version's doc, for the read-only preview.

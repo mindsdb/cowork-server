@@ -6,12 +6,12 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 import httpx
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, StrictBool, ValidationError
 
 from cowork.common.settings.app_settings import TurnQueueSettings
 from cowork.db.scoped import TenantScope
 from cowork.services.artifact_identity import artifact_key
-from cowork.services.sharing_contract import SharedKind, audience_principals, checked_roles
+from cowork.services.sharing_contract import SharedKind, ShareRole, audience_principals, checked_roles, role_or_viewer
 
 if TYPE_CHECKING:
     from cowork.services.artifact_audience import ShareNotice
@@ -183,7 +183,7 @@ def _rejection_reason(response: httpx.Response) -> str:
 
 def _post_internal(
     route: str,
-    body: _ArtifactRuleKey,
+    body: BaseModel,
     *,
     settings: TurnQueueSettings,
     client: httpx.Client | None,
@@ -377,6 +377,57 @@ def read_artifact_access(
         return ArtifactRule.model_validate(response.json())
     except (ValueError, ValidationError) as exc:
         raise ArtifactAccessUnavailable(failure) from exc
+
+
+class _ViewerCheck(BaseModel):
+    artifact_id: str
+    viewer_sub: str
+    include_role: bool
+    # Tells a refusal from an outage: without it MindsHub answers both as not allowed.
+    activity_check: bool
+
+
+class _ViewerAnswer(BaseModel):
+    allowed: StrictBool
+    role: str | None = None
+
+
+def viewer_role(
+    *,
+    key: str,
+    scope: TenantScope,
+    settings: TurnQueueSettings | None = None,
+    client: httpx.Client | None = None,
+) -> ShareRole | None:
+    """What the rule under ``key``, the artifact's id at MindsHub
+    (existing_authorization_key), lets ``scope``'s person do, by any way it is
+    shared with them: by name, through a team or with everyone. None when it
+    isn't shared with them. Needs no bearer: MindsHub reads their teams
+    itself. ArtifactAccessUnavailable when it couldn't tell."""
+    settings = _internal_settings(scope, settings)
+    failure = "Could not check who may edit the artifact"
+    if not scope.user_id:
+        return None
+    try:
+        response = _post_internal(
+            "check/",
+            _ViewerCheck(
+                artifact_id=key, viewer_sub=str(scope.user_id), include_role=True, activity_check=True,
+            ),
+            settings=settings,
+            client=client,
+            failure=failure,
+            refused="the check",
+        )
+    except ArtifactAccessRefused:
+        return None
+    if not response.is_success:
+        raise ArtifactAccessUnavailable(failure)
+    try:
+        answer = _ViewerAnswer.model_validate(response.json())
+    except ValueError as exc:
+        raise ArtifactAccessUnavailable(failure) from exc
+    return role_or_viewer(answer.role) if answer.allowed else None
 
 
 def sync_artifact_team_access(

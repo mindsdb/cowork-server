@@ -19,7 +19,7 @@ roles:
   - editor
   - owner
 share_roles:
-  artifact: [viewer, commenter]
+  artifact: [viewer, commenter, editor]
   project: [viewer, editor]
   skill: [viewer, editor]
 default_share_role:

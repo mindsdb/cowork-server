@@ -394,6 +394,8 @@ an hour of applied edits per doc in Redis and carries a late edit over them.
 Every environment keeps the code default `false`. Turn it on only once every
 replica runs a server with this setting: one without it writes no log, so the
 editors read the doc again after each of its edits. No text is lost either way.
+Where replicas share Redis it also needs `COWORK_REMOTE_DOCS`: they hear of each
+other's edits only while docs are on, and without that nobody edits together.
 
 Deploy this server only with the capability-aware Cowork client image. An older
 client does not send the expected-organization header and receives 426. The

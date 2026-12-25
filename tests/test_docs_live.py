@@ -58,7 +58,7 @@ def elsewhere(folder, *edit, log=None, block: int = 0) -> int:
 async def test_everyone_hears_an_edit_and_its_author_alone_that_it_is_theirs(folder):
     ann, bob = Editor(folder), Editor(folder, "bob")
     opened = await ann.open()
-    assert opened["batches"] == [] and opened["lastSeq"] is None and opened["canEdit"] is True and opened["expiresIn"] > 200
+    assert opened["batches"] == [] and opened["lastSeq"] is None and opened["canEdit"] is True and opened["expiresIn"] > 100
     await bob.open()
     own = await ann.saved(ann.type(3, "!"))
     assert own["undo"] == [{"op": "text", "id": ann.doc["tabs"][0]["blocks"][0]["id"], "field": "text",
@@ -438,12 +438,12 @@ async def test_a_token_opens_once_and_only_for_whom_and_what_it_was_made(folder,
 async def test_a_subscription_ends_unless_it_is_renewed(folder):
     ann = Editor(folder)
     first = await ann.open()
-    assert 290 < first["expiresIn"] <= 300
+    assert 110 < first["expiresIn"] <= 120
     assert (await ann.enter())["type"] == "doc.opened"  # no token while it lasts
-    ann.expire(in_s=100)
-    assert (await ann.enter())["expiresIn"] <= 100
+    ann.expire(in_s=50)
+    assert (await ann.enter())["expiresIn"] <= 50
     renewed = await ann.open(can_edit=False)
-    assert renewed["canEdit"] is False and renewed["expiresIn"] > 290
+    assert renewed["canEdit"] is False and renewed["expiresIn"] > 110
     ann.expire()
     [closed] = await until(lambda: ann.heard("closed"))
     assert closed["reason"] == "expired"

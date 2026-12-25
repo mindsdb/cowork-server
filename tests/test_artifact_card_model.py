@@ -27,8 +27,8 @@ def test_an_assigned_field_goes_out():
 
 
 def test_the_access_fields_follow_the_access_view():
-    # Roles are GET .../access's alone: .published.json keeps none.
-    access_fields = [name for name in ArtifactAccessView.model_fields if name != "roles"]
+    # These are GET .../access's alone: .published.json keeps neither.
+    access_fields = [name for name in ArtifactAccessView.model_fields if name not in {"roles", "editor_offered"}]
     card_fields = list(ArtifactCard.model_fields)
 
     start = card_fields.index(access_fields[0])
