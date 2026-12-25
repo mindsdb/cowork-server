@@ -229,7 +229,6 @@ def test_a_change_from_another_holder_or_phase_changes_nothing(branch):
         (volumes.begin_stop, dict(holder=review)),
         (volumes.release, dict(since=NOW)),
         (volumes.claim_stale, dict(since=NOW)),
-        (volumes.forget_holder, dict(holder=build)),
         (volumes.finish_delete, {}),
     ]
     for function, arguments in refused:
@@ -284,7 +283,7 @@ def test_a_failed_start_releases_the_volume_for_the_next_agent(branch):
 
 
 @pytest.mark.postgres_service
-def test_a_volume_goes_only_once_it_is_due_and_its_work_item_is_closed(branch):
+def test_a_volume_goes_only_once_it_is_due_its_work_item_is_closed_and_nobody_has_it(branch):
     volume_id = branch.started().id
 
     def begin(now=NOW):
@@ -297,15 +296,32 @@ def test_a_volume_goes_only_once_it_is_due_and_its_work_item_is_closed(branch):
     branch.set("factory_work_items", "state = 'in_progress'")
     assert begin() is None  # open again, though its date stayed
     branch.set("factory_work_items", "state = 'done'")
+    assert begin() is None  # its holder's pod may still write to it
 
-    deleting = begin()
-    assert deleting.state == "deleting"
-    # The daily task still has the ids to stop the holder with.
-    assert volumes.pod_ids(volume=deleting, slot="holder") == branch.pod()
+    assert branch.change(volumes.begin_stop, volume_id=volume_id, holder=branch.pod())
     assert begin() is None
-    assert branch.change(volumes.begin_stop, volume_id=volume_id, holder=branch.pod()) is None
-    stopped = branch.change(volumes.forget_holder, volume_id=volume_id, holder=branch.pod())
-    assert (stopped.state, volumes.pod_ids(volume=stopped, slot="holder")) == ("deleting", None)
+    assert branch.change(volumes.release, volume_id=volume_id, since=NOW)
+    assert begin().state == "deleting"
+    assert begin() is None
+
+
+@pytest.mark.postgres_service
+def test_only_a_free_volume_is_given_up_as_lost(branch):
+    first = branch.started()
+
+    def give_up():
+        return branch.change(volumes.give_up, volume_id=first.id)
+
+    assert give_up() is None  # an agent has it
+    assert branch.change(volumes.begin_stop, volume_id=first.id, holder=branch.pod())
+    assert give_up() is None
+    assert branch.change(volumes.release, volume_id=first.id, since=NOW)
+
+    assert give_up().state == "deleting"
+    second = branch.volume()
+    assert (second.generation, volumes.mount_of(volume=second).may_create) == (2, True)
+    assert give_up() is None  # and the new one stays
+    assert branch.volume() == second
 
 
 @pytest.mark.postgres_service
@@ -448,8 +464,8 @@ def _set_state(branch: Branch, state: str):
 
 @pytest.fixture
 def due(branch) -> str:
-    """The id of a closed work item's volume, whose days are over."""
-    volume_id = branch.started().id
+    """The id of a closed work item's volume that nobody has, whose days are over."""
+    volume_id = branch.volume().id
     with branch.write() as session:
         _set_state(branch, "done")(session)
     branch.set("factory_branch_volumes", f"delete_after = '{NOW.isoformat()}'")
@@ -467,6 +483,19 @@ def test_a_reopen_that_commits_first_stops_the_delete(branch, servers, due):
     assert second.result(timeout=10) is None
     volume = branch.volume()
     assert (volume.id, volume.state, volume.delete_after) == (due, "kept", None)
+
+
+@pytest.mark.postgres_service
+def test_a_reopen_and_a_new_close_that_commit_first_stop_the_delete(branch, servers, due):
+    def reopen_and_close(session):
+        for state in ("in_progress", "done"):
+            _set_state(branch, state)(session)
+            session.flush()
+
+    _, second = _while_open(servers=servers, first=reopen_and_close, second=_begin_delete(due))
+
+    assert second.result(timeout=10) is None
+    assert branch.cloud.everything("SELECT state, delete_after FROM factory_branch_volumes") == [("kept", NOW + volumes.KEEP_FOR)]
 
 
 @pytest.mark.postgres_service

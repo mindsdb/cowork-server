@@ -4,9 +4,10 @@ One row is one volume: every repository of one branch of one work item, for its 
 makes, mounts and deletes the volume itself (``cowork.turnqueue.agent_pods``), and this module only records it.
 
 Each function works in the caller's write transaction and changes a row only from the state and the holder it expects,
-in one statement. So it stays right with two servers writing at once, whatever lock the transaction holds. ``None``
-means another writer got there first, or the volume isn't in that state: read the row again before going on. Never
-hold the transaction while a job runs.
+in one statement. So it stays right with two servers writing at once, whatever lock the transaction holds. Only
+``moves_elsewhere`` needs the Factory's write lock, since it reads the agent's other volumes. ``None`` means another
+writer got there first, or the volume isn't in that state: read the row again before going on. Never hold the
+transaction while a job runs.
 
 A hand-off, and a first start, takes three writes with the jobs between them (``branch_hand_off``):
 
@@ -19,7 +20,8 @@ and ``handoff_started_at`` names whoever works on it: each next write passes the
 dies in between leaves the phase, its start and the ids each job needs, and ``claim_stale`` hands them to another
 server, whose new ``since`` shuts the first one out if it was only slow.
 
-``delete_after`` says when a volume that no open work needs may go (``update_delete_dates``).
+``delete_after`` says when a volume that no open work needs may go (``update_delete_dates``). A delete stops the holder
+first, as a stop alone does, and ``begin_delete`` gives the volume up only once nobody has it.
 """
 
 from __future__ import annotations
@@ -45,6 +47,8 @@ from cowork.turnqueue.agent_pod_contract import AgentPodIds, BranchVolumeMount, 
 
 Slot = Literal["holder", "incoming"]
 Phase = Literal["stopping", "starting"]
+#: Why no open work needs a branch: its work item or project is gone, its work item is closed, or its parts ended.
+WorkEnd = Literal["gone", "closed", "parts_ended"]
 
 #: How long a volume stays after the work on its branch is over, so a reopened work item finds it as it was.
 KEEP_FOR = timedelta(days=7)
@@ -81,15 +85,12 @@ def volume_for_branch(
     """The branch's kept volume, recorded now when it has none. A volume that is being deleted, or is gone, never
     comes back: the branch gets the next generation, under another name.
 
-    Raises ``WorkItemNotFound``, ``WorkItemClosed`` when no open work needs the branch (``_needed``), and pydantic's
+    Raises ``WorkItemNotFound``, ``WorkItemClosed`` when no open work needs the branch (``_work_end``), and pydantic's
     ``ValidationError`` for a branch name no job can carry."""
     organization = _organization(session)
     item = _open_item(session=session, work_item_id=work_item_id, owner_user_id=owner_user_id, branch=branch)
     for _ in range(_INSERT_ATTEMPTS):
-        kept = session.exec(select(FactoryBranchVolume).where(
-            FactoryBranchVolume.work_item_id == work_item_id, FactoryBranchVolume.branch == branch,
-            FactoryBranchVolume.state == "kept",
-        )).one_or_none()
+        kept = _kept(session=session, work_item_id=work_item_id, branch=branch)
         if kept is not None:
             return kept
         last = session.exec(select(sa.func.max(FactoryBranchVolume.generation)).where(
@@ -105,6 +106,13 @@ def volume_for_branch(
             created_at=now, updated_at=now, **volume.model_dump(),
         ).on_conflict_do_nothing())
     raise RuntimeError("other writers kept taking this branch's next volume")
+
+
+def _kept(*, session: Session, work_item_id: str, branch: str) -> FactoryBranchVolume | None:
+    return session.exec(select(FactoryBranchVolume).where(
+        FactoryBranchVolume.work_item_id == work_item_id, FactoryBranchVolume.branch == branch,
+        FactoryBranchVolume.state == "kept",
+    )).one_or_none()
 
 
 def volume_ref(*, volume: FactoryBranchVolume) -> BranchVolumeRef:
@@ -124,11 +132,28 @@ def pod_ids(*, volume: FactoryBranchVolume, slot: Slot) -> AgentPodIds | None:
     return AgentPodIds(**{field: getattr(volume, f"{slot}_{field}") for field in AgentPodIds.model_fields})
 
 
+def moves_elsewhere(*, session: Session, volume_id: str, agent: AgentPodIds) -> bool:
+    """Whether a start of ``agent`` is under way with another volume. It has one pod, which the two starts would take
+    from each other."""
+    return session.exec(select(FactoryBranchVolume.id).where(
+        FactoryBranchVolume.id != volume_id,
+        sa.or_(sa.and_(FactoryBranchVolume.handoff_phase == "stopping", _held_by("incoming", agent)),
+               sa.and_(FactoryBranchVolume.handoff_phase == "starting", _held_by("holder", agent))),
+    ).limit(1)).first() is not None
+
+
+def has_another(*, session: Session, volume_id: str, agent: AgentPodIds) -> bool:
+    """Whether another volume's row names ``agent``, whose one pod may then be on that volume."""
+    return session.exec(select(FactoryBranchVolume.id).where(
+        FactoryBranchVolume.id != volume_id, sa.or_(_held_by("holder", agent), _held_by("incoming", agent)),
+    ).limit(1)).first() is not None
+
+
 def begin_hand_off(
     *, session: Session, volume_id: str, holder: AgentPodIds | None, incoming: AgentPodIds, now: datetime,
 ) -> FactoryBranchVolume | None:
     """Promise the kept volume, which ``holder`` has, to ``incoming``. The same agent may be both, as when its pod went
-    and it starts again.
+    and it starts again. Open work needs the volume, so a date left on it goes.
 
     Raises ``WorkItemNotFound``, ``WorkItemClosed``, and ``VolumeNotForAgent`` for another person's agent."""
     volume = session.get(FactoryBranchVolume, volume_id)
@@ -140,7 +165,7 @@ def begin_hand_off(
     return _change(
         session=session, volume_id=volume_id, now=now,
         when=[FactoryBranchVolume.state == "kept", col(FactoryBranchVolume.handoff_phase).is_(None), _held_by("holder", holder)],
-        values={**_slot("incoming", incoming), "handoff_phase": "stopping", "handoff_started_at": now},
+        values={**_slot("incoming", incoming), "handoff_phase": "stopping", "handoff_started_at": now, "delete_after": None},
     )
 
 
@@ -156,28 +181,26 @@ def begin_stop(*, session: Session, volume_id: str, holder: AgentPodIds, now: da
 def take_over(
     *, session: Session, volume_id: str, incoming: AgentPodIds, since: datetime, now: datetime,
 ) -> FactoryBranchVolume | None:
-    """Make ``incoming`` the holder, once the last holder's stop has answered. From here a stop names ``incoming``."""
-    taken = _change(
+    """Make ``incoming`` the holder, once the last holder's stop has answered. From here a stop names ``incoming``.
+
+    Raises ``WorkItemNotFound`` or ``WorkItemClosed`` when the work ended while that stop ran."""
+    volume = session.get(FactoryBranchVolume, volume_id)
+    if volume is None:
+        return None
+    _open_item(session=session, work_item_id=volume.work_item_id, owner_user_id=volume.owner_user_id, branch=volume.branch)
+    return _change(
         session=session, volume_id=volume_id, now=now,
         when=[FactoryBranchVolume.handoff_phase == "stopping", FactoryBranchVolume.handoff_started_at == since,
               _held_by("incoming", incoming)],
         values={**_slot("holder", incoming), **_slot("incoming", None), "handoff_phase": "starting", "handoff_started_at": now},
     )
-    if taken is not None:
-        # An agent has one pod, and the start that comes next replaces it. Another volume that still named it, such as
-        # the branch's last one while it is being deleted, would later stop the new pod. Not before this write: a
-        # hand-off that ends sooner leaves the old pod on its volume, and only that volume's row can stop it.
-        session.connection().execute(sa.update(FactoryBranchVolume).where(
-            col(FactoryBranchVolume.id) != volume_id, col(FactoryBranchVolume.handoff_phase).is_(None), _held_by("holder", incoming),
-        ).values(**_slot("holder", None), updated_at=now))
-    return taken
 
 
 def record_start(
     *, session: Session, volume_id: str, holder: AgentPodIds, zone: str | None, since: datetime, now: datetime,
 ) -> FactoryBranchVolume | None:
     """End the hand-off: ``holder``'s pod is ready with the volume mounted. No later start may create the volume."""
-    return _change(
+    ready = _change(
         session=session, volume_id=volume_id, now=now,
         when=[FactoryBranchVolume.handoff_phase == "starting", FactoryBranchVolume.handoff_started_at == since,
               _held_by("holder", holder)],
@@ -185,6 +208,13 @@ def record_start(
                 "first_started_at": sa.func.coalesce(FactoryBranchVolume.first_started_at, sa.literal(now, UTCDateTime)),
                 "zone": sa.func.coalesce(FactoryBranchVolume.zone, zone)},
     )
+    if ready is not None:
+        # An agent has one pod, so this start took it off the volume it had before. Not sooner: a start that fails can
+        # leave the old pod on that volume, and only that volume's row can stop it.
+        session.connection().execute(sa.update(FactoryBranchVolume).where(
+            col(FactoryBranchVolume.id) != volume_id, col(FactoryBranchVolume.handoff_phase).is_(None), _held_by("holder", holder),
+        ).values(**_slot("holder", None), updated_at=now))
+    return ready
 
 
 def release(*, session: Session, volume_id: str, since: datetime, now: datetime) -> FactoryBranchVolume | None:
@@ -229,7 +259,7 @@ def update_delete_dates(*, session: Session, work_item_id: str, now: datetime, b
         kept = kept.where(FactoryBranchVolume.branch == branch)
     dated = 0
     for volume_id, name in session.exec(kept).all():
-        needed = _needed(session=session, item=item, branch=name)
+        needed = _work_end(session=session, item=item, branch=name) is None
         has_date = col(FactoryBranchVolume.delete_after).is_not(None)
         changed = _change(
             session=session, volume_id=volume_id, now=now,
@@ -241,35 +271,40 @@ def update_delete_dates(*, session: Session, work_item_id: str, now: datetime, b
 
 
 def update_part_delete_date(*, session: Session, work_item_id: str, branch: str, now: datetime) -> int:
-    """``update_delete_dates`` for the branch of one part, whose volume goes ``KEEP_FOR`` after the part is merged or
-    dropped, also while its work item is open. Call it in the write that changes the part's state.
+    """``update_delete_dates`` for the branch of one part, whose volume goes ``KEEP_FOR`` after the last part that names
+    it is merged or dropped, also while its work item is open. Call it in the write that changes the part's state.
 
     Nothing calls it yet, because no code sets a part's state. The change that adds one has to call it."""
     return update_delete_dates(session=session, work_item_id=work_item_id, now=now, branch=branch)
 
 
+def delete_due(*, session: Session, volume: FactoryBranchVolume, now: datetime) -> bool:
+    """Whether the kept ``volume`` may go: its ``delete_after`` has passed and no open work needs its branch, which
+    nothing can change before this transaction ends."""
+    if work_end(session=session, volume=volume, lock=True) is None:
+        return False
+    # A reopen and a second close may have come before the lock, with another date.
+    session.refresh(volume)
+    return volume.state == "kept" and volume.delete_after is not None and volume.delete_after <= now
+
+
 def begin_delete(*, session: Session, volume_id: str, now: datetime) -> FactoryBranchVolume | None:
-    """Give up a volume whose ``delete_after`` has passed. Nothing takes this back, so commit it before the holder's
-    pod is stopped and the ``delete_volume`` job is sent. ``None`` leaves the volume kept: it isn't due, a hand-off is
-    under way, or open work needs its branch."""
+    """Give up a volume that is due (``delete_due``) and that nobody has. Nothing takes this back, so commit it before
+    the ``delete_volume`` job is sent. ``None`` leaves the volume kept."""
     volume = session.get(FactoryBranchVolume, volume_id)
-    if volume is None or _needed(
-        session=session, item=_locked_item(session=session, work_item_id=volume.work_item_id), branch=volume.branch,
-    ):
+    if volume is None or not delete_due(session=session, volume=volume, now=now):
         return None
+    return give_up(session=session, volume_id=volume_id, now=now)
+
+
+def give_up(*, session: Session, volume_id: str, now: datetime) -> FactoryBranchVolume | None:
+    """Give up a kept volume that nobody has, whatever its date, as one whose disk the controller no longer finds. The
+    branch's next start gets a new, empty one. ``None`` when an agent got it since."""
     return _change(
         session=session, volume_id=volume_id, now=now,
-        when=[FactoryBranchVolume.state == "kept", col(FactoryBranchVolume.delete_after) <= now,
-              col(FactoryBranchVolume.handoff_phase).is_(None)],
+        when=[FactoryBranchVolume.state == "kept", col(FactoryBranchVolume.handoff_phase).is_(None), _held_by("holder", None)],
         values={"state": "deleting"},
     )
-
-
-def forget_holder(*, session: Session, volume_id: str, holder: AgentPodIds, now: datetime) -> FactoryBranchVolume | None:
-    """Record that ``holder``'s pod was stopped for the volume's delete, so a later run of the delete doesn't stop a
-    pod the agent got since."""
-    return _change(session=session, volume_id=volume_id, now=now,
-                   when=[FactoryBranchVolume.state == "deleting", _held_by("holder", holder)], values=_slot("holder", None))
 
 
 def finish_delete(*, session: Session, volume_id: str, now: datetime) -> FactoryBranchVolume | None:
@@ -287,26 +322,40 @@ def _organization(session: Session) -> str:
 
 def _locked_item(*, session: Session, work_item_id: str) -> _Item | None:
     """The work item as it is now, which no other transaction can close or reopen before this one ends."""
-    found = session.exec(select(
+    return _item(session=session, work_item_id=work_item_id, lock=True)
+
+
+def _item(*, session: Session, work_item_id: str, lock: bool) -> _Item | None:
+    query = select(
         FactoryWorkItemRow.state, FactoryWorkItemRow.owner_user_id, FactoryWorkItemRow.project_id, FactoryWorkItemRow.parts,
-    ).where(FactoryWorkItemRow.id == work_item_id).with_for_update(read=True)).one_or_none()
+    ).where(FactoryWorkItemRow.id == work_item_id)
+    found = session.exec(query.with_for_update(read=True) if lock else query).one_or_none()
     return None if found is None else _Item(*found)
 
 
-def _needed(*, session: Session, item: _Item | None, branch: str) -> bool:
-    """Whether open work may still use ``branch``: its work item and its project exist, the work item is open, and the
-    branch isn't that of a merged or dropped part. A deleted project leaves its work items open."""
-    if item is None or item.state in CLOSED_WORK_ITEM_STATES or session.get(Project, UUID(item.project_id)) is None:
-        return False
-    parts = map(Part.model_validate, item.parts)
-    return not any(part.branch == branch and part.state in _FINISHED_PART_STATES for part in parts)
+def work_end(*, session: Session, volume: FactoryBranchVolume, lock: bool) -> WorkEnd | None:
+    """Why no open work needs the branch of ``volume``, or None while some may. ``lock`` holds the answer until the
+    transaction ends, which a read transaction can't do."""
+    item = _item(session=session, work_item_id=volume.work_item_id, lock=lock)
+    return _work_end(session=session, item=item, branch=volume.branch)
+
+
+def _work_end(*, session: Session, item: _Item | None, branch: str) -> WorkEnd | None:
+    """A deleted project leaves its work items open. A branch that parts name ends with the last of them, since a
+    dropped part may be planned again on the same branch."""
+    if item is None or session.get(Project, UUID(item.project_id)) is None:
+        return "gone"
+    if item.state in CLOSED_WORK_ITEM_STATES:
+        return "closed"
+    states = [part.state for part in map(Part.model_validate, item.parts) if part.branch == branch]
+    return "parts_ended" if states and _FINISHED_PART_STATES.issuperset(states) else None
 
 
 def _open_item(*, session: Session, work_item_id: str, owner_user_id: str, branch: str) -> _Item:
     item = _locked_item(session=session, work_item_id=work_item_id)
     if item is None or item.owner_user_id != owner_user_id:
         raise WorkItemNotFound
-    if not _needed(session=session, item=item, branch=branch):
+    if _work_end(session=session, item=item, branch=branch) is not None:
         raise WorkItemClosed
     return item
 

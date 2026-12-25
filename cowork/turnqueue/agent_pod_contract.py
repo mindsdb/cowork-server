@@ -1,8 +1,8 @@
 """The jobs that start and stop an agent's pod and delete its branch volume, and their answers.
 
-The controller holds the same fields under the same names. cowork-server can't import its package, so
-``tests/turnqueue/test_agent_pods.py`` checks each job against a copy of the contract. Change both sides together, and
-the controller deploys first: it refuses a job with a field it doesn't know.
+The controller holds the same fields under the same names. cowork-server can't import its package, so both keep the
+same file of sample jobs and answers (``tests/turnqueue/agent_pod_jobs.json`` here), and each checks it with its own
+models. Change both sides together, and the controller deploys first: it refuses a job with a field it doesn't know.
 """
 
 from __future__ import annotations
@@ -67,6 +67,14 @@ class AgentPodIds(_JobPart):
     project_id: CanonicalUuid
 
 
+class AgentPodStop(_JobPart):
+    """The params of a ``stop`` that frees a branch's volume."""
+
+    #: The controller deletes the agent's pod only when it mounts this volume. An agent has one pod, so it may work on
+    #: another branch by the time the stop arrives.
+    volume_name: VolumeName
+
+
 class BranchVolumeRef(_JobPart):
     """The params of a ``delete_volume`` job: the volume, and what its labels must say."""
 
@@ -91,8 +99,8 @@ class ExtraFolderMount(_JobPart):
 
 
 class AgentPodParams(_JobPart):
-    """The params of a ``start`` job for an agent's pod. What the controller would refuse is refused here, before a
-    hand-off stops the holder's pod."""
+    """The params of a ``start`` job for an agent's pod. Params in the wrong form are refused here, before a hand-off
+    stops the holder's pod. What only the cluster knows, such as a missing image or a damaged volume, shows after it."""
 
     pod_kind: Literal["runtime", "cli"]
     image_digest: ImageDigest
@@ -132,7 +140,8 @@ class AgentPodStarted(BaseModel):
 class AgentPodStopped(BaseModel):
     """The answer to a ``stop``. It comes once the delete is accepted, and the pod's processes can run 30 s more."""
 
-    #: False when the ids name no pod. For a holder's recorded ids that is normal: its pod is already gone.
+    #: False when the ids name no pod, or one that mounts another volume than the ``stop`` named. For a holder's
+    #: recorded ids both are normal.
     pod_deleted: bool
 
 
@@ -160,9 +169,9 @@ class PodJobReason(StrEnum):
     IDENTITY_MISMATCH = "identity_mismatch"
     TIMEOUT = "timeout"
     API_ERROR = "api_error"
-    #: The volume isn't there, and the start may not create it.
+    #: The volume or its disk isn't there, and the start may not create it. Its files are lost.
     VOLUME_MISSING = "volume_missing"
-    #: The volume is being deleted, or lost its disk, or isn't one this contract makes.
+    #: The volume is being deleted, or isn't one this contract makes. Its files may still be there.
     VOLUME_UNUSABLE = "volume_unusable"
     #: Another pod still holds the volume.
     VOLUME_HELD = "volume_held"

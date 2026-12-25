@@ -54,8 +54,12 @@ _TRANSFERABLE = frozenset({"idle", "stopped", "interrupted", "failed"})
 #: The most changed files the Start box lists for one repository.
 UNCOMMITTED_LIMIT = 20
 
-#: Why a branch's folder is unavailable. Only ``worktree_held`` names the agents that hold it.
-HeldCode = Literal["worktree_held", "holder_changed", "opening_changed", "worktree_not_acquired", "worktree_not_available"]
+#: Why a branch's folder is unavailable. ``worktree_held`` names the agents that hold it, or the one to start when it is
+#: in a turn itself. ``hand_off_under_way`` names the agent whose pod is starting or stopping with a cloud branch's
+#: volume, or the one to start while it is on its way to another branch (``branch_hand_off``). No route answers it yet.
+HeldCode = Literal[
+    "worktree_held", "holder_changed", "opening_changed", "worktree_not_acquired", "worktree_not_available", "hand_off_under_way",
+]
 #: Why a busy holder never turns idle on its own. ``holder_codex_terminal``: the one holder is a Codex tab whose
 #: turns Cowork can't see, so it reads busy until the user ends it. Mirrored in cowork's src/shared/factory-worktree.ts.
 HolderReason = Literal["holder_codex_terminal"]

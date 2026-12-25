@@ -26,6 +26,7 @@ from cowork.turnqueue.agent_pod_contract import (
     AgentPodIds,
     AgentPodParams,
     AgentPodStarted,
+    AgentPodStop,
     AgentPodStopped,
     BranchVolumeDeleted,
     BranchVolumeRef,
@@ -46,9 +47,9 @@ logger = logging.getLogger(__name__)
 Answer = TypeVar("Answer", bound=BaseModel)
 PodJobOp = Literal["start", "stop", "delete_volume"]
 
-#: How long each job's answer may take, its time in the queue included. The controller gives up sooner once it has
-#: taken the job.
-WAIT_SECONDS: dict[PodJobOp, float] = {"start": 200.0, "stop": 60.0, "delete_volume": 180.0}
+#: How long each job's answer may take. The controller answers a start within 200 s of taking it and a delete within
+#: 180 s, and each gets 30 s more for its time in the queue.
+WAIT_SECONDS: dict[PodJobOp, float] = {"start": 230.0, "stop": 60.0, "delete_volume": 210.0}
 
 
 class PodJobError(Exception):
@@ -75,8 +76,11 @@ async def start_agent_pod(*, ids: AgentPodIds, params: AgentPodParams) -> AgentP
     job = _job(op="start", ids=ids, params=params)
     try:
         started = await _answer(job=job, op="start", model=AgentPodStarted)
-    except PodJobUnanswered:
-        # The start may still run, and the stop that follows would wait behind it.
+    except PodJobRefused:
+        raise
+    except BaseException:
+        # Nobody read the answer, as when the caller was canceled. The start may still run, and the stop that follows
+        # would wait behind it.
         await stop_controller_turn(job.correlation_id, turn_id=job.conversation_id, reason="agent_pod_start_unanswered")
         raise
     asked = params.branch_volume.name if params.branch_volume else None
@@ -88,9 +92,11 @@ async def start_agent_pod(*, ids: AgentPodIds, params: AgentPodParams) -> AgentP
     return started
 
 
-async def stop_agent_pod(*, ids: AgentPodIds) -> AgentPodStopped:
-    """Delete the agent's pod. Pass the ids it was started with, as recorded then, never the current ones."""
-    return await _answer(job=_job(op="stop", ids=ids, params=None), op="stop", model=AgentPodStopped)
+async def stop_agent_pod(*, ids: AgentPodIds, volume_name: str) -> AgentPodStopped:
+    """Delete the agent's pod if it mounts ``volume_name``. Pass the ids it was started with, as recorded then, never the
+    current ones."""
+    job = _job(op="stop", ids=ids, params=AgentPodStop(volume_name=volume_name))
+    return await _answer(job=job, op="stop", model=AgentPodStopped)
 
 
 async def delete_branch_volume(
@@ -103,12 +109,12 @@ async def delete_branch_volume(
     return await _answer(job=_job(op="delete_volume", ids=ids, params=volume), op="delete_volume", model=BranchVolumeDeleted)
 
 
-def _job(*, op: PodJobOp, ids: AgentPodIds, params: BaseModel | None) -> TurnJob:
+def _job(*, op: PodJobOp, ids: AgentPodIds, params: BaseModel) -> TurnJob:
     return TurnJob(
         op=op, conversation_id=ids.agent_id, correlation_id=str(uuid4()), reply_stream=reply_stream_key(ids.agent_id),
         organization_id=ids.organization_id, user_id=ids.user_id, project_id=ids.project_id,
         # Without the fields that are None: an older controller refuses one it doesn't know, whatever its value.
-        params=params.model_dump(mode="json", exclude_none=True) if params is not None else {},
+        params=params.model_dump(mode="json", exclude_none=True),
     )
 
 
@@ -134,7 +140,7 @@ async def _last_reply(*, job: TurnJob, op: PodJobOp) -> TurnReply:
     with redis_deadline(budget_s=wait) as deadline:
         try:
             last_id = await enqueue_job(
-                r=r, job=job, jobs_stream=TurnQueueSettings().jobs_stream, turn_id=job.conversation_id,
+                r=r, job=job, jobs_stream=TurnQueueSettings().jobs_stream, turn_id=None,
             )
         except RedisError as error:
             raise _failed(PodJobUnanswered, job=job, op=op, reason="send_unconfirmed", detail=type(error).__name__) from error

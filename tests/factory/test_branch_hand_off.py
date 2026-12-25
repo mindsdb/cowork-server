@@ -90,9 +90,12 @@ class Pods:
         return AgentPodStarted(result="created", pod_name="p", pod_kind=params.pod_kind, image_digest=params.image_digest,
                                branch_volume=BranchVolumeMounted(name=mount.name, result=result, zone="us-east-1a"))
 
-    async def stop(self, *, ids: AgentPodIds) -> AgentPodStopped:
+    async def stop(self, *, ids: AgentPodIds, volume_name: str) -> AgentPodStopped:
         await self._job("stop", ids.agent_id)
-        deleted = self.pods.pop(ids, None) is not None
+        # An agent has one pod, and only one that mounts the named volume goes.
+        deleted = self.pods.get(ids) == volume_name
+        if deleted:
+            del self.pods[ids]
         await self._done("stop")
         return AgentPodStopped(pod_deleted=deleted)
 
@@ -119,9 +122,10 @@ def pods(monkeypatch) -> Pods:
     return pods
 
 
-def agent_state(branch: Branch, agent: str, state: str, *, harness: str = "claude_code", launch_seq: int = 1) -> None:
-    """Record ``agent``, a member of the work item, in ``state``."""
-    now = datetime.now(UTC)
+def agent_state(branch: Branch, agent: str, state: str, *, harness: str = "claude_code", launch_seq: int = 1,
+                ago: timedelta = timedelta()) -> None:
+    """Record ``agent``, a member of the work item, in ``state``, which it entered ``ago``."""
+    now = datetime.now(UTC) - ago
     projection = SessionProjection(
         session_id=agent, project_id=branch.project_id, work_item_id=branch.item_id, name=f"Agent {agent[-1]}",
         harness=harness, flow_agent="build", pick={"harness": harness, "mode": "manual"}, launch_seq=launch_seq, state=state,
@@ -141,10 +145,12 @@ def scope(branch: Branch):
     return working_as(TenantScope(org_mode=True, org_id=str(branch.organization), user_id=str(ANA)))
 
 
-async def start(branch: Branch, agent: str = BUILD, *, name: str = BRANCH, harness: str = "claude_code", **pod):
+async def start(branch: Branch, agent: str = BUILD, *, name: str = BRANCH, harness: str = "claude_code",
+                pod_gone: bool = False, replace_lost: bool = False, **pod):
     with scope(branch):
-        return await moves.start_on_branch(db_uri=branch.cloud.db_uri, work_item_id=branch.item_id, branch=name,
-                                           agent=branch.pod(agent, **pod), harness=harness, params=PARAMS)
+        return await moves.start_on_branch(
+            db_uri=branch.cloud.db_uri, work_item_id=branch.item_id, branch=name, agent=branch.pod(agent, **pod),
+            harness=harness, params=PARAMS, pod_gone=pod_gone, replace_lost=replace_lost)
 
 
 async def hand_off(branch: Branch, *, giver: str = BUILD, taker: str = REVIEW, harness: str = "claude_code", **pod):
@@ -185,8 +191,9 @@ async def run_pass(*served: Branch) -> tasks.PassCounts:
     return await tasks.run_volume_pass(organizations=[str(one.organization) for one in served])
 
 
-async def run_delete(*served: Branch) -> tasks.DeleteCounts:
-    return await tasks.run_daily_delete(organizations=[str(one.organization) for one in served])
+async def run_delete(*branches: Branch, served: bool = True) -> tasks.DeleteCounts:
+    organizations = [str(one.organization) for one in branches]
+    return await tasks.run_daily_delete(organizations=organizations, served=organizations if served else [])
 
 
 # --- A start and a hand-off ----------------------------------------------------------
@@ -232,8 +239,7 @@ async def test_an_agent_keeps_its_other_branch_until_its_pod_leaves_it(branch, p
     pods.refuse["stop"] = [error(PodJobUnanswered, "stop", "no_reply")]
     with pytest.raises(PodJobUnanswered):
         await hand_off(branch, giver=REVIEW, taker=BUILD)
-    age(branch, "handoff_started_at", timedelta(hours=1))
-    assert await run_pass(branch) == tasks.PassCounts(freed=1)
+    assert holder(branch) is None
 
     # So the next agent on the other branch can still take it over from Build.
     agent_state(branch, REVIEW, "idle")
@@ -337,7 +343,7 @@ async def test_one_of_two_hand_offs_at_once_gets_the_volume(branch, pods):
 
     (won,) = [answer for answer in answers if isinstance(answer, AgentPodStarted)]
     (lost,) = [answer for answer in answers if answer is not won]
-    assert isinstance(lost, WorktreeHeld) and lost.holder.holder_busy
+    assert isinstance(lost, WorktreeHeld) and lost.code == "hand_off_under_way" and lost.holder.holder_busy
     assert list(pods.pods) == [branch.pod(holder(branch))]
 
 
@@ -364,10 +370,10 @@ async def test_a_failed_start_whose_stop_fails_keeps_everyone_off_until_the_pass
     pods.after["start"] = lambda: _raise(error(PodJobUnanswered, "start", "no_reply"))
     real_stop, answers = pods.stop, iter([None, error(PodJobUnanswered, "stop", "no_reply")])
 
-    async def stop(*, ids):
+    async def stop(**arguments):
         if (failure := next(answers, None)) is not None:
             raise failure
-        return await real_stop(ids=ids)
+        return await real_stop(**arguments)
 
     monkeypatch.setattr(moves, "stop_agent_pod", stop)
     with pytest.raises(PodJobUnanswered) as raised:
@@ -377,7 +383,7 @@ async def test_a_failed_start_whose_stop_fails_keeps_everyone_off_until_the_pass
 
     with pytest.raises(WorktreeHeld) as refused:
         await start(branch, BUILD)
-    assert refused.value.holder.holder_busy
+    assert (refused.value.code, refused.value.holder.holder_session_id) == ("hand_off_under_way", REVIEW)
     assert await run_pass(branch) == tasks.PassCounts()  # it could still be a slow server
     age(branch, "handoff_started_at", moves.STALE_AFTER["starting"])
     assert await run_pass(branch) == tasks.PassCounts(freed=1)
@@ -650,36 +656,42 @@ async def test_an_open_work_items_volume_is_never_dated_or_deleted(branch, pods)
     assert await run_pass(branch) == tasks.PassCounts()
     assert await run_delete(branch) == tasks.DeleteCounts()
     assert row(branch) == before
-    # Not even one with a date that some mistake left on it.
+    # Not even one with a date that some mistake left on it, which goes: the next close has to start its own days.
     branch.set("factory_branch_volumes", "delete_after = now() - interval '1 day'")
     assert await run_delete(branch) == tasks.DeleteCounts()
     assert (row(branch).state, list(pods.pods), pods.volumes) == ("kept", [branch.pod()], {before.name})
+    assert row(branch).delete_after is None
 
 
 @pytest.mark.postgres_service
-@pytest.mark.parametrize("dies_after", ["given-up", "stopped", "forgotten", "deleted"])
-async def test_a_delete_whose_server_died_ends_the_next_day(branch, pods, monkeypatch, dies_after):
+@pytest.mark.parametrize(("dies_after", "state"), [
+    ("stop-begun", "kept"), ("stopped", "kept"), ("released", "kept"), ("given-up", "deleting"), ("deleted", "deleting")])
+async def test_a_delete_whose_server_died_ends_the_next_day(branch, pods, monkeypatch, dies_after, state):
     await started(branch, state="stopped")
     change_state(branch, "done")
     age(branch, "delete_after", LONG_AGO)
-    real, count = tasks.write, 0
+    real, count = moves.write, 0
 
     async def write(**arguments):
         nonlocal count
         answer, count = await real(**arguments), count + 1
-        if count == {"given-up": 1, "forgotten": 2}.get(dies_after):
+        # The first write corrects the dates.
+        if count == {"stop-begun": 2, "released": 3, "given-up": 4}.get(dies_after):
             raise ServerDied
         return answer
 
     with monkeypatch.context() as patch:
         patch.setattr(tasks, "write", write)
+        patch.setattr(moves, "write", write)
         pods.after = {
             op: (lambda: _raise(ServerDied())) for op, step in (("stop", "stopped"), ("delete_volume", "deleted")) if step == dies_after}
         with pytest.raises(ServerDied):
             await run_delete(branch)
     pods.after.clear()
-    assert row(branch).state == "deleting"
+    assert row(branch).state == state
 
+    # A stop that never ended keeps the volume from the delete until this same run finds it dead.
+    branch.set("factory_branch_volumes", "handoff_started_at = handoff_started_at - interval '1 day'")
     assert await run_delete(branch) == tasks.DeleteCounts(deleted=1)
     assert (row(branch).state, pods.pods, pods.volumes) == ("deleted", {}, set())
 
@@ -721,9 +733,9 @@ async def test_a_reopen_that_comes_first_keeps_the_volume(branch, pods, monkeypa
     age(branch, "delete_after", LONG_AGO)
     real = tasks._delete
 
-    async def reopen_first(organization, volume_id):
+    async def reopen_first(volume_id):
         change_state(branch, "reopen")
-        return await real(organization, volume_id)
+        return await real(volume_id)
 
     monkeypatch.setattr(tasks, "_delete", reopen_first)
     assert await run_delete(branch) == tasks.DeleteCounts()
@@ -731,13 +743,32 @@ async def test_a_reopen_that_comes_first_keeps_the_volume(branch, pods, monkeypa
 
 
 @pytest.mark.postgres_service
-async def test_a_late_delete_never_reaches_the_reopened_work_items_volume_or_pod(branch, pods):
-    """The first delete's stop never answered. The work item is open again, and the same agent works on the new volume
-    when the next day's run goes on with the old one."""
-    old = await started(branch, state="stopped")
+async def test_a_reopen_saves_a_due_volume_whose_holder_could_not_be_stopped(branch, pods):
+    """The first run's stop never answered. The person reopens the work item, and no later run takes its files."""
+    volume = await started(branch, state="stopped")
     change_state(branch, "done")
     age(branch, "delete_after", LONG_AGO)
     pods.refuse["stop"] = [error(PodJobUnanswered, "stop", "no_reply")]
+    assert await run_delete(branch) == tasks.DeleteCounts(failed=1)
+
+    change_state(branch, "reopen")
+    age(branch, "handoff_started_at", moves.STALE_AFTER["stopping"])
+    assert await run_pass(branch) == tasks.PassCounts(freed=1)
+    assert (await start(branch)).branch_volume.name == volume.name
+    agent_state(branch, BUILD, "working")
+
+    assert await run_delete(branch) == tasks.DeleteCounts()
+    assert (row(branch).state, pods.pods, pods.volumes) == ("kept", {branch.pod(): volume.name}, {volume.name})
+
+
+@pytest.mark.postgres_service
+async def test_a_late_delete_never_reaches_the_reopened_work_items_volume_or_pod(branch, pods):
+    """The delete itself never answered. The work item is open again, and the same agent works on the new volume when
+    the next day's run goes on with the old one."""
+    old = await started(branch, state="stopped")
+    change_state(branch, "done")
+    age(branch, "delete_after", LONG_AGO)
+    pods.refuse["delete_volume"] = [error(PodJobUnanswered, "delete_volume", "no_reply")]
     assert await run_delete(branch) == tasks.DeleteCounts(failed=1)
     change_state(branch, "reopen")
     assert row(branch).state == "deleting"
@@ -825,7 +856,8 @@ async def test_a_run_for_one_organization_touches_no_other(branch, factory_cloud
     assert row(other) == theirs
     assert pods.pods == {other.pod(): theirs.name}
     # One organization that can't be read doesn't stop the next.
-    counts = await tasks.run_daily_delete(organizations=["not-an-organization", str(GLOBEX)])
+    listed = ["not-an-organization", str(GLOBEX)]
+    counts = await tasks.run_daily_delete(organizations=listed, served=listed)
     assert (counts.deleted, counts.failed) == (1, 3)
 
 
@@ -833,16 +865,16 @@ async def test_a_run_for_one_organization_touches_no_other(branch, factory_cloud
 async def test_the_daily_delete_is_claimed_once_and_covers_every_organization_with_a_project(branch, factory_cloud, monkeypatch):
     Branch(cloud=factory_cloud, organization=GLOBEX)
     monkeypatch.setattr(tasks, "_served_organizations", lambda: [str(ACME)])
-    runs: list[list[str]] = []
+    runs: list[tuple[list[str], list[str]]] = []
 
-    async def run(*, organizations):
-        runs.append(list(organizations))
+    async def run(*, organizations, served):
+        runs.append((list(organizations), list(served)))
 
     monkeypatch.setattr(tasks, "run_daily_delete", run)
     await tasks._claim_and_delete()
     await tasks._claim_and_delete()
 
-    assert runs == [[str(ACME), str(GLOBEX)]]
+    assert runs == [([str(ACME), str(GLOBEX)], [str(ACME)])]
     with Session(db_session.get_engine(branch.cloud.db_uri)) as raw:
         session = ScopedSession(raw, SYSTEM_SCOPE)
         # The heal sweep's claim is its own.

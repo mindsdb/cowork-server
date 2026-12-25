@@ -2180,8 +2180,8 @@ async def _scheduler_loop(*, agent_warmup: asyncio.Task | None = None) -> None:
         # no request: one replica of the cluster claims it once per
         # self-heal interval, in a task of its own.
         start_heal_sweep()
-        # The hand-offs of branch volumes whose server died, the pods of
-        # closed work items, and once a day the volumes whose time is over.
+        # The hand-offs of branch volumes whose server died, the pods that no
+        # open work needs, and once a day the volumes whose time is over.
         start_volume_tasks()
 
 

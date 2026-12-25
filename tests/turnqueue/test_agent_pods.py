@@ -1,7 +1,7 @@
 """The jobs that start and stop an agent's pod and delete a branch volume.
 
-``Controller`` answers them on a fake Redis, and checks each job against a copy of the contract first, as strictly as
-the controller does: it refuses a field it doesn't know. When the contract changes, change the copy with it.
+``agent_pod_jobs.json`` is the contract with the controller, whose repository keeps the same file. Each side checks it
+with its own models, so change both copies together. ``Controller`` answers the jobs on a fake Redis.
 """
 
 from __future__ import annotations
@@ -9,23 +9,25 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Annotated, Literal
+from pathlib import Path
 
 import fakeredis.aioredis
 import pytest
-from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
+from pydantic import ValidationError
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from cowork.streaming import cancellation
-from cowork.turnqueue import agent_pods
+from cowork.turnqueue import agent_pods, producer
 from cowork.turnqueue.agent_pod_contract import (
     AgentPodIds,
     AgentPodParams,
+    AgentPodStop,
     BranchVolumeMount,
     BranchVolumeRef,
     ExtraFolderMount,
     PodJobReason,
 )
+from cowork.turnqueue.models import TurnJob
 from cowork.turnqueue.redis_client import cancel_flag_key
 from tests._logging_assertions import assert_log_fields
 
@@ -43,61 +45,29 @@ WITH_VOLUME = AgentPodParams(
     extra_folders=(ExtraFolderMount(name="notes-3f9a1c2b", mount_path="/Users/ana/notes"),),
 )
 QUEUES = "scratchpad:requests:queues"
-
-# --- A copy of the contract --------------------------------------------------------
-
-_Uuid = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")]
-_Name = Annotated[str, StringConstraints(pattern=r"^bv-[0-9a-f]{40}$")]
-_Branch = Annotated[str, StringConstraints(min_length=1, max_length=255, pattern=r"^[^\x00-\x1f\x7f]+$")]
-
-
-class _Strict(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-
-class _DeleteParams(_Strict):
-    name: _Name
-    work_item_id: _Uuid
-    branch: _Branch
-
-
-class _Volume(_DeleteParams):
-    may_create: bool
-
-
-class _Folder(_Strict):
-    name: str
-    mount_path: str
-
-
-class _StartParams(_Strict):
-    pod_kind: Literal["runtime", "cli"]
-    image_digest: Annotated[str, StringConstraints(pattern=r"^sha256:[0-9a-f]{64}$")]
-    extra_folders: list[_Folder] = []
-    branch_volume: _Volume | None = None
-
-
-class _NoParams(_Strict):
-    pass
-
-
-class _Job(_Strict):
-    op: Literal["start", "stop", "delete_volume"]
-    conversation_id: _Uuid
-    correlation_id: _Uuid
-    reply_stream: str
-    organization_id: _Uuid
-    user_id: _Uuid
-    project_id: _Uuid | None
-    deadline_ms: None
-    params: dict
-
-
-_PARAMS = {"start": _StartParams, "stop": _NoParams, "delete_volume": _DeleteParams}
+CONTRACT = json.loads((Path(__file__).parent / "agent_pod_jobs.json").read_text())
 
 CELL = {"stdout": "", "stderr": "", "error": None, "logs": ""}
-STARTED = {**CELL, "result": "created", "pod_name": "sp-agent-1", "pod_kind": "runtime", "image_digest": DIGEST,
-           "branch_volume": {"name": VOLUME, "result": "created", "zone": "us-east-1a"}}
+STARTED = CONTRACT["answers"]["start"]
+
+# --- The contract ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("op", "params"), [(op, params) for op, refused in CONTRACT["refused_params"].items() for params in refused])
+def test_params_the_controller_refuses_never_reach_a_job(op, params):
+    """A hand-off stops the holder's pod before it sends the start, so a start that can't work must fail sooner."""
+    model = {"start": AgentPodParams, "stop": AgentPodStop, "delete_volume": BranchVolumeRef}[op]
+    with pytest.raises(ValidationError):
+        model.model_validate(params)
+
+
+def test_the_controllers_reasons_are_the_ones_callers_know():
+    assert sorted(PodJobReason) == sorted(CONTRACT["reasons"])
+
+
+def test_each_wait_leaves_a_job_30_seconds_in_the_queue():
+    answered = CONTRACT["answered_within_seconds"]
+    assert {op: agent_pods.WAIT_SECONDS[op] - seconds for op, seconds in answered.items()} == {"start": 30, "delete_volume": 30}
 
 
 @pytest.mark.parametrize("folders", [
@@ -110,23 +80,8 @@ def test_the_folders_a_project_saves_fit_a_start(folders):
     assert len(AgentPodParams(pod_kind="cli", image_digest=DIGEST, extra_folders=mounts).extra_folders) == len(folders)
 
 
-@pytest.mark.parametrize("folders", [
-    [("a/b", "/Users/ana/n")], [("..", "/Users/ana/n")], [("", "/Users/ana/n")], [("n" * 256, "/Users/ana/n")],
-    [("n", "/home/agent/n")], [("n", "/branch/n")], [("n", "/Users")], [("n", "/Users/../etc/n")], [("n", "/Users/ana/")],
-    [("n", "//Users/ana")], [("n", "Users/ana/n")], [("n", "/Users/ana/a:b")], [("n", "/Users" + ("/" + "a" * 200) * 6)],
-    [("same", "/Users/ana/a"), ("same", "/Users/ana/b")],
-    [("a", "/Users/ana/n"), ("b", "/Users/ana/n-old"), ("c", "/Users/ana/n/sub")],
-    [(f"f{n}", f"/Users/ana/f{n}") for n in range(17)],
-])
-def test_folders_the_controller_would_refuse_never_reach_a_job(folders):
-    """A hand-off stops the holder's pod before it sends the start, so a start that can't work must fail sooner."""
-    with pytest.raises(ValidationError):
-        AgentPodParams(pod_kind="cli", image_digest=DIGEST, extra_folders=[
-            {"name": name, "mount_path": path} for name, path in folders])
-
-
 class Controller:
-    """Takes each job off its queue, holds it to the contract, and sends ``replies``, each a kind and its data."""
+    """Takes each job off its queue and sends ``replies``, each a kind and its data."""
 
     def __init__(self, r) -> None:
         self.r, self.jobs = r, []
@@ -138,8 +93,7 @@ class Controller:
         while not (entries := await self.r.xrange(f"scratchpad:requests:{queue}")):
             await asyncio.sleep(0)
         raw = entries[-1][1]["payload"]
-        job = _Job.model_validate_json(raw)
-        _PARAMS[job.op].model_validate_json(json.dumps(json.loads(raw)["params"]))
+        job = TurnJob.model_validate_json(raw)
         assert (job.conversation_id, job.reply_stream) == (queue, f"scratchpad:reply:{queue}")
         self.jobs.append(json.loads(raw))
         # Another job's answer on the same stream, and a kind this build doesn't know.
@@ -149,7 +103,7 @@ class Controller:
         for kind, data in replies:
             await self.send(job, kind, data)
 
-    async def send(self, job: _Job, kind: str, data: dict, *, correlation_id: str | None = None) -> None:
+    async def send(self, job: TurnJob, kind: str, data: dict, *, correlation_id: str | None = None) -> None:
         payload = {"correlation_id": correlation_id or job.correlation_id, "kind": kind, "data": data, "n": None}
         await self.r.xadd(job.reply_stream, {"payload": json.dumps(payload)})
 
@@ -180,45 +134,27 @@ def _delete():
 # --- Each job, and its answer ----------------------------------------------------------
 
 
-async def test_a_start_sends_the_volume_and_returns_what_was_mounted(redis):
-    started, job = await _answered(redis, agent_pods.start_agent_pod(ids=IDS, params=WITH_VOLUME), ("cell", STARTED))
+@pytest.mark.parametrize(("sample", "call", "answered"), [
+    ("start", lambda: agent_pods.start_agent_pod(ids=IDS, params=WITH_VOLUME),
+     {"result": "created", "branch_volume": {"name": VOLUME, "result": "created", "zone": "us-east-1a"}}),
+    # No field for the volume: an older controller refuses one it doesn't know, whatever its value.
+    ("start_without_a_volume", lambda: agent_pods.start_agent_pod(ids=IDS, params=PLAIN), {"result": "reused", "branch_volume": None}),
+    ("stop", lambda: agent_pods.stop_agent_pod(ids=IDS, volume_name=VOLUME), {"pod_deleted": True}),
+    # In the volume's own queue, where it holds up no agent.
+    ("delete_volume", lambda: _delete(), {"volume_deleted": True}),
+])
+async def test_each_job_and_its_answer_are_the_contracts(redis, sample, call, answered):
+    expected = CONTRACT["jobs"][sample]
+    answer, job = await _answered(redis, call(), ("cell", CONTRACT["answers"].get(sample) or CONTRACT["answers"][expected["op"]]))
 
-    assert job["op"] == "start" and job["conversation_id"] == AGENT
-    assert (job["organization_id"], job["user_id"], job["project_id"]) == (ORGANIZATION, PERSON, PROJECT)
-    assert job["params"] == {
-        "pod_kind": "runtime", "image_digest": DIGEST,
-        "extra_folders": [{"name": "notes-3f9a1c2b", "mount_path": "/Users/ana/notes"}],
-        "branch_volume": {"name": VOLUME, "work_item_id": ITEM, "branch": "feat/eng-1", "may_create": True},
-    }
-    assert (started.result, started.branch_volume.result, started.branch_volume.zone) == ("created", "created", "us-east-1a")
-
-
-async def test_a_start_with_no_volume_sends_no_field_for_one(redis):
-    """An older controller refuses a field it doesn't know, whatever its value."""
-    started, job = await _answered(
-        redis, agent_pods.start_agent_pod(ids=IDS, params=PLAIN),
-        ("cell", {**{key: value for key, value in STARTED.items() if key != "branch_volume"}, "pod_kind": "cli"}),
-    )
-
-    assert "branch_volume" not in job["params"]
-    assert started.branch_volume is None
+    assert {**job, "correlation_id": None} == {**expected, "correlation_id": None}
+    assert answer.model_dump().items() >= answered.items()
 
 
-@pytest.mark.parametrize("deleted", [True, False])
-async def test_a_stop_names_the_pod_by_its_ids_alone(redis, deleted):
-    stopped, job = await _answered(redis, agent_pods.stop_agent_pod(ids=IDS), ("cell", {**CELL, "pod_deleted": deleted}))
-
-    assert (job["op"], job["conversation_id"], job["params"]) == ("stop", AGENT, {})
-    assert stopped.pod_deleted is deleted
-
-
-@pytest.mark.parametrize("deleted", [True, False])
-async def test_a_delete_waits_in_the_volumes_own_queue(redis, deleted):
-    answer, job = await _answered(redis, _delete(), ("cell", {**CELL, "volume_deleted": deleted}))
-
-    assert (job["op"], job["conversation_id"]) == ("delete_volume", VOLUME_ID)
-    assert job["params"] == {"name": VOLUME, "work_item_id": ITEM, "branch": "feat/eng-1"}
-    assert answer.volume_deleted is deleted
+@pytest.mark.parametrize("call", [lambda: agent_pods.stop_agent_pod(ids=IDS, volume_name=VOLUME), lambda: _delete()], ids=["stop", "delete"])
+async def test_what_was_gone_already_is_no_failure(redis, call):
+    answer, _ = await _answered(redis, call(), ("cell", {**CELL, "pod_deleted": False, "volume_deleted": False}))
+    assert list(answer.model_dump().values()) == [False]
 
 
 @pytest.mark.parametrize("name", [ORGANIZATION, "bv-" + "A" * 40, "bv-" + "a" * 39, f"{VOLUME}\n"])
@@ -261,7 +197,7 @@ async def test_a_pod_without_the_branchs_volume_is_no_start(redis, cell):
     assert failed.value.reason == "unexpected_reply"
 
 
-@pytest.mark.parametrize("call", [lambda: agent_pods.stop_agent_pod(ids=IDS), _delete], ids=["stop", "delete"])
+@pytest.mark.parametrize("call", [lambda: agent_pods.stop_agent_pod(ids=IDS, volume_name=VOLUME), _delete], ids=["stop", "delete"])
 async def test_an_older_controllers_cell_confirms_no_stop_and_no_delete(redis, call):
     with pytest.raises(agent_pods.PodJobUnanswered) as failed:
         await _answered(redis, call(), ("cell", CELL))
@@ -269,14 +205,10 @@ async def test_an_older_controllers_cell_confirms_no_stop_and_no_delete(redis, c
     assert failed.value.reason == "unexpected_reply"
 
 
-def test_each_wait_is_the_contracts():
-    assert agent_pods.WAIT_SECONDS == {"start": 200, "stop": 60, "delete_volume": 180}
-
-
 @pytest.mark.parametrize(("op", "call", "canceled"), [
     ("start", lambda: agent_pods.start_agent_pod(ids=IDS, params=PLAIN), True),
     # A canceled stop or delete could leave what it was sent to remove.
-    ("stop", lambda: agent_pods.stop_agent_pod(ids=IDS), False),
+    ("stop", lambda: agent_pods.stop_agent_pod(ids=IDS, volume_name=VOLUME), False),
     ("delete_volume", _delete, False),
 ])
 async def test_a_wait_ends_and_only_a_start_is_canceled(redis, monkeypatch, op, call, canceled):
@@ -290,25 +222,46 @@ async def test_a_wait_ends_and_only_a_start_is_canceled(redis, monkeypatch, op, 
     assert await redis.exists(cancel_flag_key(failed.value.correlation_id)) == canceled
 
 
+async def test_a_canceled_start_ends_before_the_stop_that_follows_it(redis):
+    """The controller runs an agent's jobs one at a time, so without the flag the stop waits for the whole start."""
+    starting = asyncio.create_task(agent_pods.start_agent_pod(ids=IDS, params=WITH_VOLUME))
+    while not (entries := await redis.xrange(f"scratchpad:requests:{AGENT}")):
+        await asyncio.sleep(0)
+    starting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await starting
+
+    assert await redis.exists(cancel_flag_key(json.loads(entries[0][1]["payload"])["correlation_id"]))
+
+
 async def test_an_earlier_jobs_answer_is_never_read(redis):
     """The stream keeps the last job's answer for a while."""
-    await _answered(redis, agent_pods.stop_agent_pod(ids=IDS), ("cell", {**CELL, "pod_deleted": True}))
+    await _answered(redis, agent_pods.stop_agent_pod(ids=IDS, volume_name=VOLUME), ("cell", {**CELL, "pod_deleted": True}))
     await redis.delete(QUEUES, f"scratchpad:requests:{AGENT}")
 
-    again, _ = await _answered(redis, agent_pods.stop_agent_pod(ids=IDS), ("cell", {**CELL, "pod_deleted": False}))
+    again, _ = await _answered(redis, agent_pods.stop_agent_pod(ids=IDS, volume_name=VOLUME), ("cell", {**CELL, "pod_deleted": False}))
 
     assert again.pod_deleted is False
 
 
-async def test_a_job_that_never_reached_the_queue_is_reported(redis, monkeypatch):
+@pytest.mark.parametrize(("op", "call", "canceled"), [
+    ("start", lambda: agent_pods.start_agent_pod(ids=IDS, params=PLAIN), True),
+    ("stop", lambda: agent_pods.stop_agent_pod(ids=IDS, volume_name=VOLUME), False),
+    ("delete_volume", lambda: _delete(), False),
+])
+async def test_a_job_whose_send_is_unconfirmed_is_reported_as_what_it_is(redis, monkeypatch, owned_logger, op, call, canceled):
+    """It may still be queued. A canceled stop or delete could leave what it was sent to remove."""
     async def lost(*_args, **_kwargs):
         raise RedisConnectionError("Connection closed by server.")
 
+    logged = owned_logger(producer.logger.name, level=logging.WARNING)
     monkeypatch.setattr(redis, "xadd", lost)
     with pytest.raises(agent_pods.PodJobUnanswered) as failed:
-        await agent_pods.stop_agent_pod(ids=IDS)
+        await call()
 
     assert failed.value.reason == "send_unconfirmed"
+    assert await redis.exists(cancel_flag_key(failed.value.correlation_id)) == canceled
+    assert_log_fields(logged.output(), event="remote_job_send_unconfirmed", operation=op, outcome="unconfirmed")
 
 
 async def test_a_lost_redis_ends_the_wait_with_its_own_reason(redis, monkeypatch):

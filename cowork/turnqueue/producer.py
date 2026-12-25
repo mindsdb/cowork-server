@@ -1281,7 +1281,7 @@ async def _job_queued(*, r, job_stream: str, correlation_id: str) -> bool:
 
 
 async def _queued_after_a_failed_send(
-    *, r, job_stream: str, conversation_id: str, turn_id: str, correlation_id: str,
+    *, r, job: TurnJob, job_stream: str, turn_id: str | None,
 ) -> bool:
     """After a job XADD that failed without saying whether Redis applied it
     (a lost reply, or one slower than the socket timeout), whether the job is
@@ -1292,28 +1292,33 @@ async def _queued_after_a_failed_send(
     controller picks up later stops at its first check rather than run with
     nobody reading its replies. A resend would not be safe: the controller
     skips a repeated job only after its first run ended normally.
+
+    A job that is no turn's (``turn_id`` None) gets no flag here. Its sender
+    knows whether the job may be canceled (``agent_pods``).
     """
     try:
-        queued = await _job_queued(r=r, job_stream=job_stream, correlation_id=correlation_id)
+        queued = await _job_queued(r=r, job_stream=job_stream, correlation_id=job.correlation_id)
     except RedisError:
         queued = False
     logger.warning(
-        "A remote turn's job XADD failed without saying whether Redis applied it; read the job stream back.",
+        "A controller job's XADD failed without saying whether Redis applied it; read the job stream back.",
         extra={
-            "event": "remote_job_send_unconfirmed", "outcome": "queued" if queued else "canceled",
-            "conversation_id": conversation_id, "request_id": correlation_id,
+            "event": "remote_job_send_unconfirmed", "operation": job.op,
+            "outcome": "queued" if queued else "unconfirmed" if turn_id is None else "canceled",
+            "conversation_id": job.conversation_id, "request_id": job.correlation_id,
         },
     )
-    if not queued:
-        await stop_controller_turn(correlation_id, turn_id=turn_id, reason="job_send_unconfirmed")
+    if not queued and turn_id is not None:
+        await stop_controller_turn(job.correlation_id, turn_id=turn_id, reason="job_send_unconfirmed")
     return queued
 
 
-async def enqueue_job(*, r, job: TurnJob, jobs_stream: str, turn_id: str) -> str:
+async def enqueue_job(*, r, job: TurnJob, jobs_stream: str, turn_id: str | None) -> str:
     """Queue ``job`` for the controller, once, and return the entry of its reply stream to read after.
 
-    ``turn_id`` only labels a log line. Raises the ``RedisError`` of a send
-    that the job stream doesn't show, once the job's cancel flag is written.
+    ``turn_id`` names the turn a turn's job runs, and is None for any other
+    job. Raises the ``RedisError`` of a send that the job stream doesn't show,
+    once a turn's cancel flag is written.
     """
     # Read replies from after the reply stream's newest entry as it is now,
     # before the job is queued. The controller cannot answer a job that is not
@@ -1334,8 +1339,7 @@ async def enqueue_job(*, r, job: TurnJob, jobs_stream: str, turn_id: str) -> str
             await r.xadd(job_stream, {"payload": job.model_dump_json()})
     except RedisError:
         if not await _queued_after_a_failed_send(
-            r=r, job_stream=job_stream, conversation_id=job.conversation_id, turn_id=turn_id,
-            correlation_id=job.correlation_id,
+            r=r, job=job, job_stream=job_stream, turn_id=turn_id,
         ):
             raise
     # Registered again: the controller retires a drained queue by deleting its
