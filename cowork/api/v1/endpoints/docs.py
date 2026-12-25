@@ -24,7 +24,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 
 from cowork.api.v1.artifact_scope import review_artifact_for_request, scoped_project_id_for_request
@@ -33,7 +33,7 @@ from cowork.api.v1.endpoints.artifact_workspace import ArtifactIdDep
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, require
 from cowork.db.scoped import SYSTEM_SCOPE, ScopedSession, TenantScope, get_tenant_scope
 from cowork.db.units import FilesystemBusy, run_db, run_efs
-from cowork.docs import republish
+from cowork.docs import live, republish
 from cowork.docs.export import CONVERTED_FORMATS, MEDIA_TYPES, clipboard, export_bytes, export_filename, offered_formats
 from cowork.services.artifact_export import ExportRefusal, ExportRefused, export_slot, org_export_refused
 from cowork.services.artifact_identity import opened_artifact_folder
@@ -44,12 +44,14 @@ from cowork.docs.changelog import State, get_changelog
 from cowork.docs.history import LIST_LIMIT, LIST_MAX, list_versions, read_version, restore_change
 from cowork.docs.hub import NUDGE, conv_topic, doc_topic, hub
 from cowork.docs.images import MAX_IMAGE_BYTES, store_image
+from cowork.docs.live.tokens import TOKEN_TTL_S, LiveClaims, get_token_store
 from cowork.docs.model import MAX_BLOCKS_PER_TAB, DocError
 from cowork.docs.ops import MAX_OPS
 from cowork.docs.service import changes_since, create_doc, last_seq, ops_change, shown_to
 from cowork.docs.store import doc_mtime, is_doc_folder, load_doc, page_is_behind, read_doc
 from cowork.docs.writer import Edit, page_behind, submit
 from cowork.models.conversation import Conversation
+from cowork.realtime.tickets import TicketStoreUnavailable
 from cowork.services.artifact_ownership import record_artifact_owner
 from cowork.services.artifact_permissions import artifact_capabilities, current_capabilities, require_artifact_owner
 from cowork.services.artifact_roots import plan_project_roots, readable_sources
@@ -347,6 +349,24 @@ async def doc_changes(
     capabilities = await current_capabilities(
         scope, await run_db(lambda unit: artifact_capabilities(unit, source, folder.name), scope=scope))
     return {**told, "canEdit": capabilities["canEdit"]}
+
+
+@router.post("/{project_ref}/{artifact_id}/live", dependencies=[Depends(require(WindowProof))])
+async def join_doc(project_ref: str, artifact_id: ArtifactIdDep, scope: TenantScope = Depends(get_tenant_scope)):
+    """Whether this doc is edited together here and, if so, a one-time token that opens it on
+    the caller's realtime connection (``cowork.docs.live``)."""
+    source, folder, _metadata, _is_own = await _resolve(scope, project_ref, artifact_id, write=False)
+    if not live.available():
+        return {"coedit": False}
+    capabilities = await current_capabilities(
+        scope, await run_db(lambda unit: artifact_capabilities(unit, source, folder.name), scope=scope))
+    claims = LiveClaims(user_id=scope.user_id, org_id=scope.org_id, artifact_id=artifact_id,
+                        project_id=_project_id(source), folder=str(folder), can_edit=capabilities["canEdit"])
+    try:
+        token = await get_token_store().put(claims, ttl_s=TOKEN_TTL_S)
+    except TicketStoreUnavailable:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="ticket_store_unavailable") from None
+    return JSONResponse({"coedit": True, "canEdit": claims.can_edit, "token": token}, headers={"Cache-Control": "no-store"})
 
 
 async def _body_within(request: Request, limit: int) -> bytes:
