@@ -31,6 +31,7 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import AsyncIterator, Iterator
 
+from cowork.common.private_project import make_folder_following_no_link, open_the_users_file_to_append
 from cowork.turnqueue.redis_client import REDIS_BLOCK_MS, get_redis, xread_blocking
 from cowork.streaming.records import (
     REASON_TO_TYPE,
@@ -188,7 +189,10 @@ class FileStreamBuffer(StreamBuffer):
 
     def __init__(self, path: Path) -> None:
         self._path = Path(path)
-        self._path.parent.mkdir(parents=True, exist_ok=True)
+        # The conversation's folder is made without following a link at its
+        # name, so on the desktop the check below refuses a link there by
+        # name, even one to nothing.
+        make_folder_following_no_link(self._path.parent)
         # A new turn starts with an empty file. The path is named by the turn
         # number, which is the conversation's message count, so a turn that
         # saved no message leaves its file where the next turn writes; its
@@ -196,9 +200,14 @@ class FileStreamBuffer(StreamBuffer):
         # its terminal record. Only this process writes these files, and the
         # registry opens one only once no turn of the conversation is
         # answering, so whatever the file held had already ended. Opened to
-        # append, so every record still lands at the file's end.
-        self._writer = self._path.open("a", encoding="utf-8")
-        self._writer.truncate(0)
+        # append, so every record still lands at the file's end. The name is
+        # easy to guess, and an older build left the streams folder open to
+        # other accounts where the umask allowed it, so the open follows no
+        # link: anything at the name but the user's own file is replaced by a
+        # new one first (open_the_users_file_to_append). On the desktop the
+        # conversation's folder must be a real folder the user owns, or the
+        # turn is refused with a message that names it (the_users_folder).
+        self._writer = open_the_users_file_to_append(self._path, start_empty=True)
         self._seq = 0
         self._new_data = asyncio.Event()
         self._done = asyncio.Event()

@@ -116,7 +116,9 @@ class CodeProjectStore:
             return []
         transaction_id = uuid.uuid4().hex
         journal = self.root / ".transaction.json"
-        journal_temp = self.root / ".transaction.tmp"
+        # Unique, as every temporary name here is, so nothing already at a
+        # fixed name is written through.
+        journal_temp = self.root / f".transaction.json.{transaction_id}.tmp"
         entries: list[dict[str, object]] = []
         staged: list[tuple[Path, Path]] = []
         timestamp = utc_now()
@@ -159,9 +161,12 @@ class CodeProjectStore:
         entries = [self._journal_entry(entry) for entry in payload["entries"]]
         for entry in entries:
             target = self._path(entry.project_id)
-            restore = self.root / f".{entry.project_id}.restore.tmp"
-            restore.write_text(json.dumps(entry.before, indent=2) + "\n", encoding="utf-8")
-            os.replace(restore, target)
+            restore = self.root / f".{entry.project_id}.{uuid.uuid4().hex}.restore.tmp"
+            try:
+                restore.write_text(json.dumps(entry.before, indent=2) + "\n", encoding="utf-8")
+                os.replace(restore, target)
+            finally:
+                restore.unlink(missing_ok=True)
             if entry.stage:
                 (self.root / entry.stage).unlink(missing_ok=True)
         journal.unlink()

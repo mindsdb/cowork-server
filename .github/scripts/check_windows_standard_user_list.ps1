@@ -1,0 +1,190 @@
+# Check the access list a standard Windows account gets on a project's .anton.
+#
+# The runner's own account is an administrator, so the desktop-export tests
+# never show what the server can set without that right. This makes a local
+# standard account, has it make a fresh project's .anton private through
+# private_project_folder, as a desktop turn does, and then reads the list the
+# account left on .anton and on each entry in it. The list must be protected
+# from its parent's, and must give full control, passed down to every file
+# and folder, to SYSTEM, Administrators and that account and to no one else.
+# The administrator then adds an explicit read grant and write deny for
+# LOCAL SERVICE. A second process under the same standard account must
+# remove that extra grant and preserve the explicit deny.
+#
+# The account runs in its own process with its own
+# profile and environment, as a standard user's own desktop would. Its
+# Python, the server's dependencies and a copy of the server's code sit under
+# a folder every local account can read, since the runner's own uv folders
+# are in the administrator's profile.
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+$root = Join-Path $env:SystemDrive 'cowork-standard-user'
+$work = Join-Path $root 'work'
+$project = Join-Path $work 'project'
+$source = Join-Path $root 'src'
+$python = Join-Path $root 'venv\Scripts\python.exe'
+$name = 'cowork-ci-user'
+$anton = Join-Path $project '.anton'
+$localServiceSid = 'S-1-5-19'
+# At most 14 characters, so net user asks no question. It never leaves the runner.
+$password = 'Aa1!' + [guid]::NewGuid().ToString('N').Substring(0, 10)
+
+function Assert-Exit([string] $what) {
+    if ($LASTEXITCODE -ne 0) { throw "$what exited with status $LASTEXITCODE" }
+}
+
+New-Item -ItemType Directory -Path $project -Force | Out-Null
+New-Item -ItemType Directory -Path $source -Force | Out-Null
+
+# A Python and the server's dependencies the account can read and run: uv's
+# Python and the environment go under $root, and files are copied, not
+# linked, so each takes the folder's list rather than one from the runner's
+# profile. The server's own code is copied there too, so the account reads
+# nothing in the runner's checkout.
+$env:UV_PYTHON_INSTALL_DIR = Join-Path $root 'python'
+$env:UV_PROJECT_ENVIRONMENT = Join-Path $root 'venv'
+$env:UV_LINK_MODE = 'copy'
+uv sync --locked --no-dev --no-install-project --python 3.12 --python-preference only-managed
+Assert-Exit 'uv sync'
+Copy-Item -LiteralPath (Join-Path $PWD 'cowork') -Destination $source -Recurse
+
+Set-Content -LiteralPath (Join-Path $root 'start.py') -Encoding ascii -Value @'
+import sys
+from pathlib import Path
+
+from cowork.common.private_project import pinned_project, private_project_folder
+
+with pinned_project(Path(sys.argv[1])) as project, private_project_folder(project):
+    pass
+'@
+# The two runs use separate scripts and logs. Each returns its own process exit code.
+function Invoke-StandardAccount([string] $runName) {
+    $runner = Join-Path $root "run-$runName.cmd"
+    $log = Join-Path $work "start-$runName.log"
+
+    Set-Content -LiteralPath $runner -Encoding ascii -Value @(
+        '@echo off'
+        "set `"PYTHONPATH=$source`""
+        "`"$python`" `"$(Join-Path $root 'start.py')`" `"$project`" > `"$log`" 2>&1"
+        'exit /b %ERRORLEVEL%'
+    )
+
+    # A fresh local user can log on normally, but a hosted runner may
+    # withhold batch logon rights. Keep the user unprivileged and run
+    # directly with that user's profile. Leave the environment unset so
+    # Windows supplies the test user's paths instead of the runner's.
+    $start = [System.Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = Join-Path $env:SystemRoot 'System32\cmd.exe'
+    $start.Arguments = '/d /s /c ""{0}""' -f $runner
+    $start.WorkingDirectory = $work
+    $start.UseShellExecute = $false
+    $start.LoadUserProfile = $true
+    $start.UserName = $name
+    $start.Domain = $env:COMPUTERNAME
+    $start.Password = ConvertTo-SecureString $password -AsPlainText -Force
+    $process = [System.Diagnostics.Process]::Start($start)
+    try {
+        if (-not $process.WaitForExit(180000)) {
+            $process.Kill()
+            throw "The standard account's run did not finish within 3 minutes"
+        }
+        if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log }
+        if ($process.ExitCode -ne 0) {
+            throw "The standard account's run exited with status $($process.ExitCode)"
+        }
+    }
+    finally {
+        $process.Dispose()
+        $start.Password.Dispose()
+    }
+}
+
+function Assert-PrivateList($expectedDeny) {
+    icacls $anton
+    $expected = @('S-1-5-18', 'S-1-5-32-544', $sid)
+    $acl = Get-Acl -LiteralPath $anton
+    if (-not $acl.AreAccessRulesProtected) { throw "$anton still takes entries from its parent's list" }
+    $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    if ($owner -ne $sid) { throw "$anton belongs to $owner, not to the standard account $sid" }
+    $rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+    $denies = @($rules | Where-Object { $_.AccessControlType -eq 'Deny' })
+    if ($null -eq $expectedDeny) {
+        if ($denies.Count -ne 0) { throw 'Unexpected deny on the fresh folder' }
+    } else {
+        if ($denies.Count -ne 1) { throw 'Expected the original explicit deny after restart' }
+        $deny = $denies[0]
+        if ($deny.IsInherited -or $deny.IdentityReference.Value -ne $expectedDeny.IdentityReference.Value -or
+            $deny.FileSystemRights -ne $expectedDeny.FileSystemRights -or
+            $deny.InheritanceFlags -ne $expectedDeny.InheritanceFlags -or
+            $deny.PropagationFlags -ne $expectedDeny.PropagationFlags) {
+            throw 'The explicit deny changed on restart'
+        }
+    }
+    $grants = @($rules | Where-Object { $_.AccessControlType -eq 'Allow' })
+    foreach ($rule in $grants) {
+        $who = $rule.IdentityReference.Value
+        $full = $rule.AccessControlType -eq 'Allow' -and $rule.FileSystemRights -eq 'FullControl'
+        $passedDown = $rule.InheritanceFlags -eq 'ContainerInherit, ObjectInherit' -and $rule.PropagationFlags -eq 'None'
+        if ($rule.IsInherited -or $who -notin $expected -or -not $full -or -not $passedDown) {
+            throw "$anton holds an entry the owner-only list doesn't: $who $($rule.AccessControlType) $($rule.FileSystemRights) $($rule.InheritanceFlags)"
+        }
+    }
+    $named = @($grants | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
+    if (Compare-Object $named @($expected | Sort-Object -Unique)) {
+        throw "$anton grants $($named -join ', '), not SYSTEM, Administrators and $sid"
+    }
+
+    # Descendants may inherit the deny on the second pass. An extra grant
+    # on a marker or any other child fails either pass.
+    $entries = @(Get-ChildItem -LiteralPath $anton -Recurse -Force)
+    foreach ($entry in $entries) {
+        $theirs = @((Get-Acl -LiteralPath $entry.FullName).GetAccessRules(
+                $true, $true, [System.Security.Principal.SecurityIdentifier]) |
+            Where-Object {
+                $_.IdentityReference.Value -notin $expected -and -not (
+                    $null -ne $expectedDeny -and $_.IsInherited -and
+                    $_.AccessControlType -eq 'Deny' -and $_.IdentityReference.Value -eq $localServiceSid
+                )
+            } | ForEach-Object { $_.IdentityReference.Value })
+        if ($theirs) { throw "$($entry.FullName) grants $($theirs -join ', ') beside the owner-only list" }
+    }
+    Write-Host "Only SYSTEM, Administrators and $sid have grants on .anton and its $($entries.Count) entries"
+}
+
+Write-Output "::add-mask::$password"
+net user $name $password /add | Out-Null
+Assert-Exit 'net user /add'
+try {
+    $sid = [System.Security.Principal.NTAccount]::new($env:COMPUTERNAME, $name).Translate(
+        [System.Security.Principal.SecurityIdentifier]).Value
+    # The account makes the project's .anton, and writes its log, here.
+    icacls $work /grant "*${sid}:(OI)(CI)M" | Out-Null
+    Assert-Exit 'icacls /grant'
+
+    Invoke-StandardAccount -runName 'fresh'
+    Assert-PrivateList -expectedDeny $null
+
+    # Match the real Windows ACL fixture in tests/test_private_project.py.
+    # The admin applies both entries after the first launch wrote its marker.
+    icacls $anton /deny "*${localServiceSid}:(OI)(CI)(W)" | Out-Null
+    Assert-Exit 'icacls /deny'
+    icacls $anton /grant "*${localServiceSid}:(OI)(CI)R" | Out-Null
+    Assert-Exit 'icacls /grant'
+    $before = (Get-Acl -LiteralPath $anton).GetAccessRules(
+        $true, $false, [System.Security.Principal.SecurityIdentifier])
+    $added = @($before | Where-Object { $_.IdentityReference.Value -eq $localServiceSid })
+    $denied = @($added | Where-Object { $_.AccessControlType -eq 'Deny' })
+    $allowed = @($added | Where-Object { $_.AccessControlType -eq 'Allow' })
+    if ($denied.Count -ne 1 -or $allowed.Count -ne 1) {
+        throw 'Failed to stage the explicit grant and deny before restart'
+    }
+
+    Invoke-StandardAccount -runName 'repair'
+    Assert-PrivateList -expectedDeny $denied[0]
+    Write-Host 'The second standard-user launch removed the extra grant and preserved the explicit deny'
+}
+finally {
+    net user $name /delete | Out-Null
+}

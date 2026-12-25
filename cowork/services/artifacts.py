@@ -44,7 +44,9 @@ from cowork.common.paths import (
     dir_scandir,
     dir_stat,
     dir_unlink,
+    pinned_dir,
 )
+from cowork.common.private_project import new_file_mode
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.services.connectors.sealed_vault import SealedRecordError
 from cowork.db.personal_resources import PersonalResource
@@ -481,8 +483,11 @@ def _load_published_map_pinned(folder: PinnedDir) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _write_published_map_pinned(folder: PinnedDir, payload: dict) -> None:
-    """Best-effort atomic publish-record update relative to a pinned folder."""
+def _write_published_map_pinned(folder: PinnedDir, payload: dict, *, create_mode: int = 0o600) -> None:
+    """Best-effort atomic publish-record update relative to a pinned folder.
+
+    The new record is created with ``create_mode`` before the umask.
+    """
     name = ".published.json"
     temporary = f".{name}.{uuid.uuid4().hex}.tmp"
     try:
@@ -490,7 +495,7 @@ def _write_published_map_pinned(folder: PinnedDir, payload: dict) -> None:
             folder,
             temporary,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW,
-            0o600,
+            create_mode,
         )
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(json.dumps(payload, indent=2) + "\n")
@@ -694,11 +699,13 @@ def _is_modified(
     if pinned_folder is not None:
         _write_published_map_pinned(pinned_folder, pmap)
     else:
+        # Through a new file renamed over the name, as the pinned write does,
+        # so a link at .published.json is never written through. Off the
+        # desktop it takes the mode the plain write gave it (new_file_mode).
         try:
-            (folder / ".published.json").write_text(
-                json.dumps(pmap, indent=2) + "\n", encoding="utf-8"
-            )
-        except Exception:
+            with pinned_dir(folder) as pinned:
+                _write_published_map_pinned(pinned, pmap, create_mode=new_file_mode())
+        except OSError:
             pass
     return False
 

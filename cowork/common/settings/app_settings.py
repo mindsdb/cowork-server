@@ -1,32 +1,53 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal
 
-from dotenv import dotenv_values
+from dotenv import dotenv_values, load_dotenv
 from pydantic import (
     AliasChoices,
     Field,
     PrivateAttr,
     SecretStr,
+    TypeAdapter,
     ValidationError,
     field_validator,
     model_validator,
 )
-from pydantic_settings import BaseSettings, DotEnvSettingsSource, EnvSettingsSource, NoDecode, SettingsConfigDict
+from pydantic_settings import (
+    BaseSettings,
+    DotEnvSettingsSource,
+    EnvSettingsSource,
+    NoDecode,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
 from pydantic_settings.sources import ENV_FILE_SENTINEL, DotenvType
 from pydantic_settings.sources.utils import parse_env_vars
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 
 from cowork.common import env_lines
 from cowork.common.env_lines import AUTH_BASE_FOLDED_NAMES
 from cowork.common.launch_environment import captured_environment, launch_value
-from cowork.common.paths import cowork_home, uses_default_production_home
+from cowork.common.paths import cowork_home, dir_atomic_write, open_fd, pinned_dir, uses_default_production_home
+from cowork.common.private_project import (
+    PrivateFolderRefused,
+    StartGate,
+    env_file_may_be_read,
+    read_checked_file,
+    read_settings_file,
+    read_the_start_gate,
+    refuse_writing_on_others_fuse,
+    shown_from_home,
+)
 from cowork.common.settings.secret_files import SecretFileSettingsSource, require_process_secrets
 from cowork.db.data_store_refusal import UPGRADE_UNSTAMPED_STORE_ENV
 from cowork.db.personal_resources import ALL_PERSONAL_RESOURCES, PersonalResource
@@ -409,6 +430,22 @@ def _env_file_chain() -> list[str]:
     each ``Settings()`` and ``UserSettings(**data)`` would otherwise ask the
     file server about a missing file, and a slow file server would slow every
     one of them.
+
+    On the desktop (_launcher_keeps_folders_private), the legacy file and
+    ``<COWORK_HOME>/.env`` stay in the chain only when each is missing or
+    counts as the user's (settings_file_may_be_read). An older build left
+    both folders open to other accounts where the umask allowed it, and a
+    ``.env`` another account planted there could point the database, the
+    key file or a provider's URL somewhere it chose. On Linux, one on a FUSE
+    mount another account made there, whose program reports whatever owner
+    it likes, is left out too, by the mount table (check_the_users_file's
+    OTHERS_FUSE), as a second line behind the start gate, which refused the
+    start for such a mount at, above or inside either folder before this
+    ran (_start_gate). Every settings object then reads each of the two
+    that stay checked again, from the very file
+    the check judged (dotenv_sources), so one another account renames over
+    the name, or mounts its own filesystem on, after this check is left out
+    there too. The local ``.env`` stays as it is, read by name.
     """
     if launch_value("COWORK_TENANCY_MODE") == "org":
         return [".env"]
@@ -417,7 +454,216 @@ def _env_file_chain() -> list[str]:
         # Prod (default home) still consults the legacy file, ordered BEFORE
         # <COWORK_HOME>/.env so the migrated file wins (fresh over stale).
         files.insert(0, str(Path.home() / ".anton" / ".env"))
-    return files
+    return [name for name in files if name == ".env" or settings_file_may_be_read(Path(name))]
+
+
+def settings_file_may_be_read(path: Path) -> bool:
+    """Whether the server may read or change the settings file at ``path``, such as ``<COWORK_HOME>/.env``.
+
+    A managed server keeps its operator's files as they are, so off the
+    desktop (_launcher_keeps_folders_private) it is always True. On the
+    desktop it is True only for a missing file or one that counts as the
+    user's (env_file_may_be_read, which logs a file it leaves out), such as
+    the user's own, or a ``~/.anton/.env`` root made that the user can read
+    and that its group and others can't write, or that a link root or an
+    administrator made there leads to through no folder another account can
+    write (check_the_users_file). On Linux a file on a FUSE mount another
+    account made doesn't count, by the mount table read before and after
+    each check looks at the file.
+    Every reader and writer of ``<COWORK_HOME>/.env`` and the legacy
+    ``~/.anton/.env`` asks here, as the settings chain does
+    (_env_file_chain), and on the desktop each reads the file checked again,
+    from the very file the check judged (read_settings_text, the start's
+    load_env_file, and the settings chain's SettingsFilesReadChecked): a
+    file another account planted, even one renamed over the name after a
+    check, is then never read, and never rewritten as the user's own file,
+    which the chain would keep from the next start on. A write of root's
+    readable ``~/.anton/.env`` replaces it with the user's own file
+    (write_settings_file).
+    """
+    return not _launcher_keeps_folders_private() or env_file_may_be_read(path)
+
+
+def read_settings_text(path: Path, *, for_update: bool = False) -> str | None:
+    """The text of the settings file at ``path``, such as ``<COWORK_HOME>/.env``; None when it is missing or the server may not read it.
+
+    On the desktop (_launcher_keeps_folders_private) the file is read
+    checked, from the very file the check judged (read_settings_file), so a
+    file another account renamed over the name after an earlier check is
+    never read; one that doesn't count is named once with why. A managed
+    server reads the name as it is, as before. The text is decoded as UTF-8
+    with its line ends made ``\\n``, as ``Path.read_text`` reads it.
+    A read before a partial update must distinguish an absent file from
+    a refusal or an unstable name. Only absence permits creating a new file
+    without merging any existing settings.
+    """
+    if not _launcher_keeps_folders_private():
+        try:
+            return path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+    if for_update:
+        checked = read_checked_file(path)
+        if checked.found is not None or checked.changed:
+            raise PrivateFolderRefused(
+                f"Cowork could not verify {shown_from_home(path)}, so it left your settings unchanged. "
+                "Check the file's ownership and try again.",
+                reason=checked.found.value if checked.found is not None else "changed",
+            )
+        data = checked.data
+    else:
+        data = read_settings_file(path)
+    if data is None:
+        return None
+    with io.TextIOWrapper(io.BytesIO(data), encoding="utf-8") as text:
+        return text.read()
+
+
+#: The launch variables that decide whether the server keeps its folders
+#: private (_launcher_keeps_folders_private, which
+#: AppSettings.protect_desktop_project_dirs reads too). On the desktop the
+#: ``.env`` file the start loads into the environment sets none of them
+#: (load_env_file), so the launch alone decides.
+LAUNCH_GATE_VARIABLES = (
+    "COWORK_PRIVATE_PROJECT_DIRS",
+    "COWORK_TENANCY_MODE",
+    "COWORK_DEPLOYMENT_KIND",
+    "COWORK_TRUST_IDENTITY_HEADERS",
+)
+
+
+def load_env_file(path: Path) -> str | None:
+    """Load the ``.env`` file at ``path`` into the environment, under every name the launch set, as cowork.cli.main does at start.
+
+    On desktop, return the checked text for the startup record. Return None
+    if ownership checks refused the file or the launch is managed.
+    cowork.cli.main finds that file as python-dotenv does, in the folder of
+    the server's package or the nearest one above it, so for a desktop
+    build that installs the server under the Cowork home it is
+    ``<COWORK_HOME>/.env``. Off the desktop (_launcher_keeps_folders_private,
+    decided before anything loads) the name is loaded as it is, as before.
+    On the desktop the file is read checked (read_settings_text): one that
+    doesn't count as the user's, such as one another account planted while
+    an older build left the home open, is left out and named with why, and
+    the user's own is loaded. Even the user's own never sets a name of
+    LAUNCH_GATE_VARIABLES, in any spelling the settings fold to one, since
+    agent code can write that file: only the launch decides that the
+    server keeps its folders private.
+
+    The file may be one outside the settings chain, such as ``~/.env``
+    above a desktop build installed in the user's home folder, and a line
+    there such as ``COWORK_HOME=`` or ``COWORK_VAULT_DIR=`` moves a data
+    folder for the rest of the run, after the start gate judged it. So on
+    the Linux desktop the gate then judges again, by the same reading of
+    the mount table, the data folders the environment and a fresh settings
+    object now name (_data_folders_read_afresh), and refuses the start
+    (StartRefused) when another account's FUSE mount sits at, above or
+    inside one of them.
+    """
+    if not _launcher_keeps_folders_private():
+        load_dotenv(path, override=False)
+        return None
+    text = read_settings_text(path)
+    if text is None:
+        return None
+    # Windows uppercases names on assignment, before settings fold them
+    # to lower case. Only inspect the names in this file.
+    gates = {name.lower() for name in LAUNCH_GATE_VARIABLES}
+    names = dotenv_values(stream=io.StringIO(text))
+    stored_names = (name.upper() if os.name == "nt" else name for name in names)
+    left_out = [name for name in stored_names if name.lower() in gates and launch_value(name) is None]
+    load_dotenv(stream=io.StringIO(text), override=False)
+    for name in left_out:
+        os.environ.pop(name, None)
+    if _START_GATE is not None:
+        _START_GATE.refuse(_data_folders_read_afresh())
+    return text
+
+
+def write_settings_file(path: Path, *, text: str) -> None:
+    """Write ``text`` as the settings file at ``path``, such as ``<COWORK_HOME>/.env``, a 0600 file.
+
+    On the desktop (_launcher_keeps_folders_private) a new 0600 file under a
+    unique name is renamed over the name in the folder held open
+    (dir_atomic_write), so a link or a second name another account planted
+    there is replaced, never written through. On Linux the write first finds
+    that folder's own mount, by the kernel's mount ID, and raises
+    PrivateFolderRefused, writing nothing, when it is a FUSE mount another
+    account made or can't be checked (refuse_writing_on_others_fuse). That
+    account's program could answer that no file is at the name, so the
+    settings check finds nothing to refuse, and the auth token and provider
+    keys this file holds would go to that program. A managed server keeps
+    its operator's file as it was: it is written in place, through a link at
+    the name, and set to 0600, as before. So a file an operator mounts at
+    the name, which a rename can't replace, or links there from elsewhere,
+    keeps working.
+    """
+    if _launcher_keeps_folders_private():
+        with pinned_dir(path.parent) as folder:
+            refuse_writing_on_others_fuse(folder, path=path)
+            dir_atomic_write(folder, path.name, content=text.encode("utf-8"))
+        return
+    fd = open_fd(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(text)
+    try:
+        path.chmod(0o600)
+    except OSError:
+        # A filesystem that keeps no modes refuses it; the file is written.
+        pass
+
+
+def keeps_desktop_folders_private(
+    *, private_project_dirs: bool, tenancy_mode: str, deployment_kind: str | None, trust_identity_headers: bool
+) -> bool:
+    """Whether a server keeps its folders private to the desktop's user: the one rule every desktop gate reads.
+
+    Only the desktop asks for it (COWORK_PRIVATE_PROJECT_DIRS) and gets it:
+    org mode, a self-hosted deployment and one that trusts identity headers
+    keep the operator's files and modes as they are, whatever the flag says.
+    The env-file chain's reader and writer, which run before any settings
+    exist, and the settings, as AppSettings.protect_desktop_project_dirs,
+    read it from the launch environment (_launcher_keeps_folders_private).
+    """
+    return private_project_dirs and tenancy_mode == "local" and deployment_kind is None and not trust_identity_headers
+
+
+def _launch_flag(name: str) -> bool | None:
+    """The launch environment's boolean ``name``: False when it is unset or empty, None when it isn't a boolean."""
+    raw = launch_value(name)
+    if not raw:
+        return False
+    try:
+        return TypeAdapter(bool).validate_python(raw)
+    except ValidationError:
+        return None
+
+
+def _launcher_keeps_folders_private() -> bool:
+    """Whether the server keeps its folders private, by the launch environment (keeps_desktop_folders_private).
+
+    It reads four values from the launch environment, where the desktop
+    sets them, since the env-file chain is built before any settings exist:
+    COWORK_PRIVATE_PROJECT_DIRS true, COWORK_TENANCY_MODE local or unset,
+    no COWORK_DEPLOYMENT_KIND and COWORK_TRUST_IDENTITY_HEADERS off. A value
+    that isn't a boolean reads as the operator's case: the flag as unset,
+    the trust of identity headers as on. So an org pod, a self-hosted
+    container or a server that trusts identity headers keeps its
+    operator's files as they are, even with COWORK_PRIVATE_PROJECT_DIRS
+    set. AppSettings.protect_desktop_project_dirs is this same answer. On
+    the desktop a ``.env`` file never decides it, since the start's load of
+    the ``.env`` above the package adds none of the four (load_env_file).
+    Off the desktop that load adds the file's lines by name, as before, so a
+    ``COWORK_PRIVATE_PROJECT_DIRS=true`` line there can turn the answer on
+    for the rest of the run, though never off. The env-file chain, fixed at
+    import, still reads its files by name then (_SETTINGS_FILES_READ_CHECKED).
+    """
+    return keeps_desktop_folders_private(
+        private_project_dirs=_launch_flag("COWORK_PRIVATE_PROJECT_DIRS") is True,
+        tenancy_mode=launch_value("COWORK_TENANCY_MODE") or "local",
+        deployment_kind=launch_value("COWORK_DEPLOYMENT_KIND") or None,
+        trust_identity_headers=_launch_flag("COWORK_TRUST_IDENTITY_HEADERS") is not False,
+    )
 
 
 def _dev_oauth_env_path() -> Path | None:
@@ -525,9 +771,145 @@ class LaunchEnvironmentSource(EnvSettingsSource):
         )
 
 
+class SettingsFilesReadChecked(DotEnvSettingsSource):
+    """A settings class's ``.env`` files, each read checked at every settings object it builds (read_settings_file).
+
+    pydantic-settings' own source reads each name of its chain again at
+    every settings object, following a link there, with no check. On the
+    desktop the server gives this source the files of its chain in the
+    Cowork home and ``~/.anton`` (dotenv_sources), and those of anton's
+    chain outside the working folder
+    (keep_anton_settings_to_the_users_files). Each read checks the file
+    again and reads the very file it checked, so a file another account
+    renamed over a name after the start's check is never read, and a change
+    the user or the server makes later still is. Each file is parsed as
+    pydantic-settings parses one, in order, the last one winning.
+    """
+
+    def _read_env_files(self) -> Mapping[str, str | None]:
+        """The values of each of the source's ``.env`` files, in order, each read checked (_read_env_file), a later file's value winning.
+
+        pydantic-settings' own first asks each name whether it is a file, by
+        name and through a link there, which raises PermissionError for a
+        name in a folder the user can't search, such as a ``~/.anton`` root
+        owns, or for a link another account renamed over the name that
+        leads into one. The checked read decides instead, and reads a
+        missing file as no values (read_settings_file).
+        """
+        values: dict[str, str | None] = {}
+        for name in self.env_file or ():
+            values.update(self._read_env_file(Path(name)))
+        return values
+
+    def _read_env_file(self, file_path: Path) -> Mapping[str, str | None]:
+        """The values of the ``.env`` file at ``file_path``, read checked (read_settings_file) and parsed as pydantic-settings parses one; none for a file that is missing or doesn't count."""
+        data = read_settings_file(file_path)
+        if data is None:
+            return {}
+        # Match the launch record's display path for an accepted link.
+        # Keep the configured entry for the warning limit across rotations.
+        display_path = env_lines.real_path(file_path) or file_path
+        with io.TextIOWrapper(io.BytesIO(data), encoding=self.env_file_encoding or "utf8") as stream:
+            text = stream.read()
+        values = dotenv_values(stream=io.StringIO(text))
+        # Anton also uses this source, but only the server's settings
+        # implement the local auth-base policy. Never read the path again.
+        if issubclass(self.settings_cls, Settings) and not dotenv_may_set_auth_base():
+            if any(name.lower() in AUTH_BASE_FOLDED_NAMES for name in values):
+                env_lines.note_auth_base_text(entry=file_path, path=display_path, text=text)
+                values = {name: value for name, value in values.items() if name.lower() not in AUTH_BASE_FOLDED_NAMES}
+        return parse_env_vars(values, self.case_sensitive, self.env_ignore_empty, self.env_parse_none_str)
+
+
+def settings_files_read_checked(
+    settings_cls: type[BaseSettings], dotenv_settings: PydanticBaseSettingsSource, *, files: Sequence[Path]
+) -> SettingsFilesReadChecked | None:
+    """The source that reads ``files`` checked for ``settings_cls``, beside its chain's ``dotenv_settings``; None when there is none.
+
+    None, too, for a settings object built with ``.env`` files of its own
+    (``_env_file=``), which reads those alone, by name, as before.
+    """
+    if not files or getattr(dotenv_settings, "env_file", None) is not settings_cls.model_config.get("env_file"):
+        return None
+    return SettingsFilesReadChecked(settings_cls, env_file=list(files))
+
+
+def _start_gate() -> StartGate | None:
+    """The desktop server's start gate (StartGate), run once, at import, before the ``.env`` chain below reads any file; None where it has nothing to refuse.
+
+    Off the desktop (_launcher_keeps_folders_private), where the operator's
+    files stay as they are, it reads nothing. On the Linux desktop it reads
+    the mount table once (read_the_start_gate) and refuses the start
+    (StartRefused) when another account's FUSE mount sits at, above or
+    inside the Cowork home or ``~/.anton``, whose files every settings
+    object reads and anton reads in this process, or when the table can't
+    be read. The data folders the settings name, which they may move out of
+    the home, are judged by the same reading once the settings are built
+    and before they are returned (get_app_settings, _settings_data_paths),
+    and those a line of the ``.env`` file the start loads can move are
+    judged again after that load (load_env_file).
+    Off Linux it is a no-op.
+    """
+    if not _launcher_keeps_folders_private():
+        return None
+    gate = read_the_start_gate()
+    if gate is not None:
+        gate.refuse([cowork_home(), Path.home() / ".anton"])
+    return gate
+
+
+#: The start gate's one reading of the mount table (_start_gate), kept for
+#: the data folders the settings name (get_app_settings) and those the
+#: start's load of a ``.env`` file moves (load_env_file).
+_START_GATE = _start_gate()
+
+#: The ``.env`` chain the settings read (_env_file_chain), fixed at import.
+_ENV_FILE_CHAIN = _env_file_chain()
+
+#: On the desktop (_launcher_keeps_folders_private), the chain's files in the
+#: Cowork home and ``~/.anton``, which every settings object reads checked
+#: (dotenv_sources), so pydantic-settings reads only the local ``.env`` by
+#: name. Off the desktop none: it reads every name of the chain, as before.
+_SETTINGS_FILES_READ_CHECKED = (
+    [Path(name) for name in _ENV_FILE_CHAIN if os.path.isabs(name)] if _launcher_keeps_folders_private() else []
+)
+
+
+def dotenv_sources(
+    settings_cls: type[BaseSettings], dotenv_settings: PydanticBaseSettingsSource
+) -> tuple[PydanticBaseSettingsSource, ...]:
+    """A server settings class's ``.env`` sources, highest first.
+
+    The chain's names pydantic-settings reads by name come first: on the
+    desktop only the local ``.env``, which outranks the others as it did in
+    the chain. Then, on the desktop, the chain's files in the Cowork home
+    and ``~/.anton``, read checked (SettingsFilesReadChecked). Every class
+    that sets its own sources ranks them where it ranked the dotenv source.
+    """
+    checked = settings_files_read_checked(settings_cls, dotenv_settings, files=_SETTINGS_FILES_READ_CHECKED)
+    return (dotenv_settings,) if checked is None else (dotenv_settings, checked)
+
+
+def settings_env_files(settings_cls: type[BaseSettings]) -> list[str]:
+    """Every ``.env`` file a server settings class that ranks dotenv_sources reads, by name, the lowest ranked first.
+
+    ``model_config["env_file"]`` lists only those pydantic-settings reads by
+    name: on the desktop that is the local ``.env`` alone, and the chain's
+    files in the Cowork home and ``~/.anton``, which every settings object
+    reads checked (_SETTINGS_FILES_READ_CHECKED), rank below it. A caller
+    that names the files the settings read, such as the re-seal command's
+    advice on where a key is still set, asks here, so those files stay in
+    its list.
+    """
+    by_name = settings_cls.model_config.get("env_file") or ()
+    if isinstance(by_name, (str, os.PathLike)):
+        by_name = (by_name,)
+    return [*(str(path) for path in _SETTINGS_FILES_READ_CHECKED), *(os.fspath(name) for name in by_name)]
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=_env_file_chain(),
+        env_file=[name for name in _ENV_FILE_CHAIN if Path(name) not in _SETTINGS_FILES_READ_CHECKED],
         env_file_encoding="utf-8",
         env_nested_delimiter="_",
         extra="ignore",
@@ -541,11 +923,21 @@ class Settings(BaseSettings):
         if dotenv_may_set_auth_base():
             return super()._settings_init_sources(_env_file=_env_file, **kwargs)
         sources, init_kwargs = super()._settings_init_sources(_env_file=None, **kwargs)
+        configured = []
         for source in sources:
-            if isinstance(source, DotEnvSettingsSource):
-                source.env_file = cls.model_config.get("env_file") if _env_file == ENV_FILE_SENTINEL else _env_file
-                source.env_vars = without_auth_base_lines(source)
-        return sources, init_kwargs
+            if not isinstance(source, DotEnvSettingsSource):
+                configured.append(source)
+                continue
+            source.env_file = cls.model_config.get("env_file") if _env_file == ENV_FILE_SENTINEL else _env_file
+            source.env_vars = without_auth_base_lines(source)
+            # The empty chain above deferred construction of the checked
+            # source too. Insert it below the local file only for the default
+            # chain. Explicit paths and _env_file=None keep their own scope.
+            if _env_file == ENV_FILE_SENTINEL:
+                configured.extend(dotenv_sources(cls, source))
+            else:
+                configured.append(source)
+        return tuple(configured), init_kwargs
 
     @classmethod
     def settings_customise_sources(
@@ -555,7 +947,7 @@ class Settings(BaseSettings):
             init_settings,
             env_settings,
             LaunchEnvironmentSource(settings_cls),
-            dotenv_settings,
+            *dotenv_sources(settings_cls, dotenv_settings),
             file_secret_settings,
         )
 
@@ -758,7 +1150,7 @@ class OAuthSettings(Settings):
             _desktop_connector_secrets,
             env_settings,
             LaunchEnvironmentSource(settings_cls),
-            dotenv_settings,
+            *dotenv_sources(settings_cls, dotenv_settings),
             _dev_oauth_settings_source,
             file_secret_settings,
         )
@@ -1199,7 +1591,7 @@ class AppSettings(Settings):
             SecretFileSettingsSource(settings_cls),
             env_settings,
             LaunchEnvironmentSource(settings_cls),
-            dotenv_settings,
+            *dotenv_sources(settings_cls, dotenv_settings),
             file_secret_settings,
         )
 
@@ -1208,6 +1600,27 @@ class AppSettings(Settings):
         validation_alias=AliasChoices("COWORK_DEPLOYMENT_KIND"),
         description="Explicit self-hosted agent identity. Unset keeps the desktop and hosted defaults.",
     )
+
+    @property
+    def protect_desktop_project_dirs(self) -> bool:
+        """Whether the server keeps its folders, each project's .anton included, private to its user (_launcher_keeps_folders_private).
+
+        Only the desktop asks for it (COWORK_PRIVATE_PROJECT_DIRS) and gets it:
+        org mode, a self-hosted deployment and one that trusts identity
+        headers keep the operator's modes on project folders. It is the very
+        answer the env-file chain's reader and writer read, from the launch
+        environment, so the two gates never differ. On the desktop a ``.env``
+        file doesn't decide it, even where it sets COWORK_TENANCY_MODE,
+        COWORK_DEPLOYMENT_KIND or COWORK_TRUST_IDENTITY_HEADERS for the rest
+        of the settings: agent code can write ``<COWORK_HOME>/.env``, and a
+        line there would otherwise turn the desktop's checks off for the run.
+        Off the desktop the start loads the ``.env`` above the package by
+        name, as before, so a ``COWORK_PRIVATE_PROJECT_DIRS=true`` line there
+        can turn it on for the rest of the run, never off
+        (_launcher_keeps_folders_private).
+        """
+        return _launcher_keeps_folders_private()
+
     deployment_brand_file: Path | None = Field(
         default=None,
         validation_alias=AliasChoices("COWORK_DEPLOYMENT_BRAND_FILE"),
@@ -2201,8 +2614,93 @@ class AppSettings(Settings):
 
 @lru_cache
 def get_app_settings() -> AppSettings:
-    """Get cached application settings."""
-    return AppSettings()
+    """Get cached application settings.
+
+    On the Linux desktop the start gate judges the data folders the settings
+    name, and the files at fixed names in them that the server opens
+    through a link, before they are returned (_settings_data_paths), so
+    before anything reads or writes there: the start is refused
+    (StartRefused) when another account's FUSE mount sits at, above or
+    inside one of them.
+    """
+    settings = AppSettings()
+    if _START_GATE is not None:
+        _START_GATE.refuse(_settings_data_paths(settings))
+    return settings
+
+
+#: The files SQLite keeps beside a database: its rollback journal, and in WAL
+#: mode its log and the log's shared-memory index. Opening the database plays a
+#: leftover journal or log back into it.
+SQLITE_COMPANIONS = ("-journal", "-wal", "-shm")
+
+
+def sqlite_database_file(*, db_uri: str) -> Path | None:
+    """The file a SQLite ``db_uri`` names, or None for an in-memory SQLite
+    database or another kind of database."""
+    parsed = make_url(db_uri)
+    if (
+        parsed.drivername.startswith("sqlite")
+        and parsed.database
+        and parsed.database != ":memory:"
+    ):
+        return Path(parsed.database)
+    return None
+
+
+def _settings_data_paths(settings: AppSettings) -> list[Path]:
+    """The data folders, and the files at fixed names in them, that the start gate judges once ``settings`` are built (get_app_settings).
+
+    They are the database's folder, for a SQLite file, and the master key's
+    folder, which the server reads from these cached settings alone, and
+    the folders a read made now names (_data_folders_read_afresh). By
+    default each is the Cowork home or a folder in it, which the gate judged
+    before the settings read (_start_gate); a ``.env`` file or the launch
+    can move every one of them elsewhere. Each folder comes before its
+    files. The files are the database, its journal and its log
+    (SQLITE_COMPANIONS), and the master key: the server opens each through
+    the user's own link at its name, which can lead out of its folder, and
+    the gate follows a link at a path's last name as the kernel does. A
+    database URI that doesn't parse names no folder: creating the engine
+    reports it, as it always has.
+    """
+    key = Path(settings.master_key_path)
+    paths = [key.parent, key, *_data_folders_read_afresh()]
+    try:
+        database = sqlite_database_file(db_uri=settings.database.uri)
+    except ArgumentError:
+        database = None
+    if database is None:
+        return paths
+    companions = [database.with_name(database.name + suffix) for suffix in SQLITE_COMPANIONS]
+    return [database.parent, database, *companions, *paths]
+
+
+def _data_folders_read_afresh() -> list[Path]:
+    """The data folders the environment and a settings object built now name, which the start gate judges (get_app_settings, load_env_file).
+
+    They are the Cowork home, its scratch folder ``<COWORK_HOME>/tmp`` and
+    ``~/.anton``, which the server finds from the environment at each use;
+    the data vault, which holds saved connections' credentials; and the
+    OAuth state file's folder, which holds connectors' client secrets. Each
+    turn stages its temporary folder in the scratch folder, with links to
+    the skills it reads. Judging the home covers every folder whose real
+    path is in it, but the user's own link at ``tmp`` leads out of the
+    home, and the gate follows it, as the kernel does, only when it judges
+    that folder by its own path. The server reads the vault and the OAuth
+    state file from a fresh settings object at each use (ConnectorSettings,
+    OAuthSettings), so a line the start's load of a ``.env`` file adds to
+    the environment moves them for the rest of the run, as it can move the
+    Cowork home.
+    """
+    home = cowork_home()
+    return [
+        home,
+        home / "tmp",
+        Path.home() / ".anton",
+        Path(ConnectorSettings().vault_dir),
+        Path(OAuthSettings().state_path).parent,
+    ]
 
 
 EXPORT_PDF_ENGINE_VAR = "COWORK_EXPORT_PDF_ENGINE"

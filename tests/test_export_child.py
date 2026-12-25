@@ -387,7 +387,7 @@ def hostile_desktop_artifact(local_mode, short_wall):
 
 
 async def test_liveness_answers_at_once_while_a_hostile_export_converts(
-    hostile_desktop_artifact, granted_product_permissions
+    hostile_desktop_artifact, granted_product_permissions, without_gc_pauses
 ):
     folder, metadata = hostile_desktop_artifact
     loop = asyncio.get_running_loop()

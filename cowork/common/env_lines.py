@@ -19,7 +19,7 @@ import os
 import stat
 import threading
 from collections import Counter
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -292,6 +292,19 @@ def _unread_pipe(*, entry: Path, path: Path, at: datetime) -> EnvFileUnread:
     return event
 
 
+def note_auth_base_text(*, entry: Path, path: Path, text: str) -> None:
+    """Record literal auth lines from the same snapshot used by settings."""
+    note(
+        _auth_base_lines(
+            entry=entry,
+            path=path,
+            lines=parse_dotenv(text),
+            at=datetime.now(UTC),
+            launched=launched_auth_base(),
+        )
+    )
+
+
 def read_settings_files(*, chain: Iterable[str | Path], encoding: str) -> Iterator[dict[str, str | None]]:
     """Yield python-dotenv's expanded values in chain order for local settings.
 
@@ -319,15 +332,7 @@ def read_settings_files(*, chain: Iterable[str | Path], encoding: str) -> Iterat
             if stat.S_ISFIFO(metadata.st_mode):
                 note([_unread_pipe(entry=entry, path=path, at=datetime.now(UTC))])
             elif any(name.lower() in AUTH_BASE_FOLDED_NAMES for name in values):
-                note(
-                    _auth_base_lines(
-                        entry=entry,
-                        path=path,
-                        lines=parse_dotenv(text),
-                        at=datetime.now(UTC),
-                        launched=launched_auth_base(),
-                    )
-                )
+                note_auth_base_text(entry=entry, path=path, text=text)
         yield values
 
 
@@ -336,6 +341,7 @@ def auth_base_events(
     chain: Iterable[str | Path],
     startup: StartupFile | None = None,
     launched: Mapping[str, str] | None = None,
+    read_checked: Callable[[Path], str | None] | None = None,
 ) -> list[EnvLineIgnored | EnvFileUnread]:
     """Each auth-base line the settings ``.env`` files in ``chain`` hold now,
     which settings drop on local tenancy, and each of those files that is a
@@ -361,6 +367,15 @@ def auth_base_events(
         entry = absolute_path(file)
         if entry is None:
             continue
+        checked_text = None
+        if read_checked is not None and (startup is None or entry != startup.path):
+            # Inspect the original name, not an unchecked symlink target.
+            try:
+                checked_text = read_checked(entry)
+            except (OSError, ValueError):
+                continue
+            if checked_text is None:
+                continue
         path = real_path(entry)
         identity = file_identity(path) if path is not None else None
         if path is None or identity is None or identity in seen:
@@ -368,6 +383,11 @@ def auth_base_events(
         seen.add(identity)
         if startup is not None and identity == startup.identity:
             lines: Sequence[DotenvLine] = startup.lines
+        elif checked_text is not None:
+            lines = parse_dotenv(checked_text)
+        elif read_checked is not None:
+            # A different file took the startup name after the checked read.
+            continue
         else:
             try:
                 mode = path.stat().st_mode

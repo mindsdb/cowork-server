@@ -30,6 +30,7 @@ from sqlmodel import Session, SQLModel, select
 
 from cowork.channels import registry as channel_registry
 from cowork.common.encryption import get_fernet, sealing_keys
+from cowork.common.settings import app_settings
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.db.session import get_engine
@@ -815,7 +816,7 @@ def test_a_managed_folder_without_its_vault_path_stops_it(deployment, capsys):
 # ── where the legacy key comes from ─────────────────────────────────────────
 
 
-@pytest.mark.parametrize("source", ["environment", "env-file"])
+@pytest.mark.parametrize("source", ["environment", "env-file", "env-file-read-checked"])
 def test_turning_on_with_the_legacy_key_in_cowork_master_key_names_where_it_is_left(deployment, monkeypatch, capsys, source):
     plain_records(deployment)
     key = Fernet.generate_key()
@@ -825,7 +826,14 @@ def test_turning_on_with_the_legacy_key_in_cowork_master_key_names_where_it_is_l
     else:
         env_file = deployment["root"] / "home" / ".env"
         env_file.write_text(f"COWORK_MASTER_KEY={key.decode()}\n")
-        monkeypatch.setitem(type(get_app_settings()).model_config, "env_file", [str(env_file)])
+        if source == "env-file":
+            monkeypatch.setitem(type(get_app_settings()).model_config, "env_file", [str(env_file)])
+        else:
+            # On the desktop pydantic-settings reads only the local .env by
+            # name, and the Cowork home's file is read checked
+            # (dotenv_sources), so the settings' env_file no longer names it.
+            monkeypatch.setitem(type(get_app_settings()).model_config, "env_file", [])
+            monkeypatch.setattr(app_settings, "_SETTINGS_FILES_READ_CHECKED", [env_file])
         where = f"the .env file that sets it ({env_file})"
     get_app_settings.cache_clear()
     store_setting(deployment, key="anthropic_api_key", value=Fernet(key).encrypt(SECRET_SETTING.encode()).decode())

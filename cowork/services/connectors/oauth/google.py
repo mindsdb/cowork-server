@@ -392,11 +392,15 @@ class OAuthService:
             raise HTTPException(status_code=400, detail=f"OAuth credentials not configured for {service}.")
         return client_id, client_secret
 
-    def get_outcome(self, state: str, settings: OAuthSettings) -> dict | None:
-        return self._store(settings).get_outcome(state)
+    def poll_status(self, state: str, settings: OAuthSettings) -> dict:
+        """The local sign-in ``state``'s outcome for the status poll.
 
-    def clear_outcome(self, state: str, settings: OAuthSettings) -> None:
-        self._store(settings).clear_outcome(state)
+        A finished outcome (success or error) is answered once and removed in
+        the same locked change, so two polls never both see it. An outcome
+        that is missing or older than its lifetime reads as expired.
+        """
+        outcome = self._store(settings).get_outcome(state, consume_terminal=True)
+        return outcome if outcome is not None else {"status": "expired"}
 
     def _store(self, settings: OAuthSettings) -> OAuthStateStore:
         return OAuthStateStore(settings.state_path)
@@ -437,17 +441,19 @@ class OAuthService:
         redirect_uri = self._redirect_uri(service, settings)
         started_at = datetime.now(timezone.utc).isoformat()
 
-        self._store(settings).set_pending(
-            service,
-            state=state,
-            verifier=verifier,
-            redirect_uri=redirect_uri,
-            started_at=started_at,
-            client_id=cid,
-            client_secret=csecret,
-            extra_fields=extra_fields,
-        )
-        self._store(settings).set_outcome(state, {"status": "pending"})
+        try:
+            self._store(settings).set_pending(
+                service,
+                state=state,
+                verifier=verifier,
+                redirect_uri=redirect_uri,
+                started_at=started_at,
+                client_id=cid,
+                client_secret=csecret,
+                extra_fields=extra_fields,
+            )
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=500, detail="Could not save the connector sign-in state.") from exc
 
         query_params = {
             "client_id": client_id,
@@ -472,34 +478,43 @@ class OAuthService:
         service_label = service.replace("-", " ").title()
 
         if error:
+            # Any caller can reach this route, so the error is recorded only
+            # for a sign-in this server started under ``state``: a newer
+            # sign-in stays, and an unknown state writes nothing
+            # (finish_sign_in).
             err_msg = f"{service_label} sign-in returned: {error}"
-            store.clear_pending(service, error=err_msg)
-            if state:
-                store.set_outcome(state, {"status": "error", "error": err_msg})
+            store.finish_sign_in(service, state=state, outcome={"status": "error", "error": err_msg})
             return _callback_page(
                 f"{service_label} connection was cancelled",
                 "You can return to CoWork and try the connection again whenever you are ready.",
                 success=False,
             )
 
-        pending = store.get_pending(service)
-        if not pending:
+        found = store.match_pending(service, state=state)
+        if found.pending is None:
             return _callback_page(
                 f"{service_label} sign-in expired",
                 f"CoWork could not find a pending {service_label} sign-in request. Start the connection again.",
                 success=False,
             )
 
-        if not state or state != str(pending.get("state", "")).strip():
-            store.clear_pending(service, error=f"{service_label} sign-in state did not match the pending request.")
+        if not found.matches:
+            # Any caller can reach this route, so a state that isn't the
+            # pending sign-in's changes nothing and saves nothing
+            # (match_pending): the sign-in in progress stays.
             return _callback_page(
                 f"{service_label} connection could not be verified",
                 f"CoWork rejected the callback because the {service_label} sign-in state did not match.",
                 success=False,
             )
+        pending = found.pending
 
         if not code:
-            store.clear_pending(service, error=f"{service_label} sign-in did not return an authorization code.")
+            store.finish_sign_in(
+                service,
+                state=state,
+                outcome={"status": "error", "error": f"{service_label} sign-in did not return an authorization code."},
+            )
             return _callback_page(
                 f"{service_label} connection could not be completed",
                 f"{service_label} did not return an authorization code.",
@@ -516,8 +531,7 @@ class OAuthService:
                 client_id, client_secret = self._resolve_credentials(service, settings)
             except HTTPException:
                 err_msg = f"OAuth credentials not configured for {service}."
-                store.clear_pending(service, error=err_msg)
-                store.set_outcome(state, {"status": "error", "error": err_msg})
+                store.finish_sign_in(service, state=state, outcome={"status": "error", "error": err_msg})
                 return _callback_page(
                     f"{service_label} connection is not configured",
                     f"{service_label} OAuth credentials are not configured on this server.",
@@ -529,20 +543,25 @@ class OAuthService:
             try:
                 started_dt = datetime.fromisoformat(started_at)
                 if datetime.now(timezone.utc) - started_dt > timedelta(minutes=20):
-                    store.clear_pending(service, error=f"{service_label} sign-in timed out before it completed.")
+                    store.finish_sign_in(
+                        service,
+                        state=state,
+                        outcome={"status": "error", "error": f"{service_label} sign-in timed out before it completed."},
+                    )
                     return _callback_page(
                         f"{service_label} sign-in expired",
                         f"That {service_label} sign-in request took too long. Start the connection again.",
                         success=False,
                     )
-            except ValueError:
+            except (ValueError, TypeError):
+                # A start time that isn't ISO, or has no time zone, can't be
+                # compared, so the sign-in isn't timed out on it.
                 pass
 
         oauth_cfg = self._oauth_config_for(cfg.engine)
         if oauth_cfg is None:
             err_msg = f"No OAuth configuration found in the spec for {service!r}."
-            store.clear_pending(service, error=err_msg)
-            store.set_outcome(state, {"status": "error", "error": err_msg})
+            store.finish_sign_in(service, state=state, outcome={"status": "error", "error": err_msg})
             return _callback_page(f"{service_label} connection failed", err_msg, success=False)
 
         try:
@@ -612,8 +631,7 @@ class OAuthService:
             )
         except HTTPException as exc:
             err_msg = str(exc.detail)
-            store.clear_pending(service, error=err_msg)
-            store.set_outcome(state, {"status": "error", "error": err_msg})
+            store.finish_sign_in(service, state=state, outcome={"status": "error", "error": err_msg})
             return _callback_page(
                 f"{service_label} connection failed",
                 "An error occurred during the sign-in flow. Return to CoWork and try again.",
@@ -625,14 +643,12 @@ class OAuthService:
             # reason names the connection and never a value. It refuses the person's input, not a
             # server fault, so nothing is logged.
             err_msg = str(exc)
-            store.clear_pending(service, error=err_msg)
-            store.set_outcome(state, {"status": "error", "error": err_msg})
+            store.finish_sign_in(service, state=state, outcome={"status": "error", "error": err_msg})
             return _callback_page(f"{service_label} connection failed", err_msg, success=False)
         except Exception as exc:
             err_msg = str(exc)
             _log.exception("OAuth callback failed for %s", service)
-            store.clear_pending(service, error=err_msg)
-            store.set_outcome(state, {"status": "error", "error": err_msg})
+            store.finish_sign_in(service, state=state, outcome={"status": "error", "error": err_msg})
             # The detail goes to the log and the outcome store (both internal);
             # the browser page stays generic so a raw exception message can't
             # leak internals to the end user.
@@ -642,8 +658,7 @@ class OAuthService:
                 success=False,
             )
 
-        store.clear_pending(service)
-        store.set_outcome(state, {"status": "success", "name": connection_name})
+        store.finish_sign_in(service, state=state, outcome={"status": "success", "name": connection_name})
         return _callback_page(
             f"{service_label} connected",
             f"{account_name or account_email or f'Your {service_label} account'} is now connected. You can close this tab and return to CoWork.",
@@ -732,7 +747,13 @@ class OAuthService:
             all_connections = []
             vault = None
 
-        state_data = self._store(oauth_settings)._load()
+        try:
+            state_data = self._store(oauth_settings).read_all()
+        except OSError as exc:
+            # The catalogue only shows the state, so a failed read costs the
+            # pending and last-error fields, not the page.
+            _log.warning("Could not read OAuth state for catalogue: %s", exc)
+            state_data = {}
         items = []
 
         for service_id, cfg in OAUTH_SERVICES.items():

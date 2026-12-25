@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple, get_origin
@@ -62,7 +62,9 @@ from cowork.common.settings.app_settings import (
     EXPORT_PDF_ENGINE_VAR,
     EXPORT_RENDER_URL_VAR,
     AppSettings,
+    _launcher_keeps_folders_private,
     dotenv_may_set_auth_base,
+    read_settings_text,
 )
 from cowork.page_checker import APP_ENV_VAR, BROWSER_ENV_VAR
 
@@ -253,6 +255,10 @@ class _FoundFile(NamedTuple):
     lines: Sequence[DotenvLine]
 
 
+def _checked_reader() -> Callable[[Path], str | None] | None:
+    return read_settings_text if _launcher_keeps_folders_private() else None
+
+
 def _found_files(*, files: Sequence[str | Path], startup: StartupFile | None) -> Iterator[_FoundFile]:
     """Each regular file in ``files`` once, by the first path that names it,
     read now, and the ``startup`` file, from the read ``load_dotenv`` used:
@@ -266,8 +272,19 @@ def _found_files(*, files: Sequence[str | Path], startup: StartupFile | None) ->
     """
     seen: set[FileIdentity] = set()
     startup_found = False
+    read_checked = _checked_reader()
     for file in files:
-        path = real_path(file)
+        entry = env_lines.absolute_path(file)
+        if entry is None:
+            continue
+        # Check the original name before resolving links. Do not reopen
+        # the startup file to inspect lines it may no longer contain.
+        checked_text = None
+        if read_checked is not None and (startup is None or entry != startup.path):
+            checked_text = read_checked(entry)
+            if checked_text is None:
+                continue
+        path = real_path(entry)
         identity = file_identity(path) if path is not None else None
         if path is None or identity is None or identity in seen:
             continue
@@ -275,6 +292,10 @@ def _found_files(*, files: Sequence[str | Path], startup: StartupFile | None) ->
         if startup is not None and identity == startup.identity:
             startup_found = True
             yield _FoundFile(path=path, identity=identity, lines=startup.lines)
+        elif checked_text is not None:
+            yield _FoundFile(path=path, identity=identity, lines=env_lines.parse_dotenv(checked_text))
+        elif read_checked is not None:
+            continue  # A replacement at the startup name has not been checked.
         elif path.is_file():
             yield _FoundFile(path=path, identity=identity, lines=env_lines.parse_dotenv(path.read_text(encoding="utf-8")))
     if startup is not None and not startup_found:
@@ -390,7 +411,9 @@ def find_launch_only_lines(
         launched = {
             name: value for name in AUTH_BASE_NAMES if (value := launched_value(environ=environ, name=name)) is not None
         }
-        events.extend(env_lines.auth_base_events(chain=chain, startup=startup, launched=launched))
+        events.extend(
+            env_lines.auth_base_events(chain=chain, startup=startup, launched=launched, read_checked=_checked_reader())
+        )
     if startup is not None:
         chain_path = _chain_path(chain=chain, startup=startup)
         in_chain = chain_path is not None
@@ -488,7 +511,7 @@ def launch_only_lines() -> tuple[EnvLineIgnored | EnvFileUnread, ...]:
     """
     found: Sequence[EnvLineIgnored | EnvFileUnread] = ()
     if _launch_only is not None and not dotenv_may_set_auth_base():
-        found = env_lines.auth_base_events(chain=_launch_only.chain)
+        found = env_lines.auth_base_events(chain=_launch_only.chain, read_checked=_checked_reader())
     env_lines.note(found)
     return env_lines.noted()
 

@@ -11,7 +11,6 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 
 import pytest
 from anton.core.datasources.data_vault import LocalDataVault
@@ -22,6 +21,7 @@ from cowork.db.scoped import LOCAL_SCOPE, TenantScope
 from cowork.handlers import probe as probe_handler
 from cowork.handlers.probe import ProbeHandler
 from cowork.services.connectors.oauth.google import OAuthService
+from cowork.services.connectors.oauth.state import OAuthStateStore
 from cowork.services.connectors.persist import (
     ORG_LOCAL_SAVE_REFUSAL,
     OrgLocalSaveRefused,
@@ -157,33 +157,21 @@ async def test_an_oauth_grant_the_probe_would_save_first_is_refused_for_an_org(
     assert _record_files(own_vault_root(ORG)) == []
 
 
-class _FakeOAuthStore:
-    def __init__(self, pending: dict[str, dict[str, Any]]) -> None:
-        self.pending = pending
-        self.outcomes: dict[str, dict[str, Any]] = {}
-
-    def get_pending(self, service: str) -> dict[str, Any] | None:
-        return self.pending.get(service)
-
-    def clear_pending(self, service: str, *, error: str = "") -> None:
-        self.pending.pop(service, None)
-
-    def set_outcome(self, state: str, outcome: dict[str, Any]) -> None:
-        self.outcomes[state] = outcome
-
-    def get_outcome(self, state: str) -> dict[str, Any] | None:
-        return self.outcomes.get(state)
-
-
 def test_a_google_callback_for_an_org_saves_nothing(org_tenancy, monkeypatch):
     """With a pending start, a token exchange and userinfo faked, the callback
     reaches the real save, which refuses; the outcome carries the fixed text."""
-    store = _FakeOAuthStore({"gmail": {
-        "state": "s-1", "clientId": "gmail-client-id", "clientSecret": "gmail-client-secret",
-        "redirectUri": "http://127.0.0.1/cb", "verifier": "v", "startedAt": "",
-    }})
+    settings = OAuthSettings(_env_file=None, state_path=str(org_tenancy / "oauth_state.json"))
+    store = OAuthStateStore(settings.state_path)
+    store.set_pending(
+        "gmail",
+        state="s-1",
+        client_id="gmail-client-id",
+        client_secret="gmail-client-secret",
+        redirect_uri="http://127.0.0.1/cb",
+        verifier="v",
+        started_at="",
+    )
     svc = OAuthService()
-    monkeypatch.setattr(svc, "_store", lambda settings: store)
     monkeypatch.setattr(
         svc, "_exchange_code",
         lambda **kwargs: {"access_token": TOKEN, "refresh_token": "rt-1", "expires_in": 3600},
@@ -193,10 +181,12 @@ def test_a_google_callback_for_an_org_saves_nothing(org_tenancy, monkeypatch):
         {"gmail": lambda access_token: {"email": "user@example.com"}},
     )
 
-    html = svc.callback("gmail", code="auth-code", state="s-1", error="", settings=OAuthSettings(_env_file=None), scope=ORG)
+    html = svc.callback("gmail", code="auth-code", state="s-1", error="", settings=settings, scope=ORG)
 
     assert "connection failed" in html.lower()
-    assert store.outcomes["s-1"]["status"] == "error"
-    assert ORG_LOCAL_SAVE_REFUSAL in store.outcomes["s-1"]["error"]
+    outcome = store.get_outcome("s-1")
+    assert outcome is not None and outcome["status"] == "error"
+    assert ORG_LOCAL_SAVE_REFUSAL in outcome["error"]
+    assert store.get_pending("gmail") is None
     assert TOKEN not in html
     assert _record_files(own_vault_root(ORG)) == []

@@ -1324,7 +1324,9 @@ def _refuse_a_second_name(artifact: Path) -> None:
 @router.get("/preview", dependencies=[Depends(require(DesktopOnly))])
 async def preview_artifact(scope: ScopeDep, path: str = Query(...)):
     try:
-        artifact = resolve_artifact_path(path, scope=scope)
+        # Off the event loop: on the desktop it checks each project's .anton
+        # first (check_before_reading), and the first check walks it.
+        artifact = await run_efs(partial(resolve_artifact_path, path, scope=scope), scope=scope)
     except FileNotFoundError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
     except ValueError as e:
@@ -1380,7 +1382,8 @@ def _add_preview_url(payload: dict, artifact: Path, *, snapshot) -> None:
 async def preview_mount_endpoint(req: _PathBody, request: Request, scope: ScopeDep):
     snapshot = None
     try:
-        artifact = resolve_artifact_path(req.path, scope=scope)
+        # Off the event loop, as in preview_artifact.
+        artifact = await run_efs(partial(resolve_artifact_path, req.path, scope=scope), scope=scope)
     except FileNotFoundError as e:
         plan = await run_db(plan_scope_roots, scope=scope)
         match = await run_in_threadpool(_adopted_preview_file, req.path, plan) if plan.adopted else None
@@ -1506,7 +1509,8 @@ async def open_artifact(req: _PathBody, scope: ScopeDep):
     if _org_mode() or scope.personal:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_NO_EXEC_DETAIL)
     try:
-        artifact = resolve_artifact_path(req.path, scope=scope)
+        # Off the event loop, as in preview_artifact.
+        artifact = await run_efs(partial(resolve_artifact_path, req.path, scope=scope), scope=scope)
     except FileNotFoundError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
     except ValueError as e:
@@ -1568,7 +1572,9 @@ async def reveal_artifact(req: _PathBody, session: ScopedSessionDep):
         from cowork.services.artifacts import _NO_EXEC_DETAIL
 
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_NO_EXEC_DETAIL)
-    target = _resolve_reveal_path(req.path, session)
+    # Off the event loop, as in preview_artifact; the fallback's project list
+    # reads the request's session there too.
+    target = await run_in_threadpool(_resolve_reveal_path, req.path, session)
     try:
         reveal_in_file_manager(target)
     except ExecutionRefused as exc:

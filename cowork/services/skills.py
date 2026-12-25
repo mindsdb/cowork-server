@@ -31,6 +31,7 @@ from cowork import shared_skills
 from cowork.common.paths import (
     O_NOFOLLOW,
     O_NONBLOCK,
+    atomic_write_file,
     dir_atomic_write,
     dir_open,
     dir_rename,
@@ -43,6 +44,7 @@ from cowork.common.paths import (
     read_bounded,
     safe_join,
 )
+from cowork.common.private_project import first_entry_not_the_users, new_file_mode
 from cowork.common.settings import get_app_settings
 from cowork.creators import changer_for, turn_changer_for
 from cowork.db.personal_resources import PersonalResource
@@ -90,6 +92,10 @@ if TYPE_CHECKING:
     from cowork.models.skill_access import SkillAccess
 
 logger = logging.getLogger(__name__)
+
+#: _is_the_users_skill's verdict on each desktop skill folder, by its path,
+#: device and file number, for the life of the process.
+_SKILL_FOLDER_VERDICTS: dict[tuple[str, int, int], bool] = {}
 
 
 class SkillNotFoundError(ValueError):
@@ -444,7 +450,7 @@ def _selected_turn_skills(
             # another org's store — reject it.
             logger.warning("turn skills: dropping %r (symlinked skill directory)", slug)
             continue
-        if not (skill_dir / SKILL_FILE).exists():
+        if not service._is_the_users_skill(skill_dir, recheck=True) or not (skill_dir / SKILL_FILE).exists():
             continue
         try:
             validate_name(slug)
@@ -737,14 +743,21 @@ def artifact_skill_dirs(
     store. anton follows a skill marked ``applies_to: artifacts`` only when
     its folder, links resolved, sits under one of these roots
     (SkillStore.list_for_artifacts), so another person's text never steers
-    the asker's build unasked.
+    the asker's build unasked. On the desktop, a folder that holds an entry
+    another account owns is never among them (SkillService._is_the_users_skill):
+    a desktop turn reads these folders in place of a copy where an adopted
+    project's skills/ links to them (copy_project_skills).
     """
     service = SkillService(scope, off_for_me=off_for_me)
     changer = turn_changer_for(scope, resource=PersonalResource.SKILLS)
     own: list[Path] = []
     for turn_skill in linked_turn_skills(service=service, project_name=project_name):
         skill = _skill_from_dir(turn_skill.path)
-        if skill is not None and (changer is None or changer.may_change(skill.created_by)):
+        if (
+            skill is not None
+            and (changer is None or changer.may_change(skill.created_by))
+            and service._is_the_users_skill(turn_skill.path)
+        ):
             own.append(turn_skill.path)
     return tuple(own)
 
@@ -1628,6 +1641,7 @@ class SkillService:
         return sorted(slugs)
 
     def list_skills(self) -> list[Skill]:
+        """The store's own skills, newest first; on the desktop only the folders that are the user's (_is_the_users_skill)."""
         if not self.root.exists():
             return []
         skills: list[Skill] = []
@@ -1636,11 +1650,57 @@ class SkillService:
                 self.allows_skill(entry.name)
                 and entry.is_dir()
                 and (entry / SKILL_FILE).exists()
+                and self._is_the_users_skill(entry)
             ):
                 skill = _skill_from_dir(entry, canonicalize_name=True)
                 if skill is not None:
                     skills.append(skill)
         return _newest_first(skills)
+
+    def skills_left_out(self) -> list[str]:
+        """The slugs of the store's skill folders that list_skills leaves out as not the user's own (_is_the_users_skill)."""
+        if not self.root.exists():
+            return []
+        return sorted(
+            entry.name
+            for entry in self.root.iterdir()
+            if entry.is_dir() and (entry / SKILL_FILE).exists() and not self._is_the_users_skill(entry)
+        )
+
+    def _is_the_users_skill(self, skill_dir: Path, *, recheck: bool = False) -> bool:
+        """Whether the store's skill folder ``skill_dir`` counts as the user's own.
+
+        On the desktop (protect_desktop_project_dirs) the store is a folder in
+        the Cowork home from before the upgrade, which an older build left
+        open to other accounts where the umask allowed it. A skill folder
+        another account put there, or one that holds an entry another account
+        owns, would be listed as the user's, linked into every project and
+        read by every turn, its scripts included. So it counts only while
+        every entry in it is the user's (first_entry_not_the_users), and one
+        that isn't is left out with a warning. Check again when selecting
+        a skill to use in place. An edit inside a nested directory can add
+        a link without changing the identity of the top folder. Elsewhere
+        every folder counts.
+        """
+        if not get_app_settings().protect_desktop_project_dirs:
+            return True
+        try:
+            seen = os.lstat(skill_dir)
+        except FileNotFoundError:
+            return False
+        key = (str(skill_dir), seen.st_dev, seen.st_ino)
+        verdict = _SKILL_FOLDER_VERDICTS.get(key)
+        if verdict is None or recheck:
+            found = first_entry_not_the_users(skill_dir, reject_links=True)
+            if found is not None and verdict is not False:
+                logger.warning(
+                    "Left a skill out because its folder contains an unchecked link or an entry that could "
+                    "not be verified as yours. Check the folder and restart Cowork",
+                    extra={"event": "skill_left_out", "reason": found.refusal().reason},
+                )
+            verdict = found is None
+            _SKILL_FOLDER_VERDICTS[key] = verdict
+        return verdict
 
     def _managed_skills(self) -> dict[str, Skill]:
         managed: dict[str, Skill] = {}
@@ -1704,7 +1764,7 @@ class SkillService:
         skill_dir = self._skill_dir(slug)
         skill = (
             _skill_from_dir(skill_dir, canonicalize_name=True)
-            if (skill_dir / SKILL_FILE).exists()
+            if (skill_dir / SKILL_FILE).exists() and self._is_the_users_skill(skill_dir)
             else None
         )
         if skill is None:
@@ -2548,7 +2608,12 @@ class SkillService:
                 )
                 return False
             copied = self._copy_builtin_skills(current)
-            marker.write_text(f"{self.builtin_skills_version}\n", encoding="utf-8")
+            # A new file renamed over the name, so a link there is never
+            # written through, with the mode a plain write gave it off the
+            # desktop (new_file_mode).
+            atomic_write_file(
+                marker, content=f"{self.builtin_skills_version}\n".encode("utf-8"), create_mode=new_file_mode()
+            )
         except OSError:
             logger.warning(
                 "Could not seed builtin skills for org %s",

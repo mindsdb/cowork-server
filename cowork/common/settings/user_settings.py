@@ -26,6 +26,7 @@ from cowork.common.settings.app_settings import (
     LaunchEnvironmentSource,
     Settings,
     default_minds_url,
+    dotenv_sources,
     get_app_settings,
 )
 from cowork.common.settings.runtime_credential import get_minds_credential
@@ -603,7 +604,7 @@ class UserSettings(Settings):
                 SecretFileSettingsSource(settings_cls),
                 env_settings,
                 LaunchEnvironmentSource(settings_cls),
-                dotenv_settings,
+                *dotenv_sources(settings_cls, dotenv_settings),
                 file_secret_settings,
             )
         return (init_settings,)

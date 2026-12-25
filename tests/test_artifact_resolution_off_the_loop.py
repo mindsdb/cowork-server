@@ -21,6 +21,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import threading
 import time
 from functools import partial
@@ -40,6 +41,7 @@ from starlette.types import ASGIApp
 import cowork.db.session as db_session
 from cowork.api.v1 import artifact_scope
 from cowork.api.v1.endpoints import artifact_workspace
+from cowork.common import private_project
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db import units
 from cowork.db.scoped import LOCAL_SCOPE, TenantScope
@@ -202,6 +204,57 @@ async def test_every_artifact_route_leaves_the_loop_and_liveness_free_while_its_
     # A free loop ticks about 100 times a second here; a blocked one stops.
     assert ticks[0] >= 50 * elapsed * 0.5, f"{ticks[0]} heartbeat ticks in {elapsed:.1f}s"
     assert sorted(slow_lookup) == sorted((method, path) for method, path, _ in ROUTES)
+
+
+@pytest.fixture
+def older_desktop_anton(monkeypatch, seeded_artifact):
+    """The desktop, with the seeded project's .anton open to the group and others, as an older build left it.
+
+    Each artifact route's lookup then checks the folder before it reads from
+    it (check_before_reading), which makes it private again, and that check
+    walks every entry below it (_check_tree_once). Yields the .anton.
+    """
+    monkeypatch.setenv("COWORK_PRIVATE_PROJECT_DIRS", "true")
+    get_app_settings.cache_clear()
+    assert get_app_settings().protect_desktop_project_dirs
+    anton = seeded_artifact.parents[1]
+    mode = stat.S_IMODE(anton.stat().st_mode)
+    anton.chmod(0o755)
+    yield anton
+    for name in private_project._TREE_MARKERS:
+        (anton / name).unlink(missing_ok=True)
+    anton.chmod(mode)
+    get_app_settings.cache_clear()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX modes reopen .anton for the check")
+@pytest.mark.parametrize(("method", "path", "body"), ROUTES)
+async def test_every_artifact_route_checks_and_walks_an_older_desktop_anton_off_the_loop(
+    older_desktop_anton, monkeypatch, granted_product_permissions, method, path, body
+):
+    """On the desktop the route's check of the project's .anton, and the
+    walk below it that the check runs, never run on the event loop, as
+    _check_tree_once promises. The walk is wrapped where the check calls it
+    each time, its marker shortcut included, so a check moved onto the loop
+    fails here whatever the tree's size or the runner's load."""
+    loop_thread = threading.get_ident()
+    checked_on: list[int] = []
+    real_walk = private_project._check_tree_once
+
+    def walk(anton, **kwargs):
+        checked_on.append(threading.get_ident())
+        return real_walk(anton, **kwargs)
+
+    monkeypatch.setattr(private_project, "_check_tree_once", walk)
+    transport = httpx.ASGITransport(app=create_app(), raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        await client.request(method, path, json=body)
+
+    assert checked_on, "the route never checked the project's .anton"
+    assert loop_thread not in checked_on
+    # The first check closed .anton again, so its walk ran in full.
+    assert stat.S_IMODE(older_desktop_anton.stat().st_mode) == 0o700
+    assert (older_desktop_anton / private_project.PRIVATE_TREE_MARKER).is_file()
 
 
 class _DraftRequest(NamedTuple):
