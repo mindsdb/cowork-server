@@ -455,6 +455,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
         PUBLISH_IN_THE_PERSONS_NAME
     ),
     ("/api/v1/docs/{project_ref}/{artifact_id}/ops", ("POST",)): PUBLISH_IN_THE_PERSONS_NAME,
+    ("/api/v1/docs/{project_ref}/{artifact_id}/live", ("POST",)): (
+        "a token that edits a doc over the realtime connection, as its ops route does"
+    ),
     ("/api/v1/docs/{project_ref}/{artifact_id}/history/{rev}/restore", ("POST",)): PUBLISH_IN_THE_PERSONS_NAME,
     # Anton: the person's own doc themes, which the agent is never given (set_theme is the person's alone).
     ("/api/v1/doc-themes/", ("POST",)): "save a doc theme in the person's list, which only the person's editor writes",
@@ -844,8 +847,9 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     217: the realtime WebSocket's ticket route.
     218: the preview check answer, which a page in a preview frame could otherwise send to keep its own edit.
     220: the two routes that hand out preview-listener links.
-    221: Windows sandbox setup for a new task, which shows an administrator prompt."""
-    assert len(proof_routes) <= 221, (
+    221: Windows sandbox setup for a new task, which shows an administrator prompt.
+    222: the token that opens a doc for editing on the realtime connection."""
+    assert len(proof_routes) <= 222, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

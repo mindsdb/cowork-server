@@ -1555,6 +1555,9 @@ def create_app() -> FastAPI:
     app.include_router(v1_router)
     # Beside api_router: its bind_project_viewer takes a Request, which a WebSocket route cannot give.
     app.include_router(realtime_ws_router)
+    from cowork.docs import live as live_docs
+
+    live_docs.install()
 
     _install_channels(app, channel_webhook_paths)
 

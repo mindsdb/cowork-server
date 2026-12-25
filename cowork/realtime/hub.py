@@ -9,6 +9,7 @@ import asyncio
 from collections import defaultdict
 from typing import Awaitable, Callable
 
+from cowork.realtime import dispatch
 from cowork.realtime.connection import Connection
 
 MessageHandler = Callable[[Connection, "str | bytes"], Awaitable[None]]
@@ -67,6 +68,7 @@ def get_connection_hub() -> ConnectionHub:
     global _hub
     if _hub is None:
         _hub = ConnectionHub()
+        _hub.set_message_handler(dispatch.dispatch)
     return _hub
 
 
