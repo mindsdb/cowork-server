@@ -34,11 +34,12 @@ import stat
 from collections.abc import Collection
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 from uuid import UUID
 
 from cowork.db.personal_resources import PersonalResource
 from cowork.db.scoped import ScopedSession, TenantScope
+from cowork.services.artifact_files import ArtifactFileRefused, refuse_housekeeping
 from cowork.services.artifact_identity import may_not_read
 from cowork.services.artifacts import (
     ProjectArtifacts,
@@ -74,6 +75,57 @@ _ARTIFACTS_SUBPATH = (".anton", "artifacts")
 CONVERSATIONS_DIRNAME = "conversations"
 #: Top-level project folders that are Cowork's own, not the user's files.
 SERVER_PROJECT_FOLDERS = frozenset({CONVERSATIONS_DIRNAME, "skills"})
+
+
+class ArtifactLocation(NamedTuple):
+    """An artifacts root (its parts below the project root) and the name of an
+    artifact's folder, or a loose file, directly in it."""
+
+    root: tuple[str, ...]
+    name: str
+
+
+def artifact_location(parts: tuple[str, ...]) -> ArtifactLocation | None:
+    """The artifacts root a project path sits in and the artifact's folder (or
+    loose file) name below it, for `.anton/artifacts/<name>/…` at the project
+    root or inside `conversations/<id>/`. None for any other path.
+
+    Compared case-sensitively, as the organization's file store is: a case
+    variant names a different folder there, so it must not stand in for the
+    artifact's own."""
+    prefix: tuple[str, ...] = ()
+    if len(parts) > 2 and parts[0] == CONVERSATIONS_DIRNAME:
+        try:
+            UUID(parts[1])
+        except ValueError:
+            return None
+        prefix = parts[:2]
+    rest = parts[len(prefix):]
+    if len(rest) < 3 or tuple(rest[:2]) != _ARTIFACTS_SUBPATH:
+        return None
+    return ArtifactLocation((*prefix, *rest[:2]), rest[2])
+
+
+def is_artifact_housekeeping(parts: tuple[str, ...]) -> bool:
+    """Whether a project path is an artifact's housekeeping, which the
+    artifact routes refuse: the publish record, which holds the link password
+    in plain text, the revision journal, metadata.json and the rest. So is
+    every dot entry directly in an artifacts root, which is never an
+    artifact: the locks, named by artifact, and the one publish record older
+    publishes kept there."""
+    location = artifact_location(parts)
+    if location is None:
+        return False
+    if location.name.startswith("."):
+        return True
+    below = parts[len(location.root) + 1:]
+    if not below:
+        return False
+    try:
+        refuse_housekeeping(parts=below)
+    except ArtifactFileRefused:
+        return True
+    return False
 
 
 def _artifacts_base(project_path: str) -> Path:

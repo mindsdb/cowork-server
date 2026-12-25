@@ -18,7 +18,11 @@ from cowork.common.paths import safe_join
 from cowork.common.settings.app_settings import TurnQueueSettings
 from cowork.db.scoped import ScopedSession, TenantScope
 from cowork.db.units import run_db
-from cowork.services.artifact_roots import _ARTIFACTS_SUBPATH, CONVERSATIONS_DIRNAME
+from cowork.services.artifact_roots import (
+    _ARTIFACTS_SUBPATH,
+    CONVERSATIONS_DIRNAME,
+    is_artifact_housekeeping,
+)
 from cowork.services.files import FileService, attachment_purpose
 
 logger = get_logger(__name__)
@@ -165,8 +169,9 @@ class AgentFiles:
         project path.
 
         None when it names no file now, a place outside those folders that is
-        no attachment, or a file a link leads out to. A failed lookup other
-        than a missing file is logged.
+        no attachment, a file a link leads out to, or, for a pod, an
+        artifact's housekeeping, which the project files routes refuse. A
+        failed lookup other than a missing file is logged.
         """
         if not literal:
             return None
@@ -283,7 +288,12 @@ class AgentFiles:
             path = _posix_path_in(target, root=working_dir)
             if path is None:
                 return None
-            named = NamedFile(path=(folder / path).as_posix())
+            in_project = folder / path
+            # Pods run the organization's turns, where the web UI gets a 404
+            # for these.
+            if self.pod_working_dirs and is_artifact_housekeeping(in_project.parts):
+                return None
+            named = NamedFile(path=in_project.as_posix())
         return named if stat.S_ISREG(os.stat(target).st_mode) else None
 
     def _place_in_pod(self, literal: str) -> _PodPlace | None:

@@ -317,13 +317,13 @@ def refuse_unsafe_parts(*, parts: tuple[str, ...]) -> None:
 
 
 def refuse_housekeeping(*, parts: tuple[str, ...]) -> None:
-    # The publish record is replaced through a temporary file whose name holds
-    # the record's. A publish that died before the rename leaves it behind,
-    # with the link password in it.
+    # The publish record is replaced through a temporary dot file whose name
+    # holds the record's. A publish that died before the rename leaves it
+    # behind, with the link password in it.
     if (
         parts[0].casefold() in _HOUSEKEEPING_NAMES
         or any(segment.casefold() in _HOUSEKEEPING_AT_ANY_DEPTH for segment in parts[1:])
-        or PUBLISHED_FILENAME in parts[-1].casefold()
+        or (parts[-1].startswith(".") and PUBLISHED_FILENAME in parts[-1].casefold())
     ):
         raise ArtifactFileRefused(OmittedReason.HOUSEKEEPING, "housekeeping name")
 

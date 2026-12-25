@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import anyio
 import pytest
 from sqlmodel import Session
 
@@ -26,6 +27,7 @@ from test_org_list_scaling import (  # noqa: F401  (fixtures)
     org,
 )
 from test_project_files_artifact_roots import _conversation, _project
+from tests.support.pinned_responses import served_body
 
 pytestmark = pytest.mark.usefixtures("granted_product_permissions")
 
@@ -49,10 +51,13 @@ HOUSEKEEPING = [
     f"{DECK}/README.md",
     # Older publishes kept one record for every artifact in the root itself.
     f"{ARTIFACTS}/.published.json",
+    # Its name is the slug of an artifact being published, "Only me" or not.
+    f"{ARTIFACTS}/.locks/deck.lock",
 ]
 CONTENT = [
     f"{DECK}/index.html",
     f"{DECK}/data.json",
+    f"{DECK}/q3.published.json",
     f"{DECK}/docs/README.md",
     f"{DECK}/docs/prd.md",
     # The same names outside an artifact are ordinary project files.
@@ -148,6 +153,16 @@ def test_a_kept_revision_is_not_previewed(client, org):  # noqa: F811
     assert _mount(client, org, BOB, path, f"{DECK}/.revisions/r1/index.html").status_code == 404
 
 
+def test_a_link_to_the_record_is_refused(client, org):  # noqa: F811
+    path = _shared_artifact(client, org)
+    _write(path, f"{DECK}/.published.json")
+    (path / DECK / "data.json").symlink_to(".published.json")
+
+    served = _served(client, org, BOB, path, f"{DECK}/data.json")
+
+    assert {route: response.status_code for route, response in served.items()} == dict.fromkeys(served, 404)
+
+
 def test_a_conversations_own_artifacts_follow_the_same_rule(client, org):  # noqa: F811
     path = _shared_artifact(client, org)
     workspace = f"conversations/{_conversation(org, path, ALICE)}"
@@ -168,9 +183,16 @@ def test_the_desktop_still_reads_them():
     )
     rel = f"{DECK}/.published.json"
     _write(Path(project["path"]), rel)
+    _write(Path(project["path"]), "page.html")
+    mount = project_files._preview_mount_file(
+        session, req=project_files._PreviewMountRequest(name=project["name"], path="page.html")
+    )
 
     read = project_files._read_project_file(session, project_name=project["name"], path=rel, principal=None)
+    raw = project_files._download_project_file(session, project_name=project["name"], path=rel)
+    asset = project_files._preview_asset(token=mount["token"], rel_path=rel, scope=session.scope)
     listing = project_files._list_project_files(session, project_name=project["name"], principal=None)
 
     assert read["content"] == SECRET
+    assert anyio.run(served_body, raw) == anyio.run(served_body, asset) == SECRET.encode()
     assert rel in {file["path"] for file in listing["files"]}

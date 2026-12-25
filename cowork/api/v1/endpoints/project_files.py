@@ -88,14 +88,16 @@ from cowork.schemas.sharepoint import (
     SharePointImportResponse,
     SharePointSkippedItem,
 )
-from cowork.services.artifact_files import ArtifactFileRefused, refuse_housekeeping
 from cowork.services.artifact_ownership import project_root_source
 from cowork.services.artifact_permissions import _OWNER_UNKNOWN, require_artifact_owner
 from cowork.services.artifact_roots import (
     _ARTIFACTS_SUBPATH,
     CONVERSATIONS_DIRNAME,
     SERVER_PROJECT_FOLDERS,
+    ArtifactLocation,
     ProjectRow,
+    artifact_location,
+    is_artifact_housekeeping,
     recorded_source,
     workspace_conversation_id,
 )
@@ -157,14 +159,6 @@ def _workspaces_private(scope: TenantScope) -> bool:
         and scope.partitioned_for(PersonalResource.CONVERSATIONS)
         and not scope.partitioned_for(PersonalResource.PROJECTS)
     )
-
-
-class ArtifactLocation(NamedTuple):
-    """An artifacts root (its parts below the project root) and the name of an
-    artifact's folder, or a loose file, directly in it."""
-
-    root: tuple[str, ...]
-    name: str
 
 
 @dataclass(frozen=True)
@@ -231,9 +225,9 @@ class _PreviewMount:
                 parts = target.relative_to(self.project_base).parts
             except ValueError:
                 return False
-            if _is_artifact_housekeeping(parts):
+            if is_artifact_housekeeping(parts):
                 return False
-            location = _artifact_location(parts)
+            location = artifact_location(parts)
             if (
                 location is not None
                 and location != self.artifact_folder
@@ -783,43 +777,6 @@ def _require_workspace_access(target: Path, base: Path, scoped: ScopedSession) -
         raise HTTPException(status_code=404, detail="File not found")
 
 
-def _artifact_location(parts: tuple[str, ...]) -> ArtifactLocation | None:
-    """The artifacts root a project path sits in and the artifact's folder (or
-    loose file) name below it, for `.anton/artifacts/<name>/…` at the project
-    root or inside `conversations/<id>/`. None for any other path.
-
-    Compared case-sensitively, as the organization's file store is: a case
-    variant names a different folder there, so it must not stand in for the
-    artifact's own."""
-    prefix: tuple[str, ...] = ()
-    if len(parts) > 2 and parts[0] == CONVERSATIONS_DIRNAME:
-        try:
-            UUID(parts[1])
-        except ValueError:
-            return None
-        prefix = parts[:2]
-    rest = parts[len(prefix):]
-    if len(rest) < 3 or tuple(rest[:2]) != _ARTIFACTS_SUBPATH:
-        return None
-    return ArtifactLocation((*prefix, *rest[:2]), rest[2])
-
-
-def _is_artifact_housekeeping(parts: tuple[str, ...]) -> bool:
-    """Whether a project path is one the artifact routes refuse as an
-    artifact's housekeeping: the publish record, which holds the link password
-    in plain text, the revision journal, metadata.json and the rest. A file
-    directly in an artifacts root is checked by its own name, because older
-    publishes kept one record there for every artifact."""
-    location = _artifact_location(parts)
-    if location is None:
-        return False
-    try:
-        refuse_housekeeping(parts=parts[len(location.root) + 1:] or (location.name,))
-    except ArtifactFileRefused:
-        return True
-    return False
-
-
 def _require_artifact_not_hidden_for_mutation(
     project_name: str, path: _ValidatedProjectPath, scoped: ScopedSession
 ) -> None:
@@ -831,7 +788,7 @@ def _require_artifact_not_hidden_for_mutation(
     (_require_workspace_path)."""
     if not scoped.scope.org_mode:
         return
-    location = _artifact_location(path.parts)
+    location = artifact_location(path.parts)
     if location is None or location.root[0] == CONVERSATIONS_DIRNAME:
         return
     base = Path(_project_for_name(project_name, scoped).path)
@@ -899,7 +856,7 @@ def _artifact_location_of(target: Path, base: Path) -> ArtifactLocation | None:
         parts = target.relative_to(base.resolve()).parts
     except (ValueError, OSError):
         return None
-    return _artifact_location(parts)
+    return artifact_location(parts)
 
 
 def _require_readable_artifact_file(target: Path, base: Path, scoped: ScopedSession) -> None:
@@ -911,7 +868,7 @@ def _require_readable_artifact_file(target: Path, base: Path, scoped: ScopedSess
     location = _artifact_location_of(target, base)
     if location is None:
         return
-    if _is_artifact_housekeeping(target.relative_to(base.resolve()).parts) or _owner_only_hidden_folders(
+    if is_artifact_housekeeping(target.relative_to(base.resolve()).parts) or _owner_only_hidden_folders(
         base, {location}, scoped
     ):
         raise HTTPException(status_code=404, detail="File not found")
@@ -1811,9 +1768,9 @@ def _list_project_files(
         if not (meta and _conversation_workspace_ok(meta["path"], scoped, _conv_cache)):
             continue
         parts = tuple(meta["path"].split("/"))
-        if scoped.scope.org_mode and _is_artifact_housekeeping(parts):
+        if scoped.scope.org_mode and is_artifact_housekeeping(parts):
             continue
-        location = _artifact_location(parts)
+        location = artifact_location(parts)
         if location is not None and _owner_only_hidden_in_root(
             base, location, scoped, hidden_by_root
         ):
