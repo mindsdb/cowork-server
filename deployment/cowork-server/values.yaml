@@ -538,6 +538,8 @@ deployment:
       value: '{{ $.Values.customMcpTurnsEnabled }}'
     - name: COWORK_WS_ENABLED
       value: '{{ $.Values.websocketEnabled }}'
+    - name: COWORK_DOC_COEDIT
+      value: 'true'
     - name: COWORK_TURN_DATASOURCE_PRODUCER_KEY_ID
       valueFrom:
         secretKeyRef:
